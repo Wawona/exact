@@ -1,6 +1,7 @@
 //! Native modules (LLP 1024 D1): a hyphenated tag is a custom element. It
-//! lowers to a `NativeView` whose module name is the tag and whose leftover
-//! attributes are one JSON object, replaced whole on change.
+//! lowers to a `NativeView` whose module name is the tag and whose props
+//! are one JSON object, replaced whole on change. A package view admits
+//! only declared props and events beyond its box's attributes and handlers.
 //!
 //! @ref LLP 1024 D1 (HTML's potential-custom-element-name, lowercase only,
 //! the SVG/MathML reserved names refused; a fixed `display: block` row; the
@@ -66,6 +67,29 @@ pub(crate) fn leftover(tag: &str, a: &Attr) -> bool {
         && tags::renamed(&a.name).is_none()
 }
 
+/// Whether `a`, written on module tag `tag`, is a prop the tag's package
+/// declares for its view: the module's even where the table names it too
+/// (`exact-camera` declares `object-fit`, which its viewfinders read, LLP
+/// 1133.008 D2). Only where written on the tag: a class's rows are its
+/// box's style. A renamed spelling is refused whatever is declared.
+pub(crate) fn declared(tag: &str, a: &Attr) -> bool {
+    is_module_tag(tag)
+        && a.name != "class"
+        && crate::dataset::word(&a.name).is_none()
+        && tags::renamed(&a.name).is_none()
+        && crate::native_typed::declares_prop(tag, &a.name)
+}
+
+/// `attrs`, written on module tag `tag`, split into the declared props
+/// ([`declared`]) and the rest, which lower as any module tag's do; `None`
+/// when there are no declared props among them.
+pub(crate) fn split_declared(tag: &str, attrs: &[Attr]) -> Option<(Vec<Attr>, Vec<Attr>)> {
+    attrs
+        .iter()
+        .any(|a| declared(tag, a))
+        .then(|| attrs.iter().cloned().partition(|a| declared(tag, a)))
+}
+
 /// A known attribute a module tag cannot use, refused by name. The table
 /// binds before the module (LLP 1024 D1), so a known word on a module tag
 /// binds to its box, and the box uses only what any leaf box uses: layout,
@@ -79,13 +103,22 @@ pub(crate) fn leftover(tag: &str, a: &Attr) -> bool {
 /// `class` and `data-*` never reach here, and an SVG element's own props
 /// (`svg_only_prop`, `mode`) stay the module's.
 pub(crate) fn refused(tag: &str, a: &Attr) -> Option<LowerError> {
-    if !is_module_tag(tag) || leftover(tag, a) {
+    if !is_module_tag(tag) || leftover(tag, a) || declared(tag, a) {
         return None;
     }
     let what = match tags::attr(&a.name)? {
         tags::AttrTarget::Styles(rows) => {
             let text = |r: &StyleId| {
-                r.affects_text() || matches!(r, StyleId::TextColor | StyleId::TextDecorationLine)
+                r.affects_text()
+                    || matches!(
+                        r,
+                        StyleId::TextColor
+                            | StyleId::TextDecorationLine
+                            | StyleId::TextDecorationStyle
+                            | StyleId::TextDecorationColor
+                            | StyleId::TextDecorationThickness
+                            | StyleId::TextUnderlineOffset
+                    )
             };
             let control = |r: &StyleId| {
                 matches!(
@@ -145,7 +178,9 @@ pub(crate) fn name_the_fix(n: &Node, mut e: LowerError) -> LowerError {
 }
 
 /// The props besides ARIA's that any leaf box takes, so a module's too.
-const BOX_PROPS: [&str; 6] = ["testId", "id", "role", "disabled", "inert", "tabindex"];
+const BOX_PROPS: [&str; 7] = [
+    "testId", "id", "role", "disabled", "inert", "tabindex", "portal",
+];
 
 /// The events a native view sends its box (`ExactNativeEvents`; the Apple
 /// host's `NativeViews.kinds`), the only handlers a module tag can fire.
@@ -156,7 +191,7 @@ const MODULE_EVENTS: [&str; 9] = [
 /// The form-control props (LLP 1069.001, LLP 1069.002) a module's box has
 /// no use for. `checked` is refused on every tag but `input` before this
 /// runs (`controls::control`); it is listed so the set reads whole.
-const CONTROL_PROPS: [&str; 20] = [
+pub const CONTROL_PROPS: [&str; 21] = [
     "value",
     "placeholder",
     "autofocus",
@@ -173,6 +208,7 @@ const CONTROL_PROPS: [&str; 20] = [
     "autocapitalize",
     "autocorrect",
     "spellcheck",
+    "writingsuggestions",
     "markup",
     "emojiPicker",
     "checked",
@@ -182,49 +218,28 @@ const CONTROL_PROPS: [&str; 20] = [
 /// Every module tag the file's views name, with where: the driver checks
 /// them against the app's roster (`bake-unknown-module`).
 pub fn module_tags(file: &File) -> Vec<(String, Span)> {
-    fn walk(nodes: &[Node], out: &mut Vec<(String, Span)>) {
-        for n in nodes {
-            match n {
-                Node::Element {
-                    tag,
-                    children,
-                    span,
-                    ..
-                } => {
-                    if is_module_tag(tag) {
-                        out.push((tag.clone(), *span));
-                    }
-                    walk(children, out);
-                }
-                Node::Use { children, .. } => walk(children, out),
-                Node::When {
-                    then, otherwise, ..
-                } => {
-                    walk(then, out);
-                    walk(otherwise, out);
-                }
-                Node::Each { body, .. } => walk(body, out),
-                Node::Match { some, none, .. } => {
-                    walk(&some.1, out);
-                    walk(none, out);
-                }
-                Node::Children { .. } => {}
-            }
-        }
-    }
-    let mut out = Vec::new();
-    for c in &file.components {
-        walk(&c.view, &mut out);
-    }
-    out
+    file.components
+        .iter()
+        .flat_map(|c| module_tags_in(&c.view))
+        .collect()
+}
+
+pub(crate) fn module_tags_in(nodes: &[Node]) -> Vec<(String, Span)> {
+    Node::walk(nodes)
+        .filter_map(|n| match n {
+            Node::Element { tag, span, .. } if is_module_tag(tag) => Some((tag.clone(), *span)),
+            _ => None,
+        })
+        .collect()
 }
 
 impl Lowerer<'_> {
-    /// A module node's two props: its name, and its leftover attributes as
-    /// one object — keys sorted, the last binding of a key winning, each
-    /// value a string, number or bool (or an option of one, absent when
-    /// none), evaluated with the node's bindings. A package view's record
-    /// or list prop, and its declared events, are `native_typed.rs`'s.
+    /// A module node's name and props object: keys sorted, the last binding
+    /// of a key winning, scalar values carried as strings (absent when
+    /// none), evaluated with the node's bindings. App modules accept leftover
+    /// attributes; package views refuse undeclared leftovers before writing
+    /// them into the object. `native_typed.rs` handles record and list schemas
+    /// and declared events.
     pub(crate) fn native_bindings(
         &mut self,
         tag: &str,
@@ -244,11 +259,23 @@ impl Lowerer<'_> {
             module,
             crate::IMPLIED,
         ));
-        let view = crate::native_typed::declared(tag).unwrap_or_default();
+        let declared = crate::native_typed::declared(tag);
+        let is_package_view = declared.is_some();
+        let view = declared.unwrap_or_default();
         let mut keyed: std::collections::BTreeMap<&str, &Attr> = Default::default();
         for a in leftovers {
             match view.events.get(&a.name) {
                 Some(args) => self.view_event(tag, args, a, handlers)?,
+                None if is_package_view && !view.props.contains_key(&a.name) => {
+                    return err(
+                        "lower-native-attr",
+                        format!(
+                            "`{}` on `{tag}` is not declared by its package as a prop or event",
+                            a.name
+                        ),
+                        a.span,
+                    );
+                }
                 None => {
                     keyed.insert(a.name.as_str(), a);
                 }
@@ -373,6 +400,7 @@ mod tests {
             "readonly",
             "inputmode",
             "spellcheck",
+            "writingsuggestions",
             "markup",
             "command",
             "commandfor",

@@ -13,6 +13,7 @@
 import AppKit
 import XCTest
 @testable import ExactKit
+@testable import ExactNavigation
 
 final class RouteSheetMacTests: XCTestCase {
     /// One stack: a home route, and modal routes the app mounts as it
@@ -178,13 +179,15 @@ final class RouteSheetMacTests: XCTestCase {
             else if done() { return }
         }
     }
-    private func keyEvent(_ code: UInt16, _ characters: String, _ flags: NSEvent.ModifierFlags = [], _ type: NSEvent.EventType = .keyDown, in window: NSWindow) -> NSEvent {
+    private func keyEvent(_ code: UInt16, _ characters: String, _ flags: NSEvent.ModifierFlags = [], _ type: NSEvent.EventType = .keyDown, ignoring: String? = nil, in window: NSWindow) -> NSEvent {
         NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                         context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)!
+                         context: nil, characters: characters, charactersIgnoringModifiers: ignoring ?? characters, isARepeat: false, keyCode: code)!
     }
-    /// A key the session takes in its front window, as its monitor routes one.
-    private func key(_ code: UInt16, _ characters: String, _ flags: NSEvent.ModifierFlags = [], in f: SheetFixture) -> Bool {
-        let taken = f.presenter.routeKey(keyEvent(code, characters, flags, in: f.front), focused: true, in: f.front)
+    /// Route the key, then let AppKit deliver any key the session leaves alone.
+    private func key(_ code: UInt16, _ characters: String, _ flags: NSEvent.ModifierFlags = [], ignoring: String? = nil, in f: SheetFixture) -> Bool {
+        let event = keyEvent(code, characters, flags, ignoring: ignoring, in: f.front)
+        let taken = f.presenter.routeKey(event, focused: true, in: f.front)
+        if !taken { NSApp.sendEvent(event) }
         f.settle()
         return taken
     }
@@ -236,7 +239,15 @@ final class RouteSheetMacTests: XCTestCase {
         XCTAssertNil(f.window.attachedSheet)
     }
 
-    func testPushesStayInTheirModalSegmentAndBackReturnsWithinTheSheet() throws {
+    func testPushesStayInTheirModalSegmentAndBackReturnsWithinTheSheet() throws { try pushThenGoBack(hidden: false) }
+
+    /// The sheet's rows stand for the stack's Back control whatever its `visibility`, as the window's Back does.
+    func testBackControlsVisibilityHidesStillReturnWithinAndCloseTheSheet() throws { try pushThenGoBack(hidden: true) }
+
+    private func pushThenGoBack(hidden: Bool) throws {
+        // A row says its control's words, and a hidden text has none: hidden, each control names itself.
+        let cancelHidden = hidden ? #" visibility="hidden" aria-label="Cancel""# : ""
+        let backHidden = hidden ? #" visibility="hidden" aria-label="Back""# : ""
         let f = try SheetFixture(page: """
         component Proof
           state screen = "home"
@@ -251,14 +262,14 @@ final class RouteSheetMacTests: XCTestCase {
                 column navigationKey="modal" navigationPresentation="modal" testId="modal" width=400
                   header
                     text "Modal" role="heading"
-                    button id="back" press=open("home")
+                    button id="back" press=open("home")\(cancelHidden)
                       text "Cancel"
                   button testId="push" press=open("detail")
                     text "Push"
               if screen == "detail"
                 column navigationKey="detail" testId="detail" width=400
                   header
-                    button id="back" press=open("modal") testId="detail-back"
+                    button id="back" press=open("modal") testId="detail-back"\(backHidden)
                       text "Back"
                     text "Detail" role="heading"
                   input testId="detail-field" value="Edit" autofocus=true
@@ -278,7 +289,9 @@ final class RouteSheetMacTests: XCTestCase {
         XCTAssertTrue(try sheet(f).window === first)
         XCTAssertEqual(try sheet(f).chrome.title.stringValue, "Modal")
         XCTAssertFalse(try f.node("modal").isHidden)
-        try sheet(f).chrome.cancel.performClick(nil); f.settle()
+        let cancel = try sheet(f).chrome.cancel
+        XCTAssertFalse(cancel.isHidden)
+        cancel.performClick(nil); f.settle()
         XCTAssertNil(f.window.attachedSheet)
     }
 
@@ -350,6 +363,7 @@ final class RouteSheetMacTests: XCTestCase {
         XCTAssertEqual(chrome.frame.height, used.height + 42 + rows)
 
         // Save's row: the authored Save is pressed, and the sheet leaves with the route, showing what it showed.
+        let content = try XCTUnwrap(route.superview)
         chrome.confirm.performClick(nil)
         f.settle()
         XCTAssertTrue(f.status.contains("saved 1 cancelled 0"), f.status)
@@ -357,7 +371,7 @@ final class RouteSheetMacTests: XCTestCase {
         XCTAssertNil(p.dialogs.active)
         XCTAssertNil(p.openTopLayer.modal)
         XCTAssertNil(p.views[route.id], "the app took the route away")
-        XCTAssertTrue(chrome.subviews.contains { $0 is NSImageView }, "the leaving sheet kept its picture")
+        XCTAssertTrue(content.subviews.contains { $0 is NSImageView }, "the leaving sheet kept its picture")
         XCTAssertEqual(p.covers.delivered, [:])
         XCTAssertFalse(try f.node("page-field").inert)
         // Cancel's row.
@@ -495,6 +509,68 @@ final class RouteSheetMacTests: XCTestCase {
         XCTAssertTrue(f.status.contains("saved 1 "), f.status)
     }
 
+    /// LLP 1115 §2, "what the author writes wins": the heading's authored
+    /// typography is the title row's font. A row its author left unsaid stays
+    /// the platform's (bold, at the system size), and a heading with none
+    /// keeps the platform's font.
+    func testTheTitleRowTakesItsHeadingsAuthoredTypography() throws {
+        let f = try SheetFixture(page: """
+        component Proof
+          state screen = "home"
+          action open(s: string)
+            screen = s
+          view
+            column navigationKey=screen navigationBack="back" width="100%" height="100%"
+              column navigationKey="home" testId="home"
+                button testId="open-font" press=open("font")
+                  text "Font"
+                button testId="open-weight" press=open("weight")
+                  text "Weight"
+                button testId="open-headline" press=open("headline")
+                  text "Headline"
+                button testId="open-body" press=open("body")
+                  text "Body"
+                button testId="open-plain" press=open("plain")
+                  text "Plain"
+              if screen != "home"
+                column navigationKey=screen navigationPresentation="modal" width=400
+                  header
+                    button id="back" press=open("home")
+                      text "Cancel"
+                    if screen == "font"
+                      text "Font" role="heading" font-family="Menlo" font-size=18 font-weight=700
+                    if screen == "weight"
+                      text "Weight" role="heading" font-weight=400
+                    if screen == "headline"
+                      text "Headline" role="heading" font="-exact-headline"
+                    if screen == "body"
+                      text "Body" role="heading" font="-exact-body"
+                    if screen == "plain"
+                      text "Plain" role="heading"
+                  box width=200 height=80
+        """)
+        fixture = f
+        func title(_ open: String) throws -> NSFont {
+            try f.press(open)
+            let chrome = try sheet(f).chrome, font = try XCTUnwrap(chrome.title.font)
+            chrome.cancel.performClick(nil)
+            f.settle()
+            return font
+        }
+        let font = try title("open-font")
+        XCTAssertEqual(font.familyName, "Menlo")
+        XCTAssertEqual(font.pointSize, 18)
+        XCTAssertTrue(font.fontDescriptor.symbolicTraits.contains(.bold), "\(font)")
+        let weight = try title("open-weight")
+        XCTAssertEqual(weight.pointSize, NSFont.systemFontSize)
+        XCTAssertEqual(TextEngine.cssWeight(of: weight), 400)
+        let headline = try title("open-headline")
+        XCTAssertEqual(TextEngine.cssWeight(of: headline), 700, "macOS -exact-headline is bold")
+        let body = try title("open-body")
+        XCTAssertEqual(TextEngine.cssWeight(of: body), 400, "macOS -exact-body is regular")
+        XCTAssertEqual(try title("open-plain"), RouteChrome.titleFont)
+    }
+
     /// A header whose heading cannot be taken out of it keeps the route
     /// painted in the window, on its ground, and says why; so does the
     /// driver's own chrome. A route with no header is a sheet of its content.
@@ -506,7 +582,7 @@ final class RouteSheetMacTests: XCTestCase {
         XCTAssertTrue(route.window === f.window)
         XCTAssertFalse(route.standsOnSheetGround)
         XCTAssertGreaterThan(route.cgColor("background_color")?.alpha ?? 0, 0, "painted as before, on the ground the compiler gives a modal route (`ModalGroundMacTests`: one it gave none)")
-        XCTAssertTrue(p.navigation.keptSheets[route.id]?.contains("inside a pressable") == true)
+        XCTAssertTrue(p.navigationHost.keptSheets[route.id]?.contains("inside a pressable") == true)
         XCTAssertEqual(p.dialogs.routeObservation?["presentation"] as? String, "painted")
         let log = f.session.agent("{\"op\":\"logs\"}")
         XCTAssertTrue(log.contains("stays painted in the window: its heading is inside a pressable"), "the session's log says why")
@@ -545,35 +621,47 @@ final class RouteSheetMacTests: XCTestCase {
         XCTAssertNil(f.window.attachedSheet, "Escape dismisses it")
         XCTAssertTrue(f.status.contains("cancelled 1"), "as its Back control does: \(f.status)")
         try f.press("open-add")
-        XCTAssertTrue(key(47, ".", .command, in: f))
+        XCTAssertFalse(key(47, "v", .command, in: f), "Dvorak Command-V stays with the field")
+        XCTAssertNotNil(f.window.attachedSheet)
+        XCTAssertTrue(key(14, ".", .command, in: f))
         XCTAssertNil(f.window.attachedSheet, "Command-period dismisses it")
         XCTAssertTrue(f.status.contains("cancelled 2"), f.status)
+        try f.press("open-add")
+        XCTAssertFalse(key(14, "e", .command, ignoring: ".", in: f), "Dvorak - QWERTY Command-E stays with the field")
+        XCTAssertNotNil(f.window.attachedSheet)
+        XCTAssertTrue(f.status.contains("cancelled 2"), f.status)
+        XCTAssertTrue(key(47, ".", .command, ignoring: "v", in: f))
+        XCTAssertNil(f.window.attachedSheet, "Dvorak - QWERTY Command-period dismisses it")
+        XCTAssertTrue(f.status.contains("cancelled 3"), f.status)
 
         // `none`: neither key, and its Cancel has no Escape; its own button still closes it.
         try f.press("open-none")
         XCTAssertEqual(try sheet(f).chrome.cancel.keyEquivalent, "")
         XCTAssertTrue(key(53, "\u{1b}", in: f), "the key is the sheet's all the same")
-        _ = key(47, ".", .command, in: f)
+        XCTAssertTrue(key(47, ".", .command, ignoring: "v", in: f))
         XCTAssertFalse(clickBehind(f))
         XCTAssertNotNil(f.window.attachedSheet, "only its own buttons close it")
-        XCTAssertTrue(f.status.contains("cancelled 2"), f.status)
-        XCTAssertEqual(p.navigation.agentBack()?.refused, "its closedby is \"none\"")
+        XCTAssertTrue(f.status.contains("cancelled 3"), f.status)
+        XCTAssertEqual(p.navigationHost.agentBack()?.refused, "its closedby is \"none\"")
         try sheet(f).chrome.cancel.performClick(nil)
         f.settle()
         XCTAssertNil(f.window.attachedSheet)
-        XCTAssertTrue(f.status.contains("cancelled 3"), f.status)
+        XCTAssertTrue(f.status.contains("cancelled 4"), f.status)
 
         // `any`: a click on the window behind it too.
         try f.press("open-any")
         XCTAssertTrue(clickBehind(f))
         XCTAssertNil(f.window.attachedSheet, "a click on the window behind dismisses it")
-        XCTAssertTrue(f.status.contains("cancelled 4"), f.status)
+        XCTAssertTrue(f.status.contains("cancelled 5"), f.status)
     }
 
     /// Tab goes round the route's own stops, and with Keyboard Navigation
     /// on the sheet's two buttons are stops after them, as an AppKit
     /// sheet's are; a key at one of them leaves the focus on it.
     func testWithKeyboardNavigationOnTheSheetsButtonsAreStopsAfterTheRoutes() throws {
+        // AppKit's own key-view loop, which takes the sheet's buttons and wraps to the first field, follows the system's
+        // Keyboard Navigation (Full Keyboard Access); AppleKeyboardUIMode in the test's own defaults does not turn it on.
+        try XCTSkipUnless(NSApplication.shared.isFullKeyboardAccessEnabled, "System Settings' Keyboard Navigation is off on this Mac")
         KeyboardNavigation.agent = true
         addTeardownBlock { KeyboardNavigation.agent = nil }
         let f = try make()

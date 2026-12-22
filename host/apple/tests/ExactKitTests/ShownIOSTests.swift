@@ -183,6 +183,98 @@ final class ShownIOSTests: XCTestCase {
         waitForFrame(p, showing: 2)
     }
 
+    /// Issue 34: a docked composer made with an autofocused field. UIKit
+    /// commits the turn's layers as it brings up the keyboard, then lays the
+    /// window out for the keys inside their animation, before this turn's
+    /// after-commit pass (`Presenter.committed`). Committed at the bottom, the
+    /// composer rides up from there with the keys, as a view UIKit laid out
+    /// before `becomeFirstResponder` does.
+    func testAViewMadeAndCommittedInItsTurnMovesWithAnAnimation() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "what the last frame showed is read in a scene's window") }
+        let p = presenter("shown-committed", in: scene)
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 400.0, "h": 400.0],
+        ]))
+        waitForFrame(p, showing: 1)
+        p.apply(wireBatch([
+            ["op": "create", "id": 2, "kind": "view", "style": ["background_color": [255, 0, 0, 255]]],
+            ["op": "create", "id": 3, "kind": "text", "props": ["text": "Draft"], "style": ["font_size": 20.0]],
+            ["op": "children", "id": 2, "ids": [3]],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "frame", "id": 2, "x": 8.0, "y": 340.0, "w": 384.0, "h": 52.0],
+            ["op": "frame", "id": 3, "x": 12.0, "y": 12.0, "w": 200.0, "h": 28.0],
+        ]))
+        let composer = try XCTUnwrap(p.views[2]), draft = try XCTUnwrap(p.views[3])
+        CATransaction.flush()
+        XCTAssertEqual(composer.shown, .uncopied, "the turn's after-commit pass has not run")
+        animating {
+            p.apply(wireBatch([
+                ["op": "frame", "id": 2, "x": 8.0, "y": 100.0, "w": 384.0, "h": 92.0],
+                ["op": "frame", "id": 3, "x": 12.0, "y": 32.0, "w": 200.0, "h": 28.0],
+            ]))
+        }
+        XCTAssertNotNil(composer.layer.animation(forKey: "position"), "it rides up from where it was committed")
+        XCTAssertNotNil(draft.layer.animation(forKey: "position"), "its field moves with it, though the composer's copy is now on its way")
+    }
+
+    /// A view that showed, taken out of the window and put back after the
+    /// commit that took it out (a row into its cell while the keyboard comes
+    /// up): it is no new view, and waits for the turn's after-commit pass
+    /// however many commits in its turn have its place.
+    func testAViewPutBackAfterACommitTookItOutHasNotShownAgain() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "what the last frame showed is read in a scene's window") }
+        let p = presenter("shown-returned", in: scene)
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "text", "props": ["text": "Row"], "style": ["font_size": 20.0]],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 400.0, "h": 400.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 100.0, "h": 30.0],
+        ]))
+        waitForFrame(p, showing: 2)
+        let view = try XCTUnwrap(p.views[2])
+        p.apply(wireBatch([["op": "children", "id": 1, "ids": []]]))
+        CATransaction.flush()
+        p.apply(wireBatch([["op": "children", "id": 1, "ids": [2]], ["op": "frame", "id": 2, "x": 0.0, "y": 100.0, "w": 100.0, "h": 30.0]]))
+        CATransaction.flush()
+        XCTAssertEqual(view.shown, .unshown, "no new view")
+        animating {
+            p.apply(wireBatch([["op": "frame", "id": 2, "x": 40.0, "y": 140.0, "w": 100.0, "h": 30.0]]))
+        }
+        XCTAssertEqual(moving(view.layer), [])
+    }
+
+    /// A view that showed, taken out of the window and put back in its turn
+    /// at the same place, as a row goes into another cell: what Core
+    /// Animation has of it is from before, where it is now only by chance,
+    /// so it takes its place at once inside an animation until a commit has
+    /// shown it there.
+    func testAViewPutBackInItsTurnHasNotShownAgainThoughItsOldCopyMatches() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "what the last frame showed is read in a scene's window") }
+        let p = presenter("shown-recycled", in: scene)
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "text", "props": ["text": "Row"], "style": ["font_size": 20.0]],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 400.0, "h": 400.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 100.0, "h": 30.0],
+        ]))
+        waitForFrame(p, showing: 2)
+        let view = try XCTUnwrap(p.views[2])
+        p.apply(wireBatch([["op": "children", "id": 1, "ids": []]]))
+        p.apply(wireBatch([["op": "children", "id": 1, "ids": [2]]]))
+        XCTAssertEqual(view.layer.presentation()?.position, view.layer.position, "its old copy is where it is")
+        XCTAssertFalse(p.showed(view))
+        animating {
+            p.apply(wireBatch([["op": "frame", "id": 2, "x": 40.0, "y": 140.0, "w": 100.0, "h": 30.0]]))
+        }
+        XCTAssertEqual(moving(view.layer), [])
+    }
+
     /// A view hidden in a frame and shown again in place under a held
     /// commit: what Core Animation has of it is hidden, so it has not shown
     /// again until the commit, and takes its place at once.
@@ -246,7 +338,7 @@ final class ShownIOSTests: XCTestCase {
             p.apply(wireBatch([["op": "frame", "id": 2, "x": 0.3, "y": 0.0, "w": 300.0, "h": 100.0]]))
         }
         let text = try XCTUnwrap(p.views[3])
-        XCTAssertNotNil(text.textBoxLayer)
+        XCTAssertNotNil(text.textRasterLayer, "painted")
         XCTAssertEqual(moving(text.layer), [])
     }
 
@@ -455,13 +547,121 @@ final class ShownIOSTests: XCTestCase {
                 ["op": "children", "id": 10, "ids": [11, 12]],
                 ["op": "children", "id": 1, "ids": [10, 20]],
                 ["op": "props", "id": 20, "set": ["glassGroup": "12"]],
-            ]))
+            ], segments: [segmented(10, [11, 12])]))
         }
         // A native control or tab bar over the tablist, as the tabs ask
         let bar = try XCTUnwrap(p.views[10]?.subviews.first { $0 is UISegmentedControl || $0 is UITabBar }, "the tablist's native view")
         XCTAssertEqual(bar.layer.animationKeys() ?? [], [], "the native view where it goes at once")
         let group = try XCTUnwrap(p.views[20]?.glassGroupView, "a glass group's container")
         XCTAssertEqual(group.layer.animationKeys() ?? [], [], "the container where it goes at once")
+    }
+
+    /// A segmented control over a tablist that showed moves with the tablist in an animation and lays its segments and
+    /// their titles out in it, as UIKit's own control resized in one does (a column as the device folds): each starts
+    /// where it was, not where it ends.
+    func testAShownSegmentedControlLaysItsSegmentsOutInTheAnimationThatMovesItsTablist() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "what the last frame showed is read in a scene's window") }
+        let p = presenter("shown-segments", in: scene)
+        p.buttonFace = { id in var face = ButtonFace(); face.title = ["Day", "Week", "Month"][Int(id) - 11]; return face }
+        var ops: [[String: Any]] = [["op": "create", "id": 10, "kind": "view", "props": ["accessibilityRole": "tablist"], "style": ["text_color": [0, 0, 0, 255]]]]
+        for (i, id) in [11, 12, 13].enumerated() {
+            ops += [["op": "create", "id": id, "kind": "control", "handlers": ["press"],
+                     "props": ["type": "button", "accessibilityRole": "tab", "accessibilitySelected": i == 0 ? "true" : "false"],
+                     "style": ["appearance": "auto", "text_color": [0, 0, 0, 255]]],
+                    ["op": "frame", "id": id, "x": Double(i) * 100, "y": 0.0, "w": 100.0, "h": 40.0]]
+        }
+        p.apply(wireBatch(ops + [
+            ["op": "children", "id": 10, "ids": [11, 12, 13]],
+            ["op": "roots", "ids": [10]],
+            ["op": "frame", "id": 10, "x": 0.0, "y": 100.0, "w": 300.0, "h": 40.0],
+        ], segments: [segmented(10, [11, 12, 13])]))
+        waitForFrame(p, showing: 10)
+        let control = try XCTUnwrap(p.segments.control(of: 10))
+        animating { p.apply(wireBatch([["op": "frame", "id": 10, "x": 0.0, "y": 100.0, "w": 200.0, "h": 40.0]])) }
+        XCTAssertNotNil(control.layer.animation(forKey: "bounds.size"), "the control moves with its tablist")
+        let segments = control.segmentViews
+        XCTAssertEqual(segments.count, 3)
+        for (index, segment) in segments.enumerated() {
+            let title = try XCTUnwrap(segment.subviews.first { $0 is UILabel }, "segment \(index)'s title")
+            for (name, layer) in [("segment", segment.layer), ("title", title.layer)] {
+                let move = layer.animation(forKey: "position") as? CABasicAnimation
+                let from = (move?.fromValue as? NSValue)?.cgPointValue
+                XCTAssertTrue(from.map { move?.isAdditive == true ? $0 != .zero : $0 != layer.position } ?? false,
+                              "segment \(index)'s \(name) moves from where it was: \(moving(control.layer))")
+            }
+        }
+    }
+
+    /// The views under `view`, itself included, that a frame shows elsewhere than they are laid out, a frame after
+    /// the commit of what was set: what moves in an animation, whether Core Animation lists it or not (UIKit's
+    /// selection lens slides with no animation key). A layer UIKit keeps on another with a match animation (its key
+    /// ends in `matchPosition`, the lens's cut-out) shows where that other layer is, and is left out.
+    private func displaced(_ view: UIView) -> [String] {
+        CATransaction.flush()
+        waitOutAFrame()
+        var found: [String] = []
+        func walk(_ view: UIView) {
+            let matched = view.layer.animationKeys()?.contains { $0.hasSuffix("matchPosition") } == true
+            if !matched, let shown = view.layer.presentation(),
+               abs(shown.position.x - view.layer.position.x) > 0.5 || abs(shown.position.y - view.layer.position.y) > 0.5
+                || abs(shown.bounds.width - view.layer.bounds.width) > 0.5 {
+                found.append("\(type(of: view)) at \(view.layer.position), shown at \(shown.position)")
+            }
+            view.subviews.forEach(walk)
+        }
+        walk(view)
+        return found
+    }
+
+    /// A segmented control over `id` 10 with three tabs, the first chosen, in a 300-point tablist (`frames` of it follow).
+    private func segments(_ p: Presenter, frames: [CGFloat] = [300]) {
+        p.buttonFace = { id in var face = ButtonFace(); face.title = ["Day", "Week", "Month"][Int(id) - 11]; return face }
+        var ops: [[String: Any]] = [["op": "create", "id": 10, "kind": "view", "props": ["accessibilityRole": "tablist"], "style": ["text_color": [0, 0, 0, 255]]]]
+        for (i, id) in [11, 12, 13].enumerated() {
+            ops += [["op": "create", "id": id, "kind": "control", "handlers": ["press"],
+                     "props": ["type": "button", "accessibilityRole": "tab", "accessibilitySelected": i == 0 ? "true" : "false"],
+                     "style": ["appearance": "auto", "text_color": [0, 0, 0, 255]]],
+                    ["op": "frame", "id": id, "x": Double(i) * 100, "y": 0.0, "w": 100.0, "h": 40.0]]
+        }
+        p.apply(wireBatch(ops + [
+            ["op": "children", "id": 10, "ids": [11, 12, 13]],
+            ["op": "roots", "ids": [10]],
+            ["op": "frame", "id": 10, "x": 0.0, "y": 100.0, "w": 300.0, "h": 40.0],
+        ], segments: [segmented(10, [11, 12, 13])]))
+    }
+
+    /// With no animation UIKit has open, a segmented control takes each new box of its tablist at once: one a later
+    /// pass gives it before any frame showed it, as a new screen's layout settles, and one after a frame did. Laid out
+    /// with animations on, UIKit's control slid its selection from where the earlier layout had put it, a place no
+    /// frame may have shown.
+    func testASegmentedControlTakesEachNewBoxAtOnceWithNoAnimationOpen() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "what the last frame showed is read in a scene's window") }
+        let p = presenter("segments-at-once", in: scene)
+        segments(p)
+        let control = try XCTUnwrap(p.segments.control(of: 10))
+        p.apply(wireBatch([["op": "frame", "id": 10, "x": 0.0, "y": 100.0, "w": 200.0, "h": 40.0]]))
+        XCTAssertEqual(control.frame.width, 200)
+        XCTAssertEqual(displaced(control), [], "the box of a later pass, before a frame showed the control")
+        waitForFrame(p, showing: 10)
+        p.apply(wireBatch([["op": "frame", "id": 10, "x": 0.0, "y": 100.0, "w": 260.0, "h": 40.0]]))
+        XCTAssertEqual(control.frame.width, 260)
+        XCTAssertEqual(displaced(control), [], "the box of a later batch, once a frame showed the control")
+    }
+
+    /// A new choice on a segmented control a frame showed is UIKit's to animate, as a hand-built control's is: the
+    /// control slides to it at its next layout, after its box and segments are laid out at once.
+    func testANewChoiceOnAShownSegmentedControlSlidesAsUIKitSlidesIt() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "what the last frame showed is read in a scene's window") }
+        let p = presenter("segments-choice", in: scene)
+        segments(p)
+        waitForFrame(p, showing: 10)
+        let control = try XCTUnwrap(p.segments.control(of: 10))
+        p.apply(wireBatch([
+            ["op": "props", "id": 11, "set": ["accessibilitySelected": "false"]],
+            ["op": "props", "id": 13, "set": ["accessibilitySelected": "true"]],
+        ]))
+        XCTAssertEqual(control.selectedSegmentIndex, 2)
+        XCTAssertNotEqual(displaced(control), [], "UIKit slides to the new choice")
     }
 
     /// A virtualized list's row view lent to a new row inside an animation,

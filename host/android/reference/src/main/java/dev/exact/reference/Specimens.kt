@@ -1,6 +1,7 @@
 package dev.exact.reference
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
@@ -15,6 +16,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
@@ -23,15 +25,24 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconToggleButton
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedIconButton
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.TopAppBar
@@ -80,10 +91,39 @@ private fun Inline(id: String) {
         "text-field-focused" -> Field("Moby-Dick", focused = true)
         "filled-button" -> Button(onClick = {}) { Text("Save") }
         "filled-button-disabled" -> Button(onClick = {}, enabled = false) { Text("Save") }
+        "outlined-button" -> OutlinedButton(onClick = {}) { Text("Save") }
+        "tonal-button" -> FilledTonalButton(onClick = {}) { Text("Save") }
+        "tonal-button-disabled" -> FilledTonalButton(onClick = {}, enabled = false) { Text("Save") }
+        "text-button" -> TextButton(onClick = {}) { Text("Save") }
+        "filled-button-icon" -> Button(onClick = {}, contentPadding = ButtonDefaults.ButtonWithIconContentPadding) {
+            Icon(Icons.Filled.Add, contentDescription = null, Modifier.size(ButtonDefaults.IconSize))
+            Spacer(Modifier.size(ButtonDefaults.IconSpacing))
+            Text("Add")
+        }
+        "text-button-icon" -> TextButton(onClick = {}, contentPadding = ButtonDefaults.TextButtonWithIconContentPadding) {
+            Icon(Icons.Filled.Add, contentDescription = null, Modifier.size(ButtonDefaults.IconSize))
+            Spacer(Modifier.size(ButtonDefaults.IconSpacing))
+            Text("Add")
+        }
         "checkbox-checked" -> Checkbox(checked = true, onCheckedChange = {})
         "checkbox-unchecked" -> Checkbox(checked = false, onCheckedChange = {})
         "radio-selected" -> RadioButton(selected = true, onClick = {})
         "radio-unselected" -> RadioButton(selected = false, onClick = {})
+        "segmented-buttons" -> SingleChoiceSegmentedButtonRow {
+            listOf("One", "Two", "Three").forEachIndexed { i, label ->
+                SegmentedButton(
+                    selected = i == 1,
+                    onClick = {},
+                    shape = SegmentedButtonDefaults.itemShape(i, 3),
+                ) { Text(label) }
+            }
+        }
+        "icon-button" -> IconButton(onClick = {}) { Icon(Icons.Filled.Add, contentDescription = "Add") }
+        "icon-button-tonal" -> FilledTonalIconButton(onClick = {}) { Icon(Icons.Filled.Add, contentDescription = "Add") }
+        "icon-button-outlined" -> OutlinedIconButton(onClick = {}) { Icon(Icons.Filled.Add, contentDescription = "Add") }
+        "icon-toggle-checked" -> IconToggleButton(checked = true, onCheckedChange = {}) {
+            Icon(Icons.Filled.Add, contentDescription = "Add")
+        }
         "defect-missing-control" -> Box(Modifier.size(48.dp))
         "defect-neighbour-role" -> Button(
             onClick = {},

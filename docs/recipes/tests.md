@@ -1,12 +1,10 @@
 # Recipe: tests
 
-`app.test.contract` drives the app by `testId`, the same on the web and iOS (`bun
-exact.mjs test web`, `test ios`; `verify` runs them too). Each
-test is a fresh launch with empty storage, after its first data has landed. Against
-[start-here](../start-here.md)'s Groceries:
+`app.test.contract` drives `testId`s (`bun exact.mjs test web`, `test ios`, `verify`).
+Tests clear storage and await data. [Groceries](../start-here.md).
 
 ```contract-test
-test "a repeat is refused and keeps its text; the list survives a relaunch"
+test "a duplicate stays a draft and the list survives reload"
   type "draft" "Eggs"
   type "draft" key "Enter"
   clock data
@@ -21,29 +19,39 @@ test "a repeat is refused and keeps its text; the list survives a relaunch"
 
 | Step | What it does |
 | --- | --- |
-| `tap "id"` (`… contextmenu`) | Presses (long-presses) it; `tap "Milk"`: by text or label. A disabled control fails the step. |
-| `type "id" "text"`, `type "id" key "Enter"` | Sets a value (a `select`'s, a date `"2026-10-10"`, a checkbox `"true"`); presses a key. |
-| `expect text "id" == "…"` | Its text, else its value, else its descendants' text. |
-| `expect tree has "id"` (`missing`) · `expect disabled "id"` (`enabled`) · `expect state groceries.0 .title == "Eggs"` | In the tree or not · a control's `disabled` · a state, derive or resource. |
-| `clock data` · `clock settle` · `clock +5000` · `reload` | Lands replies · ends transitions · moves the virtual clock · relaunches on the same storage, at the clock's time. |
-| `back` | The platform's Back: cancels a dialog, else dismisses a sheet, else pops the route. |
-| `fail fetch "<prefix>"`, `pass fetch …` | A lost connection there, then none. |
-| `request POST "/items" {…} as grace expect 409` | Writes through the app's server as another person ([rest-backend](rest-backend.md)); a status not 2xx fails, or with `expect 409` any other. |
-| `size 390x844`, `at "/item/7#moves"`, `epoch`, `time-zone`, `locale`, `seed`, `before data` | Launch lines, first in a test or atop the file. |
+| `tap "id" [contextmenu/dblclick] [at <x> <y>]` | Press or long-press by ID, text or label if enabled. |
+| `type "id" "text"`, `type "id" key "Enter"` | Set a value or press a key. Dates use `"2026-10-10"`, checkboxes `"true"`. |
+| `tap "@browser" dismissed`, `type "@date" "…"` | Answer a held ticket by capability or target. |
+| `expect text "id" == "…"` | Text, then value, then descendants' text. |
+| `expect tree has "id"` (`missing`) · `expect disabled "id"` (`enabled`) · `expect focused "id"` · `expect state draft == ""` | In tree · disabled · focused · state value. |
+| `clock data` · `clock settle` · `clock +5000` · `reload` | Land replies · end transitions · add 5 s · reload with same store and date. |
+| `tap "intro" drag 0 -170 over 400 hold 200` | Drag on Android and release at 600 ms. |
+| `rotate <orientation>` | [Turn the iOS simulator](ios-driving.md). |
+| `back` | Cancel a dialog, dismiss a sheet, pop a route, or on Android return to the first tab from another's root. |
+| `presence allow` (`cancel`, `fail`, `lockout`, `invalidated`) | Answer the user-presence prompt. |
+| `fail`, `pass`, `hold`, `release fetch` · `drop stream` | Fail · clear · park/release · end streams. |
+| `answer fetch`, `answer stream`, `pass stream`, `answer source` | HTTP (`with 200 {…}`), streams (`event`/`bytes`/`end`/`fail`), or source answers. |
+| `request POST "/items" {…} as grace expect 409` | Use the [app server](rest-backend.md#where-the-server-lives), empty per test. |
+| `size 390x844`, `at "/item/7#moves"`, `epoch`, `time-zone`, `locale`, `seed`, `before data` | Start a test or file. |
 
-Every other form (drags, `perf`, `on web`): [the grammar](../contract-grammar.md#authored-tests).
+[Grammar and limits](../contract-grammar.md#authored-tests).
 
-`expect` has no `<` or `contains`: compare a derive with `==`. `clock data` after an
-input whose reply the next `expect` reads (iOS needs it); `clock settle` after a sheet, an
-alert or a push. Test the refusal too; never wait in real time (pin `epoch`, `time-zone`); give
-every screen its own ids; tap a tab before reading in it.
+`expect state` compares literals or `state <path>` with `==`, `!=`, `>=`,
+`<=` or `in 0 1`. Pin `epoch` and `time-zone`. Test refusals. Open a tab first.
+
+`clock data` lands replies now; `clock settle` advances virtual time for motion.
+For an exact time after settling, seek in ms since launch without mutations:
+
+```text
+  clock settle
+  clock 30000
+```
 
 ## Before you call it done
 
-`verify` (`verify ios`) runs these tests, then `check`s the first screen and each test's end
-screen, light and dark at two widths; on the web it reloads each end screen (a saved value that
-comes back changed is a finding), then relaunches on a test's storage and checks what it stored
-came back. Screenshots: `.exact/verify/` (`--shots <dir>` copies them). A clean `verify` is
-done; a screen no test ends on is not checked, so end a test there. A finding that is the design
-is listed, not counted, with `"verify": {"accept": [{"finding": "contrast", "node": "<testId>",
-"why": "…"}]}` in app.json. Drive by hand to see why a step fails (`agent web --storage s1 …`).
+`verify` checks launch, test ends and light/dark relaunch on web and iOS
+(`verify ios <glob>`, `--duo none`; end full). End a test per screen. Shots are in `.exact/verify/`.
+Check alerts at largest text. `squeezed` reports scroller extents.
+Web reloads flag changed saved values. `aria-invalid` marks drafts.
+`app.json`: `"verify": {"accept": [{"finding": "contrast", "node": "<testId>", "why": "…"}]}`.
+`agent web --storage s1 …` keeps its store.

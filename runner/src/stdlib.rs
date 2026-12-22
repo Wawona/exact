@@ -45,7 +45,9 @@ pub fn call(
             text,
             |name| {
                 pairs
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .find(|pair| pair[0].as_str() == Some(name))
                     .and_then(|pair| pair[1].as_str())
             },
@@ -61,8 +63,10 @@ pub fn call(
         .ok_or(CallError::TypeMismatch)?;
     // An encoding is a string the expression builds, bounded like the rest
     // (LLP 1090 D6), checked after the route segment's empty and dot refusal.
-    if matches!(f, Stdlib::EncodeURIComponent | Stdlib::EncodeRouteSegment)
-        && v.as_str().is_some_and(|s| s.len() > crate::vm::MAX_STRING)
+    if matches!(
+        f,
+        Stdlib::EncodeURIComponent | Stdlib::EncodeRouteSegment | Stdlib::EscapeHtml
+    ) && v.as_str().is_some_and(|s| s.len() > crate::vm::MAX_STRING)
     {
         return Err(CallError::StringTooLong);
     }
@@ -85,7 +89,7 @@ fn text(f: Stdlib, args: &[Value]) -> Result<Option<Value>, CallError> {
             .ok_or(CallError::TypeMismatch)
     };
     Ok(Some(match f {
-        Stdlib::Slice => Value::str(&strings::slice(s(0)?, n(1)?, n(2)?)),
+        Stdlib::Slice => Value::str(&strings::slice_text(s(0)?, n(1)?, n(2)?)),
         Stdlib::ReplaceAll => Value::str(
             &strings::replace_all(s(0)?, s(1)?, s(2)?, MAX_STRING)
                 .map_err(|_| CallError::StringTooLong)?,
@@ -126,6 +130,7 @@ fn call_value(
         // a plan that reads geometry it doesn't link (LLP 1047 D6).
         Stdlib::Frame
         | Stdlib::RangeFrame
+        | Stdlib::ScrollMetrics
         | Stdlib::Measure
         | Stdlib::ElementFromPoint
         | Stdlib::ElementsFromPoint
@@ -143,12 +148,15 @@ fn call_value(
         | Stdlib::Params
         | Stdlib::SearchParam
         | Stdlib::Fragment
-        | Stdlib::SharedFiles => {
+        | Stdlib::SharedFiles
+        | Stdlib::ShareId => {
             return router?.call(plan, f, args);
         }
         Stdlib::EncodeURIComponent => {
             Value::str(&exact_route::encode_uri_component(args.first()?.as_str()?))
         }
+        Stdlib::EscapeHtml => Value::str(&exact_plan::escape_html(args.first()?.as_str()?)),
+        Stdlib::CssValue => Value::str(&exact_plan::css_value(args.first()?.as_str()?)),
         Stdlib::EncodeRouteSegment => {
             match exact_route::encode_route_segment(args.first()?.as_str()?) {
                 Ok(encoded) => Value::str(&encoded),
@@ -183,16 +191,22 @@ fn call_value(
             }
         }
         Stdlib::PerformanceNow => Value::Number(now_ms),
-        Stdlib::FormatTime => match args.get(2)?.as_str()? {
-            "short" => format_time(num(0)?, num(1)?),
+        // The core's `en-US`; another format locale's data is the linked
+        // capability's (LLP 1054.000.003 D6).
+        Stdlib::FormatTime => match (args.get(2)?.as_str()?, args.get(3)?.as_str()?) {
+            ("iso", _) => format_time_iso(num(0)?, num(1)?),
+            ("short", "") => format_time(num(0)?, num(1)?),
+            ("2-digit", "") => format_time_two_digit(num(0)?, num(1)?),
+            ("short" | "2-digit", _) => return format?(f, args, plan),
             _ => return None,
         },
         // @ref LLP 1054.000.003 D8 — the linked capability, or a trap.
-        Stdlib::FormatDate
+        Stdlib::FormatShortcut
+        | Stdlib::FormatDate
         | Stdlib::FormatNumber
         | Stdlib::ToFixed
         | Stdlib::FormatDecimal
-        | Stdlib::FormatDay => return format?(f, args),
+        | Stdlib::FormatDay => return format?(f, args, plan),
         Stdlib::Length => Value::Number(match args.first()? {
             Value::List(items) => items.len() as f64,
             // The web's String.length (and `maxlength`): UTF-16 code units.
@@ -244,10 +258,12 @@ fn call_value(
         | Stdlib::Range
         | Stdlib::Flat => return None,
         Stdlib::Floor => Value::Number(num(0)?.floor()),
-        // `Math.sin` and `Math.cos` through the pinned `libm`, so every
-        // native target computes the same bits (LLP 1003 §7).
+        // `Math.sin`, `Math.cos`, `Math.cbrt` and `Math.atan2` through the
+        // pinned `libm`, so every native target computes the same bits (LLP 1003 §7).
         Stdlib::Sin => Value::Number(exact_motion::math::sin(num(0)?)),
         Stdlib::Cos => Value::Number(exact_motion::math::cos(num(0)?)),
+        Stdlib::Cbrt => Value::Number(exact_motion::math::cbrt(num(0)?)),
+        Stdlib::Atan2 => Value::Number(exact_motion::math::atan2(num(0)?, num(1)?)),
         // @ref LLP 1102 §3.1, §3.2, §3.4 — `Math.ceil`, `Math.round`, a strict
         // `Number()`, and an age's calendar count.
         Stdlib::Ceil => Value::Number(num(0)?.ceil()),
@@ -624,7 +640,7 @@ fn short_numeral(b: &[u8], mantissa_end: usize) -> String {
 }
 
 /// A `YYYY-MM-DD` date (years 0 through 9999, a real day of the month).
-fn iso_date(s: &str) -> Option<(i64, i64, i64)> {
+pub(crate) fn iso_date(s: &str) -> Option<(i64, i64, i64)> {
     let b = s.as_bytes();
     if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
         return None;
@@ -722,6 +738,38 @@ pub(crate) fn wall_ms(epoch_ms: f64, utc_offset: f64) -> Option<f64> {
 /// fixed-offset zone, with U+0020 before the day period
 /// (@ref LLP 1054.000.003 D1, D7).
 pub fn format_time(epoch_ms: f64, utc_offset: f64) -> Value {
+    time_of(epoch_ms, utc_offset, false)
+}
+
+/// `formatTime(epochMs, utcOffset, "2-digit")`: `hh:mm AM`, as
+/// `Intl.DateTimeFormat("en-US", { hour: "2-digit", minute: "2-digit" })`
+/// prints it at a fixed offset.
+pub fn format_time_two_digit(epoch_ms: f64, utc_offset: f64) -> Value {
+    time_of(epoch_ms, utc_offset, true)
+}
+
+/// `formatTime(epochMs, utcOffset, "iso")`: 24-hour zero-padded ASCII
+/// `HH:MM:SS` at a fixed offset, invariant across locales, `""` when invalid.
+pub fn format_time_iso(epoch_ms: f64, utc_offset: f64) -> Value {
+    let Some(wall) = wall_ms(epoch_ms, utc_offset) else {
+        return Value::str("");
+    };
+    let secs = ((wall.rem_euclid(86_400_000.0) / 1000.0).floor() as u32) % 86_400;
+    let (hours, rem) = (secs / 3600, secs % 3600);
+    let (minutes, seconds) = (rem / 60, rem % 60);
+    let mut out = String::with_capacity(8);
+    out.push(char::from(b'0' + (hours / 10) as u8));
+    out.push(char::from(b'0' + (hours % 10) as u8));
+    out.push(':');
+    out.push(char::from(b'0' + (minutes / 10) as u8));
+    out.push(char::from(b'0' + (minutes % 10) as u8));
+    out.push(':');
+    out.push(char::from(b'0' + (seconds / 10) as u8));
+    out.push(char::from(b'0' + (seconds % 10) as u8));
+    Value::str(&out)
+}
+
+fn time_of(epoch_ms: f64, utc_offset: f64, two_digit: bool) -> Value {
     let Some(wall) = wall_ms(epoch_ms, utc_offset) else {
         return Value::str("");
     };
@@ -734,6 +782,9 @@ pub fn format_time(epoch_ms: f64, utc_offset: f64) -> Value {
         _ => (hours - 12, " PM"),
     };
     let mut out = String::with_capacity(8);
+    if two_digit && h12 < 10 {
+        out.push('0');
+    }
     push_number(f64::from(h12), &mut out);
     out.push(':');
     out.push(char::from(b'0' + (minutes / 10) as u8));
@@ -1166,6 +1217,83 @@ mod tests {
         ] {
             assert_eq!(calendar_diff(from, to, false), years, "years {from} {to}");
             assert_eq!(calendar_diff(from, to, true), months, "months {from} {to}");
+        }
+    }
+
+    /// LLP 1017.003 §Refused (2026-12-05, expo/exact#2786): ECMA-262 §21.3.2.9
+    /// (`Math.cbrt`) and §21.3.2.5 (`Math.atan2`) special cases on the runner,
+    /// checked by exact bits so `+0.0` and `-0.0` stay distinct.
+    #[test]
+    fn cbrt_and_atan2_match_ecma262_special_cases() {
+        let plan = exact_plan::builder::PlanBuilder::new(exact_kernel::SCHEMA_DIGEST, 1)
+            .finish()
+            .unwrap();
+        let eval = |f: Stdlib, args: &[f64]| -> f64 {
+            let vals: Vec<Value> = args.iter().copied().map(Value::Number).collect();
+            match call(f, &vals, 0.0, &plan, None, None, None).unwrap() {
+                Value::Number(n) => n,
+                other => panic!("expected number, got {other:?}"),
+            }
+        };
+        let (nan, inf) = (f64::NAN, f64::INFINITY);
+        let pi = std::f64::consts::PI;
+        let pi2 = std::f64::consts::FRAC_PI_2;
+        let pi4 = std::f64::consts::FRAC_PI_4;
+        let pi34 = 3.0 * pi4;
+
+        assert!(eval(Stdlib::Cbrt, &[nan]).is_nan());
+        for (x, want) in [
+            (0.0, 0.0),
+            (-0.0, -0.0),
+            (inf, inf),
+            (-inf, -inf),
+            (27.0, 3.0),
+            (-8.0, -2.0),
+            (-27.0, -3.0),
+            (0.125, 0.5),
+        ] {
+            assert_eq!(
+                eval(Stdlib::Cbrt, &[x]).to_bits(),
+                f64::to_bits(want),
+                "cbrt({x})"
+            );
+        }
+        for (y, x) in [(nan, 1.0), (1.0, nan), (nan, nan)] {
+            assert!(eval(Stdlib::Atan2, &[y, x]).is_nan(), "atan2({y}, {x})");
+        }
+        for (y, x, want) in [
+            (1.0, inf, 0.0),
+            (-1.0, inf, -0.0),
+            (1.0, -inf, pi),
+            (-1.0, -inf, -pi),
+            (0.0, 1.0, 0.0),
+            (0.0, 0.0, 0.0),
+            (0.0, -0.0, pi),
+            (0.0, -1.0, pi),
+            (-0.0, 1.0, -0.0),
+            (-0.0, 0.0, -0.0),
+            (-0.0, -0.0, -pi),
+            (-0.0, -1.0, -pi),
+            (1.0, 0.0, pi2),
+            (1.0, -0.0, pi2),
+            (-1.0, 0.0, -pi2),
+            (-1.0, -0.0, -pi2),
+            (inf, 1.0, pi2),
+            (-inf, 1.0, -pi2),
+            (inf, inf, pi4),
+            (inf, -inf, pi34),
+            (-inf, inf, -pi4),
+            (-inf, -inf, -pi34),
+            (1.0, 1.0, pi4),
+            (1.0, -1.0, pi34),
+            (-1.0, -1.0, -pi34),
+            (-1.0, 1.0, -pi4),
+        ] {
+            assert_eq!(
+                eval(Stdlib::Atan2, &[y, x]).to_bits(),
+                f64::to_bits(want),
+                "atan2({y}, {x})"
+            );
         }
     }
 }

@@ -30,6 +30,7 @@ import android.provider.CalendarContract
 import android.provider.CalendarContract.Calendars
 import android.provider.CalendarContract.Events
 import android.provider.CalendarContract.Instances
+import dev.exact.canvas.Cause
 import dev.exact.canvas.ExtensionContext
 import exact.calendar.AgentCalendar.Companion.text
 import org.json.JSONArray
@@ -64,13 +65,13 @@ internal class EventStore(private val context: ExtensionContext, private val say
 
     private fun has(permission: String) = app.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
 
-    fun later(name: String, args: JSONObject, reply: (JSONObject) -> Unit) {
+    fun later(name: String, args: JSONObject, cause: Cause, reply: (JSONObject) -> Unit) {
         when (name) {
             "calendarStatus", "requestFullCalendarAccess" -> reply(status())
-            "calendars" -> allowed(listOf(READ), reply) { observe(); work.execute { answer(reply) { JSONObject().put("calendars", JSONArray(calendars())) } } }
-            "calendarEvents" -> allowed(listOf(READ), reply) { observe(); page(args, reply) }
-            "saveEvent" -> allowed(listOf(READ, WRITE), reply) { work.execute { answer(reply) { save(args) } } }
-            "removeEvent" -> allowed(listOf(READ, WRITE), reply) { work.execute { answer(reply) { remove(args) } } }
+            "calendars" -> allowed(listOf(READ), cause, reply) { observe(); work.execute { answer(reply) { JSONObject().put("calendars", JSONArray(calendars())) } } }
+            "calendarEvents" -> allowed(listOf(READ), cause, reply) { observe(); page(args, reply) }
+            "saveEvent" -> allowed(listOf(READ, WRITE), cause, reply) { work.execute { answer(reply) { save(args) } } }
+            "removeEvent" -> allowed(listOf(READ, WRITE), cause, reply) { work.execute { answer(reply) { remove(args) } } }
             "showEventEditor" -> editor(args, reply)
             else -> reply(CalendarModule.error("NotSupportedError"))
         }
@@ -111,15 +112,15 @@ internal class EventStore(private val context: ExtensionContext, private val say
 
     /** [then] once the app holds [permissions]: asked in one request while any is not refused for good; refused while
      * the manifest lacks one or the person refused. */
-    private fun allowed(permissions: List<String>, reply: (JSONObject) -> Unit, then: () -> Unit) {
+    private fun allowed(permissions: List<String>, cause: Cause, reply: (JSONObject) -> Unit, then: () -> Unit) {
         val missing = permissions.filter { it !in declared }
         if (missing.isNotEmpty()) return reply(CalendarModule.error("NotAllowedError", "the manifest declares no ${missing.joinToString(", ")}"))
         if (permissions.all(::has)) return then()
         if (permissions.any { context.permission(it).state == "denied" }) return reply(CalendarModule.error("NotAllowedError"))
-        context.requestPermissions(permissions.toTypedArray()) {
+        context.requestPermissions(cause, permissions.toTypedArray()) { answered ->
             // A refusal with no rationale owed after it is permanent: the history `permission` reads.
             val activity = context.activity
-            for (p in permissions) if (!has(p) && activity != null && !activity.shouldShowRequestPermissionRationale(p)) {
+            for (p in permissions) if (p in answered && !has(p) && activity != null && !activity.shouldShowRequestPermissionRationale(p)) {
                 app.getSharedPreferences("exact.permissions", android.content.Context.MODE_PRIVATE).edit().putBoolean(p, true).apply()
             }
             say("asked ${permissions.joinToString(",") { it.substringAfterLast('.') }}: ${if (permissions.all(::has)) "granted" else "not granted"}")
@@ -172,6 +173,9 @@ internal class EventStore(private val context: ExtensionContext, private val say
 
     private val zone: ZoneId get() = ZoneId.systemDefault()
 
+    /** An all-day occurrence's UTC midnight, read as the local date it names. */
+    private fun localDay(ms: Long) = Instant.ofEpochMilli(ms).atZone(ZoneOffset.UTC).toLocalDate().atStartOfDay(zone).toInstant().toEpochMilli()
+
     private fun page(args: JSONObject, reply: (JSONObject) -> Unit) {
         if (!args.has("start") || !args.has("end") || args.getDouble("end") < args.getDouble("start")) {
             return reply(CalendarModule.error("TypeError", "start and end are instants, end not before start"))
@@ -186,7 +190,8 @@ internal class EventStore(private val context: ExtensionContext, private val say
             answer(reply) {
                 // From the cursor's start: what follows it in the order starts no earlier.
                 val from = maxOf(start, after?.start ?: start)
-                val list = occurrences(from.toLong(), end.toLong(), only).filter { (k, _) ->
+                // Include all-day rows stored at UTC midnights; trim their converted local spans below.
+                val list = occurrences((from - 86_400_000).toLong(), (end + 86_400_000).toLong(), only).filter { (k, _) ->
                     k.start < end && (k.end > start || (k.start == k.end && k.start >= start)) && (after == null || k > after)
                 }.sortedBy { it.first }
                 val shown = list.take(limit)
@@ -199,7 +204,7 @@ internal class EventStore(private val context: ExtensionContext, private val say
 
     private val instanceColumns = arrayOf(Instances.EVENT_ID, Instances.BEGIN, Instances.END, Instances.ALL_DAY, Instances.TITLE, Instances.DESCRIPTION,
         Instances.EVENT_LOCATION, Instances.EVENT_TIMEZONE, Instances.CALENDAR_ID, Instances.STATUS, Instances.AVAILABILITY, Instances.UID_2445,
-        Instances.RRULE, Instances.ORIGINAL_ID, Instances.ORIGINAL_INSTANCE_TIME)
+        Instances.RRULE, Instances.ORIGINAL_ID, Instances.ORIGINAL_INSTANCE_TIME, Instances.ORIGINAL_ALL_DAY, Instances.RDATE)
 
     private fun occurrences(from: Long, to: Long, only: List<Long>?): List<Pair<AgentCalendar.Key, JSONObject>> {
         val uri = Instances.CONTENT_URI.buildUpon().also { ContentUris.appendId(it, from); ContentUris.appendId(it, to) }.build()
@@ -213,15 +218,20 @@ internal class EventStore(private val context: ExtensionContext, private val say
         val allDay = c.getInt(3) == 1
         val named = c.string(7)?.let { try { ZoneId.of(it) } catch (e: java.time.DateTimeException) { null } }
         val shown = if (allDay) zone else named ?: zone
-        // An all-day occurrence's UTC midnights, read as the local dates they name.
         val (s, t) = if (allDay) {
-            val day = { ms: Long -> Instant.ofEpochMilli(ms).atZone(ZoneOffset.UTC).toLocalDate().atStartOfDay(zone).toInstant().toEpochMilli() }
-            day(c.getLong(1)) to day(c.getLong(2))
+            localDay(c.getLong(1)) to localDay(c.getLong(2))
         } else c.getLong(1) to c.getLong(2)
         val series = c.string(13)?.toLongOrNull()
-        val recurring = c.string(12) != null || series != null
-        val original = if (series != null && !c.isNull(14)) c.getLong(14) else c.getLong(1)
-        val recurrence = if (recurring) AgentCalendar.local(Instant.ofEpochMilli(original).atZone(shown).toLocalDateTime()) else null
+        val recurring = c.string(12) != null || c.string(16) != null || series != null
+        val exception = series != null && !c.isNull(14)
+        val original = if (exception) c.getLong(14) else c.getLong(1)
+        // An exception may change whether the occurrence is all day without changing its original start.
+        val originalAllDay = if (exception) c.getInt(15) == 1 else allDay
+        val recurrence = if (recurring) {
+            val start = if (originalAllDay) localDay(original) else original
+            val recurrenceZone = if (originalAllDay) zone else shown
+            AgentCalendar.local(Instant.ofEpochMilli(start).atZone(recurrenceZone).toLocalDateTime())
+        } else null
         val id = (series ?: c.getLong(0)).toString()
         val event = JSONObject()
             .put("id", id).put("uid", c.string(11) ?: JSONObject.NULL).put("calendarId", c.getLong(8).toString())
@@ -267,11 +277,14 @@ internal class EventStore(private val context: ExtensionContext, private val say
         } to written
     }
 
-    /** The event row [id]: its calendar and whether it is a series or an occurrence of one; null where there is none. */
-    private fun row(id: Long): Pair<Long, Boolean>? =
-        resolver.query(ContentUris.withAppendedId(Events.CONTENT_URI, id), arrayOf(Events.CALENDAR_ID, Events.RRULE, Events.ORIGINAL_ID), null, null, null)?.use { c ->
-            if (!c.moveToFirst()) null else c.getLong(0) to (!c.isNull(1) || !c.isNull(2))
+    /** The event row [id]: its calendar and whether it is a series (a rule, or a list of dates alone, RFC 5545
+     * §3.8.5.2) or an occurrence of one; null where there is none. */
+    private fun row(id: Long): Pair<Long, Boolean>? {
+        val columns = arrayOf(Events.CALENDAR_ID, Events.RRULE, Events.RDATE, Events.ORIGINAL_ID)
+        return resolver.query(ContentUris.withAppendedId(Events.CONTENT_URI, id), columns, null, null, null)?.use { c ->
+            if (!c.moveToFirst()) null else c.getLong(0) to (1..3).any { !c.isNull(it) }
         }
+    }
 
     private fun save(args: JSONObject): JSONObject {
         val event = args.optJSONObject("event") ?: return CalendarModule.malformed
@@ -300,10 +313,8 @@ internal class EventStore(private val context: ExtensionContext, private val say
             .put("id", saved.toString()).put("calendarId", calendar.id.toString()).put("uid", event.text("uid") ?: JSONObject.NULL)
             .put("timeZone", written ?: JSONObject.NULL).put("recurrenceId", JSONObject.NULL).put("apple", JSONObject.NULL)
             .put("status", event.text("status") ?: "confirmed").put("freeBusyStatus", event.text("freeBusyStatus") ?: "busy")
-        // An all-day event's local dates, in the device's zone, as a read answers them.
         val (s, t) = if (written == null) {
-            val day = { ms: Long -> Instant.ofEpochMilli(ms).atZone(ZoneOffset.UTC).toLocalDate().atStartOfDay(zone).toInstant().toEpochMilli() }
-            day(begin) to day(finish)
+            localDay(begin) to localDay(finish)
         } else begin to finish
         for (field in listOf("description", "location", "url")) if (!out.has(field)) out.put(field, JSONObject.NULL)
         return out.put("utcStart", s.toDouble()).put("utcEnd", t.toDouble())
@@ -340,7 +351,12 @@ internal class EventStore(private val context: ExtensionContext, private val say
         CalendarModule.insertIntentHatch?.invoke(intent)
         editing = true
         say("editor shown")
-        context.startActivityForResult(intent) { code, _ ->
+        context.startActivityForResult(intent, { refusal ->
+            // Nothing started: no calendar app (`NotFoundError`), the app left first, or the platform refused.
+            editing = false
+            say("editor not shown: $refusal")
+            reply(CalendarModule.error(refusal))
+        }) { code, _ ->
             editing = false
             val action = if (code == Activity.RESULT_OK) "saved" else "unknown"
             say("editor $action")

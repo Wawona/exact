@@ -6,13 +6,14 @@
 //! sessions (LLP 1133.005 D9) wait side by side, one per address, and take
 //! only a callback with exactly one `code` or `error`.
 
+use crate::source::{boxed, Source};
 use exact_kernel::Kernel;
 use exact_plan::Value;
 use exact_runner::auth::{self, Arm, Browser};
 use exact_runner::{agent, Answer, DataError, DataSource, Event, Outcome, Runner, Store};
 
 const GRANTS: &str =
-    "auth.session https://as.test\nauth.callback app.test:/cb\nauth.callback http://127.0.0.1/cb\nauth.callback http://[::1]/cb";
+    "auth.session https://as.test\nauth.callback app.test:/cb\nauth.callback app.test://host/cb\nauth.callback https://app.test/cb\nauth.callback https://app.test/.exact/auth/callback\nauth.callback https://app.test/site/.exact/auth/callback\nauth.callback https://app.test/%2Eexact/auth/callback\nauth.callback https://app.test/site/%2eexact/auth%2Fcallback\nauth.callback http://127.0.0.1/cb\nauth.callback http://[::1]/cb";
 
 struct Signer;
 
@@ -31,7 +32,10 @@ impl DataSource for Signer {
             "https://as.test/a?client_id=c&request_uri=r&login_hint=h"
         };
         Ok(Answer::Later(exact_data::auth::open_auth_session(
-            url, callback, "s1", false,
+            url,
+            callback,
+            args.get(1).and_then(|v| v.as_str()).unwrap_or("s1"),
+            false,
         )))
     }
     fn parse(
@@ -54,10 +58,10 @@ impl DataSource for Signer {
 
 const APP: &str = "shape R\n  text: string\ncomponent App\n  state cb = \"app.test:/cb\"\n  mutation signed as shape R\n  mutation other as shape R\n  mutation third as shape R\n  action go\n    send signed = signIn(cb)\n  action bad\n    send signed = signIn(\"app.test:/elsewhere\")\n  action two\n    send other = other(cb)\n  action loopA\n    send signed = signIn(\"http://127.0.0.1:4401/cb\")\n  action loopB\n    send other = other(\"http://127.0.0.1:4402/cb\")\n  action loopSame\n    send other = other(\"http://127.0.0.1:4401/cb\")\n  action loopSix\n    send third = signIn(\"http://[::1]:4401/cb\")\n  view\n    column\n      button press=go testId=\"go\"\n        text \"go\"\n      button press=bad testId=\"bad\"\n        text \"bad\"\n      button press=two testId=\"two\"\n        text \"two\"\n      button press=loopA testId=\"loop-a\"\n        text \"loop a\"\n      button press=loopB testId=\"loop-b\"\n        text \"loop b\"\n      button press=loopSame testId=\"loop-same\"\n        text \"loop same\"\n      button press=loopSix testId=\"loop-six\"\n        text \"loop six\"\n      match signed\n        case some(s)\n          text s.text testId=\"out\"\n        case none\n          text \"\" testId=\"out\"\n";
 
-fn boot() -> Runner<Signer> {
+fn boot() -> Runner<Source> {
     Runner::boot(
         contract::compile(APP).unwrap(),
-        Signer,
+        boxed(Signer),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -65,7 +69,7 @@ fn boot() -> Runner<Signer> {
     .unwrap()
 }
 
-fn press(r: &mut Runner<Signer>, id: &str) -> exact_runner::RequestOut {
+fn press(r: &mut Runner<Source>, id: &str) -> exact_runner::RequestOut {
     let key = r.kernel().find_by_test_id(id)[0];
     let node = r.kernel().node_by_key(key).unwrap().id;
     r.dispatch(node, Event::Press).unwrap();
@@ -75,7 +79,7 @@ fn press(r: &mut Runner<Signer>, id: &str) -> exact_runner::RequestOut {
         .expect("an auth request")
 }
 
-fn deliver(r: &mut Runner<Signer>) -> String {
+fn deliver(r: &mut Runner<Source>) -> String {
     let (ticket, outcome) = r.take_request_refusal(true).expect("a settled answer");
     r.fulfill(ticket, outcome).unwrap();
     let key = r.kernel().find_by_test_id("out")[0];
@@ -191,7 +195,7 @@ fn one_sheet_per_window_and_supersession_forgets_the_old_one() {
 }
 
 /// The settled answer's ticket and status, taken without the view.
-fn settled(r: &mut Runner<Signer>) -> (u64, u16) {
+fn settled(r: &mut Runner<Source>) -> (u64, u16) {
     let (ticket, outcome) = r.take_request_refusal(true).expect("a settled answer");
     let status = exact_data::auth::reply(&outcome).map_or_else(|(s, _)| s, |_| 200);
     r.fulfill(ticket, outcome).unwrap();
@@ -215,7 +219,7 @@ fn loopback_sessions_wait_side_by_side_and_take_only_a_code_or_an_error() {
         auth::arm(&mut r, &b, true, Browser::Native, None),
         Arm::Held
     );
-    let typed = |r: &mut Runner<Signer>, t: u64, url: &str| {
+    let typed = |r: &mut Runner<Source>, t: u64, url: &str| {
         let json = format!(r#"{{"op":"type","ticket":{t},"text":"{url}"}}"#);
         agent::answer(r, &json).unwrap().0
     };
@@ -283,13 +287,13 @@ const LIST: &str = "shape R\n  text: string\ncomponent App\n  state ports = [441
 fn a_resource_over_a_list_holds_a_loopback_sign_in_for_each_element() {
     let mut r = Runner::boot(
         contract::compile(LIST).unwrap(),
-        Signer,
+        boxed(Signer),
         Kernel::with_monospace(),
         Default::default(),
         "/",
     )
     .unwrap();
-    let present = |r: &mut Runner<Signer>, out: &exact_runner::RequestOut| {
+    let present = |r: &mut Runner<Source>, out: &exact_runner::RequestOut| {
         assert!(matches!(
             auth::arm(r, out, false, Browser::Native, None),
             Arm::Present(_)
@@ -300,7 +304,7 @@ fn a_resource_over_a_list_holds_a_loopback_sign_in_for_each_element() {
     for out in &open {
         present(&mut r, out);
     }
-    let press = |r: &mut Runner<Signer>, id: &str| {
+    let press = |r: &mut Runner<Source>, id: &str| {
         let key = r.kernel().find_by_test_id(id)[0];
         let node = r.kernel().node_by_key(key).unwrap().id;
         r.dispatch(node, Event::Press).unwrap();
@@ -347,4 +351,401 @@ fn authorize_steps_parse_and_reach_the_driver() {
         format!("{refused:?}").contains("takes nothing or `cancel`"),
         "{refused:?}"
     );
+}
+
+#[test]
+fn android_https_returns_convex_codes_only_to_the_live_session() {
+    let mut r = boot();
+    let mut out = press(&mut r, "go");
+    out.request.body = String::from_utf8(out.request.body)
+        .unwrap()
+        .replace("app.test:/cb", "https://app.test/cb")
+        .into_bytes();
+    assert!(matches!(
+        auth::arm(&mut r, &out, false, Browser::Android, None),
+        Arm::Present(_)
+    ));
+    assert!(!auth::receive_callback(
+        &mut r,
+        "https://app.test/elsewhere?state=s1"
+    ));
+    assert!(auth::receive_callback(
+        &mut r,
+        "https://app.test/cb?convexAuthCode=old&state=old"
+    ));
+    assert!(r.take_request_refusal(true).is_none());
+    assert!(auth::receive_callback(
+        &mut r,
+        "https://app.test/cb?convexAuthCode=secret&state=s1"
+    ));
+    assert_eq!(settled(&mut r), (out.ticket, 200));
+    assert!(auth::receive_callback(
+        &mut r,
+        "https://app.test/cb?convexAuthCode=secret&state=s1"
+    ));
+    assert!(r.take_request_refusal(true).is_none());
+}
+
+#[test]
+fn android_delivers_fragment_callbacks_and_rejects_conflicting_states() {
+    for endpoint in ["app.test:/cb", "https://app.test/cb"] {
+        for (suffix, status) in [
+            ("?tracking=1#state=s1&id_token=token&code=hybrid", 200),
+            ("#state=s1&error=denied", 200),
+            ("?state=s1#state=wrong", 502),
+            ("?state=wrong#state=s1", 502),
+            ("#state=s1&state=s1", 502),
+        ] {
+            let mut r = boot();
+            let mut out = press(&mut r, "go");
+            out.request.body = String::from_utf8(out.request.body)
+                .unwrap()
+                .replace("app.test:/cb", endpoint)
+                .into_bytes();
+            assert!(matches!(
+                auth::arm(&mut r, &out, false, Browser::Android, None),
+                Arm::Present(_)
+            ));
+            assert!(auth::receive_callback(
+                &mut r,
+                &format!("{endpoint}#state=old")
+            ));
+            assert!(r.take_request_refusal(true).is_none());
+            let url = format!("{endpoint}{suffix}");
+            assert!(auth::receive_callback(&mut r, &url));
+            assert_eq!(settled(&mut r), (out.ticket, status));
+        }
+    }
+}
+
+#[test]
+fn android_refuses_the_reserved_web_popup_callback() {
+    let mut r = boot();
+    for path in [
+        "/.exact/auth/callback",
+        "/site/.exact/auth/callback",
+        "/%2Eexact/auth/callback",
+        "/site/%2eexact/auth%2Fcallback",
+    ] {
+        let mut out = press(&mut r, "go");
+        out.request.body = String::from_utf8(out.request.body)
+            .unwrap()
+            .replace("app.test:/cb", &format!("https://app.test{path}"))
+            .into_bytes();
+        assert!(matches!(
+            auth::arm(&mut r, &out, false, Browser::Android, None),
+            Arm::Settled
+        ));
+        assert_eq!(settled(&mut r), (out.ticket, 501));
+    }
+}
+
+#[test]
+fn android_leaves_other_endpoints_for_navigation() {
+    let mut r = boot();
+    for url in [
+        "other.test:/page",
+        "app.test:/elsewhere",
+        "app.test://elsewhere/cb",
+        "app.test:/cb/",
+        "app.test:/%63b",
+    ] {
+        assert!(!auth::receive_callback(&mut r, url), "{url}");
+    }
+    assert!(auth::receive_callback(
+        &mut r,
+        "app.test:/cb?code=secret&state=s1"
+    ));
+    assert!(
+        r.take_request_refusal(true).is_none(),
+        "cold callbacks are dropped"
+    );
+    let out = press(&mut r, "go");
+    auth::arm(&mut r, &out, false, Browser::Android, None);
+    assert!(auth::receive_callback(
+        &mut r,
+        "app.test://host/cb?state=wrong"
+    ));
+    assert!(
+        r.take_request_refusal(true).is_none(),
+        "another declared endpoint has no live session"
+    );
+    assert!(auth::receive_callback(&mut r, "app.test:/cb?state=s1"));
+    assert_eq!(settled(&mut r), (out.ticket, 200));
+}
+
+#[test]
+fn android_settles_a_rejected_callback_with_502() {
+    let mut r = boot();
+    for query in [
+        "state=s1&state=s1",
+        "state=wrong&state=s1",
+        "state=s1&code=bad code",
+    ] {
+        let out = press(&mut r, "go");
+        assert!(matches!(
+            auth::arm(&mut r, &out, false, Browser::Android, None),
+            Arm::Present(_)
+        ));
+        assert!(auth::receive_callback(
+            &mut r,
+            &format!("app.test:/cb?{query}")
+        ));
+        assert_eq!(settled(&mut r), (out.ticket, 502));
+        assert!(auth::receive_callback(
+            &mut r,
+            "app.test:/cb?code=secret&state=s1"
+        ));
+        assert!(
+            r.take_request_refusal(true).is_none(),
+            "a replay is dropped"
+        );
+    }
+    let out = press(&mut r, "go");
+    auth::arm(&mut r, &out, false, Browser::Android, None);
+    assert!(auth::receive_callback(
+        &mut r,
+        "app.test:/cb?code=secret&state=s1"
+    ));
+    assert_eq!(settled(&mut r), (out.ticket, 200));
+    assert!(r.journal().all(|line| !line.contains("secret")));
+}
+
+#[test]
+fn android_rejects_userinfo_on_the_live_callback_endpoint() {
+    let mut r = boot();
+    let mut out = press(&mut r, "go");
+    let reach = out.request.reach;
+    out.request =
+        exact_data::auth::open_auth_session("https://as.test/a", "app.test://host/cb", "s1", false);
+    out.request.reach = reach;
+    assert!(matches!(
+        auth::arm(&mut r, &out, false, Browser::Android, None),
+        Arm::Present(_)
+    ));
+    assert!(auth::receive_callback(
+        &mut r,
+        "app.test://secret@host/cb?state=s1"
+    ));
+    assert_eq!(settled(&mut r), (out.ticket, 502));
+    assert!(r.journal().all(|line| !line.contains("secret")));
+}
+
+#[test]
+fn android_a_stale_callback_keeps_the_retry_until_its_own_callback() {
+    let mut r = boot();
+    let first = press(&mut r, "go");
+    auth::arm(&mut r, &first, false, Browser::Android, None);
+    auth::complete(&mut r, first.ticket, Err((499, "cancelled")));
+    assert_eq!(deliver(&mut r), "499 cancelled");
+    let mut next = press(&mut r, "go");
+    let reach = next.request.reach;
+    next.request =
+        exact_data::auth::open_auth_session("https://as.test/a", "app.test:/cb", "s2", false);
+    next.request.reach = reach;
+    auth::arm(&mut r, &next, false, Browser::Android, None);
+    assert!(auth::receive_callback(
+        &mut r,
+        "app.test:/cb?code=old&state=s1"
+    ));
+    assert!(
+        r.take_request_refusal(true).is_none(),
+        "a stale callback leaves the retry pending"
+    );
+    for query in ["state=wrong", "code=secret", "state=bad state"] {
+        assert!(auth::receive_callback(
+            &mut r,
+            &format!("app.test:/cb?{query}")
+        ));
+        assert!(r.take_request_refusal(true).is_none());
+    }
+    assert!(auth::receive_callback(
+        &mut r,
+        "app.test:/cb?code=new&state=s2"
+    ));
+    assert_eq!(settled(&mut r), (next.ticket, 200));
+}
+
+#[test]
+fn android_keeps_the_substitute_refuses_loopback_and_drops_forgotten_requests() {
+    let mut r = boot();
+    let out = press(&mut r, "go");
+    assert_eq!(
+        auth::arm(&mut r, &out, true, Browser::Android, None),
+        Arm::Held
+    );
+    let out = press(&mut r, "loop-a");
+    assert_eq!(
+        auth::arm(&mut r, &out, false, Browser::Android, None),
+        Arm::Settled
+    );
+    assert_eq!(settled(&mut r), (out.ticket, 501));
+    let out = press(&mut r, "go");
+    auth::arm(&mut r, &out, false, Browser::Android, None);
+    let replacement = press(&mut r, "go");
+    assert!(auth::receive_callback(
+        &mut r,
+        "app.test:/cb?code=secret&state=s1"
+    ));
+    assert!(
+        r.take_request_refusal(true).is_none(),
+        "a forgotten request cannot complete"
+    );
+    auth::arm(&mut r, &replacement, false, Browser::Android, None);
+    auth::complete(&mut r, replacement.ticket, Err((499, "cancelled")));
+    assert_eq!(deliver(&mut r), "499 cancelled");
+}
+
+#[test]
+fn android_same_target_sessions_deliver_by_state() {
+    let mut r = Runner::boot(
+        contract::compile("shape R\n  text: string\ncomponent App\n  resource signed = signIn(\"app.test:/cb\", s) for s in [\"s1\", \"s2\"] as shape R\n  view\n    text signed.map(s => s.text).join(\",\")\n").unwrap(),
+        boxed(Signer), Kernel::with_monospace(), Default::default(), "/",
+    ).unwrap();
+    let requests = r.take_requests();
+    assert_eq!(requests.len(), 2);
+    for out in &requests {
+        assert!(matches!(
+            auth::arm(&mut r, out, false, Browser::Android, None),
+            Arm::Present(_)
+        ));
+    }
+    for out in requests.iter().rev() {
+        let session =
+            auth::Session::from_json(std::str::from_utf8(&out.request.body).unwrap()).unwrap();
+        assert!(auth::receive_callback(
+            &mut r,
+            &format!("app.test:/cb?code=c&state={}", session.state)
+        ));
+        assert_eq!(settled(&mut r), (out.ticket, 200));
+    }
+}
+
+#[test]
+fn android_routes_responses_by_state_and_state_less_returns_to_the_oldest_logout() {
+    let mut r = Runner::boot(
+        contract::compile("shape R\n  text: string\ncomponent App\n  resource signed = signIn(\"app.test:/cb\", s) for s in [\"sign-in\", \"logout-one\", \"logout-two\"] as shape R\n  view\n    text signed.map(s => s.text).join(\",\")\n").unwrap(),
+        boxed(Signer), Kernel::with_monospace(), Default::default(), "/",
+    ).unwrap();
+    let mut requests = r.take_requests();
+    assert_eq!(requests.len(), 3);
+    for (i, out) in requests.iter_mut().enumerate() {
+        let mut session =
+            auth::Session::from_json(std::str::from_utf8(&out.request.body).unwrap()).unwrap();
+        session.logout = i > 0;
+        out.request.body = session.to_json().into_bytes();
+        assert!(matches!(
+            auth::arm(&mut r, out, false, Browser::Android, None),
+            Arm::Present(_)
+        ));
+    }
+    assert!(auth::receive_callback(&mut r, "app.test:/cb?code=sign-in"));
+    assert!(
+        r.take_request_refusal(true).is_none(),
+        "a state-less sign-in response completes no logout"
+    );
+    assert!(auth::receive_callback(
+        &mut r,
+        "app.test:/cb?code=sign-in&state=logout-one"
+    ));
+    assert_eq!(settled(&mut r), (requests[1].ticket, 502));
+    assert!(auth::receive_callback(&mut r, "app.test:/cb#id_token=t"));
+    assert!(
+        r.take_request_refusal(true).is_none(),
+        "a state-less sign-in answer in the fragment completes no logout"
+    );
+    assert!(auth::receive_callback(&mut r, "app.test:/cb"));
+    assert_eq!(
+        settled(&mut r),
+        (requests[2].ticket, 200),
+        "the oldest logout, while a sign-in also waits"
+    );
+    assert!(auth::receive_callback(
+        &mut r,
+        "app.test:/cb?code=c&state=sign-in"
+    ));
+    assert_eq!(settled(&mut r), (requests[0].ticket, 200));
+}
+
+#[test]
+fn an_addressed_logout_sign_in_answer_settles_with_502_on_every_host() {
+    for browser in [Browser::Native, Browser::Web, Browser::Android] {
+        let endpoint = if matches!(browser, Browser::Web) {
+            "https://app.test/.exact/auth/callback"
+        } else {
+            "app.test:/cb"
+        };
+        let mut r = boot();
+        for part in ["?", "#"] {
+            for name in ["code", "error", "id_token", "access_token"] {
+                // On Android only the state addresses a logout; a state-less
+                // sign-in answer selects none (the test above).
+                let states: &[&str] = if matches!(browser, Browser::Android) {
+                    &["&state=s1"]
+                } else {
+                    &["", "&state=s1"]
+                };
+                for state in states {
+                    let mut out = press(&mut r, "go");
+                    let mut session =
+                        auth::Session::from_json(std::str::from_utf8(&out.request.body).unwrap())
+                            .unwrap();
+                    session.callback = endpoint.into();
+                    session.logout = true;
+                    out.request.body = session.to_json().into_bytes();
+                    assert!(matches!(
+                        auth::arm(&mut r, &out, false, browser, Some("https://app.test")),
+                        Arm::Present(_)
+                    ));
+                    let url = format!("{endpoint}{part}{name}=secret{state}");
+                    if matches!(browser, Browser::Android) {
+                        assert!(auth::receive_callback(&mut r, &url));
+                    } else {
+                        auth::complete(&mut r, out.ticket, Ok(&url));
+                    }
+                    assert_eq!(
+                        deliver(&mut r),
+                        "502 the logout return carries a sign-in response"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_sign_in_takes_its_response_when_a_logout_shares_its_state() {
+    let mut r = Runner::boot(
+        contract::compile("shape R\n  text: string\ncomponent App\n  resource signed = signIn(\"app.test:/cb\", s) for s in [\"logout\", \"sign-in\"] as shape R\n  view\n    text signed.map(s => s.text).join(\",\")\n").unwrap(),
+        boxed(Signer), Kernel::with_monospace(), Default::default(), "/",
+    ).unwrap();
+    let mut requests = r.take_requests();
+    assert_eq!(requests.len(), 2);
+    for (index, out) in requests.iter_mut().enumerate() {
+        let mut session =
+            auth::Session::from_json(std::str::from_utf8(&out.request.body).unwrap()).unwrap();
+        session.state = "s1".into();
+        session.logout = index == 0;
+        out.request.body = session.to_json().into_bytes();
+        assert!(matches!(
+            auth::arm(&mut r, out, false, Browser::Android, None),
+            Arm::Present(_)
+        ));
+    }
+    assert!(auth::receive_callback(
+        &mut r,
+        "app.test:/cb#id_token=secret&state=s1"
+    ));
+    assert_eq!(settled(&mut r), (requests[1].ticket, 200));
+    assert!(r.take_request_refusal(true).is_none());
+    assert!(auth::receive_callback(
+        &mut r,
+        "app.test:/cb#access_token=secret"
+    ));
+    assert!(
+        r.take_request_refusal(true).is_none(),
+        "a state-less sign-in answer is addressed to no logout"
+    );
+    assert!(auth::receive_callback(&mut r, "app.test:/cb"));
+    assert_eq!(settled(&mut r), (requests[0].ticket, 200));
 }

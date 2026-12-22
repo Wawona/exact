@@ -30,6 +30,27 @@ fn fixture() -> Kernel {
     k
 }
 
+#[test]
+fn pending_reader_geometry_is_provisional_at_the_kernel_seam() {
+    extern "C" fn pending(_: *mut c_void, _: *const CRequest) -> CMetrics {
+        CMetrics {
+            width: 200.0,
+            height: 1000.0,
+            baseline: -2.0,
+        }
+    }
+    let mut k = fixture().rehydrate(Box::new(CallbackMeasurer::new(
+        pending,
+        std::ptr::null_mut(),
+        None,
+    )));
+    k.compute_layout(1, exact_kernel::Offer::definite(200.0, 400.0))
+        .unwrap();
+    let key = k.arena().key_of(1).unwrap();
+    assert!(k.laid_out_frame(key).unwrap().1);
+    assert!(k.measure_auto_height(key).unwrap().1);
+}
+
 fn metrics(w: f32, h: f32) -> CMetrics {
     // Deterministic full-tuple oracle, sensitive to BOTH exact bit patterns.
     CMetrics {
@@ -432,6 +453,10 @@ mod storage {
             && actual.text_wrap_style == expected.text_wrap_style
             && actual.atoms_len == expected.atoms_len
             && actual.faces_len == expected.faces_len
+            && actual.natural == expected.natural
+            && actual.has_markup_line_height_ratio == expected.has_markup_line_height_ratio
+            && actual.markup_line_height_ratio.to_bits()
+                == expected.markup_line_height_ratio.to_bits()
             && same_run(&actual.strut, &expected.strut)
             && !actual.runs.is_null();
         if probe.exact {
@@ -474,10 +499,14 @@ mod storage {
             font_variations: exact_kernel::style::FontVariations::parse(r#""GRAD" 150"#).unwrap(),
             font_optical_sizing: exact_kernel::FontOpticalSizing::None,
             font_family: 23,
-            line_height: heights[variant],
+            line_height: heights[variant].map_or(
+                exact_kernel::LineHeight::Normal,
+                exact_kernel::LineHeight::Length,
+            ),
             letter_spacing: -0.125,
             font_variant_numeric: 0,
             font_variant_ligatures: 0,
+            font_features: exact_kernel::style::FontFeatures::parse(r#""cv05", "liga" 0"#).unwrap(),
             bold_text: false,
         };
         let strut = TextStyle {
@@ -488,21 +517,26 @@ mod storage {
             font_variations: Default::default(),
             font_optical_sizing: Default::default(),
             font_family: 7,
-            line_height: Some(30.25),
+            line_height: exact_kernel::LineHeight::Length(30.25),
             letter_spacing: -0.0,
             font_variant_numeric: 0,
             font_variant_ligatures: 0,
+            font_features: Default::default(),
             bold_text: false,
         };
         let runs = [
             TextRun {
                 text: source.as_str().into(),
                 style,
+                edges: Default::default(),
+                clone_edges: Default::default(),
                 inline: None,
             },
             TextRun {
                 text: "".into(),
                 style: strut,
+                edges: Default::default(),
+                clone_edges: Default::default(),
                 inline: None,
             },
         ];
@@ -524,11 +558,24 @@ mod storage {
                 variation_tags: [u32::from_be_bytes(*b"GRAD"), 0, 0, 0, 0, 0, 0, 0],
                 variation_values: [150.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
                 optical_sizing_none: 1,
+                feature_count: 2,
+                feature_tags: std::array::from_fn(|i| match i {
+                    0 => u32::from_be_bytes(*b"cv05"),
+                    1 => u32::from_be_bytes(*b"liga"),
+                    _ => 0,
+                }),
+                feature_values: std::array::from_fn(|i| u32::from(i == 0)),
                 inline_box: 0,
                 box_align: 0,
                 box_width: 0.0,
                 box_height: 0.0,
                 box_shift: 0.0,
+                inline_start: 0.0,
+                inline_end: 0.0,
+                clone_start: 0.0,
+                clone_end: 0.0,
+                join_start: 0.0,
+                join_end: 0.0,
             },
             CRun {
                 text: "".as_ptr(),
@@ -547,11 +594,20 @@ mod storage {
                 variation_tags: [0; 8],
                 variation_values: [0.0; 8],
                 optical_sizing_none: 0,
+                feature_count: 0,
+                feature_tags: [0; 16],
+                feature_values: [0; 16],
                 inline_box: 0,
                 box_align: 0,
                 box_width: 0.0,
                 box_height: 0.0,
                 box_shift: 0.0,
+                inline_start: 0.0,
+                inline_end: 0.0,
+                clone_start: 0.0,
+                clone_end: 0.0,
+                join_start: 0.0,
+                join_end: 0.0,
             },
         ];
         let widths = [
@@ -620,6 +676,9 @@ mod storage {
                 atoms_len: 0,
                 faces: "".as_ptr(),
                 faces_len: 0,
+                natural: 0,
+                has_markup_line_height_ratio: 0,
+                markup_line_height_ratio: 0.0,
             },
             calls: 0,
             exact: true,
@@ -649,6 +708,7 @@ mod storage {
             TextMetrics {
                 width: 73.125,
                 height: 17.5,
+                pending: false,
                 first_baseline: Some(9.25),
             }
         );

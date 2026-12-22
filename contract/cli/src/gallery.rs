@@ -399,7 +399,7 @@ fn all_ignored(repository: &Path, out: &Path) -> Option<bool> {
     // `-z`: each path's record is four NUL-ended fields, its rule's source, line and pattern (all empty when none
     // matched) and the path, so no field's own `:` or tab is misread. A negation (`!`) is no ignore.
     let fields: Vec<&[u8]> = listed.stdout.split(|b| *b == 0).collect();
-    let records: Vec<&[&[u8]]> = fields.chunks_exact(4).collect();
+    let records = fields.as_chunks::<4>().0;
     Some(
         records.len() == 3
             && records
@@ -825,7 +825,7 @@ fn gallery_manifest(app: &crate::Manifest, design: Option<&Path>, out: &Path) ->
         let design = design
             .canonicalize()
             .unwrap_or_else(|_| design.to_path_buf());
-        json["tamber"] = relative(out, &design).into();
+        json["forma"] = relative(out, &design).into();
     }
     format!(
         "{}\n",
@@ -987,7 +987,7 @@ fn source(
 fn compiler_records() -> BTreeMap<String, Vec<(String, Ty)>> {
     let shapes = contract_syntax::parse("component G\n  view\n    column\n")
         .ok()
-        .and_then(|f| contract_types::check_declarations(&f).ok());
+        .and_then(|f| contract_types::check_declarations(&f, None).ok());
     contract_types::records::COMPILER_RECORDS
         .iter()
         .filter_map(|n| Some((n.to_string(), shapes.as_ref()?.map.get(*n)?.clone())))
@@ -1306,9 +1306,9 @@ mod tests {
         assert_eq!(
             relative(
                 Path::new("/a/b/target/g"),
-                Path::new("/a/b/apps/x/app.tamber")
+                Path::new("/a/b/apps/x/app.forma")
             ),
-            "../../apps/x/app.tamber"
+            "../../apps/x/app.forma"
         );
     }
 }

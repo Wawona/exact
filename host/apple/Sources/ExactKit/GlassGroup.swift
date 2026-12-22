@@ -11,7 +11,7 @@
 // on iOS a slot around its material whose effect switches between nil and
 // a container in place, on macOS a container it is moved into and out of.
 // Paint order inside a group is the platform's (D5).
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 typealias GlassPlatformView = UIView
 #else
@@ -25,24 +25,59 @@ typealias GlassPlatformView = NSView
 final class GlassGroups {
     let groups = NSHashTable<NodeView>.weakObjects()
     let glass = NSHashTable<NodeView>.weakObjects()
+    #if os(iOS) || os(tvOS)
+    /// Glass this batch added to a group, which may grow out of a neighbour
+    /// at its end, when its box is laid out (`GlassMorphIOS.swift`).
+    let joining = NSHashTable<NodeView>.weakObjects()
+    /// Glass this batch removed from a group, as it was drawn, to be drawn
+    /// back into a neighbour at its end.
+    var departed: [GlassDeparture] = []
+    #endif
     private var active = false
     private static var noted = Set<String>()
+
+    func reset() {
+        groups.removeAllObjects()
+        glass.removeAllObjects()
+        #if os(iOS) || os(tvOS)
+        joining.removeAllObjects()
+        departed.removeAll()
+        #endif
+        active = false
+    }
 
     /// Each glass, joined to its group or isolated by its path. A glass
     /// inside another glass answers to that one's isolation, so the pass
     /// repeats while anything changed (a few rounds at most). Nothing to do
-    /// in a presenter that has never had a group.
+    /// in a presenter that has never had a group. Then the batch's joins
+    /// and departures move, from the boxes it laid out.
     func reconcile() {
         let live = groups.count > 0
         guard live || active else { return }
         active = live
+        #if os(macOS)
+        var reconciled: [NodeView] = []
+        #endif
         for _ in 0..<3 {
             var changed = false
             for node in glass.allObjects {
-                if node.reconcileGlass() { changed = true }
+                guard node.reconcileGlass() else { continue }
+                changed = true
+                #if os(macOS)
+                reconciled.append(node)
+                #endif
             }
-            if !changed { return }
+            if !changed { break }
         }
+        #if os(macOS)
+        // Reconcile transform routing whenever isolation or group membership changed (`GlassGeometryMac.swift`).
+        for node in glass.allObjects where node.glassRoutingChanged || reconciled.contains(where: { $0 === node }) {
+            node.applyTransform()
+        }
+        #endif
+        #if os(iOS) || os(tvOS)
+        morph()
+        #endif
     }
 
     /// Says once why a `glassGroup` draws no group (D6).
@@ -57,7 +92,7 @@ final class GlassGroups {
     /// (D2): the first responder (on macOS the field a field editor edits)
     /// and its selection.
     static func moving(in root: GlassPlatformView, _ move: () -> Void) {
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         func focused(_ v: UIView) -> UIView? {
             if v.isFirstResponder { return v }
             for s in v.subviews { if let f = focused(s) { return f } }
@@ -113,7 +148,9 @@ extension NodeView {
         if materialRequest != nil { return "material" }
         if scroll != nil || ["scroll", "auto"].contains(style["overflow_x"]?.string ?? "") || ["scroll", "auto"].contains(style["overflow_y"]?.string ?? "") { return "scroll" }
         if overlay != nil { return "canvas" }
-        #if os(iOS) || os(tvOS)
+        #if os(visionOS)
+        return "os"
+        #elseif os(iOS) || os(tvOS)
         if #unavailable(iOS 26.0, tvOS 26.0) { return "os" }
         #else
         if #unavailable(macOS 26.0) { return "os" }
@@ -126,13 +163,14 @@ extension NodeView {
     /// platform would not honour (D4): opacity below 1 or a mask on any view
     /// from the node up, clipping on any view above it (its own bounds hold
     /// its glass), and a canvas's overlay, whose alpha the capture changes
-    /// between batches. Hidden views and transforms are honoured.
+    /// between batches. Hidden views and transforms are honoured; on macOS a
+    /// glass's own 2D transform by its geometry (`GlassGeometryMac.swift`).
     func glassPath() -> (container: NodeView?, reasons: [String]) {
         var reasons: [String] = []
         func note(_ r: String) { if !reasons.contains(r) { reasons.append(r) } }
         var view: GlassPlatformView? = self
         while let v = view {
-            #if os(iOS) || os(tvOS)
+            #if os(iOS) || os(visionOS) || os(tvOS)
             if let group = v.superview as? GlassGroupView { return (group.owner, reasons) }
             if let slot = v.superview as? GlassSlot, slot.isolates { return (slot.superview as? NodeView, reasons) }
             if v.alpha < 1 { note("opacity") }
@@ -144,7 +182,7 @@ extension NodeView {
             if v.layer?.mask != nil { note("mask") }
             if v !== self, v is NSClipView || v.clipsToBounds || v.layer?.masksToBounds == true { note("clip") }
             #endif
-            if v !== self, (v.superview as? NodeView)?.overlay === v { note("canvas") }
+            if v !== self, v.canvasOverlayOwner != nil { note("canvas") }
             view = v.superview
         }
         return (nil, [])
@@ -154,7 +192,7 @@ extension NodeView {
     func nearestGlassGroup() -> NodeView? {
         var view = superview
         while let v = view {
-            #if os(iOS) || os(tvOS)
+            #if os(iOS) || os(visionOS) || os(tvOS)
             if let group = v as? GlassGroupView { return group.owner }
             #else
             if #available(macOS 26.0, *), let group = v as? GlassGroupView, !(group is GlassIsolationView) { return group.owner }
@@ -170,7 +208,7 @@ extension NodeView {
             var group: [String: Any] = ["spacing": Double(glassGroupSpacing ?? 0)]
             if props["glassGroupAuto"] == "true" { group["auto"] = true }
             if glassGroupView != nil {
-                #if os(iOS) || os(tvOS)
+                #if os(iOS) || os(visionOS) || os(tvOS)
                 group["drawn"] = "UIGlassContainerEffect"
                 #else
                 group["drawn"] = "NSGlassEffectContainerView"
@@ -188,18 +226,8 @@ extension NodeView {
     }
 }
 
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 extension NodeView {
-    /// A glass that a person's input adds to a group already in the window
-    /// (a badge a press makes) materializes: its effect is set in an
-    /// animation, which in the group's container grows it out of the glass
-    /// it merges with, as SwiftUI's `glassEffectID` shapes appear in
-    /// `withAnimation`, and its content fades in. A glass that arrives with
-    /// its group (a screen shown), or that data or a timer adds, is drawn at
-    /// once, as UIKit draws glass set outside an animation, and so is every
-    /// one under Reduce Motion. So is one under an `animation` its author
-    /// wrote, on it or on a box between it and the group: the author says
-    /// how it moves (`"written"` names an authored `animation`).
     /// Sets the material's effect: a glass that had none appears (a box's
     /// material made glass, a `visibility: hidden` lifted), and materializes
     /// as one that joins its group does.
@@ -222,28 +250,16 @@ extension NodeView {
         }
     }
 
+    /// A glass that may have joined its group: it moves at the batch's end,
+    /// once laid out (`GlassGroups.morph`).
     func materializeJoiningGlass() {
-        guard let started = presenter?.inputStarted, #available(iOS 26.0, tvOS 26.0, *), window != nil, !ExactEnv.agentFreezes,
-              !UIAccessibility.isReduceMotionEnabled, Materials.glass(materialKind), let view = materialView, let effect = view.effect,
-              let group = sequence(first: superview, next: { $0?.superview }).lazy.compactMap({ $0 as? GlassGroupView }).first,
-              let since = group.shownSince, since < started else { return }
-        var below: UIView? = self
-        while let v = below, v !== group {
-            if let node = v as? NodeView, node.wrote("animation") { return }
-            below = v.superview
-        }
-        view.effect = nil
-        view.contentView.alpha = 0
-        // UIKit's default spring, its timing as given
-        UIView.animate(options: [.allowUserInteraction]) {
-            view.effect = effect
-            view.contentView.alpha = 1
-        }
+        guard let presenter, presenter.inputStarted != nil else { return }
+        presenter.glassGroups.joining.add(self)
     }
 }
 #endif
 
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 /// The platform's glass container as a node's innermost view (D2). Never a
 /// hit target: its children are tested without its bounds (one in visible
 /// overflow is hittable), and empty group space, the bridge between merged
@@ -275,27 +291,29 @@ final class GlassGroupView: UIVisualEffectView {
 /// effect set to nil, and the glass would stay isolated.
 final class GlassSlot: UIVisualEffectView {
     var isolates: Bool {
-        guard #available(iOS 26.0, tvOS 26.0, *) else { return false }
+        guard #available(iOS 26.0, tvOS 26.0, visionOS 26.0, *) else { return false }
         return effect is UIGlassContainerEffect
     }
     /// Whether the slot changed
     func isolate(_ isolated: Bool) -> Bool {
-        guard #available(iOS 26.0, tvOS 26.0, *), isolates != isolated else { return false }
+        guard #available(iOS 26.0, tvOS 26.0, visionOS 26.0, *), isolates != isolated else { return false }
         effect = isolated ? UIGlassContainerEffect() : UIVisualEffect()
         return true
     }
 }
 
 extension NodeView {
-    /// What `container` names without a group: the scroll, the canvas
-    /// overlay, a glass's content view, the clip box, or the node.
-    var baseContainer: UIView { scroll ?? overlay ?? (Materials.glass(materialKind) || blurHostsChildren ? materialView?.contentView : nil) ?? clipBox ?? self }
+    /// A one-axis clip holds children outside the material's rounded mask.
+    var baseContainer: UIView {
+        scroll?.content ?? scroll ?? overlay ?? (clipsOneAxis ? clipBox : nil)
+            ?? (Materials.glass(materialKind) || blurHostsChildren ? materialView?.contentView : nil) ?? clipBox ?? self
+    }
 
     /// The group view's place and spacing, or its absence (D2, D6).
     func syncGlassGroup() {
         let conflict = glassGroupConflict
         if let conflict, conflict != "os" { GlassGroups.note(conflict, presenter?.session) }
-        guard props["glassGroup"] != nil, conflict == nil, let spacing = glassGroupSpacing, #available(iOS 26.0, tvOS 26.0, *) else {
+        guard props["glassGroup"] != nil, conflict == nil, let spacing = glassGroupSpacing, #available(iOS 26.0, tvOS 26.0, visionOS 26.0, *) else {
             if let group = glassGroupView { removeGlassGroup(group) }
             return
         }
@@ -305,7 +323,7 @@ extension NodeView {
             made.owner = self
             moveOrPlace(new: true) { made.frame = base.bounds }
             made.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            let children = base.subviews.filter { $0 is NodeView }
+            let children = NodeView.structural(base.subviews)
             GlassGroups.moving(in: self) {
                 base.insertSubview(made, at: 0)
                 for child in children { made.contentView.addSubview(child) }
@@ -330,7 +348,7 @@ extension NodeView {
     private func removeGlassGroup(_ group: GlassGroupView) {
         glassGroupView = nil
         let base = baseContainer
-        let children = group.contentView.subviews.filter { $0 is NodeView }
+        let children = NodeView.structural(group.contentView.subviews)
         GlassGroups.moving(in: self) {
             for (i, child) in children.enumerated() { base.insertSubview(child, at: i) }
             group.removeFromSuperview()
@@ -348,6 +366,8 @@ extension NodeView {
     /// node in the same batch.
     func syncGlassSlot() {
         let glass = glassBody != nil
+        // A native glass button joins as a material does when its effect is set.
+        if glass, nativeGlassBody != nil, presenter?.glassGroups.glass.contains(self) == false { materializeJoiningGlass() }
         if glass { presenter?.glassGroups.glass.add(self) } else { presenter?.glassGroups.glass.remove(self) }
         guard !glass, let slot = glassSlot else { return }
         glassSlot = nil
@@ -361,7 +381,7 @@ extension NodeView {
     /// made when the glass is first found in a group, normally in the batch
     /// that mounts it, and then only its effect changes.
     @discardableResult func reconcileGlass() -> Bool {
-        guard let material = glassBody, #available(iOS 26.0, tvOS 26.0, *) else { return false }
+        guard let material = glassBody, #available(iOS 26.0, tvOS 26.0, visionOS 26.0, *) else { return false }
         let (container, reasons) = glassPath()
         guard container != nil else { return glassSlot?.isolate(false) ?? false }
         let slot = glassSlot ?? {
@@ -373,6 +393,7 @@ extension NodeView {
                 made.contentView.addSubview(material)
             }
             glassSlot = made
+            sizeMaterial() // made during a layout transition, at its shown size
             return made
         }()
         return slot.isolate(!reasons.isEmpty)
@@ -411,9 +432,8 @@ private final class GlassContent: NSView {
 }
 
 extension NodeView {
-    /// What `container` names without a group: the scroll's document, the
-    /// canvas overlay, a material's content, the clip box, or the node.
-    var baseContainer: NSView { scroll?.documentView ?? overlay ?? materialContent ?? clipBox ?? self }
+    /// A one-axis clip holds children outside the material's rounded mask.
+    var baseContainer: NSView { scroll?.documentView ?? overlay ?? (clipsOneAxis ? clipBox : nil) ?? materialContent ?? clipBox ?? self }
 
     /// The group view's content, where the children are while it exists.
     var glassGroupContent: NSView? {
@@ -439,7 +459,7 @@ extension NodeView {
             content.autoresizingMask = [.width, .height]
             content.setAccessibilityElement(false)
             made.contentView = content
-            let children = base.subviews.filter { $0 is NodeView }
+            let children = NodeView.structural(base.subviews)
             GlassGroups.moving(in: self) {
                 base.addSubview(made, positioned: .below, relativeTo: base.subviews.first)
                 for child in children { content.addSubview(child) }
@@ -462,7 +482,7 @@ extension NodeView {
         glassGroupView = nil
         let base = baseContainer
         let content = group.subviews.first { $0 is GlassContent } ?? group
-        let children = content.subviews.filter { $0 is NodeView }
+        let children = NodeView.structural(content.subviews)
         GlassGroups.moving(in: self) {
             for child in children.reversed() { base.addSubview(child, positioned: .below, relativeTo: base.subviews.first) }
             group.removeFromSuperview()

@@ -98,14 +98,14 @@ fn resource_inspection_restores_generations_when_a_later_resource_refuses() {
         Data::new(records(1)),
     );
     r.measure(true, false);
-    let before = r.ids.work.resources.clone();
-    let generation = r.resources[0].as_ref().unwrap().inspection_generation;
-    r.data().bad_guard = true;
+    let before = r.resources[0].inspection;
+    let generation = r.resources[0].state.as_ref().unwrap().inspection_generation;
+    r.data().guard_refuse = Some(refused());
     r.data().value = records(2);
     assert!(r.act("change", vec![Value::Number(1.)]).is_err());
-    assert_eq!(r.ids.work.resources[0].request, before[0].request);
+    assert_eq!(r.resources[0].inspection.request, before.request);
     assert_eq!(
-        r.resources[0].as_ref().unwrap().inspection_generation,
+        r.resources[0].state.as_ref().unwrap().inspection_generation,
         generation
     );
 }
@@ -194,7 +194,7 @@ impl DataSource for Data {
         }
         if source == "watch" {
             return Ok(if self.watch_later {
-                Answer::Later(Request::continuation(2))
+                Answer::Later(Request::continuation::<crate::host_work::TestWork>(2))
             } else {
                 Answer::Now(Value::Bool(false))
             });
@@ -203,7 +203,9 @@ impl DataSource for Data {
             store.set("token", "once")?;
         }
         if source == "rows" && std::mem::take(&mut self.later_once) {
-            return Ok(Answer::Later(Request::continuation(1)));
+            return Ok(Answer::Later(Request::continuation::<
+                crate::host_work::TestWork,
+            >(1)));
         }
         if let Some(e) = self.refuse_once.take().filter(|_| source == "rows") {
             return Err(e);
@@ -234,7 +236,7 @@ impl DataSource for Data {
         } else if self.later_post {
             Answer::Later(Request::post_json("https://example.test/rows", "{}"))
         } else if self.later {
-            Answer::Later(Request::continuation(1))
+            Answer::Later(Request::continuation::<crate::host_work::TestWork>(1))
         } else {
             Answer::Now(self.value.clone())
         })
@@ -266,7 +268,7 @@ impl DataSource for Data {
             return Ok(Answer::Later(if self.later_get {
                 Request::get("https://example.test/followup")
             } else {
-                Request::continuation(7)
+                Request::continuation::<crate::host_work::TestWork>(7)
             }));
         }
         Ok(Answer::Now(self.value.clone()))
@@ -425,7 +427,7 @@ fn a_source_that_cannot_answer_now_fails_the_resource() {
         .expect("the commit stands");
     assert_eq!(r.slot("revision"), Some(&Value::Number(1.)));
     assert_eq!(rows(&r), Some(records(2)), "the value it had stays");
-    assert_eq!(r.failed_args[0], Some(vec![Value::Number(1.)]));
+    assert_eq!(r.resources[0].failed_args, Some(vec![Value::Number(1.)]));
     assert!(r
         .journal()
         .any(|l| l.contains("resource rows failed: logic ABI message too large")));
@@ -436,7 +438,7 @@ fn a_source_that_cannot_answer_now_fails_the_resource() {
     r.data().value = records(3);
     r.act("change", vec![Value::Number(3.)]).unwrap();
     assert_eq!(rows(&r), Some(records(3)));
-    assert_eq!(r.failed_args[0], None);
+    assert_eq!(r.resources[0].failed_args, None);
 }
 
 #[test]
@@ -470,14 +472,14 @@ fn unchanged_25k_resource_reuse_never_enters_shape_validation() {
     assert_eq!(r.data().queries, 2);
 }
 
+/// An answer at once outside its shape fails the resource with `shape`, as a
+/// TypeScript source's does: the action stands and the last answer shows.
 #[test]
-fn fresh_malformed_tail_refuses_and_rolls_back_without_losing_checked_state() {
+fn fresh_malformed_tail_fails_the_resource_and_keeps_checked_state() {
     let mut r = boot(
         plan(TypeKind::Number, None, false, false),
         Data::new(records(25_000)),
     );
-    let before = r.carry();
-    let tree = r.kernel().export(None).unwrap();
     let Value::List(items) = &mut r.data().value else {
         panic!()
     };
@@ -485,20 +487,20 @@ fn fresh_malformed_tail_refuses_and_rolls_back_without_losing_checked_state() {
     tail[24_999] = Value::record(vec![Value::str("invalid tail")]);
     *items = Items::from(tail);
     checks();
-    assert!(matches!(
-        r.act("change", vec![Value::Number(1.)]),
-        Err(RunnerError::Shape { .. })
-    ));
-    assert_eq!(checks(), 1);
-    assert_eq!(r.carry(), before);
-    assert_eq!(r.kernel().export(None).unwrap(), tree);
-    assert!(!r.is_poisoned());
-    tick(&mut r);
-    assert_eq!(checks(), 0, "the previous checked state survived refusal");
-    r.data().value = records(2);
     r.act("change", vec![Value::Number(1.)]).unwrap();
     assert_eq!(checks(), 1);
+    assert_eq!(r.slot("revision"), Some(&Value::Number(1.)));
+    assert_eq!(r.resource("rows"), Some(&records(25_000)));
+    let why = r.resources[0].failed_why.as_ref().expect("failed");
+    assert_eq!(why.code, crate::failure::FailureCode::Shape);
+    assert!(why.message.contains("`rows` answered outside its shape"));
+    tick(&mut r);
+    assert_eq!(checks(), 0, "the kept answer is not checked again");
+    r.data().value = records(2);
+    r.act("change", vec![Value::Number(2.)]).unwrap();
+    assert_eq!(checks(), 1);
     assert_eq!(r.resource("rows"), Some(&records(2)));
+    assert!(r.failed_resources().is_empty());
 }
 
 #[test]
@@ -721,7 +723,7 @@ fn async_downstream_refusal_restores_previous_resource_before_retry() {
     let tree = r.kernel().export(None).unwrap();
     r.data().value = records(2);
     r.data().write_on_parse = true;
-    r.data().bad_guard = true;
+    r.data().guard_refuse = Some(refused());
     assert!(r
         .fulfill(ticket, Outcome::Storage(vec![]))
         .unwrap()
@@ -731,7 +733,7 @@ fn async_downstream_refusal_restores_previous_resource_before_retry() {
     assert_eq!(r.kernel().export(None).unwrap(), tree);
     assert!(!r.is_poisoned());
     assert!(!r.has_pending(), "the refused reply is let go");
-    r.data().bad_guard = false;
+    r.data().guard_refuse = None;
     r.act("refresh", vec![]).unwrap();
     let again = r.take_requests().remove(0).ticket;
     assert!(r
@@ -772,11 +774,11 @@ fn a_refused_pass_does_not_mark_a_resource_as_reading_the_store() {
     );
     assert!(!r.resource_reads_store("rows"));
     r.data().read_store = true;
-    r.data().bad_guard = true;
+    r.data().guard_refuse = Some(refused());
     r.data().value = records(2);
     assert!(matches!(
         r.act("change", vec![Value::Number(1.)]),
-        Err(RunnerError::Shape { .. })
+        Err(RunnerError::Data { .. })
     ));
     assert!(
         !r.resource_reads_store("rows"),
@@ -789,7 +791,8 @@ fn strings_past_the_limit_are_refused_where_they_would_be_built_or_kept() {
     let mut b = PlanBuilder::new(exact_kernel::SCHEMA_DIGEST, 1);
     let string = b.primitive(TypeKind::String);
     let init = b.constant(&Value::str("ab"));
-    let text = b.slot("text", string, init);
+    let key = "text#component-use";
+    let text = b.slot(key, string, init);
     // text = text + text, 26 times: 2 << 26 bytes, past MAX_STRING.
     let mut body = Asm::new();
     body.load_slot(text);
@@ -809,18 +812,29 @@ fn strings_past_the_limit_are_refused_where_they_would_be_built_or_kept() {
         .op(exact_plan::Opcode::Unit, &[]);
     let keep = b.code(keep);
     b.action("keep", &[("value", string)], &[text], keep);
+    let record = b.record("Draft", &[("text", string)]);
+    let mut unpack = Asm::new();
+    unpack.load_param(0).field(0);
+    unpack.store_slot(text).op(exact_plan::Opcode::Unit, &[]);
+    let unpack = b.code(unpack);
+    b.action("unpack", &[("draft", record)], &[text], unpack);
     b.node(NodeType::View as u8, None, None, 0, &[], &[], None);
     let mut r = boot(b.finish().unwrap(), Data::new(Value::Unit));
     assert!(matches!(
         r.act("double", vec![]),
-        Err(RunnerError::Trap(crate::vm::Trap::StringTooLong { .. }))
+        Err(RunnerError::Evaluation { ref error, .. }) if matches!(**error, RunnerError::Trap(crate::vm::Trap::StringTooLong { .. }),
+        )
     ));
-    let long = "x".repeat(crate::vm::MAX_STRING + 1);
+    let long = Value::str(&"x".repeat(crate::vm::MAX_STRING + 1));
     assert!(matches!(
-        r.act("keep", vec![Value::str(&long)]),
-        Err(RunnerError::StringTooLong { .. })
+        r.act("keep", vec![long.clone()]),
+        Err(RunnerError::StringTooLong { name }) if name == "value"
     ));
-    assert_eq!(r.slot("text"), Some(&Value::str("ab")));
+    assert!(matches!(
+        r.act("unpack", vec![Value::record(vec![long])]),
+        Err(RunnerError::StringTooLong { name }) if name == "text"
+    ));
+    assert_eq!(r.slot(key), Some(&Value::str("ab")));
     assert!(!r.is_poisoned());
     r.act("keep", vec![Value::str("fits")]).unwrap();
 }
@@ -830,7 +844,7 @@ fn a_stand_in_failed_at_activation_is_not_pending_after_another_pass() {
     let mut data = Data::new(records(3));
     data.ready = false;
     let mut r = boot(plan(TypeKind::Number, None, true, true), data);
-    assert!(r.pending_res[0], "the placeholder is pending");
+    assert!(r.resources[0].pending, "the placeholder is pending");
     r.data().ready = true;
     r.data().read_store = true;
     r.data().refuse = Some(DataError::Unavailable("down".into()));
@@ -838,8 +852,8 @@ fn a_stand_in_failed_at_activation_is_not_pending_after_another_pass() {
     // repeats, and `rows` stays failed and not pending.
     r.data().guard_writes = true;
     assert!(r.data_ready().is_ok());
-    assert!(r.failed_args[0].is_some());
-    assert!(!r.pending_res[0] && !r.awaiting[0]);
+    assert!(r.resources[0].failed_args.is_some());
+    assert!(!r.resources[0].pending && !r.resources[0].awaiting);
 }
 
 /// Two sources that read the store and, as they answer, keep a value it
@@ -880,6 +894,11 @@ fn sources_that_keep_what_is_kept_settle() {
     assert_eq!(writes[0].value.as_deref(), Some(&b"guarded"[..]));
 }
 
+/// A source's own refusal of its call, which refuses the commit that asked.
+fn refused() -> DataError {
+    DataError::BadArguments("`guard` refuses this call".into())
+}
+
 fn overrun() -> DataError {
     DataError::Overrun(
         "`rows` took 180.0 ms of its own (CPU) time, over the 100 ms budget for one turn".into(),
@@ -902,9 +921,9 @@ fn an_overrun_first_turn_leaves_the_action_standing_and_asks_again_at_250_ms() {
         .expect("the action stands");
     assert_eq!(r.slot("revision"), Some(&Value::Number(1.)));
     assert_eq!(rows(&r), Some(records(2)), "it keeps what it shows");
-    assert!(r.pending_res[0], "it reads as an ask in flight");
+    assert!(r.resources[0].pending, "it reads as an ask in flight");
     assert!(r.failed_resources().is_empty(), "no failure shows");
-    assert_eq!(r.failed_args[0], None);
+    assert_eq!(r.resources[0].failed_args, None);
     assert!(r
         .journal()
         .any(|l| l.contains("resource rows:") && l.contains("asked again in 250 ms (1 of 2)")));
@@ -916,7 +935,7 @@ fn an_overrun_first_turn_leaves_the_action_standing_and_asks_again_at_250_ms() {
     assert_eq!(r.data().queries, asked, "not before its time");
     r.advance(t0 + 250.).unwrap();
     assert_eq!(rows(&r), Some(records(3)), "asked again, and answered");
-    assert!(!r.pending_res[0]);
+    assert!(!r.resources[0].pending);
     assert_eq!(r.reask_due_ms(), None);
     assert_eq!(r.timer_due_ms(), None);
 }
@@ -937,10 +956,10 @@ fn a_third_overrun_fails_the_resource_as_today() {
     assert!(r
         .journal()
         .any(|l| l.contains("asked again in 1000 ms (2 of 2)")));
-    assert!(r.pending_res[0] && r.failed_resources().is_empty());
+    assert!(r.resources[0].pending && r.failed_resources().is_empty());
     r.advance(t0 + 1250.).unwrap();
-    assert!(!r.pending_res[0]);
-    assert_eq!(r.failed_args[0], Some(vec![Value::Number(1.)]));
+    assert!(!r.resources[0].pending);
+    assert_eq!(r.resources[0].failed_args, Some(vec![Value::Number(1.)]));
     assert!(r.failed_resources()[0].1.contains("over the 100 ms budget"));
     assert!(r.journal().any(|l| l.contains("resource rows failed:")));
     let asked = r.data().queries;
@@ -965,7 +984,7 @@ fn an_argument_change_during_the_wait_fires_no_stale_reask() {
     r.act("change", vec![Value::Number(2.)]).unwrap();
     assert_eq!(r.resource("rows").cloned(), Some(records(4)));
     assert_eq!(r.reask_due_ms(), None);
-    assert!(!r.pending_res[0]);
+    assert!(!r.resources[0].pending);
     let asked = r.data().queries;
     r.advance(t0 + 5_000.).unwrap();
     assert_eq!(r.data().queries, asked, "no stale re-ask");
@@ -991,7 +1010,7 @@ fn an_overrun_reply_asks_again_with_a_new_request() {
     };
     r.fulfill(first[0].ticket, reply()).unwrap();
     assert!(!r.holds(first[0].ticket), "the request is let go");
-    assert!(r.pending_res[0], "but the resource reads as pending");
+    assert!(r.resources[0].pending, "but the resource reads as pending");
     assert!(r.failed_resources().is_empty());
     assert!(
         r.take_requests().is_empty(),
@@ -1003,7 +1022,7 @@ fn an_overrun_reply_asks_again_with_a_new_request() {
     let again = r.take_requests();
     assert_eq!(again.len(), 1, "asked again");
     r.fulfill(again[0].ticket, reply()).unwrap();
-    assert!(!r.pending_res[0]);
+    assert!(!r.resources[0].pending);
     assert_eq!(r.reask_due_ms(), None);
 }
 
@@ -1025,7 +1044,7 @@ fn an_overrun_post_reply_fails_without_replaying_the_request() {
         }
         r.data().parse_error = Some(overrun());
         r.fulfill(ticket, reply()).unwrap();
-        assert!(!r.pending_res[0], "{round}");
+        assert!(!r.resources[0].pending, "{round}");
         assert!(!r.effects_in_flight());
         assert!(!r.failed_resources().is_empty());
         r.advance(r.now_ms() + 10_000.).unwrap();
@@ -1052,7 +1071,7 @@ fn a_post_s_reply_taken_in_later_turns_must_still_finish() {
         assert!(r.must_finish(), "{turn} runs on");
         r.fulfill(next[0].ticket, reply()).unwrap();
     }
-    assert!(!r.pending_res[0], "answered");
+    assert!(!r.resources[0].pending, "answered");
     assert!(!r.must_finish());
 }
 
@@ -1067,6 +1086,13 @@ fn reply() -> Outcome {
     })
 }
 
+/// `change` as tool invocation 7's.
+fn change_as_tool<D: DataSource>(r: &mut Runner<D>) {
+    let tool = crate::runner::provenance::Cause::call(false, 7);
+    let change = |r: &mut Runner<D>| r.act_named("change", vec![Value::Number(1.)]);
+    r.as_cause(tool, change).unwrap();
+}
+
 /// The re-ask keeps the original ask's origin and invocation, from a refused
 /// turn of the ask (the query) and from a refused reply alike.
 #[test]
@@ -1076,17 +1102,14 @@ fn a_reask_keeps_the_asks_origin_and_invocation() {
         Data::new(records(2)),
     );
     r.data().refuse = Some(overrun());
-    r.as_invocation(CallOrigin::Tool, 7, |r| {
-        r.act("change", vec![Value::Number(1.)])
-    })
-    .unwrap();
+    change_as_tool(&mut r);
     let t0 = r.now_ms();
     r.data().refuse = None;
     r.data().later = true;
     r.advance(t0 + 250.).unwrap();
     let asked = r.take_requests();
     assert_eq!(asked.len(), 1, "asked again");
-    assert_eq!(r.ticket_origin(asked[0].ticket), CallOrigin::Tool);
+    assert_eq!(r.ticket_cause(asked[0].ticket).origin(), CallOrigin::Tool);
     assert_eq!(r.ticket_id(asked[0].ticket), 7);
     // Its reply refused by a turn over its budget: asked again, the same.
     r.data().parse_error = Some(overrun());
@@ -1096,7 +1119,7 @@ fn a_reask_keeps_the_asks_origin_and_invocation() {
     r.advance(t1 + 1000.).unwrap();
     let again = r.take_requests();
     assert_eq!(again.len(), 1, "asked again after the reply's refusal");
-    assert_eq!(r.ticket_origin(again[0].ticket), CallOrigin::Tool);
+    assert_eq!(r.ticket_cause(again[0].ticket).origin(), CallOrigin::Tool);
     assert_eq!(r.ticket_id(again[0].ticket), 7);
 }
 
@@ -1113,17 +1136,17 @@ fn a_refused_reask_is_not_left_pending_forever() {
     let t0 = r.now_ms();
     r.data().refuse = None;
     r.data().value = records(3);
-    r.data().bad_guard = true;
+    r.data().guard_refuse = Some(refused());
     assert!(
         r.advance(t0 + 250.).is_err(),
         "the re-ask's commit is refused"
     );
-    assert!(r.pending_res[0], "still waiting, as an ask in flight");
+    assert!(r.resources[0].pending, "still waiting, as an ask in flight");
     assert!(r.timer_due_ms().is_some(), "and due again");
-    r.data().bad_guard = false;
+    r.data().guard_refuse = None;
     r.advance(t0 + 60_000.).unwrap();
     assert_eq!(r.resource("rows").cloned(), Some(records(3)));
-    assert!(!r.pending_res[0]);
+    assert!(!r.resources[0].pending);
 }
 
 /// Commits that don't ask the resource again (its arguments unchanged) burn
@@ -1140,7 +1163,7 @@ fn an_unrelated_commit_burns_no_try() {
     tick(&mut r);
     r.act("tick", vec![Value::Number(2.)]).unwrap();
     assert_eq!(r.data().queries, asked, "not asked in unrelated commits");
-    assert!(r.pending_res[0] && r.failed_resources().is_empty());
+    assert!(r.resources[0].pending && r.failed_resources().is_empty());
     assert_eq!(r.timer_due_ms(), Some(t0 + 250.));
     assert!(!r.journal().any(|l| l.contains("(2 of 2)")));
 }
@@ -1191,7 +1214,10 @@ fn reasks_fire_at_their_own_times_under_advance() {
     assert!(a.error.is_none());
     let at: Vec<f64> = a.receipts.iter().map(|t| t.at_ms).collect();
     assert_eq!(at, vec![t0 + 250., t0 + 1250.]);
-    assert!(!r.pending_res[0], "its streak spent within the advance");
+    assert!(
+        !r.resources[0].pending,
+        "its streak spent within the advance"
+    );
     assert!(r.failed_resources()[0].1.contains("over the 100 ms budget"));
 }
 
@@ -1210,11 +1236,11 @@ fn a_spent_streak_of_refused_reasks_hands_the_host_its_failure() {
     let t0 = r.now_ms();
     r.data().refuse = None;
     r.data().value = records(3);
-    r.data().bad_guard = true;
+    r.data().guard_refuse = Some(refused());
     assert!(r.advance(t0 + 250.).is_err());
     let receipts = r.advance(t0 + 5_000.).expect("the failing commit stands");
     assert_eq!(receipts.len(), 1);
-    assert!(!r.pending_res[0]);
+    assert!(!r.resources[0].pending);
     assert!(r.failed_resources()[0].1.contains("its commit was refused"));
     assert_eq!(r.timer_due_ms(), None);
 }
@@ -1236,7 +1262,7 @@ fn a_reask_comes_due_while_timers_wait() {
     let landed = r.land_then();
     assert!(landed.error.is_none());
     assert_eq!(r.resource("rows").cloned(), Some(records(3)));
-    assert!(!r.pending_res[0]);
+    assert!(!r.resources[0].pending);
 }
 
 /// A refresh that a turn over its budget refuses again replaces the standing
@@ -1248,10 +1274,7 @@ fn a_refresh_replaces_another_invocations_wait() {
         Data::new(records(2)),
     );
     r.data().refuse = Some(overrun());
-    r.as_invocation(CallOrigin::Tool, 7, |r| {
-        r.act("change", vec![Value::Number(1.)])
-    })
-    .unwrap();
+    change_as_tool(&mut r);
     let t0 = r.now_ms();
     r.advance(t0 + 100.).unwrap();
     r.act("refresh", vec![]).unwrap();
@@ -1261,7 +1284,7 @@ fn a_refresh_replaces_another_invocations_wait() {
     r.advance(t0 + 350.).unwrap();
     let asked = r.take_requests();
     assert_eq!(asked.len(), 1);
-    assert_eq!(r.ticket_origin(asked[0].ticket), CallOrigin::App);
+    assert_eq!(r.ticket_cause(asked[0].ticket).origin(), CallOrigin::App);
     assert_eq!(r.ticket_id(asked[0].ticket), 0);
 }
 
@@ -1324,14 +1347,11 @@ fn a_spent_streaks_failure_keeps_its_asks_provenance() {
         Data::new(records(2)),
     );
     r.data().refuse = Some(overrun());
-    r.as_invocation(CallOrigin::Tool, 7, |r| {
-        r.act("change", vec![Value::Number(1.)])
-    })
-    .unwrap();
+    change_as_tool(&mut r);
     let t0 = r.now_ms();
     r.data().refuse = None;
     r.data().value = records(3);
-    r.data().bad_guard = true;
+    r.data().guard_refuse = Some(refused());
     r.data().watch_later = true;
     assert!(r.advance(t0 + 250.).is_err());
     r.advance(t0 + 5_000.).unwrap();
@@ -1340,7 +1360,7 @@ fn a_spent_streaks_failure_keeps_its_asks_provenance() {
         .iter()
         .find(|q| q.target == "watch")
         .expect("watch asked");
-    assert_eq!(r.ticket_origin(watch.ticket), CallOrigin::Tool);
+    assert_eq!(r.ticket_cause(watch.ticket).origin(), CallOrigin::Tool);
     assert_eq!(r.ticket_id(watch.ticket), 7);
 }
 
@@ -1353,15 +1373,15 @@ fn a_refresh_asked_again_in_a_later_pass_still_replaces_the_wait() {
     data.read_store = true;
     let mut r = boot(plan(TypeKind::Number, None, true, true), data);
     r.data().refuse = Some(overrun());
-    r.as_invocation(CallOrigin::Tool, 7, |r| {
-        r.act("change", vec![Value::Number(1.)])
-    })
-    .unwrap();
+    change_as_tool(&mut r);
     let t0 = r.now_ms();
     r.advance(t0 + 100.).unwrap();
     r.data().guard_writes_once = true;
     let asked = r.data().queries;
-    r.commit_again(vec![0, 1], "a refresh of both").unwrap();
+    // The app's refresh: a commit with no cause would re-ask as the last ask.
+    let app = crate::runner::provenance::Cause::person();
+    r.as_cause(app, |r| r.commit_again(vec![0, 1], "a refresh of both"))
+        .unwrap();
     assert!(
         r.data().queries >= asked + 3,
         "rows asked again in a second pass"
@@ -1375,7 +1395,7 @@ fn a_refresh_asked_again_in_a_later_pass_still_replaces_the_wait() {
         .iter()
         .find(|q| q.target == "rows")
         .expect("rows asked");
-    assert_eq!(r.ticket_origin(rows.ticket), CallOrigin::App);
+    assert_eq!(r.ticket_cause(rows.ticket).origin(), CallOrigin::App);
 }
 
 /// Arguments that change by the re-ask's time start a new streak: their first
@@ -1397,7 +1417,7 @@ fn new_arguments_at_the_reasks_time_start_a_new_streak() {
         r.failed_resources().is_empty(),
         "not the spent streak's failure"
     );
-    assert!(r.pending_res[0]);
+    assert!(r.resources[0].pending);
     assert_eq!(r.timer_due_ms(), Some(t0 + 1500.));
 }
 
@@ -1429,10 +1449,7 @@ fn a_refresh_that_first_asked_later_still_replaces_the_wait() {
     data.read_store = true;
     let mut r = boot(plan(TypeKind::Number, None, true, true), data);
     r.data().refuse = Some(overrun());
-    r.as_invocation(CallOrigin::Tool, 7, |r| {
-        r.act("change", vec![Value::Number(1.)])
-    })
-    .unwrap();
+    change_as_tool(&mut r);
     let t0 = r.now_ms();
     r.advance(t0 + 100.).unwrap();
     r.data().guard_writes_once = true;

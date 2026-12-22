@@ -14,7 +14,7 @@
 // `exact.shortcuts.set` `{items}`, the items as the interface's
 // `ShortcutItem`, or `[]` to clear them.
 import Foundation
-#if os(iOS) && !os(tvOS)
+#if (os(iOS) || os(visionOS)) && !os(tvOS)
 import UIKit
 #elseif os(macOS)
 import AppKit
@@ -37,7 +37,7 @@ public enum ExactShortcuts {
             guard let body = note.object as? NSDictionary else { return }
             set(body["items"] as? [[String: Any]] ?? [])
         }
-        #if os(iOS) && !os(tvOS)
+        #if (os(iOS) || os(visionOS)) && !os(tvOS)
         // The system's copy of the app's list may be from an older build: set it again.
         set(items)
         #endif
@@ -46,7 +46,7 @@ public enum ExactShortcuts {
     static func set(_ list: [[String: Any]]) {
         let kept = list.filter { ($0["name"] as? String)?.isEmpty == false && ($0["url"] as? String)?.hasPrefix("/") == true }
         if let data = try? JSONSerialization.data(withJSONObject: kept) { UserDefaults.standard.set(data, forKey: key) }
-        #if os(iOS) && !os(tvOS)
+        #if (os(iOS) || os(visionOS)) && !os(tvOS)
         // iOS shows the manifest's first, then these, as many as fit (HIG: four in all).
         UIApplication.shared.shortcutItems = kept.map { item in
             let symbol = (item["apple"] as? [String: Any])?["symbol"] as? String
@@ -58,7 +58,7 @@ public enum ExactShortcuts {
         #endif
     }
 
-    #if os(iOS) && !os(tvOS)
+    #if (os(iOS) || os(visionOS)) && !os(tvOS)
     /// The location a quick action opens.
     public static func location(of item: UIApplicationShortcutItem) -> String? {
         (item.userInfo?["url"] as? String) ?? (item.type.hasPrefix("/") ? item.type : nil)
@@ -68,7 +68,7 @@ public enum ExactShortcuts {
     #if os(macOS)
     /// The Dock menu: the manifest's items, then the app's; nil with none.
     public static func dockMenu() -> NSMenu? {
-        let manifest = Bundle.main.object(forInfoDictionaryKey: "ExactShortcutItems") as? [[String: Any]] ?? []
+        let manifest = Bundle.main.infoDictionary?["ExactShortcutItems"] as? [[String: Any]] ?? []
         let all = manifest + items
         guard !all.isEmpty else { return nil }
         let menu = NSMenu()
@@ -87,23 +87,34 @@ public enum ExactShortcuts {
         @objc func open(_ sender: NSMenuItem) {
             guard let url = sender.representedObject as? String else { return }
             NSApp.activate(ignoringOtherApps: true)
-            ExactContentIndex.open(url)
+            ExactApp.shared.open(location: url)
         }
     }
     #endif
 }
 
 extension ExactApp {
-    /// The system's ways in that a package's code does not keep (LLP
-    /// 1133.023 D15 item 1): the tool door, the content index's mirror and
-    /// the icon's menu. Install at launch, before the app finishes launching.
-    /// `boot` boots a session with no view for a call that launched the app
-    /// with none.
-    public func installReach(boot: (() -> Void)? = nil) {
-        ExactTools.boot = boot
-        ExactTools.install()
+    /// The icon's menu and an entity's opening (LLP 1133.023 D15 item 1),
+    /// which a package's code does not keep. Install once at launch, before
+    /// the app finishes launching. The
+    /// content index and the tool door are their own products, which the
+    /// composition's launch hook installs.
+    public func installReach() {
         #if !os(tvOS)
         ExactShortcuts.install()
+        // A generated intent opens an entity at the location it already
+        // holds, which needs no index (`exact.contentIndex.open` `{url}`).
+        NotificationCenter.default.addObserver(forName: Notification.Name("exact.contentIndex.open"), object: nil, queue: .main) { note in
+            if let url = (note.object as? NSDictionary)?["url"] as? String { self.open(location: url) }
+        }
         #endif
+    }
+
+    /// Open a location in the app's session, as a quick action, a search
+    /// result or an entity does: a launch location before its boot, a
+    /// navigation after (LLP 1133.023 D1).
+    public func open(location url: String) {
+        guard let session = sessions.first(where: { $0.state != .destroyed }) else { return }
+        _ = session.openLocation(url)
     }
 }

@@ -12,6 +12,7 @@ package final class TextSelection {
     private var focusIndex = 0
     private var dragged = false
     private var shown: [NodeView]?
+    private var paragraphContainers: Set<UInt32> = []
     private var ordered: [NodeView]?
     private var indices: [UInt32: Int] = [:]
     private var painted: [UInt32: NSRange] = [:]
@@ -24,7 +25,8 @@ package final class TextSelection {
         var row: Int
         var paragraph: Int
         var offset: Int
-        var tuple: (String, Int, Int) { (key, paragraph, offset) }
+        var fixed: Bool? = nil
+        var tuple: (String, Int, Int, Bool?) { (key, paragraph, offset, fixed) }
         var order: (Int, Int, Int) { (row, paragraph, offset) }
     }
     private weak var list: NodeView?
@@ -44,14 +46,38 @@ package final class TextSelection {
         shown = nil; ordered = nil
         indices.removeAll(keepingCapacity: true)
         positions.removeAll(keepingCapacity: true)
+        if allListText {
+            if let list, presenter?.views[list.id] === list {
+                if let snapshot = presenter?.collections.snapshot(list.id) {
+                    if snapshot.count > 0 || !snapshot.fixed.isEmpty { return }
+                } else if let a = logicalAnchor, let b = logicalFocus,
+                          presenter?.onListIndex?(list.id, a.key) != nil,
+                          presenter?.onListIndex?(list.id, b.key) != nil { return }
+            }
+            list = nil; logicalAnchor = nil; logicalFocus = nil; allListText = false; anchor = nil; focus = nil
+            return
+        }
         if let list, var a = logicalAnchor, var b = logicalFocus {
-            if let ai = presenter?.onListIndex?(list.id, a.key), let bi = presenter?.onListIndex?(list.id, b.key) {
+            let count = presenter?.collections.snapshot(list.id)?.count ?? 0
+            let ai = a.fixed.map { $0 ? count : -1 } ?? presenter?.onListIndex?(list.id, a.key)
+            let bi = b.fixed.map { $0 ? count : -1 } ?? presenter?.onListIndex?(list.id, b.key)
+            if let ai, let bi {
                 a.row = ai; b.row = bi; logicalAnchor = a; logicalFocus = b
             } else {
                 self.list = nil; logicalAnchor = nil; logicalFocus = nil; allListText = false
                 anchor = nil; focus = nil
             }
         }
+    }
+
+    /// A view renewed for another list item (LLP 1078, RenewMac.swift): its
+    /// paragraphs are that item's. A selection in a list is the items' and
+    /// is placed again (`structureChanged`); one held by the view itself
+    /// ends with its item, as it would with the view.
+    func renewed(_ node: NodeView) {
+        positions.removeValue(forKey: node.id)
+        guard list == nil, anchor === node || focus === node else { return }
+        anchor = nil; focus = nil
     }
 
     init(_ presenter: Presenter) {
@@ -88,7 +114,7 @@ package final class TextSelection {
     /// `fill`, `ink` and `keepsFixedInk` as a raster request carries them
     /// (`RegionRasterRequest.selectionColor`): the three as `appearance` has
     /// them, the colours in `space`.
-    static func rasterColors(focused: Bool, in appearance: NSAppearance, space: NSColorSpace) -> [CGFloat]? {
+    package static func rasterColors(focused: Bool, in appearance: NSAppearance, space: NSColorSpace) -> [CGFloat]? {
         var colors: [NSColor] = []
         appearance.performAsCurrentDrawingAppearance {
             colors = [fill(focused: focused), ink(focused: focused)].compactMap { $0.usingColorSpace(space) }
@@ -114,10 +140,20 @@ package final class TextSelection {
     var shownParagraphs: [NodeView] {
         if let shown { return shown }
         var result: [NodeView] = []
-        for top in tops { texts(in: top) { result.append($0) } }
+        var seen: Set<UInt32> = []
+        paragraphContainers.removeAll(keepingCapacity: true)
+        for top in tops {
+            texts(in: top, containing: { self.paragraphContainers.insert($0.id) }) {
+                if seen.insert($0.id).inserted { result.append($0) }
+            }
+        }
         shown = result
         return result
     }
+
+    /// Moving a sampled box can change the viewport index only if the box
+    /// contains a paragraph. A pending document walk leaves its answer open.
+    func mayMoveParagraph(_ id: UInt32) -> Bool { shown == nil || paragraphContainers.contains(id) }
 
     /// The views the session's page is shown in: the root, then each subtree
     /// the host moved out of it into a container of its own (a split's
@@ -135,9 +171,19 @@ package final class TextSelection {
     var paragraphs: [NodeView] {
         if let ordered { return ordered.filter(selectable) }
         var result: [NodeView] = []
+        var seen: Set<UInt32> = []
         // Which text is hidden or inert is asked each time: `inert` changes
         // with a prop or a dialog, which leave this order as it is.
-        for top in tops { texts(in: top) { if $0.textSelectable || $0.inlineText.contains(where: \.selectsAll) { result.append($0) } } }
+        // Deduplicate by view id: a presented popover still attached under the
+        // page root is walked by both roots in `tops` (LLP 1156.007 §5.1).
+        for top in tops {
+            texts(in: top) {
+                if ($0.textSelectable || $0.inlineText.contains(where: \.selectsAll)),
+                   seen.insert($0.id).inserted {
+                    result.append($0)
+                }
+            }
+        }
         ordered = result
         indices = Dictionary(uniqueKeysWithValues: result.enumerated().map { ($0.element.id, $0.offset) })
         return result.filter(selectable)
@@ -146,13 +192,23 @@ package final class TextSelection {
     /// The paragraphs under `view` in order, selectable or not, as the
     /// runner's text projection walks a row: a hidden view and a region's
     /// own are left out, and an inline run is its paragraph's.
-    private func texts(in view: NSView, _ found: (NodeView) -> Void) {
-        if view.isHidden { return }
-        if let node = view as? NodeView {
-            if presenter?.session?.regions.owns(node) == true { return }
-            if node.isParagraph { found(node); return }
+    @discardableResult
+    private func texts(in view: NSView, withinList: Bool = false, containing: ((NodeView) -> Void)? = nil,
+                       _ found: (NodeView) -> Void) -> Bool {
+        guard !view.isHidden else { return false }
+        let node = view as? NodeView
+        if let node {
+            if node.held { return false }
+            if withinList && presenter?.collections.owns(node.id) == true { return false }
+            if presenter?.session?.regions.owns(node) == true { return false }
+            if node.isParagraph { found(node); containing?(node); return true }
         }
-        for child in view.subviews { texts(in: child, found) }
+        var hasText = false
+        for child in view.subviews {
+            if texts(in: child, withinList: withinList, containing: containing, found) { hasText = true }
+        }
+        if hasText, let node { containing?(node) }
+        return hasText
     }
 
     private func invalidate() {
@@ -229,9 +285,17 @@ package final class TextSelection {
     func keyboardMenuPoint(in window: NSWindow) -> (NodeView, NSPoint)? {
         guard let presenter else { return nil }
         for node in paragraphs where node.window === window {
-            guard let range = range(node), range.length > 0, let rects = rectangles(node, range: range, inWindow: true) else { continue }
+            guard let range = range(node), range.length > 0, let pieces = lineRectangles(node, range: range, inWindow: true) else { continue }
             let rtl = node.userInterfaceLayoutDirection == .rightToLeft
-            for rect in rects {
+            // A line of both directions holds several rectangles, left to
+            // right; the line's selection is all of them.
+            var lines: [(line: Int, rect: CGRect)] = []
+            for piece in pieces {
+                if let i = lines.firstIndex(where: { $0.line == piece.line }) {
+                    lines[i].rect = lines[i].rect.union(piece.rect)
+                } else { lines.append(piece) }
+            }
+            for (_, rect) in lines {
                 let shown = presenter.visiblePart(of: rect, in: node)
                 guard !shown.isEmpty else { continue }
                 // The right edge itself is outside the line (`NSPointInRect`).
@@ -244,6 +308,12 @@ package final class TextSelection {
     /// The selected lines of `range` in `node`, as drawn: in the page's
     /// client space (the clip's, from its scroll origin), or in the window.
     private func rectangles(_ node: NodeView, range: NSRange?, inWindow: Bool = false) -> [CGRect]? {
+        lineRectangles(node, range: range, inWindow: inWindow)?.map(\.rect)
+    }
+
+    /// `rectangles`, each with its line: lines in different columns can
+    /// share a band. A reader paragraph has no columns, so its band is its line.
+    private func lineRectangles(_ node: NodeView, range: NSRange?, inWindow: Bool = false) -> [(line: Int, rect: CGRect)]? {
         guard let range, let presenter else { return [] }
         let clip = presenter.viewport.contentView
         let drawn = { (rect: CGRect) in
@@ -252,20 +322,24 @@ package final class TextSelection {
         if let reader = node.readerParagraph {
             guard let rects = reader.selectionRects(range) else { return nil }
             let origin = node.contentBox().origin
-            return rects.map { drawn($0.offsetBy(dx: origin.x, dy: origin.y)) }
+            var line = -1, band: (CGFloat, CGFloat)?
+            return rects.map { rect in
+                if band.map({ $0 != (rect.minY, rect.maxY) }) ?? true { line += 1; band = (rect.minY, rect.maxY) }
+                return (line, drawn(rect.offsetBy(dx: origin.x, dy: origin.y)))
+            }
         }
         guard let paragraph = node.paragraphLayout() else { return [] }
         let selected = paragraph.selectedLines(range, align: node.paragraphSpec().align, in: node.paragraphBox(), dirty: .infinite)
-        let local: [CGRect]
+        let local: [(line: Int, rect: CGRect)]
         if let fragments = node.columnRecord?.fragments, !fragments.isEmpty {
             local = fragments.flatMap { fragment in
                 selected.filter { fragment.lines.contains($0.line) }.compactMap { line in
                     let rect = line.rect.offsetBy(dx: fragment.dx, dy: fragment.dy).intersection(fragment.rect)
-                    return rect.isEmpty ? nil : rect
+                    return rect.isEmpty ? nil : (line.line, rect)
                 }
             }
-        } else { local = selected.map(\.rect) }
-        return local.map(drawn)
+        } else { local = selected }
+        return local.map { ($0.line, drawn($0.rect)) }
     }
 
     func set(_ node: NodeView, _ selection: FieldSelection) {
@@ -298,9 +372,26 @@ package final class TextSelection {
         invalidate()
     }
 
+    /// The document is replaced: drop cached walks, selection ranges, and gesture state without firing events.
+    func reset() {
+        shown = nil; ordered = nil
+        paragraphContainers.removeAll()
+        indices.removeAll()
+        positions.removeAll()
+        painted.removeAll()
+        reported.removeAll()
+        requested = nil
+        leaving = nil; gesture += 1; motion = 0; pendingBegin = false; deferredDrag = nil; deferredEnd = nil
+        anchor = nil; focus = nil; anchorIndex = 0; focusIndex = 0; dragged = false
+        list = nil; logicalAnchor = nil; logicalFocus = nil; allListText = false
+        pressed = nil; clickOrigin = nil; holding = false
+        forgetMenuText()
+        menuText = nil
+    }
+
     /// Where the focus goes decides whether the selection survives it. As on
     /// the web, a press on a `button` (or its label) leaves the selection and
-    /// its highlight as they are, so its action reads it (#132); a link is
+    /// its highlight as they are, so its action reads it; a link is
     /// text and clears it. AppKit moves the focus before the button hears
     /// `mouseDown`, so the node that takes it decides. When no node takes it,
     /// the next turn decides: the window or the page keeping it (the pressed
@@ -360,9 +451,13 @@ package final class TextSelection {
     private func atomic(_ node: NodeView) -> Bool { node.selectAllElement != nil || node.inlineText.contains(where: \.selectsAll) }
     /// The paragraph the last press landed in: its release follows a link there.
     private weak var pressed: NodeView?
+    private var clickOrigin: NSPoint?
+    /// The press in `window` ends: its release follows no link.
+    func endPress(in window: NSWindow?) { if pressed?.window === window { pressed = nil } }
     func begin(_ node: NodeView, event: NSEvent) {
         requested = nil
         pressed = node
+        clickOrigin = event.clickCount == 1 ? event.locationInWindow : nil
         guard selectable(node) else { clear(); return }
         let clicks = event.clickCount
         // A Shift-click extends what is selected, as in an `NSTextView`
@@ -511,6 +606,10 @@ package final class TextSelection {
     }
 
     func drag(_ event: NSEvent) {
+        if let clickOrigin {
+            if event.withinDragSlop(of: clickOrigin) { return }
+            self.clickOrigin = nil
+        }
         if pendingBegin { deferredDrag = event; return }
         guard anchor != nil || list != nil else { return }
         if let anchor {
@@ -619,6 +718,7 @@ package final class TextSelection {
     /// it shrinks it from the nearer end); after a double click it still
     /// grows by word, and a Shift double click makes it do so.
     private func shiftClick(_ node: NodeView, clicks: Int, point: NSPoint, index: Int) {
+        if allListText { selectAll(in: list?.window) }
         let ends = list != nil ? (logicalAnchor?.order, logicalFocus?.order)
             : (anchor.flatMap { place($0, anchorIndex) }, focus.flatMap { place($0, focusIndex) })
         guard let at = place(node, index), let a = ends.0, let f = ends.1 else { begin(node, clicks: clicks, point: point, index: index); return }
@@ -667,7 +767,29 @@ package final class TextSelection {
     /// when the command is one of these, whether or not anything could move.
     func modify(_ command: Selector) -> Bool {
         guard let move = Self.moves[NSStringFromSelector(command)] else { return false }
-        guard let from = focus, anchor != nil, from.window != nil, from.readerParagraph == nil, place(from, focusIndex) != nil else { return true }
+        // A document edge is the data's logical edge, not the first or last
+        // row mounted; after Select All the focus starts at the logical end.
+        var edge = false, toStart = false
+        if case .documentEdge(let step) = move { edge = true; toStart = step < 0 }
+        if allListText || edge, let list, let scroll = list.scroll {
+            // Mount the data's edge before choosing the edge paragraph. A
+            // textless trail can fill the port and retire every data row.
+            // Fixed paragraphs stay mounted on either side of this window.
+            let clip = scroll.contentView
+            let maximum = max(0, (clip.documentView?.frame.height ?? 0) - clip.bounds.height)
+            let snapshot = presenter?.collections.snapshot(list.id)
+            let dataEnd = snapshot.map { $0.extent - ($0.fixed.last?.size ?? 0) }
+            let offset = toStart ? 0 : dataEnd.map { min(maximum, max(0, list.contentBox().minY + CGFloat($0) - clip.bounds.height)) } ?? maximum
+            clip.scroll(to: CGPoint(x: clip.bounds.minX, y: offset))
+            scroll.reflectScrolledClipView(clip)
+            presenter?.collections.changed(list.id, user: true)
+            presenter?.settlePump(); presenter?.collections.settle()
+            if allListText {
+                focus = toStart ? paragraphs.first { logicalList($0) === list } : paragraphs.last { logicalList($0) === list }
+                focusIndex = toStart ? 0 : focus.map(length) ?? 0
+            }
+        }
+        guard let from = focus, anchor != nil || logicalAnchor != nil, from.window != nil, from.readerParagraph == nil, place(from, focusIndex) != nil else { return true }
         let (node, index) = target(move, from: from, focusIndex)
         gesture += 1; pendingBegin = false; deferredDrag = nil; deferredEnd = nil
         unit = .character; anchorAtomic = false; allListText = false; dragged = true
@@ -685,7 +807,7 @@ package final class TextSelection {
     private func target(_ move: Move, from node: NodeView, _ index: Int) -> (NodeView, Int) {
         let text = node.paragraphSpec().runs.map(\.text).joined() as NSString, count = text.length
         let index = min(max(0, index), count)
-        let reach = paragraphs.filter { $0.readerParagraph == nil && (list == nil || $0.isDescendant(of: list!)) }
+        let reach = paragraphs.filter { $0.readerParagraph == nil && (list == nil || logicalList($0) === list) }
         let here = reach.firstIndex { $0 === node }
         func beside(_ step: Int) -> NodeView? { here.flatMap { reach.indices.contains($0 + step) ? reach[$0 + step] : nil } }
         /// Past this paragraph's end: the near end of the one beside it.
@@ -742,24 +864,57 @@ package final class TextSelection {
             }
             return
         }
-        guard !dragged, pressed === node, let url = link(node, at: node.local(event.locationInWindow)) else { return }
-        if node.pressReaderAtom(url) { return } // an inline atom's press (LLP 1045.000 D7)
-        // A route of this app navigates in it; the containing app owns the
-        // rest (local Markdown, anchors, browser URLs); no arbitrary URL
-        // scheme is launched by the presenter.
-        presenter?.session?.follow(url)
+        guard !dragged, pressed === node, let link = node.inlineLinkTarget(at: node.local(event.locationInWindow)) else { return }
+        if node.pressReaderAtom(link.href) { return } // an inline atom's press (LLP 1045.000 D7)
+        // An inert or disabled link is left alone, as the keyboard leaves it (`canActivateInline`).
+        guard link.enabled else { return }
+        // A route of this app navigates in it, or in the window the link's
+        // `target` names (LLP 1030.004 D1); the containing app owns the rest
+        // (local Markdown, anchors, browser URLs); no arbitrary URL scheme is
+        // launched by the presenter.
+        presenter?.session?.follow(link.href, target: link.target)
     }
 
-    func selectAll() {
+    private func logicalList(_ node: NodeView) -> NodeView? {
+        var ancestor: NSView? = node
+        while let view = ancestor {
+            if let list = view as? NodeView, presenter?.collections.owns(list.id) == true { return list }
+            ancestor = view.superview
+        }
+        return position(node, offset: 0)?.0
+    }
+
+    func selectAll(in window: NSWindow? = nil) {
         requested = nil
         gesture += 1; pendingBegin = false; deferredDrag = nil; deferredEnd = nil
-        let nodes = paragraphs
-        if let first = nodes.first(where: { position($0, offset: 0) != nil }),
-           let (owner, start) = position(first, offset: 0),
-           let last = nodes.last(where: { $0.isDescendant(of: owner) }),
-           let (_, end) = position(last, offset: length(last)) {
-            list = owner; logicalAnchor = start; logicalFocus = end; allListText = true
-            anchor = first; focus = last; dragged = true
+        let nodes = paragraphs.filter { window == nil || $0.window === window }
+        var owners: [UInt32: NodeView] = [:]
+        for node in nodes {
+            if let owner = logicalList(node) { owners[owner.id] = owner }
+        }
+        // Other windows can retain a responder after this one takes the keyboard.
+        let responder = (window?.firstResponder ?? presenter?.focusResponder) as? NodeView
+        let context = [responder, pressed].compactMap { $0 }.first { candidate in nodes.contains { $0 === candidate } }
+        // The logical list survives retired rows. A press outside a list
+        // keeps page selection; only an unplaced reader takes the sole list.
+        let owner = list.flatMap { owners[$0.id] }
+            ?? context.flatMap { logicalList($0) }
+            ?? (context == nil && owners.count == 1 ? owners.values.first : nil)
+        if let owner, let first = nodes.first(where: { logicalList($0) === owner }),
+           let last = nodes.last(where: { logicalList($0) === owner }) {
+            list = owner; allListText = true
+            anchor = first; focus = last; anchorIndex = 0; focusIndex = length(last); dragged = true
+            // Empty fixed-region boundaries retain the logical ends even
+            // when the first or last data row has retired.
+            if let snapshot = presenter?.collections.snapshot(owner.id) {
+                logicalAnchor = Position(key: "", row: -1, paragraph: 0, offset: 0, fixed: false)
+                logicalFocus = Position(key: "", row: snapshot.count, paragraph: Int(UInt32.max), offset: 0, fixed: true)
+            } else {
+                logicalAnchor = position(first, offset: anchorIndex)?.1
+                logicalFocus = position(last, offset: focusIndex)?.1
+            }
+            unit = .character; anchorAtomic = false
+            anchorSpan = (Spot(first, 0), Spot(first, 0))
             invalidate()
             return
         }
@@ -811,9 +966,9 @@ package final class TextSelection {
 
     private func spanned(_ node: NodeView) -> NSRange? {
         if let list {
-            guard let (owner, p) = position(node, offset: 0), owner === list else { return nil }
             let count = length(node)
-            if allListText { return NSRange(location: 0, length: count) }
+            if allListText { return logicalList(node) === list ? NSRange(location: 0, length: count) : nil }
+            guard let (owner, p) = position(node, offset: 0), owner === list else { return nil }
             guard let a = logicalAnchor, let b = logicalFocus else { return nil }
             let (start, end) = a.order <= b.order ? (a, b) : (b, a)
             guard (p.row, p.paragraph) >= (start.row, start.paragraph), (p.row, p.paragraph) <= (end.row, end.paragraph) else { return nil }
@@ -824,7 +979,8 @@ package final class TextSelection {
         }
         guard anchor != nil && focus != nil else { return nil }
         if ordered == nil { _ = paragraphs }
-        guard let anchor, let focus, let a = indices[anchor.id], let b = indices[focus.id],
+        // Other windows' presented surfaces can fall between these endpoints.
+        guard let anchor, let focus, node.window === anchor.window, let a = indices[anchor.id], let b = indices[focus.id],
               let n = indices[node.id], n >= min(a, b), n <= max(a, b) else { return nil }
         let forward = a < b || (a == b && anchorIndex <= focusIndex)
         let start = forward ? a : b, end = forward ? b : a
@@ -841,7 +997,22 @@ package final class TextSelection {
         var ancestor: NSView? = node
         var wrapper: NodeView?
         while let view = ancestor {
-            if let n = view as? NodeView, n.props["listItemKey"] != nil { wrapper = n; break }
+            if let n = view as? NodeView {
+                if n.props["listItemKey"] != nil { wrapper = n; break }
+                if let snapshot = presenter?.collections.snapshot(n.id) {
+                    for (side, fixed) in snapshot.fixed.enumerated() {
+                        var paragraphs: [NodeView] = []
+                        for id in fixed.roots {
+                            if let root = presenter?.views[id] { texts(in: root, withinList: true) { paragraphs.append($0) } }
+                        }
+                        if let ordinal = paragraphs.firstIndex(where: { $0 === node }) {
+                            return (n, Position(key: "", row: side == 0 ? -1 : snapshot.count,
+                                paragraph: ordinal, offset: node.sourceOffset(offset), fixed: side == 1))
+                        }
+                    }
+                    return nil
+                }
+            }
             ancestor = view.superview
         }
         guard let wrapper, let key = wrapper.props["listItemKey"], let index = Int(wrapper.props["accessibilityPosInSet"] ?? "") else { return nil }
@@ -850,7 +1021,7 @@ package final class TextSelection {
             if let owner = view as? NodeView, owner.kind == "list" {
                 if positions[node.id] == nil {
                     var ordinal = 0
-                    texts(in: wrapper) {
+                    texts(in: wrapper, withinList: true) {
                         positions[$0.id] = Position(key: key, row: index - 1, paragraph: ordinal, offset: 0)
                         ordinal += 1
                     }
@@ -922,30 +1093,33 @@ package final class TextSelection {
         return min(max(at, range.location), range.location + range.length - 1)
     }
 
-    private func link(_ node: NodeView, at point: NSPoint) -> String? { node.inlineLink(at: point) }
-
     /// Over the paragraph's own paint: the selection's fill, which covers
     /// the ink and any inline background inside it, then the selected glyphs
     /// in the selection's colour, or in their own where they keep it (`ink`),
     /// clipped to the fill.
-    func draw(_ node: NodeView, paragraph: Paragraph, spec: Spec, in ctx: CGContext, dirty: NSRect) {
+    func draw(_ node: NodeView, paragraph: Paragraph, spec: Spec, in ctx: CGContext, dirty: NSRect, lineRange: Range<Int>? = nil) {
         guard let selection = range(node), selection.length > 0 else { return }
         let box = node.paragraphBox(), focused = PageFacts.hasFocus(node.window)
-        let lines = paragraph.selectedLines(selection, align: spec.align, in: box, dirty: dirty)
+        let lines = paragraph.selectedLines(selection, align: spec.align, in: box, dirty: dirty).filter { lineRange?.contains($0.line) != false }
         guard !lines.isEmpty else { return }
         let ink = Self.ink(focused: focused).cgColor, keepsFixed = Self.keepsFixedInk(dark: node.drawsDark)
         var paint = spec, changed = false
         for i in paint.runs.indices where !(keepsFixed && paint.runs[i].fixedInk) {
             let run = paint.runs[i]
-            guard run.underlined || !run.decoration.isEmpty || run.underlineColor != nil || run.strikeColor != nil else { continue }
+            guard run.underlined || !run.decoration.isEmpty || !run.decorationSpec.isDefault else { continue }
             func opaque(_ color: [Double]?) -> [Double]? {
                 guard var color, color.count == 4, color[3] > 0, color[3] < 255 else { return color }
                 color[3] = 255; changed = true
                 return color
             }
             paint.runs[i].color = opaque(run.color ?? spec.color)
-            paint.runs[i].underlineColor = opaque(run.underlineColor)
-            paint.runs[i].strikeColor = opaque(run.strikeColor)
+            paint.runs[i].decorationSpec.own.color = opaque(run.decorationSpec.own.color)
+            if paint.runs[i].decorationSpec.underline != nil {
+                paint.runs[i].decorationSpec.underline?.color = opaque(run.decorationSpec.underline?.color)
+            }
+            if paint.runs[i].decorationSpec.strike != nil {
+                paint.runs[i].decorationSpec.strike?.color = opaque(run.decorationSpec.strike?.color)
+            }
         }
         let indices = Set(lines.map(\.line))
         var repainted: [Int: CTLine] = [:]
@@ -977,7 +1151,7 @@ package final class TextSelection {
                 var line = rebuilt[offset]
                 let range = NSRange(location: ranges[offset].location, length: ranges[offset].length)
                 let fragment = paragraph.fragments.isEmpty ? nil : paragraph.fragments[index]
-                let width = fragment.map { Double($0.available) } ?? Double(box.width)
+                let width = fragment.map { Double($0.available) } ?? Double(box.width - paragraph.insets.at(range.location).width)
                 let flowClamped = fragment.map { $0.end < (paragraph.shape?.preparedFlow().utf8Count ?? source.string.utf8.count) && paint.lineClamp > 0 } ?? false
                 if index == paragraph.lines.count - 1, paragraph.clampedRange != nil || flowClamped {
                     line = TextEngine.clampedLine(source, range: range, width: width) ?? line

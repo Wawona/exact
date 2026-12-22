@@ -1,10 +1,21 @@
 import { test } from 'bun:test';
 import assert from 'node:assert/strict';
+import { cdpBrowser, chromium } from '../../../scripts/agent-launch.mjs';
+import { need } from '../../../scripts/coverage.mjs';
 import { fixture } from './surface.mjs';
 
-test('a connected registered publisher is duplicate even before the GPU gives it an id', async () => {
+test('a connected registered publisher keeps the name even before the GPU gives it an id', async () => {
   const f = await fixture({ duplicateDuringLoad: true });
-  assert.equal(f.diagnostics.filter(line => line.includes('duplicate live publisher')).length, 1);
+  assert.deepEqual(f.records, ['world\0{"value":1}']);
+  assert.deepEqual(f.diagnostics, []);
+});
+
+test('the clock uses the earliest tick across worlds', async () => {
+  const f = await fixture();
+  f.create(1); f.create(2, 'other');
+  f.gpu.gpu_agent = id => JSON.stringify({ quiescent: false, settleAt: id * 100, nextTickAt: id === 1 ? 25 : 12.5 });
+  assert.equal(f.exact.gpu.clock(false).nextTickAt, 12.5);
+  assert.equal(f.exact.gpu.clock(true).settleAt, 200);
 });
 
 test('player restore flushes its public record before reporting success', async () => {
@@ -28,6 +39,25 @@ test('a retired surface ticket is checked again before capture', async () => {
   let carries=0;f.gpu.gpu_carry=()=>{carries++;return new Uint8Array([1]);};
   await assert.rejects(f.exact.gpu.surfaceWork('world','capture',null,()=>false),error=>error.kind===4);
   assert.equal(carries,0);
+});
+
+test('surface work refuses pending presentation before capture or restore', async () => {
+  let clock = 0, pending = true, carries = 0, restores = 0;
+  const f = await fixture({performance:{now:()=>clock, getEntriesByName:()=>[]}});
+  f.create(1);
+  f.gpu.gpu_dirty = () => pending;
+  f.gpu.gpu_render = () => { clock += 3000; return 0; };
+  f.gpu.gpu_carry = () => { carries++; return new Uint8Array([1]); };
+  f.gpu.gpu_restore = () => { restores++; return true; };
+  for (const mode of ['capture', 'restore']) {
+    await assert.rejects(f.exact.gpu.surfaceWork('world', mode, new Uint8Array([7]), () => true),
+      error => error.kind === 3 && /not settled.*GPU presentation world/.test(error.message));
+  }
+  assert.deepEqual([carries, restores], [0, 0]);
+  pending = false;
+  assert.deepEqual(await f.exact.gpu.surfaceWork('world', 'capture', null, () => true), new Uint8Array([1]));
+  await f.exact.gpu.surfaceWork('world', 'restore', new Uint8Array([7]), () => true);
+  assert.deepEqual([carries, restores], [1, 1]);
 });
 
 test('surface replacement while host work settles retires the request before its effect', async () => {
@@ -84,13 +114,12 @@ for (const stale of ['detached', 'unregistered']) test(`a ${stale} publisher yie
   assert.equal(f.records.at(-1), 'glass\0{"value":2}');
 });
 
-test('first live canvas alone publishes and clears, with one named duplicate diagnostic', async () => {
+test('first live canvas alone publishes and clears; a second canvas of the surface is no fault', async () => {
   const f = await fixture();
   f.create(1); f.create(2);
   f.exact.gpu.surface(2, 'world', []);
   assert.deepEqual(f.records, ['world\0{"value":1}']);
-  assert.equal(f.diagnostics.length, 1);
-  assert.match(f.diagnostics[0], /world.*duplicate/);
+  assert.deepEqual(f.diagnostics, []);
   f.destroy(2);
   assert.equal(f.records.length, 1);
   f.create(3); f.destroy(1);
@@ -127,6 +156,79 @@ test('failed initial load can bootstrap a swap with pending surfaces', async () 
   const f = await fixture({loadFail:true}); f.create(1);
   await f.exact.gpu.swap(1);
   assert.ok(f.exact.gpu.agent(1, {op:'state'}));
+});
+test('a successful swap after failure can apply fallback to its replacement canvas', async () => {
+  const f = await fixture({loadFail:true, createFail:true});
+  const old = f.create(1).canvas;
+  assert.deepEqual([old.width, old.height], [1, 1]);
+  await assert.rejects(f.exact.gpu.swap(1), /create/);
+  assert.ok(old.isConnected);
+  let replacement;
+  f.nextGpu.gpu_create = (_name, canvas) => { replacement = canvas; return 1; };
+  let renders = 0;
+  f.nextGpu.gpu_render = () => ++renders === 1 ? 1 : 0;
+  await f.exact.gpu.swap(2);
+  assert.ok(!old.isConnected);
+  assert.deepEqual([replacement.width, replacement.height], [30, 30]);
+  assert.equal(renders, 1);
+  f.frame();
+  assert.equal(renders, 2, 'the replacement receives the frame its staged render requested');
+  f.nextGpu.gpu_recover = async () => '{"status":"no device","code":"no-adapter","error":"no adapter"}';
+  f.exact.gpu.deviceLost();
+  assert.deepEqual(await f.exact.gpu.settled(), []);
+  assert.equal(f.exact.gpu.recovery.status, 'no device');
+  assert.deepEqual([replacement.width, replacement.height], [1, 1]);
+  const writes = f.sizeWrites.length;
+  f.nextGpu.gpu_dirty = () => true;
+  f.nextGpu.gpu_render = () => { throw new Error('terminal surface rendered'); };
+  f.frame();
+  assert.deepEqual(await f.exact.gpu.settled(), []);
+  assert.equal(f.sizeWrites.length, writes);
+});
+test('a successful swap clears the failed load it replaced', async () => {
+  const f = await fixture({loadFail:true}); f.create(1);
+  assert.equal(f.exact.gpu.recovery.status, 'no device');
+  await f.exact.gpu.swap(1);
+  assert.equal(f.exact.gpu.recovery, undefined);
+});
+test('a swap whose staged render finds the device gone recovers it once committed', async () => {
+  const f = await fixture(); f.create(1);
+  let recovers = 0;
+  f.nextGpu.gpu_render = () => 3;
+  f.nextGpu.gpu_recover = async () => { recovers++; f.nextGpu.gpu_render = () => 0; return '{"status":"healthy"}'; };
+  await f.exact.gpu.swap(1);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(recovers, 1, 'recovery needs no later frame or agent settle to start it');
+  assert.equal(f.exact.gpu.recovery.status, 'healthy');
+});
+test('a terminal surface still delivers its world\'s publications, messages and input', async () => {
+  let respond;
+  const f = await fixture({input:true, delivery:{fetch:() => new Promise(resolve => { respond = resolve; })}});
+  const said = [];
+  f.exact.message = (_host, text) => said.push(text);
+  let requests = ['map.bin'];
+  f.gpu.gpu_assets = () => { const out = JSON.stringify({requests, retired:[]}); requests = []; return out; };
+  f.gpu.gpu_asset_failed = () => true;
+  f.gpu.gpu_asset = () => true;
+  const canvas = f.create(1);
+  assert.ok(respond, 'the asset is in flight');
+  f.gpu.gpu_recover = async () => '{"status":"failed","code":"no-adapter","error":"no adapter"}';
+  f.exact.gpu.deviceLost();
+  for (let i = 0; i < 4; i++) await Promise.resolve();
+  assert.equal(f.exact.gpu.recovery.status, 'no device');
+  assert.equal(f.exact.gpu.agent(1, {op:'state'}), null, 'the agent is refused');
+  f.publish(1, {late:true});
+  f.gpu.gpu_messages = () => '["score 3"]';
+  respond(new Response(new Uint8Array([1])));
+  await f.exact.gpu.settled();
+  assert.equal(f.records.at(-1), 'world\0{"late":true}');
+  assert.deepEqual(said, ['score 3']);
+  f.gpu.gpu_messages = () => undefined;
+  canvas.listeners.keydown({target:canvas, code:'KeyW', key:'w', timeStamp:0, preventDefault() {}});
+  f.document.activeElement = null;
+  canvas.listeners.focusout({target:canvas, relatedTarget:null, timeStamp:0});
+  await Promise.resolve();
+  assert.deepEqual(f.events.map(e => [e.t, e.down]), [['key', true], ['blur', undefined]]);
 });
 test('forwarded keyups survive focus changes; editable focus blurs; shortcuts stay local', async () => {
   const f = await fixture({input:true}), el = f.create(1), button = new f.Element('button'), input = new f.Element('input');
@@ -266,13 +368,13 @@ test('a direct world operation also receives the refusal that created its canvas
 });
 
 
-test('device loss replaces contexts without creating, restoring or unloading surfaces', async () => {
+test('device loss reconfigures existing canvases without creating, restoring, cloning or unloading surfaces', async () => {
   const f = await fixture({input:true});
-  const el = f.create(1); f.create(2, 'second');
+  const el = f.create(1), el2 = f.create(2, 'second');
   el.listeners.keydown({target:el, code:'KeyW', key:'w', timeStamp:1});
-  const ids = [];
+  const ids = [], passedCanvases = [];
   f.gpu.gpu_recover = async (surfaces, canvases) => {
-    ids.push(...surfaces); assert.equal(canvases.length, 2);
+    ids.push(...surfaces); passedCanvases.push(...canvases);
     return JSON.stringify({status:'recovered', instances:[...surfaces]});
   };
   f.gpu.gpu_create = () => { throw new Error('recovery recreated the surface'); };
@@ -281,7 +383,8 @@ test('device loss replaces contexts without creating, restoring or unloading sur
   await new Promise(resolve => setTimeout(resolve, 0));
   await f.exact.gpu.settled();
   assert.deepEqual(ids, [1,2]);
-  assert.equal(f.order.filter(x => x === 'replace').length, 2);
+  assert.deepEqual(passedCanvases, [el.canvas, el2.canvas]);
+  assert.equal(f.order.filter(x => x === 'replace' || x === 'clone').length, 0);
   assert.ok(!f.order.some(x => x.includes('destroy') || x.includes('unload')));
   assert.equal(f.exact.gpu.recovery.status, 'recovered');
   assert.equal(f.exact.gpu.agent(1, {op:'state'}).world.tick, 0);
@@ -290,7 +393,7 @@ test('device loss replaces contexts without creating, restoring or unloading sur
 });
 
 
-test('failed recovery removes clones and backs off instead of retrying each frame', async () => {
+test('failed recovery backs off instead of retrying each frame and never clones canvases', async () => {
   // The glue's timers with a delay are held until the test runs them, so the backoff cannot expire early on a slow machine
   const held=[], f=await fixture({setTimeout:(fn,ms)=>ms>0?held.push([fn,ms]):setTimeout(fn,ms)}); f.create(1);
   let attempts=0;
@@ -299,7 +402,7 @@ test('failed recovery removes clones and backs off instead of retrying each fram
   f.exact.gpu.deviceLost();
   await new Promise(r=>setTimeout(r,0));
   assert.equal(attempts,1);
-  assert.equal(f.order.filter(x=>x==='remove clone').length,1);
+  assert.equal(f.order.filter(x=>x==='clone'||x==='remove clone').length,0);
   for(let i=0;i<10;i++) { f.frame(); f.exact.gpu.deviceLost(); }
   await new Promise(r=>setTimeout(r,0));
   assert.equal(attempts,1,'retry is held until the backoff expires');
@@ -311,11 +414,12 @@ test('failed recovery removes clones and backs off instead of retrying each fram
 });
 
 test('a missing adapter leaves a settled fallback through dirty frames and agent settle', async () => {
-  const f=await fixture();
+  const f=await fixture({input:true,metricsName:'world', snapshot:()=>'{"fps":60}'});
   // This recovery test has no runner record consumer; keep creation local to
   // the GPU harness instead of entering glue.js's extracted batch fixture.
   f.gpu.gpu_published=()=>undefined;
   const host=f.create(1), canvas=host.canvas;
+  assert.equal(f.exact.gpu.wantsInput(1),true);
   host.style.background='#123456';
   let attempts=0, renders=0, dirty=true;
   f.gpu.gpu_dirty=()=>dirty;
@@ -328,6 +432,15 @@ test('a missing adapter leaves a settled fallback through dirty frames and agent
   assert.equal(renders,1);
   assert.equal(attempts,1);
   assert.equal(f.exact.gpu.recovery.status,'no device');
+  assert.equal(f.exact.gpu.agent(1,{op:'state'}),null);
+  const reply=f.exact.gpu.handle({id:1,op:'state',world:true},null,x=>x);
+  assert.equal(reply.refused?.subsystem,'gpu');
+  assert.match(reply.error,/no adapter/);
+  assert.equal(f.exact.gpu.wantsInput(1),false);
+  await assert.rejects(f.exact.gpu.surfaceWork('world','capture',null,()=>true),
+    error=>error.kind===2&&/found 0/.test(error.message));
+  assert.equal(f.metrics.at(-1),'world', 'a lost device leaves metrics unavailable');
+  assert.equal(f.metricTimers.size,0);
   assert.equal(f.diagnostics.filter(line=>line.includes('exact gpu recovery')).length,1);
   assert.deepEqual([canvas.width,canvas.height],[1,1]);
   const writes=f.sizeWrites.length;
@@ -510,20 +623,119 @@ test('two captured pointers keep CSS coordinates and lost capture cancels just i
   assert.deepEqual(f.events.map(e=>[e.name,e.phase,e.id]),[['jump','down',7],['move','down',8],['move','move',8],['jump','cancel',7],['move','up',8]]);
   assert.equal(f.events[2].x,200);
 });
+test('a negative pointerId, as WebKit gives touches on iOS, reaches the world as one u32 contact',async()=>{
+  const f=await fixture({input:true}), canvas=f.create(1), b=new f.Element('button'); b.parent=canvas;
+  b.closest=s=>s==='[data-gpu-input]'?canvas:s==='button[data-action]'?b:null;
+  b.getAttribute=()=>'jump'; b.getBoundingClientRect=()=>({left:0,top:0}); b.setPointerCapture=()=>{};
+  const touch={target:canvas,pointerId:-1892031251,pointerType:'touch',clientX:10,clientY:20,timeStamp:0,preventDefault(){}};
+  for(const phase of ['down','move','up']) canvas.listeners[`pointer${phase}`](touch);
+  canvas.listeners.pointerdown({...touch,target:b}); canvas.listeners.lostpointercapture(touch);
+  assert.deepEqual(f.events.map(e=>[e.t,e.phase,e.id]),[['pointer','down',2402936045],['pointer','move',2402936045],['pointer','up',2402936045],['control','down',2402936045],['control','cancel',2402936045]]);
+});
 for(const status of ['healthy','no device']) test(`recovery ${status} leaves canvases intact`,async()=>{
  const f=await fixture();f.create(1);f.gpu.gpu_recover=async()=>JSON.stringify({status});
  f.exact.gpu.deviceLost();await new Promise(r=>setTimeout(r,0));
  assert.ok(!f.order.includes('replace'));assert.equal(f.exact.gpu.recovery.status,status);
 });
-test('second cutover failure preserves both live canvases and their input',async()=>{
- const f=await fixture({input:true}), first=f.create(1), second=f.create(2,'other');
- const replace=second.canvas.replaceWith;second.canvas.replaceWith=()=>{throw Error('second install');};
- f.gpu.gpu_recover=async()=>'{"status":"recovered"}';
- f.exact.gpu.deviceLost();await new Promise(r=>setTimeout(r,0));
- assert.ok(first.canvas.isConnected);assert.ok(second.canvas.isConnected);
- first.listeners.keydown({target:first,code:'KeyW',timeStamp:0});assert.equal(f.events.at(-1).code,'KeyW');
- second.canvas.replaceWith=replace;
- await new Promise(r=>setTimeout(r,150));
+test('navigation, backoff mounts, child resupply, failed flush, and trapping destroy stay resilient around device loss', async () => {
+  const held = [], childViews = [], childCounts = [], destroyed = [];
+  const f = await fixture({input:true, setTimeout:(fn,ms)=>ms>0?held.push([fn,ms]):setTimeout(fn,ms)});
+  f.gpu.gpu_children_mode = () => 3;
+  f.gpu.gpu_child_view = (...args) => { childViews.push(args); return true; };
+  f.gpu.gpu_children_count = (...args) => { childCounts.push(args); return true; };
+  f.gpu.gpu_placement = () => 0;
+  f.gpu.gpu_destroy = id => { destroyed.push(id); };
+  const first = f.create(1), second = f.create(2, 'other');
+  const child = new f.Element('div');
+  child.offsetLeft = 4; child.offsetTop = 6; child.offsetWidth = 20; child.offsetHeight = 10;
+  child.getAttribute = name => name === 'data-testid' ? 'card-0' : null;
+  first.children = [first.canvas, child];
+  second.children = [second.canvas];
+  f.gpu.gpu_dirty = () => true;
+  f.frame();
+  assert.equal(childViews.length, 1);
+  childViews.length = 0; childCounts.length = 0;
+
+  // Fail first recovery attempt -> enters backoff timer; mount canvas 3 during backoff,
+  // and close canvas 2 during backoff!
+  let failOnce = true;
+  f.gpu.gpu_recover = async () => {
+    if (failOnce) { failOnce = false; throw new Error('transient'); }
+    return '{"status":"recovered"}';
+  };
+  f.exact.gpu.deviceLost();
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(held.length, 1);
+  const third = f.create(3, 'late');
+  assert.equal(f.exact.gpu.agent(3, {op:'state'}), null, 'canvas 3 waits through backoff instead of refusing');
+  f.destroy(2);
+  assert.ok(destroyed.includes(2), 'destroy runs immediately during backoff');
+  // Fire backoff retry -> recovers canvas 1 (resupplying Each child!), mounts canvas 3 cleanly.
+  held.shift()[0]();
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(f.exact.gpu.recovery.status, 'recovered');
+  assert.ok(first.canvas.isConnected && third.canvas.isConnected);
+  assert.equal(childViews.length, 1, 'Each child geometry resupplied after recovery');
+  assert.deepEqual(childCounts, [[1, 1], [3, 0]]);
+  assert.ok(f.exact.gpu.agent(3, {op:'state'}), 'canvas 3 mounted after backoff recovery');
+
+  // Failed gpu_flush reports the error and still drains any healthy canvas whose first frame succeeded.
+  first.canvas.style.visibility = 'hidden';
+  f.gpu.gpu_flush = () => { f.publish(1, {presented:true}); return false; };
+  f.frame();
+  assert.equal(first.canvas.style.visibility, '');
+
+  // Trapping gpu_destroy must still retire listeners, observers, and publishers.
+  f.gpu.gpu_destroy = () => { throw new WebAssembly.RuntimeError('unreachable'); };
+  assert.doesNotThrow(() => f.destroy(1));
+  assert.equal(f.exact.gpu.surfaceOf(1), undefined);
+  assert.equal(f.records.at(-1), 'world');
+});
+
+test('repeated loss during recovery hits RECOVERY_LIMIT, waiter errors stay isolated, and swap drains waiters', async () => {
+  const f = await fixture({ input: true });
+  f.create(1);
+  let calls = 0;
+  f.gpu.gpu_recover = async () => {
+    calls++;
+    // Trigger another loss before any clean frame presents.
+    f.exact.gpu.deviceLost();
+    return '{"status":"recovered"}';
+  };
+  f.exact.gpu.deviceLost();
+  for (let i = 0; i < 20; i++) await new Promise(r => setTimeout(r, 0));
+  assert.equal(calls, 5, 'bounded by RECOVERY_LIMIT even when each attempt returns recovered then loses again');
+  assert.equal(f.exact.gpu.recovery.status, 'no device');
+
+  // Waiter isolation + deviceLost microtask gap: a refused queued mount must not strand a peer mount.
+  const g = await fixture();
+  g.create(1);
+  let releaseRecover;
+  g.gpu.gpu_recover = () => new Promise(res => { releaseRecover = () => res('{"status":"recovered"}'); });
+  const origCreate = g.gpu.gpu_create;
+  g.gpu.gpu_create = (name, ...rest) => name === 'bad' ? 0 : origCreate(name, ...rest);
+  g.gpu.gpu_error = () => 'bad surface';
+  g.exact.gpu.deviceLost();
+  // Mount immediately after deviceLost() before the microtask runs: must queue behind recovery!
+  g.create(2, 'bad');
+  g.create(3, 'good');
+  assert.equal(g.exact.gpu.agent(3, { op: 'state' }), null);
+  await new Promise(r => setTimeout(r, 0));
+  releaseRecover();
+  await new Promise(r => setTimeout(r, 0));
+  assert.ok(g.exact.gpu.agent(3, { op: 'state' }), 'good surface mounted despite earlier bad waiter throwing');
+
+  // Swap during backoff clears waiters without leaking stale old-generation callbacks.
+  const held = [];
+  const h = await fixture({ setTimeout: (fn, ms) => ms > 0 ? held.push([fn, ms]) : setTimeout(fn, ms) });
+  h.create(1);
+  h.gpu.gpu_recover = async () => { throw new Error('transient'); };
+  h.exact.gpu.deviceLost();
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(held.length, 1);
+  h.exact.gpu.surface(1, 'world', [123]); // queued during backoff against old moduleGen
+  await h.exact.gpu.swap(2);
+  assert.equal(h.exact.gpu.recovery, undefined);
 });
 
  test('fresh host restores exact keyboard control ownership without a new press',async()=>{
@@ -544,15 +756,20 @@ test('fresh host can release a saved pointer contact by its original identity',a
  const reply=f.exact.gpu.handle({op:'tap',id:1,contact:7,phase:'cancel'},null,x=>x);
  assert.equal(reply.delivery,'recognized');assert.deepEqual(f.events.map(e=>[e.name,e.id,e.phase,e.x,e.y]),[['move',7,'cancel',80,30]]);
 });
-test('attachment exception rolls back the published map and keeps both inputs live',async()=>{
- const f=await fixture({input:true}),a=f.create(1),b=f.create(2,'other');let fail=true;
- f.gpu.gpu_recover=async()=>'{"status":"recovered"}';
- f.gpu.gpu_wants_input=id=>{if(id===2&&fail){fail=false;throw Error('attach');}return true;};
- f.exact.gpu.deviceLost();await new Promise(r=>setTimeout(r,0));
- assert.ok(a.canvas.isConnected&&b.canvas.isConnected);
- for(const el of [a,b]) el.listeners.keydown({target:el,code:'KeyW',timeStamp:0});
- assert.equal(f.events.length,2);await new Promise(r=>setTimeout(r,150));
- assert.equal(f.exact.gpu.recovery.status,'recovered');
+test('recovery failure keeps canvases and input live until a retry succeeds', async () => {
+  const f = await fixture({input:true}), a = f.create(1), b = f.create(2, 'other');
+  let fail = true;
+  f.gpu.gpu_recover = async () => {
+    if (fail) { fail = false; throw Error('transient loss'); }
+    return '{"status":"recovered"}';
+  };
+  f.exact.gpu.deviceLost();
+  await new Promise(r => setTimeout(r, 0));
+  assert.ok(a.canvas.isConnected && b.canvas.isConnected);
+  for (const el of [a, b]) el.listeners.keydown({target:el, code:'KeyW', timeStamp:0});
+  await new Promise(r => setTimeout(r, 150));
+  assert.equal(f.events.length, 2);
+  assert.equal(f.exact.gpu.recovery.status, 'recovered');
 });
 
 for (const change of ['clear','remove']) test(`DOM ${change} cancels a held control without another pointer event`,async()=>{
@@ -578,18 +795,20 @@ for (const status of ['healthy','no device']) test(`recovery ${status} preserves
   resolveFetch(new Response(new Uint8Array([1]))); await f.exact.gpu.settled();
   assert.equal(aborted,false); assert.equal(delivered,1);
 });
-for (const site of ['before swap','after swap','attach']) test(`first canvas failure ${site} restores each listener exactly once`, async () => {
-  const f=await fixture({input:true}), a=f.create(1), b=f.create(2,'other');
-  const replace=a.canvas.replaceWith; let fail=true;
-  if(site==='attach') f.gpu.gpu_wants_input=id=>{if(id===1&&fail){fail=false;throw Error('attach');}return true;};
-  else a.canvas.replaceWith=function(el){if(site==='after swap')replace.call(this,el);if(fail){fail=false;throw Error('install');} if(site==='before swap')replace.call(this,el);};
-  f.gpu.gpu_recover=async()=>' {"status":"recovered"}';
-  f.exact.gpu.deviceLost(); await new Promise(r=>setTimeout(r,0));
+test('in-place recovery preserves listeners without duplicating them on retry', async () => {
+  const f = await fixture({input:true}), a = f.create(1), b = f.create(2, 'other');
+  let fail = true;
+  f.gpu.gpu_recover = async () => {
+    if (fail) { fail = false; throw Error('transient'); }
+    return '{"status":"recovered"}';
+  };
+  f.exact.gpu.deviceLost();
+  await new Promise(r => setTimeout(r, 0));
   assert.ok(a.canvas.isConnected && b.canvas.isConnected);
-  for(const el of [a,b]) el.listeners.keydown({target:el,code:'KeyW',timeStamp:0});
-  const count=f.events.length;
-  await new Promise(r=>setTimeout(r,150));
-  assert.equal(count,2); assert.equal(f.exact.gpu.recovery.status,'recovered');
+  await new Promise(r => setTimeout(r, 150));
+  for (const el of [a, b]) el.listeners.keydown({target:el, code:'KeyW', timeStamp:0});
+  assert.equal(f.events.length, 2);
+  assert.equal(f.exact.gpu.recovery.status, 'recovered');
 });
 function restoredButton(f, canvas) {
   const b=new f.Element('button'); b.parent=canvas; canvas.buttons=[b];
@@ -657,6 +876,70 @@ test('R13 named and empty argument objects survive the web batch and GPU binding
   }
 });
 
+test('a named update sends the module only the arguments that changed since its last accepted bind', async () => {
+  const f = await fixture(), crossed = [];
+  let refuse = false;
+  f.gpu.gpu_bind_at = (id, json) => { crossed.push(['full', json]); return !refuse; };
+  f.gpu.gpu_bind_changed_at = (id, json) => { crossed.push(['changed', json]); return !refuse; };
+  const saved = 'x'.repeat(100_000), host = new f.Element('host'); host.canvas = new f.Element(); f.exact.views.set(1, host);
+  const update = values => f.applyBatch({ops:[{op:'surface',id:1,name:'world',values}],timers:false,motion:false});
+  const last = () => crossed.splice(0).map(([kind, json]) => [kind, JSON.parse(json, (_, v) => v === saved ? '<saved>' : v)]);
+  f.exact.gpu.surface(1, 'world', {saved, count: 1, at: [1, 2]});
+  assert.deepEqual(last(), [['full', {saved: '<saved>', count: 1, at: [1, 2]}]]);
+  // The batch parses a new string and a new list each time: equal by their JSON.
+  await update({saved: 'x'.repeat(100_000), count: 2, at: [1, 2]});
+  assert.deepEqual(last(), [['changed', {count: 2}]]);
+  await update({saved, count: 2, at: [1, 3]});
+  assert.deepEqual(last(), [['changed', {at: [1, 3]}]]);
+  await update({saved, count: -0, at: [1, 3], extra: true});
+  assert.deepEqual(last(), [['changed', {count: 0, extra: true}]]);
+  // The agent's clock re-binds what wants a frame: nothing changed.
+  f.exact.gpu.retier('high'); f.exact.gpu.schedule();
+  assert.deepEqual(last(), [['changed', {}]]);
+  // A refused bind leaves the module at its last accepted values, and so the baseline.
+  refuse = true; await update({saved, count: 3, at: [1, 3], extra: true});
+  refuse = false; await update({saved, count: 0, at: [1, 3], extra: true});
+  assert.deepEqual(last(), [['changed', {count: 3}], ['changed', {}]]);
+  // A gone argument returns to its default only in a full bind.
+  await update({saved, count: 4, at: [1, 3]});
+  assert.deepEqual(last(), [['full', {saved: '<saved>', count: 4, at: [1, 3]}]]);
+  await update({saved, count: 5, at: [1, 3]});
+  assert.deepEqual(last(), [['changed', {count: 5}]]);
+  // Positional values are always whole.
+  await update([1, 2]); await update([1, 2]);
+  assert.deepEqual(last(), [['full', [1, 2]], ['full', [1, 2]]]);
+  await update({saved, count: 5});
+  assert.deepEqual(last(), [['full', {saved: '<saved>', count: 5}]]);
+  // After device recovery the first bind is whole again.
+  f.gpu.gpu_recover = async surfaces => JSON.stringify({status:'recovered', instances:[...surfaces]});
+  f.exact.gpu.deviceLost();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  await f.exact.gpu.settled();
+  await update({saved, count: 6});
+  await update({saved, count: 7});
+  assert.deepEqual(last(), [['full', {saved: '<saved>', count: 6}], ['changed', {count: 7}]]);
+});
+
+test('R14 the canvas size reaches the module before its first bind, which may tick a new world, and then as it changes',async()=>{
+  const f=await fixture(), calls=[];
+  let reads=0;
+  f.gpu.gpu_size=(id,w,h)=>{calls.push(['size',id,w,h]);return true;};
+  f.gpu.gpu_bind_at=id=>{calls.push(['bind',id]);return true;};
+  f.gpu.gpu_bind_changed_at=id=>{calls.push(['changed',id]);return true;};
+  const host=f.create(1), read=host.getBoundingClientRect;
+  host.getBoundingClientRect=function(){reads++;return read.call(this);};
+  const size=['size',1,10,10];
+  assert.deepEqual(calls,[size,['bind',1]]);
+  // A bind in a batch reads no geometry, which would force the layout of what the batch wrote before it (#533).
+  for(const seed of [2,3]) await f.applyBatch({ops:[{op:'surface',id:1,name:'world',values:{seed}}],timers:false,motion:false});
+  assert.equal(reads,0);
+  // The ResizeObserver, after layout, tells a new size.
+  host.getBoundingClientRect=()=>({width:30,height:20});
+  f.resize();
+  f.exact.gpu.retier('high'); f.exact.gpu.schedule();
+  assert.deepEqual(calls,[size,['bind',1],['bind',1],['changed',1],['size',1,30,20],['changed',1]]);
+});
+
 test('E10 focused Contract buttons consume activation keys before the world', async () => {
   const f = await fixture({input:true}), canvas=f.create(1), pause=new f.Element('button');
   let prevented=0; pause.click=()=>{};
@@ -721,4 +1004,229 @@ test('the canvas backing store is the raster the module draws, at its render sca
   dirty=true; f.gpu.gpu_render_scale=()=>1;
   f.frame();
   assert.deepEqual([canvas.width,canvas.height],[30,30]);
+});
+
+
+test('canvas metrics opt in only the named first publisher and clear on disposal', async () => {
+  let reads = 0;
+  const off = await fixture({ snapshot: () => { reads++; return '{"frames":1}'; } });
+  off.create(1);
+  assert.deepEqual(off.reporting, []);
+  assert.equal(reads, 0);
+  assert.equal(off.metricTimers.size, 0);
+  const on = await fixture({ metricsName: 'world', snapshot: () => { reads++; return '{"frames":1}'; } });
+  on.create(1); on.create(2); on.create(3, 'other');
+  assert.deepEqual(on.reporting, [[1, true]]);
+  assert.ok(on.metrics.includes('world\0{"frames":1}'));
+  assert.equal(on.metricTimers.size, 1);
+  const idle = on.metrics.length; on.pollMetrics();
+  assert.equal(on.metrics.length, idle + 1, 'an idle canvas is sampled without rendering');
+  const before = on.metrics.length;
+  on.destroy(2);
+  assert.equal(on.metrics.length, before);
+  on.destroy(1);
+  assert.equal(on.metrics.at(-1), 'world');
+  assert.equal(on.metricTimers.size, 0);
+  const disposed = reads; on.pollMetrics(); assert.equal(reads, disposed);
+});
+
+test('canvas metrics start and stop after a commit without rebinding the canvas', async () => {
+  const options = { metricsName: null, snapshot: () => '{"frames":1}' };
+  const f = await fixture(options);
+  f.create(1);
+  assert.deepEqual(f.reporting, []);
+  assert.equal(f.metricTimers.size, 0);
+  for (let i = 0; i < 3; i++) {
+    options.metricsName = 'world';
+    f.applyBatch({ ops: [] });
+    assert.deepEqual(f.reporting.at(-1), [1, true]);
+    assert.equal(f.metricTimers.size, 1);
+    f.pollMetrics();
+    assert.equal(f.metrics.at(-1), 'world\0{"frames":1}');
+    options.metricsName = null;
+    f.applyBatch({ ops: [] });
+    assert.deepEqual(f.reporting.at(-1), [1, false]);
+    assert.equal(f.metricTimers.size, 0);
+    const before = f.metrics.length;
+    f.frame(); f.pollMetrics();
+    assert.equal(f.metrics.length, before);
+  }
+  assert.equal(f.reporting.length, 6);
+  f.destroy(1);
+  assert.equal(f.metrics.at(-1), 'world');
+});
+test('GPU modules receive reduced motion on load, changes and replacement', async () => {
+  const media = new EventTarget();
+  media.matches = true;
+  const f = await fixture({matchMedia(query) {
+    assert.equal(query, '(prefers-reduced-motion: reduce)');
+    return media;
+  }});
+  assert.deepEqual(f.motion, [true]);
+  f.create(1);
+  await f.exact.gpu.settled();
+  media.matches = false;
+  media.dispatchEvent(new Event('change'));
+  assert.deepEqual(f.motion, [true, false]);
+  await f.exact.gpu.swap(1);
+  assert.deepEqual(f.motion, [true, false, false]);
+  media.matches = true;
+  media.dispatchEvent(new Event('change'));
+  assert.deepEqual(f.motion, [true, false, false, true]);
+});
+
+for (const status of ['healthy', 'recovered']) test(`recovery ${status} delivers the latest motion preference before presentation`, async () => {
+  const media = new EventTarget();
+  media.matches = false;
+  const f = await fixture({matchMedia: () => media});
+  f.gpu.gpu_published = () => undefined;
+  f.create(1);
+  await f.exact.gpu.settled();
+  let present = true, reduce = false, dirty = false, resume, entered;
+  const pending = new Promise(resolve => { resume = resolve; });
+  const started = new Promise(resolve => { entered = resolve; });
+  const deliveries = [], pictures = [];
+  f.gpu.gpu_reduced_motion = on => {
+    deliveries.push({present, on});
+    if (present) { reduce = on; dirty = true; }
+  };
+  f.gpu.gpu_recover = async () => {
+    // gpu/src/web.rs removes MODULE while awaiting a replacement device.
+    present = false;
+    entered();
+    await pending;
+    present = true;
+    return JSON.stringify({status});
+  };
+  f.exact.gpu.deviceLost();
+  await started;
+  for (const matches of [true, false, true]) {
+    media.matches = matches;
+    media.dispatchEvent(new Event('change'));
+  }
+  assert.deepEqual(deliveries, [], 'no preference is sent while the module is absent');
+  f.gpu.gpu_bind_at = () => { assert.equal(reduce, true); return true; };
+  f.gpu.gpu_dirty = () => dirty;
+  f.gpu.gpu_render = () => { pictures.push(reduce); dirty = false; return 0; };
+  resume();
+  await f.exact.gpu.settled();
+  assert.deepEqual(deliveries, [{present: true, on: true}]);
+  assert.ok(pictures.length > 0);
+  assert.ok(pictures.every(value => value === true), 'the first recovered picture uses the latest preference');
+  media.matches = false;
+  media.dispatchEvent(new Event('change'));
+  assert.deepEqual(deliveries.at(-1), {present: true, on: false});
+});
+
+need('chrome', chromium().unavailable)('the browser motion preference reaches a loaded GPU module', async () => {
+  const {hostFixtureFile} = await import('./glue-fixture.mjs');
+  const module = `
+    export default function() {}
+    export function gpu_load() {} export function gpu_seekable() {}
+    export function gpu_child_view() {} export function gpu_shaders_clear() {}
+    export function gpu_shader_names() { return '[]'; }
+    export function gpu_reduced_motion(on) { motion.push(on); globalThis.motionChanged?.(); }
+  `;
+  const html = `<script type="module">
+    globalThis.motion=[];
+    Object.defineProperty(Navigator.prototype, 'gpu', {get:()=>({requestAdapter:async()=>({info:{}})})});
+    globalThis.exact={views:new Map(),root:document.body,now:()=>0,agent:true,devAssets:[]};
+    await import('/gpu-glue.js'); globalThis.ready=true;
+  </script>`;
+  const server = Bun.serve({port:0,hostname:'127.0.0.1',fetch(request) {
+    const path = new URL(request.url).pathname;
+    if (path === '/') return new Response(html, {headers:{'content-type':'text/html'}});
+    if (path === '/gpu.js') return new Response(module, {headers:{'content-type':'text/javascript'}});
+    if (path === '/favicon.ico') return new Response('', {status:404});
+    return new Response(hostFixtureFile(new URL('..' + path, import.meta.url)), {headers:{'content-type':'text/javascript'}});
+  }});
+  const browser = await cdpBrowser();
+  try {
+    const {sessionId} = await browser.page();
+    const call = (method, params = {}) => browser.cdp.send(method, params, sessionId);
+    const evaluate = async expression => {
+      const reply = await call('Runtime.evaluate', {expression,returnByValue:true,awaitPromise:true});
+      assert.equal(reply.exceptionDetails, undefined, JSON.stringify(reply.exceptionDetails));
+      return reply.result.value;
+    };
+    const prefer = value => call('Emulation.setEmulatedMedia', {features:[{name:'prefers-reduced-motion',value}]});
+    await prefer('reduce');
+    await call('Page.navigate', {url:`http://127.0.0.1:${server.port}/`});
+    const deadline = Date.now() + 15000;
+    while (!await evaluate('globalThis.ready === true')) {
+      assert.ok(Date.now() < deadline, 'GPU preference fixture did not load');
+      await Bun.sleep(50);
+    }
+    assert.deepEqual(await evaluate('motion'), [true]);
+    for (const [value, expected] of [['no-preference', [true, false]], ['reduce', [true, false, true]]]) {
+      await evaluate('globalThis.changed = new Promise(resolve => { globalThis.motionChanged = resolve; }); true');
+      await prefer(value);
+      await evaluate('changed');
+      assert.deepEqual(await evaluate('motion'), expected);
+    }
+  } finally { await browser.close(); server.stop(true); }
+}, 30000);
+
+test('device losses after recovery completion but before first frame reach RECOVERY_LIMIT', async () => {
+  const f = await fixture();
+  f.gpu.gpu_published = () => undefined;
+  f.create(1);
+  let attempts = 0;
+  f.gpu.gpu_recover = async () => { attempts++; return '{"status":"recovered","instances":[1]}'; };
+  // Each loss arrives after the previous recovery resolved (never rendering a clean frame).
+  for (let i = 0; i < 6; i++) {
+    f.exact.gpu.deviceLost();
+    await new Promise(setImmediate);
+  }
+  assert.equal(attempts, 5);
+  assert.equal(f.exact.gpu.recovery.status, 'no device');
+});
+
+test('repeated r === 3 after recovery hits RECOVERY_LIMIT and resets after a clean frame', async () => {
+  const f = await fixture();
+  let published;
+  f.gpu.gpu_published = () => { const p = published; published = undefined; return p; };
+  f.create(1);
+  let attempts = 0, mode = 'lost';
+  f.gpu.gpu_recover = async () => { attempts++; return '{"status":"recovered","instances":[1]}'; };
+  f.gpu.gpu_dirty = () => true;
+  f.gpu.gpu_render = () => {
+    if (mode === 'clean') { published = '{"presented":true}'; return 0; }
+    return 3;
+  };
+  // 2 consecutive r === 3 losses, then a clean frame resets the failure counter.
+  f.exact.gpu.deviceLost();
+  await new Promise(setImmediate);
+  for (let i = 0; i < 2; i++) { f.frame(); await new Promise(setImmediate); }
+  assert.equal(attempts, 3);
+  assert.equal(f.exact.gpu.recovery.status, 'recovered');
+  mode = 'clean';
+  f.frame();
+  await new Promise(setImmediate);
+  // After the clean frame reset, 5 more consecutive losses are needed to go terminal.
+  mode = 'lost';
+  f.exact.gpu.deviceLost();
+  await new Promise(setImmediate);
+  for (let i = 0; i < 5; i++) { f.frame(); await new Promise(setImmediate); }
+  assert.equal(attempts, 8);
+  assert.equal(f.exact.gpu.recovery.status, 'no device');
+});
+
+test('mixed flush still drains a healthy canvas first-frame message when a peer fails', async () => {
+  const f = await fixture();
+  const records = new Map();
+  f.gpu.gpu_published = id => { const r = records.get(id); records.delete(id); return r; };
+  const h1 = f.create(1), h2 = f.create(2);
+  f.gpu.gpu_dirty = () => true;
+  f.gpu.gpu_render = id => {
+    if (id === 1) records.set(1, '{"presented":true}');
+    return 0;
+  };
+  f.gpu.gpu_flush = () => false;
+  f.gpu.gpu_error = () => 'peer failed';
+  h1.canvas.style.visibility = 'hidden';
+  h2.canvas.style.visibility = 'hidden';
+  f.frame();
+  assert.equal(h1.canvas.style.visibility, '');
+  assert.equal(h2.canvas.style.visibility, 'hidden');
 });

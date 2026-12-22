@@ -4,7 +4,6 @@
 use contract::DataSource;
 
 fn main() {
-    contract::rerun_if_changed(std::path::Path::new("../app.contract"));
     println!("cargo:rerun-if-changed=build.rs");
     let plan = match contract::compile_path(std::path::Path::new("../app.contract")) {
         Ok(p) => p,
@@ -36,6 +35,7 @@ fn main() {
         Some(grants),
         None,
         Some(&entries),
+        exact_bake::hands_out_work!(caltrain_data::Caltrain),
     )
     .unwrap_or_else(|e| panic!("compatibility id: {e}"));
     std::fs::write(out_dir.join("compat.json"), compat.to_json()).unwrap();
@@ -52,7 +52,7 @@ fn main() {
         contract::linux_entry(
             "caltrain_data::Caltrain",
             "caltrain_data::Caltrain",
-            compat.inputs["rustMode"].as_str().unwrap(),
+            &compat.inputs,
             host,
             &hatches,
             run,

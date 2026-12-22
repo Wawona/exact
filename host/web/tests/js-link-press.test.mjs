@@ -5,16 +5,16 @@
 // `router()` and the wasm host's input-glue.js say (Astra's batch 2
 // review). rt.js (with the roster and router it re-exports) runs beside
 // stand-ins for the modules it imports.
-import { test, expect } from 'bun:test';
-import { copyFileSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { afterAll, test, expect } from 'bun:test';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
-import { standIns } from './stand-ins.mjs';
+import { stageRuntime } from './stand-ins.mjs';
 
 const dir = mkdtempSync(resolve(tmpdir(), 'exact-js-press-'));
-const REAL = ['rt.js', 'held.js', 'font-family.js', 'observers.js', 'grid.js', 'overlay.js', 'roster.js', 'router.js', 'route-pattern.js', 'schedule.js', 'budget.js', 'elements.js'];
-for (const f of REAL) copyFileSync(resolve(new URL(`../../web-js/${f}`, import.meta.url).pathname), resolve(dir, f));
-for (const [file, source] of standIns(REAL)) writeFileSync(resolve(dir, file), source);
+afterAll(() => rmSync(dir, { recursive: true, force: true }));
+const REAL = ['rt.js', 'clock.js', 'resources.js', 'tree.js', 'events.js', 'pieces.js', 'mount.js', 'strings.js', 'held.js', 'font-family.js', 'observers.js', 'grid.js', 'overlay.js', 'roster.js', 'router.js', 'route-pattern.js', 'schedule.js', 'budget.js', 'elements.js'];
+stageRuntime(dir, REAL);
 
 class Link {
   constructor(attrs) { this.localName = 'a'; this.attrs = new Map(Object.entries(attrs)); this.listeners = []; }
@@ -53,17 +53,27 @@ test('an href that turns out empty is not written', async () => {
   const { P, sig, act, W } = await import(resolve(dir, 'rt.js'));
   // The page a URL is resolved against, for this test alone: test files share one process, and another's stand-in
   // document (frames-hatches.test.mjs leaves one) has no `baseURI`, so every `href` would be refused.
-  const had = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const saved = ['document', 'location'].map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]);
   globalThis.document = { baseURI: 'https://app.example/' };
+  globalThis.location = new URL('https://app.example/current?view=one');
   try {
     const a = new Link({});
     Object.assign(a, { getAttribute: k => a.attrs.get(k) ?? null, setAttribute: (k, v) => a.attrs.set(k, v), removeAttribute: k => a.attrs.delete(k) });
     const to = sig('');
     P(a, 'href', () => to());
     expect(a.hasAttribute('href')).toBe(false);
+    act(() => W(to, '#help'))();
+    expect(a.attrs.get('href')).toBe('/current?view=one#help');
+    expect(a.attrs.get('data-exact-href')).toBe('#help');
     act(() => W(to, '/about'))();
     expect(a.attrs.get('href')).toBe('/about');
+    expect(a.hasAttribute('data-exact-href')).toBe(false);
     act(() => W(to, ''))();
     expect(a.hasAttribute('href')).toBe(false);
-  } finally { if (had) Object.defineProperty(globalThis, 'document', had); else delete globalThis.document; }
+  } finally {
+    for (const [name, descriptor] of saved) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else delete globalThis[name];
+    }
+  }
 });

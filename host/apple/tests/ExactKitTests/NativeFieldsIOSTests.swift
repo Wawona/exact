@@ -130,7 +130,8 @@ final class NativeFieldsIOSTests: XCTestCase {
         let traits = UITraitCollection(traitsFrom: [.init(preferredContentSizeCategory: .large), .init(displayScale: 3)])
         cache.configure(traits)
         let engine = TextEngine(resolve: { _ in nil })
-        let id = engine.registerControlFont(cache.body)
+        let id: UInt16 = 9
+        engine.registerControlFont(cache.body, family: id)
         for size in [11, 17, 26, 34] {
             for family in [Int(id), 4] {
                 for kind in UInt8(0)...UInt8(3) {
@@ -204,7 +205,8 @@ final class NativeFieldsIOSTests: XCTestCase {
         let cache = FieldChromeCache()
         cache.configure(UITraitCollection { $0.preferredContentSizeCategory = .large; $0.displayScale = 3 })
         let engine = TextEngine(resolve: { _ in nil })
-        let id = engine.registerControlFont(cache.body)
+        let id: UInt16 = 9
+        engine.registerControlFont(cache.body, family: id)
         let font = engine.font(size: 17, weight: 400, family: Int(id), italic: false)
         for kind in [UInt8(0), 1] {
             let chrome = cache.answer(ExactFieldChromeRequest(kind: kind | FieldChromeCache.cell, family_id: id, size: 17, weight: 400, italic: 0), font: font)
@@ -279,14 +281,17 @@ final class NativeFieldsIOSTests: XCTestCase {
         engine.fieldChrome = cache
         Owner.shared.sync { engine.measuring.fieldChrome = cache }
         cache.configure(.init(preferredContentSizeCategory: .large))
-        let first = Owner.shared.sync { TextEngine.controlText(engine.measuring.opaque, 0) }
-        let drawn = engine.font(size: CGFloat(first.size), weight: Int(first.weight), family: Int(first.family_id), italic: first.italic != 0)
+        let controlID: UInt16 = 9
+        let first = Owner.shared.sync { TextEngine.controlText(engine.measuring.opaque, 0, controlID) }
+        XCTAssertEqual(Owner.shared.sync { engine.measuring.platformControlID }, controlID)
+        XCTAssertEqual(engine.platformControlID, controlID)
+        let drawn = engine.font(size: CGFloat(first.size), weight: Int(first.weight), family: Int(controlID), italic: first.italic != 0)
         XCTAssertEqual(drawn, cache.body)
         XCTAssertEqual(drawn.fontName, cache.body.fontName)
         cache.configure(.init(preferredContentSizeCategory: .accessibilityExtraExtraExtraLarge))
-        let large = Owner.shared.sync { TextEngine.controlText(engine.measuring.opaque, 0) }
+        let large = Owner.shared.sync { TextEngine.controlText(engine.measuring.opaque, 0, controlID) }
         XCTAssertGreaterThan(large.size, first.size)
-        XCTAssertEqual(engine.font(size: CGFloat(large.size), weight: Int(large.weight), family: Int(large.family_id), italic: false), cache.body)
+        XCTAssertEqual(engine.font(size: CGFloat(large.size), weight: Int(large.weight), family: Int(controlID), italic: false), cache.body)
     }
     func testD3MappingsAndPublishedEditorRectLeaveTheBareFieldAlone() throws {
         let session = ExactApp.shared.makeSession(label: "native-field-mappings")
@@ -437,8 +442,8 @@ final class NativeFieldsIOSTests: XCTestCase {
         XCTAssertGreaterThan(ink, 100, "native value draws; checking text alone misses a misplaced UIKit editor")
     }
 
-    /// A textarea whose authored padding leaves its content box shorter
-    /// than a line draws its placeholder at the content box's first line,
+    /// An unscrolled textarea whose authored padding leaves its content box
+    /// shorter than a line draws its placeholder at the content box's first line,
     /// clipped by the view, as the web clips it; it drew a sliver. The box is
     /// the kernel's for `rows=1 padding-top=13` in a 34 pt row: UIKit's 8 pt
     /// inset and the padding above it, 5 pt of content. Its text starts where
@@ -462,6 +467,12 @@ final class NativeFieldsIOSTests: XCTestCase {
             node.applyStyle(["font_size": .number(17)])
             node.applyFieldContent(["rect": rect])
             window.layoutIfNeeded()
+            if let area = node.textArea {
+                area.layoutIfNeeded()
+                area.contentOffset = .zero
+                area.setNeedsDisplay()
+                area.layer.displayIfNeeded()
+            }
             CATransaction.flush()
             let format = UIGraphicsImageRendererFormat()
             format.scale = 2
@@ -492,6 +503,72 @@ final class NativeFieldsIOSTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(plain.top, 8, "below UIKit's inset")
         XCTAssertEqual(short.top - 21, plain.top - 8, accuracy: 1, "at the first line's place in each content box")
         XCTAssertEqual(short.left, plain.left, accuracy: 0.5, "at the same inline start")
+    }
+
+    func testAScrolledPaddedTextareasPlaceholderStaysOnItsFirstTypedLine() throws {
+        let session = ExactApp.shared.makeSession(label: "scrolled-placeholder")
+        defer { session.destroy() }
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 300, height: 200))
+        window.overrideUserInterfaceStyle = .light
+        window.backgroundColor = .white
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        for (direction, value) in [("ltr", "Comment"), ("rtl", "שלום")] {
+            let node = NodeView(id: 1, kind: "textarea", presenter: session.presenter)
+            node.frame = CGRect(x: 10, y: 10, width: 240, height: 160)
+            window.addSubview(node)
+            defer { node.removeFromSuperview() }
+            let black: BatchValue = .array([.number(0), .number(0), .number(0), .number(255)])
+            node.applyProps(set: ["value": "", "placeholder": value], clear: [])
+            node.applyStyle(["font_size": .number(17), "direction": .string(direction),
+                             "text_color": black, "placeholder_color": black])
+            node.applyFieldContent(["rect": [24.0, 64.0, 184.0, 0.0]])
+            let area = try XCTUnwrap(node.textArea)
+            func ink() throws -> CGRect {
+                area.layer.displayIfNeeded()
+                CATransaction.flush()
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = 2
+                let image = UIGraphicsImageRenderer(bounds: node.bounds, format: format).image { ctx in
+                    UIColor.white.setFill(); ctx.fill(node.bounds)
+                    node.layer.render(in: ctx.cgContext)
+                }
+                let cg = try XCTUnwrap(image.cgImage), bytes = CapturePixels.bytes(cg)
+                var bounds = CGRect.null
+                for y in 8..<(cg.height - 8) {
+                    for x in 8..<(cg.width - 8) {
+                        let at = (y * cg.width + x) * 4
+                        if CapturePixels.painted(bytes, at: at), bytes[at] < 100, bytes[at + 1] < 100, bytes[at + 2] < 100 {
+                            bounds = bounds.union(CGRect(x: CGFloat(x) / 2, y: CGFloat(y) / 2, width: 0.5, height: 0.5))
+                        }
+                    }
+                }
+                XCTAssertFalse(bounds.isNull, "\(direction): \(area.text.isEmpty ? "placeholder" : "typed text") draws")
+                return bounds
+            }
+            let offsets = [CGPoint.zero, CGPoint(x: 0, y: 24), CGPoint.zero]
+            var placeholders: [CGRect] = []
+            for text in ["", value] {
+                node.applyProps(set: ["value": text], clear: [])
+                window.layoutIfNeeded()
+                area.layoutIfNeeded()
+                for (index, offset) in offsets.enumerated() {
+                    area.contentOffset = offset
+                    let bounds = try ink()
+                    XCTAssertEqual(area.contentOffset, offset, "\(direction): capture at the requested scroll offset")
+                    if text.isEmpty {
+                        placeholders.append(bounds)
+                    } else {
+                        let placeholder = placeholders[index]
+                        XCTAssertEqual(placeholder.minY, bounds.minY, accuracy: 0.5, "\(direction), \(offset): the same first line")
+                        XCTAssertEqual(placeholder.minX, bounds.minX, accuracy: 0.5, "\(direction), \(offset): the same inline start")
+                        XCTAssertEqual(placeholder.maxX, bounds.maxX, accuracy: 0.5, "\(direction), \(offset): the same available width")
+                    }
+                }
+            }
+            XCTAssertEqual(placeholders[1].minY, placeholders[0].minY - 24, accuracy: 0.5, "\(direction): scrolling moves the painted placeholder")
+            XCTAssertEqual(placeholders[2], placeholders[0], "\(direction): scrolling back restores its position")
+        }
     }
 
     /// LLP 1104 D3: an authored `::placeholder` colour is the placeholder's
@@ -528,6 +605,30 @@ final class NativeFieldsIOSTests: XCTestCase {
         try isGreen(text.placeholderColor, "a textarea")
         area.applyStyle([:])
         XCTAssertNil(text.placeholderColor, "no row: UIKit's again")
+    }
+
+    /// #2301: `writingsuggestions="false"` turns off Writing Tools and inline
+    /// predictions on `input` and `textarea`; clearing it restores `.default`.
+    func testWritingSuggestionsFalseDisablesWritingToolsAndInlinePrediction() throws {
+        let session = ExactApp.shared.makeSession(label: "writing-suggestions")
+        defer { session.destroy() }
+        let input = NodeView(id: 1, kind: "input", presenter: session.presenter)
+        input.applyProps(set: ["writingSuggestions": "false"], clear: [])
+        let field = try XCTUnwrap(input.field)
+        XCTAssertEqual(field.inlinePredictionType, .no)
+        if #available(iOS 18.0, *) { XCTAssertEqual(field.writingToolsBehavior, .none) }
+        input.applyProps(set: [:], clear: ["writingSuggestions"])
+        XCTAssertEqual(field.inlinePredictionType, .default)
+        if #available(iOS 18.0, *) { XCTAssertEqual(field.writingToolsBehavior, .default) }
+
+        let area = NodeView(id: 2, kind: "textarea", presenter: session.presenter)
+        area.applyProps(set: ["writingSuggestions": "false"], clear: [])
+        let tv = try XCTUnwrap(area.textArea)
+        XCTAssertEqual(tv.inlinePredictionType, .no)
+        if #available(iOS 18.0, *) { XCTAssertEqual(tv.writingToolsBehavior, .none) }
+        area.applyProps(set: [:], clear: ["writingSuggestions"])
+        XCTAssertEqual(tv.inlinePredictionType, .default)
+        if #available(iOS 18.0, *) { XCTAssertEqual(tv.writingToolsBehavior, .default) }
     }
 }
 #endif

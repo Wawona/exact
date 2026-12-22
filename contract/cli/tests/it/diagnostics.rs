@@ -205,7 +205,16 @@ fn every_command_help_succeeds_without_reading_or_changing_files() {
     for flag in ["--help", "-h"] {
         app.write(flag, "this is not a Contract source\n");
     }
-    for command in ["", "build", "migrate", "symbols", "fmt", "types", "test"] {
+    let top = Command::new(env!("CARGO_BIN_EXE_contract"))
+        .arg("--help")
+        .current_dir(&app.0)
+        .output()
+        .unwrap();
+    let top = String::from_utf8(top.stdout).unwrap();
+    for command in [
+        "", "build", "migrate", "symbols", "sources", "fmt", "types", "rust", "test", "lean",
+        "verify", "vocab", "gallery",
+    ] {
         for flag in ["--help", "-h"] {
             let mut process = Command::new(env!("CARGO_BIN_EXE_contract"));
             if !command.is_empty() {
@@ -217,7 +226,29 @@ fn every_command_help_succeeds_without_reading_or_changing_files() {
             let text = String::from_utf8(output.stdout).unwrap();
             assert!(text.starts_with("usage:"), "{text}");
             assert!(text.contains(&format!("contract {command}")), "{text}");
+            if !command.is_empty() {
+                let usage = text
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .strip_prefix("usage: ")
+                    .unwrap();
+                assert!(
+                    top.lines().any(|line| line.trim().starts_with(usage)),
+                    "top-level help omits {usage}:\n{top}"
+                );
+            }
         }
+    }
+    for args in [vec![], vec!["unknown-command"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_contract"))
+            .args(&args)
+            .current_dir(&app.0)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+        assert_eq!(String::from_utf8(output.stderr).unwrap(), top);
     }
     for flag in ["--help", "-h"] {
         assert_eq!(
@@ -339,7 +370,7 @@ fn unknown_types_list_named_choices_at_the_original_import() {
         .unwrap();
     let expected = contract::compile_path(&root).unwrap_err();
     assert_eq!(expected.id, "type-unknown");
-    assert_eq!(expected.message, "unknown type `Contcat`; known named types: `number`, `string`, `bool`, `unit`, `action`, `AtomEvent`, `AtomFace`, `ClipboardEvent`, `Contact`, `DOMRect`, `DOMRectReadOnly`, `DragEvent`, `Failure`, `FocusEvent`, `FrameCapture`, `FrameDownload`, `FrameNavigation`, `FrameNewWindow`, `FrameUserPrompt`, `Geometry`, `HistorySwipeEvent`, `InputEvent`, `IntersectionObserverEntry`, `KeyboardEvent`, `MIDIMessageEvent`, `MarkdownSelection`, `MediaMetadata`, `MediaSessionActionDetails`, `MouseEvent`, `Picked`, `PointerEvent`, `ReorderEvent`, `ScrollEvent`, `Selection`, `TextDecorationSpan`, `TextDecorations`, `ToggleEvent`, `WheelEvent`, `Wrapper`, `Zulu`");
+    assert_eq!(expected.message, "unknown type `Contcat`; known named types: `number`, `string`, `bool`, `unit`, `action`, `AtomEvent`, `AtomFace`, `ClipboardEvent`, `Contact`, `DOMRect`, `DOMRectReadOnly`, `DragDataItem`, `DragEvent`, `Failure`, `FocusEvent`, `FrameCapture`, `FrameDownload`, `FrameNavigation`, `FrameNewWindow`, `FrameUserPrompt`, `Geometry`, `HistorySwipeEvent`, `InputEvent`, `IntersectionObserverEntry`, `KeyboardEvent`, `KeyboardGeometryEvent`, `MIDIMessageEvent`, `MarkdownSelection`, `MediaMetadata`, `MediaSessionActionDetails`, `MouseEvent`, `Picked`, `PointerEvent`, `ReorderEvent`, `ScrollDragEvent`, `ScrollEvent`, `ScrollMetrics`, `Selection`, `TextDecorationSpan`, `TextDecorations`, `ToggleEvent`, `WheelEvent`, `Wrapper`, `Zulu`");
     let errors = diagnostics(&app.run(&[root.to_str().unwrap(), "--json"]), 1);
     same_error(&errors[0], &expected);
     assert_eq!(errors[0]["file"], model.to_str().unwrap());
@@ -362,15 +393,15 @@ fn type_choices_follow_the_resolver_without_duplicate_or_unavailable_names() {
         let root = app.write("app.contract", &format!("{prefix}{body}"));
         let error = contract::compile_path(&root).unwrap_err();
         // `ClipboardEvent`, `DOMRect`, `DOMRectReadOnly`, `DragEvent`, `KeyboardEvent`, `MIDIMessageEvent`, `MarkdownSelection`,
-        // `MouseEvent`, `Picked`, `PointerEvent`, `ReorderEvent`, `ScrollEvent`, `Selection`,
+        // `MouseEvent`, `Picked`, `PointerEvent`, `ReorderEvent`, `ScrollDragEvent`, `ScrollEvent`, `Selection`,
         // `ToggleEvent` and `WheelEvent` are the clipboard, `drop`, `key`, `select`, `press`,
         // file `change`, pointer, `reorderdrop`, scroll, `selectionchange`, `toggle` and wheel payloads
-        // every file can name, `Geometry` what `frame` and `measure` answer, and
-        // `Failure` what `failure(x)` does.
+        // every file can name, `Geometry` what `frame` and `measure` answer, `ScrollMetrics`
+        // what `scrollMetrics` does, and `Failure` what `failure(x)` does.
         let extra = if prefix.contains("Later") {
-            ", `AtomEvent`, `AtomFace`, `ClipboardEvent`, `DOMRect`, `DOMRectReadOnly`, `DragEvent`, `Failure`, `FocusEvent`, `FrameCapture`, `FrameDownload`, `FrameNavigation`, `FrameNewWindow`, `FrameUserPrompt`, `Geometry`, `HistorySwipeEvent`, `InputEvent`, `IntersectionObserverEntry`, `KeyboardEvent`, `Later`, `MIDIMessageEvent`, `MarkdownSelection`, `MediaMetadata`, `MediaSessionActionDetails`, `MouseEvent`, `Picked`, `PointerEvent`, `ReorderEvent`, `ScrollEvent`, `Selection`, `TextDecorationSpan`, `TextDecorations`, `ToggleEvent`, `WheelEvent`"
+            ", `AtomEvent`, `AtomFace`, `ClipboardEvent`, `DOMRect`, `DOMRectReadOnly`, `DragDataItem`, `DragEvent`, `Failure`, `FocusEvent`, `FrameCapture`, `FrameDownload`, `FrameNavigation`, `FrameNewWindow`, `FrameUserPrompt`, `Geometry`, `HistorySwipeEvent`, `InputEvent`, `IntersectionObserverEntry`, `KeyboardEvent`, `KeyboardGeometryEvent`, `Later`, `MIDIMessageEvent`, `MarkdownSelection`, `MediaMetadata`, `MediaSessionActionDetails`, `MouseEvent`, `Picked`, `PointerEvent`, `ReorderEvent`, `ScrollDragEvent`, `ScrollEvent`, `ScrollMetrics`, `Selection`, `TextDecorationSpan`, `TextDecorations`, `ToggleEvent`, `WheelEvent`"
         } else {
-            ", `AtomEvent`, `AtomFace`, `ClipboardEvent`, `DOMRect`, `DOMRectReadOnly`, `DragEvent`, `Failure`, `FocusEvent`, `FrameCapture`, `FrameDownload`, `FrameNavigation`, `FrameNewWindow`, `FrameUserPrompt`, `Geometry`, `HistorySwipeEvent`, `InputEvent`, `IntersectionObserverEntry`, `KeyboardEvent`, `MIDIMessageEvent`, `MarkdownSelection`, `MediaMetadata`, `MediaSessionActionDetails`, `MouseEvent`, `Picked`, `PointerEvent`, `ReorderEvent`, `ScrollEvent`, `Selection`, `TextDecorationSpan`, `TextDecorations`, `ToggleEvent`, `WheelEvent`"
+            ", `AtomEvent`, `AtomFace`, `ClipboardEvent`, `DOMRect`, `DOMRectReadOnly`, `DragDataItem`, `DragEvent`, `Failure`, `FocusEvent`, `FrameCapture`, `FrameDownload`, `FrameNavigation`, `FrameNewWindow`, `FrameUserPrompt`, `Geometry`, `HistorySwipeEvent`, `InputEvent`, `IntersectionObserverEntry`, `KeyboardEvent`, `KeyboardGeometryEvent`, `MIDIMessageEvent`, `MarkdownSelection`, `MediaMetadata`, `MediaSessionActionDetails`, `MouseEvent`, `Picked`, `PointerEvent`, `ReorderEvent`, `ScrollDragEvent`, `ScrollEvent`, `ScrollMetrics`, `Selection`, `TextDecorationSpan`, `TextDecorations`, `ToggleEvent`, `WheelEvent`"
         };
         assert_eq!(error.id, "type-unknown");
         assert_eq!(
@@ -381,7 +412,7 @@ fn type_choices_follow_the_resolver_without_duplicate_or_unavailable_names() {
     let root = app.write("app.contract", &format!("routes nav\n  home \"/\"\n{body}"));
     let error = contract::compile_path(&root).unwrap_err();
     assert_eq!(error.id, "type-unknown");
-    assert_eq!(error.message, format!("unknown type `strng`; known named types: {primitive_names}, `AtomEvent`, `AtomFace`, `ClipboardEvent`, `DOMRect`, `DOMRectReadOnly`, `DragEvent`, `Entry`, `Failure`, `FocusEvent`, `FrameCapture`, `FrameDownload`, `FrameNavigation`, `FrameNewWindow`, `FrameUserPrompt`, `Geometry`, `HistorySwipeEvent`, `InputEvent`, `IntersectionObserverEntry`, `KeyboardEvent`, `MIDIMessageEvent`, `MarkdownSelection`, `MediaMetadata`, `MediaSessionActionDetails`, `MouseEvent`, `Params`, `Picked`, `PointerEvent`, `ReorderEvent`, `Router`, `ScrollEvent`, `Selection`, `SharedFiles`, `Tab`, `TextDecorationSpan`, `TextDecorations`, `ToggleEvent`, `WheelEvent`"));
+    assert_eq!(error.message, format!("unknown type `strng`; known named types: {primitive_names}, `AtomEvent`, `AtomFace`, `ClipboardEvent`, `DOMRect`, `DOMRectReadOnly`, `DragDataItem`, `DragEvent`, `Entry`, `Failure`, `FocusEvent`, `FrameCapture`, `FrameDownload`, `FrameNavigation`, `FrameNewWindow`, `FrameUserPrompt`, `Geometry`, `HistorySwipeEvent`, `InputEvent`, `IntersectionObserverEntry`, `KeyboardEvent`, `KeyboardGeometryEvent`, `MIDIMessageEvent`, `MarkdownSelection`, `MediaMetadata`, `MediaSessionActionDetails`, `MouseEvent`, `Params`, `Picked`, `PointerEvent`, `ReorderEvent`, `Router`, `ScrollDragEvent`, `ScrollEvent`, `ScrollMetrics`, `Selection`, `SharedFiles`, `Tab`, `TextDecorationSpan`, `TextDecorations`, `ToggleEvent`, `WheelEvent`"));
     // Field resolution has already seen later declarations, even when it fails
     // while resolving the first shape's fields.
     let root = app.write("app.contract", "shape First\n  value: Ltaer\nshape Later\n  value: string\ncomponent App\n  view\n    text \"hello\"\n");
@@ -389,7 +420,7 @@ fn type_choices_follow_the_resolver_without_duplicate_or_unavailable_names() {
     assert_eq!(error.id, "type-unknown");
     assert!(error
         .message
-        .ends_with("`First`, `FocusEvent`, `FrameCapture`, `FrameDownload`, `FrameNavigation`, `FrameNewWindow`, `FrameUserPrompt`, `Geometry`, `HistorySwipeEvent`, `InputEvent`, `IntersectionObserverEntry`, `KeyboardEvent`, `Later`, `MIDIMessageEvent`, `MarkdownSelection`, `MediaMetadata`, `MediaSessionActionDetails`, `MouseEvent`, `Picked`, `PointerEvent`, `ReorderEvent`, `ScrollEvent`, `Selection`, `TextDecorationSpan`, `TextDecorations`, `ToggleEvent`, `WheelEvent`"));
+        .ends_with("`First`, `FocusEvent`, `FrameCapture`, `FrameDownload`, `FrameNavigation`, `FrameNewWindow`, `FrameUserPrompt`, `Geometry`, `HistorySwipeEvent`, `InputEvent`, `IntersectionObserverEntry`, `KeyboardEvent`, `KeyboardGeometryEvent`, `Later`, `MIDIMessageEvent`, `MarkdownSelection`, `MediaMetadata`, `MediaSessionActionDetails`, `MouseEvent`, `Picked`, `PointerEvent`, `ReorderEvent`, `ScrollDragEvent`, `ScrollEvent`, `ScrollMetrics`, `Selection`, `TextDecorationSpan`, `TextDecorations`, `ToggleEvent`, `WheelEvent`"));
 }
 
 #[test]
@@ -1422,26 +1453,24 @@ fn refusals_from_the_app_diaries_name_the_fix() {
     says(
         "component App\n  state s = \"ab\"\n  view\n    text len(s).toString()\n",
         "type-refused-idiom",
-        "write `x.length`, of text or of a list",
+        "`len` is not in Contract: write `x.length`, of text or of a list",
     );
-    // A switch's value pattern in `match`, inline, in a view and in an action.
-    let not_a_switch = |found: &str| {
-        format!("a `match` case is `some(x)` or `none`, found {found}: `match` takes an option; to choose by a value, compare it: `if x == \"a\"` in a view or an action, `x == \"a\" ? a : b` in an expression")
-    };
+    // A value `match` (LLP 1035.005.005): `case _` is `else`, and one `match`
+    // takes an option or a value, never both.
     says(
         "fn label(f: string): string = match f { case \"unread\" => \"Unread\", case _ => \"All\" }\ncomponent App\n  view\n    text (label(\"unread\"))\n",
-        "syntax-expected",
-        &not_a_switch("a string"),
+        "syntax-refused-idiom",
+        "a value `match`'s last arm is `else`: `else => …`",
     );
     says(
         "component App\n  state f = 1\n  view\n    match f\n      case 1\n        text \"one\"\n      case none\n        text \"none\"\n",
-        "syntax-expected",
-        &not_a_switch("number 1"),
+        "contract-match-arms",
+        "a `match` takes an option (`case some(x)`, `case none`) or a value (`case \"a\"`), not both",
     );
     says(
         "component App\n  state f = \"a\"\n  state n = 0\n  action go\n    match f\n      case some(x)\n        n = 1\n      case _\n        n = 2\n  view\n    button \"go\" press=go\n",
         "syntax-expected",
-        &not_a_switch("`_`"),
+        "this `match` takes an option, so its cases are `some(x)` and `none`, found `_`; a `match` on a value has only literal cases: `match x { case \"a\" => …, else => … }`",
     );
     let idiom = |call: &str| {
         refused(&format!("component App\n  state s = \"a\"\n  state xs = []\n  action go\n    xs = {call}\n  view\n    text s\n"))

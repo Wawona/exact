@@ -29,11 +29,26 @@
 import Foundation
 
 extension NodeView {
+    /// An unrelated prop update leaves the editor's draft alone. An explicit
+    /// value write also covers reconciliation after the field's own input.
+    func fieldValueWrite(set: [String: String], clear: [String]) -> String? {
+        guard let value = set["value"] ?? (clear.contains("value") ? "" : nil) else { return nil }
+        assert(value.utf16.elementsEqual((props["value"] ?? "").utf16))
+        return value
+    }
+
+    var fieldIsTextEntry: Bool {
+        switch props["type"]?.lowercased() {
+        case nil, "text", "search", "url", "tel", "email", "password": return true
+        default: return false
+        }
+    }
+
     /// The editor's text is now `value`, marked text and all. The app is
     /// told when that is not the text it knows: what it was last told
-    /// (`toldText`), or the value it last set.
-    func typedText(_ value: String) {
-        if value == toldText ?? props["value"] ?? "" { return }
+    /// (`toldText`), or the value it last set, compared as UTF-16 units.
+    package func typedText(_ value: String) {
+        if value.utf16.elementsEqual((toldText ?? props["value"] ?? "").utf16) { return }
         toldText = value
         presenter?.typed(id, value, input: handlers.contains("input"))
     }

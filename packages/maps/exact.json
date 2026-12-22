@@ -1,14 +1,29 @@
 {
   "kind": "interface",
   "name": "@exact/maps",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "substitute": "implementation",
+  "agent": { "tiles": "string" },
   "shapes": {
+    "MapBadgeColors": {
+      "backgroundColor": "option<string>",
+      "color": "option<string>",
+      "borderColor": "option<string>"
+    },
+    "MapBadge": {
+      "label": "string",
+      "backgroundColor": "option<string>",
+      "color": "option<string>",
+      "borderColor": "option<string>",
+      "selected": "option<MapBadgeColors>"
+    },
     "MapMarker": {
       "id": "string",
       "latitude": "number",
       "longitude": "number",
-      "title": "option<string>"
+      "title": "option<string>",
+      "badge": "option<MapBadge>",
+      "zIndex": "option<number>"
     },
     "MapCamera": {
       "latitude": "number",
@@ -33,7 +48,7 @@
       "maxZoom": { "type": "number" }
     },
     "android": {
-      "apiKey": { "type": "env", "required": "release", "missing": "maps-key-missing" }
+      "apiKey": { "type": "env", "required": "release", "missing": "maps-key-missing", "metadata": "com.google.android.geo.API_KEY" }
     }
   },
   "views": {
@@ -43,7 +58,9 @@
         "longitude": "number",
         "zoomLevel": "option<number>",
         "markers": "option<MapMarker[]>",
-        "selected": "option<string>"
+        "selected": "option<string>",
+        "apple.mapType": "option<enum<standard|satellite|hybrid|mutedStandard>>",
+        "apple.emphasisStyle": "option<enum<default|muted>>"
       },
       "events": [
         "change",

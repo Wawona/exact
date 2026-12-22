@@ -2,18 +2,26 @@ use super::*;
 use exact_kernel::{Kernel, PropValue};
 use exact_plan::{asm::Asm, builder::PlanBuilder, BindingsRow, Opcode, TypeKind};
 
+#[path = "deep_tests.rs"]
+mod deep;
 #[path = "fill_tests.rs"]
 mod fill;
 #[path = "key_reads_tests.rs"]
 mod key_reads;
+#[path = "laid_out_tests.rs"]
+mod laid_out;
 #[path = "ownership_tests.rs"]
 mod ownership;
 #[path = "position_tests.rs"]
 mod position;
 #[path = "rekey_tests.rs"]
 mod rekey;
+#[path = "sizing_tests.rs"]
+mod sizing;
 #[path = "smooth_tests.rs"]
 mod smooth;
+#[path = "snap_tests.rs"]
+mod snap;
 #[path = "text_tests.rs"]
 mod text;
 
@@ -152,17 +160,18 @@ fn env_with<'a>(plan: &'a Plan, slots: &'a [Value], strings: &'a crate::vm::Stri
         format: None,
         geometry: None,
         derives: &[],
-        resources: &[],
+        resources: (&[]).into(),
         params: &[],
         frames: &[],
         now_ms: 0.0,
-        pending_resources: &[],
-        failed_resources: &[],
-        failed_why: &[],
+        pending_resources: (&[]).into(),
+        current_resources: (&[]).into(),
+        failed_resources: (&[]).into(),
+        failed_why: (&[]).into(),
         pending_mutations: &[],
         failed_mutations: &[],
         store_dependent_derives: &[],
-        store_dependent_resources: &[],
+        store_dependent_resources: (&[]).into(),
     }
 }
 fn values(n: usize) -> Value {
@@ -286,6 +295,22 @@ impl Harness {
         };
         root.collection().unwrap()
     }
+}
+/// LLP 1168.000 D1.2: only a list that opens at its end keeps what its
+/// start asked; no other list's anchor reads it.
+#[test]
+fn only_a_list_that_opens_at_its_end_keeps_what_its_start_asked() {
+    let mut h = Harness::new(100, false, false);
+    let Child::Node(root) = &mut h.tree.children[0] else {
+        panic!()
+    };
+    let c = root.collection_mut().unwrap();
+    assert!(!c.opens_at_end);
+    c.disarm_edge(0);
+    assert!(!c.start_asked, "a list that opens at its start");
+    c.opens_at_end = true;
+    c.disarm_edge(0);
+    assert!(c.start_asked, "a list that opens at its end");
 }
 #[test]
 fn bounded_bootstrap_twenty_traversals_release_row_slots_and_kernel_views() {
@@ -494,7 +519,7 @@ fn focus_and_interaction_pins_are_disjoint_and_wrappers_have_no_sites() {
     assert!(matches!(path[0], InstanceStep::Row { .. }));
     let (_, frames) = h.tree.find(first.root, parent, &mut 0).unwrap();
     let row = frames[0].row.clone().unwrap();
-    row.borrow_mut().insert(4, Value::Number(7.0));
+    row.borrow_mut().slots.insert(4, Value::Number(7.0));
     let mut written = crate::instance::RowWrites::default();
     written.record(&frames, &row, 4);
     h.update_with(written).unwrap();
@@ -571,18 +596,22 @@ fn binary_feedback_roundtrips_and_rejects_malformed_reports() {
         old[..4].copy_from_slice(&version.to_le_bytes());
         assert!(CollectionFeedback::decode(&old).is_err());
     }
-    // The padding the host laid out (LLP 1010 §6.9) is a length: a negative
-    // or nonfinite one is refused at either end
-    for (end, bad) in [0, 1]
-        .into_iter()
-        .flat_map(|end| [(end, -1.0), (end, f64::NAN)])
-    {
-        let mut sent = bytes.clone();
-        sent[56 + end * 8..64 + end * 8].copy_from_slice(&bad.to_le_bytes());
-        assert!(CollectionFeedback::decode(&sent).is_err());
-        let mut wrong = f.clone();
-        wrong.padding[end] = bad;
-        assert!(wrong.encode().is_err());
+    // The padding the host laid out (LLP 1010 §6.9) is signed, a negative
+    // content inset in it (LLP 1123 D14): a nonfinite one is refused at either
+    // end, and a negative one taken
+    for end in [0, 1] {
+        for (value, taken) in [(-1.0, true), (f64::NAN, false), (f64::INFINITY, false)] {
+            let mut sent = bytes.clone();
+            sent[56 + end * 8..64 + end * 8].copy_from_slice(&value.to_le_bytes());
+            assert_eq!(
+                CollectionFeedback::decode(&sent).is_ok(),
+                taken,
+                "{end} {value}"
+            );
+            let mut wrong = f.clone();
+            wrong.padding[end] = value;
+            assert_eq!(wrong.encode().is_ok(), taken, "{end} {value}");
+        }
     }
     let mut fast = filled.clone();
     fast[80..88].copy_from_slice(&f64::INFINITY.to_le_bytes());
@@ -590,8 +619,7 @@ fn binary_feedback_roundtrips_and_rejects_malformed_reports() {
     for length in 0..bytes.len() {
         assert!(CollectionFeedback::decode(&bytes[..length]).is_err());
     }
-    let mut trailing = bytes.clone();
-    trailing.push(0);
+    let trailing = [&bytes[..], &[0]].concat();
     assert!(CollectionFeedback::decode(&trailing).is_err());
     let mut bad = bytes.clone();
     bad[92..96].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -604,65 +632,10 @@ fn binary_feedback_roundtrips_and_rejects_malformed_reports() {
     assert!(h.snapshot().json().contains("\"totalExtent\""));
 }
 
-#[test]
-fn snapshot_json_preserves_u64_metadata_as_decimal_strings() {
-    let snapshot = CollectionSnapshot {
-        view: 1,
-        axis: ListAxis::Vertical,
-        parent: None,
-        restored: false,
-        seeking: false,
-        waiting: false,
-        request: 0,
-        revision: (1_u64 << 53) + 1,
-        scroll_sequence: u64::MAX - 1,
-        count: 3,
-        total_extent: 96.0,
-        rows: vec![CollectionRow {
-            view: 2,
-            root: 3,
-            index: 1,
-            start: 32.0,
-            size: 32.0,
-            epoch: u64::MAX,
-            measured: true,
-        }],
-        correction: Some(AnchorCorrection {
-            scroll_sequence: (1_u64 << 53) + 3,
-            offset: 16.5,
-            from: None,
-            smooth: false,
-        }),
-        pending: true,
-    };
-    let expected = concat!(
-        r#"{"view":1,"axis":"y","revision":"9007199254740993","scrollSequence":"18446744073709551614","count":3,"totalExtent":96,"rows":["#,
-        r#"{"view":2,"root":3,"index":1,"start":32,"size":32,"epoch":"18446744073709551615","measured":true}],"pending":true,"#,
-        r#""correction":{"scrollSequence":"9007199254740995","offset":16.5}}"#,
-    );
-    assert_eq!(snapshot.json(), expected);
-    assert_eq!(
-        snapshots_json(std::slice::from_ref(&snapshot)),
-        format!("[{expected}]")
-    );
-    let mut batch = String::from("prefix:");
-    snapshot.write_json(&mut batch);
-    assert_eq!(batch, format!("prefix:{expected}"));
-
-    let mut initial = snapshot;
-    initial.revision = 1;
-    initial.scroll_sequence = 0;
-    initial.rows[0].epoch = 1;
-    initial.correction.as_mut().unwrap().scroll_sequence = 0;
-    let json = initial.json();
-    assert!(json.contains(r#""revision":"1","scrollSequence":"0""#));
-    assert!(json.contains(r#""epoch":"1""#));
-    assert!(json.contains(r#""correction":{"scrollSequence":"0""#));
-}
-
 /// LLP 1070.000 §2.6: a snapshot names the list's latest request as
 /// `lastRequest` once there has been one, ended or not, and as `request`
 /// only while it is under way.
+
 #[test]
 fn snapshot_json_names_the_latest_request_ended_or_under_way() {
     let mut snapshot = Harness::new(100, false, false).snapshot();
@@ -868,6 +841,47 @@ fn typography_restores_zero_prefix_without_moving_the_reading_anchor() {
 }
 
 #[test]
+fn rejected_native_feedback_names_the_list_and_leaves_it_usable() {
+    let mut r = crate::Runner::boot(
+        plan(5, false, false),
+        NoData,
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let mut feedback = runner_feedback(&r);
+    let view = feedback.view;
+    let site = r.plan_site_of(view).unwrap();
+    let initial = r.collections();
+    let mut wire = feedback.encode().unwrap();
+    // The port follows the version, view, revision, sequence and offset.
+    wire[32..40].copy_from_slice(&f64::NAN.to_le_bytes());
+    assert!(CollectionFeedback::decode(&wire).is_err());
+    let invalid_port = r.collection_feedback_bytes(&wire).err().unwrap();
+
+    feedback.padding = [3e38; 2];
+    let overflow = r
+        .collection_feedback_bytes(&feedback.encode().unwrap())
+        .err()
+        .unwrap();
+    for (error, reason) in [
+        (invalid_port, "malformed collection feedback"),
+        (overflow, "InvalidCollectionFeedback"),
+    ] {
+        let text = format!("{error:?}");
+        assert!(text.contains(reason), "{text}");
+        assert!(
+            text.ends_with(&format!(" in view {view} (site {})", site.0)),
+            "{text}"
+        );
+    }
+    assert!(!r.is_poisoned());
+    assert_eq!(r.collections(), initial);
+    r.collection_feedback(runner_feedback(&r)).unwrap();
+}
+
+#[test]
 fn aggregate_measurement_overflow_is_atomic_and_does_not_poison_runner() {
     for across_batches in [false, true] {
         let mut r = crate::Runner::boot(
@@ -915,7 +929,7 @@ fn aggregate_measurement_overflow_is_atomic_and_does_not_poison_runner() {
             matches!(
                 r.collection_feedback_bytes(&wire),
                 Err(crate::RunnerError::Instance(
-                    InstanceError::InvalidCollectionFeedback
+                    InstanceError::InvalidCollectionFeedback { .. }
                 ))
             ),
             "reject the aggregate extent before mutation"
@@ -1309,7 +1323,10 @@ fn a_repeated_key_is_kept_and_a_later_vm_trap_refuses_without_publication() {
     h.slots[0] = Value::list(next);
     assert!(matches!(
         h.update(),
-        Err(InstanceError::Trap(Trap::UnwrapNone { .. }))
+        Err(InstanceError::Evaluation {
+            trap: Trap::UnwrapNone { .. },
+            ..
+        })
     ));
     assert_eq!(h.snapshot(), before);
     assert_eq!(h.collection().keys.as_ptr(), keys);
@@ -1326,7 +1343,10 @@ fn a_key_repeating_a_reused_row_still_refuses_at_a_later_vm_trap() {
     h.slots[0] = Value::list(next);
     assert!(matches!(
         h.update(),
-        Err(InstanceError::Trap(Trap::UnwrapNone { .. }))
+        Err(InstanceError::Evaluation {
+            trap: Trap::UnwrapNone { .. },
+            ..
+        })
     ));
     assert_eq!(h.snapshot(), before);
 }
@@ -1359,7 +1379,10 @@ fn key_reuse_changed_row_trap_is_not_hidden_by_unchanged_key_field() {
     h.slots[0] = Value::list(next);
     assert!(matches!(
         h.update(),
-        Err(InstanceError::Trap(Trap::UnwrapNone { .. }))
+        Err(InstanceError::Evaluation {
+            trap: Trap::UnwrapNone { .. },
+            ..
+        })
     ));
     assert_eq!(h.snapshot(), before);
 }

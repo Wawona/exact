@@ -8,7 +8,7 @@
 use crate::error::DecodeError;
 use crate::generated::{StyleId, StyleMask, STYLE_MASK_WORDS};
 use crate::style::{
-    Color, ColorValue, Dimension, Edge, GridPlacement, GridTracks, Transitions, Vec2,
+    Color, ColorValue, Dimension, Edge, GridPlacement, GridTracks, SizeKeyword, Transitions, Vec2,
 };
 use exact_motion::easing::MAX_LINEAR_STOPS;
 use exact_motion::{
@@ -25,6 +25,12 @@ const BORDER_COLOR: u8 = Property::COUNT as u8 + 1;
 
 /// A path's `d` (LLP 1055.000 D15): its property's code, past the wire's.
 const PATH_D: u8 = Property::D as u8 + 1;
+
+/// `filter` (LLP 1003.002 D1): its property's code, past `d`'s.
+const FILTER: u8 = Property::Filter as u8 + 1;
+
+/// A box's `clip-path` (LLP 1003.003 D1): its property's code, past `filter`'s.
+const CLIP_PATH: u8 = Property::ClipPath as u8 + 1;
 
 /// Round `n` up to a multiple of 8.
 pub const fn align8(n: usize) -> usize {
@@ -140,11 +146,12 @@ impl<'a> Reader<'a> {
     }
 
     /// Read the line-height tag: 0 normal, 1 ratio plus f32, 2 length plus f32.
+    #[inline(never)]
     pub fn line_height(&mut self) -> Result<crate::style::LineHeight, DecodeError> {
         use crate::style::LineHeight;
         let value = match self.u8()? {
             0 => LineHeight::Normal,
-            1 => LineHeight::Number(self.f32()?),
+            1 => LineHeight::Number(f64::from(self.f32()?)),
             2 => LineHeight::Length(self.f32()?),
             _ => return Err(DecodeError::InvalidLineHeight),
         };
@@ -158,12 +165,14 @@ impl<'a> Reader<'a> {
     /// `env()` length at the top/right/bottom/left safe-area inset, 7 a
     /// `calc()` of a percent and points, 8–13 a viewport segment's
     /// width/height/top/left/bottom/right, 14–23 a viewport length, 24 a
-    /// calculation tree) then `f32` (the points added to an inset or a
+    /// calculation tree, 30–35 a container length, LLP 1123 D16) then `f32`
+    /// (a viewport or container length's percentage, the points added to an inset or a
     /// segment length); a `calc()` carries its percent first and a second
     /// `f32`; a segment length carries its two index bytes, `x` then `y`,
     /// after the `f32` (LLP 1078 D3); a calculation tree the other forms do
     /// not hold carries itself after a zero `f32` (`style::calc`, LLP 1116
     /// D5).
+    #[inline(never)]
     pub fn dimension(
         &mut self,
         style: StyleId,
@@ -188,9 +197,10 @@ impl<'a> Reader<'a> {
                 crate::style::env::decode(kind, value, x, y)
                     .ok_or(DecodeError::UnknownDimensionKind(kind))?
             }
-            14..=23 => {
-                Dimension::Viewport(crate::style::ViewportUnit::ALL[(kind - 14) as usize], value)
-            }
+            14..=23 | 30..=35 => Dimension::Viewport(
+                crate::style::ViewportUnit::from_kind(kind).expect("a unit's kind"),
+                value,
+            ),
             // A layout region's inset (LLP 1123 D10): its region and edge follow.
             25 => {
                 let (region, edge) = (self.u8()?, self.u8()?);
@@ -207,6 +217,14 @@ impl<'a> Reader<'a> {
                 Dimension::Compare(crate::style::Comparison::decode(self, style)?)
             }
             24 => return Err(DecodeError::InvalidComparison),
+            // A size keyword (LLP 1001.001 D2) after a zero `f32`.
+            26..=29 if value.to_bits() == 0 => {
+                let keyword = SizeKeyword::ALL[(kind - 26) as usize];
+                if !style.admits_size_keyword(keyword) {
+                    return Err(DecodeError::KeywordNotAdmitted { style });
+                }
+                Dimension::Keyword(keyword)
+            }
             other => return Err(DecodeError::UnknownDimensionKind(other)),
         };
         if kind != 0 && !dim.is_finite() {
@@ -232,6 +250,7 @@ impl<'a> Reader<'a> {
     /// (`0`) or a light/dark pair (`1`). Tagged the way `dimension` is —
     /// a kind byte then its payload — because a colour row may now hold
     /// either. @ref LLP 1034 D1
+    #[inline(never)]
     pub fn color_value(&mut self) -> Result<ColorValue, DecodeError> {
         match self.u8()? {
             0 => Ok(ColorValue::Fixed(self.color()?)),
@@ -260,6 +279,7 @@ impl<'a> Reader<'a> {
     }
 
     /// A row-specific keyword (0), or an explicit colour value (1 and its codec).
+    #[inline(never)]
     pub fn optional_color(&mut self) -> Result<Option<ColorValue>, DecodeError> {
         match self.u8()? {
             0 => Ok(None),
@@ -268,9 +288,14 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Read two colors.
-    pub fn color2(&mut self) -> Result<[Color; 2], DecodeError> {
-        Ok([self.color()?, self.color()?])
+    /// An `auto` keyword (0), or an integer (1 followed by i32).
+    #[inline(never)]
+    pub fn auto_i32(&mut self) -> Result<Option<i32>, DecodeError> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => self.i32().map(Some),
+            tag => Err(DecodeError::BadAutoI32(tag)),
+        }
     }
 
     /// Read and validate a grid template from its canonical CSS text.
@@ -298,6 +323,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Read a timing function (grammar: `schema.json` `_transitions`).
+    #[inline(never)]
     pub(crate) fn timing_function(&mut self) -> Result<TimingFunction, DecodeError> {
         Ok(match self.u8()? {
             0 => TimingFunction::Easing(Easing::Linear),
@@ -346,6 +372,7 @@ impl<'a> Reader<'a> {
     /// Read a `transition` row (grammar: `schema.json` `_transitions`) and
     /// validate it the way the evaluator will, so an invalid declaration is a
     /// decode rejection, never a later surprise.
+    #[inline(never)]
     pub fn transitions(&mut self) -> Result<Transitions, DecodeError> {
         let count = self.u8()?;
         if count as usize > MAX_TRANSITIONS {
@@ -357,6 +384,8 @@ impl<'a> Reader<'a> {
                 0 => TransitionProperty::All,
                 BORDER_COLOR => TransitionProperty::BorderColor,
                 PATH_D => TransitionProperty::Property(Property::D),
+                FILTER => TransitionProperty::Property(Property::Filter),
+                CLIP_PATH => TransitionProperty::Property(Property::ClipPath),
                 p => TransitionProperty::Property(
                     Property::from_wire(p - 1)
                         .filter(|p| *p != Property::ShadowColor)
@@ -375,7 +404,7 @@ impl<'a> Reader<'a> {
         }
         let transitions = Transitions(out);
         transitions
-            .validate()
+            .validate_linked()
             .map_err(DecodeError::InvalidTransition)?;
         Ok(transitions)
     }
@@ -488,6 +517,7 @@ impl Writer {
     }
 
     /// Append a length-prefixed string.
+    #[inline(never)]
     pub fn string(&mut self, s: &str) {
         self.u32(s.len() as u32);
         self.bytes(s.as_bytes());
@@ -499,13 +529,19 @@ impl Writer {
     }
 
     /// Append a tagged CSS line height.
+    #[inline(never)]
     pub fn line_height(&mut self, value: crate::style::LineHeight) {
         use crate::style::LineHeight;
         match value {
             LineHeight::Normal => self.u8(0),
             LineHeight::Number(n) => {
+                debug_assert_eq!(
+                    n,
+                    f64::from(n as f32),
+                    "line-height ratio must fit the wire"
+                );
                 self.u8(1);
-                self.f32(n);
+                self.f32(n as f32);
             }
             LineHeight::Length(n) => {
                 self.u8(2);
@@ -516,48 +552,58 @@ impl Writer {
 
     /// Append a dimension.
     pub fn dimension(&mut self, d: Dimension) {
+        self.dimension_ref(&d);
+    }
+
+    /// Append a dimension without cloning `Compare` boxes.
+    #[inline(never)]
+    pub fn dimension_ref(&mut self, d: &Dimension) {
         match d {
             Dimension::Auto => {
                 self.u8(0);
                 self.f32(0.0);
             }
             Dimension::Viewport(unit, v) => {
-                self.u8(14 + unit as u8);
-                self.f32(v);
+                self.u8(unit.kind());
+                self.f32(*v);
             }
             Dimension::Points(v) => {
                 self.u8(1);
-                self.f32(v);
+                self.f32(*v);
             }
             Dimension::Env(edge, v) => {
-                self.u8(3 + edge as u8);
-                self.f32(v);
+                self.u8(3 + *edge as u8);
+                self.f32(*v);
             }
             Dimension::Region(region, edge, v) => {
                 self.u8(25);
-                self.f32(v);
-                self.u8(region as u8);
-                self.u8(edge as u8);
+                self.f32(*v);
+                self.u8(*region as u8);
+                self.u8(*edge as u8);
             }
             Dimension::Segment(var, x, y, v) => {
-                self.u8(8 + var as u8);
-                self.f32(v);
-                self.u8(x);
-                self.u8(y);
+                self.u8(8 + *var as u8);
+                self.f32(*v);
+                self.u8(*x);
+                self.u8(*y);
             }
             Dimension::Percent(v) => {
                 self.u8(2);
-                self.f32(v);
+                self.f32(*v);
             }
             Dimension::Calc(p, v) => {
                 self.u8(7);
-                self.f32(p);
-                self.f32(v);
+                self.f32(*p);
+                self.f32(*v);
             }
             Dimension::Compare(c) => {
                 self.u8(24);
                 self.f32(0.0);
                 c.encode(self);
+            }
+            Dimension::Keyword(k) => {
+                self.u8(26 + *k as u8);
+                self.f32(0.0);
             }
         }
     }
@@ -574,6 +620,7 @@ impl Writer {
     }
 
     /// Write a colour as a row holds it (see `Reader::color_value`).
+    #[inline(never)]
     pub fn color_value(&mut self, c: ColorValue) {
         match c {
             ColorValue::Fixed(one) => {
@@ -621,6 +668,7 @@ impl Writer {
     }
 
     /// Write a colour keyword separately from transparent paint.
+    #[inline(never)]
     pub fn optional_color(&mut self, c: Option<ColorValue>) {
         self.u8(u8::from(c.is_some()));
         if let Some(c) = c {
@@ -628,10 +676,13 @@ impl Writer {
         }
     }
 
-    /// Append two colors.
-    pub fn color2(&mut self, c: [Color; 2]) {
-        self.color(c[0]);
-        self.color(c[1]);
+    /// Write `auto` separately from every integer, including zero.
+    #[inline(never)]
+    pub fn auto_i32(&mut self, n: Option<i32>) {
+        self.u8(u8::from(n.is_some()));
+        if let Some(n) = n {
+            self.i32(n);
+        }
     }
 
     /// Append a grid track list.
@@ -640,6 +691,7 @@ impl Writer {
     }
 
     /// Append a timing function.
+    #[inline(never)]
     pub(crate) fn timing_function(&mut self, timing: &TimingFunction) {
         match timing {
             TimingFunction::Easing(Easing::Linear) => self.u8(0),
@@ -680,6 +732,7 @@ impl Writer {
     }
 
     /// Append a `transition` row.
+    #[inline(never)]
     pub fn transitions(&mut self, t: &Transitions) {
         debug_assert!(t.0.len() <= MAX_TRANSITIONS);
         self.u8(t.0.len() as u8);
@@ -708,7 +761,7 @@ impl Writer {
     }
 }
 
-#[cfg(test)]
+#[cfg(test)] // Keep a suffix here to exercise the wire digest's test-source cutoff.
 mod tests {
     use super::*;
     use crate::style::{GridLine, GridTrack, GridTrackMax, GridTrackMin};
@@ -729,7 +782,9 @@ mod tests {
         // schema. The literal makes an accidental removal of that coupling a
         // test failure whenever the byte snapshot above is intentionally moved.
         // Recomputed when the schema changes; the digest test prints the value.
-        assert_eq!(SCHEMA_DIGEST, 0x135f_3268_3c5c_0688);
+        // Apple JSON record and inline style declarations participate (LLP 1172.001 E4),
+        // even when the EXWF codec bytes above stay unchanged.
+        assert_eq!(SCHEMA_DIGEST, 0xc2393ff65b3aff75);
     }
 
     #[test]
@@ -785,7 +840,39 @@ mod tests {
                 Ok(Dimension::Env(*edge, i as f32 * 1.5))
             );
         }
-        let mut r = Reader::new(&[26u8, 0, 0, 0, 0]);
+        // Past the container units' kinds, 30 to 35
+        let mut r = Reader::new(&[36u8, 0, 0, 0, 0]);
+        assert_eq!(
+            r.dimension(StyleId::Width, true),
+            Err(DecodeError::UnknownDimensionKind(36))
+        );
+    }
+
+    #[test]
+    fn size_keywords_round_trip_on_the_rows_that_take_them() {
+        for (i, keyword) in SizeKeyword::ALL.into_iter().enumerate() {
+            let mut w = Writer::new();
+            w.dimension(Dimension::Keyword(keyword));
+            let bytes = w.into_vec();
+            assert_eq!(bytes, [26 + i as u8, 0, 0, 0, 0]);
+            let decode = |style| Reader::new(&bytes).dimension(style, true);
+            assert_eq!(decode(StyleId::FlexBasis), Ok(Dimension::Keyword(keyword)));
+            let on_width = if keyword == SizeKeyword::Content {
+                Err(DecodeError::KeywordNotAdmitted {
+                    style: StyleId::Width,
+                })
+            } else {
+                Ok(Dimension::Keyword(keyword))
+            };
+            assert_eq!(decode(StyleId::Width), on_width);
+            assert_eq!(
+                decode(StyleId::PaddingTop),
+                Err(DecodeError::KeywordNotAdmitted {
+                    style: StyleId::PaddingTop
+                })
+            );
+        }
+        let mut r = Reader::new(&[26u8, 0, 0, 0x80, 0x3f]);
         assert_eq!(
             r.dimension(StyleId::Width, true),
             Err(DecodeError::UnknownDimensionKind(26))
@@ -799,7 +886,7 @@ mod tests {
             panic!("{text}");
         };
         let mut w = Writer::new();
-        w.dimension(d);
+        w.dimension(d.clone());
         let bytes = w.into_vec();
         assert_eq!(bytes[0], 24, "a comparison is kind 24");
         let mut r = Reader::new(&bytes);
@@ -1009,7 +1096,7 @@ mod viewport_tests {
         for unit in crate::ViewportUnit::ALL {
             let value = Dimension::Viewport(unit, 10.0);
             let mut writer = Writer::new();
-            writer.dimension(value);
+            writer.dimension(value.clone());
             let bytes = writer.into_vec();
             assert_eq!(
                 Reader::new(&bytes).dimension(StyleId::Width, true).unwrap(),

@@ -1,4 +1,4 @@
-// The strings table sets HTML's lang/dir on native presentation too.
+// The language op carries the resolved language and applied layout direction.
 #if os(macOS)
 import AppKit
 #else
@@ -6,24 +6,49 @@ import UIKit
 #endif
 
 extension Presenter {
-    func applyLanguage(_ batch: Batch) {
-        let language = batch.ops.last { $0.op == .language }
-        if let language {
-            documentLanguage = language.payload["lang"] as? String ?? ""
-            documentDirection = language.payload["dir"] as? String ?? "ltr"
+    /// Accessibility can ask for a hyphenated paragraph while its run table is being applied.
+    func takeLanguage(_ batch: Batch) -> Bool {
+        guard let language = batch.ops.last(where: { $0.op == .language }) else { return false }
+        documentLanguage = language.payload["lang"] as? String ?? ""
+        documentDirection = language.payload["dir"] as? String ?? "ltr"
+        return true
+    }
+
+    /// Invalidate live auto-hyphenated paragraphs whose cached spec was built
+    /// in an earlier document language. Runs while `applying` is true so
+    /// same-batch text consumers (`changedText`, visible text refresh) see it.
+    func invalidateHyphenatedParagraphsForLanguage() {
+        NodeView.textTemplateEpoch &+= 1
+        for node in views.values where node.isParagraph {
+            guard let spec = node.cachedTextSpec, spec.automaticHyphens, spec.language != documentLanguage else { continue }
+            node.invalidateText()
+            #if os(macOS)
+            node.needsDisplay = true
+            #else
+            node.setNeedsDisplay()
+            #endif
         }
-        guard language != nil || batch.ops.contains(where: { [.create, .style, .props, .children].contains($0.op) }) else { return }
+    }
+
+    func applyLanguage(_ batch: Batch, documentChanged: Bool) {
+        guard documentChanged || batch.ops.contains(where: { [.create, .style, .props, .children].contains($0.op) }) else { return }
         let changed: [NodeView]
-        if language != nil {
+        if documentChanged {
             changed = Array(views.values)
         } else {
-            changed = Set(batch.ops.compactMap(\.nodeID)).compactMap { views[$0] }
+            var ids = Set<UInt32>()
+            for op in batch.ops where [.create, .style, .props, .children].contains(op.op) {
+                if let id = op.nodeID { ids.insert(id) }
+            }
+            guard !ids.isEmpty else { return }
+            changed = ids.compactMap { views[$0] }
         }
         #if os(macOS)
         root.userInterfaceLayoutDirection = documentDirection == "rtl" ? .rightToLeft : .leftToRight
         #else
         root.semanticContentAttribute = documentDirection == "rtl" ? .forceRightToLeft : .forceLeftToRight
         root.accessibilityLanguage = documentLanguage.isEmpty ? nil : documentLanguage
+        if documentChanged { turnChrome() }
         #endif
         for node in changed {
             let direction = node.style["direction"]?.string ?? documentDirection
@@ -41,6 +66,27 @@ extension Presenter {
     }
 
     #if !os(macOS)
+    /// UIKit's own chrome (a navigation bar's Back, the tab bar's order, a
+    /// sheet's bar) follows the `layoutDirection` trait, which a view's
+    /// `semanticContentAttribute` does not set. The controllers Exact owns
+    /// take the document's direction once it is told one: the navigation
+    /// owner and each presented sheet. The embedder's window and its other
+    /// controllers, another session's among them, keep their own.
+    package func turnChrome() {
+        let direction: UITraitEnvironmentLayoutDirection = documentDirection == "rtl" ? .rightToLeft : .leftToRight
+        guard chromeDirection != direction else { return }
+        chromeDirection = direction
+        for controller in navigation.chromeOwners + modals.controllers { turnChrome(controller) }
+    }
+
+    /// `controller` takes the document's direction, as it is installed or
+    /// presented and when the direction changes.
+    package func turnChrome(_ controller: UIViewController) {
+        guard let direction = chromeDirection,
+              !controller.traitOverrides.contains(UITraitLayoutDirection.self) || controller.traitOverrides.layoutDirection != direction else { return }
+        controller.traitOverrides.layoutDirection = direction
+    }
+
     /// A platform view a node holds (a field, a control) is told the
     /// language; a node reads it (`NodeView.accessibilityLanguage`).
     private func setLanguage(_ view: UIView) {
@@ -48,6 +94,16 @@ extension Presenter {
         for child in view.subviews where !(child is NodeView) { setLanguage(child) }
     }
     #endif
+}
+
+extension NodeView {
+    /// Offstage text can draw or answer an accessibility read before its document is revealed.
+    var paragraphLanguage: String {
+        #if os(macOS)
+        if case .preparing(let publication) = stage, !publication.committed, let language = publication.language { return language }
+        #endif
+        return presenter?.documentLanguage ?? ""
+    }
 }
 
 #if !os(macOS)

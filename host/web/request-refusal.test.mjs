@@ -1,3 +1,4 @@
+import { hostFixtureFile, glueCase } from './tests/glue-fixture.mjs';
 import { expect, test } from 'bun:test';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -6,16 +7,19 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { Worker } from 'node:worker_threads';
 import { boundedHttpBody, request, streamed } from './http-body.js';
-import { deferredFulfill, refusal } from './navigation.js';
-import { admittingGrant, admitsNetwork, coversPath, createGrantSet, grantError, sameGrantDeclaration, scopedGrantSet } from './grant-admission.js';
-import { createRequestExecutor, createSecretFacade, fetchWith, redirectOf } from '../web-js/admission.js';
+import { deferredFulfill, refusal } from './navigation/requests.js';
+import { bundledAsset, admittingGrant, admitsNetwork, coversPath, createGrantSet, grantError, grantWords, sameGrantDeclaration, scopedGrantSet } from './grant-admission.js';
+import { createRequestExecutor, createSecretFacade, fetchTarget, fetchWith, redirectOf } from '../web-js/admission.js';
 import { cdpBrowser, chromium } from '../../scripts/agent-launch.mjs';
 import { need } from '../../scripts/coverage.mjs';
+import { builtFile } from '../web-js/content-names.mjs';
+import { bundleHostModule, localImports } from '../web-js/glue.mjs';
+import { loadEmpty, runtimeSource, stageRuntime, stageHostHelpers } from './tests/stand-ins.mjs';
 const { unavailable } = chromium(), chromeTest = need('chrome', unavailable);
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 // The real `redirectOf` and `ownWithout`, for a stub `admission.js` written beside a module under test
-const realHelpers = `export { ownWithout, redirectOf, signalDeadline, within } from ${JSON.stringify(pathToFileURL(resolve(ROOT, 'host/web-js/admission.js')).href)}; `;
+const realHelpers = `export { fetchTarget, ownWithout, redirectOf, signalDeadline, socketProtocols, within } from ${JSON.stringify(pathToFileURL(resolve(ROOT, 'host/web-js/admission.js')).href)}; `;
 const sets = new Map();
 const normalizers = new Map();
 function builtNormalizer(target, run = spawnSync) {
@@ -102,17 +106,17 @@ test('wasm and JS request executors refuse outside origins and redirects, and ad
   const js = createRequestExecutor('test.app', set, response => response.arrayBuffer());
   try {
     for (const run of [wasm, js]) {
-      const refused = await run({ method: 'GET', url: `${destination.url}outside`, headers: [] });
+      const refused = await run({ method: 'GET', url: `${destination.url}outside`, headers: [], origin: 'app' });
       expect(refused.failed ?? refused.kind).toBe(2);
       expect(refused.message ?? text(refused)).toBe("outside the app's grants (net.fetch)");
-      const admitted = await run({ method: 'GET', url: `${origin.url}ok`, headers: [] });
+      const admitted = await run({ method: 'GET', url: `${origin.url}ok`, headers: [], origin: 'app' });
       expect(admitted.failed ?? admitted.kind ?? 0).toBe(0);
       expect(new TextDecoder().decode(admitted.body)).toBe('ok');
-      const redirected = await run({ method: 'GET', url: `${origin.url}redirect`, headers: [] });
+      const redirected = await run({ method: 'GET', url: `${origin.url}redirect`, headers: [], origin: 'app' });
       expect(redirected.failed ?? redirected.kind).toBe(2);
       // It names where the redirect led (podcast F5), as the native executor does.
       expect(redirected.message ?? text(redirected)).toBe(`outside the app's grants (net.fetch): redirected to ${destination.url.origin}`);
-      const grantedRedirect = await run({ method: 'GET', url: `${origin.url}granted-redirect`, headers: [] });
+      const grantedRedirect = await run({ method: 'GET', url: `${origin.url}granted-redirect`, headers: [], origin: 'app' });
       expect(grantedRedirect.failed ?? grantedRedirect.kind ?? 0).toBe(0);
       expect(new TextDecoder().decode(grantedRedirect.body)).toBe('granted');
     }
@@ -125,7 +129,7 @@ test('wasm and JS accept a POST redirected through an ungranted origin to a gran
   const origin = Bun.serve({ port: 0, fetch() { return new Response(null, { status: 307, headers: { location: `${hop.url}middle` } }); } });
   const set = normalized(`net.fetch ${origin.url.origin}\nnet.fetch ${final.url.origin}`), js = createRequestExecutor('test.app', set, response => response.arrayBuffer());
   try {
-    for (const run of [() => request({ method: 'POST', url: `${origin.url}start`, headers: [], body: btoa('payload') }, { grantSet: set, controllers: new Set(), moduleLoader: null }), () => js({ method: 'POST', url: `${origin.url}start`, headers: [], raw: 'payload' })]) {
+    for (const run of [() => request({ method: 'POST', url: `${origin.url}start`, headers: [], body: btoa('payload') }, { grantSet: set, controllers: new Set(), moduleLoader: null }), () => js({ method: 'POST', url: `${origin.url}start`, headers: [], raw: 'payload', origin: 'app' })]) {
       const result = await run(); expect([result.failed ?? result.kind ?? 0, new TextDecoder().decode(result.body)]).toEqual([0, 'accepted']);
     }
     expect([hops, finals]).toEqual([[['POST', 'payload'], ['POST', 'payload']], [['POST', 'payload'], ['POST', 'payload']]]);
@@ -146,7 +150,7 @@ test('the redirect mode reaches every web executor', async () => {
     expect(manual.status).not.toBe(200);
     const error = await wasm({ method: 'GET', url: `${origin.url}authorize`, headers: [], redirect: 'error' });
     expect(error.failed ?? error.kind).not.toBe(0);
-    const stream = await streamed({ method: 'GET', url: `${origin.url}authorize`, headers: [], redirect: 'manual' }, set, () => {}, new AbortController());
+    const stream = await streamed({ method: 'GET', url: `${origin.url}authorize`, headers: [], redirect: 'manual', origin: 'app' }, set, () => {}, new AbortController());
     expect(stream.status).not.toBe(200);
     const fetched = await fetchWith(set, `${origin.url}authorize`, { redirect: 'manual' });
     expect(fetched.status).not.toBe(200);
@@ -189,7 +193,7 @@ test('a response over its size limit is Refused on every web executor', async ()
     expect([within.kind, within.body.length]).toEqual([0, 4096]);
     const rust = createRequestExecutor('test.app', set, boundedHttpBody);
     for (const at of [url, `${origin.url}open`]) {
-      expect(await rust({ method: 'GET', url: at, headers: [], maxResponseBytes: 64 })).toEqual({ failed: 2, message: 'HTTP response exceeds limit' });
+      expect(await rust({ method: 'GET', url: at, headers: [], maxResponseBytes: 64, origin: 'app' })).toEqual({ failed: 2, message: 'HTTP response exceeds limit' });
       const refused = await fetchWith(set, at, { exactIndependentHttp: { maxResponseBytes: 64 } }).catch(e => e);
       expect([refused.name, refused.kind, refused.message]).toEqual(['FetchError', 'Refused', 'HTTP response exceeds limit']);
     }
@@ -214,7 +218,7 @@ test('a redirect rejected before the browser exposes a Response is the declared 
   ];
   try {
     for (const run of runs) {
-      const result = await run({ method: 'GET', url: origin.url.href, headers: [] });
+      const result = await run({ method: 'GET', url: origin.url.href, headers: [], origin: 'app' });
       expect(result.failed ?? result.kind).toBe(1);
       expect(result.message ?? text(result)).not.toContain("outside the app's grants");
     }
@@ -290,10 +294,18 @@ test('TypeScript fetch exposes FetchError kinds while a late host module keeps b
   Object.defineProperty(globalThis, 'Headers', { configurable: true, writable: true, value: class extends NativeHeaders {
     constructor(value) { if (value && Object.keys(value).some(name => name.includes(' '))) throw new TypeError('Invalid header name'); super(value); }
   } });
+  const documentDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: { baseURI: new URL('/mount/', origin.url).href } });
   try {
+    expect(fetchTarget('/assets/feed.json', {exactStream: () => {}, exactLongPoll: {cursor: 'since', from: 'seq'}})).toBe(origin.url.origin + '/assets/feed.json');
+    expect((await fetchWith(set, 'data.json')).url).toBe(new URL('/mount/data.json', origin.url).href);
+    expect((await request({ op: 'request', method: 'GET', url: 'data.json', headers: {} }, { grantSet: set, controllers: new Set() })).kind).toBe(0);
+    globalThis.document.baseURI = 'https://ungranted.test/path/';
+    await expect(fetchWith(set, '/data.json')).rejects.toMatchObject({ kind: 'Refused' });
+    globalThis.document.baseURI = origin.url.href;
     await expect(fetchWith(set, 'https://outside.test/')).rejects.toMatchObject({ name: 'FetchError', kind: 'Refused', message: "outside the app's grants (net.fetch)" });
     await expect(fetchWith(set, 'http://[')).rejects.toMatchObject({ name: 'FetchError', kind: 'Network' });
-    await expect(fetchWith(set, '/relative')).rejects.toMatchObject({ name: 'FetchError', kind: 'Network' });
+    expect((await fetchWith(set, '/relative')).url).toBe(new URL('/relative', origin.url).href);
     await expect(fetchWith(set, origin.url, { headers: { 'Bad Name': 'x' } })).rejects.toMatchObject({ name: 'FetchError', kind: 'Network' });
     await expect(fetchWith(set, '/assets/runtime.wasm', { headers: { 'Bad Name': 'x' } })).rejects.toMatchObject({ name: 'FetchError', kind: 'Network' });
     expect(await (await fetchWith(set, origin.url)).text()).toBe('ok');
@@ -308,6 +320,7 @@ test('TypeScript fetch exposes FetchError kinds while a late host module keeps b
   } finally {
     origin.stop(true);
     if (locationDescriptor) Object.defineProperty(globalThis, 'location', locationDescriptor); else delete globalThis.location;
+    if (documentDescriptor) Object.defineProperty(globalThis, 'document', documentDescriptor); else delete globalThis.document;
     if (headersDescriptor) Object.defineProperty(globalThis, 'Headers', headersDescriptor); else delete globalThis.Headers;
   }
 });
@@ -317,9 +330,12 @@ test('a bodyless same-origin assets GET is host I/O on the JS target', async () 
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'location');
   Object.defineProperty(globalThis, 'location', { configurable: true, value: { href: origin.url.href, origin: origin.url.origin } });
   try {
+    const asset = '/assets/runtime.wasm', initial = origin.url.origin + '/mount' + asset;
+    expect(bundledAsset(asset, initial, origin.url.origin + '/mount/assets/next.wasm')).toBe(true);
+    expect(bundledAsset(asset, initial, origin.url.origin + '/mount/next')).toBe(false);
     expect(await (await fetchWith(normalized(''), '/assets/runtime.wasm')).text()).toBe('/assets/runtime.wasm');
     expect(await (await fetchWith(normalized(''), '/assets/runtime.wasm', null)).text()).toBe('/assets/runtime.wasm');
-    await expect(fetchWith(normalized(''), '/assets/runtime.wasm', { method: 'POST' })).rejects.toMatchObject({ kind: 'Network' });
+    await expect(fetchWith(normalized(''), '/assets/runtime.wasm', { method: 'POST' })).rejects.toMatchObject({ kind: 'Refused' });
   } finally {
     origin.stop(true);
     if (descriptor) Object.defineProperty(globalThis, 'location', descriptor); else delete globalThis.location;
@@ -445,23 +461,29 @@ test('sealed native tuples still require valid source grammar and exact decoded 
 
 test('the production file command refuses a source outside the admitted fs.read prefix', async () => {
   const dir = mkdtempSync(resolve(tmpdir(), 'exact-files-admission-'));
-  writeFileSync(resolve(dir, 'files.js'), readFileSync(resolve(ROOT, 'host/web-js/files.js'), 'utf8')
-    .replace("from './rt.js'", "from './rt-stub.js'").replace("from './navigation.js'", "from './navigation-stub.js'"));
-  writeFileSync(resolve(dir, 'rt-stub.js'), `export const journal=[],clock={now:0,agent:true},inflight={n:0},Hosts={},OnHooks={},Views=new Map(),data={appId:'test.files'};export const nextTicket=()=>1,viewId=()=>1,painted=()=>Promise.resolve();\n`);
+  // The real modules files.js needs, and a stand-in for any other it imports; the test's own below replace some. The
+  // runtime's stand-in states the values files.js reads, and every other name files.js takes from it does nothing.
+  const runtimeValues = { journal: '[]', clock: '{now:0,agent:true}', inflight: '{n:0}', Hosts: '{}', OnHooks: '{}', Views: 'new Map()', data: "{appId:'test.files'}", nextTicket: '()=>1', viewId: '()=>1', painted: '()=>Promise.resolve()' };
+  stageRuntime(dir, ['rt-link.js', 'pointer.js', 'url.js'], { 'rt.js': runtimeValues }, ['files.js']);
+  writeFileSync(resolve(dir, 'files.js'), runtimeSource('files.js').replace("from './navigation.js'", "from './navigation-stub.js'"));
   writeFileSync(resolve(dir, 'navigation-stub.js'), `export { inertAncestor, liveById } from './navigation.js';\nexport const reportPlace=()=> ['en','UTC','1'].join(String.fromCharCode(0));\n`);
-  cpSync(resolve(ROOT, 'host/web-js/pointer.js'), resolve(dir, 'pointer.js'));
-  writeFileSync(resolve(dir, 'admission.js'), readFileSync(resolve(ROOT, 'host/web-js/admission.js'), 'utf8').replaceAll("'../web/grant-admission.js'", "'./grant-admission.js'").replaceAll("'../web/faults.js'", "'./faults.js'").replaceAll("'../web/address-space.js'", "'./address-space.js'"));
-  for (const name of ['grant-admission.js', 'address-space.js', 'faults.js', 'navigation.js']) cpSync(resolve(ROOT, 'host/web', name), resolve(dir, name));
+  writeFileSync(resolve(dir, 'admission.js'), localImports(readFileSync(resolve(ROOT, 'host/web-js/admission.js'), 'utf8')));
+  stageHostHelpers(dir);
+  for (const name of ['grant-admission.js', 'address-space.js', 'faults.js', 'navigation.js']) writeFileSync(resolve(dir, name), hostFixtureFile(resolve(ROOT, 'host/web', name)));
   const documentDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'document');
-  Object.defineProperty(globalThis, 'document', { configurable: true, value: { getElementById: () => ({ localName: 'button', isConnected: true, getAttribute: () => null, dispatchEvent() {}, closest: () => null }), contains: () => true /* liveById: a live, attached element */ } });
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: { getElementById: () => ({ localName: 'button', isConnected: true, getAttribute: () => null, hasAttribute: () => false, dispatchEvent() {}, closest: () => null }), contains: () => true /* liveById: a live, attached element */ } });
   globalThis.exact = {};
   try {
     const admission = await import(pathToFileURL(resolve(dir, 'admission.js')).href);
     admission.setAppGrantSet(normalized('fs.read app:/elsewhere'));
-    const runtime = await import(pathToFileURL(resolve(dir, 'rt-stub.js')).href);
+    const runtime = await import(pathToFileURL(resolve(dir, 'rt.js')).href);
     await import(pathToFileURL(resolve(dir, 'files.js')).href);
     runtime.Hosts.saveFile('export', 'app:/data/notes.json', 'notes.json');
     expect(runtime.journal.at(-1)).toContain('outside the app\'s fs.read grants');
+    // and the admitted prefix is not refused: the grant check itself ran
+    const said = runtime.journal.length;
+    runtime.Hosts.saveFile('export', 'app:/elsewhere/ok.json', 'ok.json');
+    expect(runtime.journal.slice(said).filter(line => line.includes('refused'))).toEqual([]);
   } finally {
     if (documentDescriptor) Object.defineProperty(globalThis, 'document', documentDescriptor); else delete globalThis.document;
     delete globalThis.exact;
@@ -475,6 +497,8 @@ test('the web matcher consumes the Rust grammar corpus', () => {
     const set = normalized(item.spec);
     expect(!grantError(set), item.spec).toBe(item.ok);
     for (const [url, admitted] of item.fetch ?? []) expect(admitsNetwork(set, url, 'fetch'), `${item.spec}: ${url}`).toBe(admitted);
+    if (item.spec === 'net.fetch loopback')
+      for (const [url] of item.fetch ?? []) expect(admitsNetwork(set, url, 'fetch', true), `${item.spec} render: ${url}`).toBe(false);
     for (const [url, admitted] of item.websocket ?? []) expect(admitsNetwork(set, url, 'websocket'), `${item.spec}: socket ${url}`).toBe(admitted);
     if (item.spec.startsWith('net.websocket ') && item.spec.includes('://*.'))
       for (const [url, admitted] of item.websocket ?? []) expect(admittingGrant(set, url, 'websocket'), `${item.spec}: socket line ${url}`).toBe(admitted ? item.spec : null);
@@ -522,9 +546,11 @@ test('a clean JS dist imports every lazy storage and document entry with its com
     expect(built.status, built.stderr || built.stdout).toBe(0);
     globalThis.exact ??= {};
     for (const name of ['grant-admission.js', 'storage-fs.js', 'storage-sqlite.js', 'storage-request.js', 'picker-glue.js', 'documents-glue.js']) {
-      await import(`${pathToFileURL(resolve(dist, name)).href}?built=${Date.now()}-${name}`);
+      await import(`${pathToFileURL(resolve(dist, builtFile(dist, name))).href}?built=${Date.now()}-${name}`);
     }
     for (const name of ['storage-worker.js', 'sqlite3.mjs', 'sqlite3.wasm']) expect(existsSync(resolve(dist, name)), name).toBe(true);
+    // The copied storage-request.js imports the documents glue, so in this build the glue keeps its name (LLP 1153.004).
+    expect([builtFile(dist, 'storage-request.js') === 'storage-request.js', builtFile(dist, 'documents-glue.js')]).toEqual([false, 'documents-glue.js']);
   } finally { rmSync(dist, { recursive: true, force: true }); }
 }, 60_000);
 
@@ -631,7 +657,7 @@ test('a body read from a file is bounded by the deadline, and a socket refuses o
 // rejection unhandled (Astra, post-landing).
 test('a pre-aborted exactBodyFrom fetch rejects once, reads nothing, and leaves nothing unhandled', async () => {
   const dir = mkdtempSync(resolve(tmpdir(), 'exact-ts-fetch-abort-'));
-  for (const name of ['ts-fetch.js', 'ts-body-from.js']) cpSync(resolve(ROOT, 'host/web-js', name), resolve(dir, name));
+  for (const name of ['ts-fetch.js', 'ts-body-from.js']) writeFileSync(resolve(dir, name), runtimeSource(name));
   writeFileSync(resolve(dir, 'admission.js'), '' + realHelpers + 'export class FetchError extends Error { constructor(kind, message) { super(message); this.kind = kind; } } export const coversPath = () => { globalThis.bodyReads = (globalThis.bodyReads ?? 0) + 1; return true; }; export const fetchWith = async () => { globalThis.sentBodies = (globalThis.sentBodies ?? 0) + 1; return new Response(); }; export const overlaying = { on: false }; export const inOverlay = api => new Error(api);\n');
   writeFileSync(resolve(dir, 'admission-data.js'), 'export const tsGrantSet = {};\n');
   const unhandled = [];
@@ -651,8 +677,8 @@ test('a pre-aborted exactBodyFrom fetch rejects once, reads nothing, and leaves 
 // or a stream registered, and a later change to the options is not the request's.
 test('the JS target checks and takes the redirect mode once, as fetch is called', async () => {
   const dir = mkdtempSync(resolve(tmpdir(), 'exact-ts-fetch-redirect-'));
-  writeFileSync(resolve(dir, 'ts-fetch.js'), readFileSync(resolve(ROOT, 'host/web-js/ts-fetch.js'), 'utf8'));
-  writeFileSync(resolve(dir, 'ts-body-from.js'), readFileSync(resolve(ROOT, 'host/web-js/ts-body-from.js'), 'utf8'));
+  writeFileSync(resolve(dir, 'ts-fetch.js'), runtimeSource('ts-fetch.js'));
+  writeFileSync(resolve(dir, 'ts-body-from.js'), runtimeSource('ts-body-from.js'));
   writeFileSync(resolve(dir, 'admission.js'), `${realHelpers}export class FetchError extends Error { constructor(kind, message) { super(message); this.kind = kind; } } export const coversPath = () => { globalThis.redirectReads = (globalThis.redirectReads ?? 0) + 1; return true; }; export const fetchWith = async (set, input, init, expires, redirect) => { globalThis.redirectSent = redirect; return new Response(); }; export const overlaying = { on: false }; export const inOverlay = api => new Error(api);\n`);
   writeFileSync(resolve(dir, 'admission-data.js'), 'export const tsGrantSet = {};\n');
   writeFileSync(resolve(dir, 'storage-fs.js'), 'export const requestBody = async () => new Blob([\'x\']);\n');
@@ -677,6 +703,11 @@ test('the JS target checks and takes the redirect mode once, as fetch is called'
     });
     void appFetch('https://x.test/events', inherited);
     expect([answering.call.stream.init === inherited, answering.call.stream.redirect, reads]).toEqual([true, 'manual', 1]);
+    answering.call = { turn: true }; reads = 0;
+    const withProtocols = Object.create(inherited, { exactProtocols: { value: ['events.v1'] } });
+    void appFetch('wss://x.test/events', withProtocols);
+    expect([answering.call.stream.init.method, answering.call.stream.init.exactStream, answering.call.stream.redirect, reads])
+      .toEqual(['POST', inherited.exactStream, 'manual', 1]);
     // An upload reads it once too, and sends the mode it read
     reads = 0;
     const once = { method: 'POST', exactBodyFrom: 'app:/data/p.jpg', get redirect() { if (reads++) throw new Error('read twice'); return 'manual'; } };
@@ -684,7 +715,6 @@ test('the JS target checks and takes the redirect mode once, as fetch is called'
     expect([globalThis.redirectSent, reads]).toEqual(['manual', 1]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
-
 // @ref LLP 1108 D6 R2 — `exactBodyFrom` on the JS target: the app file is the
 // request's body, read from the page's store as a Blob (a picked entry is its
 // own File), with no Content-Type but the author's; a missing file and a path
@@ -760,7 +790,6 @@ export const answer: Answer = (source, args, store, storage, native) => sources[
     rmSync(dir, { recursive: true, force: true });
   }
 }, 60_000);
-
 // @ref LLP 1069.002 D7 — an `image` shows a file the app keeps in `app:/data`
 // on the JS target, bound or literal, and again after the page reloads
 // (recipes F9, gallery F7): the web host's file store, as an object URL.
@@ -796,60 +825,55 @@ chromeTest('an app:/data image shows from the page\'s store, after a reload too'
     rmSync(dir, { recursive: true, force: true });
   }
 }, 60_000);
-
 test("glue.js's grants arm keeps auth lines from a malformed I/O declaration and freezes the set", async () => {
-  const source = readFileSync(new URL('./glue.js', import.meta.url), 'utf8');
-  const arm = source.match(/case "grants": \{[^]*?break; \} case "auth":/)[0].replace(/ case "auth":$/, '');
-  const run = new Function('op', 'createGrantSet', 'rawGrantText', 'grantError', `
-    let grantSet = null, grants = [], unparsed = "", authHost = null;
+  const source = hostFixtureFile(new URL('./glue.js', import.meta.url), 'utf8');
+  const arm = glueCase(source, 'grants');
+  const run = new Function('op', 'createGrantSet', 'rawGrantText', 'grantError', 'grantWords', `
+    const host = { grantSet: null, grants: [], unparsed: "", authHost: null };
     const loads = [], afterNativePaint = () => Promise.resolve();
     const loadAfterPaint = file => { loads.push(file); return Promise.resolve({ file }); };
     switch (op.op) { ${arm} }
-    return Promise.resolve(authHost).then(() => ({ grantSet, grants, unparsed, loads }));
+    return Promise.resolve(host.authHost).then(() => ({ ...host, loads }));
   `);
-  const set = normalized('auth.session https://login.example\nsecret.keep camelCase');
-  const state = await run({ op: 'grants', set }, createGrantSet, set => set.entries.map(entry => entry[1]).join('\n'), grantError);
-  expect(state.unparsed).toContain('line 2');
-  expect(state.grants).toContain('auth.session https://login.example');
-  expect(state.loads).toEqual(['./auth-glue.js']);
-  expect([Object.isFrozen(state.grantSet), Object.isFrozen(state.grantSet.entries)]).toEqual([true, true]);
+  for (const [line, loads] of [
+    ['auth.session https://login.example', ['./auth-glue.js']],
+    ['auth.session\u0085https://login.example', ['./auth-glue.js']],
+    ['\ufeffauth.session https://login.example', []],
+  ]) {
+    const set = normalized(`${line}\nsecret.keep camelCase`);
+    const state = await run({ op: 'grants', set }, createGrantSet, set => set.entries.map(entry => entry[1]).join('\n'), grantError, grantWords);
+    expect(state.unparsed).toContain('line 2');
+    expect(state.grants).toContain(line);
+    expect(state.loads).toEqual(loads);
+    expect([Object.isFrozen(state.grantSet), Object.isFrozen(state.grantSet.entries)]).toEqual([true, true]);
+  }
 });
-
-test("glue.js surface admission uses a valid raw child line even when another I/O line is malformed", () => {
-  const source = readFileSync(new URL('./glue.js', import.meta.url), 'utf8');
-  const declaration = source.match(/function surfaceGranted\(op\) \{[^]*?\n\}/)[0];
-  const admitted = new Function('grants', 'op', `${declaration};return surfaceGranted(op);`);
-  const grants = ['secret.keep camelCase', 'surface.read world'];
-  expect(admitted(grants, { mode: 'capture', name: 'world', scope: 'surface.read world' })).toBe(true);
-  expect(admitted(grants, { mode: 'capture', name: 'world', scope: null })).toBe(true);
-  expect(admitted(grants, { mode: 'capture', name: 'world', scope: 'surface.read elsewhere' })).toBe(false);
-});
-
 test('rust-data decodes an ABI child scope before the production executor refuses its parent-granted origin', async () => {
   const dir = mkdtempSync(resolve(tmpdir(), 'exact-rust-data-'));
   const grants = 'net.fetch https://api.example\nnet.fetch https://outside.example\nsecret.keep token', set = normalized(grants);
-  for (const name of ['rust-data.js', 'admission.js']) {
-    const source = readFileSync(resolve(ROOT, 'host/web-js', name), 'utf8').replaceAll("'../web/grant-admission.js'", "'./grant-admission.js'").replaceAll("'../web/faults.js'", "'./faults.js'").replaceAll("'../web/address-space.js'", "'./address-space.js'");
+  for (const name of ['rust-data.js', 'admission.js', 'held.js', 'rt-link.js']) {
+    const source = localImports(readFileSync(resolve(ROOT, 'host/web-js', name), 'utf8'));
     writeFileSync(resolve(dir, name), source);
   }
-  for (const name of ['http-body.js', 'grant-admission.js', 'address-space.js', 'faults.js', 'navigation.js']) cpSync(resolve(ROOT, 'host/web', name), resolve(dir, name));
+  stageHostHelpers(dir);
+  for (const name of ['http-body.js', 'grant-admission.js', 'address-space.js', 'faults.js', 'navigation.js']) writeFileSync(resolve(dir, name), hostFixtureFile(resolve(ROOT, 'host/web', name)));
   writeFileSync(resolve(dir, 'admission-data.js'), `import {createGrantSet} from './admission.js';export const rustGrantSet=createGrantSet(${JSON.stringify(set)}),tsGrantSet=createGrantSet(${JSON.stringify(normalized(''))});\n`);
   const memory = new WebAssembly.Memory({ initial: 1 }), out = 32768;
   let output = new Uint8Array();
   const response = fill => {
     const bytes = [], u8 = value => bytes.push(value), u32 = value => bytes.push(value & 255, value >>> 8 & 255, value >>> 16 & 255, value >>> 24 & 255);
     const string = value => { const encoded = new TextEncoder().encode(value); u32(encoded.length); bytes.push(...encoded); };
-    u32(4); fill({ u8, u32, string }); output = Uint8Array.from(bytes); new Uint8Array(memory.buffer, out, output.length).set(output);
+    u32(13); fill({ u8, u32, string }); output = Uint8Array.from(bytes); new Uint8Array(memory.buffer, out, output.length).set(output);
   };
   const exports = {
-    memory, exact_logic_abi: () => 4, exact_logic_create: () => 1, exact_logic_alloc: () => 0, exact_logic_dealloc() {},
+    memory, exact_logic_abi: () => 13, exact_logic_create: () => 1, exact_logic_alloc: () => 16, exact_logic_dealloc() {},
     exact_logic_output: () => out, exact_logic_output_len: () => output.length,
     exact_logic_call(_session, pointer) {
       const code = new Uint8Array(memory.buffer)[pointer + 4];
       if (code === 0) response(w => { w.u8(0); w.string('test.rust'); w.string('  net.fetch https://api.example\n net.fetch https://outside.example\n\n secret.keep token  '); });
       else if (code === 1 || code === 2) response(w => { w.u8(0); w.u8(0); w.u8(3); });
       else if (code === 3) response(w => {
-        w.u8(2); w.u8(0); w.u32(0); w.u8(1); w.u8(1); w.string('net.fetch https://api.example'); w.string('GET');
+        w.u8(2); w.u8(0); w.u32(0); w.u32(0); w.u32(0); w.u32(0); w.u8(0); w.string(''); w.u8(1); w.u8(1); w.string('net.fetch https://api.example'); w.string('GET');
         w.string('https://outside.example/private'); w.u32(0); w.u32(0);
       });
       else throw new Error(`unexpected logic call ${code}`);
@@ -861,10 +885,10 @@ test('rust-data decodes an ABI child scope before the production executor refuse
   try {
     const module = await import(`${pathToFileURL(resolve(dir, 'rust-data.js')).href}?abi=${Date.now()}`);
     const data = { q: [] };
-    await module.install(data, { probe: '' }, async () => new ArrayBuffer(0));
+    await module.install(data, { probe: '' }, loadEmpty);
     const answer = data.answer('probe', [], { map: new Map(), set() {} });
     expect(answer.req).toMatchObject({ method: 'GET', url: 'https://outside.example/private', scope: 'net.fetch https://api.example' });
-    expect(await data.fetch(answer.req)).toEqual({ failed: 2, message: "outside the app's grants (net.fetch)" });
+    expect(await data.fetch(answer.req)).toMatchObject({ failed: 2, message: "outside the app's grants (net.fetch)" });
     expect(data.grantSet).toBeUndefined();
   } finally {
     WebAssembly.instantiate = instantiate;
@@ -874,19 +898,21 @@ test('rust-data decodes an ABI child scope before the production executor refuse
 
 test('ts-data installs the native Store facade and a later gpu-glue shader uses browser fetch', async () => {
   const dir = mkdtempSync(resolve(tmpdir(), 'exact-ts-gpu-'));
-  const set = normalized('secret.keep token');
   const app = resolve(dir, 'source.js');
   writeFileSync(app, `export const appId='test.ts';export const grants='secret.keep token';export function answer(name,args,store){return name==='kept'?String(store.get('exact.kept.answer')):store.get('token')}\n`);
-  writeFileSync(resolve(dir, 'ts-data.js'), readFileSync(resolve(ROOT, 'host/web-js/ts-data.js'), 'utf8')
-    .replace('__APP_TS__', pathToFileURL(app).href).replace('__AUTH_IMPORT__', '').replace('__AUTH_INSTALL__', '').replace("'__FETCH_MODULE__'", "'./ts-fetch.js'")
-    .replace("from './rt.js'", "from './rt-stub.js'"));
-  writeFileSync(resolve(dir, 'rt-stub.js'), `export const clock={agent:false,now:0},journal=[],Resources=[],inflight={n:0};export const drive=()=>{},Origin={now:()=>"app"};export const checkpoint=()=>({kept:null});export const commit=f=>f();export const R=()=>{};export const painted=()=>Promise.resolve();\n`);
+  writeFileSync(resolve(dir, 'ts-data.js'), runtimeSource('ts-data.js')
+    .replace('__APP_TS__', pathToFileURL(app).href).replace('__AUTH_IMPORT__', '').replace('__AUTH_INSTALL__', '').replace("'__FETCH_MODULE__'", "'./ts-fetch.js'"));
+  writeFileSync(resolve(dir, 'rt-stub.js'), `export const clock={agent:false,now:0},journal=[],Resources=[],inflight={n:0};export const drive=()=>{},time=()=>{},Origin={now:()=>"app"};export const checkpoint=()=>({kept:null});export const commit=f=>f();export const R=()=>{};export const painted=()=>Promise.resolve();export const canvasCommitted=()=>Promise.resolve();\n`);
+  // The runtime's objects as ts-data.js reads them (rt-link.js): the stub's, in an object other modules may add to.
+  writeFileSync(resolve(dir, 'rt-link.js'), "import * as stub from './rt-stub.js'; export const rt = { ...stub };\n");
   writeFileSync(resolve(dir, 'names.js'), `export const sourceTypes={read:[[],'s'],kept:[[],'s']};\n`);
-  writeFileSync(resolve(dir, 'admission.js'), readFileSync(resolve(ROOT, 'host/web-js/admission.js'), 'utf8').replaceAll("'../web/grant-admission.js'", "'./grant-admission.js'").replaceAll("'../web/faults.js'", "'./faults.js'").replaceAll("'../web/address-space.js'", "'./address-space.js'"));
-  writeFileSync(resolve(dir, 'admission-data.js'), `import {createGrantSet} from './admission.js';export const tsGrantSet=createGrantSet(${JSON.stringify(set)});\n`);
-  for (const name of ['grant-admission.js', 'address-space.js', 'faults.js', 'navigation.js', 'gpu-glue.js', 'gpu-assets.js', 'gpu-pads.js', 'gpu-tier.js', 'gpu-refusal.js', 'pace.js']) cpSync(resolve(ROOT, 'host/web', name), resolve(dir, name));
-  cpSync(resolve(ROOT, 'host/web-js/ts-fetch.js'), resolve(dir, 'ts-fetch.js')); cpSync(resolve(ROOT, 'host/web-js/shape.js'), resolve(dir, 'shape.js')); cpSync(resolve(ROOT, 'host/web-js/uploads.js'), resolve(dir, 'uploads.js'));
-  writeFileSync(resolve(dir, 'gpu.js'), `export default async()=>{};export const gpu_load=async()=>{},gpu_shader_names=()=> '["shader"]',gpu_shaders_clear=()=>{},gpu_shader=()=>true,gpu_unload=()=>{},gpu_child_view=()=>{};\n`);
+  writeFileSync(resolve(dir, 'admission.js'), localImports(readFileSync(resolve(ROOT, 'host/web-js/admission.js'), 'utf8')));
+  writeFileSync(resolve(dir, 'admission-data.js'), `import {createGrantSet} from './admission.js';export const tsGrantSet=createGrantSet(${JSON.stringify(normalized('secret.keep token'))});\n`);
+  stageHostHelpers(dir);
+  for (const name of ['grant-admission.js', 'address-space.js', 'faults.js', 'navigation.js']) writeFileSync(resolve(dir, name), hostFixtureFile(resolve(ROOT, 'host/web', name)));
+  writeFileSync(resolve(dir, 'gpu-glue.js'), await bundleHostModule(ROOT, 'gpu-glue.js'));
+  writeFileSync(resolve(dir, 'ts-fetch.js'), runtimeSource('ts-fetch.js')); writeFileSync(resolve(dir, 'shape.js'), runtimeSource('shape.js')); writeFileSync(resolve(dir, 'uploads.js'), runtimeSource('uploads.js'));
+  writeFileSync(resolve(dir, 'gpu.js'), `export default async()=>{};export const gpu_load=async()=>{},gpu_shader_names=()=> '["shader"]',gpu_shaders_clear=()=>{},gpu_shader=()=>true,gpu_unload=()=>{},gpu_child_view=()=>{},gpu_reduced_motion=()=>{};\n`);
   const descriptors = Object.fromEntries(['fetch', 'document', 'window', 'requestAnimationFrame', 'cancelAnimationFrame', 'devicePixelRatio'].map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
   const shaderFetches = [], browserFetch = async input => { shaderFetches.push(String(input)); return new Response('shader'); };
   const document = { baseURI: pathToFileURL(resolve(dir, 'index.html')).href, hidden: false,
@@ -903,10 +929,12 @@ test('ts-data installs the native Store facade and a later gpu-glue shader uses 
   try {
     const ts = await import(`${pathToFileURL(resolve(dir, 'ts-data.js')).href}?ts=${Date.now()}`), data = { q: [] };
     ts.install(data);
-    expect(data.answer('read', [], new Map([['token', 'value']]))).toEqual({ v: 'value', store: true });
-    expect(data.answer('kept', [], new Map([['exact.kept.answer', 'private']]))).toEqual({ v: 'null', store: false });
+    // `madeBy`: the call that made the answer (ts-data.js, since 68e12e8a5)
+    expect(data.answer('read', [], new Map([['token', 'value']]))).toEqual({ v: 'value', store: true, clock: false, effects: undefined, watches: new Set(), madeBy: expect.objectContaining({ name: 'read', origin: 'app', settled: true }) });
+    expect(data.answer('kept', [], new Map([['exact.kept.answer', 'private']]))).toEqual({ v: 'null', store: false, clock: false, effects: undefined, watches: new Set(), madeBy: expect.objectContaining({ name: 'kept', origin: 'app', settled: true }) });
     expect(data.grantSet).toBeUndefined();
-    await import(`${pathToFileURL(resolve(dir, 'gpu-glue.js')).href}?late=${Date.now()}`);
+    await import(`${pathToFileURL(resolve(dir, 'gpu-glue.js')).href}?late=${Date.now()}`); // waits for the glue's boot, which keeps its own failure in `recovery`
+    expect({ recovery: globalThis.exact.gpu.recovery, loaded: 'gpuMs' in globalThis.exact.root.dataset }).toEqual({ recovery: undefined, loaded: true });
     expect(shaderFetches.some(url => url.endsWith('/shaders/shader.wgsl'))).toBe(true);
     expect(globalThis.fetch).toBe(browserFetch);
   } finally {
@@ -942,15 +970,17 @@ export function answer(name, args, store, storage) {
   return name === 'later' ? Promise.resolve(answers.spread) : answers[args[0]];
 }
 `);
-  writeFileSync(resolve(dir, 'ts-data.js'), readFileSync(resolve(ROOT, 'host/web-js/ts-data.js'), 'utf8')
+  writeFileSync(resolve(dir, 'ts-data.js'), runtimeSource('ts-data.js')
     .replace('__APP_TS__', pathToFileURL(app).href).replace('__AUTH_IMPORT__', '').replace('__AUTH_INSTALL__', '').replace("'__FETCH_MODULE__'", "'./ts-fetch.js'"));
-  writeFileSync(resolve(dir, 'rt.js'), `export const clock={agent:false,now:0},journal=[],Resources=[],inflight={n:0};export const drive=()=>{},Origin={now:()=>"app"};export const checkpoint=()=>({kept:null});export const commit=f=>f();export const R=()=>{};export const painted=()=>Promise.resolve();\n`); writeFileSync(resolve(dir, 'rt-link.js'), "import * as rt from './rt.js'; export { rt };\n"); // (and rt-link.js, ts-stream.js's way to them)
+  writeFileSync(resolve(dir, 'rt.js'), `export const clock={agent:false,now:0},journal=[],Resources=[],inflight={n:0};export const drive=()=>{},time=()=>{},Origin={now:()=>"app"};export const checkpoint=()=>({kept:null});export const commit=f=>f();export const R=()=>{};export const painted=()=>Promise.resolve();export const canvasCommitted=()=>Promise.resolve();\n`); writeFileSync(resolve(dir, 'rt-link.js'), "import * as rt from './rt.js'; export { rt };\n"); // (and rt-link.js, ts-stream.js's way to them)
+  writeFileSync(resolve(dir, 'rt-link.js'), "import * as rt from './rt.js'; export { rt };\n");
   const ledger = '{"days":["[",{"id":"s","transactions":["[",{"id":"s","amount":"n"}]}],"note":["?","s"]}';
   writeFileSync(resolve(dir, 'names.js'), `export const sourceTypes={ledger:[["s"],${ledger}],later:[[],${ledger}],read:[[],"s"],stream:[[],"s"]};\n`);
-  writeFileSync(resolve(dir, 'admission.js'), readFileSync(resolve(ROOT, 'host/web-js/admission.js'), 'utf8').replaceAll("'../web/grant-admission.js'", "'./grant-admission.js'").replaceAll("'../web/faults.js'", "'./faults.js'").replaceAll("'../web/address-space.js'", "'./address-space.js'"));
+  writeFileSync(resolve(dir, 'admission.js'), localImports(readFileSync(resolve(ROOT, 'host/web-js/admission.js'), 'utf8')));
   writeFileSync(resolve(dir, 'admission-data.js'), `import {createGrantSet} from './admission.js';export const tsGrantSet=createGrantSet(${JSON.stringify(normalized('fs.read app:/data'))});\n`);
-  for (const name of ['grant-admission.js', 'address-space.js', 'faults.js', 'navigation.js', 'storage-environment.js', 'http-body.js']) cpSync(resolve(ROOT, 'host/web', name), resolve(dir, name));
-  for (const name of ['ts-fetch.js', 'ts-stream.js', 'ts-body-from.js', 'shape.js', 'uploads.js']) cpSync(resolve(ROOT, 'host/web-js', name), resolve(dir, name));
+  stageHostHelpers(dir);
+  for (const name of ['grant-admission.js', 'address-space.js', 'faults.js', 'navigation.js', 'storage-environment.js', 'storage-fs.js', 'http-body.js']) writeFileSync(resolve(dir, name), hostFixtureFile(resolve(ROOT, 'host/web', name)));
+  for (const name of ['ts-fetch.js', 'ts-stream.js', 'ts-body-from.js', 'shape.js', 'uploads.js']) writeFileSync(resolve(dir, name), runtimeSource(name));
   try {
     const ts = await import(`${pathToFileURL(resolve(dir, 'ts-data.js')).href}?shape=${Date.now()}`), data = { q: [] };
     ts.install(data);
@@ -972,14 +1002,14 @@ export function answer(name, args, store, storage) {
     const stream = data.answer('stream', [], new Map());
     expect(await stream.stream(() => {}, new AbortController())).toEqual({ v: "error Refused: outside the app's grants (net.websocket)" });
     const { fetch } = await import(pathToFileURL(resolve(dir, 'ts-fetch.js')).href);
-    await expect(fetch('wss://a.example', { exactStream: e => e })).rejects.toThrow('before the answer\'s first await');
+    await expect(fetch('wss://a.example', { exactStream: e => e })).rejects.toThrow("a stream starts in its answer's own turns");
   } finally {
     delete globalThis.location;
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('the web build retains every ambient diagnostic with its source location', () => {
+test('the web build retains every ambient timer diagnostic with its source location', () => {
   // Diagnostic paths can resemble warnings or Cargo's progress lines.
   for (const file of ['logic clock.ts', 'warning clock.ts', 'Compiling clock.ts']) {
     const dir = mkdtempSync(resolve(tmpdir(), 'exact web diagnostics-'));
@@ -989,17 +1019,16 @@ test('the web build retains every ambient diagnostic with its source location', 
       writeFileSync(resolve(dir, 'app.ts'), `import { prefix } from './${file}';\nexport const appId = 'test.exact.diagnostics';\nexport const grants = '';\nexport const answer: import('./app.contract.d.ts').Answer = () => prefix;\n`);
       writeFileSync(resolve(dir, file), [
         "export const prefix = 'hello';",
-        'export const a = () => Date.now();',
-        'export const b = () => globalThis.setInterval(() => {}, 1);',
-        "export const c = () => Date['now']();",
-        'export const d = () => Math[`random`]();',
+        'export const a = () => globalThis.setInterval(() => {}, 1);',
+        "export const b = () => globalThis['requestAnimationFrame'](() => {});",
+        'export const c = () => window[`requestIdleCallback`](() => {});',
         '',
       ].join('\n'));
       const built = spawnSync(process.execPath, [resolve(ROOT, 'host/web/build.mjs'), 'diagnostics', '--render', 'none'], {
         cwd: ROOT, encoding: 'utf8', env: { ...process.env, EXACT_APP_DIR: dir, EXACT_WEB_DIST: resolve(dir, 'dist') },
       });
       expect(built.status, built.stderr).toBe(1);
-      for (const [line, api] of [[2, 'Date.now()'], [3, 'setInterval()'], [4, 'Date.now()'], [5, 'Math.random()']]) {
+      for (const [line, api] of [[2, 'setInterval()'], [3, 'requestAnimationFrame()'], [4, 'requestIdleCallback()']]) {
         expect(built.stderr, built.stderr).toContain(`${file}:${line}:24: ${api} is unavailable in data sources`);
       }
       expect(built.stderr).toContain('the web build (the JS target) failed');
@@ -1007,16 +1036,15 @@ test('the web build retains every ambient diagnostic with its source location', 
   }
 }, 60_000);
 
-// LLP 1027.000 D3 on the JS target: the app's modules get guarded bindings
-// in place of the page's clock, Math.random and timers, injected as the web
-// build injects them, and Hermes's fixture of aliases refuses with Hermes's words.
-test("the JS target refuses a data module's clock, randomness and timers as Hermes does", async () => {
+// LLP 1195.000 D2 on the JS target: clock and Math.random() virtualize over
+// the host clock/seed, while disallowed timers still refuse with Hermes's words.
+test("the JS target virtualizes clock/random and refuses disallowed timers as Hermes does", async () => {
   const { transformSync } = await import('rolldown/utils');
   const dir = mkdtempSync(resolve(tmpdir(), 'exact-ts-inputs-'));
   const build = readFileSync(resolve(ROOT, 'host/web-js/build.mjs'), 'utf8');
   const bound = JSON.parse(/const bound = (\[[^\]]*\]);/.exec(build)[1].replaceAll("'", '"').replace(/\s+/g, ''));
   const guards = resolve(dir, 'ts-fetch.js');
-  cpSync(resolve(ROOT, 'host/web-js/ts-fetch.js'), guards);
+  writeFileSync(guards, runtimeSource('ts-fetch.js'));
   writeFileSync(resolve(dir, 'admission.js'), '' + realHelpers + 'export const fetchWith = () => Promise.reject(new Error("no fetch here")); export class FetchError extends Error {} export const coversPath = () => false; export const overlaying = { on: false }; export const inOverlay = api => new Error(api);\n');
   writeFileSync(resolve(dir, 'admission-data.js'), 'export const tsGrantSet = null;\n');
   const fixture = resolve(ROOT, 'js/tests/fixtures/inputs.ts');
@@ -1028,22 +1056,18 @@ test("the JS target refuses a data module's clock, randomness and timers as Herm
   try {
     await import(`${pathToFileURL(resolve(dir, 'app.js')).href}?inputs=${Date.now()}`);
     const { answer } = globalThis.exact;
-    const forms = { now: 'Date.now()', new: 'new Date()', call: 'Date()', 'call-with-arg': 'Date()', random: 'Math.random()',
-      'alias-now': 'Date.now()', 'alias-random': 'Math.random()', 'alias-date': 'new Date()', 'prototype-constructor': 'new Date()',
-      'computed-now': 'Date.now()', 'computed-random': 'Math.random()', 'bound-now': 'Date.now()', 'bound-new': 'new Date()', reflect: 'new Date()',
-      'intl-format': 'Intl.DateTimeFormat.format()', 'intl-format-undefined': 'Intl.DateTimeFormat.format()',
-      'intl-parts': 'Intl.DateTimeFormat.formatToParts()', 'intl-parts-undefined': 'Intl.DateTimeFormat.formatToParts()',
-      'intl-format-alias': 'Intl.DateTimeFormat.format()', 'intl-format-alias-undefined': 'Intl.DateTimeFormat.format()',
-      'intl-parts-alias': 'Intl.DateTimeFormat.formatToParts()', 'intl-parts-alias-undefined': 'Intl.DateTimeFormat.formatToParts()',
-      'intl-format-getter': 'Intl.DateTimeFormat.format()', 'intl-format-computed': 'Intl.DateTimeFormat.format()',
-      'intl-parts-prototype': 'Intl.DateTimeFormat.formatToParts()', interval: 'setInterval()',
-      'computed-interval': 'setInterval()', frame: 'requestAnimationFrame()', performance: 'performance.now()' };
-    for (const [form, api] of Object.entries(forms)) {
+    // Disallowed timers still refuse at init and in answers.
+    for (const [form, api] of [['interval', 'setInterval()'], ['computed-interval', 'setInterval()'], ['frame', 'requestAnimationFrame()']]) {
       const atInit = answer('atInit', [form]);
       expect(atInit.startsWith(api) && atInit.includes('as an argument'), `${form} at initialization: ${atInit}`).toBe(true);
       expect(() => answer('ambient', [form]), form).toThrow(api);
-      // LLP 1116 D8: randomness names its recipe, in Hermes's words too.
-      if (api === 'Math.random()') expect(atInit).toContain('seed from crypto.getRandomValues in a source (docs/recipes/random-and-shuffle.md)');
+    }
+    // Virtualized clock & Math.random() succeed at init and in answers without mutating page globals.
+    for (const form of ['now', 'new', 'call', 'call-with-arg', 'random', 'alias-now', 'alias-random', 'alias-date',
+      'prototype-constructor', 'computed-now', 'computed-random', 'bound-now', 'bound-new', 'reflect',
+      'intl-format', 'intl-format-undefined', 'intl-parts', 'intl-parts-undefined', 'performance']) {
+      expect(answer('atInit', [form]).startsWith('UNGUARDED: '), `${form} at init`).toBe(true);
+      expect(answer('ambient', [form]), form).toBeDefined();
     }
     // Explicit inputs keep the language's behavior.
     expect(answer('explicit', [86_400_000, 7])).toBe('1970-01-02T00:00:00.000Z/' + ((Math.imul(7, 1664525) + 1013904223) >>> 0));
@@ -1057,75 +1081,41 @@ test("the JS target refuses a data module's clock, randomness and timers as Herm
   }
 });
 
-// LLP 1016.000 D3 on the JS target: a data module's own socket, request or
-// event source refuses with the wasm target's words (module-glue.js), in every
-// spelling, so no frame leaves past the grants (#126).
-test("the JS target refuses a data module's own WebSocket, XMLHttpRequest and EventSource as the wasm target does", async () => {
+// LLP 1195.000 D1.4: WebSocket, XMLHttpRequest and EventSource are absent
+// (`typeof WebSocket === "undefined"`) in data modules on web as on Hermes.
+test("the JS target hides WebSocket, XMLHttpRequest and EventSource as undefined", async () => {
   const { transformSync } = await import('rolldown/utils');
   const dir = mkdtempSync(resolve(tmpdir(), 'exact-ts-io-'));
   const build = readFileSync(resolve(ROOT, 'host/web-js/build.mjs'), 'utf8');
   const bound = JSON.parse(/const bound = (\[[^\]]*\]);/.exec(build)[1].replaceAll("'", '"').replace(/\s+/g, ''));
+  const absentNames = JSON.parse(/const absent = (\[[^\]]*\]);/.exec(build)[1].replaceAll("'", '"').replace(/\s+/g, ''));
   const guards = resolve(dir, 'ts-fetch.js');
-  cpSync(resolve(ROOT, 'host/web-js/ts-fetch.js'), guards);
+  writeFileSync(guards, runtimeSource('ts-fetch.js'));
   writeFileSync(resolve(dir, 'admission.js'), '' + realHelpers + 'export const fetchWith = () => Promise.reject(new Error("no fetch here")); export class FetchError extends Error {} export const coversPath = () => false; export const overlaying = { on: false }; export const inOverlay = api => new Error(api);\n');
   writeFileSync(resolve(dir, 'admission-data.js'), 'export const tsGrantSet = null;\n');
   const source = resolve(dir, 'source.js');
-  writeFileSync(source, `const io = { WebSocket, XMLHttpRequest, EventSource };
-const forms = {
-  bare: name => ({ WebSocket: () => new WebSocket('ws://127.0.0.1:9/x'), XMLHttpRequest: () => new XMLHttpRequest(), EventSource: () => new EventSource('http://127.0.0.1:9/x') })[name](),
-  global: name => new globalThis[name]('ws://127.0.0.1:9/x'), window: name => new window[name]('ws://127.0.0.1:9/x'),
-  self: name => new self[name]('ws://127.0.0.1:9/x'), alias: name => new io[name]('ws://127.0.0.1:9/x'),
-  call: name => globalThis[name]('ws://127.0.0.1:9/x'), reflect: name => Reflect.construct(globalThis[name], ['ws://127.0.0.1:9/x']),
-};
-globalThis.exact = { answer: (form, name) => { try { forms[form](name); return 'opened'; } catch (e) { return e.message; } } };
+  writeFileSync(source, `globalThis.exact = { answer: (name) => ({
+  bare: { WebSocket: typeof WebSocket, XMLHttpRequest: typeof XMLHttpRequest, EventSource: typeof EventSource }[name],
+  global: typeof globalThis[name], window: typeof window, self: typeof self,
+}) };
 `);
   const app = transformSync(source, readFileSync(source, 'utf8'), { inject: { ...Object.fromEntries(bound.map(name => [name, [guards, name]])),
-    ...Object.fromEntries(['globalThis', 'window', 'self'].map(name => [name, [guards, 'appGlobal']])) } });
+    ...Object.fromEntries(absentNames.map(name => [name, [guards, 'absent']])),
+    globalThis: [guards, 'appGlobal'] } });
   expect(app.errors).toEqual([]);
   writeFileSync(resolve(dir, 'app.js'), app.code);
   const page = globalThis.WebSocket;
   try {
     await import(`${pathToFileURL(resolve(dir, 'app.js')).href}?io=${Date.now()}`);
     const { answer } = globalThis.exact;
-    for (const name of ['WebSocket', 'XMLHttpRequest', 'EventSource'])
-      for (const form of ['bare', 'global', 'window', 'self', 'alias', 'call', 'reflect'])
-        expect(answer(form, name), `${form} ${name}`).toBe(`${name} is unavailable in data sources`);
+    for (const name of ['WebSocket', 'XMLHttpRequest', 'EventSource']) {
+      expect(answer(name), name).toEqual({ bare: 'undefined', global: 'undefined', window: 'undefined', self: 'undefined' });
+    }
     // The page's own, which the runtime's stream opens, is untouched.
     expect(globalThis.WebSocket).toBe(page);
   } finally {
     delete globalThis.exact;
     rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('module-glue prepare accepts normalized formatting and exact-only grants', async () => {
-  const set = createGrantSet(structuredClone(normalized('net.fetch https://api.example\nauth.session https://login.example')));
-  const formatted = ' net.fetch https://api.example\n\n  auth.session https://login.example  ';
-  const win = { Error, Promise, structuredClone, crypto: { subtle: {} }, indexedDB: null, addEventListener() {},
-    exact: { abi: 1, appId: 'test.module', grants: formatted, answer() {} }, __exact_install_storage() {},
-    document: { createElement: () => ({}), head: { append() {} } } };
-  const frame = { hidden: false, contentWindow: win, setAttribute() {}, remove() {} };
-  const descriptors = Object.fromEntries(['fetch', 'document', 'location'].map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
-  Object.defineProperties(globalThis, {
-    fetch: { configurable: true, writable: true, value: async () => { const response = new Response(''); Object.defineProperty(response, 'url', { value: 'http://127.0.0.1/module-prelude.js' }); return response; } },
-    document: { configurable: true, value: { createElement: () => frame, body: { append() {} } } },
-    location: { configurable: true, value: { href: 'http://127.0.0.1/module', origin: 'http://127.0.0.1' } },
-  });
-  globalThis.exact = { moduleDigest: async () => 'a'.repeat(64) };
-  const script = new TextEncoder().encode('module');
-  const receipt = new TextEncoder().encode(JSON.stringify({ version: 1, abi: 1, appId: 'test.module', grants: formatted,
-    web: { file: 'app.js', bytes: script.length, sha256: 'a'.repeat(64) }, module: { sha256: 'b'.repeat(64) } }));
-  try {
-    const { call, prepare } = await import(`./module-glue.js?prepare=${Date.now()}`);
-    const realm = await prepare({ receipt, script }, { appId: 'test.module', grants: 'net.fetch https://api.example\nauth.session https://login.example', grantSet: set, placement: 'main' });
-    expect(realm.meta.grants).toBe(formatted);
-    expect(call({ op: 'activate', id: realm.id, appId: 'test.module', grants: 'net.fetch https://api.example\nauth.session https://login.example', revision: 'b'.repeat(64) })).toEqual({ ok: true });
-    realm.dispose();
-  } finally {
-    for (const [name, descriptor] of Object.entries(descriptors)) {
-      if (descriptor) Object.defineProperty(globalThis, name, descriptor); else delete globalThis[name];
-    }
-    delete globalThis.exact;
   }
 });
 
@@ -1139,25 +1129,30 @@ test('ts-data always supplies storage, refusing ungranted operations without loa
 export function answer(name, args, store, storage) {
   if (name === 'work') return storage.work(Promise.resolve('done'));
   if (name === 'document') return storage.fs.readFile('doc:/picked/file').catch(error => error.kind + ':' + error.code);
+  if (name === 'known-folder') return storage.fs.writeFile('pictures:/Shot.png', new Uint8Array([1])).catch(e => e.name + ':' + e.kind + ':' + e.code);
+  if (name === 'known-copy') return storage.fs.copyFile('app:/tmp/capture.png', 'documents:/Shot.png').catch(e => e.name + ':' + e.kind + ':' + e.code);
   if (name === 'directories') return JSON.stringify(storage.fs.directories);
   return (name === 'open' ? storage.sqlite.open('app:/data/test.db')
     : storage.fs[name]('app:/data/file', new Uint8Array([1])))
     .then(() => 'unexpected success', error => error.kind + ':' + error.code);
 }`);
-    writeFileSync(resolve(dir, 'ts-data.js'), readFileSync(resolve(ROOT, 'host/web-js/ts-data.js'), 'utf8')
+    writeFileSync(resolve(dir, 'ts-data.js'), runtimeSource('ts-data.js')
       .replace('__APP_TS__', './source.js').replace('__AUTH_IMPORT__', '').replace('__AUTH_INSTALL__', '').replace("'__FETCH_MODULE__'", "'./ts-fetch.js'"));
-    writeFileSync(resolve(dir, 'rt.js'), 'export const clock={now:0},journal=[],Resources=[],inflight={n:0};export const drive=()=>{},Origin={now:()=>"app"};export const checkpoint=()=>({kept:null});export const commit=f=>f();export const R=()=>{};export const painted=()=>Promise.resolve();');
-    writeFileSync(resolve(dir, 'names.js'), `export const sourceTypes=${JSON.stringify(Object.fromEntries([...methods, 'open', 'work', 'directories', 'document'].map(n => [n, [[], 's']])))};`);
-    writeFileSync(resolve(dir, 'admission.js'), readFileSync(resolve(ROOT, 'host/web-js/admission.js'), 'utf8').replaceAll("'../web/grant-admission.js'", "'./grant-admission.js'").replaceAll("'../web/faults.js'", "'./faults.js'").replaceAll("'../web/address-space.js'", "'./address-space.js'"));
+    writeFileSync(resolve(dir, 'rt.js'), 'export const clock={now:0},journal=[],Resources=[],inflight={n:0};export const drive=()=>{},time=()=>{},Origin={now:()=>"app"};export const checkpoint=()=>({kept:null});export const commit=f=>f();export const R=()=>{};export const painted=()=>Promise.resolve();export const canvasCommitted=()=>Promise.resolve();');
+    writeFileSync(resolve(dir, 'rt-link.js'), "import * as rt from './rt.js'; export { rt };\n");
+    writeFileSync(resolve(dir, 'names.js'), `export const sourceTypes=${JSON.stringify(Object.fromEntries([...methods, 'open', 'work', 'directories', 'document', 'known-folder', 'known-copy'].map(n => [n, [[], 's']])))};`);
+    writeFileSync(resolve(dir, 'admission.js'), localImports(readFileSync(resolve(ROOT, 'host/web-js/admission.js'), 'utf8')));
     writeFileSync(resolve(dir, 'admission-data.js'), `import {createGrantSet} from './admission.js';export const tsGrantSet=createGrantSet(${JSON.stringify(normalized(spec))});`);
-    for (const name of ['grant-admission.js', 'address-space.js', 'faults.js', 'navigation.js', 'http-body.js', 'storage-environment.js']) cpSync(resolve(ROOT, 'host/web', name), resolve(dir, name));
-    cpSync(resolve(ROOT, 'host/web-js/ts-fetch.js'), resolve(dir, 'ts-fetch.js')); cpSync(resolve(ROOT, 'host/web-js/shape.js'), resolve(dir, 'shape.js')); cpSync(resolve(ROOT, 'host/web-js/uploads.js'), resolve(dir, 'uploads.js'));
+    stageHostHelpers(dir);
+    for (const name of ['grant-admission.js', 'address-space.js', 'faults.js', 'navigation.js', 'http-body.js', 'storage-environment.js']) writeFileSync(resolve(dir, name), hostFixtureFile(resolve(ROOT, 'host/web', name)));
+    writeFileSync(resolve(dir, 'ts-fetch.js'), runtimeSource('ts-fetch.js')); writeFileSync(resolve(dir, 'shape.js'), runtimeSource('shape.js')); writeFileSync(resolve(dir, 'uploads.js'), runtimeSource('uploads.js'));
     // No storage adapters are installed: a grant refusal must not need them.
     try {
       const ts = await import(pathToFileURL(resolve(dir, 'ts-data.js')).href), data = { q: [] };
       ts.install(data);
       for (const name of [...methods, 'open']) expect(await data.answer(name, [], new Map()).promise, name).toBe(query === '?agent=1' ? 'Unavailable:agent' : 'Unavailable:denied');
       expect(await data.answer('document', [], new Map()).promise).toBe('Unavailable:denied');
+      for (const name of ['known-folder', 'known-copy']) expect(await data.answer(name, [], new Map()).promise).toBe('NotSupportedError:Unavailable:failed');
       expect(await data.answer('work', [], new Map()).promise).toBe('done');
       expect(JSON.parse(data.answer('directories', [], new Map()).v)).toEqual({ data: 'app:/data', cache: 'app:/cache', temporary: 'app:/tmp' });
     } finally {
@@ -1174,7 +1169,9 @@ export function answer(name, args, store, storage) {
 test('storage re-homes an answer\'s writes to the background before retiring it', async () => {
   const dir = mkdtempSync(resolve(tmpdir(), 'exact-rehome-'));
   try {
+    stageHostHelpers(dir);
     cpSync(resolve(ROOT, 'host/web/storage.js'), resolve(dir, 'storage.js'));
+    writeFileSync(resolve(dir, 'grant-admission.js'), hostFixtureFile(resolve(ROOT, 'host/web/grant-admission.js')));
     writeFileSync(resolve(dir, 'storage-environment.js'), "export const directories = {}; export const agentStorageRefusal = 'no store'; export const agentReads = []; export const emptyRead = () => []; export const storageKey = () => 'k';");
     // Each write lands when the test says.
     writeFileSync(resolve(dir, 'storage-fs.js'), 'export const createFileSystem = () => ({ writeFile: () => new Promise(ok => globalThis.landWrite.push(ok)) });');
@@ -1227,7 +1224,7 @@ async function until(pred) { for (const end = realNow() + 10_000; !pred() && rea
 const stuck = async () => { for (let i = 0; i < 20; i++) await checkpoint(); return 'stuck'; }; // twenty turns: nothing outside is left to wait on
 let context = null;
 const backgroundOwner = {};
-self.__exact_host = (op, name) => { if (op === 12 && name === 'listen') return ''; // the prelude's load-time ask (LLP 1133.005): no listener
+self.__exact_host = (op, name) => { if (op === 12 && (name === 'listen' || name === 'bake' || name === 'dev')) return name === 'listen' ? '' : undefined; // the prelude's load-time asks (LLP 1133.005, LLP 1195.000)
   if (!context) throw new Error('host call outside an answer');
   if (op === 5) return;
   if (op === 13) return '1';
@@ -1235,7 +1232,7 @@ self.__exact_host = (op, name) => { if (op === 12 && name === 'listen') return '
 const storage = api.createStorage(self, { appId: 'test', grantSet: null }, () => context.owner, 'k');
 if (typeof api.bindAnswerStorage === 'function') api.bindAnswerStorage(self, storage, () => context.owner);
 eval(readFileSync(${JSON.stringify(resolve(ROOT, 'js/src/binary.js'))}, 'utf8'));
-eval(readFileSync(${JSON.stringify(resolve(ROOT, 'js/src/prelude.js'))}, 'utf8'));
+eval((await import(${JSON.stringify(resolve(ROOT, 'host/web-js/glue.mjs'))})).modulePrelude(${JSON.stringify(ROOT)}));
 self.__exact_storage = storage.capability;
 self.__exact_install_storage();
 self.__exact_main_thread();
@@ -1287,7 +1284,9 @@ try {
   writeFile: () => new Promise(ok => globalThis.land.push(() => ok(''))),
   readFile: () => new Promise(ok => globalThis.land.push(() => ok('contents'))),
 });`);
+  stageHostHelpers(dir);
   cpSync(resolve(ROOT, 'host/web/storage.js'), resolve(dir, 'storage.js'));
+  writeFileSync(resolve(dir, 'grant-admission.js'), hostFixtureFile(resolve(ROOT, 'host/web/grant-admission.js')));
   const worker = new Worker(pathToFileURL(workerPath), { type: 'module' });
   try {
     const verdict = await new Promise((resolve, reject) => {
@@ -1306,7 +1305,7 @@ try {
 // test says. `body` posts one verdict.
 async function realmVerdict(body) {
   const dir = mkdtempSync(resolve(tmpdir(), 'exact-letgo-'));
-  const prelude = JSON.stringify(resolve(ROOT, 'js/src/prelude.js'));
+  const prelude = `(await import(${JSON.stringify(resolve(ROOT, 'host/web-js/glue.mjs'))})).modulePrelude(${JSON.stringify(ROOT)})`;
   writeFileSync(resolve(dir, 'worker.mjs'), `
 import { readFileSync } from 'node:fs';
 import * as api from './storage.js';
@@ -1323,7 +1322,7 @@ const stuck = async () => { for (let i = 0; i < 20; i++) await checkpoint(); ret
 self.land = [];
 self.writes = 0;
 let context = null;
-self.__exact_host = (op, name) => { if (op === 12 && name === 'listen') return ''; // the prelude's load-time ask (LLP 1133.005): no listener
+self.__exact_host = (op, name) => { if (op === 12 && (name === 'listen' || name === 'bake' || name === 'dev')) return name === 'listen' ? '' : undefined; // the prelude's load-time asks (LLP 1133.005, LLP 1195.000)
   if (!context) throw new Error('host call outside an answer');
   if (op === 5) return;
   if (op === 13) return '1';
@@ -1331,7 +1330,7 @@ self.__exact_host = (op, name) => { if (op === 12 && name === 'listen') return '
 const storage = api.createStorage(self, { appId: 'test', grantSet: null }, () => context.owner, 'k');
 if (typeof api.bindAnswerStorage === 'function') api.bindAnswerStorage(self, storage, () => context.owner);
 eval(readFileSync(${JSON.stringify(resolve(ROOT, 'js/src/binary.js'))}, 'utf8'));
-eval(readFileSync(${prelude}, 'utf8'));
+eval(${prelude});
 self.__exact_storage = storage.capability;
 self.__exact_install_storage();
 self.__exact_main_thread();
@@ -1345,7 +1344,9 @@ ${body}
   writeFile: () => new Promise(ok => { globalThis.writes++; globalThis.land.push(() => ok('')); }),
   readFile: () => new Promise(ok => globalThis.land.push(() => ok('contents'))),
 });`);
+  stageHostHelpers(dir);
   cpSync(resolve(ROOT, 'host/web/storage.js'), resolve(dir, 'storage.js'));
+  writeFileSync(resolve(dir, 'grant-admission.js'), hostFixtureFile(resolve(ROOT, 'host/web/grant-admission.js')));
   const worker = new Worker(pathToFileURL(resolve(dir, 'worker.mjs')), { type: 'module' });
   try {
     return await new Promise((resolve, reject) => {

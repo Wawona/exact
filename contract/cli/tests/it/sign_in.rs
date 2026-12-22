@@ -2,13 +2,16 @@
 //! `identity` is a member of `@exact/passkeys`' `get` (D10 item 1), held to
 //! the providers' grants and FedCM's rules before any ticket, and answered
 //! through the one `credential` ticket, whose `args` name what
-//! `packages/sign-in/test/idp.mjs` signs over. The tests run on this Mac,
-//! whose cells are macOS's (D3): Google through the host's session, and
-//! Apple only with a profile, which `prefer` stands in for.
+//! `packages/sign-in/test/idp.mjs` signs over. The macOS ticket tests
+//! enable Google with `prefer` to exercise ticket handling.
+//! Apple and combined requests are likewise enabled only by individual tests.
 
+use crate::source::{boxed, Source};
+#[cfg(target_os = "macos")]
+use exact_runner::HoldAnswer;
 use exact_runner::{
-    Answer, CallOrigin, DataError, DataSource, Dispatch, HoldAnswer, Outcome, Reply, Request,
-    Response, Runner, Store, Value, Work,
+    Answer, CallOrigin, DataError, DataSource, Dispatch, Outcome, Reply, Request, Response, Runner,
+    Store, Value, Work,
 };
 use serde_json::{json, Value as Json};
 use std::path::{Path, PathBuf};
@@ -35,6 +38,7 @@ component App
 "#;
 
 const GOOGLE: &str = "https://accounts.google.com/gsi/fedcm.json";
+#[cfg(target_os = "macos")]
 const APPLE: &str = "https://appleid.apple.com";
 const GRANTS: &str = "auth.passkey auth-fixture.exact.test\nauth.google web.apps.googleusercontent.com\nauth.google ios.apps.googleusercontent.com\nauth.apple com.exact.authfixture.web\nnet.fetch http://127.0.0.1:4331\n";
 
@@ -87,6 +91,7 @@ fn google(client: &str) -> Json {
 }
 
 /// A credential `idp.mjs` would make, for `config`.
+#[cfg(target_os = "macos")]
 fn credential(config: &str) -> String {
     json!({ "type": "identity", "id": "", "configURL": config, "isAutoSelected": false,
         "token": "eyJ.fixture.token", "handle": "h-1" })
@@ -140,14 +145,14 @@ impl DataSource for Data {
     }
 }
 
-fn boot(name: &str) -> (App, Host, Data) {
+fn boot_unpreferred(name: &str) -> (App, Host, Data) {
     let app = App::new(name, APP);
     let (plan, _) = contract::compile_path_all(&app.0.join("app.contract"), false)
         .unwrap_or_else(|e| panic!("{e:?}"));
     let data = Data::default();
     let r = Runner::boot(
         plan,
-        data.clone(),
+        boxed(data.clone()),
         exact_kernel::Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -160,9 +165,21 @@ fn boot(name: &str) -> (App, Host, Data) {
     (app, host, data)
 }
 
+fn boot(name: &str) -> (App, Host, Data) {
+    let (app, host, data) = boot_unpreferred(name);
+    #[cfg(target_os = "macos")]
+    let mut host = host;
+    #[cfg(target_os = "macos")]
+    host.prefer(
+        "sign-in.getIdentityCapabilities",
+        json!({ "providers": { "google": { "active": true } } }),
+    );
+    (app, host, data)
+}
+
 /// The host: the runner, and the requests whose replies a ticket's answer sends.
 struct Host {
-    r: Runner<Data>,
+    r: Runner<Source>,
     waiting: Vec<(u64, mpsc::Receiver<Outcome>)>,
 }
 
@@ -208,7 +225,25 @@ impl Host {
         exact_runner::agent::handle(&self.r, r#"{"op":"logs"}"#)
     }
 
+    /// The fixture's bound implementations answer capabilities themselves.
+    #[cfg(target_os = "macos")]
+    fn bind(&mut self, extensions: &[&str]) {
+        self.r.native_slot().host_call(Some(Arc::new(|body| {
+            let body: Json = serde_json::from_slice(body).unwrap();
+            assert_eq!(body["extension"], "sign-in");
+            assert_eq!(body["sync"], "getIdentityCapabilitiesSync");
+            Ok(json!({ "available": true, "providers": {
+                "apple": { "active": true, "passive": true, "withPublicKey": true },
+                "google": { "active": true, "passive": false, "withPublicKey": false }
+            } })
+            .to_string()
+            .into_bytes())
+        })));
+        self.r.bind_extensions(extensions, &[]);
+    }
+
     /// The capabilities laid over this target's default.
+    #[cfg(target_os = "macos")]
     fn prefer(&mut self, key: &str, value: Json) {
         let op = json!({ "op": "prefer", "extension": { key: value } }).to_string();
         let (_, out) = self.r.extension_agent(&op).unwrap();
@@ -218,10 +253,8 @@ impl Host {
     /// A data-code call of `body`: the receiver of its reply.
     fn call(&mut self, body: &Json) -> mpsc::Receiver<Outcome> {
         let (tx, rx) = mpsc::channel();
-        match self
-            .r
-            .native_work(&Request::native(body.to_string().into_bytes()))
-        {
+        let request = Request::native(body.to_string().into_bytes());
+        match self.r.as_person(|r| r.native_work(&request)) {
             Dispatch::Run(Work::Now(work)) => tx.send(work()).unwrap(),
             Dispatch::Run(Work::Later(work)) => work(Reply::new(move |o| tx.send(o).unwrap())),
             _ => panic!("a module call is work"),
@@ -229,6 +262,7 @@ impl Host {
         rx
     }
 
+    #[cfg(target_os = "macos")]
     fn answered(&mut self, body: &Json) -> Json {
         json_of(self.call(body).recv().unwrap())
     }
@@ -351,9 +385,17 @@ fn admission_refuses_by_fedcm_s_rules_and_the_grants() {
         );
     }
     assert!(host.tickets().is_empty());
-    // Data code calls the owner, never the member's row.
+}
+
+#[test]
+fn data_code_must_call_identity_through_passkeys_get() {
+    // The runner can answer an unexpected ticket during teardown.
+    let reply;
+    let (_app, mut host, _) = boot("member");
     let direct = json!({ "extension": "sign-in", "send": "identity", "args": {} });
-    assert_eq!(host.answered(&direct)["error"], "NotSupportedError");
+    reply = host.call(&direct);
+    assert!(host.tickets().is_empty(), "{}", host.logs());
+    assert_eq!(json_of(reply.recv().unwrap())["error"], "NotSupportedError");
 }
 
 /// D3, §9: a passive Apple request beside a passkey is one sheet where the
@@ -369,7 +411,7 @@ fn a_passkey_and_passive_apple_share_one_ticket() {
     );
     host.prefer(
         "sign-in.getIdentityCapabilities",
-        json!({ "providers": { "apple": { "active": true, "passive": true, "withPublicKey": true } } }),
+        json!({ "providers": { "apple": { "active": true, "passive": true, "withPublicKey": true }, "google": { "active": true } } }),
     );
     let both = json!({ "extension": "passkeys", "send": "get", "args": {
         "publicKey": { "challenge": "Z2V0", "rpId": "auth-fixture.exact.test" },
@@ -440,22 +482,65 @@ fn a_tool_s_sign_in_is_refused_person_required() {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_dropped_sign_in_is_disposed_of_by_its_member() {
-    let (_app, mut host, data) = boot("dispose");
-    host.r.act("google", vec![]).unwrap();
-    host.pump();
-    let (ticket, _) = host.tickets()[0].clone();
-    host.r.act("idle", vec![]).unwrap();
-    host.pump();
-    host.r
-        .answer_hold(ticket, &HoldAnswer::Value(credential(GOOGLE)))
-        .unwrap();
-    host.pump();
-    let logs = host.logs();
-    assert!(
-        logs.contains("dispose sign-in h-1: its reply was dropped"),
-        "{logs}"
-    );
-    assert!(data.0.lock().unwrap().is_empty(), "no data code read it");
+    for bound in [false, true] {
+        let (_app, mut host, data) = boot("dispose");
+        let held: Arc<Mutex<Option<Reply>>> = Default::default();
+        let heard: Arc<Mutex<Vec<Json>>> = Default::default();
+        if bound {
+            let held = held.clone();
+            let heard = heard.clone();
+            host.r
+                .native_slot()
+                .host(Some(Arc::new(move |body: Vec<u8>, reply: Reply| {
+                    let body: Json = serde_json::from_slice(&body).unwrap();
+                    heard.lock().unwrap().push(body.clone());
+                    if body["send"] == "identity" {
+                        *held.lock().unwrap() = Some(reply);
+                    } else {
+                        reply.send(Outcome::Response(Response {
+                            status: 200,
+                            headers: vec![],
+                            body: b"{}".to_vec(),
+                        }));
+                    }
+                })));
+            host.bind(&["passkeys", "sign-in"]);
+        }
+        host.r.act("google", vec![]).unwrap();
+        host.pump();
+        let ticket = host.tickets().first().map(|(ticket, _)| *ticket);
+        host.r.act("idle", vec![]).unwrap();
+        host.pump();
+        if bound {
+            held.lock()
+                .unwrap()
+                .take()
+                .expect("sign-in received the request")
+                .send(Outcome::Response(Response {
+                    status: 200,
+                    headers: vec![],
+                    body: credential(GOOGLE).into_bytes(),
+                }));
+        } else {
+            host.r
+                .answer_hold(ticket.unwrap(), &HoldAnswer::Value(credential(GOOGLE)))
+                .unwrap();
+        }
+        host.pump();
+        let logs = host.logs();
+        assert!(
+            logs.contains("dispose sign-in h-1: its reply was dropped"),
+            "bound={bound}: {logs}"
+        );
+        assert!(data.0.lock().unwrap().is_empty(), "no data code read it");
+        if bound {
+            assert!(heard
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|body| body == &json!({"extension": "sign-in", "dispose": ["h-1"]})));
+        }
+    }
 }
 
 /// D10 item 1, D12: Contract may not name the member, and two packages may
@@ -485,4 +570,226 @@ fn the_member_is_data_code_s_and_declared_once() {
         .map(|e| format!("{e:?}"))
         .unwrap_or_default();
     assert!(errors.contains("module-member-twice"), "{errors}");
+}
+
+/// A bound identity-only call reaches sign-in with the complete options.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_bound_sign_in_goes_to_the_member_s_package() {
+    for (app_module, packages) in [(true, false), (false, true), (true, true)] {
+        let (_app, mut host, _data) = boot("bound");
+        let heard: Arc<Mutex<Vec<Json>>> = Default::default();
+        let seen = heard.clone();
+        let handler: exact_runner::NativeHandler = Arc::new(move |body: Vec<u8>, reply: Reply| {
+            seen.lock()
+                .unwrap()
+                .push(serde_json::from_slice(&body).unwrap());
+            reply.send(Outcome::Response(Response {
+                status: 200,
+                headers: Vec::new(),
+                body: b"{}".to_vec(),
+            }));
+        });
+        let slot = host.r.native_slot();
+        if app_module {
+            slot.host(Some(if packages {
+                Arc::new(|_, _| panic!("a package call reached the app module"))
+            } else {
+                handler.clone()
+            }));
+        }
+        if packages {
+            slot.host_packages(Some(handler));
+        }
+        host.bind(&["passkeys", "sign-in"]);
+        host.r.act("google", vec![]).unwrap();
+        host.pump();
+        let calls: Vec<Json> = (heard.lock().unwrap().iter())
+            .filter(|b| b["args"]["identity"].is_object())
+            .cloned()
+            .collect();
+        assert_eq!(calls.len(), 1, "{}", host.logs());
+        assert_eq!(calls[0]["extension"], "sign-in");
+        assert_eq!(calls[0]["send"], "identity");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn bound_sign_in_preserves_options_and_combined_requests_stay_with_passkeys() {
+    let (_app, mut host, _) = boot("bound-options");
+    host.prefer(
+        "passkeys.getClientCapabilities",
+        json!({ "available": true }),
+    );
+    host.prefer("sign-in.getIdentityCapabilities", json!({ "providers": { "apple": { "active": true, "passive": true, "withPublicKey": true }, "google": { "active": true } } }));
+    let heard: Arc<Mutex<Vec<Json>>> = Default::default();
+    let seen = heard.clone();
+    host.r
+        .native_slot()
+        .host(Some(Arc::new(move |body: Vec<u8>, reply: Reply| {
+            seen.lock()
+                .unwrap()
+                .push(serde_json::from_slice(&body).unwrap());
+            reply.send(Outcome::Response(Response {
+                status: 200,
+                headers: Vec::new(),
+                body: b"{}".to_vec(),
+            }));
+        })));
+    host.bind(&["passkeys", "sign-in"]);
+    let mut alone = google("web.apps.googleusercontent.com");
+    alone["args"]["mediation"] = json!("required");
+    host.answered(&alone);
+    let mut both = json!({ "extension": "passkeys", "send": "get", "args": {
+        "publicKey": { "challenge": "Z2V0", "rpId": "auth-fixture.exact.test" },
+        "identity": { "mode": "passive", "providers": [{ "configURL": APPLE, "clientId": "com.exact.authfixture.web" }] }
+    } });
+    host.answered(&both);
+    let calls: Vec<Json> = heard
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c["args"]["identity"].is_object())
+        .cloned()
+        .collect();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["extension"], "sign-in");
+    assert_eq!(calls[0]["send"], "identity");
+    assert_eq!(calls[0]["args"], alone["args"]);
+    assert_eq!(calls[1]["extension"], "passkeys");
+    assert_eq!(calls[1]["send"], "get");
+    assert_eq!(calls[1]["args"], both["args"]);
+    alone["args"]["signal"] = json!("signal-1");
+    let unsupported = host.answered(&alone);
+    assert_eq!(unsupported["error"], "NotSupportedError");
+    assert!(unsupported["message"].as_str().unwrap().contains("signal"));
+    host.bind(&["passkeys"]);
+    let answer = host.answered(&both);
+    assert!(answer["error"].is_null(), "{answer}");
+    let calls = heard.lock().unwrap();
+    let call = calls
+        .iter()
+        .rev()
+        .find(|c| c["args"]["identity"].is_object())
+        .unwrap();
+    assert_eq!(call["extension"], "passkeys");
+    assert_eq!(call["send"], "get");
+    assert_eq!(call["args"], both["args"]);
+    drop(calls);
+    both["args"]["publicKey"] = Json::Null;
+    let refused = host.answered(&both);
+    assert_eq!(refused["error"], "NotSupportedError");
+    assert!(refused["message"].as_str().unwrap().contains("identity"));
+    assert_eq!(
+        heard
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c["args"]["identity"].is_object())
+            .count(),
+        3
+    );
+}
+
+/// Production admission reads the bound provider's current capabilities.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_combined_request_uses_bound_capabilities_without_prefer() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (_app, mut host, _) = boot_unpreferred("bound-capabilities");
+    let enabled = Arc::new(AtomicBool::new(false));
+    let apple = enabled.clone();
+    host.r.native_slot().host_call(Some(Arc::new(move |body| {
+        let body: Json = serde_json::from_slice(body).unwrap();
+        assert_eq!(
+            body,
+            json!({ "extension": "sign-in", "sync": "getIdentityCapabilitiesSync", "args": {} })
+        );
+        let enabled = apple.load(Ordering::Relaxed);
+        Ok(json!({ "available": true, "providers": {
+            "apple": { "active": enabled, "passive": enabled, "withPublicKey": enabled },
+            "google": { "active": false, "passive": false, "withPublicKey": false }
+        } })
+        .to_string()
+        .into_bytes())
+    })));
+    let heard: Arc<Mutex<Vec<Json>>> = Default::default();
+    let seen = heard.clone();
+    host.r.native_slot().host(Some(Arc::new(move |body, reply| {
+        seen.lock()
+            .unwrap()
+            .push(serde_json::from_slice(&body).unwrap());
+        reply.send(Outcome::Response(Response {
+            status: 200,
+            headers: vec![],
+            body: b"{}".to_vec(),
+        }));
+    })));
+    host.r.bind_extensions(&["passkeys", "sign-in"], &[]);
+    let both = json!({ "extension": "passkeys", "send": "get", "args": {
+        "publicKey": { "challenge": "Z2V0", "rpId": "auth-fixture.exact.test" },
+        "identity": { "providers": [{ "configURL": APPLE, "clientId": "com.exact.authfixture.web" }] }
+    } });
+    assert_eq!(host.answered(&both)["error"], "NotSupportedError");
+    enabled.store(true, Ordering::Relaxed);
+    let answer = host.answered(&both);
+    assert!(answer["error"].is_null(), "{answer}");
+    enabled.store(false, Ordering::Relaxed);
+    assert_eq!(host.answered(&both)["error"], "NotSupportedError");
+    let calls: Vec<Json> = heard
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c["send"] == "get")
+        .cloned()
+        .collect();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["extension"], "passkeys");
+    assert_eq!(calls[0]["args"], both["args"]);
+    assert!(calls[0].get("preferred").is_none());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_superseded_bound_sign_in_cancels_its_member_request() {
+    let (_app, mut host, _) = boot("cancel-bound");
+    let heard: Arc<Mutex<Vec<Json>>> = Default::default();
+    let held: Arc<Mutex<Option<Reply>>> = Default::default();
+    let seen = heard.clone();
+    let wait = held.clone();
+    host.r
+        .native_slot()
+        .host(Some(Arc::new(move |body: Vec<u8>, reply: Reply| {
+            let body: Json = serde_json::from_slice(&body).unwrap();
+            seen.lock().unwrap().push(body.clone());
+            if body["send"] == "identity" {
+                *wait.lock().unwrap() = Some(reply);
+            } else {
+                reply.send(Outcome::Response(Response {
+                    status: 200,
+                    headers: vec![],
+                    body: b"{}".to_vec(),
+                }));
+            }
+        })));
+    host.bind(&["passkeys", "sign-in"]);
+    host.r.act("google", vec![]).unwrap();
+    host.pump();
+    let request = heard
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|b| b["send"] == "identity")
+        .unwrap()["request"]
+        .clone();
+    assert!(request.is_number());
+    host.r.act("idle", vec![]).unwrap();
+    host.pump();
+    let calls = heard.lock().unwrap();
+    let cancels: Vec<&Json> = calls.iter().filter(|b| b["cancel"].is_number()).collect();
+    assert_eq!(
+        cancels,
+        vec![&json!({"extension": "sign-in", "cancel": request})]
+    );
 }

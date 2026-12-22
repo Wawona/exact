@@ -9,6 +9,7 @@
 import AppKit
 import XCTest
 @testable import ExactKit
+@testable import ExactNavigation
 
 final class TableFeedKeyMacTests: XCTestCase {
     private var fixture: TableFixture?
@@ -102,7 +103,7 @@ final class TableFeedKeyMacTests: XCTestCase {
         view.window?.displayIfNeeded()
         let rep = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
         view.cacheDisplay(in: view.bounds, to: rep)
-        return try XCTUnwrap(rep.paintedColorAt(x: Int(view.bounds.width) - 14, y: Int(view.bounds.midY))?.usingColorSpace(.sRGB))
+        return try XCTUnwrap(rep.paintedColorAt(x: Int(view.bounds.width) - 14, y: Int(view.bounds.midY)))
     }
     /// How far a colour is from grey: the accent's fill is far, the unemphasized one is grey.
     private func chroma(_ c: NSColor) -> CGFloat { max(c.redComponent, c.greenComponent, c.blueComponent) - min(c.redComponent, c.greenComponent, c.blueComponent) }
@@ -191,16 +192,16 @@ final class TableFeedKeyMacTests: XCTestCase {
         XCTAssertTrue(f.cells[12]?.row === first, "back: the same row, in its cell again")
         XCTAssertEqual(f.table.rowView(atRow: 12, makeIfNecessary: false)?.isSelected, true)
         // With the keyboard elsewhere the row is no one's focus. Scrolled
-        // away: the runner destroys it and the table lets its view go.
+        // away: the runner lets it go (destroyed, or rebound to another item)
+        // and the table lets its view go.
         // Back: another row for the same item, selected.
         XCTAssertTrue(f.window.makeFirstResponder(nil))
         f.scroll(to: 20_000)
-        XCTAssertNil(f.presenter.views[first.id], "the runner destroyed the selected row")
+        XCTAssertFalse(f.shows(first, item: 12), "the runner let the selected row go: destroyed it, or rebound it to another item")
         XCTAssertNil(f.table.rowView(atRow: 12, makeIfNecessary: false))
         XCTAssertEqual(f.table.selectedRow, 12)
         f.scroll(to: 0)
         let again = try XCTUnwrap(f.cells[12]?.row)
-        XCTAssertFalse(again === first, "a new row for the item")
         XCTAssertEqual(f.item(again), 12)
         XCTAssertEqual(f.table.rowView(atRow: 12, makeIfNecessary: false)?.isSelected, true)
         XCTAssertTrue(f.status.hasPrefix("opened 12 presses 1 "), "coming back pressed nothing: \(f.status)")
@@ -250,12 +251,12 @@ final class TableFeedKeyMacTests: XCTestCase {
         let key = try XCTUnwrap(f.feed.selectedKey)
         XCTAssertEqual(selected.props["listItemKey"], key)
 
-        // With the keyboard elsewhere, leaving the runner's window destroys
+        // With the keyboard elsewhere, leaving the runner's window lets go of
         // the row. Subsequent data changes must use its key, without bringing
         // the row or the table's port back to it.
         XCTAssertTrue(f.window.makeFirstResponder(nil))
         f.scroll(to: 3_000)
-        XCTAssertNil(f.presenter.views[selected.id])
+        XCTAssertFalse(f.shows(selected, item: 12))
         XCTAssertNil(f.table.rowView(atRow: 12, makeIfNecessary: false))
         XCTAssertGreaterThan(f.clip.bounds.minY, 2_000)
 
@@ -328,7 +329,7 @@ final class TableFeedKeyMacTests: XCTestCase {
         typing("row 2", in: f)
         let found = try XCTUnwrap(f.cells[f.table.selectedRow]?.row, "typing selected a mounted row (\(f.table.selectedRow))")
         XCTAssertEqual(f.table.selectedRow, 20, "the next row after the selected one whose text begins \"Row 2\"")
-        XCTAssertTrue(try f.node("title-\(f.item(found))").accessibleText.hasPrefix("Row 2"))
+        XCTAssertTrue(try f.node("title-\(f.item(found))").drawnContent.hasPrefix("Row 2"))
         XCTAssertTrue(f.status.hasPrefix("opened 5 presses 1 "), "typing selects and presses nothing: \(f.status)")
         // A row that is not mounted is not found: a stock table, which has
         // every row's text, would select row 9,999.
@@ -420,8 +421,8 @@ final class TableFeedKeyMacTests: XCTestCase {
         let f = try keyed(count: 160, source: Self.pushing(count: 160))
         // A click on a row pushes its route when the mouse comes up.
         click(try f.node("title-7"), in: f)
-        XCTAssertEqual(try f.node("detail").accessibleText, "Item 7")
-        XCTAssertNotNil(f.presenter.navigation.pushedRoute, "the row's press pushed a route")
+        XCTAssertEqual(try f.node("detail").drawnContent, "Item 7")
+        XCTAssertNotNil(f.presenter.navigationHost.pushedRoute, "the row's press pushed a route")
         XCTAssertEqual(f.table.selectedRow, 7, "under the pushed route the row is still selected")
         let row = try XCTUnwrap(f.cells[7]?.row)
         // Back: the list's table is the one it was, the row the runner's
@@ -431,7 +432,7 @@ final class TableFeedKeyMacTests: XCTestCase {
         f.settle()
         pump(0.6) { false }
         f.settle()
-        XCTAssertNil(f.presenter.navigation.pushedRoute)
+        XCTAssertNil(f.presenter.navigationHost.pushedRoute)
         XCTAssertFalse(f.presenter.views.values.contains { $0.props["testId"] == "detail" }, "the pushed route is gone")
         XCTAssertTrue(f.presenter.tables.feeds[f.list.id] === f.feed, "the same feed")
         XCTAssertEqual(f.table.selectedRow, 7)
@@ -453,18 +454,18 @@ final class TableFeedKeyMacTests: XCTestCase {
     func testAnArrowKeyPushesTheNavigationRowItReaches() throws {
         let f = try keyed(count: 160, source: Self.pushing(count: 160, links: true))
         click(try f.node("title-7"), in: f)
-        XCTAssertEqual(try f.node("detail").accessibleText, "Item 7", "a click on a link row follows it")
+        XCTAssertEqual(try f.node("detail").drawnContent, "Item 7", "a click on a link row follows it")
         XCTAssertEqual(f.table.selectedRow, 7)
         f.presenter.press(try f.node("back").id)
         f.settle()
         pump(0.6) { false }
         f.settle()
-        XCTAssertNil(f.presenter.navigation.pushedRoute)
+        XCTAssertNil(f.presenter.navigationHost.pushedRoute)
         XCTAssertTrue(f.window.makeFirstResponder(f.table))
         // Through the application's queue, as a person's key arrives.
         queued(125, "\u{F701}", [.function, .numericPad], in: f)
         XCTAssertEqual(f.table.selectedRow, 8)
-        XCTAssertEqual(try f.node("detail").accessibleText, "Item 8", "Down selected the next row and pushed its route")
+        XCTAssertEqual(try f.node("detail").drawnContent, "Item 8", "Down selected the next row and pushed its route")
         f.presenter.press(try f.node("back").id)
         f.settle()
         pump(0.6) { false }
@@ -542,7 +543,7 @@ final class TableFeedKeyMacTests: XCTestCase {
             var most: CGFloat = 0, least: CGFloat = 1
             for y in Int(box.minY)..<Int(box.maxY) {
                 for x in Int(box.minX)..<Int(box.maxX) {
-                    guard let c = rep.paintedColorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                    guard let c = rep.paintedColorAt(x: x, y: y) else { continue }
                     let luma = (c.redComponent + c.greenComponent + c.blueComponent) / 3
                     most = max(most, luma); least = min(least, luma)
                 }

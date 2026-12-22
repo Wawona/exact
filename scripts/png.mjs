@@ -1,44 +1,135 @@
-// PNG, the little the fixtures and the agent's film need and nothing more:
-// decode an 8-bit, non-interlaced RGB or RGBA image to RGBA bytes; encode RGBA
+// PNG, the little the fixtures, the agent's film and app icons need and nothing more:
+// decode any PNG to RGBA bytes; encode RGBA
 // bytes as an unfiltered RGBA image, as an animated PNG of equal frames, or as
 // a contact sheet of them; shrink one. Node's zlib does the compression; this does the
 // chunks, the filters, and the CRC. No dependency (rules/RULES.md: none).
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { deflateSync, inflateSync } from 'node:zlib';
 
-/** {width, height, data: Uint8Array of RGBA} from a PNG buffer. */
-export function decodePng(buf) {
-  const sig = [137, 80, 78, 71, 13, 10, 26, 10];
-  for (let i = 0; i < 8; i++) if (buf[i] !== sig[i]) throw new Error('not a PNG');
-  let pos = 8, width = 0, height = 0, depth = 0, color = 0, interlace = 0;
-  const idat = [];
-  while (pos + 8 <= buf.length) {
+const COLOR_CHUNKS = new Set(['iCCP', 'cICP', 'sRGB', 'gAMA', 'cHRM']);
+
+/** Read samples in sRGB for comparison. ColorSync handles tagged captures on Apple hosts. */
+export function readSrgbPng(path) {
+  const bytes = readFileSync(path);
+  if (process.platform !== 'darwin') return decodePng(bytes);
+  const tags = new Set();
+  for (const [type] of pngChunks(bytes)) {
+    if (type === 'IDAT') break;
+    if (COLOR_CHUNKS.has(type)) tags.add(type);
+  }
+  if (!tags.size || (tags.has('sRGB') && !tags.has('cICP'))) return decodePng(bytes);
+  const dir = mkdtempSync(join(tmpdir(), 'exact-srgb-'));
+  try {
+    const out = join(dir, 'srgb.png');
+    const r = spawnSync('sips', ['--matchTo', '/System/Library/ColorSync/Profiles/sRGB Profile.icc', path, '--out', out], { encoding: 'utf8' });
+    if (r.status !== 0) throw new Error(`sips ${path}: ${r.stderr?.trim() || r.error?.message || 'conversion failed'}`);
+    return decodePng(readFileSync(out));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+function* pngChunks(buf) {
+  if (!buf.subarray(0, 8).equals(SIGNATURE)) throw new Error('not a PNG');
+  for (let pos = 8; pos + 8 <= buf.length;) {
     const len = buf.readUInt32BE(pos);
     const type = buf.toString('latin1', pos + 4, pos + 8);
-    const data = buf.subarray(pos + 8, pos + 8 + len);
-    if (type === 'IHDR') { width = data.readUInt32BE(0); height = data.readUInt32BE(4); depth = data[8]; color = data[9]; interlace = data[12]; }
-    else if (type === 'IDAT') idat.push(data);
-    else if (type === 'IEND') break;
+    yield [type, buf.subarray(pos + 8, pos + 8 + len)];
+    if (type === 'IEND') break;
     pos += 12 + len;
   }
-  if (depth !== 8 || interlace !== 0 || (color !== 2 && color !== 6)) throw new Error(`unsupported PNG: depth ${depth}, color type ${color}, interlace ${interlace}`);
-  const bpp = color === 6 ? 4 : 3, stride = width * bpp;
-  const raw = inflateSync(Buffer.concat(idat));
-  const out = new Uint8Array(width * height * 4);
+}
+
+/** RGBA bytes from a PNG, optionally retaining colour-space chunks and measuring opacity before conversion to eight bits. */
+export function decodePng(buf, { preserveColor = false, checkOpacity = false } = {}) {
+  let width = 0, height = 0, depth = 0, color = 0, interlace = 0, palette = null, trns = null;
+  const idat = [], colorChunks = [];
+  for (const [type, data] of pngChunks(buf)) {
+    if (type === 'IHDR') { width = data.readUInt32BE(0); height = data.readUInt32BE(4); depth = data[8]; color = data[9]; interlace = data[12]; }
+    else if (type === 'PLTE') palette = data;
+    else if (type === 'tRNS') trns = data;
+    else if (type === 'IDAT') idat.push(data);
+    // PNG requires an RGB ICC profile for RGBA output. Gray profiles cannot describe the converted pixels.
+    else if (preserveColor && COLOR_CHUNKS.has(type) && (type !== 'iCCP' || (color & 2))) {
+      colorChunks.push([type, Buffer.from(data)]);
+    }
+  }
+  const metadata = colorChunks.length ? { colorChunks } : {};
+  if (checkOpacity) metadata.opaque = true;
+  const channels = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 }[color];
+  if (!channels || (color === 3 && !palette)) throw new Error(`unsupported PNG: color type ${color}${color === 3 ? ' without a palette' : ''}`);
+  if (depth === 8 && !interlace && (color === 6 || (color === 2 && !trns))) {
+    const image = direct(width, height, color === 6 ? 4 : 3, inflateSync(Buffer.concat(idat)));
+    if (checkOpacity && color === 6) {
+      for (let i = 3; i < image.data.length; i += 4) {
+        if (image.data[i] !== 255) { metadata.opaque = false; break; }
+      }
+    }
+    return { ...image, ...metadata };
+  }
+  const bits = channels * depth, bpp = Math.max(1, bits >> 3), raw = inflateSync(Buffer.concat(idat)), out = new Uint8Array(width * height * 4);
+  const sample = (row, x, c) => {
+    const bit = (x * channels + c) * depth;
+    if (depth === 16) return (row[bit >> 3] << 8) | row[(bit >> 3) + 1];
+    if (depth === 8) return row[bit >> 3];
+    return (row[bit >> 3] >> (8 - depth - (bit & 7))) & ((1 << depth) - 1);
+  };
+  const fullAlpha = (1 << depth) - 1;
+  const byte = (v) => depth === 16 ? v >> 8 : depth === 8 ? v : Math.round((v * 255) / ((1 << depth) - 1));
+  // Adam7's seven passes, each a smaller image of every dx-th pixel of every dy-th row.
+  const passes = interlace ? [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]] : [[0, 0, 1, 1]];
+  let at = 0;
+  for (const [x0, y0, dx, dy] of passes) {
+    const w = Math.ceil((width - x0) / dx), h = Math.ceil((height - y0) / dy);
+    if (w <= 0 || h <= 0) continue;
+    const stride = Math.ceil((w * bits) / 8);
+    let prev = new Uint8Array(stride), cur = new Uint8Array(stride);
+    for (let y = 0; y < h; y++) {
+      unfilter(raw[at], raw.subarray(at + 1, at + 1 + stride), prev, cur, bpp);
+      at += 1 + stride;
+      for (let x = 0; x < w; x++) {
+        const d = ((y0 + y * dy) * width + x0 + x * dx) * 4;
+        if (color === 3) {
+          const k = sample(cur, x, 0);
+          out[d] = palette[3 * k]; out[d + 1] = palette[3 * k + 1]; out[d + 2] = palette[3 * k + 2]; out[d + 3] = trns && k < trns.length ? trns[k] : 255;
+          if (checkOpacity && out[d + 3] !== 255) metadata.opaque = false;
+        } else {
+          const grey = color === 0 || color === 4, v = grey ? [sample(cur, x, 0)] : [0, 1, 2].map((c) => sample(cur, x, c));
+          const [r, g, b] = (grey ? [v[0], v[0], v[0]] : v).map(byte);
+          // Without an alpha channel, tRNS names the one colour that is transparent.
+          const keyed = trns && v.every((s, c) => s === trns.readUInt16BE(2 * c));
+          const alpha = color === 4 || color === 6 ? sample(cur, x, channels - 1) : keyed ? 0 : fullAlpha;
+          out[d] = r; out[d + 1] = g; out[d + 2] = b; out[d + 3] = byte(alpha);
+          if (checkOpacity && alpha !== fullAlpha) metadata.opaque = false;
+        }
+      }
+      [prev, cur] = [cur, prev];
+    }
+  }
+  return { width, height, data: out, ...metadata };
+}
+/** One scanline's bytes into `cur`, undoing its filter `f` against the line before (`prev`); `bpp` is the bytes a
+ * pixel takes, at least one. */
+function unfilter(f, line, prev, cur, bpp) {
+  for (let i = 0; i < line.length; i++) {
+    const a = i >= bpp ? cur[i - bpp] : 0, b = prev[i], c = i >= bpp ? prev[i - bpp] : 0;
+    let x = line[i];
+    switch (f) {
+      case 1: x += a; break;
+      case 2: x += b; break;
+      case 3: x += (a + b) >> 1; break;
+      case 4: { const p = a + b - c, pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c); x += pa <= pb && pa <= pc ? a : pb <= pc ? b : c; break; }
+    }
+    cur[i] = x & 255;
+  }
+}
+/** An 8-bit, non-interlaced RGB or RGBA image's pixels, the form screenshots take, in one tight pass. */
+function direct(width, height, bpp, raw) {
+  const stride = width * bpp, out = new Uint8Array(width * height * 4);
   let prev = new Uint8Array(stride), cur = new Uint8Array(stride);
   for (let y = 0; y < height; y++) {
-    const f = raw[y * (stride + 1)];
-    const line = raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1));
-    for (let i = 0; i < stride; i++) {
-      const a = i >= bpp ? cur[i - bpp] : 0, b = prev[i], c = i >= bpp ? prev[i - bpp] : 0;
-      let x = line[i];
-      switch (f) {
-        case 1: x += a; break;
-        case 2: x += b; break;
-        case 3: x += (a + b) >> 1; break;
-        case 4: { const p = a + b - c, pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c); x += pa <= pb && pa <= pc ? a : pb <= pc ? b : c; break; }
-      }
-      cur[i] = x & 255;
-    }
+    unfilter(raw[y * (stride + 1)], raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1)), prev, cur, bpp);
     for (let x = 0; x < width; x++) {
       const s = x * bpp, d = (y * width + x) * 4;
       out[d] = cur[s]; out[d + 1] = cur[s + 1]; out[d + 2] = cur[s + 2]; out[d + 3] = bpp === 4 ? cur[s + 3] : 255;
@@ -56,18 +147,26 @@ function scanlines({ width, height, data }) {
   return deflateSync(raw);
 }
 const SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+/** Pixel dimensions from the first 24 bytes of a PNG. */
+export function pngDimensions(buf) {
+  if (buf.length < 24 || !buf.subarray(0, 8).equals(SIGNATURE) || buf.toString('latin1', 12, 16) !== 'IHDR')
+    throw new Error('not a PNG');
+  return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+}
+
 function header(width, height) {
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(width, 0); ihdr.writeUInt32BE(height, 4); ihdr[8] = 8; ihdr[9] = 6; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
   return chunk('IHDR', ihdr);
 }
 
-/** A PNG buffer from {width, height, data: RGBA bytes}. */
+/** A PNG buffer from RGBA bytes and optional colour-space chunks. */
 export function encodePng(image) {
-  return Buffer.concat([SIGNATURE, header(image.width, image.height), chunk('IDAT', scanlines(image)), chunk('IEND', Buffer.alloc(0))]);
+  const colors = image.colorChunks?.map(([type, data]) => chunk(type, data)) ?? [];
+  return Buffer.concat([SIGNATURE, header(image.width, image.height), ...colors, chunk('IDAT', scanlines(image)), chunk('IEND', Buffer.alloc(0))]);
 }
 
-/** An animated PNG of equal-size RGBA frames, each shown `delayMs`, looping. A viewer without APNG shows the first. */
+/** An animated PNG of equal-size RGBA frames, each shown `delayMs` (one for all, or one each), looping. A viewer without APNG shows the first. */
 export function encodeApng(frames, delayMs) {
   const { width, height } = frames[0];
   if (frames.some(f => f.width !== width || f.height !== height)) throw new Error('animated PNG: every frame must be one size');
@@ -78,7 +177,7 @@ export function encodeApng(frames, delayMs) {
   frames.forEach((frame, i) => {
     const fctl = Buffer.alloc(26);
     fctl.writeUInt32BE(seq++, 0); fctl.writeUInt32BE(width, 4); fctl.writeUInt32BE(height, 8);
-    fctl.writeUInt16BE(Math.min(65535, Math.round(delayMs)), 20); fctl.writeUInt16BE(1000, 22);
+    fctl.writeUInt16BE(Math.min(65535, Math.round(Array.isArray(delayMs) ? delayMs[i] : delayMs)), 20); fctl.writeUInt16BE(1000, 22);
     parts.push(chunk('fcTL', fctl));
     const data = scanlines(frame);
     if (i === 0) parts.push(chunk('IDAT', data));
@@ -112,7 +211,7 @@ export function contactSheet(frames, { columns = 6, maxWidth = 2048 } = {}) {
 
 /** An image shrunk to w×h, each at most its own, by area: every pixel the mean of the pixels it covers, each
  * weighted by how much of it is covered — a box average when the factor is whole (a screenshot's `--scale`). */
-export function shrink({ width, height, data }, w, h) {
+export function shrink({ width, height, data, colorChunks }, w, h) {
   if (!(Number.isInteger(w) && Number.isInteger(h) && w >= 1 && h >= 1 && w <= width && h <= height)) throw new Error(`shrink: ${width}×${height} to ${w}×${h}: whole sizes, at most the image's`);
   // One axis at a time: for each pixel out, the [source, weight] pairs it covers.
   const spans = (from, to) => Array.from({ length: to }, (_, i) => {
@@ -127,7 +226,7 @@ export function shrink({ width, height, data }, w, h) {
     for (const [s, k] of ys[y]) sum += mid[(s * w + x) * 4 + c] * k;
     out[(y * w + x) * 4 + c] = Math.min(255, Math.round(sum));
   }
-  return { width: w, height: h, data: out };
+  return { width: w, height: h, data: out, ...(colorChunks ? { colorChunks } : {}) };
 }
 
 /** The RGBA bytes of a rectangle of an image, as an image. */

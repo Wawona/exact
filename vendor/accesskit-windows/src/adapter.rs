@@ -32,6 +32,24 @@ fn focus_event(context: &Arc<Context>, node_id: FullNodeId) -> QueuedEvent {
     }
 }
 
+fn exposed_menu(node: &NodeRef) -> bool {
+    // The filter includes focused nodes even when explicitly hidden.
+    node.role() == Role::Menu && !node.is_hidden() && filter(node) == FilterResult::Include
+}
+
+fn menu_event(context: &Arc<Context>, node: &NodeRef, opened: bool) -> Option<QueuedEvent> {
+    exposed_menu(node).then(|| QueuedEvent::Simple {
+        element: context
+            .get_or_create_platform_node(node.id())
+            .into_interface(),
+        event_id: if opened {
+            UIA_MenuOpenedEventId
+        } else {
+            UIA_MenuClosedEventId
+        },
+    })
+}
+
 struct AdapterChangeHandler<'a> {
     context: &'a Arc<Context>,
     queue: Vec<QueuedEvent>,
@@ -236,6 +254,7 @@ struct SelectionChanges {
 
 impl TreeChangeHandler for AdapterChangeHandler<'_> {
     fn node_added(&mut self, node: &NodeRef) {
+        self.queue.extend(menu_event(self.context, node, true));
         self.insert_text_change_if_needed(node);
         if filter(node) != FilterResult::Include {
             return;
@@ -267,6 +286,15 @@ impl TreeChangeHandler for AdapterChangeHandler<'_> {
     }
 
     fn node_updated(&mut self, old_node: &NodeRef, new_node: &NodeRef) {
+        let was_menu = exposed_menu(old_node);
+        let is_menu = exposed_menu(new_node);
+        if was_menu != is_menu {
+            self.queue.extend(menu_event(
+                self.context,
+                if is_menu { new_node } else { old_node },
+                is_menu,
+            ));
+        }
         if old_node.raw_value() != new_node.raw_value() {
             self.insert_text_change_if_needed(new_node);
         }
@@ -339,12 +367,15 @@ impl TreeChangeHandler for AdapterChangeHandler<'_> {
     }
 
     fn focus_moved(&mut self, _old_node: Option<&NodeRef>, new_node: Option<&NodeRef>) {
-        if let Some(new_node) = new_node {
+        if let Some(new_node) =
+            new_node.filter(|node| node.role() != Role::Menu || !node.is_hidden())
+        {
             self.queue.push(focus_event(self.context, new_node.id()));
         }
     }
 
     fn node_removed(&mut self, node: &NodeRef) {
+        self.queue.extend(menu_event(self.context, node, false));
         self.insert_text_change_if_needed(node);
         self.context.remove_platform_node(node.id());
         if filter(node) != FilterResult::Include {
@@ -478,11 +509,20 @@ impl Adapter {
                 let tree = Tree::new(update_factory(), is_window_focused);
                 *context.tree.write().unwrap() = tree;
                 context.is_placeholder.store(false, Ordering::SeqCst);
-                let result = context
-                    .read_tree()
-                    .state()
-                    .focus()
-                    .map(|node| QueuedEvents(vec![focus_event(context, node.id())]));
+                let tree = context.read_tree();
+                let mut queue = Vec::new();
+                fn menus(context: &Arc<Context>, node: NodeRef, queue: &mut Vec<QueuedEvent>) {
+                    queue.extend(menu_event(context, &node, true));
+                    for child in node.children() {
+                        menus(context, child, queue);
+                    }
+                }
+                menus(context, tree.state().root(), &mut queue);
+                if let Some(node) = tree.state().focus() {
+                    queue.push(focus_event(context, node.id()));
+                }
+                drop(tree);
+                let result = Some(QueuedEvents(queue));
                 self.state = State::Active(Arc::clone(context));
                 result
             }
@@ -527,6 +567,21 @@ impl Adapter {
         }
     }
 
+    pub(crate) fn activate(&mut self, activation_handler: &mut (impl ActivationHandler + ?Sized)) {
+        if let State::Inactive {
+            hwnd,
+            is_window_focused,
+            action_handler,
+        } = &self.state
+        {
+            if let Some(initial_state) = activation_handler.request_initial_tree() {
+                let tree = Tree::new(initial_state, *is_window_focused);
+                self.state =
+                    State::Active(Context::new(*hwnd, tree, Arc::clone(action_handler), false));
+            }
+        }
+    }
+
     /// Handle the `WM_GETOBJECT` window message. The accessibility tree
     /// is lazily initialized if necessary using the provided
     /// [`ActivationHandler`] implementation.
@@ -553,37 +608,27 @@ impl Adapter {
             return None;
         }
 
+        self.activate(activation_handler);
         let (hwnd, platform_node) = match &self.state {
             State::Inactive {
                 hwnd,
                 is_window_focused,
                 action_handler,
-            } => match activation_handler.request_initial_tree() {
-                Some(initial_state) => {
-                    let hwnd = *hwnd;
-                    let tree = Tree::new(initial_state, *is_window_focused);
-                    let context = Context::new(hwnd, tree, Arc::clone(action_handler), false);
-                    let node_id = context.read_tree().state().root_id();
-                    let platform_node = context.get_or_create_platform_node(node_id);
-                    self.state = State::Active(context);
-                    (hwnd, platform_node)
-                }
-                None => {
-                    let hwnd = *hwnd;
-                    let placeholder_update = TreeUpdate {
-                        nodes: vec![(PLACEHOLDER_ROOT_ID, Node::new(Role::Window))],
-                        tree: Some(TreeInfo::new(PLACEHOLDER_ROOT_ID)),
-                        tree_id: TreeId::ROOT,
-                        focus: PLACEHOLDER_ROOT_ID,
-                    };
-                    let placeholder_tree = Tree::new(placeholder_update, *is_window_focused);
-                    let context =
-                        Context::new(hwnd, placeholder_tree, Arc::clone(action_handler), true);
-                    let platform_node = PlatformNode::unspecified_root(&context);
-                    self.state = State::Placeholder(context);
-                    (hwnd, platform_node)
-                }
-            },
+            } => {
+                let hwnd = *hwnd;
+                let placeholder_update = TreeUpdate {
+                    nodes: vec![(PLACEHOLDER_ROOT_ID, Node::new(Role::Window))],
+                    tree: Some(TreeInfo::new(PLACEHOLDER_ROOT_ID)),
+                    tree_id: TreeId::ROOT,
+                    focus: PLACEHOLDER_ROOT_ID,
+                };
+                let placeholder_tree = Tree::new(placeholder_update, *is_window_focused);
+                let context =
+                    Context::new(hwnd, placeholder_tree, Arc::clone(action_handler), true);
+                let platform_node = PlatformNode::unspecified_root(&context);
+                self.state = State::Placeholder(context);
+                (hwnd, platform_node)
+            }
             State::Placeholder(context) => (context.hwnd, PlatformNode::unspecified_root(context)),
             State::Active(context) => {
                 let node_id = context.read_tree().state().root_id();
@@ -652,6 +697,10 @@ impl QueuedEvents {
             match event {
                 QueuedEvent::Simple { element, event_id } => {
                     unsafe { UiaRaiseAutomationEvent(&element, event_id) }.unwrap();
+                    #[cfg(test)]
+                    if event_id == UIA_MenuClosedEventId {
+                        menu_tests::MENU_CLOSES.with(|count| count.set(count.get() + 1));
+                    }
                 }
                 QueuedEvent::PropertyChanged {
                     element,
@@ -678,3 +727,161 @@ impl QueuedEvents {
 // so implement Send even though windows-rs doesn't implement it for all
 // contained types. This is safe because we're not using COM threading.
 unsafe impl Send for QueuedEvents {}
+
+#[cfg(test)]
+pub(crate) mod menu_tests {
+    use super::*;
+    use accesskit::{Action, ActionRequest, Toggled};
+
+    thread_local! {
+        pub(crate) static MENU_CLOSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    struct Ignore;
+    impl ActionHandler for Ignore {
+        fn do_action(&mut self, _: ActionRequest) {}
+    }
+
+    fn update(menu: bool) -> TreeUpdate {
+        let mut root = Node::new(Role::Window);
+        let mut nodes = Vec::new();
+        if menu {
+            root.set_children([NodeId(1)]);
+            let mut menu = Node::new(Role::Menu);
+            menu.set_label("Ember");
+            menu.set_children([NodeId(2)]);
+            let mut item = Node::new(Role::MenuItem);
+            item.set_label("Start at Login");
+            item.set_toggled(Toggled::False);
+            item.add_action(Action::Click);
+            item.add_action(Action::Focus);
+            nodes.extend([(NodeId(1), menu), (NodeId(2), item)]);
+        }
+        nodes.push((NodeId(0), root));
+        TreeUpdate {
+            nodes,
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: if menu { NodeId(2) } else { NodeId(0) },
+        }
+    }
+
+    #[test]
+    fn menu_lifetime_and_focus_use_the_same_provider_tree() {
+        let context = Context::new(
+            HWND::default().into(),
+            Tree::new(update(false), true),
+            Arc::new(ActionHandlerWrapper::new(Ignore)),
+            false,
+        );
+        let mut handler = AdapterChangeHandler::new(&context);
+        context
+            .tree
+            .write()
+            .unwrap()
+            .update_and_process_changes(update(true), &mut handler);
+        let events: Vec<_> = handler
+            .queue
+            .iter()
+            .filter_map(|event| match event {
+                QueuedEvent::Simple { event_id, .. } => Some(*event_id),
+                _ => None,
+            })
+            .collect();
+        assert!(events.contains(&UIA_MenuOpenedEventId));
+        assert!(events.contains(&UIA_AutomationFocusChangedEventId));
+        handler.queue.clear();
+        context
+            .tree
+            .write()
+            .unwrap()
+            .update_and_process_changes(update(false), &mut handler);
+        assert!(handler.queue.iter().any(|event| matches!(event, QueuedEvent::Simple { event_id, .. } if *event_id == UIA_MenuClosedEventId)));
+    }
+
+    pub(crate) fn popup(visible: bool, focus: NodeId) -> TreeUpdate {
+        let mut menu = Node::new(Role::Menu);
+        menu.set_label("Ember");
+        let mut nodes = Vec::new();
+        if visible {
+            menu.set_children([NodeId(2)]);
+            let mut exit = Node::new(Role::MenuItem);
+            exit.set_label("Exit");
+            exit.add_action(Action::Click);
+            nodes.push((NodeId(2), exit));
+        } else {
+            menu.set_hidden();
+        }
+        nodes.push((NodeId(0), menu));
+        TreeUpdate {
+            nodes,
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus,
+        }
+    }
+
+    struct HiddenPopup;
+    impl ActivationHandler for HiddenPopup {
+        fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
+            Some(popup(false, NodeId(0)))
+        }
+    }
+
+    #[test]
+    fn a_prepared_popup_serves_its_items_before_focus_and_announces_one_close() {
+        let mut adapter = Adapter {
+            state: State::Inactive {
+                hwnd: HWND::default().into(),
+                is_window_focused: false,
+                action_handler: Arc::new(ActionHandlerWrapper::new(Ignore)),
+            },
+        };
+        let events = |events: Option<QueuedEvents>| {
+            events
+                .expect("adapter has a tree")
+                .0
+                .into_iter()
+                .filter_map(|event| match event {
+                    QueuedEvent::Simple { event_id, .. } => Some(event_id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        adapter.activate(&mut HiddenPopup);
+        assert_eq!(
+            events(adapter.update_if_active(|| popup(true, NodeId(0)))),
+            [UIA_MenuOpenedEventId]
+        );
+        assert!(
+            adapter
+                .handle_wm_getobject(
+                    WPARAM(0),
+                    LPARAM(UiaRootObjectId as isize),
+                    &mut HiddenPopup
+                )
+                .is_some()
+        );
+        {
+            let tree = adapter.embedding_context().unwrap().read_tree();
+            let root = tree.state().root();
+            assert_eq!(root.role(), Role::Menu);
+            assert_eq!(root.data().label(), Some("Ember"));
+            assert_eq!(root.children().next().unwrap().data().label(), Some("Exit"));
+        }
+        assert_eq!(
+            events(adapter.update_window_focus_state(true)),
+            [UIA_AutomationFocusChangedEventId]
+        );
+        assert_eq!(
+            events(adapter.update_if_active(|| popup(true, NodeId(2)))),
+            [UIA_AutomationFocusChangedEventId]
+        );
+        assert_eq!(
+            events(adapter.update_if_active(|| popup(false, NodeId(0)))),
+            [UIA_MenuClosedEventId]
+        );
+        assert!(events(adapter.update_window_focus_state(false)).is_empty());
+        assert!(events(adapter.update_if_active(|| popup(false, NodeId(0)))).is_empty());
+    }
+}

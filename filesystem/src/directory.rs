@@ -14,10 +14,14 @@ pub fn identity(file: &File) -> io::Result<(u64, u64)> {
     let info = file.metadata()?;
     Ok((info.dev(), info.ino()))
 }
-pub fn lock_exclusive(file: &File) -> io::Result<()> {
+/// Takes the file's exclusive lock without waiting; `false` when another open file holds it.
+pub fn lock_exclusive(file: &File) -> io::Result<bool> {
     // SAFETY: the descriptor belongs to the live file; the lock ends on close.
-    checked(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) })?;
-    Ok(())
+    match checked(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 fn name(value: &str) -> io::Result<CString> {
     CString::new(value).map_err(|_| refuse("NUL in path"))
@@ -51,31 +55,6 @@ fn open(parent: &File, value: &str, flags: i32) -> io::Result<File> {
 
 pub struct Directory(pub File);
 impl Directory {
-    /// Visit each regular file through its owned parent, refusing links and special files.
-    pub fn visit_files(
-        &self,
-        prefix: &str,
-        visit: &mut impl FnMut(&str, &Directory, &str) -> io::Result<()>,
-    ) -> io::Result<()> {
-        for leaf in self.names()? {
-            let path = format!("{prefix}{leaf}");
-            match self.kind(&leaf)? {
-                Kind {
-                    directory: true, ..
-                } => self
-                    .child(&leaf, false)?
-                    .visit_files(&format!("{path}/"), visit)?,
-                Kind { regular: true, .. } => visit(&path, self, &leaf)?,
-                _ => {
-                    return Err(refuse(
-                        "static app files must be regular files or directories",
-                    ))
-                }
-            }
-        }
-        Ok(())
-    }
-
     pub fn root(path: &str, create: bool) -> io::Result<Self> {
         let mut path = path.to_owned();
         // macOS's fixed system aliases are normalized without consulting a
@@ -105,6 +84,41 @@ impl Directory {
             }
         }
         Ok(dir)
+    }
+    /// Opens an existing normalized absolute directory directly without opening
+    /// its ancestors for reading, so a resolved root beneath a search-only
+    /// ancestor (mode 0o711/0o111) keeps owned `openat(..., O_NOFOLLOW)`
+    /// traversal beneath it.
+    pub fn open_direct(path: &str) -> io::Result<Self> {
+        if !Path::new(path).is_absolute()
+            || (path.len() > 1 && path.ends_with('/'))
+            || path.split('/').any(|part| part == "." || part == "..")
+        {
+            return Err(refuse("root must be a normalized absolute path"));
+        }
+        let cpath = name(path)?;
+        // SAFETY: cpath is NUL terminated.
+        let fd = unsafe {
+            libc::open(
+                cpath.as_ptr(),
+                libc::O_RDONLY
+                    | libc::O_DIRECTORY
+                    | libc::O_NOFOLLOW
+                    | libc::O_CLOEXEC
+                    | libc::O_NONBLOCK,
+            )
+        };
+        let fd = checked(fd).map_err(|error| {
+            if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+                refuse(
+                    "static app files cannot be symlinks; path must be a real directory or regular file",
+                )
+            } else {
+                error
+            }
+        })?;
+        // SAFETY: open returned a new owned descriptor.
+        Ok(Self(unsafe { File::from_raw_fd(fd) }))
     }
     pub fn child(&self, leaf: &str, create: bool) -> io::Result<Self> {
         let result = open(&self.0, leaf, libc::O_RDONLY | libc::O_DIRECTORY);
@@ -291,9 +305,11 @@ impl Directory {
                     )
                 };
                 if linked < 0 {
-                    if io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST)
-                        && self.read(leaf)? == bytes
-                    {
+                    let error = io::Error::last_os_error();
+                    if error.raw_os_error() != Some(libc::EEXIST) {
+                        return Err(error);
+                    }
+                    if self.read(leaf)? == bytes {
                         return Ok("present");
                     }
                     return Err(refuse("immutable file exists with other bytes"));

@@ -1,3 +1,4 @@
+import { hostFixtureFile as readFileSync } from './glue-fixture.mjs';
 // `wakelock="screen"` on the web (LLP 1125 D11), wakelock-glue.js in a real
 // browser over a stand-in `navigator.wakeLock` that counts what it is asked:
 // the holders are the displayed elements that say `screen` (not under a
@@ -6,13 +7,13 @@
 // visible page lost it, and a missing API or a refused request is journaled
 // once. The JS target's wakelock.js journals a bad word as the runner does.
 import { test, expect, beforeAll, afterAll } from 'bun:test';
-import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { cdpBrowser, chromium } from '../../../scripts/agent-launch.mjs';
 import { need } from '../../../scripts/coverage.mjs';
+import { fileURLToPath } from 'node:url';
 
-const WEB = resolve(new URL('..', import.meta.url).pathname);
+const WEB = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const { unavailable } = chromium();
 const check = need('chrome', unavailable);
 
@@ -80,7 +81,7 @@ const FAKE = `window.asked = 0;
   } }) });`;
 // A stack whose root route is a split's list (an explicit column width) holding
 // the lock, under its detail: hidden on a narrow window, shown beside the detail
-// on a wide one (navigation.js `splitOf`, 900 px). Projected by navigation.js.
+// on a wide one (navigation.js `splitOf`, 840 px). Projected by navigation.js.
 const navPage = `<div id="exact-root" style="position:relative;width:100vw;height:100vh">
   <main id="nav" navigationKey="detail" navigationBack="back" style="position:absolute;inset:0">
     <div navigationKey="list" navigationSplit="320" style="position:absolute;inset:0"><div id="player" data-exact-wakelock="screen">p</div></div>

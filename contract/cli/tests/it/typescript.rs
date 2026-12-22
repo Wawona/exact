@@ -1,6 +1,7 @@
 //! The generated seam is checked by the actual pinned TypeScript compiler.
 //! @ref LLP 1027 D5 — a wrong-shaped answer is a build refusal.
 
+use crate::docs::{blocks, ENTRY};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -72,7 +73,7 @@ async function storageTypes() {
   const lossy: number = batch[0].lastInsertRowid;
   // `fs.compressImage` as the docs give it (LLP 1069.002 A1): options in, the record out.
   const image = await storage.fs.compressImage(path, storage.fs.directories.cache + '/out.jpg', {maxDimension: 1024, maxBytes: 1_000_000});
-  const shrunk: {path: string; type: 'image/jpeg'; size: number; width: number; height: number} = image;
+  const shrunk: {path: string; type: 'image/jpeg' | 'image/png'; size: number; width: number; height: number} = image;
   // @ts-expect-error the engine's positional binding is not the app interface
   await storage.fs.compressImage(path, path, 1024, 1_000_000);
   // `fs.transformImage` (LLP 1133.019 D14): the edit in, what was written out.
@@ -106,6 +107,10 @@ impl Fixture {
 
     fn check(&self, text: &str) -> Output {
         self.write("app.ts", text);
+        self.tsc()
+    }
+
+    fn tsc(&self) -> Output {
         Command::new(std::env::var_os("BUN").unwrap_or_else(|| "bun".into()))
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../node_modules/.bin/tsc"))
             .args([
@@ -117,6 +122,7 @@ impl Fixture {
                 "ESNext",
                 "--moduleResolution",
                 "bundler",
+                "--allowImportingTsExtensions",
                 "--lib",
                 // The seam names the platform-standard URL and CryptoKeyPair.
                 "ES2022,DOM",
@@ -142,12 +148,25 @@ impl Drop for Fixture {
 /// which the default checks skip: an Ibex refresh once replaced the
 /// declaration with the engine's positional binding and nothing failed.
 #[test]
+fn generated_request_init_names_cache_modes_and_preloads() {
+    let declarations = contract::typescript(&contract::compile(CONTRACT).unwrap()).unwrap();
+    assert!(declarations.contains("exactPreload?: string;"));
+    assert!(declarations.contains("exactPrefetch?: boolean;"));
+    assert!(declarations.contains(
+        "Checked on every host; the request is made as written. No host holds its reply yet."
+    ));
+    assert!(declarations.contains("cache?: \"default\" | \"no-store\" | \"reload\" | \"no-cache\" | \"force-cache\" | \"only-if-cached\";"));
+}
+
+#[test]
 fn compress_image_is_declared_as_the_docs_give_it() {
     let declared = include_str!("../../../../vendor/ibex/crates/ibex2/src/bindings/storage.d.ts");
     for line in [
         "compressImage(from: string, to: string, options: CompressImageOptions): Promise<CompressedImage>;",
         "readonly maxDimension: number;",
-        "readonly maxBytes: number;",
+        "readonly maxBytes?: number;",
+        "readonly quality?: number;",
+        "({ readonly maxBytes: number } | { readonly quality: number });",
         "readonly type?: \"image/jpeg\" | \"image/png\";",
         "readonly type: \"image/jpeg\" | \"image/png\";",
         "readonly width: number;",
@@ -164,9 +183,8 @@ fn compress_image_is_declared_as_the_docs_give_it() {
     // The engine's positional binding is the prelude's to adapt, never the app's.
     assert!(!declared.contains("compressImage(from: string, to: string, maxDimension"));
     let reference = include_str!("../../../../docs/reference.md");
-    assert!(
-        reference.contains("`storage.fs.compressImage(from, to, {maxDimension, maxBytes, type})`")
-    );
+    assert!(reference
+        .contains("`storage.fs.compressImage(from, to, {maxDimension, maxBytes, quality, type})`"));
     assert!(reference.contains("`storage.fs.transformImage(from, to, options)`"));
 }
 
@@ -239,28 +257,133 @@ const wrong: Result<'board'> = [{ id: 'mv', name: 'Mountain View', zone: 4, dist
 }
 
 #[test]
+#[ignore = "async lane: typechecks mixed providers with tsc"]
+fn mixed_providers_require_only_the_typescript_half() {
+    let plan = contract::compile(CONTRACT).unwrap();
+    let fixture = Fixture::new();
+    let rust = vec!["save".into(), "search".into()];
+    let declarations = contract::typescript_exporting(&plan, None, &rust).unwrap();
+    fixture.write("app.contract.d.ts", &declarations);
+    let mixed = r#"
+import type { TypeScriptAnswer, TypeScriptSources, Args, Sources } from './app.contract.d.ts';
+const sources: TypeScriptSources = { find: () => null };
+export const answer: TypeScriptAnswer = (source, args, store, storage, native) => sources[source](args, store, storage, native);
+const rustArgs: Args<'save'> = ['Palo', true];
+declare const complete: Sources;
+complete.save(rustArgs, {} as any, {} as any);
+// @ts-expect-error Rust sources remain outside the TypeScript dispatcher
+answer('save', rustArgs, {} as any, {} as any);
+"#;
+    let output = fixture.check(mixed);
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let summary = declarations.split("\n\n").next().unwrap();
+    assert!(summary.contains("//   find:"));
+    assert!(!summary.contains("//   save:") && !summary.contains("//   search:"));
+    for (bad, missing) in [
+        (mixed.replace("{ find: () => null }", "{}"), "find"),
+        (
+            mixed.replace("sources: TypeScriptSources", "sources: Sources"),
+            "search",
+        ),
+    ] {
+        let output = fixture.check(&bad);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains(missing));
+    }
+    fixture.write(
+        "app.contract.d.ts",
+        &contract::typescript_exporting(&plan, None, &["search".into()]).unwrap(),
+    );
+    let output = fixture.check(mixed);
+    assert!(
+        !output.status.success(),
+        "moving save to TypeScript must require it"
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("save"));
+
+    fixture.write("app.contract.d.ts", &contract::typescript(&plan).unwrap());
+    let output = fixture.check(
+        &VALID
+            .split("\ndeclare const store:")
+            .next()
+            .unwrap()
+            .replace("Sources", "TypeScriptSources")
+            .replace("Answer", "TypeScriptAnswer"),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    fixture.write(
+        "app.contract.d.ts",
+        &contract::typescript_exporting(
+            &plan,
+            None,
+            &["save".into(), "search".into(), "find".into()],
+        )
+        .unwrap(),
+    );
+    let output = fixture.check("import type { TypeScriptSource, TypeScriptSources, Sources } from './app.contract.d.ts';\nconst sources: TypeScriptSources = {};\n// @ts-expect-error all sources belong to Rust\nconst source: TypeScriptSource = 'find';\n// @ts-expect-error Sources still requires every provider\nconst complete: Sources = {};\n");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
 #[ignore = "async lane: typechecks the guides' TypeScript examples with tsc; bun scripts/async.mjs runs it"]
 fn every_typescript_example_in_the_guides_checks_against_its_contracts_types() {
     // LLP 1086 D10: each `ts` block after a `contract` block in the same
     // section is checked against that Contract's `contract types` output.
-    let mut failures = Vec::new();
+    let (blocks, mut failures) = blocks();
+    let [entry, declarations, app_ts] = [ENTRY, "app.contract.d.ts", "app.ts"].map(Path::new);
     let mut checked = 0;
-    for block in crate::docs::blocks() {
+    for block in blocks {
         let Some(source) = block.contract.as_deref().filter(|_| block.info == "ts") else {
             continue;
         };
         checked += 1;
         let fixture = Fixture::new();
-        fixture.write("app.contract", source);
-        let plan = match contract::compile_path(&fixture.0.join("app.contract")) {
+        let errors = block.write_files(&fixture.0, &[entry, declarations, app_ts]);
+        if !errors.is_empty() {
+            failures.extend(errors);
+            continue;
+        }
+        if let Err(error) = block.write_generated(&fixture.0, entry, source.as_bytes()) {
+            failures.push(error);
+            continue;
+        }
+        let plan = match contract::compile_path(&fixture.0.join(entry)) {
             Ok(plan) => plan,
             Err(e) => {
                 failures.push(format!("{}: its contract: {e}", block.at()));
                 continue;
             }
         };
-        fixture.write("app.contract.d.ts", &contract::typescript(&plan).unwrap());
-        let output = fixture.check(&block.body);
+        let types = contract::typescript(&plan).unwrap();
+        let before = failures.len();
+        for (name, body) in [
+            (declarations, types.as_str()),
+            (app_ts, block.body.as_str()),
+        ] {
+            failures.extend(
+                block
+                    .write_generated(&fixture.0, name, body.as_bytes())
+                    .err(),
+            );
+        }
+        if failures.len() != before {
+            continue;
+        }
+        let output = fixture.tsc();
         if !output.status.success() {
             failures.push(format!(
                 "{}:\n{}{}",
@@ -408,6 +531,73 @@ fn the_file_opens_with_what_app_ts_writes_one_line_each() {
 }
 
 #[test]
+fn the_summary_preserves_enum_members_and_array_precedence() {
+    for (field_type, summary_type) in [
+        (r#"enum<"open", "done">"#, r#""open" | "done""#),
+        (r#"enum<"open", "done">[]"#, r#"("open" | "done")[]"#),
+        (
+            r#"option<enum<"open", "done">>"#,
+            r#""open" | "done" | null"#,
+        ),
+        (
+            r#"option<enum<"open", "done">[]>"#,
+            r#"("open" | "done")[] | null"#,
+        ),
+        (
+            r#"option<enum<"open", "done">>[]"#,
+            r#"("open" | "done" | null)[]"#,
+        ),
+        (r#"enum<"open", "done">[][]"#, r#"("open" | "done")[][]"#),
+        (r#"enum<"open">[]"#, r#""open"[]"#),
+        (
+            r#"enum<"say \"hi\"", "back\\slash">"#,
+            r#""say \"hi\"" | "back\\slash""#,
+        ),
+        ("enum<\"a\u{2028}b\">", r#""a\u2028b""#),
+        ("enum<\"a\u{2029}b\">", r#""a\u2029b""#),
+    ] {
+        let source = format!(
+            "shape Item\n  id: string\n  kind: {field_type}\n\n\
+             component App\n  resource item = load() as shape Item\n  view\n    text \"hi\"\n"
+        );
+        let declaration = contract::typescript(&contract::compile(&source).unwrap()).unwrap();
+        let summary = declaration.split("\n\n").next().unwrap();
+        let expected = format!("//   Item = {{ id: string; kind: {summary_type} }}");
+        assert!(
+            summary.lines().any(|line| line == expected),
+            "{expected} is missing for {field_type}:\n{summary}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "async lane: typechecks enum line separators with tsc; bun scripts/async.mjs runs it"]
+fn enum_line_separators_remain_inside_summary_comments() {
+    let source = "shape Item\n  kind: enum<\"a\u{2028}b\", \"a\u{2029}b\">\n\n\
+                  component App\n  resource item = load() as shape Item\n  view\n    text \"hi\"\n";
+    let fixture = Fixture::new();
+    fixture.write(
+        "app.contract.d.ts",
+        &contract::typescript(&contract::compile(source).unwrap()).unwrap(),
+    );
+    let output = fixture.check(
+        r#"
+import type { Result } from './app.contract.d.ts';
+const line: Result<'load'> = { kind: "a\u2028b" };
+const paragraph: Result<'load'> = { kind: "a\u2029b" };
+// @ts-expect-error escaping preserves the literal value, not a backslash followed by u2028
+const escaped: Result<'load'> = { kind: "a\\u2028b" };
+"#,
+    );
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn a_contract_without_sources_has_no_summary() {
     let declaration = contract::typescript(
         &contract::compile("component App\n  view\n    text \"hi\"\n").unwrap(),
@@ -462,6 +652,67 @@ function mutation() {
 }
 
 #[test]
+fn build_names_a_missing_bun_without_blame_on_app_ts() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "app.contract",
+        "component App\n  view\n    text \"Hello\"\n",
+    );
+    fixture.write("app.ts", "export const answer = () => 7;\n");
+    for explicit in [false, true] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_contract"));
+        command
+            .args(["build", "app.contract", "--json"])
+            .current_dir(&fixture.0)
+            .env("HOME", &fixture.0)
+            .env("USERPROFILE", &fixture.0)
+            .env("PATH", &fixture.0)
+            .env_remove("BUN");
+        let program = if explicit {
+            let missing = fixture.0.join("missing-bun");
+            command.env("BUN", &missing);
+            missing.to_string_lossy().into_owned()
+        } else {
+            "bun".into()
+        };
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let found: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0]["id"], "analyze-ambient-api");
+        assert_eq!(
+            found[0]["message"],
+            format!("ambient API check: {program}: not found; the bake runs Bun (install it, put ~/.bun/bin on PATH, or name it with BUN)"),
+            "{found:?}"
+        );
+        assert!(found[0]["file"].is_null(), "{found:?}");
+    }
+}
+
+#[test]
+fn declarations_accept_a_web_js_forget_action() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "app.contract",
+        "shape Choice\n  name: string\ncomponent App\n  state theme = \"light\" persist\n  action clear\n    forget theme\n  view\n    button \"Reset\" press=clear\n",
+    );
+    for (command, declaration) in [
+        ("types", "\"name\":"),
+        ("rust", "pub struct Choice"),
+        ("module-rust", "@generated by `contract::module_rust`"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_contract"))
+            .args([command, "app.contract"])
+            .current_dir(&fixture.0)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let generated = String::from_utf8(output.stdout).unwrap();
+        assert!(generated.contains(declaration), "{generated}");
+    }
+}
+
+#[test]
 fn build_reports_all_reachable_ambient_apis_before_bake() {
     let fixture = Fixture::new();
     fixture.write(
@@ -470,9 +721,12 @@ fn build_reports_all_reachable_ambient_apis_before_bake() {
     );
     fixture.write(
         "app.ts",
-        "import './helper.ts';\nexport const answer = () => Date.now();\n",
+        "import './helper.ts';\nexport const answer = () => setInterval(() => {}, 10);\n",
     );
-    fixture.write("helper.ts", "export const value = Math.random();\n");
+    fixture.write(
+        "helper.ts",
+        "export const value = requestAnimationFrame(() => {});\n",
+    );
     let output = Command::new(env!("CARGO_BIN_EXE_contract"))
         .args(["build", "app.contract", "--json"])
         .current_dir(&fixture.0)
@@ -483,8 +737,22 @@ fn build_reports_all_reachable_ambient_apis_before_bake() {
     assert_eq!(found.len(), 2, "{found:?}");
     assert!(found.iter().all(|d| d["id"] == "analyze-ambient-api"));
     let text = String::from_utf8_lossy(&output.stdout);
-    assert!(text.contains("Date.now()"), "{text}");
-    assert!(text.contains("Math.random()"), "{text}");
+    assert!(text.contains("setInterval()"), "{text}");
+    assert!(text.contains("requestAnimationFrame()"), "{text}");
+
+    // Virtualized clock and randomness are allowed at build time (LLP 1195.000 Stage 1).
+    fixture.write(
+        "app.ts",
+        "import './helper.ts';\nexport const answer = () => Date.now();\n",
+    );
+    fixture.write("helper.ts", "export const value = Math.random();\n");
+    let output = Command::new(env!("CARGO_BIN_EXE_contract"))
+        .args(["build", "app.contract", "--json"])
+        .current_dir(&fixture.0)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"[]\n");
 }
 
 /// An import of a file git ignores (Expose's `./local`, which its hosts'
@@ -675,12 +943,10 @@ fn types_check_is_read_only_and_build_reports_only_changed_declarations() {
 #[test]
 #[ignore = "async lane: typechecks the design's token union with tsc; bun scripts/async.mjs runs it"]
 fn a_data_module_returning_an_unknown_token_fails_tsc() {
-    let dir = std::env::temp_dir().join(format!("exact-types-tokens-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::scratch::Scratch::new(format!("exact-types-tokens-{}", std::process::id()));
     std::fs::write(
-        dir.join("app.tamber"),
-        "tamber t\n\ntheme\n  brand = #c8102e\n  surface.card = #ffffff\n  space.row = 12px\n",
+        dir.join("app.forma"),
+        "forma t\n\ntheme\n  brand = #c8102e\n  surface.card = #ffffff\n  space.row = 12px\n",
     )
     .unwrap();
     std::fs::write(
@@ -740,4 +1006,45 @@ fn mutation_source_types_follow_compiled_sends_in_imported_and_inlined_actions()
     assert!(contract::typescript(&plan)
         .unwrap()
         .contains("export type MutationSource = never;"));
+}
+
+/// `Draw` types each canvas surface's `args` from the plan (LLP 1056 D1):
+/// records by field name, a named call as an object, and a surface narrowed
+/// by its name.
+#[test]
+#[ignore = "async lane: typechecks generated signatures with tsc; bun scripts/async.mjs runs it"]
+fn draw_types_each_surfaces_arguments() {
+    let plan = contract::compile(
+        "shape Node\n  x: number\n  kind: enum<\"on\", \"off\">\n\ncomponent App\n  state nodes = [Node(x=1, kind=\"on\")]\n  view\n    column\n      canvas surface=board(nodes, 2)\n      canvas surface=pin(at=nodes.at(0), label=\"a\")\n",
+    )
+    .unwrap();
+    let fixture = Fixture::new();
+    fixture.write("app.contract.d.ts", &contract::typescript(&plan).unwrap());
+    let valid = "import type { Draw } from './app.contract.d.ts';\nexport const draw: Draw = (surface, args, ctx, frame) => {\n  if (surface === 'board') { const [nodes, scale] = args; for (const n of nodes) ctx.fillRect(n.x * scale, frame.width, 1, 1); const k: 'on' | 'off' = nodes[0].kind; void k; }\n  else { const label: string = args.label; ctx.fillRect(args.at?.x ?? 0, 0, 1, label.length); }\n  return false;\n};\n";
+    let output = fixture.check(valid);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    for bad in [
+        valid.replace("n.x * scale", "n.y * scale"),
+        valid.replace("args.label", "args[1]"),
+    ] {
+        let output = fixture.check(&bad);
+        let out = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !output.status.success() && out.contains("error TS"),
+            "{bad}\n{out}"
+        );
+    }
+    // With no canvas, a module that still draws keeps its context's types.
+    let plan = contract::compile("component App\n  view\n    text \"a\"\n").unwrap();
+    fixture.write("app.contract.d.ts", &contract::typescript(&plan).unwrap());
+    let output = fixture.check("import type { Draw } from './app.contract.d.ts';\nexport const draw: Draw = (surface, args, ctx, frame) => { ctx.fillRect(0, 0, frame.width, surface.length); return args === null; };\n");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
 }

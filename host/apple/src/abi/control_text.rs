@@ -17,9 +17,34 @@ impl<D: DataSource> Bridge<D> {
         self.control_text = text;
         self.field_chrome = chrome;
     }
+    /// The measurer a boot or a reload lays out with: the host's text engine
+    /// and its control measurements, or the monospace reference measurer.
+    pub(super) fn measurer(&mut self, hooks: &Hooks) -> Box<dyn TextMeasurer> {
+        let Some(f) = hooks.measure else {
+            return Box::new(MonospaceMeasurer::default());
+        };
+        let revision = (self.measure_revision)
+            .get_or_insert_with(|| Rc::new(std::cell::Cell::new(0)))
+            .clone();
+        Box::new(
+            CallbackMeasurer::of(f, hooks)
+                .with_field_chrome(self.field_chrome)
+                .with_button_measure(self.button_measure)
+                .with_segmented_measure(self.segmented_measure)
+                .with_measure_revision(revision),
+        )
+    }
     /// Install button measurement before boot; absent leaves AppKit unchanged.
     pub fn set_button_measure(&mut self, measure: Option<crate::control_text::ButtonMeasureFn>) {
         self.button_measure = measure;
+    }
+    /// Install segmented control measurement before boot; absent leaves a
+    /// group the size its host reports.
+    pub fn set_segmented_measure(
+        &mut self,
+        measure: Option<crate::control_text::SegmentedMeasureFn>,
+    ) {
+        self.segmented_measure = measure;
     }
     /// Measuring traits (scale, content size, legibility, appearance) changed;
     /// preserve the safe area and other environment facts.
@@ -31,6 +56,7 @@ impl<D: DataSource> Bridge<D> {
             (
                 crate::control_text::text_styles(f, hooks.ctx),
                 Some(crate::control_text::button_fonts(f, hooks.ctx)),
+                crate::control_text::bar_item_font(f, hooks.ctx),
             )
         });
         let out = match self.host.as_mut() {
@@ -68,7 +94,9 @@ impl<D: DataSource> Bridge<D> {
     /// and height (nonpositive clears it), the insets top, right, bottom and
     /// left, the viewport's width and height, the regions' count (20, or 0
     /// when every region is the safe area) and their insets, then, with 16,
-    /// the segments' count and their `x y w h`.
+    /// the segments' count and their `x y w h`, then, with 32, the software
+    /// keyboard's overlap (LLP 1039 D9), then, with 64, owner block,
+    /// placement and update records in `exact_host_covers`' format.
     pub fn view(&mut self, len: usize) -> u32 {
         let bytes = self.input.get(..len).unwrap_or(&[]);
         let word = |i: usize| {
@@ -89,11 +117,40 @@ impl<D: DataSource> Bridge<D> {
         };
         let length = rects.and_then(|n| {
             n.checked_mul(4)?
-                .checked_add(10 + count + usize::from(given(16)))?
+                .checked_add(
+                    10 + count
+                        + usize::from(given(16))
+                        + usize::from(given(32))
+                        + 4 * usize::from(given(128)),
+                )?
                 .checked_mul(4)
         });
-        if (count != 0 && count != 20) || length != Some(bytes.len()) {
+        if (count != 0 && count != 20)
+            || !length.is_some_and(|n| {
+                if given(64) {
+                    n <= bytes.len()
+                } else {
+                    n == bytes.len()
+                }
+            })
+        {
             return self.refuse("view: malformed");
+        }
+        let end = length.unwrap();
+        let mut owners = super::collections::BlockChanges::default();
+        if given(64) {
+            let Ok(records) = super::collections::records(&bytes[end..]) else {
+                return self.refuse("view: malformed blocks");
+            };
+            for record in records {
+                match owners.push(record) {
+                    Ok(true) => {}
+                    Ok(false) => return self.refuse("view: invalid block record"),
+                    Err(why) => {
+                        return self.refuse(&format!("view: {}", why.trim_start_matches("block: ")))
+                    }
+                }
+            }
         }
         let rects = rects.unwrap_or(0);
         let (width, height) = (float(1), float(2));
@@ -102,15 +159,68 @@ impl<D: DataSource> Bridge<D> {
         let size = given(8).then(|| (float(7), float(8)));
         let values: Vec<f32> = (10..10 + count).map(float).collect();
         let regions = given(4).then(|| crate::Host::<D>::regions_from(&values));
+        if self.host.is_none() && mask != 0 && mask & !7 == 0 {
+            let mut geometry = self.launch_layout.geometry.clone();
+            if let Some(screen) = screen {
+                geometry.screen = screen;
+            }
+            if let Some(insets) = insets {
+                geometry.insets = Some(insets);
+            }
+            if let Some(regions) = regions {
+                geometry.regions = regions;
+            }
+            let [top, right, bottom, left] = geometry.insets.unwrap_or_default();
+            let env = exact_kernel::Env::default()
+                .with_insets(top, right, bottom, left)
+                .with_screen(geometry.screen)
+                .with_regions(geometry.regions);
+            if !env.is_finite() {
+                return self.refuse("view: invalid environment");
+            }
+            self.launch_layout.geometry = geometry;
+            return self.emit(r#"{"ops":[],"unchanged":true}"#.into());
+        }
+        // With 128, the window's aspect-fit guide, x y width height, after the keyboard; no size clears it
+        let fit_at = end - usize::from(given(128)) * 16;
+        let fit = given(128).then(|| {
+            let r = [0, 1, 2, 3].map(|i| float(fit_at / 4 + i));
+            (r[2] > 0.0 || r[3] > 0.0).then_some(r)
+        });
+        let last = fit_at - usize::from(given(32)) * 4;
         let segments = given(16)
-            .then(|| super::segments::segment_rects(&bytes[(11 + count) * 4..], rects as u32));
+            .then(|| super::segments::segment_rects(&bytes[(11 + count) * 4..last], rects as u32));
+        let keyboard = given(32).then(|| float(last / 4));
+        let observed = size
+            .or(screen.flatten())
+            .and(self.live_clock)
+            .map(|clock| clock());
         let out = self.host.as_mut().map_or_else(not_booted, |h| {
-            h.set_view(screen, insets, regions, size, segments)
+            h.set_view_at(
+                screen,
+                insets,
+                regions,
+                size,
+                segments,
+                keyboard,
+                fit,
+                &owners.blocks,
+                &owners.placements,
+                owners.reports,
+                observed,
+            )
         });
         self.emit(out)
     }
-    /// The safe-area insets changed.
+    /// The safe-area insets changed. Before a boot, the next boot's first
+    /// layout takes them (the latest told).
     pub fn insets(&mut self, top: f32, right: f32, bottom: f32, left: f32) -> u32 {
+        if self.host.is_none() {
+            if ![top, right, bottom, left].iter().all(|v| v.is_finite()) {
+                return self.refuse("insets must be finite");
+            }
+            self.launch_layout.geometry.insets = Some([top, right, bottom, left]);
+        }
         let out = self
             .host
             .as_mut()
@@ -145,6 +255,7 @@ pub(super) fn prepare<D: DataSource>(
         let mut env = runner.kernel().env();
         env.control_text_styles = Some(crate::control_text::text_styles(callback, ctx));
         env.button_fonts = Some(crate::control_text::button_fonts(callback, ctx));
+        env.bar_item_font = crate::control_text::bar_item_font(callback, ctx);
         runner
             .kernel_mut()
             .set_env(env)

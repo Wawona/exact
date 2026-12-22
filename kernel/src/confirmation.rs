@@ -3,7 +3,10 @@
 //! An `alertdialog`'s rows are its text, its actions (buttons with a `press`
 //! that also close it) and its cancel (a button that only closes it). With
 //! explanatory text, one cancel and at most three buttons it is an **alert**:
-//! `UIAlertController(.alert)`, `NSAlert`, Material's basic dialog. Anything
+//! `UIAlertController(.alert)`, `NSAlert`, Material's basic dialog. So is
+//! text with two actions and no cancel, React Native's `Alert.alert` with two
+//! buttons ("Save Changes?" Discard / Save), where either action declines the
+//! other; one action with no cancel would leave nothing to decline. Anything
 //! else is a chooser (an action sheet, a menu) or stays as authored. A
 //! **prompt** is an alert whose rows include text fields (a rename's): its
 //! fields count with its text, since what it asks explains it, and only an
@@ -13,14 +16,20 @@
 //! Three readers hold one rule here: lowering, which implies an alert-shaped
 //! dialog's `closedby` (LLP 1115.000 D13.4: an alert has no outside); the
 //! Linux host's top layer, which draws Android's and reads the kernel's tree
-//! (`host/linux/src/presenter/top/shape.rs`); and the Apple hosts' Swift,
+//! (`host/painted/src/presenter/top/shape.rs`); and the Apple hosts' Swift,
 //! which reads its own view mirror and asks through
 //! `exact_confirmation_is_alert` (`ConfirmationShape.swift`).
 
-/// The alert shape: explanatory text, one cancel, and at most three buttons
-/// with it. `texts` counts a prompt's text fields with its lines.
+/// The alert shape: explanatory text, and one cancel with at most three
+/// buttons in all, or two actions and no cancel. `texts` counts a prompt's
+/// text fields with its lines.
 pub fn is_alert(texts: usize, actions: usize, cancels: usize) -> bool {
-    texts > 0 && cancels == 1 && actions + cancels <= 3
+    texts > 0
+        && match cancels {
+            0 => actions == 2,
+            1 => actions + cancels <= 3,
+            _ => false,
+        }
 }
 
 /// An alert's words: its title is the label (`aria-label`, "Remove Book?"),
@@ -46,7 +55,16 @@ mod tests {
         assert!(is_alert(1, 1, 1), "Remove? Remove / Cancel");
         assert!(is_alert(2, 2, 1), "Save? Save / Discard / Cancel");
         assert!(!is_alert(0, 1, 1), "no text: a chooser");
-        assert!(!is_alert(1, 1, 0), "no cancel");
+        assert!(
+            !is_alert(1, 1, 0),
+            "no cancel: nothing declines the one action"
+        );
+        assert!(
+            is_alert(1, 2, 0),
+            "Save Changes? Discard / Save, React Native's two-button alert"
+        );
+        assert!(!is_alert(0, 2, 0), "two choices and no text: a chooser");
+        assert!(!is_alert(1, 3, 0), "three choices and no cancel: a chooser");
         assert!(!is_alert(1, 1, 2), "two cancels");
         assert!(!is_alert(1, 3, 1), "four buttons: a chooser");
         assert!(is_alert(1, 0, 1), "text and a cancel alone");

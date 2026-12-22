@@ -5,6 +5,7 @@ import AppKit
 #endif
 import XCTest
 @testable import ExactKit
+@testable import ExactSharing
 
 /// `share`'s anchor (LLP 1069.003 D3): the pressed node's view; a menu
 /// row's popover invoker when the row is not on screen; the content's
@@ -15,13 +16,47 @@ import XCTest
 final class ShareIOSTests: XCTestCase {
     func testAnchor() throws { try ShareAnchorCase.run(self) }
     func testPicture() throws { try SharePictureCase.run() }
+    func testLink() { ShareLinkCase.run() }
+    func testAnswer() { ShareAnswerCase.run() }
 }
 #else
 final class ShareMacTests: XCTestCase {
     func testAnchor() throws { try ShareAnchorCase.run(self) }
     func testPicture() throws { try SharePictureCase.run() }
+    func testLink() { ShareLinkCase.run() }
+    func testAnswer() { ShareAnswerCase.run() }
 }
 #endif
+
+/// A presented share's outcome answers its hold (LLP 1069.003): a refusal, such as a granted `app:/` file that is
+/// missing, gives its reason for the runner's one journal line.
+enum ShareAnswerCase {
+    static func run() {
+        func answer(_ line: String) -> [String: Any] {
+            (try? JSONSerialization.jsonObject(with: Data(ShareSheet.answer(to: line, ticket: 7).utf8))) as? [String: Any] ?? [:]
+        }
+        let refused = answer("share: refused: app:/data/missing.pdf: No such file or directory")
+        XCTAssertEqual(refused["op"] as? String, "tap")
+        XCTAssertEqual((refused["ticket"] as? NSNumber)?.uint64Value, 7)
+        XCTAssertEqual(refused["choice"] as? String, "cancel")
+        XCTAssertEqual(refused["refused"] as? String, "app:/data/missing.pdf: No such file or directory")
+        XCTAssertEqual(answer("share: shared")["choice"] as? String, "shared")
+        XCTAssertNil(answer("share: shared")["refused"])
+        XCTAssertEqual(answer("share: dismissed")["choice"] as? String, "cancel")
+        XCTAssertNil(answer("share: dismissed")["refused"])
+    }
+}
+
+/// A share's URL (LLP 1094.000 D1): what Foundation reads, and one it cannot
+/// read left out with a journal line that does not echo it.
+enum ShareLinkCase {
+    static func run() {
+        var lines: [String] = []
+        XCTAssertEqual(ShareSheet.link("https://example.com/caf\u{e9}", log: { lines.append($0) })?.absoluteString, "https://example.com/caf%C3%A9")
+        XCTAssertNil(ShareSheet.link("https://[broken", log: { lines.append($0) }))
+        XCTAssertEqual(lines, ["share: url not shared: Foundation cannot read it as a URL; percent-encode what a browser would"])
+    }
+}
 
 /// `share(files=["#id"])` (LLP 1125 D12): the node's view drawn to a PNG at
 /// the display's scale, its pixels the view's.
@@ -145,17 +180,17 @@ enum ShareAnchorCase {
             ["op": "frame", "id": 4, "x": 0.0, "y": 0.0, "w": 200.0, "h": 40.0],
         ]))
         // The pressed button anchors itself.
-        let (pressed, rect) = p.shareAnchor(2)
+        let (pressed, rect) = p.presentationAnchor(2)
         XCTAssertTrue(pressed === p.views[2])
         XCTAssertEqual(rect, p.views[2]!.bounds)
         // A menu row off screen anchors to the invoker of its popover.
         p.views[3]!.isHidden = true
-        XCTAssertTrue(p.shareAnchor(4).0 === p.views[5])
+        XCTAssertTrue(p.presentationAnchor(4).0 === p.views[5])
         // So does one that invokes it by command alone.
         p.views[5]!.props = ["commandfor": "more", "command": "toggle-popover"]
-        XCTAssertTrue(p.shareAnchor(4).0 === p.views[5])
+        XCTAssertTrue(p.presentationAnchor(4).0 === p.views[5])
         // No input: the content, centred.
-        let (content, centre) = p.shareAnchor(nil)
+        let (content, centre) = p.presentationAnchor(nil)
         #if canImport(UIKit)
         XCTAssertTrue(content === root.view)
         // On an iPad the sheet's popover is the anchor's (an iPhone's sheet

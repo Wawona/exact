@@ -1,9 +1,10 @@
 //! Helper trait to calculate dimensions during layout resolution
 
+use crate::CompactLength;
 use crate::geometry::{Rect, Size};
+use crate::style::CalcHandle;
 use crate::style::{Dimension, LengthPercentage, LengthPercentageAuto};
 use crate::style_helpers::TaffyZero;
-use crate::CompactLength;
 
 /// Trait to encapsulate behaviour where we need to resolve from a
 /// potentially context-dependent size or dimension into
@@ -12,29 +13,38 @@ use crate::CompactLength;
 /// Will return a `None` if it unable to resolve.
 pub trait MaybeResolve<In, Out> {
     /// Resolve a dimension that might be dependent on a context, with `None` as fallback value
-    fn maybe_resolve(self, context: In, calc: impl Fn(*const (), f32) -> f32) -> Out;
+    fn maybe_resolve(self, context: In, calc: impl Fn(CalcHandle, f32) -> f32) -> Out;
 }
 
 /// Trait to encapsulate behaviour where we need to resolve from a
 /// potentially context-dependent size or dimension into
 /// a context-independent size or dimension.
 ///
-/// Will return a default value if it unable to resolve.
+/// Will return zero if it is unable to resolve.
+///
+/// EXACT PATCH 98: a calculation with no context is resolved against zero, as a
+/// cyclic percentage is for an intrinsic size contribution (CSS Box Sizing 3 §5.2.1).
 pub trait ResolveOrZero<TContext, TOutput: TaffyZero> {
-    /// Resolve a dimension that might be dependent on a context, with a default fallback value
-    fn resolve_or_zero(self, context: TContext, calc: impl Fn(*const (), f32) -> f32) -> TOutput;
+    /// Resolve a dimension that might be dependent on a context, with zero as the fallback value
+    fn resolve_or_zero(self, context: TContext, calc: impl Fn(CalcHandle, f32) -> f32) -> TOutput;
 }
 
 impl MaybeResolve<Option<f32>, Option<f32>> for LengthPercentage {
     /// Converts the given [`LengthPercentage`] into an absolute length
     /// Can return `None`
-    fn maybe_resolve(self, context: Option<f32>, calc: impl Fn(*const (), f32) -> f32) -> Option<f32> {
-        match self.0.tag() {
-            CompactLength::LENGTH_TAG => Some(self.0.value()),
-            CompactLength::PERCENT_TAG => context.map(|dim| dim * self.0.value()),
+    #[inline(always)]
+    fn maybe_resolve(self, context: Option<f32>, calc: impl Fn(CalcHandle, f32) -> f32) -> Option<f32> {
+        let tag = self.0.tag();
+        if tag == CompactLength::LENGTH_TAG {
+            Some(self.0.value())
+        } else if tag == CompactLength::PERCENT_TAG {
+            context.map(|dim| dim * self.0.value())
+        } else {
             #[cfg(feature = "calc")]
-            _ if self.0.is_calc() => context.map(|dim| calc(self.0.calc_value(), dim)),
-            _ => unreachable!(),
+            if self.0.is_plain_calc() {
+                return context.map(|dim| calc(self.0.calc_value(), dim));
+            }
+            unreachable!()
         }
     }
 }
@@ -42,14 +52,21 @@ impl MaybeResolve<Option<f32>, Option<f32>> for LengthPercentage {
 impl MaybeResolve<Option<f32>, Option<f32>> for LengthPercentageAuto {
     /// Converts the given [`LengthPercentageAuto`] into an absolute length
     /// Can return `None`
-    fn maybe_resolve(self, context: Option<f32>, calc: impl Fn(*const (), f32) -> f32) -> Option<f32> {
-        match self.0.tag() {
-            CompactLength::AUTO_TAG => None,
-            CompactLength::LENGTH_TAG => Some(self.0.value()),
-            CompactLength::PERCENT_TAG => context.map(|dim| dim * self.0.value()),
+    #[inline(always)]
+    fn maybe_resolve(self, context: Option<f32>, calc: impl Fn(CalcHandle, f32) -> f32) -> Option<f32> {
+        let tag = self.0.tag();
+        if tag == CompactLength::AUTO_TAG {
+            None
+        } else if tag == CompactLength::LENGTH_TAG {
+            Some(self.0.value())
+        } else if tag == CompactLength::PERCENT_TAG {
+            context.map(|dim| dim * self.0.value())
+        } else {
             #[cfg(feature = "calc")]
-            _ if self.0.is_calc() => context.map(|dim| calc(self.0.calc_value(), dim)),
-            _ => unreachable!(),
+            if self.0.is_plain_calc() {
+                return context.map(|dim| calc(self.0.calc_value(), dim));
+            }
+            unreachable!()
         }
     }
 }
@@ -58,19 +75,23 @@ impl MaybeResolve<Option<f32>, Option<f32>> for Dimension {
     /// Converts the given [`Dimension`] into an absolute length
     ///
     /// Can return `None`
-    fn maybe_resolve(self, context: Option<f32>, calc: impl Fn(*const (), f32) -> f32) -> Option<f32> {
-        match self.0.tag() {
-            CompactLength::AUTO_TAG => None,
-            // The content keyword is only valid for flex-basis. In any other context it behaves as auto.
-            CompactLength::CONTENT_TAG => None,
-            CompactLength::LENGTH_TAG => Some(self.0.value()),
-            CompactLength::PERCENT_TAG => context.map(|dim| dim * self.0.value()),
+    #[inline(always)]
+    fn maybe_resolve(self, context: Option<f32>, calc: impl Fn(CalcHandle, f32) -> f32) -> Option<f32> {
+        // EXACT PATCH 99: `KEYWORD_BIT` is set for `auto`, `content`, and every sizing keyword
+        // (including `fit-content(calc())`), and clear for lengths, percentages, and plain `calc()`.
+        let tag = self.0.tag();
+        if (tag & CompactLength::KEYWORD_BIT) != 0 {
+            None
+        } else if tag == CompactLength::LENGTH_TAG {
+            Some(self.0.value())
+        } else if tag == CompactLength::PERCENT_TAG {
+            context.map(|dim| dim * self.0.value())
+        } else {
             #[cfg(feature = "calc")]
-            _ if self.0.is_calc() => context.map(|dim| calc(self.0.calc_value(), dim)),
-            // Intrinsic sizing keywords cannot be resolved to a definite size out of context.
-            // Layout algorithms that support them must handle them explicitly.
-            _ if self.0.is_sizing_keyword() => None,
-            _ => unreachable!(),
+            if self.0.is_plain_calc() {
+                return context.map(|dim| calc(self.0.calc_value(), dim));
+            }
+            unreachable!()
         }
     }
 }
@@ -80,7 +101,8 @@ impl MaybeResolve<Option<f32>, Option<f32>> for Dimension {
 impl<T: MaybeResolve<Option<f32>, Option<f32>>> MaybeResolve<f32, Option<f32>> for T {
     /// Converts the given MaybeResolve value into an absolute length
     /// Can return `None`
-    fn maybe_resolve(self, context: f32, calc: impl Fn(*const (), f32) -> f32) -> Option<f32> {
+    #[inline(always)]
+    fn maybe_resolve(self, context: f32, calc: impl Fn(CalcHandle, f32) -> f32) -> Option<f32> {
         self.maybe_resolve(Some(context), calc)
     }
 }
@@ -88,7 +110,8 @@ impl<T: MaybeResolve<Option<f32>, Option<f32>>> MaybeResolve<f32, Option<f32>> f
 // Generic MaybeResolve for Size
 impl<In, Out, T: MaybeResolve<In, Out>> MaybeResolve<Size<In>, Size<Out>> for Size<T> {
     /// Converts any `parent`-relative values for size into an absolute size
-    fn maybe_resolve(self, context: Size<In>, calc: impl Fn(*const (), f32) -> f32) -> Size<Out> {
+    #[inline(always)]
+    fn maybe_resolve(self, context: Size<In>, calc: impl Fn(CalcHandle, f32) -> f32) -> Size<Out> {
         Size {
             width: self.width.maybe_resolve(context.width, &calc),
             height: self.height.maybe_resolve(context.height, &calc),
@@ -97,30 +120,69 @@ impl<In, Out, T: MaybeResolve<In, Out>> MaybeResolve<Size<In>, Size<Out>> for Si
 }
 
 impl ResolveOrZero<Option<f32>, f32> for LengthPercentage {
-    /// Will return a default value of result is evaluated to `None`
-    fn resolve_or_zero(self, context: Option<f32>, calc: impl Fn(*const (), f32) -> f32) -> f32 {
-        self.maybe_resolve(context, calc).unwrap_or(0.0)
+    #[inline(always)]
+    fn resolve_or_zero(self, context: Option<f32>, calc: impl Fn(CalcHandle, f32) -> f32) -> f32 {
+        // EXACT PATCH 99: `PERCENTAGE_BIT` is clear iff this is a plain length.
+        let tag = self.0.tag();
+        if (tag & CompactLength::PERCENTAGE_BIT) == 0 {
+            self.0.value()
+        } else if tag == CompactLength::PERCENT_TAG {
+            context.map_or(0.0, |dim| dim * self.0.value())
+        } else {
+            #[cfg(feature = "calc")]
+            if self.0.is_plain_calc() {
+                return calc(self.0.calc_value(), context.unwrap_or(0.0));
+            }
+            unreachable!()
+        }
     }
 }
 
 impl ResolveOrZero<Option<f32>, f32> for LengthPercentageAuto {
-    /// Will return a default value of result is evaluated to `None`
-    fn resolve_or_zero(self, context: Option<f32>, calc: impl Fn(*const (), f32) -> f32) -> f32 {
-        self.maybe_resolve(context, calc).unwrap_or(0.0)
+    #[inline(always)]
+    fn resolve_or_zero(self, context: Option<f32>, calc: impl Fn(CalcHandle, f32) -> f32) -> f32 {
+        // EXACT PATCH 99: `PERCENTAGE_BIT` is clear iff this is a plain length or `auto`
+        // (`auto` stores 0.0 in the value bits, so `value()` returns 0.0 without branching).
+        let tag = self.0.tag();
+        if (tag & CompactLength::PERCENTAGE_BIT) == 0 {
+            self.0.value()
+        } else if tag == CompactLength::PERCENT_TAG {
+            context.map_or(0.0, |dim| dim * self.0.value())
+        } else {
+            #[cfg(feature = "calc")]
+            if self.0.is_plain_calc() {
+                return calc(self.0.calc_value(), context.unwrap_or(0.0));
+            }
+            unreachable!()
+        }
     }
 }
 
 impl ResolveOrZero<Option<f32>, f32> for Dimension {
-    /// Will return a default value of result is evaluated to `None`
-    fn resolve_or_zero(self, context: Option<f32>, calc: impl Fn(*const (), f32) -> f32) -> f32 {
-        self.maybe_resolve(context, calc).unwrap_or(0.0)
+    #[inline(always)]
+    fn resolve_or_zero(self, context: Option<f32>, calc: impl Fn(CalcHandle, f32) -> f32) -> f32 {
+        let tag = self.0.tag();
+        if (tag & CompactLength::KEYWORD_BIT) != 0 {
+            0.0
+        } else if tag == CompactLength::LENGTH_TAG {
+            self.0.value()
+        } else if tag == CompactLength::PERCENT_TAG {
+            context.map_or(0.0, |dim| dim * self.0.value())
+        } else {
+            #[cfg(feature = "calc")]
+            if self.0.is_plain_calc() {
+                return calc(self.0.calc_value(), context.unwrap_or(0.0));
+            }
+            unreachable!()
+        }
     }
 }
 
 // Generic ResolveOrZero for Size
 impl<In, Out: TaffyZero, T: ResolveOrZero<In, Out>> ResolveOrZero<Size<In>, Size<Out>> for Size<T> {
     /// Converts any `parent`-relative values for size into an absolute size
-    fn resolve_or_zero(self, context: Size<In>, calc: impl Fn(*const (), f32) -> f32) -> Size<Out> {
+    #[inline(always)]
+    fn resolve_or_zero(self, context: Size<In>, calc: impl Fn(CalcHandle, f32) -> f32) -> Size<Out> {
         Size {
             width: self.width.resolve_or_zero(context.width, &calc),
             height: self.height.resolve_or_zero(context.height, &calc),
@@ -131,7 +193,8 @@ impl<In, Out: TaffyZero, T: ResolveOrZero<In, Out>> ResolveOrZero<Size<In>, Size
 // Generic ResolveOrZero for resolving Rect against Size
 impl<In: Copy, Out: TaffyZero, T: ResolveOrZero<In, Out>> ResolveOrZero<Size<In>, Rect<Out>> for Rect<T> {
     /// Converts any `parent`-relative values for Rect into an absolute Rect
-    fn resolve_or_zero(self, context: Size<In>, calc: impl Fn(*const (), f32) -> f32) -> Rect<Out> {
+    #[inline(always)]
+    fn resolve_or_zero(self, context: Size<In>, calc: impl Fn(CalcHandle, f32) -> f32) -> Rect<Out> {
         Rect {
             left: self.left.resolve_or_zero(context.width, &calc),
             right: self.right.resolve_or_zero(context.width, &calc),
@@ -144,7 +207,8 @@ impl<In: Copy, Out: TaffyZero, T: ResolveOrZero<In, Out>> ResolveOrZero<Size<In>
 // Generic ResolveOrZero for resolving Rect against Option
 impl<Out: TaffyZero, T: ResolveOrZero<Option<f32>, Out>> ResolveOrZero<Option<f32>, Rect<Out>> for Rect<T> {
     /// Converts any `parent`-relative values for Rect into an absolute Rect
-    fn resolve_or_zero(self, context: Option<f32>, calc: impl Fn(*const (), f32) -> f32) -> Rect<Out> {
+    #[inline(always)]
+    fn resolve_or_zero(self, context: Option<f32>, calc: impl Fn(CalcHandle, f32) -> f32) -> Rect<Out> {
         Rect {
             left: self.left.resolve_or_zero(context, &calc),
             right: self.right.resolve_or_zero(context, &calc),
@@ -157,7 +221,8 @@ impl<Out: TaffyZero, T: ResolveOrZero<Option<f32>, Out>> ResolveOrZero<Option<f3
 // Generic ResolveOrZero for resolving Rect against f32
 impl<Out: TaffyZero, T: ResolveOrZero<f32, Out>> ResolveOrZero<f32, Rect<Out>> for Rect<T> {
     /// Converts any `parent`-relative values for Rect into an absolute Rect
-    fn resolve_or_zero(self, context: f32, calc: impl Fn(*const (), f32) -> f32) -> Rect<Out> {
+    #[inline(always)]
+    fn resolve_or_zero(self, context: f32, calc: impl Fn(CalcHandle, f32) -> f32) -> Rect<Out> {
         Rect {
             left: self.left.resolve_or_zero(context, &calc),
             right: self.right.resolve_or_zero(context, &calc),
@@ -189,6 +254,33 @@ mod tests {
         Out: PartialEq + Debug + TaffyZero,
     {
         assert_eq!(input.resolve_or_zero(context, |_, _| 42.42), expected);
+    }
+
+    #[cfg(feature = "calc")]
+    mod calc_without_basis {
+        use super::{MaybeResolve, ResolveOrZero};
+        use crate::style::{CalcHandle, Dimension, LengthPercentage, LengthPercentageAuto};
+
+        fn check(value: impl Copy + MaybeResolve<Option<f32>, Option<f32>> + ResolveOrZero<Option<f32>, f32>) {
+            let calc = |_, basis| basis * 0.1 + 8.0;
+            assert_eq!(value.maybe_resolve(None, calc), None);
+            assert_eq!(value.resolve_or_zero(None, calc), 8.0);
+        }
+
+        #[test]
+        fn length_percentage_uses_zero_basis() {
+            check(LengthPercentage::calc(CalcHandle::from_bits(8)));
+        }
+
+        #[test]
+        fn length_percentage_auto_uses_zero_basis() {
+            check(LengthPercentageAuto::calc(CalcHandle::from_bits(8)));
+        }
+
+        #[test]
+        fn dimension_uses_zero_basis() {
+            check(Dimension::calc(CalcHandle::from_bits(8)));
+        }
     }
 
     mod maybe_resolve_dimension {

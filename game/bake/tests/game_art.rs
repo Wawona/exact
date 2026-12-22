@@ -2,13 +2,32 @@
 use exact_game::*;
 use std::{fs, path::PathBuf};
 
-fn temp(name: &str) -> PathBuf {
+/// Removes its directory when dropped, so a failing test leaves nothing behind.
+struct TempDir(std::path::PathBuf);
+impl std::ops::Deref for TempDir {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+impl AsRef<std::path::Path> for TempDir {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp(name: &str) -> TempDir {
     let dir = std::env::temp_dir().join(format!("game-art-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("logic/src")).unwrap();
     fs::write(dir.join("logic/src/lib.rs"), "").unwrap();
     fs::create_dir_all(dir.join("art")).unwrap();
-    dir
+    TempDir(dir)
 }
 /// One second of mono 16-bit PCM at 8 kHz holding `sample` throughout.
 fn wav(sample: i16) -> Vec<u8> {
@@ -45,10 +64,14 @@ fn both_manifest_layouts_find_the_game_and_nothing_else_does() {
     // The generated member, two levels below the game, and an authored one, one level.
     assert_eq!(
         exact_game_bake::game_dir(game.join(".shells/logic")).unwrap(),
-        game
+        *game
     );
-    assert_eq!(exact_game_bake::game_dir(game.join("logic")).unwrap(), game);
-    let outside = std::env::temp_dir().join(format!("game-art-none-{}", std::process::id()));
+    assert_eq!(
+        exact_game_bake::game_dir(game.join("logic")).unwrap(),
+        *game
+    );
+    let outside =
+        TempDir(std::env::temp_dir().join(format!("game-art-none-{}", std::process::id())));
     fs::create_dir_all(&outside).unwrap();
     let refused = exact_game_bake::game_dir(&outside).unwrap_err();
     assert!(refused.contains("logic/src/lib.rs"), "{refused}");
@@ -211,4 +234,34 @@ fn a_baked_material_keeps_its_gltf_name_and_its_index() {
     let used: Vec<u32> = pair.meshes.iter().map(|m| m.material).collect();
     assert_eq!(used, [0, 1, 2], "indices select, whatever the names");
     fs::remove_dir_all(game).unwrap();
+}
+
+#[test]
+fn disk_and_memory_bakes_supply_the_same_streamed_sound_identity() {
+    struct Stream;
+    impl Game for Stream {
+        const ID: &'static str = "streamed-art";
+        const STREAMED: &'static [&'static str] = &["hum.sound"];
+        type Args = ();
+        fn setup(w: &mut World, _: &()) {
+            w.sounds([("hum", audio::Sample::new("hum.sound"))]);
+        }
+        fn tick(_: &mut World, _: &Input, _: &()) {}
+    }
+    let game = temp("streamed");
+    fs::write(game.join("art/hum.wav"), wav(700)).unwrap();
+    let art = exact_game_bake::art(&game).unwrap();
+    let memory = exact_game_bake::sim_from_art::<Stream>((), &art).unwrap();
+    exact_game_bake::bake_art(&game).unwrap();
+    exact_game_bake::bake_game_sounds::<Stream>(&game).unwrap();
+    let root = game.join("assets");
+    let catalog = fs::read(root.join(asset::SOUND_CATALOG)).unwrap();
+    assert!(catalog.len() < 128);
+    let mut disk = Sim::<Stream>::new(()).unwrap();
+    disk.asset(asset::SOUND_CATALOG, Some(&catalog)).unwrap();
+    disk.restore(&memory.save().unwrap()).unwrap();
+    assert!(disk.presentation_sound("hum.sound").is_none());
+    assert_eq!(disk.world().hash(), memory.world().hash());
+    exact_game_bake::bake_game_sounds::<Hum>(&game).unwrap();
+    assert!(!root.join(asset::SOUND_CATALOG).exists());
 }

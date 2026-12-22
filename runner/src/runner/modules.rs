@@ -27,6 +27,9 @@
 //! module's answers announces its sources' keys, so the host asks their
 //! readers again through [`Runner::apply_announced`].
 
+use super::provenance::{CallOrigin, Cause};
+use super::reply::{response, Pending};
+use super::wakes::WakeHow;
 use super::{DataError, DataSource, Runner, RunnerError, Target};
 use crate::failure::FailureCode;
 use crate::request::{Answer, Dispatch, Outcome, Reply, Request, Response, Work};
@@ -36,12 +39,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod admit;
 mod agent;
+pub use agent::{check_source_substitute, source_answer_readers};
 mod answered;
 mod arrival;
+pub use arrival::check_arrival_field;
 mod bound;
-mod calls;
 mod ceremony;
 mod declared;
+mod declared_actions;
 mod devices;
 mod disclosed;
 mod events;
@@ -55,9 +60,11 @@ mod network;
 mod permits;
 mod pictures;
 mod poll;
-mod presence;
-mod processes;
 mod samples;
+mod seam;
+pub(in crate::runner) use seam::LinkedModules;
+#[cfg(test)]
+mod grant_scope_tests;
 mod services;
 mod sheet;
 mod spans;
@@ -66,44 +73,36 @@ mod stale;
 mod substitute_tests;
 mod values;
 mod views;
-mod wakes;
-pub use admit::CallOrigin;
-pub(super) use admit::{Causes, OriginsSaved};
-use admit::{Origins, Route};
-pub use calls::CallHow;
+use super::event::absent_is_none;
+use admit::Route;
 pub use declared::AppState;
-pub(super) use declared::CHOSEN;
+pub(super) use declared::{CHOSEN, HYDRATED};
 pub(super) use disclosed::STATED;
 pub(super) use events::EMITTED;
-pub use presence::{PresenceAnswer, PresenceAsk};
-pub(super) use processes::Refused;
 pub(super) use services::CLAIMED;
 use std::sync::{Arc, Mutex};
-use values::{absent_is_none, fill, set_path};
+use values::{error_code, fill, set_path};
 
 /// The key of the answer `decide` gives a send that lists what it answers,
 /// which its caller turns into the entry (`region_list.rs`, `listed_or`).
 const LISTS: &str = "exact:lists";
-pub use wakes::WakeHow;
-pub(super) use wakes::{EXPIRED, TOLD};
 
 /// The continuation tokens the runner keeps for its held module requests:
 /// a data source's count up from zero, far below, and its reserved ones
 /// (`BACKGROUND`) sit at the top, above.
-const TOKENS: std::ops::Range<u64> = 1 << 62..1 << 63;
+pub(in crate::runner) const TOKENS: std::ops::Range<u64> = 1 << 62..1 << 63;
 
 #[cfg(test)]
 thread_local! {
     /// Tests: how many substitutes were parsed from the plan's text.
     pub(crate) static SUBSTITUTE_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static POLL_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The runner's module state for this session (LLP 1124 D7: until cleared
 /// or the session ends).
 #[derive(Default)]
 pub(super) struct Extensions {
-    /// `@exact/child-process`'s children and clock (LLP 1133.007).
-    processes: processes::Processes,
     /// Each module's substitute as it reads on the host target, by the plan's
     /// string: parsed once, since the plan's strings never change under a
     /// runner (a new plan is a new runner); cleared when the target changes,
@@ -134,38 +133,31 @@ pub(super) struct Extensions {
     declared: declared::Declared,
     /// Module events not yet heard (D6).
     pub(super) events: events::Events,
-    /// Wakes, running and to come (LLP 1133.017 D5).
-    wakes: wakes::Wakes,
     /// Foreground-service claims under the agent (LLP 1133.033 D21).
     services: services::Services,
     /// What bound implementations disclose of their own objects (`disclosed.rs`).
     disclosed: disclosed::Disclosed,
-    /// Tool calls, running and to come (LLP 1133.023 D7).
-    calls: calls::Calls,
     /// Each bound live source's Contract readers, by resource, with the
     /// arguments each last asked with (`bound.rs`).
-    readers: BTreeMap<String, BTreeMap<usize, String>>,
+    pub(super) readers: BTreeMap<String, BTreeMap<usize, String>>,
     /// The argument groups each bound live source's implementation was
     /// asked for and not yet told are gone.
     groups: BTreeMap<String, BTreeSet<String>>,
-    /// Who each call comes from (`admit.rs`).
-    origins: Origins,
     /// Requests whose reply carries handles, by ticket (`handles.rs`).
     provisional: BTreeMap<u64, handles::Provisional>,
     /// Their replies, as they left the implementation.
     arrived: handles::Arrived,
     /// Each polled source's last ask, on the session's clock (`poll.rs`).
     polls: BTreeMap<String, f64>,
-    /// When each live source's last answer goes stale, on the session's
-    /// clock; infinite once asked (`stale.rs`).
+    polled: std::cell::RefCell<Option<poll::Polled>>,
+    /// When each live source's last answer goes stale, as Unix milliseconds;
+    /// infinite once asked (`stale.rs`).
     stale: BTreeMap<String, f64>,
     /// What each package view's implementation was told (`views.rs`).
     views: views::Views,
     /// The polled sources whose last answer was an error, not asked again by
     /// a poll (`poll.rs`).
     failed: BTreeSet<String>,
-    /// Presence secrets: the host's backend and the calls on it (`presence.rs`).
-    presence: presence::Presence,
     /// Sampled sources' cursors, tracks and canvas inputs (`samples.rs`).
     samples: samples::Samples,
     /// The ceremonies and signals held or answered, by held token, with
@@ -196,6 +188,8 @@ pub(super) struct Extensions {
     /// the request that made them (`letgo.rs`).
     arrivals: arrival::Arrivals,
     letgo: letgo::LetGo,
+    /// Narrowed grants active while admitting a mixed-app data-code call.
+    call_grants: Option<String>,
 }
 
 /// A Contract read or send of a module's name, as admission saw it.
@@ -203,7 +197,7 @@ struct Called<'a> {
     target: Target,
     source: &'a str,
     ty: TypesId,
-    origin: CallOrigin,
+    cause: Cause,
     timeout: Option<f64>,
 }
 
@@ -236,9 +230,9 @@ struct Held {
     deadline: Option<f64>,
     /// The call's body for the implementation, once the ticket allows it.
     forward: Option<Vec<u8>>,
-    origin: CallOrigin,
-    /// The invocation it is part of (`admit.rs`); 0 for none.
-    id: u64,
+    /// The cause it was held under; its owner is the invocation it is part
+    /// of (`provenance.rs`), 0 for none.
+    cause: Cause,
     /// The call's arguments: a denial fails it only where they ask for what
     /// the permission gates (`permission.continues`), and which of an
     /// interface's permissions it asks (`permission_of`).
@@ -249,32 +243,6 @@ struct Held {
     request: Option<u64>,
     /// A ceremony waiting behind a modal one, with no ticket yet (`ceremony.rs`).
     queued: bool,
-}
-
-/// A held data-code call's two halves, whichever comes first: the host's
-/// reply, or the answer to send through it.
-#[derive(Default)]
-struct Pending {
-    reply: Option<Reply>,
-    outcome: Option<Outcome>,
-}
-
-impl Pending {
-    fn complete(slot: &Mutex<Pending>, outcome: Outcome) {
-        let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
-        match s.reply.take() {
-            Some(reply) => reply.send(outcome),
-            None => s.outcome = Some(outcome),
-        }
-    }
-}
-
-fn response(answer: &Json) -> Outcome {
-    Outcome::Response(Response {
-        status: 200,
-        headers: Vec::new(),
-        body: answer.to_string().into_bytes(),
-    })
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -326,40 +294,70 @@ enum Decision {
     Forward,
 }
 
+/// Module code reaches the runner's module state as `self.extensions`. It is
+/// `Extensions` wherever module code runs: the boot makes the state with the
+/// seam it chose for the runner, and module code is reached only through
+/// that seam.
+impl std::ops::Deref for super::module_seam::ModuleState {
+    type Target = Extensions;
+
+    fn deref(&self) -> &Extensions {
+        self.0
+            .downcast_ref()
+            .expect("the linked seam made this state")
+    }
+}
+
+impl std::ops::DerefMut for super::module_seam::ModuleState {
+    fn deref_mut(&mut self) -> &mut Extensions {
+        self.0
+            .downcast_mut()
+            .expect("the linked seam made this state")
+    }
+}
+
 impl Extensions {
     /// Whether `token` is a held module request (not I/O: no clock waits).
     pub(super) fn holds_token(&self, token: Option<u64>) -> bool {
         token.is_some_and(|t| self.held.iter().any(|h| h.token == t))
     }
+
+    /// Whether pending request `ticket` is waiting on a held data-code module call.
+    pub(super) fn holds_data_request(&self, ticket: u64) -> bool {
+        self.letgo.holds_ticket(ticket, &self.held)
+    }
 }
 
 impl<D: DataSource> Runner<D> {
     /// What answers resource `i`, whose source `source` is a module's name.
-    pub(super) fn module_answer(
+    fn module_answer_linked(
         &mut self,
         i: usize,
         source: &str,
         args: &[Value],
     ) -> Result<Answer, RunnerError> {
-        let resource = self.plan.str(self.plan.resources[i].name).to_string();
+        let resource = self.plan.str(self.resource_row(i).name).to_string();
         let key = self.key(&self.module_row(source));
         // The readers of a module's source are asked again when what it
         // answers changes (`announce`, or the bound module's own topic).
         self.store.observe_topic(&key);
-        let ty = self.plan.resources[i].ty;
+        let ty = self.resource_row(i).ty;
         self.module_target(Target::Resource(i), source, args, ty)
             .map_err(|error| RunnerError::Data { resource, error })
     }
 
-    /// What answers a send of mutation `m` to `source`, a module's name.
-    pub(super) fn module_send(
+    /// What answers a send (`target`) to `source`, a module's name.
+    fn module_send_linked(
         &mut self,
-        m: usize,
+        target: Target,
         source: &str,
         args: &[Value],
     ) -> Result<Answer, DataError> {
-        let ty = self.plan.mutations[m].ty;
-        self.module_target(Target::Mutation(m), source, args, ty)
+        let m = target
+            .mutation()
+            .expect("a send's target names its mutation");
+        let ty = self.mutation_row(m).ty;
+        self.module_target(target, source, args, ty)
     }
 
     /// A Contract read or send of a module's name: admitted (D14), then
@@ -376,23 +374,22 @@ impl<D: DataSource> Runner<D> {
         let mut args = self.args_json(&row, args);
         self.clamp_bounds(&row, &mut args);
         self.resolve_of(&row, &mut args);
-        let send = matches!(target, Target::Mutation(_));
+        let send = target.mutation().is_some();
         let timeout = send.then(|| self.timeout(&row, &args)).flatten();
-        let origin = self.origin_for(Some(target));
+        let cause = self.cause_for(target);
         let reader = match target {
             Target::Resource(i) => Some(samples::Reader::Resource(i)),
-            Target::Mutation(_) => None,
+            Target::Mutation(_) | Target::Sent(..) => None,
         };
         // A sampled source's reader is known to its answer (`samples.rs`).
-        self.extensions.samples.asking = reader.map(|r| (r, origin));
+        self.extensions.samples.asking = reader.map(|r| (r, cause));
         self.sampled_ask(&row, &args);
-        let causes = self.causes_for(target);
-        let decision = self.calling(causes, |r| r.admitted(&row, &args, origin, send, timeout));
+        let decision = self.admitted(&row, &args, cause, send, timeout);
         let called = Called {
             target,
             source,
             ty,
-            origin,
+            cause,
             timeout,
         };
         let out = self.module_decided(called, &row, args, decision);
@@ -412,24 +409,26 @@ impl<D: DataSource> Runner<D> {
             target,
             source,
             ty,
-            origin,
+            cause,
             timeout,
         } = called;
         let (row, key, route) = (row.clone(), self.key(row), self.route(row));
         let what = match target {
-            Target::Resource(i) => format!("query {}", self.plan.str(self.plan.resources[i].name)),
-            Target::Mutation(m) => format!("send {}", self.plan.str(self.plan.mutations[m].name)),
+            Target::Resource(i) => format!("query {}", self.plan.str(self.resource_row(i).name)),
+            Target::Mutation(m) | Target::Sent(m, _) => {
+                format!("send {}", self.mutation_name(m))
+            }
         };
         let reader = match target {
             Target::Resource(i) => Some(i),
-            Target::Mutation(_) => None,
+            Target::Mutation(_) | Target::Sent(..) => None,
         };
         let feeds = !self.substitute(&row)["feeds"].is_null();
         match decision {
             Decision::Forward => {
                 self.log(format!("{what}: {key} (native)"));
                 if feeds {
-                    self.fed_send(&row, &args, origin);
+                    self.fed_send(&row, &args, cause);
                 }
                 Ok(Answer::Later(self.bound_request(&row, args, reader)))
             }
@@ -447,8 +446,8 @@ impl<D: DataSource> Runner<D> {
                     self.sampled_answered(&row, &json);
                     self.sampled_reader(&row, &args);
                     if feeds {
-                        self.fed_send(&row, &args, origin);
-                        self.feed(&row, &args, origin);
+                        self.fed_send(&row, &args, cause);
+                        self.feed(&row, &args, cause);
                     }
                 }
                 self.answer_json(ty, &key, &json).map(Answer::Now)
@@ -458,7 +457,7 @@ impl<D: DataSource> Runner<D> {
                 let forward =
                     (route == Route::Agent).then(|| self.forward_body(&row, args, reader));
                 Ok(Answer::Later(self.hold_module(
-                    target, source, waits, timeout, forward, origin, held_args,
+                    target, source, waits, timeout, forward, cause, held_args,
                 )))
             }
         }
@@ -503,7 +502,7 @@ impl<D: DataSource> Runner<D> {
 
     /// Value tickets whose timeout has passed on the agent's clock (§6):
     /// each fails `TIMEOUT`, its ticket retired.
-    pub(super) fn module_deadlines(&mut self, now_ms: f64) {
+    fn module_deadlines_linked(&mut self, now_ms: f64) {
         if !self.native_slot().synced() {
             self.publish_sync();
         }
@@ -522,7 +521,7 @@ impl<D: DataSource> Runner<D> {
     }
 
     /// The reply to a held module request, as `fulfill` parses it.
-    pub(super) fn module_parse(
+    fn module_parse_linked(
         &mut self,
         target: Target,
         ty: TypesId,
@@ -540,7 +539,8 @@ impl<D: DataSource> Runner<D> {
         let json = self.presence_status(&row, json);
         self.note_poll_answer(&row, target, &json);
         if let (Target::Resource(i), None) = (target, error_code(&json)) {
-            self.extensions.samples.asking = Some((samples::Reader::Resource(i), CallOrigin::App));
+            let cause = self.cause_for(target);
+            self.extensions.samples.asking = Some((samples::Reader::Resource(i), cause));
             self.sampled_answered(&row, &json);
             self.extensions.samples.asking = None;
         }
@@ -554,16 +554,7 @@ impl<D: DataSource> Runner<D> {
             .clone()
     }
 
-    /// `extension.source`, as `prefer` and the journal name it.
-    pub(super) fn key(&self, row: &ModulesRow) -> String {
-        format!(
-            "{}.{}",
-            self.plan.str(row.extension),
-            self.plan.str(row.declared)
-        )
-    }
-
-    fn substitute(&self, row: &ModulesRow) -> std::sync::Arc<Json> {
+    pub(in crate::runner::modules) fn substitute(&self, row: &ModulesRow) -> std::sync::Arc<Json> {
         let key = row.substitute.0;
         if let Some(sub) = self.extensions.substitutes.borrow().get(&key) {
             return sub.clone();
@@ -581,9 +572,13 @@ impl<D: DataSource> Runner<D> {
     fn sibling(&self, row: &ModulesRow, declared: &str) -> Option<ModulesRow> {
         let extension = self.plan.str(row.extension);
         (self.plan.modules.iter())
-            .find(|m| {
-                self.plan.str(m.extension) == extension && self.plan.str(m.declared) == declared
+            .filter(|m| {
+                self.plan.str(m.extension) == extension
+                    && self.plan.str(m.declared) == declared
+                    && (self.substitute(m)["owner"] == self.substitute(row)["owner"]
+                        || self.substitute(m)["owner"].is_null())
             })
+            .min_by_key(|m| self.substitute(m)["owner"] != self.substitute(row)["owner"])
             .cloned()
     }
 
@@ -617,23 +612,29 @@ impl<D: DataSource> Runner<D> {
         }
         let sub = self.substitute_for(row, args);
         let permission = &sub["permission"];
-        let name = permission["name"].as_str()?;
-        let state = self.permission_state(name);
-        if !send && permission["status"].as_str() == Some(self.plan.str(row.declared)) {
+        let status_source = permission["status"] == self.plan.str(row.declared)
+            || self.extensions.preferred.contains_key(&self.key(row));
+        let statuses = if !send && status_source {
+            self.statuses_of(row)
+        } else {
+            Vec::new()
+        };
+        if !statuses.is_empty() {
             let mut status = self.value_of(row).unwrap_or(json!({}));
-            // Each permission this source answers the state of, in its field:
-            // a path into a record the status has (`android.notifications`).
-            // A target whose restriction makes the module absent keeps its
-            // own answer (`unknown`, LLP 1133.030 D7).
-            let absent =
-                self.substitute(row)["targets"][self.host_target()]["available"] == json!(false);
-            for p in self.statuses_of(row).into_iter().filter(|_| !absent) {
-                if let (Some(field), Some(name)) = (p["field"].as_str(), p["name"].as_str()) {
-                    set_path(&mut status, field, json!(self.permission_state(name)));
+            if error_code(&status).is_none() {
+                for p in statuses {
+                    if let (Some(field), Some(name)) = (p["field"].as_str(), p["name"].as_str()) {
+                        let state = permits::fixed_state(&sub, self.host_target(), field)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| self.permission_state(name));
+                        set_path(&mut status, field, state.into());
+                    }
                 }
             }
             return Some(Decision::Now(status));
         }
+        let name = permission["name"].as_str()?;
+        let state = self.permission_state(name);
         // A name admitted with no permission is never held or refused, and
         // a request answers the status in every state but `prompt` (LLP
         // 1133.004 §7).
@@ -648,6 +649,11 @@ impl<D: DataSource> Runner<D> {
         // A request that answers the status answers it denied too (WebKit's
         // `requestPermission` resolves `denied`, LLP 1133.013 D11).
         let answers_denied = send && sub["deniedAnswers"] == true;
+        // A source that reads a value of its own until the permission is
+        // granted (`ungranted`: a push subscription's none, LLP 1133.004 §9 P3).
+        if let (false, true, Some(value)) = (send, state != "granted", sub.get("ungranted")) {
+            return Some(Decision::Now(value.clone()));
+        }
         if state == "denied" && self.denial_fails(&sub, args) && !answers_denied {
             return Some(Decision::Now(json!({ "error": permission["denied"] })));
         }
@@ -739,19 +745,15 @@ impl<D: DataSource> Runner<D> {
                     .unwrap_or_else(|| json!({ "error": "NotSupportedError" })),
             );
         }
-        // A send that answers another source's value, raising it when it
-        // matches `raise.when` (D10): held under the raise's ticket.
+        if let Some(decision) = self.decide_raise(row, send) {
+            return decision;
+        }
+        // A send that answers another source's value without raising it.
         if let Some(answers) = sub["answers"].as_str().and_then(|a| self.sibling(row, a)) {
             let Decision::Now(value) = self.decide(&answers, false, &json!({})) else {
                 return Decision::Now(json!({ "error": "NotSupportedError" }));
             };
-            let when = sub["raise"]["when"].as_object();
-            let matches = when.is_some_and(|w| w.iter().all(|(k, v)| value.get(k) == Some(v)));
-            return if matches {
-                Decision::Hold(Waits::Raise)
-            } else {
-                Decision::Now(value)
-            };
+            return Decision::Now(value);
         }
         let from = sub["from"].as_str().and_then(|f| self.sibling(row, f));
         if let Some(value) = from.as_ref().and_then(|f| self.preferred(f)) {
@@ -773,35 +775,41 @@ impl<D: DataSource> Runner<D> {
         Decision::Now(json!({ "error": "NotSupportedError" }))
     }
 
-    /// A source's preferred value, completed by its `fill`; else its
-    /// default. An interface that is its own substitute takes a partial
-    /// preferred value (LLP 1133.009 D10 item 11), laid over the default
-    /// where the runner answers itself (a status), as does a `partial`
-    /// source's. A default has this target's restrictions laid over it
-    /// (`targets`). Its `facts` are the runner's own, over either.
-    fn value_of(&self, row: &ModulesRow) -> Option<Json> {
+    /// A source's filled preference or its default with `targets` restrictions.
+    /// A `partial` source or a status that is its own substitute merges the
+    /// preference into the default (LLP 1133.009 D10 item 11). A preferred
+    /// error is answered as it is. Over any other answer, and where there is
+    /// none, go the `web` members on the web, then the runner's `facts`.
+    pub(in crate::runner::modules) fn value_of(&self, row: &ModulesRow) -> Option<Json> {
         let sub = self.substitute(row);
         if let Some(listed) = self.listed_value(row, &sub) {
             return Some(listed);
         }
-        let default = (!sub["default"].is_null()).then(|| {
-            let mut default = sub["default"].clone();
-            if let Some(restricted) = sub["targets"].get(self.host_target()) {
+        // A `default` written `null` is a value: an option source's none.
+        let default = sub.get("default").map(|default| {
+            let mut default = default.clone();
+            if let (Some(restricted), true) =
+                (sub["targets"].get(self.host_target()), default.is_object())
+            {
                 admit::overlay(&mut default, restricted);
             }
             default
         });
         let partial = sub["partial"] == true
             || (sub["implementation"] == true && default.as_ref().is_some_and(Json::is_object));
-        let mut value = match self.preferred(row) {
+        let value = match self.preferred(row) {
             Some(p) if partial && error_code(&p).is_none() => {
                 let mut value = default.unwrap_or(json!({}));
                 admit::overlay(&mut value, &p);
-                value
+                Some(value)
             }
-            Some(p) => p,
-            None => default?,
+            Some(p) => Some(p),
+            None => default,
         };
+        if value.as_ref().is_some_and(|v| error_code(v).is_some()) {
+            return value;
+        }
+        let mut value = admit::web_value(self.host_target(), &sub, value)?;
         for (field, fact) in sub["facts"].as_object().into_iter().flatten() {
             let known = match fact.as_str() {
                 // The host keeps locked secrets (LLP 1133.010 D7).
@@ -838,7 +846,7 @@ impl<D: DataSource> Runner<D> {
         waits: Waits,
         timeout: Option<f64>,
         forward: Option<Vec<u8>>,
-        origin: CallOrigin,
+        cause: Cause,
         args: Json,
     ) -> Request {
         let row = self.module_row(source);
@@ -852,12 +860,13 @@ impl<D: DataSource> Runner<D> {
             Waits::Span => (u64::MAX, Some(self.span_deadline(&row, &args))),
             _ if queued => (u64::MAX, None),
             _ => (
-                self.device_hold(&row, name, waits, origin, &permission, &args),
+                self.device_hold(&row, name, waits, cause, &permission, &args),
                 timeout
                     .filter(|_| waits == Waits::Value)
                     .map(|t| self.now_ms + t),
             ),
         };
+        let invocation = self.invocation_id();
         self.extensions.held.push(Held {
             token,
             reply: None,
@@ -869,14 +878,13 @@ impl<D: DataSource> Runner<D> {
             timeout,
             deadline,
             forward,
-            origin,
-            id: self.invocation_id(),
+            cause: cause.owned_by(invocation),
             args,
             permission,
             request: None,
             queued,
         });
-        self.arrival_claimed(&row);
+        self.arrival_claimed(&row, token);
         if waits == Waits::Ceremony && !queued {
             self.sheet_opened(token);
         }
@@ -884,7 +892,7 @@ impl<D: DataSource> Runner<D> {
         let body =
             json!({ "extension": self.plan.str(row.extension), verb: self.plan.str(row.declared) });
         // Ordered work a host runs, never transport: its body says what it holds.
-        let mut request = Request::continuation(token);
+        let mut request = Request::continuation::<crate::host_work::ModuleWork>(token);
         request.body = body.to_string().into_bytes();
         request
     }
@@ -894,10 +902,11 @@ impl<D: DataSource> Runner<D> {
         row: &ModulesRow,
         name: String,
         waits: Waits,
-        origin: CallOrigin,
+        cause: Cause,
         permission: &str,
         call: &Json,
     ) -> u64 {
+        let origin = cause.origin();
         if let Some(hold) = self.shared_hold(waits, permission) {
             return hold;
         }
@@ -975,12 +984,12 @@ impl<D: DataSource> Runner<D> {
                 (sub["ceremony"]["ticket"].as_str())
                     .unwrap_or("ceremony")
                     .to_owned(),
-                self.ceremony_args(row, call, origin),
+                self.ceremony_args(row, call, cause),
                 &taps[..],
                 true,
             ),
             Waits::Device => {
-                let (capability, args, choices) = self.device_ticket(row, origin, call);
+                let (capability, args, choices) = self.device_ticket(row, cause, call);
                 let choices: Vec<&str> = choices.iter().map(String::as_str).collect();
                 let ticket = self.hold(&capability, None, &args.to_string(), &choices, false);
                 if let Some(h) = self.device_holds.iter_mut().find(|h| h.ticket == ticket) {
@@ -998,7 +1007,7 @@ impl<D: DataSource> Runner<D> {
 
     /// The host dispatches held module request `token`: answered already,
     /// or held until the agent answers. `None` for a data source's token.
-    pub(super) fn module_dispatch(&mut self, token: u64) -> Option<Dispatch> {
+    fn module_dispatch_linked(&mut self, token: u64) -> Option<Dispatch> {
         if !TOKENS.contains(&token) {
             return None;
         }
@@ -1021,7 +1030,7 @@ impl<D: DataSource> Runner<D> {
     }
 
     /// Held module requests the agent answered since the host dispatched them.
-    pub(super) fn module_release(&mut self) -> Vec<(u64, Dispatch)> {
+    fn module_release_linked(&mut self) -> Vec<(u64, Dispatch)> {
         let (out, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.extensions.released)
             .into_iter()
             .partition(|(_, _, dispatched)| *dispatched);
@@ -1033,10 +1042,10 @@ impl<D: DataSource> Runner<D> {
 
     /// `body` for the bound implementation, through the native slot.
     fn to_implementation(&self, body: Vec<u8>) -> Dispatch {
-        let handler = self.native_slot().handler();
+        let handler = self.native_slot().extension_handler();
         Dispatch::Run(Work::Later(Box::new(move |reply| match handler {
             Some(handler) => handler(body, reply),
-            None => reply.send(response(&json!({ "error": "NotSupportedError" }))),
+            None => reply.send(Outcome::module_refusal("NotSupportedError", None)),
         })))
     }
 
@@ -1045,6 +1054,7 @@ impl<D: DataSource> Runner<D> {
             return;
         };
         let held = self.extensions.held.remove(at);
+        self.extensions.letgo.release(token);
         let answer = self.ceremony_ended(&held, answer);
         match held.reply {
             Some(slot) => {
@@ -1065,6 +1075,7 @@ impl<D: DataSource> Runner<D> {
             return;
         };
         let held = self.extensions.held.remove(at);
+        self.extensions.letgo.release(token);
         let Some(body) = held.forward else {
             return;
         };
@@ -1085,15 +1096,16 @@ impl<D: DataSource> Runner<D> {
     /// names a module's source or send, `{"extension": …, "source": …,
     /// "args": {…}}`, admitted here as a Contract read or send is, before any
     /// module. `None` for any other body.
-    pub(super) fn module_call(&mut self, body: &[u8]) -> Option<Dispatch> {
+    fn module_call_linked(&mut self, native: &crate::Request) -> Option<Dispatch> {
+        let body = &native.body;
         let v: Json = serde_json::from_slice(body).ok()?;
         let extension = v.get("extension")?.as_str()?;
-        let (declared, send) = match (v["source"].as_str(), v["send"].as_str()) {
-            (Some(name), None) => (name, false),
-            (None, Some(name)) => (name, true),
-            _ => return None,
-        };
-        let key = format!("{extension}.{declared}");
+        let (declared, send) = super::module_seam::declared_call(&v)?;
+        let owner = v["owner"]
+            .as_str()
+            .map(|s| format!("#{s}"))
+            .unwrap_or_default();
+        let key = format!("{extension}.{declared}{owner}");
         let now = |answer: Json| Dispatch::Run(Work::Now(Box::new(move || response(&answer))));
         let Some(row) = self
             .plan
@@ -1102,140 +1114,169 @@ impl<D: DataSource> Runner<D> {
             .find(|m| self.key(m) == key)
             .cloned()
         else {
-            self.log(format!("{key}: not a module this app's plan names"));
-            return Some(now(json!({ "error": "NotSupportedError" })));
+            self.log(format!("{key}: not a module this app's plan names (add its package to app.json rust.data.packages, or use it in Contract / app.ts)"));
+            return Some(super::module_seam::unsupported_call());
         };
         if row.send != send {
-            return Some(now(json!({ "error": "NotSupportedError" })));
+            return Some(super::module_seam::unsupported_call());
         }
         let mut args = v.get("args").cloned().unwrap_or(json!({}));
         self.clamp_bounds(&row, &mut args);
         self.resolve_of(&row, &mut args);
-        let origin = self.data_origin();
-        let causes = self.data_causes();
-        // A send that answers nothing (LLP 1133.004 D5) settles once done,
-        // as does one that lists what it answers (`region_list.rs`).
-        if self.is_effect(&row) || self.lists_answer(&row) {
-            return Some(self.calling(causes, |r| r.effect_call(&row, args, origin)));
-        }
-        let held_args = args.clone();
-        let timeout = self.timeout(&row, &args);
-        let route = self.route(&row);
-        let reader = self.data_reader(&row, &args);
-        self.extensions.samples.asking = Some((reader.clone(), origin));
-        self.sampled_ask(&row, &args);
-        // The call's request, when its reply carries handles (`handles.rs`).
-        let request = self.claim_request(body);
-        let decision = self.calling(causes, |r| r.admitted(&row, &args, origin, send, timeout));
-        let out = match decision {
-            Decision::Forward => {
-                if !send {
-                    self.bound_read(&key);
-                }
-                let sampled = self.samples_of(&row);
-                // The implementation hears the origin admission read, and a
-                // Contract send keeps the number it went out with (`bound.rs`).
-                let mut body = self.as_origin(origin, |r| r.forward_body(&row, args, None));
-                if let Some(n) = v["request"].as_u64() {
-                    body = numbered(&body, n);
-                }
-                let anchored = self.anchor_body(&row, &body, origin);
-                // A reply carrying handles grants them the handlers its call
-                // listed (`invoke.rs`); a watched one's `watched` grants them.
-                let work = match request {
-                    Some(ticket) => self.watched(body, ticket),
-                    None => self.granting(&row, &body.clone(), self.to_implementation(body)),
-                };
-                let work = self.unanchoring(anchored, work);
-                Some(match (sampled, reader) {
-                    (Some(decl), samples::Reader::Data(id)) => {
-                        self.cursored(work, id, decl["cursor"].as_str().unwrap_or("sequence"))
+        let cause = self.arriving_data_cause().with_input_from(
+            native
+                .mutation_ticket
+                .map(|t| self.ticket_cause(t))
+                .unwrap_or(Cause::none()),
+        );
+        self.with_module_grants(native.grants.as_deref(), |this| {
+            // A send that answers nothing (LLP 1133.004 D5) settles once done,
+            // as does one that lists what it answers (`region_list.rs`).
+            if this.is_effect(&row) || this.lists_answer(&row) {
+                return Some(this.effect_call(&row, args, cause));
+            }
+            let held_args = args.clone();
+            let timeout = this.timeout(&row, &args);
+            let route = this.route(&row);
+            let reader = this.data_reader(&row, &args);
+            this.extensions.samples.asking = Some((reader.clone(), cause));
+            this.sampled_ask(&row, &args);
+            // The call's request, when its reply carries handles (`handles.rs`).
+            let request = this.claim_request(body);
+            let decision = this.admitted(&row, &args, cause, send, timeout);
+            let out = match decision {
+                Decision::Forward => {
+                    if !send {
+                        this.bound_read(&key);
                     }
-                    _ => work,
-                })
-            }
-            Decision::Now(answer) => {
-                let how = if route == Route::Substitute || error_code(&answer).is_none() {
-                    "substituted"
-                } else {
-                    "refused"
-                };
-                self.log(format!("native {key} ({how})"));
-                if error_code(&answer).is_none() {
-                    self.sampled_answered(&row, &answer);
+                    let sampled = this.samples_of(&row);
+                    // The implementation hears the origin admission read, and a
+                    // Contract send keeps the number it went out with (`bound.rs`).
+                    let mut body = this.as_cause(cause, |r| r.forward_body(&row, args, None));
+                    // A send starts work that may outlive the call, so it names
+                    // the grants it was admitted under: the scope of a mixed
+                    // app's source, else the app's.
+                    if send {
+                        body = bound::with_authority(&body, this.module_grants());
+                    }
+                    if let Some(n) = v["request"].as_u64() {
+                        body = numbered(&body, n);
+                        let ticket = this
+                            .extensions
+                            .sent
+                            .iter()
+                            .find_map(|(t, (_, sent))| (*sent == n).then_some(*t));
+                        if let Some(ticket) = ticket {
+                            this.note_send(ticket, &body);
+                        }
+                    }
+                    let anchored = this.anchor_body(&row, &body, cause);
+                    // A reply carrying handles grants them the handlers its call
+                    // listed (`invoke.rs`); a watched one's `watched` grants them.
+                    let work = match request {
+                        Some(ticket) => this.watched(body, ticket, cause),
+                        None => {
+                            let work = this.to_implementation(body.clone());
+                            this.granting(&row, &body, cause, work)
+                        }
+                    };
+                    let work = this.unanchoring(anchored, work);
+                    Some(match (sampled, reader) {
+                        (Some(decl), samples::Reader::Data(id)) => {
+                            this.cursored(work, id, decl["cursor"].as_str().unwrap_or("sequence"))
+                        }
+                        _ => work,
+                    })
                 }
-                let sub = self.substitute(&row);
-                if sub["ceremony"].is_object() || sub["records"] == true {
-                    let token = TOKENS.start + self.extensions.next;
-                    self.extensions.next += 1;
-                    let outcome = error_code(&answer).unwrap_or("recorded").to_owned();
-                    self.record_ceremony(token, &row, &args, &outcome);
+                Decision::Now(answer) => {
+                    let how = if route == Route::Substitute || error_code(&answer).is_none() {
+                        "substituted"
+                    } else {
+                        "refused"
+                    };
+                    this.log(format!("native {key} ({how})"));
+                    if error_code(&answer).is_none() {
+                        this.sampled_answered(&row, &answer);
+                    }
+                    let sub = this.substitute(&row);
+                    if sub["ceremony"].is_object() || sub["records"] == true {
+                        let token = TOKENS.start + this.extensions.next;
+                        this.extensions.next += 1;
+                        let outcome = error_code(&answer).unwrap_or("recorded").to_owned();
+                        this.record_ceremony(token, &row, &args, &outcome);
+                    }
+                    Some(now(this.completed(&row, answer)))
                 }
-                Some(now(self.completed(&row, answer)))
-            }
-            Decision::Hold(waits) => {
-                let token = TOKENS.start + self.extensions.next;
-                self.extensions.next += 1;
-                let permission = self.permission_name(&row, &args);
-                // One sheet at a time (`ceremony.rs`): behind a modal one, no ticket yet.
-                let queued = waits == Waits::Ceremony && self.ceremony_begins(&row);
-                let hold = match queued || waits == Waits::Span {
-                    true => u64::MAX,
-                    false => self.device_hold(&row, key, waits, origin, &permission, &args),
-                };
-                let slot = Arc::new(Mutex::new(Pending::default()));
-                let deadline = match waits {
-                    Waits::Span => Some(self.span_deadline(&row, &args)),
-                    _ => timeout
-                        .filter(|_| waits == Waits::Value)
-                        .map(|t| self.now_ms + t),
-                };
-                let forward = (route == Route::Agent).then(|| self.forward_body(&row, args, None));
-                self.extensions.held.push(Held {
-                    token,
-                    reply: Some(slot.clone()),
-                    hold,
-                    source: self
-                        .plan
-                        .str(self.plan.sources[row.source.0 as usize].name)
-                        .to_owned(),
-                    send,
-                    waits,
-                    dispatched: true,
-                    timeout,
-                    deadline,
-                    forward,
-                    origin,
-                    id: self.invocation_id(),
-                    args: held_args.clone(),
-                    permission,
-                    request,
-                    queued,
-                });
-                self.note_data_hold(token, body);
-                self.arrival_claimed(&row);
-                if waits == Waits::Ceremony {
-                    self.record_ceremony(
+                Decision::Hold(waits) => {
+                    let token = TOKENS.start + this.extensions.next;
+                    this.extensions.next += 1;
+                    let permission = this.permission_name(&row, &args);
+                    // One sheet at a time (`ceremony.rs`): behind a modal one, no ticket yet.
+                    let queued = waits == Waits::Ceremony && this.ceremony_begins(&row);
+                    let hold = match queued || waits == Waits::Span {
+                        true => u64::MAX,
+                        false => this.device_hold(&row, key, waits, cause, &permission, &args),
+                    };
+                    let slot = Arc::new(Mutex::new(Pending::default()));
+                    let deadline = match waits {
+                        Waits::Span => Some(this.span_deadline(&row, &args)),
+                        _ => timeout
+                            .filter(|_| waits == Waits::Value)
+                            .map(|t| this.now_ms + t),
+                    };
+                    let forward = (route == Route::Agent).then(|| {
+                        let mut body = this.as_cause(cause, |r| r.forward_body(&row, args, None));
+                        if send {
+                            body = bound::with_authority(&body, this.module_grants());
+                        }
+                        body
+                    });
+                    let invocation = this.invocation_id();
+                    this.extensions.held.push(Held {
                         token,
-                        &row,
-                        &held_args,
-                        if queued { "queued" } else { "held" },
-                    );
-                    if !queued {
-                        self.sheet_opened(token);
+                        reply: Some(slot.clone()),
+                        hold,
+                        source: this
+                            .plan
+                            .str(this.plan.sources[row.source.0 as usize].name)
+                            .to_owned(),
+                        send,
+                        waits,
+                        dispatched: true,
+                        timeout,
+                        deadline,
+                        forward,
+                        cause: cause.owned_by(invocation),
+                        args: held_args.clone(),
+                        permission,
+                        request,
+                        queued,
+                    });
+                    this.note_data_hold(token, body);
+                    this.arrival_claimed(&row, token);
+                    if waits == Waits::Ceremony {
+                        this.record_ceremony(
+                            token,
+                            &row,
+                            &held_args,
+                            if queued { "queued" } else { "held" },
+                        );
+                        if !queued {
+                            this.sheet_opened(token);
+                        }
                     }
+                    Some(Dispatch::Run(Work::Later(Box::new(move |reply| {
+                        let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
+                        match s.outcome.take() {
+                            Some(outcome) => reply.send(outcome),
+                            None => s.reply = Some(reply),
+                        }
+                    }))))
                 }
-                Some(Dispatch::Run(Work::Later(Box::new(move |reply| {
-                    let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    match s.outcome.take() {
-                        Some(outcome) => reply.send(outcome),
-                        None => s.reply = Some(reply),
-                    }
-                }))))
-            }
-        };
-        self.extensions.samples.asking = None;
-        out
+            };
+            this.extensions.samples.asking = None;
+            out
+        })
     }
 
     /// `work`, a data-code read of a sampled source, whose reply sets its
@@ -1261,10 +1302,14 @@ impl<D: DataSource> Runner<D> {
     }
 
     /// The topic a data-code read of a module's source watches, its key.
-    pub(super) fn module_topic(&self, body: &[u8]) -> Option<String> {
+    fn module_topic_linked(&self, body: &[u8]) -> Option<String> {
         let v: Json = serde_json::from_slice(body).ok()?;
+        let owner = v["owner"]
+            .as_str()
+            .map(|s| format!("#{s}"))
+            .unwrap_or_default();
         let key = format!(
-            "{}.{}",
+            "{}.{}{owner}",
             v.get("extension")?.as_str()?,
             v.get("source")?.as_str()?
         );
@@ -1289,7 +1334,7 @@ impl<D: DataSource> Runner<D> {
 
     /// A typed answer to `ticket`, checked before the hold is spent, so it
     /// can be corrected. `None` when the hold is not a module's.
-    pub(super) fn module_check(&self, ticket: u64, text: &str) -> Option<Result<(), String>> {
+    fn module_check_linked(&self, ticket: u64, text: &str) -> Option<Result<(), String>> {
         let h = self.extensions.held.iter().find(|h| h.hold == ticket)?;
         if h.waits == Waits::Ceremony {
             let row = self.module_row(&h.source);
@@ -1363,22 +1408,14 @@ impl<D: DataSource> Runner<D> {
         Ok(value)
     }
 
-    fn retire_hold(&mut self, ticket: u64) {
-        if let Some(at) = self.device_holds.iter().position(|h| h.ticket == ticket) {
-            let hold = self.device_holds.remove(at);
-            self.log(format!("device {} {ticket} retired", hold.capability));
-        }
-    }
-
     /// Held module requests whose request is gone (superseded, its reader
     /// released, a refused commit): retired with their tickets (§6).
-    pub(super) fn retire_modules(&mut self) {
+    fn retire_modules_linked(&mut self) {
         self.release_idle();
         self.release_sampled();
         self.dispose_dropped();
         self.cancel_let_go();
         self.let_go_data_calls();
-        self.prune_origins();
         self.sheets_let_go();
         let gone: Vec<(u64, u64)> = (self.extensions.held.iter())
             .filter(|h| h.reply.is_none() && !self.sheet_kept(h.token))
@@ -1396,11 +1433,7 @@ impl<D: DataSource> Runner<D> {
     /// `key` changed: its readers are asked again, through the host's
     /// announcement path, which also wakes the host for released work.
     fn announce(&self, key: &str) {
-        let mut queue = self.announced.lock().unwrap_or_else(|e| e.into_inner());
-        if !queue.iter().any(|t| t == key) {
-            queue.push(key.to_owned());
-        }
-        drop(queue);
+        self.announced.push_native(key);
         self.publish_sync();
         self.native_slot().changed("");
     }
@@ -1433,17 +1466,6 @@ impl<D: DataSource> Runner<D> {
         }
         Ok(value)
     }
-}
-
-/// The code of an error answer, `{"error": "POSITION_UNAVAILABLE"}`, which
-/// may say more in a `message`.
-/// Each platform's own code may travel beside it (`apple`, `android`; LLP
-/// 1133.011 D1).
-fn error_code(json: &Json) -> Option<&str> {
-    let object = json.as_object()?;
-    let only =
-        (object.keys()).all(|k| matches!(k.as_str(), "error" | "message" | "apple" | "android"));
-    only.then(|| object.get("error")?.as_str())?
 }
 
 /// A forwarded body with the send's number `n`.

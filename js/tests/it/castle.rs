@@ -288,81 +288,11 @@ fn a_fetch_deadline_reaches_the_request_and_its_timeout_rejects_with_its_kind() 
     }
 }
 
-/// LLP 1069.002 D4: an ArrayBuffer or a view as a fetch's body is sent as
-/// its bytes, every value of a byte intact, copied when `fetch` is called.
-#[test]
-fn a_buffer_source_body_is_sent_as_its_bytes() {
-    let mut m = unloaded();
-    m.load().unwrap();
-    m.bind(&contract::compile("component App\n  resource result = upload(\"view\") as shape string\n  view\n    text result\n").unwrap());
-    let mut s = store();
-    for (kind, bytes) in [
-        ("view", vec![0u8, 255, 128, 10, 13, 0]),
-        ("dataview", vec![0, 255, 128, 10, 13, 0]),
-        ("buffer", vec![9, 0, 255, 128, 10, 13, 0, 9]),
-    ] {
-        let args = [Value::str(kind)];
-        let request = later(m.answer(&mut s, "upload", &args).unwrap());
-        assert_eq!(request.method, "POST");
-        assert_eq!(request.body, bytes, "{kind}");
-        assert!(request
-            .headers
-            .contains(&("content-type".into(), "image/png".into())));
-        assert_eq!(
-            now(m
-                .parse(&mut s, "upload", &args, response(200, "ok"))
-                .unwrap()),
-            Value::str("ok")
-        );
-    }
-}
+#[path = "fetch_cache.rs"]
+mod fetch_cache;
 
-/// Fetch refuses any body on a GET or HEAD, an empty one too, and a view on
-/// a SharedArrayBuffer or a resizable buffer, before any request; a detached
-/// buffer is sent as no bytes (Web IDL's copy of a BufferSource).
-#[test]
-fn a_body_fetch_refuses_is_refused_before_any_request() {
-    let mut m = unloaded();
-    m.load().unwrap();
-    m.bind(&contract::compile("component App\n  resource result = oddUpload(\"get\") as shape string\n  view\n    text result\n").unwrap());
-    let mut s = store();
-    for (kind, message) in [
-        ("get", "a GET request cannot have a body"),
-        ("head", "a HEAD request cannot have a body"),
-        (
-            "shared",
-            "data on a SharedArrayBuffer is not a BufferSource",
-        ),
-        (
-            "resizable",
-            "data on a resizable ArrayBuffer is not a BufferSource",
-        ),
-    ] {
-        let refused = match m.answer(&mut s, "oddUpload", &[Value::str(kind)]).unwrap() {
-            Answer::Now(v) => v,
-            Answer::Later(r) => panic!("{kind}: a request for {}", r.url),
-        };
-        let text = refused.as_str().unwrap_or_default();
-        assert!(
-            text == "unsupported" || text.contains(message),
-            "{kind}: {refused:?}"
-        );
-        assert_eq!(m.in_flight(), 0, "{kind}");
-    }
-    let args = [Value::str("detached")];
-    match m.answer(&mut s, "oddUpload", &args).unwrap() {
-        Answer::Now(v) => assert_eq!(v, Value::str("unsupported")),
-        Answer::Later(request) => {
-            assert!(request.body.is_empty());
-            assert_eq!(
-                now(m
-                    .parse(&mut s, "oddUpload", &args, response(200, "ok"))
-                    .unwrap()),
-                Value::str("ok")
-            );
-        }
-    }
-}
+#[path = "fetch_body.rs"]
+mod fetch_body;
 
 #[test]
 fn fetch_carries_its_redirect_mode_and_refuses_an_unknown_one() {
@@ -418,11 +348,13 @@ fn fetch_carries_its_redirect_mode_and_refuses_an_unknown_one() {
 
 fn event(id: &str, data: &str, coalesced: u32) -> Outcome {
     Outcome::Message(exact_runner::Message {
+        protocol: Box::default(),
         event: String::new(),
         id: id.into(),
         data: data.into(),
         coalesced,
         binary: None,
+        head: None,
     })
 }
 
@@ -657,28 +589,38 @@ fn a_stream_answer_through_the_runner() {
 
 #[test]
 fn parallel_fetches_keep_every_request_and_binary_response() {
-    let mut m = module();
-    let mut s = store();
-    assert_eq!(
-        later(m.answer(&mut s, "parallel", &[]).unwrap()).url,
-        "https://api.castle.xyz/a"
-    );
-    let binary = Outcome::Response(Response {
-        status: 200,
-        headers: vec![],
-        body: vec![0, 255],
-    });
-    assert_eq!(
-        later(m.parse(&mut s, "parallel", &[], binary).unwrap()).url,
-        "https://api.castle.xyz/b"
-    );
-    assert_eq!(
-        session(&now(m
-            .parse(&mut s, "parallel", &[], response(200, "ok"))
-            .unwrap()))
-        .2,
-        "0,255/ok/\"\"/TypeError/TypeError/TypeError/true/TypeError"
-    );
+    use exact_runner::Target;
+    for order in [[0, 1], [1, 0]] {
+        let mut m = module();
+        let mut s = store();
+        let target = Target::Resource(0);
+        let first = later(m.answer_for(target, &mut s, "parallel", &[]).unwrap());
+        let mut requests = vec![first];
+        requests.extend(m.more_for(target));
+        assert_eq!(
+            requests.iter().map(|r| r.url.as_str()).collect::<Vec<_>>(),
+            ["https://api.castle.xyz/a", "https://api.castle.xyz/b"]
+        );
+        let mut answer = None;
+        for i in order {
+            let body = if i == 0 { vec![0, 255] } else { b"ok".to_vec() };
+            let reply = Outcome::Response(Response {
+                status: 200,
+                headers: vec![],
+                body,
+            });
+            answer = m
+                .parse_fetch_for(target, requests[i].fetch, &mut s, "parallel", &[], reply)
+                .unwrap();
+            if i == order[0] {
+                assert!(answer.is_none());
+            }
+        }
+        assert_eq!(
+            session(&now(answer.unwrap())).2,
+            "0,255/ok/\"\"/TypeError/TypeError/TypeError/true/TypeError"
+        );
+    }
 }
 
 #[test]

@@ -35,7 +35,7 @@ extension CALayer {
         layer.cornerCurve = cornerCurve
         layer.backgroundColor = backgroundColor
         layer.borderColor = borderColor; layer.borderWidth = borderWidth
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         if let coverage = delegate as? CoverageImageView { layer.contents = coverage.coverage?.painted() }
         else { layer.contents = contents }
         #else
@@ -49,6 +49,11 @@ extension CALayer {
         layer.shadowOffset = shadowOffset; layer.shadowRadius = shadowRadius
         layer.shadowOpacity = shadowOpacity
         layer.allowsGroupOpacity = allowsGroupOpacity
+        // A template image (an SF Symbol in an image view) is its alpha in
+        // the view's tint: AppKit sets these on the layer, not the pixels.
+        for key in ["contentsMultiplyColor", "contentsSwizzle"] {
+            if let value = value(forKey: key) { layer.setValue(value, forKey: key) }
+        }
         return layer
     }
 }

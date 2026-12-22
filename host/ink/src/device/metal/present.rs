@@ -225,11 +225,11 @@ impl Metal {
         }
         self.wait(self.submitted)?;
         let started = Instant::now();
-        let pipelines = setup::pipelines(&self.device, MTLPixelFormat::BGRA8Unorm)?;
+        let present = setup::present_pipeline(&self.device, MTLPixelFormat::BGRA8Unorm)?;
         self.info.shaders_ms += started.elapsed().as_secs_f64() * 1000.;
-        self.info.cached &= pipelines.cached;
-        pipelines.save();
-        self.attach_prepared_layer(layer, pipelines.replace, Rc::new(Thread::new()?))
+        self.info.cached &= present.cached;
+        present.save();
+        self.attach_prepared_layer(layer, present.pipeline, Rc::new(Thread::new()?))
     }
 
     pub(super) fn attach_prepared_layer(
@@ -269,6 +269,8 @@ impl Metal {
     pub fn present(&mut self, source: TextureId) -> Result<f64> {
         autoreleasepool(|_| {
             self.completed()?;
+            // Commit this frame's coalesced passes before queuing presentation.
+            self.flush()?;
             let start = Instant::now();
             let texture = self.texture(source)?.raw.clone();
             let command = self.commands()?;
@@ -298,6 +300,7 @@ impl Metal {
                 )
             };
             self.submitted.0 += 1;
+            self.flushed = self.submitted;
             self.pending.insert(
                 self.submitted.0,
                 Pending {
@@ -517,15 +520,15 @@ mod tests {
             .iter()
             .all(|s| s.as_ref().unwrap().0.length() == 256));
         let pixels = device.readback(texture).unwrap();
-        for (row, pixels) in pixels.chunks_exact(28).enumerate() {
-            assert_eq!(pixels, [row as u8 * 30, 40, 80, 255].repeat(7));
+        for (row, pixels) in pixels.as_chunks::<28>().0.iter().enumerate() {
+            assert_eq!(pixels.as_slice(), [row as u8 * 30, 40, 80, 255].repeat(7));
         }
     }
 
     #[test]
     fn drawable_ring_presents_encoded_srgb_to_bgra_and_reuses_completed_slots() {
         let mut device = Metal::new().unwrap();
-        let pipelines = setup::pipelines(&device.device, MTLPixelFormat::BGRA8Unorm).unwrap();
+        let present = setup::present_pipeline(&device.device, MTLPixelFormat::BGRA8Unorm).unwrap();
         let descriptor = MTLTextureDescriptor::new();
         descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
         descriptor.setStorageMode(MTLStorageMode::Shared);
@@ -553,7 +556,7 @@ mod tests {
                 &command,
                 &device.texture(source).unwrap().raw,
                 &targets[slot],
-                &pipelines.replace,
+                &present.pipeline,
                 &device.sampler,
                 &device.white_alpha.raw,
             )
@@ -571,9 +574,11 @@ mod tests {
                     0,
                 );
             }
-            for (actual, rgba) in output.chunks_exact(4).zip(pixels.chunks_exact(4)) {
+            for (actual, rgba) in
+                std::iter::zip(output.as_chunks::<4>().0, pixels.as_chunks::<4>().0)
+            {
                 assert_eq!(
-                    actual,
+                    *actual,
                     [rgba[2], rgba[1], rgba[0], rgba[3]],
                     "frame {frame}"
                 );

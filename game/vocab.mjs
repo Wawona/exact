@@ -1,7 +1,8 @@
 // The game vocabulary is rustdoc's public API, with defaults evaluated by Rust.
 import {spawnSync} from 'node:child_process';
 import {readFileSync, mkdirSync, writeFileSync} from 'node:fs';
-import {resolve} from 'node:path';
+import {dirname, resolve} from 'node:path';
+import {EXE} from '../scripts/paths.mjs';
 
 const root = resolve(import.meta.dir, '..');
 const game = resolve(root, 'game');
@@ -12,7 +13,7 @@ function run(cmd, args, options = {}) {
   const env = {...process.env, ...options.env, CARGO_TARGET_DIR:resolve(game, 'target/vocab'), RUSTC_BOOTSTRAP:'1'};
   const result = spawnSync(cmd, args, {cwd: game, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, ...options, env});
   if (result.error || result.status !== 0) {
-    const diagnostics = result.stdout.split('\n').flatMap(line => {
+    const diagnostics = (result.stdout ?? '').split('\n').flatMap(line => {
       try { const m = JSON.parse(line); return m.message?.rendered ? [m.message.rendered] : []; } catch { return []; }
     }).join('');
     throw new Error(result.error?.message ?? (diagnostics + result.stderr || `${cmd} failed`));
@@ -128,15 +129,17 @@ export function generate() {
   const entries = vocabulary(doc);
   // Let Rust evaluate all public component/resource defaults. No parallel table of values.
   const built = run('cargo', ['build', '-p', 'exact-game', '--locked', '--lib', '--message-format=json']);
-  const artifact = built.split('\n').filter(Boolean).map(s => JSON.parse(s)).findLast(m => m.reason === 'compiler-artifact' && m.target.name === 'exact_game');
+  const artifacts = built.trim().split('\n').map(line => JSON.parse(line)).filter(m => m.reason === 'compiler-artifact');
+  const artifact = artifacts.findLast(m => m.target.name === 'exact_game');
+  const libraries = new Set(artifacts.flatMap(m => m.filenames.filter(f => /\.(rlib|rmeta|so|dylib|dll)$/.test(f)).map(dirname)));
   const rlib = artifact.filenames.find(f => f.endsWith('.rlib'));
   const folder = resolve(target, 'game-vocab'); mkdirSync(folder, {recursive:true});
   const source = `fn main() {\n${entries.filter(e => ['Component','Resource'].includes(e.kind) && e.defaults).map(e =>
     `println!("{}\\t{}", ${JSON.stringify(e.name)}, exact_game::json::to_string(&${e.path}::default()).expect("default serializes"));`).join('\n')}\n}`;
-  const file = resolve(folder, 'defaults.rs'), exe = resolve(folder, 'defaults');
+  const file = resolve(folder, 'defaults.rs'), exe = resolve(folder, `defaults${EXE}`);
   // rustc's dependencies can change at the same filename, so always compile the tiny evaluator.
   writeFileSync(file, source);
-  run('rustc', ['--edition=2021', file, '-L', `dependency=${resolve(target, 'debug/deps')}`, '--extern', `exact_game=${rlib}`, '-o', exe]);
+  run('rustc', ['--edition=2021', file, ...[...libraries].map(dir => `-Ldependency=${dir}`), '--extern', `exact_game=${rlib}`, '-o', exe]);
   const defaults = Object.fromEntries(run(exe, []).trim().split('\n').filter(Boolean).map(line => {
     const at = line.indexOf('\t'); return [line.slice(0, at), JSON.parse(line.slice(at+1))];
   }));

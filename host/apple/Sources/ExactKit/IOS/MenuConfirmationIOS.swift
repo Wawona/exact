@@ -1,4 +1,4 @@
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 
 extension MenuHost {
@@ -8,6 +8,15 @@ extension MenuHost {
               let lists = presenter?.groupedLists, lists.hides(node),
               case .view(let drawn, let port)? = lists.shown(source) else { return false }
         return drawn.window != nil && !drawn.isHidden && !port.isHidden
+    }
+
+    /// Whether `view` is in the confirmation UIKit shows: its alert or action
+    /// sheet is presented over every presentation, so a presentation that
+    /// covers the page the dialog is in leaves it reachable (HTML's topmost
+    /// modal dialog).
+    package func confirmationShows(_ view: UIView) -> Bool {
+        guard let owner = confirmation, !owner.finishing, let pop = owner.popover else { return false }
+        return view.isDescendant(of: pop)
     }
 
     /// An alertdialog-shaped popover has one or more actions and at most one
@@ -36,7 +45,9 @@ extension MenuHost {
     }
     /// LLP 1115 D6, by the HIG: a confirmation — explanatory text, a
     /// cancel, at most three buttons — is an alert, centred, its Cancel
-    /// kept (React Native's `Alert.alert`, SwiftUI's `.alert`). Anything
+    /// kept (React Native's `Alert.alert`, SwiftUI's `.alert`); so is text
+    /// with two actions and no cancel, React Native's two-button alert,
+    /// its actions in the order written. Anything
     /// else is an action sheet: UIKit's unanchored one on a compact screen
     /// when it has a cancel to show (UIKit draws no cancel in a popover), else a
     /// popover, which a tap outside dismisses. An alert has no outside (LLP
@@ -64,23 +75,28 @@ extension MenuHost {
         /// (no cancel) or the screen is regular width.
         enum Style: String { case alert, sheet, popover }
         weak var host: MenuHost?
-        weak var source: NodeView?
+        @NodeRef var source: NodeView? = nil
         let invoked: Bool
         let anchored: Bool
         /// Opened by `show-modal`, not as a popover: HTML's popover commands
         /// leave it open, and its dialog `close` closes only this mode
         let modal: Bool
-        weak var popover: NodeView?
+        @NodeRef var popover: NodeView? = nil
         let route: String?
         let style: Style
         let alert: UIAlertController
         var finishing = false
         var dismissing = false
-        var chosen: NodeView?
+        @NodeRef var chosen: NodeView? = nil
+        /// Ended by the person's close request (Escape, Back, a tap
+        /// outside), which fires `cancel` at a modal dialog before its
+        /// `close`, as HTML's does. The cancel's button is its authored
+        /// `command="close"`, which fires `close` alone.
+        var closeRequest = false
         /// An action as presented: the node, the title the sheet shows for
         /// it, and whether it could be chosen.
         final class Presented {
-            weak var node: NodeView?
+            @NodeRef var node: NodeView? = nil
             let title: String
             /// A prompt's follows its action as the fields are typed in
             /// (`followPrompt`), as a hand-built rename's Save does.
@@ -113,13 +129,13 @@ extension MenuHost {
         }
         func owns(_ node: NodeView) -> Bool { actions.contains { $0.node === node } }
         func adaptivePresentationStyle(for controller: UIPresentationController) -> UIModalPresentationStyle { .none }
-        #if !os(tvOS)
+        #if os(iOS)
         func popoverPresentationControllerDidDismissPopover(_ controller: UIPopoverPresentationController) {
-            host?.cancelled(self)
+            host?.cancelled(self, closeRequest: true)
         }
         #endif
         func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
-            host?.cancelled(self)
+            host?.cancelled(self, closeRequest: true)
         }
     }
 
@@ -133,7 +149,7 @@ private final class ConfirmationLifetime: UIView {
         guard mounted else { return }
         DispatchQueue.main.async { [weak self] in
             guard let owner = self?.owner, owner.alert.presentingViewController == nil, !owner.finishing else { return }
-            owner.host?.cancelled(owner)
+            owner.host?.cancelled(owner, closeRequest: false)
         }
     }
 }

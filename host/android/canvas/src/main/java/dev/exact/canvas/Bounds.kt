@@ -11,9 +11,13 @@ import java.nio.IntBuffer
  * [measure] says false for what it cannot bound (a slot, a layer or a scroller's rows drawn by reference).
  */
 internal class Bounds {
-    /** A kept row's node by id ([measure] places it where op 17 draws it). */
+    /** A kept row's node by id ([measure] places it where op 17 or 55 draws it). */
     var row: (Int) -> android.graphics.RenderNode? = { null }
+    /** A picture's slot node by id; bounded slots (clipToBounds) cover their row-space bounds. */
+    var slot: (Int) -> android.graphics.RenderNode? = { null }
+    private val walker = Structure()
     private val m = Matrix()
+    private val through = Matrix()
     private val values = FloatArray(9)
     private val r = RectF()
     private val clips = ArrayList<RectF?>()
@@ -59,6 +63,7 @@ internal class Bounds {
                     values[2] = f(b, i + 5); values[5] = f(b, i + 6); values[6] = 0f; values[7] = 0f; values[8] = 1f
                     m.setValues(values); i += 7
                 }
+                48 -> { for (k in 0 until 9) values[k] = f(b, i + 1 + k); m.setValues(values); i += 10 }
                 2 -> { add(out, f(b, i + 2), f(b, i + 3), f(b, i + 2) + f(b, i + 4), f(b, i + 3) + f(b, i + 5)); i += 14 }
                 3 -> { val e = path(b, i + 3, local); if (local.left <= local.right) add(out, local.left, local.top, local.right, local.bottom); i = e }
                 4 -> {
@@ -71,6 +76,13 @@ internal class Bounds {
                     val c = RectF(r); clips.lastOrNull()?.let { if (!c.intersect(it)) c.setEmpty() }
                     clips.add(c); i = e
                 }
+                45 -> {
+                    // Keeping the parent's bounds is conservative for a union of paths.
+                    clips.add(clips.lastOrNull()?.let { RectF(it) })
+                    i += 2 + b.get(i + 1)
+                }
+                46 -> { clips.add(clips.lastOrNull()?.let { RectF(it) }); i += 1 }
+                47, 49 -> i += 2
                 6 -> { if (clips.isNotEmpty()) clips.removeAt(clips.size - 1); i += 1 }
                 7 -> { clips.add(clips.lastOrNull()?.let { RectF(it) }); i += 2 }
                 8 -> { add(out, f(b, i + 2), f(b, i + 3), f(b, i + 2) + f(b, i + 4), f(b, i + 3) + f(b, i + 5)); i += 6 }
@@ -91,17 +103,30 @@ internal class Bounds {
                 11 -> i += 4
                 12 -> i += 2
                 13 -> {
-                    val w = f(b, i + 2) * 2f + 1f
-                    val e = path(b, i + 5, local); if (local.left <= local.right) add(out, local.left - w, local.top - w, local.right + w, local.bottom + w); i = e
+                    // A miter's tip reaches half the miter limit times the width from its corner.
+                    val w = f(b, i + 2) * maxOf(2f, f(b, i + 5) / 2f) + 1f
+                    val e = path(b, i + 6, local); if (local.left <= local.right) add(out, local.left - w, local.top - w, local.right + w, local.bottom + w); i = e
                 }
                 14 -> { add(out, f(b, i + 6), f(b, i + 7), f(b, i + 6) + f(b, i + 8), f(b, i + 7) + f(b, i + 9)); i += 18 }
                 15 -> i += 6 + b.get(i + 5)
                 16 -> i += 1
                 17 -> {
                     val node = row(b.get(i + 1)) ?: return false
+                    if (!node.clipToBounds) return false
                     val x = f(b, i + 2); val y = f(b, i + 3)
                     add(out, x, y, x + node.width, y + node.height, absolute = true)
                     i += 4
+                }
+                55 -> {
+                    val node = row(b.get(i + 1)) ?: return false
+                    if (!node.clipToBounds) return false
+                    values[0] = f(b, i + 2); values[3] = f(b, i + 3); values[1] = f(b, i + 4); values[4] = f(b, i + 5)
+                    values[2] = f(b, i + 6); values[5] = f(b, i + 7); values[6] = 0f; values[7] = 0f; values[8] = 1f
+                    through.setValues(values)
+                    local.set(0f, 0f, node.width.toFloat(), node.height.toFloat())
+                    through.mapRect(local)
+                    add(out, local.left, local.top, local.right, local.bottom, absolute = true)
+                    i += 8
                 }
                 18 -> i += 2
                 19 -> { add(out, f(b, i + 2), f(b, i + 3), f(b, i + 2) + f(b, i + 4), f(b, i + 3) + f(b, i + 5)); i += 26 }
@@ -112,15 +137,54 @@ internal class Bounds {
                 27 -> { add(out, f(b, i + 2), f(b, i + 3), f(b, i + 2) + f(b, i + 4), f(b, i + 3) + f(b, i + 5)); i += 14 }
                 42 -> { val p = i + 2 + 2 * b.get(i + 1); add(out, f(b, p), f(b, p + 1), f(b, p) + f(b, p + 2), f(b, p + 1) + f(b, p + 3)); i = p + 12 }
                 28 -> { add(out, f(b, i + 3), f(b, i + 4), f(b, i + 3) + f(b, i + 5), f(b, i + 4) + f(b, i + 6)); i += 16 + (b.get(i + 15) + 3) / 4 }
+                // A filter's region holds what it draws, blurred or shadowed, clipped to that region.
+                53 -> {
+                    add(out, f(b, i + 2), f(b, i + 3), f(b, i + 2) + f(b, i + 4), f(b, i + 3) + f(b, i + 5))
+                    var depth = 1; i += 2 + b.get(i + 1)
+                    while (i < n && depth > 0) {
+                        when (b.get(i)) { 53 -> depth++; 54 -> depth-- }
+                        i = walker.end(b, i)
+                    }
+                    if (depth != 0) return false
+                }
+                54 -> i += 1
                 40 -> {
                     val reach = 3f * f(b, i + 2) + 2f
                     add(out, f(b, i + 3) - reach, f(b, i + 4) - reach, f(b, i + 3) + f(b, i + 5) + reach, f(b, i + 4) + f(b, i + 6) + reach)
                     i += 27
                 }
+                23 -> {
+                    val node = slot(b.get(i + 1))?.takeIf { it.clipToBounds }
+                    if (node != null) add(out, node.left.toFloat(), node.top.toFloat(), node.right.toFloat(), node.bottom.toFloat(), absolute = true)
+                    else { val clip = clips.lastOrNull() ?: return false; add(out, clip.left, clip.top, clip.right, clip.bottom, absolute = true) }
+                    i += 2
+                }
+                20 -> {
+                    val clip = clips.lastOrNull() ?: return false
+                    add(out, clip.left, clip.top, clip.right, clip.bottom, absolute = true)
+                    var depth = 1; i += 2
+                    while (i < n && depth > 0) {
+                        when (b.get(i)) { 20 -> depth++; 21 -> depth-- }
+                        i = walker.end(b, i)
+                    }
+                    if (depth != 0) return false
+                }
+                29 -> {
+                    val clip = clips.lastOrNull() ?: return false
+                    add(out, clip.left, clip.top, clip.right, clip.bottom, absolute = true)
+                    i += 2
+                }
+                52 -> {
+                    val clip = clips.lastOrNull() ?: return false
+                    add(out, clip.left, clip.top, clip.right, clip.bottom, absolute = true)
+                    i += 3
+                }
+                50, 51 -> i += 2 + b.get(i + 1)
                 24, 30, 31 -> i += 3 + b.get(i + 2)
                 32 -> i += 2
                 33 -> i += 3
-                else -> return false // 20/21 a scroller's rows, 23 a slot, 29 a layer: not bounded here
+                34 -> i += 10
+                else -> return false
             }
         }
         // Antialiasing reaches a pixel past a shape's edge.

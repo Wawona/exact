@@ -14,8 +14,11 @@ mod color_profile;
 mod component;
 mod decls;
 mod decorations;
+mod drag;
 mod expr;
 mod keyframes;
+mod layout_step;
+mod media;
 mod media_session;
 mod midi;
 mod migration;
@@ -29,13 +32,22 @@ mod properties;
 mod routes;
 mod sequence;
 mod sounds;
+mod source_decl;
+mod state_step;
 mod states;
 mod steps;
+mod steps_keyboard;
+mod steps_launch;
+mod steps_stream;
+mod tap_step;
 mod theme;
+mod ticket_step;
 mod tool;
+mod value_match;
 mod view;
-pub use steps::{is_launch, same_launch};
-use steps::{launch_word, LAUNCH};
+pub use steps_launch::{inherited_launch, is_launch, same_launch, PLATFORMS, TEST_HOSTS};
+use steps_launch::{iso_date, launch_word, prefer_key, LAUNCH};
+pub use value_match::{value_match_cases, value_match_site};
 
 /// A parse failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,7 +117,13 @@ pub struct Partial {
 
 /// [`parse_source_all`], keeping what parsed beside the refusals.
 pub fn parse_source_partial(src: &str, source_id: u32) -> Result<File, Partial> {
-    parsed_with_edits(src, source_id).0
+    parsed_with_edits(src, source_id, false).0
+}
+
+/// Parse for a view symbol lookup, recording the full authored ranges of
+/// expressions and control headers alongside the diagnostic token spans.
+pub fn parse_source_with_view_ranges(src: &str, source_id: u32) -> Result<File, Partial> {
+    parsed_with_edits(src, source_id, true).0
 }
 
 /// Parse lexer output and return its unchanged tokens for source-preserving tools.
@@ -119,9 +137,13 @@ struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     names: NameSpans,
+    view_ranges: bool,
+    margin_ranges: Vec<(Span, Span, Span)>,
     /// Expressions (and prefix operators) open around the current token.
     depth: u32,
+    stmt_depth: usize,
     view_depth: usize,
+    platform_matches: Vec<(String, Span)>,
     /// The tree depth of the expression last parsed.
     last: usize,
     /// Free calls of a method's name (`trim(s)`), each with its refusal: refused
@@ -238,9 +260,8 @@ impl Parser {
         }
     }
 
-    /// A `match` arm's `some` or `none` after `case`. A value there
-    /// (`case "unread"`, `case _`) is a switch's pattern, which `match` does not
-    /// take: it matches an option only.
+    /// An option `match` arm's `some` or `none` after `case`. A value there
+    /// belongs to a value `match`, whose first arm is one (LLP 1035.005.005).
     fn case_word(&mut self, w: &'static str) -> R<Span> {
         let value = match self.peek_kind() {
             TokenKind::Ident(x) => x != "some" && x != "none",
@@ -251,7 +272,7 @@ impl Parser {
             return self.err(
                 "syntax-expected",
                 format!(
-                    "a `match` case is `some(x)` or `none`, found {}: `match` takes an option; to choose by a value, compare it: `if x == \"a\"` in a view or an action, `x == \"a\" ? a : b` in an expression",
+                    "this `match` takes an option, so its cases are `some(x)` and `none`, found {}; a `match` on a value has only literal cases: `match x {{ case \"a\" => …, else => … }}`",
                     describe(self.peek_kind())
                 ),
             );
@@ -361,6 +382,7 @@ impl Parser {
                     let declared = |name: &str| {
                         file.fns.iter().any(|f| f.name == name)
                             || file.shapes.iter().any(|s| s.name == name)
+                            || file.enums.iter().any(|e| e.name == name)
                             || file
                                 .components
                                 .iter()
@@ -427,6 +449,7 @@ impl Parser {
                             span: p.span,
                         }));
                     }
+                    state_step::check_expect_fetches(&file, &mut errors);
                     file.deferred = deferred;
                     file.names = std::mem::take(&mut self.names);
                     if errors.is_empty() {
@@ -471,10 +494,12 @@ impl Parser {
             .map(|t| &t.kind)
             .take_while(|k| !matches!(k, TokenKind::Newline | TokenKind::Indent | TokenKind::Eof))
             .collect();
-        let word = |k: &TokenKind| match k {
+        let word = |kind: &str, k: &TokenKind| match k {
             TokenKind::Ident(w) => Some(Hidden {
                 name: w.clone(),
+                kind: kind.into(),
                 component: None,
+                lines: None,
             }),
             _ => None,
         };
@@ -482,14 +507,14 @@ impl Parser {
             [TokenKind::Ident(k), rest @ ..] if k == "use" => self.hidden.extend(
                 rest.iter()
                     .take_while(|t| !matches!(t, TokenKind::Ident(w) if w == "from"))
-                    .filter_map(|t| word(t))
+                    .filter_map(|t| word(k, t))
                     .filter(|w| w.name != "as"),
             ),
             [TokenKind::Ident(k), name, ..] => {
                 if k == "component" && file.components.is_empty() {
                     self.first_refused = true;
                 }
-                self.hidden.extend(word(name));
+                self.hidden.extend(word(k, name));
             }
             _ => {}
         }
@@ -535,6 +560,7 @@ impl Parser {
                     file.routes = Some(self.routes_decl()?);
                 }
                 TokenKind::Ident(w) if w == "shape" => file.shapes.push(self.shape()?),
+                TokenKind::Ident(w) if w == "enum" => file.enums.push(self.enum_decl()?),
                 TokenKind::Ident(w) if w == "style" => file.styles.push(self.style()?),
                 TokenKind::Ident(w) if w == "decoration" => {
                     file.decorations.push(self.decoration()?)
@@ -559,6 +585,13 @@ impl Parser {
                 TokenKind::Ident(w) if w == "color-profile" => self.color_profile(file)?,
                 TokenKind::Ident(w) if w == "theme" => self.theme(file)?,
                 TokenKind::Ident(w) if w == "fn" => file.fns.push(self.fn_decl()?),
+                TokenKind::Ident(w) if w == "source" => {
+                    let decl = self.source_decl()?;
+                    if let Some(first) = file.sources.iter().find(|s| s.name == decl.name) {
+                        return duplicate("source", &decl.name, decl.span, first.span);
+                    }
+                    file.sources.push(decl);
+                }
                 TokenKind::Ident(w) if w == "test" => file.tests.push(self.test_decl()?),
                 TokenKind::Ident(w) if matches!(w.as_str(), "always" | "after" | "never") => {
                     file.properties.push(self.property_decl()?);
@@ -604,7 +637,7 @@ impl Parser {
                     return self.err(
                         "syntax-expected-declaration",
                         format!(
-                        "expected `routes`, `font`, `sound`, `shape`, `style`, `decoration`, `keyframes`, `timeline`, `color-profile`, `theme`, `fn`, `use`, `component`, or `members`, found {}",
+                        "expected `routes`, `font`, `sound`, `shape`, `style`, `decoration`, `atom`, `keyframes`, `timeline`, `color-profile`, `theme`, `fn`, `source`, `use`, `component`, or `members`, found {}",
                         describe(other)
                     ),
                     );
@@ -743,6 +776,8 @@ impl Parser {
                 p.part(&format!("`{owner}`"), true, &mut attrs)
             } else if p.at_state() {
                 p.state_part(&format!("`{owner}`"), true, &mut attrs)
+            } else if p.at_media() {
+                p.media_part(&format!("`{owner}`"), &mut attrs)
             } else {
                 attrs.extend(p.literal_line(&owner)?);
                 Ok(())
@@ -783,6 +818,7 @@ impl Parser {
                 }
             };
             self.next();
+            self.unquoted_percent(&aname)?;
             let value = match self.expr()? {
                 // `-0.2` is a literal to anyone writing a style: fold it, so
                 // `letter-spacing=-0.2` is a constant like `0.2`.
@@ -849,162 +885,39 @@ impl Parser {
         Ok(ShapeDecl { name, fields, span })
     }
 
-    fn type_expr(&mut self) -> R<TypeExpr> {
-        // `action` is a keyword everywhere else; as a prop type it names an
-        // action reference (LLP 1004 D3: children are views over their props).
-        if self.at_ident("action") {
-            let span = self.next().span;
-            return Ok(TypeExpr::Named("action".into(), span));
-        }
-        let (name, span) = self.ident()?;
-        let mut ty = match name.as_str() {
-            "enum" => {
-                self.expect_punct("<")?;
-                let mut values = Vec::new();
-                loop {
-                    let token = self.next();
-                    let TokenKind::Str(value) = token.kind else {
-                        return self.err("syntax-enum", "enum members are quoted strings");
-                    };
-                    if values.contains(&value) {
-                        return self.err("syntax-enum", "enum members must be distinct");
-                    }
-                    values.push(value);
-                    if self.at_punct(">") {
-                        break;
-                    }
-                    self.expect_punct(",")?;
-                }
-                self.expect_punct(">")?;
-                TypeExpr::Enum(values, span)
-            }
-            "option" => {
-                self.expect_punct("<")?;
-                let inner = self.type_expr()?;
-                self.expect_punct(">")?;
-                TypeExpr::Option(Box::new(inner), span)
-            }
-            // @ref LLP 1116.015 D2 — a list type is `T[]`.
-            "list" if self.at_punct("<") => {
-                let open = self.next().span;
-                let inner = self.type_expr()?;
-                let close = self.expect_punct(">")?;
-                self.edits.push(crate::migrate::Edit::new(span, span, ""));
-                self.edits.push(crate::migrate::Edit::new(open, open, ""));
-                self.edits
-                    .push(crate::migrate::Edit::new(close, close, "[]"));
-                self.retired.push(SyntaxError {
-                    id: "syntax-list-type",
-                    message: format!("write `{inner}[]`: a list type is `T[]`, as in TypeScript"),
-                    span,
-                });
-                TypeExpr::List(Box::new(inner), span)
-            }
-            _ => TypeExpr::Named(name, span),
-        };
-        while self.at_punct("[") && matches!(self.peek2(), TokenKind::Punct("]")) {
-            self.next();
-            self.next();
-            ty = TypeExpr::List(Box::new(ty), span);
-        }
-        Ok(ty)
-    }
-
-    fn resource(&mut self) -> R<ResourceDecl> {
-        let span = self.expect_word("resource")?;
+    fn enum_decl(&mut self) -> R<EnumDecl> {
+        let span = self.expect_word("enum")?;
         let name = self.named_ident(span)?;
-        self.expect_punct("=")?;
-        let source = self.source_ident(span)?;
-        self.expect_punct("(")?;
-        let mut args = self.call_args()?;
-        // @ref LLP 1017.000 P4c (amended 2026-11-04) — one request for each
-        // element of a list, keyed as a `for` row is.
-        let each = if self.at_ident("for") {
-            let at = self.next().span;
-            let item = self.named_ident(at)?;
-            self.expect_word("in")?;
-            let list = self.expr()?;
-            let key = if self.at_ident("key") {
-                self.next();
-                self.expect_punct("=")?;
-                Some(self.expr()?)
-            } else {
-                None
-            };
-            if self.at_ident("with") {
-                return self.err(
-                    "syntax-resource-for-with",
-                    "a resource over a list takes no `with`: write the context among the call's arguments",
-                );
-            }
-            Some(ResourceEach {
-                item,
-                list,
-                key,
-                span: at,
-            })
-        } else {
-            None
-        };
-        // @ref LLP 1027.005 D1/D6 — context remains ordinary source arguments.
-        let identity = if self.at_ident("with") {
-            self.next();
-            let identity = args.len();
-            loop {
-                args.push(self.expr()?);
-                if !self.eat_punct(",") {
-                    break;
-                }
-            }
-            Some(identity)
-        } else {
-            None
-        };
-        self.expect_word("as")?;
-        self.expect_word("shape")?;
-        let shape = self.type_expr()?;
-        // @ref LLP 1048.003 D6 — what shows until the source answers.
-        let placeholder = if self.at_ident("else") {
-            if each.is_some() {
-                return self.err(
-                    "syntax-resource-for-else",
-                    "a resource over a list takes no `else`: each element shows its shape's zero until its answer",
-                );
-            }
-            self.next();
-            let at = self.peek().span;
-            if !matches!(self.peek_kind(), TokenKind::Ident(_)) {
-                // `else []`, `else ""` (app farm round 1): a value, where a call goes.
-                return self.err(
-                    "syntax-placeholder-call",
-                    "a resource's `else` is a call: `else empty()` is its shape's zero (`[]` for a list, `\"\"` for text), with `field=constant` overrides for a record, or `else source(values…)`",
-                );
-            }
-            let source = self.source_ident(at)?;
-            self.expect_punct("(")?;
-            let args = self.call_args()?;
-            Some(Placeholder {
-                source,
-                args,
-                span: at,
-            })
-        } else {
-            None
-        };
         self.newline()?;
-        Ok(ResourceDecl {
-            name,
-            source,
-            args,
-            identity,
-            shape,
-            placeholder,
-            each,
-            span,
-        })
+        let values = self.block(|p| {
+            let token = p.next();
+            let TokenKind::Str(value) = token.kind else {
+                return Err(SyntaxError {
+                    id: "syntax-enum",
+                    message: "enum members are quoted strings".into(),
+                    span: token.span,
+                });
+            };
+            p.newline()?;
+            Ok((value, token.span))
+        })?;
+        if values.is_empty() {
+            return Err(SyntaxError {
+                id: "syntax-enum",
+                message: format!("`enum {name}` needs at least one quoted string member"),
+                span,
+            });
+        }
+        for (index, (value, vspan)) in values.iter().enumerate() {
+            if let Some((_, first)) = values[..index].iter().find(|(prior, _)| prior == value) {
+                return duplicate("enum member", value, *vspan, *first);
+            }
+        }
+        Ok(EnumDecl { name, values, span })
     }
 
-    fn action(&mut self) -> R<Action> {
+    /// An action's line, through its newline: the action with no body yet.
+    fn action_signature(&mut self) -> R<Action> {
         let span = self.expect_word("action")?;
         let name = self.named_ident(span)?;
         let mut params = Vec::new();
@@ -1040,16 +953,29 @@ impl Parser {
             );
         }
         self.newline()?;
-        let body = self.block(|p| p.stmt())?;
         Ok(Action {
             name,
             params,
-            body,
+            body: Vec::new(),
             span,
         })
     }
 
     fn stmt(&mut self) -> R<Stmt> {
+        const MAX_STMT_DEPTH: usize = 64;
+        if self.stmt_depth >= MAX_STMT_DEPTH {
+            return self.err(
+                "syntax-statement-depth",
+                format!("statements nest more than {MAX_STMT_DEPTH} levels deep"),
+            );
+        }
+        self.stmt_depth += 1;
+        let result = self.stmt_inner();
+        self.stmt_depth -= 1;
+        result
+    }
+
+    fn stmt_inner(&mut self) -> R<Stmt> {
         if self.at_ident("if") {
             let span = self.expect_word("if")?;
             let cond = self.expr()?;
@@ -1081,6 +1007,9 @@ impl Parser {
             let span = self.expect_word("match")?;
             let subject = self.expr()?;
             self.newline()?;
+            if self.at_value_case_block() {
+                return self.stmt_value_match(subject, span);
+            }
             let mut some = None;
             let mut none = None;
             self.block(|p| {
@@ -1148,6 +1077,12 @@ impl Parser {
             self.newline()?;
             return Ok(Stmt::Refresh { target, span });
         }
+        if self.at_ident("forget") && matches!(self.peek2(), TokenKind::Ident(_)) {
+            let span = self.expect_word("forget")?;
+            let target = self.named_ident(span)?;
+            self.newline()?;
+            return Ok(Stmt::Forget { target, span });
+        }
         // @ref LLP 1035.005.000 D2 — `let` starts a statement only before a
         // name, as `send` does; `let = x` assigns a state named `let`.
         if self.at_ident("let") && matches!(self.peek2(), TokenKind::Ident(_)) {
@@ -1157,6 +1092,20 @@ impl Parser {
             let expr = self.expr()?;
             self.newline()?;
             return Ok(Stmt::Let { name, expr, span });
+        }
+        // Each statement runs once, in order: there is no loop and no
+        // early exit, so `for` and `return` are refused with what to write.
+        if self.at_ident("for") {
+            return self.err(
+                "syntax-expected-statement",
+                "`for` repeats views; an action has no loop. Compute the list or value the loop would build with a list function, then assign it once: `items = items.filter(x => x.id != id)`, `total = sum(xs.map(x => x * 2))`, or `match first(xs.filter(x => x.id == id))` for one item",
+            );
+        }
+        if self.at_ident("return") && !matches!(self.peek2(), TokenKind::Punct("=" | "(")) {
+            return self.err(
+                "syntax-expected-statement",
+                "an action returns no value: its effect is what it assigns, sends and calls. Compute a value in a `fn` or a derive that the caller reads, and put statements that should not always run under `if`",
+            );
         }
         let (name, span) = self.ident()?;
         if self.eat_punct("=") {
@@ -1189,7 +1138,7 @@ impl Parser {
         }
         self.err(
             "syntax-expected-statement",
-            "expected `slot = expr`, `let name = expr`, a call of an action or command `name(args)`, `send mutation = source(args)`, `refresh resource`, `if cond`, or `match option`",
+            "expected `slot = expr`, `let name = expr`, a call of an action or command `name(args)`, `send mutation = source(args)`, `refresh resource`, `forget state`, `if cond`, or `match option`",
         )
     }
 
@@ -1208,47 +1157,8 @@ impl Parser {
     }
 
     fn node_inner(&mut self) -> R<Node> {
-        if self.at_state() {
-            return self.err(
-                "syntax-state",
-                "a state part (`:disabled`) goes under its node, before the node's children",
-            );
-        }
-        let (word, span) = match self.peek_kind().clone() {
-            TokenKind::Ident(w) => (w, self.peek().span),
-            other => {
-                return self.err(
-                    "syntax-expected-node",
-                    format!("expected a view node, found {}", describe(&other)),
-                )
-            }
-        };
-        if self.at_continuation() {
-            return self.err(
-                "syntax-continuation-indent",
-                format!(
-                    "`{word}=` continues an element's attributes only on a line indented deeper than the element's; a child begins with a tag or component name"
-                ),
-            );
-        }
+        let (word, span) = self.node_word()?;
         match word.as_str() {
-            // @ref LLP 1035.005.000 D9 — `provide` is a component section;
-            // the nested view form, whose scope was its subtree, is gone.
-            "provide" => {
-                let name = match self.peek2() {
-                    TokenKind::Ident(name) => name.clone(),
-                    _ => "name".into(),
-                };
-                self.err(
-                    "syntax-provide-in-view",
-                    format!(
-                        "`provide` is a component section, not a view node: write `provide` \
-                         beside `props` and `inject`, with `{name} = …` (or `{name}` alone, \
-                         for the value of that name) indented under it; it reaches the \
-                         component's whole view"
-                    ),
-                )
-            }
             "children" => {
                 self.next();
                 self.newline()?;
@@ -1266,28 +1176,14 @@ impl Parser {
                 self.node_for(span)
             }
             "match" => self.node_match(span),
-            "else" | "case" => self.err(
-                "syntax-stray-keyword",
-                names::stray(&word),
-            ),
-            "map" | "filter" if matches!(self.peek2(), TokenKind::Punct("(")) => self.err(
-                "syntax-map-view",
-                format!("`{word}` makes a value, not view nodes: repeat children with `for x in xs key=x.id` (LLP 1017.003)"),
-            ),
-            // `xs.map(x => …)` as a view line: the JSX habit, as a method call.
-            _ if matches!(self.peek2(), TokenKind::Punct("."))
-                && matches!(
-                    self.tokens.get(self.pos + 2).map(|t| &t.kind),
-                    Some(TokenKind::Ident(m)) if matches!(m.as_str(), "map" | "filter" | "forEach")
-                ) =>
-            {
-                self.err(
-                    "syntax-map-view",
-                    format!("`{word}.map(…)` makes a value, not view nodes: repeat children with `for x in {word} key=x.id` (LLP 1017.003)"),
-                )
+            _ => {
+                self.refuse_view_word(&word)?;
+                if word.chars().next().is_some_and(char::is_uppercase) {
+                    self.node_use(word, span)
+                } else {
+                    self.node_element(word, span)
+                }
             }
-            _ if word.chars().next().is_some_and(char::is_uppercase) => self.node_use(word, span),
-            _ => self.node_element(word, span),
         }
     }
 
@@ -1322,7 +1218,14 @@ impl Parser {
                     self.next();
                     (name, aspan)
                 };
+                self.unquoted_percent(&name)?;
+                let start = self.peek().span;
                 let value = self.attr_value()?;
+                self.view_range(aspan, start);
+                if matches!(name.as_str(), "margin" | "margin-top" | "margin-bottom") {
+                    self.margin_ranges
+                        .push((aspan, start, self.tokens[self.pos - 1].span));
+                }
                 self.unquoted_unit(&name, &value)?;
                 if attrs.iter().any(|a: &Attr| a.name == name) {
                     return Err(SyntaxError {
@@ -1360,7 +1263,10 @@ impl Parser {
                     ),
                 );
             } else {
-                positional.push(self.expr()?);
+                let start = self.peek().span;
+                let value = self.expr()?;
+                self.view_range(value.span(), start);
+                positional.push(value);
             }
         }
         Ok(())
@@ -1411,6 +1317,43 @@ impl Parser {
                 "`{attr}={n}{unit}` needs quotes: a value with a unit is a string, `{attr}=\"{n}{unit}\"` (a bare number is pixels)"
             ),
             span: Span { end_col: next.end_col, ..*at },
+        })
+    }
+
+    /// `width=50%` lexes as `50` and the remainder operator, whose right
+    /// operand would be the next attribute or nothing. Said before the value
+    /// is parsed, at the number and the `%`, since the expression fails past
+    /// them. `width=a % b` has its operand and is a remainder.
+    fn unquoted_percent(&self, attr: &str) -> R<()> {
+        let at = |i: usize| &self.tokens[(self.pos + i).min(self.tokens.len() - 1)];
+        let minus = usize::from(at(0).kind == TokenKind::Punct("-"));
+        let (TokenKind::Number(n), TokenKind::Punct("%")) = (&at(minus).kind, &at(minus + 1).kind)
+        else {
+            return Ok(());
+        };
+        let operand = match (&at(minus + 2).kind, &at(minus + 3).kind) {
+            (TokenKind::Newline | TokenKind::Indent | TokenKind::Dedent | TokenKind::Eof, _) => {
+                false
+            }
+            (TokenKind::Ident(_), TokenKind::Punct("=")) => false,
+            (TokenKind::Ident(k), TokenKind::Punct(".")) => {
+                !names::PLATFORM_KEYS.contains(&k.as_str())
+            }
+            _ => true,
+        };
+        if operand {
+            return Ok(());
+        }
+        let written = format!("{}{n}%", if minus == 1 { "-" } else { "" });
+        Err(SyntaxError {
+            id: "syntax-unquoted-length",
+            message: format!(
+                "`{attr}={written}` needs quotes: a value with a unit is a string, `{attr}=\"{written}\"` (a bare number is pixels)"
+            ),
+            span: Span {
+                end_col: at(minus + 1).span.end_col,
+                ..at(0).span
+            },
         })
     }
 
@@ -1473,6 +1416,7 @@ impl Parser {
 fn describe(k: &TokenKind) -> String {
     match k {
         TokenKind::Ident(w) => format!("`{w}`"),
+        TokenKind::Json(_) => "a JSON value".into(),
         TokenKind::Number(n) => format!("number {n}"),
         TokenKind::Str(_) => "a string".into(),
         TokenKind::Template(_) => "a template string".into(),

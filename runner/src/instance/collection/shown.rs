@@ -13,25 +13,6 @@ use crate::vm::Frame;
 use exact_kernel::PropId;
 use exact_plan::{BindingKind, Plan, RegionKind, RegionsId};
 
-/// Rows mounted out of their port and rows that showed, for the commit that
-/// carries the batch ([`exact_kernel::Kernel::await_view`],
-/// [`exact_kernel::CommitReceipt::revealed`]).
-#[derive(Debug, Default)]
-pub struct RowsShown {
-    /// Wrappers of rows mounted (or bound again) out of the port.
-    pub awaiting: Vec<exact_kernel::ViewId>,
-    /// Wrappers of rows that waited and now show.
-    pub revealed: Vec<exact_kernel::ViewId>,
-}
-
-impl RowsShown {
-    /// Add another update's rows.
-    pub fn extend(&mut self, other: RowsShown) {
-        self.awaiting.extend(other.awaiting);
-        self.revealed.extend(other.revealed);
-    }
-}
-
 impl Collection {
     /// What a glimpse owes ([`super::CollectionFill::glimpse`]): of the
     /// `visible` rows not `mounted`, the `limit` whose middles are nearest
@@ -41,7 +22,7 @@ impl Collection {
         visible: std::ops::Range<usize>,
         middle: f64,
         limit: u32,
-        mounted: &std::collections::BTreeMap<String, Mounted>,
+        mounted: &std::collections::BTreeMap<std::rc::Rc<str>, Mounted>,
     ) -> Vec<std::ops::Range<usize>> {
         let mut fresh: Vec<(f64, usize)> = visible
             .filter(|&p| !mounted.contains_key(self.index.key(p).unwrap()))
@@ -70,7 +51,8 @@ impl Collection {
         };
         let start = self.index.prefix(position).unwrap_or(0.0);
         let size = self.index.height(position).unwrap_or(0.0);
-        start < g.offset + g.port_main && start + size > g.offset
+        let offset = self.view_offset.unwrap_or(g.offset);
+        start < offset + g.port_main && start + size > offset
     }
 
     /// A row just built or bound to another item: it waits when it is out

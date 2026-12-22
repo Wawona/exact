@@ -40,9 +40,7 @@ impl<D: DataSource> Runner<D> {
     pub(super) fn trace_configuration(&self) -> Option<String> {
         self.clock.trace.as_ref()?;
         let resources: Vec<_> = self
-            .plan
-            .resources
-            .iter()
+            .resource_rows()
             .map(|r| self.resource(self.plan.str(r.name)))
             .collect();
         let mut views = Vec::new();
@@ -86,12 +84,12 @@ impl<D: DataSource> Runner<D> {
         result
     }
 
-    pub(super) fn record_ran(
+    pub(super) fn record_ran<T>(
         &mut self,
         kind: &'static str,
         name: exact_plan::StrId,
         was_poisoned: bool,
-        result: &Result<CommitReceipt, RunnerError>,
+        result: &Result<T, RunnerError>,
     ) {
         if was_poisoned {
             return;

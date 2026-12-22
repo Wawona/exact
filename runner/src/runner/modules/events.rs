@@ -12,9 +12,9 @@
 //!   person's origin; an event a package emits runs with the device's, so a
 //!   request it leads to while `prompt` fails, reason `person-required`.
 
+use super::super::provenance::Cause;
 use super::super::{CommitReceipt, DataSource, Runner, RunnerError};
 use super::{CallOrigin, Json, ModulesRow};
-use exact_plan::Value;
 use std::collections::VecDeque;
 
 /// The prefix of a `changed` topic that is an event a bound implementation
@@ -29,9 +29,11 @@ pub(in crate::runner) struct Events {
 }
 
 struct Raised {
+    presentation: bool,
     row: usize,
     args: Vec<Json>,
     origin: CallOrigin,
+    cause: Cause,
 }
 
 impl<D: DataSource> Runner<D> {
@@ -40,18 +42,29 @@ impl<D: DataSource> Runner<D> {
     /// activation the host's own platform callback reported. Queued for
     /// [`Runner::apply_announced`]; `Err` for an event the plan does not
     /// know or arguments that are not an array.
-    pub fn raise_module_event(
+    pub(super) fn raise_module_event_linked(
         &mut self,
         extension: &str,
         name: &str,
         args: &str,
         origin: CallOrigin,
     ) -> Result<(), String> {
+        let args: Vec<Json> = serde_json::from_str(args)
+            .map_err(|_| format!("{extension}.{name}: the arguments are a JSON array"))?;
+        let registrar = self.native_shortcut_cause(extension, name, &args);
+        self.queue_module_event(extension, name, args, origin, false, registrar)
+    }
+
+    pub(super) fn queue_module_event(
+        &mut self,
+        extension: &str,
+        name: &str,
+        args: Vec<Json>,
+        origin: CallOrigin,
+        presentation: bool,
+        registered_by: Option<Cause>,
+    ) -> Result<(), String> {
         let key = format!("{extension}.{name}");
-        let args: Vec<Json> = match serde_json::from_str(args) {
-            Ok(Json::Array(args)) => args,
-            _ => return Err(format!("{key}: the arguments are a JSON array")),
-        };
         let Some(row) = (self.plan.module_events.iter()).position(|e| {
             self.plan.str(e.extension) == extension && self.plan.str(e.declared) == name
         }) else {
@@ -72,8 +85,18 @@ impl<D: DataSource> Runner<D> {
         };
         // Each event's own bound: past it, its own oldest is dropped.
         let hold = declared.hold.max(1) as usize;
+        let raised = Cause::raised(origin);
+        let cause = registered_by
+            .filter(|c| c.hidden_show_reason().is_some())
+            .map_or(raised, |c| self.join_causes(raised, c));
         let queued = &mut self.extensions.events.queued;
-        queued.push_back(Raised { row, args, origin });
+        queued.push_back(Raised {
+            row,
+            args,
+            origin,
+            presentation,
+            cause,
+        });
         let mut dropped = Vec::new();
         while queued.iter().filter(|r| r.row == row).count() > hold {
             let Some(at) = queued.iter().position(|r| r.row == row) else {
@@ -97,7 +120,7 @@ impl<D: DataSource> Runner<D> {
 
     /// An event a bound implementation emitted: the device's origin, whatever
     /// it claims.
-    pub(in crate::runner) fn raise_emitted(&mut self, body: &str) {
+    pub(super) fn raise_emitted_linked(&mut self, body: &str) {
         let v: Json = serde_json::from_str(body).unwrap_or_default();
         let (Some(extension), Some(event)) = (v["extension"].as_str(), v["event"].as_str()) else {
             self.log(format!("an emitted event is unreadable: {body}"));
@@ -112,61 +135,67 @@ impl<D: DataSource> Runner<D> {
 
     /// Each queued event, in order, one commit each: its action run with as
     /// many of its arguments as the action takes, under its origin.
-    pub(in crate::runner) fn deliver_module_events(
+    pub(super) fn deliver_module_events_linked(
         &mut self,
     ) -> (Vec<CommitReceipt>, Option<RunnerError>) {
         self.journal_effect_lines();
         let mut receipts = Vec::new();
-        while let Some(raised) = self.extensions.events.queued.pop_front() {
-            let row = self.plan.module_events[raised.row].clone();
-            let key = format!(
-                "{}.{}",
-                self.plan.str(row.extension),
-                self.plan.str(row.declared)
-            );
-            let action = self.plan.action(row.action).clone();
-            let mut args = Vec::new();
-            let mut refused = None;
-            for (i, p) in action.params.iter().enumerate() {
-                let ty = self.plan.param(p).ty;
-                let json = raised.args.get(i).cloned().unwrap_or(Json::Null);
-                match self.event_arg(ty, &json) {
-                    Ok(v) => args.push(v),
-                    Err(why) => refused = Some(why),
-                }
-            }
-            if let Some(why) = refused {
-                self.log(format!("{key}: refused: {why}"));
-                continue;
-            }
-            let action_name = self.plan.str(action.name).to_owned();
-            self.log(format!("{key}: heard by {action_name}"));
-            let result = self.as_origin(raised.origin, |r| r.run_action(row.action, args, &[]));
-            match result {
-                Ok(receipt) => receipts.push(receipt),
-                Err(e) => return (receipts, Some(e)),
+        // A handler's new event already has its place in the FIFO and its own wake.
+        for _ in 0..self.extensions.events.queued.len() {
+            match self.hear_module_event() {
+                Ok(Some(receipt)) => receipts.push(receipt),
+                Ok(None) => (),
+                Err(error) => return (receipts, Some(error)),
             }
         }
-        // Then a wake's, one invocation at a time (LLP 1133.017 D5).
-        let (woke, error) = self.step_wakes();
-        receipts.extend(woke);
-        (receipts, error)
+        (receipts, None)
     }
 
-    /// One argument as the action's parameter takes it.
-    pub(in crate::runner) fn event_arg(
-        &self,
-        ty: exact_plan::TypesId,
-        json: &Json,
-    ) -> Result<Value, String> {
-        let shape = exact_js_value::Shape::from_plan(&self.plan, ty)?;
-        let mut json = json.clone();
-        super::absent_is_none(&mut json, &shape);
-        let value = exact_js_value::from_json(&json, &shape)?;
-        if !value.conforms(&self.plan, ty) {
-            return Err(crate::conform::mismatch(&self.plan, &value, ty));
+    pub(super) fn has_module_event(&self) -> bool {
+        !self.extensions.events.queued.is_empty()
+    }
+
+    pub(super) fn has_queued_presentation(&self) -> bool {
+        self.extensions
+            .events
+            .queued
+            .iter()
+            .any(|event| event.presentation)
+    }
+
+    pub(super) fn hear_module_event(&mut self) -> Result<Option<CommitReceipt>, RunnerError> {
+        let Some(raised) = self.extensions.events.queued.pop_front() else {
+            return Ok(None);
+        };
+        let row = self.plan.module_events[raised.row].clone();
+        let key = format!(
+            "{}.{}",
+            self.plan.str(row.extension),
+            self.plan.str(row.declared)
+        );
+        let action = self.plan.action(row.action).clone();
+        let mut args = Vec::new();
+        let mut refused = None;
+        for (i, p) in action.params.iter().enumerate() {
+            let ty = self.plan.param(p).ty;
+            let json = raised.args.get(i).cloned().unwrap_or(Json::Null);
+            match self.event_arg(ty, &json) {
+                Ok(v) => args.push(v),
+                Err(why) => refused = Some(why),
+            }
         }
-        Ok(value)
+        if let Some(why) = refused {
+            self.log(format!("{key}: refused: {why}"));
+            return Ok(None);
+        }
+        let action_name = self.plan.str(action.name).to_owned();
+        self.log(format!("{key}: heard by {action_name}"));
+        // Only an activation the host raised is queued as the app's.
+        if raised.origin == CallOrigin::App {
+            self.note_activation();
+        }
+        self.as_cause(raised.cause, |r| r.run_action(row.action, args, &[]))
+            .map(Some)
     }
 
     /// Journal a request a commit not the app's made while `prompt`, which
@@ -175,8 +204,9 @@ impl<D: DataSource> Runner<D> {
         &mut self,
         row: &ModulesRow,
         send: bool,
-        origin: CallOrigin,
+        cause: Cause,
     ) -> bool {
+        let origin = cause.origin();
         if origin == CallOrigin::App {
             return false;
         }
@@ -198,7 +228,7 @@ impl<D: DataSource> Runner<D> {
     }
 
     /// The session ends: each event still queued is journaled, unheard (D6).
-    pub fn journal_unheard_events(&mut self) {
+    pub(super) fn journal_unheard_events_linked(&mut self) {
         while let Some(raised) = self.extensions.events.queued.pop_front() {
             let row = &self.plan.module_events[raised.row];
             let key = format!(

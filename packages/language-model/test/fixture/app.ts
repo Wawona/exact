@@ -19,16 +19,18 @@ let met: string[] = [];
 // The model's tools (LLP 1133.016 D9): a handler per name a session lists, given the model's arguments.
 export const tools = {
   // A note that has any word of the query.
-  findNotes: async ({ query }: { query: string }, _store: Store, _storage: Storage) =>
-    NOTES.filter((n) => String(query).toLowerCase().split(/\W+/).some((w) => w && `${n.title} ${n.excerpt}`.toLowerCase().includes(w))),
+  findNotes: async ({ query }: { query: string }, _store: Store, _storage: Storage) => {
+    // The disclosure drive reads the running tool before advancing the session clock to finish it.
+    if (query === 'hold') await new Promise<void>(resolve => setTimeout(resolve, 1000));
+    return NOTES.filter((n) => String(query).toLowerCase().split(/\W+/).some((w) => w && `${n.title} ${n.excerpt}`.toLowerCase().includes(w)));
+  },
   // Reentry (D9): a handler prompting the session whose response called it waits on itself, so it fails at once.
   promptOwn: async () => {
     try { await prompt({ session: own, input: 'Again.' }); met.push('promptOwn answered'); } catch (e) { met.push(`promptOwn ${code(e)}`); }
     return 'done';
   },
-  // A model's call is never more than `tool` (D10): it may not start a download.
-  startDownload: async () => {
-    try { await createLanguageModel({}); met.push('startDownload created'); } catch (e) { met.push(`startDownload ${code(e)}`); }
+  createSession: async () => {
+    try { await createLanguageModel({}); met.push('createSession created'); } catch (e) { met.push(`createSession ${code(e)}`); }
     return 'done';
   },
 };
@@ -49,7 +51,7 @@ const sources: Sources = {
     try {
       const made = await createLanguageModel({ tools: [
         { name: 'promptOwn', description: 'Prompts this session again', inputSchema: NOTHING },
-        { name: 'startDownload', description: 'Creates a session', inputSchema: NOTHING },
+        { name: 'createSession', description: 'Creates a session', inputSchema: NOTHING },
       ] });
       own = made.id;
       return { text: own };

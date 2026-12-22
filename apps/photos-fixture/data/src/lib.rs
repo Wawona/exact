@@ -5,9 +5,17 @@
 //! `fs.compressImage` of `path` into `app:/tmp/edits/<n>`, answering the
 //! call's record, or its failure, as JSON text. A `path` of
 //! `fixture:<name>` is one of the conformance's sources (§11), written to
-//! `app:/tmp/edits/source-<name>` first.
+//! `app:/tmp/edits/source-<name>` first. It also keeps the app's index of
+//! the photo library in step with it (`index.rs`).
 
 #![deny(missing_docs)]
+
+mod index;
+
+/// The module binding `build.rs` generates from the app's plan.
+pub mod modules {
+    include!(concat!(env!("OUT_DIR"), "/modules.rs"));
+}
 
 use exact_data::storage;
 use exact_plan::Value;
@@ -37,6 +45,7 @@ const SOURCES: [(&str, &[u8]); 3] = [
 /// The app's data source.
 #[derive(Default)]
 pub struct Fixture {
+    index: index::Index,
     edits: u32,
     /// The storage requests an `editImage` makes after the one in flight,
     /// in order: the image call last.
@@ -57,11 +66,19 @@ impl Fixture {
             "compress" => "fs.compressImage",
             _ => return Err(DataError::Unavailable(format!("no image call {call}"))),
         };
-        let mut record: Json = if options.is_empty() {
-            json!({})
-        } else {
-            serde_json::from_str(&options)
-                .map_err(|e| DataError::Unavailable(format!("options: {e}")))?
+        // Options are an object; empty text and `null` are none.
+        let mut record: Json = match options.as_str() {
+            "" => json!({}),
+            text => match serde_json::from_str(text) {
+                Ok(Json::Null) => json!({}),
+                Ok(object @ Json::Object(_)) => object,
+                Ok(_) => {
+                    return Err(DataError::Unavailable(
+                        "options: a JSON object of the call's options".into(),
+                    ))
+                }
+                Err(e) => return Err(DataError::Unavailable(format!("options: {e}"))),
+            },
         };
         self.edits += 1;
         let extension = match record["type"].as_str() {
@@ -103,6 +120,8 @@ impl DataSource for Fixture {
     fn query(&mut self, source: &str, _args: &[Value]) -> Result<Value, DataError> {
         Err(if source == "editImage" {
             DataError::Unavailable("the codec is unavailable during bake".into())
+        } else if source == "photoIndex" || source == "photoListing" {
+            DataError::Unavailable("the photo library is read at run time".into())
         } else {
             DataError::UnknownSource(source.into())
         })
@@ -116,6 +135,8 @@ impl DataSource for Fixture {
     ) -> Result<Answer, DataError> {
         match source {
             "editImage" => self.edit(args),
+            "photoIndex" => Ok(self.index.sync(args)),
+            "photoListing" => Ok(self.index.listing(args)),
             _ => Err(DataError::UnknownSource(source.into())),
         }
     }
@@ -124,11 +145,14 @@ impl DataSource for Fixture {
         &mut self,
         _store: &mut Store,
         source: &str,
-        _args: &[Value],
+        args: &[Value],
         outcome: Outcome,
     ) -> Result<Answer, DataError> {
-        if source != "editImage" {
-            return Err(DataError::UnknownSource(source.into()));
+        match source {
+            "photoIndex" => return Ok(self.index.synced(args, outcome)),
+            "photoListing" => return Ok(self.index.listed(args, outcome)),
+            "editImage" => {}
+            _ => return Err(DataError::UnknownSource(source.into())),
         }
         let record = match storage::response(outcome) {
             Ok(value) => match self.steps.pop_front() {
@@ -144,7 +168,7 @@ impl DataSource for Fixture {
     }
 
     fn grants(&self) -> &str {
-        "device.photos recentsPurpose\ndevice.photos-add savePurpose\nfs.read app:/tmp\nfs.write app:/tmp"
+        "device.photos recentsPurpose\ndevice.photos-add savePurpose\nfs.read app:/tmp\nfs.write app:/tmp\nsqlite.open app:/data/photos.db"
     }
 
     fn app_id(&self) -> &str {

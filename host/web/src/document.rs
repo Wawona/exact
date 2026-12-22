@@ -12,26 +12,31 @@
 //! rule it mirrors. A change to one side without the other is what the parity
 //! check (a parsed document against the live DOM, in Chrome) exists to catch.
 //!
-//! What the browser decides after layout is not in a document: font loading,
-//! symbol masks from computed styles, focus
-//! (`autofocus` is the focus controller's), scrolling, context positioning,
-//! windows chosen from scrollport geometry, and controls the glue disables
-//! until its module is ready.
+//! The browser decides font loading, focus, scrolling, context positioning
+//! and virtualized windows from its layout and activation state.
 //!
 //! Output the HTML parser would restructure — a link inside a link, a button
 //! inside a button, a NUL it drops — is a refusal naming the view, never
 //! repaired: the page a reader gets without JavaScript is the page the live
 //! host builds, or it is no page.
 
+use super::element::symbol::{document_symbol, SymbolStyle};
 use super::element::{
-    blocks, contents, css_style_of, folds, host_css_of, props_of, restricts_touch, svg_props_of,
-    tag_of,
+    blocks, contents, css_style_of, folds, host_css_with_assets, props_of, restricts_touch,
+    svg_props_of, tag_of,
 };
 use super::fonts::font_names_for_runner;
+use super::roles::{list_item_role, menu_for_children, virtual_row, RowProjection};
 use super::{layers, Host};
+
+#[path = "document_assets.rs"]
+mod assets;
+pub use assets::nodes::{kept_as, plan_digest, unnamed_digest, NodeMarks};
+pub use assets::{rewrite_media_asset, NodeTables};
 
 #[path = "document_url.rs"]
 mod document_url;
+use document_url::anchor_href;
 pub use document_url::{frame_app_source, frame_navigable, navigable};
 
 #[path = "document_bars.rs"]
@@ -41,7 +46,10 @@ mod markup;
 #[path = "page.rs"]
 mod page;
 use crate::css;
-use bars::bar_header;
+#[path = "document_before.rs"]
+mod before;
+pub use before::HeroImage;
+use before::{first_prop, Before};
 use exact_kernel::paint_order::{self, Child, Facts};
 use exact_kernel::{NodeFacts, PropId, SortedMap, SortedSet, ViewId};
 use exact_plan::EventKind;
@@ -49,8 +57,8 @@ use exact_runner::{DataSource, DocTree, Runner};
 pub use markup::dataset;
 use markup::{markup_pieces, Json};
 pub use page::{
-    build_locations, canonical_location, checkpoint, digest, read_checkpoint, route_at,
-    route_location, Site,
+    build_locations, canonical_location, checkpoint, digest, head_tags, read_checkpoint, route_at,
+    route_location, route_title, Site,
 };
 use std::borrow::Cow;
 use std::fmt;
@@ -58,9 +66,9 @@ use std::fmt;
 /// A projected document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Document {
-    /// The resolved strings table, or unknown language without tables.
+    /// The document's language (`Runner::page_lang`): resolved strings table, else `app.json`'s `lang` (default `"en"`).
     pub lang: String,
-    /// CSS direction compiled from the table locale.
+    /// CSS direction (`Runner::direction`): host launch direction where set, else compiled from the table locale, else `"ltr"`.
     pub dir: String,
     /// What `#exact-root` holds: the roots' elements, in order, with no
     /// whitespace between elements (a parser keeps whitespace as text).
@@ -73,12 +81,19 @@ pub struct Document {
     /// The active head's fields: the page's `<head>` (LLP 1048.003 D1). A
     /// head node has no element in the root.
     pub head: exact_runner::Head,
+    /// The selected route's header heading (LLP 1115.000 D4.1).
+    pub route_title: Option<String>,
     /// Every `@keyframes` rule an element's `animation` names, once each
     /// (LLP 1055 D7), for the head: a reader without JavaScript sees it play.
     pub keyframes: String,
     /// An element is the page's scroller (`scroll document`, LLP 1048.003
     /// D4): `<html data-scrolldocument>`, which the shell's rule reads.
     pub scroll_document: bool,
+    /// The first shown, eager image, preloaded on JavaScript pages (LLP 1048.007 D5).
+    pub hero_image: Option<HeroImage>,
+    /// The views whose elements carry `data-exact-on`, in document order: a
+    /// boot document's swap moves a queued event by them (LLP 1048.005).
+    pub controls: Vec<ViewId>,
 }
 
 /// Why a tree has no document.
@@ -101,26 +116,53 @@ impl std::error::Error for DocumentError {}
 impl<D: DataSource> Host<D> {
     /// This page's document: [`project`] over the host's runner.
     pub fn document(&self) -> Result<Document, DocumentError> {
-        project(&self.runner)
+        project(&self.runner, self.location())
     }
 }
 
 /// The document of `runner`'s current tree.
-pub fn project<D: DataSource>(runner: &Runner<D>) -> Result<Document, DocumentError> {
-    walk(runner, None, true).map(|(document, _)| document)
+pub fn project<D: DataSource>(
+    runner: &Runner<D>,
+    location: &str,
+) -> Result<Document, DocumentError> {
+    project_at(runner, location, false, None)
 }
 
 /// [`project`], with the JavaScript template's conditional text-style fills
 /// (LLP 1115.000 D12.2), so its static styles can become classes at adoption.
-pub fn project_for_js<D: DataSource>(runner: &Runner<D>) -> Result<Document, DocumentError> {
-    walk(runner, None, false).map(|(document, _)| document)
+pub fn project_for_js<D: DataSource>(
+    runner: &Runner<D>,
+    location: &str,
+) -> Result<Document, DocumentError> {
+    project_for_js_with(runner, location, None)
+}
+
+/// [`project_for_js`], with build-time `data-exact-media` and media asset hash tables.
+pub fn project_for_js_with<D: DataSource>(
+    runner: &Runner<D>,
+    location: &str,
+    tables: Option<&NodeTables>,
+) -> Result<Document, DocumentError> {
+    project_at(runner, location, true, tables)
+}
+
+/// Project the kernel tree for a page rendered at `location`.
+pub fn project_at<D: DataSource>(
+    runner: &Runner<D>,
+    location: &str,
+    js_target: bool,
+    tables: Option<&NodeTables>,
+) -> Result<Document, DocumentError> {
+    let tables = tables.filter(|_| js_target);
+    walk(runner, None, !js_target, tables, location).map(|(document, _)| document)
 }
 
 /// [`project`], and what it computed for each view, for the first batch.
 pub(crate) fn project_keeping<D: DataSource>(
     runner: &Runner<D>,
+    location: &str,
 ) -> Result<(Document, Computed), DocumentError> {
-    walk(runner, Some(Computed::new()), true).map(|(document, computed)| {
+    walk(runner, Some(Computed::new()), true, None, location).map(|(document, computed)| {
         let mut computed = computed.unwrap_or_default();
         computed.reverse();
         (document, computed)
@@ -141,9 +183,17 @@ pub trait Source {
     fn children(&self, id: ViewId) -> Cow<'_, [ViewId]>;
     /// The element an SVG reference from `from` names.
     fn resolve(&self, from: ViewId, id: &str) -> Option<ViewId>;
+    /// [`Self::resolve`] among the nodes `keep` admits.
+    fn resolve_among(
+        &self,
+        from: ViewId,
+        id: &str,
+        keep: &dyn Fn(ViewId) -> bool,
+    ) -> Option<ViewId>;
     /// `style`, node `id`'s, with the weight and leading a text style named
-    /// on it gives the wasm host (LLP 1115.000 D12.2). JavaScript's fills
-    /// are written from the node's facts instead.
+    /// on it gives the wasm host (LLP 1115.000 D12.2), and its animation row
+    /// held for a prefetched row (LLP 1055 D13). JavaScript's fills and holds
+    /// are applied when it adopts the document.
     fn with_style_rows<'s>(
         &self,
         _id: ViewId,
@@ -177,13 +227,25 @@ impl Source for KernelSource<'_> {
     fn resolve(&self, from: ViewId, id: &str) -> Option<ViewId> {
         self.kernel.resolve_id(from, id)
     }
+    fn resolve_among(
+        &self,
+        from: ViewId,
+        id: &str,
+        keep: &dyn Fn(ViewId) -> bool,
+    ) -> Option<ViewId> {
+        self.kernel.resolve_id_among(from, id, keep)
+    }
     fn with_style_rows<'s>(
         &self,
         id: ViewId,
         style: Cow<'s, exact_kernel::StyleProps>,
     ) -> Cow<'s, exact_kernel::StyleProps> {
         match self.kernel.node(id) {
-            Some(node) if self.bare => super::element::with_style_rows(style, &node),
+            Some(node) if self.bare => super::element::with_style_rows(
+                super::element::animation_style(self.kernel, &node, style),
+                self.kernel,
+                &node,
+            ),
             _ => style,
         }
     }
@@ -199,25 +261,57 @@ impl Source for DocTree {
     fn resolve(&self, from: ViewId, id: &str) -> Option<ViewId> {
         self.resolve_id(from, id)
     }
+    fn resolve_among(
+        &self,
+        from: ViewId,
+        id: &str,
+        keep: &dyn Fn(ViewId) -> bool,
+    ) -> Option<ViewId> {
+        self.resolve_id_among(from, id, keep)
+    }
 }
 
 /// How a document is written beyond its tree: in which form, and to whom
 /// as it goes.
-#[derive(Default)]
 pub struct Writing<'w> {
+    /// The rendered page's path and query.
+    pub location: &'w str,
+    /// Use the JS runtime's served row keys.
+    pub js_target: bool,
     /// The runtime's form (`host/render` `page::for_runtime`): only a link
     /// keeps a `data-view`, which is empty, and each inline style goes
-    /// through this, which writes it as the shell's classes carry it and
-    /// says so (`false`: it stays inline). `None`: the document as the wasm
-    /// runtime adopts it, ids and all.
+    /// through this with the element's class, which writes what that class
+    /// does not carry and says so (`false`: it stays whole). `None`: the
+    /// document as the wasm runtime adopts it, ids and all.
     pub style: Option<StyleRewrite<'w>>,
     /// Handed each finished run of the root's HTML of at least
     /// [`STREAM_CHUNK`] bytes, as it is written: a server sends it on.
     pub sink: Option<&'w mut dyn FnMut(&str)>,
+    /// Mark a rendered JavaScript page's first eager image at high priority.
+    pub prioritize_image: bool,
+    /// Build-time `data-exact-media` and media asset hash tables for JS-runtime pages.
+    pub tables: Option<&'w NodeTables>,
+    /// Region anchors and virtualized wrapper keys for the JavaScript runtime.
+    pub anchors: Option<exact_runner::Anchors>,
+}
+
+impl<'w> Writing<'w> {
+    /// The runtime document at its rendered address.
+    pub fn at(location: &'w str) -> Self {
+        Self {
+            location,
+            js_target: false,
+            style: None,
+            sink: None,
+            prioritize_image: false,
+            tables: None,
+            anchors: None,
+        }
+    }
 }
 
 /// How an inline style is written in the runtime's form ([`Writing::style`]).
-pub type StyleRewrite<'w> = &'w dyn Fn(&str, &mut String) -> bool;
+pub type StyleRewrite<'w> = &'w dyn Fn(Option<&str>, &str, &mut String) -> bool;
 
 /// The run of HTML [`Writing::sink`] is handed at a time.
 pub const STREAM_CHUNK: usize = 16 << 10;
@@ -243,34 +337,52 @@ pub fn project_tree<D: DataSource>(
             .and_then(|n| n.site)
             .is_some_and(|site| exact_runner::rows::repeated(runner.plan(), site))
     };
-    let (out, keyframes, scroll_document, _, sent) = write(
+    let site_of = |id: ViewId| tree.node(id).and_then(|n| n.site);
+    let anchors = (writing.js_target || writing.tables.is_some()).then(|| runner.anchors());
+    let writing = Writing { anchors, ..writing };
+    let (out, keyframes, scroll_document, _, sent, hero_image, controls) = write(
         tree,
         tree.roots(),
         handlers,
         presses,
         &lazy,
+        &site_of,
+        runner.waiting_routes(),
         font_names_for_runner(runner),
+        SymbolStyle::new(runner.direction()),
         None,
         writing,
     )?;
     let document = Document {
-        lang: runner.resolved_locale().into(),
+        lang: runner.page_lang().into(),
         dir: runner.direction().into(),
         viewport_fit: first_prop(tree, tree.roots(), PropId::ViewportFit),
         interactive_widget: first_prop(tree, tree.roots(), PropId::InteractiveWidget),
         head: tree.head(),
+        route_title: page::route_title(tree, tree.roots()),
         keyframes,
         scroll_document,
+        hero_image,
         root: out,
+        controls,
     };
     Ok((document, sent))
 }
 
 /// What a document's head and body need before its root is written, from
 /// its tree alone (a streamed page sends them first): the `@keyframes`
-/// rules its elements' animations name, and whether an element is the
-/// page's scroller — as the walk finds them.
-pub fn before_root(tree: &DocTree) -> (String, bool) {
+/// rules its elements' animations name, whether an element is the page's
+/// scroller, and the first eager image — as the walk finds them.
+pub fn before_root(tree: &DocTree, plan: &exact_plan::Plan) -> (String, bool, Option<HeroImage>) {
+    before_root_with(tree, plan, None)
+}
+
+/// [`before_root`], rewriting any hero image preload URL against `tables`.
+pub fn before_root_with(
+    tree: &DocTree,
+    plan: &exact_plan::Plan,
+    tables: Option<&NodeTables>,
+) -> (String, bool, Option<HeroImage>) {
     let mut keyframes = SortedMap::new();
     let mut scroll = false;
     for node in tree.nodes() {
@@ -285,20 +397,30 @@ pub fn before_root(tree: &DocTree) -> (String, bool) {
             exact_kernel::NodeType::SvgFe | exact_kernel::NodeType::SvgFilter
         ) && node.props.bool(PropId::ScrollDocument) == Some(true);
     }
-    (keyframes.values().map(String::as_str).collect(), scroll)
-}
-
-fn first_prop<S: Source>(src: &S, roots: &[ViewId], id: PropId) -> Option<String> {
-    roots
-        .first()
-        .and_then(|root| src.facts(*root))
-        .and_then(|n| n.props.str(id).map(str::to_owned))
+    let before = Before::new(
+        tree,
+        tree.roots(),
+        &tree.handlers(plan),
+        &|id| {
+            tree.node(id)
+                .and_then(|n| n.site)
+                .is_some_and(|site| exact_runner::rows::repeated(plan, site))
+        },
+        tables.map(|t| &t.media_assets),
+    );
+    (
+        keyframes.values().map(String::as_str).collect(),
+        scroll,
+        before.hero.map(|(_, hero)| hero),
+    )
 }
 
 fn walk<D: DataSource>(
     runner: &Runner<D>,
     computed: Option<Computed>,
     bare: bool,
+    tables: Option<&NodeTables>,
+    location: &str,
 ) -> Result<(Document, Option<Computed>), DocumentError> {
     let _roles = runner.bind_roles(); // Its own (LLP 1121 stage 5).
     let src = KernelSource {
@@ -311,37 +433,48 @@ fn walk<D: DataSource>(
         .keys()
         .filter_map(|id| runner.press_writes_router(*id).map(|writes| (*id, writes)))
         .collect();
+    let site_of = |id: ViewId| runner.plan_site_of(id);
     let lazy = |id: ViewId| {
-        runner
-            .site_of(id)
-            .is_some_and(|(site, _)| exact_runner::rows::repeated(runner.plan(), site))
+        site_of(id).is_some_and(|site| exact_runner::rows::repeated(runner.plan(), site))
     };
-    let (out, keyframes, scroll_document, computed, _) = write(
+    let (out, keyframes, scroll_document, computed, _, hero_image, controls) = write(
         &src,
         &roots,
         handlers,
         presses,
         &lazy,
+        &site_of,
+        runner.waiting_routes(),
         font_names_for_runner(runner),
+        SymbolStyle::new(runner.direction()),
         computed,
-        Writing::default(),
+        Writing {
+            js_target: !bare,
+            prioritize_image: !bare,
+            tables,
+            anchors: (!bare).then(|| runner.anchors()),
+            ..Writing::at(location)
+        },
     )?;
     let document = Document {
-        lang: runner.resolved_locale().into(),
+        lang: runner.page_lang().into(),
         dir: runner.direction().into(),
         root: out,
         viewport_fit: first_prop(&src, &roots, PropId::ViewportFit),
         interactive_widget: first_prop(&src, &roots, PropId::InteractiveWidget),
         head: runner.head(),
+        route_title: page::route_title(&src, &roots),
         keyframes,
         scroll_document,
+        hero_image,
+        controls,
     };
     Ok((document, computed))
 }
 
 /// The roots' elements; the `@keyframes`, whether an element is the page's
-/// scroller, what was computed, and what of the HTML the sink has not been
-/// handed yet.
+/// scroller, what was computed, what of the HTML the sink has not been
+/// handed yet, and [`Document::controls`].
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn write<S: Source>(
     src: &S,
@@ -349,20 +482,44 @@ fn write<S: Source>(
     handlers: SortedMap<ViewId, Vec<EventKind>>,
     presses: SortedMap<ViewId, bool>,
     lazy: &dyn Fn(ViewId) -> bool,
+    site_of: &dyn Fn(ViewId) -> Option<exact_plan::NodesId>,
+    unbuilt: &[ViewId],
     fonts: Vec<String>,
+    symbol_style: SymbolStyle,
     computed: Option<Computed>,
     writing: Writing<'_>,
-) -> Result<(String, String, bool, Option<Computed>, String), DocumentError> {
+) -> Result<
+    (
+        String,
+        String,
+        bool,
+        Option<Computed>,
+        String,
+        Option<HeroImage>,
+        Vec<ViewId>,
+    ),
+    DocumentError,
+> {
+    let before = Before::new(
+        src,
+        roots,
+        &handlers,
+        lazy,
+        writing.tables.map(|t| &t.media_assets),
+    );
     let mut walk = Walk {
         src,
         isolation: isolation(src, roots),
         computed,
         fonts,
         handlers,
+        first_root: roots.first().copied(),
         presses,
         lazy,
-        routes: SortedMap::new(),
-        bars: SortedSet::new(),
+        site_of,
+        unbuilt,
+        routes: before.routes,
+        bars: before.bars,
         sites: SortedSet::new(),
         keyframes: SortedMap::new(),
         out: String::new(),
@@ -372,21 +529,22 @@ fn write<S: Source>(
         touch: 0,
         select: None,
         scroll_document: false,
-        page: SortedSet::new(),
+        page: before.page,
+        hero: before.hero.as_ref().map(|(id, _)| *id),
+        keys: crate::document_keys::RowKeys::new(writing.js_target),
+        prioritize_image: writing.prioritize_image,
+        image_priority_at: None,
         css: std::collections::HashMap::new(),
         style: writing.style,
+        tables: writing.tables,
+        anchors: writing.anchors,
         sink: writing.sink,
         sent: 0,
+        controls: Vec::new(),
+        location: exact_route::web_path_query(writing.location),
     };
-    let mut live = Vec::new();
     for root in roots {
-        walk.page_scrollers(*root, false, &mut Vec::new(), &mut live);
-    }
-    if let [path] = &live[..] {
-        walk.page = path.iter().copied().collect();
-    }
-    for root in roots {
-        walk.element(*root, None, 16., false)?;
+        walk.element(*root, None, symbol_style, false, None, false)?;
     }
     let rest = walk.out[walk.sent..].to_string();
     Ok((
@@ -395,6 +553,11 @@ fn write<S: Source>(
         walk.scroll_document,
         walk.computed,
         rest,
+        before.hero.map(|(_, hero)| HeroImage {
+            priority_at: walk.image_priority_at,
+            ..hero
+        }),
+        walk.controls,
     ))
 }
 
@@ -412,7 +575,7 @@ fn isolation<S: Source>(src: &S, roots: &[ViewId]) -> SortedMap<ViewId, Child> {
         let children = src.children(id);
         let exclusion = children.iter().any(|c| {
             src.facts(*c).is_some_and(|c| {
-                c.style.position_type == exact_kernel::PositionType::Absolute
+                c.style.position_type.is_out_of_flow()
                     && c.style.wrap_flow == exact_kernel::WrapFlow::Both
             })
         });
@@ -459,11 +622,15 @@ fn isolation<S: Source>(src: &S, roots: &[ViewId]) -> SortedMap<ViewId, Child> {
 /// head: a reader without JavaScript sees them play (LLP 1055 D7).
 fn animations(style: &exact_kernel::StyleProps, keyframes: &mut SortedMap<String, String>) {
     if let Some(link) = crate::link::linked().animations {
-        let press = css::press_composes(style);
+        let press = css::press_animations(style);
         for a in style.animation.0.iter().chain(&style.rare.exit_animation.0) {
             let name = (link.name)(a, press);
             if keyframes.get(&name).is_none() {
-                let rule = format!("@keyframes {}{{{}}}", name, (link.body)(a, press));
+                let rule = format!(
+                    "@keyframes {}{{{}}}",
+                    css::keyframes_rule_name(&name),
+                    (link.body)(a, press)
+                );
                 keyframes.insert(name, rule);
             }
         }
@@ -541,7 +708,10 @@ pub fn tab_routes(
         for id in ids {
             let Some(f) = src.facts(*id) else { continue };
             if let Some(k) = f.props.str(PropId::NavigationKey) {
-                let modal = f.props.str(PropId::NavigationPresentation) == Some("modal");
+                let modal = f
+                    .props
+                    .presentation()
+                    .is_some_and(exact_kernel::props::Presentation::sheet_like);
                 routes.push((*id, Some(k) == key, modal));
             }
         }
@@ -582,10 +752,14 @@ struct Walk<'r, 'w, S: Source> {
     computed: Option<Computed>,
     fonts: Vec<String>,
     handlers: SortedMap<ViewId, Vec<EventKind>>,
+    /// The first root, which hears keys with nothing focused (`tab_stop`).
+    first_root: Option<ViewId>,
     presses: SortedMap<ViewId, bool>,
     /// Whether an image's view is a row's, which loads as the row comes into
     /// view (`loading="lazy"`, LLP 1048.007 D5, as the JS build writes it).
     lazy: &'r dyn Fn(ViewId) -> bool,
+    site_of: &'r dyn Fn(ViewId) -> Option<exact_plan::NodesId>,
+    unbuilt: &'r [ViewId],
     routes: SortedMap<ViewId, Route>,
     /// The headers marked as their route's bar ([`bar_header`]).
     bars: SortedSet<ViewId>,
@@ -602,20 +776,31 @@ struct Walk<'r, 'w, S: Source> {
     touch: u32,
     /// Open routes `navigation.project` hides.
     hidden: u32,
-    /// The open `select`'s value: the option that carries it is `selected`.
+    /// The open `select`'s value, consumed by its first matching option.
     select: Option<String>,
     scroll_document: bool,
     /// The page's scroller's ancestors while one element is it:
-    /// `data-exact-frame` (host/web-js/document.js `markDocument`).
+    /// `data-exact-frame` (host/web-js/document-scroll.js `markDocument`).
     page: SortedSet<ViewId>,
+    hero: Option<ViewId>,
+    keys: crate::document_keys::RowKeys,
+    prioritize_image: bool,
+    image_priority_at: Option<usize>,
     /// A shared style's CSS, by the style's address: the nodes of a
     /// repeated template share one style, and its CSS is computed once.
     css: std::collections::HashMap<usize, String>,
     /// [`Writing::style`].
     style: Option<StyleRewrite<'w>>,
+    /// [`Writing::tables`].
+    tables: Option<&'w NodeTables>,
+    /// [`Writing::anchors`].
+    anchors: Option<exact_runner::Anchors>,
     /// [`Writing::sink`], and how much of `out` it has been handed.
     sink: Option<&'w mut dyn FnMut(&str)>,
     sent: usize,
+    /// [`Document::controls`].
+    controls: Vec<ViewId>,
+    location: String,
 }
 
 impl<S: Source> Walk<'_, '_, S> {
@@ -624,24 +809,23 @@ impl<S: Source> Walk<'_, '_, S> {
         &mut self,
         id: ViewId,
         up: Option<ViewId>,
-        inherited_font: f32,
+        symbol_style: SymbolStyle,
         folded: bool,
+        row: Option<RowProjection>,
+        in_menu: bool,
     ) -> Result<(), DocumentError> {
         let src = self.src;
         let node = src.facts(id).expect("the runner's tree names live views");
         let above = up.and_then(|u| src.facts(u));
         if node.node_type.is_metadata() {
-            // The page's `<head>`, never an element (as the live host).
+            // The page's `<head>`, never an element (as the live host). The JavaScript runtime keeps its place
+            // in the tree with an empty comment (mount.js `hd`), which its document carries.
+            self.anchor(|_| 1);
             return Ok(());
         }
         let refuse = |reason: &str| DocumentError {
             view: id,
             reason: reason.to_owned(),
-        };
-        let font = if node.style.mask.has(exact_kernel::StyleId::FontSize) {
-            node.style.font_size
-        } else {
-            inherited_font
         };
         let tag = tag_of(&node, self.buttons > 0);
         match tag {
@@ -649,8 +833,17 @@ impl<S: Source> Walk<'_, '_, S> {
             "button" if self.buttons > 0 => return Err(refuse("a button inside a button")),
             _ => {}
         }
-        let resolve = |from: ViewId, target: &str| src.resolve(from, target);
+        // The runtime's template names a reference's target among the literal ids, each for its plan node
+        // (`NodeTables::binds_id`, `NodeTables::view`).
+        let site = |v| self.tables.zip((self.site_of)(v));
+        let own = |v| site(v).is_some_and(|(t, site)| t.binds_id(site));
+        let named = |v| site(v).map_or(v, |(_, site)| NodeTables::view(site));
+        let resolve = |from: ViewId, target: &str| match src.resolve(from, target) {
+            Some(to) if own(to) => src.resolve_among(from, target, &|v| !own(v)).map(named),
+            to => to.map(named),
+        };
         let mut props = props_of(&node);
+        let symbol_style = symbol_style.at(&node, tag, &props);
         // A decoration's and an atom kind's paint rows as CSS text by name (LLP 1114.007, 1045.000 D3).
         for name in ["data-decoration-styles", "data-atom-styles"] {
             if let Some(raw) = props.get(name) {
@@ -659,7 +852,7 @@ impl<S: Source> Walk<'_, '_, S> {
             }
         }
         super::element::router_press(&mut props, self.presses.get(&id).copied());
-        svg_props_of(&resolve, &node, &mut props);
+        svg_props_of(&resolve, &node, &mut props, (!own(id)).then(|| named(id)));
         // A page scroller in a route `navigation.project` hides is off the
         // page (`markDocument`): an inner scroller, not the document's.
         let route_hidden = self.routes.get(&id).is_some_and(|r| r.hidden);
@@ -702,7 +895,13 @@ impl<S: Source> Walk<'_, '_, S> {
             });
         let css = blocks(
             contents(
-                host_css_of(&node, above.as_ref(), text, tag),
+                host_css_with_assets(
+                    &node,
+                    above.as_ref(),
+                    text,
+                    tag,
+                    self.tables.map(|t| &t.media_assets),
+                ),
                 folded,
                 self.touch > 0,
             ),
@@ -713,13 +912,16 @@ impl<S: Source> Walk<'_, '_, S> {
         let kept = self.computed.is_some().then(|| style.clone());
         // `glue.js` create: a canvas is a `div` holding the surface element.
         let element = if tag == "canvas" { "div" } else { tag };
-        self.route_children(&node, &children);
         bars::mark_sites(self.src, &node, &children, &mut self.sites);
         let chosen = (element == "select").then(|| props.get("value").cloned());
         // A waiting keyed row is opaque to adoption. Its complete paint
         // summary lets the JS target decide siblings without visiting it.
         // Its parent and siblings can change before it adopts: keep inputs,
         // not their current effects on z applicability or text-flow policy.
+        let holds_layout = children.iter().any(|c| {
+            src.facts(*c)
+                .is_some_and(|c| c.style.mask.has(exact_kernel::StyleId::LayoutTransition))
+        });
         let waiting = paint_order::own_from(Facts {
             style: node.style,
             props: node.props,
@@ -727,10 +929,7 @@ impl<S: Source> Walk<'_, '_, S> {
             root: node.is_root,
             parent_display: None,
             beside_exclusion: false,
-            holds_layout_transition: children.iter().any(|c| {
-                src.facts(*c)
-                    .is_some_and(|c| c.style.mask.has(exact_kernel::StyleId::LayoutTransition))
-            }),
+            holds_layout_transition: holds_layout,
         });
         // Bits mirror paint.js's template facts, plus descendant potentials.
         let flags = u16::from(waiting.positioned)
@@ -742,39 +941,43 @@ impl<S: Source> Walk<'_, '_, S> {
             | (u16::from(node.style.isolation == exact_kernel::Isolation::Isolate) << 6)
             | (u16::from(node.is_root) << 7)
             | (u16::from(node.style.mask.has(exact_kernel::StyleId::LayoutTransition)) << 8)
-            | (u16::from(node.style.position_type == exact_kernel::PositionType::Absolute) << 9)
+            | (u16::from(node.style.position_type.is_out_of_flow()) << 9)
             | (u16::from(node.style.wrap_flow == exact_kernel::WrapFlow::Both) << 10)
             | (u16::from(node.node_type == exact_kernel::NodeType::Text) << 11)
             | (u16::from(matches!(
                 node.style.display,
                 exact_kernel::Display::Flex | exact_kernel::Display::Grid
             )) << 12);
-        let z = node.style.mask.has(exact_kernel::StyleId::ZIndex).then(|| {
-            node.style
-                .z_index
-                .clamp(-paint_order::Z_MAX, paint_order::Z_MAX)
-        });
-        let z = z.map_or_else(|| "null".into(), |z| z.to_string());
+        let z = assets::nodes::z_index(node.style).map_or_else(|| "null".into(), |z| z.to_string());
         let mut attrs: Vec<(String, Option<String>)> = Vec::new();
+        if element == "img" {
+            let decoding =
+                super::element::image_decoding(props.get("decoding").map(String::as_str));
+            attrs.push(("decoding".into(), Some(decoding.into())));
+            if decoding != "sync" && (self.lazy)(id) {
+                attrs.push(("loading".into(), Some("lazy".into())));
+            }
+        }
         let mut content: Option<String> = None;
         let mut markup: Option<String> = None;
         for (name, value) in &props {
             match name.as_str() {
+                "decoding" if element == "img" => {}
+                "aria-keyshortcuts" if exact_plan::shortcut::portable(value) => {}
+                "data-listitemkey" => attrs.push(self.keys.attr(id, &self.anchors, node, value)?),
+                // As the JavaScript runtime keeps it (focus.js `autofocusProp`): the browser
+                // focuses the served field at load, and a false one is kept for the agent's tree.
+                "autofocus" if self.tables.is_some() => attrs.push(if value == "true" {
+                    (name.clone(), None)
+                } else {
+                    ("data-autofocus".into(), Some("false".into()))
+                }),
                 // Browser-owned state the glue keeps in JavaScript.
                 "scrollFollowEnd" | "scrollTop" | "scrollLeft" | "autofocus" => {}
-                // A sized, transparent source supplies the natural box before
-                // JavaScript, as the live renderer sizes it (`symbol-scale`
-                // ems for a symbol drawn for an SF Symbol, neutral.css). The
-                // live renderer adds the portable role's mask.
-                "src" if element == "img" && value.starts_with("symbol:") => {
-                    let drawn = props.get("data-symbol-path").is_some_and(|d| !d.is_empty())
-                        && !value.starts_with("symbol:icon||");
-                    let size = f64::from(font) * if drawn { symbol_scale() } else { 1.0 };
-                    attrs.push((
-                        name.clone(),
-                        Some(format!("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='{size}' height='{size}'/%3E")),
-                    ));
-                }
+                "src" if element == "img" && value.starts_with("symbol:") => attrs.push((
+                    name.clone(),
+                    Some(document_symbol(value, &props, symbol_style, &mut style)),
+                )),
                 // `el.textContent = value` while it has no element children:
                 // a canvas already holds its surface.
                 "text" => {
@@ -790,10 +993,9 @@ impl<S: Source> Walk<'_, '_, S> {
                 // `writeValue`: an input's value and a button's (a reflected
                 // attribute) are the element's; a textarea's is its text.
                 "value" => match element {
-                    "input" | "button" | "option" => {
-                        if element == "option" && self.select.as_ref() == Some(value) {
-                            attrs.push(("selected".into(), None));
-                        }
+                    // `progress` is HTML's `<progress value max>` (LLP 1116 D8): without
+                    // its value a determinate bar is written indeterminate.
+                    "input" | "button" | "option" | "progress" => {
                         attrs.push((name.clone(), Some(value.clone())));
                     }
                     "textarea" => content = Some(value.clone()),
@@ -820,6 +1022,7 @@ impl<S: Source> Walk<'_, '_, S> {
                 // `navigates` + `navigableURL`, `frameURL`: a refused link
                 // loses its href; a refused frame shows about:blank.
                 "href" if !navigable(value) => {}
+                "href" if element == "a" => anchor_href(&mut attrs, value, &self.location),
                 "src" if element == "iframe" && frame_app_source(value) => {
                     attrs.push(("data-app-src".into(), Some(value.clone())));
                 }
@@ -829,12 +1032,39 @@ impl<S: Source> Walk<'_, '_, S> {
                 {
                     attrs.push((name.clone(), Some("about:blank".into())));
                 }
-                _ => attrs.push((name.clone(), Some(value.clone()))),
+                _ => {
+                    let value = self
+                        .tables
+                        .map(|t| rewrite_media_asset(&t.media_assets, element, name, value))
+                        .map(Cow::into_owned)
+                        .unwrap_or_else(|| value.clone());
+                    attrs.push((name.clone(), Some(value)));
+                }
+            }
+        }
+        if element == "option" {
+            if let Some(selected) = &self.select {
+                let value = props
+                    .get("value")
+                    .cloned()
+                    .unwrap_or_else(|| option_label(src, id));
+                if &value == selected {
+                    attrs.push(("selected".into(), None));
+                    self.select = None;
+                }
             }
         }
         if let (Some(computed), Some(css)) = (self.computed.as_mut(), kept) {
             computed.push((id, tag.into(), props, css));
         }
+        let row = if node.props.str(PropId::ListItemKey).is_some() {
+            above.as_ref().and_then(|owner| {
+                virtual_row(src, &node, owner, in_menu, self.buttons > 0, &mut attrs)
+            })
+        } else {
+            row
+        };
+        let row = row.and_then(|projection| projection.apply(id, &mut attrs));
         // `navigation.project`: routes other than the selected one (and the
         // one under a selected modal) are hidden; every route but the
         // selected one is inert.
@@ -858,36 +1088,36 @@ impl<S: Source> Walk<'_, '_, S> {
         if self.sites.contains(&id) {
             attrs.push(("data-exact-site".into(), None));
         }
-        if element == "img" && (self.lazy)(id) {
-            attrs.push(("loading".into(), Some("lazy".into())));
+        if self.unbuilt.contains(&id) {
+            attrs.push(("data-exact-unbuilt".into(), None));
+        }
+        if let Some(media_id) = self
+            .tables
+            .and_then(|t| (self.site_of)(id).and_then(|site| t.media.get(&site.0).copied()))
+        {
+            attrs.push(("data-exact-media".into(), Some(media_id.to_string())));
+        }
+        if let (Some(tables), Some(site)) = (self.tables, (self.site_of)(id)) {
+            tables.write(site.0, &node, &mut attrs, &mut style);
         }
         // `attach`: the view id, and a tab stop for an element that hears
-        // focus, blur or keys and is not one already.
-        attrs.push(("data-view".into(), Some(id.to_string())));
+        // focus, blur or keys and is not one already. The node table holds
+        // a template's `data-view` and `data-exact-on`, which these replace:
+        // a repeated attribute is a parse error.
+        let mut own = |name: &str, value: String| {
+            attrs.retain(|(n, _)| n != name);
+            attrs.push((name.into(), Some(value)));
+        };
+        own("data-view", id.to_string());
         if let Some(kinds) = self.handlers.get(&id).filter(|kinds| !kinds.is_empty()) {
-            attrs.push((
-                "data-exact-on".into(),
-                Some({
-                    let mut names = String::new();
-                    for (i, kind) in kinds.iter().enumerate() {
-                        if i > 0 {
-                            names.push(' ');
-                        }
-                        names.push_str(kind.name());
-                    }
-                    names
-                }),
-            ));
+            self.controls.push(id);
+            let names: Vec<&str> = kinds.iter().map(|kind| kind.name()).collect();
+            own("data-exact-on", names.join(" "));
         }
-        let hears = self.handlers.get(&id).is_some_and(|kinds| {
-            kinds
-                .iter()
-                .any(|k| matches!(k, EventKind::Focus | EventKind::Blur | EventKind::Key))
-        });
+        let hears = self.handlers.get(&id).map_or(&[][..], Vec::as_slice);
         // An authored `tabindex` is explicit and wins, a negative one
-        // included (LLP 1088 D7.3), as `glue.js`'s `hasAttribute` check does.
-        if hears
-            && !matches!(element, "input" | "button")
+        // included (LLP 1088 D7.3), as the runtimes' `hasAttribute` checks do.
+        if super::element::tab_stop(element, self.first_root == Some(id), hears)
             && !attrs.iter().any(|(n, _)| n == "tabindex")
         {
             attrs.push(("tabindex".into(), Some("0".into())));
@@ -900,10 +1130,44 @@ impl<S: Source> Walk<'_, '_, S> {
         let said = attrs
             .iter()
             .filter(|(n, _)| n == "data-exact-f" || n.starts_with("data-exact-f-"))
-            .filter_map(|(_, v)| v.as_deref()?.parse::<u16>().ok())
+            .filter_map(|(_, v)| v.as_deref()?.parse::<u32>().ok())
             .fold(0, |bits, f| bits | f);
+        // With the build's facts (the node table) the summary is paint.js's own: those facts
+        // and the potentials. The kernel's bits name no control and count a z-index as stacking.
+        let flags = match self.tables.is_some() && attrs.iter().any(|(n, _)| n == "data-exact-f") {
+            true => {
+                // A bound row's fact is in no attribute (tree.js `Pf`), and a row that waits to adopt is
+                // decided by this summary alone. So it says what the kernel, which holds the bound rows,
+                // decided of the node and the template's facts do not: that it is positioned, out of flow or
+                // an exclusion, that it stacks (by a row other than a z-index that applies, which paint.js `own`
+                // decides from the summary's z-index), or that it stacks by the host's policy (`given`: the
+                // policy `own` reads from the facts).
+                let given = said & 4 != 0
+                    || said & 24576 == 24576 && (said & 32768 != 0 || said & 196608 == 196608);
+                let bound = u32::from(waiting.positioned)
+                    | u32::from(waiting.stacks && !waiting.policy && waiting.z.is_none()) << 1
+                    | u32::from(waiting.policy && !given) << 2
+                    | u32::from(node.style.position_type.is_out_of_flow()) << 9
+                    | u32::from(node.style.wrap_flow == exact_kernel::WrapFlow::Both) << 10;
+                said | bound
+                    | u32::from(paint.potentials.z) << 4
+                    | u32::from(paint.potentials.level0) << 5
+                    | u32::from(holds_layout) << 2
+            }
+            false => u32::from(flags),
+        };
         if flags != said || z != "null" {
+            // As paint.js writes it: `JSON.stringify` of the bits and the `data-exact-zi` text.
+            let z = if z == "null" { z } else { format!("\"{z}\"") };
             attrs.push(("data-exact-paint".into(), Some(format!("[{flags},{z}]"))));
+        }
+        // paint.js `paintFlush` marks a node that stacks by the host's policy alone; the node table may hold the
+        // mark too.
+        if self.tables.is_some()
+            && paint.own.policy
+            && !attrs.iter().any(|(name, _)| name == "data-exact-policy")
+        {
+            attrs.push(("data-exact-policy".into(), None));
         }
         self.open(id, element, &attrs)?;
         if matches!(element, "img" | "input" | "hr") {
@@ -911,19 +1175,15 @@ impl<S: Source> Walk<'_, '_, S> {
             return Ok(());
         }
         if tag == "canvas" {
-            if self.style.is_some() {
-                self.open(
-                    id,
-                    "canvas",
-                    &[
-                        ("data-surface".into(), Some(String::new())),
-                        ("style".into(), Some(SURFACE_STYLE.into())),
-                    ],
-                )?;
-                self.out.push_str("</canvas>");
-            } else {
-                self.out.push_str(SURFACE);
-            }
+            self.open(
+                id,
+                "canvas",
+                &[
+                    ("data-surface".into(), None),
+                    ("style".into(), Some(SURFACE_STYLE.into())),
+                ],
+            )?;
+            self.out.push_str("</canvas>");
         }
         if let (Some(json), true) = (&markup, children.is_empty()) {
             // `renderMarkup`; a node's children replace its pieces.
@@ -945,34 +1205,25 @@ impl<S: Source> Walk<'_, '_, S> {
         let only = children.len() == 1;
         let list = node.node_type == exact_kernel::NodeType::List
             && node.props.bool(PropId::Virtualized) != Some(true);
+        let child_menu = menu_for_children(&node, tag, in_menu);
         for child in children.iter().copied() {
+            self.anchor(|anchors| anchors.before(child));
             let item = if list {
                 src.facts(child)
                     .filter(|c| !c.node_type.is_metadata())
                     .map(|c| {
-                        let role = if node
-                            .props
-                            .str(PropId::AccessibilityRole)
-                            .is_some_and(|r| !role_is(r, "list") && !role_is(r, "directory"))
-                            || c.props
-                                .str(PropId::AccessibilityRole)
-                                .is_some_and(|r| role_is(r, "listitem"))
-                        {
-                            "presentation"
-                        } else {
-                            "listitem"
-                        };
+                        let role = list_item_role(&node, Some(&c));
                         // Top layers do not count as modal-card body rows (navigation.js).
                         let layer = tag_of(&c, self.buttons > 0) == "dialog"
                             || c.props.str(PropId::Popover).is_some();
-                        (role, if layer { "layer" } else { "" })
+                        (role, if layer { "=\"layer\"" } else { "" })
                     })
             } else {
                 None
             };
             if let Some((role, marker)) = item {
                 self.out.push_str(&format!(
-                    "<div role=\"{role}\" data-exact-list-item=\"{marker}\" style=\"display:contents\">"
+                    "<div role=\"{role}\" data-exact-list-item{marker} style=\"display:contents\">"
                 ));
             }
             let handled = self.handlers.get(&child).is_some_and(|k| !k.is_empty());
@@ -980,11 +1231,12 @@ impl<S: Source> Walk<'_, '_, S> {
                 && src
                     .facts(child)
                     .is_some_and(|c| folds(&c, &node, above.as_ref(), true, handled));
-            self.element(child, Some(id), font, fold)?;
+            self.element(child, Some(id), symbol_style, fold, row, child_menu)?;
             if item.is_some() {
                 self.out.push_str("</div>");
             }
         }
+        self.anchor(|anchors| anchors.after(id));
         if let Some(outer) = outer {
             self.select = outer;
         }
@@ -997,6 +1249,12 @@ impl<S: Source> Walk<'_, '_, S> {
         self.out.push('>');
         self.stream();
         Ok(())
+    }
+
+    /// The comments at one place among a parent's children ([`Writing::anchors`]): region anchors, or a head's.
+    fn anchor(&mut self, count: impl Fn(&exact_runner::Anchors) -> u32) {
+        let count = self.tables.and(self.anchors.as_ref()).map_or(0, count);
+        (0..count).for_each(|_| self.out.push_str("<!---->"));
     }
 
     /// Hand the sink what has been written since, once it is a chunk.
@@ -1017,12 +1275,20 @@ impl<S: Source> Walk<'_, '_, S> {
     ) -> Result<(), DocumentError> {
         self.out.push('<');
         self.out.push_str(element);
+        if element == "img" && self.hero == Some(id) {
+            if self.prioritize_image {
+                self.out.push_str(HeroImage::PRIORITY);
+            } else {
+                self.image_priority_at = Some(self.out.len());
+            }
+        }
         let runtime = self.style;
-        let has_class = runtime.is_some() && attrs.iter().any(|(n, _)| n == "class");
+        let class = attrs.iter().find(|(n, _)| n == "class");
+        let class = class.and_then(|(_, value)| value.as_deref());
         for (name, value) in attrs {
             // The runtime's form (`page::for_runtime`): a link keeps an
-            // empty `data-view`, no other element one; a style goes as the
-            // shell's classes carry it.
+            // empty `data-view`, no other element one; a style goes without
+            // what the element's class carries.
             if let Some(rewrite) = runtime {
                 match (name.as_str(), value) {
                     ("data-view", _) if element == "a" => {
@@ -1030,103 +1296,19 @@ impl<S: Source> Walk<'_, '_, S> {
                         continue;
                     }
                     ("data-view", _) => continue,
-                    ("style", Some(css)) if !has_class && rewrite(css, &mut self.out) => continue,
+                    ("style", Some(css)) if rewrite(class, css, &mut self.out) => continue,
                     _ => {}
                 }
             }
-            self.out.push(' ');
-            self.out.push_str(name);
-            if let Some(value) = value {
-                self.out.push_str("=\"");
-                escape(&mut self.out, value, true).map_err(|reason| DocumentError {
+            attribute(&mut self.out, name, value.as_deref().unwrap_or_default()).map_err(
+                |reason| DocumentError {
                     view: id,
                     reason: format!("attribute `{name}`: {reason}"),
-                })?;
-                self.out.push('"');
-            }
+                },
+            )?;
         }
         self.out.push('>');
         Ok(())
-    }
-
-    /// Each path from the roots to an element that is a page scroller on the
-    /// page, not in a hidden route, as the walk will find them: found
-    /// before any opening tag streams, marking the routes as it goes.
-    fn page_scrollers(
-        &mut self,
-        id: ViewId,
-        hidden: bool,
-        path: &mut Vec<ViewId>,
-        live: &mut Vec<Vec<ViewId>>,
-    ) {
-        let src = self.src;
-        let Some(node) = src.facts(id) else { return };
-        if node.node_type.is_metadata() {
-            return;
-        }
-        let hidden = hidden || self.routes.get(&id).is_some_and(|r| r.hidden);
-        if !hidden
-            && !matches!(
-                node.node_type,
-                exact_kernel::NodeType::SvgFe | exact_kernel::NodeType::SvgFilter
-            )
-            && node.props.bool(PropId::ScrollDocument) == Some(true)
-        {
-            live.push(path.clone());
-        }
-        let children = src.children(id);
-        self.route_children(&node, &children);
-        path.push(id);
-        for child in children.iter().copied() {
-            self.page_scrollers(child, hidden, path, live);
-        }
-        path.pop();
-    }
-
-    /// Mark the routes under a navigation root as `navigation.project` does;
-    /// with tabs, as the `tabs` capability does ([`tab_routes`]).
-    fn route_children(&mut self, node: &NodeFacts<'_>, children: &[ViewId]) {
-        if node.props.str(PropId::NavigationBack).is_none() {
-            return;
-        }
-        let src = self.src;
-        let key = node.props.str(PropId::NavigationKey);
-        if let Some(tabs) = crate::link::linked().tabs {
-            for (id, hidden, inert) in tabs(src, children, key) {
-                self.routes.insert(id, Route { hidden, inert });
-                if let Some(header) = bar_header(src, &self.handlers, id) {
-                    self.bars.insert(header);
-                }
-            }
-            return;
-        }
-        let routes: Vec<NodeFacts<'_>> = children
-            .iter()
-            .filter_map(|c| src.facts(*c))
-            .filter(|c| c.props.str(PropId::NavigationKey).is_some())
-            .collect();
-        // A key that names no route leaves the stack as it is.
-        let Some(selected) = routes
-            .iter()
-            .position(|r| r.props.str(PropId::NavigationKey) == key)
-        else {
-            return;
-        };
-        let modal = routes[selected].props.str(PropId::NavigationPresentation) == Some("modal");
-        for (index, route) in routes.iter().enumerate() {
-            if let Some(header) = bar_header(src, &self.handlers, route.id) {
-                self.bars.insert(header);
-            }
-            let active = index == selected;
-            let shown = active || (modal && index + 1 == selected);
-            self.routes.insert(
-                route.id,
-                Route {
-                    hidden: !shown,
-                    inert: !active,
-                },
-            );
-        }
     }
 
     /// `renderMarkup`: each piece a `span`, or an `a` when it is a link to
@@ -1176,7 +1358,12 @@ impl<S: Source> Walk<'_, '_, S> {
                 attrs.push(("style".to_owned(), Some(style)));
             }
             if link {
-                attrs.push(("href".to_owned(), Some(piece.href.clone())));
+                anchor_href(&mut attrs, &piece.href, &self.location);
+                // It leaves the app, as natively: renderMarkup's rule (navigation.js).
+                if super::element::leaves_app(&piece.href) {
+                    attrs.push(("target".to_owned(), Some("_blank".to_owned())));
+                    attrs.push(("rel".to_owned(), Some("external noopener".to_owned())));
+                }
             }
             let lines: Vec<&str> = if hang {
                 vec![piece.text.as_str()]
@@ -1246,20 +1433,36 @@ impl<S: Source> Walk<'_, '_, S> {
     }
 }
 
-/// The surface element `glue.js` puts first in a canvas's `div`.
-const SURFACE: &str = "<canvas data-surface=\"\" style=\"position:absolute;inset:0;width:100%;height:100%;display:block;z-index:-1\"></canvas>";
-/// [`SURFACE`]'s style.
+/// The style of the surface element `glue.js` puts first in a canvas's `div`.
 const SURFACE_STYLE: &str =
     "position:absolute;inset:0;width:100%;height:100%;display:block;z-index:-1";
 
-/// The neutral look's `symbol-scale`: the browser always shows that look.
-fn symbol_scale() -> f64 {
-    use exact_kernel::generated::{metric, METRICS};
-    use exact_kernel::style::metrics::{value, Column};
-    match value(&METRICS[metric::SYMBOL_SCALE], Column::Neutral) {
-        exact_kernel::MetricValue::Number(n) => n,
-        _ => 1.0,
+/// An option without `value` uses its text (LLP 1069.001 D2).
+fn option_label(src: &impl Source, id: ViewId) -> String {
+    let mut text = String::new();
+    let mut pending = vec![id];
+    while let Some(id) = pending.pop() {
+        if let Some(node) = src.facts(id) {
+            text.push_str(node.props.str(PropId::Text).unwrap_or(""));
+            pending.extend(src.children(id).iter().rev());
+        }
     }
+    exact_kernel::control::option_label(&text)
+}
+
+/// Append ` name`, or ` name="value"` escaped. An empty value is written
+/// bare: the HTML parser reads `name` as `name=""`, and the JS render's DOM
+/// (`dom.js` `attr`), which keeps no difference between a boolean attribute
+/// and an empty one, writes it so.
+fn attribute(out: &mut String, name: &str, value: &str) -> Result<(), &'static str> {
+    out.push(' ');
+    out.push_str(name);
+    if !value.is_empty() {
+        out.push_str("=\"");
+        escape(out, value, true)?;
+        out.push('"');
+    }
+    Ok(())
 }
 
 /// Append `text` escaped for HTML text (`attribute` false) or a
@@ -1277,7 +1480,7 @@ fn escape(out: &mut String, text: &str, attribute: bool) -> Result<(), &'static 
             b'>' => "&gt;",
             b'"' if attribute => "&quot;",
             b'\r' => "&#13;",
-            0 => return Err("a NUL character, which the HTML parser drops"),
+            0 => return Err("a NUL character, which the HTML parser does not keep"),
             _ => continue,
         };
         out.push_str(&text[run..at]);
@@ -1288,158 +1491,6 @@ fn escape(out: &mut String, text: &str, attribute: bool) -> Result<(), &'static 
     Ok(())
 }
 
-// Resolve the first concrete ARIA role before supplying item semantics; navigation.js has the same vocabulary.
-// https://www.w3.org/TR/wai-aria-1.3/#host_general_role
-// https://www.w3.org/TR/dpub-aria-1.1/ and https://www.w3.org/TR/graphics-aria-1.0/
-fn role_is(value: &str, wanted: &str) -> bool {
-    let mut words = value
-        .split(['\t', '\n', '\x0c', '\r', ' '])
-        .filter(|r| !r.is_empty());
-    let Some(first) = words.next() else {
-        return false;
-    };
-    if first.eq_ignore_ascii_case(wanted) {
-        return true;
-    }
-    let Some(next) = words.next() else {
-        return false;
-    };
-    const ROLES: &str = "alert alertdialog application article banner blockquote button caption cell checkbox code columnheader combobox comment complementary contentinfo definition deletion dialog directory doc-abstract doc-acknowledgments doc-afterword doc-appendix doc-backlink doc-biblioentry doc-bibliography doc-biblioref doc-chapter doc-colophon doc-conclusion doc-cover doc-credit doc-credits doc-dedication doc-endnote doc-endnotes doc-epigraph doc-epilogue doc-errata doc-example doc-footnote doc-foreword doc-glossary doc-glossref doc-index doc-introduction doc-noteref doc-notice doc-pagebreak doc-pagefooter doc-pageheader doc-pagelist doc-part doc-preface doc-prologue doc-pullquote doc-qna doc-subtitle doc-tip doc-toc document emphasis feed figure form generic graphics-document graphics-object graphics-symbol grid gridcell group heading image img insertion link list listbox listitem log main mark marquee math menu menubar menuitem menuitemcheckbox menuitemradio meter navigation none note option paragraph presentation progressbar radio radiogroup region row rowgroup rowheader scrollbar search searchbox sectionfooter sectionheader separator slider spinbutton status strong subscript suggestion superscript switch tab table tablist tabpanel term textbox time timer toolbar tooltip tree treegrid treeitem";
-    let known = |word: &str| ROLES.split(' ').any(|r| r.eq_ignore_ascii_case(word));
-    !known(first)
-        && std::iter::once(next)
-            .chain(words)
-            .find(|r| known(r))
-            .is_some_and(|r| r.eq_ignore_ascii_case(wanted))
-}
-
 #[cfg(test)]
-mod tests {
-    use super::{escape, frame_app_source, markup_pieces, navigable};
-
-    #[test]
-    fn a_frame_source_is_the_glues_when_it_is_an_app_file_or_a_page_naming_one() {
-        for glue in [
-            "app:/data/doc.pdf",
-            "assets/viewer.html?file=app:/cache/a.pdf",
-            "./deck/index.html?n=1&file=app%3A%2Ftmp%2Fa.png#top",
-            "/assets/viewer.html?file=APP:/tmp/a",
-            "other/page.html?file=app:/cache/a",
-        ] {
-            assert!(frame_app_source(glue), "{glue:?}");
-        }
-        for browser in [
-            "assets/viewer.html",
-            "assets/viewer.html?file=https://e.dev/a.pdf",
-            "assets/viewer.html#file=app:/cache/a",
-            "assets/viewer.html?q=x#?file=app:/cache/a",
-            "https://e.dev/viewer.html?file=app:/cache/a",
-            "//e.dev/viewer.html?file=app:/cache/a",
-            "data:text/html,?file=app:/cache/a",
-            // A scheme the URL parser finds after its cleanup.
-            " javascript:alert(1)//?x=app:",
-            "java\tscript:alert(1)//?x=app:",
-            "\u{1}javascript:alert(1)//?x=app:",
-        ] {
-            assert!(!frame_app_source(browser), "{browser:?}");
-        }
-    }
-
-    #[test]
-    fn schemes_are_read_as_the_url_parser_reads_them() {
-        for allowed in [
-            "https://e.dev/a",
-            "HTTP://e.dev",
-            "mailto:a@e.dev",
-            "tel:+15555550100",
-            " https://e.dev ",
-            "/post/5",
-            "post/5?q=1#x",
-            "#top",
-            "",
-            "//e.dev/a",
-            "?q=javascript:x",
-        ] {
-            assert!(navigable(allowed), "{allowed:?}");
-        }
-        for refused in [
-            "javascript:alert(1)",
-            "JaVaScRiPt:alert(1)",
-            "java\tscript:alert(1)",
-            "java\nscript:alert(1)",
-            "\u{1}javascript:alert(1)",
-            " javascript:alert(1)",
-            "data:text/html,<b>x</b>",
-            "vbscript:x",
-            "file:///etc/passwd",
-            "c:/x",
-            "a+b.c-d:x",
-            // Hosts the parser cannot read: the browser refuses the link.
-            "http:",
-            "http://",
-            "//exa mple.com/",
-            "//[::1",
-            "https://a b/",
-            "https://e.dev:99999/",
-            "https://e.dev:8o/",
-            "http://1.2.3.999/",
-            "http://e%20v.dev/",
-        ] {
-            assert!(!navigable(refused), "{refused:?}");
-        }
-        // Read as the browser reads them (each checked against Bun's URL).
-        for allowed in [
-            "\u{a0}javascript:x",
-            "\\\\e.dev\\x",
-            "1http:x",
-            "-x:y",
-            "javascript\u{a0}:x",
-            "https:post/5",
-            "http:e.dev",
-            "http://[::1]:8080/",
-            "http://user@e.dev:80/a",
-            "http://0x7f.1/",
-            "http://e.dev./",
-            "https://bücher.example/",
-        ] {
-            assert!(navigable(allowed), "{allowed:?}");
-        }
-        assert!(!navigable("javas\rcript:x"));
-    }
-
-    #[test]
-    fn escaping_keeps_what_the_parser_would_fold_or_drop() {
-        let mut out = String::new();
-        escape(&mut out, "a<b>&\"c\"\r\n", true).unwrap();
-        assert_eq!(out, "a&lt;b&gt;&amp;&quot;c&quot;&#13;\n");
-        let mut out = String::new();
-        escape(&mut out, "\"q\"", false).unwrap();
-        assert_eq!(out, "\"q\"");
-        assert!(escape(&mut String::new(), "a\0b", false).is_err());
-    }
-
-    #[test]
-    fn markup_pieces_read_back_what_the_host_wrote() {
-        // What `exact_web_capabilities::markdown::pieces` writes for
-        // "# T \"q\"\n\n**b** [l](https://e.dev/a?b=1) `c`", as its test pins.
-        let json = r#"[["T \"q\"",1.6,700,0,""],["\n",1,0,0,""],["\n",0.5,0,0,""],["b",1,700,0,""],[" ",1,0,0,""],["l",1,0,8,"https://e.dev/a?b=1"],[" ",1,0,0,""],["c",0.92,0,2,""]]"#;
-        let pieces = markup_pieces(json).unwrap();
-        assert_eq!(pieces[0].text, "T \"q\"");
-        assert_eq!(pieces[0].scale, "1.6");
-        assert_eq!(pieces[0].weight, "700");
-        assert_eq!(pieces[5].flags, 8);
-        assert_eq!(pieces[5].href, "https://e.dev/a?b=1");
-        assert_eq!(pieces.last().unwrap().scale, "0.92");
-        assert!(markup_pieces("[]").unwrap().is_empty());
-        assert_eq!(
-            markup_pieces(r#"[["a\\b\tc\u0001",1,0,0,""]]"#).unwrap()[0].text,
-            "a\\b\tc\u{1}"
-        );
-        // An atom's piece, as that test pins it, its face's paint, direction and name last.
-        let atom = r##"[["Quote",1,0,72,"",0,["citation","button","i.svg","T","t3-citation:1","[q](t3-citation:1)",2,20,"light-dark(#d52c36, #ff6762)","","ltr","Quoted passage"]]]"##;
-        assert_eq!(
-            markup_pieces(atom).unwrap()[0].atom.as_deref(),
-            Some("citation")
-        );
-    }
-}
+#[path = "document_tests.rs"]
+mod tests;

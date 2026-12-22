@@ -2,10 +2,10 @@
 import UIKit
 import XCTest
 @testable import ExactKit
-@testable import ExactDrag
+@testable import ExactCollections
 
 final class ReorderGroupIOSTests: XCTestCase {
-    override class func setUp() { super.setUp(); ExactDrag.install() }
+    override class func setUp() { super.setUp(); ExactCollections.install() } // LLP 1047.001 D10
     private var window: UIWindow?
     override func tearDown() { window?.isHidden = true; window = nil; super.tearDown() }
 
@@ -28,10 +28,13 @@ final class ReorderGroupIOSTests: XCTestCase {
         node.pressesEnded([press], with: nil)
     }
 
-    private func fixture(_ calls: ReorderGroupRecorder, nested: Bool = false) -> (Presenter, NodeView) {
+    private func fixture(_ calls: ReorderGroupRecorder, nested: Bool = false, gripLabel: String? = "Reorder", gripTestID: String? = "grip") -> (Presenter, NodeView) {
         let p = Presenter()
         p.viewport.frame = CGRect(x: 0, y: 0, width: 400, height: 300)
-        p.reorderGroupCalls = calls
+        p.reorderHost!.groupCalls = calls
+        var gripProps = ["reorderFor": "col-a"]
+        gripProps["testId"] = gripTestID
+        gripProps["accessibilityLabel"] = gripLabel
         let entry = { (list: Int, wrapper: Int, root: Int) -> [String: Any] in
             ["view": list, "revision": 1, "scrollSequence": 0, "count": 1, "totalExtent": 40,
              "rows": [["view": wrapper, "root": root, "epoch": 7]], "correction": NSNull()]
@@ -41,8 +44,8 @@ final class ReorderGroupIOSTests: XCTestCase {
             ["op": "create", "id": 9, "kind": "view", "style": nested ? ["overflow_y": "scroll"] : [:]],
             ["op": "create", "id": 1, "kind": "list", "props": ["id": "col-a", "reorderGroup": "cards"], "style": ["overflow_y": "scroll"]],
             ["op": "create", "id": 2, "kind": "view"],
-            ["op": "create", "id": 3, "kind": "view", "props": ["reorderFor": "col-a"]],
-            ["op": "create", "id": 4, "kind": "text", "props": ["text": "grip"]],
+            ["op": "create", "id": 3, "kind": "view", "props": gripProps],
+            ["op": "create", "id": 4, "kind": "text", "props": ["text": "≡"]],
             ["op": "create", "id": 5, "kind": "list", "props": ["id": "col-b", "reorderGroup": "cards"], "style": ["overflow_y": "scroll"]],
             ["op": "create", "id": 6, "kind": "view"],
             ["op": "create", "id": 7, "kind": "view", "props": ["reorderFor": "col-b"]],
@@ -97,6 +100,16 @@ final class ReorderGroupIOSTests: XCTestCase {
         window?.isHidden = true
     }
 
+    func testTheFingerCanEnterTheDestinationByFivePoints() throws {
+        let calls = ReorderGroupRecorder()
+        let (presenter, grip) = fixture(calls)
+        let hold = try XCTUnwrap(ReorderGroupHold(grip, point: CGPoint(x: 140, y: 20), ghost: true))
+        XCTAssertTrue(hold.move(CGPoint(x: 205, y: 20)))
+        XCTAssertEqual(calls.log.last, "into 5")
+        XCTAssertTrue(presenter.reorderHost?.group === hold)
+        hold.cancel()
+    }
+
     func testAutoscrollPassesAFractionalInnerLimitToItsAncestor() throws {
         for scale in [2, 3] as [CGFloat] {
             let (p, grip) = fixture(ReorderGroupRecorder(), nested: true)
@@ -134,6 +147,86 @@ final class ReorderGroupIOSTests: XCTestCase {
         XCTAssertTrue(grip.isFirstResponder)
     }
 
+    func testAGroupedBoxGripIsOneAccessibilityButton() throws {
+        guard Presenter.axRuntimeLoaded else { throw missing("accessibility", "read the reorder grip's UIKit accessibility tree") }
+        let calls = ReorderGroupRecorder()
+        calls.hold = false
+        let (p, grip) = fixture(calls)
+        let elements = try XCTUnwrap(p.axElements(roots: [p.viewport])["elements"] as? [[String: Any]])
+        let matches = elements.filter { $0["testId"] as? String == "grip" }
+        XCTAssertEqual(matches.count, 1)
+        let element = try XCTUnwrap(matches.first)
+        XCTAssertEqual(element["role"] as? String, "button")
+        XCTAssertEqual(element["name"] as? String, "Reorder")
+        XCTAssertFalse(elements.contains { $0["name"] as? String == "≡" })
+        XCTAssertTrue(grip.isAccessibilityElement)
+        XCTAssertTrue(grip.accessibilityTraits.contains(.button))
+        XCTAssertEqual(grip.accessibilityLabel, "Reorder")
+
+        let moves = ["Move earlier", "Move later", "Move to previous list", "Move to next list"]
+        XCTAssertEqual(element["actions"] as? [String], moves)
+        let actions = try XCTUnwrap(grip.accessibilityCustomActions)
+        XCTAssertEqual(actions.map(\.name), moves)
+        let later = try XCTUnwrap(actions.first { $0.name == "Move later" })
+        XCTAssertEqual(later.actionHandler?(later), true)
+        XCTAssertEqual(calls.log, ["begin 3", "step 2", "drop", "finish"])
+
+        p.views[7]?.handlers = ["press"]
+        p.apply(wireBatch([
+            ["op": "props", "id": 7, "set": ["id": "reset", "accessibilityLabel": "Reset"]],
+            ["op": "props", "id": 4, "set": ["id": "caption", "text": "Reorder cards"]],
+            ["op": "props", "id": 3, "set": ["accessibilityLabelledBy": "caption", "accessibilityActions": "reset"]]
+        ]))
+        XCTAssertEqual(grip.accessibilityLabel, "Reorder cards")
+        XCTAssertEqual(grip.accessibilityCustomActions?.map(\.name), moves + ["Reset"])
+        p.apply(wireBatch([["op": "props", "id": 4, "set": ["text": "Move this card"]]]))
+        XCTAssertEqual(grip.accessibilityLabel, "Move this card")
+
+        p.apply(wireBatch([
+            ["op": "props", "id": 3, "clear": ["accessibilityLabel", "accessibilityLabelledBy"]],
+            ["op": "create", "id": 8, "kind": "image", "props": ["imageSource": "symbol:sf/square.and.arrow.up", "symbolName": "square.and.arrow.up"], "style": ["font_size": 17]],
+            ["op": "children", "id": 3, "ids": [8]]
+        ]))
+        let share = try XCTUnwrap(UIImage(systemName: "square.and.arrow.up")?.accessibilityLabel)
+        XCTAssertEqual(grip.accessibilityLabel, share)
+    }
+
+    func testAGroupedBoxGripFollowsItsHandlersAndListGroup() {
+        let (p, grip) = fixture(ReorderGroupRecorder(), gripLabel: nil)
+        XCTAssertTrue(grip.accessibilityTraits.contains(.button))
+        XCTAssertEqual(grip.accessibilityLabel, "≡")
+        p.apply(wireBatch([["op": "props", "id": 3, "set": ["accessibilityDisabled": "true"]]]))
+        XCTAssertTrue(grip.accessibilityTraits.contains(.notEnabled))
+        grip.handlers = ["press"]
+        XCTAssertFalse(grip.isAccessibilityElement)
+        XCTAssertFalse(grip.accessibilityTraits.contains(.button))
+        grip.handlers = []
+        XCTAssertTrue(grip.isAccessibilityElement)
+        XCTAssertTrue(grip.accessibilityTraits.contains(.button))
+
+        p.apply(wireBatch([["op": "props", "id": 1, "clear": ["reorderGroup"]]]))
+        XCTAssertFalse(grip.isAccessibilityElement)
+        XCTAssertFalse(grip.accessibilityTraits.contains(.button))
+        XCTAssertNil(grip.accessibilityCustomActions)
+        p.apply(wireBatch([["op": "props", "id": 1, "set": ["reorderGroup": "cards"]]]))
+        XCTAssertTrue(grip.isAccessibilityElement)
+        XCTAssertTrue(grip.accessibilityTraits.contains(.button))
+
+        p.apply(wireBatch([["op": "props", "id": 3, "set": ["accessibilityRole": "img", "accessibilityLabel": "Reorder"]]]))
+        XCTAssertTrue(grip.isAccessibilityElement)
+        XCTAssertTrue(grip.accessibilityTraits.contains(.image))
+        XCTAssertFalse(grip.accessibilityTraits.contains(.button))
+    }
+
+    func testAnUnlabelledBoxGripLosesItsNameWhenItBecomesAProgressBar() {
+        let (p, grip) = fixture(ReorderGroupRecorder(), gripLabel: nil, gripTestID: nil)
+        XCTAssertEqual(grip.accessibilityLabel, "≡")
+        p.apply(wireBatch([["op": "props", "id": 3, "set": ["accessibilityRole": "progressbar", "accessibilityValueNow": "50"]]]))
+        XCTAssertTrue(grip.isAccessibilityElement)
+        XCTAssertNotNil(grip.accessibilityValue)
+        XCTAssertNotEqual(grip.accessibilityLabel, "≡")
+    }
+
     func testHardwareKeysLiftMoveAndDropWithoutAGhost() throws {
         let calls = ReorderGroupRecorder(); calls.hold = false
         let (p, grip) = fixture(calls)
@@ -141,15 +234,29 @@ final class ReorderGroupIOSTests: XCTestCase {
         XCTAssertTrue(grip.becomeFirstResponder())
         key(" ", .keyboardSpacebar, at: grip)
         XCTAssertEqual(calls.log, ["begin 3"])
-        XCTAssertNil(p.reorderGroup?.ghost)
+        XCTAssertNil(p.reorderHost!.group?.ghost)
         key(UIKeyCommand.inputUpArrow, .keyboardUpArrow, at: grip)
         key(UIKeyCommand.inputDownArrow, .keyboardDownArrow, at: grip)
         key(UIKeyCommand.inputLeftArrow, .keyboardLeftArrow, at: grip)
         key(UIKeyCommand.inputRightArrow, .keyboardRightArrow, at: grip)
         key("\r", .keyboardReturnOrEnter, at: grip)
         XCTAssertEqual(calls.log, ["begin 3", "step 1", "step 2", "step 3", "step 4", "drop", "finish"])
-        XCTAssertNil(p.reorderGroup)
+        XCTAssertNil(p.reorderHost!.group)
         XCTAssertTrue(p.views[7]?.isFirstResponder == true, "the landed grip keeps the keyboard")
+    }
+
+    func testTheListIdCancelsItsKeyboardReorder() throws {
+        let calls = ReorderGroupRecorder(), (p, grip) = fixture(calls)
+        p.views[1]?.applyProps(set: ["id": "backlog"], clear: [])
+        grip.applyProps(set: ["tabIndex": "0"], clear: [])
+        XCTAssertTrue(grip.becomeFirstResponder())
+        key(" ", .keyboardSpacebar, at: grip)
+        p.reorders.cancel("done")
+        XCTAssertTrue(p.reorders.groupActive)
+        p.reorders.cancel("backlog")
+        XCTAssertNil(p.reorderHost!.group)
+        p.reorders.cancel("backlog")
+        XCTAssertEqual(calls.log, ["begin 3", "cancel", "finish"])
     }
 
     func testEscapeCancelsAndAnAuthoredKeyHandlerKeepsItsKeys() throws {
@@ -159,7 +266,7 @@ final class ReorderGroupIOSTests: XCTestCase {
         key(" ", .keyboardSpacebar, at: grip)
         key(UIKeyCommand.inputEscape, .keyboardEscape, at: grip)
         XCTAssertEqual(calls.log, ["begin 3", "cancel", "finish"])
-        XCTAssertNil(p.reorderGroup)
+        XCTAssertNil(p.reorderHost!.group)
         calls.log = []
         grip.handlers = ["key"]
         var heard: [UInt32] = []

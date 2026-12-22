@@ -11,6 +11,26 @@ fn view_with_test_id(host: &Host<caltrain_data::Caltrain>, test_id: &str) -> u32
 }
 
 #[test]
+fn video_fit_keeps_the_ua_default_separate_from_authored_clears() {
+    for (declaration, expected) in [
+        ("", "contain"),
+        (r#"object-fit="unset""#, "fill"),
+        (r#"object-fit="""#, "fill"),
+        (r#"object-fit="cover""#, "cover"),
+    ] {
+        let source =
+            format!("component App\n  view\n    video width=160 height=80 {declaration}\n");
+        let plan = contract::compile(&source).unwrap();
+        let (host, _) = Host::boot(&plan.encode(), (), Default::default(), "/").unwrap();
+        let html = host.document().unwrap().root;
+        assert!(
+            html.contains(&format!("object-fit:{expected};")),
+            "{declaration}: {html}"
+        );
+    }
+}
+
+#[test]
 fn a_tinted_raster_is_its_alpha_masking_the_tint() {
     let plan = contract::compile(
         r##"component App
@@ -20,10 +40,11 @@ fn a_tinted_raster_is_its_alpha_masking_the_tint() {
   view
     column
       button "Toggle" press=toggle testId="toggle"
-      image "assets/mark.png" testId="mark" width=80 height=40 object-fit=(wide ? "cover" : "contain") -exact-tint-color="light-dark(#000000, #ffffff)"
-      image "assets/mark.png" testId="down" object-fit="scale-down" -exact-tint-color="#ff0000" transition="-exact-tint-color 200ms linear"
+      image "assets/mark.png" testId="mark" width=80 height=40 object-fit=(wide ? "cover" : "contain") object-position=(wide ? "right bottom" : "7px 11px") -exact-tint-color="light-dark(#000000, #ffffff)"
+      image "assets/mark.png" testId="down" object-fit="scale-down" -exact-tint-color="#ff0000" transition="-exact-tint-color 200ms linear" crossorigin="use-credentials"
       image "assets/mark.png" testId="plain" object-fit="cover"
       image "symbol:search" testId="symbol" -exact-tint-color="#ff0000"
+      image `assets/${wide ? "wide" : "mark"}.png` testId="spelled" -exact-tint-color="#ff0000"
 "##,
     )
     .unwrap();
@@ -41,38 +62,69 @@ fn a_tinted_raster_is_its_alpha_masking_the_tint() {
     };
     let mark = create("mark");
     assert!(mark.contains("--exact-tint:light-dark("), "{mark}");
+    // Its style holds its file alone: the page's rule for the mark holds the rest (index.html).
+    assert!(mark.contains("\"data-exact-tinted\":\"\""), "{mark}");
+    // Its own fetch is in the mask's mode, CORS, unless its author chose one.
+    assert!(mark.contains("\"crossorigin\":\"\""), "{mark}");
     assert!(
-        mark.contains("background-color:var(--exact-tint);mask-image:url(\\\"assets/mark.png\\\");mask-size:contain;"),
-        "{mark}"
+        create("down").contains("\"crossorigin\":\"use-credentials\""),
+        "an author's mode stays"
     );
     assert!(
-        mark.contains("mask-origin:content-box;mask-clip:content-box;object-position:-100000px 0;"),
+        mark.contains("mask-image:url(\\\"assets/mark.png\\\");"),
         "{mark}"
     );
+    for shared in [
+        "background-color",
+        "mask-size",
+        "mask-repeat",
+        "mask-position",
+        "mask-origin",
+        "mask-clip",
+    ] {
+        assert!(!mark.contains(&format!("{shared}:")), "{shared}: {mark}");
+    }
+    assert!(mark.contains("--exact-object-position:7px 11px;"), "{mark}");
+    assert!(mark.contains("--exact-tint-size:contain;"), "{mark}");
     assert!(
         mark.contains("\"src\":\"assets/mark.png\""),
         "the page still loads the picture: {mark}"
     );
     let down = create("down");
-    assert!(down.contains("mask-size:var(--exact-tint-fit,contain);"));
+    assert!(down.contains("--exact-tint-size:var(--exact-tint-fit,contain);"));
     assert!(
         down.contains("transition:--exact-tint 0.2s linear 0s;"),
         "{down}"
     );
-    assert!(!create("plain").contains("mask-image"));
-    assert!(
-        !create("symbol").contains("mask-image:url("),
-        "a symbol's mask is the glue's"
-    );
+    // A bound source is a template of the file it names now.
+    let spelled = create("spelled");
+    for part in [
+        "\"data-exact-tinted\":\"\"",
+        "\"crossorigin\":\"\"",
+        "mask-image:url(\\\"assets/mark.png\\\");",
+    ] {
+        assert!(spelled.contains(part), "{part}: {spelled}");
+    }
+    for bare in ["plain", "symbol"] {
+        let bare = create(bare);
+        assert!(!bare.contains("mask-image:url("), "{bare}");
+        assert!(!bare.contains("data-exact-tinted"), "{bare}");
+        assert!(!bare.contains("crossorigin"), "{bare}");
+    }
     let wide = host.dispatch(view_with_test_id(&host, "toggle"), Event::Press);
     assert!(
-        wide.contains("mask-size:cover;"),
+        wide.contains("--exact-tint-size:cover;"),
         "the mask follows object-fit: {wide}"
+    );
+    assert!(
+        wide.contains("--exact-object-position:100% 100%;"),
+        "{wide}"
     );
 }
 
 #[test]
 fn untinted_rasters_with_box_paint_stay_bare_in_batches_and_documents() {
+    exact_web::link(exact_web_capabilities::linked!(shadows));
     let plan = contract::compile(
         r##"component App
   view
@@ -176,87 +228,6 @@ fn the_accent_colour_role_is_the_nearest_accent_color() {
     assert!(plain.contains("color:CanvasText;"), "{plain}");
 }
 
-/// LLP 1121 stage 9 B (D10): a symbol nobody tinted whose `color` its
-/// author wrote, on it or on the nearest ancestor that sets one, is marked
-/// (`data-symbol-color`) for the glue to draw it in that colour, in a live
-/// batch, a server document and a document written with no kernel alike.
-#[test]
-fn a_symbol_under_a_written_colour_is_marked_to_draw_in_it() {
-    let plan = contract::compile(
-        r##"component App
-  state ink = "not a colour"
-  action noop
-  view
-    column
-      column color="#ff0000"
-        image "symbol:star" testId="under"
-        image "symbol:star" testId="tinted" -exact-tint-color="#00ff00"
-        image "assets/mark.png" testId="photo"
-        column color="AccentColor"
-          image "symbol:star" testId="accent"
-      column
-        image "symbol:star" testId="bare"
-        image "symbol:star" testId="own" color="-exact-secondary-label"
-      column color="#ff0000"
-        column color="inherit"
-          image "symbol:star" testId="cleared"
-        column color=ink
-          image "symbol:star" testId="refused"
-        dialog role="alertdialog" aria-label="Alert"
-          image "symbol:star" testId="alerted"
-          button testId="ok" appearance="none" press=noop
-            image "symbol:star" testId="in-button"
-            text "OK"
-"##,
-    )
-    .unwrap();
-    let (mut host, first) = Host::boot(
-        &plan.encode(),
-        caltrain_data::Caltrain,
-        Default::default(),
-        "/",
-    )
-    .unwrap();
-    let doc = host.document().unwrap().root;
-    let tree = host.runner_mut().document_tree().unwrap();
-    let (detached, _) =
-        exact_web::document::project_tree(&tree, host.runner(), Default::default()).unwrap();
-    assert_eq!(detached.root, doc, "the kernel-free document agrees");
-    for (name, marked) in [
-        ("under", true),
-        ("tinted", true),
-        ("photo", false),
-        ("accent", true),
-        ("bare", false),
-        ("own", true),
-        // An authored clear is written, in a kernel-free document too.
-        ("cleared", true),
-        // A bound value its row refuses is unset, its declaration written.
-        ("refused", true),
-        // The neutral alert's starts set its colour and its message's
-        // (`says` stops there), as the document without a kernel does.
-        ("alerted", false),
-        ("in-button", false),
-    ] {
-        let id = view_with_test_id(&host, name);
-        let at = first.find(&format!("\"id\":{id},\"tag\":\"img\"")).unwrap();
-        let create = first[at..].split("\"op\":").next().unwrap();
-        assert_eq!(
-            create.contains("data-symbol-color"),
-            marked,
-            "{name}: {create}"
-        );
-        let at = doc.find(&format!(" data-view=\"{id}\"")).unwrap();
-        let start = doc[..at].rfind('<').unwrap();
-        let end = at + doc[at..].find('>').unwrap();
-        assert_eq!(
-            doc[start..end].contains("data-symbol-color"),
-            marked,
-            "{name}"
-        );
-    }
-}
-
 /// theme2 2026-10-23 (after `lower-symbol-tint`): a symbol's own `-exact-tint-color` is no paint of it on the web
 /// either: lowering answers it with `currentcolor`, which the glue's mask paints in the symbol's `color`, as Apple
 /// draws it. A native button's face keeps its tint (LLP 1115 D4), as a raster does.
@@ -304,4 +275,76 @@ fn a_symbols_own_tint_is_painted_in_its_colour_and_a_native_face_keeps_its_tint(
             "{kept}: {made}"
         );
     }
+}
+
+#[test]
+fn image_positions_use_the_nodes_own_value_and_the_browser_environment() {
+    let positions = [
+        "var(--missing) 75%",
+        "var(--missing, bogus) 75%",
+        "var(--missing, var(--other, bogus)) 75%",
+        "var(--missing, 7px 11px)",
+        "var(--shift, bogus) 75%",
+    ];
+    let svg = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='20'%3E%3Cpath d='M0 0H40V20H0Z' fill='red'/%3E%3C/svg%3E";
+    let mut source = String::from("component App\n");
+    for (i, position) in positions.iter().enumerate() {
+        source.push_str(&format!("  state p{i} = \"{position}\"\n"));
+    }
+    source.push_str("  view\n    column --shift=\"7px\" object-position=\"37px 23px\"\n");
+    for i in 0..positions.len() {
+        source.push_str(&format!(r##"      image "{svg}" width=160 height=80 object-fit="none" object-position=p{i} -exact-tint-color="#ff0000"
+"##));
+    }
+    for attrs in [
+        r##"object-position="env(-exact-layout-margins-inset-left, 90px) top" -exact-tint-color="#ff0000""##,
+        r#"object-position="env(-exact-layout-margins-inset-left, 90px) top""#,
+        "",
+    ] {
+        source.push_str(&format!(
+            r#"      image "{svg}" width=160 height=80 object-fit="none" {attrs}
+"#
+        ));
+    }
+    let plan = contract::compile(&source).unwrap();
+    let (host, _) = Host::boot(&plan.encode(), (), Default::default(), "/").unwrap();
+    let html = host.document().unwrap().root;
+    let script = r#"
+import { strict as assert } from 'node:assert';
+import { suiteBrowser } from './scripts/agent-launch.mjs';
+import { drivable } from './scripts/coverage.mjs';
+import { decodePng } from './scripts/png.mjs';
+if (!(await drivable(['chromium'])).length) process.exit(0);
+const browser = await suiteBrowser('chromium');
+try {
+  const page = await browser.newPage({ deviceScaleFactor: 1 });
+  await page.setContent('<style>body{background:white}img{display:block}</style>' + process.argv[1]);
+  await page.waitForFunction(() => [...document.images].every(image => image.complete));
+  const expected = [[60, 30, 99, 49], [60, 30, 99, 49], [60, 30, 99, 49], [7, 11, 46, 30],
+                    [7, 45, 46, 64], [0, 0, 39, 19], [0, 0, 39, 19], [60, 30, 99, 49]];
+  for (const [i, wanted] of expected.entries()) {
+    const image = decodePng(await page.locator('img').nth(i).screenshot());
+    let bounds = [160, 80, -1, -1];
+    for (let y = 0; y < 80; y++) for (let x = 0; x < 160; x++) {
+      const at = (y * 160 + x) * 4;
+      if (image.data[at] - image.data[at + 1] > 128) {
+        bounds = [Math.min(bounds[0], x), Math.min(bounds[1], y),
+                  Math.max(bounds[2], x), Math.max(bounds[3], y)];
+      }
+    }
+    assert.deepEqual(bounds, wanted, `position ${i}`);
+  }
+} finally { await browser.close(); await browser.browser.close(); }
+"#;
+    let output = std::process::Command::new("bun")
+        .args(["-e", script, &html])
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    eprint!("{}", String::from_utf8_lossy(&output.stderr));
 }

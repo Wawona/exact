@@ -13,8 +13,8 @@ pub(crate) fn cases(
         return Ok(None);
     }
     let text = std::fs::read_to_string(&test_file).map_err(|e| e.to_string())?;
-    let properties = contract::properties(&text).map_err(|e| e.to_string())?;
-    let checked = contract::check_properties_path(file, &properties);
+    let mut properties = contract::properties(&text).map_err(|e| e.to_string())?;
+    let checked = contract::resolve_properties_path(file, &mut properties);
     if let Some(reason) = directive(source, "refused").first() {
         let errors = checked.err().ok_or_else(|| {
             format!(
@@ -74,7 +74,13 @@ pub(crate) fn check(case: &Case, observation: &[String], announce: bool) -> Resu
         return Ok(());
     }
     let text = std::fs::read_to_string(test_file).map_err(|e| e.to_string())?;
-    let properties = contract::properties(&text).map_err(|e| e.to_string())?;
+    let mut properties = contract::properties(&text).map_err(|e| e.to_string())?;
+    contract::resolve_properties_path(path, &mut properties).map_err(|es| {
+        es.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    })?;
     let report = crate::property::evaluate(&properties, observation);
     let expected = directive(&case.source, "false");
     let false_names: std::collections::BTreeSet<_> = report
@@ -98,7 +104,9 @@ pub(crate) fn check(case: &Case, observation: &[String], announce: bool) -> Resu
                 .expect("expected failure was found");
             println!(
                 "PROPERTY {name:?} is false at step {}: {} (expected; {})",
-                f.step, f.observed, case.name
+                crate::event_of(observation, f.step),
+                f.observed,
+                case.name
             );
         }
     }
@@ -107,7 +115,9 @@ pub(crate) fn check(case: &Case, observation: &[String], announce: bool) -> Resu
         if !expected.contains(&p.name) {
             return Err(format!(
                 "PROPERTY {:?} is false at step {}: {}",
-                p.name, f.step, f.observed
+                p.name,
+                crate::event_of(observation, f.step),
+                f.observed
             ));
         }
     }

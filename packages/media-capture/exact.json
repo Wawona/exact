@@ -102,7 +102,7 @@
     },
     "MicrophoneStatus": {
       "available": "bool",
-      "state": "enum<granted|prompt|denied|unknown>",
+      "state": "enum<unknown|granted|prompt|denied>",
       "apple": "option<AppleMicrophoneStatus>",
       "android": "option<AndroidMicrophoneStatus>"
     },
@@ -122,7 +122,7 @@
     },
     "CameraStatus": {
       "available": "bool",
-      "state": "enum<granted|prompt|denied|unknown>",
+      "state": "enum<unknown|granted|prompt|denied>",
       "apple": "option<AppleCameraStatus>",
       "android": "option<AndroidCameraStatus>"
     }
@@ -140,6 +140,12 @@
         "video": "device.camera",
         "videoConstraints": "device.camera"
       },
+      "derives": {
+        "android": {
+          "device.camera": "android.permission.CAMERA",
+          "device.microphone": "android.permission.RECORD_AUDIO"
+        }
+      },
       "options": {
         "audio": "option<bool>",
         "audioConstraints": "option<MediaTrackConstraints>",
@@ -154,6 +160,11 @@
     },
     {
       "send": "applyConstraints",
+      "origin": {
+        "none": [
+          "action"
+        ]
+      },
       "grants": [
         "device.camera"
       ],
@@ -214,7 +225,8 @@
       },
       "substitute": {
         "default": {
-          "available": true
+          "available": true,
+          "state": "prompt"
         }
       }
     },
@@ -228,7 +240,8 @@
       },
       "substitute": {
         "default": {
-          "available": true
+          "available": true,
+          "state": "prompt"
         }
       }
     }

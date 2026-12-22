@@ -1,4 +1,5 @@
 //! @ref LLP 1043.000 §3 D1–D4 — authoring and state-to-layout commits.
+use crate::source::boxed;
 use exact_kernel::{FlowShape, Kernel, Offer, WrapFlow};
 use exact_plan::Value;
 use exact_runner::{DataError, DataSource, Runner};
@@ -17,7 +18,7 @@ fn auto_values_follow_each_rows_codec_and_vocabulary() {
     // @ref LLP 1017.000 P1a — enum keywords use the kernel's vocabulary.
     for (property, reason) in [
         ("display", "one of \"block\", \"flex\", \"grid\", \"none\""),
-        ("font-size", "number"),
+        ("font-size", "nonnegative number"),
         ("opacity", "number"),
     ] {
         let error = contract::compile(&source(&format!("{property}=\"auto\""))).unwrap_err();
@@ -57,15 +58,23 @@ fn supported_css_forms_and_precise_refusals() {
             "{error}"
         );
     }
-    for wrap in ["start", "end", "minimum", "maximum", "clear", "bogus"] {
+    for wrap in ["start", "end", "minimum", "maximum", "clear"] {
         let error = contract::compile(&source(&format!("wrap-flow=\"{wrap}\"")))
             .unwrap_err()
             .to_string();
         assert!(
-            error.contains("CSS Exclusions defines it; exact2 v1 implements `both`"),
+            error.contains("CSS Exclusions defines it, and exact2 v1 builds `both`"),
             "{error}"
         );
+        assert!(error.contains("Write one of auto, both"), "{error}");
     }
+    let error = contract::compile(&source("wrap-flow=\"bogus\""))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("expected one of \"auto\", \"both\""),
+        "{error}"
+    );
     for value in ["url(dancer.png)", "path('M 0 0')", "circle(NaN)"] {
         let error = contract::compile(&source(&format!("shape-outside=\"{value}\"")))
             .unwrap_err()
@@ -105,7 +114,14 @@ fn every_new_row_and_offsets_update_through_one_commit() {
 "#;
     let p = contract::compile(source).unwrap();
     let p = exact_plan::Plan::decode(&p.encode()).unwrap();
-    let mut r = Runner::boot(p, NoData, Kernel::with_monospace(), Default::default(), "/").unwrap();
+    let mut r = Runner::boot(
+        p,
+        boxed(NoData),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
     let root = r.roots()[0];
     let leaf = r.kernel().find_by_test_id("p")[0];
     r.kernel_mut()

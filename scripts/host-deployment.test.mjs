@@ -1,15 +1,52 @@
 import { test, expect } from 'bun:test';
 import { HOST_MACOS, withHostDeployment } from './filesystem.mjs';
-import { cargoEnvironment } from './app.mjs';
+import { buildBake, cargoEnvironment, developmentBuildEnv, resolveApp } from './app.mjs';
 import { bakeTool } from './linked-plan.mjs';
 import { warmGameEnvironment } from '../host/web-js/module.mjs';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import process from 'node:process';
-import { appleCargo } from './cargo-check.mjs';
-import { keptCrates } from '../host/apple/crates.mjs';
+import { appleCargo, stableLlvmToolsFault } from './cargo-check.mjs';
+import { keptCrates } from './kept-crates.mjs';
+
+test('SQLite filesystem probes are disabled only for required-reason Apple destinations', () => {
+  const env = { LIBSQLITE3_FLAGS: '-DSQLITE_MAX_COLUMN=1234' };
+  const flags = '-DSQLITE_ENABLE_LOCKING_STYLE=0 -Dfstatfs=exact_sqlite_fstatfs';
+  for (const target of ['aarch64-apple-ios', 'aarch64-apple-ios-sim', 'x86_64-apple-ios', 'aarch64-apple-tvos', 'aarch64-apple-tvos-sim', 'arm64_32-apple-watchos', 'aarch64-apple-watchos-sim']) {
+    const args = ['build', `--target=${target}`];
+    const once = appleCargo('cargo', args, { env })[2];
+    expect(once.env.LIBSQLITE3_FLAGS).toBe(`${env.LIBSQLITE3_FLAGS} ${flags}`);
+    expect(appleCargo('cargo', args, once)[2].env.LIBSQLITE3_FLAGS).toBe(once.env.LIBSQLITE3_FLAGS);
+    for (const mac of ['aarch64-apple-darwin', 'x86_64-apple-darwin']) {
+      expect(appleCargo('cargo', ['build', '--target', mac], once)[2].env.LIBSQLITE3_FLAGS).toBe(env.LIBSQLITE3_FLAGS);
+    }
+  }
+  expect(env.LIBSQLITE3_FLAGS).toBe('-DSQLITE_MAX_COLUMN=1234');
+});
+
+test('pinned stable toolchain requests llvm-tools and balanced exact-kernel keeps build.rs unstripped', () => {
+  const root = resolve(import.meta.dir, '..');
+  const pin = Bun.TOML.parse(readFileSync(resolve(root, 'rust-toolchain.toml'), 'utf8')).toolchain;
+  expect(pin.components).toContain('llvm-tools');
+  const cargo = Bun.TOML.parse(readFileSync(resolve(root, 'Cargo.toml'), 'utf8'));
+  expect(cargo.profile.balanced.package['exact-kernel'].strip).toBe(false);
+  expect(cargo.profile.balanced.package['exact-painted']['opt-level']).toBe(3);
+  expect(cargo.profile.balanced.package['tiny-skia']['opt-level']).toBe(3);
+  const sysroot = mkdtempSync(resolve(tmpdir(), 'exact-llvm-tools-'));
+  try {
+    const fake = (host) => () => ({ status: 0, stdout: `${sysroot}\n${host}\n` });
+    expect(stableLlvmToolsFault(pin.channel, {}, fake('x86_64-unknown-linux-gnu'))).toBeNull();
+    expect(stableLlvmToolsFault(pin.channel, {}, fake('aarch64-apple-darwin'))).toContain(`rustup component add llvm-tools --toolchain ${pin.channel}`);
+    const lib = resolve(sysroot, 'lib/rustlib/aarch64-apple-darwin/lib');
+    mkdirSync(lib, { recursive: true });
+    writeFileSync(resolve(lib, 'libLLVM.dylib'), '');
+    expect(stableLlvmToolsFault(pin.channel, {}, fake('aarch64-apple-darwin'))).toBeNull();
+  } finally {
+    rmSync(sysroot, { recursive: true, force: true });
+  }
+});
 
 // One macOS deployment target for every cargo call's host side: two calls sharing a target directory
 // that differ in it rebuild every build script recording it (ring's), each build (the lead's 20:40Z).
@@ -68,7 +105,7 @@ test.skipIf(process.platform !== 'darwin')('Apple Cargo units follow the minimum
     build(donor, '26.0', 'first');
     keeper.keep(donor, 'app', resolve(fixture.directory, 'Cargo.lock'));
     keeper.take(recipient, 'app');
-    expect(readdirSync(resolve(recipient, fixture.triple, 'debug/.fingerprint')).some(name => name.startsWith('foldhash-'))).toBe(true);
+    expect(readdirSync(resolve(recipient, fixture.triple, 'debug/build/foldhash')).length).toBeGreaterThan(0);
     expect(build(recipient, '17.0', 'shared').every(artifact => !artifact.fresh)).toBe(true);
     expect(build(donor, '17.0', 'local').every(artifact => !artifact.fresh)).toBe(true);
     expect(build(donor, '26.0', 'return').every(artifact => artifact.fresh)).toBe(true);
@@ -103,7 +140,7 @@ test.skipIf(process.platform !== 'darwin')('Apple deployment hashing preserves t
       const flags = (tracked) => {
         const artifact = fixture.build(target, mode.environment, tracked, mode.native).find(artifact => artifact.target.name === 'foldhash');
         const hash = artifact.filenames.find(file => file.endsWith('.rlib')).match(/libfoldhash-([^.]+)\.rlib$/)[1];
-        return JSON.parse(readFileSync(resolve(target, mode.native ? '' : fixture.triple, `debug/.fingerprint/foldhash-${hash}/lib-foldhash.json`), 'utf8')).rustflags;
+        return JSON.parse(readFileSync(resolve(target, mode.native ? '' : fixture.triple, 'debug/build/foldhash', hash, 'fingerprint/lib-foldhash.json'), 'utf8')).rustflags;
       };
       const before = flags(false), after = flags(true);
       expect(after.filter(flag => !flag.startsWith('--cfg=exact_apple_deployment_targets=')), `mode ${index}`).toEqual(before);
@@ -114,10 +151,35 @@ test.skipIf(process.platform !== 'darwin')('Apple deployment hashing preserves t
   } finally { fixture.dispose(); }
 }, 120_000);
 
+// An inherited SDKROOT (a shell's, or Xcode's) never reaches an Apple Cargo call. rustc and cc-rs ask xcrun for each
+// target's SDK; one in the environment reaches the build scripts' C and C++ compiles for the Mac too, and a simulator
+// SDK there fails `-Werror` on -Wincompatible-sysroot (aws-lc-sys under an app's data crate, #162). This runs the iOS
+// bake as host/apple/build.mjs does, with a `cargo` first on PATH that records the environment of the compile.
+test.skipIf(process.platform !== 'darwin')('the iOS bake\'s Cargo process gets no SDKROOT, though the build inherits one', () => {
+  const directory = mkdtempSync(resolve(tmpdir(), 'exact-bake-sdkroot-'));
+  const recorded = resolve(directory, 'env.json'), real = Bun.which('cargo');
+  const before = { PATH: process.env.PATH, SDKROOT: process.env.SDKROOT };
+  try {
+    // The compile records and fails; any other call (metadata, the failure's diagnosis) is Cargo's own.
+    writeFileSync(resolve(directory, 'cargo'), `#!/bin/sh\ncase "$1" in rustc|build) exec ${JSON.stringify(process.execPath)} -e 'require("fs").writeFileSync(${JSON.stringify(recorded)}, JSON.stringify(process.env)); process.exit(1)';; esac\nexec ${JSON.stringify(real)} "$@"\n`, { mode: 0o755 });
+    process.env.PATH = `${directory}:${process.env.PATH}`;
+    process.env.SDKROOT = spawnSync('xcrun', ['--sdk', 'iphonesimulator', '--show-sdk-path'], { encoding: 'utf8' }).stdout.trim();
+    const target = process.arch === 'arm64' ? 'aarch64-apple-ios-sim' : 'x86_64-apple-ios';
+    expect(() => buildBake(resolveApp('hello'), 'ios', target, { env: { ...developmentBuildEnv(), IPHONEOS_DEPLOYMENT_TARGET: '17.0' } })).toThrow();
+    const env = JSON.parse(readFileSync(recorded, 'utf8'));
+    expect(env.IPHONEOS_DEPLOYMENT_TARGET).toBe('17.0');
+    expect(env.SDKROOT).toBeUndefined();
+  } finally {
+    for (const [key, value] of Object.entries(before)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    rmSync(directory, { recursive: true, force: true });
+  }
+}, 300_000);
+
 function appleFixture() {
-  const directory = mkdtempSync(resolve(tmpdir(), 'exact-apple-deployment-'));
+  const directory = realpathSync(mkdtempSync(resolve(tmpdir(), 'exact-apple-deployment-')));
   const triple = 'aarch64-apple-ios-sim';
-  const environment = withHostDeployment({ ...process.env, RUSTC_WRAPPER: '', RUSTUP_TOOLCHAIN: '1.97.0' });
+  const pin = Bun.TOML.parse(readFileSync(resolve(import.meta.dir, '../rust-toolchain.toml'), 'utf8')).toolchain;
+  const environment = withHostDeployment({ ...process.env, RUSTC_WRAPPER: '', RUSTUP_TOOLCHAIN: pin.channel });
   for (const key of Object.keys(environment)) {
     if (key.includes('RUSTFLAGS') || ['CARGO_TARGET_DIR', 'IPHONEOS_DEPLOYMENT_TARGET', 'TVOS_DEPLOYMENT_TARGET', 'WATCHOS_DEPLOYMENT_TARGET'].includes(key)) delete environment[key];
   }

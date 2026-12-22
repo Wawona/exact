@@ -6,7 +6,12 @@ use crate::Data;
 #[path = "../../../gpu/src/asset_name.rs"]
 mod names;
 pub use names::asset_name;
-use std::{collections::BTreeSet, mem::ManuallyDrop, rc::Rc, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    mem::ManuallyDrop,
+    rc::Rc,
+    sync::Arc,
+};
 
 mod generated;
 pub(crate) mod level;
@@ -14,7 +19,7 @@ mod map;
 mod sound;
 pub use level::{Level, LevelValue};
 pub(crate) mod table;
-pub use sound::{SoundAsset, SoundData, SOUND_BYTE_BUDGET, SOUND_RATES};
+pub use sound::{SoundAsset, SoundData, SoundInfo, SOUND_BYTE_BUDGET, SOUND_CATALOG, SOUND_RATES};
 pub use table::{validate_tables, Curve, Table, TableInput, TableValue, TABLE_ASSET};
 /// Renderer-neutral pose records and rig geometry.
 pub mod pose;
@@ -52,12 +57,15 @@ pub struct MeshOutline {
     pub normals: Vec<f32>,
     pub reach: Vec<f32>,
 }
-/// One material of a model. Its record (model record 2, [`MODEL_RECORD`]) is
-/// the derive's field-named record plus `name`, written first and only when
-/// it is not empty: an absent name is an unnamed material. So a model with
-/// no names, as every generated one has, keeps its bytes and its identity in
-/// saves. The rule is this record's: the derive drops no field by its value,
-/// since the hash does not name fields and two dropped fields would collide.
+/// One material of a model. Its record ([`MODEL_RECORD`]) is the derive's
+/// field-named record plus two optional fields: `name`, written first and only
+/// when it is not empty (an absent name is an unnamed material), and
+/// `shading`, written last and only when one of the shading fields below
+/// differs from its default (an absent one is the default lit material). So a
+/// model with no names and the default shading, as every generated one has,
+/// keeps its bytes and its identity in saves. The rule is this record's: the
+/// derive drops no field by its value, since the hash does not name fields and
+/// two dropped fields would collide; `shading` writes all of its fields or none.
 ///
 /// ```compile_fail
 /// use exact_game::*;
@@ -89,6 +97,21 @@ pub struct MaterialData {
     pub alpha_mode: AlphaMode,
     pub alpha_cutoff: f32,
     pub double_sided: bool,
+    /// The colour is `base + emission` alone, with no light, environment or
+    /// rim (glTF's `KHR_materials_unlit`); fog and fading still apply.
+    pub unlit: bool,
+    /// A clear coat over the material, 0 to 1 (`KHR_materials_clearcoat`);
+    /// zero is none.
+    pub clearcoat: f32,
+    /// The coat's roughness, 0 to 1.
+    pub clearcoat_roughness: f32,
+    /// Multiply clearcoat by the metallic-roughness texture's alpha channel.
+    /// Opt-in packing for generated models; absent textures have alpha one.
+    pub clearcoat_mask_from_alpha: bool,
+    /// A sheen's linear colour (`KHR_materials_sheen`); black is none.
+    pub sheen_color: [f32; 3],
+    /// The sheen's roughness, 0 to 1.
+    pub sheen_roughness: f32,
 }
 impl Default for MaterialData {
     fn default() -> Self {
@@ -110,11 +133,50 @@ impl Default for MaterialData {
             alpha_mode: AlphaMode::Opaque,
             alpha_cutoff: 0.5,
             double_sided: false,
+            unlit: false,
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.0,
+            clearcoat_mask_from_alpha: false,
+            sheen_color: [0.0; 3],
+            sheen_roughness: 0.0,
         }
     }
 }
-/// The derive's encoding of every field but `name`, which the record rule
-/// above writes; the field list is the struct's, in its order.
+/// The record's optional `shading` field: every shading field, written
+/// together so that no two materials share one hash stream. Its default is
+/// the material's.
+#[derive(Data, Default, Clone, Copy)]
+struct Shading {
+    unlit: bool,
+    clearcoat: f32,
+    clearcoat_roughness: f32,
+    sheen_color: [f32; 3],
+    sheen_roughness: f32,
+}
+impl Shading {
+    fn of(m: &MaterialData) -> Self {
+        Self {
+            unlit: m.unlit,
+            clearcoat: m.clearcoat,
+            clearcoat_roughness: m.clearcoat_roughness,
+            sheen_color: m.sheen_color,
+            sheen_roughness: m.sheen_roughness,
+        }
+    }
+    fn assign(self, m: &mut MaterialData) {
+        m.unlit = self.unlit;
+        m.clearcoat = self.clearcoat;
+        m.clearcoat_roughness = self.clearcoat_roughness;
+        m.sheen_color = self.sheen_color;
+        m.sheen_roughness = self.sheen_roughness;
+    }
+    /// Bitwise, so that a negative zero is written and read back.
+    fn is_default(self) -> bool {
+        crate::bin::to_vec(&self) == crate::bin::to_vec(&Self::default())
+    }
+}
+/// The derive's encoding of every field but `name` and the shading fields,
+/// which the record rule above writes; the field list is the struct's, in its order.
 macro_rules! material_record {
     ($($field:ident),* $(,)?) => {
         impl Data for MaterialData {
@@ -129,11 +191,22 @@ macro_rules! material_record {
                     w.field(stringify!($field));
                     Data::write(&self.$field, w);
                 )*
+                if self.clearcoat_mask_from_alpha {
+                    w.field("clearcoat_mask_from_alpha");
+                    self.clearcoat_mask_from_alpha.write(w);
+                }
+                let shading = Shading::of(self);
+                if !shading.is_default() {
+                    w.field("shading");
+                    shading.write(w);
+                }
                 w.end_struct();
             }
             fn read(&mut self, r: &mut dyn crate::Reader) -> Result<(), crate::DataError> {
                 // The record's rule, not a patch: no name read is no name.
                 self.name.clear();
+                self.clearcoat_mask_from_alpha = false;
+                Shading::default().assign(self);
                 let fields = [$(stringify!($field)),*];
                 let mut seen = [false; [$(stringify!($field)),*].len()];
                 r.begin_struct()?;
@@ -143,6 +216,13 @@ macro_rules! material_record {
                     }
                     match field.as_str() {
                         "name" => self.name.read(r).map_err(|e| e.at("name"))?,
+                        "clearcoat_mask_from_alpha" => self.clearcoat_mask_from_alpha.read(r)
+                            .map_err(|e| e.at("clearcoat_mask_from_alpha"))?,
+                        "shading" => {
+                            let mut shading = Shading::default();
+                            shading.read(r).map_err(|e| e.at("shading"))?;
+                            shading.assign(self);
+                        }
                         $(stringify!($field) => Data::read(&mut self.$field, r)
                             .map_err(|e| e.at(stringify!($field)))?,)*
                         _ => r.skip().map_err(|e| e.at(&field))?,
@@ -265,6 +345,17 @@ impl TextureFormat {
     }
 }
 impl TextureFamily {
+    /// The compressed families this target's native bundle holds, as
+    /// `scripts/texture-families.mjs` thins it: BC on a Mac, whose every GPU
+    /// reads it; ASTC on iOS and tvOS, whose every GPU reads it (an M-series
+    /// iPad reads BC too, but its bundle holds ASTC). Elsewhere both.
+    pub const BUNDLED: &'static [Self] = if cfg!(target_os = "macos") {
+        &[Self::Bc]
+    } else if cfg!(any(target_os = "ios", target_os = "tvos")) {
+        &[Self::Astc]
+    } else {
+        &[Self::Bc, Self::Astc]
+    };
     /// The family's name, as `state.world.gpu.textureFamily` reports it.
     pub fn label(self) -> &'static str {
         ["Rgba8", "Bc", "Astc"][self as usize]
@@ -433,7 +524,9 @@ impl Model {
                     || o.reach.len() * 3 != mesh.positions.len()
                     || o.normals.iter().any(|x| !x.is_finite())
                     || o.normals
-                        .chunks_exact(3)
+                        .as_chunks::<3>()
+                        .0
+                        .iter()
                         .any(|n| glam::Vec3::from_slice(n).length_squared() < 1e-12)
                     || o.reach
                         .iter()
@@ -446,7 +539,9 @@ impl Model {
             }
             if mesh
                 .weights
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .any(|w| w.iter().any(|v| *v < 0.) || (w.iter().sum::<f32>() - 1.).abs() > 1e-4)
             {
                 return fail("skin weights must be nonnegative and normalized");
@@ -456,8 +551,12 @@ impl Model {
             if m.base_color
                 .iter()
                 .chain(&m.emissive)
+                .chain(&m.sheen_color)
                 .chain(m.uv_transforms.iter().flatten())
                 .chain([
+                    &m.clearcoat,
+                    &m.clearcoat_roughness,
+                    &m.sheen_roughness,
                     &m.metallic,
                     &m.roughness,
                     &m.normal_scale,
@@ -679,10 +778,11 @@ pub enum AssetState {
 #[derive(Default, Clone)]
 pub(crate) struct Assets {
     pub models: map::AssetMap<ModelAsset>,
-    pub identities: std::collections::BTreeMap<String, u64>,
+    pub identities: std::collections::BTreeMap<String, generated::Identity>,
     pub levels: map::AssetMap<Arc<LevelValue>>,
     pub tables: Option<Arc<table::TableStore>>,
     pub sounds: map::AssetMap<Arc<SoundAsset>>,
+    pub sound_catalog: Option<Arc<BTreeMap<String, SoundInfo>>>,
     pub states: map::AssetMap<AssetState>,
     pub declared: BTreeSet<String>,
     pub required: BTreeSet<String>,
@@ -694,6 +794,9 @@ pub(crate) struct Assets {
     /// only the models it concerns. Write both through `set_dependencies`.
     pub dependents: map::AssetMap<Vec<String>>,
     pub retired: Vec<String>,
+    /// Names `Present::cosmetic_model` registered, kept after they retire:
+    /// such a name is never fetched from the host.
+    pub cosmetic: BTreeSet<String>,
 }
 
 // The delivery owner is installed by the first asset mutation. Primitive worlds
@@ -720,6 +823,7 @@ impl std::ops::Deref for AssetStore {
             levels: map::AssetMap::EMPTY,
             tables: None,
             sounds: map::AssetMap::EMPTY,
+            sound_catalog: None,
             states: map::AssetMap::EMPTY,
             declared: BTreeSet::new(),
             required: BTreeSet::new(),
@@ -729,6 +833,7 @@ impl std::ops::Deref for AssetStore {
             dependencies: map::AssetMap::EMPTY,
             dependents: map::AssetMap::EMPTY,
             retired: Vec::new(),
+            cosmetic: BTreeSet::new(),
         };
         self.owner.as_ref().map_or(&EMPTY, |owner| owner.as_ref())
     }
@@ -938,7 +1043,9 @@ impl crate::Mesh {
     }
 }
 
-/// The baked `.model` file's record: material names (record 2). A file is
+/// The baked `.model` file's record: material names (record 2). A material's
+/// optional `shading` field, absent at its defaults, needs no new record: a
+/// file without it reads as it was baked. A file is
 /// [`MODEL_MAGIC`], this number as one byte, then the model in the engine's
 /// codec ([`encode_model`]).
 pub const MODEL_RECORD: u8 = 2;
@@ -978,6 +1085,8 @@ pub enum Content {
     Tables(String),
     /// Baked 16-bit PCM; decoded in primitive and model modules alike.
     Sound(SoundData),
+    /// Formats and identities of the audio payloads the game streams after setup.
+    SoundCatalog(BTreeMap<String, SoundInfo>),
 }
 impl Content {
     pub fn decode<const MODELS: bool>(name: &str, bytes: &[u8]) -> Result<Self, String> {
@@ -987,7 +1096,11 @@ impl Content {
         if bytes.len() > 64 * 1024 * 1024 {
             return Err("exceeds 64 MiB".into());
         }
-        if name == TABLE_ASSET {
+        if name == SOUND_CATALOG {
+            Ok(Self::SoundCatalog(
+                crate::bin::from_slice(bytes).map_err(|e| e.to_string())?,
+            ))
+        } else if name == TABLE_ASSET {
             Ok(Self::Tables(
                 std::str::from_utf8(bytes)
                     .map_err(|e| e.to_string())?
@@ -1021,7 +1134,10 @@ impl Content {
 pub fn delivers_without_models<G: crate::Game>() -> bool {
     !G::TABLES.is_empty()
         || G::LEVEL.is_some()
-        || G::ASSETS.iter().any(|name| name.ends_with(".sound"))
+        || G::ASSETS
+            .iter()
+            .chain(G::STREAMED)
+            .any(|name| name.ends_with(".sound"))
 }
 impl<G: crate::Game> crate::Sim<G> {
     /// Headless model decoder. Primitive surfaces never link this adapter.

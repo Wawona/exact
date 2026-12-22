@@ -24,8 +24,15 @@ fn main() {
     let manifest = contract::Manifest::read(&app_dir).unwrap_or_else(|e| panic!("app.json: {e}"));
     let source = typetour_data::Tour;
     let grants = source.grants();
-    let compat = exact_bake::compatibility_id(&app_dir, platform, &target, &manifest, Some(grants))
-        .unwrap_or_else(|e| panic!("compatibility id: {e}"));
+    let compat = exact_bake::compatibility_id(
+        &app_dir,
+        platform,
+        &target,
+        &manifest,
+        Some(grants),
+        exact_bake::hands_out_work!(source),
+    )
+    .unwrap_or_else(|e| panic!("compatibility id: {e}"));
     std::fs::write(out_dir.join("compat.json"), compat.to_json()).unwrap();
     let host = if compat.inputs["store"]["L"] == "0" {
         "exact_linux"
@@ -40,7 +47,7 @@ fn main() {
         contract::linux_entry(
             "typetour_data::Tour",
             "typetour_data::Tour",
-            compat.inputs["rustMode"].as_str().unwrap(),
+            &compat.inputs,
             host,
             &hatches,
             run,

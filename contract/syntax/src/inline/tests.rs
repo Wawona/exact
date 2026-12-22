@@ -5,9 +5,261 @@
 use super::subst::substituted;
 use crate::ast::{BinOp, Expr};
 use crate::Span;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const NAMES: [&str; 4] = ["a", "b", "o", "p"];
+
+#[test]
+fn child_call_scan_includes_task_constants() {
+    let file = crate::parse(
+        r#"component App
+  view
+    Child()
+component Child
+  state count = 0
+  action tick
+    count = count + 1
+  task ticker when enabled()
+    every(interval(), tick, tolerance=tolerance())
+  view
+    text label()
+"#,
+    )
+    .unwrap();
+    let mut calls = Vec::new();
+    let free = super::free_calls(&file, |name, _, span| calls.push((name.to_owned(), span)));
+    let seen: Vec<_> = calls
+        .iter()
+        .map(|(name, span)| (name.as_str(), free.contains(span)))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("enabled", true),
+            ("label", true),
+            ("interval", false),
+            ("tolerance", false),
+        ]
+    );
+}
+
+/// The names of Editor's state in rendering order, including both arms of a branch.
+fn editor_names(view: &str) -> Vec<String> {
+    let source = format!("component App\n  view\n    main\n{view}\ncomponent Editor\n  state draft = \"\"\n  view\n    text draft\ncomponent Twice\n  slot\n  view\n    column\n      children\n      children\n");
+    super::expand(&crate::parse(&source).unwrap())
+        .unwrap()
+        .root
+        .states
+        .into_iter()
+        .map(|state| state.name)
+        .collect()
+}
+
+#[test]
+fn component_members_follow_their_source_siblings_and_named_parents() {
+    let plain = "      column\n        Editor()\n      column\n        Editor()";
+    let base = editor_names(plain);
+    assert_ne!(base[0], base[1]);
+    let branch = "      if false\n        column\n          Editor()\n      row\n        text \"label\"\n      column\n        Editor()";
+    assert_eq!(editor_names(branch), base);
+    let named = plain.replacen("column", "column id=\"compose\"", 1);
+    let names = editor_names(&named);
+    assert_ne!(names[0], base[0]);
+    assert_eq!(names[1], base[1]);
+    let reordered =
+        "      column id=\"other\"\n        Editor()\n      row id=\"compose\"\n        Editor()";
+    assert_eq!(editor_names(reordered)[1], names[0]);
+    let duplicate = branch.replace("column", "column id=\"compose\"");
+    assert_eq!(editor_names(&duplicate), base);
+}
+
+#[test]
+fn each_fill_and_each_repetition_gives_its_editor_a_distinct_name() {
+    let uses = "      Twice()\n        Editor()\n      for i in [1] key=i\n        Editor()\n      for i in [1] key=i\n        Editor()";
+    let names = editor_names(uses);
+    assert_eq!(names.len(), 4);
+    assert_eq!(
+        names
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        4
+    );
+    assert_eq!(editor_names(&format!("      Editor()\n{uses}"))[1..], names);
+}
+
+#[test]
+fn a_repeated_computed_prop_is_evaluated_once_per_binding() {
+    let file = crate::parse(
+        r#"component App
+  state n = 3
+  view
+    Counted(values=range(n))
+component Counted
+  props
+    values: number[]
+  view
+    text `${values.length}/${values.length > 0}`
+"#,
+    )
+    .unwrap();
+
+    let view = super::inline(&file).unwrap();
+    let evaluations: usize = crate::Node::walk(&view)
+        .flat_map(crate::Node::exprs)
+        .map(|e| call_count(e, "range"))
+        .sum();
+    assert_eq!(evaluations, 1, "the two reads share their computed value");
+}
+
+fn range_calls(src: &str) -> usize {
+    let view = super::inline(&crate::parse(src).unwrap()).unwrap();
+    crate::Node::walk(&view)
+        .flat_map(crate::Node::exprs)
+        .map(|e| call_count(e, "range"))
+        .sum()
+}
+
+#[test]
+fn a_forwarded_argument_shares_its_repeated_prop_reads() {
+    let calls = range_calls(
+        r#"component App
+  state n = 3
+  view
+    Box(values=range(n))
+component Box
+  props
+    values: number[]
+  view
+    Counted(count=values.length + values.length)
+component Counted
+  props
+    count: number
+  view
+    text `${count}/${count}`
+"#,
+    );
+    assert_eq!(calls, 1, "the argument and its reads share one evaluation");
+}
+
+#[test]
+fn an_inject_read_twice_in_one_binding_is_evaluated_once() {
+    let calls = range_calls(
+        r#"component App
+  state n = 3
+  provide
+    values = range(n)
+  view
+    Counted()
+component Counted
+  inject
+    values: number[]
+  view
+    text `${values.length}/${values.length}`
+"#,
+    );
+    assert_eq!(calls, 1);
+}
+
+fn call_count(e: &Expr, wanted: &str) -> usize {
+    usize::from(matches!(e, Expr::Call(name, _, _) if name == wanted))
+        + e.operands().map(|e| call_count(e, wanted)).sum::<usize>()
+}
+
+#[test]
+fn prop_sharing_keeps_handlers_and_clock_readers_inline() {
+    let file = crate::parse(
+        r#"fn stamp(): number = performanceNow()
+component App
+  state n = 3
+  derive time = performanceNow()
+  action save(value: number)
+    n = value
+  view
+    Cell(value=n * 2, direct=performanceNow() + 0, indirect=stamp() + 0, derived=time + 0, go=save)
+component Cell
+  props
+    value: number
+    direct: number
+    indirect: number
+    derived: number
+    go: action
+  derive twice = value + value
+  view
+    column
+      text `${twice}`
+      text `${direct}/${direct}/${indirect}/${indirect}/${derived}/${derived}`
+      button press=go(value + value)
+        text "save"
+"#,
+    )
+    .unwrap();
+    let view = super::inline(&file).unwrap();
+    let expressions: Vec<_> = crate::Node::walk(&view)
+        .flat_map(crate::Node::exprs)
+        .collect();
+    assert_eq!(
+        expressions
+            .iter()
+            .map(|e| call_count(e, "performanceNow"))
+            .sum::<usize>(),
+        2
+    );
+    assert_eq!(
+        expressions
+            .iter()
+            .map(|e| call_count(e, "stamp"))
+            .sum::<usize>(),
+        2
+    );
+    let handler = crate::Node::walk(&view)
+        .find_map(|node| match node {
+            crate::Node::Element { tag, attrs, .. } if tag == "button" => {
+                attrs.iter().find(|a| a.name == "press").map(|a| &a.value)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let Expr::Call(_, args, _) = handler else {
+        panic!("handler: {handler:?}")
+    };
+    assert!(matches!(&args[0], Expr::Binary(BinOp::Add, a, b, _)
+        if matches!(**a, Expr::Binary(BinOp::Mul, ..)) && matches!(**b, Expr::Binary(BinOp::Mul, ..))));
+    assert!(expressions.iter().any(|e| matches!(e, Expr::Let { .. })));
+    let clock = expressions
+        .iter()
+        .find(|e| call_count(e, "performanceNow") > 0)
+        .unwrap();
+    assert!(!clock.walk().any(|e| matches!(e, Expr::Let { .. })));
+}
+
+#[test]
+fn expansion_refuses_a_file_without_a_component() {
+    for src in [
+        "",
+        "shape Data\n  n: number\nfn one(): number = 1\n",
+        "always \"a is one\"\n  expect state a == 1\n",
+    ] {
+        let file = crate::parse(src).unwrap();
+        let expected = crate::SyntaxError {
+            id: "analyze-no-component",
+            message: "a file needs a component".into(),
+            span: Span::point(1, 1),
+        };
+        assert_eq!(super::expand(&file).unwrap_err(), expected);
+        assert_eq!(super::expand_mapped(&file).unwrap_err(), expected);
+        assert_eq!(super::inline(&file).unwrap_err(), expected);
+        for errors in [
+            super::expand_all(&file, false).1,
+            super::expand_all(&file, true).1,
+            super::expand_checked(&file, false, &Default::default()).1,
+            super::expand_checked(&file, true, &Default::default()).1,
+            super::expand_typed(&file).1,
+        ] {
+            assert_eq!(errors, vec![expected.clone()]);
+        }
+    }
+}
 
 struct Rng(u64);
 
@@ -37,15 +289,15 @@ fn expr(rng: &mut Rng, depth: u32) -> Expr {
         4 => Expr::None(s),
         5 => Expr::Binary(
             BinOp::Add,
-            Box::new(expr(rng, depth - 1)),
-            Box::new(expr(rng, depth - 1)),
+            expr(rng, depth - 1).into(),
+            expr(rng, depth - 1).into(),
             s,
         ),
         6 => Expr::Ternary(
             Box::new(Expr::Binary(
                 BinOp::Eq,
-                Box::new(expr(rng, depth - 1)),
-                Box::new(expr(rng, depth - 1)),
+                expr(rng, depth - 1).into(),
+                expr(rng, depth - 1).into(),
                 s,
             )),
             Box::new(expr(rng, depth - 1)),
@@ -207,6 +459,8 @@ fn run(e: &Expr, env: &BTreeMap<String, V>, bodies: &BTreeMap<String, Expr>) -> 
     };
     Ok(match e {
         Expr::Number(n, _) => V::Num(*n),
+        Expr::Some(x, _) => V::Opt(Some(Box::new(run(x, env, bodies)?))),
+        Expr::None(_) => V::Opt(None),
         Expr::Ident(n, _) => match env.get(n) {
             Some(v) => v.clone(),
             None => run(bodies.get(n).ok_or(())?, env, bodies)?,
@@ -249,6 +503,88 @@ fn run(e: &Expr, env: &BTreeMap<String, V>, bodies: &BTreeMap<String, Expr>) -> 
         }
         other => unreachable!("not generated: {other:?}"),
     })
+}
+
+#[test]
+fn shared_prop_reads_preserve_substitution_under_branches_and_binders() {
+    let mut rng = Rng(0x6a09_e667_f3bc_c909);
+    let names = NAMES.iter().map(|n| n.to_string()).collect();
+    let empty = BTreeMap::new();
+    let records = Default::default();
+    let mut shared = 0;
+    for _ in 0..3_000 {
+        let e = expr(&mut rng, 4);
+        let replacements = NAMES
+            .iter()
+            .map(|n| {
+                let value = if rng.below(4) == 0 {
+                    Expr::Call("fail".into(), Vec::new(), Span::default())
+                } else {
+                    expr(&mut rng, 2)
+                };
+                (n.to_string(), value)
+            })
+            .collect();
+        let bound = super::derives::share_props(&e, &names);
+        shared += bound
+            .walk()
+            .filter(|e| matches!(e, Expr::Let { .. }))
+            .count();
+        let expected = substituted(&e, &replacements, &records);
+        let actual = substituted(&bound, &replacements, &records);
+        let env = NAMES
+            .iter()
+            .map(|n| (n.to_string(), value(&mut rng)))
+            .collect();
+        assert_eq!(
+            run(&actual, &env, &empty),
+            run(&expected, &env, &empty),
+            "{e:?} under {replacements:?} became {actual:?}"
+        );
+    }
+    assert!(shared > 100, "{shared} repeated prop reads were bound");
+}
+
+#[test]
+fn derive_alias_chains_stop_at_values_and_non_derive_names() {
+    let env = BTreeMap::from([("p".to_owned(), V::Num(7.0))]);
+    for (terminal, expected) in [("p", 7.0), ("7", 7.0), ("p + p", 14.0)] {
+        let mut src = String::from("component C\n  props\n    p: number\n");
+        for i in 0..256 {
+            src.push_str(&format!("  derive d{i} = d{}\n", i + 1));
+        }
+        src.push_str(&format!(
+            "  derive d256 = {terminal}\n  view\n    text d0\n"
+        ));
+        let file = crate::parse(&src).unwrap();
+        let resolved = super::resolved_derives(&file.components[0]).unwrap();
+        assert_eq!(resolved.len(), 257);
+        for (_, body) in resolved {
+            assert_eq!(run(&body, &env, &BTreeMap::new()), Ok(V::Num(expected)));
+        }
+    }
+}
+
+#[test]
+fn prop_sharing_keeps_the_prop_as_its_value() {
+    let span = Span::default();
+    let prop = Expr::Ident("p".into(), span);
+    let names = BTreeSet::from(["p".to_owned()]);
+    assert_eq!(super::derives::share_props(&prop, &names), prop);
+    let sum = Expr::Binary(BinOp::Add, prop.clone().into(), prop.clone().into(), span);
+    let shared = super::derives::share_props(&sum, &names);
+    let Expr::Let {
+        name, value, body, ..
+    } = shared
+    else {
+        panic!("{shared:?}");
+    };
+    assert_eq!(*value, prop);
+    let bound = Expr::Ident(name, span);
+    assert_eq!(
+        *body,
+        Expr::Binary(BinOp::Add, bound.clone().into(), bound.into(), span)
+    );
 }
 
 #[test]
@@ -308,7 +644,7 @@ fn a_statement_let_is_renamed_apart_from_a_replacement_for_the_rest_of_its_block
         expr,
         span: s,
     };
-    let add = |a: Expr, b: Expr| Expr::Binary(BinOp::Add, Box::new(a), Box::new(b), s);
+    let add = |a: Expr, b: Expr| Expr::Binary(BinOp::Add, a.into(), b.into(), s);
     // `x = b; if c { let a = 1; x = a + b }; x = a`, with `b` replaced by the
     // parent's `a`.
     let body = vec![
@@ -354,9 +690,13 @@ fn a_statement_let_is_renamed_apart_from_a_replacement_for_the_rest_of_its_block
 
 /// A tab panel's contents are one arm (LLP 1075.003 §9.14) in typed
 /// expansion as in ordinary: a role passed as a typed prop reaches the
-/// element ascribed, and is still the literal `"tabpanel"`.
+/// element ascribed, and is still the literal `"tabpanel"`. The view's
+/// first node is a navigation root without `navigationBack` (LLP 1116 D6);
+/// a keyed element inside it is not.
 #[test]
 fn a_tab_panel_is_one_arm_in_both_expansions() {
+    use crate::ast::Node;
+
     let src = "routes nav
   tab a \"/\"
   tab b \"/b\"
@@ -380,32 +720,42 @@ component Editor
   view
     text draft
 ";
-    let file = crate::parse(src).unwrap();
-    let plain = super::expand(&file).unwrap();
-    let (typed, errors) = super::expand_typed(&file);
-    assert!(errors.is_empty(), "{errors:?}");
-    fn whens(nodes: &[crate::ast::Node]) -> usize {
-        use crate::ast::Node;
-        nodes
-            .iter()
-            .map(|n| match n {
-                Node::Element { children, .. } => whens(children),
-                Node::When {
-                    then, otherwise, ..
-                } => 1 + whens(then) + whens(otherwise),
-                Node::Each { body, .. } => whens(body),
-                Node::Match { some, none, .. } => whens(&some.1) + whens(none),
-                _ => 0,
-            })
-            .sum()
+    let unnamed = src.replace(" navigationBack=\"back\"", "");
+    let later = unnamed.replacen(
+        "    main navigationKey=`${top(nav).id}`\n      for t in nav.tabs key=t.name\n        Panel",
+        "    column\n      main navigationKey=`${top(nav).id}`\n        for t in nav.tabs key=t.name\n          Panel",
+        1,
+    );
+    assert_ne!(later, unnamed);
+    for (source, panel_arms) in [(src, 1), (&unnamed, 1), (&later, 0)] {
+        let file = crate::parse(source).unwrap();
+        let plain = super::expand(&file).unwrap();
+        let (typed, errors) = super::expand_typed(&file);
+        assert!(errors.is_empty(), "{errors:?}");
+        for expanded in [&plain, &typed] {
+            assert_eq!(expanded.lazy_panels.len(), panel_arms, "{source}");
+            assert_eq!(
+                Node::walk(&expanded.root.view)
+                    .filter(|n| matches!(
+                        n,
+                        Node::When {
+                            cond: Expr::Bool(true, _),
+                            ..
+                        }
+                    ))
+                    .count(),
+                panel_arms,
+                "{source}"
+            );
+        }
+        assert_eq!(plain.owners, typed.owners);
+        if let Some(&tag) = plain.lazy_panels.first() {
+            assert_eq!(
+                plain.owners.last(),
+                Some(&super::Owner::Arm { tag, arm: 0 })
+            );
+        }
     }
-    assert_eq!(whens(&plain.root.view), 1);
-    assert_eq!(whens(&typed.root.view), 1);
-    assert_eq!(plain.owners, typed.owners);
-    assert!(matches!(
-        plain.owners.last(),
-        Some(super::Owner::Arm { arm: 0, .. })
-    ));
 }
 
 #[test]
@@ -434,4 +784,47 @@ fn a_renamed_expression_let_preserves_call_heads_and_renames_value_references() 
         substituted(&call("pick", vec![id("extra")]), &map, &records),
         call("choose", vec![Expr::Number(3.0, span), id("pick")])
     );
+}
+
+#[test]
+fn gated_device_fact_is_lifted_per_instance_and_hoisted_refreshes_rewrite() {
+    let gated = crate::parse(
+        "shape VP\n  width: number\ncomponent App\n  state flag = true\n  view\n    Child(active=flag)\ncomponent Child\n  props\n    active: bool\n  resource vp = exactViewport() when active as shape VP\n  view\n    text `${vp.width}`\n",
+    )
+    .unwrap();
+    let expanded = super::expand(&gated).unwrap();
+    assert!(!expanded.root.resources.iter().any(|r| r.name == "vp@Child"));
+    assert_eq!(expanded.root.resources.len(), 1);
+    assert_eq!(expanded.resource_owners, vec![super::Owner::Instance]);
+    assert!(matches!(
+        expanded.root.resources[0].gate.as_ref(),
+        Some(Expr::Ident(name, _)) if name == "flag"
+    ));
+
+    let refreshed = crate::parse(
+        "shape VP\n  width: number\ncomponent App\n  view\n    Child()\ncomponent Child\n  resource vp = exactViewport() as shape VP\n  mutation save as shape number refreshes vp\n  view\n    text `${vp.width}`\n",
+    )
+    .unwrap();
+    let expanded = super::expand(&refreshed).unwrap();
+    assert!(expanded.root.resources.iter().any(|r| r.name == "vp@Child"));
+    assert_eq!(expanded.root.mutations.len(), 1);
+    assert_eq!(expanded.root.mutations[0].refreshes[0].0, "vp@Child");
+}
+
+#[test]
+fn child_task_gate_and_key_resolve_derives_read_nowhere_else() {
+    let parsed = crate::parse(
+        "component App\n  view\n    Child(open=true)\ncomponent Child\n  props\n    open: bool\n  state ticks = 0\n  derive under = ticks < 3\n  derive armed = open and under\n  derive tag = `${ticks}`\n  action tick\n    ticks = ticks + 1\n  task pulse when armed key=tag\n    after(1, tick)\n  view\n    text `${ticks}`\n",
+    )
+    .unwrap();
+    let names: BTreeSet<&str> = super::resolved_derives(&parsed.components[1])
+        .unwrap()
+        .into_iter()
+        .map(|(b, _)| b.name.as_str())
+        .collect();
+    assert_eq!(names, BTreeSet::from(["under", "armed", "tag"]));
+    let expanded = super::expand(&parsed).unwrap();
+    assert_eq!(expanded.root.tasks.len(), 1);
+    assert!(expanded.root.tasks[0].gate.is_some());
+    assert!(expanded.root.tasks[0].key.is_some());
 }

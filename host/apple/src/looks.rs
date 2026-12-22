@@ -8,8 +8,13 @@ use exact_kernel::{ColorValue, Env, NodeRef, StyleId, StyleMask};
 /// The pressed paint's rows (LLP 1061 D7), `:active`'s absolute opacity
 /// (LLP 1121 D8) among them: a cleared one is no pressed look.
 pub(crate) fn press_paint_rows() -> StyleMask {
-    use StyleId::{PressBackgroundColor, PressColor, PressOpacity, PressOpacityTo};
+    use StyleId::{
+        PressBackgroundColor, PressColor, PressOpacity, PressOpacityTo, PressTranslate,
+        PressTranslatePercent,
+    };
     [
+        PressTranslate,
+        PressTranslatePercent,
         PressOpacity,
         PressOpacityTo,
         PressBackgroundColor,
@@ -37,21 +42,22 @@ pub(crate) fn paints_over(node: &NodeRef<'_>, property: exact_motion::Property) 
             .any(|(_, l)| l.mask.union(l.written).has(row))
 }
 
-/// `json`, a node's style dictionary, with its looks as `"looks"`, one
-/// object keyed by state (`hover`, `focus_visible`), each its rows as the
-/// style's own are written (colour pairs, roles; `currentcolor` as the node's
-/// `current` colour), its opacity, which a style never carries, a number,
-/// and a row it clears null (an opacity 1), so the base's goes; unchanged
-/// for a node with none.
-pub(crate) fn with_looks(
-    json: String,
+/// Append `"looks":{…}` to `out` when `node` carries `:hover` or
+/// `:focus-visible` looks, setting `*first = false` when written.
+pub(crate) fn push_looks(
+    out: &mut String,
+    first: &mut bool,
     node: &NodeRef<'_>,
     env: &Env,
     current: ColorValue,
-) -> String {
+) {
     use StyleId::*;
+    let node_looks = node.looks();
+    if node_looks.is_empty() {
+        return;
+    }
     let mut looks = serde_json::Map::new();
-    for (state, look) in node.looks() {
+    for (state, look) in node_looks {
         let mut look = look.env_resolved(env).into_owned();
         // A side it clears is CSS's initial `currentcolor`, the node's colour.
         for id in [
@@ -108,13 +114,16 @@ pub(crate) fn with_looks(
         looks.insert(name.into(), rows.into());
     }
     if looks.is_empty() {
-        return json;
+        return;
     }
-    let head = format!("{{\"looks\":{}", serde_json::Value::Object(looks));
-    match json.as_str() {
-        "{}" => head + "}",
-        _ => head + "," + &json[1..],
+    if !*first {
+        out.push(',');
     }
+    *first = false;
+    let _ = std::fmt::Write::write_fmt(
+        out,
+        format_args!("\"looks\":{}", serde_json::Value::Object(looks)),
+    );
 }
 
 #[cfg(test)]
@@ -226,5 +235,31 @@ mod tests {
             serde_json::json!([255, 0, 0, 255]),
             "a cleared side is currentcolor: {hover}"
         );
+    }
+
+    /// A look's `color` crosses as its `text_color`, a scheme pair as the
+    /// style's own is, which the presenter lends the subtree.
+    #[test]
+    fn a_looks_colour_crosses_as_its_text_colour() {
+        let mut kernel = Kernel::new(Box::new(MonospaceMeasurer::default()));
+        let mut hover = StyleProps::default();
+        let ink = StyleValue::Text("light-dark(#222222, #e2e2e2)".into());
+        hover.set_dynamic(StyleId::TextColor, &ink).unwrap();
+        let ops = vec![
+            Op::CreateView {
+                id: 1,
+                node_type: NodeType::View,
+            },
+            Op::SetLooks {
+                id: 1,
+                looks: vec![(LOOK_HOVER, hover)],
+            },
+        ];
+        kernel.apply(0, 1, &ops).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&style_json_for(&kernel.node(1).unwrap(), &Env::default()).0)
+                .unwrap();
+        let pair = serde_json::json!([[34, 34, 34, 255], [226, 226, 226, 255]]);
+        assert_eq!(json["looks"]["hover"]["text_color"], pair, "{json}");
     }
 }

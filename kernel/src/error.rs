@@ -22,6 +22,7 @@ pub enum StyleDomainError {
     NonFinite(StyleId),
     AutoNotAdmitted(StyleId),
     PercentNotAdmitted(StyleId),
+    KeywordNotAdmitted(StyleId),
     TooManyTracks { style: StyleId, count: usize },
     InvalidGridTrack(StyleId),
     InvalidGridSpan(StyleId),
@@ -33,6 +34,8 @@ pub enum StyleDomainError {
 #[allow(missing_docs)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecodeError {
+    /// An incoming patch carried an invalid retained relative length.
+    InvalidRelativeLength,
     /// Invalid line-height tag, negative length or ratio.
     InvalidLineHeight,
     /// Fewer bytes remained than the field needs.
@@ -40,14 +43,20 @@ pub enum DecodeError {
     /// A colour row's tag byte named neither a fixed colour nor a
     /// `light-dark()` pair (LLP 1034 D1).
     BadColorValue(u8),
+    /// An auto-integer tag was neither auto (0) nor an integer (1).
+    BadAutoI32(u8),
     /// The frame does not start with the EXWF magic.
     BadMagic,
     /// Invalid or unsupported CSS clipping path.
     BadClipPath,
+    /// Not `auto` or one of `clip-path`'s shapes (`-exact-lift-shape`, LLP 1077 D20).
+    BadLiftShape,
     /// Invalid CSS shape-outside value.
     BadShapeOutside,
     /// Invalid CSS `aspect-ratio` value.
     BadAspectRatio,
+    /// Not `none` or a positive ratio (`-exact-safe-area-aspect-fit`, LLP 1123 D16).
+    BadAspectFit,
     /// Invalid or unsupported CSS `background-image` value (LLP 1066).
     BadBackgroundImage,
     /// Invalid or unsupported CSS `box-shadow` (LLP 1077 D4).
@@ -60,8 +69,12 @@ pub enum DecodeError {
     BadSymbolPalette,
     /// Invalid or unsupported CSS `text-shadow` (LLP 1077 D3).
     BadTextShadow,
+    /// Invalid CSS `text-decoration-thickness` (LLP 1001, #2903).
+    BadTextDecorationThickness,
     /// Invalid CSS `font-variation-settings`, or more than eight axes (LLP 1019 D9).
     BadFontVariations,
+    /// Invalid CSS `font-feature-settings`, or more than sixteen features.
+    BadFontFeatures,
     /// Invalid or unsupported CSS `mask-image` (LLP 1077 D2).
     BadMaskImage,
     /// Invalid CSS `corner-shape` (LLP 1077 D1).
@@ -74,8 +87,16 @@ pub enum DecodeError {
     BadAnimationRange,
     /// Invalid `timeline-scope` (LLP 1057.003 D4).
     BadTimelineScope,
+    /// Invalid runtime custom properties (LLP 1123 D5).
+    BadSafeAreaProperties,
+    /// Invalid `scroll-timeline-name` or `view-timeline-name` (LLP 1057.003 D5).
+    BadTimelineName,
+    /// Invalid `view-timeline-inset` (LLP 1057.003 D5).
+    BadViewTimelineInset,
     /// Invalid invoker-popover flip fallback list.
     BadPositionTryFallbacks,
+    /// Invalid literal anchor inset (LLP 1021 D2).
+    BadAnchorInset,
     /// Invalid SVG paint (LLP 1055 D2).
     BadPaint,
     /// Invalid SVG `stroke-dasharray` (LLP 1055 D2).
@@ -84,6 +105,8 @@ pub enum DecodeError {
     BadTransform,
     /// Invalid CSS `transform-origin` (LLP 1055.000 D5).
     BadTransformOrigin,
+    /// Invalid CSS `object-position`.
+    BadObjectPosition,
     /// Invalid SVG `paint-order` (LLP 1055.000 D7).
     BadPaintOrder,
     /// Invalid SVG `marker-start`/`-mid`/`-end` (LLP 1055.000 D9).
@@ -130,6 +153,8 @@ pub enum DecodeError {
     /// A percentage, alone or in a calculation, was encoded on a row CSS
     /// gives none.
     PercentNotAdmitted { style: StyleId },
+    /// A size keyword was encoded on a row that does not take it.
+    KeywordNotAdmitted { style: StyleId },
     /// A dimension kind byte is not auto/points/percent.
     UnknownDimensionKind(u8),
     /// A `min()`/`max()`/`clamp()` length's tree is malformed: an unknown
@@ -215,6 +240,12 @@ pub enum DecodeError {
 #[allow(missing_docs)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApplyError {
+    /// SVG elements cannot present spatial rotation; animate a box around the SVG.
+    SpatialSvgAnimation {
+        op_index: usize,
+        id: ViewId,
+        style: StyleId,
+    },
     /// An authored line height was negative.
     InvalidLineHeight { op_index: usize },
     /// The op targets an id that is not live.
@@ -282,6 +313,8 @@ pub enum ApplyError {
     /// A percentage, alone or in a calculation, was supplied for a row CSS
     /// gives none.
     PercentNotAdmitted { op_index: usize, style: StyleId },
+    /// A size keyword was supplied for a row that does not take it.
+    KeywordNotAdmitted { op_index: usize, style: StyleId },
     /// A grid template exceeded the closed grammar's track bound.
     TooManyTracks {
         op_index: usize,
@@ -335,6 +368,18 @@ pub enum LayoutError {
     ContentRegion(&'static str),
     /// A host's containing block refused (LLP 1115.002 D8.2).
     HostBlock(&'static str),
+    /// A host's report of native targets refused (LLP 1123 D9).
+    NativeTarget(&'static str),
+    /// A host's report of an owner's segments refused (LLP 1123 D16).
+    OwnerSegments(&'static str),
+    /// A host's report of Exact's contributions refused (LLP 1123 D11).
+    Contribution(&'static str),
+    /// A host's report of an owner's keyboard refused (LLP 1123 D7).
+    Keyboard(&'static str),
+    /// A host's report of an owner's margins refused (LLP 1123 D8).
+    Margins(&'static str),
+    /// A host's report of an owner's bar layout regions refused (LLP 1123 D12).
+    BarRegion(&'static str),
     /// A definite available-space offer is infinite or NaN.
     InvalidOffer,
     /// The id is not live.
@@ -409,6 +454,9 @@ impl From<StyleDomainError> for DecodeError {
             StyleDomainError::PercentNotAdmitted(style) => {
                 DecodeError::PercentNotAdmitted { style }
             }
+            StyleDomainError::KeywordNotAdmitted(style) => {
+                DecodeError::KeywordNotAdmitted { style }
+            }
             StyleDomainError::TooManyTracks { count, .. } => DecodeError::TooManyTracks(count),
             StyleDomainError::InvalidGridTrack(_) => DecodeError::InvalidGridTrack,
             StyleDomainError::InvalidGridSpan(_) => DecodeError::InvalidGridSpan,
@@ -438,7 +486,10 @@ impl fmt::Display for DecodeError {
 
 impl fmt::Display for ApplyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "apply rejected: {self:?}")
+        match self {
+            Self::SpatialSvgAnimation { id, .. } => write!(f, "apply rejected: spatial animation on SVG element #{id} cannot be drawn on Apple or painted hosts; animate a box around the svg"),
+            _ => write!(f, "apply rejected: {self:?}"),
+        }
     }
 }
 
@@ -474,6 +525,11 @@ pub enum StyleValueError {
     },
     /// `auto` on a row that does not admit it.
     AutoNotAdmitted {
+        style: StyleId,
+    },
+    /// A size keyword on a row that does not take it (`content` off
+    /// `flex-basis`, or any keyword off the size rows).
+    KeywordNotAdmitted {
         style: StyleId,
     },
     /// The number does not fit the row's integer codec.
@@ -518,8 +574,16 @@ pub enum StyleValueError {
     BadClipPath {
         style: StyleId,
     },
+    /// Not `auto` or one of `clip-path`'s shapes (LLP 1077 D20).
+    BadLiftShape {
+        style: StyleId,
+    },
     /// Not CSS `aspect-ratio`: `auto`, a ratio, or both.
     BadAspectRatio {
+        style: StyleId,
+    },
+    /// Not `none` or a positive ratio (LLP 1123 D16).
+    BadAspectFit {
         style: StyleId,
     },
     /// Not `none` or one gradient this kernel draws (LLP 1066).
@@ -530,8 +594,16 @@ pub enum StyleValueError {
     BadTextShadow {
         style: StyleId,
     },
+    /// Not `auto`, `from-font`, or a non-negative length or percentage (LLP 1001, #2903).
+    BadTextDecorationThickness {
+        style: StyleId,
+    },
     /// Not `normal` or up to eight `"tag" <number>` axes (LLP 1019 D9).
     BadFontVariations {
+        style: StyleId,
+    },
+    /// Not `normal` or up to sixteen `"tag" [<integer> | on | off]` features.
+    BadFontFeatures {
         style: StyleId,
     },
     /// Not `none` or one gradient mask (LLP 1077 D2).
@@ -558,8 +630,24 @@ pub enum StyleValueError {
     BadTimelineScope {
         style: StyleId,
     },
+    /// Not `--name: <length>` declarations of authors' names.
+    BadSafeAreaProperties {
+        style: StyleId,
+    },
+    /// Not `none` or one `<dashed-ident>`.
+    BadTimelineName {
+        style: StyleId,
+    },
+    /// Not one or two of `auto` and a length or percentage.
+    BadViewTimelineInset {
+        style: StyleId,
+    },
     /// Not none or a list of flip-block/flip-inline/flip-start combinations.
     BadPositionTryFallbacks {
+        style: StyleId,
+    },
+    /// Not one of `anchor(top)`, `anchor(center)`, or `anchor(bottom)` (LLP 1021 D2).
+    BadAnchorInset {
         style: StyleId,
     },
     /// Not a CSS `rotate` (LLP 1077 D8).
@@ -599,6 +687,10 @@ pub enum StyleValueError {
     },
     /// Not CSS `transform-origin`.
     BadTransformOrigin {
+        style: StyleId,
+    },
+    /// Not CSS `object-position`.
+    BadObjectPosition {
         style: StyleId,
     },
     /// Not SVG `paint-order`.

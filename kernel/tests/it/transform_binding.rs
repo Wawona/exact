@@ -1,7 +1,8 @@
 //! Source eligibility for the one centered-fill photo trial; geometry is host-owned.
 use exact_kernel::{
-    wire, BoxSizing, Dimension, Display, Kernel, NodeKey, NodeType, Op, Overflow, PropId,
-    PropValue, StyleId, StyleProps, TransformDragBinding, Vec2,
+    wire, BoxSizing, Dimension, Display, InvalidTransformDragBounds, Kernel, NodeKey, NodeType, Op,
+    Overflow, PropId, PropValue, StyleId, StyleProps, TransformClamp, TransformDragAxis,
+    TransformDragBinding, Vec2,
 };
 
 fn prop(id: u32, prop: PropId, value: impl Into<PropValue>) -> Op {
@@ -67,6 +68,8 @@ fn fixture() -> (Kernel, TransformDragBinding) {
         handle: k.node(5).unwrap().key,
         target: k.node(3).unwrap().key,
         clip: k.node(2).unwrap().key,
+        axis: TransformDragAxis::Both,
+        bounds: None,
     };
     (k, b)
 }
@@ -156,11 +159,15 @@ fn centered_fill_sources_refuse_offsets_insets_nonclip_and_nonpositive_scale() {
             s.mask.set(StyleId::OverflowY);
         }),
         style(3, |s| {
-            s.scale = 0.0;
+            s.scale = exact_kernel::Vec2 { x: 0.0, y: 0.0 };
             s.mask.set(StyleId::Scale);
         }),
         style(3, |s| {
-            s.scale = -1.0;
+            s.scale = exact_kernel::Vec2 { x: -1.0, y: -1.0 };
+            s.mask.set(StyleId::Scale);
+        }),
+        style(3, |s| {
+            s.scale = exact_kernel::Vec2 { x: 1.0, y: 0.5 };
             s.mask.set(StyleId::Scale);
         }),
     ];
@@ -174,7 +181,10 @@ fn centered_fill_sources_refuse_offsets_insets_nonclip_and_nonpositive_scale() {
         &mut k,
         &[style(3, |s| {
             s.translate = Vec2 { x: -50.0, y: 25.0 };
-            s.scale = f32::from_bits(1);
+            s.scale = exact_kernel::Vec2 {
+                x: f32::from_bits(1),
+                y: f32::from_bits(1),
+            };
             s.mask.set(StyleId::Translate);
             s.mask.set(StyleId::Scale);
         })],
@@ -205,7 +215,7 @@ fn rotation_everywhere_and_transform_outside_target_are_unsupported() {
                     &mut k,
                     &[style(id, |s| {
                         if scale {
-                            s.scale = 2.0;
+                            s.scale = exact_kernel::Vec2 { x: 2.0, y: 2.0 };
                             s.mask.set(StyleId::Scale);
                         } else {
                             s.translate = Vec2 { x: 1.0, y: 0.0 };
@@ -274,4 +284,79 @@ fn invalid_wire_prop_leaves_existing_binding_intact() {
     assert!(k.apply_frame(&bytes).is_err());
     assert_eq!(k.epoch(), epoch);
     assert_eq!(k.transform_drag_binding(b.handle), Some(b));
+}
+
+#[test]
+fn axis_and_bounds_resolve_and_reject_invalid_combinations() {
+    let (mut k, b) = fixture();
+    assert_eq!(b.resolve_clamp(300.0, 200.0), Ok(None));
+
+    // Bounds without a 1-axis confinement disables the binding.
+    apply(&mut k, &[prop(3, PropId::TransformDragBounds, "0px 300px")]);
+    assert_eq!(k.transform_drag_binding(b.handle), None);
+
+    // Axis "x" with percentage + calc bounds resolves against target width.
+    apply(
+        &mut k,
+        &[
+            prop(3, PropId::TransformDragAxis, "x"),
+            prop(3, PropId::TransformDragBounds, "-100% calc(50% - 20px)"),
+        ],
+    );
+    let confined = k.transform_drag_binding(b.handle).unwrap();
+    assert_eq!(confined.axis, TransformDragAxis::X);
+    assert!(confined.same_nodes(b));
+    assert_eq!(
+        confined.resolve_clamp(200.0, 400.0),
+        Ok(Some(TransformClamp {
+            axis: TransformDragAxis::X,
+            range: Some([-200.0, 80.0]),
+        }))
+    );
+
+    apply(
+        &mut k,
+        &[prop(3, PropId::TransformDragBounds, "120px 100%")],
+    );
+    let inverted = k.transform_drag_binding(b.handle).unwrap();
+    assert_eq!(
+        inverted.resolve_clamp(80.0, 200.0),
+        Err(InvalidTransformDragBounds)
+    );
+    assert_eq!(
+        inverted.resolve_clamp(160.0, 200.0),
+        Ok(Some(TransformClamp {
+            axis: TransformDragAxis::X,
+            range: Some([120.0, 160.0]),
+        }))
+    );
+
+    // Axis "y" resolves percentages against target height, and unitless 0 works.
+    apply(
+        &mut k,
+        &[
+            prop(3, PropId::TransformDragAxis, "y"),
+            prop(3, PropId::TransformDragBounds, "0 100%"),
+        ],
+    );
+    let vertical = k.transform_drag_binding(b.handle).unwrap();
+    assert_eq!(
+        vertical.resolve_clamp(200.0, 360.0),
+        Ok(Some(TransformClamp {
+            axis: TransformDragAxis::Y,
+            range: Some([0.0, 360.0]),
+        }))
+    );
+
+    // Invalid axis or nonzero unitless bound revokes binding.
+    apply(&mut k, &[prop(3, PropId::TransformDragBounds, "0 200")]);
+    assert_eq!(k.transform_drag_binding(b.handle), None);
+    apply(
+        &mut k,
+        &[
+            prop(3, PropId::TransformDragAxis, "diagonal"),
+            prop(3, PropId::TransformDragBounds, ""),
+        ],
+    );
+    assert_eq!(k.transform_drag_binding(b.handle), None);
 }

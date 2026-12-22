@@ -1,3 +1,4 @@
+use crate::scratch::Scratch;
 use contract_syntax::{PropertyForm, PropertyKind};
 
 const EXAMPLE: &str = r#"always "the phone is on one of its five screens"
@@ -88,8 +89,7 @@ fn refused_forms_name_the_authored_line() {
 
 #[test]
 fn the_test_command_emits_structured_properties_beside_scripts() {
-    let dir = std::env::temp_dir().join(format!("contract-properties-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = Scratch::new(format!("contract-properties-{}", std::process::id()));
     std::fs::write(dir.join("app.contract"), "component App\n  state screen = \"lock\"\n  state counter = 1\n  state tsResult = none\n  state rustResult = none\n  state rustExecutorResult = none\n  state ready = false\n  state turns = 0\n  state resets = 0\n").unwrap();
     let path = dir.join("app.test.contract");
     std::fs::write(
@@ -120,10 +120,88 @@ fn the_test_command_emits_structured_properties_beside_scripts() {
 }
 
 #[test]
+fn the_test_command_reports_errors_at_their_source() {
+    let dir = Scratch::new(format!("contract-property-errors-{}", std::process::id()));
+    let dir = dir.canonicalize().unwrap();
+    let app = dir.join("app.contract");
+    let imported = dir.join("broken.contract");
+    let tests = dir.join("app.test.contract");
+    std::fs::write(&tests, "always \"whole\"\n  expect state count whole\n").unwrap();
+    let with_import = "use Broken from \"./broken.contract\"\ncomponent App\n  state count = 0\n  view\n    Broken()\n";
+    let cases = [
+        (
+            "",
+            "",
+            &app,
+            "1:1 [analyze-no-component] a file needs a component",
+        ),
+        (
+            "shape Data\n  n: number\nfn one(): number = 1\n",
+            "",
+            &app,
+            "1:1 [analyze-no-component] a file needs a component",
+        ),
+        (
+            "component App\n  state count = 0\n  view\n    text \"hi\" oops=\n",
+            "",
+            &app,
+            "4:20 [syntax-expected-expression]",
+        ),
+        (
+            "component App\n  state count = 0\n  view\n    Missing()\n",
+            "",
+            &app,
+            "4:5 [syntax-unknown-component]",
+        ),
+        (
+            with_import,
+            "component Broken\n  view\n    text \"hi\" oops=\n",
+            &imported,
+            "3:20 [syntax-expected-expression]",
+        ),
+        (
+            with_import,
+            "component Broken\n  view\n    Missing()\n",
+            &imported,
+            "3:5 [syntax-unknown-component]",
+        ),
+        (
+            "component App\n  state other = 0\n  view\n    text \"hi\"\n",
+            "",
+            &tests,
+            "2:3 [analyze-property-read]",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (source, dependency, file, location) in cases {
+        std::fs::write(&app, source).unwrap();
+        std::fs::write(&imported, dependency).unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_contract"))
+            .arg("test")
+            .arg(&tests)
+            .output()
+            .unwrap();
+        let error = String::from_utf8(output.stderr).unwrap();
+        let expected = format!("{}:{location}", file.display());
+        if output.status.code() != Some(1)
+            || !output.stdout.is_empty()
+            || !error.starts_with(&expected)
+        {
+            failures.push(format!(
+                "expected {expected}, got {}: {error}",
+                output.status
+            ));
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
 fn the_cone_follows_derives_and_functions_but_respects_local_names() {
     let property = contract::properties("always \"p\"\n  expect state outer whole\n").unwrap();
     for (program, reason) in [
-        ("shape Data\n  n: number\ncomponent App\n  resource data = read() as shape Data\n  derive inner = data.n\n  derive outer = inner + 1\n", "`outer` -> `inner` -> resource `data`"),
+        ("shape Data\n  n: number\ncomponent App\n  resource data = read() as shape Data\n  derive inner = pending(data) ? 1 : 0\n  derive outer = inner + 1\n", "`outer` -> `inner` -> `pending(…)` of resource `data`"),
         ("fn time(): number = performanceNow()\nfn other(): number = time()\ncomponent App\n  derive outer = other()\n", "fn `other` -> fn `time` -> `performanceNow(…)`"),
         ("component App\n  derive outer = frame(\"box\").width\n", "`frame(…)`"),
         ("component App\n  derive outer = measure(\"box\").height\n", "`measure(…)`"),
@@ -145,10 +223,38 @@ fn the_cone_follows_derives_and_functions_but_respects_local_names() {
     );
 }
 
+/// An `always` line checks each printed configuration, where both sides
+/// print the oracle's answer; `after` pairs a value with one commit, and a
+/// resource can change on a step that commits nothing.
+#[test]
+fn an_always_line_reads_a_derive_over_resources_and_after_does_not() {
+    let program = "shape Data\n  n: number\ncomponent App\n  resource data = read() as shape Data\n  derive inner = data.n\n  derive outer = inner + 1\n";
+    let file = contract_syntax::parse(program).unwrap();
+    let check = |text: &str| {
+        let property = contract::properties(text).unwrap();
+        contract_analyze::check_properties(&file.components[0], &file.fns, &property)
+    };
+    assert!(check("always \"p\"\n  expect state outer whole\n").is_empty());
+    let errors = check("after \"bump\" \"p\"\n  expect state outer == old\n");
+    assert_eq!(errors.len(), 1);
+    assert!(
+        errors[0]
+            .message
+            .contains("`outer` -> `inner` -> resource `data`"),
+        "{}",
+        errors[0]
+    );
+    let errors = check("always \"p\"\n  expect state data whole\n");
+    assert!(
+        errors[0].message.contains("`data` is a resource"),
+        "{}",
+        errors[0]
+    );
+}
+
 #[test]
 fn device_json_refuses_the_same_imported_cone_as_verify() {
-    let dir = std::env::temp_dir().join(format!("contract-property-cone-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = Scratch::new(format!("contract-property-cone-{}", std::process::id()));
     let dir = dir.canonicalize().unwrap();
     std::fs::write(
         dir.join("clock.contract"),
@@ -177,9 +283,7 @@ fn device_json_refuses_the_same_imported_cone_as_verify() {
 
 #[test]
 fn device_json_accepts_a_relative_test_path_whose_app_uses_a_sibling() {
-    let dir =
-        std::env::temp_dir().join(format!("contract-property-relative-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = Scratch::new(format!("contract-property-relative-{}", std::process::id()));
     let dir = dir.canonicalize().unwrap();
     std::fs::write(
         dir.join("shapes.contract"),
@@ -314,6 +418,7 @@ fn suggestion_values_refuse_host_parameters_resets_and_fractional_or_shadowed_bu
         ("component App\n  state n = 0\n  action a\n    n = round(0 / 0)\n", "expect state n whole", "whole"),
         ("component App\n  state n = 0\n  action a(v: number)\n    n = v\n  view\n    input timeupdate=a\n", "expect state n in 0 1", "set"),
         ("component App\n  state ready = false\n  action a\n    ready = true\n  action b\n    ready = false\n", "expect state ready stays true", "stays"),
+        ("component App\n  state ready = false persist\n  action a\n    ready = true\n  action b\n    forget ready\n", "expect state ready stays true", "stays"),
         ("component App\n  state n = -0\n", "expect state n in 0", "set"),
     ] {
         let file = contract_syntax::parse(source).unwrap();
@@ -322,4 +427,170 @@ fn suggestion_values_refuse_host_parameters_resets_and_fractional_or_shadowed_bu
         let result = contract_analyze::check_suggestions(&expanded, &file, &p);
         assert!(matches!(&result[0], contract::SuggestionCheck::Drop { rule: r, .. } if *r == rule), "{source}: {result:?}");
     }
+}
+
+#[test]
+fn suggestion_frames_count_forget_as_a_write() {
+    let file = contract_syntax::parse(
+        "component App\n  state theme = \"light\" persist\n  state count = 0\n  action reset\n    count = 0\n    forget theme\n",
+    ).unwrap();
+    let expanded = contract_syntax::expand(&file).unwrap();
+    let p = contract::properties("after \"reset\" \"frame\"\n  only writes count\n").unwrap();
+    assert_eq!(
+        contract_analyze::check_suggestions(&expanded, &file, &p),
+        [contract::SuggestionCheck::Widen(vec![
+            "count".into(),
+            "theme".into()
+        ])]
+    );
+}
+
+#[test]
+fn suggestion_values_bound_fn_dags_derive_dags_and_long_derive_chains_on_small_stack() {
+    let mut fn_dag = String::from("fn f0(): number = 1\n");
+    for i in 1..=20 {
+        let p = i - 1;
+        fn_dag.push_str(&format!("fn f{i}(): number = f{p}() + f{p}() + f{p}()\n"));
+    }
+    fn_dag.push_str("component App\n  state x = f20()\n  view\n    text `${x}`\n");
+
+    let mut derive_dag = String::from("component App\n  derive d0 = 0\n");
+    for i in 1..=26 {
+        let p = i - 1;
+        derive_dag.push_str(&format!("  derive d{i} = d{p} + d{p}\n"));
+    }
+    derive_dag.push_str("  view\n    text `${d26}`\n");
+
+    let linear_derives = |n: usize, reverse: bool| {
+        let mut lines: Vec<String> = (0..n)
+            .map(|i| {
+                if i == 0 {
+                    "  derive d0 = 0\n".to_owned()
+                } else {
+                    format!("  derive d{i} = d{} + 1\n", i - 1)
+                }
+            })
+            .collect();
+        if reverse {
+            lines.reverse();
+        }
+        format!(
+            "component App\n{}  view\n    text `${{d{}}}`\n",
+            lines.concat(),
+            n - 1
+        )
+    };
+
+    std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || {
+            let started = std::time::Instant::now();
+            for (src, target, keep) in [
+                (fn_dag, "x", false),
+                (derive_dag, "d26", false),
+                (linear_derives(3_000, false), "d2999", true),
+                (linear_derives(3_000, true), "d2999", true),
+            ] {
+                let file = contract_syntax::parse(&src).unwrap();
+                let expanded = contract_syntax::expand(&file).unwrap();
+                let p =
+                    contract::properties(&format!("always \"p\"\n  expect state {target} whole\n"))
+                        .unwrap();
+                let result = contract_analyze::check_suggestions(&expanded, &file, &p);
+                if keep {
+                    assert_eq!(result, vec![contract::SuggestionCheck::Keep], "{target}");
+                } else {
+                    assert!(
+                        matches!(
+                            &result[0],
+                            contract::SuggestionCheck::Drop { rule: "whole", .. }
+                        ),
+                        "{target}: {result:?}"
+                    );
+                }
+            }
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn authored_tests_use_the_selected_program_or_the_closest_fixture_or_app() {
+    use super::diagnostics::App;
+    use std::process::Command;
+
+    let app = App::new("test-program");
+    let program = |name| {
+        format!("component Fresh\n  state {name} = false\n  state also = false\n  action like\n    {name} = not {name}\n    also = not also\n  view\n    column\n      button press=like testId=\"like\"\n        text \"Like\"\n")
+    };
+    let script = |name| {
+        format!("test \"a state equals another\"\n  tap \"like\"\n  expect state {name} == state also\n")
+    };
+    let run = |path: &str, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_contract"))
+            .arg("test")
+            .arg(path)
+            .args(args)
+            .current_dir(&app.0)
+            .output()
+            .unwrap()
+    };
+    let ok = |path, args: &[&str]| {
+        let out = run(path, args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(result["tests"][0]["steps"].as_array().unwrap().len(), 2);
+    };
+    app.write(
+        "plain.test.contract",
+        "test \"standalone\"\n  stored liked true\n  expect state liked == true\n",
+    );
+    ok("plain.test.contract", &[]);
+    app.write("tests/pair.test.contract", &script("liked"));
+    let miss = run("tests/pair.test.contract", &[]);
+    let error = String::from_utf8_lossy(&miss.stderr);
+    assert!(!miss.status.success());
+    for looked_for in ["pair.contract", "app.contract", "app.json", "tests"] {
+        assert!(error.contains(looked_for), "{error}");
+    }
+    let manifest = r#"{"app":{"id":"org.example.lookup","name":"Lookup"}}"#;
+    app.write("app.json", manifest);
+    app.write("app.contract", &program("liked"));
+    for path in [
+        "beside.test.contract",
+        "tests/pair.test.contract",
+        "tests/deeper/pair.test.contract",
+    ] {
+        app.write(path, &script("liked"));
+        ok(path, &[]);
+    }
+    app.write("fixture.contract", &program("fixture"));
+    app.write("fixture.test.contract", &script("fixture"));
+    ok("fixture.test.contract", &[]);
+    app.write("fixture.test.contract", &script("liked"));
+    ok("fixture.test.contract", &["--app", "."]);
+    app.write("inner/app.json", manifest);
+    app.write("inner/tests/suite.test.contract", &script("liked"));
+    let miss = run("inner/tests/suite.test.contract", &[]);
+    let error = String::from_utf8_lossy(&miss.stderr);
+    assert!(!miss.status.success());
+    assert!(
+        error.contains("app.json") && error.contains("app.contract") && error.contains("inner"),
+        "{error}"
+    );
+    app.write("inner/app.contract", &program("inner"));
+    app.write(
+        "inner/tests/suite.test.contract",
+        &format!(
+            "always \"inner app\"\n  expect state inner == true\n{}",
+            script("inner")
+        ),
+    );
+    ok("inner/tests/suite.test.contract", &[]);
 }

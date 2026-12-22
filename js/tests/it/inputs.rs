@@ -79,6 +79,10 @@ component App
     send result = utc()
   action intl
     send result = intl(elapsedMs)
+  action hour12
+    send result = hour12()
+  action localDates
+    send result = localDates(elapsedMs, "UTC")
   view
     text value testId="value"
 "#;
@@ -186,23 +190,140 @@ fn diagnostic(message: &str, api: &str) {
 }
 
 #[test]
+fn session_transport_reads_the_runtime_host_and_is_not_baked() {
+    let plan = contract::compile("component App\n  resource value = host() as shape string\n  resource later = hostLater() as shape string\n  resource init = atInit(\"host\") as shape string\n  view\n    text value\n").unwrap();
+    let mut module = Module::loaded(HBC.to_vec(), APP, GRANTS).unwrap();
+    module.bind(&plan);
+    assert_eq!(
+        module
+            .query("atInit", &[Value::str("host")])
+            .unwrap()
+            .as_str(),
+        Some("exactHost() is unavailable during module initialization; call it inside an answer"),
+    );
+    assert!(
+        module.query("host", &[]).is_err(),
+        "a query has no runtime host"
+    );
+    let mut store = Store::new(GRANTS, vec![]);
+    for source in ["host", "hostLater"] {
+        let Ok(Answer::Now(value)) = module.answer(&mut store, source, &[]) else {
+            panic!("{source} must answer the host, including after await");
+        };
+        assert_eq!(value.as_str(), Some("native"));
+    }
+    let baked = contract::bake(plan, Module::inspect(HBC.to_vec()).unwrap()).unwrap();
+    assert_eq!(baked.resources[0].initial.len, 0);
+    assert_eq!(baked.resources[1].initial.len, 0);
+}
+
+#[test]
+fn exact_process_is_stable_across_reloads_seeded_under_agent_and_not_baked() {
+    let plan = contract::compile("component App\n  resource pid = process() as shape string\n  resource later = processLater() as shape string\n  resource frozen = processFrozen() as shape string\n  resource init = atInit(\"process\") as shape string\n  view\n    text pid\n").unwrap();
+    let mut first = Module::loaded(HBC.to_vec(), APP, GRANTS)
+        .unwrap()
+        .with_agent_seed(None);
+    first.bind(&plan);
+    assert_eq!(
+        first
+            .query("atInit", &[Value::str("process")])
+            .unwrap()
+            .as_str(),
+        Some(
+            "exactProcess() is unavailable during module initialization; call it inside an answer"
+        ),
+    );
+    assert!(
+        first.query("process", &[]).is_err(),
+        "a query has no runtime process identity"
+    );
+    let mut store = Store::new(GRANTS, vec![]);
+    let Ok(Answer::Now(id1)) = first.answer(&mut store, "process", &[]) else {
+        panic!("process must answer");
+    };
+    let Ok(Answer::Now(id1_later)) = first.answer(&mut store, "processLater", &[]) else {
+        panic!("processLater must answer after await");
+    };
+    let Ok(Answer::Now(frozen)) = first.answer(&mut store, "processFrozen", &[]) else {
+        panic!("processFrozen must answer");
+    };
+    assert_eq!(frozen.as_str(), Some("true:string"));
+    assert_eq!(id1, id1_later);
+    assert_eq!(id1.as_str().unwrap().len(), 36);
+
+    // A fresh runtime replacement in the same OS process keeps the same id.
+    let mut replaced = Module::loaded(HBC.to_vec(), APP, GRANTS)
+        .unwrap()
+        .with_agent_seed(None);
+    replaced.bind(&plan);
+    let Ok(Answer::Now(id2)) = replaced.answer(&mut store, "process", &[]) else {
+        panic!("replaced module must answer");
+    };
+    assert_eq!(id1, id2);
+
+    // Under the agent driver, the id is deterministic per seed and changes with --seed.
+    let mut seeded_a1 = Module::loaded(HBC.to_vec(), APP, GRANTS)
+        .unwrap()
+        .with_agent_seed(Some(7));
+    seeded_a1.bind(&plan);
+    let mut seeded_a2 = Module::loaded(HBC.to_vec(), APP, GRANTS)
+        .unwrap()
+        .with_agent_seed(Some(7));
+    seeded_a2.bind(&plan);
+    let mut seeded_b = Module::loaded(HBC.to_vec(), APP, GRANTS)
+        .unwrap()
+        .with_agent_seed(Some(8));
+    seeded_b.bind(&plan);
+    let Answer::Now(sa1) = seeded_a1.answer(&mut store, "process", &[]).unwrap() else {
+        panic!("seeded_a1");
+    };
+    let Answer::Now(sa2) = seeded_a2.answer(&mut store, "process", &[]).unwrap() else {
+        panic!("seeded_a2");
+    };
+    let Answer::Now(sb) = seeded_b.answer(&mut store, "process", &[]).unwrap() else {
+        panic!("seeded_b");
+    };
+    assert_eq!(sa1, sa2);
+    assert_ne!(sa1, sb);
+
+    let baked = contract::bake(plan, Module::inspect(HBC.to_vec()).unwrap()).unwrap();
+    assert_eq!(baked.resources[0].initial.len, 0);
+    assert_eq!(baked.resources[1].initial.len, 0);
+}
+
+#[test]
 fn initialization_and_captured_aliases_cannot_obtain_ambient_inputs() {
     let mut module = module();
+    let timer_forms = ["interval", "computed-interval", "frame"];
     for &(form, api) in FORMS {
         let message = module.query("atInit", &[Value::str(form)]).unwrap();
-        diagnostic(message.as_str().unwrap(), api);
-        // query is also the no-store bake path.
-        refused(module.query("ambient", &[Value::str(form)]), api);
+        let text = message.as_str().unwrap();
+        if timer_forms.contains(&form) {
+            diagnostic(text, api);
+            refused(module.query("ambient", &[Value::str(form)]), api);
+        } else {
+            // Virtualized clock & Math.random() succeed at init and in answers (LLP 1195.000 D2).
+            assert!(
+                text.starts_with("UNGUARDED: "),
+                "{form} at init should run virtualized, got: {text}"
+            );
+            assert!(
+                module.query("ambient", &[Value::str(form)]).is_ok(),
+                "{form} should succeed virtualized"
+            );
+        }
     }
-    let error = Module::loaded(INIT_HBC.to_vec(), APP, GRANTS).unwrap_err();
-    assert!(error.contains("module did not load"), "{error}");
-    diagnostic(&error, "Date.now()");
+    // Module-level Date.now() + imported inputs.ts Math.random() load cleanly and
+    // latch module-sticky clock & entropy taint (LLP 1195.000 D2.5).
+    let init_mod = Module::loaded(INIT_HBC.to_vec(), APP, GRANTS).unwrap();
+    assert_eq!(init_mod.ambient_taint(""), (true, true));
 }
 
 #[test]
 fn ambient_reads_still_refuse_after_the_host_fulfills_a_fetch() {
     let mut module = module();
     let mut store = Store::new(GRANTS, vec![]);
+    let timer_forms = ["interval", "computed-interval", "frame"];
     for &(form, api) in FORMS {
         let args = [Value::str(form)];
         assert!(matches!(
@@ -215,7 +336,14 @@ fn ambient_reads_still_refuse_after_the_host_fulfills_a_fetch() {
                 Answer::Now(value) => value,
                 Answer::Later(_) => panic!("second request"),
             });
-        refused(result, api);
+        if timer_forms.contains(&form) {
+            refused(result, api);
+        } else {
+            assert!(
+                result.is_ok(),
+                "{form} after fetch should succeed virtualized: {result:?}"
+            );
+        }
     }
     assert_eq!(module.in_flight(), 0);
 }
@@ -238,6 +366,18 @@ fn explicit_dates_and_seeds_repeat_across_calls_modules_and_async_interleaving()
             Value::str(&[year; 4].join("/"))
         );
     }
+    // en-US defaults to h12, and hour12: false still means h23 there (ECMA-402 2024's
+    // [[hourCycle24]], as Chrome and Safari). Apple's Hermes prints 00:05 too but keeps the
+    // older rule's h24 in resolvedOptions().
+    let cycle = if cfg!(target_vendor = "apple") {
+        "h24"
+    } else {
+        "h23"
+    };
+    assert_eq!(
+        module.query("hour12", &[]).unwrap(),
+        Value::str(&format!("00:05/{cycle}/00:05:00"))
+    );
     module.unload();
     module.load().unwrap();
     assert_eq!(module.query("explicit", &args).unwrap(), expected);
@@ -264,21 +404,153 @@ fn explicit_dates_and_seeds_repeat_across_calls_modules_and_async_interleaving()
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn new_date_formatters_follow_the_system_time_zone() {
+    // TZ and Foundation's zone cache belong to the process, not a test thread.
+    const CHILD: &str = "EXACT_TEST_DATE_ZONE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "inputs::new_date_formatters_follow_the_system_time_zone",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("TZ", "America/Los_Angeles")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    unsafe extern "C" {
+        fn tzset();
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFTimeZoneResetSystem();
+    }
+    let mut module = module();
+    let mut first: Option<serde_json::Value> = None;
+    for zone in ["America/Los_Angeles", "Asia/Tokyo", "America/Los_Angeles"] {
+        std::env::set_var("TZ", zone);
+        // No other test runs in this child; both native zone caches must reread TZ.
+        unsafe {
+            tzset();
+            CFTimeZoneResetSystem();
+        }
+        let answer = module
+            .query(
+                "localDates",
+                &[Value::Number(1_794_340_800_000.0), Value::str(zone)],
+            )
+            .unwrap();
+        let read: serde_json::Value = serde_json::from_str(answer.as_str().unwrap()).unwrap();
+        assert_eq!(read["engineZone"], zone, "the engine sees the new zone");
+        assert_eq!(read["current"], read["expected"], "{zone}");
+        if let Some(first) = &first {
+            assert_eq!(
+                read["held"], first["held"],
+                "existing formatters keep their zone"
+            );
+            assert_eq!(read["pinned"], first["pinned"], "explicit UTC stays fixed");
+        } else {
+            assert_eq!(read["held"][0], zone);
+            first = Some(read);
+        }
+    }
+}
+
+#[test]
+fn agent_session_pins_omitted_intl_and_to_locale_time_zone() {
+    const CHILD: &str = "EXACT_TEST_AGENT_ZONE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        for (override_zone, expected) in [
+            (None, "UTC"),
+            (Some("America/Los_Angeles"), "America/Los_Angeles"),
+        ] {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "inputs::agent_session_pins_omitted_intl_and_to_locale_time_zone",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(CHILD, expected)
+            .env("TZ", "Asia/Taipei")
+            .env("EXACT_AGENT", "1");
+            if let Some(zone) = override_zone {
+                cmd.env("EXACT_AGENT_TIME_ZONE", zone);
+            } else {
+                cmd.env_remove("EXACT_AGENT_TIME_ZONE");
+            }
+            let output = cmd.output().unwrap();
+            assert!(
+                output.status.success(),
+                "expected {expected}:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return;
+    }
+
+    let expected = std::env::var(CHILD).unwrap();
+    let plan = contract::compile(SRC).expect("fixture plan compiles");
+    let mut m = Module::new(HBC.to_vec(), APP, GRANTS).with_agent_seed(Some(1));
+    m.set_budget_ms(f64::INFINITY);
+    m.load().expect("agent inputs fixture loads");
+    m.bind(&plan);
+    let answer = m
+        .query(
+            "localDates",
+            &[Value::Number(1_754_762_011_000.0), Value::str(&expected)],
+        )
+        .unwrap();
+    let read: serde_json::Value = serde_json::from_str(answer.as_str().unwrap()).unwrap();
+    assert_eq!(read["engineZone"], expected);
+    assert_eq!(read["current"], read["expected"]);
+    assert_eq!(read["held"][0], expected);
+}
+
 #[test]
 fn bake_refuses_ambient_reads_and_keeps_explicit_inputs_as_compiled_data() {
+    let timer_forms = ["interval", "computed-interval", "frame"];
     for &(form, api) in FORMS {
         let source = SRC.replace("explicit(elapsedMs, seed)", &format!("ambient(\"{form}\")"));
         let mut baking = Module::inspect(HBC.to_vec()).unwrap();
         baking.set_budget_ms(f64::INFINITY);
-        let error = contract::bake(contract::compile(&source).unwrap(), baking).unwrap_err();
-        diagnostic(&error.to_string(), api);
+        if timer_forms.contains(&form) {
+            let error = contract::bake(contract::compile(&source).unwrap(), baking).unwrap_err();
+            diagnostic(&error.to_string(), api);
+        } else {
+            // Virtualized clock & Math.random() bake cleanly while excluding tainted answers (LLP 1195.000 D2).
+            let baked = contract::bake(contract::compile(&source).unwrap(), baking).unwrap();
+            let row = &baked.resources[0];
+            assert_eq!(
+                row.initial.len, 0,
+                "{form}: tainted answer must not be baked"
+            );
+            if form.contains("random") {
+                assert!(row.reader, "{form}: entropy draw marks reader");
+            }
+        }
     }
+    // `inputs.ts` runs Date.now() and Math.random() at module initialization (`atInit`),
+    // so module-sticky taint excludes its answers from bake (LLP 1195.000 D2.5).
     let a = contract::bake(plan(), module()).unwrap();
     let b = contract::bake(plan(), module()).unwrap();
     assert_eq!(a.encode(), b.encode());
-    assert!(
-        a.resources[0].initial.len > 0,
-        "explicit boot inputs can be baked"
+    assert_eq!(
+        a.resources[0].initial.len, 0,
+        "module-sticky init taint excludes answers from bake"
     );
 }
 

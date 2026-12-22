@@ -6,7 +6,7 @@
 // server's return route. Drive 8's origin rule is the runner's test
 // (contract/cli/tests/it/sign_in.rs) until a tool door produces one.
 //
-// usage: bun packages/sign-in/test/drives.mjs [web|ios|macos] [--only 1,2,…]
+// usage: bun packages/sign-in/test/drives.mjs [web|ios|macos|android] [--only 1,2,…]
 //   Builds nothing on Apple: build the fixture first (host/apple/build.mjs
 //   auth-fixture-apple, `--ios --sim <udid>` for a simulator). Starts the
 //   fixture server on 4331 with the fixture provider's key, and stops it;
@@ -18,7 +18,7 @@ import { join, resolve } from 'node:path';
 import { respond } from './idp.mjs';
 
 const root = resolve(import.meta.dir, '../../..');
-const argv = process.argv.slice(2), host = argv.find((a) => ['web', 'ios', 'macos'].includes(a)) ?? 'web';
+const argv = process.argv.slice(2), host = argv.find((a) => ['web', 'ios', 'macos', 'android'].includes(a)) ?? 'web';
 const only = argv.includes('--only') ? argv[argv.indexOf('--only') + 1].split(',').map(Number) : null;
 const { open } = await import(resolve(root, 'scripts/agent.mjs'));
 const ISSUER = 'http://127.0.0.1:4331';
@@ -53,18 +53,47 @@ const signedIn = (s, name) => until(s, async () => (await session(s)) === `Signe
 const audience = { web: { apple: 'com.exact.authfixture.web', google: 'fixture-web.apps.googleusercontent.com' },
   ios: { apple: 'com.exact.authfixture', google: 'fixture-ios.apps.googleusercontent.com' } };
 audience.macos = audience.ios;
+audience.android = { google: audience.web.google };
 
 await fetch(`${ISSUER}/fixture/reset`);
 let s;
-try { s = await open({ host, app: 'auth-fixture', storage: `sign-in-${Date.now().toString(36)}` }); }
+try { s = await open({ host, app: 'auth-fixture', reader: host === 'android' || undefined, env: { EXACT_AUTH_FIXTURE: ISSUER }, size: host === 'web' ? [402, 778] : undefined,
+  storage: `sign-in-${Date.now().toString(36)}` }); }
 catch (e) { server.kill(); rmSync(dir, { recursive: true, force: true }); throw e; }
 const run = (n) => !only || only.includes(n);
-const appleHere = host !== 'macos';
+const appleHere = host === 'ios' || host === 'web';
 try {
   await s.clock('settle');
+  if (host === 'android') {
+    const caps = await until(s, async () => (await s.state()).resources?.identities);
+    const google = caps?.providers?.google;
+    check(3, 'Android offers standalone Google in both modes', google?.active && google.passive && !google.withPublicKey, JSON.stringify(caps));
+    check(3, 'Android offers no Apple button', !caps?.providers?.apple?.active && !(await shown(s, 'apple-sign-in')));
+  } else if (host !== 'web') {
+    const caps = (await s.state()).resources?.identities;
+    check(3, 'default capabilities offer combined Apple/passkey requests on iOS and hide Google',
+      caps?.providers?.google?.active === false && caps?.providers?.apple?.withPublicKey === (host === 'ios'),
+      JSON.stringify(caps));
+    check(3, 'the default app shows no Google button', !(await shown(s, 'google-sign-in')));
+    // The remaining drives exercise ticket handling with explicitly simulated cells.
+    await s.prefer({ extension: `sign-in.getIdentityCapabilities=${JSON.stringify({ providers: {
+      google: { active: true },
+    } })}` });
+    await s.clock('settle');
+  }
   if (run(1) && appleHere) {
     // A passive offer may be held first where the target has one (drive 4); the press supersedes it.
     await until(s, () => shown(s, 'apple-sign-in'));
+    const layout = await s.layout();
+    const box = (l, id) => l.nodes.find((n) => n.testId === id);
+    for (const id of ['apple-sign-in', 'google-sign-in']) {
+      check(1, `${id} keeps its authored 44-point height`, box(layout, id)?.h === 44, JSON.stringify(box(layout, id)));
+    }
+    await s.tap('auth', { wheel: [0, 10000] });
+    await s.clock('settle');
+    const scrolled = await s.layout(), lower = box(scrolled, 'attestation-status');
+    check(1, 'the demos scroll to the lower controls', box(scrolled, 'auth')?.sy > 0
+      && lower?.y >= 0 && lower.y + lower.h <= scrolled.viewport.h, JSON.stringify({ auth: box(scrolled, 'auth'), lower }));
     await s.tap('apple-sign-in');
     const t = await identityTicket(s, (a) => a.identity.mode === 'active');
     const p = t?.device.args.identity.providers[0] ?? {};
@@ -104,8 +133,8 @@ try {
     check(3, 'signed in with Google', (await session(s)) === 'Signed in as fixture@google.example', String(await session(s)));
   }
   if (run(4)) {
-    await s.tap('sign-out');
     if (host === 'ios') {
+      await s.tap('sign-out');
       const t = await identityTicket(s, (a) => a.identity.mode === 'passive');
       check(4, 'signed out, one ticket holds a passkey and passive Apple', !!t?.device.args.options?.challenge && t.device.args.identity.providers.map((p) => p.provider).join() === 'apple', JSON.stringify(await tickets(s)));
       if (t) await answer(s, t);
@@ -113,9 +142,21 @@ try {
       check(4, 'answered with an identity credential: signed in', (await session(s)) === 'Signed in as Ada Fixture', String(await session(s)));
       await s.tap('sign-out');
     } else {
-      await until(s, async () => (await text(s, 'offered')) !== '');
-      check(4, `on ${host} the passive request beside a passkey fails NotSupportedError, with no identity ticket`, (await text(s, 'offered')) === 'No sign-in sheet here' && !(await tickets(s)).some((t) => t.device.args.identity), `${await text(s, 'offered')} ${JSON.stringify(await tickets(s))}`);
-      check(4, 'and the app shows the buttons', (await shown(s, 'google-sign-in')) && (host === 'macos' || (await shown(s, 'apple-sign-in'))));
+      const offers = async () => (await s.state()).sent?.offerSignIn?.times ?? 0;
+      // An offer's task is due a millisecond after what arms it, which `clock +1` reaches: a settle that stops at
+      // a held ticket (the web's conditional passkey request) runs no task due a commit later. The launch's offer
+      // is made before the sign-out, so the count then rises for the sign-out's alone.
+      await s.clock('+1');
+      await s.clock('settle');
+      const before = await offers();
+      await s.tap('sign-out');
+      const offered = await until(s, async () => { await s.clock('+1'); return (await offers()) > before; });
+      // The settle lands the offer's answer. A send that failed would keep an earlier offer's message.
+      await s.clock('settle');
+      const failure = (await s.state()).mutationFailures?.offered;
+      check(4, `on ${host} this sign-out's passive request beside a passkey fails NotSupportedError, with no identity ticket`, offered && !failure && (await text(s, 'offered')) === 'No sign-in sheet here' && !(await tickets(s)).some((t) => t.device.args.identity),
+        `offers ${before} -> ${await offers()}; ${failure ? JSON.stringify(failure) : await text(s, 'offered')} ${JSON.stringify(await tickets(s))}`);
+      check(4, 'and the app shows the buttons', (await shown(s, 'google-sign-in')) && (!appleHere || (await shown(s, 'apple-sign-in'))));
     }
   }
   if (run(5)) {

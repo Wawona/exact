@@ -7,23 +7,24 @@
 //!
 //! Rehydration rebuilds frames and Taffy handles from authored columns.
 
-use crate::id::{BoxInset, IdMap};
+use crate::id::{BoxInset, IdMap, IdSet, RetiredViews};
 use crate::shared_style::SharedStyles;
 use crate::sorted::SlotSet;
 use std::rc::Rc;
 pub(crate) mod alert;
+pub(crate) mod bar_text;
 pub(crate) mod button;
 pub(crate) mod control_text;
 pub(crate) mod defaults;
 mod inline_image;
+mod styles;
+mod text_runs;
 pub mod text_style;
 
 use taffy::NodeId;
 
 use crate::error::ApplyError;
-use crate::generated::{
-    FieldSizing, InheritedStyle, NodeType, PropId, StyleId, StyleMask, StyleProps,
-};
+use crate::generated::{InheritedStyle, NodeType, PropId, StyleId, StyleMask, StyleProps};
 use crate::id::{Frame, NodeFlags, NodeKey, ViewId};
 use crate::props::{PropList, PropValue};
 use crate::style::Env;
@@ -45,6 +46,7 @@ pub struct NodeArena {
     pub(crate) layout_dirty: SlotSet,
     // Equal styles are one allocation (`shared_style`).
     styles: Vec<Rc<StyleProps>>,
+    pub(crate) scaled: SlotSet,
     shared: SharedStyles,
     props: Vec<PropList>,
     /// Live nodes per prop id and per node type: a host's scan for a few
@@ -64,10 +66,20 @@ pub struct NodeArena {
     // @ref LLP 1043.000 §3 D4 — no per-node vector or allocation.
     pub(crate) flow: IdMap<u32, crate::flow::FlowState>,
     pub(crate) exclusion_slots: SlotSet,
+    /// The boxes that reserve on some edge (LLP 1123 D11): none, in most
+    /// documents, lets layout and observations skip asking each box.
+    pub(crate) reserving: SlotSet,
+    /// The boxes that ignore the container region on some edge (LLP 1123
+    /// D4), which the solve measures.
+    pub(crate) ignoring: SlotSet,
+    /// What each node's lengths read of its own environment (LLP 1123 D9).
+    pub(crate) readers: crate::kernel::readers::Readers,
+    /// The owners' bands and the readers' observations (LLP 1123 D9).
+    pub(crate) observations: crate::kernel::observe::Observations,
     /// @ref LLP 1093 D7 — multi-column containers and their last cuts.
     pub(crate) frag: crate::fragment::FragState,
-    /// Slots whose style writes a row in `rem`/`em` (LLP 1069.000 D3).
-    pub(crate) relative_slots: SlotSet,
+    /// Relative rows and the slots whose inputs changed (LLP 1069.000 D3).
+    pub(crate) relative: crate::txn::relative::Slots,
     /// System symbols whose role or font changed: their natural size is
     /// measured again before the next layout (`Kernel::measure_symbols`).
     pub(crate) symbols_owed: SlotSet,
@@ -75,13 +87,48 @@ pub struct NodeArena {
     /// current role and font, under the measurer's revision the kernel last
     /// measured at (`Kernel::measures_symbol`).
     pub(crate) measured_symbols: SlotSet,
+    /// The tablists and radio groups, which an Apple host can draw as its
+    /// own segmented control (`Kernel::measure_segments`).
+    pub(crate) segment_groups: SlotSet,
+    /// What the kernel last asked its measurer about each group, and the
+    /// answer (`NodeArena::segment_size`).
+    pub(crate) segment_measures: IdMap<u32, crate::segmented::SegmentMeasure>,
+    /// The size of each group's control in its box that its host last
+    /// reported, which stands (`NodeArena::segment_size`).
+    pub(crate) segment_reports: IdMap<u32, (f32, f32)>,
+    /// The views that handle a press (`Kernel::set_presses`): an Apple host
+    /// draws only those as a segmented control's segments.
+    pub(crate) presses: SlotSet,
+    /// What UIKit draws for each group it draws a control for (`NodeArena::apple_group`).
+    pub(crate) apple_groups: IdMap<u32, crate::segmented::AppleGroup>,
+    /// The groups whose inputs changed since the kernel last decided them (`Kernel::measure_segments`).
+    pub(crate) segments_dirty: SlotSet,
+    /// The groups whose decision changed since their host last read it (`Kernel::take_apple_groups`).
+    pub(crate) apple_changed: SlotSet,
     /// What a host last reported for a mark it sizes alike for every node
     /// (`control::shared_size`), by kind and font size bits.
     pub(crate) mark_sizes: Vec<((crate::ControlKind, u32), (f32, f32))>,
     /// The kind and font size each standing mark report was made under (`Kernel::mark_withdrawn`).
     pub(crate) mark_reports: IdMap<u32, (crate::ControlKind, u32)>,
+    pub(crate) bar_symbols: Vec<(u32, f32)>,
+    /// Column widths chosen in the window, by the header cell that owns them.
+    pub(crate) table_column_widths: IdMap<u32, f32>,
     /// Slots that are `position: sticky` (LLP 1083 D3).
     pub(crate) sticky_slots: SlotSet,
+    /// Slots whose layout position is `absolute` or `fixed` (LLP 1123 D14, pinned depth).
+    pub(crate) pinned_slots: SlotSet,
+    /// Live `Text` slots whose `AccessibilityHeadingLevel` is `Int(1)` (LLP 1208.000 D3).
+    pub(crate) heading_slots: IdSet<u32>,
+    /// Scrollers, boxes whose style can reach past their border box, and boxes with `-exact-safe-area-extend`
+    /// (LLP 1123 D13, D14).
+    pub(crate) reach_slots: (SlotSet, SlotSet, SlotSet),
+    /// Slots whose node carries `navigationBack`, attached or not (bars.rs).
+    pub(crate) navigation_slots: SlotSet,
+    /// Slots whose node carries `toolbarPlacement`, attached or not (LLP 1123 D7's keyboard toolbars).
+    pub(crate) toolbar_slots: SlotSet,
+    /// Live nodes tagged `ul` or `ol`, attached or not: with fewer than two,
+    /// no list is in a list (`style::prose`).
+    pub(crate) prose_lists: u32,
     /// Slots in HTML's top layer: popovers, unless their author made them
     /// sticky (`top_layer::lifted`). Each is laid out in the viewport, a
     /// block the kernel implies (`Kernel::imply_blocks`).
@@ -101,11 +148,13 @@ pub struct NodeArena {
     /// host says and its next commit applies.
     pub(crate) bold_text: bool,
     pub(crate) bold_text_next: Option<bool>,
+    pub(crate) natural_text: bool, // `Kernel::set_natural_text` (LLP 1060.000 D3)
     /// Which font stacks are the system's, by id, as the plan says.
     pub(crate) system_stacks: Vec<bool>,
     /// Scrollable overflow from the last layout: the content's extent in the
-    /// node's own space (width, height), Taffy's `content_size`.
-    contents: Vec<(f32, f32)>,
+    /// node's own space (width, height), Taffy's `content_size`, with whether
+    /// it flows from the end of each axis, x then y, from the same pass.
+    pub(crate) contents: Vec<((f32, f32), [bool; 2])>,
     /// Padding and border published by the document or content-region
     /// layout: the slots it published for, and of those the few whose inset
     /// is not all zero (most boxes have neither padding nor border).
@@ -125,9 +174,8 @@ pub struct NodeArena {
     /// The margin the platform's cell gives a cells list's rows at each end,
     /// by the list's slot (LLP 1138): a few lists at most.
     list_margins: Vec<(u32, [f32; 2])>,
-    /// Alert roots whose host supplies the CSS `::before` title item. The
-    /// engine derives the item from the root's live label and inherited text.
-    pub(crate) alert_prefixes: SlotSet,
+    /// Host-rendered alert titles, and the popovers open as choosers.
+    pub(crate) alert_state: alert::State,
     /// The containing blocks hosts gave subtrees (LLP 1115.002 D8.2).
     pub(crate) blocks: crate::kernel::Blocks,
     taffy: Vec<Option<NodeId>>,
@@ -135,11 +183,17 @@ pub struct NodeArena {
     free: Vec<u32>,
     roots: Vec<u32>,
     by_local: IdMap<ViewId, u32>,
+    pub(crate) retired_views: Option<RetiredViews>,
     live_count: usize,
     /// The page's environment (LLP 1001 §2): what `env()` lengths resolve
     /// to. The host's, not the tree's — a reset keeps it.
     env: Env,
+    /// Early layout viewport basis for retained `Translate` and `PressTranslate`
+    /// rows (`Kernel::set_viewport_basis`), cleared when layout updates `env`.
+    pub(crate) translate_viewport: Option<(f32, f32)>,
     control_styles: Option<Box<[StyleProps; 10]>>,
+    /// What a navigation bar gives the readouts it hosts (LLP 1141.004 D3).
+    pub(crate) bar_text: bar_text::BarText,
     pub(crate) field_content: IdMap<u32, Frame>,
     pub(crate) button_bases: IdMap<u32, Option<f32>>,
     /// Each node's host-known state looks (LLP 1121 D8, `Op::SetLooks`):
@@ -151,6 +205,9 @@ pub struct NodeArena {
     pub(crate) fit_scales: IdMap<u32, f32>,
     pub(crate) document_language: String,
     pub(crate) document_style: StyleProps,
+    /// iOS's text style rows at the root font size, made when first read
+    /// and dropped when the root changes (`text_style.rs`).
+    pub(crate) ios_text_styles: std::cell::OnceCell<Rc<[StyleProps]>>,
     /// A clone's wide colours, kept while it lives apart from a kernel:
     /// let go once a kernel holding it publishes its own mark.
     pub(crate) kept: crate::style::wide::Keep,
@@ -172,6 +229,7 @@ impl Clone for NodeArena {
             child_indices: self.child_indices.clone(),
             layout_dirty: self.layout_dirty.clone(),
             styles: self.styles.clone(),
+            scaled: self.scaled.clone(),
             shared: self.shared.clone(),
             props: self.props.clone(),
             prop_counts: self.prop_counts.clone(),
@@ -183,13 +241,32 @@ impl Clone for NodeArena {
             frames: self.frames.clone(),
             flow: self.flow.clone(),
             exclusion_slots: self.exclusion_slots.clone(),
+            reserving: self.reserving.clone(),
+            ignoring: self.ignoring.clone(),
+            readers: self.readers.clone(),
+            observations: self.observations.clone(),
             frag: self.frag.clone(),
-            relative_slots: self.relative_slots.clone(),
+            relative: self.relative.clone(),
             symbols_owed: self.symbols_owed.clone(),
             measured_symbols: self.measured_symbols.clone(),
+            segment_groups: self.segment_groups.clone(),
+            segment_measures: self.segment_measures.clone(),
+            segment_reports: self.segment_reports.clone(),
+            presses: self.presses.clone(),
+            apple_groups: self.apple_groups.clone(),
+            segments_dirty: self.segments_dirty.clone(),
+            apple_changed: self.apple_changed.clone(),
             mark_sizes: self.mark_sizes.clone(),
             mark_reports: self.mark_reports.clone(),
+            bar_symbols: self.bar_symbols.clone(),
+            table_column_widths: self.table_column_widths.clone(),
             sticky_slots: self.sticky_slots.clone(),
+            pinned_slots: self.pinned_slots.clone(),
+            reach_slots: self.reach_slots.clone(),
+            navigation_slots: self.navigation_slots.clone(),
+            toolbar_slots: self.toolbar_slots.clone(),
+            prose_lists: self.prose_lists,
+            heading_slots: self.heading_slots.clone(),
             top_layer_slots: self.top_layer_slots.clone(),
             timelines: self.timelines.clone(),
             root_font_size_next: self.root_font_size_next,
@@ -197,6 +274,7 @@ impl Clone for NodeArena {
             display_scale_next: self.display_scale_next,
             bold_text: self.bold_text,
             bold_text_next: self.bold_text_next,
+            natural_text: self.natural_text,
             system_stacks: self.system_stacks.clone(),
             contents: self.contents.clone(),
             insets: self.insets.clone(),
@@ -205,22 +283,26 @@ impl Clone for NodeArena {
             covers: self.covers.clone(),
             grouped_margins: self.grouped_margins.clone(),
             list_margins: self.list_margins.clone(),
-            alert_prefixes: self.alert_prefixes.clone(),
+            alert_state: self.alert_state.clone(),
             blocks: self.blocks.clone(),
             taffy: self.taffy.clone(),
             is_root: self.is_root.clone(),
             free: self.free.clone(),
             roots: self.roots.clone(),
             by_local: self.by_local.clone(),
+            retired_views: self.retired_views.clone(),
             live_count: self.live_count,
             env: self.env.clone(),
+            translate_viewport: self.translate_viewport,
             control_styles: self.control_styles.clone(),
+            bar_text: self.bar_text.clone(),
             field_content: self.field_content.clone(),
             button_bases: self.button_bases.clone(),
             looks: self.looks.clone(),
             fit_scales: self.fit_scales.clone(),
             document_language: self.document_language.clone(),
             document_style: self.document_style.clone(),
+            ios_text_styles: self.ios_text_styles.clone(),
             text_revisions: vec![TextRevisions::default(); self.text_revisions.len()],
             text_domain: TextDomain::default(),
             text_serial: 0,
@@ -257,7 +339,10 @@ impl NodeArena {
     /// kernel's to re-derive (`Kernel::set_env`).
     pub fn set_env(&mut self, env: Env) {
         self.env = env;
+        self.readers.invalidate();
+        self.observations.invalidate();
         self.refresh_control_styles();
+        self.refresh_bar_start();
     }
     /// Forget every allocation while retaining each slot's generation.
     ///
@@ -271,17 +356,39 @@ impl NodeArena {
         self.button_bases.clear();
         self.looks.clear();
         self.fit_scales.clear();
+        self.scaled.clear();
         self.flow.clear();
         self.exclusion_slots.clear();
+        self.reserving.clear();
+        self.ignoring.clear();
+        self.readers.clear();
+        self.observations = self.observations.after_reset();
         self.frag = Default::default();
-        self.relative_slots.clear();
+        self.relative = Default::default();
         self.symbols_owed.clear();
         self.measured_symbols.clear();
+        self.segment_groups.clear();
+        self.segment_measures.clear();
+        self.segment_reports.clear();
+        self.presses.clear();
+        self.apple_groups.clear();
+        self.segments_dirty.clear();
+        self.apple_changed.clear();
         self.mark_sizes.clear();
         self.mark_reports.clear();
+        self.bar_symbols.clear();
+        self.bar_text.flips.clear();
+        self.table_column_widths.clear();
         self.sticky_slots.clear();
+        self.pinned_slots.clear();
+        self.reach_slots = Default::default();
         self.top_layer_slots.clear();
+        self.navigation_slots.clear();
+        self.toolbar_slots.clear();
+        self.prose_lists = 0;
+        self.heading_slots = IdSet::default();
         self.timelines = Default::default();
+        self.shared.unshared.clear();
         for slot in 0..self.live.len() {
             self.live[slot] = false;
             self.parents[slot] = None;
@@ -293,7 +400,7 @@ impl NodeArena {
             self.prop_counts.clear();
             self.type_counts.clear();
             self.frames[slot] = Frame::default();
-            self.contents[slot] = (0.0, 0.0);
+            self.contents[slot] = Default::default();
             self.taffy[slot] = None;
             self.is_root[slot] = false;
         }
@@ -303,11 +410,14 @@ impl NodeArena {
         self.covers.clear();
         self.grouped_margins.clear();
         self.list_margins.clear();
-        self.alert_prefixes.clear();
+        self.alert_state.clear();
         self.blocks = Default::default();
         self.free = (0..self.live.len() as u32).rev().collect();
         self.roots.clear();
         self.by_local.clear();
+        if let Some(retired) = &mut self.retired_views {
+            *retired = RetiredViews::default();
+        }
         self.live_count = 0;
     }
     /// Slots the columns hold (live plus free).
@@ -325,6 +435,14 @@ impl NodeArena {
     /// most rows a fling mounts; this is how they come back once it settles.
     /// Below that, a trim changes nothing, so a steady tree never churns.
     pub(crate) fn trim(&mut self) {
+        // A style written in place goes back into the table, so equal ones
+        // share one allocation again and the table marks their colours.
+        let unshared = std::mem::take(&mut self.shared.unshared);
+        for slot in unshared.iter() {
+            let initial = self.shared.default_style();
+            let own = std::mem::replace(&mut self.styles[slot as usize], initial);
+            self.styles[slot as usize] = self.shared.intern(Rc::unwrap_or_clone(own));
+        }
         self.shared.trim();
         if self.live.capacity() <= 2 * self.live_count.max(64) {
             return;
@@ -393,12 +511,6 @@ impl NodeArena {
     /// Node type of a slot.
     pub fn node_type(&self, slot: u32) -> NodeType {
         self.node_types[slot as usize]
-    }
-    /// Whether a slot is a `<button>` element on the web: a Pressable,
-    /// whatever its ARIA role, unless an `href` makes it an `<a>`.
-    pub(crate) fn is_button(&self, slot: u32) -> bool {
-        self.node_type(slot) == NodeType::Pressable
-            && self.props(slot).str(crate::PropId::Href).is_none()
     }
     /// Parent slot.
     pub fn parent(&self, slot: u32) -> Option<u32> {
@@ -585,6 +697,17 @@ impl NodeArena {
         copy
     }
 
+    /// Take as spent the text revisions a trial copied from this arena gave
+    /// (`trial_copy`), so that no later revision here gives one again. A
+    /// trial that renewed its namespace leaves this arena to renew its own
+    /// at its next revision.
+    pub(crate) fn spend_text_revisions(&mut self, trial: &Self) {
+        self.text_serial = match trial.text_domain == self.text_domain {
+            true => self.text_serial.max(trial.text_serial),
+            false => u64::MAX,
+        };
+    }
+
     pub(crate) fn renew_text_namespace(&mut self) {
         self.text_domain = TextDomain::default();
         self.text_serial = 0;
@@ -661,7 +784,9 @@ impl NodeArena {
                 self.copy_inherited(slot, rows, take)
             });
         paragraph.markup = self.markup(slot);
-        // Bold Text, as its runs are (LLP 1115.000 D12.3).
+        paragraph.natural = crate::text::natural::is_natural(self, slot)
+            && paragraph.markup != crate::text::Markup::Markdown; // its source is not what it shows
+                                                                  // Bold Text, as its runs are (LLP 1115.000 D12.3).
         self.embolden(slot, &mut paragraph.strut);
         if scale != 1.0 {
             paragraph.strut = paragraph.strut.scaled(scale);
@@ -684,182 +809,6 @@ impl NodeArena {
     /// A fitted paragraph's runs are at the scale its layout chose.
     pub fn text_runs<'a>(&'a self, slot: u32, out: &mut Vec<TextRun<'a>>) {
         self.text_runs_at(slot, self.fit_scale(slot), out);
-    }
-
-    pub(crate) fn reservation_text<'a>(
-        &self,
-        slot: u32,
-        text: &'a str,
-    ) -> std::borrow::Cow<'a, str> {
-        let rows = crate::text::RunRows::from_rows(self.style(slot), |rows, take| {
-            self.copy_inherited(slot, rows, take)
-        });
-        rows.hyphens.shown(crate::text::case::shown(
-            rows.transform,
-            text,
-            Default::default(),
-        ))
-    }
-
-    /// [`Self::text_runs`] at `scale` of their size (a fit's measurement).
-    pub(crate) fn text_runs_at<'a>(&'a self, slot: u32, scale: f32, out: &mut Vec<TextRun<'a>>) {
-        let start = out.len();
-        let rows = crate::text::RunRows::from_rows(&self.styles[slot as usize], |rows, take| {
-            self.copy_inherited(slot, rows, take)
-        });
-        self.text_runs_after(
-            slot,
-            rows,
-            out,
-            &mut crate::text::case::WordBoundary::default(),
-        );
-        if scale != 1.0 {
-            for run in &mut out[start..] {
-                run.style = run.style.scaled(scale);
-            }
-        }
-    }
-
-    fn text_runs_after<'a>(
-        &'a self,
-        slot: u32,
-        rows: crate::text::RunRows,
-        out: &mut Vec<TextRun<'a>>,
-        boundary: &mut crate::text::case::WordBoundary,
-    ) {
-        let s = slot as usize;
-        match self.node_types[s] {
-            NodeType::TextInput => {
-                let mut style = rows.style();
-                self.embolden(slot, &mut style);
-                // An input has a line box even when empty (the web's
-                // `<input>`): its value, else its placeholder, else one space.
-                let props = &self.props[s];
-                // Fixed controls have a preferred size independent of their
-                // current value. HTML's default character width is 20; a
-                // textarea's default is two rows. Explicit CSS dimensions
-                // still win in layout. Content sizing measures the live value.
-                let text = if self.styles[s].field_sizing == FieldSizing::Fixed {
-                    if props.str(PropId::SemanticTag) == Some("textarea") {
-                        "00000000000000000000\n00000000000000000000"
-                    } else {
-                        "00000000000000000000"
-                    }
-                } else {
-                    props
-                        .str(PropId::Value)
-                        .filter(|v| !v.is_empty())
-                        .or_else(|| props.str(PropId::Placeholder).filter(|p| !p.is_empty()))
-                        .unwrap_or(" ")
-                };
-                out.push(TextRun {
-                    text: text.into(),
-                    style,
-                    inline: None,
-                });
-                // A textarea's final Return creates a caret line. Paragraph
-                // shapers can omit a terminal break, so retain that line with
-                // zero-width measurement content, never in the field's value.
-                if self.styles[s].field_sizing == FieldSizing::Content
-                    && props.str(PropId::SemanticTag) == Some("textarea")
-                    && text.ends_with('\n')
-                {
-                    out.push(TextRun {
-                        text: "\u{200b}".into(),
-                        style,
-                        inline: None,
-                    });
-                }
-            }
-            _ => {
-                if let Some(text) = self.props[s].str(PropId::Text) {
-                    let shown = if self.markup(slot) == crate::text::Markup::Markdown {
-                        text.into()
-                    } else {
-                        rows.hyphens.shown(crate::text::case::shown(
-                            rows.transform,
-                            text,
-                            *boundary,
-                        ))
-                    };
-                    boundary.push(text);
-                    let mut style = rows.style();
-                    // Bold Text (LLP 1115.000 D12.3), as `text_style` reads it.
-                    self.embolden(slot, &mut style);
-                    out.push(TextRun {
-                        text: shown,
-                        style,
-                        inline: None,
-                    });
-                } else {
-                    for child in &self.children[s] {
-                        match self.node_types[*child as usize] {
-                            NodeType::Text => {
-                                let rows = self.run_style_rows(*child, rows);
-                                self.text_runs_after(*child, rows, out, boundary);
-                            }
-                            // Its alignment reads its parent's font (CSS 2
-                            // §10.8.1), so its run is in the paragraph's style.
-                            NodeType::Image if self.is_run_image(*child) => {
-                                out.push(TextRun {
-                                    text: crate::text::inline_box::INLINE_BOX_TEXT.into(),
-                                    style: rows.style(),
-                                    inline: Some(
-                                        crate::text::inline_box::inline_image(self, *child)
-                                            .reserved,
-                                    ),
-                                });
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// The string the `Text` leaf at `slot` shows: its `text` prop as its
-    /// paragraph's runs carry it ([`Self::text_runs`]), for a host that
-    /// paints from props rather than from runs. `capitalize` reads the
-    /// runs before this one, so it asks the whole paragraph.
-    pub fn shown_text(&self, slot: u32) -> Option<std::borrow::Cow<'_, str>> {
-        let text = self.props[slot as usize].str(PropId::Text)?;
-        let transform = self
-            .computed_source(slot, StyleId::TextTransform)
-            .text_transform;
-        let hyphens = self.computed_source(slot, StyleId::Hyphens).hyphens;
-        if self.node_types[slot as usize] != NodeType::Text
-            || self.markup(slot) == crate::text::Markup::Markdown
-        {
-            return Some(text.into());
-        }
-        if transform != crate::TextTransform::Capitalize {
-            return Some(hyphens.shown(transform.apply(text, "")));
-        }
-        let mut owner = slot;
-        while self.is_inline_run(owner) {
-            owner = self.parents[owner as usize]?;
-        }
-        let (mut runs, mut leaves) = (Vec::new(), Vec::new());
-        self.text_runs(owner, &mut runs);
-        self.text_leaves(owner, &mut leaves);
-        let at = leaves.iter().position(|leaf| *leaf == slot)?;
-        runs.into_iter().nth(at).map(|run| run.text)
-    }
-
-    /// The leaves [`Self::text_runs`] makes a run of, in its order: its
-    /// texts, and its images (LLP 1011.002).
-    pub fn text_leaves(&self, slot: u32, out: &mut Vec<u32>) {
-        if self.props[slot as usize].str(PropId::Text).is_some() {
-            return out.push(slot);
-        }
-        for child in &self.children[slot as usize] {
-            match self.node_types[*child as usize] {
-                NodeType::Text => self.text_leaves(*child, out),
-                NodeType::Image if self.is_run_image(*child) => out.push(*child),
-                _ => {}
-            }
-        }
     }
 
     // ---- mutation (crate-private: only the transaction engine writes) ------
@@ -889,7 +838,7 @@ impl NodeArena {
                 self.layout_passes.push(0);
                 self.geometry_passes.push((0, 0));
                 self.frames.push(Frame::default());
-                self.contents.push((0.0, 0.0));
+                self.contents.push(Default::default());
                 self.taffy.push(None);
                 self.is_root.push(false);
                 self.text_revisions.push(TextRevisions::default());
@@ -905,13 +854,13 @@ impl NodeArena {
         self.local_ids[s] = id;
         self.parents[s] = None;
         self.children[s].clear();
-        self.styles[s] = self.shared.default_style();
+        self.styles[s] = self.shared.release(slot);
         self.uncount_props(slot);
         self.props[s].clear();
         self.flags[s] = NodeFlags::CREATED;
         self.layout_dirty.insert(slot);
         self.frames[s] = Frame::default();
-        self.contents[s] = (0.0, 0.0);
+        self.contents[s] = Default::default();
         self.set_inset(slot, None);
         self.intrinsic.remove(&slot);
         self.taffy[s] = None;
@@ -919,45 +868,93 @@ impl NodeArena {
         self.by_local.insert(id, slot);
         self.live_count += 1;
         self.revise_text(slot, true);
+        // A scroller by its type is one before any style is set
+        self.refresh_reach_sets(slot);
         Ok(slot)
     }
 
     pub(crate) fn free_slot(&mut self, slot: u32) {
-        self.field_content.remove(&slot);
-        self.mark_reports.remove(&slot);
+        if !self.bar_symbols.is_empty() {
+            self.bar_symbols.retain(|(s, _)| *s != slot);
+        }
+        if !self.field_content.is_empty() {
+            self.field_content.remove(&slot);
+        }
+        if !self.mark_reports.is_empty() {
+            self.mark_reports.remove(&slot);
+        }
+        if !self.table_column_widths.is_empty() {
+            self.table_column_widths.remove(&slot);
+        }
         self.exclusion_slots.remove(slot);
+        self.reserving.remove(slot);
+        self.ignoring.remove(slot);
+        self.readers.forget(slot);
+        self.observations.forget(slot);
         self.frag.forget(slot);
-        self.relative_slots.remove(slot);
+        self.relative.forget(slot, Some(self.key(slot)));
         self.symbols_owed.remove(slot);
         self.measured_symbols.remove(slot);
-        self.button_bases.remove(&slot);
-        self.looks.remove(&slot);
-        self.fit_scales.remove(&slot);
+        self.forget_segments(slot);
+        self.presses.remove(slot);
+        if !self.button_bases.is_empty() {
+            self.button_bases.remove(&slot);
+        }
+        if !self.looks.is_empty() {
+            self.looks.remove(&slot);
+        }
+        if !self.fit_scales.is_empty() {
+            self.fit_scales.remove(&slot);
+        }
+        self.scaled.remove(slot);
         self.sticky_slots.remove(slot);
+        self.pinned_slots.remove(slot);
+        self.reach_slots.0.remove(slot);
+        self.reach_slots.1.remove(slot);
+        self.reach_slots.2.remove(slot);
         self.top_layer_slots.remove(slot);
         self.layout_dirty.remove(slot);
-        self.flow.remove(&slot);
+        if !self.flow.is_empty() {
+            self.flow.remove(&slot);
+        }
         let s = slot as usize;
         debug_assert!(self.live[s], "free of a dead slot");
-        self.by_local.remove(&self.local_ids[s]);
+        let id = self.local_ids[s];
+        let removed = self.by_local.remove(&id);
+        debug_assert_eq!(removed, Some(slot));
+        if let Some(retired) = &mut self.retired_views {
+            retired.insert(id);
+        }
         self.live[s] = false;
         bump(&mut self.type_counts, self.node_types[s] as usize, false);
         self.uncount_props(slot);
         self.text_revisions[s] = TextRevisions::default();
         self.parents[s] = None;
-        self.children[s] = Vec::new();
-        self.styles[s] = self.shared.default_style();
-        self.props[s] = PropList::new();
+        if self.children[s].capacity() > 16 {
+            self.children[s] = Vec::new();
+        } else {
+            self.children[s].clear();
+        }
+        self.styles[s] = self.shared.release(slot);
+        self.props[s].clear_reusable(8);
         self.flags[s] = NodeFlags::default();
         self.layout_passes[s] = 0;
         self.frames[s] = Frame::default();
-        self.contents[s] = (0.0, 0.0);
+        self.contents[s] = Default::default();
         self.set_inset(slot, None);
-        self.intrinsic.remove(&slot);
-        self.covers.retain(|(s, _)| *s != slot);
-        self.grouped_margins.retain(|(s, _)| *s != slot);
-        self.list_margins.retain(|(s, _)| *s != slot);
-        self.alert_prefixes.remove(slot);
+        if !self.intrinsic.is_empty() {
+            self.intrinsic.remove(&slot);
+        }
+        if !self.covers.is_empty() {
+            self.covers.retain(|(s, _)| *s != slot);
+        }
+        if !self.grouped_margins.is_empty() {
+            self.grouped_margins.retain(|(s, _)| *s != slot);
+        }
+        if !self.list_margins.is_empty() {
+            self.list_margins.retain(|(s, _)| *s != slot);
+        }
+        self.alert_state.remove(slot);
         self.blocks.remove(slot);
         self.taffy[s] = None;
         if self.is_root[s] {
@@ -971,6 +968,11 @@ impl NodeArena {
     pub(crate) fn set_parent(&mut self, slot: u32, parent: Option<u32>) {
         if parent.is_some() && self.parents[slot as usize] != parent {
             self.flags[slot as usize].insert(NodeFlags::ATTACHED);
+        }
+        if self.parents[slot as usize] != parent {
+            self.relative.invalidate(slot);
+            self.readers.moved();
+            self.observations.moved(slot);
         }
         self.parents[slot as usize] = parent;
     }
@@ -1035,54 +1037,6 @@ impl NodeArena {
         }
     }
 
-    /// A test's write in place, copied first when shared. Production writes
-    /// go through [`set_style`](Self::set_style), which keeps an unset row
-    /// at its initial value, as sharing assumes.
-    #[cfg(test)]
-    pub(crate) fn style_mut(&mut self, slot: u32) -> &mut StyleProps {
-        Rc::make_mut(&mut self.styles[slot as usize])
-    }
-
-    /// Replace the slot's style, sharing an equal one's allocation.
-    pub(crate) fn set_style(&mut self, slot: u32, style: StyleProps) {
-        let style = self.shared.intern(style);
-        self.set_shared_style(slot, style);
-    }
-
-    /// Patch a slot without copying a style another node already holds.
-    pub(crate) fn patch_style(&mut self, slot: u32, patch: &StyleProps) {
-        let style = self.shared.patch(&self.styles[slot as usize], patch);
-        self.set_shared_style(slot, style);
-    }
-
-    /// Clear rows without copying a style another node already holds.
-    pub(crate) fn clear_style(&mut self, slot: u32, mask: crate::StyleMask, written: bool) {
-        let style = self
-            .shared
-            .clear(&self.styles[slot as usize], mask, written);
-        self.set_shared_style(slot, style);
-    }
-
-    fn set_shared_style(&mut self, slot: u32, style: Rc<StyleProps>) {
-        if style.relative.is_empty() {
-            self.relative_slots.remove(slot);
-        } else {
-            self.relative_slots.insert(slot);
-        }
-        if crate::fragment::is_multicol(&style) {
-            self.frag.containers.insert(slot);
-        } else {
-            self.frag.containers.remove(slot);
-        }
-        self.styles[slot as usize] = style;
-        self.refresh_sticky(slot);
-    }
-
-    /// Distinct styles the arena holds for its nodes, beyond the initial one.
-    pub fn shared_style_count(&self) -> usize {
-        self.shared.len()
-    }
-
     /// Set a prop; the previous value.
     pub(crate) fn set_prop(
         &mut self,
@@ -1090,9 +1044,28 @@ impl NodeArena {
         id: PropId,
         value: PropValue,
     ) -> Option<PropValue> {
+        let heading_one = id == PropId::AccessibilityHeadingLevel
+            && self.node_type(slot) == NodeType::Text
+            && value == PropValue::Int(1);
+        let list = id == PropId::SemanticTag && list_tag(Some(&value));
         let old = self.props[slot as usize].set(id, value);
+        if id == PropId::SemanticTag {
+            self.prose_lists += u32::from(list);
+            self.prose_lists -= u32::from(list_tag(old.as_ref()));
+        }
         if old.is_none() {
             bump(&mut self.prop_counts, id as usize, true);
+            self.note_navigation(slot, id, true);
+            if id == PropId::ToolbarPlacement {
+                self.toolbar_slots.insert(slot);
+            }
+        }
+        if id == PropId::AccessibilityHeadingLevel {
+            if heading_one {
+                self.heading_slots.insert(slot);
+            } else if self.heading_slots.remove(&slot) {
+                self.shrink_headings();
+            }
         }
         old
     }
@@ -1101,7 +1074,17 @@ impl NodeArena {
     pub(crate) fn remove_prop(&mut self, slot: u32, id: PropId) -> Option<PropValue> {
         let old = self.props[slot as usize].remove(id);
         if old.is_some() {
+            if id == PropId::SemanticTag {
+                self.prose_lists -= u32::from(list_tag(old.as_ref()));
+            }
             bump(&mut self.prop_counts, id as usize, false);
+            self.note_navigation(slot, id, false);
+            if id == PropId::ToolbarPlacement {
+                self.toolbar_slots.remove(slot);
+            }
+            if id == PropId::AccessibilityHeadingLevel && self.heading_slots.remove(&slot) {
+                self.shrink_headings();
+            }
         }
         old
     }
@@ -1109,6 +1092,28 @@ impl NodeArena {
     fn uncount_props(&mut self, slot: u32) {
         for (id, _) in self.props[slot as usize].iter() {
             bump(&mut self.prop_counts, id as usize, false);
+        }
+        self.navigation_slots.remove(slot);
+        self.toolbar_slots.remove(slot);
+        self.prose_lists -= u32::from(list_tag(self.props[slot as usize].get(PropId::SemanticTag)));
+        if self.heading_slots.remove(&slot) {
+            self.shrink_headings();
+        }
+    }
+}
+
+/// Whether a `SemanticTag` value is a list's.
+fn list_tag(tag: Option<&PropValue>) -> bool {
+    tag.and_then(PropValue::as_str)
+        .is_some_and(crate::style::prose::is_list_tag)
+}
+
+impl NodeArena {
+    fn shrink_headings(&mut self) {
+        if self.heading_slots.is_empty() {
+            self.heading_slots = IdSet::default();
+        } else if self.heading_slots.capacity() > 2 * self.heading_slots.len().max(16) {
+            self.heading_slots.shrink_to_fit();
         }
     }
 
@@ -1140,10 +1145,10 @@ impl NodeArena {
 
     /// The content's extent from the last layout (width, height).
     pub fn content(&self, slot: u32) -> (f32, f32) {
-        self.contents[slot as usize]
+        self.contents[slot as usize].0
     }
 
-    /// An intrinsic size, when the host has reported it.
+    /// A replaced element's measured or host-reported intrinsic size.
     pub fn intrinsic(&self, slot: u32) -> Option<(f32, f32)> {
         self.intrinsic.get(&slot).copied()
     }
@@ -1204,8 +1209,8 @@ impl NodeArena {
         self.grouped_margins.extend(margins.map(|m| (slot, m)));
     }
 
-    pub(crate) fn set_content(&mut self, slot: u32, content: (f32, f32)) {
-        self.contents[slot as usize] = content;
+    pub(crate) fn set_content(&mut self, slot: u32, content: (f32, f32), reversed: [bool; 2]) {
+        self.contents[slot as usize] = (content, reversed);
     }
 
     pub(crate) fn set_inset(&mut self, slot: u32, inset: Option<BoxInset>) {
@@ -1216,9 +1221,7 @@ impl NodeArena {
             }
             Some(inset) => {
                 self.insets.insert(slot);
-                // Bitwise, so a -0 comes back as it went in.
-                let zero = |v: &[f32; 4]| v.iter().all(|x| x.to_bits() == 0);
-                if zero(&inset.padding) && zero(&inset.border) && zero(&inset.cover) {
+                if inset.is_zero() {
                     self.nonzero_insets.remove(&slot);
                 } else {
                     self.nonzero_insets.insert(slot, inset);
@@ -1334,9 +1337,11 @@ mod tests {
             (StyleId::LetterSpacing, number(2.0)),
             (StyleId::FontVariantNumeric, text("tabular-nums")),
             (StyleId::FontVariantLigatures, text("none")),
+            (StyleId::FontFeatureSettings, text(r#""cv05", "tnum""#)),
             (StyleId::TextColor, text("light-dark(#112233, #ffffff)")),
             (StyleId::WhiteSpace, text("pre-wrap")),
             (StyleId::DynamicRangeLimit, text("constrained")),
+            (StyleId::ImageRendering, text("pixelated")),
             (StyleId::ColorScheme, text("dark")),
             // LLP 1121 D5: the app tuple, plus one.
             (StyleId::Mode, number(2.0)),
@@ -1379,9 +1384,12 @@ mod tests {
             (StyleId::TextBoxEdge, text("cap-alphabetic")),
             (StyleId::TextWrapStyle, text("balance")),
             (StyleId::FontSmoothing, text("antialiased")),
+            (StyleId::ListStyleType, text("decimal")),
+            (StyleId::TextUnderlineOffset, text("2px")),
         ];
         let mut covered = StyleMask::EMPTY;
-        for (id, value) in samples {
+        let insets = crate::kernel::owner::OVERRIDES.map(|id| (id, number(8.0)));
+        for (id, value) in samples.into_iter().chain(insets) {
             covered.set(id);
             let mut arena = NodeArena::new();
             let root = arena.alloc(1, NodeType::View).unwrap();
@@ -1472,28 +1480,5 @@ fn bump(counts: &mut Vec<u32>, index: usize, up: bool) {
         counts[index] += 1;
     } else {
         counts[index] = counts[index].saturating_sub(1);
-    }
-}
-
-impl NodeArena {
-    /// Mark the colours its styles hold: the shared table's, which every
-    /// node's style is one of, and the control and document styles.
-    pub(crate) fn wide_colors(&mut self, m: &mut crate::style::wide::WideMark) {
-        use crate::style::wide::Colors;
-        self.shared.wide_colors(m);
-        if let Some(control) = &self.control_styles {
-            control.colors(m);
-        }
-        self.document_style.colors(m);
-    }
-
-    /// The same, visiting every style (for a clone, once).
-    fn wide_colors_shared(&self, m: &mut crate::style::wide::WideMark) {
-        use crate::style::wide::Colors;
-        self.shared.visit(m);
-        if let Some(control) = &self.control_styles {
-            control.colors(m);
-        }
-        self.document_style.colors(m);
     }
 }

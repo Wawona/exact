@@ -1,18 +1,57 @@
-# Pitfalls when writing exact2 apps
+# Pitfalls when writing Exact apps
 
 **Adding an entry:** only a pitfall you hit and reproduced on current `main`, written
 as symptom → cause → what to do, with where it was found. Delete the entry in the
 change that fixes the footgun, or that makes the compiler, runtime or driver
 diagnose it. **Candidate diagnostic** marks one that could become a check cheaply.
 
-> **Lookup reference; start at [start-here.md](start-here.md).** It names the pitfalls
+> **Lookup reference: start at [Start here](start-here.md).** It names the pitfalls
 > that cost agents the most, and its [recipes](recipes/) avoid the rest. Search this list by symptom (`grep -n`) when
 > something compiles and misbehaves; don't read it front to back.
 
 This list holds what the [agent guide](contract-for-agents.md)'s rules don't make obvious.
 
+## Component calculations
+
+- **A child derive still runs at every read.** Its body is compiled once per
+  use, without caching its value. Keep large calculations in a root derive
+  when readers should share the evaluated result. A binding's failing child
+  calculation unsets that binding; a root derive's failure refuses the commit.
+  (Instance expression tests and the form fixture pair, 2026-11-13.)
+
 ## Layout
 
+- **A video placed with `inset=0` does not fill its box.** An absolutely
+  positioned `video` with `inset=0` and no `width` or `height` is 300×150 until
+  its metadata arrives, then the stream's natural size, and an adaptive stream's
+  picture grows and shrinks with each rendition. Cause: CSS sizes a replaced
+  element whose width and height are auto by its natural size, and opposing
+  insets do not stretch it (CSS 2.1 §10.3.8, §10.6.5; an `image` likewise).
+  Chrome and iOS agree. Fix: `width="100%" height="100%"` with `object-fit`.
+  **Candidate diagnostic** (an absolutely positioned `video` or `image` with
+  opposing insets and an auto size on that axis). (expo/exact#648, web and iOS
+  simulator, 2026-11-15.)
+
+- **Inline runs with nothing between them never wrap apart.** Chips written as
+  adjacent runs (`text "one" padding="4px 8px" margin-right=6`, then `text
+  "two" …`) stay on one line and run off the edge. Cause: CSS breaks a line
+  only at a soft wrap opportunity, and two inline boxes with no white space
+  between them have none (CSS Text 3 §5), so the runs are one word; the web
+  does the same, and the margins still apply. Fix: a `text " "` run between
+  each pair. (expo/exact#649, web and iOS simulator, 2026-11-15.)
+
+- **A search field pushes a header button off a phone.** Under `--chrome agent`,
+  the authored header lays out in the page. A search field with no width constraint
+  can keep its intrinsic width even when the heading has `flex=1`. Give the field
+  `flex=1 min-width=0` so it takes the space left by the heading and buttons.
+  (Agents, 402-point iOS simulator, 2026-11-12.)
+
+- **Safari drops a declaration that names a viewport segment, its fallback included.** Safari on
+  iOS 27.1 parses no `env()` with indices, so `width="env(viewport-segment-width 1 0, 100%)"` leaves
+  the width `auto`. Nor does it tell a page about the hinge: on an iPhone Duo the posture, the
+  segments and the window's size are the same at 180° and 90°. Fix: write a segment only where `exactViewport()`
+  reports two, as the [foldables recipe](recipes/foldables.md) does. (A page in Safari on an iPhone
+  Duo simulator, 2026-11-24.)
 - **A layout-region inset is not a page gutter.** The web can report zero
   for `env(-exact-readable-content-corners-inset-left)` and its right-edge equivalent. Give reading
   content ordinary padding inside the safe region, and bound a full-width
@@ -21,8 +60,8 @@ This list holds what the [agent guide](contract-for-agents.md)'s rules don't mak
 
 - **`gap`, `row-gap` and `column-gap` accept numeric lengths, not `calc()` or `env()`.**
   The compiler rejects a segment-based gap with `lower-attr-value: expected
-  nonnegative number`. Place fold panes by segment edges in a container aligned
-  with the viewport. Global segment lengths used as flex bases shrink across
+  nonnegative number`. Place the panes either side of the hinge by segment edges, in a
+  container aligned with the viewport. Global segment lengths used as flex bases shrink across
   the hinge if a header or footer reduces the container's space. Put that chrome
   inside a pane, and end a bottom pane at `bottom: 0`. For side-by-side
   panes, automatic left/right insets with flex start/end alignment preserve
@@ -35,7 +74,7 @@ This list holds what the [agent guide](contract-for-agents.md)'s rules don't mak
   there only while the view shows. iOS and macOS keep it in place. Cause: the web
   build (the JS target) reads a leaving view's box during its page update, after it
   has already applied the action's other changes; iOS and macOS read it before any
-  change ([LLP 1063](../llp/1063-presence-and-layout-motion.rfc.md), "Known gaps"). What to
+  change (LLP 1063, "Known gaps"). What to
   do: give the space to the leaving view instead of its parent, for example a
   `margin-top` on a banner in place of a column's `padding-top` that follows whether a
   banner shows, so the action that removes the view does not also change its
@@ -57,23 +96,35 @@ This list holds what the [agent guide](contract-for-agents.md)'s rules don't mak
 
   (Web split metadata fixtures, `lower-zero-size`, 2026-10-14.)
 
-- **A px `width` beside text in a role does not grow with Dynamic Type.** A `text` whose
-  font is a role (`-exact-body`, or a `rem`/`em` size) scales with the person's text size,
-  and a box the author sized in px does not, so at accessibility sizes the text runs past
-  it (a day label under its icon, "Low" and "High" run together). That is CSS too. Fix: say
-  the width in `rem` or `em` (`width="3rem"`), size columns with a grid of `auto` tracks,
-  or let the row wrap (`flex-wrap="wrap"`). The compiler warns `lower-text-px-width`
-  where it can prove the box keeps its px width around such text, and is silent where it
-  cannot. (Bake-off round 13, weather; LLP 1116.011 D2.4.)
+- **A computed px `width` beside text in a role does not grow with Dynamic Type.** The
+  compiler warns `lower-text-px-width` of a literal px width around text that scales with
+  the person's text size; of a computed one (`width=(narrow ? 48 : 60)`) it says nothing,
+  and at accessibility sizes the text runs past it. Fix: the width in `rem`
+  (`width="3rem"`), a grid of `auto` tracks, or `flex-wrap="wrap"` on the row. (Bake-off
+  round 13, weather; LLP 1116.011 D2.4.)
 
 - **A border on one cell of a grid of `flex=1` cells pushes its column out of line.**
   A border adds to a box's outer size (CSS's `content-box`, and `border-box` too: a
   `flex-basis` of 0 is never smaller than the border), so a calendar's today with
   `border-width=(isToday ? 2 : 0)` is wider and taller than its neighbours and
   the days after it sit off the columns above. Fix: give every cell the border and vary
-  its colour, `border-width=2 border-color=(isToday ? "-exact-label" : "transparent")`.
+  its colour, `border="2px solid" border-color=(isToday ? "-exact-label" : "transparent")`.
   (Bake-off round 28, mood journal: 50.9 points against 47.4 on iOS; Chrome alike, with
   `border-box` too.)
+
+- **A column with `width="100%"` inside a dialog stays narrow in an iOS sheet.**
+  The dialog has `fit-content` width, as in HTML, so the child's percentage resolves
+  against that dialog's width. Put `width="100%" box-sizing="border-box"` on
+  the `dialog` itself to fill the sheet between its side insets. Verified on an
+  iPhone 17 Pro simulator, iOS 27.0 (#845).
+
+- **An `alertdialog` button with `press=action` and `commandfor`/`command="close"` stays open when `action` disables it.**
+  Symptom: tapping Save clears the prompt input (`draft = ""`), `disabled=(draft == "")` turns
+  true, and the alert never closes. Cause: HTML runs the button's click handler before its
+  invoker command and skips `command="close"` when the button is now disabled, and Exact's
+  native hosts follow HTML (LLP 1115). Fix: call `close("id")` inside the action (without
+  `commandfor`/`command="close"`), or clear `draft` in the mutation's `then` or the dialog's
+  `close` handler. (Feedback `b39da82a`, web and native hosts, 2026-11-19.)
 
 - **A root with `min-height="100%"` and `overflow-y="auto"` does not scroll itself.**
   `min-height` lets the box grow with its in-flow content (CSS), so it has nothing to
@@ -108,15 +159,6 @@ This list holds what the [agent guide](contract-for-agents.md)'s rules don't mak
   `progress` with no `width` or `flex` beside a `text` in a `row`. (Wave 2 of
   LLP 1115.000, Chrome 154 and the kernel alike, 2026-10-11.)
 
-- **A heading's lines are a screen apart with `line-height=28`.** Cause: a bare
-  number is CSS's unitless `line-height`, a multiple of the font size (at 22 px,
-  28 × 22 = 616 px), unlike a bare number on a length row such as `font-size` or
-  `width`, which means pixels. Fix: write `line-height="28px"`, or a ratio such as
-  `line-height=1.3` (28.6 px at 22 px). A bare 4 or more is warned
-  (`lower-line-height-multiplier`), and a quoted `line-height="28"` is refused
-  with the `px` form. (Authoring bench, LLP 1087: three Codex
-  builders, caught only by a screenshot, 2026-10-05; the euxy port, 2026-10-16.)
-
 - **A `\n` in a text runs its two lines together.** ``text `${ref}\nResults rounded.` ``
   showed one line on the web and in an iOS grouped footer. Cause: `white-space:
   normal` (CSS's default) collapses a line feed to a space, as a `<div>` does. Fix:
@@ -124,6 +166,21 @@ This list holds what the [agent guide](contract-for-agents.md)'s rules don't mak
   (a grouped list's footer and cells included), or two `text`s. **Candidate
   diagnostic:** a literal `\n` in a text whose `white-space` collapses it.
   (Bake-off round 6, unit-converter; LLP 1116.004 D2, 2026-10-11.)
+
+- **A `text` with `line-height` whose child runs all change the font can be taller than its
+  runs.** A code line with `line-height=1.5714` whose child runs set a 14 pt monospace
+  font measured 23 pt high on iOS instead of 22 pt beside a line-number column. Cause:
+  CSS's line-box strut comes from the block `text`'s own font (the inherited 17 pt body
+  font) and keeps every line box at least as tall as that strut (CSS Inline 3 §3). Fix:
+  set the same `font-family` and `font-size` on the parent `text` itself, not only on its
+  child runs. (expo/exact#1937, iOS, 2026-11-26.)
+
+- **Code blocks rendered as one `text` per line copy with blank lines between lines.**
+  Cause: each `text` is a separate paragraph block, so multi-paragraph copy joins separate
+  `text` blocks with `\n\n` on macOS and iOS (matching HTML `<p>` copy semantics). Fix:
+  put a code block's lines in one `text` with `white-space="pre"` (using inline runs for
+  syntax highlighting) so line breaks inside the block copy as single `\n`.
+  (expo/exact#1937, iOS and macOS, 2026-11-26.)
 
 - **A ported `clamp(inset, 15, 60)` never stops at 60.** Cause: React Native
   code's `clamp(value, min, max)` (lodash's order) is not CSS's `clamp(MIN, VAL,
@@ -142,17 +199,6 @@ This list holds what the [agent guide](contract-for-agents.md)'s rules don't mak
   `scroll flex=1` inside with it. Cause: CSS `min-height: auto` on the column. Fix:
   `min-height=0` on the column, as `lower-scroll-grows` says; `layout <scroll>` shows the
   height. A UIKit sheet sizes nothing for you here. (euxy port 14, FRICTION 9.)
-- **A `symbol:` image's `-exact-tint-color` does nothing.** A symbol is drawn in its
-  computed `color` on every host (LLP 1081 stage 2); `-exact-tint-color` colours a
-  raster image only, and a native button's face symbol. Write
-  `image "symbol:forward-chevron" color="-exact-tertiary-label"`. The build warns
-  (`lower-symbol-tint`).
-- **A sized `symbol:` image is stretched.** An ellipsis became three tall bars.
-  Cause: `object-fit` defaults to `fill`, as for `<img>`. Fix: don't size a symbol;
-  it follows its text (in a button, tab or bar item, its title's font; give it a
-  `font-size` if it must differ; a native button refuses its symbol's `width` and
-  `height`). A symbol you do size by its box needs `object-fit="contain"`. (Signal
-  Clone, 2026-10-02.)
 - **`color-scheme="light dark"` is refused.** Contract accepts only `light` or
   `dark` to fix a subtree's scheme. Leave it unsaid to follow the surrounding
   scheme; put `color-scheme="dark"` on a media viewer itself, not its shared
@@ -164,33 +210,49 @@ This list holds what the [agent guide](contract-for-agents.md)'s rules don't mak
   deliberately light-only design, write `color-scheme="light"` on the root, which
   holds the whole app in light as `overrideUserInterfaceStyle` does. (Shelf port,
   2026-10-09.)
+- **A menu opens white on a dark page.** Cause: `scheme=fixed` tokens colour the
+  boxes they are written on, but the app's scheme is still the device's, so the
+  platform's menus, sheets, alerts and pickers stay light. Fix: an always-dark design
+  writes `color-scheme="dark"` on the root, which every host's surfaces take, or says
+  `"userInterfaceStyle": "dark"` in `app.json`, which Android, Linux and Windows do not
+  read; a menu in the brand's colours writes `background-color` and `color` on its
+  `popover` column, which the web draws and its rows take. (#552, 2026-11-14; #1469.)
 
-- **The app is wider than the window, and its tests still pass.** A root with
-  `width="100%"` and `padding=24` is 48 points too wide: sizes are `content-box`, as
-  on the web, so padding adds to the width. Buttons at the right edge are cut off,
-  and an `expect` never sees it. Fix: `box-sizing="border-box"` on any box sized in
-  percent that also has padding or a border (`exact new`'s template does), and
-  `min-width=0` on a `flex=1` input in a row. Look at a screenshot on each host.
+- **The app is wider than the window, and its tests still pass.** A box with
+  `width="100%"` and padding is wider than its parent by the padding (`content-box`, as
+  in CSS without a reset), and an `expect` never sees it. The compiler warns
+  (`lower-width-padding`) when the width and the padding are literal; a computed width or
+  padding, and `height="100%"` with padding, it does not. Fix: `box-sizing="border-box"`
+  on the box, or drop `width`: a box in a block or a `column` already fills the width.
+  A native `input` with `width="100%"` (including an `opacity=0` overlay placed with
+  `position="absolute" inset=0 width="100%"`) adds its platform chrome outside that
+  width (`content-box`, LLP 1104 D5: 32 dp across on Android/Material, 26 px on neutral
+  web and Linux); add `box-sizing="border-box"`, add `appearance="none"`, or omit
+  `width="100%"` so `inset=0` bounds the border box.
+  On iOS the host pads a route's root clear of the iPhone Duo's side strip and of a
+  split's list beside its detail (LLP 1123 D3, LLP 1127 D9), so a route's root with
+  `width="100%"` runs past the screen by that much: place it with `position="absolute"
+  inset=0`, as the patterns' routes are. Look at a screenshot on each host.
   (Fresh-agent README trial, 2026-10-04.)
 
 - **A list of buttons is ragged: each is only as wide as its text.** A `button`
   directly in a `scroll` or another block container shrinks to fit, so a row's
   `flex-grow` title never grows and its trailing columns sit right after it.
-  Cause: as on the web, a button is `inline-block`; only a flex item, or one given
-  a width, fills its line. Fix: `width="100%"` on the button, or put the rows in
-  a `column`. (The LLP terminal reader's document tree, 2026-10-08.)
+  Cause: a button is a block that shrinks to fit (HTML's is `inline-block`); only a
+  flex item, or one given a width, fills its line. Fix: `width="100%"` on the button,
+  or put the rows in a `column`. (The LLP terminal reader's document tree, 2026-10-08.)
 
 - **A raised `z-index` leaves a dragged card under the next column.** A card at
   `position="relative" z-index=10`, dragged over a neighbouring column, paints
   beneath it. Cause: `z-index` orders siblings, not a whole stacking context as in
-  CSS (a declared deviation, [LLP 1001](../llp/1001-kernel-v1.spec.md) "`z-index`
+  CSS (a declared deviation, LLP 1001 "`z-index`
   orders siblings"), and on the web a box that follows a positioned or stacked box
   becomes a paint group (`isolation: isolate`). A child cannot rise above its
   parent's later siblings. Fix: raise the ancestor that is a sibling of the others
   (the card's column, while it holds the dragged card), or draw the dragged card in
   an overlay at the board level. For cards between lists, a `reorderGroup` on the
-  lists has the host draw the card in its top layer instead ([LLP
-  1094](../llp/1094-dropping-across-lists.rfc.md)). (Authoring bench, LLP 1087,
+  lists has the host draw the card in its top layer instead (LLP
+  1094). (Authoring bench, LLP 1087,
   t4-kanban: two builders, 5 and 10 minutes, 2026-10-04.) A chess board's drag ghost
   is the same: a ghost inside the square it left stays under the squares after it;
   draw it as a later sibling of the squares, positioned in the board (chess diary #5).
@@ -201,6 +263,14 @@ This list holds what the [agent guide](contract-for-agents.md)'s rules don't mak
   LLP 1083.000 the Apple hosts painted in tree order and hid this. Fix: give
   the content `position="relative"`, or give the background `z-index=-1`
   inside a parent that stacks. (Signal Clone's call screen, build 16.)
+
+- **A conditional `none` drops the class's value too.** `header class=Head
+  padding-top=(bar ? none : "12px")` was meant to keep `Head`'s padding where `bar`
+  is true; there the header had neither, and the web host's own bar padding (6 px
+  above and below) came back. Cause: an attribute on the element replaces the
+  class's value for that property in both branches, and `none` then sets nothing.
+  Fix: give both branches a value, or choose between two elements, each with its own
+  class, under `if`. (Duo Lab's Panes bar, web, 2026-12-01.)
 
 - **An overlay with `inset=0` covers the screen, not the row it is in.** A lit bar or a
   ring written as in React Native, `position="absolute" inset=0` inside a row, covers
@@ -219,16 +289,13 @@ This list holds what the [agent guide](contract-for-agents.md)'s rules don't mak
   is the size), or no `flex` and `flex-shrink=0`. (Stocks DIARY, about 15
   minutes; reproduced on the web and macOS, 2026-10-04.)
 
-- **A `width="100%"` box with padding runs past its parent.** A full-width column
-  with `padding=16` measured 1,232 px in a 1,200 px window; an inbox row's time
-  painted off the right edge of a phone. Cause: a box is `box-sizing: content-box`,
-  as in CSS without a reset, so padding and border add to `width` (and to
-  `height="100%"`). Fix: `box-sizing="border-box"` on the padded box or its style;
-  or drop `width`, since a box in a block or a `column` already fills the width.
-  (Chat2 and Workout DIARY, Gallery's `height`; reproduced on the web, 2026-10-04.)
-  **Diagnosed:** the compiler warns (`lower-width-padding`) for a content-box
-  container with `width="100%"` and horizontal padding or a border, and `check`
-  names the box that runs past its parent by its padding (LLP 1116.009 D5).
+- **A package view with `height=44` can shrink to zero in a crowded column.**
+  CSS's default `flex-shrink: 1` lets an overfull fixed-height column compress
+  its children, and `min-height: auto` holds a box only at its content's size:
+  a native leaf such as `exact-sign-in-button` has none, so it goes to 0, as an
+  empty `<div>` does on the web. Put the content in an auto-height column
+  inside a viewport-sized `scroll`, or give the leaf `flex-shrink=0`.
+  (Auth Fixture's provider buttons, iOS simulator, 2026-11-12.)
 
 - **A one-edge border draws a frame, and a drawer closed to `height=0` stays open
   a few pixels.** `border-top-width=1 border-style="solid"` on a 60 × 20 box drew a
@@ -247,7 +314,105 @@ This list holds what the [agent guide](contract-for-agents.md)'s rules don't mak
   `margin-left="auto"` on the button, as a block's auto margin places it. (The `site`
   pattern's sortable table, LLP 1153 D8; reproduced on the web, 2026-10-30.)
 
+- **Text stacked under a title sits higher than in a SwiftUI original.** In the
+  Landmarks port on iOS, the description under a 28-point bold title started 3 points
+  higher than in Apple's SwiftUI sample. Two causes, measured on the simulator. First,
+  the sample's `VStack` with no `spacing` puts SwiftUI's default distance between the
+  two texts, 2 points for this pair, where a Contract `column` has no `gap`: write it
+  (`gap=2`). Second, 1 point remains, from the text boxes. Exact lays author text out
+  in the web's line box for the system font, as Chrome's `system-ui` does
+  (`CSSLineBox`: the face's ascent and descent, 1980 and 432 per 2048 units, each
+  rounded to a point), so the title's box is 33 points with 6 below the baseline.
+  SwiftUI sizes a `Text` frame from UIKit's font metrics (ascender 26.66, descender
+  6.75, line height 33.41) and rounds it up to the device pixel: 33.67 points, about 7
+  below the baseline. The glyphs sit in the same place; only the boxes differ, so text
+  stacked under text sits that much higher. Exact keeps the web's line box, the layout
+  model every host shares. When a port must match its original to the pixel, compare
+  glyph positions on both (a screenshot's rows of ink) and add the difference under the
+  title, as the React Native entry below does with `-exact-hairline`.
+- **A line drawn as a filled box `-exact-hairline` thick can vanish.** In Duo Lab a box
+  `-exact-hairline` wide with a `background-color`, placed at 475.5 points on the iPhone
+  Duo (3x), drew nothing. Cause: `PixelGrid.place` (`PixelGridIOS.swift`) places the box
+  the iOS host draws between its two edges, each taken to 1/64 of a point and rounded to a
+  device pixel on its own, and 475.5 and 475.83 both round to pixel 1427, so its drawn
+  rectangle had no width; at other offsets the same box can span two device pixels. Safari
+  on the iPhone Duo (iOS 27.1 at 3x) drew the same box at the same place as nothing, as
+  the iOS host does (the header of `PixelGridIOS.swift` says why it keeps the zero). Where
+  a positive length's snapped size is zero, Chromium's `SnapSizeToPixel` keeps it one
+  layout pixel long when, quantized to units of 1/64 layout pixel, it is more than four of
+  them. The Apple hosts round a positive border width down to whole device pixels, at
+  least one. In Safari on the iPhone Duo simulator (iOS 27.1 at 3x), Duo Lab's Fold detail
+  at 475.5 showed no left border, and on test pages a left or top border thinner than
+  about two thirds of a point drew no pixel on a box starting half a point in and one at
+  whole, quarter and three-quarter points, while a right or bottom one drew at all four
+  offsets tested: whole, quarter, half and three-quarter points. Fix: draw a line as a
+  right or bottom border (`border-right="-exact-hairline solid -exact-separator"` or
+  `border-bottom`; a line standing alone is a box `width="1px"` with `border-right` or
+  `height="1px"` with `border-bottom`, the other dimension spanning the seam, with
+  `box-sizing="border-box"`, placed just before the edge it marks, and given
+  `role="separator"` where it replaces an `hr`). An `hr` is a top border on the web, so it
+  may vanish there the same way where it starts half a point down.
+- **A row that reads a layout region or a segment through `var()` loses its value.**
+  `padding-left="max(calc(var(--exact-safe-area-corners-inset-left) + 16px), 20px)"` compiles,
+  and the box has no left padding at all; `width="var(--exact-viewport-segment-width-0-0, 123px)"`
+  is 123 points on a folded Duo. Cause: `var(--exact-<region>-inset-*)` and
+  `var(--exact-viewport-segment-*)` are a box's own observations (LLP 1123 D10, D16), which a
+  native host does not give yet and the web leaves unavailable (D17). An unavailable value
+  takes its fallback, and with none the whole declaration is invalid. Fix: read the window's
+  `env()`: `env(-exact-safe-area-corners-inset-left)` here, and a segment where
+  `exactViewport()` reports two, as the [foldables recipe](recipes/foldables.md) does. Of the
+  owner's names for what `env()` reads, only `var(--exact-safe-area-inset-*)` is defined on
+  every host. **Candidate diagnostic.** (Duo Lab's `ReadingBody` and a probe on an iPhone Duo
+  simulator, iOS 27.1, and its `Head` in Chromium, 2026-12-02.)
+
 ## Lists and scrolling
+
+- **On the web, a route scrolls the page only when it is its bar, its scroller and nothing else.** A route the
+  window shows alone, or a split's detail beside its list, scrolls the document with the scroller its bar follows
+  (the list stays pinned to the window and keeps its own scrolling), so the browser draws its scroll bar at
+  the window's edge (on an iPhone Duo, outside the buttons Safari puts beside the page when closed or in Split
+  View's right pane), Safari collapses its toolbars as the reader scrolls, and it shows HDR pictures, which it
+  shows in standard range inside an inner scroller (LLP 1048.003 D4). That needs a route that fills the window
+  and holds its `header`, any boxes between the header and the scroller (a filter or range bar, which stay under
+  the bar), and one `scroll` that fills the rest. Any of these keeps the inner scroller, with its scroll bar inside
+  Safari's buttons and pictures in standard range: a box below the scroller (a composer, a toolbar), a box placed
+  absolutely in the route (place a floating control `position="fixed"` instead), a tab bar along the bottom, a
+  written `scrollTop`, `scrollFollowEnd`, or a virtualized list. A `scroll` handler is fine: it hears the page's
+  scrolls. None of the scroller styles tried brings HDR back: in Safari 27.3 on an iPhone Duo, `overflow-y: auto`,
+  `dynamic-range-limit`, `isolation`, `contain: paint` and `will-change: scroll-position` on the scroller each left
+  its pictures in standard range. Only a picture on a compositing layer of its own (`will-change: transform`, which
+  Exact does not write) showed HDR. (UI Gallery and its `hdr-probe3.html`, 2026-11-30 and 2026-12-01.)
+- **On the web, Safari colors its toolbar from the route's bar, not from `theme-color`.** Safari 26 and later ignore
+  `theme-color`, and fill the strip under the toolbar with the background color of the one bar fixed across the
+  window's top; nothing the page draws above the window's top shows there. A route that scrolls the page holds its
+  `header` there, so an opaque header gives a toolbar of its color, in light and dark mode; write the header's
+  `background-color` to choose it. In a split, the detail's bar colors the toolbar above both columns, so give the
+  list's bar the same ground. A header with `backgroundMaterial` lets the page show through it and the toolbar
+  alike. (UI Gallery on the iPhone Duo simulator, iOS 27.1, 2026-12-01.)
+- **On the web, a bar fixed to the window's top that pads by the top safe-area inset jumps as Safari's toolbar
+  collapses.** Where Safari's toolbar runs along the window's top, as on an open iPhone Duo, it collapses to a small
+  field over the page as the reader scrolls, and reports a top inset only while collapsed: 31 points under
+  `viewport-fit="cover"`, and 0 expanded. A fixed bar whose padding or height reads `env(safe-area-inset-top)` or
+  `var(--exact-safe-area-inset-top)` grows by that much at once, partway through the toolbar's animation, and its
+  content jumps. Leave the top inset out of such a bar and of what is placed below it (the content's top padding, a
+  menu's top, `scroll-padding-top`): the collapsed field lies over the bar's middle, clear of its controls at either
+  end. A route's own bar pads by its route's top inset unless its `header` says `padding` or `padding-top`. The
+  sides and the bottom keep their insets. (The docs site on the iPhone Duo simulator, iOS 27.1, 2026-12-01.)
+
+- Bind both `pinchrelease` and `wheel` on a grid that changes columns, and keep
+  column buttons for hosts where `pinchrelease` is silent (Android, Web, desktop).
+  iOS and iPadOS deliver `pinchrelease`; a Mac or browser trackpad delivers a
+  Control-held `wheel`.
+
+- **A long text on iOS or macOS loses its kerning, ligatures and right-to-left
+  order.** A whole document in one `text` (an article, a long Markdown note) is
+  one string to Core Text, and Core Text does not shape a string longer than a
+  length it does not document: Arabic is unjoined and runs left to right, and
+  Latin text is not kerned, so a line can break at another word. The length was
+  10,240 UTF-16 units on iOS 27.1 and macOS 27.2, and can change in any release.
+  Give each paragraph or block its own `text`, and never split inside a
+  paragraph ([long text](recipes/long-text.md)). (Duo Lab, 2026-11-12.)
+  **Candidate diagnostic:** `check` could name a text whose string is that long.
 
 - **A frame's cell count is not its stretched layout width.** Giving the
   harness's animation rows a width of `animCols` cells changed fullscreen layout in
@@ -273,10 +438,9 @@ This list holds what the [agent guide](contract-for-agents.md)'s rules don't mak
   so the binding can skip unrelated changes. Found in the harness's matrix
   animation, 2026-10-10; LLP 1017.003 D6 describes the field mask.
 
-- **`scale` accepts one factor for both axes.** A keyframe with `scale="0 1"`
-  is refused. To grow a progress bar horizontally, translate a full-width fill
-  inside an `overflow="hidden"` box. Verified by the heavy-list benchmark's
-  Contract build (2026-10-29).
+- **`scale` takes x then y.** `scale="1 0.5"` keeps the width and halves the
+  height. A single value applies to both axes. Rows, keyframes and transitions
+  use the same factors; percentages work too (`scale="100% 50%"`).
 
 - **A tap that changes one row of a long list takes ~80 ms on the web.** Cause: the
   mutation answers the whole list (10,000 rows), and on the JS target a Rust
@@ -324,16 +488,26 @@ This list holds what the [agent guide](contract-for-agents.md)'s rules don't mak
 - **An "on return" task also runs at every launch.** Cause: a gated task arms
   when its gate becomes true and at boot when it is already true (LLP 1092 D8),
   and the page is `visible` at launch: `task returned when page.visibilityState
-  == "visible"` with `after(1, onVisible)` runs `onVisible` once at launch and
-  once after each return from the background. A gate follows a state; it is not
-  an event. Fix: have the action skip its own first run (`if launched` … then
-  `launched = true`); it then hears every return. To keep the run out of the
-  launch as well, latch the hide (`task hid when page.visibilityState ==
-  "hidden"` with `after(1, markHidden)` setting `wasHidden`) and gate the return
-  on `wasHidden and page.visibilityState == "visible"`, clearing `wasHidden` in
-  its action: that misses a return which lands before the hide's timer has fired
-  (`prefer visibility-state hidden` then `visible` with no clock step between).
-  (Web and iOS simulator, 2026-10-06.)
+  == "visible" key=page.visibilityState` with `change(onVisible)` runs `onVisible`
+  once at launch and once after each return from the background. A gate follows a
+  state; it is not an event. Fix: have the action skip its own first run (`if launched` … then
+  `launched = true`); it then hears every return. For a privacy cover shown while
+  hidden, branch directly on `page.visibilityState == "hidden"` or drive it from
+  `change(...)` (LLP 1092 D14), never `after(1, ...)`: an elapsed-time timer runs
+  after the background lifecycle callback returns and can miss iOS's app-switcher
+  snapshot. To keep a return task out of launch as well, latch the hide (`task hid
+  when page.visibilityState == "hidden" key=true` with `change(markHidden)` setting
+  `wasHidden`) and gate the return on `wasHidden and page.visibilityState == "visible"`,
+  clearing `wasHidden` in its action: under `prefer visibility-state hidden` then
+  `visible` with no `clock settle` between, a pending `change` still coalesces away.
+  (Web and iOS simulator, 2026-10-06; updated 2026-12-04.)
+- **A hidden or frozen page fact under a drive is not a suspended process.**
+  `prefer visibility-state hidden` changes visibility and the background fact;
+  `prefer frozen true` applies the runner transitions defined for `frozen`, such
+  as stopping a transport sequence. A later `clock +N` still runs every due
+  timer and hatch callback, and replies and native announcements can land. Gate
+  authored work on the fact it follows. Test OS suspension and its coalescing or
+  wake behavior on a real host, outside the drive.
 - **A jump gated on the tab that shows runs again on every return to it.** A
   tab's panel and its list stay mounted while another tab shows, so the list
   keeps the reader's place, as a `UITabBarController`'s tabs and SwiftUI's
@@ -345,6 +519,13 @@ This list holds what the [agent guide](contract-for-agents.md)'s rules don't mak
   on which tab shows; run a jump the reader asks for (a Now button) from its
   press. (Bake-off r25, timetable: Saved and back took the board from 07:34 to
   05:00.)
+
+- **A mixed native bake alone does not include its Rust source in the JS web build.**
+  A source composed with `exact_js_bake::build_mixed_with` still needs a module
+  crate exporting that source through `exact_logic_abi::export!`, named by
+  `rust.module.package` in app.json. Without it, the JS target calls TypeScript
+  for the Rust source and gets `UnknownSource`. The canvas gallery's `logic/`
+  crate and manifest show the declaration. (Web capture smoke, 2026-11-12.)
 
 - **A data answer past 16 MiB fails only on the JS target.** A 64 MiB string from
   a Rust source loaded on the wasm web host and on Linux, and on the JS target
@@ -394,11 +575,13 @@ This list holds what the [agent guide](contract-for-agents.md)'s rules don't mak
   round 30's grader named it. Fix: rows under a screen's own content are a
   `listStyle="plain"` list on the page's white, as the Clock's laps are; keep
   inset-grouped for a list that is the whole screen.
-- **A native sidebar separator needs another touch to redraw.** UI Gallery reloaded
-  its static table during row selection and selected the same row again. Keep the
-  cells and update selection only when it changes; reload when the row data changes.
-  The Gallery's native tests check row reuse during selection and compare the sidebar
-  before and after an extra background touch (`apps/ui-gallery/tests/GalleryUITests.swift`).
+- **A native sidebar separator needs another touch to redraw.** Cause: a native
+  module's own sidebar table reloads its rows during a row's selection and selects
+  the same row again. Keep the cells and update selection only when it changes;
+  reload when the row data changes. A list beside its detail needs no table of its own:
+  its route asks (`navigationSplit="split"`, LLP 1127), and UIKit's split keeps the
+  detail's row selected, which UI Gallery's tests compare before and after an extra touch
+  (`apps/ui-gallery/tests/GalleryUITests.swift`).
 - **A sideways swipe on a row opens it.** Cause: the row has no swipe actions. A
   `UITableView` or SwiftUI `List` row with none is selected by a horizontal drag of any
   length or speed, and one with trailing actions only is selected by a rightward drag;
@@ -424,21 +607,41 @@ This list holds what the [agent guide](contract-for-agents.md)'s rules don't mak
 
 ## Native presentation and navigation (iOS)
 
-- **A pushed route never flies by `sharedElement`: the card stays mounted beneath.** A
-  name pairs only when one commit destroys its holder and creates another
-  (`kernel/src/handoff.rs`); a push keeps the screen beneath in the stack, so the card is
-  never destroyed and the product's photo lands without a flight. The platform's way is the
-  zoom: `navigationSource=` on the pushed route's `navigationKey` column, naming the `id`
-  on the card's `image` and on the route's own (`ZoomPushIOS.swift`, iOS 18 and later). The
-  agent's filmed screenshots skip UIKit's push and zoom: record the simulator
+- **A name across a push flies with nothing else written (LLP 1013.004).** On iOS a
+  `sharedElement` name the leaving and the arriving route each hold once flies alongside
+  UIKit's push, pop, back swipe and full-screen presentation; no `-exact-layout-transition` is
+  needed. A name held twice in a route, or in a sheet, stays
+  put. The zoom's own element is `navigationSource=`'s `id` (`ZoomPushIOS.swift`, iOS 18 and
+  later); beside a zoom no name flies, and the destination's ride the zoomed card. Film on the agent's clock skips
+  UIKit's transitions, which run on their own: film them under `--timing platform`, whose
+  frames are sampled on the wall clock and not reproducible, or record the simulator
   (`xcrun simctl io booted recordVideo`) and read its frames.
 
 - **A cold launch flashes the wrong colour, and no screenshot shows it.** The launch
-  screen is `host.ios.launchImage` centred on `background_color` (`background_color_dark`
-  in dark mode); unset, the platform's background (the grouped grey under a first route
-  that scrolls a grouped list). It is gone before a screenshot can be taken: record one
-  (`xcrun simctl io <udid> recordVideo launch.mp4`, then `simctl launch`) and read its
-  frames (the euxy port's white launch, 2026-10-21).
+  screen is `host.ios.launchImage` centred on the launch colour, which a top-level
+  `background_color` names in every scheme, so a lone `"#ffffff"` launches white in dark
+  mode too; `color_scheme_light` or `color_scheme_dark` names one scheme's alone. Unnamed,
+  it is on iOS the app's own background where the build can read it, every route agrees (a
+  colour or a theme's colour on each route, else the root) and nothing may paint over it to
+  the screen's edges, else the platform's (the grouped grey where every route scrolls a
+  grouped list or writes `-exact-grouped-background`), and on Android and the web their own
+  page, as a native app's: name none unless the launch must differ, as it may on Android and
+  the web for an app with a background of its own, or on iOS where a launch recording shows
+  another colour.
+  Android's launch window takes the same colours, with the launcher icon on them from
+  Android 12 unless `host.android.launchImage` names a picture or `false`. It is gone before a screenshot
+  can be taken: record one (`xcrun simctl io <udid> recordVideo launch.mp4`, then `simctl
+  launch`; `adb shell screenrecord` on Android) and read its frames (the euxy port's white
+  launch, 2026-10-21).
+
+- **A changed launch colour shows the system's background on a simulator that launched an
+  earlier build.** The simulator's launch-screen service (`splashboardd`) keeps the asset
+  catalog it first read for an app id, through reinstalls and uninstalls, until the service
+  or the simulator restarts. A launch colour's name ends in a digest of its value, so a
+  changed colour is missing from the kept catalog and the launch is white, or black in dark
+  mode; a changed picture still draws, from the PNGs beside the catalog, in its light
+  version. Fix: restart the simulator (`xcrun simctl shutdown <udid>`, then `boot`) before
+  judging a launch screen. A physical iPhone was not checked.
 
 - **A sticky child under the bar covers the first row at rest.** Cause: a `top` written
   as the bar's height to clear it (React Conf's day picker, `top=114`). A route's
@@ -451,6 +654,13 @@ This list holds what the [agent guide](contract-for-agents.md)'s rules don't mak
   by the root's `navigationBack`, and a route that declares one that is disabled
   refuses it (the log says "back gesture refused" and why). A route with no such
   control always goes back (LLP 1115 D5). Fix: enable the control, or leave it out.
+- **Browser Back restores a screen, but its Back returns to the screen just left.**
+  Cause: an in-app transition used `open`, which replaced the current visit with
+  the destination's declared chain. Browser Back then pushed the discarded URL
+  above that destination. Fix: use `push` to keep the caller. `open` also keeps
+  every current visit when the selected stack is a prefix of the declared chain;
+  use it then to include an intermediate parent, or for a deliberate return such
+  as Home (LLP 1038 §3, D7).
 - **A `link` to a route does nothing on iOS or the Mac.** On the web the browser's
   Back and Forward and a `link` to a declared route work with no `navigate` handler:
   the runner pops or goes there itself (LLP 1115 D5, LLP 1115.000 D4.3). A native host
@@ -458,25 +668,19 @@ This list holds what the [agent guide](contract-for-agents.md)'s rules don't mak
   says "navigate refused"). Fix: `navigate=follow` on the root and
   `action follow(url: string)` with `nav = go(nav, url)`, as every pattern has;
   `one-screen` keeps it with one route (LLP 1116.002, 1116.003).
-- **A welcome screen's Continue does nothing.** Cause: the welcome is the route at `/`
-  and Continue writes `nav = replace(nav, path("habits"))`; a stack's first visit keeps
-  its root route, so the router refuses ("replace cannot change the tab's root
-  route" in the log), and `push` would put the list over the welcome, with a Back to
-  it. Fix: the main screen is the root route and shows the welcome while a `persist`
-  flag is unset (docs/recipes/first-launch.md). The compiler warns on the plain form
-  (`lower-replace-root`). (Guard-rail evaluation, welcome, 2026-10-16.)
 - **A pushed screen's content is cut off and never scrolls, or its large title never
   collapses.** Cause: a route is a box, not a scroller; a title collapses only with
   the scroller right after the route's `header`. Fix: a `scroll flex=1 min-height=0`
   right after the `header`. It is the bar's scroller with nothing written, and
   `navigationScroll="id"` on the route names a different one
-  (docs/contract-for-agents.md, "Routes and web documents"). A pushed route's large
-  title opens collapsed over its scroller and expands on a pull (QUEUE.md); keep
-  large titles for a stack's first screen. The compiler refuses a name nothing in the
-  route carries, or one on a box that never scrolls (`lower-route-scroll`). **Candidate diagnostics:** the
+  (docs/contract-for-agents.md, "Routes and web documents"). The compiler refuses
+  a name nothing in the route carries, or one on a box that never scrolls (`lower-route-scroll`). **Candidate diagnostic:** the
   compiler could refuse a named scroller that is not right after the `header` (an
-  iOS-only rule today, so not refused); the hosts could journal a route whose
-  content overflows with nothing to scroll it (QUEUE.md).
+  iOS-only rule today, so not refused). Apple's `logs` journals `route-overflow`
+  after first pixel at the settled window offer when no scroller reaches the
+  route's in-flow overflow: an ancestor's or the document's stops at a clip or a
+  native block, and never moves content that stays in the route's box out of its
+  padding. A fitting layout clears suppression.
 - **The root screen has no native bar, and the log says `navigationKey "0" matches no
   route`.** Cause: the list route is keyed by a name (`navigationKey="items"`, as the
   `list-detail` and `rest` patterns key it) while the root names the visit,
@@ -518,7 +722,7 @@ This list holds what the [agent guide](contract-for-agents.md)'s rules don't mak
   Cause: a brand written as hex on a page, a card or text (`#f3f5f1`, `#ffffff`,
   `#18392d`); it stays the same in dark mode while the platform's text and controls
   turn dark. Four of round 4's five hex-heavy bake-off apps broke so. Fix: write no
-  colour (the accent is the platform's blue; a brand is an `app.tamber`); surfaces and text
+  colour (the accent is the platform's blue; a brand is an `app.forma`); surfaces and text
   are roles (`-exact-label`) or unsaid. Look in both schemes: `"prefer prefers-color-scheme dark"` as a drive's
   first op, or `prefer prefers-color-scheme dark` before a test's first
   observation. A later `prefer prefers-color-scheme light` switches back.
@@ -535,15 +739,30 @@ This list holds what the [agent guide](contract-for-agents.md)'s rules don't mak
   `scripts/agent.mjs` the navigation bar, tab bar, `UIMenu`s and header search are
   not presented; the authored header, tablist and popover paint instead, by default.
   To see the bars, the tab bar and sheets as a person does, drive with `--chrome
-  platform` and take `screenshot out.png window`; menus stay the agent's popovers
-  there. On the Mac the same switch shows a `dialog` and a modal route as
-  sheets and a popover
-  that is no menu as AppKit's popover; each is a window of its own, so a plain
+  platform` and take `screenshot out.png window`. Menus stay the agent's popovers.
+  On the Mac a painted `role="menu"` popover uses AppKit's menu panel where its
+  author wrote no surface in any state. It has no minimum width and defaults to
+  5 points of padding on each side. Native buttons without a `buttonStyle` are
+  borderless, at least 24 points tall, with the title inset 11 points at either
+  end unless authored sizing or padding says otherwise. An `hr` reserves
+  11 points including its margins by default and has the same inline inset.
+  A person gets an `NSMenu` for a menu of that shape, which draws none of the
+  rows' own colours. On the Mac the same switch shows a `dialog` and a modal
+  route as sheets and a popover that is no menu as AppKit's popover. Each is
+  a window of its own, so a plain
   `screenshot` (the viewport's own drawing) leaves it out and says so
   (`notShown`). An iOS launch no driver reaches (`simctl launch` with
   `EXACT_AGENT=1` and `EXACT_AGENT_FAIL_FETCH`, no socket) shows the native bars
   and menus, its fetches still failing. (Signal Clone, builds 5 and 10; Splitter,
   rough 4 and 11; Recipe Finder, round 27.)
+- **A header with more buttons than the bar has room for loses the rest to UIKit's
+  overflow menu.** UIKit shows the first buttons as bar items and lists the others
+  under a More (…) button: a 402-point bar showed a symbol and two worded buttons
+  of 33. Under `--chrome platform` a `tap` on one of the others is refused (`its bar
+  item is in the navigation bar's overflow menu`): the driver does not open that
+  menu. Fix: write only the buttons that fit, and put the rest in one menu button
+  (a `button` with a `popovertarget`). (#738; iPhone 17 Pro and iPad Pro 11-inch
+  simulators, iOS 27.0, 2026-11-16.)
 - **An `EmptyState`'s button sits at the bottom of the screen.** Cause: the part
   takes the free height it is given, so a `button` written after it lands at that
   space's foot. Fix: indent the button under the `EmptyState` call, its slot.
@@ -552,25 +771,49 @@ This list holds what the [agent guide](contract-for-agents.md)'s rules don't mak
   inside a route draws under the native bars. Fix: render full-screen overlays
   (menus, action sheets) as root children after the tab container, or as a
   `navigationPresentation="fullscreen"` route. (Signal Clone, build 10.)
-- **A full-screen route on iOS shows white bands above and below its content.**
+- **A full-screen route on iOS shows bands above and below its content.**
   Cause: the host keeps the route's content clear of the status bar and the home
   indicator (LLP 1123 D3), so a child at `position="absolute" inset=0` starts
-  below the status bar, and where the route paints nothing its controller shows
-  the system background. Fix: give the route's own column the background
-  (`background-color`, with `color-scheme="dark"` for a photo viewer): the host
-  paints it to the screen's edges. It is painted once, so an animation of it does
-  not show there. (Excord's image viewer, 2026-10-27.)
+  below the status bar and ends above the home indicator. Where the route paints
+  nothing, the bands show the nearest ancestor that paints a background, else
+  the platform background (the theme's page ground when set).
+  `system-bars-hidden=true` leaves them on a phone with a notch
+  or Dynamic Island, whose insets stay when the bars hide. Fix, where the
+  content needs only a backdrop: give the route's own column the background
+  (`background-color`, with `color-scheme="dark"` for a photo viewer): it fills
+  the screen to its edges, and where it is translucent, or fades out, the page
+  the route covers shows through. Fix, where the content itself must reach the
+  screen's edges (a full-screen canvas, a camera, a map): put
+  `-exact-safe-area="none"` on the route and place its controls
+  with `var(--exact-safe-area-inset-*)`, which still reads the route's insets.
+  (Excord's image viewer, 2026-10-27; #759, iPhone 12 and iPhone 17 Pro
+  simulators, iOS 27.0, 2026-11-16.)
 - **A Mac glass panel shows sharp content behind a wrapper.** AppKit's
   `backdrop-filter` samples only the parent's subtree, even when every wrapper
   is transparent. Make the glass a direct sibling of what it covers; put a
-  floating composer beside its scrolling transcript. Check it with `agent macos
-  "screenshot glass.png window"`: only the composited window capture shows
-  background filters; a plain `screenshot` shows every macOS glass sharp.
+  floating composer beside its scrolling transcript. CSS `backdrop-filter`
+  does not select the native-glass viewport path, so check its compositor blur
+  with `agent macos "screenshot glass.png window"`. Only native Liquid Glass
+  (`backgroundMaterial="glass"`, an `NSGlassEffectView`) selects the
+  WindowServer viewport path. `backgroundMaterial="sidebar"` and the other
+  `NSVisualEffectView` materials do not. If the WindowServer has no picture,
+  the viewport restores canvas readbacks, falls back to the ordinary
+  layer-tree capture and notes that glass was not composited. A capture
+  flushes, waits two display refreshes and reads the window without inserting
+  any view into it. The server's empty picture cannot distinguish a locked
+  screen from a sleeping display.
   (T3 Code backdrop case B; LLP 1053.000 §3.)
+- **On the Mac a `text` with a material shows no words.** AppKit's effect view is drawn
+  over the words of the `text` that asks for it: `text "Saved" backgroundMaterial="thin"`
+  is an empty pill there, while iOS and the web show the word. Give the `text` a
+  `background-color` instead, or put the material on a box around it.
+  (`vocab toast`'s pill; macOS 27.0, 2026-12-03.)
 - **A link in the app's own scheme never matches.** `signalclone://connect?x=1`
   reaches the root's `navigate` handler as the location `/connect?x=1`: the scheme
   is dropped and the host becomes the first path segment (`location_of`, LLP 1038
-  D8). Fix: match on the path (`location.startsWith("/connect?")`), not the URL.
+  §3). `signalclone:///connect?x=1` and `signalclone:/connect?x=1`, with no host,
+  are `/connect?x=1` too. Fix: match on the path (`location.startsWith("/connect?")`),
+  not the URL.
   (Signal Clone, phone path.)
 - **VoiceOver reads the screen behind a full-screen overlay.** A call screen
   or menu drawn as a root child above the bars hides the chat list from sight,
@@ -595,25 +838,62 @@ This list holds what the [agent guide](contract-for-agents.md)'s rules don't mak
   `tabindex` is now an attribute on every element and module tag's box (LLP
   1088 D7.3), with no DOM-property alias. Fix: write `tabindex` (x2apps paint,
   2026-10-04).
-- **With `viewport-fit="cover"`, route content goes under the native bar.** Cause:
-  the bar's cover is added to the route's padding, but a cover-fit root has no top
-  safe area. Fix: put `env(safe-area-inset-top)` on the route column, not on each
-  authored header. (Signal Clone, build 5.)
+- **Under `viewport-fit="cover"`, a route clears its insets twice.** A route
+  is cleared of its whole safe area, the status bar and the home indicator
+  included (LLP 1123 D3), and the clearance adds to padding that does not read
+  the inset: `env(safe-area-inset-top)` on a header or a box inside the route adds
+  the status bar a second time. Fix: pad the route column itself with
+  `env()` or `var(--exact-safe-area-inset-*)` (credited, so it counts once), drop the
+  inner padding, or opt those edges out with `-exact-safe-area` on the route and keep
+  padding them yourself, as the web needs (`-exact-safe-area="left right"` for a page
+  whose boxes pad the sensor housing). On the web a route's bar pads by the top inset
+  itself, so a route with a bar that also pads its own top clears the status bar twice
+  there: leave that route's top to its bar. (Signal Clone, build 5; LLP 1123 D3,
+  2026-11-12.)
+- **A route placed by its own side inset does not settle on iOS.** Where a side
+  inset is not zero (a landscape iPhone), a route with
+  `left="var(--exact-safe-area-inset-left)"` is laid out again and again: past the
+  sensor housing with its content cleared of the housing a second time, then at the
+  screen's edge with nothing cleared. Cause: inside a route the inset is the route's
+  own, what of the housing reaches its box (LLP 1123 D9), so moving the route past
+  the housing takes away the inset that moved it, and moving back restores it. Fix:
+  leave the route at the edge (`left=0`, or `inset=0`), where the host clears its
+  sides; to write that clearance yourself, pad the route there with the inset
+  (`padding-left="var(--exact-safe-area-inset-left)"`, credited, so it counts once).
+  (An iPhone 17 Pro simulator, iOS 26.5, 2026-12-03.)
+- **A full-bleed picture stops at an iPhone Duo's side bar.** A hero under
+  `navigationBar="transparent"` filled the width on an upright phone; on an unfolded
+  Duo it stopped 84 points short of the right edge, with a strip of the page's colour
+  beside the status bar. Cause: a route clears its sides as it clears its bars (LLP
+  1123 D3), and a picture is content. Fix: `-exact-safe-area="left right"` on the
+  route, and `var(--exact-safe-area-inset-left)` and `-right` as padding on the boxes
+  that hold text and controls, so the picture and the backgrounds reach the edge and
+  the words stay inside. The opposite mistake has the same repair: a route that says
+  `-exact-safe-area="none"` for a colour that fills the screen, and pads only the top
+  and bottom, draws its words under the side bar; the build names that one
+  (`lower-safe-area-unpadded`). (On View, 2026-11-29.)
 - **A banner at the root of a tabbed app stays under the status bar on iOS.** A
   root-level `position="absolute" top=0` box padded with `env(safe-area-inset-top)`
   is drawn at y 0, and one at `top="calc(env(safe-area-inset-top) + 8px)"` at y 8.
+  A box over the routes that fills the root (`position="absolute" inset=0`) covers
+  the screen the same way: a row at its top is under the status bar, where a touch
+  does not reach the app.
   Cause: under the default `viewport-fit="auto"`, a root that holds a native
   container (a root `tablist`, a navigation stack) covers the whole screen so its
   bars reach under the status bar, but `env()` stays 0; the host clears each route's
   content of the status bar and its bars instead, by padding the route or by UIKit's
   inset on its scroller (LLP 1123 D1). The same `env()` padding inside a route only
-  seems to work: it adds 0 to that clearance. A box outside every route has no inset
-  to read until LLP 1123 D9's `var(--exact-safe-area-inset-top)` is built. Until
-  then, put the banner in the route that shows it, where the host pads that route's
-  top: an absolutely positioned child at `top=0` then starts below the status bar and
-  any bar. A route whose scroller starts at its top or right under its header is
-  inset by UIKit instead, and a box at its `top=0` is under the bars. (euxy port's
-  "COPY SAVED" notice, 2026-10-21.)
+  seems to work: it adds 0 to that clearance. Fix: pad or place the banner with
+  `var(--exact-safe-area-inset-top)`, which outside every route is the screen's
+  inset and inside a route that route's own, its bars included (LLP 1123 D9):
+  `top="calc(var(--status-top) + 8px)"`, with
+  `--status-top="var(--exact-safe-area-inset-top)"` on the root. A `top` that reads
+  the banner's own inset warns `lower-value-moves-reader`. A box that covers the
+  screen pads its top with the inset and its bottom with `var(--exact-safe-area-inset-bottom)`: its
+  background still reaches the screen's edges, and its rows start below the status
+  bar and end above the home indicator. A screen shown over the whole app is a route
+  with `navigationPresentation="fullscreen"`. (euxy port's "COPY SAVED" notice,
+  2026-10-21; bake-off r34 gradebook-ios, 2026-10-30.)
 
 - **After a relaunch on iOS, a form opens with old values and ignores the fresh answer.**
   While the data module is not ready, a native host (and the wasm web target) can make
@@ -625,6 +905,18 @@ This list holds what the [agent guide](contract-for-agents.md)'s rules don't mak
   saved record (refresh the resource after each write, or key the child by a string or
   number from the answer). (Authoring bench, LLP 1087, ios19, ios22 and ios32
   t7-wizard, 2026-10-05/06.)
+- **A screen keyed on the signed-in user shows its kept answer on some relaunches only.**
+  A kept answer whose identifying argument is still `""` or `none`, or reads a
+  device-state resource on its placeholder, waits (`logs`: `feeds's kept answer is
+  waiting for its identifying arguments`) and shows when the argument reaches the
+  value it was kept for. Once the data module is ready, the resource is asked for the
+  empty id meanwhile; if that answer lands before the id, it is kept in the entry's
+  place and the id's arrival has nothing to show. An id from a resource that reads
+  no device state, on a placeholder that is not empty (`"nobody"`), is a known
+  mismatch, which `logs` names with the resource it read but never with either
+  identifying value. A resource whose `when` stays false until the id is set asks
+  nothing for the empty id, so its kept answer still waits. (A React Native port's
+  diaries, 2026-11-13; `runner/src/runner/kept_identity_tests.rs`.)
 - **A grouped-list row you lay out loses its side insets, or its content runs off the
   card.** Cause: the sheet gives a custom row (a `row` that is not a title/value row)
   its padding, and `padding="12px 0"` replaces all four sides, so the row's content
@@ -633,7 +925,20 @@ This list holds what the [agent guide](contract-for-agents.md)'s rules don't mak
   (`apps/shelf`'s Progress and Yearly Goal rows), which the sheet keeps 15 from the
   card and the separator, or make the row itself a `column`, which stacks its children
   (LLP 1116 D2); to choose that space write the row's `padding-top`/`padding-bottom`
-  only, which replaces the column's. (Shelf recipe, 2026-10-10.)
+  only, which replaces the column's. A plain column of one or two texts becomes
+  a standard subtitle cell on iOS. An authored height, background colour or
+  corner radius on the row or column keeps its views; a subtitle column's
+  `min-height` does too, as does `align-items` or `justify-content` on either
+  a nested column or a row laid out as a column. Such nested columns get no
+  subtitle block padding for a literal box value or a ternary arm that writes
+  one; a `none` arm keeps the platform padding. Other expressions keep that
+  padding because they may evaluate to `none`; write explicit padding to control it.
+  The platform's interline gap stays. A column with `height=300` and no authored
+  padding or border has a 300 pt border box. Classes count too. (Shelf recipe; grouped tile, #327.)
+- **A grouped row with an accessory ignores its own horizontal alignment on iOS.**
+  Put the content to align in an inner `row width="100%"` with its own
+  `justify-content`. A plain row of text and images with a literal alignment
+  gets that inner row automatically. (#3245.)
 - **On iOS, a custom grouped row's leading symbol and line differ from a standard row's
   right to left or at an accessibility size.** Cause: a row the platform's cell can't
   express (a badge before its chevron) is its own views carried into the cell; iOS draws
@@ -649,33 +954,55 @@ This list holds what the [agent guide](contract-for-agents.md)'s rules don't mak
   tap anywhere in the row reaches it), the web and macOS a field with its line, corners
   and height (LLP 1116.005 D2), as `apps/shelf`'s add sheet shows. (Shelf recipe,
   2026-10-10; round 7, 2026-10-11.)
+- **A `popover="auto" role="menu"` styled with a literal `background-color` for the web
+  keeps that fill on Android.** Cause: Android's projected dropdown menu honors an
+  explicitly written `background-color` and uniform circular `border-radius` on the menu
+  popover container (LLP 1115.001 D10), deriving legible ink from the fill's luminance;
+  if you write a hardcoded light color such as `#ffffff` solely for the browser, Android
+  will paint a light menu in dark mode too. Fix: omit `background-color` to inherit the
+  platform's Material surface, or use `light-dark(...)` / system color roles so light and
+  dark modes both look right. Non-uniform or elliptical `border-radius` falls back to
+  Material's 4 dp and logs once. (LLP 1115.001 D10, #1956.)
 
 ## Porting a React Native app
 
 What a port writes from habit, what the compiler says, and what to write (the euxy port,
 2026-10-17: 19 of 50 compiles refused, most of them these). A warning builds; fix it anyway.
 
-| React Native writes | exact2 says | Write |
+| React Native writes | Exact says | Write |
 |---|---|---|
 | `line-height=20` | `lower-line-height-multiplier` (warning) | `line-height="20px"`: a bare number is a multiplier, as in CSS |
 | `color="rgba(0,0,0,0.5)"`, `"#00000080"` | `lower-colour-one-scheme` (warning) | a role (`-exact-secondary-label`, `-exact-fill`), `light-dark(<light>, <dark>)`, or nothing |
 | `` text `${n} cards` `` | `lower-count-plural` (warning) | `` `${n} ${n == 1 ? "card" : "cards"}` `` |
 | `0% rotate=-2deg` in `keyframes` | `syntax-unquoted-length` | `0% rotate="-2deg"`, each keyframe on one line |
+| `width=50%`, `height=100%` | `syntax-unquoted-length`, at the number and the `%` | `width="50%"`: a value with a unit is a string. `width=a % b` stays a remainder |
 | `tags.find(t => …)` | `syntax-method-call` | `first(tags.filter(t => …))`; in each row of a list, `lower-row-lookup` (warning): join it in the data module |
 | a helper action reading state its caller just set | `analyze-read-after-assign` (warning) | `let next = …` in the caller, `n = next`, pass `next` |
-| `width=120` on a box of text | `lower-text-px-width` (warning) | `width="7.5rem"`, or let the content size it |
+| `width=120` on a box of text | `lower-text-px-width` (warning) | let the content size it, or, where the width should grow with the text, `` width=`${120 / 17}rem` ``: 120 pt at iOS's default text size, where `7.5rem` is 127.5 pt |
 | `numberOfLines`, `ellipsizeMode`, `resizeMode`, `textTransform`, `fontVariant` | `lower-unknown-attr` | `line-clamp`, `text-overflow`, `object-fit`, `text-transform`, `font-variant-numeric` |
 | `backgroundColor`, `flexDirection`, `onPress`, `activeOpacity` | `lower-unknown-attr` | `background-color`, `flex-direction`, `press`, `-exact-press-opacity` |
 | `paddingHorizontal=16` | `lower-unknown-attr` | `padding-left=16 padding-right=16`, or `padding="0px 16px"` |
 | `marginVertical=8` | `lower-unknown-attr` | `margin-top=8 margin-bottom=8`, or `margin="8px 0px"` |
+| `useWindowDimensions().width` used as a pane's width | nothing: the window and pane can differ | `exactViewport().width` is the window's; use `resize=<action>` on the pane for its content-box width. A sidebar, sheet or split view can make it narrower ([viewport units](contract-for-agents.md#viewport-and-container-units)) |
 | `shadowColor`, `shadowOpacity`, `shadowRadius`, `shadowOffset`, `elevation` | `lower-unknown-attr`, `lower-attr-tag` | one `box-shadow="<x>px <y>px <2 × radius>px <colour>"` (below); nothing when the same style has `overflow: "hidden"`, which iOS draws without its shadow |
+| `` line-height=`${28 / 17}` ``, `` width=`${n}` `` for numeric `n` | `lower-attr-value` | `line-height=(28 / 17)` for a multiplier, `width=n` for pixels or `` width=`${n}px` `` |
 | `font-weight="bold"`, `"600"` | `lower-attr-value` | `font-weight=700`, `font-weight=600` |
-| `fontSize: 16` | nothing; `verify` lists it as a fixed size | `font-size="1rem"` (16 ÷ 16), or a text style (`font="-exact-body"`): React Native's `fontSize` follows Dynamic Type by default (`allowFontScaling`), and a bare number here is points that do not (LLP 1115.000 D12) |
+| `fontSize: 16` | nothing; `verify` lists it as a fixed size | `` font-size=`${16 / 17}rem` ``, or a text style (`font="-exact-body"`) where the platform's body is meant: React Native's `fontSize` follows Dynamic Type by default (`allowFontScaling`), and a bare number here is points that do not (LLP 1115.000 D12). `1rem` is the root font size: 17 pt at iOS's default text size, 13 pt on the Mac (`NSFont.systemFontSize`, which the Mac's text size does not change) and normally 16 px on the web; an authored root font size changes it on every host, and the user's text size on iOS and the web. `font-size=16` is a fixed 16 pt |
+| `Text` with no `fontSize` of its own or inherited | nothing | `font-size=14` for a fixed size, or `` font-size=`${14 / 17}rem` `` to scale from it: React Native's default is 14 pt, and unstyled text here is the platform's body, 17 pt at iOS's default text size |
+| `withTiming(x)`, `withSpring(x)` with no configuration | nothing: neither function has a counterpart | a `transition` on the property that changes ([motion](recipes/motion.md)). Read the defaults in the installed Reanimated: in 4.7.1 timing is 300 ms with `Easing.inOut(Easing.quad)`, and the spring has stiffness 900, damping 120, mass 4. `transition="translate 300ms ease-in-out"` keeps the duration with a different curve; `transition="translate -exact-spring(900, 120, 4)"` takes the spring's numbers. Whether either ends when Reanimated's does, or follows Reduce Motion as it does, is not established |
+| `Gesture.Pan().activeOffsetX(…).failOffsetY(…).minPointers(2)` | nothing: no attribute sets a threshold or a pointer count | `pan` with `touch-action` is the drag the platform recognizes, without these thresholds, and its iOS recognizer takes one touch. Where the gesture needs two fingers or thresholds of its own, add a recognizer through an [access hatch](reference.md#access-hatches) |
+| `ScreenOrientation.lockAsync(OrientationLock.LANDSCAPE_LEFT)` | nothing: both landscape words compile | on iPhone `orientationlock="landscape-secondary"` is UIKit's landscape left, and `LANDSCAPE_RIGHT` is `"landscape-primary"`. The lock holds while its element is displayed, with no unlock call: when the element goes, another displayed lock or the platform decides ([the reference](reference.md#lock-the-screen-orientation) has the manifest's limit and iPad's) |
 | `transform="rotate(-2deg)"` | `lower-attr-tag` | `rotate="-2deg"`, `translate="0px 25px"`, `scale=0.8` |
+| Expo's `NativeTabs.Trigger role="search"`, SwiftUI's `Tab(role: .search)` | `lower-attr-value` on `role="search"` | `rel="search"` on the root tab, written last. In a bar of five tabs or fewer, UIKit draws it apart on iOS 26, and on iOS 27 only with `autofocus` on its root's header search field; with no field, the app's `tabs` hatch sets `prominentTabIdentifier` once (`contract vocab search`) |
 | a `ScrollView` in a `flex: 1` `View`: `column flex=1` › `scroll flex=1` | `lower-scroll-grows` (warning) | `min-height=0` on the column; the scroller alone needs none |
+| `borderWidth` and `borderColor` without a style (solid in RN) | `lower-border-unstyled` (warning) | `border="1px solid" border-color="…"`, or add `border-style="solid"` to the written width; for one edge use `border-top-style="solid"` so the other sides stay absent |
 | `alignItems`, `justifyContent`, `gap` on a `View` (a flex column in RN) | `lower-flex-on-block` (warning) | `column` or `row`: a `view` is `display: block`, as a `<div>` is |
 | `flexDirection="row"` on a `Pressable` with content | `lower-flex-on-block` (warning) | `button display="flex"`, and `text-align="left"` where its text is not centred: a `button` is a block with centred text, as `<button>` is |
 | `<SFSymbol name="x" size={N}>`, expo-symbols `SymbolView` | nothing; hand-drawn as an `svg`, or as `font-size=N`, the glyph comes out smaller | `image "symbol:sf/x" width=N height=N object-fit="contain"`, its tint as `color` ("Values beside an SF Symbol", below) |
+
+Dividing by 17 keeps an iOS measurement at the default text size and follows the root
+font from there. It does not reproduce React Native's `allowFontScaling` curve, and a
+fixed length that holds no text needs no conversion.
 
 What the original's style objects say is not always what its iOS screen shows. Port
 what the screenshot shows. (euxy port against its Expo original, judged screen by
@@ -704,7 +1031,7 @@ screen, 2026-10-16.)
   Lane sheet, scrolled to its end, left 58 points under Delete lane where the original
   left 24. Cause: a React Native `ScrollView` does not inset its content on iOS
   (`contentInsetAdjustmentBehavior` is `never`), so its `paddingBottom: 24` was the whole
-  gap and the last row sat over the home indicator. A route's last scroller in exact2 is
+  gap and the last row sat over the home indicator. A route's last scroller in Exact is
   inset by UIKit as a hand-built one is (`automatic`: the home indicator's 34 points, and
   the tab bar's height on a tab; a dialog sheet's outer scroller is `always`), and the
   ported padding adds to that. That inset is the platform's, as a hand-built table view in
@@ -728,7 +1055,10 @@ screen, 2026-10-16.)
   Native's boxes are all `border-box`, so its `minHeight: 24` counted
   the padding and did nothing; a Contract box is `content-box`, as CSS's is. Fix: drop a
   `minHeight` or `height` that the padding already passes, or write
-  `box-sizing="border-box"` on that box.
+  `box-sizing="border-box"` on that box. A web app under Tailwind ports the same way:
+  its preflight sets `box-sizing: border-box` on every element, so a `width`,
+  `max-width` or `min-height` written beside padding or a border was a border-box size
+  there (a 388 px box with 34 px of padding and border is 422 px wide here).
 - **Rows with text in them drift up the list.** Each Patterns row (a 16/20 name over a
   13/16 subtitle) was 67 points where the original's was 67⅔, so the eighth row ended 5⅓
   points high. Cause: on iOS, React Native (0.88's `TextMeasurementRounding.h`,
@@ -830,8 +1160,8 @@ screen, 2026-10-16.)
 - **A glyph sits at the left of its round button.** euxy's clear and dice glyphs and its
   BPM − and + sat 10 points left of centre in buttons with `align-items="center"
   justify-content="center"`. Cause: every React Native `View` is a flex container; a
-  `button` is `inline-block` and a `view` is `block`, as on the web, so those two do
-  nothing there (a button centres its content vertically on its own, as browsers do).
+  `button` and a `view` are blocks, so those two do nothing there (a button centres its
+  content vertically on its own, as browsers do).
   Fix: `display="flex"` on the button or view.
 - **`display="flex" align-items="center"` centres up and down, not across.** A ported
   `alignItems: 'center'` on a `view` left its icon and label at the left edge, centred
@@ -861,17 +1191,57 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
 
 ## Actions
 
-- **App resources belong in the root component.** A child can declare a reserved
-  viewport reader, but an app source there fails with `type-child-resource`.
-  Declare the resource in the root and pass the value the child needs as a prop.
+- **A new tab’s child fails to start.** A desktop app can run 16 streaming children and hold 16 network streams at once. Share a child across documents when more than 16 documents need one. Use one poll carrying the changes for all documents (design tool, #1759).
+- **A command-line run ends while the data module still works on a thread.** A terminal entry run once from a shell (`--print`, or stdout a pipe) exits
+  when nothing holds it: no request in flight, no one-shot timer armed and no
+  node `aria-busy` (LLP 1101.003 D2). A thread the module started after
+  answering a send is none of these, so the run settles and prints before
+  the work is done. Keep a node `aria-busy` from the send until the thread
+  has finished, as the harness's live column does with `session.busy`
+  (`apps/harness/terminal.contract`). (The harness's `--print`, 2026-11-12.)
 
-- **A send reads a derive from before the action's writes.** An action's writes
-  commit together; reading a derive after assigning one of its inputs still reads
-  the previous commit's derive. Build the next record explicitly for the send,
-  for example `DepartureState(current, at=current.at + 600000, status="Delayed")`,
-  and assign local state in the same action. Caltrain's activity update sent
-  "On time" after incrementing its delay until it built that next record
-  (`apps/caltrain/app.contract`, LLP 1126.001 WP9).
+- **A page's own state that `back` resets is reset when a sheet over the page closes.**
+  Symptom: a page in edit mode stops editing when a sheet it opened (a picker
+  route with `navigationPresentation="modal"`) closes with its Done. Cause: the
+  editing state was the root's, reset in the root's `back` action so that leaving
+  the page ended it; `back` also closes the route above the page, so the sheet's
+  Done ran it too. What to do: make the page a component used under the stack's
+  `for e in stack(nav) key=e.id` and give it the state. A child under `for` owns
+  state keyed to its row, so the state is made when the route is pushed, stays
+  while routes and sheets sit above it, and goes when the route is popped, as
+  SwiftUI's `@State` on a pushed view does, and no navigation action resets it.
+  (The Landscapes template's collection editor, 2026-11-07.) **Candidate
+  diagnostic:** the root's `navigationBack` or `navigate` handler writing a state
+  that only one route's view reads.
+
+- **A Rust update takes the other arm of a `#[cfg(target_os)]` branch.** Where a
+  replaced Rust module runs as wasm (iOS by default; `tiered` or `wasm` mode
+  elsewhere), the update is the data crate built for `wasm32-unknown-unknown`,
+  whose `target_os` is `"unknown"` and `target_family` `"wasm"` (`rustc --print cfg
+  --target wasm32-unknown-unknown`). A `#[cfg(target_os = "ios")]` arm the binary
+  ran is gone, and a `not(…)` arm or the `wasm32` one runs in its place. The bake
+  accepts the branch, since the source digest reads every arm (LLP 1030 D3a,
+  amended 2026-11-12). Branch only on `target_arch = "wasm32"`, as Markdown, Exact
+  Live and Update Lab do for what has no worker or thread there. (A crate with
+  `macos`, `ios` and `wasm32` arms, built for wasm32, ran the `wasm32` one;
+  2026-11-12.)
+
+- **A row cannot own a request.** A component that declares a resource or a
+  mutation, used under a `for` over data or in a virtualized `list`, fails with
+  `type-child-resource`; it may own them as a screen, a tab or an `if` arm.
+  Declare the root's resource over the list, or the mutation in the root, and
+  pass each row its answer or an action that sends it.
+
+- **A derive read after the action assigns its input is the old value, with no
+  warning.** With `derive count = items.length`, `items = next` then `found =
+  count` reads the old list's count. A derive read in an action is the starting
+  state's, as a state's read is, but only the state's read is warned of
+  (`analyze-read-after-assign`; a derive is a settled value, LLP 1089 D3). Read
+  what you assigned (`found = next.length`), and build the next record
+  explicitly for a send, for example `DepartureState(current, at=current.at +
+  600000, status="Delayed")`. Caltrain's activity update sent "On time" after
+  incrementing its delay until it built that next record
+  (`apps/caltrain/app.contract`, LLP 1126.001 WP9; expo/exact#649, 2026-11-15).
 
 - **A name refused as reserved.** `none`, `some`, `true`, `false` and the expression
   words (`if`, `for`, `match`, `and`, …) cannot name a state, a parameter or a `let`
@@ -883,11 +1253,6 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
 - **An action call also names a host command.** `setMode(value)` is ambiguous
   when an action is also named `setMode` (`syntax-call-ambiguous`). Rename the
   action and its bindings, for example to `chooseMode`.
-
-- **`nav` read after it is assigned in the same action is the old value.** State
-  writes land when the action ends (`analyze-read-after-assign`), so `nav = push(nav,
-  "/d")` then `top(nav)` still sees the route before it. Fix: `let next = push(nav,
-  "/d")`, `nav = next`, and read `next`. (euxy port, three times, 2026-10-15.)
 
 - **A scalar resource cannot use `empty("idle")`.** `empty()` takes named
   fields only for a record shape; a string's `empty()` is `""`. Use a pure
@@ -915,7 +1280,9 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
 - **A token kept in an app data file.** Exact has a secret store, and it holds
   strings, not only keys: grant `secret.keep <name>` and use
   `store.set`/`store.get`/`store.forget` in an answer (the Keychain on Apple,
-  `localStorage` on the web; a Linux launch forgets it at exit for now). The
+  origin-readable `localStorage` on the web; unencrypted files retained across
+  launches on Linux). **Web refresh and session tokens need a server-set
+  HttpOnly, Secure cookie:** follow [web sessions](recipes/web-sessions.md). The
   Signal clone kept its signal-cli bearer token in a plain config file because
   `secret.keep` read like the P-256 key store of LLP 1069.005. (2026-10-06.)
 
@@ -936,21 +1303,67 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
   a web build sends that request from a server (`docs/contract-for-agents.md`,
   "An app's own sign-in screens").
 
-- **Resetting a mutation beside its send can discard the new reply.** For a
-  mutation without `queue`, `saved = none` in the action that sends `saved`
-  forgets its in-flight reply even when the reset is written first: assignments
-  commit after sends. Fix: keep the slot and hide a previous error while
-  `pending(saved)`. `none` means no reply, not a failed write; inspect
-  `failure(saved)` or the shaped reply. See [after a write](recipes/after-a-write.md).
+- **An error listener's later fetch reaches the server from the web build
+  only.** A fetch that a data module's `error` or `unhandledrejection` listener
+  makes after an `await`, in a `.then`, or in its report's reply is sent on the
+  web build, where the listener is the page's. Natively, only a plain HTTP fetch
+  made in the listener itself is sent. The later one is refused with a line in
+  `logs`: `fetch() called outside an answer: it was never run`, or `fetch()
+  called after an error event's listener returned` (LLP 1175 D3, D7). On the
+  web the listener also hears the whole page, and a request of its own that
+  fails uncaught calls it again. Fix: fetch in the listener itself, before any
+  `await`, and catch the failure ([recipe](recipes/report-errors.md)).
+  (Scratch app under `agent macos` and `agent web`, 2026-11-14.)
 
-- **`Date.now()` in a data module passes its Bun tests and fails on the
-  device.** Since 2026-10-05 the build refuses a direct use by file and line
-  (`Date.now()`, `new Date()`, `Math.random()`, `setInterval` and the frame
-  timers; an answer's own `setTimeout` is allowed since 2026-10-28), including literal
-  bracket access such as `Date['now']()`. An alias or dynamic key still gets
-  past the build and throws on first use on every host but Bun. Take the time
-  from the call's arguments (the Contract's `wallTime.epochAtZero + performanceNow()`), as
-  every source already receives it. (Signal clone build 34, 2026-10-05.)
+- **Repeating timers fail in data modules; ambient clocks skip bake.**
+  The build refuses direct and literal-bracket calls to `setInterval`,
+  `requestAnimationFrame`, and `requestIdleCallback` by file and line, and
+  every executor refuses them at runtime (use `setTimeout` inside an answer or
+  a Contract `task`). `Date.now()`, `new Date()`, `performance.now()`, and
+  `Math.random()` work against the host's deterministic clock and seeded
+  substream (LLP 1195.000 D2), but exclude the resource from launch bake and
+  SSR caching and log `[ambient-clock]`. Pass `exactTime()` or
+  `performanceNow()` from Contract for reactive, baked, or SSR-cached values;
+  under Bun unit tests, pass `--preload ./scripts/test-clock-preload.mjs`.
+
+- **An npm package builds, then fails at runtime on sockets or repeating timers.**
+  The build checks the app's own modules for forbidden timers; a package's use
+  of sockets, repeating timers, or browser globals may only surface when it
+  runs. `convex`'s reactive client (`ConvexClient`, `BaseConvexClient`) opens
+  its own socket and arms timers no answer owns: use `@exact/convex`
+  (`bun exact.mjs docs convex live queries`). For `ConvexHttpClient`, pass
+  `{ logger: false }` so its default logger does not draw ambient
+  `Math.random()` and exclude the resource from launch bake and SSR caching.
+  Drive a new package once (`agent web "clock data" logs`) before building on
+  it. (LLP 1157 §1, 2026-11-10.)
+
+- **A drive against a real backend: the second launch's writes are refused or
+  ignored.** A write returns a 4xx duplicate-key error (for example,
+  `Idempotency-Key` reused) or replies ok without changing data (as on a real
+  Convex deployment). Cause: under the driver `crypto.randomUUID()` and
+  `crypto.getRandomValues()` draw a repeatable stream from the launch seed
+  (`--seed`, `1` by default), so every launch generates the same idempotency
+  keys, request IDs, client mutation IDs, or Convex session IDs; `logs` notes
+  that random draws are seeded on the first draw. Fix: pass a fresh `--seed`
+  per launch (`agent macos --seed 7 …`), or drive against a local stand-in
+  (`bun exact.mjs docs convex live queries`). Launches outside the driver draw
+  system entropy. (LLP 1157 §6, 2026-11-10.)
+
+- **A sign-out that also fetches leaves Convex signed in.** `cx.setAuth(undefined)`
+  and then a `fetch` (an auth provider's sign-out) in one synchronous mutation
+  source: the runner refuses it (`a mutation cannot both send on a socket and
+  fetch`), so its `Authenticate` never leaves and the socket stays the
+  person's. Cause: `setAuth` sends on the socket. Fix: an `async` source that
+  awaits the fetch, then calls `setAuth`. The module gives no answer and runs
+  no mutation as the wrong person meanwhile (`bun exact.mjs docs convex live
+  queries`). (expo/exact#54, 2026-11-12.)
+
+- **An upload of a picked file under the agent fails only when it runs.** The
+  `pick` succeeds, and the upload's `exactBodyFrom app:/…` fails with `storage
+  is unavailable in agent mode unless the drive names a scratch store`: a
+  picked file is a copy in app storage, which a web drive has only with
+  `--storage <name>`. Fix: name one on any drive that uploads what it picks.
+  (expo/exact#54, 2026-11-12.)
 
 - **A helper action does not see what its caller just assigned.** `sel = next`
   then `follow()`, with `follow` reading `sel`, would read the old `sel`: a call
@@ -973,13 +1386,11 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
   ends the page first. Fix: navigate in the mutation's `then`, which runs once the
   write has answered. (Authoring bench, LLP 1087, a2-contacts and t2-todo, 2026-10-05.)
 
-- **A module event's attribute refused as unknown on the root.** `main
-  reading=tagRead` fails `lower-unknown-attr` ("`main` has no attribute
-  `reading`") when the file also declares a derive, state or action named
-  `reading`, even with `reading` in the `use` line: the local name hides the
-  module's event, so the attribute is never bound. Shelf's `derive reading` (the
-  books in progress) did this to `@exact/nfc`'s `reading` event (LLP 1133.035).
-  Fix: rename the local name.
+- **Import a module event where its attribute is written.** After `use reading
+  as tagEvent from "@exact/nfc"`, write `main tagEvent=tagRead` on the root.
+  The attribute uses the imported name; `reading=` is unknown unless imported
+  under that name too. A local state, derive, action or loop binding named
+  `reading` does not hide the imported event from an attribute.
 
 - **Repeating with `pause` mutations.** A `then` cannot send its own mutation
   (`analyze-then-self-send`), and two mutations whose `then`s send each other
@@ -996,8 +1407,13 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
   missing. Refresh availability after installation. (LLP 1133.020.)
 - **An audio player is silent in iPhone Silent mode.** The default audio
   session is `ambient`. An app whose purpose includes media playback should
-  set `"audio_session": "playback"` in `app.json`, as Recorder does; raising
-  the media volume alone does not override Silent mode. (LLP 1096 D8.)
+  set `"audio_session": "playback"` in `app.json`, as Recorder does. For sound
+  over another app's audio, `"playback-mix"` also ignores the switch on iOS and
+  tvOS while mixing without ducking. On the web, page initialization applies
+  `ambient` and `playback` as given and maps `playback-mix` to `ambient`, which
+  obeys the switch in WebKit. This also applies to pages with only `video`,
+  `audio` or GPU audio, where the Audio Session API exists. Raising the media
+  volume alone does not override Silent mode. (LLP 1096 D8.)
 
 - **A scheduled sound plays after Stop.** A sequencer that schedules each step
   ahead (`playSounds(…)` with a future `at=`) keeps sounding the hits already
@@ -1032,8 +1448,39 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
 - **On iOS a media session needs a playback session and background audio.**
   `build.mjs --ios` refuses a `metadata=` without `"audio_session": "playback"`
   and `"audio"` in `host.ios.backgroundModes`: the lock screen shows only a
-  playback session's media, and audio stops at the lock without the mode. (LLP
-  1098 D8.)
+  non-mixable playback session's media, and audio stops at the lock without the
+  mode. `"playback-mix"` does not qualify. (LLP 1098 D8.)
+
+## GPU surfaces
+
+- **Moving many positioned views with a camera is expensive on macOS.** On an
+  M5 Max, the counter-only scene averaged 4.61 million retired instructions per
+  display-link step across two runs. Adding 100 stationary, absolutely positioned labels with `font-size=9`
+  brought that to 6.35 million. Changing their `left` each step used 84.43 million.
+  After subtracting the counter-only scene, each label averaged about
+  17,000 instructions per step standing still and 798,000 moving.
+  Moving an already mounted label cost about 781,000 extra instructions. The Apple
+  host sends an unchanged paragraph before the label’s frame update. AppKit can
+  also redraw an unclipped layer-backed view when only its origin changes.
+  For plain columns with `width=20 height=20`, each averaged about 4,000 instructions
+  per step standing, 220,000 moving with `left` and 210,000 moving with `translate`.
+  For marks that follow a camera in bulk, draw
+  them in a GPU surface or let the surface place each canvas child (`ChildrenMode::Each`).
+  (macOS 27.0.1, #1762, [measurement procedure](testing.md#measuring-to-optimize-tests), LLP 1014 D5.)
+- A GPU board and grid can bind their own tokens with `surface=board(color("surface.board"), color("board.dot"))`. A transparent clear over a token-painted view also works for the board.
+
+- **A record's named fields reach the wrong surface arguments.** Records cross
+  into a GPU surface by position, not by field name. Import the package's
+  shapes (`ModelNode` and `ModelHotspot` for `@exact/model-viewer`); if you
+  declare a shorter shape, keep its fields in the package's declaration order.
+  (Model viewer's record parsing tests, LLP 1133.039 D1.)
+- **A model viewer stops a page scrolling over it.** A canvas that takes input
+  owns every touch and wheel in its box. `cameraControls=true` reserves that
+  input at mount; `disableZoom=true` does not return the wheel to the page.
+  Leave controls unsaid for a passive model, or room beside an interactive
+  one for scrolling. Changing mode needs another canvas mount, as in the
+  [scrolling fixture](../packages/model-viewer/test/fixture/scrolling.contract).
+  (Model viewer scrolling drives, LLP 1133.039 D9.)
 
 ## Input
 
@@ -1044,6 +1491,27 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
   it in a `key=` handler. And Shift is part of the shortcut: `n` is the unshifted
   key, a capital `N` is `Shift+N`, so write `aria-keyshortcuts="Shift+N"` for it (in
   a terminal too, where a typed capital is reported as `Shift+N`).
+- **Plain `Enter` or `Space` activates the last clicked button instead of
+  another button's `aria-keyshortcuts`.** On the web and painted hosts (Linux,
+  Windows, Android), clicking a button focuses it; while focus stays on a button
+  or other control that `Enter` or `Space` activates, those keys activate that
+  control rather than firing another button's `aria-keyshortcuts="Enter"` or
+  `"Space"`. Put `retainFocus=true` on the button or on an ancestor container
+  (such as a toolbar row): it applies to the element and everything under it,
+  while text inputs inside still take focus. (expo/exact#2592.)
+- **Enter in a dialog's field closes the dialog, and it opens again.** On the web
+  a closed dialog returns the focus to the element that had it when the dialog
+  opened, usually the button that opened it. When a `key` handler's `close(id)`
+  does that, the browser finishes the same key press there: Enter presses the
+  button. Chromium, Firefox and WebKit all do it; WebKit on macOS focuses no
+  button on a click, so there it shows only when the keyboard opened the dialog.
+  A handler's `focus(id)` does the same: the character is typed into the newly
+  focused field. Call `preventDefault()` in the branch whose action replaces the
+  key's default, as the [combobox recipe](recipes/combobox.md) does before it
+  chooses on Enter. A test on Linux does not show it: there Enter presses nothing
+  and the character goes to the field that heard the key. (The docs site's
+  search, 2026-12-03.) **Candidate diagnostic:** a `key` action that reaches
+  `close`, `showModal` or `focus` on a path with no `preventDefault()`.
 - **A `Meta` shortcut does nothing on Windows.** Every host matches a chord as
   written, and on Windows `Meta` is the Windows key, whose chords the shell takes
   (Win+N is Notification Center), so `"Meta+N"` alone never fires there. List the
@@ -1054,22 +1522,37 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
   Alt+F4, Alt+Space, Control+Escape, Control+Shift+Escape, Control+Alt+Delete).
   (LLP 1115.004 D9.6.)
 
-- **A hold's `pointerup` never arrives.** Cause: the press started on a node that a
-  state change replaced during the hold; the up is not delivered to a node that no
-  longer exists (declared in LLP 1005). Fix: keep the pressed node across the state
-  change (change its contents, not which branch renders it).
+- **A hold's `pointerup` never arrives.** Handle `pointercancel` when the system
+  takes the contact. A node removed from the tree while it holds a pointer hears
+  nothing more of it, and no node takes its place: a node rendered where it was,
+  or under the pointer, hears none of that pointer's events (LLP 1005). For a
+  drag that re-renders what it drags (such as moving a card between two lists),
+  put `pointerdown`, `pointermove`, `pointerup` and `pointercancel` on an
+  ancestor that stays mounted through the drag and none on the nodes the drag
+  re-renders (a row that stays in one keyed `for` keeps its node across a
+  reorder; for list reordering, use `reorderFor`).
   **Candidate diagnostic:** the runtime could log a dropped up in development.
-- **A `transformDragFor` handle does nothing.** No pinch or drag follows and
-  nothing is logged. Cause: the binding resolves only for a strict shape and
-  otherwise returns none silently (`kernel/src/transform.rs`; only the agent's
-  transform-drag command reports "no photo binding"). The target, the handle's one
-  ancestor with that `id`, needs
+- **A `heightDragFor` handle does nothing.** Its target must be the handle's
+  unique strict ancestor with that `id`, with `box-sizing="border-box"` and a
+  finite nonnegative point height (`height=200`, or a number binding).
+  The CSS default is content-box; a percentage, `auto` or an omitted height also
+  prevents binding. The handle and its ancestors must also be displayed,
+  enabled and non-inert (`kernel/src/motion.rs`). The compiler warns with
+  `lower-height-drag-ineligible` when it can prove a requirement fails, naming
+  the element and repair. Computed values remain runtime checks.
+- **A `transformDragFor` handle does nothing.** The binding resolves only for a
+  strict shape (`kernel/src/transform.rs`). The compiler warns with
+  `lower-transform-drag-ineligible` when it can prove a target, clip or path
+  violates that shape, naming the element and repair. Dynamic values and host
+  geometry remain runtime checks; the agent's transform-drag command reports
+  "no photo binding" when those fail. The target, the handle's one
+  ancestor with that `id`, must be a plain view (`column` or `box`) with
   `width="100%" height="100%" box-sizing="border-box"`, no padding, border,
-  margin or offsets, and its direct parent needs `overflow="hidden"` on both axes
-  and no padding or border; every other ancestor must be untransformed. (Signal
-  Clone, build 11: the photo viewer lacked `overflow="hidden"` and
-  `box-sizing`.) **Candidate diagnostic:** the compiler or a development log
-  could name the failed condition.
+  margin or offsets. Its direct parent must also be a plain view, with
+  `overflow="hidden"` on both axes and no padding or border. The handle and every
+  ancestor must be displayed, enabled and non-inert; all except the target must
+  be untransformed. (Signal Clone, build 11: the photo viewer lacked
+  `overflow="hidden"` and `box-sizing`.)
 
 - **A field normalized while the person types fights the typing.** A `task … when
   people != "${count}"` (or a timer, or an `input` action) that rewrites an
@@ -1085,16 +1568,12 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
   a text field commits on Enter and on blur, as in HTML. Fix: submit on `submit`
   (Return, a form's button) and keep `change` for normalizing the draft.
   (The Bluesky clone's muted words dialog, 2026-10-08.)
-- **A text field shows an edit its action refused or normalized.** A field bound with
-  `value=text input=edit`, where `edit` ignores a blank value, shows the blank while
-  `text` keeps the old value, and the next keystroke builds on what is shown; so does
-  one whose action or source normalizes `-2` to the `0` it already held. Cause: on
-  the web (both targets) a text field is re-set only when what its binding reads
-  changes, so an unchanged binding does not overwrite the edit. Fix: bind the field to draft state that `edit` always writes, and on commit
-  (`change`, Enter, `blur`) write the accepted value or reset the draft to it, which
-  changes the bound value and redraws the field; the guide's "Editing a value: the field's contract" has the recipe. (Authoring bench, LLP 1087, t2-todo:
-  two builders, about 10 minutes each, 2026-10-04; t1-tip, a normalized count,
-  2026-10-05.)
+- **Skipping an assignment keeps the rejected text visible.** A live filter
+  assigns the accepted value on every edit, including
+  when it equals the previous value. An action that only validates, or a data
+  layer that suppresses the assignment, leaves the draft in place. Keep raw
+  text in state for a number that can be half-typed, then parse on commit.
+  See "Editing a value: the field's contract" in the guide.
 
 - **A checkbox bound to a resource field does not tick until the save answers.** With
   `checked=form.terms change=editTerms`, where `editTerms` sends a mutation that
@@ -1119,12 +1598,21 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
   (Round 23's and round 32's chat-rooms.)
 
 - **A test `drag` is a touch unless `mouse` is set.** `tap "chart" drag 20 0`
-  is a finger (`pointerType` `touch`) on the web, so a `pointerup` that treats
-  a touch as the finger leaving clears the hover the next assertion still wants.
-  Fix: on touch-up, end the drag and leave the hover, or write `mouse` for the
-  left button. iOS refuses `mouse`; macOS and Linux drag with the mouse anyway
-  ([authored tests](contract-grammar.md#authored-tests)). (Stocks diary: the chart
+  is a finger (`pointerType` `touch`) on the web, Android, Linux and Windows, so
+  a `pointerup` that treats a touch as the finger leaving clears the hover the
+  next assertion still wants. Fix: on touch-up, end the drag and leave the hover,
+  or write `mouse` for the left button. iOS refuses `mouse`; macOS drags with
+  the mouse anyway ([authored tests](contract-grammar.md#authored-tests)). (Stocks diary: the chart
   readout unmounted, about 10 minutes, 2026-10-04.)
+  A finger on a box with its own pointer handlers also needs
+  `touch-action="none"` when that box should own the drag: otherwise the browser
+  may scroll and send `pointercancel`, ending its moves. The web drag reply names
+  observed cancellation and scrolling, with the named node’s `touch-action` and
+  the effective intersection through its ancestors at contact start. Changing
+  `touch-action` in that touch's `pointerdown` does not change the browser's
+  decision. On iOS, UIKit decides when the pan is recognized, so that write
+  applies there. For the same behavior on every host, set `none` before the
+  touch starts. `drag … mouse` exercises the mouse path.
 
 - **A `pan` hears nothing from a finger on the web.** A drag with
   `tap <id> drag dx dy` (or a real touch) moves nothing and logs nothing. Cause:
@@ -1134,13 +1622,15 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
   bench, LLP 1087, t4-kanban: about 15 minutes, 2026-10-04.) **Candidate
   diagnostic:** the compiler could warn on a `pan` without `touch-action`.
 
-- **There is no `swipeleft` for swipe-to-delete.** A row built from `pan`,
-  `panrelease` and `translate` reveals its Delete button, but by hand on every host.
-  Fix: `delete=remove(item.id)` on the list's row (`contract vocab swipe`): on iOS
-  UIKit's own swipe action, which a full swipe performs. Cause: `swiperight` is the
-  reply gesture (a message bubble), not a direction pair. Actions other than Delete
-  are a swipe row written by hand (the next pitfall). (Ledger2 DIARY, "Needed: swipe
-  gesture", about 15 minutes, 2026-10-04.)
+- **`swipe-follow="left"` is not swipe-to-delete.** A row given `swipe` with
+  `swipe-follow="left"`, or built from `pan`, `panrelease` and `translate`, follows the
+  finger and runs one action when it lifts, but reveals no Delete button and is not the
+  platform's swipe action. Fix: `delete=remove(item.id)` on the list's row (`contract
+  vocab swipe`): on iOS UIKit's own swipe action, which a full swipe performs. Cause: a
+  swipe the node follows is the reply gesture's (a message bubble), one action at the
+  gesture's end.
+  Actions other than Delete are a swipe row written by hand (the next pitfall).
+  (Ledger2 DIARY, "Needed: swipe gesture", about 15 minutes, 2026-10-04.)
 
 - **A hand-written swipe row shows its buttons under the row, and nothing swipes.** iOS
   refuses the swipe and `logs` says why (`swipeContent on #11 is refused: swipeContent
@@ -1172,17 +1662,19 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
     a time and the actions VoiceOver reads (`apps/messages` paints its own circles in
     hex and is no model for the rest).
 
-- **A `swiperight` hears nothing from a finger on iOS.** A mouse drag fires it on
-  the web and macOS, in a drive and in a test, while a real touch on an iPhone
-  does nothing. Cause: with `touch-action` at `auto` a horizontal pan is the
-  platform's, as in a browser, so the swipe never begins. Fix:
+- **A swipe the node follows (`swipe-follow`) hears nothing from a finger on iOS.** A mouse
+  drag fires it on the web and macOS, in a drive and in a test, while a real touch on an
+  iPhone does nothing. Cause: with `touch-action` at `auto` a horizontal pan is the
+  platform's, as in a browser, so the swipe never begins. In a painted content region's
+  picture a row with a `swipeIndicator` child or a resting transform also stays still,
+  since the picture's route follows only a row with neither. Fix:
   `touch-action="pan-y"` on the swiped node, which leaves vertical scrolling to the
   page. The bubble follows the finger with or without a `transition`; the one
   Messages gives it, `transition="translate -exact-spring(300, 30, 1)"`, springs it
   back after the lift and does not arm the gesture
   ([Swipe to reply](contract-for-agents.md#swipe-to-reply)). (Chat2 DIARY, about 20
   minutes; reproduced with `agent ios --touch platform`, 2026-10-04.) **Candidate
-  diagnostic:** the compiler could warn on a `swiperight` without `touch-action`, as on a `pan`.
+  diagnostic:** the compiler could warn on a `swipe-follow` without `touch-action`, as on a `pan`.
 
 - **A dragged piece snaps back, lands on the wrong square, or a tap moves it.** A
   board has no drop target; build the drag from the pointer events (Chess DIARY,
@@ -1216,14 +1708,32 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
   ```
 - **A write left running after a source answers can be lost on iOS or macOS.** The
   web kept it; the native host did not, and a list was empty after a relaunch. Cause:
-  the native data executor runs a source's promises while a request waits on them,
-  one request at a time, so a `promise` started and not awaited (a fire-and-forget
-  SQLite write) can stay unfinished, and an answer queues behind a request still in
-  flight. Fix: await the write before answering, or carry it in a
+  the native data executor advances a source's promises while an answer waits on
+  them. A `promise` started and not awaited (a fire-and-forget SQLite write) can
+  stay unfinished, and storage steps wait for earlier requests even while resource
+  fetches overlap. Fix: await the write before answering, or carry it in a
   request of its own that the view sends (a `flush` source called with the change).
   (Authoring bench, LLP 1087, t2-todo on iOS: about 20 minutes, 2026-10-05.)
 
 ## Driving and testing
+
+- **`bun test` fails on an `@exact/*` import with `Export named '…' not found in module '…/exact.json'`.**
+  Capability packages export `./exact.json` from `package.json`, and Exact's build generates their
+  TypeScript binding from that declaration. Outside Exact's build, register `mock.module` (throwing on
+  any unfaked function so it names the package and says to fake it) before `await import('./app.ts')`,
+  or in a `--preload` file ([recipe](recipes/unit-tests.md)).
+
+- **`packages/speech-recognition/test/drives.mjs --help` runs the web drives.**
+  That short package script has no help mode, so an unrecognized first argument
+  leaves its default platform in place. Pass a platform and optional drive number,
+  for example `ios --only 6`, or read the script before invoking it.
+  (Speech transcription rebase, 2026-11-15.)
+
+- **An Android APK drive needs an awake, unlocked screen.** The relay checks and
+  wakes it and dismisses an insecure keyguard before launching. A secure lock
+  screen fails at once: unlock the device and run the drive again. A readiness
+  timeout includes the screen state observed before launch. Headless drives do
+  not need the display. (expo/exact#365; covered with stubbed adb calls.)
 
 - **A production bake does not open an agent socket.** Its baked
   `embedded.trust="production"` makes the host ignore `EXACT_AGENT` and
@@ -1267,7 +1777,7 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
   (`EXACT_VISION_FIXTURE`, `packages/barcode-detection/test/agent.mjs`). (LLP
   1133.027, 2026-10-26.)
 
-- **A host timing bug on iOS is chased with `NSLog` and rebuilds of exact2.** A
+- **A host timing bug on iOS is chased with `NSLog` and rebuilds of Exact.** A
   development build already journals what the host did: `logs` has `host:` lines for
   navigation (`willShow`, `didShow`, and whether the app, UIKit's Back or the edge swipe
   started it), sheets presented and dismissed, autofocus applied or skipped with what holds
@@ -1359,9 +1869,10 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
   data source's `fetch` is captured when the data module loads, so a stub
   installed later (a browser script's `page.evaluate`, a console patch) never
   sees its requests. Fix: to test a failure, `fail fetch "<url prefix>"` (the
-  guide's testing section); a fixture that must stand in for the network
-  installs its stub before the document loads (`addInitScript`) or serves a
-  stand-in server. (Authoring bench, LLP 1087, t8-library, codex, 2026-10-08.)
+  guide's testing section). For a response, lead the authored test with
+  `answer fetch "<url prefix>" with 200 {"text":"Hello"}`. The driver installs
+  it before the first resource load. (Authoring bench, LLP 1087, t8-library,
+  codex, 2026-10-08; response fixtures, #699.)
 
 - **`xcrun simctl io booted screenshot` can capture the wrong simulator.** With
   several simulators booted, `booted` names any one of them, not the one the
@@ -1369,7 +1880,7 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
   the agent's own `screenshot`, which targets the app's simulator. (Authoring
   bench, LLP 1087, t9-profile, 2026-10-07.)
 
-- **`axe tap` misses on an exact2 app about one time in three.** Its default
+- **`axe tap` misses on an Exact app about one time in three.** Its default
   style (FBSimulator `tapAt`) sometimes lands as nothing: a mute button toggled
   1 of 3, a drawer button did not open, and the app looked frozen until
   relaunched. Fix: `axe tap … --tap-style physical` (a real touch down and up),
@@ -1391,6 +1902,17 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
   looks unchanged. Fix: `clock settle` (or `clock +N` past the transition)
   before `screenshot`. (Authoring bench, LLP 1087, t5-pomodoro, 2026-10-07:
   about 5 minutes and a probe script to find.)
+
+- **A macOS viewport screenshot omits a box's 3D rotation.** Both a static
+  `rotate="-45deg x"` and a sampled axis keyframe can look unrotated in the
+  default capture. Use `screenshot out.png window` to read the composited
+  window; `layout` also reports the transformed bounds. (#609, 2026-11-14.)
+
+- **Use `screenshot out.png window` to check how an `iframe` appears on macOS.**
+  The default viewport capture paints a fresh guest snapshot into the frame's
+  box. It can show page content while the window is still blank, or miss a
+  hatch's magnification or added layers. The window capture shows what the
+  window server composited. (#1282.)
 
 - **A macOS `screenshot` shows no focus ring on a native field or button.** AppKit
   draws its focus ring only in the key window of the active app, and the driver's
@@ -1414,11 +1936,18 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
   `src="app:/data/doc.pdf"` (also `app:/cache` and `app:/tmp`). The host
   reads it as its file type and keeps the authored sandbox; a missing or
   refused app file fires `error`, without a successful `load`. This does
-  not provide a portable fit-to-width PDF viewer or toolbar controls.
+  not provide a portable fit-to-width PDF viewer or toolbar controls. On Android an
+  `iframe` loads `http`, `https`, `data`, `about` and `blob` URLs as given, and a
+  `//` source as `https:`. A source with no scheme is a file the app ships (leading
+  slashes dropped). Any other source, `app:/` included, and a path that names no
+  shipped file or leads outside them, shows an error page, and the host logs why.
 
 - **`EXACT_MAC_BIN` overrides the bundled macOS launch and skips the freshness
   check.** A bare executable named by this override has no bundled App Transport
-  Security policy.
+  Security policy. An executable inside an `.app` reads its assets (bundled pages,
+  images, fonts) from that bundle's `Contents/Resources`; a bare one reads the
+  build capture under this shell's target directory, and the driver refuses when
+  that capture is missing. `EXACT_ASSETS` names another root.
 
 - **A bundled web page that works on the web can break on Apple if it reaches its
   parent, sets cookies or registers a service worker.** An `iframe` of an HTML page
@@ -1445,16 +1974,24 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
   XML file comes as `application/octet-stream`: read its bytes to show it. Android
   gives no files: its page sees the paths. (LLP 1020.001 D7, 2026-10-29.)
 
+- **A magnified Mac iframe still lays out at its box's width.** For a sharp canvas
+  preview with the original line breaks, load your own wrapper with a fixed-size
+  HTML iframe and set `apple.magnification` on the outer Exact frame. The child
+  must allow framing. [Sizing and wrapper example](reference.md#enlarge-an-iframe-on-macos)
+
 - **A browser tab's title comes after its load.** On Apple a partitioned
   `iframe`'s `navigatesuccess` usually carries the old or an empty `title`: WebKit
   reports the new one a moment later, as its own `currententrychange`. Show the last
   record's fields, not the ones `navigatesuccess` had. The commands (`navigate`,
   `traverseHistory`, `reload(id)`, `stopLoading`) move only a frame with
   `partition=` on Apple; without one they fire `navigateerror` with
-  `NotSupportedError`. `clearSiteData` from data code answers `NotSupportedError`
-  unless the Contract also names the send (`use clearSiteData from
-  "@exact/browser"` and a `send` of it): a module call is admitted only by name
-  (LLP 1133.002 D14). (LLP 1020.002, stage 1, 2026-10-23.)
+  `NotSupportedError`. On Android they move a frame in a `persist:` partition where
+  `exactPage().iframePartition` is true; `reload(id, ignoreCache=true)` answers
+  `NotSupportedError` there. `clearSiteData` from Rust data code answers
+  `NotSupportedError` unless `@exact/browser` is in the plan (via `app.json`'s
+  `rust.data.packages`, a Contract `use`, or an `app.ts` import): a module call
+  is admitted only by a row of the plan (LLP 1133.002 D14).
+  (LLP 1020.002, stage 1, 2026-10-23.)
 
 - **A frame without `newwindow=` opens nothing.** On Apple a guest's
   `target=_blank`, ⌘-click and `window.open` reach the app only through
@@ -1465,18 +2002,21 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
   `tap @<ticket> ok` (or `cancel`, or `type @<ticket> <text>` for a prompt).
   (LLP 1020.002, stage 2, 2026-10-25.)
 
-- **Driving a browser tab from data code needs a Contract send.** The calls of
-  `@exact/browser-automation` (`evaluate`, `performActions`, …) are data code's,
-  but a package reaches the plan only through a name the Contract sends: without
-  `use handleUserPrompt from "@exact/browser-automation"` and a send of it (or of
-  `releaseActions`), every call answers `NotSupportedError` and the journal says
-  `not a module this app's plan names`. Without `browser.automation` in the
-  grants each answers `NotAllowedError`; a frame without `partition=` answers
-  `NotSupportedError`. An `evaluate` that opens `alert`, `confirm` or `prompt`
-  answers only once the dialog is answered, so call `handleUserPrompt` (after
-  `userpromptopened=`) without awaiting it first. `expression` is one expression;
-  statements go in `callFunction`'s body. `result` is typed as a record;
-  narrow it (`as unknown as string`). (LLP 1020.002, stage 4, 2026-10-25.)
+- **Calling a native module package from Rust data code needs it in the plan.**
+  TypeScript that `app.ts` reaches and that imports a package puts it in the
+  plan; a Rust data crate cannot be scanned before `modules.rs` is generated, so
+  list any package that only Rust data code calls in `app.json`'s
+  `rust.data.packages` (for example `"packages": ["@exact/browser-automation"]`).
+  Without that entry (or a `use` in Contract or import in `app.ts`), every call
+  answers `NotSupportedError` and the journal says `not a module this app's
+  plan names`. For `@exact/browser-automation` specifically: without
+  `browser.automation` in the grants each call answers `NotAllowedError`, a
+  frame without `partition=` answers `NotSupportedError`, an `evaluate` that
+  opens `alert`, `confirm` or `prompt` answers only once the dialog is answered
+  (so call `handleUserPrompt` after `userpromptopened=` without awaiting it
+  first), `expression` is one expression (`callFunction` takes statements), and
+  `result` is typed as a record (`as unknown as string`).
+  (LLP 1020.002, stage 4, 2026-10-25; updated for `rust.data.packages` in #2291.)
 
 - **A local PDF in an `iframe` is no web page on Apple.** An unsandboxed,
   unpartitioned frame of an `app:/` or `assets/` PDF shows PDFKit's view: `tree`
@@ -1492,12 +2032,24 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
   own document. With a `sandbox` on macOS, and always on iOS, it is the child of a
   wrapper page at `http://exact.invalid` (for an `http:` guest) or
   `https://exact.invalid`: the page's first request is a cross-site navigation, and
-  `window.parent`'s origin is the wrapper's. On the web the parent is the app's own
+  `window.parent`'s origin is the wrapper's. Either way its request carries
+  `Referer: http://exact.invalid/` (or `https:`), the parent's origin, as a browser
+  sends it for a cross-origin frame; Android's frame, a page of its own, is asked
+  for with the same value. On the web the parent is the app's own
   page, whose loopback port differs between the dev loop and an `agent web` or
   `test web` run. A server that checks `Origin`, `Referer` or `Sec-Fetch-Site`
   against a fixed list therefore refuses its own page on some hosts. Fix: admit the
   page by a token in the `src` URL the data module builds, and keep the origin check
   for the API requests the page itself makes. (Exact Draw, 2026-10-15.)
+
+- **An embed inside a bundled page gets no `Referer` on Apple.** An `iframe` the
+  app writes is asked for with its parent's origin as `Referer`, which an embed
+  that requires one (YouTube's player, else "Error 153") accepts. An `<iframe>`
+  written in the HTML of a page under `assets/` is not: that page is
+  `exact-app://app/<path>`, and WebKit sends no `Referer` from a custom scheme,
+  whatever its `<meta name="referrer">` says. Fix: put the embed in the app's own
+  `iframe`, or give the player what identifies its embedder in its URL (YouTube's
+  `origin` or `widget_referrer` parameter). (#704, 2026-11-15.)
 
 - **A focus ring never shows in an `agent macos` screenshot.** `type save key Tab`
   moves the focus (`state` reads it in `focus.logical`), yet neither `screenshot`
@@ -1509,14 +2061,15 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
   `.nonactivatingPanel` in an XCTest (it becomes key without activating the app)
   and read its pixels with `CGWindowListCreateImage`. (Issue #179, 2026-10-07.)
 
-- **A drive script kept in the app folder makes the build stale.** Editing
-  `verify.mjs` beside `app.contract` made the driver refuse the next drive until
-  `bun exact.mjs web-build`. Cause: a file in the app folder counts as a build input
-  unless it is an output (a screenshot, a log) or git-ignored outside the input trees
-  (`data/`, `web/`, `assets/` and the like count even when ignored); any `.json`
-  counts, since the bake captures it. Fix: keep drive scripts, evidence, logs and
-  runtime files in the app's `.exact/` (no build, dev-loop watcher or freshness
-  check reads a dot directory at the app's root), or outside the app folder.
+- **A drive script kept in the app folder makes the build stale.** A `drive.py` beside
+  `app.contract` made the driver refuse the next drive until `bun exact.mjs web-build`.
+  Cause: a file in the app folder counts as a build input unless no build reads it: an
+  output (a screenshot, a log), a `.sh` or `.ops` helper, anything under `tools/`,
+  `shots/` or `repros/`, a file git ignores outside the input trees (`data/`, `web/`,
+  `assets/` and the like count even when ignored), and a script or `.json` that `app.ts`
+  never imports (with no `app.ts`, every one counts). Fix: keep drive scripts, evidence,
+  logs and runtime files in the app's `.exact/` (no build, dev-loop watcher or freshness
+  check reads a dot directory at the app's root), in `tools/`, or outside the app folder.
   (Authoring bench, LLP 1087: five builders, 2026-10-05; Depot's evidence JSON,
   2026-10-05.)
 
@@ -1576,6 +2129,9 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
   `scripts/agent.mjs` for dates that read as intended and stay reproducible; in a test
   file, `epoch "…"` and `time-zone "…"` lines, so a run without the flags still means it.
   Against a live backend, `--epoch now` (`epoch now`) instead.
+- **Every app launches slowly on the same iOS simulator.** An XCTest UI session can leave accessibility enabled
+  across reboots. `test ios` reports the existing settings and the commands to
+  clear them. [Timing an installed build](recipes/porting-and-release.md).
 - **A simulator measurement shows a 100–200 ms stall the app never makes.** A
   plain launch's frames hold 16.7 ms, but a run driven with `axe` shows one
   stall with no batch applied about 0.4 s after `axe` first reads the screen
@@ -1598,7 +2154,9 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
   Cause: the agent applies a batch for each of its own clock steps (`Agent.clockStep`)
   and position reports (`tellAgentOffset`): 1,533 of the 1,573 empty batches in that
   drive, against 13 from the app itself. A real session makes none of them. Fix:
-  measure scrolling from a Save Trace (⌥⌘T) of a real session; in an agent drive's
+  measure scrolling from a recording of a real session (Record Frames in the developer
+  menu, on before it scrolls and off after, which saves its trace; on tvOS, ⌘D on a
+  keyboard opens the menu); in an agent drive's
   profile, discount every stack under `Agent`. (Excord, the Mac transcript, 2026-10-27.)
 - **`axe` stops delivering taps.** Use `axe` only as a last resort, for native
   chrome only a normal launch presents (bars, `UIMenu`s); drive everything else
@@ -1620,15 +2178,29 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
   `axe touch -x <x> -y <y> --down --up`; or the agent's `tap <testId>`.
   (Signal Clone Privacy, 2026-10-04.)
 
-- **The software keyboard never shows on a simulator that drives have used.**
-  A field takes focus (its caret blinks) but no keyboard rises, and
-  `keyboardWillShow` never fires, so a keyboard-riding toolbar cannot be
-  measured. Cause: after agent and `axe` drives the simulator was in
-  hardware-keyboard mode, likely left by the HID input they inject; a
-  headless simulator has no Simulator.app setting to show. Fix: reboot it
-  (`xcrun simctl shutdown <udid>; xcrun simctl boot <udid>`), or toggle
-  Connect Hardware Keyboard where Simulator.app is installed. (Signal Clone
-  keyboard timing, 2026-10-05.)
+- **The software keyboard does not rise after `axe type`.** A field takes
+  focus (its caret blinks) but no keyboard rises, and `keyboardWillShow`
+  never fires, so nothing that rides the keyboard can be measured. Cause:
+  `axe type` sends HID key events, and after them the simulator shows no
+  software keyboard until its hardware keyboard is turned off. A reboot
+  does not always clear it. Fix: turn the hardware keyboard off with
+  CoreSimulator's private
+  `-[SimDevice setHardwareKeyboardEnabled:keyboardType:error:]` (`NO`,
+  type `0`); the keyboard rises for the focused field, which keeps its
+  text. A short Objective-C tool reaches the device: `dlopen`
+  `/Library/Developer/PrivateFrameworks/CoreSimulator.framework/CoreSimulator`,
+  call `+[SimServiceContext sharedServiceContextForDeveloperDir:error:]`
+  with the Xcode's `Contents/Developer` and then
+  `-defaultDeviceSetWithError:`, and take the entry of `-devices` whose
+  `-UDID` matches. Call it again after each `axe type`, or type by tapping
+  the keyboard's keys with `axe tap`, which leaves the keyboard up. A
+  Device Hub window gives the same symptom another way: it writes the
+  device's `com.apple.keyboard.preferences`
+  `AutomaticMinimizationEnabled = 1`, which keeps the software keyboard
+  minimized until the key is deleted (LLP 1078, "As built (app half)";
+  `scripts/smoke-duo.mjs`). Setting that key to false does not undo
+  `axe type`. (Signal Clone keyboard timing, 2026-10-05; Lexy sign-in,
+  2026-11-09.)
 
 - **A storage test fails with `storage is busy`, or storage is "unavailable in
   agent mode".** Cause: a drive has no storage unless it names a scratch store, and
@@ -1667,12 +2239,24 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
 - **A drive shows another app's data.** Cause: a store is named by the app's id, and
   apps made before `exact new` wrote a unique id share one when they share a name
   (`com.example.contacts-exact2`, a bake-off's every round): a native drive's
-  `--storage s1`, a simulator's container and the installed app are that id's. The
-  web keeps a development store by the app's folder too, so there it is the app's
-  own. Fix: give an older app an id of its own, in `app.json`'s `app.id` (and `id`),
-  as `exact new` writes them (`com.example.<name>-3f9a2c`), and in an `appId` its
-  `app.ts` exports.
+  `--storage s1`, a simulator's container and the installed app are that id's. A
+  development web build names its browser storage by the app's resolved id too
+  (`app.id` with any selected variant's `idSuffix`), kept apart from a release build
+  on the same origin; two checkouts of one app share browser storage, while a web
+  drive's `--storage <name>` still isolates Chrome's profile and port by directory as
+  well as id. Existing browser data written under the older directory-keyed
+  development names is left behind and not migrated. Fix: give an older app an id of
+  its own, in `app.json`'s `app.id` (and `id`), as `exact new` writes them
+  (`com.example.<name>-3f9a2c`), and in an `appId` its `app.ts` exports.
   (LLP 1116.004 D8, bake-off round 6 contacts.)
+
+- **A key kept with `store.keepKey` is gone after a reload on the WebKit carrier.**
+  Cause: Playwright's WebKit stores no `CryptoKey` (IndexedDB's `put` throws
+  `DataCloneError`; Safari and Chrome store one), so the web host holds the pair
+  in memory and `logs` says `store.keepKey: not kept: …` once. After a reload
+  `store.key(name)` answers `null`. Fix: drive a kept key across a reload on
+  Chrome, and have the app treat a `null` key as signed out.
+  (LLP 1069.005 D1b.)
 
 - **A save that fails in the background is lost to the person.** An answer that
   saves unawaited has replied before the write fails, so no answer reports it;
@@ -1714,7 +2298,28 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
   colour is `-exact-tint-color`; the title's is `color`. Use a custom `button`
   without `appearance="auto"` for aligned image frames or arbitrary children.
   `-exact-control-size` and `-exact-corner-style` are admitted only on an
-  explicit native button, including through classes. (LLP 1069.011.001 D12–D14.)
+  explicit native button, including through classes, and `-exact-control-size`
+  also written on a segmented control, a `tablist` or `radiogroup`.
+  (LLP 1069.011.001 D8, D12–D14.)
+
+- **`Request::continuation` does not compile: "type annotations needed"**, or
+  an Apple production build answers a source's request with `Unlinked("io")`.
+  A continuation runs on the host's executor, which an Apple production build
+  links only with `io` (LLP 1047.001 D12). Declare the work on the source that
+  builds it: `impl exact_runner::HostWork for MySource {}`, and write
+  `Request::continuation::<Self>(token)`. The build script passes
+  `exact_bake::hands_out_work!(source)` to `compatibility_id` beside the grants,
+  so the bake links `io` with nothing in `app.json`; pass the source the entry
+  runs, which may not be the one the bake runs (Markdown Stress bakes with
+  `MarkdownStress` and runs `NativeMarkdownStress`). A source that forwards
+  another's continuations declares it too. A TypeScript module needs nothing:
+  its bake reads the bundle for the prelude's timers (`setTimeout`,
+  `AbortSignal.timeout`) and `scheduler.yield()`, and links I/O for a native
+  slot's `native.later()`. It cannot see a timer the
+  module names at run time (`globalThis["set" + "Timeout"]`), nor a source
+  that names another type's marker: those are refused by name. A push of a
+  module that newly hands out host work to a binary without `io` is refused
+  (`appleUses.io`): bake a new binary.
 
 - **Natively, a Snapback resource or mutation fails with `native call outside an
   answer` while the same app works on the web.** Seen with five resources
@@ -1742,8 +2347,8 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
 
 - **The web build refuses every brand token (`color="ink.light"` is not a valid
   `color`) that `contract build` accepted a moment ago.** Cause: a later line
-  in `app.tamber` was refused (here `color-mix(in oklab, AccentColor 16%,
-  transparent)`, `tamber-residual`), and the web build reports the tokens the
+  in `app.forma` was refused (here `color-mix(in oklab, AccentColor 16%,
+  transparent)`, `forma-residual`), and the web build reports the tokens the
   design would have defined, not the design's refusal. Run `bun exact.mjs
   contract build app.contract --json`, which names the design's line. Also:
   a token's name is identifiers joined by dots (`hue.rose`, never `hue.1`).
@@ -1757,7 +2362,7 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
   ancestor box's `color` (a token on `fill` itself draws black on the web).
   (Harmony, 2026-10-21.)
 
-- **`bun exact.mjs tamber check .` in an app outside the checkout says each icon's
+- **`bun exact.mjs forma check .` in an app outside the checkout says each icon's
   SVG under `assets/` is missing though it is there.** The check resolves
   `assets/<path>` from the process's working directory, which `exact.mjs`
   moves to the checkout; the app's build finds the files. Trust
@@ -1777,18 +2382,18 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
   content (`for e in t.stack`) destroys nothing on a push. Keep each route's `navigationKey`
   column mounted (the host's Back needs the route beneath) and put its content under
   `if inApp or e.id == top(nav).id`: in a browser the card leaves as the product arrives, and
-  `shared.js` runs a view transition. A Back or Forward lands at once, without the flight
-  (`issues/20261103-web-history-traversal-forgoes-shared-element-flight.md`).
+  `shared.js` runs a view transition. A Back or Forward flies too, unless the browser
+  animated it itself (`hasUAVisualTransition`: a phone browser's swipe back can).
 
-- **`pages=` on a `render=build` route renders no pages in an app without a Rust render
-  entry.** A route `product "/product/:id" render=build pages=productPages()` compiles, and
-  `web-build --out dist` writes `/`, `/about` and `404.html` with no word about the product
-  pages: the JS target lists only unparameterised build routes (`host/web-js/src/emit.rs`,
-  `build_pages`), and the `pages=` source is asked only by the Rust render entry
-  (`exact_render::pages`), which an app `exact new` made has none of. A static host then
-  serves the shell for every product page. Until the JS build asks the source (QUEUE), make
-  the route `render=request`, which `serve` renders per request with its data, as the site
-  pattern's planet page is. (A web store from `pattern site`, 2026-11-01.)
+- **A parameterized page is absent from a static build unless its route lists its
+  pages.** Declare it with `render=build pages=productPages()`. The source returns
+  `string[]`: the values of the route's one parameter. Both renderers ask it once in the
+  render environment and render each returned value, encoding it as a path segment. An
+  app `exact new` made needs no Rust render entry. A source that fails or misses its
+  deadline fails the build; an empty list renders no pages. A static build contains only
+  the returned values. A listed value whose location a route declared earlier also matches
+  fails the build, naming both routes: with `special "/product/special"` before `product
+  "/product/:id"`, the page at a listed `special` is `special`'s.
 
 - **A link to the same route with a new query pushes a second entry.** A filter written as
   `link href=(path("shop") + "?cat=" + c)` on the shop page reached `follow`, whose
@@ -1799,7 +2404,31 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
   `nav = top(nav).name == "shop" and (url == "/" or url.slice(0, 2) == "/?") ? replace(nav, url) : go(nav, url)`,
   so Back leaves the shop rather than stepping through each filter. (The same store, 2026-11-01.)
 
-## Working on exact2 itself
+- **A route that says `activate=interaction` offers a browser's agent no tools at load.** Its page
+  registers its faced tools with `document.modelContext` only when its script starts: at the
+  person's first use of a control or of a key chord that a rendered `button` names in
+  `aria-keyshortcuts` (the page then presses that button once), on a page with an `intersect`
+  handler at a scroll or when that element shows, or when the viewport differs from one the page's comparisons were rendered for.
+  Until then `getTools()` is empty. Leave `activate` unsaid on such a route: in an app with a faced
+  tool on the web door, an undeclared route whose page would wait for the reader activates `idle`
+  instead, and registers its tools once the page has loaded and is idle. (Exact Bistro, a WebMCP
+  demo site, 2026-11-12.)
+
+## Working on Exact itself
+
+- **SwiftPM imports need more than Swift module paths.** An App Intents
+  typecheck with only `-I` and `-F` loses C and Objective-C module maps and
+  headers. Preserve the shared dependency target's compiler import flags when
+  compiling consumers and gathering their constants. A roster probe also needs
+  its own executable beside the package's resource bundles: `Bundle.main` in
+  Bun refers to Bun's bundle.
+
+- **An Android regression test still runs the temporarily reverted code after
+  the source is restored.** A revert and restore close together can leave
+  Gradle reporting `compileDebugKotlin UP-TO-DATE` and reusing the class from
+  the reverted source. Run the restored test with `--rerun-tasks`; an ordinary
+  second test run does not prove the restored source was compiled. (OAuth
+  logout regression audit, 2026-11-14.)
 
 - **A CDP adapter re-sends known children and Styles stays empty.**
   `DOM.setChildNodes` replaces the frontend's node objects. Repeating it for
@@ -1834,9 +2463,8 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
   feature already exists under a name you did not search for. Haptics
   (`haptic()`, `-exact-press-haptic`) were proposed as a new gap after they had
   landed. Fix: before calling something missing, search
-  `docs/contract-for-agents.md` and the LLP index (`ls llp/`, then `grep -ril
-  <term> llp`). Name the LLP that lacks it when you report the gap. (Signal
-  Clone, 2026-10-04.)
+  `docs/contract-for-agents.md` and `docs/reference.md`, and ask `contract vocab
+  <name>`. (Signal Clone, 2026-10-04.)
 
 - **`build.mjs --test --ios` never returns after the tests pass.** Cause:
   `xcodebuild test` can sit for ten minutes or more after `Test Suite 'Selected
@@ -1879,8 +2507,8 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
   `/usr/bin/openssl`, macOS's LibreSSL, comes first on `PATH`; it writes the run's EC
   key with explicit curve parameters, which Bun cannot read back (`startNet` in
   `host/web-js/conformance/net.mjs`), so every `conform.mjs` run fails, the async
-  lane's `conform`, `conform-firefox` and `conform-webkit` steps included. Fix: put
-  Homebrew's OpenSSL 3 first (`PATH=/opt/homebrew/bin:$PATH`). (#1148, 2026-10-30.)
+  lane's `conform` and `conform-browsers` steps included. Fix: put
+  Homebrew's OpenSSL 3 first (`PATH=/opt/homebrew/bin:$PATH`). (2026-10-30.)
 - **An `EXACT_WEB_DIST` build compiles, then fails renaming its stage.** The
   destination's parent directory does not exist. Create that parent before
   running `host/web/build.mjs --wasm` with an external dist path.
@@ -2003,15 +2631,19 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
   and its assets with it, only when `app.ts` imports it: import its driver even if the app
   uses nothing from it yet. (LLP 1154, 2026-10-31.)
 
-- **A file added to a `file:` package does not reach the app.** Bun installs a `file:`
-  package as directories of links to the files it had then: an edit to one reaches the app at
-  once (and the bake's `#[path]` names the source), but a new file, an `exact.json` or a
-  shim, is not in `node_modules` until the next `bun install`. (LLP 1154, 2026-10-31.)
-
 ## Games
 
+- **`exact new --game` refuses `--name` and `--bundle-id`.** Those flags name an app.
+  Create the game with `exact new <path> --game`. Its id is `com.exact.<name>` until
+  `app.json` says otherwise. Before the first build, set `app.name` and `app.id` in its
+  `app.json` (create the file if it is absent). (Camera fixture, 2026-11-12.)
+
+- **Game wrappers under `.shells/` are regenerated.** Edit the root `app.json`,
+  `app.contract` and `logic/`, or an authored `render/` crate. Put added logic
+  dependencies in `logic/Cargo.toml`, not `.shells/logic/Cargo.toml`.
+
 A game's pitfalls (the world and its saves, game input, its tests, proof and setup)
-are in [game-pitfalls.md](game-pitfalls.md).
+are in [Pitfalls when writing Exact games](game-pitfalls.md).
 
 
 ## Access hatches
@@ -2109,9 +2741,10 @@ are in [game-pitfalls.md](game-pitfalls.md).
   Resources keep their previous value on failure. Gate account views while the
   account is pending or failed, and render rows only when their answer's principal
   matches the current principal. Throw `refused(page.denied)` on a query denial.
-  The complete online password example in `snapback4/README.md` demonstrates this
-  alongside reload, logout and sign-in tests; an empty successful list would hide
-  an authentication failure.
+  An empty successful list would hide an authentication failure. Where a checkout
+  has the Snapback client, its accompanying `snapback4/README.md` demonstrates this
+  in the complete online password example alongside reload, logout and sign-in
+  tests. That guide is not in this repository.
 
 
 - **A picker path can contain spaces.** Use `pick "attachment" "my photo.png"`
@@ -2129,9 +2762,18 @@ leave a binding on every page or list row. The JS target resolves `transformDrag
 `heightDragFor` and `reorderFor` after each commit against current ancestor IDs.
 Each binding must name exactly one strict ancestor; self, siblings and duplicate
 matching ancestors do not qualify. Changing the binding or ancestor ID cancels a
-drag whose target is no longer valid. The runtime journal names
-each passed-over target view and the owner once, then reports it again only after
-its valid bindings disappear and return. Read it with
+drag whose target is no longer valid. The compiler's `lower-transform-drag-owners`
+warning marks competing binding sites, including targets repeated by a `for`
+template. Guards over literal row values or indices that admit at most one
+iteration do not count as repetition; an index equality can also select one row
+of a dynamic list.
+Several handles for one target and mutually exclusive branches do not compete,
+including branches inside rows when their condition is shared across rows.
+Statically unreachable `if` and `match` arms are excluded, as are targets hidden
+by a static class or inline `display="none"`. Inline attributes override the
+class. Computed names it cannot resolve stay
+unknown. The runtime journal names each passed-over target view and the owner
+once, then reports it again only after its valid bindings disappear and return. Read it with
 `bun scripts/agent.mjs web logs` (or the native host).
 
 - The root file's first component is the app root. A fixture component placed
@@ -2176,3 +2818,44 @@ its valid bindings disappear and return. Read it with
   1133.037 D3). Read such a name from `app.ts`, choosing it or its other target's name by
   the status (`attachedList ? attachedPorts({}) : getPorts({})`), as
   `docs/recipes/usb-hid-serial.md` does.
+
+- **A cached JSON collection can lose another tab’s edits.** `atomicWriteFile`
+  protects the replacement, not the read that produced it. Even a fresh read races
+  another writer. Use SQLite statements and constraints for shared collections
+  (`pattern list-detail`); close each connection in `finally` so other web tabs
+  can acquire it.
+
+- **`role="menu"` popovers are positioned at runtime.** On iOS and macOS the platform
+  presents `role="menu"` as a native menu (and under the driver as a managed popover),
+  so manual `top`/`left` coordinates on the menu box are overridden or drift. Anchor
+  the menu via `popovertarget` on its trigger button instead of explicit offsets.
+
+- **A `:hover` rule can override `:checked` or active button styling.** When a `:hover`
+  background or color shares specificity with (or follows) a selected/checked state, it
+  paints over the active state while the pointer stays on the control. Narrow hover
+  selectors with `:not(:checked)` or `:not([aria-pressed="true"])`, or omit custom
+  hover paint on platform controls.
+
+- **Same-origin absolute `href` links open outside the router unless `target="_self"` is set.**
+  A `link` with an `http(s)://` URL opens externally by default even on the same origin.
+  Use a relative path (`path(...)`) for in-app routes, or add `target="_self"` when an
+  absolute same-origin URL should navigate in place.
+
+- **Web tests exercising `showNotification` need notifications granted.** Headless Chrome
+  denies notification permission by default; add `prefer permission.notifications granted`
+  at the top of the `.test.contract` test (or in an interactive `agent web` drive) before
+  triggering the notification path.
+
+- **Live clocks cannot feed a `resource` argument directly.** Passing `performanceNow()`
+  into a `resource` argument re-requests data every frame (`analyze-resource-clock`), while
+  reading `Date.now()` inside `app.ts` does not trigger reactive updates and excludes the
+  resource from launch bake and SSR caching. Sample the current timestamp or day key into
+  `state` inside an action or timer task (`task` `every(...)`), then pass that state to
+  the `resource`.
+
+- **A Markdown editor's `select` reports formatting state, not UTF-16 offsets.** On
+  `textarea markup="markdown"`, `select` delivers `MarkdownSelection` (active formats,
+  block type, link URL) rather than character indices. Listen to `selectionchange` (whose
+  `InputEvent` carries live UTF-16 `selectionStart`/`selectionEnd`, flushed before `press`,
+  `key`, and `atompress`) when you need source offsets, or call `format(id, ...)` and
+  `setRangeText(id, text)` with omitted offsets to edit the live selection directly.

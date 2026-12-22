@@ -69,6 +69,24 @@ private final class OrientationUpdate: OrientationView {
 // Copies keep each backing store's live flip, including a subtree whose
 // ancestors are outside the capture and a newly mounted, detached layer.
 final class CaptureOrientationMacTests: XCTestCase {
+    func testTheCapturedRootKeepsTheTopOfItsWindowAtTheTopOfTheImage() throws {
+        _ = NSApplication.shared
+        for flipped in [true, false] {
+            let root = OrientationContainer(frame: NSRect(x: 0, y: 0, width: 480, height: 112))
+            root.flipsCoordinates = flipped
+            root.wantsLayer = true
+            root.addSubview(OrientationInk(frame: NSRect(x: 0, y: flipped ? 0 : 56, width: 120, height: 56)))
+            let window = NSWindow(contentRect: root.bounds, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = root
+            window.displayIfNeeded()
+            let image = try XCTUnwrap(Capture.picture(of: root, scale: 1, flipped: root.isFlipped))
+            XCTAssertEqual(marker(image, 0), "upright", "root.isFlipped = \(flipped)")
+            XCTAssertEqual(marker(image, 0, bottom: true), "upright", "root.isFlipped = \(flipped)")
+            window.close()
+        }
+    }
+
     func testCaptureDoesNotBackTheInstalledFieldEditor() throws {
         _ = NSApplication.shared
         let root = OrientationView(frame: NSRect(x: 0, y: 0, width: 480, height: 112))
@@ -253,7 +271,7 @@ final class CaptureOrientationMacTests: XCTestCase {
         }
         let backing = try XCTUnwrap(root.layer)
         let drawsBefore = [header.draws, first.draws, second.draws]
-        let copy = try XCTUnwrap(Capture.paintOrderBitmap(of: root, scale: 1))
+        let copy = try XCTUnwrap(Capture.picture(of: root, scale: 1))
         let drawsAfterCopy = [header.draws, first.draws, second.draws]
         let original = NSBitmapImageRep(cgImage: try XCTUnwrap(Capture.picture(of: backing, size: root.bounds.size, scale: 1)))
         print("MIXED DRAWS before=\(drawsBefore) afterCopy=\(drawsAfterCopy) afterOriginal=\([header.draws, first.draws, second.draws])")
@@ -401,7 +419,7 @@ final class CaptureOrientationMacTests: XCTestCase {
         CATransaction.flush()
         let drawn = views.map { ($0.draws, $0.drawnCTM) }
         let layer = try XCTUnwrap(root.layer)
-        let copy = try XCTUnwrap(Capture.paintOrderBitmap(of: root, scale: 1))
+        let copy = try XCTUnwrap(Capture.picture(of: root, scale: 1))
         let original = NSBitmapImageRep(cgImage: try XCTUnwrap(Capture.picture(of: layer, size: root.bounds.size, scale: 1)))
         CATransaction.flush()
         let presented = try layer.presentation().map { NSBitmapImageRep(cgImage: try XCTUnwrap(Capture.picture(of: $0, size: root.bounds.size, scale: 1))) }
@@ -490,7 +508,7 @@ final class CaptureOrientationMacTests: XCTestCase {
         }
         window.orderFront(nil); root.displayIfNeeded(); CATransaction.flush()
         let backing = try XCTUnwrap(root.layer)
-        let copy = try XCTUnwrap(Capture.paintOrderBitmap(of: root, scale: 1))
+        let copy = try XCTUnwrap(Capture.picture(of: root, scale: 1))
         let original = NSBitmapImageRep(cgImage: try XCTUnwrap(Capture.picture(of: backing, size: root.bounds.size, scale: 1)))
         let cache = try XCTUnwrap(root.bitmapImageRepForCachingDisplay(in: root.bounds))
         root.cacheDisplay(in: root.bounds, to: cache)

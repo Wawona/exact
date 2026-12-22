@@ -1,9 +1,212 @@
 //! Host-owned date answers; never baked or carried.
 //! @ref LLP 1027.000.000
-use super::{DataError, DataSource, Runner, RunnerError};
+use super::{DataError, DataSource, ResourceChange, Runner, RunnerError, Target};
 use crate::time::{Place, WallTime, SOURCE};
 use exact_kernel::CommitReceipt;
 use exact_plan::{TypeKind, Value};
+use std::collections::VecDeque;
+
+/// The store's name for the language the app chose (`setLocale`), beside
+/// its persisted state: no state is named `#locale`, which is the locale
+/// slot's name. JSON text, as a persisted string is.
+pub(crate) const CHOSEN: &str = "exact.state.#locale";
+
+/// One entry waiting in a runner's announcement queue.
+pub(crate) enum Announced {
+    /// A topic to refresh as it is named, never read as a module's control
+    /// word: one a Rust data source announced ([`Changed::topic`]), or one a
+    /// [`Self::Native`] entry named.
+    Topic(String),
+    /// A device topic or module control signal announced through
+    /// [`super::Native::changed`]. The turn that reaches it replaces it with
+    /// what it names then: topics, or the control word it is.
+    Native(String),
+    /// A module's control word, which a [`Self::Native`] entry named.
+    Word(String),
+    /// A driver-queued mid-test `answer source` refresh (#2322).
+    Source(String),
+    /// What a refused turn did not deliver at its end (module events, wakes
+    /// and calls), owed to the next call. It names no topic.
+    Owed,
+}
+
+// A declaration's hold applies only after the runner takes the announcements.
+const EMITTED_MAX: usize = 256;
+
+#[derive(Default)]
+struct AnnouncementBatch {
+    items: Vec<Announced>,
+    emitted: usize,
+    dropped: usize,
+}
+
+/// Whether `item` is a module's emitted event.
+fn emitted(item: &Announced) -> bool {
+    matches!(item, Announced::Native(t) | Announced::Word(t) if t.starts_with(super::modules::EMITTED))
+}
+
+impl AnnouncementBatch {
+    fn push_native(&mut self, topic: &str) {
+        if (self.items.iter())
+            .any(|item| matches!(item, Announced::Native(t) | Announced::Word(t) if t == topic))
+        {
+            return;
+        }
+        if topic.starts_with(super::modules::EMITTED) {
+            if self.emitted == EMITTED_MAX {
+                let oldest = (self.items.iter())
+                    .position(emitted)
+                    .expect("the batch counts each emitted event");
+                self.items.remove(oldest);
+                self.dropped = self.dropped.saturating_add(1);
+            } else {
+                self.emitted += 1;
+            }
+            debug_assert!(self.emitted <= EMITTED_MAX);
+        }
+        self.items.push(Announced::Native(topic.to_owned()));
+    }
+}
+
+struct ListenerState {
+    queue: std::sync::Arc<std::sync::Mutex<AnnouncementBatch>>,
+    wake: std::sync::Arc<dyn Fn() + Send + Sync>,
+}
+
+/// Queue and active listener state for off-thread announcements.
+#[derive(Default)]
+pub(crate) struct AnnouncedQueue {
+    queue: std::sync::Arc<std::sync::Mutex<AnnouncementBatch>>,
+    listener: Option<std::sync::Arc<ListenerState>>,
+}
+
+impl AnnouncedQueue {
+    pub(crate) fn push_native(&self, topic: &str) {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        queue.push_native(topic);
+    }
+
+    pub(crate) fn push_source(&self, source: &str) {
+        self.queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .items
+            .push(Announced::Source(source.to_owned()));
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .items
+            .is_empty()
+    }
+
+    fn take(&self) -> AnnouncementBatch {
+        std::mem::take(&mut *self.queue.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Leave what a refused turn did not do for the next one, and wake the
+    /// host to make it. `unreached` goes back first; what was announced
+    /// meanwhile is announced again behind it, under the queue's rules. What
+    /// the turn delivers at its end is owed.
+    fn put_back(&self, unreached: Vec<Announced>) {
+        {
+            let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let newer = std::mem::take(&mut *queue);
+            *queue = AnnouncementBatch {
+                emitted: unreached.iter().filter(|item| emitted(item)).count(),
+                dropped: newer.dropped,
+                items: unreached,
+            };
+            for item in newer.items {
+                match item {
+                    Announced::Native(topic) => queue.push_native(&topic),
+                    other => queue.items.push(other),
+                }
+            }
+            if !(queue.items.iter()).any(|item| matches!(item, Announced::Owed)) {
+                queue.items.push(Announced::Owed);
+            }
+        }
+        if let Some(listener) = &self.listener {
+            (listener.wake)();
+        }
+    }
+
+    /// Take the first driver-queued source refresh, leaving every other entry
+    /// where it waits.
+    pub(crate) fn take_source(&self) -> Option<String> {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let at = (queue.items.iter()).position(|item| matches!(item, Announced::Source(_)))?;
+        match queue.items.remove(at) {
+            Announced::Source(source) => Some(source),
+            _ => None,
+        }
+    }
+}
+
+/// Handle a Rust [`DataSource`] uses to announce that a topic changed from any
+/// thread (LLP 1016.002). Received once a host installs a wake via
+/// [`DataSource::changes`]. Announcements after the runner closes or replaces
+/// its listener are silent no-ops and retain neither the runner's queue nor
+/// the host's wake.
+#[derive(Clone, Default)]
+pub struct Changed(Option<std::sync::Weak<ListenerState>>);
+
+impl std::fmt::Debug for Changed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Changed")
+            .field(
+                "live",
+                &self.0.as_ref().is_some_and(|w| w.strong_count() > 0),
+            )
+            .finish()
+    }
+}
+
+impl Changed {
+    /// A handle whose announcements do nothing.
+    pub fn noop() -> Self {
+        Self(None)
+    }
+
+    fn live(state: &std::sync::Arc<ListenerState>) -> Self {
+        Self(Some(std::sync::Arc::downgrade(state)))
+    }
+
+    /// Announce that `topic` changed, from any thread (LLP 1016.002).
+    /// Resources whose last answer called [`crate::Store::observe_topic`] with
+    /// `topic` are asked again on the host's next [`Runner::apply_announced`].
+    /// Empty strings and announcements after the runner closes or replaces its
+    /// listener are ignored.
+    pub fn topic(&self, topic: &str) {
+        if topic.is_empty() {
+            return;
+        }
+        let Some(state) = self.0.as_ref().and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        let mut queue = state.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let duplicate = queue
+            .items
+            .iter()
+            .rev()
+            .take_while(|item| matches!(item, Announced::Topic(_)))
+            .any(|item| matches!(item, Announced::Topic(t) if t == topic));
+        if !duplicate {
+            queue.items.push(Announced::Topic(topic.to_owned()));
+        }
+        drop(queue);
+        (state.wake)();
+    }
+}
+
+/// A tag `setLocale` takes: what [`crate::time::Place::validate`] takes for
+/// the viewer's locale.
+fn valid_tag(tag: &str) -> bool {
+    !tag.is_empty() && tag.len() <= 64 && tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
 
 impl<D: DataSource> Runner<D> {
     /// What the host last said about the date.
@@ -11,8 +214,9 @@ impl<D: DataSource> Runner<D> {
         self.time
     }
 
-    /// The language of the displayed strings. Without tables, language is
-    /// unknown (HTML's empty `lang`), rather than the viewer's preferred locale.
+    /// The selected strings table's tag, or `""` when the plan has no tables
+    /// (`exactTime().resolvedLocale`). For the document's language (which falls
+    /// back to `app.json`'s `lang`, default `"en"`), use [`Self::page_lang`].
     pub fn resolved_locale(&self) -> &str {
         self.plan
             .locale
@@ -28,8 +232,45 @@ impl<D: DataSource> Runner<D> {
             .unwrap_or("")
     }
 
-    /// CSS direction of the resolved table, compiled from CLDR likely subtags.
+    /// The page's language (LLP 1069.000 D2; LLP 1115.000 D4.6): the resolved
+    /// strings table when the app has tables, else the manifest's `lang` (`"en"`
+    /// when absent). Never empty.
+    pub fn page_lang(&self) -> &str {
+        let resolved = self.resolved_locale();
+        let lang = if resolved.is_empty() {
+            self.plan.manifest_lang()
+        } else {
+            resolved
+        };
+        debug_assert!(!lang.is_empty());
+        lang
+    }
+
+    /// `exactPage` resources whose declared shape names a document language
+    /// field that changed (`lang` or `dir`).
+    fn language_page_readers(&self, lang_changed: bool, dir_changed: bool) -> Vec<usize> {
+        if !lang_changed && !dir_changed {
+            return Vec::new();
+        }
+        self.resource_rows()
+            .enumerate()
+            .filter_map(|(i, row)| {
+                (self.plan.str(row.source) == crate::page::SOURCE
+                    && ((lang_changed && self.page_shape_names(i, "lang"))
+                        || (dir_changed && self.page_shape_names(i, "dir"))))
+                .then_some(i)
+            })
+            .collect()
+    }
+
+    /// The document's CSS direction: the platform's where the host told one
+    /// at launch (the Mac's process direction), else the resolved table's,
+    /// compiled from CLDR likely subtags. What the author leaves unsaid lays
+    /// out in it, and the host is told it beside `lang`.
     pub fn direction(&self) -> &'static str {
+        if let Some(direction) = self.host_direction {
+            return direction.name();
+        }
         if self
             .plan
             .locales
@@ -63,20 +304,25 @@ impl<D: DataSource> Runner<D> {
         {
             return Ok(None);
         }
-        let previous = self.time;
-        self.time = time;
-        let which: Vec<usize> = (0..self.plan.resources.len())
-            .filter(|i| self.plan.str(self.plan.resources[*i].source) == SOURCE)
-            .collect();
-        let result = if which.is_empty() && !self.live_times.is_empty() {
-            self.tick_live_times()
-        } else {
-            self.recommit(which, "time")
-        };
-        if result.is_err() {
-            self.time = previous;
-        }
-        result
+        self.replace_fact(
+            |r| &mut r.time,
+            time,
+            SOURCE,
+            |r, _, mut readers| {
+                r.store.set_epoch_at_zero(r.time.epoch_at_zero);
+                // Re-ask ambient clock readers alongside exactTime readers (LLP 1195.000 D2.2).
+                for i in 0..r.resources.len() {
+                    if r.resource_ambient_taint(i).0 && !readers.contains(&i) {
+                        readers.push(i);
+                    }
+                }
+                if readers.is_empty() && !r.live_times.is_empty() {
+                    r.tick_live_times()
+                } else {
+                    r.recommit(readers, "time")
+                }
+            },
+        )
     }
 
     /// What the host last said about the viewer and this launch.
@@ -118,56 +364,195 @@ impl<D: DataSource> Runner<D> {
             self.log(format!("place refused: {error:?}"));
             return Err(error);
         }
-        let changed = place != self.place;
-        let previous = std::mem::replace(&mut self.place, place);
-        // @ref LLP 1060 D4 — an ordinary slot write, so dependency tracking
-        // re-renders exactly the `t(...)` readers. The checkpoint the commit
-        // takes already holds the new value: a refusal restores it here.
-        let written = self.plan.locale.and_then(|slot| {
-            let i = slot.0 as usize;
-            let resolved = self.plan.resolve_locale(&self.place.locale)?;
-            let value = Value::str(resolved);
-            (self.slots[i] != value).then(|| (i, std::mem::replace(&mut self.slots[i], value)))
-        });
-        let which: Vec<usize> = (0..self.plan.resources.len())
-            .filter(|i| {
-                (changed || written.is_some())
-                    && self.plan.str(self.plan.resources[*i].source) == SOURCE
-            })
-            .collect();
-        if which.is_empty() && written.is_none() {
-            return if self.live_times.is_empty() {
-                Ok(None)
-            } else {
-                self.tick_live_times()
-            };
-        }
-        let result = self.commit_again(which, "place");
-        if result.is_err() {
-            self.place = previous;
-            if let Some((i, old)) = written {
-                self.slots[i] = old;
-            }
-        }
-        result.map(Some)
+        self.replace_fact(
+            |r| &mut r.place,
+            place,
+            SOURCE,
+            |r, _, mut readers| {
+                // The locale slot is part of this fact's commit (LLP 1060 D4):
+                // the table the app's choice resolves to, else the viewer's.
+                let before = r
+                    .plan
+                    .locale
+                    .map(|_| (r.page_lang().to_owned(), r.direction()));
+                let written = r.write_locale();
+                if !written.is_empty() {
+                    if readers.is_empty() {
+                        readers = r
+                            .resource_rows()
+                            .enumerate()
+                            .filter_map(|(i, row)| (r.plan.str(row.source) == SOURCE).then_some(i))
+                            .collect();
+                    }
+                    if let Some((before_lang, before_dir)) = before {
+                        let lang_changed = r.page_lang() != before_lang;
+                        let dir_changed = r.direction() != before_dir;
+                        readers.extend(r.language_page_readers(lang_changed, dir_changed));
+                    }
+                }
+                let result = if readers.is_empty() && written.is_empty() {
+                    if r.live_times.is_empty() {
+                        Ok(None)
+                    } else {
+                        r.tick_live_times()
+                    }
+                } else {
+                    r.commit_again(readers, "place").map(Some)
+                };
+                if result.is_err() {
+                    for (i, old) in written {
+                        r.slots[i] = old;
+                    }
+                }
+                result
+            },
+        )
     }
 
-    /// Take the topics the source's native module announces (LLP 1016.002),
+    /// The language the app chose with `setLocale`, kept across launches;
+    /// `None` while it follows the host's, and for a plan that never runs
+    /// `setLocale` (a choice an earlier version kept chooses nothing).
+    pub fn chosen_locale(&self) -> Option<String> {
+        let text = self.store.kept(CHOSEN)?;
+        let tag = super::persist::decode_string(text).filter(|t| valid_tag(t))?;
+        crate::uses::chooses_locale(&self.plan).then_some(tag)
+    }
+
+    /// The tag the strings table is resolved from: the app's choice, else
+    /// the viewer's locale.
+    pub(super) fn requested_locale(&self) -> String {
+        self.chosen_locale()
+            .unwrap_or_else(|| self.place.locale.clone())
+    }
+
+    /// Write the table [`Runner::requested_locale`] resolves to into the
+    /// locale slot, and the format locale into the format slot: the index
+    /// and old value of each slot that changed.
+    fn write_locale(&mut self) -> Vec<(usize, Value)> {
+        let mut changed = Vec::new();
+        let Some(i) = self.plan.locale.map(|s| s.0 as usize) else {
+            return changed;
+        };
+        let requested = self.requested_locale();
+        let Some(table) = self.plan.resolve_locale(&requested) else {
+            return changed;
+        };
+        let value = Value::str(table);
+        if self.slots[i] != value {
+            changed.push((i, std::mem::replace(&mut self.slots[i], value)));
+        }
+        if let Some(f) = self.plan.format.map(|s| s.0 as usize) {
+            let value = Value::str(&self.format_locale_of(i));
+            if self.slots[f] != value {
+                changed.push((f, std::mem::replace(&mut self.slots[f], value)));
+            }
+        }
+        changed
+    }
+
+    /// The format locale (LLP 1054.000.003 D6): the table in the locale slot
+    /// `i`, with the hour cycle the viewer's regional format forces.
+    pub(super) fn format_locale_of(&self, i: usize) -> String {
+        let table = self.slots[i].as_str().unwrap_or_default();
+        let place = &self.place;
+        let format = if place.format_locale.is_empty() {
+            &place.locale
+        } else {
+            &place.format_locale
+        };
+        exact_plan::strings::format_tag(table, format)
+    }
+
+    /// The commit's `setLocale`s from `from` on, each applied and taken
+    /// out, before its settlement: the app's choice is kept in the store
+    /// (so the next launch's first frame reads it), the locale slot takes
+    /// the table it resolves to, every `exactTime` is asked again for
+    /// `resolvedLocale`, and any `exactPage` reader whose shape names a
+    /// changed `lang` or `dir` is asked again. `setLocale("")` forgets the
+    /// choice. No host is told: each reads the resolved table after the
+    /// commit, as after `set_place`.
+    pub(super) fn take_set_locale(&mut self, from: usize) {
+        // A call's work leaves it to D4a's filter, which refuses it (`calls.rs`).
+        if self.cause().is_call() || !self.commands[from..].iter().any(|c| c.name == "setLocale") {
+            return;
+        }
+        let before_lang = self.page_lang().to_owned();
+        let before_dir = self.direction();
+        let mut locale_written = false;
+        let mut i = from;
+        while i < self.commands.len() {
+            if self.commands[i].name != "setLocale" {
+                i += 1;
+                continue;
+            }
+            let args = self.commands.remove(i).args;
+            let Some(tag) = (match &args[..] {
+                [tag] => tag.as_str().filter(|t| t.is_empty() || valid_tag(t)),
+                _ => None,
+            }) else {
+                let mut said = String::new();
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        said.push_str(", ");
+                    }
+                    crate::json::untyped_json(a, &mut said);
+                }
+                self.log(format!(
+                    "setLocale({said}) refused: a BCP 47 tag (\"de\", \"pt-BR\"), or \"\" for the host's locale"
+                ));
+                continue;
+            };
+            if tag.is_empty() {
+                self.store.forget_kept(CHOSEN);
+            } else {
+                let mut text = String::new();
+                crate::json::quote(tag, &mut text);
+                self.store.keep(CHOSEN, text.into_bytes());
+            }
+            if !self.write_locale().is_empty() {
+                locale_written = true;
+            }
+        }
+        if locale_written {
+            let lang_changed = self.page_lang() != before_lang;
+            let dir_changed = self.direction() != before_dir;
+            if lang_changed || dir_changed {
+                let mut readers: Vec<usize> = self
+                    .resource_rows()
+                    .enumerate()
+                    .filter_map(|(i, row)| (self.plan.str(row.source) == SOURCE).then_some(i))
+                    .collect();
+                readers.extend(self.language_page_readers(lang_changed, dir_changed));
+                for r in readers {
+                    self.force_refresh(r);
+                }
+            }
+        }
+    }
+
+    /// Take the topics the source or its native module announces (LLP 1016.002),
     /// calling `wake` from the announcing thread; the host then calls
-    /// [`Runner::apply_announced`] on its own. A source with no native
-    /// handle announces nothing.
+    /// [`Runner::apply_announced`] on its own.
     pub fn listen(&mut self, wake: std::sync::Arc<dyn Fn() + Send + Sync>) {
         // An abort heard off this thread wakes the host to collect it.
         self.data.abort_wake(wake.clone());
+        let state = std::sync::Arc::new(ListenerState {
+            queue: self.announced.queue.clone(),
+            wake,
+        });
+        let changed = Changed::live(&state);
+        let weak = std::sync::Arc::downgrade(&state);
+        self.announced.listener = Some(state);
+        self.data.changes(changed);
         let native = self.native_slot();
-        let queue = self.announced.clone();
         native.on_changed(Some(std::sync::Arc::new(move |topic: &str| {
-            let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
-            if !queue.iter().any(|t| t == topic) {
-                queue.push(topic.to_owned());
-            }
+            let Some(state) = weak.upgrade() else {
+                return;
+            };
+            let mut queue = state.queue.lock().unwrap_or_else(|e| e.into_inner());
+            queue.push_native(topic);
             drop(queue);
-            wake();
+            (state.wake)();
         })));
     }
 
@@ -175,72 +560,71 @@ impl<D: DataSource> Runner<D> {
     /// that announces on its own behalf (a document watch, LLP 1069.010.000
     /// D1) must listen for after a commit.
     pub fn watched_topics(&self) -> Vec<String> {
-        let mut topics: Vec<String> = self.watching.iter().flatten().cloned().collect();
+        let mut topics: Vec<String> = crate::vm::Column::rows(&self.resources, |row| &row.watching)
+            .iter()
+            .flatten()
+            .cloned()
+            .collect();
         topics.sort();
         topics.dedup();
         topics
     }
 
-    /// Whether a topic was announced since the last [`Runner::apply_announced`].
+    /// Whether an announcement waits for [`Runner::apply_announced`].
     pub fn has_announced(&self) -> bool {
-        !self
-            .announced
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
+        !self.announced.is_empty()
+    }
+
+    /// Queue a source-level refresh after a mid-test `answer source` (#2322).
+    pub(crate) fn announce_source(&self, source: &str) {
+        self.announced.push_source(source);
+    }
+
+    /// Drain only driver-queued source refreshes so `land_then` applies
+    /// mid-test `answer source` updates without disturbing unrelated module topics.
+    /// Each is taken as its turn comes, so a refusal leaves the later ones
+    /// where they wait.
+    pub(crate) fn apply_announced_sources(&mut self) -> (Vec<CommitReceipt>, Option<RunnerError>) {
+        let mut receipts = Vec::new();
+        while let Some(source) = self.announced.take_source() {
+            match self.changed(ResourceChange::Source(&source)) {
+                Ok(receipt) => receipts.extend(receipt),
+                Err(error) => return (receipts, Some(error)),
+            }
+        }
+        (receipts, None)
     }
 
     /// Ask again every resource watching a topic announced since the last
-    /// call: one commit per topic that anything watches. Announcements
-    /// between two calls coalesce, so a fast producer costs one re-ask.
+    /// call, in one commit for the topics between two of a module's events,
+    /// wakes or choices. Announcements between two calls coalesce, so a fast
+    /// producer costs one re-ask, and so does one change a module announces
+    /// under several names its reader watches.
+    ///
+    /// A refused refresh ends the call. Its commit is not tried again: the
+    /// topics it refreshed together wait for their next announcement. Unless
+    /// the runner is poisoned, what the call had not reached and what it
+    /// delivers at its end wait, in order, for the next call, and the host is
+    /// woken to make it.
     pub fn apply_announced(&mut self) -> (Vec<CommitReceipt>, Option<RunnerError>) {
         // A module's reply that carried handles may have left its
         // implementation for a request no longer in flight (LLP 1133.009 D6).
         self.dispose_dropped();
-        let topics = std::mem::take(&mut *self.announced.lock().unwrap_or_else(|e| e.into_inner()));
+        let AnnouncementBatch { items, dropped, .. } = self.announced.take();
+        if dropped != 0 {
+            self.log(format!(
+                "module announcements: dropped {dropped} emitted events"
+            ));
+        }
+        let mut items = VecDeque::from(items);
         let mut receipts = Vec::new();
-        for topic in topics {
-            // An event a bound implementation emitted, said through its
-            // module's `changed` (LLP 1133.004 D6): raised, not a topic.
-            if let Some(event) = topic.strip_prefix(super::modules::EMITTED) {
-                self.raise_emitted(event);
-                continue;
+        if let Err(error) = self.walk_announced(&mut items, &mut receipts) {
+            // A poisoned runner refuses every commit: the rest is dropped, not
+            // left to be refused entry by entry.
+            if !self.poisoned {
+                self.announced.put_back(items.into());
             }
-            // The platform expired a wake an implementation raised.
-            if let Some(expired) = topic.strip_prefix(super::modules::EXPIRED) {
-                let (more, error) = self.expire_told_wake(expired);
-                receipts.extend(more);
-                if let Some(error) = error {
-                    return (receipts, Some(error));
-                }
-                continue;
-            }
-            // A wake a bound implementation raised (LLP 1133.017 D8).
-            if let Some(wake) = topic.strip_prefix(super::modules::TOLD) {
-                self.raise_told_wake(wake);
-                continue;
-            }
-            // A person's act on a bound implementation's own screen, on a
-            // list the runner keeps (LLP 1133.033 §13).
-            if let Some(choice) = topic.strip_prefix(super::modules::CHOSEN) {
-                self.listed_choice(choice);
-                continue;
-            }
-            // An implementation's own objects, for `state.extensions` (LLP 1133.008 D8 item 9).
-            if let Some(state) = topic.strip_prefix(super::modules::STATED) {
-                self.disclosed_told(state);
-                continue;
-            }
-            // A foreground-service claim under the agent (LLP 1133.033 D21).
-            if let Some(claim) = topic.strip_prefix(super::modules::CLAIMED) {
-                self.foreground_service_told(claim);
-                continue;
-            }
-            match self.changed(&topic) {
-                Ok(Some(receipt)) => receipts.push(receipt),
-                Ok(None) => {}
-                Err(error) => return (receipts, Some(error)),
-            }
+            return (receipts, Some(error));
         }
         // Then the module events raised meanwhile (LLP 1133.004 D6).
         let (events, error) = self.deliver_module_events();
@@ -248,8 +632,113 @@ impl<D: DataSource> Runner<D> {
         (receipts, error)
     }
 
-    /// The device says `topic` changed (LLP 1016.002): every resource whose
-    /// answer watches it is asked again, in one commit; none, no commit.
+    /// Handle `items` from the front. A refusal leaves in `items` what was
+    /// not reached.
+    fn walk_announced(
+        &mut self,
+        items: &mut VecDeque<Announced>,
+        receipts: &mut Vec<CommitReceipt>,
+    ) -> Result<(), RunnerError> {
+        let said = [
+            super::modules::EMITTED,
+            super::wakes::EXPIRED,
+            super::wakes::TOLD,
+            super::modules::CHOSEN,
+            super::modules::HYDRATED,
+            super::modules::STATED,
+            super::modules::CLAIMED,
+        ];
+        let mut changed = Vec::new();
+        while let Some(item) = items.pop_front() {
+            // A source's refresh and what a module said are handled in order,
+            // after the topics announced before them.
+            if matches!(item, Announced::Source(_) | Announced::Word(_)) {
+                if let Err(error) = self.changed_together(&mut changed, receipts) {
+                    items.push_front(item);
+                    return Err(error);
+                }
+            }
+            match item {
+                Announced::Topic(topic) => {
+                    if !changed.iter().any(|t| t == &topic) {
+                        changed.push(topic);
+                    }
+                }
+                Announced::Native(raw) => {
+                    for topic in self.declaration_topics(vec![raw]).into_iter().rev() {
+                        items.push_front(if said.iter().any(|p| topic.starts_with(p)) {
+                            Announced::Word(topic)
+                        } else {
+                            Announced::Topic(topic)
+                        });
+                    }
+                }
+                Announced::Source(source) => {
+                    receipts.extend(self.changed(ResourceChange::Source(&source))?);
+                }
+                Announced::Word(word) => self.apply_announced_word(&word, receipts)?,
+                Announced::Owed => {}
+            }
+        }
+        self.changed_together(&mut changed, receipts)
+    }
+
+    /// Handle `topic`, which a module said under one of its control prefixes.
+    fn apply_announced_word(
+        &mut self,
+        topic: &str,
+        receipts: &mut Vec<CommitReceipt>,
+    ) -> Result<(), RunnerError> {
+        if let Some(event) = topic.strip_prefix(super::modules::EMITTED) {
+            // An event a bound implementation emitted, said through its
+            // module's `changed` (LLP 1133.004 D6): raised, not a topic.
+            self.raise_emitted(event);
+        } else if let Some(expired) = topic.strip_prefix(super::wakes::EXPIRED) {
+            // The platform expired a wake an implementation raised.
+            let (more, error) = self.expire_told_wake(expired);
+            receipts.extend(more);
+            if let Some(error) = error {
+                return Err(error);
+            }
+        } else if let Some(wake) = topic.strip_prefix(super::wakes::TOLD) {
+            // A wake a bound implementation raised (LLP 1133.017 D8).
+            self.raise_told_wake(wake);
+        } else if let Some(entry) = topic.strip_prefix(super::modules::HYDRATED) {
+            // A host-reported entry hydrated into a runner-kept list before
+            // follow-up wakes or choices arrive (LLP 1133.033 D12).
+            self.listed_hydrate(entry);
+        } else if let Some(choice) = topic.strip_prefix(super::modules::CHOSEN) {
+            // A person's act on a bound implementation's own screen, on a
+            // list the runner keeps (LLP 1133.033 §13).
+            self.listed_choice(choice);
+        } else if let Some(state) = topic.strip_prefix(super::modules::STATED) {
+            // An implementation's own objects, for `state.extensions` (LLP 1133.008 D8 item 9).
+            self.disclosed_told(state);
+        } else if let Some(claim) = topic.strip_prefix(super::modules::CLAIMED) {
+            // A foreground-service claim under the agent (LLP 1133.033 D21).
+            self.foreground_service_told(claim);
+        }
+        Ok(())
+    }
+
+    /// Refresh the watchers of `topics`, announced together, in one commit,
+    /// and empty them.
+    fn changed_together(
+        &mut self,
+        topics: &mut Vec<String>,
+        receipts: &mut Vec<CommitReceipt>,
+    ) -> Result<(), RunnerError> {
+        if topics.is_empty() {
+            return Ok(());
+        }
+        let changed = self.changed(ResourceChange::Topics(topics));
+        topics.clear();
+        receipts.extend(changed?);
+        Ok(())
+    }
+
+    /// Refresh a topic's watchers or a source's readers in one commit.
+    /// A string announces a topic (LLP 1016.002 D4).
     ///
     /// @ref LLP 1016.002 D4 — a resource with a request in flight is not
     /// asked now: forgetting that request would drop its reply, and a topic
@@ -257,37 +746,73 @@ impl<D: DataSource> Runner<D> {
     /// resource. The request is marked instead; its reply lands as any
     /// reply does, and that commit asks the resource again, forced, once
     /// however many announcements came meanwhile.
-    pub fn changed(&mut self, topic: &str) -> Result<Option<CommitReceipt>, RunnerError> {
+    pub fn changed<'a>(
+        &mut self,
+        change: impl Into<ResourceChange<'a>>,
+    ) -> Result<Option<CommitReceipt>, RunnerError> {
+        let change = change.into();
         let mut which = Vec::new();
-        for i in 0..self.watching.len() {
+        let mut waiting = Vec::new();
+        for i in 0..self.resources.len() {
+            let watching = &self.resources[i].watching;
+            let (name, reads) = match change {
+                ResourceChange::Topic(topic) => (topic, watching.iter().any(|t| t == topic)),
+                ResourceChange::Topics(topics) => {
+                    match watching.iter().find(|t| topics.contains(t)) {
+                        Some(topic) => (topic.as_str(), true),
+                        None => ("", false),
+                    }
+                }
+                ResourceChange::Source(source) => {
+                    (source, self.plan.str(self.resource_row(i).source) == source)
+                }
+            };
             // An upload is asked once for its arguments (LLP 1016.000 D10).
-            if !self.watching[i].iter().any(|t| t == topic) || self.upload_stands(i) {
+            if !reads || self.upload_stands(i) {
                 continue;
             }
             // A stream keeps no reply to wait for, and a refused request
             // never ran: those are asked now, as before.
-            let flight = self.pending.iter_mut().find(|p| {
-                p.target == crate::Target::Resource(i)
+            let mut in_flight = false;
+            let mut log = None;
+            for p in self.pending.iter_mut().filter(|p| {
+                p.target == Target::Resource(i)
                     && p.stream.is_none()
                     && !p.refused
                     && p.refusal.is_none()
-            });
-            match flight {
-                Some(p) if p.ask_again => {}
-                Some(p) => {
-                    p.ask_again = true;
-                    let (ticket, name) = (p.ticket, self.target_name(crate::Target::Resource(i)));
-                    self.log(super::lines::waits_for(topic, ticket, &name));
+            }) {
+                debug_assert!(!p.upload);
+                in_flight = true;
+                p.ask_again.untraced = true;
+                if !p.ask_again.refresh {
+                    p.ask_again.refresh = true;
+                    log.get_or_insert(p.ticket);
                 }
-                None => which.push(i),
+            }
+            if let Some(ticket) = log {
+                let name = name.to_owned();
+                let resource = self.target_name(Target::Resource(i));
+                self.log(super::lines::waits_for(&name, ticket, &resource));
+            }
+            if !in_flight {
+                which.push(i);
+            } else if self.member(i).is_some_and(|m| !m.gone)
+                && !self.refresh_next.contains(&i)
+                && !self.resources[i].state.as_ref().is_some_and(|s| s.asleep)
+            {
+                debug_assert!(!self.is_family(i));
+                waiting.push(i);
             }
         }
+        if which.is_empty() {
+            return Ok(None);
+        }
         // Each reader asks again under its own last ask's origin (LLP 1133.002 D12).
-        self.reasking(|r| r.recommit(which, "changed"))
+        self.reasking(|r| r.commit_asks(which, "changed", None, &waiting).map(Some))
     }
 
     pub(super) fn time_answer(&self, i: usize) -> Result<Value, DataError> {
-        let row = &self.plan.resources[i];
+        let row = self.resource_row(i);
         if row.args.len > 0 {
             return Err(DataError::BadArguments(format!(
                 "{SOURCE} takes no arguments"
@@ -318,5 +843,60 @@ impl<D: DataSource> Runner<D> {
             }
         }
         Ok(Value::record(fields))
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exact_kernel::Kernel;
+    use std::sync::Arc;
+
+    #[test]
+    fn the_announcement_bound_drops_only_the_oldest_emitted_events() {
+        let plan = contract::compile("component App\n  view\n    text \"fixture\"\n").unwrap();
+        let mut runner =
+            Runner::boot(plan, (), Kernel::with_monospace(), Default::default(), "/").unwrap();
+        runner.listen(Arc::new(|| {}));
+        let native = runner.native_slot();
+        let emitted = super::super::modules::EMITTED;
+        runner.announced.push_native("fixture.state");
+        native.changed("fixture.state");
+        let changed = Changed::live(runner.announced.listener.as_ref().unwrap());
+        let event_like_topic = format!("{emitted}topic");
+        changed.topic(&event_like_topic);
+        runner.announce_source("fixture");
+        for seq in 0..258 {
+            native.changed(&format!(
+                r#"{emitted}{{"extension":"fixture","event":"button{seq}","args":[],"seq":{seq}}}"#
+            ));
+        }
+
+        {
+            let queue = &runner.announced.queue.lock().unwrap().items;
+            assert_eq!(queue.len(), 259, "256 events plus the other announcements");
+            assert!(matches!(&queue[0], Announced::Native(topic) if topic == "fixture.state"));
+            assert!(matches!(&queue[1], Announced::Topic(topic) if topic == &event_like_topic));
+        }
+        assert_eq!(runner.announced.take_source().as_deref(), Some("fixture"));
+        assert!(runner.apply_announced().1.is_none());
+        let heard: Vec<_> = runner
+            .journal()
+            .filter_map(|line| line.split_once("fixture.button"))
+            .map(|(_, event)| event.strip_suffix(": no handler hears it").unwrap())
+            .collect();
+        let expected: Vec<_> = (2..258).map(|seq| seq.to_string()).collect();
+        assert_eq!(heard, expected);
+        assert!(!runner.has_announced());
+        assert!(runner.apply_announced().1.is_none());
+        let drops: Vec<_> = runner
+            .journal()
+            .filter_map(|line| line.split_once("module announcements: dropped "))
+            .map(|(_, dropped)| dropped)
+            .collect();
+        assert_eq!(drops, ["2 emitted events"]);
     }
 }

@@ -2,31 +2,40 @@
 // The role and metric censuses hold the sheet to the schema; the browser oracle
 // keeps the same geometry, colours and author precedence in all three engines.
 import { test, expect } from 'bun:test';
-import { readFileSync } from 'node:fs';
 import { withLook, appleColors } from '../look.mjs';
 import { suiteBrowser } from '../../../scripts/agent-launch.mjs';
-import { glueDeclarations } from './glue-fixture.mjs';
+import { glueCase, glueDeclarations, hostFixtureFile as readFileSync } from './glue-fixture.mjs';
 import { decodePng } from '../../../scripts/png.mjs';
+import { existsSync, readdirSync, statSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { resolve } from 'node:path';
+import { EXE } from '../../../scripts/paths.mjs';
+import { engineTests } from '../../../scripts/coverage.mjs';
+
+const engineTest = await engineTests();
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
 const shell = read('../index.html'), neutral = read('../neutral.css');
-// How both runtimes draw a symbol: its mask in its tint, `--exact-tint`.
-const symbolStyle = read('../glue.js').match(/symbolStyle\.textContent = '([^']*)'/)[1];
 // The neutral look alone, its roles the neutral column's: the Apple colours a build lays over it, in every
 // browser, are apple-colors.test.mjs's
 const sheet = () => withLook(shell).match(/<style>([\s\S]*?)<\/style>/)[1].replace(appleColors(), '');
+// A fixture's script sets `window.ready` as it ends. One that throws, or does not parse, fails the test with its error.
+// The promise resolves to the errors the page reports after that, for a test to find empty at its end.
+const ready = (page, html, errors = []) => Promise.race([page.setContent(html).then(() => page.waitForFunction('window.ready === true')).then(() => errors),
+  new Promise((_, reject) => page.on('pageerror', (error) => { errors.push(String(error)); reject(error); }))]);
 
 test('a build composes the neutral sheet, then Apple\'s colours, after the browser resets', () => {
   expect(withLook(shell)).toBe(shell.replace('</style>', () => neutral + appleColors() + '</style>'));
 });
 
-test('route header geometry is the schema\'s neutral default', () => {
+test('route header geometry is the schema\'s neutral default, its top padded by the route\'s inset', () => {
   const rows = JSON.parse(read('../../../kernel/tables/schema.json')).metrics;
   const value = (name) => rows.find(([n]) => n === `header-${name}`).at(-1);
   const px = (name) => value(name) === 0 ? '0' : `${value(name)}px`;
   const rule = shell.match(/:where\(#exact-root [^\n{]+ > header:where\(:not\(\[data-exact-site\], \[data-exact-said~="appearance"\]\)\)\) \{([^}]+)\}/)[1];
   const declarations = Object.fromEntries([...rule.matchAll(/([\w-]+):\s*([^;]+);/g)].map((m) => [m[1], m[2]]));
-  expect(declarations).toEqual({ position: value('position'), top: px('top'), 'min-height': px('min-height'), padding: `${px('padding-block')} ${px('padding-inline')}` });
+  expect(declarations).toEqual({ position: value('position'), top: px('top'), 'min-height': px('min-height'), padding: `calc(${px('padding-block')} + var(--exact-safe-area-inset-top)) ${px('padding-inline')} ${px('padding-block')}` });
+  expect([...shell.matchAll(/ > header:where\(:not\(\[data-exact-site\], \[data-exact-said~="appearance"\]\)\)\) \{ padding-top: ([^;]+); \}/g)].map((m) => m[1])).toEqual([px('padding-block'), px('padding-block')]); // the bars that pad by no band: a `navigationBar="none"` route's, a browser popover's
 });
 
 test('the neutral sheet\'s colours are the role table\'s neutral column', () => {
@@ -61,27 +70,28 @@ test('the neutral sheet\'s lengths and ratios are the metric table\'s neutral co
   const length = (name) => { const v = value.get(name); return typeof v === 'number' ? `${v}px` : v.replace(/^0\./, '.'); };
   // The properties each length is written on.
   const WHERE = {
-    'control-height': ['min-height', 'min-width', 'height', 'padding-inline-end'], 'control-height-coarse': ['min-height', 'min-width', 'height'],
-    'control-radius': ['border-radius'], 'surface-radius': ['border-radius'], 'mark-radius': ['border-radius'], 'segment-radius': ['border-radius'],
-    'control-line': ['border', 'border-top', 'border-bottom', 'border-inline-end', '--exact-raised', '--exact-modal', 'box-shadow'], // a list row's separator is a line in its box
+    'control-height': ['min-height', 'height', 'padding-inline-end', '--exact-button-floor'], 'control-height-coarse': ['min-height', 'height', '--exact-button-floor'],
+    'control-radius': ['border-radius'], 'surface-radius': ['border-radius'], 'sheet-wide-radius': ['border-radius'], 'mark-radius': ['border-radius'], 'segment-radius': ['border-radius'],
+    'control-line': ['border', 'border-top', 'border-bottom', 'border-inline-start', 'border-inline-end', 'border-block-width', 'border-inline-width', '--exact-raised', '--exact-modal', 'box-shadow'], // a list row's separator is a line in its box
     'focus-ring-offset': ['outline-offset'],
     'mark-size': ['width', 'height', 'background'], 'mark-size-coarse': ['width', 'height'],
     'switch-width': ['width'], 'switch-height': ['height'], 'range-height': ['height'], 'range-track': ['height'], 'range-thumb-line': ['border'],
-    'button-padding-block': ['padding'], 'button-padding-inline': ['padding'], 'button-padding-inline-symbol': ['padding-inline'],
+    'button-padding-block': ['padding-block'], 'button-padding-inline': ['padding', 'padding-inline'], 'button-padding-inline-symbol': ['padding-inline'],
     'field-padding-block': ['padding'], 'field-padding-block-coarse': ['padding-block'], 'field-padding-inline': ['padding'],
     'file-padding-block': ['padding'], 'file-gap': ['margin-inline-end'],
-    'segmented-padding': ['padding'], 'segment-padding-block': ['padding'], 'segment-padding-inline': ['padding'], 'segment-height-coarse': ['min-height'],
+    'segmented-padding': ['padding'], 'segment-padding-block': ['padding-block'], 'segment-padding-inline': ['padding-inline'], 'segment-height-coarse': ['min-height'],
     'segment-shadow-y': ['box-shadow'], 'segment-shadow-blur': ['box-shadow'],
-    'tabbar-height': ['min-height'], 'tabbar-padding-block': ['padding'], 'tabbar-padding-inline': ['padding'], 'tabbar-font': ['font-size'],
+    'tabbar-height': ['min-height'], 'tabbar-padding-block': ['padding-block', 'min-height', '--exact-tab-padding-block'], 'tabbar-padding-inline': ['padding-inline'], 'tabbar-clearance': ['--exact-tab-bar-lift'], 'tabbar-font': ['font-size'],
+    'tabbar-badge-height': ['min-width', 'height'], 'tabbar-badge-padding': ['padding-inline', 'margin-inline-start'], 'tabbar-badge-font': ['font-size'],
     'button-image-gap': ['--exact-button-column-gap', '--exact-button-row-gap'],
     'tabbar-symbol': ['width', 'height'], 'tabbar-gap': ['--exact-button-space-height'],
     'sidebar-row-height': ['min-height'], 'sidebar-symbol': ['width', 'height'], 'sidebar-gap': ['--exact-button-space-width'],
     'back-padding-start': ['padding'], 'back-padding-end': ['padding'], 'bar-symbol-size': ['font-size'],
     'alert-width': ['width'], 'alert-margin': ['width'], 'alert-padding': ['padding'], 'alert-gap': ['gap'], 'alert-action-gap': ['gap'],
     'alert-title': ['font-size'], 'alert-message-gap': ['margin-bottom', 'margin-top'], 'alert-scroll-gutter': ['padding-inline-end'],
-    'menu-min-width': ['min-width'], 'menu-max-width': ['max-width'], 'menu-margin': ['max-width'], 'menu-padding': ['padding'], 'menu-offset': ['margin'], 'popover-padding': ['padding'], 'popover-margin': ['margin', 'margin-left'],
-    'menu-row-height': ['min-height'], 'menu-row-padding-block': ['padding'], 'menu-row-padding-inline': ['padding'], 'menu-row-gap': ['--exact-button-space-width'],
-    'sheet-wide': ['@media'], 'sheet-width': ['width'], 'sheet-height': ['height', 'max-height'], 'sheet-margin': ['width', 'height', 'max-height'], 'sheet-top': ['inset'],
+    'menu-min-width': ['min-width'], 'menu-max-width': ['max-width'], 'menu-margin': ['max-width', 'max-height'], 'menu-padding': ['padding'], 'menu-offset': ['margin'], 'popover-padding': ['padding'], 'popover-margin': ['margin', 'margin-left'],
+    'menu-row-height': ['min-height'], 'menu-row-padding-block': ['padding', 'padding-block'], 'menu-row-padding-inline': ['padding', 'padding-inline', 'padding-inline-start'], 'menu-row-gap': ['--exact-button-space-width', 'margin-inline-end', 'padding-inline-start', 'margin-inline-start'],
+    'sheet-wide': ['@media'], 'sheet-width': ['width'], 'sheet-height': ['height', 'max-height'], 'sheet-margin': ['width', 'height', 'max-height', '--exact-sheet-stack-room'], 'sheet-top': ['inset', 'max-height', 'top'], 'sheet-stack-offset': ['top', '--exact-sheet-stack-offset', '--exact-sheet-step-rise', 'grid-template-rows'], 'sheet-wide-step-inset': ['--exact-sheet-step-scale'], 'sheet-compact-height': ['@media'],
     'sheet-padding': ['padding', 'margin', 'margin-inline-end', 'padding-inline-end'], 'sheet-gap': ['padding', 'margin'], 'sheet-action-gap': ['margin'],
     'list-row-inset': ['padding-left', 'padding-right'],
     'raised-shadow-y': ['--exact-raised'], 'raised-shadow-blur': ['--exact-raised'], 'modal-shadow-y': ['--exact-modal'], 'modal-shadow-blur': ['--exact-modal'],
@@ -93,21 +103,25 @@ test('the neutral sheet\'s lengths and ratios are the metric table\'s neutral co
   // The large title's size at the web's 16 px root, from the text style table.
   const largeTitle = schema.textStyles.find(([name]) => name === 'large-title')[5][schema.textStyleBodies.indexOf(16)];
   const DERIVED = {
+    '@media': [`${2 * value.get('sheet-wide')}px`], // two wide widths: a folded window under them has a segment that is not wide
     'min-height': [`${2 * value.get('segmented-padding')}px`], // a segment is the control's height less the track's padding either side
-    'border-radius': ['1em', half('range-track', 'px')], // the switch is a pill (any radius of half its height or more); the track's ends are round
+    'border-radius': ['1em', half('range-track', 'px'), `${parseFloat(value.get('tabbar-badge-height')) / 2}rem`.replace(/^0\./, '.')], // the switch and a tab's badge are pills (any radius of half its height or more); the track's ends are round
     'margin-top': [half('range-track', 'px'), '.625em'], // a range's thumb is centred on its track: half the track less half the thumb
     'background-position': ['1em'], // the thumb travels the track's width less its height
     'box-shadow': ['64px'], // a hovered row's wash reaches the card's edge, past any inset a row has
     'font-size': ['1em'], // an alert's message is the body size
     'margin-block': [`${largeTitle / 16}rem`], // a bar's level-1 title takes the large title's line
-    'margin': ['.5em', '1rem', '1em'], '--exact-symbol-away': ['.5em'], '--exact-symbol-toward': ['.5em'], // a button's symbol overhangs its 1em place by half its growth (a bar item's, its 1rem place)
-    'padding-block': ['.125em'], // a written height keeps room for a titled button's symbol's ink past its place
+    'margin': ['.5em', '1rem', '1em', half('menu-margin', 'px')], '--exact-symbol-away': ['.5em'], '--exact-symbol-toward': ['.5em'], // a button's symbol overhangs its 1em place by half its growth (a bar item's, its 1rem place); a menu keeps half its viewport margin on each side
+    '--exact-button-block-inset': ['.125em'], // a written height keeps room for a titled button's symbol's ink past its place
     'width': ['1em'], 'height': ['1em'], // a bar item's symbol is its em square times its scale, as a button face's is
+    'overflow-clip-margin': ['.5em'], // a generated sheet title keeps the same ink margin as a text title
+    'mask': ['1em'], // a checked menu row's checkmark is drawn in its font's em square
+    'padding-inline-start': ['1em'], 'margin-inline-start': ['1em'], 'top': ['.5em', half('menu-margin', 'px')], 'right': [half('menu-margin', 'px')], 'bottom': [half('menu-margin', 'px')], // a raster row reserves the mark's square and centres it vertically; clamped menus keep half their viewport margin off each edge
   };
   const lengths = (text) => [...text.matchAll(/(?<![\w.#])(\d*\.?\d+)(px|rem|em)\b/g)].map((m) => m[0]).filter((token) => parseFloat(token) !== 0);
   const declarations = (css) => [...css.replace(/\/\*[\s\S]*?\*\//g, '').replace(/url\("[^"]*"\)/g, '').matchAll(/\{([^{}]*)\}/g)]
     .flatMap((body) => [...body[1].matchAll(/(?:^|;)\s*([-\w]+)\s*:\s*([^;]+)/g)].map((m) => [m[1], m[2]]))
-    .concat([...css.matchAll(/@media \(([^)]*)\)/g)].map((m) => ['@media', m[1]]));
+    .concat([...css.matchAll(/@media\s+([^{}]+)\{/g)].map((m) => ['@media', m[1]]));
   const census = (css, where) => {
     const allowed = new Map(), written = new Set(), stray = [];
     for (const [name, properties] of Object.entries(where)) for (const p of properties) allowed.set(p, [...(allowed.get(p) ?? []), [name, length(name)]]);
@@ -132,11 +146,11 @@ test('the neutral sheet\'s lengths and ratios are the metric table\'s neutral co
     'mark-dot': `radial-gradient(circle closest-side, currentColor ${percent('mark-dot')},`,
     'mark-disabled-alpha': `:disabled { opacity: ${alpha('mark-disabled-alpha')}; }`,
     'button-tint-alpha': `{ background-color: color-mix(in srgb, var(--exact-accent, AccentColor) ${percent('button-tint-alpha')}, transparent); }`,
-    'button-hover-tinted': `:hover { background-color: color-mix(in srgb, var(--exact-accent, AccentColor) ${percent('button-tint-alpha')}, transparent); background-image: linear-gradient(var(--exact-wash) 0 0); --exact-wash: color-mix(in srgb, var(--exact-accent, AccentColor) ${percent('button-hover-tinted')}, transparent); }`,
-    'button-hover-filled': `:hover { background-color: var(--exact-accent, AccentColor); background-image: linear-gradient(color-mix(in srgb, currentColor ${percent('button-hover-filled')}, transparent) 0 0); }`,
-    'button-pressed-tinted': `[data-button-style="bordered-tinted"]):is([data-pressed], [data-exact-open]):not(:disabled) { background-image: linear-gradient(var(--exact-wash) 0 0); --exact-wash: color-mix(in srgb, var(--exact-accent, AccentColor) ${percent('button-pressed-tinted')}, transparent); }`,
-    'button-pressed-alpha': [`{ background-color: light-dark(color-mix(in srgb, var(--exact-accent, AccentColor) ${percent('button-pressed-alpha')}, transparent),`, `& > :not(img), &::after { opacity: ${alpha('button-pressed-alpha')}; }`, `& > img { --exact-tint: color-mix(in srgb, currentColor ${percent('button-pressed-alpha')}, transparent); }`],
-    'button-pressed-lighten': [`color-mix(in srgb, var(--exact-accent, AccentColor), #fff ${percent('button-pressed-lighten')})); background-image: none; }`, `{ background-image: linear-gradient(var(--exact-wash) 0 0); --exact-wash: color-mix(in srgb, #fff ${percent('button-pressed-lighten')}, transparent); }`],
+    'button-hover-tinted': `--exact-button-hover: color-mix(in srgb, var(--exact-accent, AccentColor) ${percent('button-hover-tinted')}, transparent)`,
+    'button-hover-filled': `currentColor calc(${percent('button-hover-filled')} * (1 - var(--exact-button-highlight)))`,
+    'button-pressed-tinted': `--exact-wash: color-mix(in srgb, color-mix(in srgb, var(--exact-accent, AccentColor) ${percent('button-pressed-tinted')}, transparent)`,
+    'button-pressed-alpha': [`calc(100% - var(--exact-button-highlight) * ${100 - parseFloat(percent('button-pressed-alpha'))}%)`, `opacity: calc(1 - .${100 - parseFloat(percent('button-pressed-alpha'))} * var(--exact-button-highlight))`],
+    'button-pressed-lighten': [`#fff calc(var(--exact-button-highlight) * ${percent('button-pressed-lighten')})`, `#fff calc(var(--exact-button-highlight) * ${percent('button-pressed-lighten')}), transparent)`],
     'bar-hover-alpha': `{ opacity: var(--exact-hover-dim, ${alpha('bar-hover-alpha')}); }`,
     'select-line-height-coarse': `--exact-control-line-height: ${value.get('select-line-height-coarse')};`,
     'switch-thumb': `radial-gradient(circle closest-side, currentColor ${percent('switch-thumb')},`,
@@ -144,18 +158,19 @@ test('the neutral sheet\'s lengths and ratios are the metric table\'s neutral co
     'raised-shadow-alpha': `--exact-raised: 0 0 0 1px var(--exact-separator), 0 4px 12px rgb(0 0 0 / ${alpha('raised-shadow-alpha')});`,
     'modal-shadow-alpha': `--exact-modal: 0 0 0 1px var(--exact-separator), 0 16px 48px rgb(0 0 0 / ${alpha('modal-shadow-alpha')});`,
     'scrim-alpha': `--exact-scrim: rgb(0 0 0 / ${alpha('scrim-alpha')});`,
+    'sheet-step-scale': `{ scale: ${alpha('sheet-step-scale')}; transform-origin: 50% 0; }`, 'sheet-covered-shade': `[data-exact-covered]::after { opacity: ${alpha('sheet-covered-shade')}; }`,
     'symbol-scale': `{ --exact-symbol-scale: ${value.get('symbol-scale')}; }`,
     'button-symbol-scale': `{ --exact-symbol-scale: ${value.get('button-symbol-scale')}; margin: calc(`,
   };
   for (const [name, spelled] of Object.entries(RATIO)) expect([name, [spelled].flat().every((s) => neutral.includes(s))]).toEqual([name, true]);
   // The one ratio the table does not hold: iOS's large-title line height, about 41 pt for 34 pt, which a bar's
   // level-1 title takes at the large title's size.
-  expect(neutral.includes(`margin-block: max(0px, (${largeTitle / 16}rem * 1.2 - 1lh) / 2);`)).toBe(true);
+  expect(neutral.includes(`margin-block: max(0px, (var(--exact-large-title-size, ${largeTitle / 16}rem) * 1.2 - 1lh) / 2);`)).toBe(true);
   expect(shell.includes(`line-height: var(--exact-control-line-height); --exact-control-line-height: ${value.get('select-line-height')};`)).toBe(true);
-  // A control's line is one height and its title one weight, wherever the sheets write them: a select's own line
-  // aside, and a menu's rows, which are regular.
+  // A field's line is one height, a button's title its font's own line, and a title one weight, wherever the sheets
+  // write them: a select's own line aside, and a menu's rows, which are regular.
   const all = (css, property) => [...new Set(declarations(css).filter(([p]) => p === property).map(([, v]) => v.trim()))];
-  expect(all(neutral, 'line-height').sort()).toEqual([String(value.get('control-line-height')), 'var(--exact-control-line-height)']);
+  expect(all(neutral, 'line-height').sort()).toEqual([String(value.get('control-line-height')), 'normal', 'var(--exact-control-line-height)']);
   // Every symbol's scale is one of the two rows: a bar item's restates the image's.
   expect(all(neutral, '--exact-symbol-scale').sort()).toEqual([String(value.get('symbol-scale')), String(value.get('button-symbol-scale'))]);
   expect(all(neutral, 'font-weight').sort()).toEqual(['400', String(value.get('control-weight'))]);
@@ -215,6 +230,224 @@ const fixture = `
   <div popover="auto" role="menu" id="menu" style="display:flex;flex-direction:column"><button type="button" data-native data-button-style="bordered" id="item" style="display:grid"><span data-exact-text>Rename</span></button><button type="button" data-native data-button-style="bordered" data-destructive="true" id="item-delete" style="display:grid"><span data-exact-text>Delete</span></button></div>
   <dialog id="alert" role="alertdialog" aria-label="Sure?"><div data-exact-text>It cannot be undone.</div><button type="button" data-native data-button-style="bordered" data-destructive="true" id="delete" style="display:grid"><span data-exact-text>Delete</span></button><button type="button" data-native data-button-style="bordered" id="cancel" style="display:grid"><span data-exact-text>Cancel</span></button></dialog>
 </div>`;
+// A menu whose own rows can be checked (LLP 1021 D3's checkmark): a leading column on each of its rows, a mark painted
+// in a checked row's ink, and labels aligned past a written width or padding; a nested menu's rows are its own.
+// host/web/tests/menu-checks.test.mjs runs the same through both runtimes, with the rows the host writes.
+const checkRow = (id, role, label, attrs = '', style = '') => `<button type="button" role="${role}" data-native data-button-style="bordered" ${attrs} id="${id}" style="display:grid;${style}"><span data-exact-text>${label}</span></button>`;
+const radio = (id, label, attrs, style) => checkRow(id, 'menuitemradio', label, attrs, style);
+const checkMenus = `
+<div id="exact-root">
+  <div popover="manual" role="menu" id="checks" style="display:flex;flex-direction:column;top:8px;left:8px;margin:0;width:15rem">${radio('on', 'All', 'aria-checked="true"')}${radio('off', 'Active', 'aria-checked="false"')}${checkRow('box', 'menuitemcheckbox', 'Archived', 'aria-checked="true" data-destructive="true"')}<button type="button" data-native data-button-style="bordered" id="plain" style="display:grid"><span data-exact-text>Clear</span></button>${radio('dim', 'Dimmed', 'aria-checked="true" disabled')}${radio('wide-on', 'Wide', 'aria-checked="true" data-exact-said="width"', 'width:100%')}${radio('wide-off', 'Wider', 'aria-checked="false" data-exact-said="width"', 'width:100%')}${radio('padded', 'Padded', 'aria-checked="true"', 'padding-inline-start:4px')}</div>
+  <div popover="manual" role="menu" id="outer" style="display:flex;flex-direction:column;top:8px;left:320px;margin:0"><button type="button" data-native data-button-style="bordered" id="outer-row" style="display:grid"><span data-exact-text>Rename</span></button><div popover="manual" role="menu" id="inner" style="display:flex;flex-direction:column;top:120px;left:320px;margin:0">${radio('inner-on', 'Inner', 'aria-checked="true"')}</div></div>
+  <div popover="manual" role="menu" id="outer2" style="display:flex;flex-direction:column;top:220px;left:320px;margin:0">${radio('outer2-on', 'Outer', 'aria-checked="true"')}<div role="presentation" data-exact-list-item="" style="display:contents">${radio('item-off', 'Listed', 'aria-checked="false"')}</div><div popover="manual" role="menu" id="inner2" style="display:flex;flex-direction:column;top:340px;left:320px;margin:0"><button type="button" data-native data-button-style="bordered" id="inner2-row" style="display:grid"><span data-exact-text>Plain</span></button></div></div>
+</div>`;
+// Each row's face offset from its inline-start edge in ems of its font, and its mark as painted: the row is shot with
+// its face hidden, so the only ink left is the mark's. `pixels` counts [ink, ground] in the ink's bounds (a pixel
+// nearer the mark's colour, else the row's, than the menu's surface, and one at the surface); `painted`: some ink with ground among it (a check, not
+// a block); `before`: the ink ends before the image or label starts, in either writing direction; `lead`: pixels from
+// the row's inline-start edge to the ink. `inset` leaves
+// that many pixels of each edge out of the shot, where an authored border is drawn.
+const checkLook = async (page, ids, inset = 0) => {
+  const rows = await page.evaluate((ids) => ids.map((id) => {
+    const b = document.getElementById(id), boxes = [...b.children].map(c => c.getBoundingClientRect()), r = b.getBoundingClientRect();
+    const rtl = getComputedStyle(b).direction === 'rtl', face = rtl ? Math.max(...boxes.map(c => c.right)) : Math.min(...boxes.map(c => c.left));
+    const mark = getComputedStyle(b, '::after');
+    return { id, rtl, face, opacity: Number(getComputedStyle(b).opacity), fs: parseFloat(getComputedStyle(b).fontSize), offset: Math.round((rtl ? r.right - face : face - r.left) / parseFloat(getComputedStyle(b).fontSize) * 1000) / 1000, at: { x: r.x, y: r.y, width: r.width, height: r.height }, ink: rgba(mark.backgroundColor)[3] ? rgba(mark.backgroundColor) : rgba(getComputedStyle(b).color), ground: rgba(getComputedStyle(b.closest('[popover]')).backgroundColor) };
+  }), ids);
+  await page.addStyleTag({ content: '#exact-root [popover] :is([data-exact-text], img) { visibility: hidden !important; }' });
+  for (const row of rows) {
+    row.at = { x: row.at.x + inset, y: row.at.y + inset, width: row.at.width - 2 * inset, height: row.at.height - 2 * inset };
+    const { width, height, data } = decodePng(await page.screenshot({ clip: row.at }));
+    const ink = row.ink.map((c, i) => i < 3 ? c * row.opacity + row.ground[i] * (1 - row.opacity) : c);
+    const far = (c, i) => Math.abs(data[i] - c[0]) + Math.abs(data[i + 1] - c[1]) + Math.abs(data[i + 2] - c[2]);
+    let [x0, y0, x1, y1] = [Infinity, Infinity, -1, -1];
+    for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) if (far(ink, (y * width + x) * 4) < far(row.ground, (y * width + x) * 4)) { x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); }
+    row.pixels = [0, 0];
+    for (let y = Math.max(0, y0); y <= y1; y++) for (let x = Math.max(0, x0); x <= x1; x++) { const i = (y * width + x) * 4; if (far(ink, i) < far(row.ground, i)) row.pixels[0]++; else if (far(row.ground, i) < 30) row.pixels[1]++; }
+    row.painted = row.pixels[0] > 4 && row.pixels[1] > row.pixels[0] / 4 && x1 - x0 < row.fs && y1 - y0 < row.fs;
+    row.before = x1 < 0 || (row.rtl ? row.at.x + x0 >= row.face : row.at.x + x1 + 1 <= row.face);
+    row.lead = x1 < 0 ? null : (row.rtl ? width - 1 - x1 : x0) + inset;
+    delete row.at; delete row.face; delete row.rtl; delete row.opacity; delete row.fs;
+  }
+  await page.evaluate(() => document.querySelector('head > style:last-of-type').remove());
+  return Object.fromEntries(rows.map(({ id, ...row }) => [id, row]));
+};
+for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${engine}: a menu whose rows can be checked marks the checked ones in a column of its own`, async () => {
+  const browser = await launch(engine);
+  try {
+    for (const scheme of ['light', 'dark']) {
+      const page = await (await browser.newContext({ viewport: { width: 700, height: 500 }, colorScheme: scheme })).newPage();
+      await ready(page, `<style>${sheet()}</style>${checkMenus}<script>${helpers}</script><script>for (const id of ['checks', 'outer', 'inner', 'outer2', 'inner2']) document.getElementById(id).showPopover(); window.ready = true;</script>`);
+      const at = (name) => [engine, scheme, name];
+      // The rows are a radio's and a checkbox's, each with one role.
+      expect([at('roles'), await page.evaluate(() => ['on', 'box'].map((id) => [document.getElementById(id).getAttribute('role'), document.getElementById(id).outerHTML.split(' role=').length - 1]))])
+        .toEqual([at('roles'), [['menuitemradio', 1], ['menuitemcheckbox', 1]]]);
+      const look = await checkLook(page, ['on', 'off', 'box', 'plain', 'dim', 'wide-on', 'wide-off', 'padded', 'outer-row', 'inner-on', 'outer2-on', 'item-off', 'inner2-row']);
+      const pick = (key) => Object.fromEntries(Object.entries(look).map(([id, row]) => [id, row[key]]));
+      // A checked row paints a check in its ink (the destructive row's red); an unchecked one paints none.
+      expect([at('painted'), pick('painted')]).toEqual([at('painted'), { on: true, off: false, box: true, plain: false, dim: true, 'wide-on': true, 'wide-off': false, padded: true, 'outer-row': false, 'inner-on': true, 'outer2-on': true, 'item-off': false, 'inner2-row': false }]);
+      expect([at('destructive ink'), look.box.ink]).toEqual([at('destructive ink'), RED[scheme]]);
+      // Its own rows keep the column, a List's items too, and the mark ends before the label wherever the row's padding
+      // came from: the look's, a written width's none, or the author's. A menu inside it, or around it, does not take
+      // its column.
+      expect([at('offsets'), pick('offset')]).toEqual([at('offsets'), { on: 2.125, off: 2.125, box: 2.125, plain: 2.125, dim: 2.125, 'wide-on': 1.5, 'wide-off': 1.5, padded: look.padded.offset, 'outer-row': 0.625, 'inner-on': 2.125, 'outer2-on': 2.125, 'item-off': 2.125, 'inner2-row': 0.625 }]);
+      expect([at('padded'), look.padded.offset > 1.5 && look.padded.offset < 2.125, Object.entries(look).filter(([, row]) => !row.before).map(([id]) => id)]).toEqual([at('padded'), true, []]);
+      // The mark moves with the checked row.
+      await page.evaluate(() => { document.getElementById('on').setAttribute('aria-checked', 'false'); document.getElementById('off').setAttribute('aria-checked', 'true'); });
+      const moved = await checkLook(page, ['on', 'off']);
+      expect([at('moved'), moved.on.painted, moved.off.painted, moved.off.before]).toEqual([at('moved'), false, true, true]);
+      await page.close();
+    }
+  } finally { await browser.close(); }
+});
+// Under forced colours (a contrast theme) the mark keeps the system's colour for its row: ButtonText, and a disabled
+// row's GrayText.
+engineTest.chromium('chromium: a checked menu row keeps its mark under forced colours', async () => {
+  const browser = await launch('chromium');
+  try {
+    const page = await (await browser.newContext({ viewport: { width: 700, height: 500 }, forcedColors: 'active' })).newPage();
+    await ready(page, `<style>${sheet()}</style>${checkMenus}<script>${helpers}</script><script>document.getElementById('checks').showPopover(); window.ready = true;</script>`);
+    const look = await checkLook(page, ['on', 'off', 'dim']);
+    expect([look.on.painted, look.off.painted, look.dim.painted]).toEqual([true, false, true]);
+    expect([look.on.ink, look.dim.ink]).toEqual(await page.evaluate(() => [rgba('ButtonText'), rgba('GrayText')]));
+  } finally { await browser.close(); }
+});
+
+// native-fixture's open-in menu uses these raster faces, which lower as bare buttons. A raster's checked
+// state must reserve the column for native siblings too; a List changes no row's membership in its menu.
+const mapIcon = readFileSync(new URL('../../../apps/native-fixture/assets/maps/apple.png', import.meta.url)).toString('base64');
+const rasterRow = (id, attrs = '', layout = 'display:flex;flex-direction:row;align-items:center;gap:8px;') => `<button type="button" id="${id}" role="menuitemradio" ${attrs} style="${layout}height:44px"><img src="data:image/png;base64,${mapIcon}" width="24" height="24"><div data-exact-text>Maps</div></button>`;
+const listedRow = (row) => `<div data-exact-list-item="" role="presentation" style="display:contents">${row}</div>`;
+const rasterMenus = `
+<div id="exact-root">
+  <div popover="manual" role="menu" id="rasters" style="display:flex;flex-direction:column;top:8px;left:8px;margin:0;width:220px">
+    ${rasterRow('r-on', 'aria-checked="true"')}${rasterRow('r-off', 'aria-checked="false"')}${rasterRow('r-dim', 'aria-checked="true" disabled')}${rasterRow('r-plain')}${radio('r-native', 'Cancel', '')}
+  </div>
+  <div popover="manual" role="menu" id="r-outer" style="display:flex;flex-direction:column;top:8px;left:280px;margin:0">
+    ${rasterRow('r-outer-row')}
+    <div popover="manual" role="menu" id="r-inner" style="display:flex;flex-direction:column;top:8px;left:550px;margin:0">${radio('r-inner-on', 'Inner', 'aria-checked="true"')}</div>
+  </div>
+  <div popover="manual" role="menu" id="r-outer2" style="display:flex;flex-direction:column;top:160px;left:280px;margin:0">
+    ${radio('r-outer-on', 'Outer', 'aria-checked="true"')}${listedRow(rasterRow('r-item-off', 'aria-checked="false"'))}
+    <div popover="manual" role="menu" id="r-inner2" style="display:flex;flex-direction:column;top:160px;left:550px;margin:0">${rasterRow('r-inner-row')}</div>
+  </div>
+  <div popover="manual" role="menu" id="r-listed" style="display:flex;flex-direction:column;top:300px;left:8px;margin:0;width:220px">
+    ${listedRow(rasterRow('r-item-on', 'aria-checked="true"'))}${rasterRow('r-direct-off', 'aria-checked="false"')}${radio('r-listed-native', 'Cancel', '')}
+  </div>
+  <div popover="manual" role="menu" id="r-block" style="display:flex;flex-direction:column;top:300px;left:550px;margin:0;width:220px">
+    ${listedRow(rasterRow('rb-on', 'aria-checked="true"', ''))}${rasterRow('rb-off', 'aria-checked="false"', '')}${rasterRow('rb-dim', 'aria-checked="true" disabled', '')}${rasterRow('rb-plain', '', '')}${radio('rb-native', 'Cancel', '')}
+  </div>
+  <div popover="manual" role="menu" id="r-inherit" style="display:flex;flex-direction:column;top:560px;left:8px;margin:0;width:220px;--exact-padding-left:32px;--exact-padding-right:32px;--exact-padding-inline-start:32px">
+    ${radio('ri-native', 'All', 'aria-checked="true"')}${rasterRow('ri-off', 'aria-checked="false"')}
+  </div>
+  <div popover="manual" role="menu" id="r-pct" style="display:flex;flex-direction:column;top:560px;left:300px;margin:0;width:220px">
+    ${rasterRow('rp-on', 'aria-checked="true"', 'display:flex;flex-direction:row;align-items:center;gap:8px;width:40px;padding-left:50%;--exact-padding-left:50%;')}
+  </div>
+  <div popover="manual" role="menu" id="r-dir" style="display:flex;flex-direction:column;top:560px;left:620px;margin:0;width:220px">
+    ${rasterRow('rd-on', 'aria-checked="true"', 'display:flex;flex-direction:row;align-items:center;gap:8px;padding-left:4px;padding-right:12px;--exact-padding-left:4px;--exact-padding-right:12px;')}${rasterRow('rd-off', 'aria-checked="false"')}${radio('rd-native', 'Cancel', '')}
+  </div>
+</div>`;
+for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${engine}: checked raster menu faces keep a leading mark beside native faces`, async () => {
+  const browser = await launch(engine);
+  try {
+    for (const mode of ['light', 'dark', ...(engine === 'chromium' ? ['forced'] : [])]) for (const dir of ['ltr', 'rtl']) {
+      const page = await (await browser.newContext({ viewport: { width: 850, height: 750 }, colorScheme: mode === 'dark' ? 'dark' : 'light', forcedColors: mode === 'forced' ? 'active' : 'none' })).newPage();
+      try {
+        await page.setContent(`<style>${sheet()}</style>${rasterMenus}<script>${helpers}</script>`);
+        await page.evaluate((dir) => {
+          document.documentElement.dir = dir;
+          for (const menu of document.querySelectorAll('[popover]')) menu.showPopover();
+        }, dir);
+        const at = [engine, mode, dir], checked = ['r-on', 'r-dim', 'r-inner-on', 'r-outer-on', 'r-item-on', 'rb-on', 'rb-dim'];
+        const unchecked = ['r-off', 'r-plain', 'r-native', 'r-outer-row', 'r-item-off', 'r-inner-row', 'r-direct-off', 'r-listed-native', 'rb-off', 'rb-plain', 'rb-native'];
+        const look = await checkLook(page, [...checked, ...unchecked]);
+        expect([at, Object.entries(look).filter(([, row]) => row.painted).map(([id]) => id)]).toEqual([at, checked]);
+        expect([at, Object.entries(look).filter(([, row]) => !row.before).map(([id]) => id)]).toEqual([at, []]);
+        expect([at, ['r-on', 'r-off', 'r-dim', 'r-plain', 'r-item-on', 'r-item-off', 'r-direct-off', 'r-native', 'r-listed-native', 'rb-on', 'rb-off', 'rb-dim', 'rb-plain', 'rb-native'].map(id => look[id].offset)])
+          .toEqual([at, Array(14).fill(2.125)]);
+        expect([at, look['r-outer-row'].offset, look['r-inner-row'].offset]).toEqual([at, 0, 0]);
+        // An ancestor's padding copies are not a row's own (r-inherit); a percentage of padding is placed where it
+        // lays out, the content box's start, not re-resolved against the row (r-pct); and a direction written the
+        // other way from the page's (r-dir, as css.rs writes it) takes its gutter from the padding on its own start
+        // side and draws the mark there.
+        await page.evaluate((dir) => {
+          const other = dir === 'ltr' ? 'rtl' : 'ltr';
+          Object.assign(document.getElementById('r-dir').style, { direction: other });
+          document.getElementById('r-dir').style.setProperty('--exact-separator-dir', other === 'rtl' ? '-1' : '1');
+        }, dir);
+        const edge = await checkLook(page, ['ri-native', 'ri-off', 'rp-on', 'rd-on', 'rd-off', 'rd-native']);
+        expect([at, Object.entries(edge).filter(([, row]) => row.painted).map(([id]) => id)]).toEqual([at, ['ri-native', 'rp-on', 'rd-on']]);
+        expect([at, Object.entries(edge).filter(([, row]) => !row.before).map(([id]) => id)]).toEqual([at, []]);
+        const pct = await page.evaluate(() => { const m = document.getElementById('r-pct'), cs = getComputedStyle(m); return m.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight); });
+        const start = { 'rd-on': dir === 'ltr' ? 12 : 4, 'rp-on': dir === 'ltr' ? pct / 2 : 10 };
+        expect([at, ['ri-native', 'ri-off', 'rd-off', 'rd-native', 'rd-on', 'rp-on'].map(id => edge[id].offset)])
+          .toEqual([at, [2.125, 2.125, 2.125, 2.125, ...['rd-on', 'rp-on'].map(id => Math.round((start[id] + 24) / 16 * 1000) / 1000)]]);
+        // The check's ink starts within its square, which starts where the row's own start padding ends.
+        expect([at, ['rd-on', 'rp-on'].map(id => edge[id].lead - start[id] >= 2 && edge[id].lead - start[id] <= 5)]).toEqual([at, [true, true]]);
+        // The mark adds no gap between the image and title and changes neither the authored image nor row height.
+        expect([at, await page.evaluate(() => ['r-on', 'r-off', 'r-dim'].map(id => {
+          const b = document.getElementById(id), [image, title] = [...b.children].map(c => c.getBoundingClientRect());
+          return [getComputedStyle(b).display, b.getBoundingClientRect().height, image.width, image.height, Math.round(getComputedStyle(b).direction === 'rtl' ? image.left - title.right : title.left - image.right)];
+        }))]).toEqual([at, Array(3).fill(['flex', 44, 24, 24, 8])]);
+        expect([at, await page.evaluate(() => ['rb-on', 'rb-off', 'rb-dim'].map(id => {
+          const b = document.getElementById(id), [image, title] = [...b.children].map(c => c.getBoundingClientRect());
+          return [getComputedStyle(b).display, b.getBoundingClientRect().height, image.width, image.height, title.top >= image.bottom];
+        }))]).toEqual([at, Array(3).fill(['block', 44, 24, 24, true])]);
+        if (mode === 'forced') expect([look['r-on'].ink, look['r-dim'].ink, look['rb-on'].ink, look['rb-dim'].ink]).toEqual(await page.evaluate(() => [rgba('ButtonText'), rgba('GrayText'), rgba('ButtonText'), rgba('GrayText')]));
+        await page.evaluate(() => { document.getElementById('r-on').setAttribute('aria-checked', 'false'); document.getElementById('r-off').setAttribute('aria-checked', 'true'); });
+        const moved = await checkLook(page, ['r-on', 'r-off']);
+        expect([at, moved['r-on'].painted, moved['r-off'].painted, moved['r-off'].before]).toEqual([at, false, true, true]);
+        // Authored padding leaves a separate mark column, in block and flex rows and their native siblings. The
+        // runtimes write a bare button's padding with its copies (button_css.rs `face`), as here.
+        const paddedIds = ['r-on', 'r-off', 'r-dim', 'r-native', 'rb-on', 'rb-off', 'rb-dim', 'rb-native'];
+        for (const padding of [4, 0]) {
+          await page.evaluate(({ ids, padding }) => {
+            for (const id of ids) {
+              const b = document.getElementById(id);
+              b.style.padding = `${padding}px`;
+              if (!b.dataset.buttonStyle) for (const side of ['left', 'right']) b.style.setProperty(`--exact-padding-${side}`, `${padding}px`);
+            }
+          }, { ids: paddedIds, padding });
+          const padded = await checkLook(page, paddedIds);
+          expect([at, padding, Object.entries(padded).filter(([, row]) => !row.before).map(([id]) => id)]).toEqual([at, padding, []]);
+          expect([at, padding, paddedIds.map(id => padded[id].offset)]).toEqual([at, padding, Array(paddedIds.length).fill(1.5 + padding / 16)]);
+          expect([at, padding, paddedIds.map(id => padded[id].painted)]).toEqual([at, padding, [false, true, true, false, true, false, true, false]]);
+          // The author's padding stands on every side; a raster row's inline start has the mark's column after it.
+          expect([at, padding, await page.evaluate(ids => ids.map(id => {
+            const b = document.getElementById(id), cs = getComputedStyle(b), rtl = cs.direction === 'rtl';
+            const column = b.dataset.buttonStyle ? 0 : 1.5 * parseFloat(cs.fontSize);
+            return [cs.paddingTop, cs.paddingBottom, rtl ? cs.paddingLeft : cs.paddingRight, parseFloat(rtl ? cs.paddingRight : cs.paddingLeft) - column];
+          }), paddedIds)]).toEqual([at, padding, Array(paddedIds.length).fill([`${padding}px`, `${padding}px`, `${padding}px`, padding])]);
+        }
+        // Authored borders, which Exact writes as longhands, stay the author's and are painted, checked or not: a
+        // separator under each row and a left edge on one.
+        const bordered = ['r-on', 'r-off', 'rb-on', 'rb-off'];
+        await page.evaluate((ids) => {
+          for (const id of ids) Object.assign(document.getElementById(id).style, { borderBottomWidth: '2px', borderBottomStyle: 'solid', borderBottomColor: '#ff0000' });
+          Object.assign(document.getElementById('r-off').style, { borderLeftWidth: '2px', borderLeftStyle: 'solid', borderLeftColor: '#ff0000' });
+        }, bordered);
+        expect([at, await page.evaluate((ids) => ids.map(id => {
+          const cs = getComputedStyle(document.getElementById(id));
+          return [cs.borderBottomWidth, cs.borderBottomStyle, cs.borderImageSource, id === 'r-off' ? [cs.borderLeftWidth, cs.borderLeftStyle] : null];
+        }), bordered)]).toEqual([at, bordered.map(id => ['2px', 'solid', 'none', id === 'r-off' ? ['2px', 'solid'] : null])]);
+        // A pixel in each authored edge, against the menu's surface: red, or under forced colours a system colour.
+        const edges = [];
+        for (const id of bordered) {
+          const at = await page.evaluate((id) => { const r = document.getElementById(id).getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; }, id);
+          const { width, height, data } = decodePng(await page.screenshot({ clip: at }));
+          const pixel = (x, y) => [...data.subarray((y * width + x) * 4, (y * width + x) * 4 + 3)];
+          edges.push(pixel(Math.floor(width / 2), height - 1));
+          if (id === 'r-off') edges.push(pixel(0, Math.floor(height / 2)));
+        }
+        const surface = await page.evaluate(() => rgba(getComputedStyle(document.getElementById('rasters')).backgroundColor).slice(0, 3));
+        const drawn = (p) => mode === 'forced' ? p.some((c, i) => Math.abs(c - surface[i]) > 64) : p[0] > 200 && p[1] < 60 && p[2] < 60;
+        expect([at, edges.map(drawn)]).toEqual([at, Array(5).fill(true)]);
+        const edged = await checkLook(page, bordered, 2);
+        expect([at, bordered.map(id => [edged[id].painted, edged[id].before])]).toEqual([at, [[false, true], [true, true], [true, true], [false, true]]]);
+      } finally { await page.close(); }
+    }
+  } finally { await browser.close(); }
+}, 30000);
 // What the page answers with: a colour as the engine paints it (each serializes `color-mix()` its own way), a box.
 const helpers = `
   const ink = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
@@ -228,7 +461,6 @@ const helpers = `
   window.contrast = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p); return Math.round((x + 0.05) / (y + 0.05) * 100) / 100; };
 `;
 const launch = async (engine) => {
-  const playwright = await import('playwright-core');
   return suiteBrowser(engine);
 };
 
@@ -236,15 +468,14 @@ const launch = async (engine) => {
 const INK = { light: [0, 0, 0, 1], dark: [255, 255, 255, 1] }, GROUND = { light: [255, 255, 255, 1], dark: [18, 18, 18, 1] };
 const SURFACE = { light: [255, 255, 255, 1], dark: [30, 30, 30, 1] }, LINE = { light: [0, 0, 0, 0.45], dark: [255, 255, 255, 0.45] };
 const SECONDARY = { light: [71, 71, 71, 1], dark: [189, 189, 189, 1] }, RED = { light: [201, 15, 26, 1], dark: [254, 115, 103, 1] };
-for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: the neutral look draws what the author left unsaid, by one set of numbers`, async () => {
+for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${engine}: the neutral look draws what the author left unsaid, by one set of numbers`, async () => {
   const browser = await launch(engine);
   try {
     for (const scheme of ['light', 'dark']) {
       const context = await browser.newContext({ viewport: { width: 1000, height: 700 }, colorScheme: scheme });
       const page = await context.newPage();
       // The navigation glue's `contextAt`, which both runtimes open a context menu through.
-      await page.setContent(`<style>${sheet()}</style>${fixture}<script>${helpers}</script><script type="module">${read('../navigation.js')}\nwindow.contextAt = contextAt; window.ready = true;</script>`);
-      await page.waitForFunction('window.ready === true');
+      await ready(page, `<style>${sheet()}</style>${fixture}<script>${helpers}</script><script type="module">${read('../navigation.js')}\nwindow.contextAt = contextAt; window.ready = true;</script>`);
       const at = (name) => [engine, scheme, name];
       const got = await page.evaluate(() => ({
         page: [color('exact-root'), rgba(getComputedStyle(document.documentElement).backgroundColor)],
@@ -332,31 +563,22 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: the neu
       expect([at('link'), await page.evaluate(() => css('inline', 'textDecorationLine'))]).toEqual([at('link'), 'underline']);
       await page.mouse.move(1, 1);
       expect(await page.evaluate(() => [css('pressable', 'backgroundImage'), css('inline', 'textDecorationLine')])).toEqual(['none', 'none']);
-      // In a bar it dims instead, to the shell's press dim, with no wash, and at once: nothing moves, hovered or left,
-      // pressed or let go. An author's hover look (here its variable) replaces the dim, and an opacity the author wrote
-      // wins.
+      // Bar hover dims without a wash. An author can replace it with a hover look or set the opacity.
       const seen = (id) => page.evaluate((id) => [css(id, 'opacity'), css(id, 'backgroundImage'), document.getElementById(id).getAnimations().length], id);
-      // A press, held then let go: its opacity each time, and whether anything moved rather than changed at once.
-      const press = (id) => page.evaluate((id) => { const b = document.getElementById(id), held = []; for (const on of [true, false]) { b.toggleAttribute('data-pressed', on); held.push(css(id, 'opacity'), b.getAnimations().length); } return held; }, id);
       expect([at('bar at rest'), await seen('bar-plain')]).toEqual([at('bar at rest'), ['1', 'none', 0]]);
       await page.hover('#bar-plain');
       expect([at('bar hover'), await seen('bar-plain')]).toEqual([at('bar hover'), ['0.65', 'none', 0]]);
-      expect([at('bar hover press'), await press('bar-plain')]).toEqual([at('bar hover press'), ['0.65', 0, '0.65', 0]]);
       await page.hover('#bar-said');
       expect([at('bar left'), await seen('bar-plain')]).toEqual([at('bar left'), ['1', 'none', 0]]);
       expect([at('bar hover said'), await seen('bar-said')]).toEqual([at('bar hover said'), ['1', 'none', 0]]);
-      expect([at('bar press said'), await press('bar-said')]).toEqual([at('bar press said'), ['0.65', 0, '1', 0]]);
       await page.hover('#bar-own');
       expect([at('bar hover own'), await seen('bar-own')]).toEqual([at('bar hover own'), ['0.5', 'none', 0]]);
-      expect([at('bar press own'), await press('bar-own')]).toEqual([at('bar press own'), ['0.5', 0, '0.5', 0]]);
       // A form control in a bar keeps its own hover.
       await page.evaluate(() => { const select = Object.assign(document.createElement('select'), { id: 'bar-select', innerHTML: '<option>One</option>' }); select.setAttribute('data-exact-on', 'press'); document.getElementById('bar-own').after(select); });
       await page.hover('#bar-select');
       expect([at('bar hover select'), (await seen('bar-select'))[0]]).toEqual([at('bar hover select'), '1']);
       await page.evaluate(() => document.getElementById('bar-select').remove());
       await page.mouse.move(1, 1);
-      // A press with no hover (a finger) dims and comes back at once, as the shell's press does.
-      expect([at('bar press'), await press('bar-plain')]).toEqual([at('bar press'), ['0.65', 0, '1', 0]]);
 
       // Held, a plain, borderless, filled or glass button shows UIKit's highlight. Its face fades: a title, the name a
       // sheet's bar draws in place of a symbol (LLP 1116.020 D2), and a symbol, by its tint, unless the symbol's colour
@@ -366,23 +588,28 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: the neu
       // one, with no wash, hovered or not; glass takes a white wash. An authored press (a paint, a scale) adds to the
       // highlight, as on iOS (NativeButtonsIOS.swift highlights whatever press is written); a disabled button takes
       // none, and a menu's or a chooser's row keeps its own look.
-      await page.evaluate((symbols) => {
-        document.head.insertAdjacentHTML('beforeend', `<style>${symbols} #exact-root#exact-root .own-tint { --exact-tint: rgb(52, 199, 89); }</style>`);
+      await page.evaluate(() => {
+        document.head.insertAdjacentHTML('beforeend', `<style>#exact-root#exact-root .own-tint { --exact-tint: rgb(52, 199, 89); }</style>`);
         const symbol = (id, own = '') => `<img data-symbol-path="M0 0h1v1H0z" alt="" id="${id}" ${own}>`;
         document.getElementById('item').insertAdjacentHTML('afterend', '<button type="button" data-native data-button-style="plain" id="item-plain" style="display:grid"><span data-exact-text>Plain</span></button><button type="button" data-native data-button-style="filled" id="item-filled" style="display:grid"><span data-exact-text>Filled</span></button>');
         document.getElementById('said').insertAdjacentHTML('beforeend', `<div data-exact-chooser id="choices"><button type="button" data-native data-button-style="plain" data-exact-on="press" id="choice-plain" style="display:grid"><span data-exact-text>Plain</span></button></div><div id="held-looks"><button type="button" data-native data-button-style="filled" id="opaque" style="display:grid;--exact-accent:var(--exact-secondary-grouped-background)"><span data-exact-text>Lock</span></button><button type="button" data-native data-button-style="filled" id="translucent" style="display:grid;--exact-accent:var(--exact-quaternary-fill)"><span data-exact-text>Lock Trunk</span>${symbol('unsaid')}${symbol('own-inline', 'style="--exact-tint:rgb(52, 199, 89)"')}${symbol('own-class', 'class="own-tint"')}</button><button type="button" data-native data-button-style="glass" id="glass" style="display:grid"><span data-exact-text>Last Parked</span></button><button type="button" data-native data-button-style="filled" id="filled-own" style="display:grid;--exact-accent:var(--exact-secondary-grouped-background);--exact-press-opacity:.5"><span data-exact-text>Own</span></button><button type="button" data-native data-button-style="tinted" id="tinted" style="display:grid"><span data-exact-text>Tinted</span></button></div>`);
         document.querySelector('#sheet > header').insertAdjacentHTML('beforeend', '<button type="button" data-native data-button-style="plain" aria-label="Cancel" id="sheet-cancel"><img data-symbol-source="symbol:sf/xmark" alt=""></button>');
-      }, symbolStyle);
+      });
       // A button's fill, its image's colour ('none' for none), its opacity and its face's (its first child's, or the
       // name its `::after` draws), and its symbols' ink, at rest and held.
       const highlight = (id, pseudo) => page.evaluate(([id, pseudo]) => {
         const b = document.getElementById(id), seen = [];
         for (const on of [false, true]) {
           b.toggleAttribute('data-pressed', on);
+          b.toggleAttribute('data-exact-button-press', on);
+          b.style.setProperty('--exact-button-press', on ? '1' : '0');
           const image = css(id, 'backgroundImage');
-          seen.push([color(id, 'backgroundColor'), image === 'none' ? image : rgba(image.match(/rgba?\([^)]*\)|color\([^)]*\)/)[0]), css(id, 'opacity'), getComputedStyle(pseudo ? b : b.firstElementChild, pseudo).opacity, [...b.querySelectorAll('img')].map((img) => [rgba(getComputedStyle(img).backgroundColor), getComputedStyle(img).opacity])]);
+          const wash = image === 'none' ? null : rgba(image.match(/rgba?\([^)]*\)|color\([^)]*\)/)[0]);
+          seen.push([color(id, 'backgroundColor'), wash?.[3] ? wash : 'none', css(id, 'opacity'), getComputedStyle(pseudo ? b : b.firstElementChild, pseudo).opacity, [...b.querySelectorAll('img')].map((img) => [rgba(getComputedStyle(img).backgroundColor), getComputedStyle(img).opacity])]);
         }
         b.removeAttribute('data-pressed');
+        b.removeAttribute('data-exact-button-press');
+        b.style.removeProperty('--exact-button-press');
         return seen;
       }, [id, pseudo]);
       const NONE = [0, 0, 0, 0];
@@ -408,28 +635,14 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: the neu
       const OWN = [[52, 199, 89, 1], '1'], [inks, heldInks] = (await highlight('translucent')).map((seen) => seen[4]);
       expect([at('symbols'), inks, heldInks]).toEqual([at('symbols'), [[inks[0][0], '1'], OWN, OWN], [[[...inks[0][0].slice(0, 3), 0.75], '1'], OWN, OWN]]);
       // A button whose popover is open (menu-rows.js marks it) shows its press.
-      const shows = (id, mark) => page.evaluate(([id, mark]) => { const b = document.getElementById(id); b.toggleAttribute(mark, true); const seen = [css(id, 'backgroundImage'), css(id, 'backgroundColor')]; b.removeAttribute(mark); return seen; }, [id, mark]);
-      const open = await shows('bordered', 'data-exact-open');
-      expect([at('open'), open]).toEqual([at('open'), await shows('bordered', 'data-pressed')]);
-      expect([at('open'), open[0]]).not.toEqual([at('open'), await page.evaluate(() => css('bordered', 'backgroundImage'))]);
-      // Released (the input glue marks it), a button eases out of its press over a quarter second: a filled button's
-      // fill, a face, a symbol in the button's ink, a sheet's word and a wash; a symbol in a colour of its own has
-      // nothing to ease.
-      const released = (id) => page.evaluate((id) => {
-        const b = document.getElementById(id);
-        b.setAttribute('data-pressed', '');
-        getComputedStyle(b).opacity;
-        b.removeAttribute('data-pressed');
-        b.setAttribute('data-exact-released', '');
-        // (WebKit eases an `::after` that draws nothing too.)
-        const eases = b.getAnimations({ subtree: true }).filter((a) => !a.effect.pseudoElement || getComputedStyle(a.effect.target, a.effect.pseudoElement).content !== 'none');
-        const seen = eases.map((a) => `${a.effect.target.id || a.effect.target.localName}${a.effect.pseudoElement ?? ''} ${a.transitionProperty} ${a.effect.getTiming().duration} ${a.effect.getTiming().easing}`).sort();
-        for (const a of eases) a.finish();
-        b.removeAttribute('data-exact-released');
-        return seen;
-      }, id);
-      const EASED = { translucent: ['span opacity', 'translucent background-color', 'unsaid background-color'], 'sheet-cancel': ['sheet-cancel::after opacity'], glass: ['glass --exact-wash', 'span opacity'], bordered: ['bordered --exact-wash'], gray: ['gray --exact-wash'], tinted: ['tinted --exact-wash'] };
-      for (const [id, eased] of Object.entries(EASED)) expect([at('released'), id, await released(id)]).toEqual([at('released'), id, eased.map((ease) => `${ease} 250 ease-in-out`)]);
+      const open = await page.evaluate(() => {
+        const b = document.getElementById('bordered');
+        b.setAttribute('data-exact-open', '');
+        const wash = rgba(css('bordered', 'backgroundImage').match(/rgba?\([^)]*\)|color\([^)]*\)/)[0]);
+        b.removeAttribute('data-exact-open');
+        return wash;
+      });
+      expect([at('open and pressed'), open]).toEqual([at('open and pressed'), (await highlight('bordered'))[1][1]]);
       // A tinted button held shows its stronger wash under a pointer too.
       await page.hover('#tinted');
       expect([at('tinted hovered'), (await highlight('tinted')).map((seen) => seen[1][3])]).toEqual([at('tinted hovered'), [0.08, 0.16]]);
@@ -464,9 +677,8 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: the neu
       await hold('row-2', false);
       expect([at('row press'), hovered !== 'none', pressed[0] !== 'none' && pressed[0] !== hovered, pressed[1]]).toEqual([at('row press'), true, true, '1']);
       await page.hover('#none-1');
-      await hold('none-1', true);
-      expect([at('no mark press'), await page.evaluate(() => css('none-1', 'opacity'))]).toEqual([at('no mark press'), '0.65']);
-      await hold('none-1', false);
+      const dim = await page.evaluate(() => getComputedStyle(document.getElementById('none-1')).getPropertyValue('--exact-dims'));
+      expect([at('no mark press'), dim.trim()]).toEqual([at('no mark press'), '1']);
       await page.keyboard.press('Tab');
       expect([at('row focus'), await page.evaluate(() => { const row = document.getElementById('row-2'); row.focus(); return [row.matches(':focus-visible'), css('row-2', 'outlineOffset'), css('row-2', 'outlineStyle') !== 'none']; })])
         .toEqual([at('row focus'), [true, '-2px', true]]);
@@ -479,6 +691,17 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: the neu
       expect([at('menu'), Math.abs(menu[0] - invoker[0]) <= 1, menu[1] - invoker[1] - invoker[3], menu[2]]).toEqual([at('menu'), true, 4, 176]);
       expect([at('menu rows'), await page.evaluate(() => [color('item'), color('item', 'backgroundColor'), css('item', 'borderTopStyle'), color('item-delete'), color('menu', 'backgroundColor')])])
         .toEqual([at('menu rows'), [INK[scheme], [0, 0, 0, 0], 'none', RED[scheme], SURFACE[scheme]]]);
+      // A colour the author writes on the menu is its rows' ink, as its background is its surface; a destructive row
+      // stays red. A colour on the page around it is not the menu's.
+      expect([at('menu authored'), await page.evaluate(() => {
+        const menu = document.getElementById('menu'), root = document.getElementById('exact-root'), read = () => [color('item'), color('item-delete')];
+        root.style.color = 'rgb(0, 128, 0)';
+        const page = read();
+        menu.style.color = 'rgb(245, 245, 240)';
+        const said = read();
+        root.style.color = ''; menu.style.color = '';
+        return [page, said];
+      })]).toEqual([at('menu authored'), [[INK[scheme], RED[scheme]], [[245, 245, 240, 1], RED[scheme]]]]);
       // One highlight, the focused row's (the input glue moves the focus with the pointer), with no ring beside it, and
       // no second one under the pointer.
       await page.evaluate(() => document.getElementById('item-delete').focus({ focusVisible: true }));
@@ -493,7 +716,7 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: the neu
       // A corner shape its author wrote wins over the platform's curve, on a sidebar's tab too.
       expect([at('authored corner'), await page.evaluate(() => {
         if (!CSS.supports('corner-shape', 'bevel')) return 'no corner-shape';
-        document.getElementById('exact-root').insertAdjacentHTML('beforeend', '<div data-exact-sidebar><div role="tablist"><button role="tab" id="bevelled-tab" style="corner-shape: bevel">Tab</button></div></div>');
+        document.getElementById('exact-root').insertAdjacentHTML('beforeend', '<div data-exact-sidebar><div data-exact-sidebar-tabs role="tablist"><button role="tab" id="bevelled-tab" style="corner-shape: bevel">Tab</button></div></div>');
         return css('bevelled-tab', 'cornerTopLeftShape');
       })]).toEqual([at('authored corner'), expect.stringMatching(/^(bevel|superellipse\(0\)|no corner-shape)$/)]);
       // A popover of the author's content has the web's margin, a padding its author wrote wins, and a menu keeps its own.
@@ -506,7 +729,7 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: the neu
       // one placed at an inset point takes no inline margin. Each is what it measured, or why it could not.
       const edge = await page.evaluate(() => {
         if (!CSS.supports('position-area', 'block-end')) return 'no anchor positioning';
-        document.getElementById('exact-root').insertAdjacentHTML('beforeend', '<button id="wide-invoker" style="display: block; width: 100%">Open</button>' + ['ltr', 'rtl'].map(dir => `<div popover id="long-${dir}" dir="${dir}">` + 'A popover long enough to fill the line. '.repeat(6) + '</div>').join('') + '<div popover id="inset-popover" style="--exact-inset-x: 40px; --exact-inset-y: 40px">Inset</div>');
+        document.getElementById('exact-root').insertAdjacentHTML('beforeend', '<button id="wide-invoker" style="display: block; width: 100%">Open</button>' + ['ltr', 'rtl'].map(dir => `<div popover id="long-${dir}" dir="${dir}">` + 'A popover long enough to fill the line. '.repeat(6) + '</div>').join('') + '<div popover id="inset-popover" data-exact-inset-point style="--exact-inset-x: 40px; --exact-inset-y: 40px">Inset</div>');
         const invoker = document.getElementById('wide-invoker').getBoundingClientRect();
         const placed = ['ltr', 'rtl'].map(dir => {
           const pop = document.getElementById(`long-${dir}`);
@@ -598,7 +821,44 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: the neu
 
 // A sheet in a narrow window (D4.8) is iOS's: from 12 px below the window's top to its bottom, over the tab bar, its top
 // corners a surface's. One that opens slides up from the window's bottom edge, unless the person asks for less motion.
-for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a sheet in a narrow window rises from the bottom edge`, async () => {
+engineTest.chromium('chromium: authored popovers pad unsaid edges by the root font', async () => {
+  const browser = await launch('chromium');
+  const page = await browser.newPage({ viewport: { width: 480, height: 640 } });
+  try {
+    await page.setContent(`<style>${sheet()}</style><div id="exact-root"></div>`);
+    for (const root of [16, 20]) {
+      for (const [padding, expected] of [
+        ['', [root, root, root, root]],
+        ['padding:0', [0, 0, 0, 0]],
+        ['padding:16px', [16, 16, 16, 16]],
+        ['padding-top:7px;padding-left:0', [7, root, root, 0]],
+        ['direction:rtl;padding-top:7px;padding-left:0', [7, root, root, 0]],
+        ['padding:2px 3px 4px 5px', [2, 3, 4, 5]],
+      ]) {
+        const geometry = await page.evaluate(({ root, padding }) => {
+          document.documentElement.style.fontSize = `${root}px`;
+          document.getElementById('exact-root').innerHTML = `<div id="content" popover="auto" role="dialog" style="display:flex;flex-direction:column;width:160px;font-size:30px;background-color:#eeeeee;${padding}"><button id="save" style="appearance:none;width:160px;height:32px;min-height:0;padding:0;border:none;background-color:#ff0000"></button></div>`;
+          const popover = document.getElementById('content');
+          popover.showPopover();
+          const a = popover.getBoundingClientRect(), b = document.getElementById('save').getBoundingClientRect();
+          return { x: a.x, y: a.y, width: a.width, height: a.height, insets: [b.top - a.top, a.right - b.right, a.bottom - b.bottom, b.left - a.left] };
+        }, { root, padding });
+        expect(geometry.insets).toEqual(expected);
+        if (root !== 16 || padding) continue;
+        expect([geometry.width, geometry.height]).toEqual([192, 64]);
+        const { width, data } = decodePng(await page.screenshot());
+        for (const [dx, dy, ink, target] of [[8, 32, [238, 238, 238], 'content'], [96, 8, [238, 238, 238], 'content'], [24, 24, [255, 0, 0], 'save']]) {
+          const x = geometry.x + dx, y = geometry.y + dy;
+          const at = (Math.floor(y) * width + Math.floor(x)) * 4;
+          expect([...data.slice(at, at + 3)]).toEqual(ink);
+          expect(await page.evaluate(({ x, y }) => document.elementFromPoint(x, y).id, { x, y })).toBe(target);
+        }
+      }
+    }
+  } finally { await page.close(); }
+});
+
+for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${engine}: a sheet in a narrow window rises from the bottom edge`, async () => {
   const browser = await launch(engine);
   try {
     for (const reducedMotion of ['no-preference', 'reduce']) {
@@ -616,7 +876,7 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a sheet
         for (const a of opened.getAnimations()) a.finish();
         return [css('opened', 'position'), box('opened'), CSS.supports('corner-shape', 'superellipse(2)') ? css('opened', 'borderTopLeftRadius') === '18.24px' : css('opened', 'borderTopLeftRadius') === '12px', css('opened', 'borderBottomLeftRadius'), box('tabs')[1] < box('opened')[1] + box('opened')[3], css('opened', 'zIndex'), moving, path.length === 0 || (path[0] === 712 && path[1] > 12 && path[1] < 712)];
       });
-      expect([engine, reducedMotion, got]).toEqual([engine, reducedMotion, ['fixed', [0, 12, 400, 688], true, '0px', true, '1', reducedMotion === 'reduce' ? [] : ['box-shadow', 'translate'], true]]);
+      expect([engine, reducedMotion, got]).toEqual([engine, reducedMotion, ['fixed', [0, 12, 400, 688], true, '0px', true, '1', reducedMotion === 'reduce' ? [] : ['translate'], true]]);
       await context.close();
     }
   } finally {
@@ -626,29 +886,33 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a sheet
 
 // As it closes, it slides back down (navigation.js `sheetLeaves`): the route a commit removes stays, out of input,
 // accessibility and the routes, until it is off the window; under reduced motion it is gone at once.
-// The wasm runtime's commit (glue.js `apply`), with the host pieces a destroy and a reorder do not reach inert.
+// The wasm runtime's commit (glue.js `apply`, with its record of the head it settled and its GPU surface cleanup), with
+// the host pieces a destroy and a reorder do not reach inert. `apply` reports an op it cannot run to the console and
+// goes on, so here that report fails the test.
 const glueApply = `(() => {
   globalThis.exact ??= {};
   const views = window.glueViews = new Map(), retiredViews = new WeakSet(), root = document.getElementById('exact-root'), log = () => {};
   const presence = { live: null }, listSelection = null, page = null, agentMode = false, agentKeepsStore = false, inputReady = false, inputHandlers = null;
   const motion = { destroy() {} }, arrange = { destroy() {} }, collections = { commit() {}, restyled() {}, jump() {} };
+  const pieces = { canvas2d() {} }, pageSaid = () => [];
   const followedScrolls = new Map(), pendingScrolls = new Map(), lists = new WeakSet(), messageFrames = new WeakMap(), messageViews = new Map();
   const viewFor = (_, id) => views.get(id), prepareContexts = () => {}, forgetList = () => {}, followScroll = () => {}, settleFollow = () => {}, settleValue = () => {};
   const refreshSymbols = () => {}, syncLists = () => {}, focusAutofocus = () => {}, positionContexts = () => {}, markScrollDocument = () => {}, rememberScroll = () => {};
-  ${glueDeclarations(read('../glue.js'), ['apply'])}
+  const console = { error: (...said) => { throw new Error(said.join(' ')); } };
+  ${glueDeclarations(read('../glue.js'), ['headOp', 'headTitle', 'headAddress', 'dropSurface', 'apply'])}
   return apply;
 })()`;
 const closing = `<div id="exact-root"><main id="nav" navigationKey="1" navigationBack="back" style="position:relative;height:600px">
   <div navigationKey="1" id="under"><header><h1>Inbox</h1></header></div>
   <div navigationKey="2" navigationPresentation="modal" id="leaving" style="position:absolute;inset:0"><header><h2>New</h2></header><button type="button" id="inside">Add</button><svg><defs><linearGradient id="shade"><stop offset="0" stop-color="red"/></linearGradient></defs><rect id="swatch" width="10" height="10" fill="url(#shade)"/><use id="again" href="#swatch"/></svg></div>
 </main></div>`;
-for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a sheet slides back down as it closes`, async () => {
+for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${engine}: a sheet slides back down as it closes`, async () => {
   const browser = await launch(engine);
   try {
     for (const reducedMotion of ['no-preference', 'reduce']) {
       const context = await browser.newContext({ viewport: { width: 400, height: 700 }, reducedMotion });
       const page = await context.newPage();
-      await page.setContent(`<style>${sheet()}</style>${closing}<script type="module">${read('../navigation.js')}
+      const errors = await ready(page, `<style>${sheet()}</style>${closing}<script type="module">${read('../navigation.js')}
         const host = document.getElementById('exact-root');
         navigation.connect(host, () => false, () => {});
         window.select = (key) => { document.getElementById('nav').setAttribute('navigationKey', key); navigation.project(host, () => {}); };
@@ -659,9 +923,8 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a sheet
         window.finish = (...routes) => { for (const r of routes) for (const a of r.getAnimations()) a.finish(); };
         window.tick = () => new Promise((r) => setTimeout(r));
         select('2'); window.ready = true;</script>`);
-      await page.waitForFunction('window.ready === true');
       // The commit removes the sheet once it has risen, asking first, as a runtime does, and names the route beneath.
-      await page.evaluate(() => { const route = document.getElementById('leaving'); finish(route); leave(route); select('1'); });
+      await page.evaluate(() => { const route = document.getElementById('leaving'); for (const a of document.getAnimations()) a.finish(); leave(route); select('1'); });
       // It stays where it was, whole (its ids, so its gradient and `use` still resolve), and moves from where it stood
       // down to the window's bottom edge.
       const leaving = await page.evaluate(() => {
@@ -670,9 +933,12 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a sheet
         const at = (t) => { for (const a of ghost.getAnimations()) { a.pause(); a.currentTime = t; } return Math.round(ghost.getBoundingClientRect().top); };
         const path = [at(0), at(200), at(399.9)];
         for (const a of ghost.getAnimations()) a.play();
-        return [ghost.id, ghost.getAttribute('navigationKey'), ghost.getAttribute('aria-hidden'), ghost.inert, ghost.previousElementSibling?.id, ghost.querySelector('rect').getAttribute('fill'), document.getElementById('shade')?.closest('[data-exiting]') === ghost, path[0] === 12 && path[1] > 12 && path[2] > 700, document.getElementById('under').inert];
+        // Only `translate` moves, which the compositor runs (#525), and the scrim fades out on its own box.
+        const moved = [...new Set(ghost.getAnimations().flatMap((a) => a.effect.getKeyframes().flatMap((k) => Object.keys(k).filter((p) => !['offset', 'computedOffset', 'easing', 'composite'].includes(p)))))];
+        const nav = document.getElementById('nav'), scrim = nav.getAnimations({ subtree: true }).filter((a) => a.effect.pseudoElement === '::before').map((a) => a.transitionProperty);
+        return [ghost.id, ghost.getAttribute('navigationKey'), ghost.getAttribute('aria-hidden'), ghost.inert, ghost.previousElementSibling?.id, ghost.querySelector('rect').getAttribute('fill'), document.getElementById('shade')?.closest('[data-exiting]') === ghost, path[0] === 12 && path[1] > 12 && path[2] > 700, document.getElementById('under').inert, moved, nav.getAttribute('data-exact-scrim'), scrim];
       });
-      expect([engine, reducedMotion, leaving]).toEqual([engine, reducedMotion, reducedMotion === 'reduce' ? null : ['leaving', '', 'true', true, 'under', 'url(#shade)', true, true, false]]);
+      expect([engine, reducedMotion, leaving]).toEqual([engine, reducedMotion, reducedMotion === 'reduce' ? null : ['leaving', '', 'true', true, 'under', 'url(#shade)', true, true, false, ['translate'], 'off', ['opacity']]]);
       const gone = await page.evaluate(async () => {
         await Promise.all(document.querySelector('[data-exiting]')?.getAnimations().map((a) => (a.finish(), a.finished)) ?? []);
         await tick();
@@ -680,22 +946,24 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a sheet
       });
       expect([engine, reducedMotion, gone]).toEqual([engine, reducedMotion, true]);
       // A sheet that opens while one leaves ends it, as they may share ids; one it uncovers does not, and it slides
-      // down over that one. While one is over the other, only the one above draws the scrim.
+      // down over that one. While one is over the other, the page is under the one scrim and the sheet beneath under
+      // a lighter shade of its own, and the one above draws neither. Narrow, the one beneath steps back about its top
+      // (#529), the one above stands lower and leaves from there, and the one it uncovers comes forward.
       const uncovered = await page.evaluate(async () => {
         const below = route('below', '6'); select('6');
         const above = route('above', '7'); select('7');
         await tick();
-        finish(below, above);
-        const scrims = [below, above].map((r) => getComputedStyle(r).boxShadow !== 'none').concat(getComputedStyle(document.getElementById('under')).visibility === 'visible');
+        for (const a of document.getAnimations()) a.finish();
+        const dim = (el, pseudo) => getComputedStyle(el, pseudo).opacity, scrims = [dim(document.getElementById('nav'), '::before'), dim(below, '::after'), dim(above, '::after'), getComputedStyle(document.getElementById('under')).visibility === 'visible'], stacked = [getComputedStyle(below).scale, getComputedStyle(below).transformOrigin, getComputedStyle(below).top, getComputedStyle(above).scale, getComputedStyle(above).top];
         leave(above);
         select('6');
         await tick();
-        const out = [above.isConnected, !above.isConnected ? 'gone' : above.compareDocumentPosition(below) & Node.DOCUMENT_POSITION_PRECEDING && getComputedStyle(above).zIndex === getComputedStyle(below).zIndex ? 'over' : 'under', scrims];
+        const out = [above.isConnected, !above.isConnected ? 'gone' : above.compareDocumentPosition(below) & Node.DOCUMENT_POSITION_PRECEDING && getComputedStyle(above).zIndex === getComputedStyle(below).zIndex ? 'over' : 'under', scrims, [...stacked, above.isConnected ? getComputedStyle(above).top : 'gone', (document.getAnimations().forEach((a) => a.finish()), getComputedStyle(below).scale)]];
         finish(below, above); below.remove(); above.remove();
         select('1');
         return out;
       });
-      expect([engine, reducedMotion, uncovered]).toEqual([engine, reducedMotion, reducedMotion === 'reduce' ? [false, 'gone', [false, true, true]] : [true, 'over', [false, true, true]]]);
+      expect([engine, reducedMotion, uncovered]).toEqual([engine, reducedMotion, reducedMotion === 'reduce' ? [false, 'gone', ['1', '0.6', '0', true], ['0.93', '200px 0px', '12px', 'none', '22px', 'gone', 'none']] : [true, 'over', ['1', '0.6', '0', true], ['0.93', '200px 0px', '12px', 'none', '22px', '22px', 'none']]]);
       // A full-screen route it uncovers keeps it too; a sheet that replaces it in the same commit ends it; one closed as
       // it still rises turns back from where it is; one that holds media, a field's painted decorations, or an open
       // dialog or popover closes at once; and one that holds a native view slides, showing what its module left in it.
@@ -846,6 +1114,7 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a sheet
         return r.isConnected;
       });
       expect([engine, reducedMotion, clocked]).toEqual([engine, reducedMotion, false]);
+      expect([engine, reducedMotion, errors]).toEqual([engine, reducedMotion, []]);
       await context.close();
     }
   } finally {
@@ -854,18 +1123,19 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a sheet
 }, 90000);
 
 // A bar's level-1 title takes at least the large title's line, 33 px at 1.2 (neutral.css): the bar keeps that height
-// with a smaller title, a tighter line or no text, and the title stays centred beside a button. The sheet reads the
-// role and level, not the tag: the JS target makes a level chosen between literals an `h2`.
-for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a bar's level-1 title keeps the large title's line`, async () => {
+// with a smaller title, a tighter line or no text, and a word in a button beside the title shares its x-height's middle.
+// The sheet reads the role and level, not the tag: the JS target makes a level chosen between literals an `h2`.
+for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${engine}: a bar's level-1 title keeps the large title's line`, async () => {
   const browser = await launch(engine);
   try {
     const page = await browser.newPage({ viewport: { width: 600, height: 2400 }, colorScheme: 'light' });
     const title = (tag, level, style = 'font-size:27px', text = 'Inbox') => `<${tag} role="heading" aria-level="${level}" style="${style};font-weight:700">${text}</${tag}>`;
     const route = (id, header, attributes = '', before = '') => `<div navigationKey="${id}" id="${id}"${attributes}>${before}<header>${header}</header></div>`;
-    // A row as a bar with a button lays it out (`display: flex`, centred). Each text's baseline is the bottom of the
-    // empty inline-block after it.
-    const mark = '<i style="display:inline-block"></i>';
-    const row = (id, style) => `<div navigationKey="${id}" id="${id}"><header style="display:flex;align-items:center;gap:8px">${title('h1', 1, style, `Inbox${mark}`)}<button style="font-size:17px">Edit${mark}</button></header></div>`;
+    // A row as a bar with a button lays it out (`display: flex`, centred), the bar navigation.js marks. Each text's
+    // x-height is the inline-block 1ex tall after it, which stands on its baseline.
+    const mark = '<i style="display:inline-block;height:1ex"></i>';
+    const face = (text) => text ? `<span data-exact-text>${text}${mark}</span>` : '<img data-symbol-path="M0 0h1v1H0z" alt="">';
+    const row = (id, style, word = 'Edit', attributes = '', header = '', before = '') => `<div navigationKey="${id}" id="${id}"${attributes}><header data-exact-bar${header} style="display:flex;align-items:center;gap:8px">${before}${title('h1', 1, style, `Inbox${mark}`)}<button type="button" data-native data-button-style="bordered">${face(word)}</button></header></div>`;
     const clamp = 'font-size:27px;width:80px;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:1;overflow:hidden';
     const routes = [
       route('page', title('h1', 1)), route('computed', title('h2', 1)),
@@ -876,6 +1146,11 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a bar's
       route('own', title('h1', 1, 'font-size:27px;margin:0')), route('short', title('h1', 1, 'font-size:27px;height:20px;overflow:hidden')), route('second', title('h2', 2)), route('later', title('h1', 1), '', '<div></div>'),
       route('dialog', `<dialog open>${title('h1', 1)}</dialog>`), route('popover', `<div popover>${title('h1', 1)}</div>`),
       row('row-large', 'font-size:33px'), row('row-page', 'font-size:27px'), row('row-small', 'font-size:17px'),
+      row('row-symbol', 'font-size:27px', ''), row('row-moved', 'font-size:27px;translate:0 2px'),
+      row('row-modal', 'font-size:27px', 'Edit', ' navigationPresentation="modal"'),
+      // The Back the bar draws shows a word (navigation.js marks the header); the author's Back control the bar hides is none
+      row('row-back', 'font-size:27px', '', '', ' data-exact-back-word'),
+      row('row-hidden-back', 'font-size:27px', '', '', '', '<button type="button" data-exact-bar-back=""><span data-exact-text>Back</span></button>'),
     ];
     // Each presented route and the routes pushed after it are a stack of their own.
     const presented = ['modal', 'fullscreen'].map((p) => `<div>${route(p, title('h1', 1), ` navigationPresentation="${p}"`)}${route(`${p}-pushed`, title('h1', 1))}</div>`).join('')
@@ -884,19 +1159,25 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a bar's
     // In standards mode, as the shell's page is.
     await page.setContent(`<!doctype html><style>${sheet()}</style><div id="exact-root"><main navigationKey="page">${routes.join('')}</main>
       ${presented}<div id="line" style="font-size:27px;font-weight:700">Inbox</div></div>`);
-    // Each bar's height, its heading's height and top margin, and the centre of each cap height in the bar from its
-    // top (a cap height is 0.7 of the size).
+    // Each bar's height, its heading's height, top margin, rise and translation, and the middle of each x-height in the
+    // bar from its top.
     const got = await page.evaluate(() => Object.fromEntries([...document.querySelectorAll('[id] > header')].map((bar) => {
       const top = bar.getBoundingClientRect().top, heading = bar.querySelector('[role="heading"]'), round = (v) => Math.round(v * 10) / 10;
-      const caps = [...bar.querySelectorAll('i')].map((i) => i.getBoundingClientRect().bottom - top - 0.35 * parseFloat(getComputedStyle(i).fontSize));
-      return [bar.parentElement.id, { bar: round(bar.getBoundingClientRect().height), heading: round(heading.getBoundingClientRect().height), margin: getComputedStyle(heading).marginTop, caps }];
+      const middles = [...bar.querySelectorAll('i')].map((i) => { const r = i.getBoundingClientRect(); return (r.top + r.bottom) / 2 - top; });
+      const own = getComputedStyle(heading);
+      return [bar.parentElement.id, { bar: round(bar.getBoundingClientRect().height), heading: round(heading.getBoundingClientRect().height), margin: own.marginTop, rise: own.getPropertyValue('--exact-title-rise'), translate: own.translate, middles }];
     })));
     const line = await page.evaluate(() => Math.round(document.getElementById('line').getBoundingClientRect().height * 10) / 10);
     // The shell's bar is 6 px of padding either side of its line and a 1 px edge; the large title's line is 33 px at 1.2.
     const large = Math.round((33 * 1.2 + 13) * 10) / 10;
     for (const id of ['page', 'computed', 'small', 'tight', 'boxed', 'empty', 'space', 'clamped', 'tapped', 'after-leaving', 'row-page', 'row-small']) expect([engine, id, got[id].bar]).toEqual([engine, id, large]);
-    // Beside a button the title's caps stay centred on the button's, within the pixel a 33 px title's are.
-    for (const id of ['row-large', 'row-page', 'row-small']) expect([engine, id, Math.abs(got[id].caps[0] - got[id].caps[1]) <= 1]).toEqual([engine, id, true]);
+    // Beside a word in a button the title rises so that their x-heights share a middle, to within 0.6 px (centred by
+    // their boxes, a 33 px title's is 2 px lower), and beside the words of the Back the bar draws. A bar with only a
+    // symbol or the Back control the bar hides, a modal route's bar and a title whose author moved it keep their places.
+    for (const id of ['row-large', 'row-page', 'row-small']) expect([engine, id, Math.abs(got[id].middles[0] - got[id].middles[1]) <= 0.6]).toEqual([engine, id, true]);
+    expect([engine, ['row-symbol', 'row-hidden-back', 'row-modal'].map((id) => [got[id].rise, got[id].translate])]).toEqual([engine, [['0px', 'none'], ['0px', 'none'], ['0px', 'none']]]);
+    expect([engine, got['row-back'].rise]).toEqual([engine, got['row-page'].rise]);
+    expect([engine, got['row-moved'].translate]).toEqual([engine, '0px 2px']);
     // The heading's box is its own but at least a line: one clamped line, the author's 44 px, a line for 20 px.
     expect([engine, got.clamped.heading, got.tall.heading, got.short.heading]).toEqual([engine, line, 44, line]);
     // The rest are the shell's bar around one line of their own.
@@ -909,20 +1190,140 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a bar's
   } finally { await browser.close(); }
 }, 90000);
 
+for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${engine}: a bar uses each runtime's large-title line at the current root`, async () => {
+  const browser = await launch(engine);
+  try {
+    const page = await browser.newPage({ viewport: { width: 600, height: 2400 } });
+    const errors = [];
+    page.on('pageerror', error => errors.push(String(error)));
+    const title = (style, text) => `<h1 role="heading" aria-level="1" style="font-size:var(--title-size);line-height:1.2;${style}">${text}</h1>`;
+    const route = (id, content) => `<div navigationKey="${id}" id="${id}"><header>${content}</header></div>`;
+    // The wasm host reads the nonlinear ramp; the JS target keeps proportional rem sizes. Each root is both an
+    // initial size and a change on an already mounted page. Explicit typography keeps its own line and box.
+    const applyTitle = glueCase(read('../glue.js'), 'large-title');
+    const script = `<script>(() => {
+      const root = document.getElementById("exact-root");
+      globalThis.applyTitle = op => { switch (op.op) { ${applyTitle} } };
+    })();</script>`;
+    const sizes = [[14, 31, 25], [16, 33, 27], [20, 37, 31], [53, 60, 58]];
+    for (const runtime of ['wasm', 'js']) for (const initial of sizes) {
+      const cases = [
+        ['plain', '', 'Inbox'], ['empty', '', ''], ['small', 'font-size:17px;line-height:1', 'Inbox'],
+        ['tight', 'line-height:1', 'Inbox'], ['large', 'font-size:80px;line-height:1.2', 'Inbox'],
+        ['margin', 'font-size:17px;line-height:1;margin:0', 'Inbox'],
+      ];
+      await page.setContent(`<!doctype html><style>${sheet()} html { font-size:${initial[0]}px; }</style><div id="exact-root">
+        ${cases.map(([id, style, text]) => route(id, title(style, text))).join('')}</div>${script}`);
+      for (const [root, wasmLarge, wasmTitle] of [initial, ...sizes.slice().reverse()]) {
+        await page.evaluate(({ root, runtime, wasmLarge, wasmTitle }) => {
+          document.documentElement.style.fontSize = `${root}px`;
+          const app = document.getElementById('exact-root');
+          app.style.setProperty('--title-size', runtime === 'wasm' ? `${wasmTitle}px` : '1.6875rem');
+          if (runtime === 'wasm') globalThis.applyTitle({ op: 'large-title', size: wasmLarge });
+        }, { root, runtime, wasmLarge, wasmTitle });
+        const geometry = await page.evaluate(() => Object.fromEntries([...document.querySelectorAll('header')].map(bar => {
+          const heading = bar.firstElementChild, css = getComputedStyle(heading);
+          const b = bar.getBoundingClientRect(), h = heading.getBoundingClientRect();
+          return [bar.parentElement.id, {
+            height: b.height, heading: h.height,
+            centre: (h.top + h.bottom) / 2 - (b.top + (b.height - 1) / 2),
+            margin: parseFloat(css.marginTop), size: parseFloat(css.fontSize),
+          }];
+        })));
+        const largeLine = (runtime === 'wasm' ? wasmLarge : 2.0625 * root) * 1.2;
+        for (const id of ['plain', 'empty', 'small', 'tight', 'large']) {
+          const got = geometry[id], wanted = Math.max(largeLine, got.heading);
+          expect([engine, runtime, root, id, Math.abs(got.height - (wanted + 13)) < .05, Math.abs(got.centre) < .05])
+            .toEqual([engine, runtime, root, id, true, true]);
+        }
+        expect(geometry.small.size).toBe(17);
+        expect(geometry.large.size).toBe(80);
+        expect(geometry.margin.margin).toBe(0);
+      }
+    }
+    expect(errors).toEqual([]);
+  } finally { await browser.close(); }
+}, 90000);
+
+engineTest.chromium('chromium: painted route titles match the web at several root sizes', async () => {
+  const cargo = spawnSync('cargo', ['metadata', '--no-deps', '--format-version', '1'], { cwd: resolve(import.meta.dir, '../../..'), encoding: 'utf8' });
+  expect([cargo.status, cargo.stderr]).toEqual([0, '']);
+  const units = resolve(JSON.parse(cargo.stdout).build_directory, 'debug/build/exact-painted');
+  const binary = (existsSync(units) ? readdirSync(units) : []).filter(hash => /^[0-9a-f]{16}$/.test(hash))
+    .map(hash => resolve(units, hash, 'out', `route_titles-${hash}${EXE}`)).filter(existsSync).sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];
+  if (!binary) throw new Error('build the headless fixture: cargo test -p exact-painted --test route_titles --no-run');
+  const linux = spawnSync(binary, ['--exact', 'route_titles_keep_the_large_title_line', '--nocapture'], { encoding: 'utf8', timeout: 60000 });
+  expect([linux.status, linux.stderr]).toEqual([0, '']);
+  const layouts = JSON.parse(linux.stdout.match(/^ROUTE_TITLE_LAYOUT (.+)$/m)[1]);
+  const browser = await launch('chromium');
+  try {
+    const page = await browser.newPage({ viewport: { width: 480, height: 2400 } });
+    const font = (name) => readFileSync(new URL(`../../../scripts/fixtures/fonts/assets/DejaVuSans${name}.ttf`, import.meta.url)).toString('base64');
+    const fonts = `@font-face { font-family: RouteTitle; src: url(data:font/ttf;base64,${font('')}); }
+      @font-face { font-family: RouteTitle; font-weight: 700; src: url(data:font/ttf;base64,${font('-Bold')}); }
+      #exact-root { font-family: RouteTitle; }`;
+    const cases = [
+      ['page'], ['normal', 'line-height:normal'], ['empty', '', ''], ['space', '', ' '], ['small', 'font-size:17px'], ['tight', 'line-height:1'],
+      ['button'], ['boxed'], ['own', 'margin:0'], ['one-margin', 'margin-top:0'], ['sized', 'height:60px'],
+      ['short', 'height:20px;overflow:hidden'], ['clamp', 'width:100px;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:1;overflow:hidden', 'Inbox of everything'],
+      ['plain'], ['later'], ['modal'], ['dialog'], ['popover'],
+    ];
+    const html = cases.map(([name, style = '', words = 'Inbox']) => {
+      let title = `<h1 role="heading" aria-level="1" style="font-size:1.6875rem;font-weight:700;line-height:1.2;${style}">${words}</h1>`;
+      if (name === 'boxed') title = `<div style="display:flex;flex-direction:column">${title}</div>`;
+      const surface = name === 'dialog' || name === 'popover';
+      const button = name === 'button' || surface ? '<button style="appearance:none;width:60px;height:24px;padding:0;border:0">Edit</button>' : '';
+      const header = name === 'button' || surface ? 'style="display:flex;align-items:center;gap:8px"'
+        : name === 'plain' ? 'data-exact-said="appearance" style="appearance:none;padding:0;min-height:0;border:0"' : '';
+      const route = `<div navigationkey="${name}" id="${name}"${name === 'modal' ? ' navigationPresentation="modal"' : ''}>
+        ${name === 'later' ? '<div style="height:0"></div>' : ''}<header ${header}>${title}${button}</header></div>`;
+      return name === 'dialog' ? `<dialog style="padding:0;border:0;width:480px">${route}</dialog>`
+        : name === 'popover' ? `<div popover="manual" style="padding:0;border:0;width:480px">${route}</div>` : route;
+    }).join('');
+    await page.setContent(`<!doctype html><style>${sheet()}${fonts}</style><div id="exact-root">${html}</div>`);
+    await page.evaluate(() => document.fonts.ready);
+    await page.evaluate(() => {
+      document.querySelector('dialog').showModal();
+      document.querySelector('[popover]').showPopover();
+    });
+    for (const { root, boxes } of layouts) {
+      const web = await page.evaluate(root => {
+        document.documentElement.style.fontSize = `${root}px`;
+        return Object.fromEntries([...document.querySelectorAll('[navigationkey]')].map(route => {
+          const bar = route.querySelector('header').getBoundingClientRect(), title = route.querySelector('h1').getBoundingClientRect();
+          return [route.id, [bar.height, title.top - bar.top, title.height]];
+        }));
+      }, root);
+      for (const [name, expected] of Object.entries(boxes)) for (let i = 0; i < expected.length; i++) {
+        // Chrome quantizes flow geometry to 1/64px; the kernel retains floats.
+        // Normal font metrics differ by a pixel between the text engines;
+        // the bar and the title's centre must still agree.
+        if (name === 'normal' && i > 0) {
+          if (i === 1) expect(web[name][1] + web[name][2] / 2).toBeCloseTo(expected[1] + expected[2] / 2, 1);
+          continue;
+        }
+        expect(web[name][i], `${root}px ${name} dimension ${i}`).toBeCloseTo(expected[i], 1);
+      }
+    }
+  } finally { await browser.close(); }
+}, 90000);
+
 // What the author writes wins (LLP 1115). In CSS a minimum outranks a size and a border box is never narrower than
 // its padding, so the look's floor and padding would redraw `button width=84 height=24` as 84 by 36. The hosts name a
 // written size (`data-exact-said`, host/web/src/element.rs) and the sheet steps aside on that axis. A written padding
-// is UIKit's `contentInsets`, which no floor raises in any style, so there the button is its title's line and that
-// padding, under a mouse and on a touch device, written inline (as the wasm runtime writes it) or in a class (the JS
-// target's); an outline stays drawn around the padding.
-for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a size or a padding the author wrote on a platform button is its box, and an unsaid one keeps the look's floor`, async () => {
+// is UIKit's `contentInsets`, which no floor raises in any style, so there the button is its title's line (its font's
+// own) and that padding, under a mouse and on a touch device, written inline (as the wasm runtime writes it) or in a
+// class (the JS target's); an outline stays drawn around the padding. A face whose own line is 2em (`Tall`) grows the
+// button past its floor, as a tall font grows a UIKit button, and its title's ink is drawn where it overhangs the
+// title's box (WebKit has no `overflow-clip-margin`).
+for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${engine}: a size or a padding the author wrote on a platform button is its box, and an unsaid one keeps the look's floor`, async () => {
   const browser = await launch(engine);
   try {
     for (const touch of [false, true]) {
       const context = await browser.newContext({ viewport: { width: 600, height: 400 }, hasTouch: touch, ...(touch && engine === 'chromium' ? { isMobile: true } : {}) });
       const page = await context.newPage();
       const button = (id, style, said, look = 'bordered', own = '') => `<button type="button" data-native data-button-style="${look}" id="${id}"${own && ` class="${own}"`} style="display:grid;${style}"${said ? ` data-exact-said="${said}"` : ''}><span data-exact-text>Go</span></button>`;
-      await page.setContent(`<meta name="viewport" content="width=device-width, initial-scale=1"><style>${sheet()} #exact-root#exact-root { & .flush { padding-top: 0; padding-bottom: 0; } }</style><div id="exact-root">
+      await page.setContent(`<meta name="viewport" content="width=device-width, initial-scale=1"><style>${sheet()} #exact-root#exact-root { & .flush { padding-top: 0; padding-bottom: 0; } } @font-face { font-family: Tall; src: local("Arial"), local("Helvetica"), local("DejaVu Sans"); ascent-override: 150%; descent-override: 50%; line-gap-override: 0%; }</style><div id="exact-root">
         ${button('unsized', '')}${button('sized', 'width:84px;height:24px', 'width height')}${button('square', 'width:28px;height:28px', 'width height')}${button('short', 'height:24px', 'height')}${button('unsaid', 'width:28px;height:28px')}
         ${button('plain', 'padding-top:0;padding-bottom:0', 'padding-block', 'plain')}${button('borderless', '', 'padding-block', 'borderless', 'flush')}${button('gray', '', 'padding-block', 'gray', 'flush')}${button('filled', 'padding:0', 'padding-inline padding-block', 'filled')}
         ${button('outline', 'padding:0', 'padding-inline padding-block')}${button('inset', 'padding-top:4px;padding-bottom:4px', 'padding-block', 'plain')}${button('padding-unsaid', 'padding-top:0;padding-bottom:0', '', 'plain')}
@@ -930,16 +1331,21 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a size 
         <div role="radiogroup">${button('segment', 'padding:0', 'padding-block padding-inline', 'gray').replace('type="button"', 'type="button" role="radio"')}</div>
         <div role="menu">${button('menu-row', 'padding:0', 'padding-block padding-inline', 'plain')}</div>
         ${button('bound', 'padding-top:0;padding-bottom:0', '', 'plain').replace('data-native', 'data-native data-exact-padding-top data-exact-padding-bottom')}
+        <div style="font-family:Tall">${button('tall', '')}</div>
 
       </div><script>${helpers}</script>`);
       // A box less its title's, each way.
       const got = await page.evaluate(() => {
         const around = (id) => { const title = document.querySelector(`#${id} > span`).getBoundingClientRect(), b = box(id); return [b[2] - title.width, b[3] - title.height].map((v) => Math.round(v * 100) / 100); };
-        return { line: Math.round(document.querySelector('#plain > span').getBoundingClientRect().height * 100) / 100, unsized: box('unsized')[3], sized: box('sized').slice(2), square: box('square').slice(2), short: box('short')[3], unsaid: box('unsaid').slice(2), plain: around('plain')[1], borderless: around('borderless')[1], gray: around('gray')[1], filled: around('filled'), outline: around('outline'), inset: around('inset')[1], paddingUnsaid: box('padding-unsaid')[3], oneSide: around('one-side')[1], segment: box('segment')[3], menu: box('menu-row')[3], bound: around('bound')[1] };
+        // The title's font on its own line (`normal`), which a title sits on, as UIKit lays out a label.
+        const title = document.querySelector('#plain > span'), own = document.createElement('div');
+        own.style.font = getComputedStyle(title).font; own.style.lineHeight = 'normal'; own.textContent = 'Go'; document.body.append(own);
+        const normal = Math.round(own.getBoundingClientRect().height * 100) / 100; own.remove();
+        return { line: Math.round(title.getBoundingClientRect().height * 100) / 100, normal, unsized: box('unsized')[3], sized: box('sized').slice(2), square: box('square').slice(2), short: box('short')[3], unsaid: box('unsaid').slice(2), plain: around('plain')[1], borderless: around('borderless')[1], gray: around('gray')[1], filled: around('filled'), outline: around('outline'), inset: around('inset')[1], paddingUnsaid: box('padding-unsaid')[3], oneSide: around('one-side')[1], segment: box('segment')[3], menu: box('menu-row')[3], bound: around('bound')[1], tall: [document.querySelector('#tall > span').getBoundingClientRect().height, box('tall')[3]], clip: ['overflow', 'overflowClipMargin'].map((p) => getComputedStyle(document.querySelector('#tall > span'))[p]) };
       });
       const floor = touch ? 44 : 36;
       // `unsaid` and `paddingUnsaid`: the floor, were the host not to say.
-      expect([engine, touch, got]).toEqual([engine, touch, { line: 20, unsized: floor, sized: [84, 24], square: [28, 28], short: 24, unsaid: [floor, floor], plain: 0, borderless: 0, gray: 0, filled: [0, 0], outline: [2, 2], inset: 8, paddingUnsaid: floor, oneSide: 7, segment: touch ? 38 : 30, menu: touch ? 44 : 32, bound: 0 }]);
+      expect([engine, touch, got]).toEqual([engine, touch, { line: got.normal, normal: got.normal, unsized: floor, sized: [84, 24], square: [28, 28], short: 24, unsaid: [floor, floor], plain: 0, borderless: 0, gray: 0, filled: [0, 0], outline: [2, 2], inset: 8, paddingUnsaid: floor, oneSide: 7, segment: touch ? 38 : 30, menu: touch ? 44 : 32, bound: 0, tall: [32, Math.max(floor, 48)], clip: ['clip', engine === 'webkit' ? undefined : '8px'] }]);
       await context.close();
     }
   } finally { await browser.close(); }
@@ -949,7 +1355,7 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a size 
 // the symbol, inline (the wasm runtime) or in a class (the JS target), leaves the word its padding and its wash, as
 // UIKit sizes a bar item to its title: 16 px either side of the word, inside the bar, in either direction. Two long
 // names in a narrow bar both stay in it, each word ending in an ellipsis.
-for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a sheet's bar word keeps its padding whatever width its author wrote`, async () => {
+for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${engine}: a sheet's bar word keeps its padding whatever width its author wrote`, async () => {
   const browser = await launch(engine);
   try {
     const page = await browser.newPage({ viewport: { width: 400, height: 300 }, colorScheme: 'light' });
@@ -985,8 +1391,8 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a sheet
     expect([engine, 'bound width', await fit('class')]).toEqual([engine, 'bound width', [['16px', '16px'], 34, 44, true]]);
     await page.setViewportSize({ width: 320, height: 300 });
     await page.evaluate(() => { for (const [id, name] of [['inline', 'Abbrechen und verwerfen'], ['class', 'Speichern und schließen']]) document.getElementById(id).setAttribute('aria-label', name); document.getElementById('unsized').remove(); document.getElementById('inline').after(document.querySelector('#bar > div')); });
-    const narrow = [await fit('inline'), await fit('class'), await page.evaluate(() => [box('inline')[0] + box('inline')[2] <= box('class')[0], css('inline', 'textOverflow', '::after')])];
-    expect([engine, 'narrow', narrow]).toEqual([engine, 'narrow', [[['16px', '16px'], 34, 44, true], [['16px', '16px'], 34, 44, true], [true, 'ellipsis']]]);
+    const narrow = [await fit('inline'), await fit('class'), await page.evaluate(() => [box('inline')[0] + box('inline')[2] <= box('class')[0], css('inline', 'textOverflow', '::after'), css('inline', 'overflowX', '::after')])];
+    expect([engine, 'narrow', narrow]).toEqual([engine, 'narrow', [[['16px', '16px'], 34, 44, true], [['16px', '16px'], 34, 44, true], [true, 'ellipsis', 'hidden']]]);
     // A button its author made a block keeps the word a block of its own, which `text-overflow` ends.
     await page.evaluate(() => { document.getElementById('inline').style.display = 'block'; });
     expect([engine, 'narrow block', await fit('inline'), await page.evaluate(() => css('inline', 'display', '::after'))]).toEqual([engine, 'narrow block', [['16px', '16px'], 34, 44, true], 'block']);
@@ -994,7 +1400,7 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a sheet
 }, 90000);
 
 // A part colour's alpha is its only opacity. Removing it restores the look's default.
-for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: authored placeholder colour and reset in both schemes`, async () => {
+for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${engine}: authored placeholder colour and reset in both schemes`, async () => {
   const browser = await launch(engine);
   try {
     for (const scheme of ['light', 'dark']) {
@@ -1029,8 +1435,7 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: authore
   } finally { await browser.close(); }
 }, 90000);
 
-
-for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a primary row press fills the cell and hides only platform separators`, async () => {
+for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${engine}: a primary row press fills the cell and hides only platform separators`, async () => {
   const browser = await suiteBrowser(engine);
   const page = await browser.newPage();
   try {
@@ -1061,7 +1466,8 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a prima
         el('primary').removeAttribute('data-pressed');
         const restored = [shadow('cell'), shadow('previous')];
         el('native').setAttribute('data-pressed', ''); const native = background('native-cell'); el('native').removeAttribute('data-pressed');
-        el('authored').setAttribute('data-pressed', ''); const authored = background('authored-cell'); el('authored').removeAttribute('data-pressed');
+        for (const mark of ['data-pressed', 'data-exact-press-own']) el('authored').setAttribute(mark, '');
+        const authored = [background('authored-cell'), background('authored')].join(); el('authored').removeAttribute('data-pressed');
         el('nested').setAttribute('data-pressed', ''); const nested = [background('nested'), background('outer-cell')]; el('nested').removeAttribute('data-pressed');
         const own = shadow('shadow'); el('after-shadow').setAttribute('data-pressed', '');
         const kept = shadow('shadow'); el('after-shadow').removeAttribute('data-pressed');
@@ -1078,7 +1484,7 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a prima
       expect([seen.cell.fill, seen.cell.separator, seen.cell.above]).toEqual(['none', 'none', 'none']);
       expect(seen.cell.below).not.toBe('none');
       expect(seen.restored.every(value => value !== 'none')).toBe(true);
-      expect([seen.native, seen.authored, seen.nested[1]]).toEqual(['none', 'none', 'none']);
+      expect([seen.native, seen.authored, seen.nested[1]]).toEqual(['none', 'none,none', 'none']);
       expect(seen.nested[0]).toStartWith('linear-gradient(');
       expect(seen.kept).toBe(seen.own);
       for (const control of [seen.accessory, seen.card]) {

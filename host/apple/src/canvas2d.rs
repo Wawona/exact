@@ -6,23 +6,24 @@
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// The display's scale and physical memory, as the presenter last said:
-/// process-wide, since every session shares the screen.
-static SCALE: AtomicU64 = AtomicU64::new(0x4000_0000_0000_0000); // 2.0
+/// The device's physical memory, as a presenter last said: process-wide.
+/// The display's scale is each session's (`Host::canvas_scale`): two
+/// windows can be on different displays or at different page zoom.
 static MEMORY: AtomicU64 = AtomicU64::new(8 << 30);
 
-/// What the presenter knows of the display (`exact_canvas_display`).
-pub fn set_display(scale: f64, memory: f64) {
-    if scale.is_finite() && scale > 0.0 {
-        SCALE.store(scale.to_bits(), Ordering::Relaxed);
-    }
+/// The scale a session's canvases back at before its presenter tells one.
+pub(crate) const DEFAULT_SCALE: f64 = 2.0;
+
+/// What the presenter knows of the device (`exact_canvas_display`).
+pub fn set_memory(memory: f64) {
     if memory.is_finite() && memory > 0.0 {
         MEMORY.store(memory as u64, Ordering::Relaxed);
     }
 }
 
-fn scale() -> f64 {
-    f64::from_bits(SCALE.load(Ordering::Relaxed))
+/// `scale` when a canvas can back at it.
+pub(crate) fn usable_scale(scale: f64) -> Option<f64> {
+    (scale.is_finite() && scale > 0.0).then_some(scale)
 }
 
 impl<D: DataSource> Host<D> {
@@ -35,15 +36,20 @@ impl<D: DataSource> Host<D> {
             cfg!(any(
                 target_os = "ios",
                 target_os = "tvos",
+                target_os = "visionos",
                 target_os = "watchos"
             )),
         ));
     }
 
     /// This turn's canvas work, after layout: geometry, then due draws and
-    /// their lists, unless draws are deferred (LLP 1072 §8.5): then the batch
-    /// says whether a draw is owed, and `exact_canvas_draw` runs it.
+    /// their lists, unless draws are deferred (LLP 1072 §8.5): then only the
+    /// canvases mounted in this turn are drawn, and the batch says whether
+    /// another draw is owed, which `exact_canvas_draw` runs.
     pub(crate) fn canvas_turn(&mut self, batch: &mut Batch) {
+        if self.holds_told.quit_drain {
+            return;
+        }
         if !self.canvas_deferred {
             self.canvas_draw_turn(batch);
             return;
@@ -51,7 +57,27 @@ impl<D: DataSource> Host<D> {
         if self.runner.plan().surfaces.is_empty() {
             return;
         }
-        self.runner.layout_canvases(scale());
+        self.runner.layout_canvases(self.canvas_scale);
+        // A canvas mounted in this turn is drawn in it: its first frame shows it drawn
+        self.canvas_draws_onto(batch, true);
+        self.canvas_owed_onto(batch);
+    }
+
+    /// A display frame reached the canvases that asked for one (LLP 1056 D5).
+    pub(crate) fn canvas_frame(&mut self) {
+        if self.holds_told.quit_drain {
+            return;
+        }
+        self.runner.canvas_frame();
+    }
+
+    /// Onto every batch: whether a canvas wants the next display frame, and
+    /// whether a deferred draw is owed.
+    pub(crate) fn canvas_onto(&self, batch: &mut Batch) {
+        if self.holds_told.quit_drain {
+            return;
+        }
+        batch.canvas_frames(self.runner.canvas_wants_frame());
         self.canvas_owed_onto(batch);
     }
 
@@ -71,7 +97,9 @@ impl<D: DataSource> Host<D> {
     /// wait for it: the owner runs it after the turn that owed it.
     pub fn canvas_draw(&mut self) -> String {
         let mut batch = Batch::new();
-        self.canvas_draw_turn(&mut batch);
+        if !self.holds_told.quit_drain {
+            self.canvas_draw_turn(&mut batch);
+        }
         self.finish(batch, None)
     }
 
@@ -86,9 +114,19 @@ impl<D: DataSource> Host<D> {
         if self.runner.plan().surfaces.is_empty() {
             return;
         }
-        self.runner.layout_canvases(scale());
+        self.runner.layout_canvases(self.canvas_scale);
+        self.canvas_draws_onto(batch, false);
+    }
+
+    /// The due draws, or with `mounted_only` the first draws of canvases mounted since the last draw, their lists
+    /// and the image handles they name, onto the batch.
+    fn canvas_draws_onto(&mut self, batch: &mut Batch, mounted_only: bool) {
         let held = &self.canvas_held;
-        self.runner.draw_canvases(&|v| !held.contains(&v));
+        if mounted_only {
+            self.runner.draw_mounted_canvases(&|v| !held.contains(&v));
+        } else {
+            self.runner.draw_canvases(&|v| !held.contains(&v));
+        }
         let lists = self.runner.take_canvas_lists();
         for c in &lists {
             batch.canvas2d(c);
@@ -99,7 +137,22 @@ impl<D: DataSource> Host<D> {
             self.canvas_kept.swap(0, 1);
             self.canvas_kept[1] = lists;
         }
-        batch.canvas_images(self.runner.take_canvas_image_requests());
+        // A handle no mounted canvas's latest draw asks for is let go, here
+        // and by the presenter: a canvas that asks again decodes it afresh.
+        let runner = &mut self.runner;
+        let mut dropped = Vec::new();
+        self.canvas_images.retain(|src| {
+            let named = runner.canvas_image_named(src);
+            if !named {
+                runner.canvas_image_released(src);
+                dropped.push(src.clone());
+            }
+            named
+        });
+        batch.canvas_images_dropped(dropped);
+        let asked = self.runner.take_canvas_image_requests();
+        self.canvas_images.extend(asked.iter().cloned());
+        batch.canvas_images(asked);
     }
 
     /// The presenter's replay of `view` is (`held`) or is no longer behind
@@ -139,9 +192,18 @@ impl<D: DataSource> Host<D> {
         self.finish(batch, None)
     }
 
-    /// The display changed: canvases redraw at the new scale (a new
-    /// generation, LLP 1056 D4).
-    pub fn canvas_display(&mut self) -> String {
+    /// The presenter let the decoded `src` go: a canvas that draws it again
+    /// asks for it again (LLP 1056 D9).
+    pub fn canvas_image_released(&mut self, src: &str) {
+        self.runner.canvas_image_released(src);
+    }
+
+    /// The display changed: canvases redraw at this session's new scale (a
+    /// new generation, LLP 1056 D4).
+    pub fn canvas_display(&mut self, scale: f64) -> String {
+        if let Some(scale) = usable_scale(scale) {
+            self.canvas_scale = scale;
+        }
         self.canvas_limits();
         let mut batch = Batch::new();
         self.canvas_turn(&mut batch);

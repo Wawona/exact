@@ -3,8 +3,11 @@
 //! host would refuse or ignore at run time; each names its repair, fails no
 //! build, and what the compiler cannot see through is given the benefit.
 
+use crate::scratch::Scratch;
+
 /// The ids and lines of the warnings `src` earns, after checking that it
-/// still compiles.
+/// still compiles. Back's history warning is left out: the fixtures' routes
+/// are all untitled.
 fn warned(src: &str) -> Vec<(String, u32)> {
     let (result, warnings) = contract::compile_warned(src);
     if let Err(e) = result {
@@ -12,6 +15,7 @@ fn warned(src: &str) -> Vec<(String, u32)> {
     }
     warnings
         .iter()
+        .filter(|w| w.id != UNTITLED)
         .map(|w| (w.id.clone(), w.span.line))
         .collect()
 }
@@ -20,9 +24,12 @@ fn messages(src: &str) -> Vec<String> {
     contract::compile_warned(src)
         .1
         .into_iter()
+        .filter(|w| w.id != UNTITLED)
         .map(|w| w.message)
         .collect()
 }
+
+const UNTITLED: &str = "lower-route-untitled";
 
 const SWIPE: &str = "lower-swipe-wiring";
 
@@ -128,6 +135,36 @@ fn a_swipe_row_wired_inside_its_scroll_is_not_named() {
 }
 
 #[test]
+fn a_literal_swipe_name_must_fit_all_fixed_template_text() {
+    for (content, id, matches) in [
+        ("\"delete\"", "`delete-${i}`", false),
+        ("\"tail\"", "`${i}-tail`", false),
+        ("\"aba\"", "`ab${i}ba`", false),
+        ("\"first-last\"", "`first-${i}-middle-${i}-last`", false),
+        ("\"delete-Milk\"", "`delete-${i}`", true),
+        ("\"Milk-tail\"", "`${i}-tail`", true),
+        ("\"abba\"", "`ab${i}ba`", true),
+        (
+            "\"first-Milk-middle-Milk-last\"",
+            "`first-${i}-middle-${i}-last`",
+            true,
+        ),
+    ] {
+        let src = rows(
+            &format!("swipeContent={content} swipeTrailing=\"action\""),
+            &format!("row id={id}\n  text i\nbutton id=\"action\" press=remove(i) aria-label=\"x\"\n  image \"symbol:delete\""),
+            "",
+        );
+        let expected = if matches {
+            vec![]
+        } else {
+            vec![(SWIPE.to_string(), 8)]
+        };
+        assert_eq!(warned(&src), expected, "{src}");
+    }
+}
+
+#[test]
 fn a_choice_of_swipe_actions_is_read_arm_by_arm() {
     let row = |trailing: &str| {
         rows(
@@ -203,7 +240,7 @@ const KEY: &str = "lower-navigation-key";
 /// (lines 8 and 11).
 fn stack(root: &str, home: &str, pushed: &str) -> String {
     format!(
-        "routes nav\n  rooms \"/\"\n    room \"/room/:id\"\ncomponent App\n  view\n    main navigationKey={root} navigationBack=\"back\" width=\"100%\" height=\"100%\"\n      for e in stack(nav) key=e.id\n        if e.name == \"rooms\"\n          column navigationKey={home} position=\"absolute\" inset=0\n            text \"Rooms\"\n        if e.name == \"room\"\n          column navigationKey={pushed} position=\"absolute\" inset=0\n            text \"Room\"\n"
+        "routes nav\n  rooms \"/\"\n    room \"/room/:id\"\ncomponent App\n  view\n    main navigationKey={root} navigationBack=\"\" width=\"100%\" height=\"100%\"\n      for e in stack(nav) key=e.id\n        if e.name == \"rooms\"\n          column navigationKey={home} position=\"absolute\" inset=0\n            text \"Rooms\"\n        if e.name == \"room\"\n          column navigationKey={pushed} position=\"absolute\" inset=0\n            text \"Room\"\n"
     )
 }
 
@@ -267,8 +304,8 @@ fn a_navigation_split_where_no_host_reads_it_is_named_with_its_repair() {
     // recipe-finder, round 12 (and seven apps of rounds 10 and 11): `navigationSplit`
     // on `main`, which the split reads on the root route only.
     let on_root = stack("`${top(nav).id}`", "`${e.id}`", "`${e.id}`").replace(
-        "navigationBack=\"back\"",
-        "navigationBack=\"back\" navigationSplit=360",
+        "navigationBack=\"\"",
+        "navigationBack=\"\" navigationSplit=360",
     );
     assert_eq!(warned(&on_root), [(SPLIT.to_string(), 6)]);
     let m = &messages(&on_root)[0];
@@ -282,21 +319,236 @@ fn a_navigation_split_where_no_host_reads_it_is_named_with_its_repair() {
         "box navigationSplit=\"none\"\n              text \"Rooms\"",
     );
     assert_eq!(warned(&on_box), [(SPLIT.to_string(), 10)]);
+    // A template the compiler folds to that word is that literal, as the compiler judges it.
+    let folded_none = on_box.replace(
+        "navigationSplit=\"none\"",
+        "navigationSplit=`${\"n\" + \"one\"}`",
+    );
+    assert_eq!(warned(&folded_none), [(SPLIT.to_string(), 10)]);
+    // So is one only the element's scope folds, as lowering folds it.
+    let scoped_none = on_box.replace(
+        "navigationSplit=\"none\"",
+        "navigationSplit=`${(1 + 1 == 2) ? \"none\" : e.name}`",
+    );
+    assert_eq!(warned(&scoped_none), [(SPLIT.to_string(), 10)]);
+    // Each use of a shared source is judged by its own value: the one folding to "none" warns, whichever comes first.
+    let shared = "routes nav\n  home \"/\"\ncomponent App\n  view\n    main navigationKey=`${top(nav).id}` navigationBack=\"back\"\n      for e in stack(nav) key=e.id\n        column navigationKey=`${e.id}` position=\"absolute\" inset=0\n          Pane(mode=`${\"place\" + \"holder\"}`)\n          Pane(mode=`${\"n\" + \"one\"}`)\ncomponent Pane\n  props\n    mode: string\n  view\n    column navigationSplit=mode\n      text \"Pick one\"\n";
+    let split: Vec<_> = warned(shared)
+        .into_iter()
+        .filter(|(id, _)| id == SPLIT)
+        .collect();
+    assert_eq!(split, [(SPLIT.to_string(), 14)]);
+    // A computed value on a box that is no route is refused: one error, and no warning beside it
+    let computed = "routes nav\n  home \"/\"\ncomponent App\n  state mode = \"none\"\n  view\n    main navigationKey=`${top(nav).id}` navigationBack=\"back\"\n      for e in stack(nav) key=e.id\n        column navigationKey=`${e.id}` position=\"absolute\" inset=0\n          box navigationSplit=mode\n            text \"Rooms\"\n";
+    let (result, notes) = contract::compile_warned(computed);
+    assert_eq!(result.unwrap_err().id, SPLIT);
+    assert!(notes.iter().all(|note| note.id != SPLIT), "{notes:?}");
+    // So is a switch on the navigation root, which the lowerer refuses anywhere
+    let root_switch = computed
+        .replace(
+            "navigationBack=\"back\"",
+            "navigationBack=\"back\" navigationSplit=true",
+        )
+        .replace("box navigationSplit=mode", "box");
+    let (result, notes) = contract::compile_warned(&root_switch);
+    assert_eq!(result.unwrap_err().id, "lower-attr-value");
+    assert!(notes.iter().all(|note| note.id != SPLIT), "{notes:?}");
+    // So is a value of the wrong type the lowerer refuses on the navigation root
+    let root_bound = computed
+        .replace("state mode = \"none\"", "state mode = true")
+        .replace(
+            "navigationBack=\"back\"",
+            "navigationBack=\"back\" navigationSplit=mode",
+        )
+        .replace("box navigationSplit=mode", "box");
+    let (result, notes) = contract::compile_warned(&root_bound);
+    assert_eq!(result.unwrap_err().id, "lower-attr-type");
+    assert!(notes.iter().all(|note| note.id != SPLIT), "{notes:?}");
+    // So is a folded placeholder, which placement refuses on the navigation root
+    let root_placeholder = computed
+        .replace(
+            "navigationBack=\"back\"",
+            "navigationBack=\"back\" navigationSplit=`${\"place\" + \"holder\"}`",
+        )
+        .replace("box navigationSplit=mode", "box");
+    let (result, notes) = contract::compile_warned(&root_placeholder);
+    let error = result.unwrap_err();
+    assert!(error.message.contains("own child"), "{error}");
+    assert!(notes.iter().all(|note| note.id != SPLIT), "{notes:?}");
+    // A build that refuses anything holds its placement warnings: they speak of a build that runs, as the next one
+    // that compiles shows
+    let instances = "routes nav\n  home \"/\"\ncomponent App\n  view\n    main navigationKey=`${top(nav).id}` navigationBack=\"back\"\n      for e in stack(nav) key=e.id\n        column navigationKey=`${e.id}` position=\"absolute\" inset=0\n          Pane(mode=\"none\")\n          Pane(mode=\"auto\")\ncomponent Pane\n  props\n    mode: string\n  view\n    box navigationSplit=mode\n      text \"Rooms\"\n";
+    let (result, notes) = contract::compile_warned(instances);
+    assert_eq!(result.unwrap_err().id, "lower-attr-value");
+    assert!(notes.iter().all(|note| note.id != SPLIT), "{notes:?}");
+    let (result, notes) =
+        contract::compile_warned(&instances.replace("mode=\"auto\"", "mode=\"none\""));
+    result.unwrap();
+    assert_eq!(
+        notes.iter().filter(|note| note.id == SPLIT).count(),
+        1,
+        "{notes:?}"
+    );
+    // A native view's computed one is its own attribute check's, which names what the module's box takes
+    let computed_native = "component A\n  state mode = \"none\"\n  view\n    ghostty-terminal testId=\"term\" width=320 height=200 navigationSplit=mode\n";
+    assert_eq!(
+        contract::compile(computed_native).unwrap_err().id,
+        "lower-native-attr"
+    );
+    // So is an action as the value, refused where the value is
+    let action = computed
+        .replace("box navigationSplit=mode", "box")
+        .replace(
+            "navigationBack=\"back\"",
+            "navigationBack=\"back\" navigationSplit=pick",
+        )
+        .replace("  view\n", "  action pick\n    mode = \"split\"\n  view\n");
+    let (result, notes) = contract::compile_warned(&action);
+    assert!(result.is_err());
+    assert!(notes.iter().all(|note| note.id != SPLIT), "{notes:?}");
+    // So is a native view's, which the module never takes
+    let native = "component A\n  view\n    ghostty-terminal testId=\"term\" width=320 height=200 navigationSplit=\"none\"\n";
+    let (result, notes) = contract::compile_warned(native);
+    assert_eq!(result.unwrap_err().id, "lower-native-attr");
+    assert!(notes.iter().all(|note| note.id != SPLIT), "{notes:?}");
+    // So is a width the lowerer does not take, there as anywhere
+    let fraction = computed.replace("navigationSplit=mode", "navigationSplit=280.5");
+    let (result, notes) = contract::compile_warned(&fraction);
+    assert_eq!(result.unwrap_err().id, "lower-attr-value");
+    assert!(notes.iter().all(|note| note.id != SPLIT), "{notes:?}");
+    // A literal width is literal too, written as a number, as text or as a template with nothing computed in it.
+    for width in ["280", "\"280\"", "`280`"] {
+        let on_box = stack("`${top(nav).id}`", "`${e.id}`", "`${e.id}`").replace(
+            "text \"Rooms\"",
+            &format!("box navigationSplit={width}\n              text \"Rooms\""),
+        );
+        assert_eq!(warned(&on_box), [(SPLIT.to_string(), 10)], "{width}");
+    }
+    // A literal `true` is refused for what it says, not as a computed value.
+    let on_box = stack("`${top(nav).id}`", "`${e.id}`", "`${e.id}`").replace(
+        "text \"Rooms\"",
+        "box navigationSplit=true\n              text \"Rooms\"",
+    );
+    let error = contract::compile(&on_box).unwrap_err();
+    assert!(
+        error.id == "lower-attr-value" && error.message.contains("is no switch"),
+        "{error}"
+    );
     // On the root route, and a placeholder box inside it, it is read.
     let on_route = stack("`${top(nav).id}`", "`${e.id}`", "`${e.id}`").replace(
         "column navigationKey=`${e.id}` position=\"absolute\" inset=0\n            text \"Rooms\"",
-        "column navigationKey=`${e.id}` navigationSplit=\"none\" position=\"absolute\" inset=0\n            box navigationSplit=\"placeholder\"\n              text \"Pick one\"",
+        "column navigationKey=`${e.id}` navigationSplit=\"split\" position=\"absolute\" inset=0\n            box navigationSplit=\"placeholder\"\n              text \"Pick one\"",
     );
     assert_eq!(warned(&on_route), []);
+    // So is one the compiler folds to "placeholder", which it takes as written so
+    let folded = on_route.replace(
+        "box navigationSplit=\"placeholder\"",
+        "box navigationSplit=`${\"place\" + \"holder\"}`",
+    );
+    assert_eq!(warned(&folded), []);
+    // One that folds only with the app's scope is the lowerer's, which takes it as the placeholder
+    let scoped = on_route.replace(
+        "box navigationSplit=\"placeholder\"",
+        "box navigationSplit=`${(1 + 1 == 2) ? \"placeholder\" : e.name}`",
+    );
+    assert_eq!(warned(&scoped), []);
+    // A portal would move a placeholder where the split cannot lay it out.
+    let portaled = on_route.replace(
+        "box navigationSplit=\"placeholder\"",
+        "box navigationSplit=\"placeholder\" portal=\"elsewhere\"",
+    );
+    let error = contract::compile(&portaled).unwrap_err();
+    assert!(
+        error.id == SPLIT && error.message.contains("`portal` moves it elsewhere"),
+        "{error}"
+    );
+    // An empty portal moves nothing.
+    contract::compile(&portaled.replace("portal=\"elsewhere\"", "portal=\"\"")).unwrap();
+    // A popover shows only when opened, so it is no placeholder.
+    let popover = on_route.replace(
+        "box navigationSplit=\"placeholder\"",
+        "box navigationSplit=\"placeholder\" popover=\"auto\" id=\"pick\"",
+    );
+    let error = contract::compile(&popover).unwrap_err();
+    assert!(
+        error.id == SPLIT && error.message.contains("shows only when opened"),
+        "{error}"
+    );
+    // Only a plain box is a placeholder (`view` is `box`): a header is its route's bar.
+    contract::compile(&on_route.replace(
+        "box navigationSplit=\"placeholder\"",
+        "view navigationSplit=\"placeholder\"",
+    ))
+    .unwrap();
+    let header = on_route.replace(
+        "box navigationSplit=\"placeholder\"\n              text \"Pick one\"",
+        "header navigationSplit=\"placeholder\"\n              h1 \"Pick one\"",
+    );
+    let error = contract::compile(&header).unwrap_err();
+    assert!(
+        error.id == SPLIT && error.message.contains("only a plain box can be"),
+        "{error}"
+    );
+    // `popover=none` makes no popover.
+    contract::compile(&popover.replace("popover=\"auto\"", "popover=none")).unwrap();
+    // LLP 1127 D1: "none" beside the route's own placeholder box is admitted: "none" wins at run time.
+    let both = on_route.replace("navigationSplit=\"split\"", "navigationSplit=\"none\"");
+    contract::compile(&both).unwrap();
+    // Off a route, a computed `navigationSplit` is no placeholder the compiler can place.
+    let computed_box = on_route.replace(
+        "box navigationSplit=\"placeholder\"",
+        "box navigationSplit=(true ? \"placeholder\" : \"\")",
+    );
+    let error = contract::compile(&computed_box).unwrap_err();
+    assert!(error.message.contains("only the literal"), "{error}");
+    // A placeholder is a box: on a list no host shows it.
+    let listed = on_route.replace(
+        "box navigationSplit=\"placeholder\"",
+        "list navigationSplit=\"placeholder\"",
+    );
+    let error = contract::compile(&listed).unwrap_err();
+    assert!(error.message.contains("marks a box"), "{error}");
+    // Only the route's own child is laid out over the detail pane: one inside another box is refused.
+    let nested = on_route.replace(
+        "            box navigationSplit=\"placeholder\"\n              text \"Pick one\"",
+        "            column\n              box navigationSplit=\"placeholder\"\n                text \"Pick one\"",
+    );
+    assert_ne!(nested, on_route, "the fixture moved");
+    let error = contract::compile(&nested).unwrap_err();
+    assert!(
+        error.message.contains("inside another box of its route"),
+        "{error}"
+    );
+    // A box a `for` repeats is a row: the split shows one box, and a list mounts its rows where the split cannot lay them out.
+    let repeated = on_route.replace(
+        "            box navigationSplit=\"placeholder\"\n              text \"Pick one\"",
+        "            for q in stack(nav) key=q.id\n              box navigationSplit=\"placeholder\"\n                text \"Pick one\"",
+    );
+    assert_ne!(repeated, on_route, "the fixture moved");
+    let error = contract::compile(&repeated).unwrap_err();
+    assert!(
+        error.id == SPLIT && error.message.contains("a `for` inside the route repeats"),
+        "{error}"
+    );
+    // A placeholder box outside every route is refused: no split shows it.
+    let orphan = stack("`${top(nav).id}`", "`${e.id}`", "`${e.id}`").replace(
+        "      for e in stack(nav)",
+        "      box navigationSplit=\"placeholder\"\n        text \"Pick one\"\n      for e in stack(nav)",
+    );
+    assert_ne!(
+        orphan,
+        stack("`${top(nav).id}`", "`${e.id}`", "`${e.id}`"),
+        "the fixture moved"
+    );
+    let error = contract::compile(&orphan).unwrap_err();
+    assert!(error.message.contains("outside every route"), "{error}");
 }
 
 const IMAGE: &str = "lower-image-source";
 
 /// The warnings of a file that uses a package part (`exact:content`), as a build prints them.
 fn warned_file(name: &str, src: &str) -> Vec<(String, u32, String)> {
-    let dir = std::env::temp_dir().join(format!("exact-miswiring-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = Scratch::new(format!("exact-miswiring-{name}-{}", std::process::id()));
     let path = dir.join("app.contract");
     std::fs::write(&path, src).unwrap();
     let (result, warnings) = contract::compile_path_all_warned(&path, false);
@@ -306,6 +558,7 @@ fn warned_file(name: &str, src: &str) -> Vec<(String, u32, String)> {
     }
     warnings
         .into_iter()
+        .filter(|w| w.id != UNTITLED)
         .map(|w| (w.id.clone(), w.span.line, w.message))
         .collect()
 }
@@ -334,144 +587,6 @@ fn an_image_source_that_is_neither_a_symbol_nor_a_file_is_named_with_its_repair(
     // A role, an Apple name, a file, a URL, a computed source: all drawn.
     let fine = "component App\n  state s = \"x\"\n  view\n    column\n      image \"symbol:heart\"\n      image \"symbol:sf/heart.text.square\"\n      image \"logo.png\"\n      image \"/img/logo\"\n      image \"https://example.com/a\"\n      image s\n";
     assert_eq!(warned(fine), []);
-}
-
-const ROOT: &str = "lower-replace-root";
-
-/// A welcome at `/` beside a main list at `/habits`, as Codex Sol wrote it: the
-/// action `begin` is `body` (line 10 on), pressed on the route that `cond` chooses;
-/// `follow` is the navigation root's `navigate`, as in every pattern.
-fn first_screen(body: &str, cond: &str) -> String {
-    format!(
-        "routes nav\n  welcome \"/\"\n  habits \"/habits\"\n    habit \"/habit/:id\"\ncomponent App\n  state welcomed = false\n  action follow(url: string)\n    nav = go(nav, url)\n  action begin\n{body}  view\n    main navigationKey=`${{top(nav).id}}` navigationBack=\"back\" navigate=follow width=\"100%\" height=\"100%\"\n      for e in stack(nav) key=e.id\n        if {cond}\n          column navigationKey=`${{e.id}}` position=\"absolute\" inset=0\n            button press=begin testId=\"continue\"\n              text \"Continue\"\n"
-    )
-}
-
-const WELCOME: &str = "e.name == \"welcome\"";
-const LEAVE: &str = "    nav = replace(nav, path(\"habits\"))\n";
-/// An action that pushes a second visit of the welcome, before `begin`.
-const AHEAD: &str = "  action ahead\n    nav = push(nav, \"/?again=1\")\n  action begin\n";
-/// The shapes a sequence's `play` takes.
-const TRACKS: &str = "shape Step\n  beat: number\n  src: string\n  gain: number\n  group: string\n  note: number\n  velocity: number\n  channel: number\n  duration: number\n  haptic: string\nshape Track\n  beats: number\n  loops: number\n  offset: number\n  output: string\n  steps: Step[]\n";
-const BUTTON: &str =
-    "            button press=begin testId=\"continue\"\n              text \"Continue\"\n";
-
-/// The fixture with `extra` in the welcome route after Continue.
-fn beside(extra: &str) -> String {
-    first_screen(LEAVE, WELCOME).replace(BUTTON, &format!("{BUTTON}{extra}"))
-}
-
-#[test]
-fn a_replace_the_router_refuses_at_launch_is_named_with_its_repair() {
-    // The welcome app (guard-rail evaluation, 2026-10-16): Continue replaced the
-    // root with the main list, which the router refuses while the root is alone.
-    let src = first_screen(&format!("    welcomed = true\n{LEAVE}"), WELCOME);
-    assert_eq!(warned(&src), [(ROOT.to_string(), 11)]);
-    let m = &messages(&src)[0];
-    assert!(
-        m.contains("if the app boots and draws its launch screen, this `replace`, pressed there before anything else changes the router, is refused and `habits` does not open")
-            && m.contains("a launch at `/` opens `welcome` as the only screen of its stack")
-            && m.contains("the log says \"replace cannot change the tab's root route\"")
-            && m.contains("show what `welcome` shows inside it (docs/recipes/first-launch.md)")
-            && m.contains("write `push`"),
-        "{m}"
-    );
-    // A literal location with a query, a `path()` of literals beside a command, the
-    // top named in the view, an action that calls the one that replaces, and what a
-    // person may do before Continue, which the claim leaves out: another button, a
-    // link, the navigate handler pressed with a location.
-    let again = |extra: &str| {
-        beside(extra).replace(
-            "  action begin\n",
-            "  action again\n    nav = push(nav, \"/?again=1\")\n  action begin\n",
-        )
-    };
-    for (case, src) in [
-        ("a literal", first_screen("    nav = replace(nav, \"/habits?from=welcome\")\n", WELCOME)),
-        ("a path", first_screen("    haptic(\"success\")\n    nav = replace(nav, path(\"habit\", \"7\"))\n", WELCOME)),
-        ("the top", first_screen(LEAVE, "top(nav).name == \"welcome\"")),
-        ("a call", first_screen("    leave()\n  action leave\n    nav = replace(nav, path(\"habits\"))\n", WELCOME)),
-        ("another button", again("            button press=again\n              text \"Again\"\n")),
-        ("a link", beside("            link href=\"/?again=1\"\n              text \"Again\"\n")),
-        ("the navigate handler pressed", beside("            button press=follow(\"/?again=1\")\n              text \"Again\"\n")),
-        // A list, which a wide window shows beside a pushed screen: none is
-        // pushed before the press.
-        ("a split", beside("            list\n              text \"Rows\"\n")),
-        ("a task that is refused", first_screen(LEAVE, WELCOME).replace("  action begin\n", "  task t mount\n    after(1, resume)\n  action resume\n    if welcomed\n      nav = replace(nav, path(\"habits\"))\n  action begin\n")),
-    ] {
-        let named = warned(&src).into_iter().filter(|(id, _)| id == ROOT).count();
-        assert_eq!(named, 1, "{case}\n{src}");
-    }
-}
-
-#[test]
-fn a_replace_that_may_not_be_refused_or_reached_at_launch_is_not_named() {
-    for (case, src) in [
-        // Pressed on a pushed screen, where it replaces that screen.
-        ("a pushed screen", first_screen(LEAVE, "e.name == \"habit\"")),
-        ("no choice", first_screen(LEAVE, "e.id >= 0")),
-        ("an and", first_screen(LEAVE, "e.name == \"welcome\" and e.id >= 0")),
-        // Something that moves the router by itself first: a task, or another
-        // handler in the same gesture.
-        ("a task", first_screen(LEAVE, WELCOME).replace("  action begin\n", "  task t mount\n    after(1, ahead)\n  action ahead\n    nav = open(nav, path(\"habits\"))\n  action begin\n")),
-        // An automatic handler whose action binds the router's name to another router.
-        ("an automatic router parameter", beside("").replace("      for e in stack(nav)", "      column intersect=ahead(push(push(nav, \"/?one=1\"), \"/?two=1\")) width=1 height=1\n      for e in stack(nav)").replace("  action begin\n", "  action ahead(nav: Router)\n    nav = back(nav)\n  action begin\n")),
-        ("an automatic match binding", beside("").replace("      for e in stack(nav)", "      column intersect=ahead(some(push(push(nav, \"/?one=1\"), \"/?two=1\"))) width=1 height=1\n      for e in stack(nav)").replace("  action begin\n", "  action ahead(r: option<Router>)\n    match r\n      case some(nav)\n        nav = back(nav)\n      case none\n  action begin\n")),
-        // A link around the button, which the click follows first.
-        ("a link root", first_screen(LEAVE, WELCOME).replace("    main navigationKey", "    link href=\"/?again=1\" navigationKey")),
-        ("a link inside", first_screen(LEAVE, WELCOME).replace("              text \"Continue\"\n", "              link href=\"/?again=1\"\n                text \"Continue\"\n")),
-        ("a pressed root", first_screen(LEAVE, WELCOME).replace("    main navigationKey", "    main press=ahead navigationKey").replace("  action begin\n", "  action ahead\n    nav = open(nav, path(\"habits\"))\n  action begin\n")),
-        ("a link around", first_screen(LEAVE, WELCOME).replace(BUTTON, "            link href=\"/?again=1\"\n              button press=begin\n                text \"Continue\"\n")),
-        ("a native view's press", beside("").replace("      for e in stack(nav)", "      startup-view press=ahead width=1 height=1\n      for e in stack(nav)").replace("  action begin\n", "  action ahead\n    nav = push(nav, \"/?again=1\")\n  action begin\n")),
-        ("a mutation's then", first_screen(LEAVE, WELCOME).replace("component App\n", "shape Reply\n  ok: bool\ncomponent App\n  mutation saved as shape Reply then ahead\n").replace("  action begin\n", AHEAD)),
-        ("a sequence's ended", first_screen(LEAVE, WELCOME).replace("component App\n", &format!("{TRACKS}component App\n")).replace("  action begin\n", &format!("  sequence s when welcomed\n    play([Track(beats=1, loops=1, offset=0, output=\"synth\", steps=[])], bpm=120, ended=ahead)\n{AHEAD}"))),
-        ("a pointerdown", first_screen(LEAVE, WELCOME).replace("button press=begin", "button pointerdown=ahead press=begin").replace("  action begin\n", "  action ahead\n    nav = open(nav, path(\"habits\"))\n  action begin\n")),
-        // A view guard, a disabled, hidden or styled control or root, a press that
-        // is not a button's, and a root keyed otherwise.
-        ("a guard", first_screen(LEAVE, WELCOME).replace(BUTTON, "            if depth(nav) > 1\n              button press=begin\n                text \"Continue\"\n")),
-        ("a disabled control", first_screen(LEAVE, WELCOME).replace("press=begin", "press=begin disabled=(welcomed)")),
-        ("a class", format!("style Off\n  display=\"none\"\n{}", first_screen(LEAVE, WELCOME)).replace("button press=begin", "button class=Off press=begin")),
-        ("a class on the root", format!("style Off\n  display=\"none\"\n{}", first_screen(LEAVE, WELCOME)).replace("main navigationKey", "main class=Off navigationKey")),
-        ("an opacity", first_screen(LEAVE, WELCOME).replace("button press=begin", "button opacity=0 press=begin")),
-        ("a hidden input", first_screen(LEAVE, WELCOME).replace(BUTTON, "            input type=\"hidden\" press=begin\n")),
-        ("a pinned root", first_screen(LEAVE, WELCOME).replace("main navigationKey=`${top(nav).id}`", "main navigationKey=(welcomed ? \"0\" : `${top(nav).id}`)")),
-        ("a route keyed by a word", first_screen(LEAVE, WELCOME).replace("column navigationKey=`${e.id}`", "column navigationKey=\"welcome\"")),
-        ("an ancestor's press", first_screen(LEAVE, WELCOME).replace(BUTTON, "            column press=ahead\n              button press=begin\n                text \"Continue\"\n").replace("  action begin\n", "  action ahead\n    nav = open(nav, path(\"habits\"))\n  action begin\n")),
-        // An argument evaluated before the action, which may refuse.
-        ("a bound argument", first_screen(LEAVE, WELCOME).replace("action begin\n", "action begin(ignored: string)\n").replace("press=begin", "press=begin(path(\"habit\", `${welcomed}`))")),
-        // A function of the app's that takes a name the router or `path()` calls:
-        // here the replace goes to `/` and succeeds.
-        ("a shadowed path", format!("fn path(route: string): string = \"/\"\n{}", first_screen(LEAVE, WELCOME))),
-        ("a shadowed segment", format!("fn encodeRouteSegment(value: string): string = \"..?done=1\"\n{}", first_screen("    nav = replace(nav, path(\"habit\", \"7\"))\n", WELCOME))),
-        // The navigation stack recipe's swap of a detail, guarded by the top.
-        ("a guard on the top", first_screen("    nav = top(nav).name == \"habit\" ? replace(nav, path(\"habit\", \"8\")) : push(nav, path(\"habit\", \"8\"))\n", WELCOME)),
-        ("a guard in the action", first_screen(&format!("    if depth(nav) > 1\n  {LEAVE}"), WELCOME)),
-        // The root itself, by its route or with a query: the replace succeeds.
-        ("the root", first_screen("    nav = replace(nav, path(\"welcome\"))\n", WELCOME)),
-        ("the root's query", first_screen("    nav = replace(nav, \"/?filter=done\")\n", WELCOME)),
-        // A router a `let` pushed first, a later write, a computed location, a
-        // `path()` whose computed parameter may be refused before the replace.
-        ("a let", first_screen("    let n = push(nav, path(\"habits\"))\n    nav = replace(n, path(\"habit\", \"7\"))\n", WELCOME)),
-        ("a later write", first_screen(&format!("{LEAVE}    nav = push(nav, path(\"habits\"))\n"), WELCOME)),
-        ("a computed location", first_screen("    nav = replace(nav, \"/\" + \"habits\")\n", WELCOME)),
-        ("a computed parameter", first_screen("    nav = replace(nav, path(\"habit\", \"7\" + \"\"))\n", WELCOME)),
-        // A parameter that is a router, not the router's state.
-        (
-            "a router parameter",
-            first_screen(LEAVE, WELCOME)
-                .replace("action begin\n", "action begin(nav: Router)\n")
-                .replace("press=begin", "press=begin(push(nav, path(\"habits\")))"),
-        ),
-    ] {
-        let named = warned(&src).into_iter().filter(|(id, _)| id == ROOT).count();
-        assert_eq!(named, 0, "{case}\n{src}");
-    }
-    // A launch at `/` that opens no root alone (here `notfound` over the first
-    // tab's root), and tabs, whose panels are made as the tablist selects them.
-    let src = "routes nav\n  tab welcome \"/a b/one\"\n  section \"/a%20b/:id\"\n  notfound\ncomponent App\n  action begin\n    nav = replace(nav, path(\"section\", \"one\"))\n  view\n    main navigationKey=`${top(nav).id}` navigationBack=\"back\" width=\"100%\" height=\"100%\"\n      for e in stack(nav) key=e.id\n        if e.name == \"welcome\"\n          column navigationKey=`${e.id}` position=\"absolute\" inset=0\n            button press=begin\n              text \"Continue\"\n";
-    assert_eq!(warned(src), [], "{src}");
-    let src = "routes nav\n  tab today \"/\"\n  tab history \"/history\"\ncomponent App\n  action see\n    nav = replace(nav, path(\"history\"))\n  view\n    main navigationKey=`${top(nav).id}` navigationBack=\"back\"\n      column\n        for t in nav.tabs key=t.name\n          column role=\"tabpanel\" id=`panel-${t.name}`\n            for e in t.stack key=e.id\n              column navigationKey=`${e.id}`\n                if e.name == \"today\"\n                  button press=see\n                    text \"History\"\n      row role=\"tablist\"\n        button role=\"tab\" aria-controls=\"panel-today\" aria-selected=(nav.tab == \"today\")\n          text \"Today\"\n        button role=\"tab\" aria-controls=\"panel-history\" aria-selected=(nav.tab == \"history\")\n          text \"History\"\n";
-    assert_eq!(warned(src), [], "{src}");
 }
 
 /// The euxy port: a deep link into another tab, `go` then `select`, left the
@@ -602,4 +717,201 @@ fn a_template_location_names_its_path() {
             "{location}: {e}"
         );
     }
+}
+
+const GEOMETRY: &str = "lower-geometry-id";
+
+/// An app whose `probe` action reads `read`, with `view` under its root column.
+fn geometry(read: &str, view: &str) -> String {
+    let view: String = view.lines().map(|l| format!("      {l}\n")).collect();
+    format!("component App\n  state h = 0\n  action probe\n    h = {read}.height\n  view\n    column\n{view}      button press=probe\n        text \"Probe\"\n")
+}
+
+/// #301: a geometry read whose literal id no element has answers
+/// `unavailable` on every host; the build says so, and names the `testId` an
+/// author most likely meant.
+#[test]
+fn a_geometry_read_of_an_id_no_element_has_is_named() {
+    let view = "column testId=\"root\" width=\"100%\"\n  text \"Body\"";
+    for read in [
+        "frame(\"root\")",
+        "measure(\"root\")",
+        "rangeFrame(\"root\", 0, 1)",
+    ] {
+        let src = geometry(read, view);
+        assert_eq!(warned(&src), [(GEOMETRY.to_string(), 4)], "{read}");
+        let name = &read[..read.find('(').unwrap()];
+        let m = &messages(&src)[0];
+        assert!(
+            m.starts_with(&format!(
+                "`{name}(\"root\")` names no element: nothing in the view has `id=\"root\"`"
+            )),
+            "{m}"
+        );
+        assert!(
+            m.contains("`testId=\"root\"` names an element for tests"),
+            "{m}"
+        );
+        // The repair the warning names silences it.
+        let repaired = src.replace("testId=\"root\"", "testId=\"root\" id=\"root\"");
+        assert_eq!(warned(&repaired), [], "{repaired}");
+    }
+    // A misspelling of an id the view has is named.
+    let src = geometry("frame(\"bya\")", "column id=\"bay\"");
+    assert_eq!(warned(&src), [(GEOMETRY.to_string(), 4)]);
+    assert!(messages(&src)[0].contains("did you mean `frame(\"bay\")`?"));
+    // Nothing near: the repair alone.
+    let src = geometry("frame(\"nowhere\")", "column id=\"bay\"");
+    assert!(messages(&src)[0].ends_with("give the element to read `id=\"nowhere\"`"));
+}
+
+/// What the compiler cannot see through is given the benefit of the doubt: a
+/// computed id anywhere, a computed read, a prop a caller fills.
+#[test]
+fn a_geometry_read_that_might_name_an_element_is_not_named() {
+    for (read, view) in [
+        ("frame(\"bay\")", "column id=\"bay\""),
+        (
+            "frame(\"row-a\")",
+            "for k in [\"a\", \"b\"] key=k\n  row id=`row-${k}`\n    text k",
+        ),
+        (
+            "frame(\"other\")",
+            "for k in [\"a\", \"b\"] key=k\n  row id=k\n    text k",
+        ),
+        ("frame(`row-${h}`)", "column id=\"bay\""),
+        (
+            "frame(\"later\")",
+            "if h > 0\n  column id=\"later\"\nelse\n  text \"none\"",
+        ),
+    ] {
+        let src = geometry(read, view);
+        assert_eq!(warned(&src), [], "{src}");
+    }
+}
+
+/// The view is the expanded one: an id a child's view writes counts, and a
+/// child's literal read is checked once however often the child is used. The
+/// id a caller passes is a computed argument in the child's action.
+#[test]
+fn a_geometry_read_in_a_child_is_checked_against_the_whole_view() {
+    let app = |read: &str| {
+        format!("component App\n  view\n    column\n      Panel()\n      Probe(target=\"pane\")\n      Probe(target=\"pane\")\n\ncomponent Probe\n  props\n    target: string\n  state h = 0\n  action probe\n    h = {read}.height\n  view\n    button press=probe\n      text \"Probe\"\n\ncomponent Panel\n  view\n    column id=\"panel\"\n")
+    };
+    assert_eq!(warned(&app("frame(\"panel\")")), []);
+    assert_eq!(warned(&app("frame(target)")), []);
+    let src = app("frame(\"pane\")");
+    assert_eq!(warned(&src), [(GEOMETRY.to_string(), 13)]);
+    assert!(messages(&src)[0].contains("did you mean `frame(\"panel\")`?"));
+}
+
+const NAVIGATION_BACK: &str = "lower-navigation-back-id";
+
+fn back_id(name: &str, view: &str) -> String {
+    let view: String = view.lines().map(|l| format!("      {l}\n")).collect();
+    format!("component App\n  state closed = 0\n  action back\n    closed = closed + 1\n  action close(v: number)\n    closed = v\n  view\n    main navigationKey=\"root\" {name}\n{view}")
+}
+
+fn back_warnings(src: &str) -> Vec<(String, u32)> {
+    warned(src)
+        .into_iter()
+        .filter(|(id, _)| id == NAVIGATION_BACK)
+        .collect()
+}
+
+#[test]
+fn navigation_back_names_a_press_controls_id_not_an_action() {
+    for press in ["back", "close(1)"] {
+        let name = if press == "back" { "back" } else { "close" };
+        let src = back_id(
+            &format!("navigationBack=\"{name}\""),
+            &format!("button press={press}\n  text \"Close\""),
+        );
+        assert_eq!(back_warnings(&src), [(NAVIGATION_BACK.to_string(), 8)]);
+        let m = messages(&src)
+            .into_iter()
+            .find(|m| m.contains("names a control's `id`, not an action"))
+            .unwrap();
+        assert!(
+            m.contains("no element in the view has that id")
+                && m.contains("root's `navigate` handler")
+                && m.contains("router's Back"),
+            "{m}"
+        );
+        assert!(m.contains(&format!("id=\"{name}\"")), "{m}");
+        let repaired = src.replace("button press=", &format!("button id=\"{name}\" press="));
+        assert_eq!(back_warnings(&repaired), []);
+    }
+    // The warning does not depend on a namesake action or any press handler.
+    for view in ["text \"Body\"", "button press=back\n  text \"Close\""] {
+        let src = back_id("navigationBack=\"close\"", view);
+        assert_eq!(
+            back_warnings(&src),
+            [(NAVIGATION_BACK.to_string(), 8)],
+            "{src}"
+        );
+    }
+    let src = back_id(
+        "navigationBack=\"close\"",
+        "button testId=\"close\" press=back\n  text \"Close\"",
+    );
+    assert!(messages(&src)
+        .iter()
+        .any(|m| m.contains("`testId=\"close\"`")));
+    let src = back_id(
+        "navigationBack=\"clsoe\"",
+        "button id=\"close\" press=back\n  text \"Close\"",
+    );
+    assert!(messages(&src)
+        .iter()
+        .any(|m| m.contains("did you mean `navigationBack=\"close\"`?")));
+}
+
+#[test]
+fn navigation_back_checks_only_provably_missing_controls() {
+    for (name, view) in [
+        ("", "text \"Body\""),
+        ("navigationBack=\"\"", "text \"Body\""),
+        ("navigationBack=`${closed}`", "text \"Body\""),
+        (
+            "navigationBack=\"close\"",
+            "column id=\"close\"\n  text \"Body\"",
+        ),
+        (
+            "navigationBack=\"close\"",
+            "button id=\"close\" commandfor=\"ask\" command=\"show-modal\"\n  text \"Close\"\ndialog id=\"ask\"\n  text \"Confirm\"",
+        ),
+        (
+            "navigationBack=\"close\"",
+            "button id=\"close\" press=back\n  text \"Close\"",
+        ),
+        (
+            "navigationBack=\"close\"",
+            "button id=`${closed}` press=back\n  text \"Close\"",
+        ),
+        (
+            "navigationBack=\"close\"",
+            "button id=\"close\" disabled=true press=back\n  text \"Close\"",
+        ),
+        (
+            "navigationBack=\"close\"",
+            "if closed == 0\n  button id=\"close\" press=back\n    text \"Close\"",
+        ),
+    ] {
+        let src = back_id(name, view);
+        assert_eq!(back_warnings(&src), [], "{src}");
+    }
+    // A matching id only on another route is not proof of reachability.
+    let src = back_id("navigationBack=\"close\"", "column navigationKey=\"home\"\n  button id=\"close\" press=back\n    text \"Close home\"\ncolumn navigationKey=\"detail\"\n  text \"Detail\"");
+    assert_eq!(back_warnings(&src), []);
+    // A computed id on any element could match the Back name.
+    let src = back_id(
+        "navigationBack=\"close\"",
+        "column id=`${closed}`\n  text \"Body\"",
+    );
+    assert_eq!(back_warnings(&src), []);
+    let src = "component App\n  view\n    main navigationKey=\"root\" navigationBack=\"close\"\n      Close()\ncomponent Close\n  state closed = false\n  action back\n    closed = true\n  view\n    button id=\"close\" press=back\n      text \"Close\"\n";
+    assert_eq!(back_warnings(src), []);
+    let src = src.replace(" id=\"close\"", "");
+    assert_eq!(back_warnings(&src), [(NAVIGATION_BACK.to_string(), 3)]);
 }

@@ -108,12 +108,12 @@ pub fn named(text: &str) -> Option<&'static Metric> {
 /// A metric's value in a column.
 pub fn value(metric: &Metric, column: Column) -> MetricValue {
     match column {
-        Column::Web => metric.web,
-        Column::Ios => metric.ios,
-        Column::Mac => metric.macos,
-        Column::Neutral => metric.neutral,
-        Column::Material => metric.material,
-        Column::Terminal => metric.terminal,
+        Column::Web => metric.web(),
+        Column::Ios => metric.ios(),
+        Column::Mac => metric.macos(),
+        Column::Neutral => metric.neutral(),
+        Column::Material => metric.material(),
+        Column::Terminal => metric.terminal(),
     }
 }
 
@@ -236,16 +236,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn mac_menu_metrics_keep_the_neutral_column() {
+        use crate::generated::metric::*;
+        for (row, mac, neutral) in [
+            (MENU_ROW_HEIGHT, Some(24.), Some(32.)),
+            (MENU_ROW_PADDING_INLINE, Some(11.), Some(10.)),
+            (MENU_SEPARATOR_HEIGHT, Some(11.), None),
+            (MENU_MIN_WIDTH, None, Some(176.)),
+        ] {
+            assert_eq!(length_in(row, Column::Mac, 16., 16.), mac);
+            assert_eq!(length_in(row, Column::Neutral, 16., 16.), neutral);
+            for column in [Column::Ios, Column::Web, Column::Material, Column::Terminal] {
+                assert_eq!(length_in(row, column, 16., 16.), None);
+            }
+        }
+    }
+
     /// iOS's and the web's columns are the grouped sheet's numbers as they
-    /// stood before they were data (LLP 1115.002 D6: neither moves), and the
-    /// Mac's are the measured form's.
+    /// stood before they were data (LLP 1115.002 D6), but a row's block
+    /// padding, which is UIKit's list cell's content margins where the row's
+    /// author writes none (15 on iOS 27.1, measured), and the Mac's are the
+    /// measured form's.
     #[test]
     fn the_columns_hold_each_platforms_grouped_form() {
         use MetricValue::{Number, Text};
         for (name, ios, mac) in [
             ("grouped-row-min-height", Number(52.0), Number(36.0)),
             ("grouped-separator-end", Number(0.0), Number(10.0)),
-            ("grouped-row-padding-block", Text("unset"), Number(10.0)),
+            ("grouped-row-padding-block", Number(15.0), Number(10.0)),
             ("grouped-card-radius", Number(26.0), Number(10.0)),
             ("grouped-card-inset", Number(16.0), Number(20.0)),
             ("grouped-section-max-width", Text("unset"), Number(744.0)),
@@ -290,19 +309,19 @@ mod tests {
             };
             if let Some(weight) = emphasis {
                 assert_eq!(
-                    [m.ios, m.macos, m.material],
+                    [m.ios(), m.macos(), m.material()],
                     [Text("unset"); 3],
                     "{}",
                     m.name
                 );
                 assert_eq!(
-                    [m.web, m.neutral, m.terminal],
+                    [m.web(), m.neutral(), m.terminal()],
                     [Number(weight); 3],
                     "{}",
                     m.name
                 );
             } else {
-                assert_eq!(m.web, m.ios, "{}", m.name);
+                assert_eq!(m.web(), m.ios(), "{}", m.name);
             }
         }
         // The neutral look's grouped list is a web page's (LLP 1115.000 D4
@@ -335,11 +354,16 @@ mod tests {
                 "header-padding-inline" => Number(16.0),
                 "header-position" => Text("sticky"),
                 "header-top" => Number(0.0),
-                _ => m.web,
+                _ => m.web(),
             };
-            assert_eq!(m.neutral, neutral, "{}", m.name);
+            assert_eq!(m.neutral(), neutral, "{}", m.name);
             if m.name.starts_with("header-") {
-                assert_eq!([m.web, m.ios, m.macos], [Text("unset"); 3], "{}", m.name);
+                assert_eq!(
+                    [m.web(), m.ios(), m.macos()],
+                    [Text("unset"); 3],
+                    "{}",
+                    m.name
+                );
             }
         }
     }
@@ -386,7 +410,7 @@ mod tests {
         assert_eq!(length(metric::MARK_SIZE, 16.0, 16.0), Some(13.0));
         assert_eq!(number(metric::CONTROL_LINE_ALPHA), None);
         assert_eq!(
-            METRICS[metric::CONTROL_LINE_ALPHA].neutral,
+            METRICS[metric::CONTROL_LINE_ALPHA].neutral(),
             MetricValue::Number(0.45)
         );
         // No sheet names a row code reads.
@@ -466,7 +490,7 @@ mod tests {
             assert_eq!(m.length, by_name, "{}", m.name);
             marked += usize::from(m.length);
         }
-        assert_eq!(marked, 58);
+        assert_eq!(marked, 60);
         // A `length` row is a length too; a `number` row is not.
         assert!(METRICS
             .iter()
@@ -488,10 +512,11 @@ mod tests {
                 m.name
             );
             for (column, cell) in [
-                ("iOS", m.ios),
-                ("the Mac", m.macos),
-                ("the web", m.web),
-                ("the neutral look", m.neutral),
+                ("iOS", m.ios()),
+                ("the Mac", m.macos()),
+                ("the web", m.web()),
+                ("the neutral look", m.neutral()),
+                ("Material", m.material()),
             ] {
                 for &row in rows {
                     let Some(written) = as_written(row, cell) else {

@@ -28,10 +28,7 @@ component App
             text p testId=`post-${i}`
 ```
 
-`empty()` sets `owner` to `""`; account IDs must be nonempty. The owner check
-hides A's retained rows after switching to B, even if B fails. A failed refresh
-of A keeps its rows beside Retry; a valid empty answer replaces them.
-Use the same check for a server or workspace: its answer names that owner.
+`empty().owner` is `""`. Use nonempty IDs. A [failed refresh](progressive-tabs.md) keeps the owner’s rows. Empty replies clear them.
 
 ```ts
 import type { Answer, Result } from './app.contract.d.ts';
@@ -45,13 +42,9 @@ function isPost(p: unknown): p is { title: string } {
 
 export const answer: Answer = async (_source, [owner]): Promise<Result<'loadFeed'>> => {
   const response = await fetch(`${API}/posts?_limit=10`, { exactTimeout: 10000 });
-  if (!response.ok) {
-    throw new Error('The feed request failed.');
-  }
+  if (!response.ok) throw new Error('The feed request failed.');
   const body: unknown = await response.json();
-  if (!Array.isArray(body) || !body.every(isPost)) {
-    throw new Error('The feed response is invalid.');
-  }
+  if (!Array.isArray(body) || !body.every(isPost)) throw new Error('Invalid feed');
   return { owner, posts: body.map((p): string => p.title) };
 };
 ```
@@ -61,7 +54,6 @@ test "a failed refresh retains rows and retries"
   clock data
   fail fetch "https://jsonplaceholder.typicode.com"
   tap "refresh"
-  expect tree has "loading"
   expect tree has "post-0"
   clock data
   expect tree has "post-0"
@@ -72,14 +64,19 @@ test "a failed refresh retains rows and retries"
   expect tree missing "error"
 ```
 
-`fail fetch` rejects; it cannot delay or supply an HTTP status/body. Use a
-[test server](rest-backend.md) for those.
+`fail fetch` rejects before `tap` returns. Test loading by holding a reply on a
+[test server](rest-backend.md). To supply a response, use
+`answer fetch "<prefix>" with 200 {"text":"Hello"}`.
 
-For private data, also gate by the authorized principal and auth generation:
-A → B → A must reject the first A session's answers. Check it before writing a cache
-after an await. Await session prerequisites in the source; dependencies do not
-sequence requests. See the
-[data guide](../contract-for-agents.md#data-requests-and-side-effects).
+For private data, check principal and auth generation again after an await before
+caching. A → B → A invalidates A's first answer. Await dependencies in the
+[source](../contract-for-agents.md#data-requests-and-side-effects).
 
-Development `state.resourceStatus` reports retained answers and argument equality; `failed` and `failures` give the error and count. It changes neither
-retention nor authorization. `with` only admits persisted answers at boot.
+Reading `native.available` or calling `native.call` can retain an answer across
+launches. Keep [native access](native-module.md) out of fetch sources. Inspect
+retention in `state.resourceStatus`. `with` controls boot admission. For a
+launch-supplied endpoint, see `contract vocab env`.
+
+On the web, `net.fetch self` admits `fetch('/_data/page.json', {credentials: 'omit'})`
+on each tenant. Pass its validated absolute page URL to the renderer, or set
+`app.origin` at build time. Native sources need absolute URLs and their own network grants.

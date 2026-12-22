@@ -9,7 +9,8 @@
 //! bytes no longer decode, or whose value no longer fits the declared shape
 //! is simply not used, and the compiled empty-store placeholder stands.
 
-use super::{CallOrigin, DataSource, ResourceState, Runner, RunnerError};
+use super::provenance::Cause;
+use super::{DataSource, ResourceState, Runner, RunnerError};
 use crate::store::Store;
 use exact_kernel::CommitReceipt;
 use exact_plan::Value;
@@ -32,16 +33,50 @@ pub(crate) const KEPT_TOTAL_BYTES: usize = 2 * MAX_KEPT_BYTES;
 /// Whether answers are kept, and the resources an answer too big to keep was said of, once each
 #[derive(Debug, Default)]
 pub(super) struct Keeping {
+    /// The host evaluated the data source and has not activated it
+    /// ([`Runner::hold_source`]): nothing asks it until `data_ready`.
+    source_held: bool,
     pub(super) on: bool,
     pub(super) too_big: Vec<usize>,
     /// The resources said to be kept under an argument of this launch's own, once each
     pub(super) of_launch: Vec<usize>,
-    /// Kept answers this boot refused, by resource, with why: journaled
-    /// with the ones it shows, so a refusal is never silent.
-    pub(super) refused: Vec<(usize, String)>,
-    /// Whether a module source declared `kept` keeps its answers (LLP
-    /// 1133.015 D4): always, but in a private session.
-    pub(super) modules: bool,
+    /// The kept answers a settlement refused, set waiting or showed once
+    /// their identity matched, by resource, with the line that says so:
+    /// journaled when its commit stands, so a refusal is never silent. A
+    /// line that one shows carries the identity it was kept for, and is
+    /// journaled only if the resource still shows that kept answer then.
+    pub(super) refused: Vec<(usize, String, Option<Vec<Value>>)>,
+    /// The app's grants keep no answers (LLP 1069.008.000 D7): only a
+    /// resource marked `keep` keeps one, and only an entry written under the
+    /// mark seeds.
+    pub(super) private: bool,
+    /// The marked resources said not kept because their ask called native
+    /// code, once each.
+    pub(super) native: Vec<usize>,
+}
+
+/// Whether a reload keeps resource `resource`'s kept entry: the runner it
+/// replaces kept answers for a resource of that name and source
+/// ([`super::Carried::keepers`]).
+pub(super) fn compatible_on_reload(
+    plan: &exact_plan::Plan,
+    carried: &super::Carried,
+    resource: &str,
+) -> bool {
+    plan.resources.iter().any(|r| {
+        plan.str(r.name) == resource
+            && (carried.keepers.iter()).any(|(n, s)| n == resource && s == plan.str(r.source))
+    })
+}
+
+/// Whether the plan keeps resource `i`'s answers whatever it reads: a
+/// surface record's, a kept module source's, or a reader's whose source
+/// waits for the data module ([`waits_for_module`]).
+pub(super) fn keeps_answers(plan: &exact_plan::Plan, i: usize) -> bool {
+    let row = &plan.resources[i];
+    kept_surface(plan, i)
+        || kept_module(plan, i)
+        || row.reader && waits_for_module(plan, plan.str(row.source))
 }
 
 /// Whether resource `i` reads a module's live source declared `"kept":
@@ -60,50 +95,32 @@ pub(super) fn kept_module(plan: &exact_plan::Plan, i: usize) -> bool {
         })
 }
 
-/// Note that resource `i`'s kept answer, kept for `kept`, was refused
-/// for this launch's identifying `now` (or, with `now` unknown, because
-/// they read a store reader still on its fallback). Once per resource.
-pub(super) fn refuse(
-    keeping: &mut Keeping,
-    plan: &exact_plan::Plan,
-    i: usize,
-    kept: &[Value],
-    now: Option<&[Value]>,
-) {
-    if keeping.refused.iter().any(|(r, _)| *r == i) {
-        return;
-    }
-    let json = |args: &[Value]| {
-        let mut out = String::new();
-        crate::agent::untyped_json(&Value::list(args.to_vec()), &mut out);
-        out
-    };
-    let why = match now {
-        Some(now) => format!(
-            "this launch asks for {}",
-            super::lines::shortened(&json(now))
-        ),
-        None => "this launch's arguments read a store reader still on its fallback".into(),
-    };
-    let name = plan.str(plan.resources[i].name);
-    keeping
-        .refused
-        .push((i, super::lines::kept_refused(name, Some(&json(kept)), &why)));
+/// Whether a store reader of `source` waits for the data module at boot,
+/// so that the answer it kept stands in until then (LLP 1027 D4): not a
+/// runner fact's, which is this launch's own (LLP 1039 D3, LLP 1030 D7),
+/// nor a declared source's, which the launch asks at boot, as it never waits
+/// for the module (LLP 1162.001 D4).
+pub(super) fn waits_for_module(plan: &exact_plan::Plan, source: &str) -> bool {
+    !exact_plan::runner_owned_source(source) && plan.fetch_named(source).is_none()
 }
 
-/// The store name a resource's kept answer lives under.
-/// The kept entries in `snapshot` no declared reader of `plan` seeds. A
-/// cold boot seeds a first frame only from declared readers' kept answers,
-/// so any other entry (a reader made transient, a resource removed) is
+/// The kept entries in `names` that no resource of `plan` seeds. A cold
+/// boot seeds a first frame only from the kept answers of a surface record,
+/// a kept module source, and a row the plan marks `reader` whose source
+/// waits for the data module ([`waits_for_module`]). Any other entry (a
+/// reader made `transient`, a resource removed, a declared source's) is
 /// forgotten on disk, not carried forever. A reload's carried readers are
 /// checked for compatibility instead.
-pub(super) fn obsolete(plan: &exact_plan::Plan, snapshot: &[(String, Vec<u8>)]) -> Vec<String> {
-    snapshot
-        .iter()
-        .filter_map(|(name, _)| {
+pub(super) fn obsolete<'n>(
+    plan: &exact_plan::Plan,
+    names: impl Iterator<Item = &'n String>,
+) -> Vec<String> {
+    names
+        .filter_map(|name| {
             let resource = name.strip_prefix(Store::KEPT)?;
             (!(0..plan.resources.len()).any(|i| {
-                (plan.resources[i].reader || kept_module(plan, i))
+                keeps_answers(plan, i)
+                    && !plan.resources[i].transient
                     && plan.str(plan.resources[i].name) == resource
             }))
             .then(|| name.clone())
@@ -111,16 +128,58 @@ pub(super) fn obsolete(plan: &exact_plan::Plan, snapshot: &[(String, Vec<u8>)]) 
         .collect()
 }
 
-/// Every kept entry in `snapshot`: what an app that keeps no answers
-/// forgets (LLP 1069.008.000 D7).
-pub(super) fn all(snapshot: &[(String, Vec<u8>)]) -> Vec<String> {
+/// The kept entries in `names` that belong to a `transient` resource of
+/// `plan` (LLP 1156.005 D4): forgotten wherever a snapshot is adopted.
+pub(super) fn transient<'n>(
+    plan: &exact_plan::Plan,
+    names: impl Iterator<Item = &'n String>,
+) -> Vec<String> {
+    names
+        .filter(|name| {
+            name.strip_prefix(Store::KEPT).is_some_and(|resource| {
+                (plan.resources.iter()).any(|r| r.transient && plan.str(r.name) == resource)
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// Whether an app whose grants keep no answers keeps resource `i`'s: the
+/// author marked it `keep`, and the plan keeps its answers (LLP 1069.008.000
+/// D7).
+pub(super) fn marked(plan: &exact_plan::Plan, i: usize) -> bool {
+    let row = &plan.resources[i];
+    row.keep && !row.transient && keeps_answers(plan, i)
+}
+
+/// The kept entries in `snapshot` that an app whose grants keep no answers
+/// forgets at boot (LLP 1069.008.000 D7): each not written under the mark
+/// for a resource [`marked`] in this plan. An entry kept before the grant,
+/// by an older build or before the mark was added carries no mark.
+pub(super) fn unmarked(plan: &exact_plan::Plan, snapshot: &[(String, Vec<u8>)]) -> Vec<String> {
     snapshot
         .iter()
-        .filter(|(name, _)| name.starts_with(Store::KEPT))
+        .filter(|(name, bytes)| {
+            name.strip_prefix(Store::KEPT).is_some_and(|resource| {
+                !(0..plan.resources.len())
+                    .any(|i| marked(plan, i) && plan.str(plan.resources[i].name) == resource)
+                    || !decode(bytes).is_some_and(|(.., under_mark)| under_mark)
+            })
+        })
         .map(|(name, _)| name.clone())
         .collect()
 }
 
+/// Every kept entry in `names`: what an app that keeps no answers forgets
+/// of the entries the boot did not read, whose mark it cannot see.
+pub(super) fn all<'n>(names: impl Iterator<Item = &'n String>) -> Vec<String> {
+    names
+        .filter(|name| name.starts_with(Store::KEPT))
+        .cloned()
+        .collect()
+}
+
+/// The store name a resource's kept answer lives under.
 pub(super) fn kept_name(resource: &str) -> String {
     let mut name = String::from(Store::KEPT);
     name.push_str(resource);
@@ -132,6 +191,23 @@ pub(super) fn encode(args: &[Value], value: &Value) -> Vec<u8> {
     Value::list(args.to_vec()).encode(&mut w);
     value.encode(&mut w);
     w.into_vec()
+}
+
+/// What follows the answer in the entry of a resource marked `keep`: that it
+/// was written under the mark (LLP 1069.008.000 D7). An unmarked entry ends
+/// with its answer, so no unmarked entry reads as a marked one. Counted in
+/// the budget as one more identifying argument ([`fits`]).
+fn mark() -> Value {
+    Value::str("keep")
+}
+
+/// [`encode`], with the [`mark`] when `keep`.
+pub(super) fn encode_marked(args: &[Value], value: &Value, keep: bool) -> Vec<u8> {
+    let mut entry = encode(args, value);
+    if keep {
+        entry.extend(mark().to_bytes());
+    }
+    entry
 }
 
 // Count canonical bytes only as far as the budget permits. Iterators
@@ -172,7 +248,9 @@ fn fits(args: &[Value], value: &Value) -> bool {
     true
 }
 
-pub(super) fn decode(bytes: &[u8]) -> Option<(Vec<Value>, Value)> {
+/// An entry's identifying arguments and answer, and whether it was written
+/// under the [`mark`].
+pub(super) fn decode(bytes: &[u8]) -> Option<(Vec<Value>, Value, bool)> {
     if bytes.len() > MAX_KEPT_BYTES {
         return None;
     }
@@ -182,45 +260,65 @@ pub(super) fn decode(bytes: &[u8]) -> Option<(Vec<Value>, Value)> {
         return None;
     };
     let value = Value::decode(&mut r).ok()?;
-    r.is_empty().then(|| (args.to_vec(), value))
+    let marked = !r.is_empty();
+    if marked && Value::decode(&mut r).ok()? != mark() {
+        return None;
+    }
+    r.is_empty().then(|| (args.to_vec(), value, marked))
 }
 
 impl<D: DataSource> Runner<D> {
-    /// Whether resource `i`'s identifying call arguments (not its `with`
-    /// context) read, directly or through derives, a store-reading resource
-    /// still on its fallback, its compiled answer or placeholder, before its
-    /// source is ready: its identity is not yet known, so its kept answer
-    /// must wait. An account resource with no kept answer of its own shows
-    /// its placeholder (`did: ""`), and that empty id would match whatever
-    /// another launch kept (LLP 1027.005 D3, 2026-10-10). Kept seeds,
-    /// carried and checkpoint answers and non-store values are known.
-    pub(super) fn identity_unknown(&self, i: usize, states: &[Option<ResourceState>]) -> bool {
+    /// Whether resource `i`'s identifying arguments read a resource of a
+    /// source declared in Contract, a list's included, which no kept answer
+    /// seeds.
+    fn identity_reads_declared(&self, i: usize) -> bool {
+        self.identity_reads(i, |r| {
+            let source = self.plan.str(self.resource_row(r).source);
+            self.plan.fetch_named(source).is_some()
+        })
+    }
+
+    /// Whether resource `i`'s identifying arguments read, directly or
+    /// through derives, a resource `hit` names.
+    fn identity_reads(&self, i: usize, hit: impl Fn(usize) -> bool) -> bool {
+        use crate::instance::Input;
+        self.identity_inputs(
+            i,
+            |_| true,
+            |input| match input {
+                Input::Resource(r) | Input::PendingResource(r) | Input::FailedResource(r) => hit(r),
+                _ => false,
+            },
+        )
+    }
+
+    /// Whether `visit` returned true for an input that resource `i`'s
+    /// identifying arguments the `arg` filter passes read, directly or
+    /// through derives; it is not called again once it has.
+    pub(super) fn identity_inputs(
+        &self,
+        i: usize,
+        arg: impl Fn(usize) -> bool,
+        mut visit: impl FnMut(crate::instance::Input) -> bool,
+    ) -> bool {
         use crate::instance::Input;
         let deps = self.sites.deps();
-        let row = &self.plan.resources[i];
-        let identity = row.args.len as usize - usize::from(row.context);
-        let mut work: Vec<_> = row
-            .args
-            .iter()
-            .take(identity)
-            .map(|a| deps.reads_of(&self.plan, self.plan.arg(a).expr))
+        let row = self.resource_row(i).clone();
+        let identity = self.identity_len(i);
+        let mut work: Vec<_> = (row.args.iter().take(identity).enumerate())
+            .filter(|&(k, _)| arg(k))
+            .map(|(_, a)| deps.reads_of(&self.plan, self.plan.arg(a).expr))
             .collect();
         let mut derives = vec![false; self.plan.derives.len()];
         while let Some(reads) = work.pop() {
             for input in deps.inputs(&reads) {
                 match input {
-                    Input::Resource(r) | Input::PendingResource(r) | Input::FailedResource(r)
-                        if self.store_readers[r]
-                            && states[r]
-                                .as_ref()
-                                .is_some_and(|s| s.placeholder || s.value.is_compiled()) =>
-                    {
-                        return true;
-                    }
                     Input::Derive(d) if !derives[d] => {
                         derives[d] = true;
                         work.push(deps.derives[d].clone());
                     }
+                    Input::Derive(_) => {}
+                    input if visit(input) => return true,
                     _ => {}
                 }
             }
@@ -234,17 +332,21 @@ impl<D: DataSource> Runner<D> {
     /// for its placeholder (LLP 1027 D4, 2026-10-10).
     pub(super) fn journal_build_time(&mut self) {
         let secrets = self.store.opened_with_secrets();
-        for i in 0..self.stale.len() {
-            let Some(state) = self.resources[i].as_ref().filter(|_| self.stale[i]) else {
+        for i in 0..self.resources.len() {
+            let Some(state) = self.resources[i]
+                .state
+                .as_ref()
+                .filter(|_| self.resources[i].stale)
+            else {
                 continue;
             };
-            let name = self.plan.str(self.plan.resources[i].name);
+            let name = self.plan.str(self.resource_row(i).name);
             let line = if state.value.is_compiled() {
                 super::lines::build_time(name)
             } else if state.placeholder
                 && secrets
-                && self.store_readers[i]
-                && self.plan.resources[i].initial.len > 0
+                && self.resources[i].store_reader
+                && self.resource_row(i).initial.len > 0
             {
                 super::lines::secrets_unseen(name)
             } else {
@@ -254,17 +356,17 @@ impl<D: DataSource> Runner<D> {
         }
     }
 
-    /// Journal each kept answer the first frame shows, with the arguments it
-    /// was kept for (development tools read the journal; its request lines
-    /// already carry URLs), so a stale answer is traceable to its key.
+    /// Journal each kept answer the first frame shows. The line names the
+    /// declaration, never its identifying values (LLP 1027.005 D3).
     pub(super) fn journal_kept_seeds(&mut self) {
         self.journal_refused();
-        for i in 0..self.plan.resources.len() {
-            if let Some(state) = self.resources[i].as_ref().filter(|s| s.kept_seed) {
-                let mut args = String::new();
-                crate::agent::untyped_json(&Value::list(state.args.clone()), &mut args);
-                let line =
-                    super::lines::kept_shown(self.plan.str(self.plan.resources[i].name), &args);
+        for i in 0..self.resources.len() {
+            if self.resources[i]
+                .state
+                .as_ref()
+                .is_some_and(|state| state.kept_seed)
+            {
+                let line = super::lines::kept_shown(self.plan.str(self.resource_row(i).name));
                 self.log(line);
             }
         }
@@ -273,8 +375,12 @@ impl<D: DataSource> Runner<D> {
     /// Journal the kept answers refused by a settlement that stood: at
     /// boot, and at a later commit before readiness (an identity changed).
     pub(super) fn journal_refused(&mut self) {
-        for (_, line) in std::mem::take(&mut self.keeping.refused) {
-            self.log(line);
+        for (i, line, shown) in std::mem::take(&mut self.keeping.refused) {
+            let stands =
+                |s: &ResourceState| Some(&s.args) == shown.as_ref() && self.holds_kept(i, s);
+            if shown.is_none() || self.resources[i].state.as_ref().is_some_and(stands) {
+                self.log(line);
+            }
         }
     }
 
@@ -283,54 +389,76 @@ impl<D: DataSource> Runner<D> {
     /// many arguments as the call identifies and fit its shape; otherwise
     /// the refusal is noted for the journal.
     pub(super) fn kept_seed(&mut self, i: usize) -> Option<(Vec<Value>, Value)> {
-        let row = &self.plan.resources[i];
+        let row = self.resource_row(i).clone();
+        // @ref LLP 1156.005 D4 — boot forgot any entry kept before it was.
+        if row.transient {
+            return None;
+        }
         let name = self.plan.str(row.name);
         let entry = self.store.kept(&kept_name(name))?;
-        let identity = row.args.len as usize - usize::from(row.context);
-        let seed = decode(entry)
-            .filter(|(args, value)| args.len() == identity && self.check_shape(i, value).is_ok());
+        let identity = self.identity_len(i);
+        let private = self.keeping.private;
+        let seed = decode(entry).and_then(|(mut args, value, marked)| {
+            // @ref LLP 1069.008.000 D7 — boot forgot an unmarked entry.
+            if private && !marked {
+                return None;
+            }
+            if kept_surface(&self.plan, i) {
+                let surface = crate::surface_record::surface_name(&self.plan, &row)?;
+                let saved = args.pop()?;
+                let current = crate::surface_record::keep_signature(&self.plan, row.ty)?;
+                if !crate::surface_record::keep_signature_matches(&saved, &current)
+                    || args.as_slice() != [Value::str(surface)]
+                {
+                    return None;
+                }
+            }
+            (args.len() == identity && self.check_shape(i, &value).is_ok()).then_some((args, value))
+        });
         if seed.is_none() {
-            let line = super::lines::kept_refused(name, None, "it no longer decodes or fits");
-            self.keeping.refused.push((i, line));
+            let line = super::lines::kept_refused(name, "it no longer decodes or fits");
+            self.keeping.refused.push((i, line, None));
+            if row.keep {
+                self.store.forget_kept(&kept_name(name));
+            }
         }
         seed
     }
 
-    /// Before the source is ready, each store reader is asked again at
+    /// Before the data module is ready, each row the bake marked `reader`
+    /// whose source waits for it ([`waits_for_module`]) is asked again at
     /// `data_ready`, and shows the answer kept from the last launch where it
-    /// still fits (`seeded`: a document's answers already seeded it). A
-    /// launch that begins with a presence secret locked or pending shows
-    /// none (LLP 1133.010 D5): a kept answer is the account's content, and
-    /// the person has not passed the check yet.
-    pub(super) fn seed_kept(&mut self, seeded: &[bool], device_state: bool) {
+    /// still fits. A row a page's answer seeded (`seeded`) is left to the
+    /// page, whose checkpoint says whether it is asked again
+    /// ([`Runner::seed_checkpoint`]). A launch that begins with a presence
+    /// secret locked or pending shows none (LLP 1133.010 D5): a kept answer
+    /// is the account's content, and the person has not passed the check yet.
+    pub(super) fn seed_kept(&mut self, seeded: &[bool]) {
         let locked = self.store.opened_locked();
         if locked {
             self.log("kept answers not shown: the launch begins with a presence secret locked (LLP 1133.010 D5)");
         }
         for (i, &taken) in seeded.iter().enumerate() {
-            if !self.plan.resources[i].reader
-                || exact_plan::runner_owned_source(self.plan.str(self.plan.resources[i].source))
-            {
+            let row = self.resource_row(i);
+            if taken || !row.reader || !waits_for_module(&self.plan, self.plan.str(row.source)) {
                 continue;
             }
-            // An answer the runtime already has isn't asked again when
-            // the module loads, unless the device's store may change it.
-            if taken && !device_state {
-                continue;
-            }
-            self.stale[i] = true;
-            if self.resources[i].is_some() || locked {
+            self.resources[i].stale = true;
+            if self.resources[i].state.is_some() || locked {
                 continue;
             }
             if let Some((args, value)) = self.kept_seed(i) {
-                self.resources[i] = Some(ResourceState {
+                self.resources[i].state = Some(ResourceState {
                     inspection_generation: 0,
                     args,
                     value: crate::held::Held::new(value),
                     store_revision: self.store.revision(),
                     placeholder: false,
                     kept_seed: true,
+                    from_page: false,
                     answered_for: None,
+                    asleep: false,
+                    slept: false,
                     origin: 0,
                 });
             }
@@ -339,77 +467,173 @@ impl<D: DataSource> Runner<D> {
 
     /// The first frame's kept answers: a store reader's while the data
     /// source is not ready, and a kept module source's always.
-    pub(super) fn seed_at_boot(
-        &mut self,
-        seeded: &[bool],
-        device_state: bool,
-        ready: bool,
-        private: bool,
-    ) {
+    pub(super) fn seed_at_boot(&mut self, seeded: &[bool], ready: bool) {
         if !ready {
-            self.seed_kept(seeded, device_state);
+            self.seed_kept(seeded);
         }
-        self.seed_kept_modules(ready, private);
+        self.seed_kept_modules();
+        if !self.store.opened_locked() {
+            for i in 0..self.plan.resources.len() {
+                if !kept_surface(&self.plan, i) || self.resources[i].state.is_some() {
+                    continue;
+                }
+                if let Some((args, value)) = self.kept_seed(i) {
+                    self.resources[i].state = Some(ResourceState {
+                        inspection_generation: 0,
+                        args,
+                        value: crate::held::Held::new(value),
+                        store_revision: self.store.revision(),
+                        placeholder: false,
+                        kept_seed: true,
+                        from_page: false,
+                        answered_for: None,
+                        asleep: false,
+                        slept: false,
+                        origin: 0,
+                    });
+                }
+            }
+        }
     }
 
     /// Each resource reading a kept module source (LLP 1133.015 D4) shows
     /// the answer kept from the last launch where it still fits, and is
-    /// asked again: at `data_ready` when the data source is not ready yet,
-    /// else at once. The seed is provisional, as any kept answer is. A
-    /// private session keeps none.
-    pub(super) fn seed_kept_modules(&mut self, ready: bool, private: bool) {
-        self.keeping.modules = !private;
-        if private || self.store.opened_locked() {
+    /// asked again ([`Runner::ask_at_launch`]). The seed is provisional, as
+    /// any kept answer is.
+    pub(super) fn seed_kept_modules(&mut self) {
+        if self.store.opened_locked() {
             return;
         }
         for i in 0..self.plan.resources.len() {
-            if !kept_module(&self.plan, i) || self.resources[i].is_some() {
+            if !kept_module(&self.plan, i) || self.resources[i].state.is_some() {
                 continue;
             }
             let Some((args, value)) = self.kept_seed(i) else {
                 continue;
             };
-            self.resources[i] = Some(ResourceState {
+            self.resources[i].state = Some(ResourceState {
                 inspection_generation: 0,
                 args,
                 value: crate::held::Held::new(value),
                 store_revision: self.store.revision(),
                 placeholder: false,
                 kept_seed: true,
+                from_page: false,
                 answered_for: None,
+                asleep: false,
+                slept: false,
                 origin: 0,
             });
-            match ready {
-                true => self.refresh_next.push(i),
-                false => self.stale[i] = true,
-            }
+            self.ask_at_launch(i);
         }
+    }
+
+    /// The host holds a stream for resource `i` (LLP 1016.000 D1), whose
+    /// answers describe this launch's connection. Without `keep`, none is
+    /// kept from now on ([`Runner::keep_answer`]), and the answer kept for it
+    /// before, by this build or an earlier one, is forgotten once: the next
+    /// launch starts from its placeholder. Only a ticket still pending at the
+    /// handoff comes here, so a stream request settlement let go changes
+    /// nothing.
+    pub(super) fn stream_handed_off(&mut self, i: usize) {
+        if std::mem::replace(&mut self.resources[i].streamed, true)
+            || self.resource_row(i).keep
+            || self.member(i).is_some()
+            || self.owned_row(i).is_some()
+        {
+            return;
+        }
+        let name = kept_name(self.plan.str(self.resource_row(i).name));
+        self.store.forget_kept(&name);
     }
 
     /// Keep a store-reading resource's fresh answer for the next boot's
     /// first frame (LLP 1027 D4), when this source may not be ready then.
     pub(super) fn keep_answer(&mut self, i: usize, args: &[Value], value: &Value) {
-        // An element of a resource over a list is the launch's to ask.
-        if self.member(i).is_some() {
+        // An element of a resource over a list is the launch's to ask, and
+        // so is an instance's request (LLP 1035.005.004 D8).
+        if self.member(i).is_some() || self.owned_row(i).is_some() {
             return;
         }
-        let module = self.keeping.modules && kept_module(&self.plan, i);
-        if !module && (!self.keeping.on || !self.store_readers[i]) {
+        self.answered_waiting(i, args, false);
+        // @ref LLP 1016.000 D1 — a stream's answer is kept only with `keep`.
+        if self.resources[i].streamed && !self.resource_row(i).keep {
             return;
         }
-        // @ref LLP 1039 D3 / LLP 1030 D7 — runner facts are never kept answers.
-        let source = self.plan.str(self.plan.resources[i].source);
-        if exact_plan::runner_owned_source(source) {
+        let surface = kept_surface(&self.plan, i)
+            && crate::surface_record::surface_name(&self.plan, self.resource_row(i))
+                .is_some_and(|name| self.surface_records.contains_key(name));
+        let module = surface || kept_module(&self.plan, i);
+        if !module && (!self.keeping.on || !self.resources[i].store_reader)
+            || self.resource_row(i).transient
+            || self.keeping.private && !self.resource_row(i).keep
+        {
+            return;
+        }
+        // @ref LLP 1069.008.000 D7 — a module source or a surface is the
+        // host's to answer; data code's native call can reach a private store.
+        if self.keeping.private && !module && self.resources[i].native_caller {
+            self.not_kept_native(i, args);
+            return;
+        }
+        // @ref LLP 1039 D3 / LLP 1030 D7 — a runner fact's answer is never
+        // kept, but a surface record's (`kept_surface`).
+        // @ref LLP 1162.001 D4 — nor is a declared source's, nor one whose
+        // identifying arguments read a declared resource, a kept module
+        // source's included: a launch with no rendered page starts the
+        // declared resource on its placeholder, so such a kept answer would
+        // not fit (LLP 1027.005 D3), and an older one is forgotten.
+        if !surface && !waits_for_module(&self.plan, self.plan.str(self.resource_row(i).source)) {
+            return;
+        }
+        if !surface && self.identity_reads_declared(i) {
+            self.answered_waiting(i, args, true);
+            self.store
+                .forget_kept(&kept_name(self.plan.str(self.resource_row(i).name)));
             return;
         }
         // @ref LLP 1027.005 D6 — context reaches the source but does not
         // enter the kept entry or its budget.
-        let row = &self.plan.resources[i];
-        let args = &args[..row.args.len as usize - usize::from(row.context)];
+        let row = self.resource_row(i).clone();
+        let args = &args[..self.identity_len(i)];
+        // The record the module published, without the host's own members
+        // (`presented`, LLP 1009 D9): those are this launch's.
+        let published;
+        let value = if surface {
+            let record = crate::surface_record::surface_name(&self.plan, &row)
+                .and_then(|name| self.surface_records.get(name));
+            let Some(Ok(v)) = record
+                .map(|text| crate::surface_record::decode_published(&self.plan, row.ty, text))
+            else {
+                return;
+            };
+            published = v;
+            &published
+        } else {
+            value
+        };
+        let surface_args;
+        let args = if surface {
+            let Some(signature) = crate::surface_record::keep_signature(&self.plan, row.ty) else {
+                return;
+            };
+            surface_args = [args.to_vec(), vec![signature]].concat();
+            surface_args.as_slice()
+        } else {
+            args
+        };
         let name = kept_name(self.plan.str(row.name));
-        if !fits(args, value) {
+        let marked_args;
+        let counted = if row.keep {
+            marked_args = [args, &[mark()]].concat();
+            marked_args.as_slice()
+        } else {
+            args
+        };
+        if !fits(counted, value) {
             // An older answer kept for it would show stale at the next launch: forget it (with the commit), and
             // say so once
+            self.answered_waiting(i, args, true);
             self.store.forget_kept(&name);
             if !self.keeping.too_big.contains(&i) {
                 self.keeping.too_big.push(i);
@@ -423,9 +647,25 @@ impl<D: DataSource> Runner<D> {
             return;
         }
         self.say_of_launch(i, args);
-        let entry = encode(args, value);
+        self.answered_waiting(i, args, true);
+        let entry = encode_marked(args, value, row.keep);
         self.make_room(&name, entry.len());
         self.store.keep(&name, entry);
+    }
+
+    /// Resource `i` is marked `keep` and its ask called native code in an
+    /// app whose grants keep no answers (LLP 1069.008.000 D7): nothing is
+    /// kept for it, and the journal says so once.
+    fn not_kept_native(&mut self, i: usize, args: &[Value]) {
+        self.answered_waiting(i, args, true);
+        let name = self.plan.str(self.resource_row(i).name).to_string();
+        self.store.forget_kept(&kept_name(&name));
+        if !self.keeping.native.contains(&i) {
+            self.keeping.native.push(i);
+            self.log(format!(
+                "not kept: resource `{name}` is marked `keep`, but its ask called native code in an app whose grants keep no answers (Health, contacts, a calendar, the photo library), so its answer may hold data from a private store; the next launch starts it from its placeholder. Leave `keep` off a resource whose answer native code gives (LLP 1069.008.000 D7)"
+            ));
+        }
     }
 
     /// Forget other kept answers, the longest first, until `len` more bytes
@@ -446,11 +686,11 @@ impl<D: DataSource> Runner<D> {
             }
             total -= n;
             self.store.forget_kept(&other);
+            let other = &other[Store::KEPT.len()..];
+            let kept = &name[Store::KEPT.len()..];
             let line = format!(
-                "kept answers are at most {} KiB together: forgot `{}`'s ({n} bytes) to keep `{}`'s, so the next launch shows `{0}`'s placeholder until it answers (LLP 1027 D4)",
+                "kept answers are at most {} KiB together: forgot `{other}`'s kept answer to keep `{kept}`'s, so the next launch shows `{other}`'s placeholder until it answers (LLP 1027 D4)",
                 KEPT_TOTAL_BYTES / 1024,
-                &other[Store::KEPT.len()..],
-                &name[Store::KEPT.len()..],
             );
             self.log(line);
         }
@@ -482,7 +722,7 @@ impl<D: DataSource> Runner<D> {
             return;
         };
         self.keeping.of_launch.push(i);
-        let row = &self.plan.resources[i];
+        let row = self.resource_row(i).clone();
         let line = format!(
             "`{name}`'s kept answer is never shown at launch: its identifying argument {n} is this launch's {what}, which changes every launch. Pass it after `with` (`resource {name} = {source}(…) with …`), which still reaches the source but is not counted (LLP 1027.005)",
             name = self.plan.str(row.name),
@@ -497,7 +737,7 @@ impl<D: DataSource> Runner<D> {
     fn reads_clock(&self, i: usize, k: usize) -> bool {
         use crate::instance::Input;
         let deps = self.sites.deps();
-        let Some(arg) = self.plan.resources[i].args.iter().nth(k) else {
+        let Some(arg) = self.resource_row(i).args.iter().nth(k) else {
             return false;
         };
         let mut work = vec![deps.reads_of(&self.plan, self.plan.arg(arg).expr)];
@@ -506,7 +746,7 @@ impl<D: DataSource> Runner<D> {
             for input in deps.inputs(&reads) {
                 match input {
                     Input::Resource(r) | Input::PendingResource(r) | Input::FailedResource(r)
-                        if self.plan.str(self.plan.resources[r].source) == crate::time::SOURCE =>
+                        if self.plan.str(self.resource_row(r).source) == crate::time::SOURCE =>
                     {
                         return true;
                     }
@@ -529,7 +769,7 @@ impl<D: DataSource> Runner<D> {
         snapshot: Vec<(String, Vec<u8>)>,
     ) -> Result<Option<CommitReceipt>, RunnerError> {
         let was_poisoned = self.poisoned;
-        let checkpoint = self.checkpoint(false);
+        let checkpoint = self.checkpoint();
         let result = self.restore_store(snapshot).and_then(|change| {
             if !change.any {
                 return Ok(None);
@@ -571,41 +811,85 @@ impl<D: DataSource> Runner<D> {
         snapshot: Vec<(String, Vec<u8>)>,
     ) -> Result<crate::StoreChange, RunnerError> {
         let was_poisoned = self.poisoned;
-        let checkpoint = self.checkpoint(false);
+        let checkpoint = self.checkpoint();
         let result = self.restore_store(snapshot);
         self.conclude(checkpoint, &result, was_poisoned);
         result
+    }
+
+    /// After a cold boot, the kept entries the host has and left out of the
+    /// snapshot (past [`Store::KEPT_TOTAL_BYTES`]): those the boot would
+    /// have forgotten had they been read are forgotten, which needs no
+    /// value. A name the store holds was read, and the boot judged it.
+    pub fn forget_unread_kept(&mut self, names: &[String]) {
+        let unread = names.iter().filter(|name| self.store.kept(name).is_none());
+        let forgotten = match self.keeping.private {
+            true => all(unread),
+            false => obsolete(&self.plan, unread),
+        };
+        for name in &forgotten {
+            self.store.forget_unread_kept(name);
+        }
     }
 
     fn restore_store(
         &mut self,
         snapshot: Vec<(String, Vec<u8>)>,
     ) -> Result<crate::StoreChange, RunnerError> {
+        // Another writer (an older build of the app) may have kept one again.
+        let transient = transient(&self.plan, snapshot.iter().map(|(name, _)| name));
         let change = self.store.refresh_snapshot(snapshot);
+        for name in &transient {
+            self.store.forget_kept(name);
+        }
         if !change.any {
             return Ok(change);
         }
         for i in 0..self.slots.len() {
-            if self.plan.slots[i].persist {
-                let initial = self.eval(self.plan.slots[i].init, &[], &[])?;
+            if self.plan.slots[i].persist == exact_plan::PersistScope::App {
+                let initial = self.eval(self.plan.slots[i].init, &[], &[]).map_err(|e| {
+                    e.evaluated(|| {
+                        crate::RunnerError::state_initializer(
+                            self.plan.str(self.plan.slots[i].name),
+                        )
+                    })
+                })?;
                 self.slots[i] = self.restore_persisted(i, initial);
+                self.settled = None;
             }
         }
         Ok(change)
     }
 
+    /// The resources a change to the store asks again.
     pub(super) fn store_readers(&self) -> Vec<usize> {
-        self.store_readers
-            .iter()
-            .enumerate()
-            .filter_map(|(i, reads)| {
-                (*reads
-                    && !exact_plan::runner_owned_source(
-                        self.plan.str(self.plan.resources[i].source),
-                    ))
-                .then_some(i)
+        (0..self.resources.len())
+            .filter(|&i| {
+                self.asks_on_store_change(i)
+                    && !exact_plan::runner_owned_source(self.plan.str(self.resource_row(i).source))
             })
             .collect()
+    }
+
+    /// The host evaluated a data source that could not answer before, and
+    /// will activate it with `data_ready`: nothing asks the source until
+    /// then. Apple evaluates the data module on the owner thread and
+    /// activates a main-thread turn later, after preparing the app's native
+    /// module (LLP 1027 D4, LLP 1027.008, LLP 1067.000 D8). A source that
+    /// answered already (a Rust crate's, from boot) is not one to hold.
+    pub fn hold_source(&mut self) {
+        self.keeping.source_held = true;
+    }
+
+    /// Whether the host holds the data source ([`Self::hold_source`]): its
+    /// logic is loaded, and runs nothing until `data_ready`.
+    pub(super) fn source_held(&self) -> bool {
+        self.keeping.source_held
+    }
+
+    /// Whether the data source can be asked now: ready, and not held.
+    pub(super) fn data_source_ready(&self) -> bool {
+        !self.source_held() && self.data.ready()
     }
 
     /// The data source is ready — a host loaded its TypeScript module after
@@ -615,7 +899,8 @@ impl<D: DataSource> Runner<D> {
     /// source is still not ready. Hosts call it once, so a stand-in's
     /// resource is asked here or not at all: that ask never refuses the
     /// commit, and a refusal fails the resource, which `refresh` asks again,
-    /// as after a failed reply.
+    /// as after a failed reply. It ends a hold on the modules
+    /// (`hold_modules`): a host that activates its data has prepared them.
     pub fn data_ready(&mut self) -> Result<Option<CommitReceipt>, RunnerError> {
         self.data_ready_after_store(crate::StoreChange::default())
     }
@@ -625,10 +910,23 @@ impl<D: DataSource> Runner<D> {
         &mut self,
         change: crate::StoreChange,
     ) -> Result<Option<CommitReceipt>, RunnerError> {
+        self.release_modules();
+        let result = self.activate(change);
+        self.launch.clear();
+        result
+    }
+
+    /// The asks it makes are the launch's own (`launch`), but for a resource
+    /// a refresh already waits to ask.
+    fn activate(
+        &mut self,
+        change: crate::StoreChange,
+    ) -> Result<Option<CommitReceipt>, RunnerError> {
         if !self.data.ready() {
             self.log("data_ready: the data source is not ready");
             return Ok(None);
         }
+        self.keeping.source_held = false;
         // A pending presence move runs once the source has loaded (LLP
         // 1133.010 D4), so the store's readers see it from this commit on.
         self.presence_ready();
@@ -637,16 +935,46 @@ impl<D: DataSource> Runner<D> {
         } else {
             Vec::new()
         };
-        let stale: Vec<usize> = (0..self.stale.len())
-            .filter(|i| self.stale[*i] || readers.contains(i))
+        let stale: Vec<usize> = (0..self.resources.len())
+            .filter(|i| self.resources[*i].stale || readers.contains(i))
+            .collect();
+        let launch: Vec<usize> = (stale.iter().copied())
+            .filter(|i| !self.refresh_next.contains(i))
             .collect();
         // Writes made before the source was ready are overlaid from here
-        self.overlays.iter_mut().for_each(|o| *o = None);
+        self.resources
+            .iter_mut()
+            .map(|row| &mut row.overlay)
+            .for_each(|o| *o = None);
+        let nothing = self.unsent.is_empty()
+            && !change.any
+            && stale.is_empty()
+            && self.writes.records.is_empty();
+        if nothing {
+            self.start_commit();
+            self.arm_next(true);
+            self.boot_asks_activated();
+            return Ok(None);
+        }
+        // What its answers open (a task, a sequence, a mounted component's
+        // task) has the authority of the work that waited, and no lineage
+        // (LLP 1133.023 D7a).
+        let cause = self.ready_cause(&stale, change.any);
+        let waiting = stale.clone();
+        self.as_activation(cause, change.any, &waiting, |r| {
+            r.activate_with(stale, launch)
+        })
+    }
+
+    /// [`Self::activate`]'s commit, once something waited.
+    fn activate_with(
+        &mut self,
+        stale: Vec<usize>,
+        launch: Vec<usize>,
+    ) -> Result<Option<CommitReceipt>, RunnerError> {
         if self.unsent.is_empty() {
-            if !change.any && stale.is_empty() && self.writes.records.is_empty() {
-                return Ok(None);
-            }
             self.owe(&stale);
+            self.launch = launch;
             return (self.reasking(|r| r.commit_again(stale, "data_ready"))).map(Some);
         }
         let what = format!(
@@ -655,7 +983,8 @@ impl<D: DataSource> Runner<D> {
             self.unsent.len()
         );
         let was_poisoned = self.poisoned;
-        let checkpoint = self.checkpoint(false);
+        let checkpoint = self.checkpoint();
+        self.launch = launch;
         self.refresh_next.extend(&stale);
         self.owe(&stale);
         let result = if self.poisoned {
@@ -673,11 +1002,8 @@ impl<D: DataSource> Runner<D> {
                 .and_then(|_| self.gate_step())
             {
                 Ok(()) => {
-                    for ((origin, id), (m, source, args, request)) in by.into_iter().zip(later) {
-                        let target = super::Target::Mutation(m);
-                        self.as_invocation(origin, id, |r| {
-                            r.enqueue(target, source, args, request, false)
-                        });
+                    for (cause, (target, source, args, request)) in by.into_iter().zip(later) {
+                        self.as_cause(cause, |r| r.enqueue(target, source, args, request, false));
                     }
                     self.update()
                 }
@@ -693,13 +1019,13 @@ impl<D: DataSource> Runner<D> {
         // `data_ready`): they are dropped, said in the journal, and their
         // writes end.
         if dropped {
-            for (m, ..) in std::mem::take(&mut self.unsent) {
-                let name = self.plan.str(self.plan.mutations[m].name).to_string();
+            for (target, ..) in std::mem::take(&mut self.unsent) {
+                let name = self.target_name(target);
                 self.log(super::lines::unsent_refused(
                     &name,
                     "data_ready was refused",
                 ));
-                self.end_write(m, None);
+                self.end_write(target, None);
             }
             self.sync_pending_flags();
         }
@@ -725,88 +1051,94 @@ impl<D: DataSource> Runner<D> {
     /// long ago, so a source's refusal ends that one send, said in the
     /// journal, as a refused reply does — never this commit.
     #[allow(clippy::type_complexity)]
-    fn send_unsent(
-        &mut self,
-    ) -> (
-        Vec<(CallOrigin, u64)>,
-        Vec<(usize, String, Vec<Value>, super::Request)>,
-    ) {
+    fn send_unsent(&mut self) -> (Vec<Cause>, Vec<super::Later>) {
         let (mut by, mut later) = (Vec::new(), Vec::new());
-        for (m, source, args, (origin, id)) in std::mem::take(&mut self.unsent) {
+        for (target, source, args, cause) in std::mem::take(&mut self.unsent) {
             let sent = later.len();
-            self.as_invocation(origin, id, |r| r.send_one(m, source, args, &mut later));
-            by.extend(std::iter::repeat_n((origin, id), later.len() - sent));
+            self.as_cause(cause, |r| r.send_one(target, source, args, &mut later));
+            by.extend(std::iter::repeat_n(cause, later.len() - sent));
         }
         self.sync_pending_flags();
         // Pending until the request goes out with the commit, or is let go.
-        for (m, ..) in &later {
-            self.pending_mut[*m] = true;
+        for m in later.iter().filter_map(|l| l.0.mutation()) {
+            self.pending_mut[m] = true;
         }
         (by, later)
     }
 
-    /// The origin and invocation a send made now keeps (`unsent`).
-    pub(super) fn sent_by(&self) -> (CallOrigin, u64) {
-        (self.call_origin(), self.invocation_id())
+    /// The cause a send made now keeps (`unsent`).
+    pub(super) fn sent_by(&self) -> Cause {
+        self.cause()
     }
 
-    /// One of [`Self::send_unsent`]'s sends, under its commit's origin.
+    /// One of [`Self::send_unsent`]'s sends, under its commit's origin. It
+    /// is asked as a send made now is (`ask_send`: its owner, its sockets,
+    /// its failure), except that a refusal ends this one send, said in the
+    /// journal, never the commit.
     fn send_one(
         &mut self,
-        m: usize,
+        target: super::Target,
         source: String,
         args: Vec<Value>,
-        later: &mut Vec<(usize, String, Vec<Value>, super::Request)>,
+        later: &mut Vec<super::Later>,
     ) {
-        let target = super::Target::Mutation(m);
-        let name = self.plan.str(self.plan.mutations[m].name).to_string();
-        self.mutation_requests += 1;
-        let answer = if Self::activity_send(&source) {
-            self.activity_request(&source, &args)
-        } else {
-            self.store.set_clock_ms(self.now_ms);
-            let answer = self
-                .data
-                .answer_for(target, &mut self.store, &source, &args);
-            self.refuse_locked(answer)
-        };
-        // What its turn sent as an answer (LLP 1016.000 D7, the amendment
-        // of 2026-10-18).
-        self.stage_answer(target);
-        let refused = match answer {
-            Ok(super::Answer::Now(value)) if self.conforms(&value, self.plan.mutations[m].ty) => {
-                match self.mutation_slot(m) {
-                    Ok(slot) => {
-                        self.forget_ticket(super::Target::Mutation(m));
-                        self.land_write(m, None, &value);
-                        self.slots[slot] = Value::some(value);
-                        self.landed.push(m);
-                        for r in self.declared_refreshes(m) {
-                            self.force_refresh(r);
-                            self.note_reasked(r);
-                        }
-                        None
-                    }
-                    Err(e) => Some(format!("{e:?}")),
+        let m = target
+            .mutation()
+            .expect("a send's target names its mutation");
+        // Read before a refusal ends it.
+        let write = self.asked_write(target);
+        let superseded = self.concluded_after(target);
+        let why = match self.ask_send(target, &source, &args, None) {
+            Ok(super::queue::Asked::Now(slot, value)) => {
+                if self.newest_wins(m) {
+                    self.forget_ticket(target);
                 }
+                // As a reply lands (`reply.rs`): in the instance that sent
+                // it, and only as the latest send to conclude.
+                self.record_landing(m, &value);
+                if !superseded {
+                    self.failed_mut[m] = None;
+                    self.land_send(m, slot, Value::some(value));
+                }
+                for r in self.declared_refreshes(m) {
+                    self.force_refresh(r);
+                    self.note_reasked(r);
+                }
+                return;
             }
-            Ok(super::Answer::Now(_)) => {
-                Some("its answer does not fit the mutation's shape".to_string())
+            Ok(super::queue::Asked::Later(request)) => {
+                later.push((target, source, args, request));
+                return;
             }
-            Ok(super::Answer::Later(request)) => {
-                later.push((m, source, args, request));
-                None
-            }
-            Err(error) => Some(format!("{error:?}")),
+            // `ask_send` set its failure, said why and ended its write.
+            Ok(super::queue::Asked::Failed) => None,
+            Err(e) => Some(format!("{e:?}")),
         };
-        if let Some(why) = refused {
-            self.log(super::lines::unsent_refused(&name, &why));
-            // Its write ends; the resources it showed in drop it in
-            // this commit, and a refusal of the commit does not bring
-            // it back.
-            self.refused_unsent.push((m, self.asked_write(m)));
-            self.end_write(m, None);
+        if let Some(why) = why {
+            self.log(super::lines::unsent_refused(self.mutation_name(m), &why));
+            self.end_write(target, None);
         }
+        // The resources it showed in drop it in this commit, and a refusal
+        // of the commit does not bring it back.
+        self.refused_unsent.push((target, write));
+    }
+}
+
+/// A public surface reader is the sole host fact allowed a kept launch answer.
+pub(super) fn kept_surface(plan: &exact_plan::Plan, i: usize) -> bool {
+    let row = &plan.resources[i];
+    row.keep
+        && !row.transient
+        && plan.str(row.source) == crate::surface_record::SOURCE
+        && crate::surface_record::surface_name(plan, row)
+            .is_some_and(|name| plan.surfaces.iter().any(|s| plan.str(s.name) == name))
+}
+
+impl<D: DataSource> Runner<D> {
+    pub(super) fn surface_seed_waiting(&self, i: usize) -> bool {
+        kept_surface(&self.plan, i)
+            && crate::surface_record::surface_name(&self.plan, self.resource_row(i))
+                .is_some_and(|name| !self.surface_records.contains_key(name))
     }
 }
 
@@ -819,9 +1151,19 @@ mod tests {
         let args = vec![Value::str("mv"), Value::Number(3.0)];
         let value = Value::record(vec![Value::Bool(true), Value::str("ada")]);
         let bytes = encode(&args, &value);
-        let (a, v) = decode(&bytes).unwrap();
+        let (a, v, marked) = decode(&bytes).unwrap();
         assert_eq!(a, args);
         assert_eq!(v.to_bytes(), value.to_bytes());
+        assert!(!marked);
+        let (a, v, marked) = decode(&encode_marked(&args, &value, true)).unwrap();
+        assert_eq!(
+            (a, v.to_bytes(), marked),
+            (args.clone(), value.to_bytes(), true)
+        );
+        // After the answer, only the mark
+        let mut other = bytes.clone();
+        other.extend(Value::str("kept").to_bytes());
+        assert!(decode(&other).is_none());
         assert!(decode(b"").is_none());
         assert!(decode(&bytes[..bytes.len() - 1]).is_none());
         // An entry kept as hex text, or bytes that are not an arguments list then one answer, is not used
@@ -845,6 +1187,56 @@ mod tests {
     }
 
     #[test]
+    fn activation_refuses_a_waiting_non_finite_send_without_asking_its_source() {
+        use crate::{DataError, Target};
+        use exact_kernel::{Kernel, NodeType};
+        use exact_plan::{builder::PlanBuilder, TypeKind};
+
+        struct Calls(usize);
+        impl DataSource for Calls {
+            fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
+                self.0 += 1;
+                Ok(Value::str("answer"))
+            }
+        }
+        let mut b = PlanBuilder::new(exact_kernel::SCHEMA_DIGEST, 1);
+        let string = b.primitive(TypeKind::String);
+        let optional = b.option(string);
+        let none = b.constant(&Value::NONE);
+        for name in ["invalid", "valid"] {
+            let slot = b.slot(name, optional, none);
+            b.mutation(name, slot, string);
+        }
+        b.node(NodeType::View as u8, None, None, 0, &[], &[], None);
+        let mut r = Runner::boot(
+            b.finish().unwrap(),
+            Calls(0),
+            Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        // Exercise activation's boundary independently of the action's check.
+        for (m, n) in [f64::INFINITY, 1.0].into_iter().enumerate() {
+            r.unsent.push((
+                Target::Mutation(m),
+                "save".into(),
+                vec![Value::Number(n)],
+                r.sent_by(),
+            ));
+        }
+        r.data_ready().unwrap();
+        assert_eq!(r.data.0, 1);
+        assert_eq!(r.mutation_requests(), 1);
+        assert_eq!(r.slot("invalid"), Some(&Value::NONE));
+        assert_eq!(r.slot("valid"), Some(&Value::some(Value::str("answer"))));
+        assert!(!r.has_pending());
+        assert!(r.pending_mut.iter().all(|pending| !pending));
+        assert!(r.journal().any(|line| line.contains("invalid")
+            && line.contains("argument 1 contains a non-finite number")));
+    }
+
+    #[test]
     fn size_refusal_matches_the_wire_budget_including_arguments_and_unicode() {
         let values = [
             Value::Unit,
@@ -862,6 +1254,15 @@ mod tests {
                     encode(args, value).len() <= MAX_KEPT_BYTES
                 );
             }
+        }
+        // The mark counts as one more identifying argument.
+        let edge = KEPT_DATA_BYTES - 5 - mark().to_bytes().len();
+        for size in [edge, edge + 1] {
+            let value = Value::str(&"x".repeat(size));
+            assert_eq!(
+                fits(&[mark()], &value),
+                encode_marked(&[], &value, true).len() <= MAX_KEPT_BYTES
+            );
         }
         // The data budget's edge: with no arguments, a string of the budget less its 5-byte header fits, one more does not.
         let edge = KEPT_DATA_BYTES - 5;

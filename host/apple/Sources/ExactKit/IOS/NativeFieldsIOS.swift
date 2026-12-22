@@ -1,5 +1,5 @@
 // @ref LLP 1104 D3–D6: native field chrome around the kernel's content box.
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 
 extension NodeView {
@@ -22,7 +22,7 @@ extension NodeView {
         f.backgroundColor = .clear
         f.delegate = self
         f.addTarget(self, action: #selector(fieldChanged), for: .editingChanged)
-        addSubview(f)
+        (clipBox ?? self).addSubview(f)
         field = f
     }
     /// An `input` made inside a closed `dialog` or popover, which the
@@ -34,7 +34,7 @@ extension NodeView {
         fieldWaits = false
         makeField()
         applyFieldStyle()
-        if let field { applyField(field, set: props, clear: []) }
+        if let field { applyField(field, value: props["value"]) }
         layoutField()
     }
     /// HTML's `enterkeyhint` as UIKit's return key, for an `input` and a
@@ -50,27 +50,33 @@ extension NodeView {
         default: unsaid
         }
     }
-    /// The props an `input`'s field shows: `set` and `clear` are what changed.
-    func applyField(_ f: UITextField, set: [String: String], clear: [String]) {
+    func applyField(_ f: UITextField, value: String?, emojiPickerChanged: Bool = false) {
         #if os(iOS)
         f.pasteDelegate = FieldSelections.tracks(self) ? self : nil
         #endif
-        f.tintColor = props["emojiPicker"] == "true" ? .clear : nil
-        if (set["emojiPicker"] != nil || clear.contains("emojiPicker")), f.isFirstResponder { f.reloadInputViews() }
-        if let v = props["value"] { writeValue(v, into: f) }
+        f.tintColor = fieldTint
+        if emojiPickerChanged, f.isFirstResponder { f.reloadInputViews() }
+        if let value { writeValue(value, into: f) }
         applyPlaceholder(f); applyFieldName(f)
         // The web's `type` and `inputmode`, as UIKit spells them.
         let type = props["type"] ?? "text"
         f.isSecureTextEntry = type == "password"
         // `autocomplete` names the field to AutoFill over what `type` implies (LLP 1102 §3.6).
         let content = Autofill.contentType(props["autocomplete"], fallback: type == "password" ? .password : type == "email" ? .emailAddress : nil)
-        let traitsChanged = f.autocapitalizationType != inputCapitalization || f.autocorrectionType != inputCorrection || f.spellCheckingType != inputSpellChecking || f.smartQuotesType != inputSmartQuotes || f.smartDashesType != inputSmartDashes || f.textContentType != content
+        var traitsChanged = f.autocapitalizationType != inputCapitalization || f.autocorrectionType != inputCorrection || f.spellCheckingType != inputSpellChecking || f.smartQuotesType != inputSmartQuotes || f.smartDashesType != inputSmartDashes || f.inlinePredictionType != inputInlinePrediction || f.textContentType != content
         f.textContentType = content
         f.autocapitalizationType = inputCapitalization
         f.autocorrectionType = inputCorrection
         f.spellCheckingType = inputSpellChecking
         f.smartQuotesType = inputSmartQuotes
         f.smartDashesType = inputSmartDashes
+        f.inlinePredictionType = inputInlinePrediction
+        #if os(iOS)
+        if #available(iOS 18.0, *) {
+            if f.writingToolsBehavior != inputWritingTools { traitsChanged = true }
+            f.writingToolsBehavior = inputWritingTools
+        }
+        #endif
         let keyboard: UIKeyboardType = switch props["inputMode"] ?? type {
         case "email": .emailAddress
         case "numeric": .numberPad
@@ -95,7 +101,7 @@ extension NodeView {
         // the web's keyboard stays its own.
         f.returnKeyType = NodeView.returnKey(props["enterKeyHint"], unsaid: type == "search" ? .search : .done)
         f.isEnabled = !disabled
-        if headerField != nil { presenter?.menus.promptInputChanged(self) } // a prompt's field stands in for it (PromptFieldIOS.swift)
+        if headerField != nil { presenter?.menus.promptInputChanged(self, value: value) }
         if isNativeTextControl { styleNativeField() }
         updateNumberStepper() // the platform's stepping control for `type="number"` (LLP 1116.007 D4)
     }
@@ -115,11 +121,11 @@ extension NodeView {
     }
     /// The style an `input`'s field shows.
     func applyFieldStyle() {
-    if focusRing != nil, outlineNone { showFocusRing(false) } // its ring goes with a restyle to `outline: none`
     field?.textAlignment = NSTextAlignment(rawValue: textAlignmentCode) ?? .left
     if let f = field, let t = text {
         f.font = t.font(size: number("font_size", PageFacts.defaultRootFontSize), weight: Int(number("font_weight", 400)), family: Int(number("font_family")), italic: (style["font_style"]?.string) == "italic", numeric: Int(number("font_variant_numeric")),
-            ligatures: Int(number("font_variant_ligatures")), stretch: CGFloat(number("font_stretch", 100)), variations: FontAxis.of(style))
+            ligatures: Int(number("font_variant_ligatures")), stretch: CGFloat(number("font_stretch", 100)), variations: FontAxis.of(style),
+            features: FontFeature.of(style))
         f.textColor = fieldInk
         applyPlaceholder(f)
         styleNativeField()
@@ -132,7 +138,7 @@ extension NodeView {
     /// alert prompt's: `headerField`). UIKit sets default attributes over the
     /// whole text, a composition's marked text too, so not while one is
     /// marked: its end (`unmarkText`, `fieldChanged`) applies it.
-    func applyFieldDirection() {
+    package func applyFieldDirection() {
         let alignment = NSTextAlignment(rawValue: textAlignmentCode) ?? .left
         for f in [field, headerField].compactMap({ $0 }) where f.markedTextRange == nil {
             if f.textAlignment != alignment { f.textAlignment = alignment } // a stand-in's too: CSS's side, not UIKit's
@@ -153,7 +159,7 @@ extension NodeView {
     /// overrides that role (LLP 1121 D9), else none, as before (the page
     /// shows through the box Exact paints; a search field's chrome keeps
     /// UIKit's fill).
-    var fieldGroundColor: UIColor? {
+    package var fieldGroundColor: UIColor? {
         guard isNativeTextControl, !wrote("background_color") else { return nil }
         return ThemeRoles.color("Field", in: self)
     }
@@ -226,25 +232,33 @@ extension NodeView {
         field.adjustsFontForContentSizeCategory = isNativeTextControl
         field.clearButtonMode = search ? .whileEditing : .never
         if search, searchChrome == nil {
-            insertSubview(SearchChrome(), belowSubview: field)
+            let chrome = presenter?.session?.fieldChrome.takeSpareSearchChrome() ?? SearchChrome()
+            (clipBox ?? self).insertSubview(chrome, belowSubview: field)
         } else if !search, let chrome = searchChrome {
             chrome.removeFromSuperview()
         }
         // The chrome's fill is the design's Field where it overrides it.
         searchChrome?.backgroundColor = fieldGroundColor
         #endif
+        field.tintColor = fieldTint
         if isNativeTextControl {
             field.defaultTextAttributes[.kern] = number("letter_spacing")
-            field.tintColor = caretColor ?? ownTintColor("accent_color")
             showFocusRing(false)
         }
         layoutField()
     }
-    func applyFieldContent(_ payload: [String: Any]) {
-        let r = payload["rect"] as? [Double]
-        let box = r.flatMap { $0.count == 4 ? CGRect(x: $0[0], y: $0[1], width: $0[2], height: $0[3]) : nil }
-        applyKernelContentBox(box, padding: NodeView.sentPadding(payload))
-        let cell = box != nil && payload["cell"] as? Bool == true
+    /// An `input`'s tint, which colours UIKit's caret and selection handles:
+    /// clear in the emoji picker's field, which shows no caret, else the
+    /// author's `caret-color`, else a native field's accent; nil, a bare
+    /// field takes the tint around it (`UIView.tintColor`).
+    private var fieldTint: UIColor? {
+        if props["emojiPicker"] == "true" { return .clear }
+        return isNativeTextControl ? caretColor ?? ownTintColor("accent_color") : caretColor
+    }
+    func applyFieldContent(_ op: BatchOp) {
+        let box = op.contentRect
+        applyKernelContentBox(box, padding: op.contentPadding)
+        let cell = box != nil && op.fieldCell == true
         if cell != fieldInCell {
             fieldInCell = cell
             if field != nil { styleNativeField() }
@@ -253,7 +267,7 @@ extension NodeView {
     }
 }
 
-#if os(iOS)
+#if os(iOS) || os(visionOS)
 extension NodeView {
     /// The cell is the field (LLP 1116.005 D2): a touch in a grouped list's
     /// cell that its row leaves to no control of its own (the cell's margins,
@@ -303,7 +317,7 @@ final class SearchChrome: UISearchTextField {
 
 extension NodeView {
     /// The search chrome behind this node's field, when it is a native search field.
-    var searchChrome: SearchChrome? { subviews.lazy.compactMap { $0 as? SearchChrome }.first }
+    var searchChrome: SearchChrome? { (clipBox ?? self).subviews.lazy.compactMap { $0 as? SearchChrome }.first }
 }
 #endif
 
@@ -331,14 +345,14 @@ extension TextArea {
 }
 #endif
 
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 extension Presenter {
     /// Applies a `fieldContent` op. A content box touches its node here,
     /// where it takes effect: the paragraph laid out in it, and a native
     /// button's face, whose padding the kernel resolved with it, asked for
     /// again at its next read.
     func applyContentGeometry(_ v: NodeView, _ op: BatchOp) {
-        v.applyFieldContent(op.payload)
+        v.applyFieldContent(op)
         // A paragraph's content box is where its pixels are, not what they
         // say (`textRasterGeometryChanged`). One with no pixels for it (a new
         // paragraph, a box of another size) is painted as the batch ends, with

@@ -96,12 +96,16 @@ pub(super) fn measure<'a>(
             })
         })
     };
+    let mut pending = false;
     let base = match *natural {
         Some(n) => n,
         None => {
-            let n = at(1.0, AxisOffer::MinContent)?.width;
-            *natural = Some(n);
-            n
+            let metrics = at(1.0, AxisOffer::MinContent)?;
+            pending |= metrics.pending;
+            if !metrics.pending {
+                *natural = Some(metrics.width);
+            }
+            metrics.width
         }
     };
     let least = floor(arena, slot);
@@ -113,6 +117,7 @@ pub(super) fn measure<'a>(
             metrics = at(s, width)?;
         }
     }
+    metrics.pending |= pending;
     Some((metrics, s))
 }
 
@@ -125,9 +130,12 @@ pub(super) fn settle(arena: &mut NodeArena, tree: &mut LayoutTree) -> Vec<NodeKe
     let mut moved = Vec::new();
     let slots: Vec<u32> = tree.fitting.iter().copied().collect();
     for slot in slots {
-        let node = arena
-            .taffy(slot)
-            .filter(|_| arena.is_live(slot) && fits(arena, slot));
+        if !arena.is_live(slot) {
+            tree.fitting.remove(&slot);
+            arena.fit_scales.remove(&slot);
+            continue;
+        }
+        let node = arena.taffy(slot).filter(|_| fits(arena, slot));
         let scale = match node {
             None => {
                 tree.fitting.remove(&slot);
@@ -163,10 +171,7 @@ pub(super) fn settle(arena: &mut NodeArena, tree: &mut LayoutTree) -> Vec<NodeKe
                     .unwrap_or(1.0)
             }
         };
-        if arena.fit_scale(slot).to_bits() == scale.to_bits() || !arena.is_live(slot) {
-            if !arena.is_live(slot) {
-                arena.fit_scales.remove(&slot);
-            }
+        if arena.fit_scale(slot).to_bits() == scale.to_bits() {
             continue;
         }
         if scale < 1.0 {

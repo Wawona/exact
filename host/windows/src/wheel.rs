@@ -1,35 +1,123 @@
 //! Mouse notches use Windows preferences; precision deltas already name pixels.
-use exact_linux::{presenter::Scroller, Presenter};
+use exact_painted::presenter::Scroller;
+use exact_painted::Presenter;
 use exact_runner::DataSource;
-use winit::event::MouseScrollDelta;
+
+mod pending;
+#[cfg(windows)]
+pub(super) use pending::*;
 
 // WinUI ScrollPresenter's line-sized change, in logical pixels.
 // https://github.com/microsoft/microsoft-ui-xaml/blob/main/controls/dev/ScrollPresenter/ScrollPresenter.cpp
-const LINE: f32 = 16.;
+pub(super) const LINE: f32 = 16.;
 
+pub(super) fn deliver<D: DataSource>(
+    p: &mut Presenter<D>,
+    run: pending::Run,
+    dispatch: impl FnOnce(&mut Presenter<D>, pending::Report),
+) {
+    let report = run.report;
+    // Anchor snap and zoom quiet windows at report arrival while the runner's
+    // live clock keeps advancing through authored handlers.
+    p.with_wheel_time(report.at_ms, |p| {
+        if !run.advanced {
+            if let Some(error) = p.advance(report.at_ms) {
+                eprintln!("exact-windows: {error}");
+            }
+        }
+        // Match `window_event`: settle work due by where the advance left the
+        // clock, including a live callback that finished past `report.at_ms`.
+        let now = p.host().now();
+        p.person(now, |p| dispatch(p, report));
+    });
+}
+
+pub(super) fn deadline<D: DataSource>(
+    p: &Presenter<D>,
+    deferred_native: Option<f64>,
+) -> Option<f64> {
+    // Input advances to the nominal runner deadline. LLP 1147 D11 gives
+    // independent native timers to their callbacks, including early arrivals.
+    p.host()
+        .runner()
+        .timer_due_ms()
+        .into_iter()
+        .chain(p.advance_due_ms())
+        .chain(deferred_native)
+        .reduce(f64::min)
+}
+
+pub(super) fn service_deadline<D: DataSource>(
+    p: &Presenter<D>,
+    deferred_native: Option<f64>,
+    agent: bool,
+) -> Option<f64> {
+    // Non-idle service wakes include gamepad rumble stops, delayed motion,
+    // image turns and canvas performance timers alongside runner deadlines.
+    // Agent drives advance virtual time explicitly rather than on wall time.
+    (!agent)
+        .then(|| p.non_idle_wake_due_ms())
+        .flatten()
+        .into_iter()
+        .chain(deferred_native)
+        .reduce(f64::min)
+}
+
+#[cfg(windows)]
 pub(super) fn dispatch<D: DataSource>(
     presenter: &mut Presenter<D>,
     at: (f32, f32),
-    delta: MouseScrollDelta,
+    delta: Delta,
     scale: f64,
 ) {
-    let (dx, dy) = match delta {
-        MouseScrollDelta::PixelDelta(at) => pixels(at, scale),
-        MouseScrollDelta::LineDelta(x, y) => {
-            let counts = preferences();
-            let chain = presenter.scrollers_at(at.0, at.1).chain;
-            notches((-x, -y), counts, &chain, presenter.viewport())
+    match delta {
+        Delta::Pixels(x, y) => {
+            let (dx, dy) = pixels((x, y), scale);
+            presenter.touchpad_at(at.0, at.1, dx, dy);
         }
-    };
-    presenter.wheel_at(at.0, at.1, dx, dy);
+        Delta::Lines { .. } | Delta::FineLines { .. } => dispatch_lines(presenter, at, delta),
+    }
 }
 
-fn pixels(at: winit::dpi::PhysicalPosition<f64>, scale: f64) -> (f32, f32) {
-    ((-at.x / scale) as f32, (-at.y / scale) as f32)
+fn dispatch_lines<D: DataSource>(
+    presenter: &mut Presenter<D>,
+    at: (f32, f32),
+    delta: pending::Delta,
+) {
+    let (x, y, counts, fine) = match delta {
+        pending::Delta::Lines { x, y, counts } => (x, y, counts, false),
+        pending::Delta::FineLines { x, y, counts } => (x, y, counts, true),
+        pending::Delta::Pixels(..) => unreachable!("line delta required"),
+    };
+    let chain = presenter.scrollers_at(at.0, at.1).chain;
+    let (dx, dy) = notches((-x, -y), counts, &chain, presenter.viewport());
+    if fine {
+        presenter.touchpad_at(at.0, at.1, dx, dy);
+    } else {
+        presenter.wheel_at(at.0, at.1, dx, dy);
+    }
+}
+
+// winit gives `WM_MOUSEWHEEL`'s distance in notches (it divides by
+// `WHEEL_DELTA`). A notched wheel sends whole numbers and a precision touchpad
+// mostly fractions, so a fraction is taken for a touchpad's tick and a whole
+// number for a wheel's.
+// https://learn.microsoft.com/windows/win32/inputdev/wm-mousewheel
+// The message does not say which device sent it: a high-resolution wheel's
+// fractions rest a snapping scroller as a touchpad's do, and a touchpad's tick
+// of exactly a notch is read as a wheel's. Chromium tells the devices apart by
+// reading the touchpad through Direct Manipulation.
+fn whole_lines(x: f32, y: f32) -> bool {
+    x.fract() == 0. && y.fract() == 0.
+}
+
+fn pixels((x, y): (f64, f64), scale: f64) -> (f32, f32) {
+    ((-x / scale) as f32, (-y / scale) as f32)
 }
 
 #[allow(unsafe_code)]
-fn preferences() -> [u32; 2] {
+#[cfg(windows)]
+pub(super) fn preferences() -> [u32; 2] {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         SystemParametersInfoW, SPI_GETWHEELSCROLLCHARS, SPI_GETWHEELSCROLLLINES,
     };
@@ -62,7 +150,8 @@ fn notches(
     let port = chain
         .iter()
         .find(|s| {
-            takes(s.axes.0, delta.0, s.offset.0, s.max.0)
+            let dx = if s.from_right { -delta.0 } else { delta.0 };
+            takes(s.axes.0, dx, s.offset.0, s.max.0)
                 || takes(s.axes.1, delta.1, s.offset.1, s.max.1)
         })
         .map_or(viewport, |s| (s.port[2], s.port[3]));
@@ -78,69 +167,4 @@ fn notches(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn scroller(port: (f32, f32), max: (f32, f32), offset: (f32, f32)) -> Scroller {
-        Scroller {
-            id: 1,
-            axes: (max.0 > 0., max.1 > 0.),
-            max,
-            offset,
-            port: [0., 0., port.0, port.1],
-            node: false,
-        }
-    }
-
-    #[test]
-    fn fractional_notches_honor_independent_counts_and_disabled_axes() {
-        let viewport = (800., 600.);
-        assert_eq!(notches((0.25, -1.), [3, 5], &[], viewport), (12., -80.));
-        assert_eq!(notches((1., 1.), [0, 0], &[], viewport), (0., 0.));
-        assert_eq!(notches((1., 1.), [0, 2], &[], viewport), (0., 32.));
-        assert_eq!(notches((1., 1.), [2, 0], &[], viewport), (32., 0.));
-    }
-
-    #[test]
-    fn page_notches_follow_the_receiving_nested_viewport_and_direction() {
-        let inner = scroller((200., 64.), (0., 240.), (0., 240.));
-        let outer = scroller((800., 600.), (0., 1000.), (0., 0.));
-        let chain = [inner, outer];
-        let page = [u32::MAX; 2];
-        assert_eq!(notches((0., -1.), page, &chain, (900., 700.)), (0., -64.));
-        assert_eq!(notches((0., 1.), page, &chain, (900., 700.)), (0., 600.));
-        assert_eq!(notches((0., -0.25), page, &chain, (900., 700.)), (0., -16.));
-        assert_eq!(
-            notches((0., -1.), [3, 100], &chain, (900., 700.)),
-            (0., -64.)
-        );
-    }
-
-    #[test]
-    fn a_diagonal_tick_keeps_one_receivers_page_and_disabled_axes_do_not_claim_it() {
-        let strip = scroller((200., 80.), (1000., 0.), (0., 0.));
-        let outer = scroller((800., 600.), (0., 1000.), (0., 0.));
-        let chain = [strip, outer];
-        assert_eq!(
-            notches((1., 1.), [u32::MAX; 2], &chain, (900., 700.)),
-            (200., 80.)
-        );
-        assert_eq!(
-            notches((1., 1.), [0, u32::MAX], &chain, (900., 700.)),
-            (0., 600.)
-        );
-    }
-
-    #[test]
-    fn precision_wheels_preserve_distance_at_each_display_scale() {
-        for scale in [1., 1.25, 1.5, 2.] {
-            assert_eq!(
-                pixels(
-                    winit::dpi::PhysicalPosition::new(3.5 * scale, -12.25 * scale),
-                    scale
-                ),
-                (-3.5, 12.25)
-            );
-        }
-    }
-}
+mod tests;

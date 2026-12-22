@@ -4,8 +4,12 @@ import QuartzCore
 import XCTest
 #if os(macOS)
 import AppKit
+#else
+import UIKit
+import UIKit.UIGestureRecognizerSubclass
 #endif
 @testable import ExactKit
+@testable import ExactDrag
 import ExactCore
 
 // Exercise the production decoder even when a fixture is written as JSON values.
@@ -26,6 +30,21 @@ private final class ClockTicks: @unchecked Sendable {
 }
 
 final class SessionClockTimerTests: XCTestCase {
+    func testBareRequestFullscreenNamesTheHostRefusal() throws {
+        let session = ExactApp.shared.makeSession()
+        defer { session.destroy() }
+        XCTAssertNil(session.boot(size: CGSize(width: 390, height: 844)).error)
+        session.apply(wireBatch([["op": "command", "name": "requestFullscreen", "args": []]]))
+        #if os(macOS)
+        let reason = "not built on this host yet"
+        #else
+        let reason = "this host has no window"
+        #endif
+        waitFor("window full-screen refusal") {
+            session.agent(#"{"op":"logs","since":0}"#).contains("requestFullscreen refused: \(reason)")
+        }
+    }
+
     func testAgentLaunchPlaceDefaultsAndOverrides() {
         let defaults = LaunchPlace(environment: ["EXACT_AGENT": "1"])
         XCTAssertEqual(defaults.locale, "en-US")
@@ -56,6 +75,16 @@ final class SessionClockTimerTests: XCTestCase {
         session.tellTime()
         session.tellTime()
         XCTAssertEqual(session.launchPlace, launch)
+    }
+
+    /// The table is chosen for the first preferred language a strings table serves, as the system chooses the
+    /// bundle's localization, so their directions agree (#486).
+    func testTheViewerLocaleIsTheFirstPreferredLanguageATableServes() {
+        XCTAssertEqual(SessionFacts.viewerLocale(preferred: ["fr-FR", "ar-MA"], localizations: ["en", "ar"]), "ar-MA")
+        XCTAssertEqual(SessionFacts.viewerLocale(preferred: ["zh-Hant-TW", "en"], localizations: ["en", "zh-hant"]), "zh-Hant-TW")
+        XCTAssertEqual(SessionFacts.viewerLocale(preferred: ["en-GB", "ar"], localizations: ["en", "ar"]), "en-GB")
+        XCTAssertEqual(SessionFacts.viewerLocale(preferred: ["fr-FR", "de"], localizations: ["en", "ar"]), "fr-FR", "none served: the runner takes the base")
+        XCTAssertEqual(SessionFacts.viewerLocale(preferred: ["fr-FR"], localizations: []), "fr-FR")
     }
 
     /// The hour cycle the user forces is the format locale's `hc` keyword,
@@ -109,6 +138,82 @@ final class SessionClockTimerTests: XCTestCase {
         #endif
     }
 
+    /// The session's clock stops while the system sleeps and the date does
+    /// not, so the date at the clock's zero moves by the sleep: it is told
+    /// again at the next timer's or frame's check (`followOffset`), and at
+    /// once on a wake or a clock change. `machineDate` set ahead stands for
+    /// the sleep or the clock being set.
+    func testTheDateIsToldAgainAfterASleepOrAClockChange() throws {
+        #if os(macOS)
+        defer { ExactSession.machineDate = Date.init }
+        let source = "shape Time\n  epochAtZero: number\ncomponent App\n  resource time = exactTime() as shape Time\n  view\n    text `${time.epochAtZero}`\n"
+        let session = ExactSession(app: ExactApp.shared, label: "slept", launchPlace: LaunchPlace(environment: [:]))
+        defer { session.destroy() }
+        XCTAssertNil(session.boot(plan: try TableFixture.plan(source), size: CGSize(width: 390, height: 844)).error)
+        func epoch() -> Double? { session.presenter.views.values.lazy.compactMap { $0.props["text"].flatMap(Double.init) }.first }
+        func told(_ want: Double) -> Bool { epoch().map { abs($0 - want) < 1000 } ?? false }
+        waitFor("the date") { epoch() != nil }
+        let start = try XCTUnwrap(epoch())
+        ExactSession.machineDate = { Date(timeIntervalSinceNow: 3600) }
+        session.followOffset()
+        waitFor("the date an hour on, at a check") { told(start + 3_600_000) }
+        ExactSession.machineDate = { Date(timeIntervalSinceNow: 7200) }
+        NotificationCenter.default.post(name: .NSSystemClockDidChange, object: nil)
+        waitFor("the date two hours on, at a clock change") { told(start + 7_200_000) }
+        ExactSession.machineDate = { Date(timeIntervalSinceNow: 10800) }
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didWakeNotification, object: NSWorkspace.shared)
+        waitFor("the date three hours on, at a wake") { told(start + 10_800_000) }
+        // Less than a second is the same date: nothing is told.
+        ExactSession.machineDate = { Date(timeIntervalSinceNow: 10800.5) }
+        session.followOffset()
+        XCTAssertEqual(try XCTUnwrap(epoch()), start + 10_800_000, accuracy: 1000)
+        #endif
+    }
+
+    /// A press right after a sleep, before any frame or notice checks the
+    /// date, reads the date now: the input checks it first. A check the
+    /// runtime refuses (here held, as over a restart's reset) tells nothing,
+    /// so the next check tells the date though it has not moved since.
+    func testAPressAfterASleepReadsTheDateNowAndARefusedTellIsToldAgain() throws {
+        #if os(macOS)
+        defer { ExactSession.machineDate = Date.init }
+        let source = """
+        shape Time
+          epochAtZero: number
+        component App
+          resource time = exactTime() as shape Time
+          state pressedAt = 0
+          action stamp
+            pressedAt = time.epochAtZero
+          view
+            column
+              button press=stamp testId="stamp"
+                text "Stamp"
+              text `${pressedAt}` testId="stamped"
+              text `${time.epochAtZero}` testId="epoch"
+        """
+        let session = ExactSession(app: ExactApp.shared, label: "slept-press", launchPlace: LaunchPlace(environment: [:]))
+        defer { session.destroy() }
+        XCTAssertNil(session.boot(plan: try TableFixture.plan(source + "\n"), size: CGSize(width: 390, height: 844)).error)
+        func node(_ testId: String) -> UInt32? { session.presenter.views.values.first { $0.props["testId"] as? String == testId }?.id }
+        func number(_ testId: String) -> Double? { node(testId).flatMap { session.presenter.views[$0]?.props["text"] as? String }.flatMap(Double.init) }
+        waitFor("the date") { (number("epoch") ?? 0) > 0 }
+        let start = try XCTUnwrap(number("epoch"))
+        let stamp = try XCTUnwrap(node("stamp"))
+        ExactSession.machineDate = { Date(timeIntervalSinceNow: 3600) }
+        session.presenter.onPress?(stamp) // in this turn: no frame or notice runs first
+        XCTAssertEqual(try XCTUnwrap(number("stamped")), start + 3_600_000, accuracy: 1000, "the press read the date after the sleep")
+
+        ExactSession.machineDate = { Date(timeIntervalSinceNow: 7200) }
+        session.runtime.held = true
+        session.followOffset()
+        session.runtime.held = false
+        _ = session.runtime.takeHeldCalls()
+        session.followOffset()
+        waitFor("the refused date, told at the next check") { number("epoch").map { abs($0 - (start + 7_200_000)) < 1000 } ?? false }
+        #endif
+    }
+
     func testTargetedLayoutDigestStaysWithEachSessionsNode() throws {
         #if os(macOS)
         let a = ExactApp.shared.makeSession(), b = ExactApp.shared.makeSession()
@@ -139,12 +244,14 @@ final class SessionClockTimerTests: XCTestCase {
     func testAgentPreferencesReachEveryLiveSession() throws {
         #if os(macOS)
         let before = DisplayPreferences.agent
-        defer { DisplayPreferences.agent = before }
+        let reader = DisplayPreferences.agentScreenReader
+        DisplayPreferences.agentScreenReader = "off"
+        defer { DisplayPreferences.agent = before; DisplayPreferences.agentScreenReader = reader }
         DisplayPreferences.agent = (false, false)
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
-        let source = "shape Preferences\n  prefersReducedMotion: bool\n  prefersReducedTransparency: bool\ncomponent App\n  resource prefs = exactViewport() as shape Preferences\n  view\n    column\n      text (prefs.prefersReducedMotion ? \"reduce motion\" : \"allow motion\")\n      text (prefs.prefersReducedTransparency ? \"reduce transparency\" : \"allow transparency\")\n"
+        let source = "shape Preferences\n  screenReader: string\n  prefersReducedMotion: bool\n  prefersReducedTransparency: bool\ncomponent App\n  resource prefs = exactViewport() as shape Preferences\n  view\n    column\n      text prefs.screenReader\n      text (prefs.prefersReducedMotion ? \"reduce motion\" : \"allow motion\")\n      text (prefs.prefersReducedTransparency ? \"reduce transparency\" : \"allow transparency\")\n"
         try source.write(to: dir.appendingPathComponent("app.contract"), atomically: true, encoding: .utf8)
         let compiler = Process()
         compiler.executableURL = URL(fileURLWithPath: try XCTUnwrap(ProcessInfo.processInfo.environment["EXACT_CONTRACT"], "build.mjs --test builds the Contract compiler and names it"))
@@ -157,10 +264,12 @@ final class SessionClockTimerTests: XCTestCase {
         for session in [a, b] {
             XCTAssertNil(session.boot(plan: plan, size: CGSize(width: 390, height: 844)).error)
         }
-        let reply = a.agentInstance.prefer(["media": ["prefers-reduced-motion": "reduce", "prefers-reduced-transparency": "reduce"]])
+        XCTAssertTrue(a.presenter.views.values.contains { $0.props["text"] == "off" })
+        let reply = a.agentInstance.prefer(["media": ["prefers-reduced-motion": "reduce", "prefers-reduced-transparency": "reduce"], "page": ["screen-reader": "on"]])
         XCTAssertNil(reply["error"])
         for session in [a, b] {
             let words = session.presenter.views.values.compactMap { $0.props["text"] }
+            XCTAssertTrue(words.contains("on"), "\(session.label): \(words)")
             XCTAssertTrue(words.contains("reduce motion"), "\(session.label): \(words)")
             XCTAssertTrue(words.contains("reduce transparency"), "\(session.label): \(words)")
         }
@@ -168,8 +277,22 @@ final class SessionClockTimerTests: XCTestCase {
         defer { c.destroy() }
         XCTAssertNil(c.boot(plan: plan, size: CGSize(width: 390, height: 844)).error)
         XCTAssertTrue(c.presenter.views.values.contains { $0.props["text"] == "reduce motion" })
+        XCTAssertTrue(c.presenter.views.values.contains { $0.props["text"] == "on" })
+        for reading in ["off", "unknown", "on"] {
+            XCTAssertNil(a.agentInstance.prefer(["page": ["screen-reader": reading]])["error"])
+            for session in [a, b, c] {
+                XCTAssertTrue(session.presenter.views.values.contains { $0.props["text"] == reading })
+            }
+        }
         #endif
     }
+
+    #if os(macOS)
+    func testSquareMonitorKeepsItsNaturalOrientation() {
+        let size = CGSize(width: 1920, height: 1920)
+        XCTAssertEqual((0..<4).map { DisplayPreferences.desktopOrientationBits(size, $0) >> 20 }, [16, 21, 26, 31])
+    }
+    #endif
 
     func testScreenNotificationsRepublishDynamicRange() throws {
         #if os(macOS)
@@ -404,3 +527,33 @@ extension SessionClockTimerTests {
         XCTAssertEqual(batch.nativeTimers?.first?.generation, UInt64.max)
     }
 }
+
+#if canImport(UIKit)
+extension SessionClockTimerTests {
+    private final class ScrollTouch: TimerScrollTouch {
+        // uikit receives no system touch sequence in a unit test; retain the requested state.
+        private var phase = UIGestureRecognizer.State.possible
+        override var state: UIGestureRecognizer.State { get { phase } set { phase = newValue } }
+    }
+
+    func testScrollTouchObservationFinishesAfterEndingOrCancellingTheLastFinger() {
+        for cancelled in [false, true] {
+            let observer = ScrollTouch(changed: {})
+            let pan = UIPanGestureRecognizer()
+            let first = UITouch(), second = UITouch(), event = UIEvent()
+            observer.touchesBegan([first, second], with: event)
+            XCTAssertTrue(observer.held)
+            observer.touchesEnded([first], with: event)
+            XCTAssertEqual(observer.state, .possible, "the remaining finger still holds timer admission")
+            XCTAssertTrue(observer.held)
+            if cancelled { observer.touchesCancelled([second], with: event) }
+            else { observer.touchesEnded([second], with: event) }
+            XCTAssertEqual(observer.state, .failed, "an observer must finish so UIKit can reset the scroll and system gestures after a Home cancellation")
+            XCTAssertFalse(observer.held)
+            XCTAssertFalse(observer.cancelsTouchesInView)
+            XCTAssertFalse(observer.canPrevent(pan))
+            XCTAssertFalse(observer.canBePrevented(by: pan))
+        }
+    }
+}
+#endif

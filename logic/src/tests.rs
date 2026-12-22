@@ -2,6 +2,11 @@ use super::*;
 use exact_plan::bytes::Writer;
 use exact_runner::Dispatch;
 use serde_json::json;
+use std::sync::Arc;
+
+/// The host work these tests hand out (LLP 1047.001 D12).
+struct TestWork;
+impl exact_runner::HostWork for TestWork {}
 
 struct Fixture;
 impl DataSource for Fixture {
@@ -20,9 +25,47 @@ impl DataSource for Fixture {
             None => Dispatch::Missing,
         }
     }
+    fn host_continuation(&self, token: u64) -> bool {
+        token == 7
+    }
+    fn keeps_sent(&self, fetch: u64) -> bool {
+        fetch == 9
+    }
+    fn module_delivery(
+        &mut self,
+        store: &mut Store,
+        token: u64,
+        outcome: Outcome,
+    ) -> Result<Option<exact_runner::Request>, DataError> {
+        let Outcome::Response(response) = outcome else {
+            panic!("a kept reply")
+        };
+        store.set_durable("token", std::str::from_utf8(&response.body).unwrap())?;
+        Ok(Some(exact_runner::Request::continuation::<TestWork>(
+            token + 1,
+        )))
+    }
 }
 
 crate::configured!(ConfiguredFixture, Fixture, || Swappable::off(Fixture));
+
+#[test]
+fn configured_entry_preserves_a_kept_delivery_continuation() {
+    let mut source = ConfiguredFixture::default();
+    let mut store = Store::new(source.grants(), []);
+    let outcome = Outcome::Response(exact_runner::Response {
+        status: 200,
+        headers: vec![],
+        body: b"renewed".to_vec(),
+    });
+    let request = source
+        .module_delivery(&mut store, 7, outcome)
+        .unwrap()
+        .unwrap();
+    assert_eq!(request.continuation, Some(8));
+    assert_eq!(store.get("token"), Some("renewed"));
+    assert!(store.take_writes()[0].durable);
+}
 
 #[test]
 fn configured_embedded_executor_preserves_browser_continuation_routing() {
@@ -35,6 +78,147 @@ fn configured_embedded_executor_preserves_browser_continuation_routing() {
     ));
     assert_eq!(source.placement(), exact_runner::Placement::Main);
 }
+
+#[test]
+fn configured_entry_preserves_host_continuations_and_kept_fetches() {
+    let source = ConfiguredFixture::default();
+    assert!(source.host_continuation(7));
+    assert!(!source.host_continuation(8));
+    assert!(source.keeps_sent(9));
+    assert!(!source.keeps_sent(10));
+}
+
+#[test]
+fn configured_entry_passes_the_shared_secret_backend_and_configuration_errors() {
+    #[derive(Default)]
+    struct Source(Option<Arc<dyn exact_runner::SharedSecrets>>);
+    impl DataSource for Source {
+        fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
+            Ok(Value::Bool(self.0.is_some()))
+        }
+        fn configure_secrets(
+            &mut self,
+            secrets: Arc<dyn exact_runner::SharedSecrets>,
+        ) -> Result<(), DataError> {
+            if self.0.is_some() {
+                return Err(DataError::Unavailable("already configured".into()));
+            }
+            self.0 = Some(secrets);
+            Ok(())
+        }
+    }
+    struct Secrets;
+    impl exact_runner::SharedSecrets for Secrets {
+        fn acquire(
+            &self,
+            _: &str,
+            _: Arc<dyn Fn() + Send + Sync>,
+        ) -> Box<dyn exact_runner::SecretWait> {
+            panic!("configuration must not acquire a secret")
+        }
+    }
+    crate::configured!(Entry, Source, || Swappable::off(Source::default()));
+    let mut source = Entry::default();
+    let secrets: Arc<dyn exact_runner::SharedSecrets> = Arc::new(Secrets);
+    source.configure_secrets(secrets.clone()).unwrap();
+    assert_eq!(source.query("configured", &[]).unwrap(), Value::Bool(true));
+    assert!(Arc::ptr_eq(
+        source.0.embedded.as_ref().unwrap().0.as_ref().unwrap(),
+        &secrets,
+    ));
+    assert!(matches!(
+        source.configure_secrets(secrets),
+        Err(DataError::Unavailable(message)) if message == "already configured"
+    ));
+}
+
+/// A source that names no app id takes the manifest's, which the host keys
+/// its storage roots by; one that names its own keeps it, and a replacement
+/// keeps the id the binary admitted.
+#[test]
+fn a_source_without_an_id_takes_the_manifests() {
+    #[derive(Default)]
+    struct Unnamed;
+    impl DataSource for Unnamed {
+        fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
+            Ok(Value::Number(1.))
+        }
+    }
+    crate::configured!(Entry, Unnamed, || Swappable::off(Unnamed)
+        .named("com.example.unnamed"));
+    assert_eq!(Entry::default().app_id(), "com.example.unnamed");
+    assert_eq!(Swappable::off(Unnamed).app_id(), "");
+    assert_eq!(
+        Swappable::wasm(Fixture).named("com.example.other").app_id(),
+        "test.logic"
+    );
+    let native = Swappable::wasm(Unnamed)
+        .with_native("abc", || Unnamed)
+        .named("com.example.unnamed");
+    let mut plan = exact_plan::builder::PlanBuilder::new(0, 0)
+        .finish()
+        .unwrap();
+    plan.app_id = "com.example.unnamed".into();
+    let plan = plan.encode();
+    let module = wasm("");
+    let mut meta: serde_json::Value = serde_json::from_str(&receipt(&plan, &module)).unwrap();
+    meta["appId"] = json!("com.example.unnamed");
+    meta["grants"] = json!("");
+    meta["source"] = json!("abc");
+    let replaced = native
+        .replacement(&plan, &meta.to_string(), module)
+        .unwrap();
+    assert!(replaced.embedded.is_some());
+    assert_eq!(replaced.app_id(), "com.example.unnamed");
+}
+
+/// Under a variant (LLP 1030.008 D2) a source naming none or naming the base
+/// app takes the variant's id, one naming another keeps its own (the runner's
+/// gate refuses it), and a replacement keeps the variant's id.
+#[test]
+fn a_variant_names_a_source_that_names_the_base_app() {
+    let variant = |source: Swappable<Fixture>| source.named_variant("test.logic.dev", "test.logic");
+    assert_eq!(variant(Swappable::wasm(Fixture)).app_id(), "test.logic.dev");
+    assert_eq!(
+        Swappable::wasm(Fixture)
+            .named_variant("com.other.dev", "com.other")
+            .app_id(),
+        "test.logic"
+    );
+    let native = variant(Swappable::wasm(Fixture).with_native("abc", || Fixture));
+    let mut plan = exact_plan::builder::PlanBuilder::new(0, 0)
+        .finish()
+        .unwrap();
+    plan.app_id = "test.logic.dev".into();
+    let plan = plan.encode();
+    let module = wasm("");
+    let mut meta: serde_json::Value = serde_json::from_str(&receipt(&plan, &module)).unwrap();
+    meta["appId"] = json!("test.logic.dev");
+    meta["grants"] = json!(Fixture.grants());
+    meta["source"] = json!("abc");
+    let replaced = native
+        .replacement(&plan, &meta.to_string(), module.clone())
+        .unwrap();
+    assert_eq!(replaced.app_id(), "test.logic.dev");
+    // A module's own crate names the base: its receipt and its metadata are
+    // admitted under the variant, and a third id is not.
+    meta["source"] = json!("def");
+    for (id, admitted) in [
+        ("test.logic", true),
+        ("test.logic.dev", true),
+        ("another", false),
+    ] {
+        meta["appId"] = json!(id);
+        let candidate =
+            variant(Swappable::wasm(Fixture)).replacement(&plan, &meta.to_string(), module.clone());
+        assert_eq!(candidate.is_ok(), admitted, "{id}");
+        if let Ok(mut candidate) = candidate {
+            candidate.activate_for_validation().unwrap();
+            assert_eq!(candidate.app_id(), "test.logic.dev");
+        }
+    }
+}
+
 fn encoded(op: u8, f: impl FnOnce(&mut Writer)) -> Vec<u8> {
     let mut w = Writer::default();
     w.u32(abi::ABI);
@@ -56,10 +240,17 @@ pub(crate) fn wasm_with_contract(call: &str, stateless: bool) -> Vec<u8> {
     });
     let answer = encoded(2, |w| {
         w.u8(1);
+        // No topic, no draw of randomness.
+        w.u32(0);
+        w.u32(0);
         w.u32(1);
         w.string("token");
         w.u8(1);
         w.string("new");
+        // No socket operation, no overload (LLP 1016.003 D5).
+        w.u32(0);
+        w.u8(0);
+        w.string("");
         w.u8(0);
         Value::Number(42.).encode(w)
     });
@@ -240,6 +431,91 @@ fn wasm_fuel_memory_imports_and_export_bounds_are_enforced() {
     assert!(executor.call(&vec![0; abi::MAX_MESSAGE + 1]).is_err());
 }
 
+// A trap leaves the instance's memory as the call left it. The module keeps
+// the pages in use at address 1024: "x" needs 600 free pages above them,
+// "leaky" takes 300 and traps before it frees them. Of the 1,024 pages the
+// executor allows, one instance runs out on the second round.
+#[test]
+fn a_call_after_a_trap_runs_in_a_fresh_instance() {
+    let store = Store::new("secret.keep token", []);
+    let good = abi::call_request(None, &store, "x", &[], None)
+        .unwrap()
+        .len();
+    let used = "i32.const 1024 i32.load";
+    let reach = |pages: u32| {
+        format!(
+            "(block $done (loop $grow memory.size {used} i32.const {pages} i32.add \
+            i32.ge_u br_if $done i32.const 1 memory.grow drop br $grow))"
+        )
+    };
+    let module = wasm(&format!(
+        "local.get 2 i32.const {good} i32.gt_u
+        if {} i32.const 1024 {used} i32.const 300 i32.add i32.store unreachable end
+        {}",
+        reach(301),
+        reach(601),
+    ));
+    let plan = plan();
+    let mut candidate = Swappable::wasm(Fixture)
+        .replacement(&plan, &receipt(&plan, &module), module)
+        .unwrap();
+    candidate.activate().unwrap();
+    for _ in 0..3 {
+        assert_eq!(candidate.query("x", &[]).unwrap(), Value::Number(42.));
+        let trapped = candidate.query("leaky", &[]).unwrap_err();
+        assert!(
+            matches!(&trapped, DataError::Interface(e) if e.contains("unreachable")),
+            "{trapped:?}"
+        );
+        assert_eq!(candidate.query("x", &[]).unwrap(), Value::Number(42.));
+    }
+}
+
+// A call refused after the module ran, as a reply over the seam's bound is
+// (`exact_logic_call` answers 1), may have changed the module's own state:
+// "leaky" marks the session at 2048 and is refused, and a marked session
+// refuses every call. The next call runs in a fresh instance.
+#[test]
+fn a_call_after_a_refused_one_runs_in_a_fresh_instance() {
+    let store = Store::new("secret.keep token", []);
+    let good = abi::call_request(None, &store, "x", &[], None)
+        .unwrap()
+        .len();
+    let module = wasm(&format!(
+        "i32.const 2048 i32.load if i32.const 1 return end
+        local.get 2 i32.const {good} i32.gt_u
+        if i32.const 2048 i32.const 1 i32.store i32.const 1 return end"
+    ));
+    let plan = plan();
+    let mut candidate = Swappable::wasm(Fixture)
+        .replacement(&plan, &receipt(&plan, &module), module)
+        .unwrap();
+    candidate.activate().unwrap();
+    for _ in 0..3 {
+        assert_eq!(candidate.query("x", &[]).unwrap(), Value::Number(42.));
+        let refused = candidate.query("leaky", &[]).unwrap_err();
+        assert!(
+            matches!(&refused, DataError::Interface(e) if e.contains("refused")),
+            "{refused:?}"
+        );
+        assert_eq!(candidate.query("x", &[]).unwrap(), Value::Number(42.));
+    }
+}
+
+// This crate's dev-dependencies compile wasmi's `simd` and `memory64` in, as
+// another crate of an app may: the engine still refuses both proposals.
+#[test]
+fn wasm_refuses_simd_and_memory64_whatever_wasmi_compiles_in() {
+    let excessive = wasm("i32.const 0 global.set $out i32.const 0 global.set $len");
+    assert!(crate::wasm::load(&excessive).is_ok());
+    let simd = wasm("i32.const 0 i32x4.splat drop");
+    let refused = crate::wasm::load(&simd).err().unwrap();
+    assert!(refused.contains("SIMD"), "{refused}");
+    let memory64 = wat::parse_str("(module (memory i64 1))").unwrap();
+    let refused = crate::wasm::load(&memory64).err().unwrap();
+    assert!(refused.contains("memory64"), "{refused}");
+}
+
 // @ref LLP 1029.000 — work in proportion to the input passes the flat base: 100
 // loop turns a byte over 60,000 bytes is past 20 million fuel, within the
 // per-byte allowance.
@@ -267,4 +543,173 @@ fn wasm_fuel_stops_a_runaway_loop_at_the_inputs_budget() {
         refused.contains("fuel") && refused.contains("60000 input bytes"),
         "{refused}"
     );
+}
+
+#[test]
+fn replacement_binds_projected_plan_for_large_ui_plans() {
+    let mut full = exact_plan::Plan::decode(&plan()).unwrap();
+    full.strings
+        .push("x".repeat(exact_runner::MAX_HOST_WORK_BYTES + 1024));
+    let encoded = full.encode();
+    assert!(encoded.len() > exact_runner::MAX_HOST_WORK_BYTES);
+    let module = wasm("");
+    let mut candidate = Swappable::wasm(Fixture)
+        .replacement(&encoded, &receipt(&encoded, &module), module)
+        .unwrap();
+    candidate.activate().unwrap();
+    assert_eq!(candidate.query("x", &[]).unwrap(), Value::Number(42.));
+}
+
+#[test]
+fn wasm_closed_host_imports_work_and_enforce_bounds_overlay_and_taint() {
+    // Disallowed imports (including wasm-bindgen and wrong signatures on allowed names) are refused.
+    let bindgen =
+        wat::parse_str(r#"(module (import "wbg" "__wbindgen_throw" (func (param i32 i32))))"#)
+            .unwrap();
+    let msg = crate::wasm::load(&bindgen).err().unwrap();
+    assert!(
+        msg.contains("wbg.__wbindgen_throw")
+            && msg.contains("getrandom")
+            && msg.contains("exact_data::time"),
+        "{msg}"
+    );
+    let wrong_sig =
+        wat::parse_str(r#"(module (import "exact_clock" "now" (func (result i32))))"#).unwrap();
+    assert!(crate::wasm::load(&wrong_sig).is_err());
+
+    // Build a module that imports all 4 closed host functions and dispatches by input length / op:
+    // - op 0/1/2: standard metadata/bind/activate replies
+    // - op 3 (answer): writes (epoch + now) into the answer reply's f64 payload, draws 16 random
+    //   bytes at offset 1024, reads agent_seed, and traps on source "trap" (len > 40) to test
+    //   sticky ambient_taint preservation across trap recovery.
+    // - op 5 (overlay): tries to read exact_clock.now -> refused by host.
+    let metadata = encoded(0, |w| {
+        w.string("test.logic");
+        w.string("secret.keep token");
+    });
+    let unit = encoded(1, |w| {
+        w.u8(0);
+        Value::Unit.encode(w);
+    });
+    let answer = encoded(2, |w| {
+        w.u8(0); // store not read
+        w.u32(0); // no topics
+        w.u32(0); // no abi draws (host-side taint must still catch ambient calls)
+        w.u32(0); // no writes
+        w.u32(0); // no socket ops
+        w.u8(0); // no overload
+        w.string("");
+        w.u8(0); // tag 0: Answer::Now
+        Value::Number(0.0).encode(w);
+    });
+    let f64_offset = 256 + answer.len() - 8;
+    let escape = |bytes: &[u8]| {
+        bytes
+            .iter()
+            .map(|b| format!("\\{b:02x}"))
+            .collect::<String>()
+    };
+    let module = wat::parse_str(format!(
+        r#"(module
+        (import "exact_data" "random" (func $random (param i32 i32)))
+        (import "exact_data" "agent_seed" (func $seed (result f64)))
+        (import "exact_clock" "now" (func $now (result f64)))
+        (import "exact_clock" "epoch" (func $epoch (result f64)))
+        (memory (export "memory") 1 2048)
+        (global $out (mut i32) (i32.const 0))
+        (global $len (mut i32) (i32.const 0))
+        (data (i32.const 0) "{meta}")
+        (data (i32.const 128) "{unit}")
+        (data (i32.const 256) "{ans}")
+        (func (export "exact_logic_abi") (result i32) i32.const {abi})
+        (func (export "exact_logic_create") (result i32) i32.const 1)
+        (func (export "exact_logic_destroy") (param i32))
+        (func (export "exact_logic_alloc") (param i32) (result i32) i32.const 4096)
+        (func (export "exact_logic_dealloc") (param i32 i32))
+        (func (export "exact_logic_output") (param i32) (result i32) global.get $out)
+        (func (export "exact_logic_output_len") (param i32) (result i32) global.get $len)
+        (func (export "exact_logic_call") (param i32 i32 i32) (result i32)
+          (local $op i32)
+          (local.set $op (i32.load8_u (i32.add (local.get 1) (i32.const 4))))
+          (if (i32.eq (local.get $op) (i32.const 0))
+            (then (global.set $out (i32.const 0)) (global.set $len (i32.const {meta_len})) (return (i32.const 0))))
+          (if (i32.le_u (local.get $op) (i32.const 2))
+            (then (global.set $out (i32.const 128)) (global.set $len (i32.const {unit_len})) (return (i32.const 0))))
+          (if (i32.eq (local.get $op) (i32.const 5))
+            (then (drop (call $now)) (return (i32.const 0))))
+          ;; First byte of source name is at offset 9: 'b'=98 (big random), 'o'=111 (oob), 't'=116 (trap), else ok
+          (if (i32.eq (i32.load8_u (i32.add (local.get 1) (i32.const 9))) (i32.const 98))
+            (then (call $random (i32.const 1024) (i32.const 65537)) (return (i32.const 0))))
+          (if (i32.eq (i32.load8_u (i32.add (local.get 1) (i32.const 9))) (i32.const 111))
+            (then (call $random (i32.const 65530) (i32.const 32)) (return (i32.const 0))))
+          (if (i32.eq (i32.load8_u (i32.add (local.get 1) (i32.const 9))) (i32.const 116))
+            (then unreachable))
+          (call $random (i32.const 1024) (i32.const 16))
+          (drop (call $seed))
+          (f64.store (i32.const {f64_offset}) (f64.add (call $epoch) (call $now)))
+          (global.set $out (i32.const 256))
+          (global.set $len (i32.const {ans_len}))
+          (i32.const 0)))"#,
+        meta = escape(&metadata),
+        unit = escape(&unit),
+        ans = escape(&answer),
+        abi = abi::ABI,
+        meta_len = metadata.len(),
+        unit_len = unit.len(),
+        ans_len = answer.len(),
+        f64_offset = f64_offset,
+    ))
+    .unwrap();
+
+    let plan = plan();
+    let mut candidate = Swappable::wasm(Fixture)
+        .replacement(&plan, &receipt(&plan, &module), module)
+        .unwrap();
+    candidate.activate().unwrap();
+    assert_eq!(candidate.ambient_taint("good"), (false, false));
+
+    let mut store = Store::new(Fixture.grants(), []);
+    store.set_clock_ms(125.0);
+    store.set_epoch_at_zero(1_767_225_600_000.0);
+    let Answer::Now(Value::Number(n)) = candidate.answer(&mut store, "good", &[]).unwrap() else {
+        panic!("expected numeric clock answer");
+    };
+    assert_eq!(n, 1_767_225_600_125.0);
+    assert!(store.clock_reads() > 0);
+    assert!(store.entropy_draws() > 0);
+    assert_eq!(candidate.ambient_taint("good"), (true, true));
+
+    // Oversize random draw (> 65,536) and out-of-bounds buffer are refused cleanly.
+    let big_err = candidate.answer(&mut store, "big", &[]).unwrap_err();
+    assert!(
+        matches!(big_err, DataError::Interface(ref m) if m.contains("65536")),
+        "{big_err:?}"
+    );
+    let oob_err = candidate.answer(&mut store, "oob", &[]).unwrap_err();
+    assert!(
+        matches!(oob_err, DataError::Interface(ref m) if m.contains("out of bounds")),
+        "{oob_err:?}"
+    );
+
+    // Overlay refuses ambient clock/entropy reads.
+    let overlay_err = candidate
+        .overlay("good", &[], &Value::Number(1.0), &[])
+        .unwrap_err();
+    assert!(
+        matches!(overlay_err, DataError::Interface(ref m) if m.contains("overlay must be deterministic")),
+        "{overlay_err:?}"
+    );
+
+    // A trap re-instantiates cleanly and retains sticky module-wide ambient_taint.
+    assert!(candidate.answer(&mut store, "trap", &[]).is_err());
+    assert_eq!(candidate.ambient_taint("good"), (true, true));
+    let mut fresh_store = Store::new(Fixture.grants(), []);
+    fresh_store.set_clock_ms(500.0);
+    fresh_store.set_epoch_at_zero(1000.0);
+    let Answer::Now(Value::Number(after)) =
+        candidate.answer(&mut fresh_store, "good", &[]).unwrap()
+    else {
+        panic!("expected recovered answer after trap");
+    };
+    assert_eq!(after, 1500.0);
 }

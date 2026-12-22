@@ -13,7 +13,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { Cdp } from './agent.mjs';
-import { DESKTOP_INPUT, chromium } from './agent-launch.mjs';
+import { DESKTOP_INPUT, chromium, quitBrowser } from './agent-launch.mjs';
 import { jsTargetBuild, serveBuildTree, serveStatic } from '../host/web/serve.mjs';
 
 const ROOT = resolve(import.meta.dirname, '..');
@@ -146,8 +146,12 @@ export async function authPopupWeb({ webDist, check: record }) {
   const profile = mkdtempSync(resolve(tmpdir(), 'exact-auth-popup-'));
   const chrome = chromium().executable;
   const child = spawn(chrome, ['--headless=new', DESKTOP_INPUT, '--remote-debugging-pipe', '--window-size=500,700', `--user-data-dir=${profile}`,
-    '--no-sandbox', '--no-first-run', '--disable-background-networking', 'about:blank'], { detached: true, stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
+    '--no-sandbox', '--no-first-run', '--disable-background-networking', 'about:blank'], { detached: process.platform !== 'win32', windowsHide: true, stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
   const cdp = new Cdp(child.stdio[3], child.stdio[4]);
+  const exited = new Promise(resolve => {
+    child.once('exit', () => { cdp.fail('auth popup Chrome exited'); resolve(); });
+    child.on('error', error => { if (!child.pid) { cdp.fail(error.message); resolve(); } });
+  });
   const popups = [];
   cdp.listeners.push((msg) => {
     if (msg.method === 'Target.targetCreated' && msg.params.targetInfo.type === 'page' && msg.params.targetInfo.openerId) popups.push(msg.params.targetInfo);
@@ -168,13 +172,19 @@ export async function authPopupWeb({ webDist, check: record }) {
       if (!box) throw new Error(`no button ${label}`);
       for (const type of ['mousePressed', 'mouseReleased']) await call('Input.dispatchMouseEvent', { type, x: box[0], y: box[1], button: 'left', clickCount: 1 });
     };
-    const approve = async () => {
+    const approve = async (coop) => {
       for (const end = Date.now() + 10000; !popups.length && Date.now() < end;) await sleep(50);
       const popup = popups.shift();
       if (!popup) return check(false, 'no popup opened');
       const { sessionId: p } = await cdp.send('Target.attachToTarget', { targetId: popup.targetId, flatten: true });
       const ready = () => cdp.send('Runtime.evaluate', { expression: '!!document.getElementById("approve")', returnByValue: true }, p).then((r) => r.result.value, () => false);
       for (const end = Date.now() + 10000; Date.now() < end && !(await ready());) await sleep(50);
+      if (coop) {
+        // Exercise a person taking longer than the former closed-window grace period.
+        await sleep(6000);
+        check(await evaluate("document.querySelector('[data-testid=sign-in]').disabled"),
+          'the COOP provider stays pending after six seconds with no callback');
+      }
       await cdp.send('Runtime.evaluate', { expression: 'document.getElementById("approve").click()' }, p).catch(() => {});
       return true;
     };
@@ -200,7 +210,7 @@ export async function authPopupWeb({ webDist, check: record }) {
       await fetch(`${ISSUER}/fixture/coop?on=${coop ? 1 : 0}`);
       await prepare();
       await press('Sign in');
-      await approve();
+      await approve(coop);
       if (await until(is('session', 'Signed in as fixture.test'), `signed in${coop ? ' (COOP)' : ''}`)) {
         check(true, `signed in through the popup${coop ? ', the provider severing its opener (COOP): the BroadcastChannel' : ', by opener'}`);
       }
@@ -221,9 +231,8 @@ export async function authPopupWeb({ webDist, check: record }) {
   } catch (error) {
     check(false, error.message);
   } finally {
-    try { process.kill(-child.pid, 'SIGKILL'); } catch {}
-    server.close();
-    fixture?.kill();
+    try { await quitBrowser(child, cdp, exited); }
+    finally { server.close(); fixture?.kill(); }
     rmSync(profile, { recursive: true, force: true });
   }
   console.log(`web auth popup: ${checks - failed} of ${checks} checks passed in ${((Date.now() - t0) / 1000).toFixed(1)} s (LLP 1069.006 D4, outside the agent)`);

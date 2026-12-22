@@ -26,8 +26,15 @@ fn main() {
     let manifest = contract::Manifest::read(&app_dir).unwrap_or_else(|e| panic!("app.json: {e}"));
     let source = markdown_stress_data::MarkdownStress::default();
     let grants = source.grants();
-    let compat = exact_bake::compatibility_id(&app_dir, platform, &target, &manifest, Some(grants))
-        .unwrap_or_else(|e| panic!("compatibility id: {e}"));
+    let compat = exact_bake::compatibility_id(
+        &app_dir,
+        platform,
+        &target,
+        &manifest,
+        Some(grants),
+        exact_bake::hands_out_work!(source),
+    )
+    .unwrap_or_else(|e| panic!("compatibility id: {e}"));
     std::fs::write(out_dir.join("compat.json"), compat.to_json()).unwrap();
     let host = if compat.inputs["store"]["L"] == "0" {
         "exact_linux"
@@ -51,18 +58,19 @@ fn main() {
                 std::process::exit(2);
             }}
         }};
-        let region = exact_linux::content_region::ContentRegionRegistration {{
+        let region = exact_painted::content_region::ContentRegionRegistration {{
             activate: Some(activate), owner: \"markdown-region-owner\",
             content: \"markdown-region-content\", pending: \"markdown-region-pending\",
         }};
-        std::process::exit(exact_linux::app::run_with_content_region::<markdown_stress_data::NativeMarkdownStress>(PLAN, COMPAT, region));
+        std::process::exit(exact_linux::run_with_content_region::<markdown_stress_data::NativeMarkdownStress>(PLAN, COMPAT, region));
     }}
     std::process::exit({host}::{run});
 }}\n",
             contract::rust_entry(
                 "markdown_stress_data::MarkdownStress",
                 "markdown_stress_data::MarkdownStress::default()",
-                compat.inputs["rustMode"].as_str().unwrap()
+                compat.inputs["rustMode"].as_str().unwrap(),
+                &compat.inputs,
             )
             .unwrap()
         ),

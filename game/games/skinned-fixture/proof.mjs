@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 import {checkSteadyResidency} from '../../render/tests/residency.mjs';
 import { proof, proofSDK } from '../../proof.mjs';
-import { decodePng } from '../../../scripts/png.mjs';
-import {residencyProbe, checkResidency, checkTextureFamily, bakedTexture} from '../../render/tests/residency.mjs';
+import { crop, decodePng } from '../../../scripts/png.mjs';
+import {residencyProbe, checkResidency, checkTextureFamily, bakedTexture, foldedGlueModules} from '../../render/tests/residency.mjs';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -25,7 +25,17 @@ export function foxPixels(image, screen, viewport) {
   return {ok:cropPixels>0 && fraction>.001 && nonwhiteFraction>.1 && shades.size>=8, orange,cropPixels,fraction,nonwhiteFraction,shades:shades.size,crop:[x0,y0,x1,y1]};
 }
 
-export function foxScreenshotPixels(image, screen, reply) {
+export function foxScreenshotPixels(image, screen, reply, canvas) {
+  if (reply.captureSpace === 'screen') {
+    if (reply.front !== true || !canvas?.screen || !canvas.viewport) return { ok: false, reason: 'game viewport could not be placed on the display' };
+    const { x, y, w, h } = canvas.screen;
+    const sx = image.width / reply.w, sy = image.height / reply.h;
+    const left = Math.round(x * sx), top = Math.round(y * sy);
+    const right = Math.round((x + w) * sx), bottom = Math.round((y + h) * sy);
+    if (!(left >= 0 && top >= 0 && right > left && bottom > top && right <= image.width && bottom <= image.height))
+      return { ok: false, reason: 'game viewport is outside the display capture' };
+    return foxPixels(crop(image, left, top, right - left, bottom - top), screen, [canvas.viewport.w, canvas.viewport.h]);
+  }
   const scale = reply.scale ?? image.width / reply.w;
   if (!(reply.w > 0 && reply.h > 0 && scale > 0) || Math.abs(image.width - reply.w * scale) > 1 || Math.abs(image.height - reply.h * scale) > 1) return {ok:false, reason:'screenshot dimensions disagree with logical size and scale'};
   return foxPixels(image, screen, [reply.w, reply.h]);
@@ -33,15 +43,17 @@ export function foxScreenshotPixels(image, screen, reply) {
 
 export const proofData = ["logic/tests/tick60.json"];
 if (import.meta.main) await proof(import.meta, async ({pin, pinSave, open, check, equal, out, say, host}) => {
-  const probe = residencyProbe('fox.model',() => bakedTexture(import.meta.dir),'new.model');
+  const probe = residencyProbe('fox.model',() => bakedTexture(import.meta.dir),'new.model'), folded = host === 'web' && foldedGlueModules(proofSDK);
   const server = host === 'web' ? Bun.serve({hostname:'127.0.0.1',port:0,async fetch(request) {
     const reply = await probe.fetch(request); if(reply) return reply;
     const path = probe.assetPath(new URL(request.url).pathname);
     const file = Bun.file(resolve(process.env.EXACT_WEB_DIST ?? resolve(import.meta.dir,'dist'),path==='/'?'index.html':path.slice(1)));
     const textureReply = await probe.textureResponse(path,file); if(textureReply) return textureReply;
-    // The probe names gpu-glue's own functions; the web build minifies them (af5dfdf4).
-    if(path==='/gpu-glue.js') return new Response(await Bun.file(resolve(proofSDK,'host/web/gpu-glue.js')).text()+probe.source,{headers:{'Content-Type':'text/javascript'}});
-    return new Response(file);
+    // The probe names gpu-glue's own functions; the web build minifies them (af5dfdf4). The glue's
+    // source asks for the modules that build folds into it, so theirs is served too.
+    const hostSource = Bun.file(resolve(proofSDK,'host/web',path.slice(1)));
+    if(path==='/gpu-glue.js') return new Response(await hostSource.text()+probe.source,{headers:{'Content-Type':'text/javascript'}});
+    return new Response(folded.has(path) ? hostSource : file);
   }}) : null;
   try {
   const start = async world => { const s = await open({...server && {url:`http://127.0.0.1:${server.port}/`},...world && {world}}); await s.tap('play'); return s; };
@@ -69,12 +81,13 @@ if (import.meta.main) await proof(import.meta, async ({pin, pinSave, open, check
   if(host !== 'linux') {
     const path = resolve(out,`fox-mid-stride-${host}.png`);
     const screenshot = await s.screenshot(path);
+    const canvas = screenshot.captureSpace === 'screen' ? (await s.layout('world')).node?.space : undefined;
     const image = decodePng(readFileSync(path));
-    const pixels=foxScreenshotPixels(image, layout.entity.screen, screenshot);
+    const pixels=foxScreenshotPixels(image, layout.entity.screen, screenshot, canvas);
     check('Fox screenshot has textured orange fur',pixels.ok,pixels);
     const white={...image,data:new Uint8Array(image.data).fill(255)};
     for(let i=0;i<image.data.length;i+=80) white.data.set(image.data.subarray(i,i+4),i);
-    check('95 percent white screenshot is rejected',!foxScreenshotPixels(white,layout.entity.screen,screenshot).ok);
+    check('95 percent white screenshot is rejected',!foxScreenshotPixels(white,layout.entity.screen,screenshot,canvas).ok);
   }
   await s.world('world').run(1000);
   const at120 = await s.world('world').snapshot();

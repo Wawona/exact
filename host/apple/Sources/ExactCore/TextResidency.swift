@@ -10,23 +10,34 @@ import CExact
 package enum TextMetricKey {
     private static func fields(_ size: CGFloat, _ weight: Int, _ family: Int, _ italic: Bool,
                                _ lineHeight: CGFloat?, _ spacing: CGFloat, _ numeric: Int, _ ligatures: Int,
-                               _ stretch: CGFloat, _ variations: [FontAxis], _ h: inout Hasher) {
+                               _ stretch: CGFloat, _ variations: [FontAxis], _ features: [FontFeature], _ h: inout Hasher) {
         h.combine(size); h.combine(weight); h.combine(family); h.combine(italic)
-        h.combine(lineHeight); h.combine(spacing); h.combine(numeric); h.combine(ligatures); h.combine(stretch); h.combine(variations)
+        h.combine(lineHeight); h.combine(spacing); h.combine(numeric); h.combine(ligatures); h.combine(stretch); h.combine(variations); h.combine(features)
     }
     private static func fields(_ r: Run, _ h: inout Hasher) {
-        fields(r.size, r.weight, r.family, r.italic, r.lineHeight, r.letterSpacing, r.numeric, r.ligatures, r.stretch, r.variations, &h)
+        fields(r.size, r.weight, r.family, r.italic, r.lineHeight, r.letterSpacing, r.numeric, r.ligatures, r.stretch, r.variations, r.features, &h)
         // Only an expanded Markdown run has these; a plain run hashes as
         // its request's does (LLP 1045 D4).
         if r.indent != 0 || r.hang { h.combine(r.indent); h.combine(r.hang) }
         // An image's box (LLP 1011.002), as its request's hashes.
         if let b = r.box { h.combine(b) }
+        edges(Float(r.inlineStart), Float(r.inlineEnd), &h)
+        cloneEdges(Float(r.cloneEdges.start), Float(r.cloneEdges.end), Float(r.cloneEdges.joinStart), Float(r.cloneEdges.joinEnd), &h)
+    }
+    /// A run's inline edges, where it has any, as a request's hash them.
+    private static func edges(_ start: Float, _ end: Float, _ h: inout Hasher) {
+        if start != 0 || end != 0 { h.combine(start); h.combine(end) }
+    }
+    private static func cloneEdges(_ start: Float, _ end: Float, _ joinStart: Float, _ joinEnd: Float, _ h: inout Hasher) {
+        if start != 0 || end != 0 || joinStart != 0 || joinEnd != 0 { h.combine(start); h.combine(end); h.combine(joinStart); h.combine(joinEnd) }
     }
     private static func fields(_ r: ExactTextRun, _ h: inout Hasher) {
         fields(CGFloat(r.font_size), Int(r.font_weight), Int(r.font_family), r.italic != 0,
                r.has_line_height != 0 ? CGFloat(r.line_height) : nil, CGFloat(r.letter_spacing),
-               Int(r.font_variant_numeric), Int(r.font_variant_ligatures), CGFloat(r.font_stretch), FontAxis.of(r), &h)
+               Int(r.font_variant_numeric), Int(r.font_variant_ligatures), CGFloat(r.font_stretch), FontAxis.of(r), FontFeature.of(r), &h)
         if let b = InlineBox(r) { h.combine(b) }
+        edges(r.inline_start, r.inline_end, &h)
+        cloneEdges(r.clone_start, r.clone_end, r.join_start, r.join_end, &h)
     }
     package static func hash(_ spec: Spec) -> Int {
         var h = Hasher()
@@ -39,7 +50,7 @@ package enum TextMetricKey {
         h.combine(spec.strut != nil)
         if let strut = spec.strut { fields(strut, &h) }
         h.combine(spec.align); h.combine(spec.lineClamp); h.combine(spec.overflowWrap)
-        h.combine(spec.direction); h.combine(spec.whiteSpace)
+        h.combine(spec.direction); h.combine(spec.natural); h.combine(spec.whiteSpace)
         h.combine(spec.textIndent); h.combine(spec.hyphens)
         if spec.automaticHyphens { h.combine(spec.language) }
         if !spec.emergencyBreaks.isEmpty { h.combine(spec.emergencyBreaks) }
@@ -57,7 +68,7 @@ package enum TextMetricKey {
         h.combine(true) // The callback always constructs a strut, even for empty text.
         fields(request.strut, &h)
         h.combine(Int(request.align)); h.combine(Int(request.line_clamp)); h.combine(Int(request.overflow_wrap))
-        h.combine(Int(request.direction)); h.combine(Int(request.white_space))
+        h.combine(Int(request.direction)); h.combine(request.natural != 0); h.combine(Int(request.white_space))
         h.combine(CGFloat(request.text_indent)); h.combine(Int(request.hyphens))
         if Spec.insertsHyphens(Int(request.hyphens), wrap: Int(request.overflow_wrap)) {
             h.combine(String(decoding: UnsafeBufferPointer(start: request.lang, count: request.lang_len), as: UTF8.self))
@@ -66,6 +77,7 @@ package enum TextMetricKey {
         // source run; a plain request hashes as its Spec does.
         if request.markup != 0 {
             h.combine(Int(request.markup))
+            h.combine(request.markupLineHeightRatio)
             // A label's width is its face's (LLP 1045.000 D2).
             if request.atoms_len > 0, let a = request.atoms { h.combine(bytes: UnsafeRawBufferPointer(start: a, count: request.atoms_len)) }
             if request.faces_len > 0, let f = request.faces { h.combine(bytes: UnsafeRawBufferPointer(start: f, count: request.faces_len)) }
@@ -83,7 +95,10 @@ package enum TextMetricKey {
             && Int(raw.font_variant_ligatures) == owned.ligatures
             && CGFloat(raw.font_stretch) == owned.stretch
             && FontAxis.of(raw) == owned.variations
+            && FontFeature.of(raw) == owned.features
             && InlineBox(raw) == owned.box
+            && CGFloat(raw.inline_start) == owned.inlineStart && CGFloat(raw.inline_end) == owned.inlineEnd
+            && InlineCloneEdges(raw) == owned.cloneEdges
     }
     package static func matches(_ request: ExactMeasureRequest, _ geometry: Spec) -> Bool {
         // An expanded Markdown request has more runs than its one source run;
@@ -92,7 +107,8 @@ package enum TextMetricKey {
         guard request.markup == 0, !Spec.insertsHyphens(Int(request.hyphens), wrap: Int(request.overflow_wrap)) else { return false }
         guard request.count == geometry.runs.count, Int(request.align) == geometry.align,
               Int(request.line_clamp) == geometry.lineClamp, Int(request.overflow_wrap) == geometry.overflowWrap,
-              Int(request.direction) == geometry.direction, Int(request.white_space) == geometry.whiteSpace,
+              Int(request.direction) == geometry.direction, (request.natural != 0) == geometry.natural,
+              Int(request.white_space) == geometry.whiteSpace,
               CGFloat(request.text_indent) == geometry.textIndent, Int(request.hyphens) == geometry.hyphens,
               Int(request.text_box_trim) == geometry.textBoxTrim, Int(request.text_box_over) == geometry.textBoxOver,
               Int(request.text_box_under) == geometry.textBoxUnder, (request.text_wrap_style == 1) == geometry.balance,
@@ -151,21 +167,32 @@ extension Spec {
         value.antialiased = false
         value.source = SourceMap()
         for i in value.runs.indices {
+            value.runs[i].opacity = []
+            value.runs[i].backgroundOpacity = []
             value.runs[i].hidden = false
             value.runs[i].fixedInk = false
             value.runs[i].color = nil
             value.runs[i].decoration = ""
-            value.runs[i].underlineColor = nil
-            value.runs[i].strikeColor = nil
+            value.runs[i].decorationSpec = RunDecoration()
             value.runs[i].href = ""
             value.runs[i].background = nil
             value.runs[i].backgroundBox = 0
             value.runs[i].backgroundRadii = []
+            value.runs[i].backgroundBefore = 0
+            value.runs[i].backgroundAfter = 0
+            value.runs[i].backgroundAbove = 0
+            value.runs[i].backgroundBelow = 0
+            value.runs[i].border = nil
+            value.runs[i].boxDecorationBreakClone = false
+            value.runs[i].cloneReaches = []
+            value.runs[i].outerBackgrounds = []
             value.runs[i].shadow = nil
             value.runs[i].stroke = nil
+            value.runs[i].atomIcon = nil
         }
         if var strut = value.strut {
-            strut.text = ""; strut.color = nil; strut.decoration = ""; strut.href = ""; strut.background = nil
+            strut.opacity = []; strut.backgroundOpacity = []
+            strut.text = ""; strut.color = nil; strut.decoration = ""; strut.decorationSpec = RunDecoration(); strut.href = ""; strut.background = nil
             strut.shadow = nil; strut.stroke = nil
             value.strut = strut
         }
@@ -181,25 +208,41 @@ package struct TextPaint: Hashable {
         let fixedInk: Bool
         let color: [Double]?
         let decoration: String
-        let underlineColor: [Double]?
-        let strikeColor: [Double]?
+        let decorationSpec: RunDecoration
         let href: String
         let background: [Double]?
+        let opacity: [InlineOpacity]
+        let backgroundOpacity: [InlineOpacity]
         let backgroundBox: UInt32
         let backgroundRadii: [InlineRadius]
+        let backgroundReach: [CGFloat]
+        let border: InlineBorder?
+        let boxDecorationBreakClone: Bool
+        let cloneReaches: [InlineCloneReach]
+        let outerBackgrounds: [OuterBackground]
         let shadow: [Double]?
         let stroke: [Double]?
-        init(_ r: Run) {
+        let atomIcon: AtomIconRun?
+        package init(_ r: Run) {
+            opacity = r.opacity; backgroundOpacity = r.backgroundOpacity
             hidden = r.hidden; fixedInk = r.fixedInk; color = r.color; decoration = r.decoration
-            underlineColor = r.underlineColor; strikeColor = r.strikeColor; href = r.href
+            decorationSpec = r.decorationSpec; href = r.href
             background = r.background; backgroundBox = r.backgroundBox; backgroundRadii = r.backgroundRadii
-            shadow = r.shadow; stroke = r.stroke
+            backgroundReach = [r.backgroundBefore, r.backgroundAfter, r.backgroundAbove, r.backgroundBelow]; border = r.border
+            boxDecorationBreakClone = r.boxDecorationBreakClone; cloneReaches = r.cloneReaches
+            outerBackgrounds = r.outerBackgrounds
+            shadow = r.shadow; stroke = r.stroke; atomIcon = r.atomIcon
         }
         func apply(to run: inout Run) {
+            run.opacity = opacity; run.backgroundOpacity = backgroundOpacity
             run.hidden = hidden; run.fixedInk = fixedInk; run.color = color; run.decoration = decoration
-            run.underlineColor = underlineColor; run.strikeColor = strikeColor; run.href = href
+            run.decorationSpec = decorationSpec; run.href = href
             run.background = background; run.backgroundBox = backgroundBox; run.backgroundRadii = backgroundRadii
-            run.shadow = shadow; run.stroke = stroke
+            (run.backgroundBefore, run.backgroundAfter) = (backgroundReach[0], backgroundReach[1])
+            (run.backgroundAbove, run.backgroundBelow) = (backgroundReach[2], backgroundReach[3])
+            run.border = border; run.boxDecorationBreakClone = boxDecorationBreakClone; run.cloneReaches = cloneReaches
+            run.outerBackgrounds = outerBackgrounds
+            run.shadow = shadow; run.stroke = stroke; run.atomIcon = atomIcon
         }
     }
     package let color: [Double]
@@ -302,7 +345,7 @@ package final class TextShape {
             + (flow?.ownedBytes ?? 0) + spec.runs.count * MemoryLayout<Run>.stride
             + key.paint.color.count * MemoryLayout<Double>.stride + key.paint.runs.reduce(0) {
             $0 + MemoryLayout<TextPaint.Inline>.stride
-                + (($1.color?.count ?? 0) + ($1.underlineColor?.count ?? 0) + ($1.strikeColor?.count ?? 0)) * MemoryLayout<Double>.stride
+                + (($1.color?.count ?? 0) + ($1.decorationSpec.own.color?.count ?? 0) + ($1.decorationSpec.underline?.color?.count ?? 0) + ($1.decorationSpec.strike?.color?.count ?? 0)) * MemoryLayout<Double>.stride
                 + $1.decoration.utf8.count + $1.href.utf8.count
         }
     }
@@ -311,7 +354,7 @@ package final class TextShape {
 
 private final class WeakTextIdentity {
     weak var value: TextIdentity?
-    init(_ value: TextIdentity) { self.value = value }
+    package init(_ value: TextIdentity) { self.value = value }
 }
 
 private final class TextScalar {
@@ -323,7 +366,7 @@ private final class TextScalar {
     /// and their baselines. A worker rasters from these and paint lays its
     /// lines there, so the paragraph coming back is not typeset again.
     let lines: (ranges: [CFRange], baselines: [CGFloat])?
-    init(_ identity: TextIdentity, _ metrics: ExactMetrics, minimum: CGFloat? = nil,
+    package init(_ identity: TextIdentity, _ metrics: ExactMetrics, minimum: CGFloat? = nil,
          lines: (ranges: [CFRange], baselines: [CGFloat])? = nil) {
         self.identity = identity; self.metrics = metrics; self.minimum = minimum; self.lines = lines
     }
@@ -426,7 +469,7 @@ package struct TextResidency {
         /// The value while a view or checkpoint owns it (weak lookup metadata).
         weak var object: AnyObject?
         var cold: TextValue?
-        init(key: TextEntryKey, value: TextValue) {
+        package init(key: TextEntryKey, value: TextValue) {
             self.key = key; object = value.object; cold = value
         }
         var owned: TextValue? {
@@ -467,7 +510,32 @@ package struct TextResidency {
     // Retirement visits layouts only; saved scalar answers need no width retirement.
     private var coldLayouts: [TextIdentityToken: Set<TextEntryKey>] = [:]
     private var geometryIndex: [TextGeometryKey: Set<TextEntryKey>] = [:]
-    private var identities: [Int: Set<TextIdentityToken>] = [:]
+    private struct IdentityBucket {
+        var first: TextIdentityToken
+        var rest: [TextIdentityToken]? = nil
+        mutating func insert(_ token: TextIdentityToken) {
+            if first === token { return }
+            if rest == nil { rest = [token]; return }
+            if !rest!.contains(where: { $0 === token }) { rest!.append(token) }
+        }
+        /// Returns false when the bucket is now empty.
+        mutating func remove(_ token: TextIdentityToken) -> Bool {
+            if first === token {
+                if var r = rest, !r.isEmpty {
+                    first = r.removeLast()
+                    rest = r.isEmpty ? nil : r
+                    return true
+                }
+                return false
+            }
+            if var r = rest, let idx = r.firstIndex(where: { $0 === token }) {
+                r.remove(at: idx)
+                rest = r.isEmpty ? nil : r
+            }
+            return true
+        }
+    }
+    private var identities: [Int: IdentityBucket] = [:]
     private var identityEntries: [TextIdentityToken: IdentityEntry] = [:]
     private var firstIdentity: TextIdentityToken?, lastIdentity: TextIdentityToken?, sweepIdentity: TextIdentityToken?
     private var coldSources: [TextIdentityToken: Charge] = [:]
@@ -485,11 +553,20 @@ package struct TextResidency {
     /// hashed again after replacement decoding.
     package mutating func identityAfterBorrowedMiss(_ spec: Spec) -> TextIdentity {
         let geometry = spec.geometry, hash = TextMetricKey.hash(geometry)
-        for token in identities[hash] ?? [] {
+        if let bucket = identities[hash] {
             maintenanceVisits &+= 1
-            if let value = identityEntries[token]?.weak.value, value.geometry == geometry {
-                touchIdentity(token)
+            if let value = identityEntries[bucket.first]?.weak.value, value.geometry == geometry {
+                touchIdentity(bucket.first)
                 return value
+            }
+            if let rest = bucket.rest {
+                for token in rest {
+                    maintenanceVisits &+= 1
+                    if let value = identityEntries[token]?.weak.value, value.geometry == geometry {
+                        touchIdentity(token)
+                        return value
+                    }
+                }
             }
         }
         maintain()
@@ -499,7 +576,12 @@ package struct TextResidency {
         identityEntries[key] = IdentityEntry(hash: hash, weak: WeakTextIdentity(value), previous: lastIdentity)
         if let lastIdentity { identityEntries[lastIdentity]?.next = key } else { firstIdentity = key }
         lastIdentity = key
-        identities[hash, default: []].insert(key)
+        if var bucket = identities[hash] {
+            bucket.insert(key)
+            identities[hash] = bucket
+        } else {
+            identities[hash] = IdentityBucket(first: key)
+        }
         while identityEntries.count > Self.maxIdentities, let oldest = firstIdentity { removeIdentity(oldest) }
         return value
     }
@@ -507,11 +589,19 @@ package struct TextResidency {
     /// caller decodes normally and completes admission without repeating lookup.
     package mutating func borrowedIdentity(_ request: ExactMeasureRequest) -> TextIdentity? {
         let hash = TextMetricKey.hash(request)
-        for token in identities[hash] ?? [] {
-            maintenanceVisits &+= 1
-            if let value = identityEntries[token]?.weak.value, TextMetricKey.matches(request, value.geometry) {
-                touchIdentity(token)
-                return value
+        guard let bucket = identities[hash] else { return nil }
+        maintenanceVisits &+= 1
+        if let value = identityEntries[bucket.first]?.weak.value, TextMetricKey.matches(request, value.geometry) {
+            touchIdentity(bucket.first)
+            return value
+        }
+        if let rest = bucket.rest {
+            for token in rest {
+                maintenanceVisits &+= 1
+                if let value = identityEntries[token]?.weak.value, TextMetricKey.matches(request, value.geometry) {
+                    touchIdentity(token)
+                    return value
+                }
             }
         }
         return nil
@@ -530,8 +620,9 @@ package struct TextResidency {
         if let p = e.previous { identityEntries[p]?.next = e.next } else { firstIdentity = e.next }
         if let n = e.next { identityEntries[n]?.previous = e.previous } else { lastIdentity = e.previous }
         if sweepIdentity === token { sweepIdentity = e.next ?? firstIdentity }
-        identities[e.hash]?.remove(token)
-        if identities[e.hash]?.isEmpty == true { identities.removeValue(forKey: e.hash) }
+        if var bucket = identities[e.hash] {
+            if bucket.remove(token) { identities[e.hash] = bucket } else { identities.removeValue(forKey: e.hash) }
+        }
     }
     private func entry(_ key: TextEntryKey) -> Entry? { entries[key].flatMap { slab[Int($0)] } }
     private mutating func get(_ key: TextEntryKey) -> TextValue? {

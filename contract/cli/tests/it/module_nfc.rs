@@ -4,6 +4,7 @@
 //! cause (D16 item 6), whose kept request carries each origin that gave it
 //! arguments into the commit its answer makes.
 
+use crate::source::{boxed, Source};
 use exact_runner::{
     agent, Answer, CallOrigin, DataError, Dispatch, Outcome, Reply, Request, Response, Runner,
     Store, Value, Work,
@@ -25,6 +26,7 @@ component App
   resource parsed = lookup(key) as shape Result
   mutation scanned as shape NDEFScanEnd
   mutation written as shape NDEFWriteResult
+  mutation locked as shape NDEFWriteResult
   mutation tagged as shape Result
   mutation records as shape Result
   mutation commanded as shape Result
@@ -40,7 +42,7 @@ component App
   action writeEmpty
     send written = write(message=NDEFMessageInit(records=[]))
   action lock
-    send written = makeReadOnly()
+    send locked = makeReadOnly()
   action stopWrite
     abortWrite()
   action tagData
@@ -92,6 +94,58 @@ impl App {
         }
         std::fs::write(path.join("app.contract"), APP).unwrap();
         Self(path.canonicalize().unwrap())
+    }
+
+    /// A second arrival extension, `tags`: the same package under another
+    /// name, whose scan the app calls `scanTags`.
+    fn with_tags(self) -> Self {
+        let source = self.0.join("node_modules/@exact/nfc");
+        let package = self.0.join("node_modules/@exact/tags");
+        for file in [
+            "package.json",
+            "exact.json",
+            "apple/exact.json",
+            "android/exact.json",
+            "web/exact.json",
+        ] {
+            let text = std::fs::read_to_string(source.join(file)).unwrap();
+            let text = (text.replace("@exact/nfc", "@exact/tags"))
+                .replace("\"name\": \"nfc\"", "\"name\": \"tags\"");
+            std::fs::create_dir_all(package.join(file).parent().unwrap()).unwrap();
+            std::fs::write(package.join(file), text).unwrap();
+        }
+        let app = APP
+            .replacen(
+                "\n",
+                "\nuse scan as scanTags, NDEFScanEnd as TagsScanEnd from \"@exact/tags\"\n",
+                1,
+            )
+            .replace(
+                "  action startScan\n",
+                "  mutation scannedTags as shape TagsScanEnd\n  action scanTags\n    send scannedTags = scanTags()\n  action startScan\n",
+            );
+        std::fs::write(self.0.join("app.contract"), app).unwrap();
+        self
+    }
+
+    /// The lock asks a permission of its own, `nfc-lock`: separate
+    /// permissions let a test grant a write before an earlier lock.
+    fn with_lock_permission(self) -> Self {
+        let path = self.0.join("node_modules/@exact/nfc/exact.json");
+        let mut package: Json =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let nfc = package["permission"].take();
+        let lock =
+            json!({ "name": "nfc-lock", "denied": nfc["denied"], "targets": nfc["targets"] });
+        package["permission"] = json!([nfc, lock]);
+        for name in package["names"].as_array_mut().unwrap() {
+            if name["request"] == true {
+                let lock = name["send"] == "makeReadOnly";
+                name["permission"] = json!(if lock { "nfc-lock" } else { "nfc" });
+            }
+        }
+        std::fs::write(&path, package.to_string()).unwrap();
+        self
     }
 }
 impl Drop for App {
@@ -172,7 +226,7 @@ impl exact_runner::DataSource for Data {
 /// The host: the runner, its requests run, and the fetches the test
 /// answers itself, by target.
 struct Host {
-    r: Runner<Data>,
+    r: Runner<Source>,
     data: Data,
     waiting: Vec<(u64, mpsc::Receiver<Outcome>)>,
     fetches: Vec<(u64, String)>,
@@ -181,13 +235,16 @@ struct Host {
 
 impl Host {
     fn boot(name: &str, target: &str) -> Self {
-        let app = App::new(name);
+        Self::boot_app(App::new(name), target)
+    }
+
+    fn boot_app(app: App, target: &str) -> Self {
         let (plan, _) = contract::compile_path_all(&app.0.join("app.contract"), false)
             .unwrap_or_else(|e| panic!("{e:?}"));
         let data = Data::default();
         let mut r = Runner::boot(
             plan,
-            data.clone(),
+            boxed(data.clone()),
             exact_kernel::Kernel::with_monospace(),
             Default::default(),
             "/",
@@ -530,6 +587,34 @@ fn the_background_interrupts_or_suspends_by_reader_ui() {
     assert!(h.heard().contains("read r1"), "{} {}", h.heard(), h.logs());
 }
 
+/// Coming back resumes each arrival extension's own suspended scans and
+/// reads a tag still in its field, not only the first extension's.
+#[test]
+fn coming_back_resumes_every_extensions_scans() {
+    let mut h = Host::boot_app(App::new("bg-two").with_tags(), "android");
+    let tags: Json = serde_json::from_str(TAGS).unwrap();
+    h.prefer(json!({ "nfc.tags": tags.clone(), "tags.tags": tags }))
+        .unwrap();
+    h.act("keepScanning");
+    h.act("scanTags");
+    h.hidden(true);
+    h.prefer(json!({ "nfc.field": "dune", "tags.field": "dune" }))
+        .unwrap();
+    h.hidden(false);
+    let logs = h.logs();
+    for extension in ["nfc", "tags"] {
+        assert!(
+            logs.contains(&format!("{extension}: scans resumed")),
+            "{logs}"
+        );
+    }
+    assert_eq!(
+        logs.matches("tags: tag `dune` arrived").count(),
+        2,
+        "once while suspended, and read on return: {logs}"
+    );
+}
+
 /// D16 item 4: a write data code started is let go with the request that
 /// made it, so a later tag is not written; `ndefRecords` answers a kept
 /// reading's records with their bytes.
@@ -597,6 +682,40 @@ fn the_web_asks_before_its_first_scan() {
     assert_eq!(asked.len(), 1, "{}", h.logs());
     h.tap(asked[0], "allow");
     assert_eq!(h.tickets("scan").len(), 1, "{}", h.logs());
+}
+
+/// A call whose permission is granted keeps its place among the held
+/// calls, ahead of a write held since, and is the claim that stays. One
+/// still waiting on its permission replaces nothing.
+#[test]
+fn a_call_claims_the_reader_when_its_permission_is_granted() {
+    let mut h = Host::boot_app(App::new("asked").with_lock_permission(), "web");
+    h.tags();
+    h.act("lock");
+    let lock = h.tickets("permission");
+    h.act("writeUrl");
+    let asked = h.tickets("permission");
+    assert_eq!(asked.len(), 2, "{}", h.logs());
+    h.tap(asked[1], "allow");
+    assert_eq!(h.tickets("write").len(), 1, "{}", h.logs());
+    h.tap(lock[0], "allow");
+    assert!(h.logs().contains("nfc.write: AbortError"), "{}", h.logs());
+    let locking = h.tickets("write");
+    assert_eq!(locking.len(), 1, "{}", h.logs());
+
+    let prompt = r#"{"op":"prefer","permission":{"nfc":"prompt"}}"#;
+    h.r.extension_agent(prompt).expect("a prefer").1.unwrap();
+    h.act("writeUrl");
+    assert_eq!(h.tickets("write"), locking, "{}", h.logs());
+    let asked = h.tickets("permission");
+    h.tap(asked[0], "allow");
+    assert!(
+        h.logs().contains("nfc.makeReadOnly: AbortError"),
+        "{}",
+        h.logs()
+    );
+    h.field("blank");
+    assert!(h.slot("written").contains("04:a2"), "{}", h.logs());
 }
 
 /// D16 item 6: a command is refused `person-required` from a tool or a

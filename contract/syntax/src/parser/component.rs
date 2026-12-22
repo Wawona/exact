@@ -1,8 +1,8 @@
 //! A component and its sections. When the parser recovers, a refused
 //! member (a `state`, `derive`, `resource`, `mutation`, `action`, `task` or
 //! `sequence`) is recorded and skipped, and the component keeps the rest, so
-//! later passes still check it; the member's name is hidden from what they
-//! report (`Parser::hidden`). A component whose view is refused is refused
+//! later passes still check it; what they report because the member is
+//! missing is left out (`Parser::hidden`). A component whose view is refused is refused
 //! whole: without its view, later passes would refuse the component itself.
 
 use super::*;
@@ -10,7 +10,45 @@ use crate::members::MembersLine;
 
 impl Parser {
     pub(super) fn component(&mut self) -> R<Component> {
-        self.component_body("component")
+        let from = self.hidden.len();
+        self.platform_matches.clear();
+        let c = self.component_body("component")?;
+        // An imported members file can supply the resource after parsing.
+        if c.members.lines.is_empty() {
+            for (name, span) in self.platform_matches.drain(..) {
+                if !c
+                    .resources
+                    .iter()
+                    .any(|r| r.name == name && r.source == "exactPage")
+                {
+                    return Err(SyntaxError {
+                        id: "contract-match-platform",
+                        message: format!(
+                            "quoted platform cases require {name} to be bound to exactPage()"
+                        ),
+                        span,
+                    });
+                }
+            }
+        }
+        // A component whose `members` lines name other files has members
+        // read there too, so its refused members' names are not scoped.
+        if c.members.lines.is_empty() {
+            let last = self.tokens[..self.pos]
+                .iter()
+                .rev()
+                .find(|t| {
+                    !matches!(
+                        t.kind,
+                        TokenKind::Newline | TokenKind::Indent | TokenKind::Dedent | TokenKind::Eof
+                    )
+                })
+                .map_or(c.span.line, |t| t.span.line);
+            for h in &mut self.hidden[from..] {
+                h.lines = Some((c.span.line, last));
+            }
+        }
+        Ok(c)
     }
 
     /// A members file's `members Name` block (LLP 1091.002 D2): a
@@ -31,6 +69,7 @@ impl Parser {
             props: Vec::new(),
             injects: Vec::new(),
             provides: Vec::new(),
+            exposes: Vec::new(),
             slot: false,
             states: Vec::new(),
             persist: Vec::new(),
@@ -115,33 +154,12 @@ impl Parser {
                                 c.injects = list;
                             }
                         }
-                        // @ref LLP 1035.005.000 D9 — one binding per line; a
-                        // bare name provides the in-scope value of that name.
-                        "provide" => {
-                            self.next();
-                            self.newline()?;
-                            let mut provides: Vec<Binding> = Vec::new();
-                            for b in self.block(|p| {
-                                let (name, span) = p.ident()?;
-                                let expr = if p.eat_punct("=") {
-                                    p.expr()?
-                                } else {
-                                    Expr::Ident(name.clone(), span)
-                                };
-                                p.newline()?;
-                                Ok(Binding { name, expr, span })
-                            })? {
-                                if let Some(first) = provides.iter().find(|p| p.name == b.name) {
-                                    return duplicate("provided name", &b.name, b.span, first.span);
-                                }
-                                provides.push(b);
-                            }
-                            c.provides = provides;
-                        }
+                        // @ref LLP 1035.005.000 D9, LLP 1006 §2 — one binding per line; a
+                        // bare name supplies the in-scope value of that name.
+                        "provide" => c.provides = self.provider_block()?,
                         "slot" => {
-                            self.next();
-                            self.newline()?;
                             c.slot = true;
+                            c.exposes = self.provider_block()?;
                         }
                         // @ref LLP 1091.002 D1 — the loader splices the
                         // file's members in where this line stands.
@@ -170,17 +188,24 @@ impl Parser {
                         }
                         "state" | "derive" | "resource" | "mutation" | "action" | "task"
                         | "sequence" | "tool" => {
-                            let start = self.pos;
+                            let (start, actions) = (self.pos, c.actions.len());
                             if let Err(e) = self.member(&mut c, &w) {
                                 if !self.recover {
                                     return Err(e);
                                 }
-                                if let Some(TokenKind::Ident(name)) =
-                                    self.tokens.get(start + 1).map(|t| &t.kind)
+                                // An action kept without its body is declared: its name hides nothing.
+                                let kept = c.actions.len() > actions;
+                                if let Some(TokenKind::Ident(name)) = self
+                                    .tokens
+                                    .get(start + 1)
+                                    .map(|t| &t.kind)
+                                    .filter(|_| !kept)
                                 {
                                     self.hidden.push(Hidden {
                                         name: name.clone(),
+                                        kind: w.clone(),
                                         component: Some(c.name.clone()),
+                                        lines: None,
                                     });
                                 }
                                 self.recovered.push(e);
@@ -271,11 +296,8 @@ impl Parser {
                 self.type_annotation(w, &name, if none { "as none" } else { "as" })?;
                 let persist = self.persist_word(w, &name)?;
                 self.newline()?;
-                if let Some(span) = persist {
-                    c.persist.push(Persist {
-                        name: name.clone(),
-                        span,
-                    });
+                if let Some(persist) = persist {
+                    c.persist.push(persist);
                 }
                 let expr = match declared {
                     Some(ty) => Expr::Typed(Box::new(expr), ty, t.span),
@@ -294,12 +316,48 @@ impl Parser {
             }
             "resource" => c.resources.push(self.resource()?),
             "mutation" => c.mutations.push(self.mutation()?),
-            "action" => c.actions.push(self.action()?),
+            // A body refused after its line parsed leaves the action declared,
+            // so what names it is checked against its signature, not against
+            // whatever else in scope has its name (#705).
+            "action" => {
+                let action = self.action_signature()?;
+                let (body, refused) = match self.block(|p| p.stmt()) {
+                    Ok(body) => (body, None),
+                    Err(e) => (Vec::new(), Some(e)),
+                };
+                c.actions.push(Action { body, ..action });
+                if let Some(e) = refused {
+                    return Err(e);
+                }
+            }
             "task" => c.tasks.push(self.task()?),
             "tool" => self.tool(c)?,
             _ => c.sequences.push(self.sequence()?),
         }
         Ok(())
+    }
+
+    fn provider_block(&mut self) -> R<Vec<Binding>> {
+        self.next();
+        self.newline()?;
+        let mut bindings = Vec::new();
+        let mut names = std::collections::HashMap::new();
+        for b in self.block(|p| {
+            let (name, span) = p.ident()?;
+            let expr = if p.eat_punct("=") {
+                p.expr()?
+            } else {
+                Expr::Ident(name.clone(), span)
+            };
+            p.newline()?;
+            Ok(Binding { name, expr, span })
+        })? {
+            if let Some(first) = names.insert(b.name.clone(), b.span) {
+                return duplicate("provided name", &b.name, b.span, first);
+            }
+            bindings.push(b);
+        }
+        Ok(bindings)
     }
 
     /// Past a refused member that began at token `start`: to the next token

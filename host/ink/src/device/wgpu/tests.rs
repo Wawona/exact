@@ -27,6 +27,100 @@ fn near(actual: [u8; 4], expected: [u8; 4], tolerance: u8) {
 }
 
 #[test]
+fn panel_copy_preserves_every_texel_at_all_four_rotations() {
+    use crate::Rotation::*;
+    let Some(mut ink) = open() else {
+        return;
+    };
+    let size = [3, 2];
+    let source = ink.create_texture(TextureDesc::rgba(3, 2)).unwrap();
+    let texel = |n: u8| [n * 31, n * 23, n * 13, n * 40];
+    let picture: Vec<_> = (1..=6).flat_map(texel).collect();
+    ink.upload_texture(source, [0, 0], size, &picture).unwrap();
+    let blit = panel_blit::Blit::new(&ink.device, ::wgpu::TextureFormat::Rgba8Unorm);
+    for (rotation, order) in [
+        (R0, [1, 2, 3, 4, 5, 6]),
+        (R90, [4, 1, 5, 2, 6, 3]),
+        (R180, [6, 5, 4, 3, 2, 1]),
+        (R270, [3, 6, 2, 5, 1, 4]),
+    ] {
+        let [w, h] = rotation.size(size);
+        let target = ink.create_target(w, h).unwrap();
+        let mut encoder = ink.device.create_command_encoder(&Default::default());
+        blit.copy(
+            &ink.device,
+            &mut encoder,
+            &ink.texture(source).unwrap().view,
+            &ink.texture(target).unwrap().view,
+            rotation,
+        );
+        ink.queue.submit([encoder.finish()]);
+        let expected: Vec<_> = order.into_iter().flat_map(texel).collect();
+        assert_eq!(ink.readback(target).unwrap(), expected, "{rotation:?}");
+        ink.retire_texture(target).unwrap();
+    }
+}
+
+/// A frame's passes are one submit, each drawing its own instances, and a pass that
+/// samples a texture draws the pixels written before it and none written after.
+#[test]
+fn a_frame_s_passes_submit_together_and_sample_what_was_written_before_them() {
+    let Some(mut d) = open() else {
+        return;
+    };
+    let colors = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
+    // Past the target's edges, which a fill antialiases.
+    const COVER: [f32; 4] = [-4., -4., 12., 12.];
+    let targets = colors.map(|_| d.create_target(4, 4).unwrap());
+    let mut last = Submission(0);
+    for (color, target) in colors.iter().zip(targets) {
+        let mut encoder = Encoder::new(4, 4);
+        let fill = Instance::rounded(COVER, [0.; 4], color.map(|c| f32::from(c) / 255.));
+        encoder.push(fill, Bindings::default()).unwrap();
+        let pass = d.render(&encoder.finish(), target, Some([0.; 4])).unwrap();
+        assert!(pass > last, "each call has its own number");
+        last = pass;
+    }
+    // A write to a texture no pass samples is submitted with them.
+    let image = d.create_texture(TextureDesc::rgba(1, 1)).unwrap();
+    d.upload_texture(image, [0, 0], [1, 1], &colors[0]).unwrap();
+    assert_eq!(d.submits, 0);
+    assert!(
+        d.completed().unwrap() < last,
+        "nothing is complete unsubmitted"
+    );
+    d.wait(last).unwrap();
+    assert_eq!(d.submits, 1);
+    for (color, target) in colors.iter().zip(targets) {
+        for pixel in d.readback(target).unwrap().as_chunks::<4>().0 {
+            near(*pixel, *color, 0);
+        }
+    }
+
+    let mut encoder = Encoder::new(4, 4);
+    let sampled = Instance::new(Kind::Layer, Brush::Image, COVER);
+    let bindings = Bindings {
+        image,
+        ..Default::default()
+    };
+    encoder.push(sampled, bindings).unwrap();
+    let frame = encoder.finish();
+    d.render(&frame, targets[0], Some([0.; 4])).unwrap();
+    let submits = d.submits;
+    d.upload_texture(image, [0, 0], [1, 1], &colors[2]).unwrap();
+    d.render(&frame, targets[1], Some([0.; 4])).unwrap();
+    assert_eq!(
+        d.submits, submits,
+        "the write is a command between the two passes"
+    );
+    for (color, target) in [(colors[0], targets[0]), (colors[2], targets[1])] {
+        for pixel in d.readback(target).unwrap().as_chunks::<4>().0 {
+            near(*pixel, color, 0);
+        }
+    }
+}
+
+#[test]
 fn rounded_rectangles_ring_and_gaussian_shadow_at_two_times_scale() {
     let Some(mut device) = open() else {
         return;
@@ -81,7 +175,9 @@ fn rounded_rectangles_ring_and_gaussian_shadow_at_two_times_scale() {
     );
     assert_eq!(pixel(&bytes, 200, 109, 145), [0; 4]);
     assert!(bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .all(|p| p[..3].iter().all(|c| *c <= p[3])));
 
     let mut times = Vec::new();
@@ -137,8 +233,8 @@ fn textures_brushes_clips_mips_and_retirement_reach_the_pixels() {
     device.generate_mips(image).unwrap();
     for level in 1..4 {
         let bytes = block_on(device.readback_async(image, level)).unwrap();
-        for p in bytes.chunks_exact(4) {
-            near(p.try_into().unwrap(), [64, 0, 64, 128], 1);
+        for p in bytes.as_chunks::<4>().0 {
+            near(*p, [64, 0, 64, 128], 1);
         }
     }
     let ramp = device.create_texture(TextureDesc::rgba(2, 1)).unwrap();
@@ -290,6 +386,84 @@ fn allocation_errors_are_results_and_the_device_remains_usable() {
 }
 
 #[test]
+fn each_mip_matches_an_area_draw_of_the_previous_level() {
+    let mut d = Wgpu::new().unwrap();
+    d.general_only = true;
+    for [width, height] in [[1, 1], [1, 17], [15, 1], [33, 22], [480, 640]] {
+        let desc = TextureDesc {
+            mipmapped: true,
+            ..TextureDesc::rgba(width, height)
+        };
+        let image = d.create_texture(desc).unwrap();
+        let mut previous = d.create_texture(TextureDesc::rgba(width, height)).unwrap();
+        let bytes: Vec<_> = (0..width * height)
+            .flat_map(|n| {
+                let alpha = (n * 113 + n / width * 17) as u8;
+                [alpha, (n as u8) & alpha, alpha / 2, alpha]
+            })
+            .collect();
+        for t in [image, previous] {
+            d.upload_texture(t, [0, 0], [width, height], &bytes)
+                .unwrap();
+        }
+        d.generate_mips(image).unwrap();
+        assert_eq!(d.readback(image).unwrap(), bytes);
+        for level in 1..desc.levels() {
+            let (w, h) = ((width >> level).max(1), (height >> level).max(1));
+            let next = d.create_target(w, h).unwrap();
+            let mut e = Encoder::new(w, h);
+            e.push(
+                Instance::new(Kind::Downsample, Brush::Solid, [0., 0., w as f32, h as f32]),
+                Bindings {
+                    image: previous,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            d.render(&e.finish(), next, Some([0.; 4])).unwrap();
+            let expected = d.readback(next).unwrap();
+            let actual = block_on(d.readback_async(image, level)).unwrap();
+            assert!(actual == expected, "{width}x{height}, level {level}");
+            previous = next;
+        }
+    }
+    // Half-byte boundary block: [0, 128, 133, 253] averages to 128.5 in byte units.
+    // Confirm the 4-load mip shader matches `Kind::Downsample` rounding exactly.
+    let desc = TextureDesc {
+        mipmapped: true,
+        ..TextureDesc::rgba(2, 2)
+    };
+    let image = d.create_texture(desc).unwrap();
+    let previous = d.create_texture(TextureDesc::rgba(2, 2)).unwrap();
+    let bytes = [
+        0, 0, 0, 255, // (0, 0)
+        128, 128, 128, 255, // (1, 0)
+        133, 133, 133, 255, // (0, 1)
+        253, 253, 253, 255, // (1, 1)
+    ];
+    for t in [image, previous] {
+        d.upload_texture(t, [0, 0], [2, 2], &bytes).unwrap();
+    }
+    d.generate_mips(image).unwrap();
+    let next = d.create_target(1, 1).unwrap();
+    let mut e = Encoder::new(1, 1);
+    e.push(
+        Instance::new(Kind::Downsample, Brush::Solid, [0., 0., 1., 1.]),
+        Bindings {
+            image: previous,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    d.render(&e.finish(), next, Some([0.; 4])).unwrap();
+    assert_eq!(
+        block_on(d.readback_async(image, 1)).unwrap(),
+        d.readback(next).unwrap(),
+        "half-byte 2x2 boundary block"
+    );
+}
+
+#[test]
 fn odd_mip_levels_average_every_source_pixel() {
     let mut d = Wgpu::new().unwrap();
     let texture = d
@@ -337,4 +511,81 @@ fn lost_device_refuses_readback_allocation_and_submission() {
         device.submitted, submitted,
         "loss must not submit more work"
     );
+}
+
+#[test]
+fn weak_adapter_limits_preserve_the_ink_abi_or_name_the_missing_capacity() {
+    // Mesa cdc6a0bf: v3dv_device.c:get_device_properties and v3d_limits.h.
+    // https://gitlab.freedesktop.org/mesa/mesa/-/tree/cdc6a0bfed71b22cfbb5ce7f6b778ee3fdedf409/src/broadcom
+    let mut available = ::wgpu::Limits {
+        max_texture_dimension_1d: 4096,
+        max_texture_dimension_2d: 4096,
+        max_color_attachments: 4,
+        max_inter_stage_shader_variables: 15, // wgpu: 64 / 4 - 1 for position
+        max_compute_workgroup_size_x: 256,
+        max_compute_workgroup_size_y: 256,
+        max_compute_workgroup_size_z: 256,
+        ..Default::default()
+    };
+    let requested = requested_limits(available.clone()).unwrap();
+    assert!(requested.check_limits(&available));
+    assert!(requested.max_vertex_attributes >= 12);
+    assert!(requested.max_inter_stage_shader_variables >= 13);
+    assert!(requested.max_sampled_textures_per_shader_stage >= 7);
+    available.max_inter_stage_shader_variables = 12;
+    assert_eq!(
+        requested_limits(available.clone()).unwrap_err().to_string(),
+        "device: Ink needs max_inter_stage_shader_variables >= 13, adapter offers 12"
+    );
+    available.max_inter_stage_shader_variables = 15;
+    available.max_color_attachment_bytes_per_sample = 4;
+    assert_eq!(
+        requested_limits(available).unwrap_err().to_string(),
+        "device: Ink needs max_color_attachment_bytes_per_sample >= 8, adapter offers 4"
+    );
+}
+
+#[test]
+fn bind_group_cache_invalidates_on_retire_and_readback_handles_size_changes() {
+    let Some(mut d) = open() else {
+        return;
+    };
+    let tex = d.create_texture(TextureDesc::rgba(2, 2)).unwrap();
+    d.upload_texture(tex, [0, 0], [2, 2], &[255, 0, 0, 255].repeat(4))
+        .unwrap();
+    let t_small = d.create_target(4, 4).unwrap();
+    let t_large = d.create_target(64, 32).unwrap();
+    let mut e = Encoder::new(4, 4);
+    e.push(
+        Instance::new(Kind::RoundedRect, Brush::Image, [0., 0., 4., 4.]),
+        Bindings {
+            image: tex,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let frame = e.finish();
+    // Render twice to exercise bind-group cache hit and viewport dirty-skip.
+    d.render(&frame, t_small, Some([0.; 4])).unwrap();
+    d.render(&frame, t_small, Some([0.; 4])).unwrap();
+    let small_px = d.readback(t_small).unwrap();
+    assert_eq!(small_px.len(), 4 * 4 * 4);
+    assert_eq!(pixel(&small_px, 4, 2, 2), [255, 0, 0, 255]);
+
+    // Grow target to exercise readback buffer resize, then shrink back to reuse or reallocate.
+    d.render(&Frame::default(), t_large, Some([0., 1., 0., 1.]))
+        .unwrap();
+    let large_px = d.readback(t_large).unwrap();
+    assert_eq!(large_px.len(), 64 * 32 * 4);
+    assert_eq!(pixel(&large_px, 64, 30, 15), [0, 255, 0, 255]);
+
+    d.render(&Frame::default(), t_small, Some([0., 0., 1., 1.]))
+        .unwrap();
+    let small_px2 = d.readback(t_small).unwrap();
+    assert_eq!(pixel(&small_px2, 4, 1, 1), [0, 0, 255, 255]);
+
+    // Retiring `tex` must evict cached bind groups referencing it.
+    d.retire_texture(tex).unwrap();
+    assert!(d.render(&frame, t_small, None).is_err());
+    d.trim().unwrap();
 }

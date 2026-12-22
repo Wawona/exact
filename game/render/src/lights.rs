@@ -14,8 +14,8 @@ use glam::{Vec3, Vec4Swizzles};
 /// Screen tiles across, down, and depth slices.
 pub(crate) const CLUSTERS: [u32; 3] = [16, 9, 24];
 const CELLS: usize = (CLUSTERS[0] * CLUSTERS[1] * CLUSTERS[2]) as usize;
-/// u32 words per light record (lights.wgsl).
-pub(crate) const RECORD_WORDS: usize = 16;
+/// u32 words per light record (lights.wgsl): five vec4s.
+pub(crate) const RECORD_WORDS: usize = 20;
 
 pub(crate) struct Lights {
     pub buffer: Buffer,
@@ -103,7 +103,11 @@ impl Lights {
             return false;
         }
         let inverse = frame.proj.inverse();
-        let near = (-inverse.project_point3(Vec3::ZERO).z).max(1e-4);
+        let mut near = (-inverse.project_point3(Vec3::ZERO).z).max(1e-4);
+        if let Some(vm_proj) = frame.viewmodel_proj {
+            let vm_near = (-vm_proj.inverse().project_point3(Vec3::ZERO).z).max(1e-4);
+            near = near.min(vm_near);
+        }
         let view = frame.view;
         self.spans.clear();
         let mut far = near * 2.;
@@ -118,22 +122,35 @@ impl Lights {
             far = far.max(back);
             // The sphere's view-space box projects inside its corners' hull while
             // every corner is in front of the camera; otherwise cover the screen.
+            // When a separate viewmodel projection is active, union both NDC hulls
+            // so viewmodel fragments find local lights in their rasterized tiles.
             let (mut lo, mut hi) = (glam::Vec2::splat(-1.), glam::Vec2::splat(1.));
             if front > near {
                 (lo, hi) = (
                     glam::Vec2::splat(f32::INFINITY),
                     glam::Vec2::splat(-f32::INFINITY),
                 );
-                for corner in 0..8 {
-                    let offset = Vec3::new(
-                        if corner & 1 == 0 { -r } else { r },
-                        if corner & 2 == 0 { -r } else { r },
-                        if corner & 4 == 0 { -r } else { r },
-                    );
-                    let clip = frame.proj * (centre + offset).extend(1.);
-                    let ndc = clip.xy() / clip.w;
-                    lo = lo.min(ndc);
-                    hi = hi.max(ndc);
+                let mut project_hull = |proj: glam::Mat4| {
+                    for corner in 0..8 {
+                        let offset = Vec3::new(
+                            if corner & 1 == 0 { -r } else { r },
+                            if corner & 2 == 0 { -r } else { r },
+                            if corner & 4 == 0 { -r } else { r },
+                        );
+                        let clip = proj * (centre + offset).extend(1.);
+                        if clip.w <= 0. {
+                            lo = glam::Vec2::splat(-1.);
+                            hi = glam::Vec2::splat(1.);
+                            return;
+                        }
+                        let ndc = clip.xy() / clip.w;
+                        lo = lo.min(ndc);
+                        hi = hi.max(ndc);
+                    }
+                };
+                project_hull(frame.proj);
+                if let Some(vm_proj) = frame.viewmodel_proj {
+                    project_hull(vm_proj);
                 }
             }
             // NDC y is up; framebuffer rows run down. Pad one pixel either side.
@@ -186,6 +203,7 @@ impl Lights {
             self.words[matrices + i * 16..matrices + (i + 1) * 16]
                 .copy_from_slice(&view.to_cols_array().map(f32::to_bits));
         }
+        let filter = filter_words(&frame.local_shadows);
         for (i, light) in lights.iter().enumerate() {
             let [inner, outer] = light.cone.unwrap_or([-2., -2.]);
             let shadow = shadows.layers.get(i).copied().flatten();
@@ -206,6 +224,15 @@ impl Lights {
                 shadow.map_or(-1., |(layer, _)| layer as f32),
                 shadow.map_or(0., |(layer, _)| (matrices + layer as usize * 16) as f32),
                 shadow.map_or(0., |(_, texel)| texel),
+                // NaN takes the default; a negative exponent would brighten with distance.
+                if light.decay.is_nan() {
+                    2.
+                } else {
+                    light.decay.max(0.)
+                },
+                filter[0],
+                filter[1],
+                filter[2],
             ];
             self.words[i * RECORD_WORDS..(i + 1) * RECORD_WORDS]
                 .copy_from_slice(&record.map(f32::to_bits));
@@ -234,6 +261,35 @@ impl Lights {
             .grow(device, queue, (self.words.len() * 4) as u64);
         self.buffer.write(queue, 0, bytes(&self.words));
         grew
+    }
+}
+
+/// Record words 17-19, the local shadow filter (shadow_sample.wgsl
+/// `light_visibility`): 0, the tap spacing in texels; or 1 (PCF-soft) or 2
+/// (bilinear), the normalized depth bias and the normal bias in metres.
+fn filter_words(settings: &crate::LocalShadows) -> [f32; 3] {
+    let finite = |n: f32| if n.is_finite() { n } else { 0. };
+    match settings.filter {
+        crate::ShadowFilter::ReceiverPlane => {
+            let softness = settings.softness;
+            [
+                0.,
+                if softness.is_finite() {
+                    softness.max(0.)
+                } else {
+                    1.
+                },
+                0.,
+            ]
+        }
+        crate::ShadowFilter::PcfSoft {
+            depth_bias,
+            normal_bias,
+        } => [1., finite(depth_bias), finite(normal_bias)],
+        crate::ShadowFilter::Bilinear {
+            depth_bias,
+            normal_bias,
+        } => [2., finite(depth_bias), finite(normal_bias)],
     }
 }
 

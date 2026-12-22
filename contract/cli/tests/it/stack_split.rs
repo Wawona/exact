@@ -1,19 +1,12 @@
 //! LLP 1115.002 D4 (the rule is LLP 1116.004 D1.2's): a stack splits when a
 //! row of its root route's list pushes, read from the push and not from a
-//! chevron (`Runner::stack_split`). The Mac's split view reads it; the web's
+//! chevron, or when its root route asks (LLP 1127 D1), which the answer says
+//! (`Runner::stack_split`). The Mac's split view reads it; the web's
 //! projection reads the same plan facts and retained visit URLs.
 
+use crate::source::{boxed, NoData, Source};
 use exact_kernel::{Kernel, Op, PropId, PropValue, ViewId};
-use exact_plan::Value;
-use exact_runner::{DataError, DataSource, Event, Runner, StackSplit};
-
-struct NoData;
-
-impl DataSource for NoData {
-    fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
-        Err(DataError::UnknownSource(source.into()))
-    }
-}
+use exact_runner::{Event, Runner, StackSplit};
 
 /// A stack whose root route holds `rows` (written under a `list` with the
 /// attributes `list`) and a header button, and whose pushed routes are an
@@ -71,11 +64,11 @@ const LINKS: &str = r#"              for id in ["a", "b", "c"] key=id
                   button press=pick(id) testId=`star-${id}`
                     text "Star""#;
 
-fn boot(source: &str) -> Runner<NoData> {
-    let plan = contract::bake(contract::compile(source).unwrap(), NoData).unwrap();
+fn boot(source: &str) -> Runner<Source> {
+    let plan = contract::bake(contract::compile(source).unwrap(), boxed(NoData)).unwrap();
     Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -83,15 +76,77 @@ fn boot(source: &str) -> Runner<NoData> {
     .unwrap()
 }
 
-fn view(r: &Runner<NoData>, test_id: &str) -> ViewId {
+fn view(r: &Runner<Source>, test_id: &str) -> ViewId {
     let k = r.kernel();
     let found = k.find_by_test_id(test_id);
     assert_eq!(found.len(), 1, "{test_id}");
     k.node_by_key(found[0]).unwrap().id
 }
 
-fn split(r: &Runner<NoData>) -> Option<StackSplit> {
+fn split(r: &Runner<Source>) -> Option<StackSplit> {
     r.stack_split(view(r, "home"), None)
+}
+
+/// The answer says whether the list it finds is written as a grid of columns
+/// (`StackSplit::grid`), which an iPad outside a tab leaves pushed (LLP 1127
+/// D19). It is read from what the author wrote: before any layout, and the
+/// same where an auto-fill grid is narrow enough to hold one column.
+#[test]
+fn the_answer_says_whether_the_list_is_written_as_a_grid_of_columns() {
+    use exact_kernel::Offer;
+
+    const AUTO_FILL: &str =
+        r#"display="grid" grid-template-columns="repeat(auto-fill, minmax(160px, 1fr))""#;
+    const AUTO_FIT: &str =
+        r#"display="grid" grid-template-columns="repeat(auto-fit, minmax(160px, 1fr))""#;
+    const GROUPED: &str =
+        r#"appearance="auto" listStyle="plain" display="grid" grid-template-columns="1fr 1fr""#;
+    const SECTIONS: &str = r#"              for id in ["a", "b"] key=id
+                section
+                  header
+                    text id
+                  link href=path("item", id) testId=`row-${id}`
+                    text id"#;
+    for (list, grid) in [
+        ("", false),
+        (r#"display="grid" gap=8"#, false),
+        (r#"display="grid" grid-template-columns="1fr""#, false),
+        (
+            r#"display="grid" grid-template-columns="repeat(1, 1fr)""#,
+            false,
+        ),
+        (r#"grid-template-columns="1fr 1fr""#, false),
+        (r#"display="grid" grid-template-columns="1fr 1fr""#, true),
+        (
+            r#"display="grid" grid-template-columns="repeat(2, 1fr)""#,
+            true,
+        ),
+        (AUTO_FILL, true),
+        (AUTO_FIT, true),
+        (r#"display="grid" grid-auto-flow="column""#, true),
+        (r#"display="grid" grid-auto-flow="column dense""#, true),
+        (GROUPED, false),
+    ] {
+        let rows = if list == GROUPED { SECTIONS } else { LINKS };
+        let r = boot(&app("", list, rows));
+        let found = split(&r).expect("the list's rows push");
+        assert_eq!(found.list, Some(view(&r, "rows")), "{list}");
+        assert_eq!(found.grid, grid, "{list}");
+    }
+
+    let mut r = boot(&app("", AUTO_FILL, LINKS));
+    r.set_viewport(200.0, 600.0).unwrap();
+    let root = r.kernel().roots()[0];
+    r.kernel_mut()
+        .compute_layout(root, Offer::definite(200.0, 600.0))
+        .unwrap();
+    let left = |row: &str| r.kernel().node(view(&r, row)).unwrap().frame.x;
+    assert_eq!(
+        (left("row-b"), left("row-c")),
+        (left("row-a"), left("row-a")),
+        "one column at 200 px"
+    );
+    assert!(split(&r).unwrap().grid);
 }
 
 #[test]
@@ -128,6 +183,79 @@ fn a_list_whose_rows_link_to_a_route_splits_and_names_each_rows_detail() {
     // A pushed route is no stack's root, and a button in a row is not the row.
     assert_eq!(r.stack_split(view(&r, "item-c"), None), None);
     assert_eq!(r.stack_split(view(&r, "star-a"), None), None);
+}
+
+#[test]
+fn section_labels_do_not_open_a_split_or_own_its_detail() {
+    let labels = r#"              section
+                header
+                  button press=open("a") aria-current="page" testId="edit"
+                    text "Edit"
+                row
+                  text "No selection"
+                footer
+                  text "Help""#;
+    let windowed = format!(
+        "              for id in [\"a\"] key=id\n  {}",
+        labels.replace('\n', "\n  ")
+    );
+    for (appearance, rows) in [
+        ("", labels),
+        (r#"appearance="auto""#, labels),
+        (
+            "virtualized=true estimated-item-height=60 height=200",
+            windowed.as_str(),
+        ),
+    ] {
+        let source = app("", appearance, rows);
+        let r = boot(&source);
+        let list = view(&r, "rows");
+        assert_eq!(r.stack_split(view(&r, "home"), None), None);
+        assert_eq!(r.split_row_owner(list, view(&r, "edit")), None);
+        assert_eq!(
+            r.stack_split(view(&r, "home"), Some(list)).unwrap().current,
+            None
+        );
+
+        let source = source.replace(
+            "row\n",
+            "link href=\"/item/a\" testId=\"person\" aria-current=\"page\"\n",
+        );
+        let mut r = boot(&source);
+        let root = r.kernel().roots()[0];
+        r.dispatch(root, Event::Navigate("/item/a".into())).unwrap();
+        let person = view(&r, "person");
+        let found = split(&r).unwrap();
+        assert_eq!(found.current, Some(person));
+        assert_eq!(found.rows, vec![(view(&r, "item-a"), person)]);
+        assert_eq!(r.split_row_owner(found.list.unwrap(), person), Some(person));
+    }
+}
+
+/// A row's link is compared as its visit stores it: canonical, without its
+/// fragment.
+#[test]
+fn a_row_whose_link_is_not_canonical_is_still_its_routes_row() {
+    let rows = r#"              link href="/item/a#panel" testId="row-a"
+                text "a"
+              link href="/item/b?q=a b" testId="row-b"
+                text "b"
+              link href="/item/./c" testId="row-c"
+                text "c""#;
+    for (href, detail, row) in [
+        ("/item/a#panel", "item-a", "row-a"),
+        ("/item/b?q=a b", "item-b", "row-b"),
+        ("/item/./c", "item-c", "row-c"),
+    ] {
+        let mut r = boot(&app("", "", rows));
+        let root = r.kernel().roots()[0];
+        r.dispatch(root, Event::Navigate(href.into())).unwrap();
+        assert_eq!(
+            split(&r).unwrap().rows,
+            vec![(view(&r, detail), view(&r, row))],
+            "{href}"
+        );
+    }
 }
 
 #[test]
@@ -306,6 +434,28 @@ fn navigation_split_on_the_root_route_opts_out_names_the_width_and_opts_in() {
 }
 
 #[test]
+fn the_answer_says_whether_the_root_route_asked() {
+    // LLP 1127 D1, D22: found by the rule, a stack is no ask; each host admits it by its own rule.
+    let found = split(&boot(&app("", "", LINKS))).unwrap();
+    assert!(!found.asked);
+    // "split" and a width ask, with the list the rule finds or with none.
+    let r = boot(&app("navigationSplit=\"split\"", "", LINKS));
+    let asked = split(&r).unwrap();
+    assert_eq!(
+        (asked.asked, asked.list, asked.width),
+        (true, Some(view(&r, "rows")), None)
+    );
+    let text = "              for id in [\"a\", \"b\"] key=id\n                text id";
+    let asked = split(&boot(&app("navigationSplit=\"split\"", "", text))).unwrap();
+    assert_eq!((asked.asked, asked.list), (true, None));
+    assert!(
+        split(&boot(&app("navigationSplit=280", "", LINKS)))
+            .unwrap()
+            .asked
+    );
+}
+
+#[test]
 fn a_retained_list_still_obeys_the_rule_and_only_keeps_nonactionable_rows() {
     let cases = [
         ("", "", true),
@@ -356,6 +506,7 @@ fn the_list_beside_a_route_in_a_hosts_pane_is_not_inactive() {
     let (row, item) = (view(&r, "row-a"), view(&r, "item-b"));
     assert!(r.inactive(row), "a pushed route covers its list");
     let pane = HostBlock {
+        tactic: Default::default(),
         width: BlockAxis::Is(500.0),
         height: BlockAxis::Is(400.0),
     };
@@ -371,6 +522,7 @@ fn the_list_beside_a_route_in_a_hosts_pane_is_not_inactive() {
     assert!(r.inactive(item), "a route under the pane's top is covered");
     // A sheet's block is a maximum: what is under it is covered.
     let sheet = HostBlock {
+        tactic: Default::default(),
         width: BlockAxis::AtMost(500.0),
         height: BlockAxis::AtMost(400.0),
     };
@@ -390,6 +542,7 @@ fn a_list_in_a_block_of_its_own_is_covered_by_the_route_over_it() {
     let mut r = boot(&app("", "", LINKS));
     let root = r.kernel().roots()[0];
     let screen = HostBlock {
+        tactic: Default::default(),
         width: BlockAxis::Is(402.0),
         height: BlockAxis::Is(874.0),
     };
@@ -405,6 +558,7 @@ fn a_list_in_a_block_of_its_own_is_covered_by_the_route_over_it() {
     r.dispatch(root, Event::Navigate("/".into())).unwrap();
     r.dispatch(view(&r, "add"), Event::Press).unwrap();
     let sheet = HostBlock {
+        tactic: Default::default(),
         width: BlockAxis::Is(402.0),
         height: BlockAxis::Is(814.0),
     };
@@ -440,7 +594,7 @@ fn a_shown_placeholder_fills_its_block_and_hides_again() {
     );
     let mut r = boot(&source);
     let own = view(&r, "own");
-    let display = |r: &Runner<NoData>| r.kernel().node(own).unwrap().style.display;
+    let display = |r: &Runner<Source>| r.kernel().node(own).unwrap().style.display;
     assert_eq!(display(&r), Display::None, "hidden as lowered");
     assert!(
         r.show_split_placeholder(view(&r, "home"), true)
@@ -460,6 +614,7 @@ fn a_shown_placeholder_fills_its_block_and_hides_again() {
         "already shown"
     );
     let pane = HostBlock {
+        tactic: Default::default(),
         width: BlockAxis::Is(500.0),
         height: BlockAxis::Is(400.0),
     };
@@ -468,7 +623,7 @@ fn a_shown_placeholder_fills_its_block_and_hides_again() {
     r.kernel_mut()
         .compute_layout(root, Offer::definite(900.0, 400.0))
         .unwrap();
-    let frame = |r: &Runner<NoData>, id: &str| {
+    let frame = |r: &Runner<Source>, id: &str| {
         let key = r.kernel().find_by_test_id(id)[0];
         r.kernel().laid_out_frame(key).unwrap().0
     };

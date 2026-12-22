@@ -48,6 +48,7 @@ pub mod kernel;
 pub mod layout;
 pub mod motion;
 pub mod node;
+pub mod object;
 pub mod paint_order;
 pub mod position_try;
 pub mod props;
@@ -55,6 +56,8 @@ pub mod ratio;
 pub mod region;
 mod replaced;
 pub mod rows;
+mod scroll_extent;
+pub mod segmented;
 pub mod selector;
 mod shared_style;
 pub mod sorted;
@@ -68,8 +71,10 @@ pub mod txn;
 pub mod wire;
 
 pub use arena::text_style::bolder;
-pub use bars::{Bar, HeaderShape, RootTabs};
-pub use control::{Choice, ControlKind, PressFace, Progress, Range};
+pub use bars::{AccessoryRefusal, Bar, HeaderShape, RootTabs};
+pub use control::{
+    ButtonBadge, Choice, ControlKind, PressFace, Progress, Range, RoleStep, RoleStop, TypeAhead,
+};
 pub use control_measurement::{
     ButtonFaceStyle, ButtonFonts, ButtonImagePlacement, ButtonMeasure, ButtonMeasureRequest,
     ControlFont, ControlTextStyles, FieldChrome, FieldChromeRequest, FieldKind,
@@ -86,31 +91,41 @@ pub use handoff::Handoff;
 pub use id::{AxisOffer, Frame, NodeFlags, NodeKey, Offer, ViewId};
 pub use invocation::Invocation;
 pub use kernel::{
-    BlockAxis, BlockMeasure, HostBlock, HostCover, Kernel, NodeRef, PresentedHeight,
-    StickyConstraint,
+    credited_edges, decode_registration, encode_registration, BarEdgeEffect, BlockAxis,
+    BlockMeasure, BlockShown, BlockSpace, FitCandidate, FitCarry, FitLimits, FitResult, FitState,
+    FitStep, HostBlock, HostCover, Kernel, Keyboard, KeyboardFacts, KeyboardPolicy, KeyboardReport,
+    NodeRef, Overscan, OwnerChrome, OwnerMargins, OwnerUpdate, PairedSearch, PresentedHeight,
+    RegionKind, ReservedRegion, ScrollTerms, SessionUpdate, StickyConstraint, TablePlace,
+    VerticalBarEdge, WindowMap,
 };
 pub use layout::LayoutReceipt;
 pub use motion::{motion_node, MotionSync};
 pub use node::NodeFacts;
 pub use props::{PropList, PropValue};
 pub use replaced::{apple_symbol_name, symbol_path, symbol_path_in, Icon, SymbolPath, SymbolSet};
+pub use segmented::SegmentPlace;
 pub use sorted::{SortedMap, SortedSet};
+pub use style::fixed::FixedContainingBlock;
 pub use style::{
     link_segments, uses_env, BoxShadow, Color, ColorValue, Dimension, Edge, Env, EnvRefusal,
     GridFitContent, GridLine, GridPlacement, GridRepeat, GridRepeatCount, GridTrack,
     GridTrackComponent, GridTrackMax, GridTrackMin, GridTracks, LineHeight, Rect, Region, RowValue,
-    SegmentVar, StyleValue, TitleBarVar, Transitions, Vec2, ViewportUnit,
+    SegmentVar, SizeKeyword, StyleValue, TitleBarVar, Transitions, Vec2, ViewportUnit,
 };
 pub use text::case::link as link_text_transform;
 pub use text::case::{
     linked_lowercase, linked_uppercase, lowercase_bounded, uppercase_bounded, CaseMapping,
 };
-pub use text::inline_box::{FontEdges, InlineBox, INLINE_BOX_TEXT};
+pub use text::inline_box::{FontEdges, InlineBox, InlineCloneEdges, INLINE_BOX_TEXT};
 pub use text::{
-    Markup, MarkupAtoms, MonospaceMeasurer, OverEdge, ParagraphStamp, SymbolRequest, TextEdges,
-    TextMeasureRequest, TextMeasurer, TextMetrics, TextRun, TextStyle, UnderEdge,
+    InlineEdges, Markup, MarkupAtoms, MonospaceMeasurer, OverEdge, ParagraphStamp, SegmentFace,
+    SegmentedRequest, SymbolRequest, TextEdges, TextMeasureRequest, TextMeasurer, TextMetrics,
+    TextRun, TextStyle, UnderEdge,
 };
-pub use transform::TransformDragBinding;
+pub use transform::{
+    InvalidTransformDragBounds, TransformClamp, TransformDragAxis, TransformDragBinding,
+    TransformDragBounds,
+};
 pub use txn::{CommitReceipt, Exit, MAX_DEPTH};
 pub use wire::{look_rows, FrameBuilder, Op, LOOK_FOCUS_VISIBLE, LOOK_HOVER};
 

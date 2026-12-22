@@ -38,6 +38,92 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn static_trees_omit_finder_metadata_and_keep_other_dotfiles() {
+    let fixture = Fixture::new();
+    let root = fixture.dir("assets");
+    fixture.dir("assets/icons");
+    fixture.dir("assets/.well-known");
+    for name in [
+        ".DS_Store",
+        "icons/.DS_Store",
+        ".well-known/.DS_Store",
+        ".config",
+        ".well-known/data.json",
+        "icons/a.png",
+        "mark.png",
+        "mark.DS_Store",
+    ] {
+        fs::write(fixture.path(&format!("assets/{name}")), name).unwrap();
+    }
+    let names = [
+        ".config",
+        ".well-known/data.json",
+        "icons/a.png",
+        "mark.DS_Store",
+        "mark.png",
+    ];
+    for op in ["names", "tree", "inventory"] {
+        let entries = operate(&root, &json!({"op":op}), None).unwrap();
+        assert_eq!(
+            entries.as_object().unwrap().keys().collect::<Vec<_>>(),
+            names,
+            "{op}"
+        );
+        for name in names {
+            let expected = if op == "tree" {
+                json!(STANDARD.encode(name))
+            } else if op == "inventory" {
+                json!({"sha256": format!("{:x}", Sha256::digest(name.as_bytes())), "bytes": name.len()})
+            } else {
+                Value::Null
+            };
+            assert_eq!(entries[name], expected);
+        }
+    }
+    assert!(root.names().unwrap().contains(&".DS_Store".to_owned()));
+    let copy = fixture.path("copy");
+    operate(
+        &root,
+        &json!({"op":"copy", "target":copy, "token":TOKEN}),
+        None,
+    )
+    .unwrap();
+    for name in names {
+        assert_eq!(fs::read(copy.join(name)).unwrap(), name.as_bytes());
+    }
+    for name in [".DS_Store", "icons/.DS_Store", ".well-known/.DS_Store"] {
+        assert!(!copy.join(name).exists(), "{name} was copied");
+    }
+}
+
+#[test]
+fn a_copy_into_its_own_source_copies_what_the_source_held() {
+    let fixture = Fixture::new();
+    let root = fixture.dir("src");
+    fixture.dir("src/deck");
+    fs::write(fixture.path("src/a.txt"), "a").unwrap();
+    fs::write(fixture.path("src/deck/b.txt"), "b").unwrap();
+    let target = fixture.path("src/output");
+    operate(
+        &root,
+        &json!({"op":"copy", "target":target, "token":TOKEN}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(fs::read(target.join("a.txt")).unwrap(), b"a");
+    assert_eq!(fs::read(target.join("deck/b.txt")).unwrap(), b"b");
+    let copied: Vec<_> = fs::read_dir(&target)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(
+        copied.len(),
+        2,
+        "{copied:?}: the target holds no copy of itself"
+    );
+}
+
+#[test]
 #[cfg(unix)]
 fn a_static_inventory_refuses_a_fifo() {
     let fixture = Fixture::new();
@@ -45,8 +131,10 @@ fn a_static_inventory_refuses_a_fifo() {
     let path = std::ffi::CString::new(fixture.path("assets/pipe").to_str().unwrap()).unwrap();
     // SAFETY: path is a live, NUL-terminated name in this test's private directory.
     assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
-    let error = operate(&root, &json!({"op":"tree"}), None).unwrap_err();
-    assert!(error.to_string().contains("regular files"), "{error}");
+    for op in ["tree", "inventory"] {
+        let error = operate(&root, &json!({"op":op}), None).unwrap_err();
+        assert!(error.to_string().contains("regular files"), "{error}");
+    }
 }
 
 #[test]
@@ -86,6 +174,177 @@ fn retained_generation_quota_is_atomic_and_never_prunes() {
     assert!(operate(&root, &request(2, 1024), None).is_err());
     drop(lock);
     assert!(operate(&root, &request(2, 1024), None).is_ok());
+}
+
+#[test]
+fn retained_blobs_are_stored_once_and_named_by_their_digest() {
+    let fixture = Fixture::new();
+    let root = fixture.dir("cache");
+    let digest = format!("{:x}", Sha256::digest("payload"));
+    let request = |seq, files: Value, blobs: Value| {
+        let mut input = json!({"op":"retain", "path":format!("{}/{seq}", "e".repeat(32)),
+            "quota":1024, "token":TOKEN, "blobs":blobs});
+        if !files.is_null() {
+            input["files"] = files;
+        }
+        operate(&root, &input, None)
+    };
+    let envelope = json!({"exact.json":STANDARD.encode("envelope")});
+    let blob = json!({ digest.as_str(): STANDARD.encode("payload") });
+    // Blobs may precede the envelope in a request of their own.
+    let part = request(1, Value::Null, blob.clone()).unwrap()["bytes"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(part, 68 + 7);
+    assert!(!fixture
+        .path(&format!("cache/{}/1", "e".repeat(32)))
+        .exists());
+    let first = request(1, envelope.clone(), blob.clone()).unwrap()["bytes"]
+        .as_u64()
+        .unwrap();
+    let second = request(2, envelope, blob).unwrap()["bytes"]
+        .as_u64()
+        .unwrap();
+    assert_eq!((first, second), (part + 8, part + 16));
+    assert_eq!(
+        fs::read(fixture.path(&format!("cache/blobs/{digest}"))).unwrap(),
+        b"payload"
+    );
+    let wrong = json!({ digest.as_str(): STANDARD.encode("other") });
+    assert!(request(3, Value::Null, wrong)
+        .unwrap_err()
+        .to_string()
+        .contains("digest"));
+    assert!(request(3, Value::Null, json!({}))
+        .unwrap_err()
+        .to_string()
+        .contains("missing files"));
+    assert!(
+        request(3, json!({"app.plan":STANDARD.encode("plan")}), json!({}))
+            .unwrap_err()
+            .to_string()
+            .contains("envelope")
+    );
+}
+
+#[test]
+fn a_publication_is_admitted_whole_and_releases_the_blobs_it_abandons() {
+    let fixture = Fixture::new();
+    let root = fixture.dir("cache");
+    let retain = |seq, extra: Value| {
+        let mut input = json!({"op":"retain", "path":format!("{}/{seq}", "f".repeat(32)),
+            "quota":400, "token":TOKEN});
+        for (key, value) in extra.as_object().unwrap() {
+            input[key] = value.clone();
+        }
+        operate(&root, &input, None)
+    };
+    let (a, b) = (
+        format!("{:x}", Sha256::digest("aaaa")),
+        format!("{:x}", Sha256::digest("bbbb")),
+    );
+    let blob = |digest: &str| fixture.path(&format!("cache/blobs/{digest}"));
+    let generation = |digest: &str| {
+        let index = json!({"assets":[{"sha256":digest}]}).to_string();
+        json!({"assets.json":STANDARD.encode(index), "exact.json":STANDARD.encode("envelope")})
+    };
+    // The first batch fits alone, not with the bytes still to come: nothing is written.
+    let first = json!({"blobs":{ a.as_str(): STANDARD.encode("aaaa") }, "reserve":400});
+    assert!(retain(1, first)
+        .unwrap_err()
+        .to_string()
+        .contains("quota exceeded"));
+    assert!(!blob(&a).exists());
+    let published =
+        json!({"blobs":{ a.as_str(): STANDARD.encode("aaaa") }, "files":generation(&a)});
+    retain(1, published).unwrap();
+    retain(2, json!({"blobs":{ b.as_str(): STANDARD.encode("bbbb") }})).unwrap();
+    // Only the blob no published generation names is released.
+    let release = json!({"op":"release", "token":TOKEN, "blobs":[a, b]});
+    assert_eq!(operate(&root, &release, None).unwrap(), json!(1));
+    assert!(blob(&a).exists() && !blob(&b).exists());
+    // An envelope whose index names a released blob is refused.
+    assert!(retain(2, json!({"files":generation(&b)}))
+        .unwrap_err()
+        .to_string()
+        .contains("missing blob"));
+    assert!(!fixture
+        .path(&format!("cache/{}/2/exact.json", "f".repeat(32)))
+        .exists());
+}
+
+#[test]
+#[cfg(unix)]
+fn files_lists_times_and_remove_takes_only_a_regular_file() {
+    let fixture = Fixture::new();
+    let root = fixture.dir("origin");
+    fixture.dir("origin/.exact/blobs");
+    fixture.dir("origin/.exact/prod/c");
+    fixture.dir("outside");
+    fs::write(fixture.path("origin/.exact/blobs/a"), "a").unwrap();
+    fs::write(fixture.path("origin/.exact/prod/c/.lock"), "").unwrap();
+    fs::write(fixture.path("outside/a"), "kept").unwrap();
+    let files = operate(&root, &json!({"op":"files", "path":".exact"}), None).unwrap();
+    assert_eq!(
+        files.as_object().unwrap().keys().collect::<Vec<_>>(),
+        [".exact/blobs/a", ".exact/prod/c/.lock"]
+    );
+    assert!(files[".exact/blobs/a"].as_u64().unwrap() > 1_700_000_000_000);
+    assert!(operate(
+        &root,
+        &json!({"op":"remove", "path":".exact/prod/c/.lock"}),
+        None
+    )
+    .is_err());
+    assert!(operate(&root, &json!({"op":"remove", "path":".exact/blobs"}), None).is_err());
+    assert_eq!(
+        operate(
+            &root,
+            &json!({"op":"remove", "path":".exact/blobs/a"}),
+            None
+        )
+        .unwrap(),
+        json!(true)
+    );
+    assert!(!fixture.path("origin/.exact/blobs/a").exists());
+    // A linked directory is refused, never followed to what it names.
+    symlink(
+        fixture.path("outside"),
+        fixture.path("origin/.exact/linked"),
+    )
+    .unwrap();
+    assert!(operate(
+        &root,
+        &json!({"op":"remove", "path":".exact/linked/a"}),
+        None
+    )
+    .is_err());
+    assert!(operate(&root, &json!({"op":"files", "path":".exact"}), None).is_err());
+    assert!(fixture.path("outside/a").exists());
+}
+
+#[test]
+fn a_tree_page_reads_to_its_limit_and_names_the_rest() {
+    let fixture = Fixture::new();
+    let root = fixture.dir("tree");
+    fixture.dir("tree/nested");
+    for (name, body) in [("a", "12345"), ("nested/b", "678"), ("nested/c", "9")] {
+        fs::write(fixture.path(&format!("tree/{name}")), body).unwrap();
+    }
+    let first = operate(&root, &json!({"op":"tree", "limit":6}), None).unwrap();
+    assert_eq!(
+        first,
+        json!({"a":STANDARD.encode("12345"), "nested/b":STANDARD.encode("678"), "nested/c":null})
+    );
+    let rest = operate(
+        &root,
+        &json!({"op":"tree", "limit":6, "paths":["nested/c"]}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(rest, json!({"nested/c":STANDARD.encode("9")}));
+    assert!(operate(&root, &json!({"op":"tree", "paths":["../tree/a"]}), None).is_err());
+    assert!(operate(&root, &json!({"op":"tree", "paths":["absent"]}), None).is_err());
 }
 
 #[test]
@@ -265,6 +524,26 @@ fn held_parent_cannot_be_redirected_after_validation() {
 }
 
 #[test]
+fn a_held_lock_is_told_apart_from_a_lock_the_os_refuses() {
+    let fixture = Fixture::new();
+    let root = fixture.dir("root");
+    let _held = Lock::acquire(&root, "store/.lock", TOKEN).unwrap();
+    let error = Lock::acquire(&root, "store/.lock", TOKEN).err().unwrap();
+    assert_eq!(error.to_string(), "stream is locked by another publisher");
+    // Linux refuses to lock a descriptor opened as a path only, whoever holds the file's lock.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH)
+            .open(fixture.path("root/store/.lock"))
+            .unwrap();
+        assert_eq!(hold(&file).unwrap_err().raw_os_error(), Some(libc::EBADF));
+    }
+}
+
+#[test]
 #[cfg(unix)]
 fn replaced_lock_and_head_are_refused_before_commit() {
     let fixture = Fixture::new();
@@ -432,4 +711,264 @@ fn puts_cannot_replace_case_variants_of_a_stream_head_or_lock() {
         }
     }
     operate(&root, &json!({"op":"put", "path":".exact/blobs/abc", "bytes":STANDARD.encode("blob"), "immutable":true, "token":TOKEN}), None).unwrap();
+}
+
+/// A spelling the volume's lookup folds onto the head or lock (APFS folds
+/// `ſ` to `s` and the Kelvin sign to `k`; NTFS matches 8.3 short names) is
+/// the same file, and a put of it is refused. On a volume that does not fold,
+/// the put is a file of its own.
+#[test]
+fn puts_cannot_replace_a_stream_head_or_lock_by_a_folded_spelling() {
+    let fixture = Fixture::new();
+    let root = fixture.dir("origin");
+    let cohort = fixture.path("origin/.exact/prod/cohort");
+    fs::create_dir_all(&cohort).unwrap();
+    fs::write(cohort.join("exact.json"), "head").unwrap();
+    fs::write(cohort.join(".lock"), "lock").unwrap();
+    for name in ["exact.j\u{17f}on", ".loc\u{212a}"] {
+        let folds = cohort.join(name).exists();
+        let put = operate(
+            &root,
+            &json!({"op":"put", "path":format!(".exact/prod/cohort/{name}"), "bytes":STANDARD.encode("forged"), "token":TOKEN}),
+            None,
+        );
+        assert_eq!(put.is_err(), folds, "{name}: {put:?}");
+        assert_eq!(
+            fs::read_to_string(cohort.join("exact.json")).unwrap(),
+            "head"
+        );
+        assert_eq!(fs::read_to_string(cohort.join(".lock")).unwrap(), "lock");
+    }
+}
+
+#[test]
+fn a_retried_envelope_cannot_publish_an_index_whose_blob_was_released() {
+    let fixture = Fixture::new();
+    let root = fixture.dir("cache");
+    let epoch = "b".repeat(32);
+    let digest = format!("{:x}", Sha256::digest("bbbb"));
+    let retain = |files: Value, blobs: Value| {
+        operate(
+            &root,
+            &json!({"op":"retain", "path":format!("{epoch}/1"), "quota":4096,
+                "token":TOKEN, "files":files, "blobs":blobs}),
+            None,
+        )
+    };
+    let index = STANDARD.encode(json!({"assets":[{"sha256":digest}]}).to_string());
+    retain(
+        json!({}),
+        json!({ digest.as_str(): STANDARD.encode("bbbb") }),
+    )
+    .unwrap();
+    // The envelope request fails after its index is written, before the envelope.
+    let failed = json!({"assets.json":index, "collision":STANDARD.encode("file"),
+        "collision/child":STANDARD.encode("child"), "exact.json":STANDARD.encode("envelope")});
+    assert!(retain(failed, json!({})).is_err());
+    assert!(fixture
+        .path(&format!("cache/{epoch}/1/assets.json"))
+        .exists());
+    // No published generation names the blob, so a release removes it.
+    let release = json!({"op":"release", "token":TOKEN, "blobs":[digest]});
+    assert_eq!(operate(&root, &release, None).unwrap(), json!(1));
+    // A retry of the envelope names the released blob and must be refused.
+    let retry = json!({"assets.json":index, "exact.json":STANDARD.encode("envelope")});
+    let result = retain(retry, json!({}));
+    assert!(
+        result
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains("missing blob")),
+        "{result:?}"
+    );
+    assert!(!fixture
+        .path(&format!("cache/{epoch}/1/exact.json"))
+        .exists());
+}
+
+#[test]
+fn a_release_passes_over_finder_metadata_in_an_epoch() {
+    let fixture = Fixture::new();
+    let root = fixture.dir("cache");
+    let epoch = "9".repeat(32);
+    let digest = format!("{:x}", Sha256::digest("abandoned"));
+    let index = json!({"assets":[]}).to_string();
+    operate(
+        &root,
+        &json!({"op":"retain", "path":format!("{epoch}/1"), "quota":4096, "token":TOKEN,
+            "files":{"assets.json":STANDARD.encode(index), "exact.json":STANDARD.encode("envelope")},
+            "blobs":{ digest.as_str(): STANDARD.encode("abandoned") }}),
+        None,
+    )
+    .unwrap();
+    // Finder writes its metadata into a folder a person opens.
+    fs::write(fixture.path(&format!("cache/{epoch}/.DS_Store")), "finder").unwrap();
+    let release = json!({"op":"release", "token":TOKEN, "blobs":[digest]});
+    let result = operate(&root, &release, None);
+    assert_eq!(result.as_ref().ok(), Some(&json!(1)), "{result:?}");
+    assert!(!fixture.path(&format!("cache/blobs/{digest}")).exists());
+}
+
+/// A link that fails for a reason other than an existing name (here its
+/// temporary file is gone; a volume without hard links fails the same way)
+/// reports that reason, not a conflict with a file that does not exist.
+#[test]
+#[cfg(unix)]
+fn an_immutable_write_reports_why_its_link_failed() {
+    let fixture = Fixture::new();
+    let dir = fixture.dir("origin");
+    let error = dir
+        .write_checked("value", b"bytes", true, TOKEN, || {
+            for name in dir.names()? {
+                if name.starts_with(".tmp-") {
+                    dir.unlink(&name)?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(!fixture.path("origin/value").exists());
+    assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+}
+
+#[test]
+#[cfg(unix)]
+fn open_direct_traverses_beneath_search_only_ancestor_and_refuses_links() {
+    use std::os::unix::fs::PermissionsExt;
+    struct RestoreMode(PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let fixture = Fixture::new();
+    let anc = fixture.path("anc");
+    let keys = anc.join("keys");
+    let outside = fixture.path("outside");
+    fs::create_dir_all(keys.join("floors")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(keys.join("floors/mark"), b"42\n").unwrap();
+    fs::write(outside.join("secret"), b"nope").unwrap();
+    symlink(&keys, anc.join("keys-link")).unwrap();
+    symlink(&outside, keys.join("floors/linked")).unwrap();
+
+    // SAFETY: geteuid has no preconditions.
+    let non_root = unsafe { libc::geteuid() } != 0;
+    let _restore = if non_root {
+        fs::set_permissions(&anc, fs::Permissions::from_mode(0o111)).unwrap();
+        Some(RestoreMode(anc.clone()))
+    } else {
+        None
+    };
+
+    let keys_str = keys.to_str().unwrap();
+    if non_root {
+        assert_eq!(
+            Directory::root(keys_str, false).err().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+    let direct = Directory::open_direct(keys_str).unwrap();
+    assert_eq!(
+        operate(&direct, &json!({"op": "get", "path": "floors/mark"}), None).unwrap(),
+        STANDARD.encode("42\n")
+    );
+    operate(
+        &direct,
+        &json!({"op": "put", "path": "floors/next", "bytes": STANDARD.encode("43\n"), "token": TOKEN}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        operate(&direct, &json!({"op": "get", "path": "floors/next"}), None).unwrap(),
+        STANDARD.encode("43\n")
+    );
+    operate(
+        &direct,
+        &json!({"op": "remove", "path": "floors/next"}),
+        None,
+    )
+    .unwrap();
+
+    // Symlinked root and symlinked descendants remain refused.
+    assert!(Directory::open_direct(anc.join("keys-link").to_str().unwrap()).is_err());
+    assert!(operate(
+        &direct,
+        &json!({"op": "get", "path": "floors/linked/secret"}),
+        None
+    )
+    .is_err());
+
+    // Non-normalized or unsupported directRoot requests refuse.
+    for bad in [
+        "relative/path".to_owned(),
+        format!("{keys_str}/"),
+        format!("{keys_str}/./floors"),
+        format!("{keys_str}/../keys"),
+    ] {
+        assert!(Directory::open_direct(&bad).is_err(), "{bad}");
+    }
+    for op in ["head", "lock", "retain", "tree"] {
+        assert!(
+            open_request_root(
+                &json!({"op": op, "root": keys_str, "directRoot": true}),
+                op == "lock",
+                op == "retain",
+            )
+            .is_err(),
+            "{op}"
+        );
+    }
+    assert!(open_request_root(
+        &json!({"op": "get", "root": keys_str, "directRoot": "yes"}),
+        false,
+        false,
+    )
+    .is_err());
+}
+
+#[test]
+fn read_bounded_enforces_exact_limit_on_open_file() {
+    let fixture = Fixture::new();
+    let root = fixture.dir("marks");
+    let at_limit = "1".repeat(64);
+    let over_limit = "1".repeat(65);
+    fs::write(fixture.path("marks/at"), &at_limit).unwrap();
+    fs::write(fixture.path("marks/over"), &over_limit).unwrap();
+    let huge = fs::File::create(fixture.path("marks/huge")).unwrap();
+    huge.set_len(1024 * 1024 * 1024).unwrap();
+    drop(huge);
+
+    assert_eq!(root.read_bounded("at", 64).unwrap(), at_limit.as_bytes());
+    assert_eq!(
+        operate(
+            &root,
+            &json!({"op": "get", "path": "at", "maxBytes": 64}),
+            None
+        )
+        .unwrap(),
+        STANDARD.encode(&at_limit)
+    );
+    for name in ["over", "huge"] {
+        let err = operate(
+            &root,
+            &json!({"op": "get", "path": name, "maxBytes": 64}),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds 64 bytes"),
+            "{name}: {err}"
+        );
+    }
+    for bad in [json!(-1), json!("64"), json!(true)] {
+        assert!(
+            operate(
+                &root,
+                &json!({"op": "get", "path": "at", "maxBytes": bad}),
+                None
+            )
+            .is_err(),
+            "{bad}"
+        );
+    }
 }

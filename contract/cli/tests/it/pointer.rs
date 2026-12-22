@@ -4,16 +4,10 @@
 //! and apart from `press`; and `pointermove`, each with an optional
 //! `PointerEvent` (LLP 1056 §3 stage 3; the paint diary's F1).
 
+use crate::source::{boxed, NoData};
 use exact_kernel::Kernel;
 use exact_plan::{EventKind, Value};
-use exact_runner::{DataError, DataSource, Event, PointerEvent, Runner};
-
-struct NoData;
-impl DataSource for NoData {
-    fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
-        Err(DataError::UnknownSource(source.into()))
-    }
-}
+use exact_runner::{Event, PointerEvent, Runner};
 
 const MIC: &str = r#"component App
   state recording = false
@@ -38,7 +32,7 @@ fn pointer_down_and_up_run_their_actions_beside_press() {
     let plan = contract::compile(MIC).unwrap_or_else(|e| panic!("{e}"));
     let mut r = Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -75,6 +69,165 @@ fn at(line: &str) -> PointerEvent {
     PointerEvent::parse(line).unwrap()
 }
 
+#[test]
+fn plan_shapes_follow_emitted_field_reads_and_placeholders() {
+    let src = r#"component App
+  state x = 0
+  action picked(e: MouseEvent)
+    x = e.clientX
+  view
+    button "Press" press=picked
+"#;
+    let legacy = contract::compile(src).unwrap();
+    assert!(!legacy.needs_extended_event_records());
+    let with_helper = format!("fn clicks(e: MouseEvent): number = e.detail\n\n{src}");
+    let unused = contract::compile(&with_helper).unwrap();
+    assert_eq!(legacy.encode(), unused.encode());
+    let called = contract::compile(&with_helper.replace("e.clientX", "clicks(e)")).unwrap();
+    assert!(called.needs_extended_event_records());
+    let legacy_bytes = legacy.encode();
+    let mut expanded_bytes = called.encode();
+    assert_ne!(&legacy_bytes[4..8], &expanded_bytes[4..8]);
+    assert_eq!(&legacy_bytes[8..16], &expanded_bytes[8..16]);
+    assert!(exact_plan::Plan::decode(&expanded_bytes)
+        .unwrap()
+        .needs_extended_event_records());
+    expanded_bytes[4..8].copy_from_slice(&legacy_bytes[4..8]);
+    assert!(exact_plan::Plan::decode(&expanded_bytes).is_err());
+
+    let src = r#"shape Input
+  press: MouseEvent
+
+component App
+  resource input = source() as shape Input else empty(press=empty(detail=2))
+  view
+    text `${input.press.clientX}`
+"#;
+    let legacy = contract::compile(&src.replace("detail=2", "clientX=2")).unwrap();
+    let expanded = contract::compile(src).unwrap();
+    assert!(!legacy.needs_extended_event_records());
+    assert!(expanded.needs_extended_event_records());
+    let placeholder =
+        Value::from_bytes(expanded.bytes(expanded.resources[0].placeholder_value)).unwrap();
+    let Value::Record(input) = placeholder else {
+        panic!("expected Input record");
+    };
+    let Value::Record(press) = &input[0] else {
+        panic!("expected MouseEvent record");
+    };
+    assert_eq!(press[6], Value::Number(2.0));
+}
+
+#[test]
+fn press_and_pointer_report_the_sample_that_made_the_event() {
+    let src = r#"component App
+  state log = ""
+  action picked(e: MouseEvent)
+    log = `${log}${e.detail}:${e.pointerType};`
+  action touched(e: PointerEvent)
+    log = `${log}${e.isPrimary ? "primary" : "secondary"};`
+  view
+    button "Press" testId="press" press=picked pointerdown=touched contextmenu=touched
+"#;
+    let mut r = Runner::boot(
+        contract::compile(src).unwrap_or_else(|e| panic!("{e}")),
+        boxed(NoData),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let button = r
+        .kernel()
+        .node_by_key(r.kernel().find_by_test_id("press")[0])
+        .unwrap()
+        .id;
+    for event in [
+        Event::Press,
+        Event::press("Shift+").unwrap(),
+        Event::press("0,0,").unwrap(),
+        Event::press("1,2,Shift+,2,mouse").unwrap(),
+        Event::press("1,2,,-1,pen").unwrap(),
+        Event::press("1,2,,0,touch").unwrap(),
+        Event::Pointerdown(at("1,2,0,1,0.5,touch,3,1,2")),
+        Event::Pointerdown(at("1,2,0,1,0.5,touch,4,1,2,Alt+,false")),
+        Event::Contextmenu,
+        Event::contextmenu_payload("1,2,2,2,0.5,mouse,1,1,2").unwrap(),
+    ] {
+        r.dispatch(button, event).unwrap();
+    }
+    assert_eq!(
+        r.slot("log"),
+        Some(&Value::str(
+            "0:;0:;1:;2:mouse;-1:pen;0:touch;primary;secondary;secondary;secondary;"
+        ))
+    );
+    for bad in [
+        "1,2,,2",
+        "1,2,,NaN,mouse",
+        "1,2,,-2147483649,",
+        "1,2,,1,trackpad",
+        "1,2,,1,pen,",
+    ] {
+        assert!(Event::press(bad).is_none(), "{bad}");
+    }
+    assert!(PointerEvent::parse("1,2,0,1,0.5,touch,4,1,2,,yes").is_none());
+}
+
+#[test]
+fn event_records_refuse_unadmitted_fields_and_forms_by_name() {
+    for (record, event, fields) in [
+        (
+            "KeyboardEvent",
+            "key",
+            &[
+                "defaultPrevented",
+                "target",
+                "selectionStart",
+                "selectionEnd",
+                "direction",
+            ][..],
+        ),
+        (
+            "MouseEvent",
+            "press",
+            &["isTrusted", "defaultPrevented"][..],
+        ),
+        (
+            "PointerEvent",
+            "pointercancel",
+            &[
+                "movementX",
+                "movementY",
+                "target",
+                "width",
+                "height",
+                "defaultPrevented",
+                "reason",
+            ][..],
+        ),
+    ] {
+        let lead = if event == "key" { "name: string, " } else { "" };
+        for field in fields {
+            let src = format!("component App\n  action read({lead}e: {record})\n    let x = e.{field}\n  view\n    button \"Button\" {event}=read\n");
+            let error = contract::compile(&src).unwrap_err();
+            assert_eq!(error.id, "type-unknown-field", "{error}");
+            assert!(error.message.contains(&format!("`{field}`")), "{error}");
+        }
+    }
+    for (declaration, binding, name) in [
+        ("action read(name: string, e: KeyboardEvent)\n    let x = e.getModifierState(\"CapsLock\")", "key=read", "getModifierState"),
+        ("action read\n    let x = KeyboardEvent(key=\"x\")", "press=read", "KeyboardEvent"),
+        ("action read(e: PointerEvent)\n    let x = e.clientX", "hover=read", "PointerEvent"),
+        ("action read(hovered: bool, e: PointerEvent)\n    let x = e.clientX", "hover=read", "PointerEvent"),
+        ("action read\n    let x = 1", "pointerdowncapture=read", "pointerdowncapture"),
+    ] {
+        let src = format!("component App\n  {declaration}\n  view\n    button \"Button\" {binding}\n");
+        let error = contract::compile(&src).unwrap_err();
+        assert!(error.message.contains(name), "expected {name}: {error}");
+    }
+}
+
 /// A parameter of another type is an argument left unbound, not the
 /// record: the arity refusal names both declarations.
 #[test]
@@ -104,7 +257,7 @@ fn pointer_events_hand_their_record_to_an_action_that_takes_it() {
     let plan = contract::compile(PAD).unwrap_or_else(|e| panic!("{e}"));
     let mut r = Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -160,7 +313,7 @@ fn a_press_hears_the_modifiers_held() {
     let plan = contract::compile(src).unwrap_or_else(|e| panic!("{e}"));
     let mut r = Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -196,7 +349,7 @@ fn a_press_hears_where_the_pointer_was() {
     let plan = contract::compile(src).unwrap_or_else(|e| panic!("{e}"));
     let mut r = Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -212,7 +365,6 @@ fn a_press_hears_where_the_pointer_was() {
         .unwrap();
     r.dispatch(a, Event::Press).unwrap();
     assert_eq!(r.slot("log"), Some(&Value::str("30.5,8;120,40+shift;0,0;")));
-    assert_eq!(Event::press("0,0,"), Some(Event::Press));
     for bad in ["1", "1,", "1,2,3", "NaN,1", "1,2,Hyper"] {
         assert!(Event::press(bad).is_none(), "{bad}");
     }
@@ -247,7 +399,7 @@ fn a_board_hears_its_menu_point_its_wheel_its_drop_and_its_unload() {
     let plan = contract::compile(BOARD).unwrap_or_else(|e| panic!("{e}"));
     let mut r = Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -276,7 +428,13 @@ fn a_board_hears_its_menu_point_its_wheel_its_drop_and_its_unload() {
     assert!(r.take_commands().iter().any(|c| c.name == "preventDefault"));
     r.dispatch(
         world,
-        event(38, "12,30,Shift\ndoc:/3/plan.board\ndoc:/4/b.board"),
+        event(
+            38,
+            concat!(
+                "12,30,112,130,Shift\n",
+                r#"[["doc:/3/plan.board","doc:/4/b.board"],"","",["files"],[]]"#
+            ),
+        ),
     )
     .unwrap();
     assert_eq!(
@@ -284,11 +442,25 @@ fn a_board_hears_its_menu_point_its_wheel_its_drop_and_its_unload() {
         Some(&Value::str("2 doc:/3/plan.board+doc:/4/b.board 12"))
     );
     assert!(
-        Event::of_host_kind(38, "12,30\n/etc/passwd").is_err(),
+        Event::of_host_kind(
+            38,
+            concat!(
+                "12,30,12,30\n",
+                r#"[["/tmp/plan.board"],"","",["files"],[]]"#
+            )
+        )
+        .is_err(),
         "only minted handles drop"
     );
     // A folder is a handle as a file is (`fs.stat` tells them apart).
-    r.dispatch(world, event(38, "0,0\ndoc:/5/photos")).unwrap();
+    r.dispatch(
+        world,
+        event(
+            38,
+            concat!("0,0,0,0\n", r#"[["doc:/5/photos"],"","",["files"],[]]"#),
+        ),
+    )
+    .unwrap();
     assert_eq!(r.slot("dropped"), Some(&Value::str("1 doc:/5/photos 0")));
     r.take_commands();
     r.dispatch(world, event(36, "")).unwrap();
@@ -317,7 +489,7 @@ fn a_column_hears_a_file_drag_enter_and_leave() {
     let plan = contract::compile(COLUMN).unwrap_or_else(|e| panic!("{e}"));
     let mut r = Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -332,11 +504,71 @@ fn a_column_hears_a_file_drag_enter_and_leave() {
         r.handlers_of(column),
         vec![EventKind::Dragenter, EventKind::Dragleave]
     );
-    r.dispatch(column, Event::of_host_kind(55, "7,9").unwrap())
+    r.dispatch(column, Event::of_host_kind(55, "7,9,17,19\n[]").unwrap())
         .unwrap();
     assert_eq!(r.slot("over"), Some(&Value::Bool(true)));
     assert_eq!(r.slot("at"), Some(&Value::str("7,9,0")));
-    r.dispatch(column, Event::of_host_kind(56, "0,0").unwrap())
+    r.dispatch(column, Event::of_host_kind(56, "0,0,0,0\n[]").unwrap())
         .unwrap();
     assert_eq!(r.slot("over"), Some(&Value::Bool(false)));
+}
+
+/// A list's insertion line (LLP 1094.000 D18): `dragover` alone tells the
+/// node where a drag is, with the host's answer for it and the point from
+/// the viewport, and needs the drag in as `drop` does; an action that
+/// leaves the record still hears it.
+#[test]
+fn a_list_hears_where_a_drag_is_and_its_answer() {
+    const LIST: &str = r#"component App
+  state line = -1
+  state seen = ""
+  state moves = 0
+  action moved(e: DragEvent)
+    line = e.dropEffect == "copy" ? round(e.offsetY / 44) : -1
+    seen = `${e.offsetX},${e.offsetY},${e.clientX},${e.clientY},${e.files.length},${e.shiftKey}`
+  action counted
+    moves = moves + 1
+  view
+    column
+      column testId="list" width=300 height=200 dragover=moved
+      column testId="other" width=300 height=200 dragover=counted
+"#;
+    let plan = contract::compile(LIST).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        exact_runner::uses(&plan).has(exact_runner::Capability::DragIn),
+        "dragover alone takes the drag in"
+    );
+    let mut r = Runner::boot(
+        plan,
+        boxed(NoData),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let node = |id: &str| {
+        r.kernel()
+            .node_by_key(r.kernel().find_by_test_id(id)[0])
+            .unwrap()
+            .id
+    };
+    let (list, other) = (node("list"), node("other"));
+    assert_eq!(r.handlers_of(list), vec![EventKind::Dragover]);
+    r.dispatch(
+        list,
+        Event::of_host_kind(71, "10,100,30,160,Shift\ncopy\n[\"files\"]").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(r.slot("line"), Some(&Value::Number(2.0)));
+    assert_eq!(r.slot("seen"), Some(&Value::str("10,100,30,160,0,true")));
+    // Over a field that keeps the drag, the answer is the field's: the line goes
+    r.dispatch(
+        list,
+        Event::of_host_kind(71, "10,100,30,160\nnone\n[]").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(r.slot("line"), Some(&Value::Number(-1.0)));
+    r.dispatch(other, Event::of_host_kind(71, "1,1,1,1\nnone\n[]").unwrap())
+        .unwrap();
+    assert_eq!(r.slot("moves"), Some(&Value::Number(1.0)));
 }

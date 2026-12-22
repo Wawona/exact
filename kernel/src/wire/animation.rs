@@ -13,6 +13,7 @@ use exact_motion::{
 
 impl Reader<'_> {
     /// Read an `animation` row and validate it as the sampler will.
+    #[inline(never)]
     pub fn animations(&mut self) -> Result<Animations, DecodeError> {
         let count = self.u8()? as usize;
         if count > MAX_ANIMATIONS {
@@ -53,7 +54,7 @@ impl Reader<'_> {
                 let mut dark = Vec::new();
                 for _ in 0..n {
                     let p = Property::from_wire(self.u8()?).ok_or(DecodeError::BadAnimation)?;
-                    // Each value carries its property's components: one,
+                    // Each value carries its property's components: one, two for scale,
                     // four for `translate` (lengths, then percentages),
                     // four for a colour.
                     let mut c = [0.0f64; 4];
@@ -98,7 +99,7 @@ impl Reader<'_> {
         }
         let animations = Animations(out);
         animations
-            .validate()
+            .validate_linked()
             .map_err(DecodeError::InvalidAnimation)?;
         Ok(animations)
     }
@@ -106,6 +107,7 @@ impl Reader<'_> {
 
 impl Writer {
     /// Append an `animation` row.
+    #[inline(never)]
     pub fn animations(&mut self, a: &Animations) {
         debug_assert!(a.0.len() <= MAX_ANIMATIONS);
         self.u8(a.0.len() as u8);

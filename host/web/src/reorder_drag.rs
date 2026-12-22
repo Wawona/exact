@@ -37,7 +37,7 @@ pub(super) struct ReorderDrags {
 impl ReorderDrags {
     pub fn new() -> Result<Self, HostError> {
         let runtime = NEXT_RUNTIME
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
             .map_err(|_| HostError::RuntimeIdExhausted)?;
         Ok(Self {
             runtime,
@@ -108,7 +108,13 @@ impl Input {
             let count = r.u32()? as usize;
             let flags = r.u32()?;
             // 21 is `reorder-preview-into` and 22 `reorder-step` (LLP 1094 D5).
-            if !(flags == 0 || op == 15 && flags <= 2 || op == 22 && (1..=4).contains(&flags))
+            // A step is one of four; a begin says whether the keys drive it.
+            let flags_ok = match op {
+                15 => flags <= 2,
+                22 => (1..=4).contains(&flags),
+                _ => flags == 0,
+            };
+            if !flags_ok
                 || count > MAX_WRAPPERS
                 || bytes.len() != 176 + count * 32
                 || !(15..=22).contains(&op)
@@ -176,7 +182,9 @@ impl Input {
         if [15, 16, 20, 22].contains(&self.op) && !self.rows.is_empty() {
             return Err("unexpected reorder samples");
         }
-        if self.op == 21 && self.rows.len() != 1 {
+        if self.op == 21
+            && !(1..=if self.binding.unwrapped() { 2 } else { 1 }).contains(&self.rows.len())
+        {
             return Err("reorder-preview-into names its target list once");
         }
         let mut keys = std::collections::BTreeSet::new();
@@ -191,7 +199,7 @@ impl<D: DataSource> Host<D> {
     /// accepted from the browser; the collection certifies the final gap.
     pub fn reorder_motion(&mut self, bytes: &[u8]) -> String {
         self.reorder_input(bytes)
-            .unwrap_or_else(exact_runner::agent::error)
+            .unwrap_or_else(exact_runner::json::error)
     }
     fn reorder_input(&mut self, bytes: &[u8]) -> Result<String, &'static str> {
         let i = Input::decode(bytes)?;
@@ -521,12 +529,34 @@ impl<D: DataSource> Host<D> {
         Ok(self.reorder_reply(&batch, false, false))
     }
     fn reorder_finish(&mut self, i: &Input) -> Result<String, &'static str> {
-        let token = self.reorder_drags.active.take().unwrap().token;
-        let receipt = self
-            .runner
-            .finish_reorder(token)
-            .map_err(|_| "reorder finish refused")?;
-        let batch = self.reorder_batch(receipt, i.now);
+        let token = self.reorder_drags.active.as_ref().unwrap().token;
+        // The drag is the host's until the runner lets it go. A refused finish
+        // cancels the reorder; the drag ends with the cancel, carrying the refusal.
+        let (receipt, error) = match self.runner.finish_reorder(token) {
+            Ok(receipt) => (receipt, None),
+            Err(_) => {
+                let receipt = self
+                    .runner
+                    .cancel_reorder(token)
+                    .map_err(|_| "reorder finish refused")?;
+                (receipt, Some("reorder finish refused"))
+            }
+        };
+        self.reorder_drags.active = None;
+        let batch = match error {
+            None => self.reorder_batch(receipt, i.now),
+            Some(error) => {
+                self.now_ms = i.now;
+                let receipts: Vec<_> = receipt
+                    .into_iter()
+                    .map(|receipt| Timed {
+                        at_ms: i.now,
+                        receipt,
+                    })
+                    .collect();
+                self.batch_for(&receipts, Some(error))
+            }
+        };
         Ok(format!("{{\"accepted\":true,\"batch\":{batch}}}"))
     }
     fn reorder_batch(&mut self, receipt: Option<CommitReceipt>, now: f64) -> String {

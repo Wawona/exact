@@ -179,6 +179,33 @@ final class FieldDirectionIOSTests: XCTestCase {
         node.headerField = nil
     }
 
+    /// A field whose node says `dir="ltr"` stays left to right in a
+    /// right-to-left document, under controllers whose `layoutDirection`
+    /// the document's direction turns (here, the window's, as a navigation
+    /// owner's reaches its routes).
+    func testAFieldThatSaysLeftToRightStaysSoInARightToLeftDocument() throws {
+        for kind in ["input", "textarea"] {
+            let (p, node) = field(kind, "Hello مرحبا", style: ["direction": "ltr"])
+            window?.traitOverrides.layoutDirection = .rightToLeft
+            p.apply(wireBatch([["op": "language", "lang": "ar", "dir": "rtl"]]))
+            let text: UIView & UITextInput = try XCTUnwrap(node.field ?? node.textArea, kind)
+            text.updateTraitsIfNeeded()
+            text.layoutIfNeeded()
+            XCTAssertEqual(window?.traitCollection.layoutDirection, .rightToLeft, "\(kind): right to left above it")
+            XCTAssertEqual(text.effectiveUserInterfaceLayoutDirection, .leftToRight, "\(kind): its own views (a clear button) sit left to right")
+            if let f = node.field {
+                XCTAssertEqual(paragraph(f.defaultTextAttributes)?.baseWritingDirection, .leftToRight)
+                XCTAssertEqual(f.textAlignment, .left)
+            }
+            if let tv = node.textArea {
+                XCTAssertEqual(base(tv), .leftToRight)
+                XCTAssertEqual(tv.textAlignment, .left)
+            }
+            XCTAssertLessThan(try x(text, 0), try x(text, 6), "\(kind): H left of م")
+            window?.isHidden = true
+        }
+    }
+
     /// Test 6: a plain text area's placeholder is drawn at its start, the
     /// right under `rtl`, as the paragraph its text would take.
     func testAPlainTextAreasPlaceholderSitsAtItsStart() throws {
@@ -207,6 +234,48 @@ final class FieldDirectionIOSTests: XCTestCase {
             else { XCTAssertLessThan(middle, width / 2, "ltr: at the left, \(middle) of \(width)") }
             window?.isHidden = true
         }
+    }
+
+    /// A text area drawing its placeholder draws it again at a new size,
+    /// set as Exact sets it, through `frame`: its old picture is not
+    /// stretched to the new bounds (a field narrowing as the keys go down).
+    func testANarrowedFieldDrawsItsPlaceholderAtItsOwnWidth() throws {
+        let (_, node) = field("textarea", "", props: ["placeholder": "Message"], style: [:])
+        let tv = try XCTUnwrap(node.textArea as? TextArea)
+        // Black ink, whatever the simulator's appearance
+        tv.placeholderColor = .black
+        tv.frame.size.width = 300
+        tv.layoutIfNeeded()
+        let wide = try inkWidth(of: tv)
+        tv.frame.size.width = 240
+        tv.layoutIfNeeded()
+        // The layer's render draws afresh, so the stretched picture shows only
+        // on the screen: what tells is that the new size asks to draw again
+        XCTAssertTrue(tv.layer.needsDisplay(), "a narrower field draws its placeholder again")
+        let narrow = try inkWidth(of: tv)
+        XCTAssertGreaterThan(wide, 0, "the placeholder drew")
+        XCTAssertEqual(narrow, wide, accuracy: 2, "the placeholder keeps its width as the field narrows")
+        window?.isHidden = true
+    }
+
+    /// The placeholder's ink across the field, in pixels, as the layer shows it now.
+    private func inkWidth(of tv: TextArea) throws -> Int {
+        tv.layer.displayIfNeeded()
+        let image = UIGraphicsImageRenderer(bounds: tv.bounds).image { context in tv.layer.render(in: context.cgContext) }
+        let cg = try XCTUnwrap(image.cgImage)
+        let width = cg.width, height = cg.height
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        let ctx = try XCTUnwrap(CGContext(data: &pixels, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let px = { (x: Int, y: Int) -> [Int] in let i = (y * width + x) * 4; return (0..<4).map { Int(pixels[i + $0]) } }
+        // Ink is darker than white at its own opacity: grey text over a white
+        // ground or a clear one. The first line's rows, 4 points inside the
+        // field's border on every side
+        let inset = Int(4 * image.scale)
+        let rows = inset..<min(height - inset, Int(40 * image.scale))
+        let dark = { (p: [Int]) -> Bool in p[3] > 20 && (p[0] + p[1] + p[2]) / 3 < p[3] * 3 / 4 }
+        let ink = (inset..<(width - inset)).filter { x in rows.contains { y in dark(px(x, y)) } }
+        return ink.isEmpty ? 0 : ink.max()! - ink.min()!
     }
 }
 #endif

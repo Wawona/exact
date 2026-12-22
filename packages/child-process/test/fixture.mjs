@@ -18,7 +18,7 @@ const run = (cmd, args, cwd) => {
 
 export function makeFixture() {
   const app = join(mkdtempSync(join(tmpdir(), 'exact-child-process-')), 'cpfixture');
-  run('bun', [resolve(root, 'scripts/exact.mjs'), 'new', app], root);
+  run('bun', [resolve(root, 'scripts/exact.mjs'), 'new', app, '--with', 'mac,linux'], root);
   for (const f of ['app.contract', 'app.ts']) cpSync(join(here, 'fixture', f), join(app, f));
   rmSync(join(app, 'app.test.contract'), { force: true });
   const id = JSON.parse(readFileSync(join(app, 'app.json'), 'utf8')).app.id;

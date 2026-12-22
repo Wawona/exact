@@ -1,71 +1,25 @@
 use super::*;
 
-#[test]
-fn mixed_storage_waits_for_both_images_without_activating_sources() {
-    use std::{cell::Cell, rc::Rc};
-    struct Preparing {
-        ready: Rc<Cell<bool>>,
-        polls: Rc<Cell<usize>>,
-    }
-    impl DataSource for Preparing {
-        fn app_id(&self) -> &str {
-            "test.preload"
-        }
-        fn preload(&self) -> Result<bool, DataError> {
-            self.polls.set(self.polls.get() + 1);
-            Ok(self.ready.get())
-        }
-        fn query(
-            &mut self,
-            _: &str,
-            _: &[exact_plan::Value],
-        ) -> Result<exact_plan::Value, DataError> {
-            panic!("image preparation must not run app queries")
-        }
-        fn activate(&mut self) -> Result<(), DataError> {
-            panic!("image preparation must not activate app instances")
-        }
-    }
-    let first = Rc::new(Cell::new(false));
-    let second = Rc::new(Cell::new(false));
-    let polls = Rc::new(Cell::new(0));
-    let source = Storage::new(
-        exact_data::Mixed::new(
-            Preparing {
-                ready: first.clone(),
-                polls: polls.clone(),
-            },
-            Preparing {
-                ready: second.clone(),
-                polls: polls.clone(),
-            },
-            &["first"],
-            &["second"],
-        )
-        .unwrap(),
-    );
-    assert!(!source.preload().unwrap());
-    assert_eq!(
-        polls.get(),
-        2,
-        "both images start even while the first is pending"
-    );
-    first.set(true);
-    assert!(!source.preload().unwrap());
-    second.set(true);
-    assert!(source.preload().unwrap());
-    assert!(!source.ready(), "preloading does not activate storage");
-}
+mod composition;
+mod delivery;
+mod image;
+mod storage_changed;
+
 use exact_data::storage;
 use exact_runner::{FailureKind, Request};
 use serde_json::{json, Value as Json};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// The host work these tests hand out (LLP 1047.001 D12).
+struct TestWork;
+impl exact_runner::HostWork for TestWork {}
 
 const GRANTS: &str = "fs.read app:/data\nfs.write app:/data\nsqlite.open app:/data/test.db";
 
 struct Paths(PathBuf);
 impl Paths {
     fn new() -> Self {
+        ibex2_sqlite::link();
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -102,11 +56,13 @@ impl Drop for Paths {
 struct Fixture {
     request: Request,
     grants: &'static str,
+    changed: bool,
 }
 impl Fixture {
     fn new() -> Self {
         Self {
             grants: GRANTS,
+            changed: false,
             request: storage::request(
                 "fs.writeFile",
                 json!({"path":"app:/data/note","text":"hello"}),
@@ -120,6 +76,9 @@ impl DataSource for Fixture {
     }
     fn grants(&self) -> &str {
         self.grants
+    }
+    fn take_storage_changed(&mut self) -> bool {
+        std::mem::take(&mut self.changed)
     }
     fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
         Ok(Value::Number(7.))
@@ -203,6 +162,7 @@ fn activation_defers_io_to_the_owned_job_and_parse_returns_its_result() {
     assert!(!paths.0.exists());
     let job = take(&mut host);
     assert!(!paths.0.exists(), "creating a job must not execute it");
+    assert!(!host.take_storage_changed());
     let outcome = std::thread::spawn(job).join().unwrap();
     assert_eq!(std::fs::read(paths.0.join("data/note")).unwrap(), b"hello");
     assert_eq!(
@@ -210,6 +170,8 @@ fn activation_defers_io_to_the_owned_job_and_parse_returns_its_result() {
             .unwrap(),
         Answer::Now(Value::str("null"))
     );
+    assert!(host.take_storage_changed());
+    assert!(!host.take_storage_changed());
     let stat = run(
         &mut host,
         storage::request("fs.stat", json!({"path":"app:/data/note"})),
@@ -218,6 +180,7 @@ fn activation_defers_io_to_the_owned_job_and_parse_returns_its_result() {
     assert_eq!(stat["size"], 5);
     assert_eq!(stat["isFile"], true);
     assert_eq!(stat["isDirectory"], false);
+    assert!(!host.take_storage_changed());
 }
 
 #[test]
@@ -233,6 +196,7 @@ fn filesystem_lifecycle_preserves_results_and_two_path_authority() {
         request("fs.mkdir", json!({"path":"app:/data/files"})),
     )
     .unwrap();
+    assert!(host.take_storage_changed());
     run(
         &mut host,
         request(
@@ -241,6 +205,7 @@ fn filesystem_lifecycle_preserves_results_and_two_path_authority() {
         ),
     )
     .unwrap();
+    assert!(host.take_storage_changed());
     run(
         &mut host,
         request(
@@ -249,6 +214,7 @@ fn filesystem_lifecycle_preserves_results_and_two_path_authority() {
         ),
     )
     .unwrap();
+    assert!(host.take_storage_changed());
     assert_eq!(
         run(
             &mut host,
@@ -257,6 +223,7 @@ fn filesystem_lifecycle_preserves_results_and_two_path_authority() {
         .unwrap(),
         json!({"base64":"b25lAP8="})
     );
+    assert!(!host.take_storage_changed());
     run(
         &mut host,
         request(
@@ -265,6 +232,7 @@ fn filesystem_lifecycle_preserves_results_and_two_path_authority() {
         ),
     )
     .unwrap();
+    assert!(host.take_storage_changed());
     let stat = run(
         &mut host,
         request("fs.stat", json!({"path":"app:/data/files/source"})),
@@ -282,6 +250,7 @@ fn filesystem_lifecycle_preserves_results_and_two_path_authority() {
     denied_copy.grants = Some("fs.read app:/data".into());
     assert!(run(&mut host, denied_copy).is_err());
     assert!(!paths.0.join("data/files/denied").exists());
+    assert!(!host.take_storage_changed());
 
     run(
         &mut host,
@@ -291,6 +260,7 @@ fn filesystem_lifecycle_preserves_results_and_two_path_authority() {
         ),
     )
     .unwrap();
+    assert!(host.take_storage_changed());
     run(
         &mut host,
         request(
@@ -299,6 +269,7 @@ fn filesystem_lifecycle_preserves_results_and_two_path_authority() {
         ),
     )
     .unwrap();
+    assert!(host.take_storage_changed());
     assert_eq!(
         run(
             &mut host,
@@ -313,8 +284,10 @@ fn filesystem_lifecycle_preserves_results_and_two_path_authority() {
     )
     .unwrap();
     assert!(real.as_str().unwrap().ends_with("/data/files/moved"));
+    assert!(!host.take_storage_changed());
     for path in ["app:/data/files/source", "app:/data/files/moved"] {
         run(&mut host, request("fs.rm", json!({"path":path}))).unwrap();
+        assert!(host.take_storage_changed());
     }
     assert_eq!(
         run(
@@ -330,6 +303,7 @@ fn filesystem_lifecycle_preserves_results_and_two_path_authority() {
     denied_sql.grants = Some("fs.read app:/data\nfs.write app:/data".into());
     assert!(run(&mut host, denied_sql).is_err());
     assert!(!paths.0.join("data/test.db").exists());
+    assert!(!host.take_storage_changed());
 }
 
 #[test]
@@ -370,27 +344,6 @@ fn replacement_retains_directories_but_validation_stays_disposable() {
 }
 
 #[test]
-fn source_scope_refuses_writes_and_cannot_expand_the_app_ceiling() {
-    let paths = Paths::new();
-    let mut host = Storage::new(Fixture::new());
-    paths.configure(&mut host);
-    host.activate().unwrap();
-    host.source.request.grants = Some("fs.write app:/elsewhere".into());
-    assert!(host
-        .answer(&mut Store::default(), "operation", &[])
-        .is_err());
-    assert!(!paths.0.exists());
-    for scope in ["", "fs.read app:/data"] {
-        let mut request = Fixture::new().request;
-        request.grants = Some(scope.into());
-        assert!(run(&mut host, request).is_err());
-        assert!(!paths.0.join("data/note").exists());
-    }
-    run(&mut host, Fixture::new().request).unwrap();
-    assert_eq!(std::fs::read(paths.0.join("data/note")).unwrap(), b"hello");
-}
-
-#[test]
 fn sqlite_preserves_int64_and_blobs_shares_backing_data_and_rolls_back_transactions() {
     let paths = Paths::new();
     let mut host = Storage::new(Fixture::new());
@@ -413,6 +366,18 @@ fn sqlite_preserves_int64_and_blobs_shares_backing_data_and_rolls_back_transacti
         inserted[2]["rows"],
         json!([[{"integer":"9007199254740993"},{"bytes":[0,128,255]},"from portable"]])
     );
+    // A request has no foreignKeys mode: naming one is refused, never run enforced.
+    let got = run(
+        &mut host,
+        storage::request(
+            "sqlite.transaction",
+            json!({"path":"app:/data/test.db","foreignKeys":"check","commands":[
+                {"kind":"execute","sql":"INSERT INTO items VALUES(3,NULL,'refused')","params":[]}
+            ]}),
+        ),
+    )
+    .unwrap_err();
+    assert!(got.contains("has no foreignKeys mode"), "{got}");
     assert!(sql(&mut host,"sqlite.transaction",json!([
         {"kind":"execute","sql":"INSERT INTO items VALUES(2,NULL,'must rollback')","params":[]},
         {"kind":"execute","sql":"INSERT INTO items VALUES(9007199254740993,NULL,'duplicate')","params":[]}
@@ -497,8 +462,10 @@ fn invalid_utf8_is_never_repaired_into_an_effectful_request() {
     assert!(storage::response(super::native::run(
         host.directories.as_ref(),
         GRANTS,
+        GRANTS,
         payload,
         0,
+        &Default::default(),
     ))
     .is_err());
     assert!(
@@ -539,7 +506,7 @@ impl DataSource for Continuing {
         Ok(Value::Unit)
     }
     fn answer(&mut self, _: &mut Store, _: &str, _: &[Value]) -> Result<Answer, DataError> {
-        Ok(Answer::Later(Request::continuation(7)))
+        Ok(Answer::Later(Request::continuation::<TestWork>(7)))
     }
     fn dispatch(&mut self, _: u64, _: &Store) -> exact_runner::Dispatch {
         exact_runner::Dispatch::Host(7)
@@ -574,6 +541,7 @@ fn forgotten_hands_a_child_its_own_tokens_and_lets_go_of_the_rest() {
         target,
         source: "wait",
         args: &[],
+        fetch: None,
         continuation: Some(continuation),
     };
     // The second replaced the first: the child hears its own token back.
@@ -598,15 +566,19 @@ fn forgotten_hands_a_child_its_own_tokens_and_lets_go_of_the_rest() {
 #[test]
 fn a_document_path_reads_and_writes_the_chosen_file_under_its_grant() {
     let dir = std::env::temp_dir().join(format!("exact-doc-storage-{}", std::process::id()));
+    let _remove = Paths(dir.clone());
     let folder = dir.join("notes");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("a.md"), "# A").unwrap();
     let doc =
         exact_data::documents::open_route(folder.join("a.md").to_str().unwrap(), 9001).unwrap();
+    let changed = std::sync::atomic::AtomicBool::new(false);
     let run = |grants: &str, op: &str, args: serde_json::Value| {
         let payload =
             serde_json::to_vec(&serde_json::json!({"version":1,"op":op,"args":args})).unwrap();
-        storage::response(super::native::run(None, grants, &payload, 9001))
+        storage::response(super::native::run(
+            None, grants, grants, &payload, 9001, &changed,
+        ))
     };
     let read = run(
         "fs.read doc:/",
@@ -641,8 +613,10 @@ fn a_document_path_reads_and_writes_the_chosen_file_under_its_grant() {
     let write = serde_json::json!({"path": doc, "text": "# B"});
     let refused = run("fs.read doc:/", "fs.atomicWriteFile", write.clone());
     assert_eq!(refused.unwrap_err(), "denied: fs.write");
+    assert!(!changed.swap(false, Ordering::AcqRel));
     run("fs.read doc:/\nfs.write doc:/", "fs.atomicWriteFile", write).unwrap();
     assert_eq!(std::fs::read_to_string(folder.join("a.md")).unwrap(), "# B");
+    assert!(!changed.swap(false, Ordering::AcqRel));
     let escape = format!("{folder_doc}/../secret");
     assert!(run(
         "fs.read doc:/",
@@ -670,6 +644,7 @@ fn a_chosen_file_is_copied_into_an_app_file_under_both_grants() {
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("a.png"), "picture").unwrap();
     let doc = exact_data::documents::mint(&folder.join("a.png"), 9007).unwrap();
+    let changed = std::sync::atomic::AtomicBool::new(false);
     let copy = |grants: &str, to: &str| {
         let args = serde_json::json!({"path": doc, "destination": to});
         let payload =
@@ -682,8 +657,10 @@ fn a_chosen_file_is_copied_into_an_app_file_under_both_grants() {
         storage::response(super::native::run(
             Some(&paths.directories()),
             grants,
+            grants,
             &payload,
             9007,
+            &changed,
         ))
     };
     let both = "fs.read doc:/\nfs.write app:/data";
@@ -692,6 +669,13 @@ fn a_chosen_file_is_copied_into_an_app_file_under_both_grants() {
         std::fs::read_to_string(paths.0.join("data/a.png")).unwrap(),
         "picture"
     );
+    assert!(!changed.swap(false, Ordering::AcqRel));
+    copy(
+        "fs.read doc:/\nfs.read app:/data\nfs.write app:/data",
+        "app:/data/readable.png",
+    )
+    .unwrap();
+    assert!(changed.swap(false, Ordering::AcqRel));
     for grants in ["fs.read doc:/\nfs.write app:/cache", "fs.write app:/data"] {
         let refused = copy(grants, "app:/data/b.png").unwrap_err();
         assert!(refused.starts_with("denied: "), "{grants}: {refused}");
@@ -703,12 +687,88 @@ fn a_chosen_file_is_copied_into_an_app_file_under_both_grants() {
     exact_data::documents::forget(9007);
 }
 
+/// LLP 1069.002 A1.13: `compressImage` takes a chosen photo as its source
+/// into an app file under `fs.read` on the one and `fs.write` on the other,
+/// while a document as the destination and a forgotten handle are refused and
+/// write nothing.
+#[test]
+fn a_chosen_photo_is_compressed_into_an_app_file() {
+    let paths = Paths::new();
+    let folder = paths.0.join("chosen");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("photo.jpg"),
+        include_bytes!("../../../scripts/fixtures/picker/oriented-gps.jpg"),
+    )
+    .unwrap();
+    let doc = exact_data::documents::mint(&folder.join("photo.jpg"), 9008).unwrap();
+    let changed = std::sync::atomic::AtomicBool::new(false);
+    let compress = |grants: &str, from: &str, to: &str| {
+        let args = serde_json::json!({"path": from, "destination": to, "maxDimension": 32, "maxBytes": 2_000_000});
+        let payload = serde_json::to_vec(
+            &serde_json::json!({"version":1,"op":"fs.compressImage","args":args}),
+        )
+        .unwrap();
+        storage::response(super::native::run(
+            Some(&paths.directories()),
+            grants,
+            grants,
+            &payload,
+            9008,
+            &changed,
+        ))
+    };
+    let both = "fs.read doc:/\nfs.write app:/data";
+    let result = compress(both, &doc, "app:/data/photo.jpg");
+    if cfg!(target_vendor = "apple") {
+        assert_eq!(
+            (
+                &result.as_ref().unwrap()["width"],
+                &result.as_ref().unwrap()["height"]
+            ),
+            (&json!(24), &json!(32)),
+            "{result:?}"
+        );
+        assert!(paths.0.join("data/photo.jpg").exists());
+    } else {
+        assert_eq!(
+            result.unwrap_err(),
+            "compressImage: unsupported: no image codec"
+        );
+    }
+    let refused = compress(
+        "fs.read doc:/\nfs.write app:/cache",
+        &doc,
+        "app:/data/denied.jpg",
+    )
+    .unwrap_err();
+    assert!(refused.starts_with("denied: fs.write"), "{refused}");
+    let to_doc = format!("{}/copy.jpg", doc.rsplit_once('/').unwrap().0);
+    assert_eq!(
+        compress(
+            "fs.read doc:/\nfs.write doc:/",
+            "app:/data/photo.jpg",
+            &to_doc
+        )
+        .unwrap_err(),
+        "compressImage: needs an app:/ destination and an app:/ or doc: source"
+    );
+    assert!(!folder.join("copy.jpg").exists());
+    exact_data::documents::forget(9008);
+    if cfg!(target_vendor = "apple") {
+        let forgotten = compress(both, &doc, "app:/data/forgotten.jpg").unwrap_err();
+        assert!(forgotten.contains("ENOENT"), "{forgotten}");
+        assert!(!paths.0.join("data/forgotten.jpg").exists());
+    }
+}
+
 /// LLP 1069.010.000 D2a: a write that expects the stat it read is refused
 /// `ECHANGED`, writing nothing, once another writer changed the file, and
 /// lands while the file is as read.
 #[test]
 fn a_write_that_expects_what_it_read_is_refused_once_the_file_changed() {
     let dir = std::env::temp_dir().join(format!("exact-doc-expect-{}", std::process::id()));
+    let _remove = Paths(dir.clone());
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("drawing.json");
     std::fs::write(&file, "one").unwrap();
@@ -719,8 +779,10 @@ fn a_write_that_expects_what_it_read_is_refused_once_the_file_changed() {
         storage::response(super::native::run(
             None,
             "fs.read doc:/\nfs.write doc:/",
+            "fs.read doc:/\nfs.write doc:/",
             &payload,
             9004,
+            &Default::default(),
         ))
     };
     let read = run("fs.stat", serde_json::json!({"path": doc})).unwrap();
@@ -753,6 +815,7 @@ fn a_write_that_expects_what_it_read_is_refused_once_the_file_changed() {
 fn the_kept_list_reads_and_forgets_under_doc_keep() {
     use exact_data::documents::kept;
     let dir = std::env::temp_dir().join(format!("exact-doc-kept-{}", std::process::id()));
+    let _remove = Paths(dir.clone());
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("drawing.json");
     std::fs::write(&file, "one").unwrap();
@@ -761,7 +824,14 @@ fn the_kept_list_reads_and_forgets_under_doc_keep() {
     let run = |grants: &str, op: &str, args: serde_json::Value| {
         let payload =
             serde_json::to_vec(&serde_json::json!({"version":1,"op":op,"args":args})).unwrap();
-        storage::response(super::native::run(None, grants, &payload, 9005))
+        storage::response(super::native::run(
+            None,
+            grants,
+            grants,
+            &payload,
+            9005,
+            &Default::default(),
+        ))
     };
     let keeps = "fs.read doc:/\nfs.write doc:/\ndoc.keep";
     let listed = run(keeps, "fs.recentDocuments", serde_json::json!({})).unwrap();
@@ -789,6 +859,45 @@ fn the_kept_list_reads_and_forgets_under_doc_keep() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A `fs.forgetDocument` whose kept set cannot be saved propagates the I/O
+/// error rather than reporting `document ENOENT`, and keeps the document listed.
+#[test]
+#[cfg(unix)]
+fn forget_document_propagates_save_errors_instead_of_enoent() {
+    use exact_data::documents::kept;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("exact-doc-forget-err-{}", std::process::id()));
+    let _remove = Paths(dir.clone());
+    std::fs::create_dir_all(dir.join("set")).unwrap();
+    let file = dir.join("drawing.json");
+    std::fs::write(&file, "one").unwrap();
+    kept::open(9056, "test.storage.forget-err", &dir.join("set/kept.json"));
+    let doc = kept::keep(9056, &file, "", "readwrite").unwrap();
+    let run = |op: &str, args: serde_json::Value| {
+        let grants = "fs.read doc:/\nfs.write doc:/\ndoc.keep";
+        let payload =
+            serde_json::to_vec(&serde_json::json!({"version":1,"op":op,"args":args})).unwrap();
+        storage::response(super::native::run(
+            None,
+            grants,
+            grants,
+            &payload,
+            9056,
+            &Default::default(),
+        ))
+    };
+    let mode = std::fs::Permissions::from_mode;
+    std::fs::set_permissions(dir.join("set"), mode(0o555)).unwrap();
+    let err = run("fs.forgetDocument", serde_json::json!({"path": doc})).unwrap_err();
+    std::fs::set_permissions(dir.join("set"), mode(0o755)).unwrap();
+    assert!(!err.starts_with("document ENOENT:"), "{err}");
+    assert!(err.contains("could not save kept documents"), "{err}");
+    let listed = run("fs.recentDocuments", serde_json::json!({})).unwrap();
+    assert_eq!(listed[0]["path"], doc.as_str(), "document remains kept");
+    kept::end(9056);
+    exact_data::documents::forget(9056);
+}
+
 /// LLP 1069.010.000 D4: a kept file renamed while the app was closed is
 /// read at its new name through the path it was kept by.
 #[test]
@@ -796,6 +905,7 @@ fn the_kept_list_reads_and_forgets_under_doc_keep() {
 fn a_kept_file_renamed_between_launches_reads_through_its_kept_path() {
     use exact_data::documents::kept::{self, Identity};
     let dir = std::env::temp_dir().join(format!("exact-doc-renamed-{}", std::process::id()));
+    let _remove = Paths(dir.clone());
     std::fs::create_dir_all(&dir).unwrap();
     let dir = std::fs::canonicalize(&dir).unwrap();
     std::fs::write(dir.join("moved.md"), "kept").unwrap();
@@ -814,7 +924,14 @@ fn a_kept_file_renamed_between_launches_reads_through_its_kept_path() {
         let payload =
             serde_json::to_vec(&serde_json::json!({"version":1,"op":op,"args":{"path": path}}))
                 .unwrap();
-        storage::response(super::native::run(None, "fs.read doc:/", &payload, 9006))
+        storage::response(super::native::run(
+            None,
+            "fs.read doc:/",
+            "fs.read doc:/",
+            &payload,
+            9006,
+            &Default::default(),
+        ))
     };
     let read = run("fs.readFile", &doc).unwrap();
     assert_eq!(read["base64"], exact_runner::agent::base64(b"kept"));
@@ -959,6 +1076,7 @@ fn queued_document_work_uses_its_sessions_owner() {
     let mut owner = Storage::new(Fixture {
         grants: "fs.read doc:/",
         request: request.clone(),
+        ..Fixture::new()
     });
     owner.set_document_owner(9010);
     owner.activate().unwrap();
@@ -966,6 +1084,7 @@ fn queued_document_work_uses_its_sessions_owner() {
     let mut other = Storage::new(Fixture {
         grants: "fs.read doc:/",
         request: request.clone(),
+        ..Fixture::new()
     });
     other.set_document_owner(9011);
     other.activate().unwrap();
@@ -1033,8 +1152,10 @@ fn filesystem_results_stop_at_the_encoded_response_limit() {
         super::native::run(
             None,
             "fs.read doc:/",
+            "fs.read doc:/",
             &serde_json::to_vec(&json!({"version":1,"op":"fs.readFile","args":{"path":document}})).unwrap(),
             9020,
+            &Default::default(),
         ),
         Outcome::Failed {
             kind: FailureKind::Unsupported,
@@ -1120,9 +1241,30 @@ fn document_work_stays_on_the_selected_directory_during_path_swaps() {
 /// with the web's refusal word for word, which the module can handle — where
 /// an unconfigured host refuses the answer itself.
 #[test]
-fn an_agent_drive_without_a_store_answers_with_the_webs_refusal() {
+fn a_live_drive_without_a_store_answers_with_the_webs_refusal() {
+    const CHILD: &str = "EXACT_TEST_STORAGE_REFUSAL";
+    if std::env::var_os(CHILD).is_none() {
+        for mode in ["1", "live"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::a_live_drive_without_a_store_answers_with_the_webs_refusal",
+                ])
+                .env(CHILD, "1")
+                .env("EXACT_AGENT", mode)
+                .env_remove("EXACT_AGENT_STORAGE")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{mode}: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return;
+    }
     let mut host = Storage::new(Fixture::new());
-    host.agent = true;
     host.activate().unwrap();
     let refused = run(
         &mut host,
@@ -1166,181 +1308,6 @@ fn storage_forwards_source_console_lines_once() {
     let mut source = Storage::new(Logging(vec!["console error".into()]));
     assert_eq!(source.take_logs(), ["console error"]);
     assert!(source.take_logs().is_empty());
-}
-
-/// A Rust source's `fs.compressImage` (LLP 1069.002 A1.1): the operation a
-/// TypeScript source's `storage.fs.compressImage` runs, through ibex2's
-/// executor and the platform codec. On Apple the fixture comes back upright
-/// as a JPEG; elsewhere the call is refused as `unsupported`.
-#[test]
-fn compress_image_answers_a_rust_source_as_typescripts() {
-    let paths = Paths::new();
-    let mut host = Storage::new(Fixture::new());
-    paths.configure(&mut host);
-    host.activate().unwrap();
-    run(
-        &mut host,
-        storage::request("fs.mkdir", json!({"path":"app:/data/in"})),
-    )
-    .unwrap();
-    std::fs::write(
-        paths.0.join("data/in/photo.jpg"),
-        include_bytes!("../../../scripts/fixtures/picker/oriented-gps.jpg"),
-    )
-    .unwrap();
-    let compress = |to: &str, dimension: Json, bytes: Json| {
-        storage::request(
-            "fs.compressImage",
-            json!({"path":"app:/data/in/photo.jpg","destination":to,"maxDimension":dimension,"maxBytes":bytes}),
-        )
-    };
-    let result = run(
-        &mut host,
-        compress("app:/data/out.jpg", json!(32), json!(2_000_000)),
-    );
-    if cfg!(target_vendor = "apple") {
-        let size = std::fs::metadata(paths.0.join("data/out.jpg"))
-            .unwrap()
-            .len();
-        assert_eq!(
-            result.unwrap(),
-            json!({"path":"app:/data/out.jpg","type":"image/jpeg","size":size,"width":24,"height":32})
-        );
-        let err = run(
-            &mut host,
-            compress("app:/data/unfit.jpg", json!(64), json!(1)),
-        )
-        .unwrap_err();
-        assert!(err.starts_with("compressImage: unfit: "), "{err}");
-        // A source over 64 MiB is the documented `too-large`, not the
-        // generic result limit its bounded read hits first.
-        let big = std::fs::File::create(paths.0.join("data/in/big.jpg")).unwrap();
-        big.set_len(64 * 1024 * 1024 + 1).unwrap();
-        let err = run(
-            &mut host,
-            storage::request(
-                "fs.compressImage",
-                json!({"path":"app:/data/in/big.jpg","destination":"app:/data/big-out.jpg","maxDimension":32,"maxBytes":2_000_000}),
-            ),
-        )
-        .unwrap_err();
-        assert!(err.starts_with("compressImage: too-large: "), "{err}");
-    } else {
-        assert_eq!(
-            result.unwrap_err(),
-            "compressImage: unsupported: no image codec"
-        );
-    }
-    for (request, expected) in [
-        (
-            compress("app:/cache/out.jpg", json!(32), json!(100)),
-            "denied: fs.write",
-        ),
-        (
-            compress("doc:/1/out.jpg", json!(32), json!(100)),
-            "compressImage: needs app:/ paths",
-        ),
-        (
-            compress("app:/data/x.jpg", json!(0), json!(100)),
-            "compressImage: invalid: maxDimension",
-        ),
-        (
-            compress("app:/data/x.jpg", json!(32), json!("100")),
-            "storage: maxBytes must be a number",
-        ),
-    ] {
-        let err = run(&mut host, request).unwrap_err();
-        assert!(err.starts_with(expected), "{err}");
-    }
-    assert!(!paths.0.join("data/x.jpg").exists());
-}
-
-/// A Rust source's `fs.transformImage` (LLP 1133.019 D17): the record is
-/// D14's options beside the two paths, and the answer is D14's record; and
-/// `fs.compressImage` takes the edit as TypeScript's call does (D15).
-#[test]
-fn transform_image_answers_a_rust_source_as_typescripts() {
-    let paths = Paths::new();
-    let mut host = Storage::new(Fixture::new());
-    paths.configure(&mut host);
-    host.activate().unwrap();
-    run(
-        &mut host,
-        storage::request("fs.mkdir", json!({"path":"app:/data/in"})),
-    )
-    .unwrap();
-    std::fs::write(
-        paths.0.join("data/in/photo.jpg"),
-        include_bytes!("../../../scripts/fixtures/picker/oriented-gps.jpg"),
-    )
-    .unwrap();
-    let transform = |to: &str, options: Json| {
-        let mut args = json!({"path":"app:/data/in/photo.jpg","destination":to});
-        args.as_object_mut()
-            .unwrap()
-            .extend(options.as_object().unwrap().clone());
-        storage::request("fs.transformImage", args)
-    };
-    let result = run(
-        &mut host,
-        transform("app:/data/turned", json!({"rotate":90,"metadata":"none"})),
-    );
-    let cropped = run(
-        &mut host,
-        storage::request(
-            "fs.compressImage",
-            json!({"path":"app:/data/in/photo.jpg","destination":"app:/data/crop.jpg","maxDimension":100,"maxBytes":2_000_000,
-                "crop":{"x":0,"y":0,"width":24,"height":64}}),
-        ),
-    );
-    if cfg!(target_vendor = "apple") {
-        let size = std::fs::metadata(paths.0.join("data/turned.jpg"))
-            .unwrap()
-            .len();
-        assert_eq!(
-            result.unwrap(),
-            json!({"path":"app:/data/turned.jpg","type":"image/jpeg","size":size,"width":64,"height":48,
-                "colorSpace":"srgb","hdr":false,"metadata":"none"})
-        );
-        assert_eq!(cropped.unwrap()["width"], 24);
-        let err = run(
-            &mut host,
-            transform(
-                "app:/data/x.jpg",
-                json!({"crop":{"x":0,"y":100,"width":1,"height":1}}),
-            ),
-        )
-        .unwrap_err();
-        assert!(err.starts_with("transformImage: outside: "), "{err}");
-    } else {
-        assert_eq!(
-            result.unwrap_err(),
-            "transformImage: unsupported: no image codec"
-        );
-        assert!(cropped.is_err());
-    }
-    for (request, expected) in [
-        (
-            transform("app:/cache/out.jpg", json!({})),
-            "denied: fs.write",
-        ),
-        (
-            transform("doc:/1/out.jpg", json!({})),
-            "transformImage: needs app:/ paths",
-        ),
-    ] {
-        let err = run(&mut host, request).unwrap_err();
-        assert!(err.starts_with(expected), "{err}");
-    }
-    if cfg!(target_vendor = "apple") {
-        let err = run(
-            &mut host,
-            transform("app:/data/x.jpg", json!({"flip":"both"})),
-        )
-        .unwrap_err();
-        assert!(err.starts_with("transformImage: invalid: flip"), "{err}");
-    }
-    assert!(!paths.0.join("data/x.jpg").exists());
 }
 
 /// A Rust source's upload from a file (LLP 1108 D6 R2): the storage composer
@@ -1412,12 +1379,13 @@ fn image_cancellation_orders_publication_and_the_consumer_reads_only_success() {
             &work,
             Some(&service),
             Some(directories.clone()),
+            None,
             grants.clone(),
             "app:/data/source",
             "app:/data/out.jpg",
             ImageRequest {
                 max_dimension: 1,
-                max_bytes: 100,
+                max_bytes: Some(100),
                 ..Default::default()
             },
         )
@@ -1459,8 +1427,10 @@ fn image_cancellation_orders_publication_and_the_consumer_reads_only_success() {
     let outcome = super::native::run(
         Some(&roots),
         GRANTS,
+        GRANTS,
         br#"{"version":1,"op":"fs.readFile","args":{"path":"app:/data/out.jpg"}}"#,
         0,
+        &Default::default(),
     );
     let Outcome::Storage(bytes) = outcome else {
         panic!("the committed output is consumable")
@@ -1472,3 +1442,6 @@ fn image_cancellation_orders_publication_and_the_consumer_reads_only_success() {
     assert_eq!(work.outstanding_workers(), 0);
     assert_eq!(work.pending_completions(), 0);
 }
+
+#[cfg(any(unix, windows))]
+mod known_folders;

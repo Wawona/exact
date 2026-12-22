@@ -5,11 +5,11 @@
 
 use alloc::{vec, vec::Vec};
 
-use super::FontContext;
 use super::builder::{RangedBuilder, StyleRunBuilder};
 use super::resolve::tree::TreeStyleBuilder;
 use super::resolve::{RangedStyleBuilder, ResolveContext, ResolvedStyle, StyleRun};
 use super::style::{Brush, TextStyle};
+use super::FontContext;
 
 use crate::analysis::{AnalysisDataSources, CharInfo};
 use crate::bidi::BidiResolver;
@@ -25,6 +25,8 @@ pub struct LayoutContext<B: Brush = [u8; 4]> {
     pub(crate) style_table: Vec<ResolvedStyle<B>>,
     pub(crate) style_runs: Vec<StyleRun>,
     pub(crate) inline_boxes: Vec<InlineBox>,
+    /// Text indices where shaping starts a new run (`push_shaping_break`).
+    pub(crate) shaping_breaks: Vec<usize>,
     pub(crate) bidi: BidiResolver,
 
     // Reusable style builders (to amortise allocations)
@@ -33,10 +35,13 @@ pub struct LayoutContext<B: Brush = [u8; 4]> {
 
     // u16: style index for character
     pub(crate) info: Vec<(CharInfo, u16)>,
+    pub(crate) line_boundaries: Vec<usize>,
     pub(crate) scx: ShapeContext,
 
     // Unicode analysis data sources (provided by icu)
     pub(crate) analysis_data_sources: AnalysisDataSources,
+    /// Host-supplied break byte offsets inside UAX #14 class SA runs.
+    pub(crate) complex_breaks: Option<alloc::sync::Arc<crate::ComplexLineBreaks>>,
 }
 
 impl<B: Brush> LayoutContext<B> {
@@ -46,13 +51,33 @@ impl<B: Brush> LayoutContext<B> {
             style_table: vec![],
             style_runs: vec![],
             inline_boxes: vec![],
+            shaping_breaks: vec![],
             bidi: BidiResolver::new(),
             ranged_style_builder: RangedStyleBuilder::default(),
             tree_style_builder: TreeStyleBuilder::default(),
             info: vec![],
+            line_boundaries: vec![],
             analysis_data_sources: AnalysisDataSources::new(),
+            complex_breaks: None,
             scx: ShapeContext::default(),
         }
+    }
+
+    /// Supply the advances used by this host before line breaking and alignment.
+    pub fn set_advance_measure(
+        &mut self,
+        measure: Option<alloc::sync::Arc<crate::AdvanceMeasure>>,
+    ) {
+        self.scx.measure = measure;
+    }
+
+    /// Supply host word/line break byte offsets for text containing South-East
+    /// Asian (UAX #14 class SA: Thai, Lao, Khmer, Myanmar) characters.
+    pub fn set_complex_line_breaks(
+        &mut self,
+        breaks: Option<alloc::sync::Arc<crate::ComplexLineBreaks>>,
+    ) {
+        self.complex_breaks = breaks;
     }
 
     fn resolve_style_set(
@@ -191,7 +216,9 @@ impl<B: Brush> LayoutContext<B> {
         self.style_table.clear();
         self.style_runs.clear();
         self.inline_boxes.clear();
+        self.shaping_breaks.clear();
         self.info.clear();
+        self.line_boundaries.clear();
         self.bidi.clear();
     }
 }
@@ -204,7 +231,8 @@ impl<B: Brush> Default for LayoutContext<B> {
 
 impl<B: Brush> Clone for LayoutContext<B> {
     fn clone(&self) -> Self {
-        // None of the internal state is visible so just return a new instance.
-        Self::new()
+        let mut context = Self::new();
+        context.scx.measure.clone_from(&self.scx.measure);
+        context
     }
 }

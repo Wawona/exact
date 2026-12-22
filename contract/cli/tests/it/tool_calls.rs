@@ -4,9 +4,14 @@
 //! not a re-ask the device or the person makes, and not one a refused
 //! commit let go of.
 
+use crate::source::{boxed, Source};
 use exact_runner::{agent, CallHow, Runner, Value, BACKGROUND};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+
+/// The host work these tests hand out (LLP 1047.001 D12).
+struct TestWork;
+impl exact_runner::HostWork for TestWork {}
 
 const APP: &str = r#"shape Ack
   ok: bool
@@ -25,7 +30,9 @@ component App
     fails when match logged { case some(a) => not a.ok, case none => false }
   tool look reads "Look." = look
   action bump(by: number)
-    send logged = add(by)
+    addCount(by)
+  action addCount(amount: number)
+    send logged = add(amount)
   action turn
     send changed = add(1)
   action recount
@@ -84,16 +91,16 @@ impl exact_runner::DataSource for Later {
     }
     fn background(&mut self, _: &exact_runner::Store) -> Option<exact_runner::Request> {
         (self.0.load(Ordering::Relaxed) > 0)
-            .then(|| exact_runner::Request::continuation(BACKGROUND))
+            .then(|| exact_runner::Request::continuation::<TestWork>(BACKGROUND))
     }
 }
 
-fn boot() -> (Runner<Later>, Arc<AtomicU64>) {
+fn boot() -> (Runner<Source>, Arc<AtomicU64>) {
     let background = Arc::new(AtomicU64::new(0));
     let plan = contract::compile(APP).unwrap_or_else(|e| panic!("{e:?}"));
     let mut r = Runner::boot(
         plan,
-        Later(background.clone()),
+        boxed(Later(background.clone())),
         exact_kernel::Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -103,16 +110,16 @@ fn boot() -> (Runner<Later>, Arc<AtomicU64>) {
     (r, background)
 }
 
-fn by(r: &mut Runner<Later>, ms: f64) {
+fn by(r: &mut Runner<Source>, ms: f64) {
     let at = r.now_ms() + ms;
     r.advance(at).unwrap();
 }
 
-fn logs(r: &Runner<Later>) -> String {
+fn logs(r: &Runner<Source>) -> String {
     agent::handle(r, r#"{"op":"logs"}"#)
 }
 
-fn calls(r: &Runner<Later>) -> serde_json::Value {
+fn calls(r: &Runner<Source>) -> serde_json::Value {
     let state: serde_json::Value =
         serde_json::from_str(&agent::handle(r, r#"{"op":"state"}"#)).unwrap();
     state["intents"]["calls"].clone()
@@ -125,7 +132,7 @@ thread_local! {
 
 /// The one request in flight for `target` (a resource or mutation),
 /// answered with `body`.
-fn answer(r: &mut Runner<Later>, target: &str, body: &str) {
+fn answer(r: &mut Runner<Source>, target: &str, body: &str) {
     let ticket = OUT.with_borrow_mut(|out| {
         out.extend(r.take_requests());
         let mine: Vec<usize> = (0..out.len())
@@ -143,29 +150,34 @@ fn answer(r: &mut Runner<Later>, target: &str, body: &str) {
     by(r, 0.0);
 }
 
-fn call(r: &mut Runner<Later>, tool: &str, args: &str) {
-    r.call_tool(
-        tool,
-        args,
-        CallHow {
-            door: "agent".into(),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+/// How the agent's door hands a call.
+fn agent() -> CallHow {
+    CallHow {
+        door: "agent".into(),
+        ..Default::default()
+    }
+}
+
+fn call(r: &mut Runner<Source>, tool: &str, args: &str) {
+    r.call_tool(tool, args, agent()).unwrap();
     by(r, 0.0);
 }
 
 #[test]
 fn the_tool_line_is_the_plans_tools_row() {
     let plan = contract::compile(APP).unwrap();
-    let rows: Vec<String> = (plan.tools.iter())
-        .map(|t| {
+    let rows: Vec<String> = (plan.tools.iter().enumerate())
+        .map(|(i, t)| {
             format!(
                 "{} {} {:?} {} {} {}",
                 plan.str(t.name),
                 plan.str(t.consequence),
-                [t.additive, t.idempotent, t.closed],
+                [
+                    t.additive,
+                    t.idempotent,
+                    t.closed,
+                    exact_runner::tools::sends(&plan, i)
+                ],
                 plan.str(plan.action(t.action).name),
                 t.returns.is_some(),
                 t.fails.is_some()
@@ -175,10 +187,20 @@ fn the_tool_line_is_the_plans_tools_row() {
     assert_eq!(
         rows,
         [
-            "bump writes [false, false, true] bump true true",
-            "look reads [false, false, false] look false false",
+            "bump writes [false, false, true, true] bump true true",
+            "look reads [false, false, false, false] look false false",
         ]
     );
+    // A `reads` tool whose reach sends, here through an action its action
+    // calls, is not read-only (LLP 1111 D3).
+    let peeks = APP.replacen(
+        "  action bump",
+        "  tool peek reads \"Peek.\" = peek\n  action peek\n    turn()\n  action bump",
+        1,
+    );
+    let plan = contract::compile(&peeks).unwrap_or_else(|e| panic!("{e:?}"));
+    let peek = plan.tools.iter().position(|t| plan.str(t.name) == "peek");
+    assert!(exact_runner::tools::sends(&plan, peek.unwrap()));
     for (line, id) in [
         ("  tool x reads \"X.\" = nothing\n", "tool-action"),
         (
@@ -210,7 +232,7 @@ fn a_call_owns_its_send_and_the_refresh_it_makes() {
     assert_eq!(calls(&r)[0]["state"], "running", "{}", logs(&r));
     // The door polls its call by id (ExactTools.swift).
     let id = calls(&r)[0]["id"].clone();
-    let polled = |r: &mut Runner<Later>| -> serde_json::Value {
+    let polled = |r: &mut Runner<Source>| -> serde_json::Value {
         let reply = r.call_agent("called", &format!(r#"{{"op":"called","id":{id}}}"#));
         serde_json::from_str(&reply.unwrap().unwrap()).unwrap()
     };
@@ -342,4 +364,216 @@ fn arguments_that_are_not_the_actions_are_refused() {
         );
     }
     assert!(r.call_tool("nothing", "{}", CallHow::default()).is_err());
+}
+
+/// LLP 1133.023 D7: a call its caller cancels while it waits never runs and
+/// ends `refused`, `none` (`cancelled`); one cancelled after dispatch runs to
+/// its end, and its record says the caller left.
+#[test]
+fn a_cancelled_call_is_dropped_while_it_waits_and_finished_once_it_runs() {
+    let (mut r, _) = boot();
+    let cancel = |r: &mut Runner<Source>, id: u64| -> serde_json::Value {
+        let reply = r.call_agent("cancel", &format!(r#"{{"op":"cancel","id":{id}}}"#));
+        serde_json::from_str(&reply.unwrap().unwrap()).unwrap()
+    };
+    call(&mut r, "bump", r#"{"by":2}"#);
+    let waiting = r.call_tool("look", "{}", agent()).unwrap();
+    by(&mut r, 0.0);
+    assert_eq!(calls(&r)[1]["state"], "waiting", "{}", logs(&r));
+    assert_eq!(cancel(&mut r, waiting)["state"], "ended");
+    let c = calls(&r)[0].clone();
+    assert_eq!(
+        (
+            c["tool"].as_str(),
+            c["outcome"].as_str(),
+            c["certainty"].as_str(),
+            c["reason"].as_str()
+        ),
+        (
+            Some("look"),
+            Some("refused"),
+            Some("none"),
+            Some("cancelled")
+        ),
+        "{c}"
+    );
+    assert_eq!(c["cancelled"], true);
+    answer(&mut r, "logged", "ok");
+    answer(&mut r, "count", "5");
+    assert_eq!(calls(&r)[1]["outcome"], "ok", "{}", logs(&r));
+    // `look` never ran: its commit's `focus` was never skipped.
+    assert!(!logs(&r).contains("focus: skipped"), "{}", logs(&r));
+
+    let running = r.call_tool("bump", r#"{"by":1}"#, agent()).unwrap();
+    by(&mut r, 0.0);
+    assert_eq!(calls(&r)[2]["state"], "running", "{}", calls(&r));
+    assert_eq!(cancel(&mut r, running)["state"], "running");
+    assert!(
+        logs(&r).contains("bump: its caller cancelled; it runs to its end"),
+        "{}",
+        logs(&r)
+    );
+    answer(&mut r, "logged", "ok");
+    answer(&mut r, "count", "6");
+    let c = calls(&r)[2].clone();
+    assert_eq!(
+        (
+            c["outcome"].as_str(),
+            c["certainty"].as_str(),
+            c["cancelled"].as_bool()
+        ),
+        (Some("ok"), Some("applied"), Some(true)),
+        "{c}"
+    );
+    assert_eq!(cancel(&mut r, running)["state"], "ended");
+    assert!(r
+        .call_agent("cancel", r#"{"op":"cancel","id":99}"#)
+        .unwrap()
+        .is_err());
+}
+
+#[test]
+fn non_app_origins_cannot_open_or_hold_auth_and_tools_end_person_required() {
+    use exact_runner::auth::{self, Arm, Browser, Session};
+    use exact_runner::{Answer, CallOrigin, DataError, DataSource, Outcome, Request, Store};
+
+    struct AuthData;
+    impl DataSource for AuthData {
+        fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
+            Err(DataError::UnknownSource(source.into()))
+        }
+        fn answer(&mut self, _: &mut Store, _: &str, _: &[Value]) -> Result<Answer, DataError> {
+            let body = Session {
+                url: "https://idp.example/authorize?state=s1".into(),
+                callback: "app.test:/cb".into(),
+                state: "s1".into(),
+                logout: false,
+                ephemeral: false,
+                prepared: None,
+                message: None,
+            }
+            .to_json();
+            Ok(Answer::Later(Request::auth(body.into_bytes())))
+        }
+        fn parse(
+            &mut self,
+            _: &mut Store,
+            _: &str,
+            _: &[Value],
+            outcome: Outcome,
+        ) -> Result<Answer, DataError> {
+            let text = match outcome {
+                Outcome::Response(r) => {
+                    format!("{}:{}", r.status, String::from_utf8_lossy(&r.body))
+                }
+                Outcome::Failed { message, .. } => message,
+                _ => "other".into(),
+            };
+            Ok(Answer::Now(Value::str(&text)))
+        }
+        fn grants(&self) -> &str {
+            "auth.session https://idp.example\nauth.callback app.test:/cb"
+        }
+    }
+
+    let src = r#"component App
+  mutation login as shape string
+  tool signIn writes "Start sign-in." = signIn
+  action signIn
+    send login = begin()
+  view
+    text "ok"
+"#;
+    let plan = contract::compile(src).unwrap();
+    let make = || {
+        Runner::boot(
+            plan.clone(),
+            boxed(AuthData),
+            exact_kernel::Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap()
+    };
+
+    for origin in [CallOrigin::Device, CallOrigin::Wake, CallOrigin::Action] {
+        for agent_mode in [false, true] {
+            let mut r = make();
+            r.act_from(origin, "signIn", vec![]).unwrap();
+            let out = r
+                .take_requests()
+                .into_iter()
+                .find(|o| o.request.is_auth())
+                .unwrap();
+            assert_eq!(out.request.reach.origin, origin);
+            assert_eq!(
+                auth::arm(&mut r, &out, agent_mode, Browser::Native, None),
+                Arm::Settled
+            );
+            assert!(r.device_holds().is_empty());
+            let (ticket, outcome) = auth::take_any_settled(&mut r).unwrap();
+            assert_eq!(ticket, out.ticket);
+            let Outcome::Response(resp) = outcome else {
+                panic!("expected 403 response");
+            };
+            assert_eq!(resp.status, 403);
+        }
+    }
+
+    // End-to-end tool call: arm refuses 403 without opening or holding, and ends
+    // the tool call refused with reason person-required and certainty uncertain.
+    for agent_mode in [false, true] {
+        let mut r = make();
+        let id = r.call_tool("signIn", "{}", agent()).unwrap();
+        by(&mut r, 0.0);
+        let out = r
+            .take_requests()
+            .into_iter()
+            .find(|o| o.request.is_auth())
+            .unwrap();
+        assert_eq!(out.request.reach.origin, CallOrigin::Tool);
+        assert_eq!(
+            auth::arm(&mut r, &out, agent_mode, Browser::Native, None),
+            Arm::Settled
+        );
+        assert!(r.device_holds().is_empty());
+        let (ticket, outcome) = auth::take_any_settled(&mut r).unwrap();
+        assert_eq!(ticket, out.ticket);
+        let Outcome::Response(ref resp) = outcome else {
+            panic!("expected 403 response");
+        };
+        assert_eq!(resp.status, 403);
+        r.fulfill(ticket, outcome).unwrap();
+        let ended = calls(&r)
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == id)
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            (
+                ended["outcome"].as_str(),
+                ended["certainty"].as_str(),
+                ended["reason"].as_str(),
+            ),
+            (Some("refused"), Some("uncertain"), Some("person-required")),
+            "{ended}"
+        );
+    }
+
+    // Person/App origin still opens or holds normally.
+    let mut r = make();
+    r.act("signIn", vec![]).unwrap();
+    let out = r
+        .take_requests()
+        .into_iter()
+        .find(|o| o.request.is_auth())
+        .unwrap();
+    assert_eq!(out.request.reach.origin, CallOrigin::App);
+    assert_eq!(
+        auth::arm(&mut r, &out, true, Browser::Native, None),
+        Arm::Held
+    );
+    assert_eq!(r.device_holds().len(), 1);
 }

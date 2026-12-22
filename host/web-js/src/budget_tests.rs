@@ -64,8 +64,10 @@ fn a_metered_body_declares_one_counter_and_join_steps_at_its_call() {
     );
     assert!(labels.contains("x_join("), "{labels}");
     assert!(
-        js.contains("(()=>{let $s=0;"),
-        "a metered binding is called in place: {js}"
+        js.split("tg(").skip(1).any(|call| call
+            .split_once(',')
+            .is_some_and(|(_, args)| args.starts_with("2,\"text\",()=>{let $s=0;"))),
+        "a metered binding is evaluated by its guard: {js}"
     );
 }
 
@@ -89,24 +91,103 @@ fn each_reset_point_is_its_own_evaluation() {
         2,
         "{press}"
     );
-    let owned = js.split("const $r").nth(1).expect("the row's slots");
+    let owned = js.split("const $a0={}").nth(1).expect("the row's slots");
     let owned = owned.split("};const").next().unwrap();
     assert_eq!(owned.matches("let $s=0").count(), 2, "{owned}");
 }
 
-/// An action knows its string parameters' names, and whether it takes the
-/// row first, so an argument past MAX_STRING is refused naming it.
+/// The string budget names authored arguments, skipping the row and captured props.
 #[test]
 fn act_names_its_string_parameters() {
-    let (_, js) = js("component App\n  state t = \"\"\n  action put(v: string, n: number)\n    t = v\n  resource ids = ids() as shape string[]\n  view\n    column\n      button press=put(\"a\", 1) testId=\"go\"\n        text \"go\"\n      for i in ids key=i\n        Row()\ncomponent Row\n  state got = \"\"\n  action take(w: string)\n    got = w\n  view\n    input value=got input=take testId=\"in\"\n");
+    let (_, js) = js("component App\n  state t = \"\"\n  action put(v: string, n: number)\n    t = v\n  resource ids = ids() as shape string[]\n  view\n    column\n      button press=put(\"a\", range(1).length) testId=\"go\"\n        text \"go\"\n      for i in ids key=i\n        Row(label=i)\ncomponent Row\n  props\n    label: string\n  state got = \"\"\n  action take(w: string)\n    if label != \"\"\n      got = w\n  view\n    input value=got input=take testId=\"in\"\n");
+    assert!(js.contains("const act=namedActions(\"put take\");"), "{js}");
     assert!(
         decl(&js, "a_0").ends_with(",[\"s\",\"n\"],0,[\"v\",0]);"),
         "{js}"
     );
-    assert!(decl(&js, "a_1").ends_with(",[\"s\"],1,[\"w\"]);"), "{js}");
+    // A plan whose only metered expression is a prop binding omits action names.
+    let (_, binding_only) = self::js("component App\n  state n = \"a\"\n  action flip\n    n = \"b\"\n  view\n    column\n      button press=flip\n        text `${n}x`\n");
+    assert!(!binding_only.contains("namedActions("), "{binding_only}");
+    assert!(
+        decl(&js, "a_1").ends_with(",[\"s\",\"s\"],1,[0,\"w\"]);"),
+        "{js}"
+    );
     assert!(
         js.contains("sig(\"\",\"s\",\"t\")"),
         "a string slot is named: {js}"
+    );
+    assert!(
+        js.contains(r#""got""#),
+        "the row state names its declaration: {js}"
+    );
+    assert!(
+        !js.contains(r#""got#"#),
+        "the row state shipped its namespace: {js}"
+    );
+}
+
+/// One compiler decision enables commit-trap reporting and action names for
+/// metered timer arguments and regions prepared during settlement alike.
+#[test]
+fn commit_traps_cover_timer_arguments_and_prepared_regions() {
+    let emit = |src: &str| {
+        let plan = contract::compile(src).unwrap_or_else(|e| panic!("{src}\n{e}"));
+        crate::emit::emit(&plan, false, false).unwrap()
+    };
+
+    let timer_arg = emit(
+        "component App\n  view\n    Clock(value=range(100000).length)\ncomponent Clock\n  props\n    value: number\n  state seen = 0\n  action tick\n    seen = value\n  task beat mount\n    every(100, tick)\n  view\n    text `${seen}`\n",
+    );
+    assert!(
+        timer_arg.js.contains("const act=namedActions(\"tick\");"),
+        "{}",
+        timer_arg.js
+    );
+    assert!(
+        timer_arg.names.contains("export const commitTraps=true;"),
+        "{}",
+        timer_arg.names
+    );
+
+    let prepared_when = emit(
+        "component App\n  state open = false\n  action show\n    open = true\n  view\n    column\n      button \"Show\" press=show\n      if open && range(100000).length > 0\n        Child()\ncomponent Child\n  state n = 0\n  action ping\n    n = n + 1\n  task beat mount\n    every(100, ping)\n  view\n    text `${n}`\n",
+    );
+    assert!(
+        prepared_when.js.contains("const act=namedActions("),
+        "{}",
+        prepared_when.js
+    );
+    assert!(
+        prepared_when
+            .names
+            .contains("export const commitTraps=true;"),
+        "{}",
+        prepared_when.names
+    );
+
+    let binding_only = emit(
+        "component App\n  state n = \"a\"\n  action flip\n    n = \"b\"\n  view\n    column\n      button press=flip\n        text `${n}x`\n",
+    );
+    assert!(
+        !binding_only.js.contains("namedActions("),
+        "{}",
+        binding_only.js
+    );
+    assert!(
+        binding_only
+            .names
+            .contains("export const commitTraps=false;"),
+        "{}",
+        binding_only.names
+    );
+
+    let unmetered_list = emit(
+        "component App\n  resource items = items() as shape number[]\n  view\n    list id=\"l\" virtualized=true height=120 width=200 estimated-item-height=40\n      for i in items key=i\n        text \"row\" height=40\n",
+    );
+    assert!(
+        !unmetered_list.js.contains("from\"./budget.js\";"),
+        "{}",
+        unmetered_list.js
     );
 }
 
@@ -201,4 +282,112 @@ fn a_binding_that_can_trap_unsets_its_row() {
     assert!(js.contains("tg(e1,1,\"text\",()=>"), "{js}");
     assert!(js.contains("tg(e1,1,\"opacity\",()=>"), "{js}");
     assert!(!js.contains("tg(e2,"), "{js}");
+}
+
+#[test]
+fn labels_are_only_built_on_the_trap_path() {
+    let (_, js) = js("component App\n  state n = 1\n  derive visible = range(n)\n  action grow(v: number)\n    n = range(n).length\n  view\n    column\n      button press=grow(range(n).length)\n        text \"grow\"\n");
+    for (name, label) in [("d_0", "derive \"visible\""), ("a_0", "action \"grow\"")] {
+        let body = decl(&js, name);
+        let quoted = serde_json::to_string(label).unwrap();
+        assert!(
+            body.contains(&format!("catch($e){{$E($e,{quoted},0)")),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn at_read_rows_share_the_readers_list_and_call_budgets() {
+    let mut plan = contract::compile(
+        "component App\n  state xs = [1, 2]\n  state ys = [3, 4]\n  derive picked = xs.map(x => x + 1)\n  derive other = ys.map(x => x + 2)\n  view\n    column\n      text `${picked.length}`\n      text `${picked.length}/${other.length}`\n",
+    ).unwrap();
+    for row in &mut plan.derives {
+        row.unsettled = true;
+    }
+    let js = crate::emit::emit(&plan, false, false).unwrap().js;
+    assert!(js.contains("const d_0=$atRead("), "{js}");
+    assert_eq!(js.matches("++$budget.s>65536").count(), 1, "{js}");
+    assert!(js.contains("d_0(undefined,"), "{js}");
+    assert!(!js.contains("const d_0=memo"), "{js}");
+}
+
+#[test]
+fn emitted_row_graphs_stop_at_the_shared_work_and_depth_limits() {
+    let temp = std::env::temp_dir().join(format!("exact-row-bounds-{}", std::process::id()));
+    std::fs::create_dir_all(&temp).unwrap();
+    std::fs::copy(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("budget.js"),
+        temp.join("budget.js"),
+    )
+    .unwrap();
+    std::fs::copy(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("rt-link.js"),
+        temp.join("rt-link.js"),
+    )
+    .unwrap();
+    std::fs::write(temp.join("rt.js"), "export class Refusal extends Error{};export class EvaluationTrap extends Refusal{};export const DEVELOPMENT_STORE=null,text=String,segmentOf=()=>null,say=console.log,consoleAlert=null;export const h=()=>({}),mount=f=>f({}),P=(e,k,f)=>f(),x_toString=String;").unwrap();
+    for (length, twice) in [(30, true), (65, false)] {
+        let mut source = "component App\n  derive d0 = 1\n".to_string();
+        for i in 1..length {
+            source.push_str(&format!(
+                "  derive d{i} = 1 + d{}{}\n",
+                i - 1,
+                if twice {
+                    format!(" + d{}", i - 1)
+                } else {
+                    String::new()
+                }
+            ));
+        }
+        source.push_str(&format!("  view\n    text `${{d{}}}`\n", length - 1));
+        let mut plan = contract::compile(&source).unwrap();
+        for row in &mut plan.derives {
+            row.unsettled = true;
+        }
+        let pcs = plan
+            .derives
+            .iter()
+            .flat_map(|r| exact_runner::vm::instructions(plan.code(r.body)).map(Result::unwrap))
+            .filter(|i| i.op == exact_plan::Opcode::LoadDerive)
+            .map(|i| i.pc)
+            .collect::<Vec<_>>();
+        assert!(pcs.iter().all(|pc| *pc > 0));
+        std::fs::write(
+            temp.join("app.js"),
+            crate::emit::emit(&plan, false, false).unwrap().js,
+        )
+        .unwrap();
+        let out =
+            std::process::Command::new(std::env::var_os("BUN").unwrap_or_else(|| "bun".into()))
+                .args(["-e", "import app from './app.js';app();"])
+                .current_dir(&temp)
+                .output()
+                .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let output = String::from_utf8(out.stdout).unwrap();
+        let (kind, bound) = if twice {
+            (
+                "CallLimit",
+                ": past the 65,536 derive calls one evaluation may take",
+            )
+        } else {
+            ("CallDepth", ": past 64 derive call levels")
+        };
+        assert!(
+            pcs.iter().any(|pc| output.trim()
+                == format!("site 0: text trapped Trap({kind} {{ pc: {pc} }}){bound}; unset")),
+            "{length}: {output}"
+        );
+        assert!(
+            pcs.iter()
+                .any(|pc| output.contains(&format!("pc: {pc} }}"))),
+            "{output}"
+        );
+    }
+    std::fs::remove_dir_all(temp).unwrap();
 }

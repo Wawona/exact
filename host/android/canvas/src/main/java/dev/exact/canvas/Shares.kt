@@ -25,6 +25,16 @@ internal object Shares {
     fun isShare(intent: Intent?): Boolean = intent?.action == Intent.ACTION_SEND || intent?.action == Intent.ACTION_SEND_MULTIPLE
 
     /**
+     * Whether the activity's [intent] arrives now, so that its share or URL is a location to go to. The system starts
+     * a task's base intent again when the person picks the task in Recents after Back finished its activity, marking
+     * it [Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY], and after it killed the process in the background, with the
+     * activity's saved state ([restored]). Either is a plain launch: a share is delivered once, when it arrives (LLP
+     * 1133.024 D2).
+     */
+    fun arrived(intent: Intent, restored: Boolean): Boolean =
+        !restored && (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0
+
+    /**
      * The share [intent] carries as exact2 reads it, `{"target", "share"}`, or null when it is no share or the app
      * declares no target. Each file is a descriptor opened here through the intent's grant and detached for exact2,
      * which copies from it and closes it (`/proc/self/fd/<n>`): opening is a call to the sender's provider, copying
@@ -38,7 +48,7 @@ internal object Shares {
         } catch (e: PackageManager.NameNotFoundException) { null } ?: return null
         val share = JSONObject()
         (intent.getStringExtra(Intent.EXTRA_SUBJECT) ?: intent.getStringExtra(Intent.EXTRA_TITLE))?.let { share.put("title", it) }
-        intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.let { share.put("text", it) }
+        text(intent)?.let { share.put("text", it) }
         val files = JSONArray()
         var dropped = 0
         for (uri in streams(intent)) {
@@ -58,6 +68,16 @@ internal object Shares {
             if (!first.isNullOrEmpty()) share.put("dropped", JSONObject().put(first, dropped))
         }
         return JSONObject().put("target", JSONObject(target)).put("share", share).toString()
+    }
+
+    /**
+     * The text a share carries: `EXTRA_TEXT`. A sender may give several files' text (`ACTION_SEND_MULTIPLE`) as a list
+     * with an entry for each stream, as its documentation allows; its entries that say something are joined, one to a
+     * line. One text for several files, as AndroidX's `ShareCompat.IntentBuilder` and the reader send it, is read too.
+     */
+    internal fun text(intent: Intent): String? {
+        val entries = if (intent.action == Intent.ACTION_SEND_MULTIPLE) intent.getCharSequenceArrayListExtra(Intent.EXTRA_TEXT) else null
+        return entries?.filter { !it.isNullOrEmpty() }?.joinToString("\n")?.ifEmpty { null } ?: intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
     }
 
     /** The content URIs a share carries: `EXTRA_STREAM`, one or a list. */

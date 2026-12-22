@@ -2,23 +2,41 @@
 //! `tests/surface_record.rs` stays its own binary: it installs a counting
 //! global allocator.
 
+mod activation_answered;
+mod activation_handoff;
+mod activation_lineage;
+mod activation_overrun;
+mod activation_upload;
 mod active_route;
 mod app_module;
+mod arguments;
 mod canvas2d;
+mod change_tasks;
 mod children;
+mod declared_source;
 mod each;
+mod end_anchor;
 mod failed_readers;
+mod feature;
 mod flow_agent;
 mod font_axes;
 mod font_keyframes;
 mod foresee;
 mod format;
+mod format_locales;
 mod frame_origin;
 mod frames_agent;
+mod gate_settlement;
+mod geometry_budget;
+mod geometry_delivery;
+mod geometry_facts;
+mod geometry_refusals;
 mod height_binding;
+mod idle_timers;
 mod incremental;
 mod keep_mounted;
 mod keep_sent;
+mod launch_ask;
 mod launch_stand_in;
 mod list_layout;
 mod listen;
@@ -28,14 +46,31 @@ mod long_list;
 mod native_field_resize;
 mod native_timers;
 mod now_screen;
+mod owned;
+mod owned_sends;
+mod owned_tasks;
+mod owner_stack;
+mod page_geometry_facts;
+mod queue_drain;
+mod queued_then_origin;
 mod reach_margin;
 mod reorder_codec;
 mod replay;
 mod router;
+mod rust_sockets;
+mod secret_state;
 mod sockets;
+mod stream_mapper;
+mod svg_lengths;
 mod tabs;
 mod transform_binding;
+mod uploads;
 mod uses;
 mod viewport;
 
 mod wait_timers;
+
+/// Erase the source type so fixtures share one runner instantiation (`docs/testing.md`).
+fn boxed(source: impl exact_runner::DataSource + 'static) -> Box<dyn exact_runner::DataSource> {
+    Box::new(source)
+}

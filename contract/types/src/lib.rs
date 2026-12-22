@@ -27,15 +27,20 @@ mod component;
 mod decorations;
 mod each;
 mod enums;
+pub use enums::EnumTy;
 mod failure;
 mod frame;
 mod frame_commands;
 mod frames;
+pub use frames::view_frames;
 mod geometry;
+mod held;
 mod injects;
 mod lists;
 mod literals;
+pub use literals::is_literal as is_literal_argument;
 mod media;
+pub mod mutations;
 mod payload;
 mod persist;
 /// Router declaration checking and compile-time path expansion (LLP 1038 D2/D3).
@@ -48,23 +53,25 @@ mod shadows;
 mod tasks;
 pub use bounds::MAX_TYPE_DEPTH;
 pub use payload::{handler_arity_message, handler_parameters, handler_signature};
-pub use selection::event_record;
+pub use selection::{event_record, EventRecordFields};
 /// The strings call and the tables it is checked against (LLP 1060).
 pub mod strings;
 mod uses;
+mod value_match;
 
 use checks::check_shape_cycles;
 use contract_syntax::{BinOp, Component, Expr, File, Span, TemplatePart, TypeExpr, UnOp};
 use exact_plan::Stdlib;
 use frame::Frame;
 use injects::check_injects;
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// A closed type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ty {
-    /// A finite vocabulary of strings.
-    Enum(Vec<String>),
+    /// A finite vocabulary of strings, optionally named by top-level `enum`.
+    Enum(EnumTy),
     /// `number`
     Number,
     /// `string`
@@ -91,15 +98,7 @@ impl std::fmt::Display for Ty {
         match self {
             Ty::Number => write!(f, "number"),
             Ty::String => write!(f, "string"),
-            Ty::Enum(values) => write!(
-                f,
-                "enum<{}>",
-                values
-                    .iter()
-                    .map(|s| format!("{s:?}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
+            Ty::Enum(e) => enums::fmt_ty(e, f),
             Ty::Bool => write!(f, "bool"),
             Ty::Unit => write!(f, "unit"),
             Ty::Option(t) => write!(f, "option<{t}>"),
@@ -140,15 +139,7 @@ impl Ty {
     pub fn unify(&self, other: &Ty) -> Option<Ty> {
         match (self, other) {
             (Ty::String, Ty::Enum(_)) | (Ty::Enum(_), Ty::String) => Some(Ty::String),
-            (Ty::Enum(a), Ty::Enum(b)) => {
-                let mut values = a.clone();
-                for value in b {
-                    if !values.contains(value) {
-                        values.push(value.clone());
-                    }
-                }
-                Some(Ty::Enum(values))
-            }
+            (Ty::Enum(a), Ty::Enum(b)) => Some(Ty::Enum(enums::unify(a, b))),
             (Ty::Unknown, t) | (t, Ty::Unknown) => Some(t.clone()),
             (Ty::Option(a), Ty::Option(b)) => a.unify(b).map(|t| Ty::Option(Box::new(t))),
             (Ty::List(a), Ty::List(b)) => a.unify(b).map(|t| Ty::List(Box::new(t))),
@@ -169,6 +160,7 @@ impl Ty {
     pub fn matches_roster(&self, spec: &str) -> bool {
         match spec {
             "number" => *self == Ty::Number,
+            "number | string" => matches!(self, Ty::Number | Ty::String | Ty::Enum(_)),
             "string" => matches!(self, Ty::String | Ty::Enum(_)),
             "bool" => *self == Ty::Bool,
             "any" => matches!(
@@ -192,6 +184,7 @@ impl Ty {
             "list<string>" => Ty::List(Box::new(Ty::String)),
             "list<number>" => Ty::List(Box::new(Ty::Number)),
             "option<string>" => Ty::Option(Box::new(Ty::String)),
+            "option<ScrollMetrics>" => Ty::Option(Box::new(Ty::Record("ScrollMetrics".into()))),
             "option<number>" => Ty::Option(Box::new(Ty::Number)),
             _ => Ty::Unknown,
         }
@@ -219,15 +212,19 @@ impl std::fmt::Display for TypeError {
 /// one pass, few enough to read.
 pub const MAX_REFUSALS: usize = 20;
 
-/// Refusals from one check, in the order they were found. A refusal that
-/// mentions `?` after another is a consequence of it, and a repeat is not
-/// news: neither is kept.
+/// Independent refusals from one check, in the order they were found.
 #[derive(Debug, Default)]
 pub(crate) struct Sink {
     pub(crate) errors: Vec<TypeError>,
 }
 
 impl Sink {
+    pub(crate) fn is_provisional(error: &TypeError) -> bool {
+        // Initializer compatibility already treats unknown types as wildcards.
+        error.id != "type-state-initializer"
+            && !literals::is_refusal(error.id)
+            && error.message.contains("`?`")
+    }
     pub(crate) fn push(&mut self, e: TypeError) {
         // The use checks' refusal of a missing prop or an unknown component
         // repeats expansion's at the same use.
@@ -239,7 +236,7 @@ impl Sink {
             }
         }
         if self.errors.len() >= MAX_REFUSALS
-            || (!self.errors.is_empty() && e.message.contains("`?`"))
+            || (!self.errors.is_empty() && Self::is_provisional(&e))
             || self
                 .errors
                 .iter()
@@ -280,11 +277,19 @@ pub struct Shapes {
     pub routes: Option<exact_route::Table>,
     /// Shape name → fields in order.
     pub map: BTreeMap<String, Vec<(String, Ty)>>,
+    /// Declared named `enum`s → allowed string members in order (#2290).
+    pub enums: BTreeMap<String, Vec<String>>,
     /// The shapes the app declares, which `Shape(field=…)` builds
     /// (LLP 1035.005.000 D3); the compiler's own are left out.
     pub declared: std::collections::BTreeSet<String>,
     /// `fn` name → (parameter types, result type) (LLP 1017 P5).
     pub fns: BTreeMap<String, (Vec<Ty>, Ty)>,
+    /// `fn` name → its parameters' names and its body, which a drag's
+    /// `html=` reads for markup (LLP 1094.000 D19).
+    pub(crate) fn_bodies: BTreeMap<String, (Vec<String>, contract_syntax::Expr)>,
+    /// Each component's `derive` expressions, in order, which a drag's
+    /// `html=` reads for markup where their names stand (LLP 1094.000 D19).
+    pub(crate) derive_bodies: BTreeMap<String, Vec<contract_syntax::Expr>>,
     /// Which attribute names set style rows (lowering's table): their
     /// branches may mix a number and a string, one CSS value space.
     pub style_attr: Option<fn(&str) -> bool>,
@@ -302,12 +307,23 @@ pub struct Shapes {
     /// Call statements refused as ambiguous (LLP 1089 D1): never checked as
     /// host commands too, so their refusal is the only one.
     pub ambiguous: std::collections::BTreeSet<Span>,
+    /// The calls a child writes of a name it holds no action of
+    /// (`contract_syntax::inline::free_calls`): never the root's action.
+    pub free_calls: std::collections::BTreeSet<Span>,
+    /// Formatter calls in child components whose value argument was written as
+    /// a non-literal expression before component substitution.
+    pub(crate) computed_format_calls: BTreeSet<Span>,
     /// The sounds the app declares, by path (LLP 1096 D1): a literal
     /// `playSound` source names one.
     pub sounds: std::collections::BTreeSet<String>,
     /// The native modules' sends that answer nothing, by program-unique
     /// name: a statement naming one sends it (LLP 1133.004 D5).
     pub effects: std::collections::BTreeSet<String>,
+    /// The native modules' sources that answer each reader's own shape,
+    /// which the build checks against a widget (LLP 1126.005 D4).
+    pub widget_sources: std::collections::BTreeSet<String>,
+    /// A candidate in an expanded component must be judged before substitution.
+    pub(crate) expanded_comparison: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Where `x.length` reads a record's field (`lists::LengthReads`).
     pub(crate) lengths: Arc<std::sync::Mutex<lists::LengthReads>>,
 }
@@ -319,42 +335,6 @@ impl Shapes {
         let ty = self.resolve_unbounded(t)?;
         self.bounded(&ty, t.span())?;
         Ok(ty)
-    }
-
-    fn resolve_unbounded(&self, t: &TypeExpr) -> Result<Ty, TypeError> {
-        Ok(match t {
-            TypeExpr::Enum(values, _) => Ty::Enum(values.clone()),
-            TypeExpr::Named(n, span) => match n.as_str() {
-                "number" => Ty::Number,
-                "string" => Ty::String,
-                "bool" => Ty::Bool,
-                "unit" => Ty::Unit,
-                other => {
-                    if self.map.contains_key(other) {
-                        Ty::Record(other.to_string())
-                    } else if other == "action" {
-                        // Bare `action` is an action prop of inferred arity
-                        // (LLP 1006 §2). Near-prefix names are ordinary
-                        // unknown types, never action typos accepted silently.
-                        Ty::Action(Vec::new())
-                    } else {
-                        return Err(self.unknown_type(other, *span));
-                    }
-                }
-            },
-            TypeExpr::Option(inner, _) => Ty::Option(Box::new(self.resolve_unbounded(inner)?)),
-            TypeExpr::List(inner, _) => Ty::List(Box::new(self.resolve_unbounded(inner)?)),
-        })
-    }
-
-    /// A field's position and borrowed type in a shape.
-    pub fn field(&self, shape: &str, name: &str) -> Option<(usize, &Ty)> {
-        self.map
-            .get(shape)?
-            .iter()
-            .enumerate()
-            .find(|(_, (n, _))| n == name)
-            .map(|(i, (_, ty))| (i, ty))
     }
 }
 
@@ -396,6 +376,7 @@ pub struct Scope {
     // The component whose declarations are the bottom frame; empty for a
     // scope of values alone.
     component: Arc<str>,
+    action_captures: Option<Arc<[usize]>>,
 }
 
 impl Scope {
@@ -521,7 +502,9 @@ pub(crate) fn record_source(
     source: &str,
     params: Vec<Ty>,
     result: Ty,
+    own_answer: bool,
     span: Span,
+    shapes: &Shapes,
 ) -> Result<(), TypeError> {
     // The runner fills each reader's own shape for the sources it answers, so
     // their uses are not one signature; the plan's source table still names
@@ -552,22 +535,25 @@ pub(crate) fn record_source(
         match a.unify(b) {
             Some(u) => unified.push(u),
             None => {
+                let note = records::nominal_note(b, a, shapes);
                 return err(
                     "type-source-signature",
-                    format!("`{source}` takes `{b}` as argument {i} here and `{a}` elsewhere: one source, one signature"),
+                    format!("`{source}` takes `{b}` as argument {i} here and `{a}` elsewhere: one source, one signature{note}"),
                     span,
-                )
+                );
             }
         }
     }
     let result = match have_result.unify(&result) {
         Some(u) => u,
+        None if own_answer => have_result.clone(),
         None => {
+            let note = records::nominal_note(&result, have_result, shapes);
             return err(
                 "type-source-signature",
-                format!("`{source}` answers `{result}` here and `{have_result}` elsewhere: one source, one signature"),
+                format!("`{source}` answers `{result}` here and `{have_result}` elsewhere: one source, one signature{note}"),
                 span,
-            )
+            );
         }
     };
     ct.sources.insert(source.to_string(), (unified, result));
@@ -636,6 +622,11 @@ impl Types {
         }
         let mut scope = Scope {
             component: Arc::from(c.name.as_str()),
+            action_captures: c
+                .actions
+                .iter()
+                .any(|a| calls::capture_count(a) > 0)
+                .then(|| c.actions.iter().map(calls::capture_count).collect()),
             ..Scope::default()
         };
         scope.push(names);
@@ -677,7 +668,9 @@ pub(crate) fn source_argument(
 }
 
 /// `t`, a use's argument, as the declared type of the prop it fills
-/// ([`Expr::Typed`]): `none`'s `option<?>` becomes the declared option.
+/// ([`Expr::Typed`]): `none`'s `option<?>` becomes the declared option. A
+/// state's declared type, which is an `Expr::Typed` too, is refused in its
+/// own words by `component::state_type` before this runs.
 pub fn ascribe(
     t: &Ty,
     expr: &Expr,
@@ -687,18 +680,34 @@ pub fn ascribe(
     scope: &Scope,
 ) -> Result<Ty, TypeError> {
     let declared = shapes.resolve(declared)?;
-    match checks::accepts_expr(&declared, expr, t, scope, shapes) {
-        true => Ok(if declared.contains_enum() {
-            declared
+    match fits(&declared, t, expr, scope, shapes) {
+        Some(t) => Ok(t),
+        None => {
+            let note = records::nominal_note(t, &declared, shapes);
+            err(
+                "type-prop",
+                format!("this argument is `{t}`, where the prop is declared `{declared}`{note}"),
+                span,
+            )
+        }
+    }
+}
+
+/// `t`, `expr`'s inferred type, as `declared` when it fits.
+pub(crate) fn fits(
+    declared: &Ty,
+    t: &Ty,
+    expr: &Expr,
+    scope: &Scope,
+    shapes: &Shapes,
+) -> Option<Ty> {
+    checks::accepts_expr(declared, expr, t, scope, shapes).then(|| {
+        if declared.contains_enum() {
+            declared.clone()
         } else {
             declared.unify(t).expect("accepted types unify")
-        }),
-        false => err(
-            "type-prop",
-            format!("this argument is `{t}`, where the prop is declared `{declared}`"),
-            span,
-        ),
-    }
+        }
+    })
 }
 
 /// Infer an expression's type in `scope`, refusing one no value of could
@@ -736,30 +745,17 @@ fn infer_unbounded(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, TypeE
         // `match` or `?:`, a declared `list<T>`, or a write into the state
         // it initializes fills the `?` through `unify`.
         Expr::List(items, _) => {
-            let mut item = Ty::Unknown;
-            for (i, x) in items.iter().enumerate() {
-                let t = infer(x, scope, shapes)?;
-                item = match item.unify(&t) {
-                    Some(u) => u,
-                    None => {
-                        return err(
-                            "type-list-item",
-                            format!(
-                                "a list's items have one type: item {} is `{t}`, the items before it `{item}`",
-                                i + 1
-                            ),
-                            x.span(),
-                        )
-                    }
-                };
-            }
-            Ty::List(Box::new(item))
+            lists::literal(items, shapes, |_, value| infer(value, scope, shapes))?
         }
-        Expr::Some(inner, _) => Ty::Option(Box::new(infer(inner, scope, shapes)?)),
+        Expr::Some(inner, _) => {
+            let t = infer(inner, scope, shapes)?;
+            held::value(&t, inner, "`some(…)`")?;
+            Ty::Option(Box::new(t))
+        }
         Expr::NamedArg(_, _, span) => {
             return err(
                 "type-named-argument",
-                "named arguments go to a component use, a shape's call (`Row(title=…)`), `empty(…)`, `t(…)`, a canvas `surface=` binding and `share`, `scrollIntoView`; another call's arguments are positional",
+                "named arguments go to a component use, a shape's call (`Row(title=…)`), `empty(…)`, `t(…)`, a canvas `surface=` binding and `share`, `scrollIntoView`, `saveFile` and the file pickers' `startIn=` and `apple.message=`; another call's arguments are positional",
                 *span,
             )
         }
@@ -791,6 +787,9 @@ fn infer_unbounded(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, TypeE
                 other => {
                     // `xs.length`, `xs.map`: the web's properties and methods.
                     let fix = match field.as_str() {
+                        "error" | "data" if matches!(other, Ty::Option(_)) => {
+                            ": an `option` has no `error` or `data` field; for a mutation use `failure(m)` / `failed(m)`, and unwrap an `option` with `match x { case some(v) => ... case none => ... }`".to_owned()
+                        }
                         "length" | "map" | "filter" | "join" | "includes" | "startsWith"
                         | "endsWith" | "concat" | "slice" | "indexOf" | "split" | "count"
                         | "size" => {
@@ -811,31 +810,11 @@ fn infer_unbounded(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, TypeE
                 routes::expand_path(args, *span, scope, shapes)?;
                 return Ok(Ty::String);
             }
-            if !shapes.fns.contains_key(name) && strings::is_text_call(name, scope) {
+            if !shapes.fns.contains_key(name) && strings::is_text_call(name, *span, scope, shapes) {
                 return strings::check_call(args, *span, scope, shapes);
             }
             if let Some(t) = failure::check(name, args, *span, scope) {
                 return t;
-            }
-            if name == "pending" {
-                // `pending(x)`: whether resource or mutation `x` has a
-                // request in flight (LLP 1016 D3). Not a roster call: its
-                // argument is a name, not a value.
-                let [Expr::Ident(target, tspan)] = args.as_slice() else {
-                    return err(
-                        "type-pending-argument",
-                        "`pending(x)` names one resource or mutation",
-                        *span,
-                    );
-                };
-                return match scope.lookup(target) {
-                    Some((Ref::Resource(_) | Ref::Mutation(_), _)) => Ok(Ty::Bool),
-                    _ => err(
-                        "type-pending-argument",
-                        format!("`{target}` is not a resource or a mutation"),
-                        *tspan,
-                    ),
-                };
             }
             if records::is_record_call(name, shapes) {
                 return records::infer_record(name, args, *span, scope, shapes);
@@ -856,9 +835,10 @@ fn infer_unbounded(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, TypeE
                         return err(
                             "type-argument",
                             format!(
-                                "{} expects `{want}`, given `{t}`{}",
+                                "{} expects `{want}`, given `{t}`{}{}",
                                 contract_syntax::idioms::argument(name, i),
-                                shadows::note(name, None, shapes)
+                                shadows::note(name, None, shapes),
+                                records::nominal_note(want, &t, shapes)
                             ),
                             arg.span(),
                         );
@@ -868,11 +848,11 @@ fn infer_unbounded(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, TypeE
             }
             // @ref LLP 1038 D3 — adding roster names must not capture existing
             // scoped action/prop references, e.g. a reader's `open(path)` handler.
-            if let Some((Ref::Action(_) | Ref::Prop(_), Ty::Action(params))) = scope
-                .lookup(name)
-                .filter(|_| !routes::value_call(name, args, scope, shapes))
+            if let Some((target @ (Ref::Action(_) | Ref::Prop(_)), Ty::Action(params))) =
+                calls::callee(name, *span, scope, shapes)
+                    .filter(|_| !routes::value_call(name, args, scope, shapes))
             {
-                component::action_call(name, params, args, *span, scope, shapes)?
+                component::action_call(name, target, params, args, *span, scope, shapes)?
             } else if let Some(f) = Stdlib::from_name(name).filter(|f| lists::is_list_op(*f)) {
                 return lists::infer_call(f, args, *span, scope, shapes);
             } else if let Some(f) = Stdlib::from_name(name) {
@@ -882,7 +862,7 @@ fn infer_unbounded(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, TypeE
                 // Trailing optional parameters (`slice`'s `end`) may be
                 // omitted from a call the roster resolved; lowering fills
                 // their defaults (LLP 1088 D2).
-                if !(f.min_arity()..=f.arity()).contains(&args.len()) {
+                if !(f.min_arity()..=f.params().len()).contains(&args.len()) {
                     return err(
                         "type-arity",
                         checks::call_arity(
@@ -898,16 +878,11 @@ fn infer_unbounded(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, TypeE
                 }
                 let mut given = Vec::with_capacity(args.len());
                 for (i, (arg, spec)) in args.iter().zip(f.params()).enumerate() {
-                    if spec.starts_with('"') {
-                        literals::literal_argument(name, i, spec, arg)?;
-                        given.push(Ty::String);
+                    let Some(spec) =
+                        literals::check_argument(f, i, spec, args, *span, shapes, &mut given)?
+                    else {
                         continue;
-                    }
-                    if let Some(range) = spec.split_once("..=") {
-                        literals::digits_argument(name, i, range, arg)?;
-                        given.push(Ty::Number);
-                        continue;
-                    }
+                    };
                     let t = infer(arg, scope, shapes)?;
                     given.push(t.clone());
                     if !checks::roster_accepts(f, spec, &t) {
@@ -929,9 +904,7 @@ fn infer_unbounded(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, TypeE
                     }
                 }
                 routes::location(f, args, scope, shapes)?;
-                if f == Stdlib::FormatNumber {
-                    literals::currency_code(args, *span)?;
-                }
+                literals::check_required(f, args, *span)?;
                 match (f, given.first()) {
                     // `first(list<T>)` is `option<T>` (LLP 1054.000 C4).
                     (Stdlib::First, Some(Ty::List(item))) => Ty::Option(item.clone()),
@@ -964,8 +937,11 @@ fn infer_unbounded(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, TypeE
             }
         }
         Expr::Binary(op, a, b, span) => {
-            let ta = infer(a, scope, shapes)?;
-            let tb = infer(b, scope, shapes)?;
+            let (ta, tb) = if matches!(op, BinOp::Eq | BinOp::Ne) {
+                (enums::operand(a, b, scope, shapes)?, enums::operand(b, a, scope, shapes)?)
+            } else {
+                (infer(a, scope, shapes)?, infer(b, scope, shapes)?)
+            };
             // An operand still `?` (a derive not yet settled in the fixpoint)
             // defers the whole expression; the fixpoint retries it.
             if ta == Ty::Unknown || tb == Ty::Unknown {
@@ -1024,10 +1000,12 @@ fn infer_unbounded(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, TypeE
                     Ty::Bool
                 }
                 BinOp::Eq | BinOp::Ne => {
+                    held::compared(&ta, &tb, *span)?;
                     if ta.unify(&tb).is_none() {
+                        let note = records::nominal_note(&ta, &tb, shapes);
                         return err(
                             "type-operand",
-                            format!("cannot compare `{ta}` with `{tb}`"),
+                            format!("cannot compare `{ta}` with `{tb}`{note}"),
                             *span,
                         );
                     }
@@ -1047,12 +1025,16 @@ fn infer_unbounded(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, TypeE
         }
         Expr::Ternary(..) | Expr::Match { .. } => {
             let (ta, tb) = arms(e, scope, shapes, infer)?;
-            ta.unify(&tb).ok_or_else(|| disagree(e, &ta, &tb))?
+            ta.unify(&tb).ok_or_else(|| disagree(e, &ta, &tb, shapes))?
         }
         Expr::Let {
-            name, value, body, ..
+            name,
+            value,
+            body,
+            span,
         } => {
             let t = infer(value, scope, shapes)?;
+            value_match::expr_cases(name, &t, body, *span)?;
             let mut inner = scope.clone();
             inner.push(vec![(name.clone(), Ref::Local(0), t)]);
             infer(body, &inner, shapes)?
@@ -1121,23 +1103,33 @@ pub(crate) fn arms(
 }
 
 /// Two arm types where one was needed.
-pub(crate) fn disagree(e: &Expr, ta: &Ty, tb: &Ty) -> TypeError {
+pub(crate) fn disagree(e: &Expr, ta: &Ty, tb: &Ty, shapes: &Shapes) -> TypeError {
     let what = match e {
         Expr::Match { .. } => "`match` arms disagree",
         _ => "branches disagree",
     };
+    let note = records::nominal_note(ta, tb, shapes);
     TypeError {
         id: "type-branches",
-        message: format!("{what}: `{ta}` and `{tb}`"),
+        message: format!("{what}: `{ta}` and `{tb}`{note}"),
         span: e.span(),
     }
 }
 
 /// Check shared shapes and functions, including a module without a root component.
 /// Navigation uses the same declaration rules as executable compilation.
-pub fn check_declarations(file: &File) -> Result<Shapes, TypeError> {
-    let mut shapes = Shapes::default();
+/// `strings` are the app's tables, which a `t(...)` in a `fn` body is checked against.
+pub fn check_declarations(
+    file: &File,
+    strings: Option<Arc<strings::Strings>>,
+) -> Result<Shapes, TypeError> {
+    let mut shapes = Shapes {
+        strings,
+        ..Shapes::default()
+    };
     for c in &file.components {
+        let derives = c.derives.iter().map(|d| d.expr.clone()).collect();
+        shapes.derive_bodies.insert(c.name.clone(), derives);
         for a in &c.actions {
             shapes
                 .actions
@@ -1149,6 +1141,10 @@ pub fn check_declarations(file: &File) -> Result<Shapes, TypeError> {
     shapes.sounds = file.sounds.iter().map(|s| s.source.clone()).collect();
     shapes.effects = (file.modules.iter())
         .filter(|m| m.kind == contract_syntax::ModuleKind::Send && m.answers.is_none())
+        .map(|m| m.name.clone())
+        .collect();
+    shapes.widget_sources = (file.modules.iter())
+        .filter(|m| m.answers_widget().is_some())
         .map(|m| m.name.clone())
         .collect();
     routes::declare(file, &mut shapes)?;
@@ -1173,11 +1169,13 @@ pub fn check_declarations(file: &File) -> Result<Shapes, TypeError> {
         shapes.map.insert(s.name.clone(), Vec::new());
         shapes.declared.insert(s.name.clone());
     }
+    enums::declare(&file.enums, &mut shapes)?;
     check_shape_cycles(file, &shapes)?;
     for s in &file.shapes {
         let mut fields = Vec::new();
         for f in &s.fields {
-            fields.push((f.name.clone(), shapes.resolve(&f.ty)?));
+            let holder = format!("field `{}` of shape `{}`", f.name, s.name);
+            fields.push((f.name.clone(), shapes.resolve_value(&f.ty, &holder)?));
         }
         shapes.map.insert(s.name.clone(), fields);
     }
@@ -1185,18 +1183,14 @@ pub fn check_declarations(file: &File) -> Result<Shapes, TypeError> {
     for s in &file.shapes {
         shapes.bounded(&Ty::Record(s.name.clone()), s.span)?;
     }
-    // `fn`s (LLP 1017 P5): signatures first, then each body in a scope of
-    // its parameters only — pure by construction — against the declared
-    // result; a cycle through calls is refused, since a body is expanded
-    // where it is called.
-    //
-    // A `fn` named like a roster entry shadows it, in every expression of
-    // the program, as a JavaScript function declared over a global does:
-    // a later roster that gains the name never breaks an app that had it
-    // first (x2apps files' `fn indexOf`, batch 6).
+    // Check `fn` signatures before bodies, which see only their parameters (LLP 1017 P5).
+    // Calls expand bodies in place, so cycles are refused.
+    // A `fn` shadows its roster namesake so adding a roster entry preserves existing calls.
     for f in &file.fns {
         // @ref LLP 1035.005.000 D3 — `Name(…)` builds a declared shape.
-        if shapes.declared.contains(&f.name) || records::COMPILER_RECORDS.contains(&f.name.as_str())
+        if shapes.declared.contains(&f.name)
+            || shapes.enums.contains_key(&f.name)
+            || records::COMPILER_RECORDS.contains(&f.name.as_str())
         {
             return err(
                 "type-fn-shape-name",
@@ -1223,10 +1217,16 @@ pub fn check_declarations(file: &File) -> Result<Shapes, TypeError> {
                     p.span,
                 );
             };
-            params.push(shapes.resolve(t)?);
+            params.push(
+                shapes.resolve_value(t, &format!("parameter `{}` of `fn {}`", p.name, f.name))?,
+            );
         }
-        let ret = shapes.resolve(&f.ret)?;
+        let ret = shapes.resolve_value(&f.ret, &format!("the result of `fn {}`", f.name))?;
         shapes.fns.insert(f.name.clone(), (params, ret));
+        let names = f.params.iter().map(|p| p.name.clone()).collect();
+        shapes
+            .fn_bodies
+            .insert(f.name.clone(), (names, f.body.clone()));
     }
     for f in &file.fns {
         let (params, ret) = &shapes.fns[&f.name];
@@ -1240,9 +1240,13 @@ pub fn check_declarations(file: &File) -> Result<Shapes, TypeError> {
         );
         let t = infer(&f.body, &scope, &shapes)?;
         if !checks::accepts_expr(ret, &f.body, &t, &scope, &shapes) {
+            let note = records::nominal_note(ret, &t, &shapes);
             return err(
                 "type-fn-return",
-                format!("`fn {}` declares `{ret}` but its body is `{t}`", f.name),
+                format!(
+                    "`fn {}` declares `{ret}` but its body is `{t}`{note}",
+                    f.name
+                ),
                 f.body.span(),
             );
         }
@@ -1283,13 +1287,17 @@ fn check_with_sites(
             span: Span::point(1, 1),
         }]);
     }
-    let mut shapes = check_declarations(file).map_err(|e| vec![e])?;
+    let mut shapes = check_declarations(file, strings).map_err(|e| vec![e])?;
     shapes.style_attr = Some(style_attr);
-    shapes.strings = strings;
     // A call naming both a host command and an action in its component's
     // scope, refused before anything expands (LLP 1089 D1).
     let ambiguous = contract_syntax::inline::calls::ambiguous(file);
     shapes.ambiguous = ambiguous.iter().map(|a| a.span).collect();
+    shapes.free_calls = contract_syntax::inline::free_calls(file, |name, args, span| {
+        if literals::has_computed_format_value(name, args) {
+            shapes.computed_format_calls.insert(span);
+        }
+    });
     let mut types = Types {
         shapes,
         components: Vec::new(),
@@ -1330,22 +1338,50 @@ fn check_with_sites(
         });
     }
     check_children(&called, &mut types, &mut sink);
-    let children = sink.errors.len();
+    let mut child_uses = Sink::default();
+    let mut refused_bindings = uses::check_child_uses(file, &types, &mut child_uses);
     // The root is checked against its inlined view, so a handler's real call
     // site (behind a child's prop) types the action's parameters.
     // The expanded root (LLP 1017 P4c): the inlined view plus every stateful
     // child's own declarations, lifted in — what lowering will lower.
     // A use that cannot be expanded is refused and left out; the rest of the
     // root is still checked, what it lacked reading as `?`.
-    let (mut expanded, refused) = contract_syntax::expand_checked(&called, capture_sites);
-    for e in refused {
-        sink.push(TypeError {
-            id: e.id,
-            message: e.message,
-            span: e.span,
-        });
+    if called.components.len() > 1 {
+        types.shapes.expanded_comparison = Some(Arc::default());
     }
-    check_root(file, &mut types, &expanded, &mut sink);
+    let mut before_expansion = sink.errors.len();
+    let (mut expanded, independent) = loop {
+        let (expanded, refused) =
+            contract_syntax::expand_checked(&called, capture_sites, &refused_bindings);
+        for e in refused {
+            sink.push(TypeError {
+                id: e.id,
+                message: e.message,
+                span: e.span,
+            });
+        }
+        for error in &child_uses.errors {
+            sink.push(error.clone());
+        }
+        let (independent, provider_errors) = check_root(
+            file,
+            &mut types,
+            &expanded,
+            &mut sink,
+            &mut refused_bindings,
+        );
+        if provider_errors.is_empty() {
+            break (expanded, independent);
+        }
+        // Provider types depend on expanded handlers. Once their scopes are
+        // known, replace a refused value only where a data inject reads it.
+        sink.errors.truncate(before_expansion);
+        for error in provider_errors {
+            sink.push(error);
+        }
+        before_expansion = sink.errors.len();
+    };
+    enums::check_authored_root(&called, &expanded, &mut types, &mut sink);
     persist::check(file, &types, &expanded, &mut sink);
     // What lowering lowers: each caller's names renamed apart from what its
     // callees read, after the checks spoke in the author's (LLP 1089 D7).
@@ -1357,9 +1393,9 @@ fn check_with_sites(
             expanded,
         })
     } else {
-        let mut errors = prefer_call_sites(sink.errors, children, file, &types, &expanded);
+        let mut errors = uses::prefer_call_sites(sink.errors, independent, file, &types, &expanded);
         for e in &mut errors {
-            records::nominal(e, &types.shapes, file);
+            uses::routes_owner(e, file);
         }
         Err(errors)
     }
@@ -1368,24 +1404,11 @@ fn check_with_sites(
 /// Children are views over their props, checked standalone before the
 /// root inlines them, so an error in a child is reported in its own terms.
 fn check_children(file: &File, types: &mut Types, sink: &mut Sink) {
-    // A child may own `state`, `derive`, and `action` (LLP 1017 P4c: its
-    // instances' own), never a `resource`, `mutation`, or `task` — a row
-    // must not open N requests, and only the root has a clock — but it may
-    // read the device's facts, which open none (`DEVICE_FACTS`).
+    // A resource over a data-sized list remains the root's (LLP 1035.005.004 D1).
     for c in file.components.iter().skip(1) {
-        let data = c
-            .resources
-            .iter()
-            .any(|r| !contract_syntax::inline::reads_device(r));
-        if data || !c.mutations.is_empty() || !c.tasks.is_empty() {
-            let span = c
-                .resources
-                .iter()
-                .find(|r| !contract_syntax::inline::reads_device(r))
-                .map(|r| r.span)
-                .or(c.mutations.first().map(|m| m.span))
-                .or(c.tasks.first().map(|t| t.span))
-                .unwrap_or(c.span);
+        let listed = c.resources.iter().find(|r| r.each.is_some());
+        if let Some(listed) = listed {
+            let span = listed.span;
             sink.push(TypeError {
                 id: "type-child-resource",
                 // The rule and the root lead (chess #3): a root written
@@ -1394,93 +1417,59 @@ fn check_children(file: &File, types: &mut Types, sink: &mut Sink) {
                 span,
             });
         }
+        if let Some(e) = tasks::reads_own_request(c) {
+            sink.push(e);
+        }
+        if let Some(e) = tasks::foreign_source(file, c) {
+            sink.push(e);
+        }
     }
-    for c in file.components.iter().skip(1) {
-        let ct = component::check_component(c, types, None, sink);
+    for index in 1..file.components.len() {
+        let ct = component::subtree::check(file, index, types, sink);
         types.components.push(ct);
     }
 }
 
-/// Call sites before the views they expand into: the children's uses, then
-/// the expanded root and its own uses and injects.
+/// Check the expanded root and return the boundary between independent
+/// errors and errors substitution may have caused, plus newly refused providers.
 fn check_root(
     file: &File,
     types: &mut Types,
     expanded: &contract_syntax::Expanded,
     sink: &mut Sink,
-) {
-    for (c, ct) in file.components.iter().zip(&types.components).skip(1) {
-        uses::check_uses(&c.view, &types.component_scope(c, ct), types, file, sink);
+    refused_bindings: &mut BTreeSet<Span>,
+) -> (usize, Vec<TypeError>) {
+    for u in &expanded.owned_uses {
+        if let Some(repeat) = u.repeat {
+            sink.push(tasks::repeated_owner(file, u, repeat));
+        }
     }
-    types.components[0] =
-        component::check_component(&expanded.root, types, Some(&expanded.owners), sink);
+    (tasks::starts_from_request(expanded).into_iter()).for_each(|e| sink.push(e));
+    let independent = sink.errors.len();
+    types.components[0] = component::check_component(
+        &expanded.root,
+        types,
+        &component::Expansion::checked(expanded, file, types),
+        &[],
+        sink,
+    );
     // @ref LLP 1048.000 D2 — each route's `pages=` source, in the root's seam.
     for row in file.routes.iter().flat_map(|r| &r.rows) {
         for field in row.fields.iter().filter(|f| f.name == "pages") {
-            sink.keep_unit(routes::pages_source(row, field, &mut types.components[0]));
+            sink.keep_unit(routes::pages_source(
+                row,
+                field,
+                &mut types.components[0],
+                &types.shapes,
+            ));
         }
     }
     let scope = types.component_scope(&expanded.root, &types.components[0]);
     let root = &file.components[0];
     uses::check_uses(&root.view, &scope, types, file, sink);
-    for b in &root.provides {
-        sink.keep(infer(&b.expr, &scope, &types.shapes));
-    }
-    sink.keep_unit(check_injects(
-        &root.view,
-        &root.provides,
-        &scope,
-        types,
-        file,
-    ));
-}
-
-/// Refusals are first checked against the call sites that lead to them: a
-/// misspelled prop is named where it is written (never reported as the prop
-/// it left missing), then a mistyped data argument at the root's uses (never
-/// as what the substituted value broke inside the callee). When a call site
-/// is at fault, what the expanded root found inside a child's lines is its
-/// consequence and is left out; the root's own refusals and a child's own
-/// (the first `children`) are independent and stay. Only a refusal pays for
-/// this.
-fn prefer_call_sites(
-    errors: Vec<TypeError>,
-    children: usize,
-    file: &File,
-    types: &Types,
-    expanded: &contract_syntax::Expanded,
-) -> Vec<TypeError> {
-    let mut sites = Sink::default();
-    // Uses whose missing prop is the one a misspelling there was meant as.
-    let mut explained = Vec::new();
-    for c in &file.components {
-        uses::check_prop_names(&c.view, file, &mut sites, &mut explained);
-    }
-    uses::check_root_uses(&file.components[0], &expanded.root, types, file, &mut sites);
-    if sites.errors.is_empty() {
-        return errors;
-    }
-    for (i, e) in errors.into_iter().enumerate() {
-        if i < children || !in_child(file, e.span) {
-            sites.push(e);
-        }
-    }
-    sites.errors.retain(|e| {
-        !(matches!(e.id, "syntax-missing-prop" | "type-missing-prop")
-            && explained.contains(&e.span))
-    });
-    sites.errors
-}
-
-/// Whether `span` lies in a child component's own lines: each component runs
-/// from its header to the next component's header in the same file.
-fn in_child(file: &File, span: Span) -> bool {
-    file.components
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.span.source_id == span.source_id && c.span.line <= span.line)
-        .max_by_key(|(_, c)| c.span.line)
-        .is_some_and(|(i, _)| i > 0)
+    held::root_derives(&expanded.root, &types.components[0], sink);
+    let invalid = check_injects(root, &scope, types, file, sink, refused_bindings);
+    (independent, invalid)
 }
 
 #[cfg(test)]

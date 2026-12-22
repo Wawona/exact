@@ -24,7 +24,9 @@
 
 use crate::metrics::grouped as metric;
 use crate::LowerError;
-use contract_syntax::{Attr, Expr, Node, Span, StyleDecl, TemplatePart, VisitSpans};
+use contract_syntax::{Attr, Expanded, Expr, Node, Span, StyleDecl, TemplatePart, VisitSpans};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 /// The names the expansion gives the content and the action, where the
 /// row has no `id` of its own. Every row repeats them: a swipe row's names
@@ -38,6 +40,43 @@ const BOX: &[&str] = &["grouped-row-separator"];
 
 fn last(attrs: &[Attr], name: &str) -> Option<Attr> {
     attrs.iter().rev().find(|a| a.name == name).cloned()
+}
+
+fn untyped(expr: &Expr, keep_enums: bool) -> Expr {
+    fn erase(expr: &mut Expr, keep_enums: bool) {
+        match expr {
+            Expr::Typed(inner, ty, _) => {
+                if keep_enums && ty.contains_enum() {
+                    erase(inner, keep_enums);
+                } else {
+                    *expr = untyped(inner, keep_enums);
+                }
+            }
+            _ => {
+                for e in expr.operands_mut() {
+                    erase(e, keep_enums);
+                }
+            }
+        }
+    }
+    let mut expr = expr.clone();
+    erase(&mut expr, keep_enums);
+    expr
+}
+
+/// Lowering's evaluator of a constant expression: its text, `None` where it is not constant. The flag asks for a
+/// string only.
+pub(crate) type Constant<'a> = &'a dyn Fn(&Expr, bool) -> Option<String>;
+
+/// A swipe's name (`swipeContent`, or the `id` it names) as the kernel compares them at run time: the attribute's
+/// value folded as lowering folds it, by `constant`, otherwise as written, its types and spans aside. The row
+/// disclosure walk reads it; `written` styles a hand-written swipe only where both names are written alike.
+pub(crate) fn swipe_name(a: &Attr, constant: Constant<'_>) -> Expr {
+    let mut folded = Cow::Borrowed(std::slice::from_ref(a));
+    crate::values::fold_attr_templates(&mut folded, &constant);
+    let mut e = untyped(&folded[0].value, false);
+    e.visit_spans(&mut |s| *s = Span::default());
+    e
 }
 
 fn implied(name: &str, value: Expr, span: Span) -> Attr {
@@ -90,6 +129,8 @@ fn parts(node: &Node, sheet: &dyn Fn(Attr) -> Attr) -> Option<Parts> {
         children,
         span,
         instance,
+        place,
+        panel,
     } = node
     else {
         return None;
@@ -126,6 +167,8 @@ fn parts(node: &Node, sheet: &dyn Fn(Attr) -> Attr) -> Option<Parts> {
         children: children.clone(),
         span: *span,
         instance: *instance,
+        place: *place,
+        panel: *panel,
     };
     let mut button = vec![
         s("id", ACTION, at),
@@ -156,9 +199,13 @@ fn parts(node: &Node, sheet: &dyn Fn(Attr) -> Attr) -> Option<Parts> {
             children: Vec::new(),
             span: at,
             instance: *instance,
+            place: None,
+            panel: None,
         }],
         span: at,
         instance: *instance,
+        place: None,
+        panel: None,
     };
     Some(Parts {
         content,
@@ -187,6 +234,8 @@ fn scroll(parts: Parts, rows: Vec<Attr>, span: Span, instance: u32) -> Node {
         children: vec![parts.content, parts.action],
         span,
         instance,
+        place: None,
+        panel: None,
     }
 }
 
@@ -227,6 +276,8 @@ fn written(node: &Node, row: &dyn Fn(&Node, bool) -> Node) -> Option<Node> {
         children,
         span,
         instance,
+        place,
+        panel,
     } = node
     else {
         return None;
@@ -234,7 +285,7 @@ fn written(node: &Node, row: &dyn Fn(&Node, bool) -> Node) -> Option<Node> {
     // The child whose `id` is written as `swipeContent` is (a template
     // such as `row-${n.id}` included): the same expression, where it is.
     let bare = |e: &Expr| {
-        let mut e = e.clone();
+        let mut e = untyped(e, false);
         e.visit_spans(&mut |s| *s = Span::default());
         e
     };
@@ -335,6 +386,8 @@ fn written(node: &Node, row: &dyn Fn(&Node, bool) -> Node) -> Option<Node> {
                     children,
                     span: at,
                     instance,
+                    place,
+                    panel,
                 } if count(children, named) == 1 => Node::Element {
                     tag: tag.clone(),
                     positional: positional.clone(),
@@ -342,6 +395,8 @@ fn written(node: &Node, row: &dyn Fn(&Node, bool) -> Node) -> Option<Node> {
                     children: styled(children, named, row, span, outer),
                     span: *at,
                     instance: *instance,
+                    place: *place,
+                    panel: *panel,
                 },
                 other => other.clone(),
             })
@@ -356,6 +411,8 @@ fn written(node: &Node, row: &dyn Fn(&Node, bool) -> Node) -> Option<Node> {
         children,
         span: *span,
         instance: *instance,
+        place: *place,
+        panel: *panel,
     })
 }
 
@@ -372,6 +429,8 @@ fn swiped(content: &Node, row: &dyn Fn(&Node, bool) -> Node, span: Span) -> (Nod
         children,
         span: at,
         instance: own,
+        place,
+        panel,
     } = row(content, true)
     else {
         unreachable!("row keeps an element")
@@ -391,6 +450,8 @@ fn swiped(content: &Node, row: &dyn Fn(&Node, bool) -> Node, span: Span) -> (Nod
         children,
         span: at,
         instance: own,
+        place,
+        panel,
     };
     (content, outer)
 }
@@ -401,20 +462,13 @@ pub(crate) fn cells(children: &[Node]) -> Option<Vec<Node>> {
     fn says(node: &Node) -> bool {
         match node {
             Node::Element { attrs, .. } => attrs.iter().any(|a| a.name == "delete"),
-            Node::When {
-                then, otherwise, ..
-            } => then.iter().chain(otherwise).any(says),
-            Node::Each { body, .. } => body.iter().any(says),
-            Node::Match { some, none, .. } => some.1.iter().chain(none).any(says),
             Node::Use { .. } | Node::Children { .. } => false,
+            node => node.children().any(says),
         }
     }
     fn expand(node: &Node) -> Node {
         match node {
-            Node::Element { span, instance, .. } => match parts(node, &|a| a) {
-                Some(parts) => scroll(parts, Vec::new(), *span, *instance),
-                None => node.clone(),
-            },
+            Node::Element { .. } => cell(node),
             Node::When {
                 tag,
                 cond,
@@ -467,6 +521,16 @@ pub(crate) fn cells(children: &[Node]) -> Option<Vec<Node>> {
         .then(|| children.iter().map(expand).collect())
 }
 
+fn cell(node: &Node) -> Node {
+    match node {
+        Node::Element { span, instance, .. } => match parts(node, &|a| a) {
+            Some(parts) => scroll(parts, Vec::new(), *span, *instance),
+            None => node.clone(),
+        },
+        _ => node.clone(),
+    }
+}
+
 /// Where an element stands, for `lower-delete-row`: a list's row, a
 /// grouped list's section, or anywhere else.
 #[derive(Clone, Copy, PartialEq)]
@@ -475,6 +539,179 @@ enum At {
     Sections,
     Section,
     Other,
+}
+
+impl At {
+    fn row(self, tag: &str) -> bool {
+        self == Self::Row || (self == Self::Section && !matches!(tag, "header" | "footer"))
+    }
+
+    fn expand<'a>(
+        self,
+        node: &'a Node,
+        styles: &[StyleDecl],
+        c: &crate::keyframes::Context<'_>,
+    ) -> Cow<'a, Node> {
+        match node {
+            Node::Element { tag, .. } if self == Self::Section && self.row(tag) => {
+                let class = |attrs: &[Attr]| {
+                    crate::class::rows(attrs, &|name| {
+                        styles
+                            .iter()
+                            .find(|s| s.name == name)
+                            .map(|s| s.attrs.as_slice())
+                    })
+                };
+                Cow::Owned(grouped(node, &|n, swiped| {
+                    crate::grouped::row(n, false, swiped, &class, c)
+                }))
+            }
+            Node::Element { attrs, .. }
+                if self == Self::Row && attrs.iter().any(|a| a.name == "delete") =>
+            {
+                Cow::Owned(cell(node))
+            }
+            _ => Cow::Borrowed(node),
+        }
+    }
+
+    fn inside(self, tag: &str, attrs: &[Attr], children: &[Node]) -> Self {
+        if tag == "list" {
+            match crate::grouped::style(tag, attrs) {
+                Ok(Some(_)) => Self::Sections,
+                Ok(None) if crate::cells::rows(tag, attrs, children, false) => Self::Row,
+                _ => Self::Other,
+            }
+        } else if tag == "section" && self == Self::Sections {
+            Self::Section
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// Expand admitted list rows' `delete=` and grouped rows for the semantics
+/// embedding, using the plan lowerer's swipe parts, grouped-row precedence,
+/// and checked constant evaluator. Classes decide list admission; regions
+/// preserve the surrounding row context and lexical scope. A `delete=`
+/// outside a list row is dropped as in plan lowering. The rows are read as
+/// lowering reads them, a tab panel's out of its arm (`panels`), and the
+/// view returned has each panel's arm again.
+pub fn expand_row_deletes(expanded: &Expanded, checked: &contract_types::Checked<'_>) -> Vec<Node> {
+    fn nodes(
+        view: &[Node],
+        at: At,
+        styles: &[StyleDecl],
+        c: &crate::keyframes::Context<'_>,
+    ) -> Vec<Node> {
+        view.iter().map(|n| node(n, at, styles, c)).collect()
+    }
+    fn node(n: &Node, at: At, styles: &[StyleDecl], c: &crate::keyframes::Context<'_>) -> Node {
+        match n {
+            Node::Element { .. } => {
+                let expanded = at.expand(n, styles, c);
+                let Node::Element {
+                    tag,
+                    positional,
+                    attrs,
+                    children,
+                    span,
+                    instance,
+                    place,
+                    panel,
+                } = expanded.as_ref()
+                else {
+                    unreachable!("row expansion keeps an element")
+                };
+                let all = if tag == "list" {
+                    drawn(attrs, styles, c)
+                } else {
+                    Vec::new()
+                };
+                let inside = at.inside(tag, &all, children);
+                let child_ctx = panel.map(|_| c.for_none());
+                let child_ctx = child_ctx.as_ref().unwrap_or(c);
+                let mut element = Node::Element {
+                    tag: tag.clone(),
+                    positional: positional.clone(),
+                    attrs: attrs.clone(),
+                    children: nodes(children, inside, styles, child_ctx),
+                    span: *span,
+                    instance: *instance,
+                    place: *place,
+                    panel: *panel,
+                };
+                if let Node::Element { attrs, .. } = &mut element {
+                    if let Some(kept) = stray(attrs) {
+                        *attrs = kept;
+                    }
+                }
+                element
+            }
+            Node::When {
+                tag,
+                cond,
+                then,
+                otherwise,
+                span,
+            } => {
+                let inner = c.for_none();
+                Node::When {
+                    tag: *tag,
+                    cond: cond.clone(),
+                    then: nodes(then, at, styles, &inner),
+                    otherwise: nodes(otherwise, at, styles, &inner),
+                    span: *span,
+                }
+            }
+            Node::Each {
+                tag,
+                var,
+                index,
+                list,
+                key,
+                body,
+                span,
+            } => {
+                let inner = c.for_each(var, index.as_deref(), list);
+                Node::Each {
+                    tag: *tag,
+                    var: var.clone(),
+                    index: index.clone(),
+                    list: list.clone(),
+                    key: key.clone(),
+                    body: nodes(body, at, styles, &inner),
+                    span: *span,
+                }
+            }
+            Node::Match {
+                tag,
+                subject,
+                some,
+                none,
+                span,
+            } => {
+                let some_ctx = c.for_match_some(&some.0, subject);
+                let none_ctx = c.for_none();
+                Node::Match {
+                    tag: *tag,
+                    subject: subject.clone(),
+                    some: (some.0.clone(), nodes(&some.1, at, styles, &some_ctx)),
+                    none: nodes(none, at, styles, &none_ctx),
+                    span: *span,
+                }
+            }
+            other => other.clone(),
+        }
+    }
+    let c = crate::keyframes::Context::checked(checked);
+    let styles = &checked.file.styles;
+    let view = &expanded.root.view;
+    if expanded.lazy_panels.is_empty() {
+        return nodes(view, At::Other, styles, &c);
+    }
+    let lifted = crate::panels::lift_view(view.clone(), &expanded.lazy_panels);
+    crate::panels::restore_view(nodes(&lifted, At::Other, styles, &c))
 }
 
 /// Where the walk stands within a row a `for` repeats.
@@ -487,6 +724,13 @@ struct Walk {
     /// Inside a repeated row that says no `delete=`, outside anything that
     /// holds its own actions (a dialog, a popover, a menu, a swipe's scroll).
     advise: bool,
+}
+
+/// Sheet defaults and flag ownership observed while walking expanded list rows.
+#[derive(Default)]
+pub(crate) struct DragRow {
+    pub(crate) box_sizing: bool,
+    pub(crate) disabled: Option<Attr>,
 }
 
 /// `lower-delete-row`: a `delete=` on an element that is no list row, which
@@ -509,20 +753,25 @@ struct Walk {
 /// hand-written swipe that is no row stacks its actions under the content.
 /// A windowed list's section rows, sticky headers and all, are the
 /// author's (LLP 1083 D5).
-pub(crate) fn unplaced(view: &[Node], styles: &[StyleDecl]) -> Vec<LowerError> {
-    fn walk(nodes: &[Node], w: Walk, styles: &[StyleDecl], out: &mut Vec<LowerError>) {
+pub(crate) fn unplaced(
+    checked: &contract_types::Checked<'_>,
+    drag_rows: &mut BTreeMap<(Span, u32), DragRow>,
+) -> Vec<LowerError> {
+    fn walk(
+        nodes: &[Node],
+        w: Walk,
+        styles: &[StyleDecl],
+        c: &crate::keyframes::Context<'_>,
+        out: &mut Vec<LowerError>,
+        drag_rows: &mut BTreeMap<(Span, u32), DragRow>,
+    ) {
         for node in nodes {
             match node {
                 Node::Element {
-                    tag,
-                    attrs,
-                    children,
-                    span,
-                    ..
+                    tag, attrs, span, ..
                 } => {
                     let at = w.at;
-                    let label = at == At::Section && (tag == "header" || tag == "footer");
-                    let row = matches!(at, At::Row) || (at == At::Section && !label);
+                    let row = at.row(tag);
                     let delete = attrs.iter().find(|a| a.name == "delete");
                     if let Some(a) = delete.filter(|_| !row) {
                         out.push(LowerError {
@@ -548,8 +797,32 @@ pub(crate) fn unplaced(view: &[Node], styles: &[StyleDecl]) -> Vec<LowerError> {
                     } else {
                         w.advise && !holds_actions
                     };
-                    // A list's attributes as lowering reads them, its class's rows first.
-                    let list = (tag == "list").then(|| drawn(attrs, styles));
+                    // Grouped-row layout precedes admission of any lists it contains.
+                    let expanded = at.expand(node, styles, c);
+                    let Node::Element {
+                        tag,
+                        attrs,
+                        children,
+                        instance,
+                        panel,
+                        ..
+                    } = expanded.as_ref()
+                    else {
+                        unreachable!("row expansion keeps an element")
+                    };
+                    // Reuse the expansion's row selection for drag diagnostics,
+                    // including named swipe content inside wrappers and arms.
+                    let (sheet, own) = crate::grouped::split(attrs);
+                    let own = own.as_deref().unwrap_or(attrs);
+                    let facts = drag_rows.entry((*span, *instance)).or_default();
+                    facts.box_sizing |= (at == At::Section && !row)
+                        || sheet
+                            .iter()
+                            .chain(own.iter().filter(|a| a.written == crate::IMPLIED))
+                            .any(|a| a.name == "box-sizing");
+                    let all = drawn(attrs, styles, c);
+                    facts.disabled = last(&all, "disabled");
+                    let list = (tag == "list").then_some(all);
                     if let Some(all) = &list {
                         section_list(all, children, *span, out);
                     }
@@ -565,35 +838,50 @@ pub(crate) fn unplaced(view: &[Node], styles: &[StyleDecl]) -> Vec<LowerError> {
                             span: *span,
                         });
                     }
-                    let inside = match (&list, tag.as_str(), at) {
-                        (Some(all), ..) => match crate::grouped::style(tag, all) {
-                            Ok(Some(_)) => At::Sections,
-                            Ok(None) if crate::cells::rows(tag, all, children, false) => At::Row,
-                            _ => At::Other,
-                        },
-                        (None, "section", At::Sections) => At::Section,
-                        _ => At::Other,
-                    };
+                    let inside = at.inside(tag, list.as_deref().unwrap_or(&[]), children);
                     let w = Walk {
                         at: inside,
                         repeated: false,
                         advise,
                     };
-                    walk(children, w, styles, out);
+                    let child_ctx = panel.map(|_| c.for_none());
+                    walk(
+                        children,
+                        w,
+                        styles,
+                        child_ctx.as_ref().unwrap_or(c),
+                        out,
+                        drag_rows,
+                    );
+                }
+                Node::Each {
+                    var,
+                    index,
+                    list,
+                    body,
+                    ..
+                } => {
+                    let repeated = w.repeated || matches!(w.at, At::Row | At::Section);
+                    let inner = c.for_each(var, index.as_deref(), list);
+                    walk(body, Walk { repeated, ..w }, styles, &inner, out, drag_rows)
+                }
+                Node::Match {
+                    subject,
+                    some,
+                    none,
+                    ..
+                } => {
+                    let some_ctx = c.for_match_some(&some.0, subject);
+                    let none_ctx = c.for_none();
+                    walk(&some.1, w, styles, &some_ctx, out, drag_rows);
+                    walk(none, w, styles, &none_ctx, out, drag_rows);
                 }
                 Node::When {
                     then, otherwise, ..
                 } => {
-                    walk(then, w, styles, out);
-                    walk(otherwise, w, styles, out);
-                }
-                Node::Each { body, .. } => {
-                    let repeated = w.repeated || matches!(w.at, At::Row | At::Section);
-                    walk(body, Walk { repeated, ..w }, styles, out)
-                }
-                Node::Match { some, none, .. } => {
-                    walk(&some.1, w, styles, out);
-                    walk(none, w, styles, out);
+                    let inner = c.for_none();
+                    walk(then, w, styles, &inner, out, drag_rows);
+                    walk(otherwise, w, styles, &inner, out, drag_rows);
                 }
                 Node::Use { children, .. } => walk(
                     children,
@@ -603,19 +891,29 @@ pub(crate) fn unplaced(view: &[Node], styles: &[StyleDecl]) -> Vec<LowerError> {
                         advise: false,
                     },
                     styles,
+                    c,
                     out,
+                    drag_rows,
                 ),
                 Node::Children { .. } => {}
             }
         }
     }
+    let c = crate::keyframes::Context::checked(checked);
     let mut out = Vec::new();
     let top = Walk {
         at: At::Other,
         repeated: false,
         advise: false,
     };
-    walk(view, top, styles, &mut out);
+    walk(
+        &checked.expanded.root.view,
+        top,
+        &checked.file.styles,
+        &c,
+        &mut out,
+        drag_rows,
+    );
     // A component used twice is inlined twice: one warning for its source.
     let mut seen = std::collections::BTreeSet::new();
     out.retain(|e| seen.insert((e.id, e.span)));
@@ -627,7 +925,10 @@ pub(crate) fn unplaced(view: &[Node], styles: &[StyleDecl]) -> Vec<LowerError> {
 fn section_list(all: &[Attr], children: &[Node], span: Span, out: &mut Vec<LowerError>) {
     let windowed =
         last(all, "virtualized").is_some_and(|a| !matches!(a.value, Expr::Bool(false, _)));
-    if !windowed && crate::cells::sectioned(children) && crate::cells::rows("list", all, &[], false)
+    if !windowed
+        && crate::grouped::style("list", all).ok().flatten().is_none()
+        && crate::cells::sectioned(children)
+        && crate::cells::rows("list", all, &[], false)
     {
         out.push(LowerError {
             id: "lower-list-section",
@@ -637,21 +938,41 @@ fn section_list(all: &[Attr], children: &[Node], span: Span, out: &mut Vec<Lower
     }
 }
 
-/// An element's attributes as lowering reads them: its class's rows
-/// (`class::rows`), then its own. A class the build refuses adds none.
-fn drawn(attrs: &[Attr], styles: &[StyleDecl]) -> Vec<Attr> {
+/// An element's attributes as lowering reads them: its grouped sheet,
+/// class rows, then its own, with constant templates folded in `c`.
+/// A class the build refuses adds none.
+fn drawn(attrs: &[Attr], styles: &[StyleDecl], c: &crate::keyframes::Context<'_>) -> Vec<Attr> {
+    // Only the semantics adds non-enum prop ascriptions; enum ascriptions
+    // also survive the plan's expansion and must keep its admission decision.
+    let constant = |e: &Expr, string_only| c.template_constant(e, string_only);
+    let mut attrs: Vec<Attr> = attrs
+        .iter()
+        .map(|a| Attr {
+            value: untyped(&a.value, true),
+            ..a.clone()
+        })
+        .collect();
+    for a in &mut attrs {
+        crate::values::fold_attr_template(a, &constant);
+    }
+    let (sheet, own) = crate::grouped::split(&attrs);
+    let attrs = own.as_deref().unwrap_or(&attrs);
     let style = |name: &str| {
         styles
             .iter()
             .find(|s| s.name == name)
             .map(|s| s.attrs.as_slice())
     };
-    let class = crate::class::rows(attrs, &style).ok().flatten();
+    let mut class = crate::class::rows(attrs, &style).ok().flatten();
+    if let Some((_, rows)) = &mut class {
+        for a in rows {
+            crate::values::fold_attr_template(a, &constant);
+        }
+    }
     let own = attrs.iter().filter(|a| a.name != "class").cloned();
-    class
-        .map(|(_, rows)| rows)
-        .unwrap_or_default()
+    sheet
         .into_iter()
+        .chain(class.map(|(_, rows)| rows).unwrap_or_default())
         .chain(own)
         .collect()
 }

@@ -3,6 +3,7 @@ import AppKit
 import WebKit
 import XCTest
 @testable import ExactKit
+@testable import ExactWebViews
 
 /// A scaled iframe hears its events where it is drawn: the web view converts
 /// a window point by AppKit's geometry, which a layer's transform does not
@@ -30,7 +31,7 @@ final class IframeScaleTests: XCTestCase {
         }
         let session = ExactApp.shared.makeSession(label: "frame-scale")
         self.session = session
-        session.webviews.moduleLocation = { arm }
+        session.webHost.moduleLocation = { arm }
         XCTAssertNil(session.boot(size: CGSize(width: 400, height: 300)).error)
         _ = NSApplication.shared
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
@@ -48,7 +49,7 @@ final class IframeScaleTests: XCTestCase {
         let node = try XCTUnwrap(session.presenter.views[7101])
         until(5) { node.web != nil }
         XCTAssertNotNil(node.web, "the frame's web view is made")
-        node.scale = scale
+        node.scale = CGPoint(x: scale, y: scale)
         node.applyTransform()
         return node
     }
@@ -84,7 +85,7 @@ final class IframeScaleTests: XCTestCase {
         var local = try pageLocal(node, at: NSPoint(x: 10, y: 5))
         XCTAssertEqual(local.x, 40, accuracy: 0.01)
         XCTAssertEqual(local.y, 20, accuracy: 0.01)
-        node.scale = 1
+        node.scale = CGPoint(x: 1, y: 1)
         node.applyTransform()
         local = try pageLocal(node, at: NSPoint(x: 10, y: 5))
         XCTAssertEqual(local.x, 10, accuracy: 0.01)

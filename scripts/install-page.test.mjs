@@ -7,21 +7,142 @@ if (!Bun.which('cargo', { PATH: process.env.PATH })) throw new Error(`these test
 // The fixtures name their apps; a caller's EXACT_APP_DIR would redirect every one.
 delete process.env.EXACT_APP_DIR;
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync, writeFileSync, mkdirSync, renameSync, symlinkSync, existsSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync, writeFileSync, mkdirSync, renameSync, symlinkSync, existsSync } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
 import { closeFilesystemReader, filesystemRead } from './filesystem.mjs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { createServer } from 'node:http';
-import { allowHostArgs, allowHostName, developmentGate, developmentInstallPage, installData, installPage, installProblems, writeInstallPages, installBrowserOrigins, installNetworkPage, localInstallURL } from './install-page.mjs';
+import { sourceDateEpoch, sourceProvenance, allowHostArgs, allowHostName, developmentGate, developmentInstallPage, installData, installPage, installProblems, writeInstallPages, installBrowserOrigins, installNetworkPage, localInstallURL } from './install-page.mjs';
 import { readManifest, rustPolicy, rebuildPolicy } from './app.mjs';
-import { compressionCache, developmentOpenPage, listPublicFiles, readStaticFile, serveStatic, staticWatchChanges, applyStaticTreeChange, warmCompression } from '../host/web/serve.mjs';
+import { developmentOpenPage } from '../host/web/local-install.mjs';
+import { compressionCache, listPublicFiles, readStaticFile, serveBuildTree, serveStatic, staticWatchChanges, applyStaticTreeChange, warmCompression, WEB_CONTENT_TYPES } from '../host/web/serve.mjs';
 import { request as httpRequest } from 'node:http';
 import { brotliDecompressSync, gunzipSync } from 'node:zlib';
+import { COMPRESSIBLE } from '../host/web/compression.mjs';
 import { publishRoot } from './deploy.mjs';
 import { DirectoryOrigin, webReleasePath } from './origin.mjs';
 import { developmentLinks } from '../host/apple/build.mjs';
 const manifest = {name:'Interview',app:{id:'com.interview.app',name:'Interview'}};
+// scripts/filesystem.mjs as a fixture's checkout at `dir` holds it, beside a stand-in for the tool sets it asks
+// first (tools.mjs): none is kept, and Rust is not missing, so the helper is the fixture's own Cargo's to build.
+function stageFilesystem(dir) {
+  writeFileSync(join(dir, 'scripts/filesystem.mjs'), readFileSync(new URL('./filesystem.mjs', import.meta.url)));
+  writeFileSync(join(dir, 'scripts/tools.mjs'), 'export class RustMissing extends Error {}\nexport const fromSets = () => null, rustMissing = () => false;\n');
+}
+
+test('wasm install provenance keeps source facts and records a build time only in development', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'install-provenance-'));
+  try {
+    const source = readFileSync(join(import.meta.dir, '../host/web/build.mjs'), 'utf8');
+    const start = source.indexOf('const [sourceRevision, sourceChanges] ='), end = source.indexOf('const escapeHtml =', start);
+    assert.ok(start >= 0 && end > start);
+    const generate = new (async function () {}).constructor('sourceProvenance', 'sourceDateEpoch', 'stage', 'app', 'buildReceipt', 'buildEnv', 'bakedReceipt', 'writeInstallPages', source.slice(start, end));
+    for (const trust of ['production', 'development']) for (const [revision, changes] of [['abc1234567', ' M app.contract'], [null, null], [null, ''], ['abc1234567', null]]) {
+      await generate(async cwd => { assert.equal(cwd, dir); return [revision, changes]; }, sourceDateEpoch,
+        dir, { dir, manifest }, { binary: { sha256: 'a'.repeat(64) } }, { EXACT_UPDATE_TRUST: trust }, { reach: { rows: [] } }, writeInstallPages);
+      const { build, reach } = JSON.parse(readFileSync(join(dir, '.exact/install.json')));
+      assert.equal(build.source, revision);
+      assert.equal(build.dirty, changes === null ? null : !!changes);
+      assert.equal(build.mode, trust === 'production' ? 'Release build' : 'Development build');
+      assert.equal(build.id, 'a'.repeat(64));
+      assert.deepEqual(reach, []);
+      if (trust === 'production') assert.equal(build.builtAt, null);
+      else assert.equal(new Date(build.builtAt).toISOString(), build.builtAt);
+    }
+    await generate(async () => ['abc1234567', ''], sourceDateEpoch,
+      dir, { dir, manifest }, { binary: { sha256: 'a'.repeat(64) } }, { EXACT_UPDATE_TRUST: 'development', SOURCE_DATE_EPOCH: '1700000000' }, { reach: { rows: [] } }, writeInstallPages);
+    assert.equal(JSON.parse(readFileSync(join(dir, '.exact/install.json'))).build.builtAt, '2023-11-14T22:13:20.000Z');
+    await generate(async () => ['abc1234567', ''], sourceDateEpoch,
+      dir, { dir, manifest }, { binary: { sha256: 'a'.repeat(64) } }, { EXACT_UPDATE_TRUST: 'production', SOURCE_DATE_EPOCH: '1700000000' }, { reach: { rows: [] } }, writeInstallPages);
+    assert.equal(JSON.parse(readFileSync(join(dir, '.exact/install.json'))).build.builtAt, null);
+    await assert.rejects(() => generate(async () => ['abc1234567', ''], sourceDateEpoch,
+      dir, { dir, manifest }, { binary: { sha256: 'a'.repeat(64) } }, { EXACT_UPDATE_TRUST: 'development', SOURCE_DATE_EPOCH: 'not-a-timestamp' }, { reach: { rows: [] } }, writeInstallPages), /SOURCE_DATE_EPOCH/);
+    const badJs = spawnSync(process.execPath, [join(import.meta.dir, '../host/web-js/build.mjs'), 'hello', '--out', join(dir, 'unused')],
+      { encoding: 'utf8', env: { ...process.env, SOURCE_DATE_EPOCH: 'not-a-timestamp' } });
+    assert.notEqual(badJs.status, 0);
+    assert.match(badJs.stderr, /SOURCE_DATE_EPOCH/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('source provenance leaves the index unchanged when tracked file metadata needs refreshing', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'install-git-'));
+  const git = (...args) => { const r = spawnSync('git', args, { cwd: dir, encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); };
+  try {
+    git('init', '-q');
+    const file = join(dir, 'tracked');
+    writeFileSync(file, 'unchanged'); git('add', 'tracked');
+    const later = new Date(Date.now() + 5000); utimesSync(file, later, later);
+    const before = readFileSync(join(dir, '.git/index'));
+    assert.deepEqual(await sourceProvenance(dir), [null, 'A  tracked']);
+    assert.deepEqual(readFileSync(join(dir, '.git/index')), before);
+    assert.equal(existsSync(join(dir, '.git/index.lock')), false);
+    assert.deepEqual(await sourceProvenance(join(dir, 'missing')), [null, null]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === 'win32')('source provenance bounds a slow git read even when a descendant holds stdout open', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'install-slow-git-'));
+  try {
+    const executable = join(dir, 'git');
+    writeFileSync(executable, `#!${process.execPath}
+import { writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+const verb = process.argv[3], base = process.env.PROVENANCE_FIXTURE + '/' + verb;
+writeFileSync(base + '.pid', String(process.pid));
+console.log('partial output');
+if (verb === 'status') {
+  const holder = spawn(process.execPath, ['--eval', 'setInterval(() => {}, 1000)'], { stdio: ['ignore', 1, 'ignore'] });
+  writeFileSync(base + '.holder.pid', String(holder.pid));
+  holder.unref();
+}
+process.on('SIGTERM', () => {
+  writeFileSync(base + '.term', 'received');
+  if (verb === 'rev-parse') process.exit(0);
+});
+setInterval(() => {}, 1000);
+`);
+    chmodSync(executable, 0o755);
+    const script = `import { sourceProvenance } from ${JSON.stringify(join(import.meta.dir, 'install-page.mjs'))};
+      console.log(JSON.stringify(await sourceProvenance(${JSON.stringify(dir)})));`;
+    const run = spawnSync(process.execPath, ['--eval', script], { encoding: 'utf8', timeout: 20000,
+      env: { ...process.env, PATH: dir, PROVENANCE_FIXTURE: dir } });
+    assert.equal(run.status, 0, run.stderr);
+    assert.deepEqual(JSON.parse(run.stdout), [null, null]);
+    assert.doesNotThrow(() => process.kill(Number(readFileSync(join(dir, 'status.holder.pid'), 'utf8')), 0), 'the descendant still holds stdout when the read returns');
+    for (const verb of ['rev-parse', 'status']) {
+      assert.equal(readFileSync(join(dir, verb + '.term'), 'utf8'), 'received');
+      const pid = Number(readFileSync(join(dir, verb + '.pid'), 'utf8'));
+      await shown('git to exit after termination', () => {
+        try { process.kill(pid, 0); return false; }
+        catch (error) { assert.equal(error.code, 'ESRCH'); return true; }
+      });
+    }
+  } finally {
+    for (const name of ['rev-parse.pid', 'status.pid', 'status.holder.pid']) {
+      const file = join(dir, name);
+      if (existsSync(file)) { try { process.kill(Number(readFileSync(file, 'utf8')), 'SIGKILL'); } catch {} }
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 25000);
+
+test.skipIf(process.platform === 'win32')('source provenance rejects output larger than one MiB', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'install-large-git-'));
+  try {
+    const executable = join(dir, 'git');
+    writeFileSync(executable, `#!${process.execPath}
+process.stdout.write(process.argv[3] === 'rev-parse' ? 'abc1234567\\n' : 'x'.repeat(1024 * 1024 + 1));
+`);
+    chmodSync(executable, 0o755);
+    const script = `import { sourceProvenance } from ${JSON.stringify(join(import.meta.dir, 'install-page.mjs'))};
+      console.log(JSON.stringify(await sourceProvenance(${JSON.stringify(dir)})));`;
+    const run = spawnSync(process.execPath, ['--eval', script], { encoding: 'utf8', timeout: 20000,
+      env: { ...process.env, PATH: dir } });
+    assert.equal(run.status, 0, run.stderr);
+    assert.deepEqual(JSON.parse(run.stdout), ['abc1234567', null]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}, 25000);
 
 test('static ancestor notifications reconcile nested trees and retain refused replacements', () => {
   const dir = mkdtempSync(join(tmpdir(), 'exact-static-ancestor-'));
@@ -175,6 +296,39 @@ test('only a Mac development response adds local Simulator and signed-device act
   assert.throws(() => developmentInstallPage(page, 'guessable'), /32 random bytes/);
 });
 
+test('a status poll that fails during a build is retried, and Refresh stays usable', async () => {
+  const script = /<script>\n(\(\(\) => \{\n  const endpoint[\s\S]*?)<\/script>/.exec(developmentInstallPage(installPage(manifest), 'a'.repeat(64)))[1];
+  const element = () => ({ disabled: false, hidden: false, textContent: '', value: '', options: [], listeners: {},
+    addEventListener(type, f) { this.listeners[type] = f; }, replaceChildren(...options) { this.options = options; this.value = options[0]?.value ?? ''; },
+    querySelector() { return this.pre ??= element(); } });
+  const nodes = Object.fromEntries(['target', 'start', 'refresh', 'state', 'log'].map(id => [`#local-ios-${id}`, element()]));
+  const document = { querySelector: selector => nodes[selector], createElement: element };
+  const target = { id: 'sim', name: 'iPhone' };
+  const answers = [{ state: 'building', available: true, targets: [target], message: 'Building' }, null,
+    { state: 'installed', available: true, targets: [target], message: 'Installed' }];
+  let requests = 0, timers = [];
+  const fetch = async () => {
+    const answer = answers[requests++];
+    if (!answer) throw new TypeError('Failed to fetch');
+    return { ok: true, json: async () => answer };
+  };
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  new Function('document', 'fetch', 'setTimeout', 'clearTimeout', script)(document, fetch,
+    f => timers.push(f), () => { timers = []; });
+  await settle();
+  assert.equal(nodes['#local-ios-refresh'].disabled, true, 'Refresh waits while the build runs');
+  for (const expected of ['Failed to fetch', 'Installed']) {
+    assert.equal(timers.length, 1, `a poll is scheduled before "${expected}"`);
+    timers.shift()();
+    await settle();
+    assert.equal(nodes['#local-ios-state'].textContent, expected);
+    if (expected !== 'Installed') assert.equal(nodes['#local-ios-refresh'].disabled, false);
+  }
+  assert.equal(requests, 3);
+  assert.equal(timers.length, 0);
+  assert.equal(nodes['#local-ios-start'].disabled, false);
+});
+
 test('install HTTP routes participate in atomic publication and preserve old pages', async () => {
   const dir = mkdtempSync(join(tmpdir(),'exact-install-publish-'));
   const web = join(dir,'web'), origin = new DirectoryOrigin(join(dir,'origin'));
@@ -254,7 +408,7 @@ test('a resident reader that exits with reads pending asks each once more of a f
   const dir=mkdtempSync(join(tmpdir(),'exact-reader-exit-'));
   try {
     mkdirSync(join(dir,'scripts'));mkdirSync(join(dir,'bin'));
-    writeFileSync(join(dir,'scripts/filesystem.mjs'),readFileSync(new URL('./filesystem.mjs',import.meta.url)));
+    stageFilesystem(dir);
     writeFileSync(join(dir,'bin/cargo'),`#!/bin/sh
 set -e
 mkdir -p target/exact-filesystem-tool/debug
@@ -293,7 +447,7 @@ printf '%s\\n' '{"value":"aGk="}'
       // Check at once: a read asked again is the failed read's own, so its helper has run by now
       assert.equal(readFileSync('spawns','utf8'),'x','a closed reader is not asked again');
     `;
-    const child=spawnSync(process.execPath,['--input-type=module','-e',program],{cwd:dir,encoding:'utf8',env:{...process.env,PATH:join(dir,'bin')+':'+process.env.PATH}});
+    const child=spawnSync(process.execPath,['--input-type=module','-e',program],{cwd:dir,encoding:'utf8',env:{...process.env,PATH:join(dir,'bin')+':'+process.env.PATH,CARGO_TARGET_DIR:undefined}});
     assert.equal(child.status,0,child.stderr);
   } finally {rmSync(dir,{recursive:true,force:true});}
 }, 200_000);
@@ -302,7 +456,7 @@ test('filesystem callers retain their helper across rebuilds and report failed o
   const dir=mkdtempSync(join(tmpdir(),'exact-helper-capture-'));
   try {
     mkdirSync(join(dir,'scripts'));mkdirSync(join(dir,'bin'));
-    writeFileSync(join(dir,'scripts/filesystem.mjs'),readFileSync(new URL('./filesystem.mjs',import.meta.url)));
+    stageFilesystem(dir);
     // Stand in for Cargo's mutable public output, independently of the real
     // workspace cache. A second caller publishes a different executable.
     writeFileSync(join(dir,'bin/cargo'),`#!/bin/sh
@@ -330,7 +484,7 @@ chmod 755 target/exact-filesystem-tool/debug/exact-filesystem
       assert.equal(failed.status,0,failed.stderr);assert.match(failed.stdout,/status 42, signal none/);
       assert.equal(readFileSync('attempts','utf8'),'x','failed operations must not be retried');
     `;
-    const child=spawnSync(process.execPath,['--eval',program],{cwd:dir,encoding:'utf8',env:{...process.env,PATH:join(dir,'bin')+':'+process.env.PATH,RUSTC_WORKSPACE_WRAPPER:'/toolchain/clippy-driver',CLIPPY_ARGS:'-D warnings'}});
+    const child=spawnSync(process.execPath,['--eval',program],{cwd:dir,encoding:'utf8',env:{...process.env,PATH:join(dir,'bin')+':'+process.env.PATH,CARGO_TARGET_DIR:undefined,RUSTC_WORKSPACE_WRAPPER:'/toolchain/clippy-driver',CLIPPY_ARGS:'-D warnings'}});
     assert.equal(child.status,0,child.stderr);
   } finally {rmSync(dir,{recursive:true,force:true});}
 }, 200_000);
@@ -339,7 +493,7 @@ test('a helper checked from the same inputs is taken by the next process without
   const dir=realpathSync(mkdtempSync(join(tmpdir(),'exact-helper-record-')));
   try {
     for (const sub of ['scripts','bin','filesystem/src']) mkdirSync(join(dir,sub),{recursive:true});
-    writeFileSync(join(dir,'scripts/filesystem.mjs'),readFileSync(new URL('./filesystem.mjs',import.meta.url)));
+    stageFilesystem(dir);
     writeFileSync(join(dir,'filesystem/src/main.rs'),'fn main() {}\n');
     // A stand-in Cargo that counts its builds and publishes whatever helper-source holds
     writeFileSync(join(dir,'bin/cargo'),`#!/bin/sh
@@ -349,7 +503,7 @@ cp helper-source target/exact-filesystem-tool/debug/exact-filesystem
 chmod 755 target/exact-filesystem-tool/debug/exact-filesystem
 `,{mode:0o755});
     writeFileSync(join(dir,'helper-source'),`#!/bin/sh\nprintf '%s\\n' '{"value":"helper"}'\n`);
-    const env={...process.env,PATH:join(dir,'bin')+':'+process.env.PATH,CARGO_HOME:join(dir,'cargo-home')};
+    const env={...process.env,PATH:join(dir,'bin')+':'+process.env.PATH,CARGO_TARGET_DIR:undefined,CARGO_HOME:join(dir,'cargo-home')};
     delete env.EXACT_FILESYSTEM_HELPER;
     const get=()=>{
       const run=spawnSync(process.execPath,['--eval',"import {filesystem} from './scripts/filesystem.mjs';console.log(filesystem({op:'get'}));"],{cwd:dir,encoding:'utf8',env});
@@ -364,11 +518,128 @@ chmod 755 target/exact-filesystem-tool/debug/exact-filesystem
   } finally {rmSync(dir,{recursive:true,force:true});}
 }, 200_000);
 
+test('a deploy capture keeps its checked helper in its owning Cargo cache', () => {
+  const dir=realpathSync(mkdtempSync(join(tmpdir(),'exact-helper-deploy-')));
+  const capture=join(dir,'capture'), cache=join(dir,'cargo');
+  try {
+    for (const sub of ['scripts','bin','filesystem/src']) mkdirSync(join(capture,sub),{recursive:true});
+    const restore=()=>stageFilesystem(capture);
+    restore();
+    writeFileSync(join(capture,'filesystem/src/main.rs'),'fn main() {}\n');
+    writeFileSync(join(capture,'helper-source'),`#!/bin/sh\nprintf '%s\\n' '{"value":"helper"}'\n`);
+    writeFileSync(join(capture,'bin/cargo'),`#!/bin/sh
+set -e
+printf x >> '${join(dir,'builds')}'
+while [ "$1" != --target-dir ]; do shift; done
+out="$2/debug"
+mkdir -p "$out"
+cp helper-source "$out/exact-filesystem"
+chmod 755 "$out/exact-filesystem"
+`,{mode:0o755});
+    // The `rustc` on PATH says what `version` says, as a toolchain alias does that an update moves.
+    const version=join(dir,'version');
+    writeFileSync(version,'rustc 1.0.0 (aaaa)\n');
+    writeFileSync(join(capture,'bin/rustc'),`#!/bin/sh\ncat '${version}'\n`,{mode:0o755});
+    writeFileSync(join(dir,'other-rustc'),`#!/bin/sh\necho 'rustc 2.0.0 (bbbb)'\n`,{mode:0o755});
+    const env={...process.env,PATH:join(capture,'bin')+':'+process.env.PATH,CARGO_TARGET_DIR:cache};
+    delete env.EXACT_FILESYSTEM_HELPER;
+    const get=()=>{
+      const run=spawnSync(process.execPath,['--eval',"import {filesystem} from './scripts/filesystem.mjs';console.log(filesystem({op:'get'}));"],{cwd:capture,encoding:'utf8',env});
+      assert.equal(run.status,0,run.stderr); assert.equal(run.stdout.trim(),'helper');
+      return readFileSync(join(dir,'builds'),'utf8');
+    };
+    assert.equal(get(),'x');
+    rmSync(join(capture,'target'),{recursive:true,force:true});
+    restore();
+    assert.equal(get(),'x','recreating captured outputs must not compile the helper again');
+    assert.ok(existsSync(join(cache,'exact-filesystem-tool')));
+    let count='x';
+    for (const name of ['filesystem/src/main.rs','rust-toolchain.toml','.cargo/config.toml']) {
+      mkdirSync(dirname(join(capture,name)),{recursive:true});
+      writeFileSync(join(capture,name),'changed input\n');
+      count+='x';
+      assert.equal(get(),count,`${name}: changed inputs need a new checked helper`);
+      assert.equal(get(),count);
+    }
+    for (const toolchain of ['first-compiler','second-compiler']) {
+      env.RUSTUP_TOOLCHAIN=toolchain;
+      count+='x';
+      assert.equal(get(),count,'a toolchain override needs a new checked helper');
+      assert.equal(get(),count);
+    }
+    env.RUSTC=join(dir,'other-rustc');
+    count+='x';
+    assert.equal(get(),count,'the compiler RUSTC names needs a new checked helper');
+    assert.equal(get(),count);
+    delete env.RUSTC;
+    assert.equal(get(),count,'the compiler checked before still has its helper');
+    writeFileSync(version,'rustc 1.0.1 (cccc)\n');
+    count+='x';
+    assert.equal(get(),count,'a compiler updated behind the same name needs a new checked helper');
+    assert.equal(get(),count);
+  } finally {rmSync(dir,{recursive:true,force:true});}
+});
+
+test('concurrent helper callers share a checked build and validate it against inputs after waiting', async () => {
+  const {dir,call,claim,has}=helperBuilds(), callers=[];
+  const directory=dirname(claim), tickets=join(directory,'.bootstrap.claims');
+  const choosing=join(tickets,`${process.pid}-${'0'.repeat(24)}`);
+  const source=join(dir,'filesystem/src/main.rs');
+  const start=name=>{const caller=call(name);callers.push(caller);return caller;};
+  const wait=names=>shown('each caller to wait before a capture is published',()=>names.every(name=>has('waited-'+name)));
+  const finished=async (group,value='helper')=>{
+    for(const caller of group) assert.deepEqual(await caller.done,{code:0,out:value});
+    assert.equal(existsSync(claim),false,'builders and reusers release the claim');
+    assert.deepEqual(readdirSync(tickets),[],'builders and reusers release their tickets');
+  };
+  const builds=()=>readFileSync(join(dir,'build-count'),'utf8').length;
+  const records=()=>readdirSync(directory).filter(name=>name.startsWith('checked-'));
+  try {
+    mkdirSync(dirname(source),{recursive:true});writeFileSync(source,'fn main() {}\n');
+    writeFileSync(join(dir,'hold'),'');
+    const builder=start('cold');
+    await shown('the cold build to start',()=>has('building'));
+    const names=['a','b','c'], waiters=names.map(start);
+    await wait(names);
+    assert.equal(records().length,0,'every caller initially misses the record');
+    rmSync(join(dir,'hold'));
+    await finished([builder,...waiters]);
+    assert.equal(builds(),1,'concurrent misses share the completed build');
+
+    const original=join(directory,records()[0]), captured=readFileSync(original,'utf8');
+    rmSync(original);
+    writeFileSync(choosing,'');
+    const editedNames=['edit-a','edit-b','edit-c'], edited=editedNames.map(start);
+    await wait(editedNames);
+    // Restore a record valid for the callers' original inputs, then change those inputs while they wait.
+    writeFileSync(original,captured);writeFileSync(source,'fn main() { }\n');
+    writeFileSync(join(dir,'helper-source'),`#!/bin/sh\nprintf '%s\\n' '{"value":"edited"}'\n`,{mode:0o755});
+    rmSync(choosing);
+    await finished(edited,'edited');
+    assert.equal(builds(),2,'changed inputs require one fresh build for all waiting callers');
+
+    const current=join(directory,records().find(name=>join(directory,name)!==original));
+    rmSync(current);writeFileSync(choosing,'');
+    const corruptNames=['corrupt-a','corrupt-b'], corrupt=corruptNames.map(start);
+    await wait(corruptNames);
+    const invalid=`exact-filesystem-${'0'.repeat(64)}${process.platform==='win32'?'.exe':''}`;
+    writeFileSync(join(directory,invalid),'corrupt');writeFileSync(current,invalid);
+    rmSync(choosing);
+    await finished(corrupt,'edited');
+    assert.equal(builds(),3,'a capture whose bytes do not match its digest is rebuilt');
+  } finally {
+    rmSync(join(dir,'hold'),{force:true});rmSync(choosing,{force:true});
+    for(const caller of callers) if(caller.child.exitCode===null) caller.child.kill();
+    await Promise.all(callers.map(caller=>caller.done));
+    rmSync(dir,{recursive:true,force:true});
+  }
+},120_000);
+
 test('a helper named by its checker is taken without a build, and only if it is this checkout\'s and intact', () => {
   const dir=realpathSync(mkdtempSync(join(tmpdir(),'exact-helper-named-')));
   try {
     mkdirSync(join(dir,'scripts'));mkdirSync(join(dir,'bin'));
-    writeFileSync(join(dir,'scripts/filesystem.mjs'),readFileSync(new URL('./filesystem.mjs',import.meta.url)));
+    stageFilesystem(dir);
     // A stand-in Cargo that counts its builds and publishes whatever helper-source holds
     writeFileSync(join(dir,'bin/cargo'),`#!/bin/sh
 set -e
@@ -379,7 +650,7 @@ chmod 755 target/exact-filesystem-tool/debug/exact-filesystem
 `,{mode:0o755});
     const helper=value=>`#!/bin/sh\nprintf '%s\\n' '${JSON.stringify({value})}'\n`;
     writeFileSync(join(dir,'helper-source'),helper('checked'));
-    const env={...process.env,PATH:join(dir,'bin')+':'+process.env.PATH};
+    const env={...process.env,PATH:join(dir,'bin')+':'+process.env.PATH,CARGO_TARGET_DIR:undefined};
     delete env.EXACT_FILESYSTEM_HELPER;
     const named=spawnSync(process.execPath,['scripts/filesystem.mjs','--helper'],{cwd:dir,encoding:'utf8',env});
     assert.equal(named.status,0,named.stderr);
@@ -414,7 +685,7 @@ chmod 755 target/exact-filesystem-tool/debug/exact-filesystem
 function helperBuilds() {
   const dir=realpathSync(mkdtempSync(join(tmpdir(),'exact-helper-claim-')));
   mkdirSync(join(dir,'scripts'));mkdirSync(join(dir,'bin'));
-  writeFileSync(join(dir,'scripts/filesystem.mjs'),readFileSync(new URL('./filesystem.mjs',import.meta.url)));
+  stageFilesystem(dir);
   writeFileSync(join(dir,'helper-source'),`#!/bin/sh\nprintf '%s\\n' '{"value":"helper"}'\n`,{mode:0o755});
   writeFileSync(join(dir,'bin/cargo'),`#!/bin/sh
 set -e
@@ -438,7 +709,7 @@ let clock=0;
 helperBuildWait.now=()=>{if(clock<120_000&&(clock+=10_000)===120_000)writeFileSync('waited-'+process.argv[2],'');return clock;};
 try{console.log(filesystem({op:'get'}));}catch(error){console.log(error.message);process.exit(3);}
 `);
-  const env={...process.env,PATH:join(dir,'bin')+':'+process.env.PATH};
+  const env={...process.env,PATH:join(dir,'bin')+':'+process.env.PATH,CARGO_TARGET_DIR:undefined};
   const call=name=>{
     const child=spawn(process.execPath,['caller.mjs',name],{cwd:dir,env,stdio:['ignore','pipe','inherit']});
     let out='';child.stdout.on('data',data=>{out+=data;});
@@ -660,6 +931,19 @@ test('a page takes its language from the manifest, en when it names none', () =>
   } finally { rmSync(dir, {recursive:true, force:true}); }
 });
 
+test('the render host compresses the media types this server does', () => {
+  const list = /const COMPRESSIBLE: &\[&str\] = &\[([^\]]*)\]/.exec(readFileSync(new URL('../host/render/src/encode.rs', import.meta.url), 'utf8'))[1];
+  assert.deepEqual([...list.matchAll(/"([^"]+)"/g)].map(m => m[1]).sort(), [...COMPRESSIBLE].sort());
+});
+
+test('the render host names the media type this server does for each extension this server knows', () => {
+  const arms = /fn content_type\(extension: &str\) -> &'static str \{\s*match extension\.to_ascii_lowercase\(\)\.as_str\(\) \{([^}]*)\}/.exec(readFileSync(new URL('../host/render/src/files.rs', import.meta.url), 'utf8'))[1];
+  const theirs = Object.fromEntries([...arms.matchAll(/((?:"\w+"(?: \| )?)+) => "([^"]+)"/g)].flatMap(([, extensions, type]) => extensions.match(/\w+/g).map(extension => [`.${extension}`, type])));
+  // The render host says a script's, a sheet's and a page's charset, where this server leaves it to the document.
+  const differ = Object.entries(WEB_CONTENT_TYPES).filter(([extension, type]) => ![type, `${type}; charset=utf-8`].includes(theirs[extension]));
+  assert.deepEqual(differ.map(([extension, type]) => `${extension}: ${type}, not ${theirs[extension]}`), []);
+});
+
 test('the production server sends warm bodies compressed, with validators', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'exact-serve-'));
   const glue = Buffer.from('export const glue = 1;\n'.repeat(2000)), page = '<!doctype html><title>x</title>' + '<p>page</p>'.repeat(200);
@@ -668,10 +952,20 @@ test('the production server sends warm bodies compressed, with validators', asyn
   // A game's baked assets compress too (garden's art: 6.65 MiB -> 1.82 MiB gzip).
   mkdirSync(join(dir, 'assets'), { recursive: true }); const model = Buffer.alloc(8192, 3);
   writeFileSync(join(dir, 'assets/crop.model'), model); writeFileSync(join(dir, 'assets/0-srgb-straight.bc.tex'), Buffer.alloc(8192, 5));
+  // Text of every type and the fonts whose tables are stored uncompressed go compressed; WOFF2 compresses its own.
+  const text = Buffer.from('a line of text\n'.repeat(600));
+  const compressed = { '/robots.txt': 'text/plain; charset=utf-8', '/sitemap.xml': 'application/xml', '/assets/notes.md': 'text/markdown; charset=utf-8', '/assets/face.ttf': 'font/ttf', '/assets/face.otf': 'font/otf' };
+  const asIs = { '/assets/face.woff': 'font/woff', '/assets/face.woff2': 'font/woff2', '/assets/dot.png': 'image/png' };
+  for (const path of Object.keys({ ...compressed, ...asIs })) writeFileSync(join(dir, path), text);
+  // A site's own files at its root, which only a JS-target build's server sends, and warms with the rest of its tree.
+  const site = { '/llms.txt': 'text/plain; charset=utf-8', '/notes.md': 'text/markdown; charset=utf-8' };
+  for (const path of Object.keys(site)) writeFileSync(join(dir, path), 'a line of the site\n'.repeat(600));
   // A fresh resident reader: a timed-out test's cleanup can kill the shared one.
   closeFilesystemReader();
   const compression = compressionCache();
-  assert.equal(await warmCompression(dir, compression), 6);
+  assert.equal(await warmCompression(dir, compression), 6 + Object.keys(compressed).length);
+  const tree = compressionCache();
+  assert.equal(await warmCompression(dir, tree, true), 6 + Object.keys({ ...compressed, ...site }).length);
   const get = (server, path, headers = {}) => new Promise((done, fail) => {
     const req = httpRequest({ host: '127.0.0.1', port: server.address().port, path, headers }, res => {
       const chunks = []; res.on('data', c => chunks.push(c)); res.on('end', () => done({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
@@ -681,6 +975,7 @@ test('the production server sends warm bodies compressed, with validators', asyn
   const listen = handler => new Promise(done => { const server = createServer(handler); server.listen(0, '127.0.0.1', () => done(server)); });
   const production = await listen((req, res) => serveStatic(dir, req, res, null, compression));
   const plain = await listen((req, res) => serveStatic(dir, req, res));
+  const built = await listen((req, res) => serveBuildTree(dir, req, res, { compression: tree }));
   try {
     const br = await get(production, '/glue.js', { 'accept-encoding': 'gzip, br' });
     assert.equal(br.headers['content-encoding'], 'br'); assert.equal(br.headers.vary, 'Accept-Encoding');
@@ -688,6 +983,31 @@ test('the production server sends warm bodies compressed, with validators', asyn
     const crop = await get(production, '/assets/crop.model', { 'accept-encoding': 'br' });
     assert.equal(crop.headers['content-encoding'], 'br'); assert.equal(crop.headers['content-type'], 'application/vnd.exact.model');
     assert.deepEqual(brotliDecompressSync(crop.body), model);
+    const sent = async (server, path) => { const { headers } = await get(server, path, { 'accept-encoding': 'br, gzip' }); return [headers['content-type'], headers['content-encoding'], headers.vary]; };
+    for (const [path, type] of Object.entries(compressed)) assert.deepEqual(await sent(production, path), [type, 'br', 'Accept-Encoding'], path);
+    for (const [path, type] of Object.entries(asIs)) assert.deepEqual(await sent(production, path), [type, undefined, undefined], path);
+    for (const [path, type] of Object.entries(compressed)) assert.deepEqual(await sent(built, path), [type, 'br', 'Accept-Encoding'], path);
+    for (const [path, type] of Object.entries(site)) assert.deepEqual(await sent(built, path), [type, 'br', 'Accept-Encoding'], path);
+    // A page's Markdown, negotiated at the page's address.
+    const notes = await get(built, '/notes', { accept: 'text/markdown', 'accept-encoding': 'br' });
+    assert.deepEqual([notes.headers['content-type'], notes.headers['content-encoding'], notes.headers.vary], [site['/notes.md'], 'br', 'Accept, Accept-Encoding']);
+    for (const [path, type] of Object.entries(asIs)) assert.deepEqual(await sent(built, path), [type, undefined, undefined], path);
+    // A range counts the file's bytes: its request gets them unencoded, whatever encodings it accepts.
+    for (const server of [production, built]) {
+      const part = await get(server, '/robots.txt', { 'accept-encoding': 'br', range: 'bytes=1024-2047' });
+      assert.deepEqual([part.status, part.headers['content-encoding'], part.headers['content-range'], part.headers.vary], [206, undefined, `bytes 1024-2047/${text.length}`, 'Accept-Encoding']);
+      assert.deepEqual(part.body, text.subarray(1024, 2048));
+    }
+    // So does a page rendered for its request, which is compressed as it goes.
+    const rendered = mkdtempSync(join(tmpdir(), 'exact-serve-page-')), html = '<!doctype html>' + '<p>rendered</p>'.repeat(600);
+    for (const [file, body] of [['shell.html', '<p>shell</p>'], ['routes.json', JSON.stringify({ routes: [{ name: 'home', pattern: '/', render: 'request' }] })], ['.exact-build.json', JSON.stringify({ exactBuild: 1, target: 'js', files: [] })]]) writeFileSync(join(rendered, file), body);
+    const rendering = await listen((req, res) => serveBuildTree(rendered, req, res, { compression: compressionCache(), pages: async () => ({ html, status: 200, cacheControl: 'no-store' }) }));
+    try {
+      const whole = await get(rendering, '/', { accept: 'text/html', 'accept-encoding': 'br' });
+      assert.deepEqual([whole.status, whole.headers['content-encoding'], brotliDecompressSync(whole.body).toString()], [200, 'br', html]);
+      const part = await get(rendering, '/', { accept: 'text/html', 'accept-encoding': 'br', range: 'bytes=1024-2047' });
+      assert.deepEqual([part.status, part.headers['content-encoding'], part.headers['content-range'], part.body.toString()], [206, undefined, `bytes 1024-2047/${html.length}`, html.slice(1024, 2048)]);
+    } finally { rendering.close(); rmSync(rendered, { recursive: true, force: true }); }
     const gz = await get(production, '/glue.js', { 'accept-encoding': 'gzip, br;q=0' });
     assert.equal(gz.headers['content-encoding'], 'gzip'); assert.deepEqual(gunzipSync(gz.body), glue);
     const identity = await get(production, '/glue.js', { 'accept-encoding': 'identity' });
@@ -703,7 +1023,7 @@ test('the production server sends warm bodies compressed, with validators', asyn
     assert.equal(drive.headers['content-encoding'], undefined, 'a driver or test server sends identity bytes');
     assert.equal(drive.headers.etag, identity.headers.etag);
     assert.equal((await get(plain, '/missing.js')).headers['cache-control'], 'no-store');
-  } finally { production.close(); plain.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { production.close(); plain.close(); built.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 

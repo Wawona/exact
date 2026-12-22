@@ -3,19 +3,19 @@
 
 //! Context for layout.
 
-use super::FontContext;
 use super::context::LayoutContext;
 use super::style::{Brush, StyleProperty, TextStyle, WhiteSpaceCollapse};
+use super::FontContext;
 
 use super::layout::Layout;
 
 use alloc::string::String;
 use core::ops::{Bound, Range, RangeBounds};
 
-use crate::InlineBoxKind;
 use crate::break_overrides::LineBreakOverrideFn;
 use crate::inline_box::InlineBox;
-use crate::resolve::{ResolvedStyle, StyleRun, tree::ItemKind};
+use crate::resolve::{tree::ItemKind, ResolvedStyle, StyleRun};
+use crate::InlineBoxKind;
 
 /// Builder for constructing a text layout with ranged attributes.
 /// The paragraph's base direction, as CSS `direction` sets it.
@@ -78,6 +78,13 @@ impl<'b, B: Brush> RangedBuilder<'b, B> {
 
     pub fn push_inline_box(&mut self, inline_box: InlineBox) {
         self.lcx.inline_boxes.push(inline_box);
+    }
+
+    /// Starts a new shaping run at text index `index`: no ligature, kerning
+    /// or contextual form joins the characters on either side of it, as an
+    /// inline box's padding, border or margin separates them in CSS.
+    pub fn push_shaping_break(&mut self, index: usize) {
+        self.lcx.shaping_breaks.push(index);
     }
 
     /// Set the callback which will be called as a first provider of line breaking decisions.
@@ -402,11 +409,16 @@ fn build_into_layout<B: Brush>(
     layout.data.line_level = line_direction.level().unwrap_or(layout.data.base_level);
     layout.data.text_len = text.len();
 
-    let mut char_index = 0;
-    for style_run in &lcx.style_runs {
-        for _ in text[style_run.range.clone()].chars() {
-            lcx.info[char_index].1 = style_run.style_index;
-            char_index += 1;
+    if !(lcx.style_runs.len() == 1
+        && lcx.style_runs[0].style_index == 0
+        && lcx.style_runs[0].range == (0..text.len()))
+    {
+        let mut char_index = 0;
+        for style_run in &lcx.style_runs {
+            for _ in text[style_run.range.clone()].chars() {
+                lcx.info[char_index].1 = style_run.style_index;
+                char_index += 1;
+            }
         }
     }
 
@@ -419,6 +431,43 @@ fn build_into_layout<B: Brush>(
     // Sort the inline boxes as subsequent code assumes that they are in text index order.
     // Note: It's important that this is a stable sort to allow users to control the order of contiguous inline boxes
     lcx.inline_boxes.sort_by_key(|b| b.index);
+    // VS15 separates the elements of an emoji ZWJ sequence (UTS #51 §2.7.1).
+    // It also prevents a following keycap or modifier from restyling its base.
+    if text.contains('\u{fe0e}') {
+        use icu_properties::{
+            props::{Emoji, EmojiModifier},
+            CodePointSetData,
+        };
+        let mut start = 0;
+        for end in lcx
+            .analysis_data_sources
+            .grapheme_segmenter()
+            .segment_str(text)
+            .skip(1)
+        {
+            let cluster = &text[start..end];
+            if cluster.contains('\u{fe0e}')
+                && cluster
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| CodePointSetData::new::<Emoji>().contains(ch))
+            {
+                let mut previous = None;
+                for (i, ch) in cluster.char_indices() {
+                    if previous == Some('\u{200d}')
+                        || (previous == Some('\u{fe0e}')
+                            && (ch == '\u{20e3}'
+                                || CodePointSetData::new::<EmojiModifier>().contains(ch)))
+                    {
+                        lcx.shaping_breaks.push(start + i);
+                    }
+                    previous = Some(ch);
+                }
+            }
+            start = end;
+        }
+    }
+    lcx.shaping_breaks.sort_unstable();
 
     {
         let query = fcx.collection.query(&mut fcx.source_cache);
@@ -427,6 +476,7 @@ fn build_into_layout<B: Brush>(
             query,
             &lcx.style_table,
             &lcx.inline_boxes,
+            &lcx.shaping_breaks,
             &lcx.info,
             lcx.bidi.levels(),
             &mut lcx.scx,

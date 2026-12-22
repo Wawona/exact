@@ -5,9 +5,16 @@ public func testWidgetReload(_ bytes: UnsafePointer<UInt8>?, _ length: Int) { pr
 #else
 import XCTest
 import ExactCore
+import ExactSnapshot
+import ExactWidgetPublication
 
 @MainActor
 final class WidgetContainerTests: XCTestCase {
+    func testUpdateLocksStayInTheAppsPrivateContainer() throws {
+        let support = try XCTUnwrap(FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first)
+        XCTAssertEqual(WidgetContainer.updateBase, support)
+    }
+
     func testPublicationSkipsUnchangedAssetsAndKeepsPinnedGenerations() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -50,6 +57,22 @@ final class WidgetContainerTests: XCTestCase {
         }
         XCTAssertNoThrow(try WidgetContainer.pin(root: root, compatibility: "cohort"), "a reader with no embedded plan of its own takes what is current")
         XCTAssertThrowsError(try WidgetContainer.pin(root: root, generation: first, compatibility: "cohort", embedded: "build-a"), "a generation published before binaries were named is no binary's")
+    }
+    /// LLP 1126 D9, amended 2026-11-17: a push-to-start names the generation the app runs, as a start from the app
+    /// does, and that generation is published, so the extension renders it and the app's update and end find it.
+    func testPushStartsNameTheRunningGenerationAndPublishIt() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let registry = #"[{"kind":"train","shape":"s1","push":true},{"kind":"quiet","shape":"s2","push":false}]"#
+        let delivered = AssetResolver(root: root, names: ["plans/card.plan", "plans/activities.json"], generation: "delivered") { name in
+            Data((name == "plans/activities.json" ? registry : "plan").utf8)
+        }
+        let entries = try WidgetContainer.pushStarts(delivered, root: root, kinds: ["card"], compatibility: "cohort", embedded: "build-a")
+        let running = WidgetContainer.generationDigest(compatibility: "cohort", publicationID: "delivered")
+        XCTAssertEqual(entries, [["kind": "train", "generation": running, "shape": "s1"]])
+        XCTAssertNotEqual(running, WidgetContainer.generationDigest(compatibility: "cohort", publicationID: "embedded:build-a"))
+        let folder = try WidgetContainer.pin(root: root, generation: running, compatibility: "cohort")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent("plans/activities.json").path))
     }
     func testTypeScriptPublicationRefusesEitherMissingHalf() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -137,14 +160,64 @@ final class WidgetContainerTests: XCTestCase {
         XCTAssertThrowsError(try next.resolve { throw RefreshFailure.offline })
     }
 
+    func testStoreWritesDuringRefreshRestartItUnderTheNewStoreWhileTimeRemains() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        func cache() throws -> WidgetTimelineCache { try WidgetTimelineCache(root: root, kind: "question", generation: "one") }
+        func write(_ counter: Int) throws {
+            try Data("\(counter)".utf8).write(to: root.appendingPathComponent("widget-store-generation"), options: .atomic)
+        }
+        let a = Data("account A".utf8), b = Data("account B".utf8)
+        let begun = try cache()
+        XCTAssertEqual(try begun.resolve { a }, a)
+
+        var attempts = 0
+        let (bytes, revision) = try begun.resolveAcrossWrites(while: { true }) {
+            attempts += 1
+            if attempts < 3 { try write(attempts); return a }
+            return b
+        }
+        XCTAssertEqual(attempts, 3, "each write during a refresh runs it again")
+        XCTAssertEqual(bytes, b, "an answer computed before a write is never returned")
+        XCTAssertTrue(revision.isCurrent)
+        XCTAssertFalse(begun.isCurrent)
+        XCTAssertEqual(try cache().resolve { throw RefreshFailure.offline }, b, "the answer under the new store is kept")
+
+        attempts = 0
+        XCTAssertEqual(try cache().resolveAcrossWrites(while: { true }) {
+            attempts += 1
+            throw RefreshFailure.offline
+        }.bytes, b)
+        XCTAssertEqual(attempts, 1, "a failure other than a store write is not retried")
+
+        attempts = 0
+        XCTAssertThrowsError(try cache().resolveAcrossWrites(while: { attempts < 2 }) {
+            attempts += 1
+            try write(10 + attempts)
+            return a
+        }, "writes that outlast the time fall back")
+        XCTAssertEqual(attempts, 2)
+        XCTAssertThrowsError(try cache().resolve { throw RefreshFailure.offline }, "no answer computed before a write is kept")
+    }
+
+    /// The answers a kind keeps in a generation, one file for each configuration.
+    private func kept(_ root: URL, _ generation: String, _ kind: String) -> [URL] {
+        let directory = root.appendingPathComponent("Library/Caches/widget-timelines/\(generation)/\(kind)")
+        return (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+    }
+
     func testAnUnknownCounterOrUnversionedCacheIsNeverReusedAndALiveRefreshStillAnswers() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let file = root.appendingPathComponent("Library/Caches/widget-timelines/one/question.json")
-        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data(#"[{"date":1,"props":{"question":"Account A"}}]"#.utf8).write(to: file)
         let cache = try WidgetTimelineCache(root: root, kind: "question", generation: "one")
+        _ = try cache.resolve { Data("account A".utf8) }
+        let file = try XCTUnwrap(kept(root, "one", "question").first)
+        try Data(#"[{"date":1,"props":{"question":"Account A"}}]"#.utf8).write(to: file)
         XCTAssertThrowsError(try cache.resolve { throw RefreshFailure.offline }, "an old cache has no proof of its store revision")
+        // A build that kept one file for a kind, whatever its configuration, wrote it here: it is not read.
+        try FileManager.default.removeItem(at: file)
+        try Data(#"{"counter":0,"bytes":"YWNjb3VudCBB"}"#.utf8).write(to: root.appendingPathComponent("Library/Caches/widget-timelines/one/question.json"))
+        XCTAssertThrowsError(try cache.resolve { throw RefreshFailure.offline })
         _ = try cache.resolve { Data("account A".utf8) }
         try Data("corrupt".utf8).write(to: root.appendingPathComponent("widget-store-generation"), options: .atomic)
         XCTAssertFalse(cache.isCurrent)
@@ -155,7 +228,7 @@ final class WidgetContainerTests: XCTestCase {
         XCTAssertThrowsError(try unknown.resolve { throw RefreshFailure.offline })
         try FileManager.default.removeItem(at: file)
         XCTAssertEqual(try unknown.resolve { Data("account B".utf8) }, Data("account B".utf8))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertEqual(kept(root, "one", "question"), [])
         // A write that makes the counter readable mid-refresh refuses delivery.
         XCTAssertThrowsError(try unknown.resolve {
             try Data("2".utf8).write(to: root.appendingPathComponent("widget-store-generation"), options: .atomic)
@@ -173,13 +246,43 @@ final class WidgetContainerTests: XCTestCase {
         let blocked = try WidgetTimelineCache(root: root, kind: "question", generation: "one")
         XCTAssertEqual(try blocked.resolve { Data("account A".utf8) }, Data("account A".utf8))
         try FileManager.default.removeItem(at: caches.appendingPathComponent("one"))
-        let file = caches.appendingPathComponent("two/question.json")
         _ = try WidgetTimelineCache(root: root, kind: "question", generation: "two").resolve { Data("account A".utf8) }
-        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertEqual(kept(root, "two", "question").count, 1)
         try Data("1".utf8).write(to: root.appendingPathComponent("widget-store-generation"), options: .atomic)
         let switched = try WidgetTimelineCache(root: root, kind: "question", generation: "two")
         XCTAssertThrowsError(try switched.resolve { throw RefreshFailure.offline })
-        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path), "account A's answer is not kept past the switch")
+        XCTAssertEqual(kept(root, "two", "question"), [], "account A's answer is not kept past the switch")
+    }
+
+    /// Each configuration has its own in-flight share and last good timeline. A kind keeps
+    /// `WidgetTimelineCache.kept` of them: a write past that removes the answer written longest ago.
+    func testEachConfigurationKeepsItsOwnTimelineAndAKindKeepsABoundedNumber() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        func cache(_ rows: Int?) throws -> WidgetTimelineCache {
+            try WidgetTimelineCache(root: root, kind: "trains", generation: "one", configuration: rows.map { Data(#"{"rows":"\#($0)"}"#.utf8) })
+        }
+        func offline() throws -> Data { throw RefreshFailure.offline }
+        func answer(_ rows: Int) -> Data { Data("rows \(rows)".utf8) }
+        XCTAssertEqual(try cache(0), try cache(0))
+        XCTAssertNotEqual(try cache(0), try cache(1), "another configuration must not join this one's in-flight refresh")
+        XCTAssertNotEqual(try cache(0), try cache(nil))
+        var dated = Set<URL>()
+        for rows in 0...WidgetTimelineCache.kept {
+            XCTAssertThrowsError(try cache(rows).resolve(offline), "no other configuration's answer is this one's last good")
+            XCTAssertEqual(try cache(rows).resolve { answer(rows) }, answer(rows))
+            // Date each answer as it is written, so their order does not rest on the file system's clock.
+            let files = Set(kept(root, "one", "trains"))
+            for file in files.subtracting(dated) {
+                try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: Double(rows))], ofItemAtPath: file.path)
+            }
+            dated = files
+        }
+        XCTAssertEqual(dated.count, WidgetTimelineCache.kept)
+        XCTAssertThrowsError(try cache(0).resolve(offline), "the answer written longest ago is removed")
+        for rows in 1...WidgetTimelineCache.kept { XCTAssertEqual(try cache(rows).resolve(offline), answer(rows)) }
+        XCTAssertThrowsError(try cache(nil).resolve(offline), "an unconfigured placement has no configured one's answer")
     }
 
 

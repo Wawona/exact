@@ -2,15 +2,79 @@
 // observations the driver judges (scripts/agent-check.mjs): each view's box in
 // the viewport, a text's own text, ink and type, whether it fits its box or an
 // ancestor's clip cuts it, a control and who sized it, what lies over its
-// middle at rest, a filled box's fill and edge, and how far a view runs past
+// middle at rest, a control whose hit slop alone takes a tap in the viewport (its
+// box outside it, or empty), a filled box's fill and edge, and how far a view runs past
 // the viewport's sides. Read from the page, never a second model; the
 // background a text stands on is the nearest fill painted under it (LLP
 // 1116.006 D5), else the driver's, from the pixels.
-import { inertAncestor } from './navigation.js';
+import { inertAncestor, knowsPopoverOpen, viewChildren } from './navigation.js';
 const CONTROL = 'button, a[href], input:not([type="hidden"]), select, textarea, [role="button"], [role="link"], [role="tab"], [role="switch"], [role="checkbox"], [role="radio"], [role="menuitem"], [data-exact-on~="press"]';
 // A user agent's own control at its own size (WCAG 2.5.8's exception), unless the author sized it.
 const AGENT_SIZED = 'input[type="checkbox"], input[type="radio"], input[type="range"], input[type="color"], input[type="date"], input[type="time"], input[type="datetime-local"], select, progress';
 const SIZE = ['width', 'height', 'min-width', 'min-height', 'max-width', 'max-height', 'padding-top', 'padding-bottom', 'padding-left', 'padding-right', 'flex-basis'];
+const isControl = el => el.matches(CONTROL) && !el.parentElement?.closest('button, a[href]');
+
+// The browser lays the slop pseudo-element out from its containing block's padding edge.
+// A box with its used insets gives its bounds through transforms and scroll offsets too:
+// `probeLayout` measures one where the element may be transformed.
+function* slopBoxes(e, b, cs, probeLayout) {
+  if (!e.getAttribute('style')?.includes('--exact-hit-slop-')) return;
+  for (const pseudo of ['::before', '::after']) {
+    const p = getComputedStyle(e, pseudo);
+    if (p.content === 'none' || p.position !== 'absolute') continue;
+    let slop;
+    if (!probeLayout && cs.position !== 'static' && !e.scrollTop && !e.scrollLeft) {
+      slop = { left: b.left + parseFloat(cs.borderLeftWidth) + parseFloat(p.left),
+        right: b.right - parseFloat(cs.borderRightWidth) - parseFloat(p.right),
+        top: b.top + parseFloat(cs.borderTopWidth) + parseFloat(p.top),
+        bottom: b.bottom - parseFloat(cs.borderBottomWidth) - parseFloat(p.bottom) };
+      if (!Object.values(slop).every(Number.isFinite)) continue;
+    } else {
+      const probe = document.createElement('span');
+      probe.style.cssText = `all:initial!important;position:absolute!important;inset:${p.inset}!important;visibility:hidden!important;pointer-events:none!important`;
+      e.append(probe); slop = probe.getBoundingClientRect(); probe.remove();
+    }
+    yield [slop, p.pointerEvents];
+  }
+}
+
+// Partition a target at the edges where another box, a clip or a hit-slop pseudo-element can
+// change the hit. A strip belongs to the control elementFromPoint actually reaches. Joining
+// adjacent strips keeps the usual rectangular target one rectangle, however many labels it holds.
+function targetReach(el, bounds, edges, curved, owner) {
+  const left = Math.max(0, bounds.left), right = Math.min(innerWidth, bounds.right);
+  const top = Math.max(0, bounds.top), bottom = Math.min(innerHeight, globalThis.visualViewport?.height ?? innerHeight, bounds.bottom);
+  if (right <= left || bottom <= top) return [];
+  const nearby = edges.filter(b => b.left < right && left < b.right && b.top < bottom && top < b.bottom);
+  const fine = curved.filter(b => b.left < right && left < b.right && b.top < bottom && top < b.bottom);
+  const cuts = (lo, hi, low, high, boxes, shapes) => {
+    const points = new Set([lo, hi]);
+    for (const b of boxes) for (const v of [b[low], b[high]]) if (lo < v && v < hi) points.add(v);
+    // A curve or a tilted edge can cross between two box edges. Measure there in CSS pixels.
+    for (const b of shapes) for (let v = Math.ceil(Math.max(lo, b[low])); v < Math.min(hi, b[high]); v++) points.add(v);
+    return [...points].sort((a, b) => a - b);
+  };
+  const ys = cuts(top, bottom, 'top', 'bottom', nearby, fine), rects = [];
+  let previous = new Map();
+  for (let j = 1; j < ys.length; j++) {
+    const y = (ys[j - 1] + ys[j]) / 2, row = new Map();
+    const atY = b => b.top < y && y < b.bottom;
+    const xs = cuts(left, right, 'left', 'right', nearby.filter(atY), fine.filter(atY));
+    let start;
+    for (let i = 1; i <= xs.length; i++) {
+      if (i < xs.length && owner(document.elementFromPoint((xs[i - 1] + xs[i]) / 2, y)) === el) {
+        start ??= xs[i - 1];
+      } else if (start != null) {
+        const end = xs[i - 1], key = `${start}/${end}`;
+        const rect = previous.get(key) ?? [start, ys[j - 1], end, ys[j]];
+        if (!previous.has(key)) rects.push(rect);
+        rect[3] = ys[j]; row.set(key, rect); start = null;
+      }
+    }
+    previous = row;
+  }
+  return rects;
+}
 
 /** `views`: the runtime's id → element map; `inactive(el)`: under a route or tab its navigation root has not selected. */
 export function observe(views, inactive = () => false) {
@@ -34,10 +98,26 @@ export function observe(views, inactive = () => false) {
   const role = (el, prop) => /^var\(--exact-([\w-]+)/.exec(authored(el, prop))?.[1];
   const W = innerWidth, H = innerHeight, r2 = (x) => Math.round(x * 100) / 100;
   const modal = document.querySelector('dialog:modal');
-  const shown = (el, b) => b.width > 0 && b.height > 0
-    && (!el.checkVisibility || el.checkVisibility({ opacityProperty: true, visibilityProperty: true }))
-    && !inertAncestor(el) && !el.closest('[data-exiting]') && (!modal || modal.contains(el)) && !inactive(el);
-  const opacity = (el) => { let o = 1; for (let e = el; e && e !== document.documentElement; e = e.parentElement) o *= Number(getComputedStyle(e).opacity); return o; };
+  // Folded text has line boxes but no element box. Its nearest box controls rendering; its own visibility can
+  // override that box's, as an ordinary descendant's can.
+  const box = el => {
+    if (!el.hasAttribute('data-exact-text') || getComputedStyle(el).display !== 'contents') return el.getBoundingClientRect();
+    const words = document.createRange(); words.selectNodeContents(el);
+    return words.getBoundingClientRect();
+  };
+  const shown = (el, b, allowEmpty = false) => {
+    let rendered = el;
+    if (getComputedStyle(el).display === 'contents') {
+      if (getComputedStyle(el).visibility !== 'visible') return false;
+      do { rendered = rendered.parentElement; } while (rendered && getComputedStyle(rendered).display === 'contents');
+      if (!rendered || getComputedStyle(rendered).contentVisibility === 'hidden') return false;
+    }
+    return (allowEmpty || b.width > 0 && b.height > 0)
+      && (!rendered.checkVisibility || rendered.checkVisibility({ opacityProperty: true, visibilityProperty: rendered === el }))
+      && !inertAncestor(el) && !el.closest('[data-exiting]') && (!modal || modal.contains(el)) && !inactive(el);
+  };
+  const ownOpacity = el => { const s = getComputedStyle(el); return s.display === 'contents' ? 1 : Number(s.opacity); };
+  const opacity = (el) => { let o = 1; for (let e = el; e && e !== document.documentElement; e = e.parentElement) o *= ownOpacity(e); return o; };
   // What paints that a computed colour does not say: a picture, a native widget, a gradient.
   const opaque = (e, s) => /^(img|svg|canvas|video|iframe|picture|object|embed)$/.test(e.localName) || s.backgroundImage !== 'none'
     || (/^(button|input|select|textarea|progress|meter)$/.test(e.localName) && (s.appearance ?? s.webkitAppearance ?? 'none') !== 'none');
@@ -51,7 +131,7 @@ export function observe(views, inactive = () => false) {
     const cx = at.left + at.width / 2, cy = at.top + at.height / 2, chain = [];
     for (let e = el; e; e = e.parentElement) chain.push(e);
     const alpha = []; // each box's opacity times its ancestors'
-    for (let i = chain.length - 1, o = 1; i >= 0; i--) alpha[i] = o *= Number(getComputedStyle(chain[i]).opacity);
+    for (let i = chain.length - 1, o = 1; i >= 0; i--) alpha[i] = o *= ownOpacity(chain[i]);
     const layers = [];
     let by, accent = false, top = null;
     for (let i = 0; i < chain.length; i++) {
@@ -80,8 +160,12 @@ export function observe(views, inactive = () => false) {
       layers.push(canvasColor); top = document.documentElement;
     }
     // A box painted between the text and that fill, not one of its ancestors: an image under a title, a stacked sibling.
-    const stack = document.elementsFromPoint(Math.min(Math.max(cx, 0), W - 1), Math.min(Math.max(cy, 0), H - 1)), from = stack.indexOf(el);
-    if (from >= 0) for (const e of stack.slice(from + 1)) {
+    const stack = document.elementsFromPoint(Math.min(Math.max(cx, 0), W - 1), Math.min(Math.max(cy, 0), H - 1));
+    // A folded text, or a box `pointer-events: none` takes out of hit testing, has no entry in the stack: scan from its
+    // nearest ancestor that has one, which may be the opaque fill. A fill inside that ancestor paints above everything
+    // the stack holds below it, so nothing there lies between.
+    const anchor = chain.find(e => stack.includes(e));
+    if (anchor && !anchor.contains(top)) for (const e of stack.slice(stack.indexOf(anchor))) {
       if (e === top) break;
       if (!e.contains(el) && !el.contains(e) && paints(e)) return null;
     }
@@ -92,6 +176,11 @@ export function observe(views, inactive = () => false) {
     return { bg: bg.map((v) => Math.round(v)), by, accent, solid };
   };
   const mix = (fg, bg) => [0, 1, 2].map((i) => fg[i] * fg[3] + bg[i] * (1 - fg[3]));
+  // Whether something outside `el` that paints lies over it at (x, y). Unknown, so false, where `el` takes no hit test.
+  const drawnOver = (el, x, y) => {
+    const stack = document.elementsFromPoint(x, y), at = stack.indexOf(el);
+    return at > 0 && stack.slice(0, at).some((e) => !el.contains(e) && paints(e));
+  };
   // The part of box `b` (el's) that is presented: each ancestor that clips or scrolls its overflow cuts it at its padding
   // box, up to a fixed box, which escapes them (LLP 1116.006 D5: a row its list cuts overlaps nothing past the list).
   const visible = (el, b) => {
@@ -109,11 +198,7 @@ export function observe(views, inactive = () => false) {
   };
   // Whether a box holds what a person reads or uses: a control, or a text whose words show. A bare text is
   // `display: contents`, with no box of its own: its words' box is its.
-  const holds = (el) => [...el.querySelectorAll(`[data-exact-text], ${CONTROL}`)].some((e) => {
-    if (getComputedStyle(e).display !== 'contents') return shown(e, e.getBoundingClientRect());
-    const words = document.createRange(); words.selectNodeContents(e);
-    return getComputedStyle(e).visibility === 'visible' && shown(e.parentElement, words.getBoundingClientRect());
-  });
+  const holds = (el) => [...el.querySelectorAll(`[data-exact-text], ${CONTROL}`)].some(e => shown(e, box(e)));
   const fixed = (el, upTo) => { for (let e = el; e && e !== upTo; e = e.parentElement) if (/^(fixed|sticky)$/.test(getComputedStyle(e).position)) return true; return false; };
   const scrolls = (e) => /^(auto|scroll)$/.test(getComputedStyle(e).overflowY) && e.scrollHeight > e.clientHeight + 1;
   // What keeps a box's sideways overflow its own: a box that clips on x, or one that scrolls sideways on purpose (an authored
@@ -140,9 +225,77 @@ export function observe(views, inactive = () => false) {
     const room = parent.clientWidth - parseFloat(ps.paddingLeft) - parseFloat(ps.paddingRight), past = content + pad - room;
     return pad > 0.5 && past > 1.5 && content <= room + 1.5 ? { by: viewOf(parent), dx: r2(past), pad: r2(pad), width: written } : null;
   };
+  const fixedHeightBetween = (el, sheet) => {
+    for (let e = el.parentElement; e && e !== sheet; e = e.parentElement) {
+      if (/^[\d.]+(?:px|rem|em)$/.test(authored(e, 'height'))) return true;
+    }
+    return false;
+  };
+  // A zero-length port still has a position. It may lie on its parent's edge, provided the parent itself is visible.
+  const observeScroll = (el, cs, b, item) => {
+    const list = el.$list;
+    if (list && (!list.index.len || list.portUnknown)) return;
+    const scrollable = value => value === 'auto' || value === 'scroll';
+    const horizontal = scrollable(cs.overflowX) && scrollable(authored(el, 'overflow-x'));
+    for (const axis of ['y', 'x']) {
+      const y = axis === 'y', size = y ? 'height' : 'width', client = y ? el.clientHeight : el.clientWidth;
+      const content = y ? el.scrollHeight : el.scrollWidth;
+      if (list ? list.axis !== axis : !(y ? scrollable(cs.overflowY) : horizontal)) continue;
+      if (client > 44 || content <= client) continue;
+      // CSSOM rounds client sizes. Restore the fractional part of the padding box without counting a scrollbar in the port.
+      const sides = y ? ['Top', 'Bottom'] : ['Left', 'Right'];
+      const paddingBox = sides.reduce((n, side) => n + (cs.boxSizing === 'border-box' ? -parseFloat(cs['border' + side + 'Width']) : parseFloat(cs['padding' + side])), parseFloat(cs[size]));
+      const port = Math.max(0, r2(client + paddingBox - Math.round(paddingBox)));
+      const implicitY = y && horizontal && !scrollable(authored(el, 'overflow-y'));
+      if (port >= 44 || (implicitY && content - port < 44)) continue;
+      const clip = visible(el, { left: 0, top: 0, right: W, bottom: H });
+      const overlaps = (lo, hi, start, length, allowZero) => length > 0 && (allowZero && hi === lo
+        ? lo >= start && lo <= start + length : Math.min(hi, start + length) > Math.max(lo, start));
+      if (!overlaps(b.left, b.right, clip.x, clip.w, !y) || !overlaps(b.top, b.bottom, clip.y, clip.h, y)) continue;
+      const sheet = el.closest('[navigationPresentation="modal"], [navigationPresentation="popover"], [data-exact-in-sheet]');
+      if (y && sheet && W < 840 && H >= 480 && (sheet.getAnimations().some(a => a.playState === 'running') ||
+          sheet.$sheetCanGrow && sheet.getBoundingClientRect().height < H - 12 && !fixedHeightBetween(el, sheet))) continue;
+      // Only a measured row supports a claim about a positive port. A zero port hides even an unmounted row.
+      let first;
+      if (list && !port) first = 44;
+      else {
+        let children = viewChildren(el);
+        if (!el.hasAttribute('data-exact-list') && children.length === 1 && children[0].childElementCount > 1) children = viewChildren(children[0]);
+        for (const child of children) {
+          if (list && !child.hasAttribute('data-listitemkey')) continue;
+          const bounds = box(child);
+          if (shown(child, bounds)) { first = bounds[size]; break; }
+        }
+      }
+      if (!(port < Math.min(44, first))) continue;
+      const parent = getComputedStyle(el.parentElement);
+      const alongFlex = parent.display.includes('flex') && parent.flexDirection.startsWith('column') === y;
+      const props = [size, 'max-' + size];
+      if (alongFlex && cs.flexGrow === '0' && cs.flexShrink === '0') props.push('flex-basis');
+      const sized = props.some(prop => {
+        const said = authored(el, prop);
+        if (!said) return false;
+        const value = el.computedStyleMap?.().get(prop)?.toString() ?? said;
+        if (['auto', 'none', 'initial', 'unset'].includes(value)) return false;
+        return !value.endsWith('px') || parseFloat(value) <= parseFloat(cs[size]) + 0.5;
+      });
+      if (!sized) items.push({ ...item, squeezed: { axis, port, content } });
+    }
+  };
   const page = document.scrollingElement;
+  // The box that covers `el` where `hit` is: the subtree beside `el` that `hit` is in. A subtree drawn around `el`, as a web
+  // sheet's header is (one grid over the whole sheet, its title above the content and its buttons at its foot), covers only
+  // from the top of its first child that starts at or above `my` and ends below `el`'s top, down to its own bottom: a row
+  // under the buttons is cleared by scrolling up past them, not past the whole sheet.
+  const coverBox = (el, hit, my) => {
+    let c = hit; while (c.parentElement && !c.parentElement.contains(el)) c = c.parentElement;
+    const r = c.getBoundingClientRect(), b = el.getBoundingClientRect();
+    if (r.top > b.top || r.bottom < b.bottom) return r;
+    const band = [...c.children].map((k) => k.getBoundingClientRect()).filter((k) => k.height > 0 && k.bottom > b.top && k.top <= my);
+    return band.length ? { top: Math.min(...band.map((k) => k.top)), bottom: r.bottom } : r;
+  };
   // Whether a scroller holding `el` could move it out from under `hit` (or, with none, into view): one `hit` does not
-  // move with. The cover is the subtree beside `el` that `hit` is in (the bar, the header, the sheet), and the middle `my`
+  // move with. The cover is `coverBox` (the bar, the header, the sheet), and the middle `my`
   // clears it by landing above it (the content moves up: room toward the end of at least `my - top`) or below it (the
   // content moves down: room back of at least `bottom - my`), within what the scroller shows of the screen: a bar along
   // its bottom edge is cleared only upward, a header along its top only downward, and a last row that scrolls only a few
@@ -150,8 +303,7 @@ export function observe(views, inactive = () => false) {
   // with the list's whole range to scroll it up by). With no `hit` (`my` unused), `above` says the element lies above
   // the screen: scrolling back reveals.
   const reach = (el, hit, above, my) => {
-    let cover = null;
-    if (hit) { let c = hit; while (c.parentElement && !c.parentElement.contains(el)) c = c.parentElement; cover = c.getBoundingClientRect(); }
+    const cover = hit ? coverBox(el, hit, my) : null;
     for (let s = el.parentElement; s; s = s.parentElement) {
       const scroller = s === page || s === document.body ? page : scrolls(s) ? s : null;
       if (!scroller || (hit && ((scroller !== page && scroller.contains(hit) && !fixed(hit, scroller)) || (scroller === page && !fixed(hit))))) continue;
@@ -174,22 +326,50 @@ export function observe(views, inactive = () => false) {
     return false;
   };
   const items = [];
+  const controlFacts = (el, item) => {
+    item.control = el.localName === 'a' ? 'link' : el.localName === 'input' ? (el.type || 'text') : el.getAttribute('role') || (el.localName === 'button' || el.localName === 'select' || el.localName === 'textarea' ? el.localName : 'press');
+    const own = SIZE.some((p) => authored(el, p));
+    item.sized = !own && (el.hasAttribute('data-native') || el.matches(AGENT_SIZED)) ? 'platform' : 'author';
+    if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') item.disabled = true;
+  };
+  // A control with nothing of its box in the viewport, whose slop may take a tap there (`tapAreaOnly`): an item only
+  // if the hit test below gives it a reach. No ancestor's transform is known yet, so the probe measures its slop.
+  const observeSlopOnly = (el, b, cs, item) => {
+    for (const [r] of slopBoxes(el, b, cs, true)) {
+      if (Math.max(0, r.left) >= Math.min(W, r.right) || Math.max(0, r.top) >= Math.min(H, r.bottom)) continue;
+      controlFacts(el, item);
+      item.tapAreaOnly = true; items.push(item);
+      break;
+    }
+  };
   const out = new Set();
   // Outermost first, so a view past the viewport's side is named and not each of its children.
   const all = [...document.querySelectorAll('#exact-root *')];
   for (const el of all) {
     if (!ids.has(el) || el.namespaceURI !== 'http://www.w3.org/1999/xhtml') continue;
-    const b = el.getBoundingClientRect();
-    if (!shown(el, b)) continue;
+    const b = box(el), scroller = el.dataset.scroll === 'true', control = isControl(el);
+    const empty = !b.width || !b.height, observePort = scroller && (b.width > 0 || b.height > 0);
+    if (!shown(el, b, control || observePort)) continue;
     const cs = getComputedStyle(el), item = { id: ids.get(el), x: r2(b.x), y: r2(b.y), w: r2(b.width), h: r2(b.height) };
+    const pop = knowsPopoverOpen() ? el.closest('[popover]:popover-open') : null;
+    if (pop) item.layer = viewOf(pop) ?? 'popover';
+    if (observePort) observeScroll(el, cs, b, item);
+    // Off the screen, a control out of reach (past its top or bottom, and nothing scrolls to it) is a finding.
+    const outside = !(b.right > 0 && b.bottom > 0 && b.left < W && b.top < H);
+    const offscreen = !empty && outside && b.right > 0 && b.left < W && control && !reach(el, null, b.bottom <= 0);
     // A padded percentage width wider than its parent is a finding wherever the box lies, below the fold too.
-    const padded = widerThanParent(el, cs);
+    const padded = !empty && widerThanParent(el, cs);
+    // An item of its own: a padded box off the screen keeps its finding whether or not its slop takes a tap.
+    if (control && (empty || outside && !offscreen)) observeSlopOnly(el, b, cs, { ...item });
+    if (empty || outside && !offscreen && !padded) continue;
+    // A run of a paragraph that wraps is a box per line (CSS Inline 3 §2): its box bounds them all, and takes in the ends of
+    // lines it shares with the runs before and after it. The driver judges such a run by its lines.
+    const lines = cs.display === 'inline' ? [...el.getClientRects()].filter((r) => r.width > 0 && r.height > 0) : [];
+    if (lines.length > 1) item.lines = lines.map((r) => ({ x: r2(r.left), y: r2(r.top), w: r2(r.width), h: r2(r.height) }));
     if (padded) item.padded = padded;
-    // Off the screen: only a control out of reach (past its top or bottom, and nothing scrolls to it) is anything.
-    if (!(b.right > 0 && b.bottom > 0 && b.left < W && b.top < H)) {
-      if (b.right > 0 && b.left < W && el.matches(CONTROL) && !el.parentElement?.closest('button, a[href]') && !reach(el, null, b.bottom <= 0)) {
-        items.push({ ...item, control: el.localName, sized: 'platform', cover: { kind: 'offscreen', name: b.bottom <= 0 ? 'the top of the screen' : 'the bottom of the screen' } });
-      } else if (padded) items.push(item);
+    if (outside) {
+      if (offscreen) Object.assign(item, { control: el.localName, sized: 'platform', cover: { kind: 'offscreen', name: b.bottom <= 0 ? 'the top of the screen' : 'the bottom of the screen' } });
+      items.push(item);
       continue;
     }
     const o = opacity(el);
@@ -233,6 +413,8 @@ export function observe(views, inactive = () => false) {
         let inked = false;
         for (let a = el; a && !inked; a = a === e ? null : a.parentElement) inked = !!authored(a, 'color');
         if (!inked && e.hasAttribute('data-native')) item.platformInk = true;
+        // The tinted style's label in the button's accent, over a pale fill of it, as iOS's observer says (`tinted`).
+        if (!inked && e.getAttribute('data-button-style') === 'tinted') item.tinted = true;
         break;
       }
       const ellipsis = cs.textOverflow === 'ellipsis' && cs.overflowX !== 'visible';
@@ -257,6 +439,15 @@ export function observe(views, inactive = () => false) {
       }
       const under = backing(el, ink);
       if (under) { item.bg = under.bg; item.on = under.by === item.id ? 'own' : under.by ?? 'page'; if (under.accent) item.onAccentFill = true; if (under.solid) item.solid = true; }
+      else {
+        // The driver then reads the ground at the corners of the presented box (agent-check.mjs `backdrop`, in its order);
+        // a corner another view is drawn over shows that view (a card laid over this text's card), not the ground.
+        const v = visible(el, b), vh = globalThis.visualViewport?.height ?? H, h = vh < H ? Math.min(v.h, Math.max(0, vh - v.y)) : v.h;
+        const i = Math.min(1.5, v.w / 4, h / 4);
+        const over = [[v.x + i, v.y + i], [v.x + v.w - i, v.y + i], [v.x + i, v.y + h - i], [v.x + v.w - i, v.y + h - i]]
+          .flatMap(([x, y], k) => (drawnOver(el, x, y) ? [k] : []));
+        if (over.length) item.drawnOver = over;
+      }
       // An ancestor that clips (never one that scrolls: a person scrolls to it) cutting part of the text away.
       // One that hides it all is a collapsed disclosure, on purpose. What lies past a scroller's edge is reached by
       // scrolling, so an ancestor above that scroller is judged on the part of the text inside the scroller's box:
@@ -276,30 +467,51 @@ export function observe(views, inactive = () => false) {
         if (dx >= 2 || dy >= 2) { item.cut = { by: viewOf(e), dx: r2(dx), dy: r2(dy) }; break; }
       }
     }
-    if (el.matches(CONTROL) && !el.parentElement?.closest('button, a[href]')) {
-      item.control = el.localName === 'a' ? 'link' : el.localName === 'input' ? (el.type || 'text') : el.getAttribute('role') ?? (el.localName === 'button' || el.localName === 'select' || el.localName === 'textarea' ? el.localName : 'press');
-      const own = SIZE.some((p) => authored(el, p));
-      item.sized = !own && (el.hasAttribute('data-native') || el.matches(AGENT_SIZED)) ? 'platform' : 'author';
-      if (el.localName === 'a' && cs.display === 'inline') item.inline = true;
-      if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') item.disabled = true;
+    if (control) {
+      controlFacts(el, item);
+      // A target in a sentence, its size the line's (WCAG 2.5.8's inline exception): a link or a pressable run in a
+      // paragraph that says more than it does.
+      if (cs.display === 'inline') {
+        let p = el.parentElement;
+        while (p && getComputedStyle(p).display === 'inline') p = p.parentElement;
+        if (p && p.textContent.trim() !== el.textContent.trim()) item.inline = true;
+      }
+      if (item.on === undefined) {
+        const under = backing(el, b);
+        if (under) { item.on = under.by === item.id ? 'own' : under.by ?? 'page'; if (under.solid) item.solid = true; }
+      }
+    }
+    // What lets taps through (`pointer-events: none`) is no target, and a hit test cannot say what lies over it. In an
+    // announcement laid over the page (a toast: a live region out of flow), it lies over what is beneath by design.
+    const through = cs.pointerEvents === 'none';
+    if (through) {
+      let live = false, out = false;
+      for (let e = el; e && e.id !== 'exact-root' && !live; e = e.parentElement) {
+        live = /^(polite|assertive)$/.test(e.getAttribute('aria-live') ?? '') || /^(status|alert)$/.test(e.getAttribute('role') ?? '');
+        out ||= /^(absolute|fixed)$/.test(getComputedStyle(e).position);
+      }
+      if (live && out) item.overlay = true;
     }
     // What a finger at its middle reaches; covered only where no scroller could move it clear. Past the screen's top
     // or bottom where nothing scrolls it in (a column taller than the screen) is out of reach: a control's finding.
-    if (item.control || text) {
-      const my = b.top + b.height / 2;
+    if ((item.control || text) && !through) {
+      // A wrapped run's middle may be another run's: a finger aims at its longest line.
+      const at = lines.length > 1 ? lines.reduce((p, q) => (q.width * q.height > p.width * p.height ? q : p)) : b;
+      const my = at.top + at.height / 2;
       if (my >= H || my < 0) { if (item.control && !reach(el, null, my < 0)) item.cover = { kind: 'offscreen', name: my < 0 ? 'the top of the screen' : 'the bottom of the screen' }; }
       else {
-        const cx = Math.min(Math.max(b.left + b.width / 2, 1), W - 1), hit = document.elementFromPoint(cx, my);
+        const cx = Math.min(Math.max(at.left + at.width / 2, 1), W - 1), hit = document.elementFromPoint(cx, my);
         if (hit && hit !== el && !el.contains(hit) && !hit.contains(el)) {
           // What is drawn over its middle at rest (the subtree beside it the hit is in), scrolled clear or not.
           let c = hit; while (c.parentElement && !c.parentElement.contains(el)) c = c.parentElement;
           const cb = c.getBoundingClientRect();
           item.beneath = { by: viewOf(c), x: r2(cb.left), y: r2(cb.top), w: r2(cb.width), h: r2(cb.height) };
-          if (!reach(el, hit, false, my) && !slides(el, b.left + b.width / 2)) item.cover = { by: viewOf(hit), name: hit.localName, kind: modal && !modal.contains(hit) ? 'sheet' : 'node' };
+          if (!reach(el, hit, false, my) && !slides(el, at.left + at.width / 2)) item.cover = { by: viewOf(hit), name: hit.localName, kind: modal && !modal.contains(hit) ? 'sheet' : 'node' };
         }
       }
-      if (text && !item.cut && b.bottom - H >= 2 && b.top < H && !reach(el, null, false)) item.cut = { edge: 'bottom', dx: 0, dy: r2(b.bottom - H) };
     }
+    // Past the screen's bottom where nothing scrolls to it: geometry, whether or not it takes taps.
+    if (text && !item.cut && b.bottom - H >= 2 && b.top < H && !reach(el, null, false)) item.cut = { edge: 'bottom', dx: 0, dy: r2(b.bottom - H) };
     // A card: a filled box, not itself text or a control, that holds a text or a control, its fill what sets that group
     // apart from the page. None is a box with square corners that reaches a side of the viewport (the page itself, or a
     // band across it); a list, whose ground is the page under its rows (a grouped list's grey, its sections the cards);
@@ -326,18 +538,141 @@ export function observe(views, inactive = () => false) {
     }
     if (item.text || item.control || item.fill || item.outX || item.spill || item.padded) items.push(item);
   }
+  const targets = new Map(items.filter(it => it.control).map(it => [views.get(it.id), it]));
+  const owner = hit => {
+    for (let e = hit; e; e = e.parentElement) {
+      if (targets.has(e)) return e;
+      if (e.matches(CONTROL)) return null;
+    }
+    return null;
+  };
+  // A target's least side in CSS px: 44 on a device with touch, whichever pointer it uses now (`any-pointer`, Media
+  // Queries 4 §5.3), else 24.
+  const min = matchMedia('(any-pointer: coarse)').matches ? 44 : 24;
+  if (targets.size) {
+    const edges = [], curved = [], bounds = new Map(), ports = new Map(), transformed = new Set(), tilted = new Set();
+    const include = (target, r) => {
+      if (!target) return;
+      const a = bounds.get(target);
+      bounds.set(target, !a ? r : { left: Math.min(a.left, r.left), right: Math.max(a.right, r.right),
+        top: Math.min(a.top, r.top), bottom: Math.max(a.bottom, r.bottom) });
+    };
+    // A pointer-transparent decoration contributes no boundaries unless a descendant takes input.
+    const participating = new Set();
+    for (let i = all.length - 1; i >= 0; i--) {
+      const e = all[i];
+      if (getComputedStyle(e).pointerEvents !== 'none' || participating.has(e)) {
+        participating.add(e); participating.add(e.parentElement);
+      }
+    }
+    for (const e of all) {
+      if (!participating.has(e)) continue;
+      const b = e.getBoundingClientRect(), cs = getComputedStyle(e);
+      if (transformed.has(e.parentElement) || cs.transform !== 'none' || cs.rotate !== 'none' ||
+          cs.scale !== 'none' || cs.perspective !== 'none' || Number(cs.zoom) !== 1) transformed.add(e);
+      if (tilted.has(e.parentElement) || cs.rotate !== 'none' || cs.perspective !== 'none' || /(?:^| )-/.test(cs.scale) ||
+          /^matrix\(-|^matrix\([^,]+, 0, 0, -/.test(cs.transform) ||
+          cs.transform !== 'none' && !/^matrix\([^,]+, 0, 0, [^,]+, [^,]+, [^)]+\)$/.test(cs.transform)) tilted.add(e);
+      const target = owner(e);
+      for (const line of e.getClientRects()) { edges.push(line); include(target, line); }
+      let squareCorners = false;
+      for (const [slop, pointerEvents] of slopBoxes(e, b, cs, transformed.has(e))) {
+        edges.push(slop); include(target, slop);
+        if (tilted.has(e)) curved.push(slop);
+        // With visible overflow the rectangular pseudo-element itself takes the rounded corners.
+        squareCorners ||= pointerEvents !== 'none' && cs.overflowX === 'visible' && cs.overflowY === 'visible' &&
+          slop.left <= b.left && slop.right >= b.right && slop.top <= b.top && slop.bottom >= b.bottom;
+      }
+      const sx = transformed.has(e) && e.offsetWidth ? b.width / e.offsetWidth : 1;
+      const sy = transformed.has(e) && e.offsetHeight ? b.height / e.offsetHeight : 1;
+      const inset = /^inset\(([-+.%\dpx ]+)\)$/.exec(cs.clipPath);
+      if (tilted.has(e) || cs.clipPath !== 'none' && !inset) curved.push(b);
+      else if (inset) {
+        const [t, r = t, d = t, l = r] = inset[1].trim().split(/\s+/);
+        const offset = (v, extent, scale) => parseFloat(v) * (v.endsWith('%') ? extent / 100 : scale);
+        edges.push({ left: b.left + offset(l, b.width, sx), right: b.right - offset(r, b.width, sx),
+          top: b.top + offset(t, b.height, sy), bottom: b.bottom - offset(d, b.height, sy) });
+      }
+      if (!squareCorners && !tilted.has(e)) for (const [corner, left, top] of [['TopLeft', true, true], ['TopRight', false, true],
+        ['BottomLeft', true, false], ['BottomRight', false, false]]) {
+        const [x, y = x] = cs[`border${corner}Radius`].split(' ');
+        const length = (value, size) => Math.min(size, parseFloat(value) * (value.endsWith('%') ? size / 100 : 1));
+        const rx = length(x, b.width), ry = length(y, b.height);
+        if (rx && ry) curved.push({ left: left ? b.left : b.right - rx, right: left ? b.left + rx : b.right,
+          top: top ? b.top : b.bottom - ry, bottom: top ? b.top + ry : b.bottom });
+      }
+      if (cs.overflowX !== 'visible' || cs.overflowY !== 'visible') {
+        const port = { left: b.left + sx * e.clientLeft, right: b.left + sx * (e.clientLeft + e.clientWidth),
+          top: b.top + sy * e.clientTop, bottom: b.top + sy * (e.clientTop + e.clientHeight), sx, sy,
+        };
+        edges.push({ left: cs.overflowX === 'visible' ? 0 : port.left, right: cs.overflowX === 'visible' ? W : port.right,
+          top: cs.overflowY === 'visible' ? 0 : port.top, bottom: cs.overflowY === 'visible' ? H : port.bottom });
+        ports.set(e, port);
+      }
+    }
+    const measured = new Map(), squares = new Set();
+    const intersects = (a, b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+    for (const [el, it] of targets) {
+      const b = bounds.get(el) ?? el.getBoundingClientRect();
+      const left = Math.max(b.left, 0), right = Math.min(b.right, W), top = Math.max(b.top, 0), bottom = Math.min(b.bottom, H);
+      if (right - left >= 2 * min && bottom - top >= 2 * min && curved.some(c => intersects(b, c))) {
+        for (const [fx, fy] of [[0.5, 0.5], [0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]]) {
+          const x = left + fx * (right - left - min), y = top + fy * (bottom - top - min);
+          if (owner(document.elementFromPoint(x + min / 2, y + min / 2)) !== el) continue;
+          const square = { left: x, top: y, right: x + min, bottom: y + min };
+          const witness = targetReach(el, square, edges, curved, owner);
+          if (witness.length === 1 && witness[0][0] === x && witness[0][1] === y && witness[0][2] === x + min && witness[0][3] === y + min) {
+            squares.add(el); measured.set(el, witness); break;
+          }
+        }
+      }
+      if (!measured.has(el)) measured.set(el, targetReach(el, b, edges, curved, owner));
+      // A scrollport can cut an otherwise reachable row. Only extend a single hit rectangle
+      // at the port edge, up to the drawn box. Slop and overflowing children need a measured hit.
+      const hits = measured.get(el);
+      if (hits.length !== 1) continue;
+      const seen = hits[0], box = el.getBoundingClientRect();
+      let dx = 0, dy = 0, reveal = { left: box.left, top: box.top, right: box.right, bottom: box.bottom };
+      for (let e = el; e; e = e.parentElement) {
+        const cs = getComputedStyle(e);
+        const port = e === page ? { left: 0, top: 0, right: W, bottom: H, sx: 1, sy: 1 } : ports.get(e);
+        if (!port) { if (cs.position === 'fixed') break; continue; }
+        if (/^(hidden|clip)$/.test(cs.overflowX)) { reveal.left = Math.max(reveal.left, port.left); reveal.right = Math.min(reveal.right, port.right); }
+        if (/^(hidden|clip)$/.test(cs.overflowY)) { reveal.top = Math.max(reveal.top, port.top); reveal.bottom = Math.min(reveal.bottom, port.bottom); }
+        const gain = (l, r, lo, hi, back, end) => Math.max(0,
+          Math.min(r - l, hi - lo, r + back - lo, hi - (l - end)) - Math.max(0, Math.min(r, hi) - Math.max(l, lo)));
+        if ((e === page || /^(auto|scroll)$/.test(cs.overflowX)) && (Math.abs(seen[0] - port.left) < 0.01 || Math.abs(seen[2] - port.right) < 0.01)) dx = Math.max(dx,
+          gain(reveal.left, reveal.right, port.left, port.right, port.sx * e.scrollLeft, port.sx * (e.scrollWidth - e.clientWidth - e.scrollLeft)));
+        if ((e === page || /^(auto|scroll)$/.test(cs.overflowY)) && (Math.abs(seen[1] - port.top) < 0.01 || Math.abs(seen[3] - port.bottom) < 0.01)) dy = Math.max(dy,
+          gain(reveal.top, reveal.bottom, port.top, port.bottom, port.sy * e.scrollTop, port.sy * (e.scrollHeight - e.clientHeight - e.scrollTop)));
+        if (cs.position === 'fixed') break;
+      }
+      if (dx || dy) it.scrollGain = [r2(dx), r2(dy)];
+    }
+    // A proven square settles size. Outside it, only the spacing circles of potentially
+    // undersized neighbors need the large control's hit region.
+    for (const [peer, rs] of measured) {
+      if (!squares.size || squares.has(peer) || !rs.length || rs.some(([l, t, r, b]) => Math.min(r - l, b - t) >= min)) continue;
+      const x = (Math.min(...rs.map(r => r[0])) + Math.max(...rs.map(r => r[2]))) / 2;
+      const y = (Math.min(...rs.map(r => r[1])) + Math.max(...rs.map(r => r[3]))) / 2;
+      const circleBox = { left: x - min / 2, right: x + min / 2, top: y - min / 2, bottom: y + min / 2 };
+      for (const el of squares) if (intersects(bounds.get(el), circleBox)) {
+        measured.get(el).push(...targetReach(el, circleBox, edges, curved, owner));
+      }
+    }
+    for (const [el, it] of targets) {
+      const reachRects = measured.get(el).map(rect => rect.map(r2));
+      const box = [it.x, it.y, it.x + it.w, it.y + it.h];
+      if (it.tapAreaOnly || reachRects.length !== 1 || reachRects[0].some((v, i) => Math.abs(v - box[i]) > 0.01)) it.reach = reachRects;
+    }
+  }
   // LLP 1116.004 D1.3: a phone's layout at a desktop width, as advice (never a finding): a root tab bar stretched along
-  // the window's bottom, and a stack the projection did not split whose root route's list pushed the detail shown. A
-  // list at the root may push or not (a settings list's steppers): nothing says, so nothing is advised.
+  // the window's bottom. The advice for a list beside its detail is LLP 1127 D1's, held until its qualification (§3).
   const advice = [];
-  if (W >= 900) for (const nav of document.querySelectorAll('#exact-root [navigationBack]')) {
+  if (W >= 840) for (const nav of document.querySelectorAll('#exact-root [navigationBack]')) {
     const bar = [...nav.querySelectorAll('[role="tablist"]')].find((l) => l.parentElement?.closest('[navigationKey]') === nav && l.querySelector(':scope > [role="tab"][aria-controls]'));
     const bb = bar?.getBoundingClientRect();
     if (bb && !nav.hasAttribute('data-exact-sidebar') && bb.width >= W * 0.75 && bb.bottom >= H - 2 && bb.height * 4 < bb.width) advice.push({ kind: 'tabbar', id: viewOf(bar), w: r2(bb.width) });
-    const key = nav.getAttribute('navigationKey'), top = [...nav.querySelectorAll('[navigationKey]')].find((r) => r !== nav && r.getAttribute('navigationKey') === key && r.parentElement.closest('[navigationKey]') === nav);
-    const first = top && [...top.parentElement.children].find((r) => r.hasAttribute('navigationKey'));
-    if (!first || first === top || first.hasAttribute('data-exact-split') || first.getAttribute('navigationSplit') === 'none' || /^(modal|fullscreen)$/.test(top.getAttribute('navigationPresentation') ?? '')) continue;
-    if (first.querySelector('[role="list"] :is(button, a[href])')) advice.push({ kind: 'push', id: viewOf(top) });
   }
   // The scheme the page draws in: a light-dark() probe in the root, whatever the system says.
   const root = document.getElementById('exact-root'), probe = document.createElement('span');
@@ -351,6 +686,7 @@ export function observe(views, inactive = () => false) {
     for (const name of JSON.parse(names).split(' ')) { probe.style.color = `var(--exact-${name})`; palette[scheme][name] = rgba(getComputedStyle(probe).color); }
   }
   probe.remove();
-  const coarse = matchMedia('(any-pointer: coarse)').matches, overlap = Math.max(0, H - (globalThis.visualViewport?.height ?? H));
-  return { viewport: { w: W, h: H, scrollW: page.scrollWidth }, scheme: used, ...(names ? { palette } : {}), target: coarse ? 44 : 24, ...(overlap ? { keyboard: r2(H - overlap) } : {}), items, ...(advice.length ? { advice } : {}) };
+  const overlap = Math.max(0, H - (globalThis.visualViewport?.height ?? H));
+  return { viewport: { w: W, h: H, scrollW: page.scrollWidth }, scheme: used, ...(names ? { palette } : {}), target: min, ...(overlap ? { keyboard: r2(H - overlap) } : {}),
+    items: items.filter(it => !it.tapAreaOnly || it.reach.length), ...(advice.length ? { advice } : {}) };
 }

@@ -2,6 +2,7 @@
 import UIKit
 import XCTest
 @testable import ExactKit
+@testable import ExactNavigation
 
 /// A press and the focus it takes on UIKit. A tap focuses only a node that
 /// asked for focus (`focusesOnPress`), as UIKit's buttons take none from a
@@ -47,6 +48,18 @@ final class PressFocusIOSTests: XCTestCase {
         presenter(node(1, "view", w: 400, h: 400) + node(2, "input", w: 300, h: 34) + node(3, "button", handlers: ["press"], y: 200)
                   + [["op": "children", "id": 1, "ids": [2, 3]], ["op": "roots", "ids": [1]]])
     }
+
+    func testSelectTextDoesNotRefocusAnAlreadyFocusedField() throws {
+        let p = composer()
+        let node = try XCTUnwrap(p.views[2])
+        node.applyProps(set: ["id": "a", "value": "hello"], clear: [])
+        let field = try XCTUnwrap(p.views[2]?.field)
+        p.focusElement(["a"])
+        XCTAssertTrue(field.isFirstResponder)
+        p.focusElement(["a"], selectText: true)
+        XCTAssertEqual(field.offset(from: field.beginningOfDocument, to: try XCTUnwrap(field.selectedTextRange?.start)), 0)
+        XCTAssertEqual(field.offset(from: field.beginningOfDocument, to: try XCTUnwrap(field.selectedTextRange?.end)), 5)
+    }
     /// A touch resting at one window point, wherever its view goes.
     private final class PointTouch: UITouch {
         var point: CGPoint
@@ -72,7 +85,7 @@ final class PressFocusIOSTests: XCTestCase {
         let text = try XCTUnwrap(p.views[5])
         let scroll = try XCTUnwrap(p.views[4]?.scroll)
         window.layoutIfNeeded()
-        XCTAssertTrue(text.superview === scroll, "the authored text is beneath Exact's inserted UIScrollView")
+        XCTAssertTrue(text.superview === scroll.content, "the authored text is beneath Exact's inserted UIScrollView")
         let point = scroll.convert(CGPoint(x: scroll.bounds.minX + 20, y: scroll.bounds.midY), to: nil)
         let hit = try XCTUnwrap(window.hitTest(window.convert(point, from: nil), with: nil))
         guard hit === text else {
@@ -234,8 +247,8 @@ final class PressFocusIOSTests: XCTestCase {
                           ["op": "content", "id": 6, "w": 900.0, "h": 44.0],
                           ["op": "children", "id": 6, "ids": [5]], ["op": "children", "id": 4, "ids": [6]]]))
         let inner = try XCTUnwrap(p.views[6]?.scroll), outer = try XCTUnwrap(p.views[4]?.scroll)
-        XCTAssertTrue(text.superview === inner)
-        XCTAssertTrue(p.views[6]?.superview === outer)
+        XCTAssertTrue(text.superview === inner.content)
+        XCTAssertTrue(p.views[6]?.superview === outer.content)
         outer.contentOffset.x = 100; inner.contentOffset.x = 20
         var pressed: [UInt32] = []; p.onPress = { pressed.append($0) }
         let point = outer.convert(CGPoint(x: outer.bounds.minX + 20, y: outer.bounds.midY), to: nil)
@@ -347,12 +360,15 @@ final class PressFocusIOSTests: XCTestCase {
             let touch = try textTouch(p), inside = touch.point
             text.touchesBegan([touch], with: nil)
             let original = try XCTUnwrap(button.pressContact)
+            // A node holds one press, so a down replaces only a contact already
+            // cancelled, as a disable or a reparenting cancels it.
+            button.cancelPressContact()
+            XCTAssertTrue(original.cancelled)
             // Reuse the same UITouch deliberately: address equality cannot
             // distinguish two contact records, without relying on an allocator.
             button.touchesBegan([touch], with: nil)
             let replacement = try XCTUnwrap(button.pressContact)
             XCTAssertFalse(replacement === original)
-            XCTAssertTrue(original.cancelled)
             let dimmed = button.press.dimmedAt
             switch phase {
             case "move":
@@ -591,6 +607,93 @@ final class PressFocusIOSTests: XCTestCase {
         XCTAssertFalse(field.isFirstResponder, "a turn later, it had had its autofocus")
     }
 
+    // MARK: On a page a frame has shown, an autofocus takes the focus in the turn that mounts it
+
+    /// Waits for a frame to show the page (1), as a person sees it before
+    /// tapping. What the last frame showed is read in a scene's window.
+    private func shown(_ p: Presenter) throws -> Presenter {
+        let deadline = Date().addingTimeInterval(5)
+        while !(p.views[1].map(p.showed) ?? false), Date() < deadline { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01)) }
+        XCTAssertEqual(try XCTUnwrap(p.views[1]).shown, .showed, "a frame showed the page")
+        return p
+    }
+
+    /// A press that mounts a field with `autofocus` while another keeps the
+    /// keyboard: the new field has the focus when the press returns.
+    func testOnAShownPageAPressHandsTheKeptFocusToItsAutofocusInItsTurn() throws {
+        guard hostedWindowScene() != nil else { throw missing("scene", "what the last frame showed is read in a scene's window") }
+        let p = try shown(composer())
+        let field = try XCTUnwrap(p.views[2]?.field), button = try XCTUnwrap(p.views[3])
+        XCTAssertTrue(field.becomeFirstResponder())
+        let sheet = wireBatch(node(4, "textarea", ["autofocus": "true"], y: 260, w: 300, h: 120) + [["op": "children", "id": 1, "ids": [2, 3, 4]]])
+        p.onPress = { _ in
+            p.apply(sheet)
+            p.syncAccessibility()
+        }
+        tap(button)
+        XCTAssertTrue(try XCTUnwrap(p.views[4]?.textArea).isFirstResponder, "the mounted field took its autofocus in the press's turn")
+        XCTAssertFalse(field.isFirstResponder)
+        XCTAssertNil(p.pressHandoff, "its autofocus spent the handoff")
+    }
+
+    /// A press that mounts two autofocused fields (a reply's subject and
+    /// body): the first in the walk's order takes the focus in its turn.
+    func testOnAShownPageAPressMountingTwoAutofocusesFocusesTheFirstInItsTurn() throws {
+        guard hostedWindowScene() != nil else { throw missing("scene", "what the last frame showed is read in a scene's window") }
+        let p = try shown(composer())
+        let field = try XCTUnwrap(p.views[2]?.field), button = try XCTUnwrap(p.views[3])
+        XCTAssertTrue(field.becomeFirstResponder())
+        let reply = wireBatch(node(4, "input", ["autofocus": "true"], y: 260, w: 300, h: 34)
+                              + node(5, "textarea", ["autofocus": "true"], y: 300, w: 300, h: 90)
+                              + [["op": "children", "id": 1, "ids": [2, 3, 4, 5]]])
+        p.onPress = { _ in
+            p.apply(reply)
+            p.syncAccessibility()
+        }
+        tap(button)
+        XCTAssertTrue(try XCTUnwrap(p.views[4]?.field).isFirstResponder, "the first mounted field took its autofocus in the press's turn")
+        XCTAssertFalse(try XCTUnwrap(p.views[5]?.textArea).isFirstResponder)
+        waitFor("a frame shows both fields") { [4, 5].allSatisfy { p.views[$0].map(p.showed) ?? false } }
+        p.syncAccessibility()
+        XCTAssertTrue(try XCTUnwrap(p.views[4]?.field).isFirstResponder, "and keeps it after the frame that shows them")
+    }
+
+    /// Two autofocused fields a batch mounts with nothing focused (a timer's
+    /// answer): the first in the walk's order takes the focus in that turn.
+    func testOnAShownPageTwoAutofocusesMountedTogetherFocusTheFirstInTheirTurn() throws {
+        guard hostedWindowScene() != nil else { throw missing("scene", "what the last frame showed is read in a scene's window") }
+        let p = try shown(presenter(node(1, "view", w: 400, h: 400) + [["op": "roots", "ids": [1]]]))
+        p.apply(wireBatch(node(4, "textarea", ["autofocus": "true"], y: 200, w: 300, h: 90)
+                          + node(5, "input", ["autofocus": "true"], y: 20, w: 300, h: 34)
+                          + [["op": "children", "id": 1, "ids": [5, 4]]]))
+        p.syncAccessibility(changed: [1, 4, 5])
+        XCTAssertTrue(try XCTUnwrap(p.views[4]?.textArea).isFirstResponder, "the walk's first took the focus in the batch's turn")
+        XCTAssertFalse(try XCTUnwrap(p.views[5]?.field).isFirstResponder)
+    }
+
+    /// A field mounted with `autofocus` and moved out of the window in its
+    /// turn (a grouped row going into its cell): it takes the focus where it
+    /// lands in that turn; put back a turn later, it takes nothing.
+    func testOnAShownPageAnAutofocusMovedOutOfTheWindowInItsTurnRunsWhereItLands() throws {
+        guard hostedWindowScene() != nil else { throw missing("scene", "what the last frame showed is read in a scene's window") }
+        let p = try shown(presenter(node(1, "view", w: 400, h: 400) + [["op": "roots", "ids": [1]]]))
+        p.apply(wireBatch(node(2, "input", ["autofocus": "true"], w: 300, h: 34) + [["op": "children", "id": 1, "ids": [2]]]))
+        p.syncAccessibility()
+        let node = try XCTUnwrap(p.views[2]), field = try XCTUnwrap(node.field)
+        XCTAssertTrue(field.isFirstResponder, "its autofocus focused it in the batch's turn")
+        let home = try XCTUnwrap(node.superview), cell = UIView(frame: window.bounds)
+        cell.addSubview(node)
+        window.addSubview(cell)
+        p.syncAccessibility()
+        XCTAssertTrue(field.isFirstResponder, "where it landed, in the same turn")
+        XCTAssertTrue(p.autofocusedThisTurn === node)
+        waitFor("its autofocus's turn ends") { p.autofocusedThisTurn == nil }
+        cell.removeFromSuperview()
+        home.addSubview(node)
+        p.syncAccessibility()
+        XCTAssertFalse(field.isFirstResponder, "a turn later, it had had its autofocus")
+    }
+
     /// A FAB that asked for focus (a tabindex) keeps the focus its tap gave
     /// it against an autofocus mounted after the press, by work the press
     /// did not start (a timer's), as Chrome and AppKit keep it.
@@ -680,8 +783,8 @@ final class PressFocusIOSTests: XCTestCase {
         _ = Agent(session: session).clock(["take": true])
         let opener = try XCTUnwrap(fixtureNode(p, "open-focused-note"))
         tap(opener)
-        until { self.window.rootViewController?.presentedViewController != nil && !p.modals.inTransition }
-        XCTAssertFalse(p.modals.inTransition, "the sheet finished presenting before dismissal")
+        until { self.window.rootViewController?.presentedViewController != nil && !p.modalHost.inTransition }
+        XCTAssertFalse(p.modalHost.inTransition, "the sheet finished presenting before dismissal")
         let sheet = try XCTUnwrap(window.rootViewController?.presentedViewController)
         XCTAssertNil(fixtureNode(p, "note-text"), "dismissed before the answer")
         XCTAssertNotNil(p.pressHandoff, "the sheet's route holds the handoff till then")
@@ -690,7 +793,7 @@ final class PressFocusIOSTests: XCTestCase {
         let dismissed = expectation(description: "the sheet finished dismissing")
         let presenting = try XCTUnwrap(sheet.presentingViewController)
         presenting.dismiss(animated: false) {
-            p.modals.presentationControllerDidDismiss(controller)
+            p.modalHost.presentationControllerDidDismiss(controller)
             dismissed.fulfill()
         }
         wait(for: [dismissed], timeout: 10)
@@ -870,6 +973,41 @@ final class PressFocusIOSTests: XCTestCase {
         let button = try XCTUnwrap(p.views[2])
         tap(button)
         XCTAssertTrue(button.isFirstResponder)
+    }
+
+    /// The first root hears a key and the clipboard with nothing focused
+    /// (`Presenter.keyRoot`), so those handlers alone make it no stop and a
+    /// tap gives it no focus (`focusesOnPress`, which a press's one focus
+    /// decision reads), as on the web (docs/contract-grammar.md#keys). Beside
+    /// a `press`, `focus` or `blur` handler, or with a `tabindex`, it is a stop.
+    func testARootThatOnlyHearsKeysIsNoStopAndTakesNoTapsFocus() throws {
+        func page(_ handlers: [String], _ props: [String: String] = [:]) throws -> (Presenter, NodeView) {
+            let p = presenter(node(1, "view", props, handlers: handlers, w: 400, h: 400) + node(2, "view", handlers: ["key"], y: 100)
+                              + [["op": "children", "id": 1, "ids": [2]], ["op": "roots", "ids": [1]]])
+            return (p, try XCTUnwrap(p.views[1]))
+        }
+        for handlers in [["key"], ["keyup"], ["copy", "cut", "paste"]] {
+            let (p, root) = try page(handlers)
+            XCTAssertFalse(root.canBecomeFirstResponder, "\(handlers)")
+            withExtendedLifetime(p) {}
+        }
+        var (p, root) = try page(["key"])
+        XCTAssertFalse(root.focusesOnPress, "a tap on the page focuses no root")
+        var heard: [UInt32] = []
+        p.onKey = { id, _ in heard.append(id) }
+        XCTAssertFalse(p.keyDown(at: p.keyRoot, "a"))
+        XCTAssertEqual(heard, [1], "with nothing focused the root still hears the key")
+        XCTAssertTrue(p.moveFocus(backward: false))
+        XCTAssertTrue(try XCTUnwrap(p.views[2]).isFirstResponder, "Tab's first stop is the `key` box that is no root")
+
+        (p, root) = try page(["key", "focus"])
+        XCTAssertTrue(root.focusesOnPress, "a root that hears the focus takes it from a tap")
+        let stops: [([String], [String: String])] = [(["key", "press"], [:]), (["key"], ["tabIndex": "0"])]
+        for (handlers, props) in stops {
+            (p, root) = try page(handlers, props)
+            XCTAssertTrue(p.moveFocus(backward: false), "\(handlers) \(props)")
+            XCTAssertTrue(root.isFirstResponder, "\(handlers) \(props): Tab's first stop")
+        }
     }
 
     func testCaptureOnlyWrapperIsNoStopAndHearsTheChildBeforeItsKey() throws {

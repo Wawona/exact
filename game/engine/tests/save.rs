@@ -164,3 +164,178 @@ fn engine_scene_components_first_spawned_mid_game_restore_unregistered() {
         exact_game::Vec3::new(1.0, 2.0, 0.0).into()
     );
 }
+
+#[test]
+fn a_light_at_the_default_decay_keeps_the_encoding_it_had_without_one() {
+    use exact_game::data::{bin, hash, json};
+    use exact_game::{PointLight, SpotLight};
+    // The records as they were before `decay`.
+    #[derive(Data, Default)]
+    struct Point {
+        color: [f32; 3],
+        intensity: f32,
+        range: f32,
+    }
+    #[derive(Data, Default)]
+    struct Spot {
+        color: [f32; 3],
+        intensity: f32,
+        range: f32,
+        inner: f32,
+        outer: f32,
+    }
+    let point = PointLight::default();
+    let old = Point {
+        color: point.color,
+        intensity: point.intensity,
+        range: point.range,
+    };
+    assert_eq!(bin::to_vec(&point), bin::to_vec(&old));
+    assert_eq!(hash::of(&point), hash::of(&old));
+    let spot = SpotLight::default();
+    let old = Spot {
+        color: spot.color,
+        intensity: spot.intensity,
+        range: spot.range,
+        inner: spot.inner,
+        outer: spot.outer,
+    };
+    assert_eq!(bin::to_vec(&spot), bin::to_vec(&old));
+    assert_eq!(hash::of(&spot), hash::of(&old));
+    assert_eq!(PointLight::TYPE_ID, "table:exact_game::scene::PointLight");
+
+    // Another decay is saved and restored, and changes the hash.
+    let flat = SpotLight { decay: 0., ..spot };
+    assert_ne!(hash::of(&flat), hash::of(&spot));
+    let mut w = World::new(60, 0);
+    let lamp = w.spawn((Transform::default(), flat));
+    let bytes = w.save();
+    let mut fresh = World::new(60, 0);
+    fresh.load(&bytes).unwrap();
+    assert_eq!(fresh.get::<SpotLight>(lamp).unwrap().decay, 0.);
+    assert_eq!(fresh.hash(), w.hash());
+    // A record without it is the default decay, even over a light that had another.
+    let mut patched = flat;
+    json::read_into(&json::to_string(&spot).unwrap(), &mut patched).unwrap();
+    assert_eq!(patched, spot);
+    assert!(!json::to_string(&spot).unwrap().contains("decay"));
+    assert!(json::to_string(&flat).unwrap().contains("\"decay\""));
+}
+
+#[test]
+fn shadows_at_the_default_local_settings_keep_their_encoding() {
+    use exact_game::data::{bin, hash};
+    use exact_game::{ShadowBox, ShadowFilter, Shadows};
+    // The record as it was before the local settings.
+    #[derive(Data, Default)]
+    struct Old {
+        fixed_box: Option<ShadowBox>,
+        cache_static: bool,
+        resolution: u32,
+        distance: f32,
+        cascades: u32,
+        softness: f32,
+        filter: ShadowFilter,
+        strength: f32,
+    }
+    let shadows = Shadows {
+        resolution: 4096,
+        ..Default::default()
+    };
+    let old = Old {
+        fixed_box: shadows.fixed_box,
+        cache_static: shadows.cache_static,
+        resolution: shadows.resolution,
+        distance: shadows.distance,
+        cascades: shadows.cascades,
+        softness: shadows.softness,
+        filter: shadows.filter,
+        strength: shadows.strength,
+    };
+    assert_eq!(bin::to_vec(&shadows), bin::to_vec(&old));
+    assert_eq!(hash::of(&shadows), hash::of(&old));
+    let local = Shadows {
+        local_resolution: 2048,
+        local_filter: ShadowFilter::PcfSoft {
+            depth_bias: 0.0001,
+            normal_bias: 0.01,
+        },
+        ..shadows
+    };
+    assert_ne!(hash::of(&local), hash::of(&shadows));
+    assert_eq!(
+        bin::from_slice::<Shadows>(&bin::to_vec(&local)).unwrap(),
+        local
+    );
+    let mut w = World::new(60, 0);
+    w.insert_resource(local);
+    let mut fresh = World::new(60, 0);
+    fresh.load(&w.save()).unwrap();
+    assert_eq!(*fresh.resource::<Shadows>(), local);
+}
+
+#[test]
+fn invalid_shadows_fixed_box_refuses_on_load_and_restore() {
+    use exact_game::{Game, Input, ShadowBox, Shadows, Sim, Vec3};
+
+    struct Empty;
+    impl Game for Empty {
+        type Args = ();
+        const ID: &'static str = "test.invalid-shadow-box";
+        fn setup(_: &mut World, _: &()) {}
+        fn tick(_: &mut World, _: &Input, _: &()) {}
+    }
+
+    for fixed_box in [
+        ShadowBox {
+            center: Vec3::ZERO,
+            half_width: 0.0,
+            half_depth: 10.0,
+        },
+        ShadowBox {
+            center: Vec3::ZERO,
+            half_width: -1.0,
+            half_depth: 10.0,
+        },
+        ShadowBox {
+            center: Vec3::ZERO,
+            half_width: f32::NAN,
+            half_depth: 10.0,
+        },
+        ShadowBox {
+            center: Vec3::ZERO,
+            half_width: 10.0,
+            half_depth: f32::INFINITY,
+        },
+        ShadowBox {
+            center: Vec3::NAN,
+            half_width: 10.0,
+            half_depth: 10.0,
+        },
+    ] {
+        let mut w = World::new(60, 0);
+        w.insert_resource(Shadows {
+            fixed_box: Some(fixed_box),
+            ..Default::default()
+        });
+        let world_save = w.save();
+        let mut restored = World::new(60, 0);
+        let err = restored.load(&world_save).unwrap_err();
+        assert!(err.to_string().contains("sun box"), "{err}");
+
+        let mut sim = Sim::<Empty>::new(()).unwrap();
+        sim.world_mut().insert_resource(Shadows {
+            fixed_box: Some(fixed_box),
+            ..Default::default()
+        });
+        let sim_save = sim.save().unwrap();
+        let mut restored_sim = Sim::<Empty>::new(()).unwrap();
+        let err = restored_sim.restore(&sim_save).unwrap_err();
+        assert!(err.to_string().contains("sun box"), "{err}");
+    }
+
+    let mut box_edit = ShadowBox::default();
+    assert!(box_edit.set_field("half_width", "0").is_err());
+    assert!(box_edit.set_field("half_depth", "-2").is_err());
+    assert_eq!(box_edit, ShadowBox::default());
+}

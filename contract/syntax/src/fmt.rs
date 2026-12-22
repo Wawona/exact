@@ -99,6 +99,7 @@ fn operators(tokens: &[Token]) -> (BTreeSet<Span>, BTreeSet<Span>) {
                             | "if"
                             | "for"
                             | "match"
+                            | "case"
                             | "with"
                             | "return"
                     ),
@@ -124,6 +125,14 @@ fn ordinary(t: &Token) -> bool {
 
 fn text<'a>(t: &Token, lines: &[&'a str]) -> &'a str {
     &lines[t.span.line as usize - 1][t.span.col as usize - 1..t.span.end_col as usize - 1]
+}
+
+fn line_content(line: usize, raw: &str) -> &str {
+    if line == 0 {
+        raw.strip_prefix('\u{feff}').unwrap_or(raw)
+    } else {
+        raw
+    }
 }
 
 struct Layout<'a> {
@@ -173,7 +182,8 @@ impl<'a> Layout<'a> {
                             .count();
                         levels[line] = depth;
                         indents[line] = depth + brackets.saturating_sub(leading_closes);
-                        let width = lines[line].len() - lines[line].trim_start().len();
+                        let content = line_content(line, lines[line]);
+                        let width = content.len() - content.trim_start().len();
                         widths.entry(width).or_default().push((line, indents[line]));
                     }
                     by_line[line].push(i);
@@ -189,8 +199,9 @@ impl<'a> Layout<'a> {
         // Comments do not participate in indentation grammar. Keep them at
         // the level of the nearest code line with their original indentation.
         for (line, raw) in lines.iter().enumerate() {
-            if by_line[line].is_empty() && !raw.trim().is_empty() {
-                let width = raw.len() - raw.trim_start().len();
+            let content = line_content(line, raw);
+            if by_line[line].is_empty() && !content.trim().is_empty() {
+                let width = content.len() - content.trim_start().len();
                 indents[line] = width / 2;
                 if let Some(nearby) = widths.get(&width) {
                     let at = nearby.partition_point(|(l, _)| *l < line);
@@ -248,6 +259,9 @@ impl<'a> Layout<'a> {
                 self.attributes.insert(ordinary[at].span);
             }
         }
+        if let Some(routes) = &file.routes {
+            self.attributes.extend(routes.fields.iter().map(|a| a.span));
+        }
         for route in file.routes.iter().flat_map(|r| &r.rows) {
             self.attributes.extend(route.fields.iter().map(|a| a.span));
         }
@@ -258,6 +272,26 @@ impl<'a> Layout<'a> {
             self.ty(&function.ret);
             for ty in function.params.iter().filter_map(|p| p.ty.as_ref()) {
                 self.ty(ty);
+            }
+        }
+        for source in &file.sources {
+            self.ty(&source.shape);
+            for ty in source.params.iter().filter_map(|p| p.ty.as_ref()) {
+                self.ty(ty);
+            }
+        }
+        for line in &self.by_line {
+            if line
+                .first()
+                .is_some_and(|&i| self.tokens[i].kind == TokenKind::Punct("@media"))
+            {
+                for pair in line.windows(2) {
+                    if matches!(self.tokens[pair[0]].kind, TokenKind::Number(_))
+                        && matches!(&self.tokens[pair[1]].kind, TokenKind::Ident(u) if u == "px")
+                    {
+                        self.attached.insert(self.tokens[pair[1]].span);
+                    }
+                }
             }
         }
         for style in file
@@ -305,15 +339,48 @@ impl<'a> Layout<'a> {
             let Some(start) = self.position(step.span()) else {
                 continue;
             };
+            if matches!(step, crate::Step::Clock { .. }) {
+                if let Some(sign) = self
+                    .tokens
+                    .get(start + 1)
+                    .filter(|t| t.kind == TokenKind::Punct("+"))
+                {
+                    self.prefixes.insert(sign.span);
+                }
+            }
             let line = self.tokens[start..]
                 .iter()
                 .take_while(|t| !matches!(t.kind, TokenKind::Newline | TokenKind::Eof));
-            for (t, next) in line.clone().zip(line.skip(1)) {
-                if t.kind == TokenKind::Punct("-") {
+            for (i, (t, next)) in line.clone().zip(line.skip(1)).enumerate() {
+                // In a layout assertion only a box measure's name can precede a binary minus.
+                let after_measure = matches!(step, crate::Step::ExpectLayout { .. })
+                    && i > 0
+                    && matches!(&self.tokens[start + i - 1].kind, TokenKind::Ident(word) if word != "within");
+                if t.kind == TokenKind::Punct("-") && !after_measure {
                     self.prefixes.insert(t.span);
+                }
+                // A substitute's key keeps its `=` and value tight, as an attribute's.
+                if matches!(step, crate::Step::PreferExtension { .. })
+                    && next.kind == TokenKind::Punct("=")
+                {
+                    self.attributes.insert(t.span);
                 }
                 if matches!(step, crate::Step::Size { .. } | crate::Step::Resize { .. })
                     && matches!(t.kind, TokenKind::Number(_))
+                {
+                    self.attached.insert(next.span);
+                }
+                // The MIDI parser joins touching tokens into one hex byte (`3c`).
+                if matches!(
+                    step,
+                    crate::Step::Midi {
+                        step: crate::MidiStep::Tap { .. } | crate::MidiStep::Expect { .. },
+                        ..
+                    }
+                ) && t.span.line == next.span.line
+                    && t.span.end_col == next.span.col
+                    && matches!(t.kind, TokenKind::Number(_) | TokenKind::Ident(_))
+                    && matches!(next.kind, TokenKind::Number(_) | TokenKind::Ident(_))
                 {
                     self.attached.insert(next.span);
                 }
@@ -333,27 +400,48 @@ impl<'a> Layout<'a> {
             {
                 self.ty(ty);
             }
+            for state in &component.states {
+                if let crate::Expr::Typed(_, ty, _) = &state.expr {
+                    self.ty(ty);
+                }
+            }
             for resource in &component.resources {
                 self.ty(&resource.shape);
-                // A list's `key=`, tight as a `for` row's: the first `key`
-                // and `=` after its `for`.
-                let each = resource.each.as_ref().filter(|e| e.key.is_some());
-                if let Some(at) = each.and_then(|e| self.position(e.span)) {
-                    let word = (at..self.tokens.len()).find(|&j| {
-                        self.tokens[j].kind == TokenKind::Ident("key".into())
-                            && self.tokens.get(j + 1).map(|t| &t.kind)
-                                == Some(&TokenKind::Punct("="))
-                    });
-                    if let Some(j) = word {
-                        self.attributes.insert(self.tokens[j].span);
-                    }
+                if let Some(each) = &resource.each {
+                    self.keys(each.span);
                 }
             }
             for mutation in &component.mutations {
                 self.ty(&mutation.shape);
             }
+            for span in component
+                .tasks
+                .iter()
+                .map(|t| t.span)
+                .chain(component.sequences.iter().map(|s| s.span))
+            {
+                self.keys(span);
+            }
             self.nodes(&component.view);
         }
+    }
+
+    fn keys(&mut self, span: Span) {
+        let Some(start) = self.position(span) else {
+            return;
+        };
+        // A header can also contain named `key=` arguments; all stay tight.
+        // Stop at its logical newline so a body's `key = value` stays an assignment.
+        self.attributes.extend(
+            self.tokens[start..]
+                .windows(2)
+                .take_while(|pair| !matches!(pair[0].kind, TokenKind::Newline | TokenKind::Eof))
+                .filter(|pair| {
+                    matches!(&pair[0].kind, TokenKind::Ident(name) if name == "key")
+                        && pair[1].kind == TokenKind::Punct("=")
+                })
+                .map(|pair| pair[0].span),
+        );
     }
 
     fn ty(&mut self, ty: &TypeExpr) -> usize {
@@ -368,7 +456,12 @@ impl<'a> Layout<'a> {
                 self.type_angles.insert(self.tokens[end].span);
                 end + 1
             }
-            TypeExpr::List(inner, _) | TypeExpr::Option(inner, _) => {
+            TypeExpr::List(inner, _) => {
+                let end = self.ty(inner);
+                self.type_angles.insert(self.tokens[end].span);
+                end + 2
+            }
+            TypeExpr::Option(inner, _) => {
                 let end = self.ty(inner);
                 self.type_angles.insert(self.tokens[start + 1].span);
                 self.type_angles.insert(self.tokens[end].span);
@@ -413,15 +506,17 @@ impl<'a> Layout<'a> {
                         // the element's head.
                         // A continuation after such a block keeps its own
                         // line: the head ends at the block.
+                        let is_block =
+                            |a: &Attr| a.name.starts_with(':') || a.name.starts_with("@media ");
                         let block = attrs
                             .iter()
-                            .filter(|a| a.name.starts_with(':'))
+                            .filter(|a| is_block(a))
                             .map(|a| a.span.line)
                             .min();
-                        let (parts, head): (Vec<Attr>, Vec<Attr>) =
-                            attrs.iter().cloned().partition(|a| {
-                                a.name.starts_with(':') || block.is_some_and(|b| a.span.line >= b)
-                            });
+                        let (parts, head): (Vec<Attr>, Vec<Attr>) = attrs
+                            .iter()
+                            .cloned()
+                            .partition(|a| is_block(a) || block.is_some_and(|b| a.span.line >= b));
                         self.attributes.extend(parts.iter().map(|a| a.span));
                         self.header(*span, &head, false, last_positional);
                     }
@@ -436,7 +531,10 @@ impl<'a> Layout<'a> {
                     self.header(*span, args, true, None);
                     self.nodes(children);
                 }
-                Node::Each { body, .. } => self.nodes(body),
+                Node::Each { body, span, .. } => {
+                    self.keys(*span);
+                    self.nodes(body);
+                }
                 Node::When {
                     then, otherwise, ..
                 } => {
@@ -524,8 +622,8 @@ impl<'a> Layout<'a> {
                         .span
                         .line as usize
                         - 1;
-                    for following in line + 1..=last_line {
-                        self.indents[following] += delta;
+                    for indent in &mut self.indents[line + 1..=last_line] {
+                        *indent += delta;
                     }
                 }
             }
@@ -545,6 +643,14 @@ impl<'a> Layout<'a> {
                     .position(previous.span)
                     .and_then(|i| self.tokens[..i].iter().rfind(|t| ordinary(t)))
                     .is_some_and(|t| self.attributes.contains(&t.span));
+            // Keep `.` tight after a numeric path index (`tabs.0.stack`, `rows.1.0`): a number
+            // after `.` is digits only (lexer.rs), so the next index stays its own.
+            let indexed_dot = b == "."
+                && matches!(previous.kind, TokenKind::Number(_))
+                && self
+                    .position(previous.span)
+                    .and_then(|i| self.tokens[..i].iter().rfind(|t| ordinary(t)))
+                    .is_some_and(|t| t.kind == TokenKind::Punct("."));
             let tight = attr_equals
                 || after_attr_equals
                 || self.type_angles.contains(&token.span)
@@ -552,8 +658,9 @@ impl<'a> Layout<'a> {
                 || (a == "<" && self.type_angles.contains(&previous.span))
                 || matches!(b, ")" | "]" | ",")
                 || matches!(a, "(" | "[")
-                || self.prefixes.contains(&previous.span)
+                || (self.prefixes.contains(&previous.span) && !(a == "-" && b == "-"))
                 || a == "."
+                || indexed_dot
                 || (b == "." && !matches!(previous.kind, TokenKind::Number(_)))
                 || (b == "("
                     && matches!(previous.kind, TokenKind::Ident(_))
@@ -574,7 +681,8 @@ impl<'a> Layout<'a> {
                 || (a == ":"
                     && !self.ternary_colons.contains(&previous.span)
                     && self.lines.get(previous.span.line as usize - 1).is_some_and(|l| {
-                        l.len() - l.trim_start().len() + 1 == previous.span.col as usize
+                        let content = line_content(previous.span.line as usize - 1, l);
+                        l.len() - content.trim_start().len() + 1 == previous.span.col as usize
                     }));
             if !tight {
                 out.push(' ');
@@ -586,7 +694,11 @@ impl<'a> Layout<'a> {
     fn render(&self) -> String {
         let mut out = String::new();
         for (line, raw) in self.lines.iter().enumerate() {
-            if raw.trim().is_empty() {
+            let content = line_content(line, raw);
+            if content.len() != raw.len() {
+                out.push('\u{feff}');
+            }
+            if content.trim().is_empty() {
                 out.push('\n');
                 continue;
             }
@@ -611,7 +723,7 @@ impl<'a> Layout<'a> {
             let suffix = if let Some(last) = previous {
                 &raw[last.span.end_col as usize - 1..]
             } else {
-                raw
+                content
             };
             let comment = suffix.trim_start();
             if !comment.is_empty() {

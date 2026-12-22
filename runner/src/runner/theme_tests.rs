@@ -3,6 +3,7 @@
 //! as they were when a read again finds a colour the first read took is
 //! none, and never for one the first read refused; and gone from the index
 //! when they read no token, are cleared, or their node is unmounted.
+//! Textarea decorations also keep paint in the index while their field lives.
 
 use crate::{DataError, DataSource, Event, Runner};
 use exact_kernel::{Kernel, PropId, ViewId};
@@ -18,14 +19,20 @@ impl DataSource for NoData {
 
 /// A design with a token whose slice the `dark-style` axis picks, and one
 /// that does not vary.
-const MODES: &str = "tamber t\n\naxes\n  dark-style = black | dim  under scheme=dark\n\ntheme\n  ink = light-dark(#111111, #eeeeee)\n    when dark-style=dim: light-dark(#111111, #cccccc)\n  brand = #c8102e\n";
+const MODES: &str = "forma t\n\naxes\n  dark-style = black | dim  under scheme=dark\n\ntheme\n  ink = light-dark(#111111, #eeeeee)\n    when dark-style=dim: light-dark(#111111, #cccccc)\n  brand = #c8102e\n";
 
 /// `contract`'s plan beside the design.
 fn plan(name: &str, contract: &str) -> exact_plan::Plan {
-    let dir = std::env::temp_dir().join(format!("exact2-faces-{name}-{}", std::process::id()));
+    plan_with_design(name, contract, MODES)
+}
+
+fn plan_with_design(name: &str, contract: &str, forma: &str) -> exact_plan::Plan {
+    let dir = crate::TempDir(
+        std::env::temp_dir().join(format!("exact2-faces-{name}-{}", std::process::id())),
+    );
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("app.tamber"), MODES).unwrap();
+    std::fs::write(dir.join("app.forma"), forma).unwrap();
     std::fs::write(dir.join("app.contract"), contract).unwrap();
     let plan = contract::compile_path(&dir.join("app.contract")).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
@@ -52,6 +59,117 @@ fn view(r: &Runner<NoData>, test: &str) -> Option<ViewId> {
 fn press(r: &mut Runner<NoData>, test: &str) {
     let id = view(r, test).unwrap();
     r.dispatch(id, Event::Press).unwrap();
+}
+
+const DECORATED_FIELD: &str = r#"decoration painted color="ink"
+component App
+  state shown = false
+  derive marks = TextDecorations(value="abcd", spans=[TextDecorationSpan(name="painted", start=0, end=4)])
+  action toggle
+    shown = not shown
+  view
+    column
+      button "Toggle" press=toggle testId="toggle"
+      if shown
+        column
+          textarea value="abcd" decorations=marks testId="editor"
+"#;
+
+fn decoration_styles(r: &Runner<NoData>, field: ViewId) -> &str {
+    r.kernel
+        .node(field)
+        .unwrap()
+        .props
+        .str(PropId::DecorationStyles)
+        .unwrap()
+}
+
+#[test]
+fn decoration_colours_use_the_runners_roles() {
+    use exact_kernel::style::roles;
+    use exact_kernel::{Color, ColorValue};
+
+    let mut first = boot(plan_with_design(
+        "decoration-roles",
+        DECORATED_FIELD,
+        "forma t\n\naxes\n  palette = paper | night\n\ntheme\n  ink = CanvasText\n    when palette=night: #eeeeee\n",
+    ));
+    let second = boot(plan("decoration-other", DECORATED_FIELD));
+    let canvas = roles::role("CanvasText").unwrap();
+    first
+        .roles()
+        .set(&[(canvas, ColorValue::Fixed(Color::parse("#ff0060").unwrap()))]);
+    second
+        .roles()
+        .set(&[(canvas, ColorValue::Fixed(Color::parse("#0060ff").unwrap()))]);
+
+    press(&mut first, "toggle");
+    let field = view(&first, "editor").unwrap();
+    assert!(decoration_styles(&first, field).contains("#ff0060ff"));
+
+    let _other = second.bind_roles();
+    first.set_mode("palette", "night").unwrap();
+    assert!(decoration_styles(&first, field).contains("#eeeeeeff"));
+    first.set_mode("palette", "paper").unwrap();
+    assert!(decoration_styles(&first, field).contains("#ff0060ff"));
+    first.set_token("ink", "#3300ff", &[]).unwrap();
+    assert!(decoration_styles(&first, field).contains("#3300ffff"));
+    first.set_token("ink", "CanvasText", &[]).unwrap();
+    assert!(decoration_styles(&first, field).contains("#ff0060ff"));
+    assert!(std::rc::Rc::ptr_eq(&roles::bound(), second.roles()));
+}
+
+#[test]
+fn decoration_colours_refresh_when_role_overrides_change() {
+    let mut r = boot(plan_with_design(
+        "decoration-role-edits",
+        DECORATED_FIELD,
+        "forma t\n\ntheme\n  ink = #ff0060\n  CanvasText = #010203\n  GrayText = #123456\n",
+    ));
+    press(&mut r, "toggle");
+    let field = view(&r, "editor").unwrap();
+    r.set_token("ink", "CanvasText", &[]).unwrap();
+    assert!(decoration_styles(&r, field).contains("#010203ff"));
+    r.set_token("CanvasText", "#0060ff", &[]).unwrap();
+    assert!(decoration_styles(&r, field).contains("#0060ffff"));
+    r.set_token("CanvasText", "GrayText", &[]).unwrap();
+    assert!(decoration_styles(&r, field).contains("#123456ff"));
+    r.set_token("GrayText", "#abcdef", &[]).unwrap();
+    assert!(decoration_styles(&r, field).contains("#abcdefff"));
+}
+
+#[test]
+fn decoration_colours_are_released_when_their_subtree_retires() {
+    let mut r = boot(plan_with_design(
+        "decoration-retire",
+        DECORATED_FIELD,
+        "forma t\n\ntheme\n  ink = oklch(60% 0.2 30)\n",
+    ));
+    press(&mut r, "toggle");
+    let field = view(&r, "editor").unwrap();
+    assert!(decoration_styles(&r, field).contains("oklch("));
+    assert!(r.ids.theme.decorations.contains_key(&field));
+    press(&mut r, "toggle");
+    assert!(view(&r, "editor").is_none());
+    assert!(!r.ids.theme.decorations.contains_key(&field));
+}
+
+#[test]
+fn decoration_colours_kept_after_a_refusal_are_in_the_document() {
+    let mut r = boot(plan_with_design(
+        "decoration-document",
+        DECORATED_FIELD,
+        "forma t\n\ntheme\n  ink = #ff0060\n",
+    ));
+    press(&mut r, "toggle");
+    let field = view(&r, "editor").unwrap();
+    assert!(decoration_styles(&r, field).contains("#ff0060ff"));
+    r.set_token("ink", "12px", &[]).unwrap();
+    let doc = r.document_tree().unwrap();
+    assert_eq!(
+        doc.node(field).unwrap().props.str(PropId::DecorationStyles),
+        Some(decoration_styles(&r, field)),
+    );
 }
 
 /// The editor's faces, or `None` when its prop is unset.
@@ -305,4 +423,251 @@ fn cleared_faces_leave_the_index() {
     let (_, set) = r.set_token("ink", "#0000ff", &[]).unwrap();
     assert_eq!(set, 0);
     assert_eq!(faces(&r), None);
+}
+
+#[test]
+fn shared_indexing_keeps_theme_flips_and_token_edits_local() {
+    let program = shared("shared-plan");
+    let boot = || boot_shared(&program);
+    let (mut first, mut second) = (boot(), boot());
+    for _ in 0..3 {
+        first.set_mode("dark-style", "dim").unwrap();
+        assert_eq!(paint(&first, "color"), "light-dark(#111111ff, #ccccccff)");
+        assert_eq!(paint(&second, "color"), "light-dark(#111111ff, #eeeeeeff)");
+        first.set_mode("dark-style", "black").unwrap();
+        assert_eq!(paint(&first, "color"), paint(&second, "color"));
+    }
+    first.set_token("brand", "#00ff00", &[]).unwrap();
+    second.set_mode("dark-style", "dim").unwrap();
+    assert_eq!(paint(&first, "backgroundColor"), "#00ff00ff");
+    assert_eq!(paint(&second, "backgroundColor"), "#c8102eff");
+    assert_eq!(paint(&boot(), "backgroundColor"), "#c8102eff");
+}
+
+#[test]
+fn a_runner_booted_after_an_edited_one_is_dropped_starts_from_its_tokens() {
+    let program = shared("shared-plan-dropped");
+    // Each boot clones the retained program's plan, so the clone's buffers
+    // are free to land where the dropped edited runner's were.
+    for _ in 0..8 {
+        let mut edited = boot_shared(&program);
+        edited.set_token("brand", "#00ff00", &[]).unwrap();
+        assert_eq!(paint(&edited, "backgroundColor"), "#00ff00ff");
+        drop(edited);
+        assert_eq!(
+            paint(&boot_shared(&program), "backgroundColor"),
+            "#c8102eff"
+        );
+    }
+}
+
+/// A program, retained by the test, whose faces read `ink` and `brand`.
+fn shared(name: &str) -> crate::Program {
+    crate::Program::new(plan(
+        name,
+        &format!("atom mention prefix=\"@\"\ncomponent App\n  derive faces = [{FACE}, color=\"ink\", backgroundColor=\"brand\")]\n  view\n    column\n      textarea value=\"@a \" markup=\"markdown\" atoms=\"mention\" atomFaces=faces testId=\"editor\"\n"),
+    ))
+}
+
+fn boot_shared(program: &crate::Program) -> Runner<NoData> {
+    Runner::boot_at(
+        program,
+        NoData,
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+        1000.0,
+        Default::default(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_refused_retheme_restores_rows_and_looks_before_retry() {
+    use exact_kernel::StyleId;
+
+    let mut r = boot(plan(
+        "refused-retheme",
+        r#"style Painted
+  color = "ink"
+  :hover
+    background-color = "ink"
+
+component App
+  state dim = false
+  state count = 0
+  action change(newCount: number)
+    dim = true
+    count = newCount
+  view
+    column -exact-mode=(dim ? "dark-style=dim" : "dark-style=black")
+      row role="button" class=Painted testId="painted"
+        text "Painted"
+      if dim
+        Candidate(count=count)
+component Candidate
+  props
+    count: number
+  state ticks = 0
+  task tick when true key=(1 / (count - 1))
+    every(10, bump)
+  action bump
+    ticks = ticks + 1
+  view
+    text `${ticks}`
+"#,
+    ));
+    assert!(r.transactional_render());
+    let id = view(&r, "painted").unwrap();
+    let before = r.tuple_at(id);
+    let tuples = |r: &Runner<NoData>| {
+        (
+            r.ids.theme.row(id, StyleId::TextColor).unwrap().tuple,
+            r.ids.theme.look(id).unwrap().tuple,
+        )
+    };
+    assert_eq!(tuples(&r), (before, before));
+
+    assert!(r.act("change", vec![Value::Number(1.)]).is_err());
+    assert!(!r.is_poisoned());
+    assert_eq!(r.tuple_at(id), before);
+    assert_eq!(tuples(&r), (before, before));
+
+    r.act("change", vec![Value::Number(2.)]).unwrap();
+    assert_eq!(view(&r, "painted"), Some(id));
+    let after = r.tuple_at(id);
+    assert_ne!(after, before);
+    assert_eq!(tuples(&r), (after, after));
+}
+
+#[test]
+fn an_unresolved_surface_retries_at_the_same_place() {
+    let mut runner = boot(plan(
+        "surface-colour-retry",
+        "component App\n  view\n    canvas surface=board(color(\"brand\"))\n",
+    ));
+    let initial = runner.take_surface_updates();
+    assert_eq!(initial.len(), 1);
+    runner.set_token("brand", "not-a-colour", &[]).unwrap();
+    assert!(runner.take_surface_updates().is_empty());
+    runner.refresh_surface_colors();
+    assert!(crate::bridge::edit_token(
+        &runner.plan,
+        "brand",
+        "#c8102e",
+        &[]
+    ));
+    runner.refresh_surface_colors();
+    let recovered = runner.take_surface_updates();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].arguments_json(), initial[0].arguments_json());
+    assert_eq!(
+        runner
+            .journal()
+            .filter(|line| line.contains("board")
+                && line.contains("brand")
+                && line.contains("refused"))
+            .count(),
+        1
+    );
+    runner.refresh_surface_colors();
+    assert!(runner.take_surface_updates().is_empty());
+}
+
+#[test]
+fn when_contrast_more_follows_preferences_and_composes_with_app_axes() {
+    let forma = r#"forma hi
+
+axes
+  dark-style = black | dim  under scheme=dark
+
+theme
+  ink = light-dark(#444444, #bbbbbb)
+    when dark-style=dim: light-dark(#444444, #cccccc)
+    when contrast=more: light-dark(#000000, #ffffff)
+    when dark-style=dim contrast=more: light-dark(#000000, #eeeeee)
+"#;
+    let contract = r#"component App
+  state badAxis = "contrast"
+  action dim
+    setMode("dark-style", "dim")
+  action bad
+    setMode(badAxis, "more")
+  view
+    column
+      button press=dim testId="dim"
+        text "dim"
+      button press=bad testId="bad"
+        text "bad"
+      text "hello" color="ink" testId="label"
+"#;
+    // Literal `setMode("contrast", ...)` and `-exact-mode="contrast=..."` are refused at compile time.
+    let dir = crate::TempDir(
+        std::env::temp_dir().join(format!("exact2-contrast-refuse-{}", std::process::id())),
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("app.forma"), forma).unwrap();
+    std::fs::write(
+        dir.join("app.contract"),
+        "component App\n  action bad\n    setMode(\"contrast\", \"more\")\n  view\n    text \"x\"\n",
+    )
+    .unwrap();
+    assert!(contract::compile_path(&dir.join("app.contract")).is_err());
+    std::fs::write(
+        dir.join("app.contract"),
+        "component App\n  view\n    column -exact-mode=\"contrast=more\"\n      text \"x\"\n",
+    )
+    .unwrap();
+    assert!(contract::compile_path(&dir.join("app.contract")).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let mut r = boot(plan_with_design("contrast-more", contract, forma));
+    let label = view(&r, "label").unwrap();
+    let color_of = |r: &Runner<NoData>| r.kernel().node(label).unwrap().style.text_color;
+
+    // Default: dark-style=black, contrast=no-preference; `modes()` hides host trait `contrast`.
+    assert_eq!(r.modes(), vec![("dark-style".into(), "black".into())]);
+    assert_eq!(
+        color_of(&r),
+        exact_kernel::ColorValue::parse_light_dark("light-dark(#444444, #bbbbbb)").unwrap()
+    );
+
+    // Toggling Preferences.contrast to More re-evaluates themed rows in one commit.
+    let mut prefs = r.viewport().preferences;
+    prefs.contrast = crate::Contrast::More;
+    assert!(r.set_preferences(prefs).unwrap().is_some());
+    assert_eq!(
+        color_of(&r),
+        exact_kernel::ColorValue::parse_light_dark("light-dark(#000000, #ffffff)").unwrap()
+    );
+    assert_eq!(
+        r.forma().color("ink", crate::forma::Place::Node(label)),
+        exact_kernel::ColorValue::parse_light_dark("light-dark(#000000, #ffffff)")
+    );
+
+    // App mode `setMode("dark-style", "dim")` composes with live `Contrast::More`.
+    let dim_btn = view(&r, "dim").unwrap();
+    r.dispatch(dim_btn, Event::Press).unwrap();
+    assert_eq!(r.modes(), vec![("dark-style".into(), "dim".into())]);
+    assert_eq!(
+        color_of(&r),
+        exact_kernel::ColorValue::parse_light_dark("light-dark(#000000, #eeeeee)").unwrap()
+    );
+
+    // `setMode("contrast", ...)` and `set_mode("contrast", ...)` are refused.
+    assert!(r.set_mode("contrast", "more").is_err());
+    let bad_btn = view(&r, "bad").unwrap();
+    r.dispatch(bad_btn, Event::Press).unwrap();
+    assert!(r
+        .journal()
+        .any(|l| l.contains("setMode(\"contrast\", \"more\") refused")));
+
+    // Returning contrast to NoPreference restores dark-style=dim normal slice.
+    prefs.contrast = crate::Contrast::NoPreference;
+    assert!(r.set_preferences(prefs).unwrap().is_some());
+    assert_eq!(
+        color_of(&r),
+        exact_kernel::ColorValue::parse_light_dark("light-dark(#444444, #cccccc)").unwrap()
+    );
 }

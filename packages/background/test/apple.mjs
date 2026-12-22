@@ -18,6 +18,7 @@
 //   for it 15 minutes on; on iOS, while a `sync` tag waits out its backoff,
 //   a refresh request and a processing one for it too. The simulator
 //   refuses every submit (`BGTaskSchedulerErrorDomain` code 1).
+// - Outside the agent, `unregisterPeriodicSync` cancels the tag's wake request.
 // - With `--long`, on the Mac: the periodic tag's scheduler fires within
 //   30 minutes, its wake raising `periodicsync`, whose handler's request
 //   lands.
@@ -53,7 +54,7 @@ const puller = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch(req) {
 
 function makeFixture() {
   const dir = mkdtempSync(join(tmpdir(), 'exact-background-')), app = join(dir, 'bgfixture');
-  run('bun', [resolve(root, 'scripts/exact.mjs'), 'new', app], root);
+  run('bun', [resolve(root, 'scripts/exact.mjs'), 'new', app, '--with', 'ios,mac'], root);
   for (const f of ['app.contract', 'app.ts']) cpSync(join(here, 'fixture', f), join(app, f));
   rmSync(join(app, 'app.test.contract'), { force: true });
   const id = JSON.parse(readFileSync(join(app, 'app.json'), 'utf8')).app.id;
@@ -114,6 +115,68 @@ import Foundation
         wait { tags != nil }
         precondition(tags?.isEmpty == true, "completed sync was not retired")
         print("PASS overlapping platform wakes await one sync and retire it")
+
+        // Outside the agent the module asks the host's store, which keeps a
+        // request across launches until it falls due.
+        defaults.removeObject(forKey: "exact.background")
+        var held: Set<String> = []
+        let wakes = ExactWakes { key, request in if request == nil { held.remove(key) } else { held.insert(key) } }
+        let outside = BackgroundModule(context: ExactPackageContext(agent: false, session: "test", changed: { _ in }, log: { print($0) },
+                                                                    now: { 0 }, wakes: wakes))
+        var periodic = false
+        outside.later("registerPeriodicSync", ["tag": "digest", "minInterval": 900_000.0], preferred: nil) { _ in periodic = true }
+        wait { periodic }
+        precondition(held.contains("periodicsync digest"), "a periodic tag asked no wake: \(held)")
+        var withdrawn = false
+        outside.later("unregisterPeriodicSync", ["tag": "digest"], preferred: nil) { _ in withdrawn = true }
+        wait { withdrawn }
+        precondition(!held.contains("periodicsync digest"), "an unregistered periodic tag still holds a wake: \(held)")
+        print("PASS an unregistered periodic tag leaves no wake request")
+
+        // Across device sleep, context.now() pauses while live wall time advances: a sync retry whose backoff
+        // expired during sleep must run on woke(_:), and ask() must not add cumulative sleep time to wake deadlines.
+        defaults.removeObject(forKey: "exact.background")
+        var wall = 1_800_000_000_000.0
+        var sessionClock = 10_000.0
+        var requestedAt: [String: Double] = [:]
+        let sleepWakes = ExactWakes { key, request in requestedAt[key] = request?["at"] as? Double }
+        var attempt1: ((String) -> Void)?
+        var syncRaised = 0, wakeDone: [Bool] = []
+        let sleepMod = BackgroundModule(context: ExactPackageContext(agent: false, session: "sleep", changed: { _ in }, log: { print($0) },
+                                                                     now: { sessionClock },
+                                                                     wake: { _, _, _, cb in syncRaised += 1; attempt1 = cb },
+                                                                     wakes: sleepWakes), wallClock: { wall })
+        var regSync = false
+        sleepMod.later("registerSync", ["tag": "outbox"], preferred: nil) { _ in regSync = true }
+        wait { regSync }
+        var regPer = false
+        sleepMod.later("registerPeriodicSync", ["tag": "digest", "minInterval": 900_000.0], preferred: nil) { _ in regPer = true }
+        wait { regPer }
+        let initialPeriodicWall = requestedAt["periodicsync digest"]! - sessionClock + wall
+        precondition(abs(initialPeriodicWall - (wall + 900_000.0)) < 1, "initial periodic deadline mismatch: \(initialPeriodicWall)")
+
+        // First sync attempt fails and re-registers, scheduling a 5-minute backoff (notBefore = wall + 300_000).
+        sleepMod.woke(ExactWake(kind: "processing", keys: ["sync"], deadline: nil, platform: nil,
+                                raise: { _, _, cb in syncRaised += 1; attempt1 = cb }, done: { wakeDone.append($0) }))
+        wait { attempt1 != nil }
+        var rereg = false
+        sleepMod.later("registerSync", ["tag": "outbox"], preferred: nil) { _ in rereg = true }
+        wait { rereg }
+        attempt1?("expired")
+        wait { wakeDone.count == 1 }
+
+        // Simulate 6 minutes of sleep: wall clock advances 360_000 ms while monotonic sessionClock stays frozen.
+        wall += 360_000.0
+        var attempt2: ((String) -> Void)?
+        sleepMod.woke(ExactWake(kind: "processing", keys: ["sync"], deadline: nil, platform: nil,
+                                raise: { _, _, cb in syncRaised += 1; attempt2 = cb }, done: { wakeDone.append($0) }))
+        wait { attempt2 != nil }
+        attempt2?("completed")
+        wait { wakeDone.count == 2 }
+        precondition(syncRaised == 2 && wakeDone == [false, true], "retry after sleep should complete")
+        let afterSleepPeriodicWall = requestedAt["periodicsync digest"]! - sessionClock + wall
+        precondition(abs(afterSleepPeriodicWall - initialPeriodicWall) < 1, "periodic wake drifted across sleep: \(afterSleepPeriodicWall) vs \(initialPeriodicWall)")
+        print("PASS sleep-paused monotonic clock does not defer sync retries or drift periodic wakes")
     }
 }
 `);
@@ -130,7 +193,7 @@ for (const host of hosts.length ? hosts : ['macos']) {
   const where = host === 'ios' ? 'ios-simulator' : 'macos';
   if (host === 'ios' && !sim) throw new Error('ios: name a simulator you booted (--sim <udid>)');
   const fixture = makeFixture();
-  Object.assign(process.env, { EXACT_APP_DIR: fixture.app, EXACT2: root, EXACT_IDENTITY: process.env.EXACT_IDENTITY ?? '-' });
+  Object.assign(process.env, { EXACT_APP_DIR: fixture.app, EXACT: root, EXACT_IDENTITY: process.env.EXACT_IDENTITY ?? '-' });
   if (sim) process.env.EXACT_SIM = sim;
   // Registrations and wake requests live in the app's defaults, which no agent store holds: deleted before and after.
   // On the simulator, the app's defaults are a file in its data container.

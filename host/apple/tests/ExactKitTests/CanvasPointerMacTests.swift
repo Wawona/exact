@@ -6,6 +6,7 @@ import XCTest
 
 private var pointerEvents: [[String: Any]] = []
 private var canvasControlEvents: [[String: Any]] = []
+private var keyEvents: [[String: Any]] = []
 private var rawMoveSawContractQueued: [Bool] = []
 private var contractMoveQueued: (() -> Bool)?
 
@@ -19,6 +20,7 @@ final class CanvasPointerMacTests: XCTestCase {
         _ = NSApplication.shared
         pointerEvents = []
         canvasControlEvents = []
+        keyEvents = []
         rawMoveSawContractQueued = []
         contractMoveQueued = nil
         let s = ExactApp.shared.makeSession(label: "pointer-test")
@@ -31,6 +33,7 @@ final class CanvasPointerMacTests: XCTestCase {
             wantsInput: { _ in 1 }, input: { _, p, n in
                 let row = (try? JSONSerialization.jsonObject(with: Data(bytes: p!, count: n))) as? [String: Any] ?? [:]
                 if row["t"] as? String == "control" { canvasControlEvents.append(row) }
+                if row["t"] as? String == "key" { keyEvents.append(row) }
                 if row["t"] as? String == "pointer" {
                     pointerEvents.append(row)
                     if row["phase"] as? String == "move" { rawMoveSawContractQueued.append(contractMoveQueued?() == true) }
@@ -41,7 +44,7 @@ final class CanvasPointerMacTests: XCTestCase {
         let canvas = NodeView(id: 100, kind: "canvas", presenter: s.presenter)
         canvas.frame = CGRect(x: 0, y: 0, width: 200, height: 200)
         s.presenter.root.addSubview(canvas); s.presenter.views[100] = canvas
-        let e = CanvasesHost.Entry(view: canvas, name: "world", values: []); e.id = 1; e.wantsInput = true; e.module = m
+        let e = CanvasesHost.Entry(view: canvas, name: "world", values: Data("[]".utf8)); e.id = 1; e.wantsInput = true; e.module = m
         s.surfaceHost.entries[100] = e; canvas.canvasInput = CanvasInputHost(view: canvas)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 400), styleMask: [.borderless], backing: .buffered, defer: false)
         // The canvas is the window's content: the hit view for every point in it.
@@ -57,6 +60,34 @@ final class CanvasPointerMacTests: XCTestCase {
     }
     private var rows: [(String, Int, Double, Double)] {
         pointerEvents.map { ($0["phase"] as? String ?? "", $0["buttons"] as? Int ?? -1, $0["dx"] as? Double ?? .nan, $0["dy"] as? Double ?? .nan) }
+    }
+
+    func testDrivenClickReachesCanvasInputWhileAnOrdinaryFirstClickStillActivates() {
+        let (session, canvas, window) = fixture()
+        let allClicks = NodeView.everyClickCounts
+        NodeView.everyClickCounts = false
+        defer { NodeView.everyClickCounts = allClicks; window.orderOut(nil); session.destroy() }
+        window.orderBack(nil)
+        let point = at(canvas, window, 20, 20)
+        let ordinary = mouse(.leftMouseDown, window, at: point)
+        canvas.handlers = ["pointerdown", "pointerup"]
+        var contract: [PointerKind] = []
+        session.presenter.onPointer = { _, phase, _ in contract.append(phase) }
+        let monitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { event in
+            if event.window === window {
+                XCTAssertTrue(canvas.acceptsFirstMouse(for: event))
+                XCTAssertFalse(canvas.acceptsFirstMouse(for: ordinary))
+            }
+            return event
+        }
+        defer { if let monitor { NSEvent.removeMonitor(monitor) } }
+        ExactAgentWindow.sendPointerEvent(mouse(.leftMouseDown, window, at: point))
+        let end = at(canvas, window, 35, 25)
+        ExactAgentWindow.sendPointerEvent(mouse(.leftMouseDragged, window, at: end))
+        ExactAgentWindow.sendPointerEvent(mouse(.leftMouseUp, window, at: end))
+        XCTAssertFalse(canvas.acceptsFirstMouse(for: ordinary))
+        XCTAssertEqual(contract, [.down, .up])
+        XCTAssertEqual(rows.map(\.0), ["down", "move", "up"])
     }
 
     func testRemovedPopoverSourceSendsNoBubbledCanvasOrSurfaceControlInput() throws {
@@ -242,6 +273,35 @@ final class CanvasPointerMacTests: XCTestCase {
         withExtendedLifetime(window) {}
     }
 
+    /// A canvas disabled while a button or key is held still hears its
+    /// release, so its world holds nothing once enabled again and the next
+    /// press is a press, not a move.
+    func testAReleaseWhileDisabledReachesTheSurface() throws {
+        let (s, canvas, window) = fixture(); defer { s.destroy() }
+        let input = canvas.canvasInput as! CanvasInputHost
+        let point = at(canvas, window, 50, 50)
+        XCTAssertTrue(input.pointer(mouse(.leftMouseDown, window, at: point), phase: "down"))
+        canvas.props["disabled"] = "true"
+        XCTAssertFalse(input.pointer(mouse(.leftMouseDragged, window, at: point), phase: "move"), "no new input")
+        XCTAssertTrue(input.pointer(mouse(.leftMouseUp, window, at: point), phase: "up"))
+        canvas.props["disabled"] = nil
+        XCTAssertTrue(input.pointer(mouse(.leftMouseDown, window, at: point), phase: "down"))
+        XCTAssertEqual(rows.map(\.0), ["down", "up", "down"])
+        XCTAssertEqual(rows.map(\.1), [1, 0, 1])
+
+        XCTAssertTrue(window.makeFirstResponder(canvas))
+        func key(_ type: NSEvent.EventType) -> NSEvent {
+            NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                             context: nil, characters: "a", charactersIgnoringModifiers: "a", isARepeat: false, keyCode: 0)!
+        }
+        _ = input.key(key(.keyDown), down: true, source: canvas)
+        canvas.props["disabled"] = "true"
+        _ = input.key(key(.keyUp), down: false, source: canvas)
+        XCTAssertEqual(keyEvents.map { $0["down"] as? Bool }, [true, false], "the held key's release")
+        XCTAssertFalse(s.surfaceHost.input(canvas, ["t": "key", "code": "KeyB", "key": "b", "down": true, "repeat": false]))
+        withExtendedLifetime(window) {}
+    }
+
     func testALockableCanvasLocksTakesDeviceDeltasAndEscapeOrResigningKeyUnlocks() throws {
         let (s, canvas, window) = fixture(); defer { s.destroy() }
         canvas.props["dataset"] = #"{"pointer-lock":"true"}"#
@@ -252,6 +312,12 @@ final class CanvasPointerMacTests: XCTestCase {
         guard input.locked else {
             throw XCTSkip("no window server connection: CGAssociateMouseAndMouseCursorPosition refused")
         }
+        // An agent's NSEvent.mouseEvent carries no device delta. In a locked
+        // canvas its moved location is the only available synthetic motion.
+        let synthetic = mouse(.leftMouseDragged, window, at: at(canvas, window, 60, 50))
+        XCTAssertTrue(input.pointer(synthetic, phase: "move"))
+        XCTAssertEqual(rows.last?.2 ?? .nan, 10, accuracy: 0.001, "zero-delta synthetic motion follows its requested point")
+        XCTAssertEqual(rows.last?.3 ?? .nan, 0, accuracy: 0.001)
         let cg = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: .zero, mouseButton: .left)!
         cg.setIntegerValueField(.mouseEventDeltaX, value: 25)
         cg.setIntegerValueField(.mouseEventDeltaY, value: -4)

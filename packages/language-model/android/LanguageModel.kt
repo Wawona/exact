@@ -8,10 +8,14 @@
 //   `state` is announced.
 // - Structured output is validated, not enforced (D8), and there are no tools (D9): `structuredOutput` reads
 //   `validated` and `tools` false, and a create with tools fails `NotSupportedError`.
-// - ML Kit generates only for the app in the foreground (D10): a prompt in the background fails `NotAllowedError`,
-//   `background`, and one running when the app leaves ends so, with its text so far. One generation runs per process.
+// - ML Kit generates only for the app in the foreground (D10): a prompt in the background is refused
+//   `NotAllowedError`, and one running or queued when the app leaves ends `failed` with that name and the reason
+//   `background`, with its text so far. One generation runs per process.
+// - A call's error answer is its name alone (`error`): with a reason beside the name the runner would read a value.
+//   A response's value has the reason as a field, and the log has a refused call's (`Refused`).
 package exact.languagemodel
 
+import dev.exact.canvas.Cause
 import dev.exact.canvas.ExactExtension
 import dev.exact.canvas.ExtensionContext
 import org.json.JSONArray
@@ -20,9 +24,12 @@ import org.json.JSONObject
 /** One input of a session and the reply (D6). */
 class ModelTurn(var input: String?, var reply: String? = null)
 
+/** A call waiting its turn: [go] begins it, [cancel] answers it when the session's end discards it. */
+class Queued(val response: ModelResponse?, val go: (Double) -> Unit, val cancel: () -> Unit)
+
 class ModelSession(val id: String, val system: String?, val turns: MutableList<ModelTurn>, val window: Int, val options: JSONObject) {
     var overflowed = false
-    val queue = ArrayDeque<Pair<ModelResponse?, (Double) -> Unit>>()
+    val queue = ArrayDeque<Queued>()
     var responding: ModelResponse? = null
     val ended = ArrayDeque<String>()
     var count = 0
@@ -184,10 +191,12 @@ class LanguageModelModule(context: ExtensionContext) : ExactExtension(context) {
         if (!r.live) return
         r.state = state
         if (error != null) { r.error = error; r.reason = reason; r.message = message }
+        // Only a live response has a generation for its call's cancel to abort.
+        r.request?.let { if (byRequest[it] === r) byRequest.remove(it) }
         val s = r.session
         val begun = s.responding === r
         // One still waiting its turn never reached the session: nothing of it is committed.
-        if (begun) r.turn.reply = r.text else s.queue.removeAll { it.first === r }
+        if (begun) r.turn.reply = r.text else s.queue.removeAll { it.response === r }
         r.contextUsage = counted(s)
         r.job?.cancel()
         if (begun) s.responding = null
@@ -206,19 +215,20 @@ class LanguageModelModule(context: ExtensionContext) : ExactExtension(context) {
 
     /** The calls waiting on `s`, begun in order until one generates (D6: one generation a session). */
     private fun next(s: ModelSession, at: Double) {
-        while (s.responding == null && s.queue.isNotEmpty()) s.queue.removeFirst().second(at)
+        while (s.responding == null && s.queue.isNotEmpty()) s.queue.removeFirst().go(at)
     }
 
-    /** `work(at)` once the session is free; `r`, the response it begins, holds the session until it ends. */
-    fun queued(s: ModelSession, r: ModelResponse?, work: (Double) -> Unit) {
-        s.queue.addLast(r to { at: Double ->
+    /** `work(at)` once the session is free; `r`, the response it begins, holds the session until it ends.
+     * [cancel] answers the call if the session ends first; a response's own end answers its prompt. */
+    fun queued(s: ModelSession, r: ModelResponse?, cancel: () -> Unit = {}, work: (Double) -> Unit) {
+        s.queue.addLast(Queued(r, { at: Double ->
             if (r == null || r.state == "generating") { if (r != null) s.responding = r; work(at) }
-        })
+        }, cancel))
         next(s, context.now())
     }
 
     /** A prompt's response: made now, generated once its session is free. */
-    private fun respond(s: ModelSession, args: JSONObject, streaming: Boolean): ModelResponse {
+    private fun respond(s: ModelSession, args: JSONObject, streaming: Boolean, request: Int?): ModelResponse {
         var schema: JSONObject? = null
         var typed = false
         val c = args.opt("responseConstraint")
@@ -231,7 +241,7 @@ class LanguageModelModule(context: ExtensionContext) : ExactExtension(context) {
         val input = args.opt("input") as? String ?: throw Refused("TypeError", "`input` is a string")
         serial += 1
         val r = ModelResponse("response-$serial", s, schema, typed, args.optBoolean("omitResponseConstraintInput"), !streaming,
-            input, context.request, args.optJSONObject("android") ?: JSONObject())
+            input, request, args.optJSONObject("android") ?: JSONObject())
         responses[r.id] = r
         r.request?.let { byRequest[it] = r }
         s.count += 1
@@ -310,23 +320,21 @@ class LanguageModelModule(context: ExtensionContext) : ExactExtension(context) {
         return (0 until outputs.length()).any { outputs.optJSONObject(it)?.optString("type") == "tool-call" }
     }
 
-    override fun later(name: String, args: JSONObject, reply: (JSONObject) -> Unit) = later(name, args, null, reply)
+    override fun later(name: String, args: JSONObject, reply: (JSONObject) -> Unit) = later(name, args, null, Cause.none, reply)
 
-    override fun later(name: String, args: JSONObject, preferred: Any?, reply: (JSONObject) -> Unit) {
-        val origin = context.origin
+    override fun later(name: String, args: JSONObject, preferred: Any?, cause: Cause, reply: (JSONObject) -> Unit) {
         val session = { sessions[args.optString("session")] }
         try {
             when (name) {
                 "languageModelAvailability" -> if (agent) reply(agentAvailability(args)) else mlkit!!.availability(args, reply)
-                "createLanguageModel" -> create(args, origin, reply)
+                "createLanguageModel" -> create(args, reply)
                 "prompt", "promptStreaming" -> {
                     val s = session() ?: return reply(error("InvalidStateError"))
                     // ML Kit generates only for the app in the foreground (D10).
-                    if (!context.foreground) return reply(JSONObject().put("error", "NotAllowedError").put("reason", "background"))
-                    val r = respond(s, args, name == "promptStreaming")
+                    if (!context.foreground) throw Refused("NotAllowedError", "background")
+                    val r = respond(s, args, name == "promptStreaming", cause.request)
                     if (name == "promptStreaming") return reply(JSONObject().put("id", r.id).put("session", s.id))
                     val settle = { done: ModelResponse ->
-                        done.request?.let { byRequest.remove(it) }
                         when {
                             done.error != null -> reply(error(done.error!!))
                             !done.typed -> reply(JSONObject().put("text", done.text).put("contextUsage", done.contextUsage ?: 0).put("overflowed", done.overflowed))
@@ -349,7 +357,7 @@ class LanguageModelModule(context: ExtensionContext) : ExactExtension(context) {
                 "appendLanguageModel" -> {
                     val s = session() ?: return reply(error("InvalidStateError"))
                     val input = args.optString("input")
-                    queued(s, null) {
+                    queued(s, null, { reply(error("AbortError")) }) {
                         if (!fit(s, cost(input))) return@queued reply(error("QuotaExceededError"))
                         s.turns += ModelTurn(input)
                         announce(SESSION)
@@ -372,7 +380,7 @@ class LanguageModelModule(context: ExtensionContext) : ExactExtension(context) {
                 }
                 "cloneLanguageModel" -> {
                     val s = session() ?: return reply(error("InvalidStateError"))
-                    queued(s, null) {
+                    queued(s, null, { reply(error("AbortError")) }) {
                         serial += 1
                         val c = ModelSession("session-$serial", s.system, s.turns.map { ModelTurn(it.input, it.reply) }.toMutableList(), s.window, s.options)
                         c.overflowed = s.overflowed
@@ -401,31 +409,22 @@ class LanguageModelModule(context: ExtensionContext) : ExactExtension(context) {
 
     private fun error(code: String) = JSONObject().put("error", code)
 
-    private fun create(args: JSONObject, origin: String, reply: (JSONObject) -> Unit) {
+    private fun create(args: JSONObject, reply: (JSONObject) -> Unit) {
         if (agent) advanceAll()
         if ((args.optJSONArray("tools")?.length() ?: 0) > 0) return reply(error("NotSupportedError"))
         val made = { window: Int ->
             try { reply(makeSession(args, window)?.let(::createdInfo) ?: error("QuotaExceededError")) } catch (e: Refused) { reply(error(e.code)) }
         }
-        if (!agent) return mlkit!!.create(args, origin, made, reply)
+        if (!agent) return mlkit!!.create(args, made, reply)
         val state = agentAvailability(args).optString("availability")
         if (state == "unavailable") return reply(error("NotSupportedError"))
         if (state == "available") return made(agentWindow)
         if (downloading == null) {
-            // A download is a person's act (D5, D10): the app's own call, in the foreground.
-            if (!startsDownload(origin)) return reply(error("NotAllowedError"))
             downloading = 0.0
             say("download started (agent)")
             announce(AVAILABILITY)
         }
         waiting += { ok -> if (ok) made(agentWindow) else reply(error("NotSupportedError")) }
-    }
-
-    /** Whether a create from `origin` may start a download (D5, D10), journaled when it may not. */
-    fun startsDownload(origin: String): Boolean {
-        if (origin != "app") { say("create: refused, person-required ($origin origin) to start a download"); return false }
-        if (!context.foreground) { say("create: refused, a download starts in the foreground"); return false }
-        return true
     }
 
     /** Under the agent: the preferred availability, laid over the agent model's, and the script, rate and window (§9). */
@@ -472,10 +471,12 @@ class LanguageModelModule(context: ExtensionContext) : ExactExtension(context) {
         }
     }
 
-    /** A return to the foreground reads the availability again (D5); leaving it ends what generates (D10). */
+    /** A return to the foreground reads the availability again (D5); leaving it fails every live response, those
+     * queued too, since a prompt from the background is refused (D10). */
     override fun foreground(shown: Boolean) {
         if (shown) { announce(AVAILABILITY); return }
-        for (r in responses.values.toList()) if (r.live && r.session.responding === r) {
+        // The queued first: ending a generating one begins its session's next, which must not start in the background.
+        for (r in responses.values.sortedBy { it.session.responding === it }) if (r.live) {
             say("${r.id}: the app left the foreground")
             if (agent) advance(r)
             end(r, "failed", "NotAllowedError", "background")
@@ -490,9 +491,12 @@ class LanguageModelModule(context: ExtensionContext) : ExactExtension(context) {
     }
 
     fun drop(s: ModelSession, why: String) {
-        for (r in responses.values.toList()) if (r.session === s) { abort(r, why); responses.remove(r.id) }
-        s.queue.clear()
         sessions.remove(s.id)
+        // The calls waiting are answered first: the active response's end would begin them.
+        val waiting = s.queue.toList()
+        s.queue.clear()
+        waiting.forEach { it.cancel() }
+        for (r in responses.values.toList()) if (r.session === s) { abort(r, why); responses.remove(r.id) }
         say("${s.id}: $why")
         announce(SESSION)
     }

@@ -1,24 +1,260 @@
 // An app's Rust data source as a standalone logic module (LLP 1029.000,
-// ABI 4) for the JS runtime, when the app declares none of its own: a
-// generated crate exporting the same DataSource the web build bakes with
-// (`apps/<app>/web/build.rs`'s `contract::bake(plan, <expr>)`).
+// ABI 13) for the JS runtime, when the app declares none of its own: a
+// generated crate exporting the source app.json's `rust.data` names (LLP
+// 1153.003 D2), which the native hosts bake with too.
 // usage: bun host/web-js/module.mjs <app> [--out <dir>] → <dir>/app.module.wasm
 //        bun host/web-js/module.mjs --prebuild: what every app's web build
 //        shares (the compiler, the leaf modules), compiled and kept for the
 //        machine, so no app's first build compiles them.
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, relative, resolve } from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 // Also for its PATH: the pinned binaryen (and Cargo) as every web build has
 // them, so a prebuild optimizes and keeps what an app's build would.
-import { WEB_STD, WEB_SIZE, WEB_TOOLCHAIN, wasmRemapFlags } from '../../scripts/app.mjs';
-import { withHostDeployment } from '../../scripts/filesystem.mjs';
-import { replaceBuild } from '../web/serve.mjs';
+import { awaitBuildOutput, cargoCheckout, refuseStdLockfile, WEB_STD, WEB_SIZE, WEB_TOOLCHAIN, shaderRoots, shaderPreludeFiles, injectedProfiles, resolveApp, wasmRemapFlags, webToolchainEnv } from '../../scripts/app.mjs';
+import { rustDataOf, undeclaredDataCrate } from '../../scripts/app-shells.mjs';
+import { namesApp } from '../../scripts/variants.mjs';
+import { appCrates, linkedCrate } from '../../scripts/cargo-check.mjs';
+import { SETUP_FETCHES, filesystemRead, withHostDeployment } from '../../scripts/filesystem.mjs';
+import { withoutBase } from './route-pattern.js';
+import { buildTreeFile, planRows, replaceBuild, webContentType } from '../web/serve.mjs';
+import { builtSettings } from '../../js/bake/src/__exact_env.mjs';
+import { webPackageBindingChanged } from '../../js/bake/src/package-config.mjs';
 import { proofInputs } from '../../game/inputs.mjs';
 import { keptProducts } from '../../scripts/kept.mjs';
+import { RustMissing, compilerFrom, fromSet, fromSets, fetchedTool, launch, rustMissing, freshCompiler } from '../../scripts/tools.mjs';
+import { EXE, slashRelative, within, writtenPath } from '../../scripts/paths.mjs';
+import { sourceDateEpoch } from '../../scripts/install-page.mjs';
+// Most tables use only ECMAScript at import time. Detect a host read even under
+// `typeof` or a caught exception, so an answer for the build VM never qualifies a browser-only branch.
+async function scriptModuleTags(dist, base, factoryTags) {
+  const vm = await import('node:vm');
+  const options = { strings: false, wasm: false };
+  const properties = vm.runInNewContext('Object.getOwnPropertyDescriptors(globalThis)', {}, { contextCodeGeneration: options });
+  delete properties.globalThis;
+  let hostRead = false;
+  const context = vm.createContext(new Proxy(Object.defineProperties(Object.create(null), properties), {
+    get(target, key) {
+      if (typeof key === 'string' && !Object.hasOwn(target, key)) {
+        hostRead = true;
+        throw new ReferenceError(key);
+      }
+      return Reflect.get(target, key);
+    },
+  }), { codeGeneration: options });
+  const origin = 'https://exact.invalid', modules = new Map();
+  function load(url) {
+    if (modules.has(url.href)) return modules.get(url.href);
+    const path = url.origin === origin && withoutBase(url.pathname, base);
+    const file = path && buildTreeFile(dist, path);
+    if (!file) throw new Error(url.href);
+    const module = new vm.SourceTextModule(readFileSync(file.path, 'utf8'), {
+      context, identifier: url.href, initializeImportMeta(meta) { meta.url = url.href; },
+    });
+    modules.set(url.href, module);
+    return module;
+  }
+  let timer;
+  try {
+    const module = load(new URL(base + 'modules/index.js', origin));
+    await module.link((specifier, parent) => {
+      if (!/^(?:\.{1,2}\/|\/)/.test(specifier)) throw new Error(specifier);
+      return load(new URL(specifier, parent.identifier));
+    });
+    await Promise.race([module.evaluate({ timeout: 2000 }), new Promise((_, reject) => { timer = setTimeout(reject, 2000); })]);
+    const tags = factoryTags(module.namespace);
+    return hostRead ? null : tags;
+  } catch { return null; } finally { clearTimeout(timer); }
+}
+
+/** The `Bun.WebView` backend used to read a DOM-dependent module roster.
+ * Off macOS, pass `--no-sandbox` (and `--disable-dev-shm-usage` on Linux) so
+ * Chromium starts on CI runners, containers and root build environments. */
+export function webModuleBackend(chrome, platform = process.platform) {
+  if (platform === 'darwin') return 'webkit';
+  if (chrome.unavailable) throw new Error(chrome.unavailable);
+  return {
+    type: 'chrome',
+    path: chrome.executable,
+    argv: ['--no-sandbox', ...(platform === 'linux' ? ['--disable-dev-shm-usage'] : [])],
+  };
+}
+
+/** Read the table in the staged page when its initialization needs a browser. */
+export async function webModuleTags(dist, base, required, release, { platform = process.platform } = {}) {
+  const entry = resolve(dist, 'modules/index.js');
+  if (!existsSync(entry)) return [];
+  let view, server, timer;
+  try {
+    const { factoryTags } = await import('../../scripts/launch-modules.mjs');
+    const tags = await scriptModuleTags(dist, base, factoryTags);
+    if (tags) return tags;
+    server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(request) {
+      const url = new URL(request.url);
+      const path = url.origin === server.url.origin && withoutBase(url.pathname, base);
+      const file = path && buildTreeFile(dist, path, request.headers.get('Accept') ?? '');
+      if (!file) return new Response(null, { status: 404 });
+      return new Response(Bun.file(file.path), { headers: {
+        'Content-Type': webContentType(file.route),
+        'Content-Security-Policy': "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline'",
+      } });
+    } });
+    let chrome = null;
+    if (platform !== 'darwin') {
+      const { chromium } = await import('../../scripts/agent-launch.mjs');
+      chrome = chromium();
+    }
+    const backend = webModuleBackend(chrome, platform);
+    view = new Bun.WebView({ backend });
+    const read = async () => {
+      await view.navigate(new URL(base, server.url).href);
+      return view.evaluate(`(async () => (${factoryTags})(await import(new URL('./modules/index.js', document.baseURI))))()`);
+    };
+    return await Promise.race([read(), new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('module initialization timed out')), 15000);
+    })]);
+  } catch (cause) {
+    const message = `web: cannot read the factory roster for ${required.join(', ')}: ${cause.message}`;
+    if (release) throw new Error(message, { cause });
+    console.warn(`warning: ${message}`);
+    return null;
+  } finally { clearTimeout(timer); view?.close(); server?.stop(true); }
+}
+
+/** The development URL for frames/<name>.contract. */
+export const frameURL = name => '/__dev/frames/' + encodeURIComponent(name).replaceAll("'", '%27');
+
+export const frameFixturePath = frame => frame.slice(0, -'.contract'.length) + '.fixture.mts';
+
+/** Files whose bytes enter a frame's output, and public URLs the browser reads itself. */
+export async function recordFrameAssets(gen, appDir, manifest, rustModule, gpuCrates) {
+  const graph = resolve(gen, 'dev-sources.json'), inputs = JSON.parse(readFileSync(graph));
+  const plan = readFileSync(resolve(gen, 'app.plan'));
+  const baked = [
+    ...planRows(plan, 'sounds', ['src']).map(row => row.src),
+    ...planRows(plan, 'faces', ['source']).map(row => row.source),
+    ...planRows(plan, 'profiles', ['src']).map(row => row.src),
+  ];
+  for (const icons of [manifest, ...(manifest.alternate_icons ?? [])]) {
+    for (const entry of [...(icons.icons ?? []), ...(icons.color_scheme_dark?.icons ?? [])]) baked.push(entry.src);
+  }
+  inputs.baked = baked.filter(Boolean).map(name => resolve(appDir, name));
+  const depFiles = rustModule ? [moduleDepInfo.get(rustModule)] : [];
+  if (gpuCrates.length) {
+    const app = resolveApp(appDir);
+    for (const crate of gpuCrates) depFiles.push(resolve(app.target, 'wasm32-unknown-unknown/web', crate.replaceAll('-', '_') + '.d'));
+    for (const dir of shaderRoots(app)) if (existsSync(dir)) inputs.baked.push(...readdirSync(dir).map(name => resolve(dir, name)));
+    inputs.baked.push(...shaderPreludeFiles(app));
+  }
+  for (const dep of depFiles) inputs.baked.push(...compilerPaths(readFileSync(dep, 'utf8'), appDir).filter(path => within(appDir, path) && !within(gen, path)));
+  const output = dirname(gen), publicName = path => slashRelative(appDir, path);
+  const settings = builtSettings(output).sourceInputs?.reads ?? [];
+  // Keep the URL and the plan from one publication when the compiler also consumed the public file.
+  const names = [...new Set([...inputs.sources, ...inputs.baked, ...settings.filter(r => r.kind === 'file').map(r => r.path)].map(publicName))];
+  inputs.captured = [];
+  for (const path of names.filter(name => /^(assets|deck)\//.test(name))) {
+    if (!statSync(resolve(appDir, path), { throwIfNoEntry: false })?.isFile()) continue;
+    const bytes = await filesystemRead({ op: 'get', root: appDir, path });
+    if (bytes === null) throw new Error(path + ' disappeared while building the frame');
+    mkdirSync(dirname(resolve(output, path)), { recursive: true });
+    writeFileSync(resolve(output, path), Buffer.from(bytes, 'base64'));
+    inputs.captured.push(path);
+  }
+  inputs.publicAssets = [];
+  for (const value of planRows(plan)) {
+    if (!/^(?:\.\/|\/)?(?:assets|deck)\//.test(value)) continue;
+    try {
+      const path = decodeURIComponent(new URL(value, 'http://localhost/').pathname).slice(1);
+      if (/^(assets|deck)\//.test(path)) inputs.publicAssets.push(path);
+    } catch { /* the browser cannot request this path */ }
+  }
+  writeFileSync(graph, JSON.stringify(inputs));
+}
+
+/** Only the selected frame's fixture enters its TypeScript capture. */
+export function frameFixture(app, frame) {
+  if (!frame) return null;
+  const path = frameFixturePath(frame), stat = lstatSync(path, { throwIfNoEntry: false });
+  if (!stat) return null;
+  const root = realpathSync(app), physical = realpathSync(path);
+  if (!stat.isFile() || !within(root, physical)) throw new Error(`${path}: a frame fixture must be a regular file inside the app`);
+  return slashRelative(root, physical);
+}
+
+/** The preview's dispatcher accepts the app's TypeScript sources and calls introduced by the frame.
+ * The app retains its grants, hooks and original handler for every unanswered call. */
+export function frameAnswer(file, types) {
+  return `import * as app from './app';
+${types}
+import fixture from ${JSON.stringify('./' + file)};
+import type { SourceMap as AppSources, TypeScriptSources } from './app.contract.d.ts';
+export * from './app';
+type Providers = { [S in TypeScriptSource]?: (args: Args<S>, store: Store, storage: Storage, native?: NativeModule | null) => Result<S> | Promise<Result<S>> };
+type Allowed = keyof TypeScriptSources | Exclude<TypeScriptSource, keyof AppSources>;
+const checked: Providers & Partial<TypeScriptSources> = fixture satisfies Record<Exclude<keyof typeof fixture, Allowed>, never>;
+const overrides: Providers = checked;
+const live: TypeScriptAnswer = app.answer;
+export const answer: TypeScriptAnswer = (source, args, store, storage, native) => {
+  const provide = Object.hasOwn(overrides, source) ? overrides[source] : undefined;
+  return provide ? provide(args, store, storage, native) : live(source, args, store, storage, native);
+};`;
+}
+
+export { EXE };
+import { buildScriptDir, compilerPaths, crateDir, depInfoOf, fresh as cargoFresh, refreshCargoRustBindings, usesWasmGetrandom } from '../../scripts/cargo-dep-info.mjs';
+export { buildScriptDir, crateDir, depInfoOf, freshCompiler };
+export const fresh = (product, dep, also = []) => cargoFresh(product, dep, also);
 import { BINARYEN_DOWNLOAD } from '../web/stages.mjs';
+
+// ECMA-426 §6 and §9.2. Only the generated column and source index are needed to charge a span to its module.
+function vlq(segment, at) {
+  const digits = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  let value = 0, place = 1, digit;
+  do {
+    digit = digits.indexOf(segment[at++]);
+    if (digit < 0) throw new Error('invalid source-map VLQ');
+    value += (digit & 31) * place;
+    place *= 32;
+  } while (digit & 32);
+  return [value % 2 ? -Math.floor(value / 2) : value / 2, at];
+}
+
+/** Module shares of the minified launch script. A line ending, a one-field segment or text before a line's first
+ * mapping has no source. Columns count UTF-16 units. A character split by a mapping belongs to its starting span. */
+export function entrySizeReport(chunk, out) {
+  const map = chunk.map, mappings = map.mappings.split(';'), counts = new Map();
+  const lines = chunk.code.split(/(\r\n|[\r\n\u2028\u2029])/);
+  const add = (source, bytes) => { if (bytes) counts.set(source, (counts.get(source) ?? 0) + bytes); };
+  let source = 0;
+  for (let i = 0; i < lines.length; i += 2) {
+    const line = lines[i];
+    let column = 0, start = 0, owner = null;
+    for (const segment of (mappings[i / 2] || '').split(',')) {
+      if (!segment) continue;
+      const [advance, at] = vlq(segment, 0);
+      column += advance;
+      const low = line.charCodeAt(column), high = line.charCodeAt(column - 1);
+      const end = low >= 0xdc00 && low <= 0xdfff && high >= 0xd800 && high <= 0xdbff ? column + 1 : column;
+      add(owner, Buffer.byteLength(line.slice(start, end)));
+      start = end;
+      if (at < segment.length) { source += vlq(segment, at)[0]; owner = map.sources[source]; }
+      else owner = null;
+    }
+    add(owner, Buffer.byteLength(line.slice(start)));
+    if (lines[i + 1]) add(null, Buffer.byteLength(lines[i + 1]));
+  }
+  const gen = realpathSync(resolve(out, '.gen'));
+  const moduleName = source => {
+    const path = resolve(out, source);
+    return relative(gen, existsSync(path) ? realpathSync(path) : path);
+  };
+  const bytes = Buffer.from(chunk.code), rows = [...counts].sort((a, b) => b[1] - a[1]);
+  return [`Launch script ${chunk.fileName}, ${bytes.length} B (${gzipSync(bytes).length} B gzip)`, 'Minified bytes by source module',
+    ...rows.map(([source, n]) => `  ${n} B  ${source == null ? '(unmapped)' : moduleName(source)}`)].join('\n');
+}
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '../..');
@@ -29,6 +265,17 @@ const root = resolve(here, '../..');
 const WEB = WEB_TOOLCHAIN;
 let wasmFlags;
 const WASM_FLAGS = () => (wasmFlags ??= [...WEB_STD, ...wasmRemapFlags(null, WEB)]);
+// A wasm link's flags: the toolchain is checked once first, so a machine that
+// cannot link is refused with its install command (scripts/cargo-check.mjs).
+let linkChecked = false;
+const LINK_FLAGS = (extra = []) => { if (!linkChecked) { webToolchainEnv(process.env, { linksWasm: true }); linkChecked = true; } return extra.length ? [...WEB_STD, ...wasmRemapFlags(null, WEB, extra)] : WASM_FLAGS(); };
+// Each directory a WEB_STD build runs Cargo in, under each lockfile variable, once Cargo's configuration there names
+// no lockfile (`refuseStdLockfile`).
+const stdChecked = new Set();
+const checkStd = (cwd, what) => {
+  const key = `${cwd}\0${process.env.CARGO_RESOLVER_LOCKFILE_PATH ?? ''}`;
+  if (!stdChecked.has(key)) { refuseStdLockfile(process.env, cwd, what); stdChecked.add(key); }
+};
 // What those flags say apart from this checkout's path, for a kept module's group.
 const WASM_FLAGS_KEY = () => WASM_FLAGS().map(f => f.replaceAll(root, '.'));
 // Under this checkout's own target/ (AGENTS.md: never another checkout's):
@@ -56,13 +303,14 @@ const held = new Map();
 // fails, `input` copied there unoptimized and said so, as host/web/build.mjs
 // does: a missing tool is named, never left for a later ENOENT to report.
 const unoptimized = new Set();
-const OPT = ['-Oz', '--enable-bulk-memory', '--enable-nontrapping-float-to-int', '--enable-sign-ext', '--enable-mutable-globals'];
+const OPT = ['-Oz', '--enable-bulk-memory', '--enable-nontrapping-float-to-int', '--enable-sign-ext', '--enable-mutable-globals', '--enable-simd'];
 function optimized(opt, input, output, label) {
   if (opt.status === 0) return output;
   // Not optimized: a leaf is not kept for other checkouts (`buildLeaf`).
   unoptimized.add(output);
   if (input !== output) cpSync(input, output);
-  process.stderr.write(`${label}: ${opt.error?.code === 'ENOENT' ? `wasm-opt not on PATH (binaryen: brew install binaryen, or ${BINARYEN_DOWNLOAD})` : `wasm-opt failed: ${(opt.stderr ?? '').trim().split('\n').at(-1)}`}; unoptimized\n`);
+  // `warning: ` so the web build's filter of this piped child's lines passes it on (LLP 1156.006.000 D10).
+  process.stderr.write(`warning: ${label}: ${opt.error?.code === 'ENOENT' ? `wasm-opt not on PATH (binaryen: brew install binaryen, or ${BINARYEN_DOWNLOAD})` : `wasm-opt failed: ${(opt.stderr ?? '').trim().split('\n').at(-1)}`}; shipped unoptimized\n`);
   return output;
 }
 function optimize(input, output, label) {
@@ -92,38 +340,27 @@ function replace(path, write) {
   try { written = write(temp); } catch (error) { clean(); throw error; }
   return written instanceof Promise ? written.then(land, (error) => { clean(); throw error; }) : land(written);
 }
-const cargoWasmArgs = (manifest) => [`+${WEB}`, 'build', '--release', '--target', 'wasm32-unknown-unknown', '--manifest-path', manifest, ...WASM_FLAGS()];
-function cargoWasm(manifest) {
-  return spawnSync('cargo', cargoWasmArgs(manifest), { stdio: ['ignore', 'inherit', 'inherit'], env: { ...process.env, CARGO_TARGET_DIR: TARGET } });
+const cargoWasmArgs = (manifest, profile = ['--release'], extra = []) => [`+${WEB}`, 'build', ...profile, '--target', 'wasm32-unknown-unknown', '--manifest-path', manifest, ...LINK_FLAGS(extra)];
+function cargoWasm(manifest, args, profile, extra = []) {
+  return spawnSync('cargo', [...cargoWasmArgs(manifest, profile, extra), ...args], { stdio: ['ignore', 'inherit', 'inherit'], env: { ...process.env, CARGO_TARGET_DIR: TARGET, EXACT_RUST_BINDINGS: '1' } });
 }
-/** Whether `product` is newer than everything Cargo's dep-info `dep` says
- * it was built from, and than what the build scripts behind it declared
- * (`cargo:rerun-if-changed`, beside each `out/` it read). An unchanged
- * module then skips Cargo, whose no-op check under `-Zbuild-std` costs
- * about a second an edit (LLP 1071 §7, the dev loop). */
-export function fresh(product, dep, also = []) {
-  try {
-    const built = statSync(product).mtimeMs, text = readFileSync(dep, 'utf8');
-    const files = text.slice(text.indexOf(': ') + 2).trim().split(/(?<!\\)\s+/).map(f => f.replace(/\\ /g, ' '));
-    // A build script's relative paths are its package's: the package is
-    // found by name among the crate roots the dep-info lists.
-    const roots = new Map();
-    for (const f of files) {
-      const at = f.lastIndexOf('/src/'), dir = at < 0 ? null : f.slice(0, at);
-      if (dir && !roots.has(dir)) roots.set(dir, /^name\s*=\s*"([^"]+)"/m.exec(readFileSync(resolve(dir, 'Cargo.toml'), 'utf8'))?.[1]);
-    }
-    const byName = new Map([...roots].map(([dir, name]) => [name, dir]));
-    for (const o of new Set(files.map(f => /^(.*\/build\/[^/]+)\/out\//.exec(f)?.[1]).filter(Boolean))) {
-      const dir = byName.get(/\/build\/(.+)-[0-9a-f]+$/.exec(o)[1]);
-      for (const m of readFileSync(resolve(o, 'output'), 'utf8').matchAll(/^cargo:(?::)?rerun-if-changed=(.+)$/gm)) files.push(resolve(dir, m[1]));
-    }
-    // A directory is watched whole, as Cargo scans one.
-    const newer = f => { const st = statSync(f); return st.mtimeMs > built || (st.isDirectory() && readdirSync(f).some(n => newer(resolve(f, n)))); };
-    return ![...files, ...also].some(newer);
-  } catch { return false; }
+// The dev loop's app module: the profile a build ships (`inherits`) without whole-module LTO, in parallel units and
+// incremental, so an edit recompiles the data crate and relinks. It is given on Cargo's command line, so no manifest,
+// and no other build's arguments or cache keys, carry it. The page takes it without `wasm-opt`, marked so that no
+// production build ships it (`moduleGrants`).
+export const DEV_PROFILE = 'web-dev';
+const devProfile = inherits => [['inherits', inherits], ['opt-level', 1], ['lto', false], ['codegen-units', 16], ['incremental', true]]
+  .flatMap(([key, value]) => ['--config', `profile.${DEV_PROFILE}.${key}=${JSON.stringify(value)}`]).concat('--profile', DEV_PROFILE);
+const DEV_MARK = 'exact.dev-module';
+/** A custom section named DEV_MARK (WebAssembly core spec 5.5.3), appended to a module. */
+function devMarked(bytes) {
+  const leb = n => { const out = []; do { out.push((n & 0x7f) | (n > 0x7f ? 0x80 : 0)); n >>>= 7; } while (n); return out; };
+  const name = [...new TextEncoder().encode(DEV_MARK)], body = [...leb(name.length), ...name];
+  return Buffer.concat([bytes, Buffer.from([0, ...leb(body.length), ...body])]);
 }
-/** Write `text` to `path` only when it differs: an unchanged generated
- * crate keeps its mtime, so `fresh` holds. */
+/** Cargo's dep-info for each module `buildModule` built, by its staged path. */
+const moduleDepInfo = new Map();
+/** An unchanged generated crate keeps its mtime for Cargo. */
 const keep = (path, text) => { if (!existsSync(path) || readFileSync(path, 'utf8') !== text) writeFileSync(path, text); };
 /** A generated crate's `Cargo.lock`: the workspace's, again whenever the
  * workspace's changes, so it builds the versions the workspace pins (and
@@ -134,38 +371,173 @@ function lockFrom(crate) {
   writeFileSync(resolve(crate, 'Cargo.lock'), lock);
   writeFileSync(from, id);
 }
-/** Cargo's module at `wasm`, optimized to `<out>/app.module.wasm` unless
- * that is still newer than everything the module was built from. */
-function module(manifest, name, out, label) {
-  const wasm = resolve(TARGET, 'wasm32-unknown-unknown/release', `${name}.wasm`), done = resolve(out, 'app.module.wasm');
-  mkdirSync(out, { recursive: true });
-  if (fresh(done, wasm.replace(/\.wasm$/, '.d'), [manifest])) return done;
-  if (cargoWasm(manifest).status !== 0) throw new Error(`${label} did not build`);
-  replace(done, (temp) => optimize(wasm, temp, 'module'));
-  return done;
+
+const LOCKFILE_KEY = 'resolver.lockfile-path';
+
+// Cargo prunes unused pins. Start each resolution with Exact's full lockfile
+// and preserve the build lockfile's mtime when the result is identical.
+function resolveDevLock(lock, readMetadata) {
+  const dir = mkdtempSync(resolve(dirname(lock), 'resolve-'));
+  try {
+    const seed = resolve(dir, 'Cargo.lock');
+    writeFileSync(seed, readFileSync(resolve(root, 'Cargo.lock')));
+    const metadata = readMetadata(['--config', `${LOCKFILE_KEY}=${JSON.stringify(seed)}`]);
+    const resolved = readFileSync(seed);
+    if (!existsSync(lock) || !resolved.equals(readFileSync(lock))) replace(lock, temp => writeFileSync(temp, resolved));
+    return metadata;
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
-export function buildModule(app, out = resolve(MODULES, app), draw = false, dir = resolve(root, 'apps', app)) {
-  const build = readFileSync(resolve(dir, 'web/build.rs'), 'utf8');
-  const expr = /contract::bake\(\s*plan,\s*([\w:]+(?:::(?:default|new)\(\))?)\s*\)/.exec(build)?.[1];
-  if (!expr) return ownModule(app, out, dir);
-  const ty = expr.replace(/::(default|new)\(\)$/, '');
-  const dataToml = readFileSync(resolve(dir, 'data/Cargo.toml'), 'utf8');
-  const pkg = /^name\s*=\s*"([^"]+)"/m.exec(dataToml)[1];
-  const crate = resolve(out, 'crate');
+/** Resolve the module's graph, refreshing a dev wrapper's default lockfile from Exact's pins. */
+export function moduleMetadata(manifest, env, dev = false) {
+  const readMetadata = (args = []) => {
+    const result = spawnSync('cargo', [`+${WEB}`, 'metadata', '--offline', '--format-version', '1', '--manifest-path', manifest, ...args],
+      { env, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+    if (result.status !== 0) throw new Error(`module metadata: ${result.stderr || result.error?.message}`);
+    return JSON.parse(result.stdout);
+  };
+  return { metadata: dev ? resolveDevLock(resolve(dirname(manifest), 'Cargo.lock'), readMetadata) : readMetadata(), locked: dev };
+}
+
+/** A built `app.js` past this is an order of magnitude over what the apps here build, and near what a host refuses
+ * (a 25 MiB limit in one report): a guess, for a warning that fails nothing. */
+export const APP_JS_WARN_BYTES = 8 << 20;
+/** What a build says of a built `app.js` of `bytes` past that size, with the compiler's line of plan code by component
+ * (`costs`) when it gave one; '' below it. Two apps reached 30 MB with no word (LLP 1156.006.000 D4). */
+export const sizeWarning = (name, bytes, costs = '') => bytes <= APP_JS_WARN_BYTES ? ''
+  : `warning: ${name} is ${(bytes / 2 ** 20).toFixed(1)} MiB. The plan expands each component use. Different mount bodies can add launch code. Add --sizes to the web build for bytes by source module.${costs ? ` ${costs}` : ''}`;
+/** What separates two directories of one app name (two worktrees of an app) in the names made from it: twelve hex
+ * of the directory's real path, as `host/web/dev.mjs` keys `dev-generations` (LLP 1156.006.000 D13). Every app's
+ * module builds into one Cargo target, where one crate name from two directories is one product and one claim. */
+export const dirKey = (dir) => createHash('sha256').update(realpathSync(dir)).digest('hex').slice(0, 12);
+
+// A path as a TOML basic string. JSON's escapes are TOML's, so a Windows path's
+// backslashes (`C:\Users`) are not read as escapes.
+const tomlString = (path) => JSON.stringify(path);
+
+// The workspace's `[patch.crates-io]` table, its vendor paths made absolute, under `checkout`, for a crate outside the workspace.
+const workspacePatch = (ws, checkout = root) => ws.slice(ws.indexOf('[patch.crates-io]')).split('\n[')[0]
+  .replace(/path = "(vendor[^"]*)"/g, (_, path) => `path = ${tomlString(resolve(checkout, path))}`);
+
+/** Cargo's module at `wasm`, optimized to `<out>/app.module.wasm`, or for the dev loop (`dev`) as Cargo linked it. */
+function module(manifest, name, out, label, writeInputs, dev = false) {
+  const wasm = resolve(TARGET, 'wasm32-unknown-unknown', dev ? DEV_PROFILE : 'release', `${name}.wasm`), done = resolve(out, 'app.module.wasm');
+  mkdirSync(out, { recursive: true });
+  const crate = dirname(manifest);
+  const release = awaitBuildOutput({ id: label, dir: crate }, resolve(TARGET, '.claims', `${name}.lock`));
+  try {
+    writeInputs?.();
+    prepareModule(wasm, done, { manifest, targetDir: TARGET, profile: dev ? DEV_PROFILE : 'release', wrapper: dev && !!writeInputs, dev }, (locked, extra) => {
+      const args = locked ? ['--locked'] : [];
+      if (cargoWasm(manifest, args, dev ? devProfile('release') : undefined, extra).status !== 0) throw new Error(`${label} did not build`);
+    });
+    moduleDepInfo.set(done, wasm.replace(/\.wasm$/, '.d'));
+    return done;
+  } finally { release(); }
+}
+
+/** The closed 4-import deterministic host table permitted for Rust Wasm data modules (LLP 1069.005 D5). */
+const ALLOWED_MODULE_IMPORTS = { exact_data: ['random', 'agent_seed'], exact_clock: ['now', 'epoch'] };
+
+/** Validate that a compiled Rust logic Wasm module uses only the closed 4-import table.
+ * Throws an actionable diagnostic naming offending imports and crate-feature fixes for wasm-bindgen. */
+export function checkWasmModuleImports(wasm, label = 'Rust module') {
+  const compiled = wasm instanceof WebAssembly.Module ? wasm : new WebAssembly.Module(wasm);
+  const bad = WebAssembly.Module.imports(compiled)
+    .filter(i => i.kind !== 'function' || !Object.hasOwn(ALLOWED_MODULE_IMPORTS, i.module) || !ALLOWED_MODULE_IMPORTS[i.module].includes(i.name));
+  if (!bad.length) return compiled;
+  const names = bad.map(i => `${i.module}.${i.name}`);
+  const hasBindgen = bad.some(i => i.module === 'wbg' || i.name.startsWith('__wbindgen_') || i.module.startsWith('./'));
+  const hint = hasBindgen
+    ? '; drop wasm-bindgen features such as getrandom/wasm_js, uuid/js, web-time, or chrono/wasmbind — Exact links getrandom 0.3/0.4 via its custom backend (--cfg getrandom_backend="custom") and provides exact_data::time::{monotonic_ms, unix_ms} for portable clocks'
+    : '';
+  throw new Error(`${label} has unsupported Wasm imports: ${names.join(', ')} (only exact_data.{random, agent_seed} and exact_clock.{now, epoch} are permitted; LLP 1069.005 D5)${hint}`);
+}
+
+const INSPECT_IMPORTS = {
+  exact_data: { random: () => {}, agent_seed: () => -1 },
+  exact_clock: { now: () => 0, epoch: () => 0 },
+};
+
+// A dev build's staging directory is replaced each time. Keep the optimized
+// module beside Cargo's artifact so a new stage need not optimize it again.
+// `wrapper`: a dev wrapper, whose lock `moduleMetadata` resolves; `dev`: the
+// dev loop's module, served as Cargo linked it.
+function prepareModule(wasm, done, { manifest, targetDir, profile, wrapper = false, dev = false }, build) {
+  const cached = wasm.replace(/\.wasm$/, '.optimized.wasm'), from = `${cached}.from`;
+  const env = { ...process.env, CARGO_TARGET_DIR: targetDir, EXACT_RUST_BINDINGS: '1' };
+  const { metadata, locked } = moduleMetadata(manifest, env, wrapper);
+  refreshCargoRustBindings(targetDir, 'wasm32-unknown-unknown', profile, metadata.packages, env, metadata.build_directory);
+  const extra = usesWasmGetrandom(metadata) ? ['--cfg', 'getrandom_backend="custom"'] : [];
+  build(locked, extra);
+  const builtBytes = readFileSync(wasm);
+  checkWasmModuleImports(builtBytes, wasm);
+  if (dev) return void replace(done, temp => writeFileSync(temp, devMarked(builtBytes)));
+  // Cargo may restore an older artifact when features change back.
+  const id = createHash('sha256').update(builtBytes).update(JSON.stringify([WASM_OPT(), OPT])).digest('hex');
+  if (!existsSync(cached) || !existsSync(from) || readFileSync(from, 'utf8') !== id) {
+    replace(cached, temp => optimize(wasm, temp, 'module'));
+    replace(from, temp => writeFileSync(temp, id));
+  }
+  replace(done, temp => cpSync(cached, temp, { preserveTimestamps: true }));
+}
+
+export function buildModule(app, out, draw = false, dir = resolve(root, 'apps', app), { dev = false } = {}) {
+  checkStd(process.cwd(), app);
+  const key = dirKey(dir);
+  out ??= resolve(MODULES, `${app}-${key}`);
+  const manifest = JSON.parse(readFileSync(resolve(dir, 'app.json'), 'utf8'));
+  if (manifest.rust?.module?.package) return ownModule(app, out, dir, dev);
+  // The source app.json's rust.data names (LLP 1153.003 D2), exported from a crate of its own whose one dependency is
+  // the data crate.
+  const data = rustDataOf(manifest);
+  if (!data) return ownModule(app, out, dir, dev);
+  // Canvas 2D draws only for a plan that has a 2D surface (logic/abi/src/draw.rs). Beside app.ts, the module carries
+  // the sources Rust answers (logic/abi/src/sources.rs).
+  const lib = `exact_logic_abi::export!(${data.ty}, ${data.source});\n${draw ? `exact_logic_abi::export_draw!(${data.ty});\n` : ''}${existsSync(resolve(dir, 'app.ts')) ? `exact_logic_abi::export_sources!(${data.lib}::RUST_SOURCES);\n` : ''}`;
+  const resolved = resolveApp(dir);
+  // An app whose host crates exact2 generates has the module as a member of that workspace (`.exact/shells/module`),
+  // built --locked against the app's resolution, so a data crate's dependencies resolve once.
+  if (resolved.generated) {
+    const workspace = resolved.rust(), crate = resolve(workspace, 'module');
+    const manifestPath = resolve(crate, 'Cargo.toml'), name = Bun.TOML.parse(readFileSync(manifestPath, 'utf8')).package.name;
+    const wasm = resolve(resolved.target, 'wasm32-unknown-unknown', dev ? DEV_PROFILE : 'web', `${name.replaceAll('-', '_')}.wasm`), done = resolve(out, 'app.module.wasm');
+    mkdirSync(out, { recursive: true });
+    moduleDepInfo.set(done, wasm.replace(/\.wasm$/, '.d'));
+    const release = awaitBuildOutput(resolved, resolve(resolved.target, '.claims', `${name}.lock`));
+    try {
+      keep(resolve(crate, 'src/lib.rs'), lib);
+      prepareModule(wasm, done, { manifest: manifestPath, targetDir: resolved.target, profile: dev ? DEV_PROFILE : 'web', dev }, (_, extra) => {
+        const args = [`+${WEB}`, 'build', '--locked', '--offline', ...dev ? devProfile('web') : ['--profile', 'web'], '--target', 'wasm32-unknown-unknown', '--manifest-path', manifestPath, ...injectedProfiles({ manifest }, workspace), ...LINK_FLAGS(extra)];
+        if (spawnSync('cargo', args, { stdio: ['ignore', 'inherit', 'inherit'], env: { ...process.env, CARGO_TARGET_DIR: resolved.target, EXACT_RUST_BINDINGS: '1' } }).status !== 0) throw new Error(`${app}: the module did not build; if Cargo says above that it could not download a crate offline, ${SETUP_FETCHES}`);
+      });
+      return done;
+    } finally { release(); }
+  }
+
+  // The one the app's own host crates link by path, which they build, else the one beside app.json
+  const dataCrate = linkedCrate(resolved.dir, data.krate) ?? appCrates(resolved.dir).find(crate => crate.name === data.krate)?.dir;
+  if (!dataCrate) throw new Error(`${app}: app.json's rust.data.crate is ${data.krate}, which neither its host crates link by path nor is a crate beside app.json; name the data crate its host crates link, or link it by path from one of them`);
+  const packageName = `exact-js-module-${app}-${key}${dev ? '-dev' : ''}`;
+  // A stable path lets Cargo keep the dev wrapper fresh across stages. Its
+  // own package name keeps Cargo from reusing a stage-local wrapper's artifact.
+  const crate = dev ? resolve(MODULES, 'wrappers', packageName) : resolve(out, 'crate');
   mkdirSync(resolve(crate, 'src'), { recursive: true });
-  const ws = readFileSync(resolve(root, 'Cargo.toml'), 'utf8');
-  const patch = ws.slice(ws.indexOf('[patch.crates-io]')).split('\n[')[0].replace(/path = "vendor/g, `path = "${root}/vendor`);
-  keep(resolve(crate, 'Cargo.toml'), `[package]
-name = "exact-js-module-${app}"
+  // The data crate's workspace was authored, so the wrapper names the checkout as it does (scripts/paths.mjs).
+  const checkout = cargoCheckout(resolved.dir, false);
+  const writeInputs = () => {
+    const ws = readFileSync(resolve(root, 'Cargo.toml'), 'utf8');
+    const patch = workspacePatch(ws, checkout);
+    keep(resolve(crate, 'Cargo.toml'), `[package]
+name = "${packageName}"
 version = "0.1.0"
 edition = "2021"
 publish = false
 [lib]
 crate-type = ["cdylib"]
 [dependencies]
-${pkg} = { path = "${resolve(dir, 'data')}" }
-exact-logic-abi = { path = "${resolve(root, 'logic/abi')}" }
+${data.krate} = { path = ${tomlString(dataCrate)} }
+exact-logic-abi = { path = ${tomlString(resolve(checkout, 'logic/abi'))} }
 [profile.release]
 opt-level = "z"
 lto = "fat"
@@ -176,48 +548,116 @@ strip = true
 ${ws.slice(ws.indexOf('[workspace.dependencies]')).split('\n[workspace.package]')[0]}
 ${patch}
 `);
-  // Canvas 2D draws only for a plan that has a 2D surface (logic/abi/src/draw.rs).
-  keep(resolve(crate, 'src/lib.rs'), `exact_logic_abi::export!(${ty}, ${expr});\n${draw ? `exact_logic_abi::export_draw!(${ty});\n` : ''}`);
-  lockFrom(crate);
-  return module(resolve(crate, 'Cargo.toml'), `exact_js_module_${app.replaceAll('-', '_')}`, out, `${app}: the module`);
+    keep(resolve(crate, 'src/lib.rs'), lib);
+    if (!dev) lockFrom(crate);
+  };
+  return module(resolve(crate, 'Cargo.toml'), packageName.replaceAll('-', '_'), out, `${app}: the module`, writeInputs, dev);
 }
 
-/** The app's own logic module (`rust.module.package` in app.json, LLP
- * 1029.000), for an app whose web build bakes with no single Rust source (a
- * TypeScript and a Rust source composed, LLP 1027.002): its crate already
- * exports the ABI, built as the generated one is. */
-function ownModule(app, out, dir) {
+/** The refusal of an app at `dir` whose web crate bakes a Rust source while `manifest` names neither `rust.data` nor
+ * `rust.module.package`, or null. The JS target runs only the module the manifest names (LLP 1153.003 D2), so the
+ * page would ship none and no request the source owns would be answered. The web crate bakes one when
+ * `web/Cargo.toml` links a crate beside app.json, or when `web/build.rs` composes one with app.ts, which a source
+ * defined in the build script itself does without linking any. */
+export function undeclaredRustData(app, dir, manifest) {
+  if (manifest.rust?.module?.package || manifest.rust?.data !== undefined) return null;
+  let web;
+  try { web = Bun.TOML.parse(readFileSync(resolve(dir, 'web/Cargo.toml'), 'utf8')); } catch { return null; }
+  const tables = [web.dependencies, ...Object.values(web.target ?? {}).map(target => target?.dependencies)].filter(Boolean);
+  const linked = new Set(tables.flatMap(Object.values).map(dep => dep?.path).filter(path => typeof path === 'string').map(path => resolve(dir, 'web', path)));
+  const crates = appCrates(dir), crate = crates.find(crate => crate.name && linked.has(crate.dir));
+  const consequence = 'the web build runs only the Rust source rust.data names, so this page would answer none of the app\'s requests';
+  if (crate) return undeclaredDataCrate(`${app}: web/Cargo.toml links ${crate.name}, a crate beside app.json`, consequence, [crate], manifest);
+  let script = '';
+  try { script = readFileSync(resolve(dir, 'web/build.rs'), 'utf8'); } catch {}
+  const composer = /\bexact_js_bake::(build_mixed(?:_with)?|build_beside)\s*\(/.exec(script)?.[1];
+  return composer ? undeclaredDataCrate(`${app}: web/build.rs composes a Rust source with app.ts (exact_js_bake::${composer})`,
+    `${consequence} the Rust source owns. A source that is not in a crate of its own beside app.json cannot be named: move it into one`,
+    crates.filter(crate => crate.name && crate.dir !== resolve(dir, 'web')), manifest) : null;
+}
+
+/** The app's explicit logic module (`rust.module.package`, LLP 1029.000):
+ * its crate already exports the ABI, built as the generated one is. */
+function ownModule(app, out, dir, dev) {
   const pkg = JSON.parse(readFileSync(resolve(dir, 'app.json'), 'utf8')).rust?.module?.package;
   if (!pkg) throw new Error(`${app}: its web build bakes with no Rust data source, and app.json names no rust.module.package`);
   const manifest = readdirSync(dir).map(d => resolve(dir, d, 'Cargo.toml')).find(f => existsSync(f) && new RegExp(`^name\\s*=\\s*"${pkg}"`, 'm').test(readFileSync(f, 'utf8')));
   if (!manifest) throw new Error(`${app}: no crate in ${dir} is ${pkg}`);
-  return module(manifest, pkg.replaceAll('-', '_'), out, `${app}: ${pkg}`);
+  return module(manifest, pkg.replaceAll('-', '_'), out, `${app}: ${pkg}`, undefined, dev);
 }
 
-/** A logic module's grants (the seam's first call, `meta`): what its storage
- * requests may name, which decides whether the page ships the storage
- * adapters. */
-export async function moduleGrants(path) {
-  const { instance } = await WebAssembly.instantiate(readFileSync(path), {}), e = instance.exports;
+/** A logic module's `meta`, the seam's first call: the app id its data names and its grants, or null if it fails. */
+function moduleMeta(instance, path) {
+  const e = instance.exports, abi = e.exact_logic_abi();
+  if (abi !== 13) throw new Error(`${path}: Rust module ABI ${abi} is not 13; rebuild it with this checkout`);
   const session = e.exact_logic_create(), request = new Uint8Array(5), p = e.exact_logic_alloc(request.length);
-  new DataView(request.buffer).setUint32(0, e.exact_logic_abi(), true);
+  if (!p) throw new Error(`${path}: Rust module refused to allocate ${request.length} bytes for meta`);
+  new DataView(request.buffer).setUint32(0, abi, true);
   new Uint8Array(e.memory.buffer, p, request.length).set(request);
-  if (e.exact_logic_call(session, p, request.length) !== 0) return '';
+  if (e.exact_logic_call(session, p, request.length) !== 0) return null;
   const out = new Uint8Array(e.memory.buffer, e.exact_logic_output(session), e.exact_logic_output_len(session)).slice(), d = new DataView(out.buffer);
+  // The reply's header: the ABI, then the kind of reply, 0 for `meta` (logic/abi/src/lib.rs `dispatch`).
+  if (out.length < 5 || d.getUint32(0, true) !== abi || out[4] !== 0) return null;
   let at = 5;
-  const str = () => { const n = d.getUint32(at, true), t = new TextDecoder().decode(out.subarray(at + 4, at + 4 + n)); at += 4 + n; return t; };
-  str();
-  return str();
+  // The id exactly as Rust wrote it, a leading U+FEFF included, since the composition compares it byte for byte.
+  const str = (ignoreBOM = false) => { const n = d.getUint32(at, true), t = new TextDecoder('utf-8', { ignoreBOM }).decode(out.subarray(at + 4, at + 4 + n)); at += 4 + n; return t; };
+  return { appId: str(true), grants: str() };
 }
 
+/** A logic module's grants: what its storage requests may name, which decides whether the page ships the storage
+ * adapters. A `production` build refuses a dev loop's module. */
+export async function moduleGrants(path, { production = false } = {}) {
+  const module = checkWasmModuleImports(readFileSync(path), path);
+  const instance = await WebAssembly.instantiate(module, INSPECT_IMPORTS);
+  if (production && WebAssembly.Module.customSections(module, DEV_MARK).length) throw new Error(`this production build was given a dev loop's Rust module (built at ${DEV_PROFILE}, not optimized): give --data or --plan a build made without --dev`);
+  return moduleMeta(instance, path)?.grants ?? '';
+}
+
+/** The built module a build was given, or null: the one under `data` (`--data`; a synthetic plan takes its own's),
+ * or with none the one beside the baked plan, under `bake`. A release over a bake ships the bake's `rust` directory
+ * (build.mjs), so there the bake's module is read first. */
+export function givenModule(data, bake, production) {
+  const at = dir => dir && existsSync(resolve(dir, 'rust/wasm/app.module.wasm')) ? resolve(dir, 'rust/wasm/app.module.wasm') : null;
+  return (production && at(bake)) || at(data ?? bake);
+}
+
+/** What a logic module imports of the host, which decides what its page links: `loader`, the module that installs
+ * it (rust-host.js supplies the host table, which a module that imports nothing has no use for), and `clock`,
+ * whether it imports the seed or the clock (`exact_data.agent_seed`, `exact_clock.now`, `exact_clock.epoch`), which
+ * the entry answers through rust-link.js. `exact_data.random` reads the browser's entropy and nothing of the
+ * runtime's. `sha256` is of the bytes read, by which a build knows the module it ships is the one it read. */
+export function moduleHostImports(path) {
+  const wasm = readFileSync(path), imports = WebAssembly.Module.imports(checkWasmModuleImports(wasm, path));
+  return {
+    loader: imports.length ? 'rust-host.js' : 'rust-data.js',
+    clock: imports.some(i => i.module === 'exact_clock' || (i.module === 'exact_data' && i.name === 'agent_seed')),
+    sha256: createHash('sha256').update(wasm).digest('hex'),
+  };
+}
+
+/** The sources a module beside app.ts answers, as its `exact_logic_abi::export_sources!` carries them, or null for a
+ * module that carries none. The module is refused what a native host's composition refuses (`exact_data::Mixed::new`
+ * over `Placed::named`): a source named twice or empty, and data whose app id is not the app (`namesApp`). */
+export async function moduleSources(path, manifest) {
+  const module = checkWasmModuleImports(readFileSync(path), path);
+  const instance = await WebAssembly.instantiate(module, INSPECT_IMPORTS);
+  const [section] = WebAssembly.Module.customSections(module, 'exact.rust_sources');
+  if (!section) return null;
+  const names = JSON.parse(new TextDecoder().decode(section)), bad = names.find((name, i) => !name || names.indexOf(name) !== i);
+  if (bad !== undefined) throw new Error(`RUST_SOURCES names ${bad ? `\`${bad}\` twice` : 'an empty source'}: name each source once`);
+  const meta = moduleMeta(instance, path);
+  if (!meta) throw new Error('its Rust module did not answer `meta`, the seam\'s first call');
+  if (!namesApp(meta.appId, manifest)) throw new Error(`its Rust data's app_id is ${JSON.stringify(meta.appId)}, but app.ts's is ${JSON.stringify(manifest.app.id)}${manifest.variant ? ` (a variant of ${JSON.stringify(manifest.variant.base)})` : ''}: the two halves of a mixed app declare one identity, so return ${manifest.variant ? 'either id' : 'the same id'} or an empty one`);
+  return names;
+}
 
 /** Markdown pieces (LLP 1045 D3) as a loaded capability for the runtime:
  * the web host's own `exact_web_capabilities::markdown::pieces`, exported
  * alone from a wasm module the page fetches on its first Markdown node. */
-export function buildMarkdown({ out = resolve(MODULES, 'markdown'), keepFresh = false } = {}) {
+export function buildMarkdown({ own = false, out = resolve(MODULES, 'markdown'), keepFresh = false } = {}) {
   const ws = readFileSync(resolve(root, 'Cargo.toml'), 'utf8');
-  const patch = ws.slice(ws.indexOf('[patch.crates-io]')).split('\n[')[0].replace(/path = "vendor/g, `path = "${root}/vendor`);
-  return buildLeaf('markdown', 'exact-web-capabilities', 'host/web-capabilities', { out, keepFresh, patch, lib: `//! Generated: Markdown pieces for the JS runtime.
+  const patch = workspacePatch(ws);
+  return buildLeaf('markdown', 'exact-web-capabilities', 'host/web-capabilities', { out, keepFresh, own, patch, lib: `//! Generated: Markdown pieces for the JS runtime.
 static mut OUT: Vec<u8> = Vec::new();
 #[no_mangle]
 pub extern "C" fn alloc(len: usize) -> *mut u8 { let mut v = Vec::<u8>::with_capacity(len); let p = v.as_mut_ptr(); std::mem::forget(v); p }
@@ -244,47 +684,94 @@ pub extern "C" fn output() -> *const u8 { unsafe { OUT.as_ptr() } }
 /** The motion capability (LLP 1071 §7): `exact-web-js-motion`'s exports,
  * the one `exact_motion` Engine, as a wasm module the page fetches after
  * first paint when its plan uses motion. */
-export function buildMotion({ out = resolve(MODULES, 'motion'), keepFresh = false } = {}) {
-  return buildLeaf('motion', 'exact-web-js-motion', 'host/web-js/motion', { out, keepFresh });
+export function buildMotion({ own = false, out = resolve(MODULES, 'motion'), keepFresh = false } = {}) {
+  return buildLeaf('motion', 'exact-web-js-motion', 'host/web-js/motion', { out, keepFresh, own });
 }
 
 /** The Markdown editor's rules (LLP 1045 D5), the crate the wasm host's
  * build makes its `markup-editor.wasm` from. */
-export function buildEditor({ out = resolve(MODULES, 'editor'), keepFresh = false } = {}) {
-  return buildLeaf('markup-editor', 'exact-markdown-editor', 'markdown/editor', { out, keepFresh });
+export function buildEditor({ own = false, out = resolve(MODULES, 'editor'), keepFresh = false } = {}) {
+  return buildLeaf('markup-editor', 'exact-markdown-editor', 'markdown/editor', { out, keepFresh, own });
 }
 
 /** The exclusions walker (LLP 1043.000 §3 D7): `exact-textflow`'s
  * `textflow-web` binary, as the wasm build builds its `textflow.wasm`. */
-export async function buildFlow({ out = resolve(MODULES, 'flow'), keepFresh = false } = {}) {
+export async function buildFlow({ out = resolve(MODULES, 'flow'), keepFresh = false, own = false } = {}) {
   mkdirSync(out, { recursive: true });
-  const target = leafTarget('flow'), product = resolve(target, 'wasm32-unknown-unknown/web/textflow-web.wasm'), wasm = resolve(out, 'textflow.wasm');
-  const depInfo = product.replace(/\.wasm$/, '.d');
+  const { product, depInfo } = FLOW, wasm = resolve(out, 'textflow.wasm'), target = leafTarget('flow');
   // Its group asks rustc and wasm-opt for their versions: only when it is needed.
   const at = () => kept({ name: 'textflow.wasm', crate: 'exact-textflow', product, depInfo, file: wasm, toolchain: WEB, group: ['textflow-web', 'web', WASM_FLAGS_KEY(), OPT, WASM_OPT()],
     buildDirs: [resolve(target, 'wasm32-unknown-unknown/web/build'), resolve(target, 'web/build')], stamp: resolve(MODULES, 'kept', 'textflow.json') });
   // Built again only when something it was built from changed (`fresh`). A
   // prebuild keeps one built earlier on its receipt, or builds it again.
-  if (fresh(wasm, depInfo)) {
+  // `own` (a tool set's): Cargo's build, whose dep-info the set records, never a copy that is merely newer.
+  if (!own && fresh(wasm, depInfo)) {
     if (!keepFresh) return wasm;
     const again = at().keepAgain();
     if (again !== null) { held.set('textflow.wasm', again); return wasm; }
     rmSync(product, { force: true });
   }
-  const leaf = at(), taken = leaf.find();
-  if (taken) { replace(wasm, (temp) => cpSync(taken, temp)); held.set(wasm.split('/').at(-1), true); return wasm; }
+  const leaf = own ? null : taken('textflow.wasm', at);
+  if (leaf?.path) { replace(wasm, (temp) => cpSync(leaf.path, temp)); held.set('textflow.wasm', leaf.kept); return wasm; }
   const started = Date.now();
-  const r = await run('cargo', [`+${WEB}`, 'build', '--profile', 'web', '--target', 'wasm32-unknown-unknown', '-p', 'exact-textflow', '--bin', 'textflow-web', ...WASM_FLAGS()],
+  checkStd(root, 'textflow.wasm');
+  const r = await run('cargo', [`+${WEB}`, 'build', '--profile', 'web', '--target', 'wasm32-unknown-unknown', '-p', 'exact-textflow', '--bin', 'textflow-web', ...LINK_FLAGS()],
     { cwd: root, env: { ...process.env, CARGO_TARGET_DIR: target } });
   if (r.status !== 0) throw new Error('textflow.wasm did not build');
   const optimizedFlow = await replace(wasm, async (temp) => !unoptimized.has(await optimizeAsync(product, temp, 'textflow.wasm')));
-  held.set('textflow.wasm', optimizedFlow && leaf.keep(started));
+  held.set('textflow.wasm', optimizedFlow && at().keep(started));
   return wasm;
+}
+const FLOW = { product: resolve(leafTarget('flow'), 'wasm32-unknown-unknown/web/textflow-web.wasm'), depInfo: resolve(leafTarget('flow'), 'wasm32-unknown-unknown/web/textflow-web.d') };
+
+/** A leaf from where D5's order takes it, short of Cargo (LLP 1174): a tool set built on this machine, a module kept
+ * for the machine (`at()`, which only a Rust toolchain can match), or a fetched set where one may run, as
+ * `{ path, kept }` (whether the machine's cache holds it); null where Cargo builds it, which throws `RustMissing`
+ * when Rust is missing. */
+function taken(name, at) {
+  const built = fromSet(name, 'built');
+  if (built) return { path: built.path, kept: true };
+  const missing = rustMissing();
+  const kept = missing ? null : at().find();
+  if (kept) return { path: kept, kept: true };
+  const fetched = fetchedTool(name);
+  if (fetched) return { path: fetched.path, kept: true };
+  if (missing) throw new RustMissing(name);
+  return null;
+}
+/** Whether the leaf `flag` names (host/web-js/build.mjs's `<flag>.flag`) is built and fresh here, or a tool set
+ * holds it: then the web build needs no web toolchain for it. */
+export function leafTaken(flag) {
+  const [name, wasm, depInfo] = { markdown: ['markdown.wasm', ...leafAt('markdown')], motion: ['motion.wasm', ...leafAt('motion')], editor: ['markup-editor.wasm', ...leafAt('markup-editor')],
+    flow: ['textflow.wasm', resolve(MODULES, 'flow/textflow.wasm'), FLOW.depInfo] }[flag];
+  return fresh(wasm, depInfo) || !!fromSets(name);
+}
+/** A `buildLeaf` module's output and the dep-info Cargo writes for it. */
+function leafAt(name) {
+  const dir = name === 'markup-editor' ? 'editor' : name;
+  return [resolve(MODULES, dir, `${name}.wasm`), resolve(leafTarget(name), 'wasm32-unknown-unknown/release', `exact_js_${name.replaceAll('-', '_')}.d`)];
+}
+
+/** Each leaf built here by Cargo, never taken (`tools.mjs keep`), with what its tool set's manifest records: where
+ * its dep-info and build scripts are, and what else decides its bytes. */
+export async function leafRecipes() {
+  const flags = WASM_FLAGS_KEY(), wasmOpt = WASM_OPT()?.trim() ?? null;
+  const leaves = [['markdown.wasm', 'exact-web-capabilities', buildMarkdown, 'markdown'], ['motion.wasm', 'exact-web-js-motion', buildMotion, 'motion'], ['markup-editor.wasm', 'exact-markdown-editor', buildEditor, 'markup-editor']];
+  const recipes = await Promise.all(leaves.map(async ([name, crate, build, dir]) => {
+    const wasm = await build({ own: true });
+    if (unoptimized.has(wasm)) throw new Error(`${name} is not optimized (wasm-opt), and a tool set's leaves are`);
+    const release = resolve(leafTarget(dir), 'wasm32-unknown-unknown/release');
+    return { name, crate, wasm, profile: 'release', toolchain: WEB, flags, wasmOpt, depInfo: leafAt(dir)[1], buildDirs: [resolve(release, 'build'), resolve(leafTarget(dir), 'release/build')] };
+  }));
+  const wasm = await buildFlow({ own: true }), target = leafTarget('flow');
+  if (unoptimized.has(wasm)) throw new Error('textflow.wasm is not optimized (wasm-opt), and a tool set\'s leaves are');
+  return [...recipes, { name: 'textflow.wasm', crate: 'exact-textflow', wasm, profile: 'web', toolchain: WEB, flags, wasmOpt, depInfo: FLOW.depInfo,
+    buildDirs: [resolve(target, 'wasm32-unknown-unknown/web/build'), resolve(target, 'web/build')] }];
 }
 
 // A workspace crate's exports as a size-built wasm module: `<name>.wasm`,
 // in its own target directory, so the leaves an app uses build at once.
-async function buildLeaf(name, pkg, dir, { out, keepFresh, patch = '', lib }) {
+async function buildLeaf(name, pkg, dir, { out, keepFresh, own = false, patch = '', lib }) {
   const crate = resolve(out, 'crate');
   mkdirSync(resolve(crate, 'src'), { recursive: true });
   const ws = readFileSync(resolve(root, 'Cargo.toml'), 'utf8');
@@ -296,7 +783,7 @@ publish = false
 [lib]
 crate-type = ["cdylib"]
 [dependencies]
-${pkg} = { path = "${resolve(root, dir)}" }
+${pkg} = { path = ${tomlString(resolve(root, dir))} }
 [profile.release]
 opt-level = "z"
 lto = "fat"
@@ -317,42 +804,43 @@ ${patch}`;
     buildDirs: [resolve(release, 'build'), resolve(target, 'release/build')], stamp: resolve(MODULES, 'kept', `${name}.json`) });
   // Built again only when something it was built from changed (`fresh`). A
   // prebuild keeps one built earlier on its receipt, or builds it again.
-  if (fresh(wasm, depInfo, [resolve(crate, 'Cargo.toml')])) {
+  if (!own && fresh(wasm, depInfo, [resolve(crate, 'Cargo.toml')])) {
     if (!keepFresh) return wasm;
     const again = at().keepAgain();
     if (again !== null) { held.set(`${name}.wasm`, again); return wasm; }
     rmSync(product, { force: true });
   }
-  const leaf = at(), taken = leaf.find();
-  if (taken) { replace(wasm, (temp) => cpSync(taken, temp)); held.set(wasm.split('/').at(-1), true); return wasm; }
+  const leaf = own ? null : taken(`${name}.wasm`, at);
+  if (leaf?.path) { replace(wasm, (temp) => cpSync(leaf.path, temp)); held.set(`${name}.wasm`, leaf.kept); return wasm; }
   const started = Date.now();
+  checkStd(process.cwd(), `${name}.wasm`);
   const r = await run('cargo', cargoWasmArgs(resolve(crate, 'Cargo.toml')), { env: { ...process.env, CARGO_TARGET_DIR: target } });
   if (r.status !== 0) throw new Error(`${name}.wasm did not build`);
   const optimizedLeaf = await replace(wasm, async (temp) => !unoptimized.has(await optimizeAsync(product, temp, `${name}.wasm`)));
-  held.set(`${name}.wasm`, optimizedLeaf && leaf.keep(started));
+  held.set(`${name}.wasm`, optimizedLeaf && at().keep(started));
   return wasm;
 }
 
 /** `text` without its `// dev-only {` … `// dev-only }` regions: what a
  * build that is not the dev loop's copies of a runtime file (modes.js's
  * live table, LLP 1121 stage 4), so no release page carries it. */
-/** A development build's copy of rt.js with inspect mode's two hooks
- * (LLP 1122 T2b; inspect-dev.js), so rt.js itself, and every other build's
- * copy, has none: an element's view id (`$exactViewId`), and every `each`
- * region with its rows and key function (`$exactEaches`), which a
- * development build's emitter names (regions.rs passes the region id) and
- * which leaves with its scope. Throws when rt.js no longer has the lines
- * they hang on. */
-export function withInspectHooks(text) {
-  const hooks = [
-    [/^export function viewId\(e\) \{.*\n/m, (line) => `${line}globalThis.$exactViewId = viewId;\n`],
-    [/^  let rows = new Map\(\), single = false, order = null;\n/m, (line) => `${line}  if (arguments[5] !== undefined) { const e = { region: arguments[5], rows: () => order ?? [], key, live: () => a.isConnected }; (globalThis.$exactEaches ??= new Set()).add(e); onEnd(() => globalThis.$exactEaches.delete(e)); }\n`],
-  ];
-  for (const [at, hook] of hooks) {
-    if (!at.test(text)) throw new Error(`rt.js: inspect mode's hook has no line to hang on (${at})`);
-    text = text.replace(at, hook);
-  }
-  return text;
+/** The runtime files a development build copies with inspect mode's hooks
+ * (LLP 1122 T2b; inspect-dev.js), so the files themselves, and every other
+ * build's copy, have none: an element's view id (`$exactViewId`, tree.js),
+ * and every `each` region with its rows and key function (`$exactEaches`,
+ * mount.js), which a development build's emitter names (regions.rs passes
+ * the region id) and which leaves with its scope. */
+const INSPECT_HOOKS = {
+  'tree.js': [/^export function viewId\(e\) \{\n[\s\S]*?^\}\n/m, (fn) => `${fn}globalThis.$exactViewId = viewId;\n`],
+  'mount.js': [/^  let rows = new Map\(\),\n    single = false,\n    order = null,\n[^;]*;\n/m, (line) => `${line}  if (arguments[5] !== undefined) { const e = { region: arguments[5], rows: () => order ?? [], key, live: () => a.isConnected }; (globalThis.$exactEaches ??= new Set()).add(e); onEnd(() => globalThis.$exactEaches.delete(e)); }\n`],
+};
+export const inspectHooked = Object.keys(INSPECT_HOOKS);
+/** `text`, runtime file `file`'s source, with its inspect hook. Throws when
+ * the file no longer has the lines the hook hangs on. */
+export function withInspectHooks(file, text) {
+  const [at, hook] = INSPECT_HOOKS[file];
+  if (!at.test(text)) throw new Error(`${file}: inspect mode's hook has no line to hang on (${at})`);
+  return text.replace(at, hook);
 }
 /** B5 (lower.js `RUNTIME`): the arms sheet's host stamp, a digest of the runtime files the build copies first (`files`:
  * `{ path, text }`, lower.js's unstamped source among them), so a runtime whose helpers or rule builder changed under a
@@ -360,34 +848,26 @@ export function withInspectHooks(text) {
 export const withRuntimeStamp = (text, files) => text.replace('"exact-runtime-unstamped"', JSON.stringify(createHash('sha256').update(files.map(f => `${f.path}\0${f.text}`).join('\0')).digest('hex').slice(0, 24)));
 export const withoutDev = (text) => text.replace(/^[ \t]*\/\/ dev-only \{.*\n[\s\S]*?^[ \t]*\/\/ dev-only \}.*\n/gm, '');
 
-/** The plan-to-JavaScript compiler (`exact-web-js`) as `[cmd, args]`: its
- * binary when nothing it was built from changed, one kept for the machine,
- * or `cargo run`, whose binary `done()` keeps. */
-const COMPILER = resolve(TARGET_DIR, 'debug/exact-web-js');
-const compilerKept = () => kept({ crate: 'exact-web-js', product: COMPILER, depInfo: `${COMPILER}.d`, group: ['debug'], buildDirs: [resolve(TARGET_DIR, 'debug/build')], stamp: resolve(MODULES, 'kept', 'exact-web-js.json') });
-/** `fresh`, for a compiler binary: also stale after an edit to the lockfile
- * or to the manifest of the workspace or of any crate it was built from. */
-export function freshCompiler(product) {
-  try {
-    const text = readFileSync(`${product}.d`, 'utf8');
-    const files = text.slice(text.indexOf(': ') + 2).trim().split(/(?<!\\)\s+/).map(f => f.replace(/\\ /g, ' '));
-    const crates = new Set(files.filter(f => f.lastIndexOf('/src/') > 0).map(f => resolve(f.slice(0, f.lastIndexOf('/src/')), 'Cargo.toml')));
-    return fresh(product, `${product}.d`, [resolve(root, 'Cargo.lock'), resolve(root, 'Cargo.toml'), ...crates]);
-  } catch { return false; }
+const COMPILER = resolve(TARGET_DIR, `debug/exact-web-js${EXE}`);
+const compilerKept = () => kept({ crate: 'exact-web-js', product: COMPILER, depInfo: depInfoOf(COMPILER), group: ['debug'], buildDirs: [resolve(TARGET_DIR, 'debug/build')], stamp: resolve(MODULES, 'kept', 'exact-web-js.json') });
+export function webCompilerFrom(env = process.env, { rehash = false, sayKept } = {}) {
+  // The dev loop can lend a fresh copy of its optimized design reader to this build.
+  const fast = env.EXACT_WEB_COMPILER;
+  if (fast && freshCompiler(fast)) return { path: writtenPath(fast), set: null };
+  return compilerFrom('exact-web-js', COMPILER, env, { rehash, kept: () => rustMissing(env) ? null : compilerKept().find(sayKept) });
 }
-export function webCompiler() {
-  // The optimised compiler (`host-dev`) the JS dev loop built for its design
-  // reader: a copy it makes for one build while that build is done and
-  // fresh (dev.mjs), the same output, about ten times faster on a large app
-  // (the Bluesky clone: 1.2 s, not 11.8).
-  const fast = process.env.EXACT_WEB_COMPILER;
-  if (fast && freshCompiler(fast)) return { cmd: fast, pre: [], done() {} };
-  if (freshCompiler(COMPILER)) return { cmd: COMPILER, pre: [], done() {} };
-  const at = compilerKept();
-  const taken = at.find();
-  if (taken) return { cmd: taken, pre: [], done() {} };
+
+/** Launch the compiler selected by LLP 1174 D5, or build it with Cargo when none answers. */
+export function webCompiler(options) {
+  const selected = webCompilerFrom(process.env, options);
+  if (selected) return launch(selected.path);
+  if (rustMissing()) throw new RustMissing('exact-web-js');
   const started = Date.now();
-  return { cmd: 'cargo', pre: ['run', '-q', '-p', 'exact-web-js', '--'], done: () => at.keep(started) };
+  return launch('cargo', ['run', '-q', '-p', 'exact-web-js', '--'], () => compilerKept().keep(started));
+}
+/** The selected compiler's tool set supplies the web build's Cargo metadata (LLP 1174 D5). */
+export function compilerSet() {
+  return webCompilerFrom()?.set ?? null;
 }
 
 /** Everything an app's web build shares, compiled where it is not yet and
@@ -395,7 +875,7 @@ export function webCompiler() {
  * compiles them at this checkout's sources. A product already built is kept
  * on the receipt its compile left (`keepAgain`); one without is built again. */
 async function prebuild() {
-  if (spawnSync('git', ['-C', root, 'status', '--porcelain'], { encoding: 'utf8' }).stdout) console.warn('web-js: this checkout has uncommitted changes; what they touch is built but not kept');
+  if (spawnSync('git', ['--no-optional-locks', '-C', root, 'status', '--porcelain'], { encoding: 'utf8' }).stdout) console.warn('web-js: this checkout has uncommitted changes; what they touch is built but not kept');
   const compiler = compilerKept();
   const compiling = (async () => {
     const again = freshCompiler(COMPILER) ? compiler.keepAgain() : null;
@@ -458,12 +938,15 @@ export function publishWarmGame(app, stage, dist, before, build, env = process.e
   publish(stage, dist);
 }
 export function warmGameInputs(app, env = process.env) {
+  const epoch = sourceDateEpoch(env);
   if (!app.manifest.game || env.EXACT_GAME_PROOF_PROFILE !== 'gpu-dev'
       || (env.EXACT_UPDATE_TRUST ?? 'development') !== 'development') return null;
   env = warmGameEnvironment(env);
   const inputs = proofInputs(root, app.dir, resolve(app.target, 'proof-web-inputs.json'));
+  // No key names what a build reads through a game's link to a directory.
+  if (inputs.refusal) return null;
   const flags = Object.entries(env).filter(([key]) => /^(RUST|CARGO_PROFILE_|CARGO_ENCODED_|CARGO_TARGET_.*_(RUSTFLAGS|LINKER)$|EXACT_GAME_PARANOID_COMPARE$)/.test(key)).sort();
-  const configuration = JSON.stringify([app.id, app.manifest, env.EXACT_GAME_PARANOID ?? '0', env.EXACT_UPDATE_ORIGIN ?? null, env.EXACT_BACKEND_ORIGIN ?? null, env.EXACT_WEB_LINK, env.EXACT_WEB_NAMES ?? null, flags]);
+  const configuration = JSON.stringify([app.id, app.manifest, env.EXACT_GAME_PARANOID ?? '0', env.EXACT_UPDATE_ORIGIN ?? null, env.EXACT_BACKEND_ORIGIN ?? null, env.EXACT_WEB_LINK, env.EXACT_WEB_NAMES ?? null, ...(epoch ? [epoch.toISOString()] : []), flags]);
   return {...inputs, configuration, key:createHash('sha256').update(inputs.all + configuration).digest('hex')};
 }
 function warmFiles(directory) {
@@ -524,6 +1007,10 @@ export function takeWarmGame(app, dist, env = process.env) {
     stage = mkdtempSync(resolve(app.target, 'proof-web-copy-'));
     cpSync(resolve(receipt.directory, 'dist'), stage, {recursive:true});
     if (JSON.stringify(warmFiles(stage)) !== JSON.stringify(receipt.files)) return false;
+    // The game proof's source inventory excludes installed packages. Verify what the bundler read and what it bound.
+    const markerPath = resolve(stage, '.exact-build.json');
+    const marker = existsSync(markerPath) ? JSON.parse(readFileSync(markerPath, 'utf8')) : {};
+    if (webPackageBindingChanged(app.dir, marker.packageViews)) return false;
     // Driver staleness paths are local to the captured source tree. Relocate only
     // after the complete portable input identity and copied products agree.
     // The caller refreshes the driver's path-based marker after this copy.

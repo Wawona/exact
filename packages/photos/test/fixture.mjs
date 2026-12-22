@@ -19,7 +19,7 @@ export const run = (cmd, args, cwd, env = process.env) => {
 /** The fixture app's directory and its bundle id. */
 export function makeFixture({ packed = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'exact-photos-')), app = join(dir, 'photosfixture');
-  run('bun', [resolve(root, 'scripts/exact.mjs'), 'new', app], root);
+  run('bun', [resolve(root, 'scripts/exact.mjs'), 'new', app, '--with', 'ios,mac'], root);
   for (const f of ['app.contract', 'app.ts', 'strings']) cpSync(join(here, 'fixture', f), join(app, f), { recursive: true });
   rmSync(join(app, 'app.test.contract'), { force: true });
   const id = JSON.parse(readFileSync(join(app, 'app.json'), 'utf8')).app.id;

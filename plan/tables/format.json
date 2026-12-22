@@ -1,5 +1,5 @@
 {
-  "formatVersion": 5,
+  "formatVersion": 6,
   "_header": "Extra header fields after the four fixed integers (magic, version, format digest, kernel schema, compiler identity), in declaration order. `string` is length-prefixed UTF-8. `app_id` is the app identity, reverse-DNS (LLP 1023 D5): bake writes it from DataSource::app_id(); empty is unnamed (a fixture or a stand-in) and unnamed matches anything at boot. LLP 1038 D2: router names the root slot filled before initializers.",
   "header": [
     {
@@ -16,17 +16,43 @@
       "_comment": "@ref LLP 1060 D4: the root string slot holding the resolved locale every `t(...)` reads; set only when the app calls `t`. The runner writes it from set_place."
     },
     {
+      "name": "format",
+      "codec": "opt:slots",
+      "_comment": "@ref LLP 1054.000.003 D6 (amended 2026-11-12): the root string slot holding the locale the formatters format in, the resolved table's whole name, then, after a space, the hour cycle the viewer forces unless the name forces one (`de`, `de h23`, `de-u-ca-gregory`); every localized roster entry's call reads it as its last argument. Set exactly when the `locales` rows carry format data. The runner writes it with the locale slot."
+    },
+    {
       "name": "snapshot_entry",
       "codec": "string",
       "_comment": "LLP 1126 D2: empty for a running app, otherwise the snapshot entry kind; checked before decoding tables."
     },
     {
+      "name": "surface",
+      "codec": "string",
+      "_comment": "LLP 1101.003 D9: the medium the plan was compiled for, `gui` or `terminal`: the terminal profile writes `terminal`, every other compile `gui`, and empty (a plan no compiler wrote, a fixture) reads as `gui`. Checked at decode, before any table: `Plan::decode` refuses a `terminal` plan and `Plan::decode_terminal` any other."
+    },
+    {
       "name": "snapshot_refresh",
       "codec": "opt:sources",
       "_comment": "LLP 1126.000 WP2: the snapshot refresh signature, number -> {date: number, props: Props}[]. Absent on a running app."
+    },
+    {
+      "name": "routes_external",
+      "codec": "string",
+      "_comment": "@ref LLP 1038 D2/D8 (expo/exact#2250): table-level default external-entry policy (`\"\"` or `\"link\"` admits external entry; `\"none\"` refuses unmatched external locations in tables without `notfound`)."
+    },
+    {
+      "name": "routes_external_fallback",
+      "codec": "opt:routes",
+      "_comment": "@ref LLP 1038 D2/D8 (expo/exact#2250): table-level fallback route for refused external entries when declared on `routes <slot>`."
+    },
+    {
+      "name": "lang",
+      "codec": "string",
+      "_comment": "@ref LLP 1069.000 D2 (LLP 1115.000 D4.6): the manifest's `lang` (BCP 47 tag from `app.json`), or empty when absent (which reads as `\"en\"`). Used by `exactPage().lang` when the app has no strings tables."
     }
   ],
   "_about": "The single declaration authority for the plan: its tables, the expression VM's opcodes, the stdlib roster, and the enum vocabularies. plan/build.rs generates the row structs, the canonical encoder, the validating decoder, the opcode and stdlib enums, and FORMAT_DIGEST from this file. Nothing here is hand-mirrored anywhere else. Kernel node types, props, and style rows are NOT declared here: plan rows carry the kernel's ordinals as numbers, and the crates that give them meaning take the vocabulary from exact-kernel (LLP 1004 D2).",
+  "_stringPool": "A u32 count precedes the strings in id order. A record starts with its UTF-8 byte length, or a u32 with bit 31 set for a member qualified by its component use (LLP 1029.000.002 D1). The low 31 bits index its owner digest. The next u32 indexes the member name. Each index first occurs in sequence: that record supplies the new length-prefixed name, then the new 32-byte SHA-256 digest, for whichever is new. The string reads as the member name, #, and the digest in lowercase hexadecimal. Literal records can represent any string.",
   "_codecs": "u8 | u16 | u32 | i32 | f64 | bool | str (u32 index into the string pool) | enum:<Name> (u8 ordinal) | idx:<table> (u32 row index, validated) | opt:<table> (u32 row index or NONE = 0xFFFFFFFF) | range:<table> (u32 start + u32 len, validated) | code (u32 offset + u32 len into the code pool, validated as well-formed bytecode) | bytes (u32 offset + u32 len into the data pool)",
   "_tables": "Document order is significant: nodes and regions with the same parent are ordered by `order`; an arm's content is every node and region whose `arm` names it; a node with no parent inside an arm is one of the arm's roots. A font face is one source path, a weight range (`weight` to `weight_max`; one weight is both), a stretch range in tenths of a percent (`stretch_min` to `stretch_max`; 1000 is normal width) and an italic flag, as an `@font-face` rule's descriptors. The compiler reads a range the declaration leaves unsaid from the file's `fvar` axes (LLP 1019 D2); a host never infers one.",
   "tables": [
@@ -120,7 +146,8 @@
       "fields": [
         {
           "name": "kind",
-          "codec": "enum:StackMemberKind"
+          "codec": "enum:StackMemberKind",
+          "_comment": "expo/exact#2626: `-apple-system` is WebKit's name for the system face. The web writes it as the author did, where a browser that does not know it tries the next family; every native host draws it as `system-ui` (`StackMemberKind::native`)."
         },
         {
           "name": "family",
@@ -155,8 +182,8 @@
         },
         {
           "name": "persist",
-          "codec": "bool",
-          "_comment": "@ref LLP 1116 D5 (`state ... persist`): a root slot the host keeps across launches. Boot takes the store's value under `exact.state.<name>` where it decodes to the slot's type (else the initializer's value stands, and the mismatch is journaled); after every commit that stands the store holds the slot's value. Only a root slot (no owner, not late) of a number, string or bool, or an option or list of those."
+          "codec": "enum:PersistScope",
+          "_comment": "The scope that keeps this root slot. App settings are shared by the app's windows. Window state belongs to the window that restores it. Both restore before the first commit and use the type and size limits of LLP 1116 D5."
         }
       ]
     },
@@ -174,6 +201,14 @@
         {
           "name": "body",
           "codec": "code"
+        },
+        {
+          "name": "owner",
+          "codec": "opt:arms"
+        },
+        {
+          "name": "unsettled",
+          "codec": "bool"
         }
       ]
     },
@@ -227,6 +262,31 @@
           "name": "each",
           "codec": "range:args",
           "_comment": "@ref LLP 1017.000 P4c (amended 2026-11-04): empty for one request; for `resource r = source(args) for x in list [key=k] as shape S`, two entries: the list, read as a derive is, then the key, which reads the element as its one parameter (the element itself when no `key=` is written). `args` then read the element as their one parameter too; the source is asked once for each element, keyed as a `for` row is; `ty` is `S[]`, and each request answers `S`."
+        },
+        {
+          "name": "transient",
+          "codec": "bool",
+          "_comment": "@ref LLP 1156.005 D4: `resource ... transient`. The runner neither keeps this resource's answer in the device's store nor seeds a launch from one, and a boot forgets an entry an earlier build kept. It is still asked again at `data_ready` as any store reader is."
+        },
+        {
+          "name": "keep",
+          "codec": "bool",
+          "_comment": "Opt-in kept launch answer for an exactSurface reader. Only successful live publications are stored; other runner-owned facts cannot opt in."
+        },
+        {
+          "name": "gate",
+          "codec": "range:args",
+          "_comment": "@ref LLP 1161.002 D1: empty for a resource asked whenever its arguments are ready; for `resource r = source(args) when cond as shape S`, one entry, `cond`, read as a derive is. While it is false the resource is idle: nothing is asked, a request in flight is let go (an upload's goes on), `pending` and `failed` are false, the value it showed stays and is not current. When it turns true the resource is asked, forced."
+        },
+        {
+          "name": "owner",
+          "codec": "opt:arms",
+          "_comment": "@ref LLP 1035.005.004 D1, D2: a child's resource, owned by the arm whose instance holds its state: a router's row, an `if` or `match` arm, a tab panel. Each instance has its own request, value, `pending`, ticket and refresh, made with the instance and let go with it. Its gate and arguments are read in the instance's frames when the render makes or visits it, and its asks go out after that render; an answer lands in a later commit. None: the root's, or a `late` resource."
+        },
+        {
+          "name": "late",
+          "codec": "bool",
+          "_comment": "@ref LLP 1035.005.004 D2: the resource of a child used outside every region, whose one instance lives as long as the root's: settled with the root's resources, from the first settlement after its `late` slots are initialized at boot. Always false when owner is set."
         }
       ]
     },
@@ -253,12 +313,27 @@
         {
           "name": "then",
           "codec": "opt:actions",
-          "_comment": "The action a `mutation … then action` runs after each answer lands, as its own commit (LLP 1016.001). None: nothing runs."
+          "_comment": "The action a `mutation … then action` runs in its own commit after an answer lands. If more replies land before it runs, they arm the same action once (LLP 1016.001). None: nothing runs."
         },
         {
-          "name": "queue",
+          "name": "mode",
+          "codec": "enum:MutationMode",
+          "_comment": "How its sends overlap. `newest`: a send forgets the one in flight (LLP 1016 §4). `queue` (@ref LLP 1092 D1, D2): one send in flight; a later send waits, with its send-time arguments, until the one before it is answered or let go and its `then` has run. `parallel` (@ref LLP 1161.000 D2-D4): every send is asked when it is made, each its own target at the data seam, and its reply lands whatever else is out."
+        },
+        {
+          "name": "owner",
+          "codec": "opt:arms",
+          "_comment": "@ref LLP 1035.005.004 D6: a child's mutation, owned by the arm whose instance holds its slot (`slot`'s owner is the same arm). Each instance sends on its own: its own `pending`, failure, ticket, queue, written-through overlay and `then`, which runs in the instance's frames. Destroying the instance forgets its sends: a send already made stays made, its reply changes nothing, its `then` does not run, and its waiting sends are dropped. None: the root's, or a child's used outside every region, whose slot is `late`."
+        },
+        {
+          "name": "then_args",
+          "codec": "range:args",
+          "_comment": "@ref LLP 1035.005.004 D6: the arguments `then` takes, read in the frames of the instance whose send answered (the root's for a mutation without `owner`): a child's lifted action takes its captured props, as a handler passes them. Empty for the root's own mutation."
+        },
+        {
+          "name": "then_reply",
           "codec": "bool",
-          "_comment": "@ref LLP 1092 D1, D2: `mutation m as shape T queue` — one send in flight; a later send waits, with its send-time arguments, until the one before it is answered or let go and its `then` has run. False: the newest send wins (LLP 1016 §4)."
+          "_comment": "@ref LLP 1016.001 D2: append the captured answer of type ty after then_args. Requires then."
         }
       ]
     },
@@ -310,6 +385,10 @@
           "codec": "str"
         },
         {
+          "name": "package",
+          "codec": "str"
+        },
+        {
           "name": "declared",
           "codec": "str"
         },
@@ -336,11 +415,71 @@
       ]
     },
     {
+      "name": "fetch_parts",
+      "_comment": "LLP 1162.001 D1: a declared source's parameter names (`value` empty), in order, and its request headers (`name`, and the value as written, with `{param}` and `{secret:name}` unexpanded).",
+      "fields": [
+        {
+          "name": "name",
+          "codec": "str"
+        },
+        {
+          "name": "value",
+          "codec": "str"
+        }
+      ]
+    },
+    {
+      "name": "fetches",
+      "_comment": "LLP 1162.001: a source declared in Contract, which the runner answers itself with one HTTP request. `url` is an RFC 6570 level-1 template over `params`; `origin` is its literal origin, which is its grant (`net.fetch <origin>`, D3); `body` is empty, `json` or `graphql`, the last with its operation in `document`; `pointer` is an RFC 6901 JSON Pointer into the reply.",
+      "fields": [
+        {
+          "name": "source",
+          "codec": "idx:sources"
+        },
+        {
+          "name": "method",
+          "codec": "str"
+        },
+        {
+          "name": "url",
+          "codec": "str"
+        },
+        {
+          "name": "origin",
+          "codec": "str"
+        },
+        {
+          "name": "params",
+          "codec": "range:fetch_parts"
+        },
+        {
+          "name": "headers",
+          "codec": "range:fetch_parts"
+        },
+        {
+          "name": "body",
+          "codec": "str"
+        },
+        {
+          "name": "document",
+          "codec": "str"
+        },
+        {
+          "name": "pointer",
+          "codec": "str"
+        }
+      ]
+    },
+    {
       "name": "module_events",
       "_comment": "LLP 1133.004 D6: a native module's event the app's root hears, and the action it runs with the event's arguments, as many as the action takes. `raised` is `activation` (a person's act on the platform's UI, which only the host raises), `emit` (the device's) or `wake` (LLP 1133.017 D5: the host's alone, at the platform's call, each an invocation of a wake); `hold` bounds the deliveries held before the session can hear them; `budget` is a wake event's milliseconds from the wake's first delivery to its deadline, 0 for any other.",
       "fields": [
         {
           "name": "extension",
+          "codec": "str"
+        },
+        {
+          "name": "package",
           "codec": "str"
         },
         {
@@ -470,6 +609,17 @@
     {
       "name": "timers",
       "fields": [
+        {
+          "name": "owner",
+          "codec": "opt:arms",
+          "_comment": "LLP 1035.005.004 D6: each instance of this arm owns a timer; none is a single root-lifetime task."
+        },
+        {
+          "name": "args",
+          "codec": "range:args",
+          "_comment": "The lifted action's captured props, evaluated in the owner's frame when it fires."
+        },
+        { "name": "change", "codec": "bool" },
         { "name": "wait", "codec": "u8" },
         { "name": "max_ms", "codec": "u32" },
         { "name": "tolerance_ms", "codec": "u32" },
@@ -571,8 +721,38 @@
       ]
     },
     {
+      "name": "place_steps",
+      "_comment": "LLP 1029.000.002 D1. A local step from the rendered parent or enclosing row. An outer step records a component or slot boundary erased by inlining.",
+      "fields": [
+        {
+          "name": "outer",
+          "codec": "opt:place_steps"
+        },
+        {
+          "name": "kind",
+          "codec": "enum:PlaceKind"
+        },
+        {
+          "name": "name",
+          "codec": "str"
+        },
+        {
+          "name": "ordinal",
+          "codec": "u32"
+        },
+        {
+          "name": "shared_id",
+          "codec": "bool"
+        }
+      ]
+    },
+    {
       "name": "regions",
       "fields": [
+        {
+          "name": "place",
+          "codec": "opt:place_steps"
+        },
         {
           "name": "kind",
           "codec": "enum:RegionKind"
@@ -622,6 +802,15 @@
         {
           "name": "expr",
           "codec": "code"
+        },
+        {
+          "name": "ty",
+          "codec": "opt:types"
+        },
+        {
+          "name": "color",
+          "codec": "opt:theme",
+          "_comment": "The Forma colour resolved at this canvas after commit (LLP 1009 D2a)."
         }
       ]
     },
@@ -645,6 +834,10 @@
     {
       "name": "nodes",
       "fields": [
+        {
+          "name": "place",
+          "codec": "opt:place_steps"
+        },
         {
           "name": "node_type",
           "codec": "u8"
@@ -730,6 +923,32 @@
       ]
     },
     {
+      "name": "media",
+      "_comment": "@ref LLP 1048.003 D3 (reopened 2026-11-30, expo/exact#2256): width media rules on a node, in node order then source cascade order (a plan with no `@media` rules has 0 rows). `flags` bits: 0 = has min, 1 = min inclusive, 2 = has max, 3 = max inclusive; `min_px`/`max_px` hold CSS px bounds (0 when unset); `bindings` hold literal CSS style rows composed over the node's static base styles when viewport width matches.",
+      "fields": [
+        {
+          "name": "node",
+          "codec": "idx:nodes"
+        },
+        {
+          "name": "flags",
+          "codec": "u8"
+        },
+        {
+          "name": "min_px",
+          "codec": "f64"
+        },
+        {
+          "name": "max_px",
+          "codec": "f64"
+        },
+        {
+          "name": "bindings",
+          "codec": "range:bindings"
+        }
+      ]
+    },
+    {
       "name": "handlers",
       "fields": [
         {
@@ -793,6 +1012,16 @@
           "name": "pages_args",
           "codec": "bytes",
           "_comment": "@ref LLP 1048.000 D2: that source's arguments, values (a list in the plan's value encoding); empty bytes without a source."
+        },
+        {
+          "name": "external",
+          "codec": "enum:ExternalPolicy",
+          "_comment": "@ref LLP 1038 D2/D8 (expo/exact#2250): whether this route admits external entry (`link`, default) or refuses/redirects it (`none`)."
+        },
+        {
+          "name": "external_fallback",
+          "codec": "opt:routes",
+          "_comment": "@ref LLP 1038 D2/D8 (expo/exact#2250): the literal `external=link` route a refused external entry redirects to, or none."
         }
       ]
     },
@@ -947,6 +1176,32 @@
       ]
     },
     {
+      "name": "controls",
+      "_comment": "@ref LLP 1126.004 D1: each `controls` row app.json declares, a button the system draws outside the app. `tool` is the tool a press calls, or none for a control that opens `url`, a location at the navigation root (empty for a tool control). `effects` is the derived reach of the tool's action as a JSON object (D3; `{}` for a URL control), and `digest` the hex SHA-256 of the row, the tool's signature and those effects, which the installed control carries and a press is checked against (`contract/cli/src/controls.rs`).",
+      "fields": [
+        {
+          "name": "kind",
+          "codec": "str"
+        },
+        {
+          "name": "tool",
+          "codec": "opt:tools"
+        },
+        {
+          "name": "url",
+          "codec": "str"
+        },
+        {
+          "name": "effects",
+          "codec": "str"
+        },
+        {
+          "name": "digest",
+          "codec": "str"
+        }
+      ]
+    },
+    {
       "name": "views",
       "_comment": "@ref LLP 1133.001 D1, LLP 1133.008 D8 items 1 and 2: each custom-element tag the app's views place that a package serves rather than the app's own module, with the extension whose implementation makes it in each session. `displayed`: the runner reports each instance's displayed state to that implementation, with the origin of the commit that changed it; `binds`: the props, by name separated by spaces, whose changes it reports the same way.",
       "fields": [
@@ -959,12 +1214,21 @@
           "codec": "str"
         },
         {
+          "name": "package",
+          "codec": "str"
+        },
+        {
           "name": "displayed",
           "codec": "bool"
         },
         {
           "name": "binds",
           "codec": "str"
+        },
+        {
+          "name": "agent",
+          "codec": "str",
+          "_comment": "LLP 1133.012 §9: the interface's agent vocabulary as a JSON object, including a view-only interface with no module names."
         }
       ]
     },
@@ -984,7 +1248,7 @@
     },
     {
       "name": "locales",
-      "_comment": "@ref LLP 1060 D3: one strings table per locale (BCP 47 name). Row 0 is the base; the rest are in name order. rtl is the CLDR script direction, compiled once. Table names remain for data-only strings. Only the keys the app's `t` calls name.",
+      "_comment": "@ref LLP 1060 D3: one strings table per locale (BCP 47 name). Row 0 is the base; the rest are in name order. rtl is the CLDR script direction, compiled once. Table names remain for data-only strings. Only the keys the app's `t` calls name. @ref LLP 1054.000.003 D6 (amended 2026-11-12): format is the number and date data the formatters read for this table's locale (contract/lower/src/formats.rs has its fields), empty in every row when no table's locale formats otherwise than en-US.",
       "fields": [
         {
           "name": "name",
@@ -995,15 +1259,39 @@
           "codec": "bool"
         },
         {
+          "name": "format",
+          "codec": "str"
+        },
+        {
           "name": "texts",
           "codec": "range:texts"
+        }
+      ]
+    },
+    {
+      "name": "fns",
+      "_comment": "@ref LLP 1005 §1 (expo/exact#1110): shared function bodies called by `CallFn`. `arity` is the locals window size; `value` is true for a value-producing body (false is currently refused at decode, LLP 1089 §6); `body` ends in its only `Return` and calls only earlier rows. Rows are emitted on first call in callee-first lowering order.",
+      "fields": [
+        {
+          "name": "arity",
+          "codec": "u16"
+        },
+        {
+          "name": "value",
+          "codec": "bool"
+        },
+        {
+          "name": "body",
+          "codec": "code"
         }
       ]
     }
   ],
   "_enums": "Wire ordinal is the 0-based index. An unknown ordinal is a typed decode rejection.",
   "enums": {
+    "PersistScope": ["none", "app", "window"],
     "SurfaceArgsMode": ["named", "positional"],
+    "MutationMode": ["newest", "queue", "parallel"],
     "TypeKind": [
       "number",
       "bool",
@@ -1013,6 +1301,7 @@
       "list",
       "record"
     ],
+    "PlaceKind": ["element", "component", "each", "children"],
     "RegionKind": [
       "when",
       "match",
@@ -1038,6 +1327,10 @@
       "settled",
       "boot"
     ],
+    "ExternalPolicy": [
+      "link",
+      "none"
+    ],
     "StackMemberKind": [
       "family",
       "system-ui",
@@ -1047,7 +1340,8 @@
       "serif",
       "ui-monospace",
       "monospace",
-      "ui-rounded"
+      "ui-rounded",
+      "-apple-system"
     ],
     "EventKind": [
       "press",
@@ -1131,7 +1425,21 @@
       "enterpictureinpicture",
       "leavepictureinpicture",
       "pictureinpictureerror",
-      "historyswipe"
+      "historyswipe",
+      "swipeleft",
+      "scrolldragstart",
+      "scrolldragend",
+      "reordertargetchange",
+      "pointercancel",
+      "swipe",
+      "pinch",
+      "pinchrelease",
+      "dragstart",
+      "dragend",
+      "dragover",
+      "keyboardgeometrychange",
+      "compositionstart",
+      "compositionend"
     ]
   },
   "_opcodes": "The expression VM: a stack machine over values with a small locals stack (`BindLocal` pops into it, `LoadLocal` copies from it, `DropLocal` pops it) for names an inline `match` binds and the item and index a `Map`/`Filter` callback binds. Each opcode names its operand layout; the decoder validates framing and every index operand. `depth` operands count enclosing instance scopes (0 = innermost). Type inference guarantees stack discipline; the VM still traps, never UB.",
@@ -1406,7 +1714,22 @@
       "_comment": "@ref LLP 1109 D3: `failure(x)`: once the resource settled, `none` while its latest request for its current arguments has not failed, else `some` of the compiler's `Failure` record, `{ code, message }` by position."
     },
     { "name": "FailedMutation", "operands": ["idx:mutations"] },
-    { "name": "FailureMutation", "operands": ["idx:mutations"] }
+    { "name": "FailureMutation", "operands": ["idx:mutations"] },
+    {
+      "name": "CurrentResource",
+      "operands": [
+        "idx:resources"
+      ],
+      "_comment": "@ref LLP 1161.001 D1: `current(x)`: once the resource settled, whether the value it shows answers its current call arguments: not its placeholder, and not an answer kept from other call arguments (`with` values aside)."
+    },
+    {
+      "name": "CallFn",
+      "operands": [
+        "idx:fns",
+        "u16"
+      ],
+      "_comment": "@ref LLP 1005 §1 (expo/exact#1110): call `fns` row `idx` with locals window starting at `base`."
+    }
   ],
   "_stdlib": "The enumerated roster (LLP 1004 D2/D4): every callable an expression may name, with its parameter types and return type (`any` = one of number, string, bool, list). The compiler checks calls against this table; the runner's VM implements each entry once; entries are added by fixture, never by speculation. LLP 1038 D3: Router and Entry name reserved record shapes; list<Router>, list<Entry>, and list<string> are typed lists.",
   "stdlib": [
@@ -1418,9 +1741,10 @@
     },
     {
       "name": "formatTime",
-      "params": ["number", "number", "\"short\""],
+      "params": ["number", "number", "\"short\" | \"2-digit\" | \"iso\""],
+      "locale": true,
       "returns": "string",
-      "_comment": "@ref LLP 1054.000.003 D1/D7: `h:mm AM` of (epochMs, utcOffset minutes east), as Intl.DateTimeFormat(\"en-US\", { timeZone: <the offset>, timeStyle: \"short\" }) prints it. Core: every app links it, as it linked formatClockTime. A parameter spelled as string literals (`\"a\" | \"b\"`) is a string the compiler requires written as one of them."
+      "_comment": "@ref LLP 1054.000.003 D1/D7: `h:mm AM` of (epochMs, utcOffset minutes east), as Intl.DateTimeFormat(\"en-US\", { timeZone: <the offset>, timeStyle: \"short\" }) prints it; `2-digit` (expo/exact#491) is { hour: \"2-digit\", minute: \"2-digit\" }, `hh:mm AM`, which a locale writes with a pattern and day periods of its own; `iso` (expo/exact#2289) is locale-free 24-hour zero-padded ASCII `HH:MM:SS` (time of day only, `\"\"` when invalid). Core: every app links it, as it linked formatClockTime. A parameter spelled as string literals (`\"a\" | \"b\"`) is a string the compiler requires written as one of them. @ref LLP 1054.000.003 D6 (amended 2026-11-12): `locale` marks the format locale the compiler passes after the parameters, which no call writes: `\"\"` prints these en-US forms, another names a table whose format data the plan carries (the format slot), printed as Intl prints that locale."
     },
     {
       "name": "length",
@@ -1608,16 +1932,18 @@
     },
     {
       "name": "formatDate",
-      "params": ["number", "number", "\"medium\" | \"month-year\" | \"iso\""],
+      "params": ["number | string", "number", "\"medium\" | \"month-year\" | \"month-day\" | \"iso\""],
+      "locale": true,
       "returns": "string",
-      "_comment": "@ref LLP 1054.000.003 D2/D7/D8: the calendar date of (epochMs, utcOffset), as Intl.DateTimeFormat(\"en-US\") prints it: `medium` is { dateStyle: \"medium\" }, `month-year` is { month: \"long\", year: \"numeric\" }. @ref LLP 1102 §3.4: `iso` is `YYYY-MM-DD`, the date at that wall time: `Date.prototype.toISOString`'s date part at a whole-minute offset (a fractional offset's wall time is not clipped to a millisecond again, as no style's is); outside years 1–9999 it prints `\"\"`, as every style does (D7). The linked capability `format`."
+      "_comment": "@ref LLP 1054.000.003 D2/D7/D8: the calendar date of (epochMs, utcOffset), as Intl.DateTimeFormat(\"en-US\") prints it: `medium` is { dateStyle: \"medium\" }, `month-year` is { month: \"long\", year: \"numeric\" }, `month-day` (expo/exact#491) { month: \"short\", day: \"numeric\" }. @ref LLP 1102 §3.4: `iso` is `YYYY-MM-DD`, the date at that wall time: `Date.prototype.toISOString`'s date part at a whole-minute offset (a fractional offset's wall time is not clipped to a millisecond again, as no style's is); outside years 1–9999 it prints `\"\"`, as every style does (D7). A string input is a strict ASCII `YYYY-MM-DD` Gregorian date in years 0001–9999, formatted without shifting its calendar day. The offset must still be finite and within ±1080 minutes; invalid keys or offsets print `\"\"`. The linked capability `format`. @ref LLP 1054.000.003 D6 (amended 2026-11-12): `locale` marks the format locale the compiler passes after the parameters, which no call writes: `\"\"` prints these en-US forms, another names a table whose format data the plan carries (the format slot), printed as Intl prints that locale."
     },
     {
       "name": "formatNumber",
-      "params": ["number", "\"compact\" | \"decimal\" | \"currency\" | \"percent\"", "\"USD\" | \"EUR\" | \"GBP\" | \"JPY\" | \"CNY\" | \"INR\" | \"CAD\" | \"AUD\" | \"NZD\" | \"HKD\" | \"SGD\" | \"CHF\" | \"SEK\" | \"NOK\" | \"DKK\" | \"PLN\" | \"MXN\" | \"BRL\" | \"KRW\" | \"ZAR\" | \"TWD\" | \"ILS\" | \"PHP\" | \"VND\""],
+      "params": ["number", "\"compact\" | \"decimal\" | \"currency\" | \"percent\"", "\"USD\" | \"EUR\" | \"GBP\" | \"JPY\" | \"CNY\" | \"INR\" | \"CAD\" | \"AUD\" | \"NZD\" | \"HKD\" | \"SGD\" | \"CHF\" | \"SEK\" | \"NOK\" | \"DKK\" | \"PLN\" | \"MXN\" | \"BRL\" | \"KRW\" | \"ZAR\" | \"TWD\" | \"ILS\" | \"PHP\" | \"VND\" | 0..=100"],
       "optional": ["\"\""],
+      "locale": true,
       "returns": "string",
-      "_comment": "@ref LLP 1054.000.003 D3/D7/D8: `compact` is Intl.NumberFormat(\"en-US\", { notation: \"compact\", roundingMode: \"trunc\", signDisplay: \"negative\" }). @ref LLP 1116 D8: `decimal` is Intl.NumberFormat(\"en-US\") (grouped, at most three fraction digits), `currency` with an ISO 4217 code { style: \"currency\", currency } (`$1,481.47`, `-$5.00`, the code's own fraction digits), `percent` { style: \"percent\" } (`26%`): each rounds the value's shortest decimal digits half away from zero, as ICU does, and signs a negative zero. The code is written only with `currency`, and the compiler fills `\"\"` for a call that omits it. Every style prints `\"\"` for a non-finite value (D7). The linked capability `format`."
+      "_comment": "@ref LLP 1054.000.003 D3/D7/D8/D9: `compact` is Intl.NumberFormat(\"en-US\", { notation: \"compact\", roundingMode: \"trunc\", signDisplay: \"negative\" }). @ref LLP 1116 D8: `decimal` is Intl.NumberFormat(\"en-US\") (grouped, at most three fraction digits), `currency` with an ISO 4217 code { style: \"currency\", currency } (`$1,481.47`, `-$5.00`, the code's own fraction digits), `percent` { style: \"percent\" } (`26%`); `decimal` with a whole-number digit count from 0 to 100 in the code's place (expo/exact#491) has exactly that many fraction digits, { minimumFractionDigits, maximumFractionDigits } both that number (`1.0`, `1,0` in de): each rounds the value's shortest decimal digits half away from zero, as ICU does, and signs a negative zero. The code is written only with `currency`, a digit count only with `decimal`, and the compiler fills `\"\"` for a call that omits it; both may be computed values, checked at compile time when written as literals, and printing `\"\"` when a computed code is not one of the 24 or a computed count is not a whole number from 0 to 100 (`-0` is 0; expo/exact#2786). Every style prints `\"\"` for a non-finite value (D7). The linked capability `format`. @ref LLP 1054.000.003 D6 (amended 2026-11-12): `locale` marks the format locale the compiler passes after the parameters, which no call writes: `\"\"` prints these en-US forms, another names a table whose format data the plan carries (the format slot), printed as Intl prints that locale."
     },
     {
       "name": "frame",
@@ -1732,7 +2058,7 @@
       "name": "toFixed",
       "params": ["number", "0..=100"],
       "returns": "string",
-      "_comment": "@ref LLP 1102 §0, §3.2 (decided (c)): JavaScript's `Number.prototype.toFixed(digits)`, the binary value rounded (`toFixed(1.005, 2)` is `\"1.00\"`, a tie away from zero on the exact value), `-0.001` at 2 is `\"-0.00\"`, a magnitude of `1e21` or more printed as `toString` prints it. One declared difference: a non-finite number prints `\"\"` (LLP 1054.000.003 D7), where JavaScript prints `NaN` or `Infinity`. `digits` is a whole-number literal from 0 to 100, JavaScript's range. A linked `format` entry."
+      "_comment": "@ref LLP 1102 §0, §3.2 (decided (c)): JavaScript's `Number.prototype.toFixed(digits)`, the binary value rounded (`toFixed(1.005, 2)` is `\"1.00\"`, a tie away from zero on the exact value), `-0.001` at 2 is `\"-0.00\"`, a magnitude of `1e21` or more printed as `toString` prints it. Declared differences (LLP 1054.000.003 D7/D9, expo/exact#2786): a non-finite number prints `\"\"`, and `digits` is a whole number from 0 to 100 (checked at compile time when written as a literal; a computed count outside the range prints `\"\"`, `-0` is 0). A linked `format` entry."
     },
     {
       "name": "formatDecimal",
@@ -1742,9 +2068,10 @@
     },
     {
       "name": "formatDay",
-      "params": ["number", "number", "number", "\"day\" | \"day-time\" | \"list\""],
+      "params": ["number", "number", "number", "\"day\" | \"day-time\" | \"list\" | \"section\""],
+      "locale": true,
       "returns": "string",
-      "_comment": "@ref LLP 1116.020 D8: a day's label for (thenMs, nowMs, utcOffset), en-US. The days are the offset's calendar days, as `formatDate`'s are (one fixed offset for both instants: a DST change between them is not applied). `day` is `Today`, `Yesterday` or `Tomorrow`, else `formatDate`'s `medium`; `day-time` adds ` at ` and `formatTime`'s `short` (`Today at 4:42 PM`, `Oct 11, 2026 at 4:42 PM`); `list` is Mail's and Notes' list label: `formatTime`'s `short` today, `Yesterday`, the weekday's name two to six days back, else the numeric short date of Intl.DateTimeFormat(\"en-US\", { dateStyle: \"short\" }) (`10/11/26`), a later day's included. `\"\"` when either instant is invalid as `formatDate` judges one (LLP 1054.000.003 D7). Pure: the app passes its own `now`. The linked capability `format`."
+      "_comment": "@ref LLP 1116.020 D8: a day's label for (thenMs, nowMs, utcOffset), en-US. The days are the offset's calendar days, as `formatDate`'s are (one fixed offset for both instants: a DST change between them is not applied). `day` is `Today`, `Yesterday` or `Tomorrow`, else `formatDate`'s `medium`; `day-time` adds ` at ` and `formatTime`'s `short` (`Today at 4:42 PM`, `Oct 11, 2026 at 4:42 PM`); `list` is Mail's and Notes' list label: `formatTime`'s `short` today, `Yesterday`, the weekday's name two to six days back, else the numeric short date of Intl.DateTimeFormat(\"en-US\", { dateStyle: \"short\" }) (`10/11/26`), a later day's included; `section` (@ref LLP 1168.000 D5) is a chat's day separator: `Today`, `Yesterday` or `Tomorrow`, the weekday's name two to six days either side, else the weekday, month and day (`Thu, Oct 15`, CLDR's MMMEd), with the year when it is not `now`'s (`Sun, May 4, 2025`, yMMMEd), its first letter a capital (`Mercredi`). `\"\"` when either instant is invalid as `formatDate` judges one (LLP 1054.000.003 D7). Pure: the app passes its own `now`. The linked capability `format`. @ref LLP 1054.000.003 D6 (amended 2026-11-12): `locale` marks the format locale the compiler passes after the parameters, which no call writes: `\"\"` prints these en-US forms, another names a table whose format data the plan carries (the format slot), printed as Intl prints that locale."
     },
     {
       "name": "sin",
@@ -1805,6 +2132,48 @@
       "params": ["Entry"],
       "returns": "string",
       "_comment": "@ref LLP 1153 D5: the entry's fragment, what its location had after `#` with the fragment percent-encode set applied, `\"\"` when none. It is no part of the screen's identity; a host scrolls to the element it names once the route's content has arrived."
+    },
+    {
+      "name": "scrollMetrics",
+      "params": ["string"],
+      "returns": "option<ScrollMetrics>",
+      "_comment": "@ref LLP 1051.000: a mounted textarea’s offsets, scrollable size and viewport size in CSS pixels, read from its current layout in an action."
+    },
+    {
+      "name": "formatShortcut",
+      "params": ["string"],
+      "returns": "string",
+      "_comment": "@ref LLP 1021 §5.3: one aria-keyshortcuts chord in the reader's keyboard notation. An invalid chord or a server render gives the empty string."
+    },
+    {
+      "name": "shareId",
+      "params": ["Entry"],
+      "returns": "string",
+      "_comment": "@ref LLP 1133.024 D3: the canonical lowercase UUID of the live acknowledged inbox share bound to `entry`'s `_exact_share` launch token once attachments have landed (`pending == 0`), or `\"\"` otherwise."
+    },
+    {
+      "name": "escapeHtml",
+      "params": ["string"],
+      "returns": "string",
+      "_comment": "@ref LLP 1094.000 D19: the text as HTML text and attribute values take it, `&`, `<`, `>`, `\"` and `'` written as `&amp;`, `&lt;`, `&gt;`, `&quot;` and `&#39;`; the way data enters a drag's `html=` but its `style`."
+    },
+    {
+      "name": "cssValue",
+      "params": ["string"],
+      "returns": "string",
+      "_comment": "@ref LLP 1094.000 D19: the text with only ASCII letters and digits, U+0020, `# . , % - / ( )` and the characters from U+00A0 up kept, so it stays inside one declaration's value; the way data enters a `style` of a drag's `html=`."
+    },
+    {
+      "name": "cbrt",
+      "params": ["number"],
+      "returns": "number",
+      "_comment": "@ref LLP 1017.003 §Refused (2026-12-05, expo/exact#2786): JavaScript's `Math.cbrt`. The native runners compute it with `libm` (`exact_motion::math`), the same bits on every target; the web's JS target is `Math.cbrt`, which ECMA-262 lets differ in the last bits. Signed zero, negative inputs, infinities and NaN follow ECMA-262."
+    },
+    {
+      "name": "atan2",
+      "params": ["number", "number"],
+      "returns": "number",
+      "_comment": "@ref LLP 1017.003 §Refused (2026-12-05, expo/exact#2786): JavaScript's `Math.atan2(y, x)` and CSS's `atan2(y, x)`, computed as `sin` and `cbrt` are. Signed zeros on both axes, infinities and NaN follow ECMA-262."
     }
   ],
   "_sources": "LLP 1027 D2: the data seam's signatures. One row per data-source name the app's `resource` and `send` declarations use, with the parameter types and the result type every use agrees on (the compiler refuses a disagreement by name). An executor that marshals by shape \u2014 the TypeScript module's \u2014 reads this table at bind; a Rust crate ignores it. formatVersion 3.",

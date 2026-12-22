@@ -27,6 +27,8 @@ pub(super) fn stack_of_lines(node: &Node, sheet: Vec<Attr>) -> Node {
             attrs,
             span,
             instance,
+            place,
+            panel,
             ..
         } => Node::Element {
             tag,
@@ -35,15 +37,17 @@ pub(super) fn stack_of_lines(node: &Node, sheet: Vec<Attr>) -> Node {
             children: lines,
             span,
             instance,
+            place,
+            panel,
         },
         other => other,
     }
 }
 
 /// A title over a subtitle: the platform's subtitle cell (UIKit's has 15
-/// above and below), the second line the subheadline in the secondary
-/// colour.
-pub(super) fn subtitle(node: &Node) -> Node {
+/// above and below, which the row's padding gives), the second line the
+/// subheadline in the secondary colour.
+pub(super) fn subtitle(node: &Node, padding: Expr) -> Node {
     let Node::Element {
         tag,
         positional,
@@ -51,6 +55,8 @@ pub(super) fn subtitle(node: &Node) -> Node {
         children,
         span,
         instance,
+        place,
+        panel,
     } = node
     else {
         return node.clone();
@@ -60,10 +66,11 @@ pub(super) fn subtitle(node: &Node) -> Node {
     let mut rows = vec![
         n("flex-grow", 1.0, at),
         n("min-width", 0.0, at),
-        m("padding-top", "lines-padding-block", at),
-        m("padding-bottom", "lines-padding-block", at),
+        attr("padding-top", padding.clone(), at),
+        attr("padding-bottom", padding, at),
         m("row-gap", "subtitle-gap", at),
     ];
+    rows.retain(|a| !matches!(a.value, Expr::None(_)));
     rows.extend(attrs.iter().cloned());
     Node::Element {
         tag: tag.clone(),
@@ -72,6 +79,8 @@ pub(super) fn subtitle(node: &Node) -> Node {
         children: parts,
         span: at,
         instance: *instance,
+        place: *place,
+        panel: *panel,
     }
 }
 
@@ -119,6 +128,29 @@ pub(super) fn stack_lines(children: &[Node], own: &[Attr]) -> Vec<Node> {
                     cond: cond.clone(),
                     then,
                     otherwise,
+                    span: *span,
+                }
+            }
+            // A `match` has no condition to choose by: its arms count the
+            // fewer, as `part` counts them.
+            Node::Match {
+                tag,
+                subject,
+                some,
+                none,
+                span,
+            } => {
+                let start = Count::Known(texts.low());
+                *texts = start.clone();
+                let arm = some.1.iter().map(|n| line(n, texts, keep)).collect();
+                let after = std::mem::replace(texts, start);
+                let none = none.iter().map(|n| line(n, texts, keep)).collect();
+                *texts = Count::Known(after.low().min(texts.low()));
+                Node::Match {
+                    tag: *tag,
+                    subject: subject.clone(),
+                    some: (some.0.clone(), arm),
+                    none,
                     span: *span,
                 }
             }

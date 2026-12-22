@@ -4,17 +4,10 @@
 //! popover, and a literal type the manifest's `orientation` leaves no room
 //! for.
 
+use crate::scratch::Scratch;
+use crate::source::{boxed, NoData};
 use exact_kernel::{Kernel, PropId};
-use exact_plan::Value;
-use exact_runner::{DataError, DataSource, Runner};
-
-struct NoData;
-
-impl DataSource for NoData {
-    fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
-        Err(DataError::UnknownSource(source.into()))
-    }
-}
+use exact_runner::Runner;
 
 #[test]
 fn it_lowers_on_any_element() {
@@ -22,7 +15,7 @@ fn it_lowers_on_any_element() {
     let plan = contract::compile(src).unwrap();
     let r = Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -66,12 +59,10 @@ fn a_literal_outside_the_words_is_refused_and_other_names_point_here() {
 /// An app directory with `app.json` (its `orientation`, if any) and
 /// `app.contract`, compiled by path as a host's bake compiles it.
 fn bake(name: &str, orientation: Option<&str>, src: &str) -> Result<(), String> {
-    let dir = std::env::temp_dir().join(format!(
+    let dir = Scratch::new(format!(
         "exact-orientationlock-{name}-{}",
         std::process::id()
     ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
     let orientation = orientation.map_or(String::new(), |o| format!(",\"orientation\":\"{o}\""));
     std::fs::write(
         dir.join("app.json"),

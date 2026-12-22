@@ -1,7 +1,26 @@
 // `color-scheme` on a subtree (LLP 1034 §8): a node view's own appearance,
 // which the platform's appearance inheritance carries to every view below.
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
+
+/// Retains a command delivered by a background session until its scene attaches.
+public final class ExactWindowScheme {
+    public weak var window: UIWindow? {
+        didSet { window?.overrideUserInterfaceStyle = style }
+    }
+    private var style: UIUserInterfaceStyle = .unspecified
+
+    public init() {}
+
+    public func set(_ scheme: String?) {
+        style = switch scheme {
+        case "dark": .dark
+        case "light": .light
+        default: .unspecified
+        }
+        window?.overrideUserInterfaceStyle = style
+    }
+}
 
 extension NodeView {
     /// `color-scheme` on a subtree (LLP 1034 §8): the view's own
@@ -40,7 +59,8 @@ extension NodeView {
         ColorSchemes.changed(self)
     }
 
-    private var colorScheme: UIUserInterfaceStyle {
+    /// Its computed `color-scheme` (inherited, so a node under one that sets it has it too).
+    package var colorScheme: UIUserInterfaceStyle {
         switch style["color_scheme"]?.string {
         case "dark": .dark
         case "light": .light

@@ -1,7 +1,8 @@
 use exact_ink::counters;
 use exact_ink::device::apple::{trace_mark, BootTicks, DisplayLink, Layer, Trace};
-use exact_linux::{
+use exact_painted::{
     app::{self, Config},
+    keys::from_winit,
     Presenter,
 };
 use exact_runner::DataSource;
@@ -28,7 +29,7 @@ use winit::{
 pub enum Event {
     Tick,
     Wake,
-    Request(String, SyncSender<String>),
+    Request(String, SyncSender<serde_json::Value>),
     Closed,
 }
 
@@ -41,7 +42,7 @@ struct App<D: DataSource> {
     layer: Option<Layer>,
     display: Option<DisplayLink>,
     presenter: Option<Presenter<D>>,
-    first_frame: Option<exact_linux::presenter::SubmittedAppleFrame>,
+    first_frame: Option<exact_painted::presenter::SubmittedAppleFrame>,
     agent: Option<super::agent::Agent>,
     started: Instant,
     tick_pending: Arc<AtomicBool>,
@@ -136,7 +137,7 @@ pub fn run<D: DataSource + Default + 'static>(name: &str, plan: &[u8], compat: &
     };
     let proxy = events.create_proxy();
     let wake = proxy.clone();
-    exact_linux::set_event_waker(Some(Arc::new(move || {
+    exact_painted::set_event_waker(Some(Arc::new(move || {
         let _ = wake.send_event(Event::Wake);
     })));
     let state = Rc::new(RefCell::new(App::<D> {
@@ -212,7 +213,7 @@ pub fn run<D: DataSource + Default + 'static>(name: &str, plan: &[u8], compat: &
     }
     drop(boot_ticks);
     let mut state = state.borrow_mut();
-    exact_linux::set_event_waker(None);
+    exact_painted::set_event_waker(None);
     if state.frames > 0 {
         eprintln!(
             "exact-apple-painted: {} frames, mean paint {:.3} ms (benchmark carrier)",
@@ -220,7 +221,7 @@ pub fn run<D: DataSource + Default + 'static>(name: &str, plan: &[u8], compat: &
             state.paint_ms / state.frames as f64
         );
     }
-    if !exact_linux::host::drain_store_writes(Duration::from_secs(5)) {
+    if !exact_painted::host::drain_store_writes(Duration::from_secs(5)) {
         eprintln!("painted carrier: store writes did not drain");
         state.failed = true;
     }
@@ -349,11 +350,9 @@ impl<D: DataSource + Default + 'static> App<D> {
             self.boot_retry.rearm();
         }
         layer.resize([size.width, size.height], self.scale);
-        if let Some(e) = p.resize_scaled(
-            size.width as f32 / self.scale as f32,
-            size.height as f32 / self.scale as f32,
-            self.scale as f32,
-        ) {
+        // A resize of the window is a native change, which renews the budget (LLP 1123 D6)
+        let now = p.host().now();
+        if let Some(e) = p.person_resized(now, viewport, self.scale as f32) {
             eprintln!("resize: {e}");
         }
         self.update_display();
@@ -517,8 +516,9 @@ impl<D: DataSource + Default + 'static> ApplicationHandler<Event> for App<D> {
                 }
             }));
             let presenter_trace = Trace::new(c"boot presenter");
+            self.config.mark_the_persons_acts();
             let (mut p, warning) = if self.config.painter()
-                == exact_linux::presenter::PainterChoice::Ink
+                == exact_painted::presenter::PainterChoice::Ink
                 && std::env::var("EXACT_INK_DEVICE").as_deref() == Ok("metal")
             {
                 let proxy = self.proxy.clone();
@@ -535,10 +535,11 @@ impl<D: DataSource + Default + 'static> ApplicationHandler<Event> for App<D> {
             if let Some(warning) = warning {
                 return Err(warning);
             }
+            p.refuse_window_fullscreen();
             p.set_system_scheme(layer.dark_appearance());
             p.host_mut().runner_mut().set_row_reuse(true);
             if self.live {
-                p.set_live_clock(Some(exact_linux::presenter::wall_since(self.started)));
+                p.set_live_clock(Some(exact_painted::presenter::wall_since(self.started)));
             }
             p.attach_apple_layer(layer.clone())?;
             trace_mark(c"boot layer attached", || 0.);
@@ -623,7 +624,7 @@ impl<D: DataSource + Default + 'static> ApplicationHandler<Event> for App<D> {
                         self.first_frame = None;
                     }
                     if request["op"] == "state" && request["counters"] == true {
-                        let _ = reply.send(exact_linux::ink::counter_state().to_string());
+                        let _ = reply.send(exact_painted::ink::counter_state());
                         return;
                     }
                     if matches!(
@@ -636,27 +637,27 @@ impl<D: DataSource + Default + 'static> ApplicationHandler<Event> for App<D> {
                         }
                     }
                     if request["platform"] == true && request.get("wheel").is_some() {
-                        let _ = reply.send(serde_json::json!({"error":"platform wheel placement is not available in the benchmark agent; use ordinary wheel operations or the G1 process-targeted driver"}).to_string());
+                        let _ = reply.send(serde_json::json!({"error":"platform wheel placement is not available in the benchmark agent; use ordinary wheel operations or the G1 process-targeted driver"}));
                         return;
                     }
                     if self.live && request["op"] == "tap" && request.get("wheel").is_some() {
                         let answer = live_wheel(p, &request, &mut self.scrolling)
                             .unwrap_or_else(|e| serde_json::json!({"error":e}));
-                        let _ = reply.send(answer.to_string());
+                        let _ = reply.send(answer);
                         return;
                     }
                     if request["op"] == "quit" {
-                        let _ = reply.send("{\"quit\":true}".into());
+                        let _ = reply.send(serde_json::json!({"quit": true}));
                         events.exit();
                         return;
                     }
                     let mut answer: serde_json::Value =
-                        serde_json::from_str(&exact_linux::agent::handle_for_window(p, &line))
+                        serde_json::from_str(&exact_painted::agent::handle_for_window(p, &line))
                             .unwrap_or_default();
                     if request["op"] == "state" {
                         answer["carrier"] = serde_json::json!({"name":"exact-apple-painted","benchmark":true,"shipping":false,"scale":self.scale,"frames":self.frames,"paintMs":self.paint_ms,"wheelPhase":self.wheel_phases[0],"momentumPhase":self.wheel_phases[1],"ime":false,"accessibility":false});
                     }
-                    let _ = reply.send(answer.to_string());
+                    let _ = reply.send(answer);
                 }
             }
         }
@@ -738,7 +739,9 @@ impl<D: DataSource + Default + 'static> ApplicationHandler<Event> for App<D> {
                     position.x as f32 / self.scale as f32,
                     position.y as f32 / self.scale as f32,
                 );
-                let _ = p.pointer_move(self.pointer.0, self.pointer.1, now);
+                // A move with a button held is the person's drag; a hover is no act (LLP 1123 D6)
+                let (x, y) = self.pointer;
+                let _ = p.person_if(now, self.buttons != 0, |p| p.pointer_move(x, y, now));
             }
             WindowEvent::CursorLeft { .. } if self.buttons == 0 => {
                 let _ = p.pointer_lost(now);
@@ -756,15 +759,18 @@ impl<D: DataSource + Default + 'static> ApplicationHandler<Event> for App<D> {
                 } else {
                     self.buttons &= !bit;
                 }
-                if button == MouseButton::Left {
-                    let _ = if down {
-                        p.pointer_down(x, y, now)
-                    } else {
-                        p.pointer_up(x, y, now)
-                    };
-                } else if bit != 0 {
-                    p.pointer_aux(bit, down, x, y, now);
-                }
+                // A button the presenter takes is the person's act
+                p.person_if(now, bit != 0, |p| {
+                    if button == MouseButton::Left {
+                        let _ = if down {
+                            p.pointer_down(x, y, now)
+                        } else {
+                            p.pointer_up(x, y, now)
+                        };
+                    } else if bit != 0 {
+                        p.pointer_aux(bit, down, x, y, now);
+                    }
+                });
             }
             WindowEvent::MouseWheel { delta, phase, .. } => {
                 let _trace = Trace::new(c"wheel input");
@@ -785,8 +791,12 @@ impl<D: DataSource + Default + 'static> ApplicationHandler<Event> for App<D> {
                     ),
                     MouseScrollDelta::LineDelta(x, y) => (x * 16., y * 16.),
                 };
-                // AppKit already supplies momentum deltas; never synthesize a second fling.
-                p.wheel_at(x, y, -dx, -dy);
+                // AppKit already supplies momentum deltas; never synthesize a second fling. A
+                // direct sample or a wheel's tick that moves is the person's act; a momentum
+                // sample continues with no input (`NSEvent.momentumPhase`) and a phase's own
+                // notification moves nothing, so neither is one
+                let persons = self.wheel_phases[1] == 0 && (dx, dy) != (0., 0.);
+                p.person_if(now, persons, |p| p.wheel_at(x, y, -dx, -dy));
                 trace_mark(c"wheel dirty", || f64::from(p.dirty()));
             }
             WindowEvent::KeyboardInput {
@@ -795,23 +805,19 @@ impl<D: DataSource + Default + 'static> ApplicationHandler<Event> for App<D> {
                 ..
             } => {
                 let code = match event.physical_key {
-                    PhysicalKey::Code(c) => format!("{c:?}").replace("Super", "Meta"),
+                    PhysicalKey::Code(c) => from_winit(&format!("{c:?}")).to_owned(),
                     _ => "Unidentified".into(),
                 };
                 let key = match event.logical_key {
                     Key::Character(s) => s.to_string(),
-                    Key::Named(k) => format!("{k:?}"),
+                    Key::Named(k) => from_winit(&format!("{k:?}")).to_owned(),
                     _ => event.text.map(|s| s.to_string()).unwrap_or_default(),
                 };
                 if is_synthetic && event.state == ElementState::Pressed {
                     p.hold_modifier(&code, true);
                 } else {
-                    p.hardware_key(
-                        &code,
-                        &key,
-                        event.state == ElementState::Pressed,
-                        event.repeat,
-                    );
+                    let down = event.state == ElementState::Pressed;
+                    p.person(now, |p| p.hardware_key(&code, &key, down, event.repeat));
                 }
             }
             WindowEvent::Focused(focused) => {
@@ -1021,7 +1027,7 @@ fn service<D: DataSource>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use exact_linux::presenter::PainterChoice;
+    use exact_painted::presenter::PainterChoice;
 
     #[test]
     fn acquisition_and_cpu_blit_failures_replace_a_retained_frame() {
@@ -1085,7 +1091,9 @@ mod tests {
             assert_eq!(first.data(), expected.data(), "{choice:?}: first frame");
             assert!(first
                 .data()
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .any(|p| p != &first.data()[..4]));
             early.repaint();
             prepare_draw(&mut early, 0., false).unwrap();
@@ -1139,7 +1147,7 @@ mod tests {
         assert!(error.is_none(), "{error:?}");
         p.frame();
         for op in ["state", "tree", "layout", "logs"] {
-            let answer = exact_linux::agent::handle_for_window(
+            let answer = exact_painted::agent::handle_for_window(
                 &mut p,
                 &serde_json::json!({"op":op}).to_string(),
             );
@@ -1148,12 +1156,12 @@ mod tests {
         }
         let key = p.host().kernel().find_by_test_id("increment")[0];
         let id = p.host().kernel().node_by_key(key).unwrap().id;
-        exact_linux::agent::handle_for_window(
+        exact_painted::agent::handle_for_window(
             &mut p,
             &serde_json::json!({"op":"tap","id":id}).to_string(),
         );
         assert!(p.dirty(), "a tap leaves its changed frame for the window");
-        exact_linux::agent::handle_for_window(&mut p, "{\"op\":\"layout\"}");
+        exact_painted::agent::handle_for_window(&mut p, "{\"op\":\"layout\"}");
         assert!(p.dirty(), "geometry must preserve existing window damage");
         p.frame();
         assert!(!p.dirty());

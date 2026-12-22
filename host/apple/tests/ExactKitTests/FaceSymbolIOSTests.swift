@@ -3,6 +3,7 @@ import UIKit
 import XCTest
 import ExactCore
 @testable import ExactKit
+@testable import ExactNavigation
 @testable import ExactGroupedLists
 
 /// Stage 9 A2 on UIKit (LLP 1121 D10): an svg-only icon on a control's face
@@ -81,7 +82,7 @@ final class FaceSymbolIOSTests: XCTestCase {
 
     @MainActor func testABarItemsPathIsItsInstalledTemplateImage() throws {
         let session = try fixture("face-symbol-bar")
-        let nav = try XCTUnwrap(session.presenter.navigation.primaryNavigation)
+        let nav = try XCTUnwrap(session.presenter.navigationHost.primaryNavigation)
         func compose() -> UIBarButtonItem? {
             let item = nav.topViewController?.navigationItem
             return ((item?.rightBarButtonItems ?? []) + (item?.leftBarButtonItems ?? [])).first { $0.accessibilityLabel == "Compose" }
@@ -101,8 +102,8 @@ final class FaceSymbolIOSTests: XCTestCase {
 
     @MainActor func testARootTabsPathIsItsInstalledTabBarItemImage() throws {
         let session = try fixture("face-symbol-tab")
-        let tabs = try XCTUnwrap(session.presenter.navigation.tabController, "the fixture's root tabs")
-        func home() -> UITabBarItem? { tabs.viewControllers?.first?.tabBarItem }
+        let tabs = try XCTUnwrap(session.presenter.navigationHost.tabController, "the fixture's root tabs")
+        func home() -> UITabBarItem? { tabs.tabControllers?.first?.tabBarItem }
         XCTAssertTrue(home()?.image?.isSymbolImage == true)
         try drawPath(session, under: "tab-home")
         until("the tab bar item is drawn again from the path") { home()?.image?.isSymbolImage == false }
@@ -110,7 +111,7 @@ final class FaceSymbolIOSTests: XCTestCase {
         XCTAssertEqual(home()?.image?.size.width, FaceSymbol.tabBarPoints(tabs.traitCollection))
         XCTAssertTrue(home()?.selectedImage?.isSymbolImage == false, "no `.fill` variant: the path in both states")
         XCTAssertEqual(home()?.selectedImage?.size, home()?.image?.size)
-        XCTAssertEqual(tabs.viewControllers?.first?.tabBarItem.accessibilityIdentifier, "tab-home", "its test id, not the token")
+        XCTAssertEqual(tabs.tabControllers?.first?.tabBarItem.accessibilityIdentifier, "tab-home", "its test id, not the token")
         // An iPhone's glyph is 23 points at both widths
         tabs.tabBar.traitOverrides.userInterfaceIdiom = .phone
         for size in [UIUserInterfaceSizeClass.compact, .regular] {
@@ -148,7 +149,10 @@ final class FaceSymbolIOSTests: XCTestCase {
                      "style": ["appearance": "auto", "text_color": [0, 0, 0, 255]]],
                     ["op": "frame", "id": id, "x": Double(i) * 100, "y": 0.0, "w": 100.0, "h": 40.0]]
         }
-        p.apply(wireBatch(ops + [["op": "children", "id": 1, "ids": [2, 3]], ["op": "roots", "ids": [1]]]))
+        // A tab bar where each tab is a symbol over its words, as the kernel decides (`NodeArena::apple_group`)
+        let bar = faces.values.allSatisfy { $0.symbol != nil && $0.title != nil }
+        p.apply(wireBatch(ops + [["op": "children", "id": 1, "ids": [2, 3]], ["op": "roots", "ids": [1]]],
+                          segments: [bar ? tabBar(1, [2, 3]) : segmented(1, [2, 3])]))
         return p
     }
     private func face(_ symbol: String?, title: String? = nil, label: String? = nil) -> ButtonFace {
@@ -288,57 +292,327 @@ final class FaceSymbolIOSTests: XCTestCase {
         try measure("segment", segments, expected: FaceSymbol.defaultPoints)
     }
 
-    // MARK: - A button's pixels
-
-    /// The colour at the middle of the button's image as drawn in `w`.
-    @MainActor private func ink(_ button: UIButton, in w: UIWindow) throws -> [CGFloat] {
-        w.layoutIfNeeded(); button.layoutIfNeeded()
-        let view = try XCTUnwrap(button.imageView)
-        let format = UIGraphicsImageRendererFormat(); format.scale = 1; format.opaque = false
-        let shot = UIGraphicsImageRenderer(bounds: w.bounds, format: format).image { _ in w.drawHierarchy(in: w.bounds, afterScreenUpdates: true) }
-        let at = view.convert(CGPoint(x: view.bounds.midX, y: view.bounds.midY), to: w)
-        // The ground (the window's corner) is the window's colour: a drawing, not a blank capture.
-        var ground = [UInt8](repeating: 0, count: 4)
-        let groundContext = try XCTUnwrap(CGContext(data: &ground, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
-                                                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
-        groundContext.draw(try XCTUnwrap(shot.cgImage), in: CGRect(x: -2, y: 3 - w.bounds.height, width: w.bounds.width, height: w.bounds.height))
-        let expected: UInt8 = w.overrideUserInterfaceStyle == .dark ? 0 : 255
-        XCTAssertEqual(ground.prefix(3).map { abs(Int($0) - Int(expected)) < 8 }, [true, true, true], "a drawn window: \(ground)")
-        var px = [UInt8](repeating: 0, count: 4)
-        let ctx = try XCTUnwrap(CGContext(data: &px, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
-                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
-        ctx.draw(try XCTUnwrap(shot.cgImage), in: CGRect(x: -floor(at.x), y: floor(at.y) - w.bounds.height + 1, width: w.bounds.width, height: w.bounds.height))
-        XCTAssertTrue([ground, px].allSatisfy { CapturePixels.painted($0, at: 0) }, "the window and symbol samples are painted")
-        return px.prefix(3).map { CGFloat($0) / 255 }
+    /// LLP 1011 §4: the font configures a symbol's natural size; its content box and
+    /// object-fit place that image, both on the page and inside an authored button.
+    @MainActor func testASymbolsBoxAndObjectFitSizeItsGlyph() throws {
+        guard let scene else { throw missing("scene", "symbol sizing needs a window's pixels") }
+        let w = sceneWindow(scene), host = try XCTUnwrap(w.rootViewController?.view)
+        let p = Presenter()
+        defer { p.reset() }
+        p.viewport.frame = host.bounds
+        host.addSubview(p.viewport)
+        let cases: [(String, Double, Double, Double, String?)] = [
+            ("tall", 32, 72, 20, nil), ("square", 72, 72, 20, nil),
+            ("wide", 72, 32, 20, nil), ("large-font", 72, 72, 40, nil),
+            ("contain", 72, 32, 20, "contain"), ("cover", 72, 32, 20, "cover"),
+            ("none", 72, 72, 20, "none"), ("none-large-font", 72, 72, 40, "none"),
+            ("scale-down", 72, 72, 20, "scale-down"), ("scale-down-small", 12, 12, 20, "scale-down"),
+        ]
+        var ops: [[String: Any]] = []
+        var regions: [CGRect] = [], ids: [UInt32] = [], roots: [Int] = []
+        for custom in [false, true] {
+            for (index, item) in cases.enumerated() {
+                let (_, width, height, points, fit) = item
+                let id = UInt32(10 + index + (custom ? 100 : 0)), owner = id + 1000
+                let origin = CGPoint(x: 10 + Double(index % 4) * 95, y: 100 + Double(index / 4) * 90 + (custom ? 280 : 0))
+                let frame = CGRect(origin: origin, size: CGSize(width: width, height: height))
+                var style: [String: Any] = ["font_size": points, "text_color": [0, 0, 0, 255]]
+                if let fit { style["object_fit"] = fit }
+                ops += [["op": "create", "id": id, "kind": "image", "props": ["imageSource": "symbol:sf/square.fill", "symbolName": "square.fill"], "style": style],
+                        ["op": "frame", "id": id, "x": custom ? 0 : origin.x, "y": custom ? 0 : origin.y, "w": width, "h": height]]
+                if custom {
+                    ops += [["op": "create", "id": owner, "kind": "control", "props": ["type": "button"], "handlers": ["press"], "style": ["appearance": "none"]],
+                            ["op": "frame", "id": owner, "x": origin.x, "y": origin.y, "w": 80, "h": 80],
+                            ["op": "children", "id": owner, "ids": [id]]]
+                }
+                roots.append(Int(custom ? owner : id))
+                ids.append(id); regions.append(frame)
+            }
+        }
+        p.apply(wireBatch(ops + [["op": "roots", "ids": roots]]))
+        w.layoutIfNeeded()
+        for (id, region) in zip(ids, regions) {
+            let node = try XCTUnwrap(p.views[id]), leaf = try XCTUnwrap(node.symbolView)
+            node.layoutSymbol()
+            XCTAssertEqual(node.bounds.size, region.size)
+            XCTAssertEqual(leaf.frame.midX, node.contentBox().midX, accuracy: 0.001)
+            XCTAssertEqual(leaf.frame.midY, node.contentBox().midY, accuracy: 0.001)
+        }
+        let boxes = try inked(w, in: regions)
+        for (offset, context) in [(0, "page"), (cases.count, "authored button")] {
+            func box(_ index: Int) -> CGRect { boxes[offset + index] }
+            for (index, item) in cases.enumerated() {
+                XCTAssertFalse(box(index).isNull, "\(context) \(item.0) draws ink")
+                print("MEASURE ios \(context) \(item.0): box \(regions[offset + index].size), ink \(box(index).size)")
+            }
+            XCTAssertGreaterThan(box(1).width, box(0).width + 20, "\(context): width scales the glyph inside a tall box")
+            XCTAssertGreaterThan(box(1).height, box(2).height + 20, context)
+            XCTAssertEqual(box(1).width, box(3).width, accuracy: 1, "\(context): a fixed box fits either font size")
+            XCTAssertEqual(box(2).width, box(4).width, accuracy: 1, "\(context): fill keeps the aspect, as contain does")
+            XCTAssertEqual(box(2).height, box(4).height, accuracy: 1, context)
+            XCTAssertGreaterThan(box(5).width, box(4).width + 20, "\(context): cover fills the wide box")
+            XCTAssertGreaterThan(box(7).width, box(6).width + 10, "\(context): none keeps the font's natural size")
+            XCTAssertEqual(box(6).width, box(8).width, accuracy: 1, "\(context): scale-down keeps a smaller natural image")
+            XCTAssertEqual(box(6).height, box(8).height, accuracy: 1, context)
+            XCTAssertLessThanOrEqual(box(9).width, 12, "\(context): scale-down fits a smaller box")
+            XCTAssertLessThan(box(9).width, box(8).width, context)
+        }
+        let small = try XCTUnwrap(p.views[ids[1]]?.image), large = try XCTUnwrap(p.views[ids[3]]?.image)
+        XCTAssertGreaterThan(large.size.width, small.size.width, "font-size changes natural geometry even in a fixed box")
     }
 
-    /// An unsaid path is drawn in the colour UIKit draws an SF Symbol in the same configuration: plain, filled
-    /// (white), gray, light and dark, disabled, and glass (its ink) where the design draws glass.
+    /// A symbol laid out again in the same box leaves its image view's geometry as it was (`symbolGeometryChanges`).
+    @MainActor func testLayingOutASymbolAgainLeavesItsViewsGeometry() throws {
+        let p = Presenter()
+        defer { p.reset() }
+        let w = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 400))
+        p.viewport.frame = w.bounds
+        w.addSubview(p.viewport); w.makeKeyAndVisible()
+        window = w
+        let symbol: [String: Any] = ["imageSource": "symbol:sf/textformat", "symbolName": "textformat"]
+        let path: [String: Any] = ["imageSource": "symbol:icon||0 0 24 24|M2 2 L22 2 L22 22 L2 22 Z|icons/x.svg", "symbolName": "",
+                                   "symbolPath": "M 2 2 L 22 2 L 22 22 L 2 22 Z", "symbolViewBox": "0 0 24 24"]
+        // Placements that differ from the box: a symbol and a path contained in a wide box, and a symbol at its own
+        // size (`none`)
+        let cases: [(id: Int, props: [String: Any], fit: String)] = [(1, symbol, "contain"), (2, symbol, "none"), (3, path, "contain")]
+        func frame(_ id: Int, width: Double, height: Double) -> [String: Any] {
+            ["op": "frame", "id": id, "x": 10.0, "y": Double(id) * 50, "w": width, "h": height]
+        }
+        var ops: [[String: Any]] = []
+        for item in cases {
+            ops += [["op": "create", "id": item.id, "kind": "image", "props": item.props, "handlers": [],
+                     "style": ["font_size": 17, "text_color": [0, 0, 0, 255], "object_fit": item.fit]], frame(item.id, width: 72, height: 32)]
+        }
+        p.apply(wireBatch(ops + [["op": "roots", "ids": cases.map(\.id)]]))
+        w.layoutIfNeeded()
+        for item in cases {
+            let context = "symbol \(item.id), fit \(item.fit)"
+            let node = try XCTUnwrap(p.views[UInt32(item.id)]), leaf = try XCTUnwrap(node.symbolView, context)
+            // Drawn, placed inside its box and centred there
+            func assertPlaced(_ step: String) {
+                let box = node.contentBox()
+                XCTAssertNotNil(leaf.image, "\(context), \(step)")
+                XCTAssertFalse(leaf.frame.isEmpty, "\(context), \(step): the glyph is placed")
+                XCTAssertNotEqual(leaf.frame, box, "\(context), \(step): placed inside its box")
+                XCTAssertEqual(leaf.frame.midX, box.midX, accuracy: 0.001, "\(context), \(step): centred in its box")
+                XCTAssertEqual(leaf.frame.midY, box.midY, accuracy: 0.001, "\(context), \(step)")
+            }
+            assertPlaced("laid out")
+            let resized = symbolGeometryChanges(of: leaf) {
+                p.apply(wireBatch([frame(item.id, width: 80, height: 36)]))
+                node.layoutIfNeeded()
+            }
+            assertPlaced("in a new box")
+            XCTAssertTrue(resized.contains { $0.hasPrefix("position") }, "\(context): a new box moves the view: \(resized)")
+            if item.fit == "contain" {
+                XCTAssertTrue(resized.contains { $0.hasPrefix("bounds") }, "\(context): a taller box resizes a contained glyph: \(resized)")
+            }
+            let moves = symbolGeometryChanges(of: leaf) {
+                node.setNeedsLayout()
+                node.layoutIfNeeded()
+            }
+            assertPlaced("laid out again")
+            XCTAssertEqual(moves, [], "\(context): laid out again in the same box, the view stays where it is")
+        }
+    }
+
+    /// LLP 1069.011.001 D14: a native button uses its symbol's font configuration.
+    @MainActor func testANativeButtonsFrameDoesNotSizeItsGlyph() throws {
+        guard let scene else { throw missing("scene", "symbol sizing needs a window's pixels") }
+        let w = sceneWindow(scene), host = try XCTUnwrap(w.rootViewController?.view)
+        let p = Presenter()
+        defer { p.reset() }
+        p.viewport.frame = host.bounds
+        host.addSubview(p.viewport)
+        p.buttonFace = { id in
+            var f = ButtonFace(); f.symbol = "square.fill"; f.ios = "plain"
+            f.rows.symbol = ["font_size": .number(id == 4 ? 40 : 20), "tint_color": .array([.number(0), .number(0), .number(0), .number(255)])]
+            return f
+        }
+        var ops: [[String: Any]] = []
+        let sizes = [CGSize(width: 100, height: 64), CGSize(width: 180, height: 64), CGSize(width: 100, height: 110), CGSize(width: 100, height: 64)]
+        let regions = sizes.enumerated().map { CGRect(origin: CGPoint(x: 20, y: 100 + $0.offset * 125), size: $0.element) }
+        for (index, frame) in regions.enumerated() {
+            ops += [["op": "create", "id": index + 1, "kind": "control", "props": ["type": "button"], "handlers": ["press"], "style": ["appearance": "auto"]],
+                    ["op": "frame", "id": index + 1, "x": frame.minX, "y": frame.minY, "w": frame.width, "h": frame.height]]
+        }
+        p.apply(wireBatch(ops + [["op": "roots", "ids": [1, 2, 3, 4]]]))
+        w.layoutIfNeeded()
+        for (index, size) in sizes.enumerated() {
+            let node = try XCTUnwrap(p.views[UInt32(index + 1)])
+            let button = try XCTUnwrap(p.controls.controls[node.id] as? NativeButtonIOS)
+            button.layoutIfNeeded()
+            XCTAssertEqual(node.bounds.size, size)
+            XCTAssertEqual(button.bounds.size, size)
+            XCTAssertNotNil(button.imageView?.image)
+        }
+        let boxes = try inked(w, in: regions)
+        for (index, box) in boxes.enumerated() {
+            XCTAssertFalse(box.isNull)
+            print("MEASURE ios native button \(index): box \(sizes[index]), ink \(box.size)")
+        }
+        for index in [1, 2] {
+            XCTAssertEqual(boxes[index].width, boxes[0].width, accuracy: 1, "a button's width or height does not scale its symbol")
+            XCTAssertEqual(boxes[index].height, boxes[0].height, accuracy: 1)
+        }
+        XCTAssertGreaterThan(boxes[3].width, boxes[0].width + 10, "the symbol's font-size sizes its glyph")
+    }
+
+    /// LLP 1116.019 D1: without a title or an image font, UIKit sizes the symbol.
+    @MainActor func testANativeButtonsSymbolSizeDependsOnWhetherItHasATitle() throws {
+        guard let scene else { throw missing("scene", "symbol sizing needs a window's pixels") }
+        let w = sceneWindow(scene), host = try XCTUnwrap(w.rootViewController?.view)
+        let cases: [(String, String?, Double?, Double?)] = [
+            ("symbol-only default", nil, nil, nil), ("symbol-only button font", nil, 40, nil),
+            ("titled 20", "Go", 20, nil), ("titled 40", "Go", 40, nil),
+            ("image font 20", nil, 40, 20), ("image font 40", nil, 20, 40),
+        ]
+        var regions: [CGRect] = []
+        for (index, item) in cases.enumerated() {
+            let (_, title, buttonPoints, imagePoints) = item
+            var f = ButtonFace(); f.symbol = "square.fill"; f.ios = "plain"; f.title = title
+            if let buttonPoints {
+                f.rows.button["font_size"] = .number(buttonPoints)
+                f.rows.title["font_size"] = .number(buttonPoints)
+            }
+            if let imagePoints { f.rows.symbol["font_size"] = .number(imagePoints) }
+            let button = NativeButtonIOS(configuration: ControlHost.configuration(f).0)
+            button.frame = CGRect(x: 20 + (index % 2) * 190, y: 100 + (index / 2) * 100, width: 170, height: 80)
+            host.addSubview(button)
+            ButtonConfigurationIOS.apply(f, to: button, traits: button.traitCollection, accent: .black)
+            button.layoutIfNeeded()
+            let image = try XCTUnwrap(button.imageView)
+            XCTAssertNotNil(image.image)
+            regions.append(image.convert(image.bounds, to: w))
+            if title == nil, imagePoints == nil {
+                XCTAssertNil(button.configuration?.preferredSymbolConfigurationForImage)
+            }
+        }
+        let boxes = try inked(w, in: regions)
+        for (index, box) in boxes.enumerated() {
+            XCTAssertFalse(box.isNull, cases[index].0)
+            print("MEASURE ios native \(cases[index].0): image box \(regions[index].size), ink \(box.size)")
+        }
+        XCTAssertEqual(boxes[1].width, boxes[0].width, accuracy: 1, "without a title, the button's font-size leaves UIKit's symbol size")
+        XCTAssertEqual(boxes[1].height, boxes[0].height, accuracy: 1)
+        XCTAssertGreaterThan(boxes[3].width, boxes[2].width + 10, "a titled button's symbol follows its title font")
+        XCTAssertGreaterThan(boxes[5].width, boxes[4].width + 10, "the image's own font-size sizes a symbol-only button's glyph")
+    }
+
+    @MainActor func testDefaultFitKeepsAnEllipsisAspectInTallAndWideBoxes() throws {
+        guard let scene else { throw missing("scene", "symbol sizing needs a window's pixels") }
+        let w = sceneWindow(scene), host = try XCTUnwrap(w.rootViewController?.view)
+        let p = Presenter()
+        defer { p.reset() }
+        p.viewport.frame = host.bounds
+        host.addSubview(p.viewport)
+        let sizes = [CGSize(width: 32, height: 72), CGSize(width: 32, height: 72),
+                     CGSize(width: 40, height: 12), CGSize(width: 40, height: 12)]
+        var ops: [[String: Any]] = [], regions: [CGRect] = []
+        for (index, size) in sizes.enumerated() {
+            let frame = CGRect(origin: CGPoint(x: 20 + index * 90, y: 100), size: size)
+            var style: [String: Any] = ["font_size": 20, "text_color": [0, 0, 0, 255]]
+            if index % 2 == 1 { style["object_fit"] = "contain" }
+            ops += [["op": "create", "id": index + 1, "kind": "image", "props": ["imageSource": "symbol:ellipsis", "symbolName": "ellipsis"], "style": style],
+                    ["op": "frame", "id": index + 1, "x": frame.minX, "y": frame.minY, "w": size.width, "h": size.height]]
+            regions.append(frame)
+        }
+        p.apply(wireBatch(ops + [["op": "roots", "ids": [1, 2, 3, 4]]]))
+        w.layoutIfNeeded()
+        let boxes = try inked(w, in: regions)
+        for (index, box) in boxes.enumerated() {
+            XCTAssertFalse(box.isNull)
+            print("MEASURE ios ellipsis \(index): box \(sizes[index]), ink \(box.size)")
+            XCTAssertGreaterThan(box.width, box.height * 4, "the dots keep the ellipsis's aspect")
+        }
+        for index in [0, 2] {
+            XCTAssertEqual(boxes[index].width, boxes[index + 1].width, accuracy: 1, "default fill fits as contain does")
+            XCTAssertEqual(boxes[index].height, boxes[index + 1].height, accuracy: 1)
+        }
+    }
+
+    // MARK: - A button's pixels
+
+    /// The colour at the middle of each button's image, all read from one capture of `w`.
+    @MainActor private func inks(_ buttons: [UIButton], in w: UIWindow) throws -> [[CGFloat]] {
+        w.layoutIfNeeded()
+        for button in buttons { button.layoutIfNeeded() }
+        let format = UIGraphicsImageRendererFormat(); format.scale = 1; format.opaque = false
+        let shot = try XCTUnwrap(UIGraphicsImageRenderer(bounds: w.bounds, format: format)
+            .image { _ in w.drawHierarchy(in: w.bounds, afterScreenUpdates: true) }.cgImage)
+        func pixel(_ at: CGPoint) throws -> [UInt8] {
+            var px = [UInt8](repeating: 0, count: 4)
+            let ctx = try XCTUnwrap(CGContext(data: &px, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
+                                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            ctx.draw(shot, in: CGRect(x: -floor(at.x), y: floor(at.y) - w.bounds.height + 1, width: w.bounds.width, height: w.bounds.height))
+            XCTAssertTrue(CapturePixels.painted(px, at: 0), "the sample at \(at) is painted")
+            return px
+        }
+        // The ground (the window's corner) is the window's colour: a drawing, not a blank capture.
+        let ground = try pixel(CGPoint(x: 2, y: 2)), expected: UInt8 = w.overrideUserInterfaceStyle == .dark ? 0 : 255
+        XCTAssertEqual(ground.prefix(3).map { abs(Int($0) - Int(expected)) < 8 }, [true, true, true], "a drawn window: \(ground)")
+        return try buttons.map { button in
+            let view = try XCTUnwrap(button.imageView)
+            return try pixel(view.convert(CGPoint(x: view.bounds.midX, y: view.bounds.midY), to: w)).prefix(3).map { CGFloat($0) / 255 }
+        }
+    }
+
+    /// An unsaid path is drawn as UIKit draws an SF Symbol in the same configuration: plain, filled (white),
+    /// gray and tinted, light and dark, disabled, behind a modal, with a colour written on the title, and on
+    /// each glass where the design draws glass. Glass has an ink of its own for a symbol, which is no colour:
+    /// over white, a label-coloured symbol reads 0.098 on iOS 26.5 and 0.059 on iOS 27.0, and a white one over
+    /// a prominent glass in the accent reads red 0.52 and 0.94. Both sides are UIKit's drawing: every pair
+    /// read equal on both releases, and the 0.02 allows only for rounding. A plain button's symbol is the
+    /// tint, so there each state must change it: the state was drawn. The face's report names the title as
+    /// what colours the symbol where a written title colour reaches it, and the glass where UIKit keeps the
+    /// glass's ink: the regular glass alone, on both releases.
     @MainActor func testAnUnsaidPathsPixelsAreAnSFSymbolsInTheSameButton() throws {
         guard let scene else { throw missing("scene", "a button's pixels are drawn only in a scene's window") }
         var styles = ["plain", "filled", "gray", "tinted"]
-        if #available(iOS 26.0, *), LinkedDesign.liquidGlass { styles += ["glass", "prominentGlass"] }
+        if #available(iOS 26.0, *), LinkedDesign.liquidGlass { styles += ["glass", "prominentGlass", "clearGlass", "prominentClearGlass"] }
+        let green = BatchValue.array([.number(52), .number(199), .number(89), .number(255)])
+        let states: [(name: String, enabled: Bool, dimmed: Bool, titleColor: BatchValue?)] = [
+            ("enabled", true, false, nil), ("disabled", false, false, nil), ("behind a modal", true, true, nil),
+            ("a green title", true, false, green),
+        ]
+        let titled = try XCTUnwrap(states.firstIndex { $0.titleColor != nil })
         for style in styles {
             for dark in [false, true] {
-                for enabled in [true, false] {
-                    let w = sceneWindow(scene, dark: dark)
-                    let host = try XCTUnwrap(w.rootViewController?.view)
-                    let traits = UITraitCollection(userInterfaceStyle: dark ? .dark : .light)
-                    var made: [UIButton] = []
-                    for (i, symbol) in [token, "square.fill"].enumerated() {
+                // One window holds every state, the path and the symbol side by side, and is captured once.
+                let w = sceneWindow(scene, dark: dark)
+                let host = try XCTUnwrap(w.rootViewController?.view)
+                let traits = UITraitCollection(userInterfaceStyle: dark ? .dark : .light)
+                var made: [UIButton] = [], inkedBy: String?
+                for (row, state) in states.enumerated() {
+                    // A modal dims the views behind it: each state's buttons are in a view of their own.
+                    let behind = UIView(frame: CGRect(x: 0, y: 20 + CGFloat(row) * 80, width: w.bounds.width, height: 60))
+                    host.addSubview(behind)
+                    for (column, symbol) in [token, "square.fill"].enumerated() {
                         var f = face(symbol, title: "Go"); f.ios = style; f.iosBefore26 = style
+                        f.rows.title["text_color"] = state.titleColor
                         let b = NativeButtonIOS(configuration: ControlHost.configuration(f).0)
-                        b.isEnabled = enabled
-                        b.frame = CGRect(x: 20, y: 20 + CGFloat(i) * 80, width: 160, height: 60)
-                        host.addSubview(b)
+                        b.isEnabled = state.enabled
+                        b.frame = CGRect(x: 20 + CGFloat(column) * 180, y: 0, width: 160, height: 60)
+                        behind.addSubview(b)
                         ButtonConfigurationIOS.apply(f, to: b, traits: traits, accent: nil)
                         made.append(b)
+                        guard row == titled, column == 0 else { continue }
+                        let report = ButtonConfigurationIOS.observation(f, button: b)["symbol.-exact-tint-color"] as? [String: Any]
+                        inkedBy = report?["drawn"] as? String
                     }
-                    let path = try ink(made[0], in: w), symbol = try ink(made[1], in: w)
-                    let label = "\(style) \(dark ? "dark" : "light") \(enabled ? "enabled" : "disabled"): \(path) vs \(symbol)"
-                    for (a, b) in zip(path, symbol) { XCTAssertEqual(a, b, accuracy: 0.08, label) }
-                    w.isHidden = true
+                    if state.dimmed { behind.tintAdjustmentMode = .dimmed }
                 }
+                let colours = try inks(made, in: w)
+                w.isHidden = true
+                let scheme = "\(style) \(dark ? "dark" : "light")"
+                let symbols = states.indices.map { colours[$0 * 2 + 1] }
+                for (row, state) in states.enumerated() {
+                    let path = colours[row * 2]
+                    for (a, b) in zip(path, symbols[row]) { XCTAssertEqual(a, b, accuracy: 0.02, "\(scheme) \(state.name): \(path) vs \(symbols[row])") }
+                    if style == "plain", row > 0 { XCTAssertNotEqual(symbols[row], symbols[0], "\(scheme): \(state.name) is drawn") }
+                }
+                let reached = zip(symbols[titled], symbols[0]).contains { abs($0 - $1) > 0.02 }
+                XCTAssertEqual(inkedBy, reached ? "title" : "glass", "\(scheme): the green title's symbol \(symbols[titled]), unsaid \(symbols[0])")
             }
         }
     }
@@ -454,5 +728,20 @@ final class FaceSymbolGroupedTests: GroupedListFixture {
         XCTAssertGreaterThan(after, before + 10, "grown with the text")
         XCTAssertEqual(after, GroupedCell.pathPoints(reply.traitCollection).rounded(.up))
     }
+}
+
+/// The changes to `view`'s layer bounds and position while `change` runs. UIKit sets a symbol's image view's contents
+/// again for each change to its geometry, so a layout that leaves a symbol's box as it was must leave these alone.
+func symbolGeometryChanges(of view: UIView, during change: () -> Void) -> [String] {
+    let changes = NSMutableArray()
+    let watches = [view.layer.observe(\.bounds, options: [.old, .new]) { _, seen in
+                       if seen.oldValue != seen.newValue { changes.add("bounds \(String(describing: seen.newValue))") }
+                   },
+                   view.layer.observe(\.position, options: [.old, .new]) { _, seen in
+                       if seen.oldValue != seen.newValue { changes.add("position \(String(describing: seen.newValue))") }
+                   }]
+    change()
+    watches.forEach { $0.invalidate() }
+    return changes.compactMap { $0 as? String }
 }
 #endif

@@ -50,11 +50,14 @@
 //!   a declared limit.
 //! - **Clock in** (D9): `clock=` follows an input's MIDI clock instead
 //!   ([`clock`]): the sequence is `waiting` until Start, its segments come
-//!   from the ticks, and it fills only as deliveries arrive.
+//!   from the ticks, and it fills only as deliveries arrive. Before a fill,
+//!   tracks over [`LOOPS_PER_SECOND`] at its segment's tempo are dropped
+//!   and journaled, including after an edit.
 //!
 //! @ref LLP 1125 D2–D5, D7, D9
 
-use crate::agent::num;
+use crate::compare;
+use crate::json::num;
 use crate::midi::{Midi, Queued, HOLD, TICKS_PER_SECOND};
 use crate::sound::{Added, By, Cut, Sounds};
 use exact_plan::{ActionsId, Plan, Value, HAPTIC_KINDS};
@@ -157,6 +160,8 @@ struct Step {
 
 #[derive(Clone, Debug)]
 struct Track {
+    /// Its position in the authored list, kept when another track drops.
+    id: usize,
     length: f64,
     loops: f64,
     offset: f64,
@@ -183,6 +188,17 @@ struct Hit {
     beat: f64,
     track: usize,
     step: usize,
+}
+
+impl Hit {
+    /// A window's order: by time, then track, then step.
+    fn order(a: &Hit, b: &Hit) -> std::cmp::Ordering {
+        // As transport.js compares them: `-0` is `0`.
+        a.at.partial_cmp(&b.at)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.track.cmp(&b.track))
+            .then(a.step.cmp(&b.step))
+    }
 }
 
 /// How a fill treats an output before the time it runs at (the module's
@@ -226,24 +242,6 @@ fn items(v: Option<&Value>) -> &[Value] {
     match v {
         Some(Value::List(i) | Value::Record(i)) => i,
         _ => &[],
-    }
-}
-
-/// Two values the same: numbers bit for bit (so `NaN` is itself), a shared
-/// list at once.
-pub(crate) fn same(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Number(x), Value::Number(y)) => x.to_bits() == y.to_bits(),
-        (Value::List(x), Value::List(y)) | (Value::Record(x), Value::Record(y)) => {
-            exact_plan::Items::ptr_eq(x, y)
-                || (x.len() == y.len() && x.iter().zip(y.iter()).all(|(a, b)| same(a, b)))
-        }
-        (Value::Option(x), Value::Option(y)) => match (x, y) {
-            (Some(x), Some(y)) => same(x, y),
-            (None, None) => true,
-            _ => false,
-        },
-        _ => a == b,
     }
 }
 
@@ -309,6 +307,7 @@ impl Play {
                 })
                 .collect();
             tracks.push(Track {
+                id: i + 1,
                 length,
                 loops,
                 offset,
@@ -388,6 +387,7 @@ impl Play {
             && self.tracks.len() == other.tracks.len()
             && self.tracks.iter().zip(&other.tracks).all(|(a, b)| {
                 n(a.length, b.length)
+                    && a.id == b.id
                     && n(a.loops, b.loops)
                     && n(a.offset, b.offset)
                     && a.output == b.output
@@ -447,13 +447,7 @@ impl Play {
                 k += 1.0;
             }
         }
-        out.sort_by(|a, b| {
-            // As transport.js compares them: `-0` is `0`.
-            a.at.partial_cmp(&b.at)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.track.cmp(&b.track))
-                .then(a.step.cmp(&b.step))
-        });
+        out.sort_by(Hit::order);
         out
     }
 
@@ -602,6 +596,9 @@ pub struct Transport {
     owner: Option<usize>,
     /// The last sequence that played, for the agent.
     last: Option<usize>,
+    /// How many times a sequence has started or restarted: the runner reads
+    /// the cause of the commit that moved it (LLP 1133.023 D7a).
+    pub(crate) starts: u64,
     raw: Vec<Value>,
     play: Option<Play>,
     segments: VecDeque<Segment>,
@@ -614,6 +611,9 @@ pub struct Transport {
     /// Where the last fill stopped, by beat (a tempo edit moves its time):
     /// the hits before this beat, and the first `.1` at it, were issued.
     issued: (f64, usize),
+    /// A tempo edit's time and the segment before it, for the fill that
+    /// follows (`fill`).
+    cut: Option<(f64, Segment)>,
     /// Notes the value read could not send were journaled.
     unsent_told: bool,
     refill_due: f64,
@@ -653,6 +653,7 @@ impl Transport {
             gates: vec![(false, None); plan.sequences.len()],
             owner: None,
             last: None,
+            starts: 0,
             raw: Vec::new(),
             play: None,
             segments: VecDeque::new(),
@@ -662,6 +663,7 @@ impl Transport {
             issued_to: 0.0,
             skip: 0,
             issued: (f64::NEG_INFINITY, 0),
+            cut: None,
             unsent_told: false,
             refill_due: f64::INFINITY,
             phase_due: f64::INFINITY,
@@ -771,7 +773,8 @@ impl Transport {
     }
 
     /// Apply a gate step's reading at `t`, the commit that read it having
-    /// stood: arm, restart, edit or stop, in plan order.
+    /// stood: stop an owner whose gate is false, then arm, restart or edit
+    /// in plan order.
     pub(crate) fn stood(
         &mut self,
         plan: &Plan,
@@ -781,6 +784,9 @@ impl Transport {
         seen: Vec<Seen>,
         log: &mut Vec<String>,
     ) {
+        if self.owner.is_some_and(|i| !seen[i].on) {
+            self.stop(plan, out, t, "gate", log);
+        }
         for (i, s) in seen.into_iter().enumerate() {
             let (was_on, was_key) = std::mem::replace(&mut self.gates[i], (s.on, s.key.clone()));
             let rising = s.on && (!was_on || s.key != was_key);
@@ -792,18 +798,14 @@ impl Transport {
                 .map_or("", |v| v.text());
             let refollow = self.play.as_ref().is_some_and(|p| p.clock != clock);
             if self.owner == Some(i) {
-                if !s.on {
-                    self.stop(plan, out, t, "gate", log);
-                } else if s.key != was_key || refollow {
+                if s.key != was_key || refollow {
                     // A restart: Stop, then Start at its new beat 0 (rulings #9).
                     out.sounds
                         .batch(|so| so.retract_seq(t, Cut::At(t), By::Edit, log));
                     out.midi.retract_seq(t, Cut::At(t), "edit", log);
                     out.midi.end_seq(t, log);
                     self.arm(plan, out, i, t, live, s.args, log);
-                } else if self.raw.len() != s.args.len()
-                    || !self.raw.iter().zip(&s.args).all(|(a, b)| same(a, b))
-                {
+                } else if !compare::equivalent_all(&self.raw, &s.args) {
                     self.edit(plan, out, t, live, s.args, log);
                 }
             } else if rising {
@@ -844,6 +846,7 @@ impl Transport {
             }
         };
         self.owner = Some(i);
+        self.starts += 1;
         self.raw = args;
         (self.issued_to, self.skip, self.unsent_told) = (t, 0, false);
         if !play.clock.is_empty() {
@@ -939,6 +942,7 @@ impl Transport {
                 beat: seg.beat_at(t),
                 bpm: play.bpm,
             });
+            self.cut = Some((t, seg));
         } else {
             log.push(format!("sequence {name} edited"));
         }
@@ -1113,6 +1117,7 @@ impl Transport {
         how: Fill,
         log: &mut Vec<String>,
     ) {
+        let cut = self.cut.take();
         let (Some(seg), Some(i)) = (self.segments.back().copied(), self.owner) else {
             return;
         };
@@ -1121,6 +1126,15 @@ impl Transport {
         let mut dropped = false;
         if let Some(play) = self.play.as_mut() {
             play.tracks.retain(|t| {
+                if seg.bpm / 60.0 / t.length > LOOPS_PER_SECOND {
+                    log.push(format!(
+                        "sequence {name}: track {} dropped: it would loop more than {} times a second",
+                        t.id,
+                        num(LOOPS_PER_SECOND)
+                    ));
+                    dropped = true;
+                    return false;
+                }
                 let k = (end / t.length).abs();
                 let far = (t.loops == 0.0 || t.loops - 1.0 >= EXACT) && (k.is_nan() || k >= EXACT);
                 if far {
@@ -1136,6 +1150,11 @@ impl Transport {
         // What is left may now end: every track finite, or none.
         if dropped {
             self.timing(at);
+            if self.follow.is_some() {
+                // The retained hit identities, not a count including dropped
+                // tracks, decide what a followed refill has already issued.
+                self.skip = 0;
+            }
         }
         let Some(play) = self.play.take() else {
             return;
@@ -1158,6 +1177,22 @@ impl Transport {
         } else {
             self.hits(&play, from, to)
         };
+        // A tempo edit at `t` took back the steps whose time under the
+        // segment before it is at or after `t` (`Cut::At`). The new segment
+        // rounds differently: it can time one of those just before `t` (lost)
+        // or a step that stayed at `t` (played twice). So what is issued again
+        // is what was taken back, none before `t`; a millisecond is far wider
+        // than the rounding.
+        if let Some((t, old)) = cut {
+            hits.retain(|h| h.at < t || old.time(h.beat) >= t);
+            let taken = play.hits(&seg, t - 1.0, t).into_iter();
+            hits.extend(
+                taken
+                    .filter(|h| old.time(h.beat) >= t)
+                    .map(|h| Hit { at: t, ..h }),
+            );
+            hits.sort_by(Hit::order);
+        }
         // When beat `b` of a hit at `at` falls: in the hit's own segment, or a
         // later one the beat reaches (a note's end past a tempo edit), never
         // across a restart, whose beat goes back. Following a clock, in its
@@ -1196,7 +1231,12 @@ impl Transport {
         let mut fresh = Vec::new();
         let full = out.sounds.batch(|s| {
             for (k, hit) in hits.iter().enumerate() {
-                let id = (hit.beat, hit.track, hit.step);
+                let track = if hit.track == 0 {
+                    0
+                } else {
+                    play.tracks[hit.track - 1].id
+                };
+                let id = (hit.beat, track, hit.step);
                 if following && (hit.beat < floor || kept.iter().any(|e| (e.0, e.1, e.2) == id)) {
                     continue;
                 }

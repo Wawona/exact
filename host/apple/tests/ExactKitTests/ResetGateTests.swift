@@ -1,6 +1,8 @@
 #if os(iOS) || os(macOS)
 #if os(iOS)
 import UIKit
+import ExactCollections
+@testable import ExactGroupedLists
 #else
 import AppKit
 #endif
@@ -40,13 +42,14 @@ final class ResetGateTests: XCTestCase {
         XCTAssertTrue(done(), what)
     }
 
-    private func boot(_ fixture: String = "RESET_GATE") throws -> (ExactSession, Data) {
+    private func boot(_ fixture: String = "RESET_GATE", postsTimers: Bool = ExactEnv.postsLiveWork, editing: Bool = false) throws -> (ExactSession, Data) {
         let plan = try fixturePlan(fixture)
         let session = ExactApp.shared.makeSession(label: "reset-gate")
         self.session = session
-        let size = CGSize(width: 400, height: 600)
+        session.postsTimerAdvances = postsTimers
         #if os(iOS)
         let scene = hostedWindowScene()
+        let size = CGSize(width: 400, height: editing ? (scene?.coordinateSpace.bounds.height ?? 600) : 600)
         let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: CGRect(origin: .zero, size: size))
         window.frame = CGRect(origin: .zero, size: size)
         let host = UIViewController()
@@ -56,6 +59,7 @@ final class ResetGateTests: XCTestCase {
         view.frame = host.view.bounds
         host.view.addSubview(view)
         #else
+        let size = CGSize(width: 400, height: 600)
         _ = NSApplication.shared
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -120,11 +124,77 @@ final class ResetGateTests: XCTestCase {
         XCTAssertEqual(ResetGate.replays(["focus(_:now:)", "change(_:_:selection:now:)", "unlisted(_:)"]), [], "dropped, and an unlisted call with them")
     }
 
+    #if os(iOS)
+    func testAQueuedGroupedRowDropIsDiscardedAtRestart() throws {
+        guard hostedWindowScene() != nil else { throw missing("scene", "UIKit moves a row in a visible collection") }
+        ExactCollections.install()
+        ExactGroupedLists.install()
+        let (session, plan) = try boot("GROUPED_SETTINGS")
+        waitForActivation(session)
+        let host = try XCTUnwrap(session.presenter.groupedLists as? GroupedListHost)
+        let old = try XCTUnwrap(host.lists.values.first)
+        func order(_ list: GroupedListView) -> [String] {
+            list.source.snapshot().itemIdentifiers.compactMap { list.rows[$0]?.reorderKey }
+        }
+        func moveFirst(_ list: GroupedListView, to item: Int) throws {
+            let collection = list.collection
+            collection.layoutIfNeeded()
+            let target = try XCTUnwrap(collection.layoutAttributesForItem(at: IndexPath(item: item, section: 0)))
+            XCTAssertTrue(collection.beginInteractiveMovementForItem(at: IndexPath(item: 0, section: 0)))
+            collection.updateInteractiveMovementTargetPosition(target.center)
+            waitFor("UIKit proposes the move") { list.proposedMove }
+            collection.endInteractiveMovement()
+        }
+
+        let original = ["Account", "Privacy", "Notifications", "Display", "Sound", "Network", "Language", "Storage"]
+        let moved = ["Privacy", "Notifications", "Account"] + original.dropFirst(3)
+        XCTAssertEqual(order(old), original)
+        var seen: [ResetGate.Seen] = []
+        ResetGate.spy = { seen.append($0) }
+        let since = CACurrentMediaTime()
+        try moveFirst(old, to: 2)
+        XCTAssertEqual(order(old), moved, "UIKit finished its move")
+        let committed = "Account in settings to settings"
+        XCTAssertFalse(try words(session).contains(committed), "the drop reached the old runtime")
+        weak var movement = old.movement
+        XCTAssertNotNil(movement, "the drop is still queued")
+        XCTAssertNil(session.boot(plan: plan, size: session.presenter.viewport.bounds.size).error)
+        XCTAssertNil(movement, "the queued callback retained the retired drag")
+        waitForMainQueue()
+        let call = "drop(before:)"
+        guard case let .reset(entered, calls)? = seen.first else { return XCTFail("no reset: \(seen)") }
+        XCTAssertEqual(entered, 0)
+        XCTAssertEqual(calls.filter { $0 == call }, [call])
+        let replayed = seen.flatMap { entry -> [ResetGate.Replay] in
+            if case let .replayed(kinds, _) = entry { return kinds }
+            return []
+        }
+        XCTAssertEqual(replayed, ResetGate.replays(calls.filter { $0 != call }))
+        XCTAssertEqual(session.runtime.heldCalls, [])
+        XCTAssertNil(old.movement)
+        XCTAssertNil(old.movingRow)
+        XCTAssertFalse(session.presenter.reorders.groupActive)
+        let journal = ExactJournal.shared.events.filter { $0.at >= since && $0.kind == "reset.drop" && $0.fields["call"] as? String == call }
+        XCTAssertEqual(journal.compactMap { $0.fields["reason"] as? String }, [try XCTUnwrap(ResetGate.dropped[call])])
+
+        let replacement = try XCTUnwrap(host.lists.values.first)
+        XCTAssertFalse(replacement === old)
+        XCTAssertEqual(order(replacement), original)
+        try moveFirst(replacement, to: original.count - 1)
+        let atEnd = Array(original.dropFirst()) + ["Account"]
+        waitFor("the next drag commits") {
+            replacement.movement == nil && replacement.model.sections.first?.rows.compactMap(\.reorderKey) == atEnd
+        }
+        XCTAssertEqual(order(replacement), atEnd)
+        XCTAssertTrue(try words(session).contains(committed))
+    }
+    #endif
+
     /// The spy test: over a real restart nothing reaches the runtime, every held call is listed, and what is replayed
     /// is replayed once, in order, after the committed batch, reaching the new runtime; the timer due over the reset
     /// fires after it, and the edit the teardown ended never reaches the runtime.
     func testARestartReachesNoRuntimeAndReplaysWhatItHeldOnceInOrder() throws {
-        let (session, plan) = try boot()
+        let (session, plan) = try boot(editing: true)
         try edit(session, try id(session, "field"))
         until("the timer runs: \((try? words(session)) ?? [])") { (try? ticks(session)) ?? 0 > 2 }
         // A native switch, laid out at the size its control measures and reports (not the kernel's fallback).
@@ -144,7 +214,12 @@ final class ResetGateTests: XCTestCase {
         }
         var seen: [ResetGate.Seen] = []
         ResetGate.spy = { seen.append($0) }
+        #if os(macOS)
+        // A compatible live update keeps the Mac editor. Reload the plan to exercise a complete reset.
+        XCTAssertNil(session.boot(plan: plan, size: session.presenter.viewportSize).error)
+        #else
         XCTAssertTrue(session.apply(plan, label: "generation"))
+        #endif
         ResetGate.spy = nil
         guard case let .reset(entered, held)? = seen.first else { return XCTFail("no reset seen: \(seen)") }
         XCTAssertEqual(entered, 0, "a call reached the runtime inside the reset")
@@ -156,7 +231,7 @@ final class ResetGateTests: XCTestCase {
         if case let (r, entered)? = replayed.first {
             XCTAssertEqual(r, replays)
             XCTAssertEqual(r, Array(Set(r)).sorted { $0.rawValue < $1.rawValue }, "each once, in order")
-            XCTAssertGreaterThan(entered, 0, "the replay reached the new runtime")
+            XCTAssertGreaterThan(entered, 0, "the replay reached the new runtime: \(seen)")
         }
         XCTAssertEqual(session.runtime.heldCalls, [], "nothing left held")
         XCTAssertFalse(session.runtime.held)
@@ -251,7 +326,7 @@ final class ResetGateTests: XCTestCase {
     }
 
     /// A timer coming due while held, and the list's report and the covers: the report and the covers are the new
-    /// runtime's, replayed once, in order. The 50 ms `every` is a task's native timer (#1144): its firing held is kept
+    /// runtime's, replayed once, in order. The 50 ms `every` is a task's native timer: its firing held is kept
     /// by its own queue and fires after the hold, not in the replay.
     func testWorkTheNewRuntimeMustSeeIsReplayedOnce() throws {
         let (session, _) = try boot()
@@ -272,23 +347,55 @@ final class ResetGateTests: XCTestCase {
         if replays.contains(.activation) { XCTAssertNil(session.pendingActivation, "the held activation ran in the replay") }
     }
 
+    /// A task's native firing that waits for an advance in flight, whose answer lands held: it is asked for again as that
+    /// answer lands, and reaches the held runtime, which its queue keeps it for.
+    func testANativeFiringThatWaitsForAHeldAdvanceIsAskedAgainAsItLands() throws {
+        let (session, _) = try boot()
+        let index = try XCTUnwrap(session.taskTimers.rows.first, "the ticker's native timer").index
+        until("the timer runs, with nothing in flight, queued or pending") {
+            (try? ticks(session)) ?? 0 > 1 && !session.ownerInFlight && !session.applying && !session.taskTimers.hasReady
+                && !session.taskTimers.pendingForTests(index)
+        }
+        // The queue ignores a wake before its row is due: sleep to it without turning the run loop, so the timer cannot fire first.
+        let row = try XCTUnwrap(session.taskTimers.rows.first { $0.index == index }, "the ticker's next beat")
+        let timer = try XCTUnwrap(session.taskTimers.timerForTests(index))
+        while session.now() < row.due + 1 { Thread.sleep(forTimeInterval: 0.002) }
+        func fired() -> Bool { session.runtime.heldCalls.contains { $0.hasPrefix("fireNativeTimer") } }
+        _ = held(session) {
+            // Marked in flight by hand, and the advance sent in the turn after the ask's, so a drain already queued on main
+            // cannot land its held answer ahead of the ask.
+            session.advanceInFlight = true
+            timer.fire()
+            XCTAssertTrue(session.taskTimers.hasReady, "the firing is queued")
+            var afterAsk: (queued: Bool, fired: Bool)?
+            DispatchQueue.main.async {
+                afterAsk = (session.taskTimers.hasReady, fired())
+                session.sendAdvance(now: session.now())
+            }
+            waitFor("the ask's turn") { afterAsk != nil }
+            XCTAssertEqual(afterAsk?.queued, true, "the ask found the advance in flight and left the firing queued")
+            XCTAssertEqual(afterAsk?.fired, false, "the ask found the advance in flight and left the firing queued")
+            waitFor("the firing reaches the held runtime", cap: 5) { fired() }
+        }
+    }
+
     /// A frame's tick sent to the owner while held: answered there, so the tick in flight ends; the advance replayed.
     func testATickSentWhileHeldEndsAndIsReplayed() throws {
         let (session, _) = try boot()
         until("no tick in flight") { !session.tickInFlight }
         let (held, replays, _) = held(session) { session.sendTick(now: session.now()) }
-        XCTAssertEqual(held, ["tickAsync(now:frame:capture:measureFrame:done:)"])
+        XCTAssertEqual(held, ["tickAsync(now:frame:capture:measureFrame:presentOnly:done:)"])
         XCTAssertEqual(replays, [.advance])
         until("the held tick's answer lands, ending the tick in flight") { !session.tickInFlight }
     }
 
     /// The clock's other two calls, a timer's advance sent to the owner and a display frame, held: replayed as the
-    /// tick is. (#1141 and #1144 renamed all three; each fell out of `replayed`, and was dropped.)
+    /// tick is. (A call renamed without `replayed` following it is dropped.)
     func testAnAdvanceAndAFrameSentWhileHeldAreReplayed() throws {
         let (session, _) = try boot()
         let landed = expectation(description: "the held advance is answered on the owner")
         let (held, replays, entered) = held(session) {
-            session.runtime.advanceAsync(now: session.now()) { batch in XCTAssertTrue(batch.held); landed.fulfill() }
+            session.runtime.advanceAsync(now: session.now()) { completion in XCTAssertTrue(completion.batch.held); landed.fulfill() }
             _ = session.runtime.frame(now: session.now())
         }
         XCTAssertEqual(held, ["advanceAsync(now:frame:admitted:capture:measureFrame:done:)", "frame(now:wall:admitted:)"])
@@ -298,15 +405,16 @@ final class ResetGateTests: XCTestCase {
     }
 
     /// A task's native firing held is kept by its own queue, which delivers it after (no replay), on the synchronous
-    /// path (the Mac's) and the one posted to the owner; a firing queued when a real restart commits is dropped with
-    /// its generation, whose rows re-arm the task's timer (#1144; ResetGate.dropped). Each delivery is the queue's own.
+    /// path and the one posted to the owner; a firing queued when a real restart commits is dropped with
+    /// its generation, whose rows re-arm the task's timer (ResetGate.dropped). Each delivery is the queue's own.
     func testANativeFiringHeldIsDeliveredAfterAndARestartReArmsIt() throws {
-        let wasAsync = ExactSession.asyncFills
-        defer { ExactSession.asyncFills = wasAsync }
         for asynchronous in [false, true] {
-            ExactSession.asyncFills = asynchronous
-            let (session, plan) = try boot()
+            let (session, plan) = try boot(postsTimers: asynchronous)
             until("the timer runs") { (try? ticks(session)) ?? 0 > 1 }
+            // The ticker's layouts wake a reply pump for the route-overflow check (7995abac3), at most once every
+            // 100 ms: the held window starts as one lands, so the next cannot be held in the firing's place.
+            let pumps = session.replyPumpsForTests
+            until("a route-overflow pump lands") { session.replyPumpsForTests > pumps && session.repliesInFlight == 0 }
             let row = try XCTUnwrap(session.taskTimers.rows.first, "the ticker's native timer")
             let timer = try XCTUnwrap(session.taskTimers.timerForTests(row.index))
             while session.now() < row.due + 1 { Thread.sleep(forTimeInterval: 0.002) } // its beat is due
@@ -343,17 +451,19 @@ final class ResetGateTests: XCTestCase {
         }
     }
 
-    /// A timer admission check held (#1144's `wait=update`), on both paths, leaves nothing pending; after a real
+    /// A timer admission check held (`wait=update`), on both paths, leaves nothing pending; after a real
     /// restart the new generation's next update check admits the firing (ResetGate.dropped). (An update-wait is
     /// admitted on an update by design: the check this test makes is the one the next update callback makes.)
     func testAnAdmissionCheckHeldLeavesNothingPendingAndARestartAdmits() throws {
-        let wasAsync = ExactSession.asyncFills
-        defer { ExactSession.asyncFills = wasAsync }
         for asynchronous in [false, true] {
-            ExactSession.asyncFills = asynchronous
-            let (session, plan) = try boot("RESET_GATE_ADMISSION")
+            let (session, plan) = try boot("RESET_GATE_ADMISSION", postsTimers: asynchronous)
             func count() -> Int? { (try? words(session))?.compactMap { Int($0) }.max() }
-            until("booted, and nothing in flight") { count() == 0 && !session.ownerInFlight && !session.applying && !session.advanceInFlight }
+            // Wait for the display link to stop as well. A still page's link runs until a tick hears its first present
+            // (LLP 1069.000 D2 r7); while it runs, `check` waits for its answer instead of posting it, and a tick that
+            // comes due in the hold is replayed as an advance.
+            until("booted and presented, with nothing in flight") {
+                count() == 0 && !session.ownerInFlight && !session.applying && !session.advanceInFlight && session.frames.link == nil
+            }
             // Past the minute timers' first due: only these checks admit them, not a real update callback, so a slow
             // boot (a loaded full suite's) has a minute's margin before the hold, where 100 ms timers had none.
             let cutoff = session.now() + 60_100
@@ -381,6 +491,25 @@ final class ResetGateTests: XCTestCase {
         }
     }
 
+    /// A timer admission check made while the display link runs, as it does for a still page's first present (LLP
+    /// 1069.000 D2 r7), with posted timers: the check waits for its answer instead of posting it, and a tick held beside
+    /// it, as the link's would be, is replayed as an advance; nothing is left pending.
+    func testAnAdmissionCheckWhileTheLinkRunsWaitsForItsAnswer() throws {
+        let (session, _) = try boot("RESET_GATE_ADMISSION", postsTimers: true)
+        until("booted and presented, with nothing in flight") {
+            !session.ownerInFlight && !session.applying && !session.advanceInFlight && session.frames.link == nil
+        }
+        session.frames.run(true)
+        XCTAssertNotNil(session.frames.link, "the link runs")
+        let (held, replays, _) = held(session) {
+            session.timerAdmissions.check(update: true, at: session.now() + 60_100)
+            session.sendTick(now: session.now())
+        }
+        XCTAssertEqual(held, ["timerWaits(kinds:cutoff:mode:)", "tickAsync(now:frame:capture:measureFrame:presentOnly:done:)"])
+        XCTAssertEqual(replays, [.advance])
+        XCTAssertFalse(session.timerAdmissions.hasPendingForTests, "the held check left nothing pending")
+    }
+
     /// A resize while a restart holds the runtime (another session's reset, a keyboard it ends): the view's fit is owed,
     /// its last-told size untouched, and replayed after, so the runtime lays out at the new size.
     func testAResizeWhileHeldReachesTheRuntimeAfter() throws {
@@ -402,5 +531,18 @@ final class ResetGateTests: XCTestCase {
         XCTAssertEqual(replays.first, .fit)
         until("the runtime lays out at the new size after the replay") { width() == 320 }
     }
+
+    #if os(iOS)
+    /// A registration the teardown disposes of, its report held: dropped, as a restart's new kernel holds no
+    /// registration and is told every live one when the new tree is in (LLP 1123 D9).
+    func testARegistrationTheResetDisposesOfIsDropped() throws {
+        let (session, _) = try boot()
+        var target: ExactNativeTarget? = try ExactNativeTarget.register(name: "map", view: UIView(), in: session)
+        XCTAssertNotNil(target)
+        let (held, replays, _) = held(session) { target = nil }
+        XCTAssertEqual(held.filter { $0.hasPrefix("ownerReports") }, ["ownerReports(updates:registrations:session:)"], "\(held)")
+        XCTAssertEqual(replays, [])
+    }
+    #endif
 }
 #endif

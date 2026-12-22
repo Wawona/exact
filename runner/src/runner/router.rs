@@ -9,52 +9,26 @@
 //! The compiler checks the route table; its types are checked once at boot.
 //! No host interprets slots.
 
-use super::{Carried, CommitReceipt, DataSource, Runner, RunnerError};
-use exact_kernel::SortedSet;
-use exact_plan::{Plan, SlotsId, Stdlib, TypeKind, TypesId, Value};
-use exact_route::{Entry, Router, Tab, Table};
+use super::{Carried, CommitReceipt, DataSource, Event, Runner, RunnerError};
+use exact_kernel::{SortedSet, ViewId};
+use exact_plan::{EventKind, Plan, SlotsId, Stdlib, TypeKind, TypesId, Value};
+use exact_route::{Destination, Entry, Router, Tab, Table};
+use router_context::{element, integer, list, primitive, record, shape};
 use std::cell::RefCell;
 
-/// The selected visit and all visit ids removed from any retained tab.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RouterChange {
-    /// The selected top's visit id.
-    pub top: u64,
-    /// Its canonical location.
-    pub url: String,
-    /// Its fragment, `""` when it has none (LLP 1153 D5).
-    pub fragment: String,
-    /// Whether the host scrolls to that fragment once the route's content
-    /// has arrived: the top is a new visit with a fragment, its fragment
-    /// changed, or the router was assigned a navigation to it. A return to a
-    /// visit (Back, a tab switch) keeps its place.
-    pub scroll: bool,
-    /// That scroll's activation, counted from 1 for the router's life, `0`
-    /// with none: the third argument of the `scrollToFragment` that makes
-    /// it, so a host matches the two and takes each once.
-    pub activation: u64,
-    /// Removed ids, in the old value's tab/stack order.
-    pub removed: Vec<u64>,
-    /// Every retained visit's canonical location, in tab/stack order.
-    pub visits: Vec<(u64, String)>,
-    /// The top's route pattern (`/post/:id`), which navigation metrics group
-    /// by. Empty when the table has no such route.
-    pub pattern: String,
-    /// The top's bound parameters, in the table's order.
-    pub params: Vec<(String, String)>,
-}
+#[path = "router_back.rs"]
+mod back;
+pub use back::TabBackTarget;
+#[path = "router_change.rs"]
+mod change;
+pub use change::{InputCommit, RouterChange};
 
-impl RouterChange {
-    /// The top's location as a host writes it back: its url, then `#` and
-    /// its fragment when it has one.
-    pub fn location(&self) -> String {
-        if self.fragment.is_empty() {
-            self.url.clone()
-        } else {
-            format!("{}#{}", self.url, self.fragment)
-        }
-    }
-}
+/// Share bindings as `(token, visit_id)`, `(token, uuid)`, and `(uuid, file_tokens)` lists.
+pub type ShareIdState = (
+    Vec<(String, u64)>,
+    Vec<(String, String)>,
+    Vec<(String, Vec<String>)>,
+);
 
 /// The router seam (LLP 1047 D4): what the runner and its VM ask of a plan's
 /// router. [`RouterContext`] is the one implementation, built by
@@ -74,24 +48,91 @@ pub trait Routing {
     fn read(&self, value: &Value) -> Option<Router>;
     /// Return to an earlier visit in the selected stack, only from its current top.
     fn back_to(&self, value: &Value, source: u64, destination: u64) -> Option<Value>;
+    /// Android's cached start-destination Back target for the committed router revision.
+    fn tab_back_target(&self) -> Option<&TabBackTarget>;
+    /// Arm tab-Back commit resolution for one `navigate` action body.
+    fn begin_tab_back(&mut self, location: &str, selection: Value);
+    /// Drop any recorded `go` results from before the action body starts.
+    fn clear_tab_back_returns(&self);
+    /// Resolve an accepted tab-Back router assignment and clear pending tab-Back state.
+    fn take_tab_back(&mut self, written: Option<&Value>) -> Option<Value>;
+    /// `location`'s screen as the only visit ([`exact_route::root`]); `None`
+    /// when no route matches it.
+    fn root(&self, value: &Value, location: &str) -> Option<Value>;
+    /// What a launch at `location` makes, its visit ids continuing from
+    /// `value`'s; `None` when no route matches it.
+    fn relaunch(&self, value: &Value, location: &str) -> Option<Value>;
     /// What changed since the last commit, for the host (LLP 1038 D7).
     fn change(&self, value: &Value) -> Result<Option<RouterChange>, RunnerError>;
-    /// Remember `value` as committed, and keep `change` for the host.
-    fn commit(&mut self, value: Value, change: Option<RouterChange>);
+    /// Remember `value` as committed, and keep `change` for the host;
+    /// `due`: work that fell due made the commit.
+    fn commit(&mut self, value: Value, change: Option<RouterChange>, due: bool);
     /// Refusals journaled since the last take.
     fn take_refusals(&self) -> Vec<String>;
     /// The pending change, once.
     fn take_change(&mut self) -> Option<RouterChange>;
+    /// The number of committed router assignments that returned a new value, an equal one included: a handler that
+    /// leaves the router as it was counts none.
+    fn revision(&self) -> u64;
+    /// The visit opened as the top, or moved to another location, with that
+    /// location, once: the latest commit since the last take that changed the
+    /// router decides, read against the router committed before it in every
+    /// tab, retained visits included.
+    fn take_opened(&mut self) -> Option<(u64, String)>;
     /// The location a native host's Forward goes to, the nearest of the
     /// visits Back left (`history.rs`; LLP 1115.000 D5.5).
     fn ahead(&self) -> Option<&str>;
+    /// Mark the current delivery as native Forward, even if its `go` pops visits.
+    fn set_forward(&mut self, forward: bool);
     /// Whether `location` names a declared route pattern (LLP 1038 §7).
     fn matches_pattern(&self, location: &str) -> bool;
-    /// Set what `sharedFiles` answers for a share's token (LLP 1133.024 D3);
-    /// false when it already answers that.
-    fn share(&self, token: &str, files: Value) -> bool;
+    /// Resolve an external entry against the route table's `external=` policy
+    /// (LLP 1038 D8): `Ok(target)` to open (possibly redirected to a declared
+    /// fallback) or `Err(reason)` when refused without a fallback.
+    fn resolve_external(&self, location: &str) -> Result<String, String>;
+    /// Whether the table declares one location: a single route besides
+    /// `notfound`, which is then the root `/` (`Table::check`).
+    fn one_location(&self) -> bool;
+    /// Set or clear `sharedFiles` for `token` (LLP 1133.024 D3); `Some(prev)` if changed.
+    fn share(&self, token: &str, files: Option<Value>) -> Option<Option<Value>>;
+    /// Opens admission of one minted `_exact_share` launch token for the single
+    /// claim navigation about to run; non-claim navigations always strip it.
+    fn begin_share_claim(&self, token: &str);
+    /// Closes admission of `token`, binds it to the committed visit carrying it,
+    /// and returns whether the committed router retained such a visit.
+    fn finish_share_claim(&self, token: &str) -> bool;
+    /// Whether the committed router still retains the visit bound to `token`.
+    fn has_share_visit(&self, token: &str) -> bool;
+    /// Whether `uuid` is still bound to a launch token whose visit exists in the committed router.
+    fn has_live_share_uuid(&self, uuid: &str) -> bool;
+    /// Removes a staged `_exact_share` launch token and any binding (rollback on failed navigation).
+    fn unregister_share_id_token(&self, token: &str);
+    /// Binds `token -> uuid` once attachments have landed (`pending == 0`) and records
+    /// `file_tokens` belonging to `uuid` so acknowledgement revokes both together.
+    fn bind_share_id(&self, token: &str, uuid: &str, file_tokens: &[String]) -> bool;
+    /// Rolls back a `bind_share_id` on commit failure.
+    fn unbind_share_id(&self, token: &str, uuid: &str);
+    /// Revokes the launch token and associated file tokens for `uuid`; returns true if anything changed.
+    fn revoke_share_id(&self, uuid: &str) -> bool;
     /// This launch's claims (D3), drawn from `seed` the first time.
     fn claims(&self, seed: f64) -> std::cell::RefMut<'_, crate::share_in::Claims>;
+    /// Snapshot share tokens and claim counters across a carried reload.
+    fn share_state(&self) -> (Vec<(String, Value)>, Option<crate::share_in::Claims>);
+    /// Restore share tokens and claim counters from a carried reload.
+    fn restore_share_state(
+        &self,
+        shared: Vec<(String, Value)>,
+        claims: Option<crate::share_in::Claims>,
+    );
+    /// Snapshot bound `(token, visit_id)`, `(token, uuid)`, and `(uuid, file_tokens)` across a reload.
+    fn share_id_state(&self) -> ShareIdState;
+    /// Restore bound `(token, visit_id)`, `(token, uuid)`, and `(uuid, file_tokens)` from a reload.
+    fn restore_share_id_state(
+        &self,
+        visits: Vec<(String, u64)>,
+        ids: Vec<(String, String)>,
+        file_tokens: Vec<(String, Vec<String>)>,
+    );
     /// Whether a committed change asked for a scroll to its top's fragment
     /// that no host has been told to make yet (LLP 1153 D5).
     fn fragment_due(&self) -> bool;
@@ -110,6 +151,19 @@ pub fn routing(plan: &Plan) -> Result<Option<Box<dyn Routing>>, RunnerError> {
     Ok(RouterContext::from_plan(plan)?.map(|r| Box::new(r) as Box<dyn Routing>))
 }
 
+/// Whether a launch at `location` lands on a route, asked before boot so a
+/// command line refuses a location before anything starts (LLP 1101.003
+/// D3): a declared pattern matches it, or the table declares `notfound`.
+/// A plan with no router has one location, `/`, with any query.
+pub fn launch_matches(plan: &Plan, location: &str) -> Result<bool, RunnerError> {
+    match RouterContext::from_plan(plan)? {
+        Some(router) => {
+            Ok(router.matches_pattern(location) || router.table.routes.iter().any(|r| r.notfound))
+        }
+        None => Ok(exact_route::canonical(location).split(['?', '#']).next() == Some("/")),
+    }
+}
+
 /// The checked table and shape metadata shared by the runner's VM evaluations.
 /// Constructed by boot from the plan; no additional declaration authority.
 pub struct RouterContext {
@@ -117,9 +171,14 @@ pub struct RouterContext {
     router_ty: TypesId,
     entry_ty: TypesId,
     param_names: Vec<String>,
+    first_tab: Option<usize>,
     table: Table,
     committed: Option<Value>,
+    revision: u64,
+    tab_back_target: Option<TabBackTarget>,
     pending: Option<RouterChange>,
+    /// What [`Routing::take_opened`] gives
+    opened: Option<(u64, String)>,
     /// The visit, fragment and activation a host scrolls to once the
     /// content settles.
     fragment: Option<(u64, String, u64)>,
@@ -128,6 +187,8 @@ pub struct RouterContext {
     /// The locations of the visits Back left, the nearest last: where a
     /// native host's Forward goes (`history.rs`).
     ahead: Vec<String>,
+    forward: bool,
+    tab_back: Option<back::TabBack>,
     /// What each `open`, `push`, `replace` or `go` to a location with a
     /// fragment returned in the commit being made, with the visit and
     /// fragment it left on top: an explicit navigation, which scrolls even
@@ -143,8 +204,21 @@ pub struct RouterContext {
     reads: RefCell<Option<Reads>>,
     /// Each share token set this launch and its `SharedFiles` record.
     shared: RefCell<std::collections::BTreeMap<String, Value>>,
+    /// Single `_exact_share` token currently admitted during a cold launch or warm claim dispatch.
+    admitting_share_token: RefCell<Option<String>>,
+    /// Cold-boot `_exact_share` token waiting for `initial()` to admit and bind to the launch visit.
+    launch_share_id_token: RefCell<Option<String>>,
+    /// Visit identity bound to each minted `_exact_share` launch token (`token -> entry.id`).
+    share_visits: RefCell<std::collections::BTreeMap<String, u64>>,
+    /// Bound acknowledged inbox shares: `_exact_share` token -> canonical lowercase UUID.
+    share_ids: RefCell<std::collections::BTreeMap<String, String>>,
+    /// File member tokens associated with each acknowledged share UUID, for revocation on ack.
+    share_file_tokens: RefCell<std::collections::BTreeMap<String, Vec<String>>>,
     /// The counters this launch's shares draw tokens and names from.
     claims: RefCell<Option<crate::share_in::Claims>>,
+    /// The launch was rooted (LLP 1030.004 D2): a launch or relaunch opens
+    /// the location's screen alone, and only the tabs selected are retained.
+    rooted: bool,
 }
 
 /// One router value, validated, and what has been read of it.
@@ -155,14 +229,23 @@ struct Reads {
     top: Option<Value>,
 }
 
+/// Each tab's root visit, in tab order (`RouterChange::roots`).
+fn roots(r: &Router) -> Vec<u64> {
+    r.tabs
+        .iter()
+        .filter_map(|t| t.stack.first())
+        .map(|e| e.id)
+        .collect()
+}
+
 fn invalid(message: impl Into<String>) -> RunnerError {
     RunnerError::Router(message.into())
 }
 
 impl RouterContext {
-    /// The top's route pattern (`/post/:id`) and its bound parameters, in
-    /// the table's order: what navigation metrics group a change by.
-    fn route_facts(&self, top: &Entry) -> (String, Vec<(String, String)>) {
+    /// The top's route pattern (`/post/:id`), its bound parameters in table
+    /// order (navigation metrics group by both), and its chain's addresses.
+    fn route_facts(&self, top: &Entry) -> (String, Vec<(String, String)>, Vec<Destination>) {
         let pattern = self
             .table
             .routes
@@ -181,26 +264,14 @@ impl RouterContext {
                     .map(|v| (n.to_string(), v.clone()))
             })
             .collect();
-        (pattern, params)
+        (pattern, params, self.table.chain(&top.url))
     }
 
     pub(super) fn from_plan(plan: &Plan) -> Result<Option<Self>, RunnerError> {
         let Some(slot) = plan.router else {
             return Ok(None);
         };
-        let table = Table {
-            routes: plan
-                .routes
-                .iter()
-                .map(|r| exact_route::Route {
-                    name: plan.str(r.name).into(),
-                    pattern: plan.str(r.pattern).into(),
-                    parent: r.parent.map(|p| p.0 as usize),
-                    tab: r.tab,
-                    notfound: r.notfound,
-                })
-                .collect(),
-        };
+        let table = Self::table_from_plan(plan);
         // The compiler checked this table (`exact_route::Table::check`, in
         // `contract/types`) before it wrote the plan, as it checked the rest.
         let router_ty = plan.slot(slot).ty;
@@ -232,12 +303,18 @@ impl RouterContext {
             router_ty,
             entry_ty,
             param_names,
+            first_tab: table.routes.iter().position(|route| route.tab),
             table,
             committed: None,
+            revision: 0,
+            tab_back_target: None,
             pending: None,
+            opened: None,
             fragment: None,
             activations: 0,
             ahead: Vec::new(),
+            forward: false,
+            tab_back: None,
             navigations: RefCell::new(Vec::new()),
             refusals: RefCell::new(Vec::new()),
             reads: RefCell::new(None),
@@ -248,7 +325,15 @@ impl RouterContext {
                     .map(|(token, files)| (token, files.value()))
                     .collect(),
             ),
+            admitting_share_token: RefCell::new(None),
+            launch_share_id_token: RefCell::new(
+                crate::time::launch_share_id_tokens().into_iter().next(),
+            ),
+            share_visits: RefCell::new(std::collections::BTreeMap::new()),
+            share_ids: RefCell::new(crate::time::launch_share_ids().into_iter().collect()),
+            share_file_tokens: RefCell::new(std::collections::BTreeMap::new()),
             claims: RefCell::new(crate::time::launch_claims()),
+            rooted: crate::time::launch_rooted(),
         }))
     }
 
@@ -277,6 +362,8 @@ impl RouterContext {
     }
 
     fn router(&self, value: &Value) -> Option<Router> {
+        #[cfg(test)]
+        tests::DECODES.set(tests::DECODES.get() + 1);
         let v = record(value)?;
         if v.len() != 3 {
             return None;
@@ -309,7 +396,7 @@ impl RouterContext {
         if exact_route::top(&r).is_none()
             || r.tabs.iter().any(|t| {
                 !tabs.insert(&t.name)
-                    || t.stack.first().is_none_or(|e| e.name != t.name)
+                    || t.stack.is_empty()
                     || t.stack.iter().any(|e| {
                         e.tab != t.name
                             || e.id >= r.next
@@ -360,206 +447,6 @@ impl RouterContext {
             Value::Number(r.next as f64),
         ])
     }
-
-    fn refuse_once(&self, intent: &str, message: &str) {
-        // @ref LLP 1035.001 D6 / LLP 1038 D4 — settlement may retry a read;
-        // each distinct refused intent is journaled once in this commit.
-        let line = format!("router {intent} refused: {message}");
-        let mut lines = self.refusals.borrow_mut();
-        if !lines.contains(&line) {
-            lines.push(line);
-        }
-    }
-
-    fn launch(&self, location: &str) -> Result<Router, RunnerError> {
-        let (r, refusal) = Router::launch(&self.table, location);
-        match refusal {
-            None => Ok(r),
-            Some(reason) => {
-                self.refuse_once("launch", &reason.message);
-                let (r, refusal) = Router::launch(&self.table, "/");
-                if let Some(reason) = refusal {
-                    return Err(invalid(reason.message));
-                }
-                Ok(r)
-            }
-        }
-    }
-
-    fn call_verb(&self, plan: &Plan, f: Stdlib, args: &[Value]) -> Option<Value> {
-        let first = args.first()?;
-        if f == Stdlib::Fragment {
-            if !first.conforms(plan, self.entry_ty) {
-                return None;
-            }
-            return Some(Value::str(&self.entry(first)?.fragment));
-        }
-        if f == Stdlib::SearchParam {
-            if !first.conforms(plan, self.entry_ty) {
-                return None;
-            }
-            return Some(Value::str(&exact_route::search_param(
-                &self.entry(first)?,
-                args.get(1)?.as_str()?,
-            )));
-        }
-        if f == Stdlib::SharedFiles {
-            if !first.conforms(plan, self.entry_ty) {
-                return None;
-            }
-            let name = args.get(1)?.as_str()?;
-            let token = exact_route::search_param(&self.entry(first)?, name);
-            return Some(match self.shared.borrow().get(&token) {
-                Some(files) => files.clone(),
-                None => {
-                    if !token.is_empty() {
-                        self.refuse_once(
-                            "sharedFiles",
-                            &format!("no share under `{name}` this launch"),
-                        );
-                    }
-                    crate::share_in::SharedFiles::default().value()
-                }
-            });
-        }
-        let mut reads = self.reads.borrow_mut();
-        let reads = match &mut *reads {
-            Some(reads) if crate::compare::same(&reads.value, first) => reads,
-            slot => {
-                if !first.conforms(plan, self.router_ty) {
-                    return None;
-                }
-                slot.insert(Reads {
-                    value: first.clone(),
-                    router: self.router(first)?,
-                    stack: None,
-                    top: None,
-                })
-            }
-        };
-        let arg = || args.get(1)?.as_str();
-        match f {
-            Stdlib::Stack => {
-                return Some(
-                    reads
-                        .stack
-                        .get_or_insert_with(|| {
-                            Value::list(
-                                exact_route::stack(&reads.router)
-                                    .iter()
-                                    .map(|e| self.entry_value(e))
-                                    .collect(),
-                            )
-                        })
-                        .clone(),
-                )
-            }
-            Stdlib::Top => {
-                if reads.top.is_none() {
-                    reads.top = Some(self.entry_value(exact_route::top(&reads.router)?));
-                }
-                return reads.top.clone();
-            }
-            Stdlib::Depth => return Some(Value::Number(exact_route::depth(&reads.router) as f64)),
-            Stdlib::Params => {
-                return Some(Value::list(
-                    exact_route::params(&reads.router, arg()?)
-                        .into_iter()
-                        .map(Value::str)
-                        .collect(),
-                ))
-            }
-            _ => {}
-        }
-        let r = reads.router.clone();
-        let (after, refusal) = match f {
-            Stdlib::Open => exact_route::open(&self.table, r, arg()?),
-            Stdlib::Push => exact_route::push(&self.table, r, arg()?),
-            Stdlib::Replace => exact_route::replace(&self.table, r, arg()?),
-            Stdlib::Back => exact_route::back(&self.table, r),
-            Stdlib::Select => exact_route::select(&self.table, r, arg()?),
-            Stdlib::Go => exact_route::go(&self.table, r, arg()?),
-            _ => return None,
-        };
-        if let Some(reason) = refusal {
-            self.refuse_once(f.name(), &reason.message);
-            return Some(first.clone());
-        }
-        let value = self.value(&after);
-        if f != Stdlib::Back && f != Stdlib::Select && !exact_route::fragment_of(arg()?).is_empty()
-        {
-            if let Some(top) = exact_route::top(&after) {
-                let navigation = (value.clone(), top.id, top.fragment.clone());
-                self.navigations.borrow_mut().push(navigation);
-            }
-        }
-        Some(value)
-    }
-
-    /// Whether the router was assigned `value`, a navigation to `top` by a
-    /// location with its fragment, in the commit being made.
-    fn activates(&self, value: &Value, top: &Entry) -> bool {
-        (self.navigations.borrow().iter()).any(|(v, id, fragment)| {
-            crate::compare::same(v, value) && *id == top.id && *fragment == top.fragment
-        })
-    }
-}
-
-fn shape(
-    plan: &Plan,
-    ty: TypesId,
-    name: &str,
-    names: &[&str],
-) -> Result<Vec<TypesId>, RunnerError> {
-    let row = plan.type_(ty);
-    if row.kind != TypeKind::Record
-        || plan.str(row.name) != name
-        || row.fields.len as usize != names.len()
-    {
-        return Err(invalid(format!("expected {name} shape")));
-    }
-    row.fields
-        .iter()
-        .zip(names)
-        .map(|(f, name)| {
-            let field = plan.field(f);
-            if plan.str(field.name) != *name {
-                return Err(invalid(format!("expected {name} field in declared order")));
-            }
-            Ok(field.ty)
-        })
-        .collect()
-}
-fn primitive(plan: &Plan, ty: TypesId, kind: TypeKind) -> Result<(), RunnerError> {
-    if plan.type_(ty).kind == kind {
-        Ok(())
-    } else {
-        Err(invalid(format!("expected {} field", kind.name())))
-    }
-}
-fn element(plan: &Plan, ty: TypesId) -> Result<TypesId, RunnerError> {
-    primitive(plan, ty, TypeKind::List)?;
-    plan.type_(ty)
-        .elem
-        .ok_or_else(|| invalid("list needs an element type"))
-}
-fn record(v: &Value) -> Option<&[Value]> {
-    if let Value::Record(v) = v {
-        Some(v)
-    } else {
-        None
-    }
-}
-fn list(v: &Value) -> Option<&[Value]> {
-    if let Value::List(v) = v {
-        Some(v)
-    } else {
-        None
-    }
-}
-fn integer(v: &Value) -> Option<u64> {
-    let n = v.as_number()?;
-    (n.fract() == 0.0 && (0.0..=9_007_199_254_740_991.0).contains(&n)).then_some(n as u64)
 }
 
 impl Routing for RouterContext {
@@ -567,14 +454,199 @@ impl Routing for RouterContext {
         self.slot
     }
 
-    fn share(&self, token: &str, files: Value) -> bool {
-        self.shared.borrow_mut().insert(token.into(), files.clone()) != Some(files)
+    fn share(&self, token: &str, files: Option<Value>) -> Option<Option<Value>> {
+        let mut s = self.shared.borrow_mut();
+        if s.get(token) == files.as_ref() {
+            return None;
+        }
+        Some(match files {
+            Some(v) => s.insert(token.into(), v),
+            None => s.remove(token),
+        })
+    }
+
+    fn begin_share_claim(&self, token: &str) {
+        *self.admitting_share_token.borrow_mut() = Some(token.into());
+    }
+
+    fn finish_share_claim(&self, token: &str) -> bool {
+        if self.admitting_share_token.borrow().as_deref() == Some(token) {
+            *self.admitting_share_token.borrow_mut() = None;
+        }
+        let visit_id = self
+            .committed
+            .as_ref()
+            .and_then(|v| self.router(v))
+            .and_then(|r| Self::find_share_visit(&r, token));
+        match visit_id {
+            Some(id) => {
+                self.share_visits.borrow_mut().insert(token.into(), id);
+                true
+            }
+            None => {
+                self.share_visits.borrow_mut().remove(token);
+                if let Some(uuid) = self.share_ids.borrow_mut().remove(token) {
+                    self.share_file_tokens.borrow_mut().remove(&uuid);
+                }
+                false
+            }
+        }
+    }
+
+    fn has_share_visit(&self, token: &str) -> bool {
+        let Some(bound_id) = self.share_visits.borrow().get(token).copied() else {
+            return false;
+        };
+        let Some(r) = self.committed.as_ref().and_then(|v| self.router(v)) else {
+            return false;
+        };
+        r.tabs.iter().flat_map(|t| &t.stack).any(|e| {
+            e.id == bound_id
+                && exact_route::search_param(e, crate::share_in::SHARE_ID_PARAM) == token
+        })
+    }
+
+    fn has_live_share_uuid(&self, uuid: &str) -> bool {
+        self.has_live_share_uuid_ctx(uuid)
+    }
+
+    fn unregister_share_id_token(&self, token: &str) {
+        if self.admitting_share_token.borrow().as_deref() == Some(token) {
+            *self.admitting_share_token.borrow_mut() = None;
+        }
+        self.share_visits.borrow_mut().remove(token);
+        if let Some(uuid) = self.share_ids.borrow_mut().remove(token) {
+            self.share_file_tokens.borrow_mut().remove(&uuid);
+        }
+    }
+
+    fn bind_share_id(&self, token: &str, uuid: &str, file_tokens: &[String]) -> bool {
+        if !file_tokens.is_empty() {
+            let mut map = self.share_file_tokens.borrow_mut();
+            let entry = map.entry(uuid.into()).or_default();
+            for ft in file_tokens {
+                if !entry.contains(ft) {
+                    entry.push(ft.clone());
+                }
+            }
+        }
+        let mut ids = self.share_ids.borrow_mut();
+        if ids.get(token).map(String::as_str) == Some(uuid) {
+            return false;
+        }
+        ids.insert(token.into(), uuid.into());
+        true
+    }
+
+    fn unbind_share_id(&self, token: &str, uuid: &str) {
+        let mut ids = self.share_ids.borrow_mut();
+        if ids.get(token).map(String::as_str) == Some(uuid) {
+            ids.remove(token);
+        }
+    }
+
+    fn revoke_share_id(&self, uuid: &str) -> bool {
+        let mut changed = false;
+        let matching: Vec<String> = self
+            .share_ids
+            .borrow()
+            .iter()
+            .filter_map(|(k, v)| (v == uuid).then_some(k.clone()))
+            .collect();
+        if !matching.is_empty() {
+            let mut ids = self.share_ids.borrow_mut();
+            let mut visits = self.share_visits.borrow_mut();
+            for token in matching {
+                ids.remove(&token);
+                visits.remove(&token);
+                changed = true;
+            }
+        }
+        if let Some(file_tokens) = self.share_file_tokens.borrow_mut().remove(uuid) {
+            let mut shared = self.shared.borrow_mut();
+            for token in file_tokens {
+                if shared.remove(&token).is_some() {
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     fn claims(&self, seed: f64) -> std::cell::RefMut<'_, crate::share_in::Claims> {
         std::cell::RefMut::map(self.claims.borrow_mut(), |c| {
             c.get_or_insert_with(|| crate::share_in::Claims::new(seed))
         })
+    }
+
+    fn share_state(&self) -> (Vec<(String, Value)>, Option<crate::share_in::Claims>) {
+        (
+            self.shared
+                .borrow()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            self.claims.borrow().clone(),
+        )
+    }
+
+    fn restore_share_state(
+        &self,
+        shared: Vec<(String, Value)>,
+        claims: Option<crate::share_in::Claims>,
+    ) {
+        let mut s = self.shared.borrow_mut();
+        for (k, v) in shared {
+            s.insert(k, v);
+        }
+        if let Some(c) = claims {
+            *self.claims.borrow_mut() = Some(c);
+        }
+    }
+
+    fn share_id_state(&self) -> ShareIdState {
+        (
+            self.share_visits
+                .borrow()
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect(),
+            self.share_ids
+                .borrow()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            self.share_file_tokens
+                .borrow()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        )
+    }
+
+    fn restore_share_id_state(
+        &self,
+        visits: Vec<(String, u64)>,
+        ids: Vec<(String, String)>,
+        file_tokens: Vec<(String, Vec<String>)>,
+    ) {
+        let mut v = self.share_visits.borrow_mut();
+        for (token, visit_id) in visits {
+            v.insert(token, visit_id);
+        }
+        let mut m = self.share_ids.borrow_mut();
+        for (token, uuid) in ids {
+            m.insert(token, uuid);
+        }
+        let mut f = self.share_file_tokens.borrow_mut();
+        for (uuid, list) in file_tokens {
+            let entry = f.entry(uuid).or_default();
+            for ft in list {
+                if !entry.contains(&ft) {
+                    entry.push(ft);
+                }
+            }
+        }
     }
 
     fn call(&self, plan: &Plan, f: Stdlib, args: &[Value]) -> Option<Value> {
@@ -586,14 +658,24 @@ impl Routing for RouterContext {
     }
 
     fn initial(&self, carried: Option<&Router>, launch: &str) -> Result<Value, RunnerError> {
+        let cold_token = self.launch_share_id_token.borrow_mut().take();
+        let launch_with_cold = |loc: &str| -> Result<Router, RunnerError> {
+            if let Some(ref token) = cold_token {
+                *self.admitting_share_token.borrow_mut() = Some(token.clone());
+            }
+            let result = self.launch(loc);
+            *self.admitting_share_token.borrow_mut() = None;
+            if let (Ok(ref r), Some(ref token)) = (&result, &cold_token) {
+                if let Some(id) = Self::find_share_visit(r, token) {
+                    self.share_visits.borrow_mut().insert(token.clone(), id);
+                }
+            }
+            result
+        };
         let (r, was_carried) =
             match carried {
                 Some(old)
-                    if old
-                        .tabs
-                        .iter()
-                        .map(|t| t.name.as_str())
-                        .eq(self.table.tab_names())
+                    if self.carries_tabs(old)
                         && old.tabs.iter().flat_map(|t| &t.stack).all(|e| {
                             self.table.matches(&e.url).is_some_and(|m| m.name == e.name)
                         }) =>
@@ -601,15 +683,41 @@ impl Routing for RouterContext {
                     // Params may have been reordered/renamed by a table edit.
                     let mut kept = old.clone();
                     for e in kept.tabs.iter_mut().flat_map(|t| &mut t.stack) {
+                        let visits = self.share_visits.borrow();
+                        let sanitized = exact_route::canonical(
+                            &crate::share_in::sanitize_share_id_param(&e.url, |token| {
+                                visits.get(token).copied() == Some(e.id)
+                            }),
+                        );
+                        drop(visits);
+                        if sanitized != e.url {
+                            e.url = sanitized;
+                        }
                         e.params = self.table.matches(&e.url).expect("checked").params;
                     }
                     (kept, true)
                 }
-                Some(old) => (
-                    self.launch(exact_route::top(old).map_or(launch, |e| &e.url))?,
-                    false,
-                ),
-                None => (self.launch(launch)?, false),
+                Some(old) => {
+                    let top = exact_route::top(old);
+                    let carried_tok = top.and_then(|e| {
+                        let t = exact_route::search_param(e, crate::share_in::SHARE_ID_PARAM);
+                        (!t.is_empty() && self.share_visits.borrow().get(&t).copied() == Some(e.id))
+                            .then_some(t)
+                    });
+                    if let Some(ref t) = carried_tok {
+                        *self.admitting_share_token.borrow_mut() = Some(t.clone());
+                    }
+                    let res = launch_with_cold(top.map_or(launch, |e| &e.url));
+                    *self.admitting_share_token.borrow_mut() = None;
+                    let r = res?;
+                    if let Some(t) = carried_tok {
+                        if let Some(id) = Self::find_share_visit(&r, &t) {
+                            self.share_visits.borrow_mut().insert(t, id);
+                        }
+                    }
+                    (r, false)
+                }
+                None => (launch_with_cold(launch)?, false),
             };
         let value = self.value(&r);
         // Launched from the table, it is valid by construction; carried across
@@ -620,6 +728,9 @@ impl Routing for RouterContext {
         } else {
             r
         };
+        if carried.is_some() {
+            self.prune_unreachable_shares(&router);
+        }
         // The view reads it at once, and the first commit publishes it: both
         // are served from what was just built.
         *self.reads.borrow_mut() = Some(Reads {
@@ -632,7 +743,41 @@ impl Routing for RouterContext {
     }
 
     fn read(&self, value: &Value) -> Option<Router> {
+        if let Some(reads) = self.reads.borrow().as_ref() {
+            if crate::compare::same(&reads.value, value) {
+                return Some(reads.router.clone());
+            }
+        }
         self.router(value)
+    }
+
+    fn tab_back_target(&self) -> Option<&TabBackTarget> {
+        self.tab_back_target.as_ref()
+    }
+
+    fn begin_tab_back(&mut self, location: &str, selection: Value) {
+        debug_assert!(self.tab_back.is_none());
+        self.tab_back = Some(back::TabBack {
+            location: location.to_owned(),
+            selection,
+            returns: RefCell::new(Vec::new()),
+        });
+    }
+
+    fn clear_tab_back_returns(&self) {
+        if let Some(back) = &self.tab_back {
+            back.returns.borrow_mut().clear();
+        }
+    }
+
+    fn take_tab_back(&mut self, written: Option<&Value>) -> Option<Value> {
+        let back = self.tab_back.take()?;
+        let written = written?;
+        let returns = back.returns.borrow();
+        returns
+            .iter()
+            .any(|returned| crate::compare::same(returned, written))
+            .then_some(back.selection)
     }
 
     fn back_to(&self, value: &Value, source: u64, destination: u64) -> Option<Value> {
@@ -647,6 +792,25 @@ impl Routing for RouterContext {
         }
         tab.stack.truncate(at + 1);
         Some(self.value(&router))
+    }
+
+    fn root(&self, value: &Value, location: &str) -> Option<Value> {
+        let loc = self.sanitize_location(location);
+        match exact_route::root(&self.table, self.router(value)?, &loc) {
+            (r, None) => Some(self.value(&r)),
+            (_, Some(refusal)) => {
+                self.refuse_once("root", &refusal.message);
+                None
+            }
+        }
+    }
+
+    fn relaunch(&self, value: &Value, location: &str) -> Option<Value> {
+        self.relaunch_external(value, location)
+    }
+
+    fn resolve_external(&self, location: &str) -> Result<String, String> {
+        self.resolve_external_loc("external", location)
     }
 
     fn change(&self, value: &Value) -> Result<Option<RouterChange>, RunnerError> {
@@ -682,12 +846,16 @@ impl Routing for RouterContext {
             .flat_map(|r| r.tabs)
             .flat_map(|t| t.stack)
             .collect();
-        // @ref LLP 1153 D5 — a new visit with a fragment, a fragment that
-        // changed, or a navigation to the top's fragment scrolls; a visit
-        // returned to keeps its place.
+        // @ref LLP 1153 D5, D5.1 — a new visit with a fragment, a fragment
+        // that changed, a navigation to the top's fragment, or the top at
+        // another path (a new page in the same visit) scrolls; a visit
+        // returned to, or given only a new query, keeps its place.
         let scroll = self.activates(value, top)
             || match before.iter().find(|e| e.id == top.id) {
-                Some(old) => old.fragment != top.fragment,
+                Some(old) => {
+                    old.fragment != top.fragment
+                        || old.url.split('?').next() != top.url.split('?').next()
+                }
                 None => !top.fragment.is_empty(),
             };
         let removed = before
@@ -695,7 +863,7 @@ impl Routing for RouterContext {
             .filter(|e| !ids.contains(&e.id))
             .map(|e| e.id)
             .collect();
-        let (pattern, params) = self.route_facts(top);
+        let (pattern, params, chain) = self.route_facts(top);
         Ok(Some(RouterChange {
             top: top.id,
             url: top.url.clone(),
@@ -709,19 +877,35 @@ impl Routing for RouterContext {
                 .flat_map(|t| &t.stack)
                 .map(|e| (e.id, e.url.clone()))
                 .collect(),
+            roots: roots(&r),
+            tab: r.tab.clone(),
+            chain,
             pattern,
             params,
+            due: false,
         }))
     }
 
-    fn commit(&mut self, value: Value, change: Option<RouterChange>) {
+    fn commit(&mut self, value: Value, change: Option<RouterChange>, due: bool) {
+        // A fresh but equal value can still consume Forward or activate a
+        // fragment. Only the already committed object needs no work.
+        if change.is_none()
+            && self.navigations.borrow().is_empty()
+            && self
+                .committed
+                .as_ref()
+                .is_some_and(|old| crate::compare::same(old, &value))
+        {
+            self.forward = false;
+            return;
+        }
         // A navigation to the fragment the top already shows changes no
         // value, and scrolls again, as a browser's link to it does: it is
         // published as a change of its own, so a host arms it as any other.
         let change = change.or_else(|| {
             let r = self.router(&value)?;
             let top = exact_route::top(&r)?;
-            let (pattern, params) = self.route_facts(top);
+            let (pattern, params, chain) = self.route_facts(top);
             self.activates(&value, top).then(|| RouterChange {
                 top: top.id,
                 url: top.url.clone(),
@@ -732,17 +916,64 @@ impl Routing for RouterContext {
                 visits: (r.tabs.iter().flat_map(|t| &t.stack))
                     .map(|e| (e.id, e.url.clone()))
                     .collect(),
+                roots: roots(&r),
+                tab: r.tab.clone(),
+                chain,
                 pattern,
                 params,
+                due: false,
             })
         });
         self.navigations.borrow_mut().clear();
-        if let Some(after) = self.router(&value) {
-            let before = self.committed.as_ref().and_then(|v| self.router(v));
-            super::history::step(before.as_ref(), &after, &mut self.ahead);
+        let revised = self
+            .committed
+            .as_ref()
+            .is_none_or(|old| !crate::compare::same(old, &value));
+        let after = self.read(&value);
+        if revised {
+            self.revision += 1;
+            self.tab_back_target =
+                self.first_tab
+                    .zip(after.as_ref())
+                    .and_then(|(index, router)| {
+                        back::tab_back_target(&self.table.routes[index], router)
+                    });
+        }
+        if let Some(after) = after {
+            let before = self.committed.as_ref().and_then(|v| self.read(v));
+            // Record the top as opened, or moved, when the router committed
+            // before this held no visit of its id at its location in any tab
+            if let Some(change) = &change {
+                let mut held = before.iter().flat_map(|r| &r.tabs).flat_map(|t| &t.stack);
+                let opened = held
+                    .find(|e| e.id == change.top)
+                    .is_none_or(|old| old.url != change.url);
+                self.opened = opened.then(|| (change.top, change.url.clone()));
+            }
+            // A successful verb returns a fresh value, even `go` to the
+            // current location. An ignored handler leaves the same object.
+            let forward = std::mem::take(&mut self.forward)
+                && self
+                    .committed
+                    .as_ref()
+                    .is_some_and(|old| !crate::compare::same(old, &value));
+            super::history::step(before.as_ref(), &after, &mut self.ahead, forward);
+            let mut reads = self.reads.borrow_mut();
+            if !reads
+                .as_ref()
+                .is_some_and(|r| crate::compare::same(&r.value, &value))
+            {
+                *reads = Some(Reads {
+                    value: value.clone(),
+                    router: after,
+                    stack: None,
+                    top: None,
+                });
+            }
         }
         self.committed = Some(value);
         if let Some(mut change) = change {
+            change.due = due;
             if let Some(pending) = self.pending.take() {
                 // A clock seek may commit more than once before a host drains
                 // effects. Keep every removed id and the latest selected top,
@@ -780,6 +1011,10 @@ impl Routing for RouterContext {
         }
     }
 
+    fn revision(&self) -> u64 {
+        self.revision
+    }
+
     fn fragment_due(&self) -> bool {
         self.fragment.is_some()
     }
@@ -804,12 +1039,24 @@ impl Routing for RouterContext {
         self.ahead.last().map(String::as_str)
     }
 
+    fn set_forward(&mut self, forward: bool) {
+        self.forward = forward;
+    }
+
     fn take_change(&mut self) -> Option<RouterChange> {
         self.pending.take()
     }
 
+    fn take_opened(&mut self) -> Option<(u64, String)> {
+        self.opened.take()
+    }
+
     fn matches_pattern(&self, location: &str) -> bool {
         self.table.matches_pattern(location).is_some()
+    }
+
+    fn one_location(&self) -> bool {
+        self.table.routes.iter().filter(|r| !r.notfound).count() == 1
     }
 }
 
@@ -819,6 +1066,9 @@ impl<D: DataSource> Runner<D> {
         carried: Option<&Carried>,
         launch: &str,
     ) -> Result<(), RunnerError> {
+        // A launch fact the kernel keeps for every commit (LLP 1060.000 D3).
+        self.kernel
+            .set_natural_text(crate::time::launch_natural_text());
         self.slots = vec![Value::Unit; self.plan.slots.len()];
         // The router may be a later slot: fill it before *any* initializer.
         if let Some(context) = &self.router {
@@ -832,20 +1082,30 @@ impl<D: DataSource> Runner<D> {
         }
         // @ref LLP 1060 D4 — the locale slot is the last one lowered, and an
         // initializer may call `t`: it is filled first.
+        // The format slot reads it, and is filled next (LLP 1054.000.003 D6).
         let locale = self.plan.locale.map(|s| s.0 as usize);
-        let rest = (0..self.plan.slots.len()).filter(|i| Some(*i) != locale);
-        for i in locale.into_iter().chain(rest) {
+        let format = self.plan.format.map(|s| s.0 as usize);
+        let rest = (0..self.plan.slots.len()).filter(|i| Some(*i) != locale && Some(*i) != format);
+        for i in locale.into_iter().chain(format).chain(rest) {
             let row = &self.plan.slots[i];
             if row.owner.is_some() || row.late || self.plan.router == Some(SlotsId(i as u32)) {
                 continue;
             }
             self.init_slot(i, carried)?;
-            // Where the viewer is, known at launch (`launching_with`): the
-            // locale `set_place` writes, before any initializer calls `t`.
-            if Some(i) == locale && crate::time::launch_place().is_some() {
-                if let Some(resolved) = self.plan.resolve_locale(&self.place.locale) {
-                    self.slots[i] = Value::str(resolved);
+            // The language the app chose (`setLocale`), else where the
+            // viewer is, known at launch (`launching_with`): the locale
+            // `set_place` writes, before any initializer calls `t`.
+            if Some(i) == locale {
+                let chosen = self.chosen_locale();
+                if chosen.is_some() || crate::time::launch_place().is_some() {
+                    let requested = chosen.unwrap_or_else(|| self.place.locale.clone());
+                    if let Some(resolved) = self.plan.resolve_locale(&requested) {
+                        self.slots[i] = Value::str(resolved);
+                    }
                 }
+            }
+            if let (Some(i), Some(locale)) = (format.filter(|f| *f == i), locale) {
+                self.slots[i] = Value::str(&self.format_locale_of(locale));
             }
         }
         Ok(())
@@ -874,7 +1134,9 @@ impl<D: DataSource> Runner<D> {
         let carried = kept.is_some();
         let v = match kept {
             Some(v) => v,
-            None => self.eval(row.init, &[], &[])?,
+            None => self
+                .eval(row.init, &[], &[])
+                .map_err(|e| e.evaluated(|| crate::RunnerError::state_initializer(name)))?,
         };
         if !v.conforms(&self.plan, row.ty) {
             return Err(RunnerError::slot_type(&self.plan, &v, row.ty, name));
@@ -908,7 +1170,7 @@ impl<D: DataSource> Runner<D> {
     pub(super) fn commit_router(&mut self, change: Option<RouterChange>) {
         if let Some(context) = &mut self.router {
             let value = self.slots[context.slot().0 as usize].clone();
-            context.commit(value, change);
+            context.commit(value, change, self.clock.due);
         }
         self.log_router_refusals();
     }
@@ -925,7 +1187,7 @@ impl<D: DataSource> Runner<D> {
             return;
         }
         let authored = self.commands.iter().any(|c| c.name == "scrollIntoView");
-        if !authored && (!self.data.ready() || self.has_pending()) {
+        if !authored && (!self.data_source_ready() || self.has_pending()) {
             return;
         }
         let Some((visit, fragment, activation)) =
@@ -939,15 +1201,13 @@ impl<D: DataSource> Runner<D> {
             ));
             return;
         }
-        self.commands.push(super::Command {
-            name: "scrollToFragment".into(),
-            args: vec![
-                Value::Number(visit as f64),
-                Value::str(&fragment),
-                Value::Number(activation as f64),
-            ],
-            source: None,
-        });
+        let args = vec![
+            Value::Number(visit as f64),
+            Value::str(&fragment),
+            Value::Number(activation as f64),
+        ];
+        let lineage = self.issued_with_lineage();
+        (self.commands).push(super::Command::own("scrollToFragment", args, lineage));
     }
 
     /// A refused commit's navigation intent goes with it (LLP 1153 D5).
@@ -977,12 +1237,51 @@ impl<D: DataSource> Runner<D> {
         self.router.as_mut()?.take_change()
     }
 
+    /// The router's committed revision (`Routing::revision`).
+    pub fn router_revision(&self) -> u64 {
+        self.router.as_ref().map_or(0, |r| r.revision())
+    }
+
+    /// What [`Routing::take_opened`] gives, for an input's own commit (`run_held`)
+    pub(super) fn take_router_opened(&mut self) -> Option<(u64, String)> {
+        self.router.as_mut()?.take_opened()
+    }
+
     /// Whether `location` names a pattern the plan's route table declares —
     /// never only its notfound fallback (LLP 1038 §7). `false` without a router.
     pub fn route_matches(&self, location: &str) -> bool {
         self.router
             .as_ref()
             .is_some_and(|r| r.matches_pattern(location))
+    }
+
+    /// Whether the router takes `location`, including its `notfound` fallback.
+    /// `false` without a router.
+    pub fn route_accepts(&self, location: &str) -> bool {
+        self.router.is_some()
+            && (self.route_matches(location) || self.plan.routes.iter().any(|r| r.notfound))
+    }
+
+    /// Resolve an external entry (universal link, custom scheme, push tap,
+    /// shortcut, or agent URL open) against the route table's `external=`
+    /// policy (LLP 1038 D8). Journals any refusal or redirect.
+    pub fn resolve_external(&mut self, location: &str) -> Result<String, String> {
+        let Some(context) = self.router.as_deref() else {
+            return Ok(location.to_owned());
+        };
+        let result = context.resolve_external(location);
+        self.log_router_refusals();
+        result
+    }
+
+    /// Whether the route table declares one location besides `notfound`
+    /// (which the compiler writes for most apps, LLP 1116.009 D2). A push of
+    /// the location on top is no new visit (LLP 1038), so only a push of it
+    /// with another query, or of a location nothing matches, puts a route
+    /// above the root. `false` without a router. The Mac's toolbar shows no
+    /// Back for such an app until one does (LLP 1115.000 D5.1).
+    pub fn route_one_location(&self) -> bool {
+        self.router.as_ref().is_some_and(|r| r.one_location())
     }
 
     /// The canonical location of a retained visit, or `None` when it is
@@ -998,98 +1297,101 @@ impl<D: DataSource> Runner<D> {
             .map(|entry| entry.url.clone())
     }
 
-    /// The location of the visit beneath visit `id` on the stack that holds
-    /// it, or `None` (no router, no such visit, or a stack's root). A host's
-    /// own Back for a route with no authored Back control delivers it to the
-    /// navigation root's `navigate`, as the web's history Back does (LLP
-    /// 1115 D5; LLP 1038 D11 as amended 2026-10-03).
-    pub fn location_beneath(&self, id: u64) -> Option<String> {
+    /// The name of the tab whose stack holds visit `id`, or `None` (no router, or no such visit).
+    pub fn visit_tab(&self, id: u64) -> Option<String> {
         let (_, router) = self.carry_router()?;
-        router.tabs.iter().find_map(|tab| {
-            let at = tab.stack.iter().position(|e| e.id == id)?;
-            at.checked_sub(1).map(|below| tab.stack[below].url.clone())
-        })
+        let mut tabs = router.tabs.into_iter();
+        tabs.find(|tab| tab.stack.iter().any(|e| e.id == id))
+            .map(|tab| tab.name)
     }
 
-    /// Where the platform's own Back goes from the selected visit, or
-    /// `None` (no router, or the stack's root): the location of the visit
-    /// beneath the selected stack's top, without its fragment, as
-    /// [`Runner::location_beneath`] gives it. A host asks it for a
-    /// navigation root with no routes that hears `navigate`, whose Back
-    /// steps the router's visits as a browser steps session history (LLP
-    /// 1115.000 D5.5).
-    pub fn location_behind(&self) -> Option<String> {
-        let (_, router) = self.carry_router()?;
-        let stack = exact_route::stack(&router);
-        stack
-            .len()
-            .checked_sub(2)
-            .map(|below| stack[below].url.clone())
+    /// The selected tab's name, or `None` (no router).
+    pub fn selected_tab(&self) -> Option<String> {
+        self.carry_router().map(|(_, router)| router.tab)
     }
 
-    /// Where the platform's own Forward goes, or `None` (no router, or
+    /// The location ahead of the selected top on native hosts (`None` with
     /// nothing ahead): the nearest location Back left on the selected
     /// stack, as a browser's session history keeps it. A native host
-    /// delivers it as the web host delivers a Forward (LLP 1038 D7): to the
-    /// navigation root's `navigate`, else by [`Runner::host_go`] (LLP
-    /// 1115.000 D5.5).
+    /// delivers it with [`Runner::host_forward`] so the commit retains its
+    /// direction even when `go` shortens the stack (LLP 1115.000 D5.5).
     pub fn location_ahead(&self) -> Option<String> {
         self.router.as_deref()?.ahead().map(String::from)
     }
 
-    /// The platform's own Back from the selected visit `id`, for a route
-    /// with no authored Back control under a navigation root with no
-    /// `navigate` handler (LLP 1115 D5): the router's `back`, written by the
-    /// runner as one commit of its own, as the app's `nav = back(nav)`
-    /// would be — journaled as `host back`, refused like any commit. `None`
-    /// (nothing done) without a router, or when `id` is not the selected
-    /// top or is its stack's root: a Back the app already took, or one
-    /// with nowhere to go.
-    pub fn host_back(&mut self, id: u64) -> Result<Option<CommitReceipt>, RunnerError> {
-        let Some(context) = self.router.as_deref() else {
+    /// Deliver native Forward to the root's `navigate`, or the runner's
+    /// own `go` when it has no handler. The direction belongs to this
+    /// delivery alone, including when the handler refuses the commit.
+    pub fn host_forward(&mut self, root: ViewId) -> Result<Option<CommitReceipt>, RunnerError> {
+        let Some(location) = self.location_ahead() else {
             return Ok(None);
         };
-        let slot = context.slot().0 as usize;
-        let current = self.slots[slot].clone();
-        let Some(router) = context.read(&current) else {
-            return Ok(None);
+        self.find(root).ok_or(RunnerError::UnknownView(root))?;
+        self.router.as_mut().unwrap().set_forward(true);
+        let result = if self.handlers_of(root).contains(&EventKind::Navigate) {
+            self.dispatch(root, Event::Navigate(location)).map(Some)
+        } else {
+            self.host_navigate(&location, true)
         };
-        if exact_route::top(&router).map(|e| e.id) != Some(id) || exact_route::depth(&router) < 2 {
-            return Ok(None);
-        }
-        let Some(next) = context.call(&self.plan, Stdlib::Back, &[current]) else {
-            return Ok(None);
-        };
-        self.host_commit(slot, next, "host back")
+        self.router.as_mut().unwrap().set_forward(false);
+        result
     }
 
-    /// Complete a platform Back-history jump in one commit. Both endpoints are
-    /// visit identities: repeated URLs must retain the visit UIKit selected.
-    /// A stale source or a destination outside the selected stack does nothing.
-    pub fn host_back_to(
-        &mut self,
-        source: u64,
-        destination: u64,
-    ) -> Result<Option<CommitReceipt>, RunnerError> {
+    /// A link that targets this window from elsewhere at another location
+    /// (LLP 1030.004 D2): the location's screen becomes the window's only
+    /// visit, as a navigation of the whole document replaces it on the web,
+    /// in one commit journaled as `host root`. The host has asked the page's
+    /// `beforeunload` first. `None` (nothing done) without a router, or
+    /// when no route matches `location`.
+    pub fn host_root(&mut self, location: &str) -> Result<Option<CommitReceipt>, RunnerError> {
         let Some(context) = self.router.as_deref() else {
             return Ok(None);
         };
         let slot = context.slot().0 as usize;
-        let Some(next) = context.back_to(&self.slots[slot], source, destination) else {
+        let next = context.root(&self.slots[slot], location);
+        self.log_router_refusals();
+        match next {
+            Some(next) => self.host_commit(slot, next, "host root"),
+            None => Ok(None),
+        }
+    }
+
+    /// The launch location of an app that booted with nothing showing it
+    /// (LLP 1133.017 D7: Android's boot for a wake), given by the first
+    /// window to show it: the router becomes what a boot at `location`
+    /// makes, every tab at its root and the location's chain on its own,
+    /// with fresh visits, in one commit journaled as `host launch`. `None`
+    /// (nothing done) without a router, or when no route matches `location`.
+    pub fn host_launch(&mut self, location: &str) -> Result<Option<CommitReceipt>, RunnerError> {
+        let Some(context) = self.router.as_deref() else {
             return Ok(None);
         };
-        self.host_commit(slot, next, "host back to")
+        let slot = context.slot().0 as usize;
+        let next = context.relaunch(&self.slots[slot], location);
+        self.log_router_refusals();
+        match next {
+            Some(next) => self.host_commit(slot, next, "host launch"),
+            None => Ok(None),
+        }
     }
 
     /// The platform's own navigation to `location` under a navigation root
-    /// with no `navigate` handler: the browser's Forward, or a same-origin
-    /// link to a declared route (LLP 1115.000 D4.3). It is the router's
-    /// `go`, written by the runner as one commit of its own, as the app's
+    /// with no `navigate` handler, such as a same-origin link to a declared
+    /// route (LLP 1115.000 D4.3). Native Forward uses [`Runner::host_forward`].
+    /// It is the router's `go`, written as one commit, as the app's
     /// `nav = go(nav, location)` would be — journaled as `host go`, refused
     /// like any commit. `None` (nothing done) without a router, or when
     /// `go` leaves the router as it is: no route matches `location`, or it
     /// is already the selected top.
     pub fn host_go(&mut self, location: &str) -> Result<Option<CommitReceipt>, RunnerError> {
+        self.host_navigate(location, false)
+    }
+
+    fn host_navigate(
+        &mut self,
+        location: &str,
+        forward: bool,
+    ) -> Result<Option<CommitReceipt>, RunnerError> {
         let Some(context) = self.router.as_deref() else {
             return Ok(None);
         };
@@ -1099,8 +1401,17 @@ impl<D: DataSource> Runner<D> {
             return Ok(None);
         };
         let next = context
-            .call(&self.plan, Stdlib::Go, &[current, Value::str(location)])
-            .filter(|next| context.read(next).is_some_and(|r| r != router) || context.activated());
+            .call(
+                &self.plan,
+                Stdlib::Go,
+                &[current.clone(), Value::str(location)],
+            )
+            .filter(|next| {
+                context.read(next).is_some_and(|r| r != router)
+                    || context.activated()
+                    // Forward must commit even when only its history changes.
+                    || (forward && !crate::compare::same(&current, next))
+            });
         self.log_router_refusals();
         match next {
             Some(next) => self.host_commit(slot, next, "host go"),
@@ -1109,14 +1420,24 @@ impl<D: DataSource> Runner<D> {
     }
 
     /// One commit of the runner's own that writes the router `next`.
+    /// The platform's own navigation is the person's act (LLP 1133.023 D7a).
     fn host_commit(
         &mut self,
         slot: usize,
         next: Value,
         what: &str,
     ) -> Result<Option<CommitReceipt>, RunnerError> {
+        self.as_person(|r| r.host_commit_as(slot, next, what))
+    }
+
+    fn host_commit_as(
+        &mut self,
+        slot: usize,
+        next: Value,
+        what: &str,
+    ) -> Result<Option<CommitReceipt>, RunnerError> {
         let was_poisoned = self.poisoned;
-        let checkpoint = self.checkpoint(false);
+        let checkpoint = self.checkpoint();
         let result = if self.poisoned {
             Err(RunnerError::Poisoned)
         } else {
@@ -1137,21 +1458,28 @@ impl<D: DataSource> Runner<D> {
     /// @ref LLP 1038 D5 — written beside `resources.initial`.
     pub fn resource_args(&self, name: &str) -> Option<&[Value]> {
         let i = self
-            .plan
-            .resources
-            .iter()
+            .resource_rows()
             .position(|r| self.plan.str(r.name) == name)?;
-        self.resources[i].as_ref().map(|r| r.args.as_slice())
+        self.resources[i].state.as_ref().map(|r| r.args.as_slice())
     }
 
     /// Whether resource `name` shows a placeholder, not an answer (LLP
     /// 1054.000.002 D4): the bake compiles no value for it.
     pub fn resource_is_placeholder(&self, name: &str) -> bool {
-        self.plan
-            .resources
-            .iter()
+        self.resource_rows()
             .position(|r| self.plan.str(r.name) == name)
-            .and_then(|i| self.resources[i].as_ref())
+            .and_then(|i| self.resources[i].state.as_ref())
             .is_some_and(|r| r.placeholder)
     }
 }
+
+#[path = "router_context.rs"]
+mod router_context;
+
+#[cfg(test)]
+#[path = "../../tests/it/support/router.rs"]
+mod test_fixture;
+
+#[cfg(test)]
+#[path = "router_tests.rs"]
+mod tests;

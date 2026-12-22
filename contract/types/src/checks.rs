@@ -4,15 +4,22 @@ use super::{
     arms, disagree, err, infer, ComponentTypes, Ref, Scope, Shapes, Sink, Ty, TypeError, Types,
 };
 use contract_syntax::{
-    Attr, Component, Expr, File, Node, Owner, Span, TemplatePart, TypeExpr, UnOp, HOST_COMMANDS,
+    Attr, Component, Expr, File, Node, Owner, Span, TypeExpr, UnOp, HOST_COMMANDS,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+mod drag_html;
 mod midi;
 mod observe;
 mod open_url;
 mod permission;
+mod pickers;
 mod sounds;
+#[cfg(test)]
+mod string_commands;
+#[cfg(test)]
+mod tests;
+mod transfer;
 
 /// Whether a roster parameter admits `t`. The roster table spells three
 /// parameters `any`; each is held to the values its runner entry reads, so a
@@ -36,7 +43,9 @@ pub(super) fn roster_spelling(f: exact_plan::Stdlib, spec: &str) -> &str {
         (Stdlib::ToString, "any") => "number | string | bool",
         (Stdlib::First | Stdlib::At, "any") => "list",
         // The ISO 4217 codes `"currency"` takes (LLP 1116 D8), too many to spell here.
-        (Stdlib::FormatNumber, code) if code.starts_with("\"USD\"") => "\"USD\" | \"EUR\" | …",
+        (Stdlib::FormatNumber, code) if code.starts_with("\"USD\"") => {
+            "\"USD\" | \"EUR\" | … | 0..=100"
+        }
         _ => spec,
     }
 }
@@ -106,54 +115,10 @@ pub(super) fn check_function_cycles(file: &File) -> Result<(), TypeError> {
 
 /// Function calls in expression order, excluding calls outside the authored graph.
 fn calls_in(e: &Expr, indices: &BTreeMap<&str, usize>, out: &mut Vec<usize>) {
-    match e {
-        Expr::Call(n, args, _) => {
-            if let Some(&index) = indices.get(n.as_str()) {
-                out.push(index);
-            }
-            for a in args {
-                calls_in(a, indices, out);
-            }
-        }
-        Expr::Some(x, _)
-        | Expr::Unary(_, x, _)
-        | Expr::Member(x, _, _)
-        | Expr::NamedArg(_, x, _)
-        | Expr::Typed(x, _, _) => calls_in(x, indices, out),
-        Expr::Binary(_, a, b, _) => {
-            calls_in(a, indices, out);
-            calls_in(b, indices, out);
-        }
-        Expr::Ternary(a, b, c, _) => {
-            calls_in(a, indices, out);
-            calls_in(b, indices, out);
-            calls_in(c, indices, out);
-        }
-        Expr::Match {
-            subject,
-            some,
-            none,
-            ..
-        } => {
-            calls_in(subject, indices, out);
-            calls_in(some, indices, out);
-            calls_in(none, indices, out);
-        }
-        Expr::Let { value, body, .. } => {
-            calls_in(value, indices, out);
-            calls_in(body, indices, out);
-        }
-        Expr::Arrow { body, .. } => calls_in(body, indices, out),
-        Expr::Template(parts, _) => {
-            for p in parts {
-                if let TemplatePart::Expr(x) = p {
-                    calls_in(x, indices, out);
-                }
-            }
-        }
-        Expr::Number(..) | Expr::Str(..) | Expr::Bool(..) | Expr::None(_) | Expr::Ident(..) => {}
-        Expr::List(items, _) => items.iter().for_each(|x| calls_in(x, indices, out)),
-    }
+    out.extend(e.walk().filter_map(|e| match e {
+        Expr::Call(n, _, _) => indices.get(n.as_str()).copied(),
+        _ => None,
+    }));
 }
 
 pub(super) use super::enums::accepts_expr;
@@ -271,6 +236,7 @@ impl Shapes {
             .chain(
                 self.map
                     .keys()
+                    .chain(self.enums.keys())
                     .map(String::as_str)
                     .filter(|name| !primitives.contains(name)),
             )
@@ -308,6 +274,8 @@ impl Shapes {
 }
 
 /// Reject shape cycles before lowering recursively materializes plan types.
+/// The walk keeps its own stack, so a long acyclic chain of shapes reaches
+/// the depth refusal instead of exhausting the native one.
 pub(super) fn check_shape_cycles(file: &File, shapes: &Shapes) -> Result<(), TypeError> {
     let indices: BTreeMap<&str, usize> = file
         .shapes
@@ -315,59 +283,62 @@ pub(super) fn check_shape_cycles(file: &File, shapes: &Shapes) -> Result<(), Typ
         .enumerate()
         .map(|(i, shape)| (shape.name.as_str(), i))
         .collect();
+    // 0: unvisited, 1: on the path, 2: done.
     let mut states = vec![0u8; file.shapes.len()];
-    let mut path = Vec::new();
-    for i in 0..file.shapes.len() {
-        visit_shape(i, file, shapes, &indices, &mut states, &mut path)?;
-    }
-    Ok(())
-}
-
-fn visit_shape(
-    index: usize,
-    file: &File,
-    shapes: &Shapes,
-    indices: &BTreeMap<&str, usize>,
-    states: &mut [u8],
-    path: &mut Vec<String>,
-) -> Result<(), TypeError> {
-    if states[index] == 2 {
-        return Ok(());
-    }
-    states[index] = 1;
-    path.push(file.shapes[index].name.clone());
-    for field in &file.shapes[index].fields {
-        // Wrapper types still depend on their leaf shape. Ask the same
-        // resolver as field typing: primitive names take precedence even if
-        // an authored shape has that spelling.
-        let mut leaf = &field.ty;
-        while let TypeExpr::Option(inner, _) | TypeExpr::List(inner, _) = leaf {
-            leaf = inner;
-        }
-        let Ty::Record(name) = shapes.resolve(leaf)? else {
+    for root in 0..file.shapes.len() {
+        if states[root] != 0 {
             continue;
-        };
-        let Some(&next) = indices.get(name.as_str()) else {
-            continue;
-        };
-        if states[next] == 1 {
-            let start = path.iter().position(|part| part == &name).unwrap_or(0);
-            let mut cycle = path[start..].to_vec();
-            cycle.push(name);
-            return err(
-                "type-shape-recursive",
-                format!(
-                    "shape field `{}` makes a recursive type cycle ({}); plan values are finite trees",
-                    field.name,
-                    cycle.join(" -> ")
-                ),
-                field.span,
-            );
         }
-        visit_shape(next, file, shapes, indices, states, path)?;
+        // The path from `root`, each shape with the next field to follow.
+        let mut path: Vec<(usize, usize)> = vec![(root, 0)];
+        states[root] = 1;
+        while let Some(top) = path.last_mut() {
+            let (index, cursor) = *top;
+            top.1 += 1;
+            let Some(field) = file.shapes[index].fields.get(cursor) else {
+                states[index] = 2;
+                path.pop();
+                continue;
+            };
+            // Wrapper types still depend on their leaf shape. Ask the same
+            // resolver as field typing: primitive names take precedence even if
+            // an authored shape has that spelling.
+            let mut leaf = &field.ty;
+            while let TypeExpr::Option(inner, _) | TypeExpr::List(inner, _) = leaf {
+                leaf = inner;
+            }
+            let Ty::Record(name) = shapes.resolve(leaf)? else {
+                continue;
+            };
+            let Some(&next) = indices.get(name.as_str()) else {
+                continue;
+            };
+            match states[next] {
+                0 => {
+                    states[next] = 1;
+                    path.push((next, 0));
+                }
+                1 => {
+                    let start = path.iter().position(|&(i, _)| i == next).unwrap_or(0);
+                    let mut cycle: Vec<&str> = path[start..]
+                        .iter()
+                        .map(|&(i, _)| file.shapes[i].name.as_str())
+                        .collect();
+                    cycle.push(&name);
+                    return err(
+                        "type-shape-recursive",
+                        format!(
+                            "shape field `{}` makes a recursive type cycle ({}); plan values are finite trees",
+                            field.name,
+                            cycle.join(" -> ")
+                        ),
+                        field.span,
+                    );
+                }
+                _ => {}
+            }
+        }
     }
-    path.pop();
-    states[index] = 2;
     Ok(())
 }
 
@@ -389,6 +360,20 @@ fn owner_scopes(
         &mut scopes,
     );
     (scopes, complete)
+}
+
+/// The scopes of the arms a child's lifted requests are owned by, which
+/// read their arguments and gates there (LLP 1035.005.004 D1).
+pub(super) fn owned_scopes(
+    c: &Component,
+    ct: &ComponentTypes,
+    types: &Types,
+    owners: &[Owner],
+) -> BTreeMap<(u32, u8), Scope> {
+    if !owners.iter().any(|o| matches!(o, Owner::Arm { .. })) {
+        return BTreeMap::new();
+    }
+    owner_scopes(c, ct, types).0
 }
 
 /// Infer each lifted child state's initializer where its instance is
@@ -475,7 +460,7 @@ pub(super) fn infer_owned_state_initializers(
             if let Some(e) = super::component::initializer_scope(c, i, &scope, &types.shapes) {
                 return Err(e);
             }
-            ct.slots[i] = infer(&state.expr, &scope, &types.shapes)?;
+            ct.slots[i] = super::component::state_type(state, &scope, &types.shapes)?;
         }
         base.push_name_at(
             1,
@@ -549,109 +534,6 @@ fn collect_owner_scopes(
         }
     }
     complete
-}
-
-/// The three pickers' positional arguments (LLP 1069.010 D2): an element
-/// id, then `multiple` (a bool) for `showOpenFilePicker` or
-/// `suggestedName` (a string) for `showSaveFilePicker`.
-fn picker_args(
-    name: &str,
-    args: &[Expr],
-    scope: &Scope,
-    shapes: &Shapes,
-    span: Span,
-) -> Result<(), TypeError> {
-    let (usage, second) = match name {
-        "showOpenFilePicker" => (
-            "showOpenFilePicker(id) or showOpenFilePicker(id, multiple)",
-            Some((Ty::Bool, false)),
-        ),
-        "showSaveFilePicker" => (
-            "showSaveFilePicker(id, suggestedName)",
-            Some((Ty::String, true)),
-        ),
-        _ => ("showDirectoryPicker(id)", None),
-    };
-    let wrong = |at| {
-        err(
-            "type-file-picker-argument",
-            format!("`{name}` takes `{usage}`"),
-            at,
-        )
-    };
-    let most = if second.is_some() { 2 } else { 1 };
-    let least = match second {
-        Some((_, true)) => 2,
-        _ => 1,
-    };
-    if args.len() < least
-        || args.len() > most
-        || args.iter().any(|a| matches!(a, Expr::NamedArg(..)))
-    {
-        return wrong(span);
-    }
-    for (i, arg) in args.iter().enumerate() {
-        let want = if i == 0 {
-            Ty::String
-        } else {
-            second.as_ref().map_or(Ty::String, |(t, _)| t.clone())
-        };
-        let t = infer(arg, scope, shapes)?;
-        if want.unify(&t).is_none() {
-            return wrong(arg.span());
-        }
-    }
-    Ok(())
-}
-
-/// `saveFile(id, from, suggestedName)` (LLP 1069.010 D3): three strings,
-/// positional. Whether `from` is granted is the host's to refuse. Or the
-/// file's text itself, `saveFile(id, text=…, suggestedName=…)`, so
-/// exporting what is on screen is one press (x2apps notes #4): the names
-/// are `share`'s `text` and `showSaveFilePicker`'s `suggestedName`.
-fn save_file_args(
-    args: &[Expr],
-    scope: &Scope,
-    shapes: &Shapes,
-    span: Span,
-) -> Result<(), TypeError> {
-    let named = |want: &str| {
-        args.iter()
-            .filter(|a| matches!(a, Expr::NamedArg(n, ..) if n == want))
-            .count()
-    };
-    let positional = args
-        .iter()
-        .filter(|a| !matches!(a, Expr::NamedArg(..)))
-        .count();
-    let file = args.len() == 3 && positional == 3;
-    let text = args.len() == 3
-        && positional == 1
-        && named("text") == 1
-        && named("suggestedName") == 1
-        && !matches!(args[0], Expr::NamedArg(..));
-    if !file && !text {
-        return err(
-            "type-save-file-argument",
-            "`saveFile` takes three strings, `saveFile(\"export-file\", \"app:/data/export.json\", \"export.json\")`, or the text to save, `saveFile(\"export-file\", text=body, suggestedName=\"note.md\")`",
-            span,
-        );
-    }
-    for arg in args {
-        let arg = match arg {
-            Expr::NamedArg(_, value, _) => value.as_ref(),
-            arg => arg,
-        };
-        let t = infer(arg, scope, shapes)?;
-        if Ty::String.unify(&t).is_none() {
-            return err(
-                "type-save-file-argument",
-                format!("`saveFile`'s arguments are strings, not `{t}`"),
-                arg.span(),
-            );
-        }
-    }
-    Ok(())
 }
 
 /// `share(title=, text=, url=, files=)` (LLP 1069.003 D1; LLP 1125 D12):
@@ -742,8 +624,8 @@ fn share_files(value: &Expr, t: &Ty) -> Result<(), TypeError> {
     Ok(())
 }
 
-/// `scrollIntoView("list-id", key, block=, inline=, behavior=, row=)` (LLP
-/// 1070.000 §1): a virtualized list's `id` as a literal, a row key, and the
+/// `scrollIntoView(listId, key, block=, inline=, behavior=, row=)` (LLP
+/// 1070.000 §1): a virtualized list's `id` as a string, a row key, and the
 /// web's `ScrollIntoViewOptions` by name with literal values; `row=` names an
 /// inner list's outer row. Whether the list exists is the runner's to find.
 /// With one positional argument, `scrollIntoView("element-id", block=,
@@ -756,14 +638,10 @@ fn into_view_args(
     shapes: &Shapes,
     span: Span,
 ) -> Result<(), TypeError> {
-    const USAGE: &str = "`scrollIntoView(\"element-id\", block=\"start\", inline=\"nearest\", behavior=\"auto\")`, or a virtualized list's row by key: `scrollIntoView(\"list-id\", key, …, row=outerKey)`";
-    let positional: Vec<_> = args
-        .iter()
-        .filter(|a| !matches!(a, Expr::NamedArg(..)))
-        .collect();
-    let (list, key) = match positional.as_slice() {
-        [element] => (element, None),
-        [list, key] => (list, Some(key)),
+    const USAGE: &str = "`scrollIntoView(\"element-id\", block=\"start\", inline=\"nearest\", behavior=\"auto\")`, or a virtualized list's row by key: `scrollIntoView(listId, key, …, row=outerKey)`";
+    let mut positional = args.iter().filter(|a| !matches!(a, Expr::NamedArg(..)));
+    let (list, key) = match (positional.next(), positional.next(), positional.next()) {
+        (Some(id), key, None) => (id, key),
         _ => {
             return err(
                 "type-scroll-into-view",
@@ -772,35 +650,26 @@ fn into_view_args(
             )
         }
     };
-    let Some(key) = key else {
-        // Any string names the element, as `focus` takes one.
-        if !infer(list, scope, shapes)?.is_string() {
-            return err(
-                "type-scroll-into-view",
-                format!("the element is named by its `id`, a string: {USAGE}"),
-                list.span(),
-            );
-        }
-        if let Some(Expr::NamedArg(_, _, at)) = args
-            .iter()
-            .find(|a| matches!(a, Expr::NamedArg(name, ..) if name == "row" || name == "offset"))
-        {
-            return err(
-                "type-scroll-into-view",
-                "`row=` and `offset=` go with a list's `id` and a row's key",
-                *at,
-            );
-        }
-        return into_view_options(args, scope, shapes, USAGE);
-    };
-    if !matches!(list, Expr::Str(..)) {
+    if !infer(list, scope, shapes)?.is_string() {
+        let target = if key.is_some() { "list" } else { "element" };
         return err(
             "type-scroll-into-view",
-            format!("the list is named by its literal `id`: {USAGE}"),
+            format!("the {target} is named by its `id`, a string: {USAGE}"),
             list.span(),
         );
     }
-    infer(key, scope, shapes)?;
+    if let Some(key) = key {
+        infer(key, scope, shapes)?;
+    } else if let Some(Expr::NamedArg(_, _, at)) = args
+        .iter()
+        .find(|a| matches!(a, Expr::NamedArg(name, ..) if name == "row" || name == "offset"))
+    {
+        return err(
+            "type-scroll-into-view",
+            "`row=` and `offset=` go with a list's `id` and a row's key",
+            *at,
+        );
+    }
     into_view_options(args, scope, shapes, USAGE)
 }
 
@@ -880,7 +749,7 @@ pub(super) fn check_command(
                 "`{name}` is an action of `{owner}`, not in `{component}`'s scope; pass it as an `action` prop or `provide` it"
             ),
             None if matches!(name, "showNotification" | "closeNotification" | "setAppBadge" | "clearAppBadge") => format!(
-                "`{name}` is `@exact/notifications`' (LLP 1133.004): `exact add notifications`, then `use {name} from \"@exact/notifications\"` (`closeNotification` takes `tag=`)"
+                "`{name}` is `@exact/notifications`' (LLP 1133.004): `bun exact.mjs add notifications`, then `use {name} from \"@exact/notifications\"` (`closeNotification` takes `tag=`)"
             ),
             _ => format!(
                 "`{name}` is not a host command; the hosts answer {}",
@@ -908,24 +777,84 @@ pub(super) fn check_command(
     if name == "exitFullscreen" && !args.is_empty() {
         return err(
             "type-exit-fullscreen",
-            "`exitFullscreen()` takes no arguments: the document (on the Mac, the window) leaves full screen",
+            "`exitFullscreen()` takes no arguments",
             span,
         );
     }
-    // @ref LLP 1069.010 — one opacity, 0 (unseen) to 1 (opaque).
+    if matches!(name, "setWindowAlwaysOnTop" | "setWindowIgnoreMouseEvents") {
+        if matches!(args, [flag] if infer(flag, scope, shapes)? == Ty::Bool) {
+            return Ok(());
+        }
+        return err(
+            "type-window-flag",
+            format!("`{name}(flag)` takes one boolean"),
+            span,
+        );
+    }
     if name == "setWindowOpacity" {
-        let fits = match args {
-            [Expr::Number(n, _)] => (0.0..=1.0).contains(n),
-            [Expr::Unary(UnOp::Neg, inner, _)] => matches!(**inner, Expr::Number(n, _) if n == 0.0),
-            [arg] => matches!(infer(arg, scope, shapes)?, Ty::Number),
-            _ => false,
+        let opacity = match args.first() {
+            Some(Expr::Number(n, _)) => (0.0..=1.0).contains(n),
+            Some(Expr::Unary(UnOp::Neg, inner, _)) if matches!(**inner, Expr::Number(..)) => {
+                matches!(**inner, Expr::Number(n, _) if n == 0.0)
+            }
+            Some(arg) => infer(arg, scope, shapes)? == Ty::Number,
+            None => false,
         };
-        if fits {
+        let duration = match args.get(1) {
+            None => true,
+            Some(Expr::Unary(UnOp::Neg, inner, _)) if matches!(**inner, Expr::Number(..)) => {
+                matches!(**inner, Expr::Number(n, _) if n == 0.0)
+            }
+            Some(arg) => infer(arg, scope, shapes)? == Ty::Number,
+        };
+        if args.len() <= 2 && opacity && duration {
             return Ok(());
         }
         return err(
             "type-window-opacity",
-            "`setWindowOpacity(opacity)` takes the window's opacity as a number from 0 (unseen) to 1 (opaque)",
+            "`setWindowOpacity(opacity, duration)` takes an opacity from 0 to 1 and an optional nonnegative duration in milliseconds",
+            span,
+        );
+    }
+    if name == "setBounds" {
+        if let [bounds, rest @ ..] = args {
+            if matches!(infer(bounds, scope, shapes)?, Ty::Record(s) if s == "DOMRect")
+                && (rest.is_empty()
+                    || matches!(rest, [flag] if infer(flag, scope, shapes)? == Ty::Bool))
+            {
+                return Ok(());
+            }
+        }
+        return err(
+            "type-window-bounds",
+            "`setBounds(bounds, animate)` takes a DOMRect and an optional boolean",
+            span,
+        );
+    }
+    if name == "setAspectRatio" {
+        if matches!(args, [ratio] if infer(ratio, scope, shapes)? == Ty::Number
+            && !matches!(ratio, Expr::Unary(UnOp::Neg, inner, _) if matches!(**inner, Expr::Number(n, _) if n > 0.0)))
+        {
+            return Ok(());
+        }
+        return err(
+            "type-window-aspect",
+            "`setAspectRatio(ratio)` takes a positive width-to-height ratio, or zero to unlock",
+            span,
+        );
+    }
+    if name == "hideWindow" && !args.is_empty() {
+        return err(
+            "type-hide-window",
+            "`hideWindow()` takes no arguments: the session's window is put away and the app keeps running, as when the person closes it under `keepRunning`; bare `focus()` shows it again",
+            span,
+        );
+    }
+    // @ref LLP 1013.003 D2 — no argument, as the web's takes no duration.
+    if name == "startViewTransition" && !args.is_empty() {
+        return err(
+            "type-view-transition",
+            "`startViewTransition()` takes no arguments: the action's commit cross-fades the whole window over 0.25 s, as the web's `document.startViewTransition()` with the root's default animation",
             span,
         );
     }
@@ -946,8 +875,11 @@ pub(super) fn check_command(
     if name == "share" {
         return share_args(args, scope, shapes, span);
     }
+    if name == "showFile" {
+        return pickers::show_file_args(args, scope, shapes, span);
+    }
     if name == "saveFile" {
-        return save_file_args(args, scope, shapes, span);
+        return pickers::save_file_args(args, scope, shapes, span);
     }
     if name == "requestPermission" {
         return permission::args(args, scope, shapes, span);
@@ -956,7 +888,17 @@ pub(super) fn check_command(
         return open_url::args(args, scope, shapes, span);
     }
     if name.starts_with("show") && name.ends_with("Picker") && name != "showPicker" {
-        return picker_args(name, args, scope, shapes, span);
+        return pickers::picker_args(name, args, scope, shapes, span);
+    }
+    if name == "cancelReorder" {
+        if matches!(args, [id] if infer(id, scope, shapes)?.is_string()) {
+            return Ok(());
+        }
+        return err(
+            "type-cancel-reorder",
+            "`cancelReorder` takes the source list's string id",
+            span,
+        );
     }
     if name == "scrollIntoView" {
         return into_view_args(args, scope, shapes, span);
@@ -985,6 +927,7 @@ pub(super) fn check_command(
     if [
         "fastSeek",
         "load",
+        "requestFullscreen",
         "requestPictureInPicture",
         "exitPictureInPicture",
     ]
@@ -1007,6 +950,9 @@ pub(super) fn check_command(
     }
     if name == "setRootFontSize" {
         return root_font_size_args(args, scope, shapes, span);
+    }
+    if name == "setLocale" {
+        return super::strings::set_locale_args(args, scope, shapes, span);
     }
     // @ref LLP 1021 §5.3.1 — one factor, CSS px per device-independent
     // pixel: 1 is Actual Size.
@@ -1032,7 +978,7 @@ pub(super) fn check_command(
             return err("type-set-mode", "`setMode(axis, value)` takes an axis of the app's design and one of its values: `setMode(\"dark-style\", \"dim\")`", span);
         };
         for a in [axis, value] {
-            if !matches!(infer(a, scope, shapes)?, Ty::String) {
+            if !infer(a, scope, shapes)?.is_string() {
                 return err(
                     "type-set-mode",
                     "`setMode(axis, value)` takes two strings: `setMode(\"dark-style\", \"dim\")`",
@@ -1042,7 +988,10 @@ pub(super) fn check_command(
         }
         return Ok(());
     }
-    if matches!(name, "playSound" | "playSounds" | "stopSounds" | "haptic") {
+    if matches!(
+        name,
+        "playSound" | "playSounds" | "stopSounds" | "setSounds" | "haptic"
+    ) {
         return sounds::args(name, args, scope, shapes, span);
     }
     if matches!(name, "requestMIDIAccess" | "sendMIDI") {
@@ -1087,18 +1036,24 @@ pub(super) fn check_command(
 /// `setRootFontSize(px)`, a number of CSS pixels, `setRootFontSize("125%")`,
 /// a percentage of the host's size that follows it (LLP 1121 D6), or
 /// `setRootFontSize("medium")`, CSS's keyword for the host's own size (LLP
-/// 1069.000 D3). A size the source spells as zero or less, or a string that
-/// is neither, is refused here; a computed one, when it runs.
+/// 1069.000 D3). A size the source spells as zero or less, or a string or
+/// enum value that is neither, is refused here; a computed one, when it runs.
 fn root_font_size_args(
     args: &[Expr],
     scope: &Scope,
     shapes: &Shapes,
     span: Span,
 ) -> Result<(), TypeError> {
+    let size = |s: &str| s == "medium" || exact_num::css_percent(s).is_some();
     let fits = match args {
-        [Expr::Str(s, _)] => s == "medium" || exact_num::css_percent(s).is_some(),
+        [Expr::Str(s, _)] => size(s),
         [Expr::Number(n, _)] => *n > 0.0,
-        [arg] => matches!(infer(arg, scope, shapes)?, Ty::Number | Ty::String),
+        // An enum's values are known here, so each is checked as a literal is.
+        [arg] => match infer(arg, scope, shapes)? {
+            Ty::Number | Ty::String => true,
+            Ty::Enum(e) => e.values.iter().all(|v| size(v)),
+            _ => false,
+        },
         _ => false,
     };
     if fits {
@@ -1216,10 +1171,28 @@ pub(super) fn check_view(nodes: &[Node], scope: &Scope, shapes: &Shapes, sink: &
                 subject,
                 some,
                 none,
+                span,
                 ..
             } => {
                 let item = match infer(subject, scope, shapes) {
-                    Ok(Ty::Option(item)) => Some(*item),
+                    Ok(Ty::Option(item)) => {
+                        let cases = crate::value_match::block_cases(
+                            &some.0,
+                            &item,
+                            some.1.first(),
+                            |n| match n {
+                                Node::When {
+                                    cond, otherwise, ..
+                                } => Some((cond, otherwise.first())),
+                                _ => None,
+                            },
+                            *span,
+                        );
+                        if let Err(e) = cases {
+                            sink.push(e);
+                        }
+                        Some(*item)
+                    }
                     Ok(st) => {
                         sink.push(TypeError {
                             id: "type-match-subject",
@@ -1249,29 +1222,43 @@ pub(super) fn check_view(nodes: &[Node], scope: &Scope, shapes: &Shapes, sink: &
 /// One element attribute's value.
 fn check_attr(a: &Attr, scope: &Scope, shapes: &Shapes) -> Result<(), TypeError> {
     if a.name == "class" {
-        // `class=Name` names a `style`, resolved at lowering; `class=(cond ?
-        // A : B)` chooses between two, and only its condition is typed here.
-        return match &a.value {
-            Expr::Ident(..) => Ok(()),
-            Expr::Ternary(cond, yes, no, _)
-                if matches!((&**yes, &**no), (Expr::Ident(..), Expr::Ident(..))) =>
-            {
-                let tc = infer(cond, scope, shapes)?;
-                if tc != Ty::Bool {
-                    return err(
+        // `class=Name`, `class=none`, or a nested ternary tree of styles / `none`
+        // (resolved at lowering); only its conditions are typed here.
+        if let Err(error) = contract_syntax::class::leaves(&a.value) {
+            return match error {
+                contract_syntax::class::ClassError::Invalid(_) => err(
+                    "type-class-name",
+                    "`class=` names a style declared with `style Name`, `none`, or chooses among styles: `class=(cond ? A : B)`",
+                    a.span,
+                ),
+                contract_syntax::class::ClassError::TooManyLeaves { count, limit, span } => err(
+                    "type-class-limit",
+                    format!("`class=` chooses among {count} style arms; at most {limit} are allowed"),
+                    span,
+                ),
+            };
+        }
+        let mut first_error = None;
+        contract_syntax::class::for_each_cond(&a.value, &mut |cond| {
+            if first_error.is_some() {
+                return;
+            }
+            match infer(cond, scope, shapes) {
+                Ok(Ty::Bool) => {}
+                Ok(tc) => {
+                    first_error = Some(err(
                         "type-condition",
                         format!("a condition must be a bool, given `{tc}`"),
                         cond.span(),
-                    );
+                    ));
                 }
-                Ok(())
+                Err(e) => first_error = Some(Err(e)),
             }
-            _ => err(
-                "type-class-name",
-                "`class=` names a style declared with `style Name`, or chooses between two: `class=(cond ? A : B)`",
-                a.span,
-            ),
-        };
+        });
+        return first_error.unwrap_or(Ok(()));
+    }
+    if a.name == "dataTransfer" {
+        return transfer::check(&a.value, scope, shapes);
     }
     if a.name == "surface" {
         // `surface=name(args)`: the name is the GPU module's,
@@ -1308,6 +1295,21 @@ fn check_attr(a: &Attr, scope: &Scope, shapes: &Shapes) -> Result<(), TypeError>
                     }
                     _ => arg,
                 };
+                if let Expr::Call(head, args, span) = value {
+                    if head == "color" {
+                        if shapes.fns.contains_key(head) {
+                            return err("type-surface-color", "color() is reserved for a design colour in a surface argument; rename the declared function to call it here", *span);
+                        }
+                        if !matches!(args.as_slice(), [Expr::Str(..)]) {
+                            return err(
+                                "type-surface-color",
+                                "color() takes one literal string naming a design colour token",
+                                *span,
+                            );
+                        }
+                        continue;
+                    }
+                }
                 infer(value, scope, shapes)?;
             }
         }
@@ -1348,12 +1350,12 @@ fn handler_action(
         _ => return None,
     };
     match scope.lookup(name) {
-        Some((Ref::Action(_) | Ref::Prop(_), Ty::Action(params))) => {
+        Some((target @ (Ref::Action(_) | Ref::Prop(_)), Ty::Action(params))) => {
             // A call with any count of arguments, `pick()` too: `infer`
             // would type it as the fn.
             if matches!(value, Expr::Call(..)) && shapes.fns.contains_key(name) {
                 let checked =
-                    super::component::action_call(name, params, args, span, scope, shapes);
+                    super::component::action_call(name, target, params, args, span, scope, shapes);
                 return Some(checked.map(|_| ()));
             }
             None
@@ -1392,7 +1394,7 @@ fn glass_group_value(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, Typ
             match ta.unify(&tb) {
                 Some(t) => Ok(t),
                 None if either(&ta, &tb) => Ok(Ty::Unknown),
-                None => Err(disagree(e, &ta, &tb)),
+                None => Err(disagree(e, &ta, &tb, shapes)),
             }
         }
         Expr::Let {
@@ -1430,10 +1432,20 @@ fn spacing_tree(e: &Expr) -> bool {
 /// in the other; lowering checks each literal against the row and the
 /// runner converts each value; `none` clears a row, as a one-sided class does.
 /// Arms that disagree otherwise are refused as
-/// any expression's are.
+/// any expression's are. A `let` around the choice (a shared derive's or
+/// prop's) leaves its arms the value's.
 fn style_value(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, TypeError> {
     if matches!(e, Expr::None(_)) {
         return Ok(Ty::Unknown);
+    }
+    if let Expr::Let {
+        name, value, body, ..
+    } = e
+    {
+        let t = infer(value, scope, shapes)?;
+        let mut inner = scope.clone();
+        inner.push(vec![(name.clone(), Ref::Local(0), t)]);
+        return style_value(body, &inner, shapes);
     }
     if !matches!(e, Expr::Ternary(..) | Expr::Match { .. }) {
         return infer(e, scope, shapes);
@@ -1443,40 +1455,6 @@ fn style_value(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, TypeError
     match ta.unify(&tb) {
         Some(t) => Ok(t),
         None if dimension(&ta) && dimension(&tb) => Ok(Ty::Unknown),
-        None => Err(disagree(e, &ta, &tb)),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{can_unify, Ty};
-
-    #[test]
-    fn compatibility_preserves_unknowns_nested_types_and_action_wildcards() {
-        let atoms = vec![
-            Ty::Number,
-            Ty::String,
-            Ty::Bool,
-            Ty::Unit,
-            Ty::Unknown,
-            Ty::Record("A".into()),
-            Ty::Record("B".into()),
-            Ty::Action(vec![]),
-        ];
-        let mut types = atoms.clone();
-        for t in &atoms {
-            types.push(Ty::Option(Box::new(t.clone())));
-            types.push(Ty::List(Box::new(t.clone())));
-            types.push(Ty::Action(vec![t.clone()]));
-            types.push(Ty::Option(Box::new(Ty::List(Box::new(t.clone())))));
-            for u in &atoms {
-                types.push(Ty::Action(vec![t.clone(), u.clone()]));
-            }
-        }
-        for a in &types {
-            for b in &types {
-                assert_eq!(can_unify(a, b), a.unify(b).is_some(), "{a:?} / {b:?}");
-            }
-        }
+        None => Err(disagree(e, &ta, &tb, shapes)),
     }
 }

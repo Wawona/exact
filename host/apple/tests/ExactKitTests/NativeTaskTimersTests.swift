@@ -120,9 +120,9 @@ final class NativeTaskTimersTests: XCTestCase {
     /// An idle session whose only work is a task's native timer (NATIVE_RETRY's `every(50, tick)`), on the live clock:
     /// nothing else applies a batch, so only the timer's own queue can deliver it again.
     private func idleTicker(async asynchronous: Bool) throws -> ExactSession {
-        ExactSession.asyncFills = asynchronous
         asks = 0
         let session = ExactApp.shared.makeSession(label: "native-retry")
+        session.postsTimerAdvances = asynchronous
         session.taskTimers = NativeTaskTimers(now: { [weak session] in session?.now() ?? 0 }, ready: { [weak self, weak session] in
             self?.asks += 1
             session?.deliverNativeTimer()
@@ -145,6 +145,11 @@ final class NativeTaskTimersTests: XCTestCase {
     /// task fires again with nothing else applying a batch, and keeps firing. (That the firings meanwhile add none
     /// beside it is the queue's own, `testARetriedFiringAsksForItselfAndFiringsMeanwhileQueueNoneBesideIt`.)
     private func assertRetriedAndKeepsFiring(_ session: ExactSession, gate: (() -> Void) -> Void) throws {
+        // Settle the session and wait for nothing in flight or queued: a tick in flight in the gate (a still page's link
+        // runs until a tick hears its present) refuses the queue's ask before the runtime sees the firing, and that
+        // refusal would meet the gate's wait as the gate's own does.
+        settleViewlessSession(session)
+        spin(until: { !session.ownerInFlight && !session.applying && !session.taskTimers.hasReady }, "nothing in flight or queued")
         let row = try XCTUnwrap(session.taskTimers.rows.first)
         let timer = try XCTUnwrap(session.taskTimers.timerForTests(row.index))
         while session.now() < row.due + 1 { Thread.sleep(forTimeInterval: 0.002) }
@@ -160,19 +165,15 @@ final class NativeTaskTimersTests: XCTestCase {
     /// LLP 1072 T5: a firing the queue delivers while main serves a callback the owner waits on (a nested run loop
     /// inside it) is answered `busy`.
     func testABusyFiringIsRetriedByItsQueueAndTheTaskKeepsFiring() throws {
-        let previous = ExactSession.asyncFills
-        defer { ExactSession.asyncFills = previous }
         let session = try idleTicker(async: false)
         defer { session.destroy() }
         try assertRetriedAndKeepsFiring(session) { refusing in
             Owner.shared.sync { Owner.shared.callMain { refusing() } }
         }
     }
-    /// A firing the queue delivers while a reset holds the runtime, the native path synchronous (the Mac's) or posted
+    /// A firing the queue delivers while a reset holds the runtime, the native firing synchronous or posted
     /// to the owner, whose held answer lands before the re-queue (`deliverNativeTimer`'s async path).
     func testAHeldFiringIsRetriedByItsQueueAndTheTaskKeepsFiring() throws {
-        let previous = ExactSession.asyncFills
-        defer { ExactSession.asyncFills = previous }
         for asynchronous in [false, true] {
             let session = try idleTicker(async: asynchronous)
             defer { session.destroy() }
@@ -252,12 +253,10 @@ final class NativeTaskTimersTests: XCTestCase {
     }
     #if EXACT_LINKS_CALTRAIN
     func testNativeDeliveryCrossesTheOwnerQueueOnceAndRetainsTheRepeat() throws {
-        let previous = ExactSession.asyncFills
-        defer { ExactSession.asyncFills = previous }
         for asynchronous in [false, true] {
-            ExactSession.asyncFills = asynchronous
             NativeTimerTestClock.shared.set(0)
             let session = ExactApp.shared.makeSession()
+            session.postsTimerAdvances = asynchronous
             defer { session.destroy() }
             session.taskTimers = NativeTaskTimers(now: { NativeTimerTestClock.shared.sample() }, date: { self.date }, ready: { [weak session] in session?.deliverNativeTimer() })
             session.runtime.setLiveClock { NativeTimerTestClock.shared.sample() }
@@ -275,7 +274,7 @@ final class NativeTaskTimersTests: XCTestCase {
             DispatchQueue.main.async { turned.fulfill() }
             wait(for: [turned], timeout: 10)
             XCTAssertTrue(session.taskTimers.hasReady, "A busy owner retains the native delivery")
-            session.publishFillForTests(0, Batch(ops: [], timers: true, motion: false, clock: nil, error: nil), generation: session.generation)
+            session.publishFillForTests(0, Batch(ops: [], timers: true, motion: false, clock: nil, error: nil), lease: session.runtime.completionLease)
             session.landFill()
             // The landed fill resumes the queue: the retained delivery is asked for again, by no hand here.
             let asked = expectation(description: "The queue asks for the retained delivery")
@@ -296,8 +295,7 @@ final class NativeTaskTimersTests: XCTestCase {
     }
     #endif
     func testAdmissionPostsToTheOwnerAndRechecksGatesBeforeTheNextFiring() throws {
-        let bytes = try fixturePlan("TIMER_ADMISSION"), previous = ExactSession.asyncFills
-        defer { ExactSession.asyncFills = previous }
+        let bytes = try fixturePlan("TIMER_ADMISSION")
         enum Replacement { case none, beforeSubmission, afterSubmission }
         let cases: [(Bool, Bool, Bool, Replacement)] = [
             (false, false, false, .none), (true, false, false, .none),
@@ -305,13 +303,15 @@ final class NativeTaskTimersTests: XCTestCase {
             (true, false, false, .beforeSubmission), (true, false, false, .afterSubmission),
         ]
         for (asynchronous, frame, cancelled, replacement) in cases {
-            ExactSession.asyncFills = asynchronous
             let session = ExactApp.shared.makeSession()
+            session.postsTimerAdvances = asynchronous
             defer { session.destroy() }
             session.runtime.setLiveClock { 1_000_000_000 }
             let boot = session.runtime.bootPlan(bytes, width: 390, height: 844)
             XCTAssertNil(boot.error)
             session.apply(boot)
+            // The page's first frame: until it is presented a frame is owed (LLP 1069.000 D2 r7).
+            session.apply(session.runtime.tick(now: 1_000_000_000, frame: 1_000_000_016))
             XCTAssertFalse(session.advanceInFlight)
             XCTAssertTrue(session.presenter.views.values.contains { $0.props["text"] == "0" })
             session.timerAdmissions.check(frame: frame, update: true, at: 1_000_000_100)
@@ -356,5 +356,92 @@ final class NativeTaskTimersTests: XCTestCase {
             let wire = "{\"ops\":[],\"timers\":true,\"nativeTimers\":[\(invalid)]}"
             XCTAssertThrowsError(try JSONDecoder().decode(Batch.self, from: Data(wire.utf8)))
         }
+    }
+
+    /// A one-shot timer whose Foundation callback fires before monotonic `row.due`
+    /// must re-arm a fresh valid timer rather than leaving an invalidated handle behind.
+    func testOneShotRearmsWhenFiredEarlyOrRetainedAfterCompletion() throws {
+        var now = 0.0
+        let timers = NativeTaskTimers(now: { now }, date: { self.date }, ready: {})
+        defer { timers.cancel() }
+        let a = row(due: 100, interval: 100, once: true)
+        timers.update([a], epoch: 1, enabled: true)
+        let first = try XCTUnwrap(timers.timerForTests(0))
+        now = 40.0
+        first.fire()
+        XCTAssertFalse(first.isValid)
+        XCTAssertNil(timers.take(), "an early one-shot wake queues no delivery")
+        let rearmed = try XCTUnwrap(timers.timerForTests(0))
+        XCTAssertFalse(rearmed === first)
+        XCTAssertTrue(rearmed.isValid)
+        XCTAssertEqual(rearmed.fireDate, date.addingTimeInterval(0.06))
+        now = 100.0
+        rearmed.fire()
+        let delivery = try XCTUnwrap(timers.take())
+        XCTAssertEqual(delivery.row, a)
+
+        let later = row(due: 150, interval: 100, once: true)
+        timers.complete(delivery, retry: false, remaining: [later])
+        let afterComplete = try XCTUnwrap(timers.timerForTests(0))
+        XCTAssertFalse(afterComplete === rearmed)
+        XCTAssertTrue(afterComplete.isValid)
+        XCTAssertEqual(afterComplete.fireDate, date.addingTimeInterval(0.05))
+
+        afterComplete.invalidate()
+        XCTAssertFalse(timers.matches([later]), "an invalidated idle timer must not match")
+        timers.update([later], epoch: 1, enabled: true)
+        let replaced = try XCTUnwrap(timers.timerForTests(0))
+        XCTAssertFalse(replaced === afterComplete)
+        XCTAssertTrue(replaced.isValid)
+    }
+
+    /// The post-update retry wake uses its own slot so a later deadline in another wait lane
+    /// or a fired nominal wake that returned early cannot block it.
+    func testTimerAdmissionsRecentWakeIsNotBlockedByLaterDeadlineOrFiredNominalWake() throws {
+        let session = ExactApp.shared.makeSession(label: "admission-recent-wake")
+        session.postsTimerAdvances = false
+        defer { session.destroy() }
+        XCTAssertNil(session.boot(plan: try fixturePlan("TIMER_ADMISSION"), size: CGSize(width: 390, height: 844)).error)
+        session.clock = nil
+        session.apply(session.runtime.tick(now: session.now(), frame: session.now() + 16))
+        let admissions = session.timerAdmissions
+        XCTAssertTrue(admissions.enabled)
+
+        let start = session.now()
+        admissions.update([-1, -1, start + 30_000, -2])
+        let nominal = try XCTUnwrap(admissions.wakeForTests)
+        XCTAssertTrue(nominal.isValid)
+        XCTAssertGreaterThan(nominal.fireDate.timeIntervalSinceNow, 10)
+        admissions.setLastUpdateForTests(session.now())
+        admissions.check(idle: true)
+        let recent = try XCTUnwrap(admissions.recentWakeForTests, "a later nominal deadline must not block recentWake")
+        XCTAssertFalse(recent === nominal)
+        XCTAssertTrue(recent.isValid)
+        XCTAssertLessThan(recent.fireDate.timeIntervalSinceNow, 1.0)
+        XCTAssertTrue(nominal.isValid)
+
+        admissions.update([-1, -1, start + 30_000, -1])
+        XCTAssertNil(admissions.recentWakeForTests)
+        XCTAssertFalse(recent.isValid)
+
+        admissions.update([-1, -1, -1, session.now()])
+        let dueWake = try XCTUnwrap(admissions.wakeForTests)
+        session.holdFillForTests()
+        dueWake.fire()
+        XCTAssertFalse(dueWake.isValid)
+        XCTAssertNil(admissions.wakeForTests, "a fired nominal wake clears its slot even when check returns early")
+        var fill = Batch(ops: [], timers: true, motion: false, clock: nil, error: nil)
+        fill.timerWaits = [-1, -1, -1, -2]
+        session.publishFillForTests(0, fill, lease: session.runtime.completionLease)
+        session.landFill()
+        spin(until: { !session.ownerInFlight }, "owner work drained")
+        XCTAssertTrue(admissions.enabled)
+        XCTAssertEqual(admissions.waits, [-1, -1, -1, -2])
+
+        admissions.setLastUpdateForTests(session.now())
+        admissions.check(idle: true)
+        let retry = try XCTUnwrap(admissions.recentWakeForTests, "a fired nominal wake must not block recentWake")
+        XCTAssertTrue(retry.isValid)
+        spin(until: { admissions.recentWakeForTests == nil }, "recentWake fires on the run loop and clears itself")
     }
 }

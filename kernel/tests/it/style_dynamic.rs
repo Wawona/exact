@@ -6,7 +6,191 @@ use exact_kernel::{
 };
 
 #[test]
+fn a_ratio_the_wire_cannot_carry_refuses_the_entire_batch() {
+    use exact_kernel::{ApplyError, Kernel, KernelError, LineHeight, NodeType, Op};
+
+    let mut kernel = Kernel::with_monospace();
+    let before = kernel.export(None).unwrap();
+    for ratio in [1.2, 22.0 / 17.0] {
+        let result = kernel.apply(
+            0,
+            1,
+            &[
+                Op::CreateView {
+                    id: 1,
+                    node_type: NodeType::Text,
+                },
+                Op::SetStyle {
+                    id: 1,
+                    patch: Box::new(StyleProps::default().with_rows(|rows| {
+                        rows.mask.set(StyleId::LineHeight);
+                        rows.line_height = LineHeight::Number(ratio);
+                    })),
+                },
+            ],
+        );
+        assert_eq!(
+            result.unwrap_err(),
+            KernelError::Apply(ApplyError::InvalidLineHeight { op_index: 1 })
+        );
+        assert_eq!(kernel.live_count(), 0);
+        assert_eq!(kernel.epoch(), 0);
+        assert_eq!(kernel.receipts().count(), 0);
+        assert_eq!(kernel.export(None).unwrap(), before);
+    }
+}
+
+#[test]
+fn auto_z_index_round_trips_separately_from_every_integer() {
+    use exact_kernel::{export, wire, Kernel, NodeType, Op};
+    let mut style = StyleProps::default();
+    assert_eq!(style.z_index, None);
+    for (value, expected) in [
+        (StyleValue::Auto, None),
+        (StyleValue::Number(0.0), Some(0)),
+        (StyleValue::Text("auto".into()), None),
+        (StyleValue::Number(f64::from(i32::MIN)), Some(i32::MIN)),
+        (StyleValue::Text(" AUTO ".into()), None),
+        (StyleValue::Number(f64::from(i32::MAX)), Some(i32::MAX)),
+        (StyleValue::Text("-2".into()), Some(-2)),
+    ] {
+        style.set_dynamic(StyleId::ZIndex, &value).unwrap();
+        assert_eq!(style.z_index, expected);
+        assert_eq!(
+            style.get(StyleId::ZIndex),
+            expected.map_or(RowValue::Enum("auto"), |n| RowValue::Number(f64::from(n)))
+        );
+        let ops = [
+            Op::CreateView {
+                id: 1,
+                node_type: NodeType::View,
+            },
+            Op::SetStyle {
+                id: 1,
+                patch: Box::new(style.clone()),
+            },
+            Op::AttachRoot { id: 1 },
+        ];
+        let bytes = wire::frame::encode(1, 0, &ops);
+        assert_eq!(wire::frame::decode(&bytes).unwrap().ops, ops);
+        let mut kernel = Kernel::with_monospace();
+        kernel.apply(0, 1, &ops).unwrap();
+        let snapshot = export::decode(&kernel.export(None).unwrap()).unwrap();
+        assert_eq!(snapshot.styles[0].z_index, expected);
+        assert!(snapshot.styles[0].mask.has(StyleId::ZIndex));
+    }
+    let before = style.clone();
+    for value in [
+        StyleValue::Number(0.5),
+        StyleValue::Number(f64::from(i32::MAX) + 1.0),
+        StyleValue::Number(f64::NAN),
+        StyleValue::Text("0.5".into()),
+        StyleValue::Text("none".into()),
+    ] {
+        assert!(style.set_dynamic(StyleId::ZIndex, &value).is_err());
+        assert_eq!(style, before);
+    }
+    let mut reader = wire::codec::Reader::new(&[2]);
+    assert_eq!(
+        reader.auto_i32(),
+        Err(exact_kernel::DecodeError::BadAutoI32(2))
+    );
+}
+
+#[test]
+fn scroll_padding_and_svg_radii_refuse_negative_literals_atomically() {
+    for id in [
+        StyleId::ScrollPaddingTop,
+        StyleId::ScrollPaddingRight,
+        StyleId::ScrollPaddingBottom,
+        StyleId::ScrollPaddingLeft,
+        StyleId::R,
+        StyleId::Rx,
+        StyleId::Ry,
+    ] {
+        let mut style = StyleProps::default();
+        for (value, expected) in [
+            (StyleValue::Number(0.0), Dimension::Points(0.0)),
+            (StyleValue::Number(10.0), Dimension::Points(10.0)),
+            (StyleValue::Text("10px".into()), Dimension::Points(10.0)),
+            (StyleValue::Percent(5.0), Dimension::Percent(5.0)),
+            (StyleValue::Text("5%".into()), Dimension::Percent(5.0)),
+            (StyleValue::Text("1rem".into()), Dimension::Points(16.0)),
+            (StyleValue::Text("1em".into()), Dimension::Points(16.0)),
+        ] {
+            style.set_dynamic(id, &value).unwrap();
+            assert_eq!(
+                style.get(id),
+                RowValue::Dimension(expected),
+                "{id:?}: {value:?}"
+            );
+        }
+        let before = style.clone();
+        for value in [
+            StyleValue::Text("-10px".into()),
+            StyleValue::Text("-5%".into()),
+            StyleValue::Number(-10.0),
+            StyleValue::Percent(-5.0),
+            StyleValue::Text("-1rem".into()),
+            StyleValue::Text("-1em".into()),
+            StyleValue::Text("-1vh".into()),
+            StyleValue::Text("-1cm".into()),
+        ] {
+            let result = style.set_dynamic(id, &value);
+            assert!(
+                matches!(result, Err(StyleValueError::WrongKind { style, expected })
+                    if style == id && expected.contains("nonnegative")),
+                "{id:?}: {value:?}: {result:?}"
+            );
+            assert_eq!(style, before, "{id:?}: {value:?}");
+        }
+    }
+}
+
+#[test]
+fn scroll_margins_refuse_percentages_without_changing_the_length() {
+    for id in [
+        StyleId::ScrollMarginTop,
+        StyleId::ScrollMarginRight,
+        StyleId::ScrollMarginBottom,
+        StyleId::ScrollMarginLeft,
+    ] {
+        let mut style = StyleProps::default();
+        for (value, points) in [
+            (StyleValue::Number(10.0), 10.0),
+            (StyleValue::Text("-4px".into()), -4.0),
+            (StyleValue::Text("calc(10px + 4px)".into()), 14.0),
+        ] {
+            style.set_dynamic(id, &value).unwrap();
+            assert_eq!(
+                style.get(id),
+                RowValue::Dimension(Dimension::Points(points))
+            );
+        }
+        let before = style.clone();
+        for value in [
+            StyleValue::Percent(10.0),
+            StyleValue::Text("10%".into()),
+            StyleValue::Text("calc(10% + 4px)".into()),
+            StyleValue::Text("calc(0% + 4px)".into()),
+            StyleValue::Text("min(10%, 4px)".into()),
+            StyleValue::Text("max(10%, 4px)".into()),
+            StyleValue::Text("clamp(0px, 10%, 4px)".into()),
+        ] {
+            let result = style.set_dynamic(id, &value);
+            assert!(
+                matches!(result, Err(StyleValueError::WrongKind { style, expected })
+                    if style == id && expected.contains("no percentage")),
+                "{id:?}: {value:?}: {result:?}"
+            );
+            assert_eq!(style, before, "{id:?}: {value:?}");
+        }
+    }
+}
+
+#[test]
 fn borrowed_css_parses_like_owned_css_and_retains_no_source_borrow() {
+    exact_kernel::style::link_all();
     for (id, css, valid) in [
         (StyleId::TextColor, "#abcdef80", true),
         (StyleId::TextColor, "light-dark(#123, #abc)", true),
@@ -108,7 +292,8 @@ fn translate_text_is_a_narrow_css_pixel_subset_with_atomic_refusal() {
         "1px 2px 3",
         "10%% 0",
         "% 0",
-        "calc(1px + 2%) 0",
+        // A `calc()` the two rows cannot hold.
+        "calc(1rem + 2%) 0",
         "NaNpx 0",
         "infpx 0",
         "1e39px 0",
@@ -261,7 +446,7 @@ fn every_dynamic_codec_fills_its_row_and_marks_the_mask() {
     assert_eq!(s.height, Dimension::Auto);
     assert_eq!(s.flex_grow, 1.0);
     assert_eq!(s.font_weight, 700);
-    assert_eq!(s.z_index, -2);
+    assert_eq!(s.z_index, Some(-2));
     assert_eq!(
         s.background_color,
         Some(ColorValue::Fixed(Color::rgba(255, 0, 0, 128)))
@@ -287,6 +472,7 @@ fn every_dynamic_codec_fills_its_row_and_marks_the_mask() {
 
 #[test]
 fn refusals_are_typed_and_change_nothing() {
+    exact_kernel::style::link_all();
     let mut s = StyleProps::default();
     let before = s.clone();
     let cases: Vec<(StyleId, StyleValue, StyleValueError)> = vec![
@@ -367,6 +553,7 @@ fn refusals_are_typed_and_change_nothing() {
 
 #[test]
 fn grid_css_values_reach_set_dynamic_in_every_style_value_shape() {
+    exact_kernel::style::link_all();
     let mut style = StyleProps::default();
     for (id, value, want) in [
         (StyleId::GridTemplateColumns, StyleValue::Auto, "auto"),
@@ -460,22 +647,35 @@ fn enum_rows_resolve_names_and_others_do_not() {
         StyleId::FlexDirection.enum_names(),
         &["row", "column", "row-reverse", "column-reverse"]
     );
+    let schema: serde_json::Value =
+        serde_json::from_str(include_str!("../../tables/schema.json")).unwrap();
+    let rows = schema["styles"].as_array().unwrap();
+    assert_eq!(rows.len(), StyleId::ALL.len());
     for id in StyleId::ALL {
+        let row = &rows[id.bit() as usize];
+        assert_eq!(row["field"], id.name());
+        let enumeration = row["codec"].as_str().unwrap().strip_prefix("enum:");
+        let vocabulary = enumeration.or(row["keywords"].as_str());
         let names = id.enum_names();
-        // A keyword row (a bit set named by CSS keywords) lists its words too.
-        let keywords = matches!(
-            id,
-            StyleId::FontVariantNumeric | StyleId::FontVariantLigatures
-        );
         assert_eq!(
-            names.is_empty(),
-            id.codec() != exact_kernel::StyleCodec::Enum && !keywords,
+            id.codec() == exact_kernel::StyleCodec::Enum,
+            enumeration.is_some(),
             "{id:?}"
         );
+        if let Some(vocabulary) = vocabulary {
+            assert!(!names.is_empty(), "{id:?}");
+            assert_eq!(
+                serde_json::json!(names),
+                schema["enums"][vocabulary]["values"],
+                "{id:?}"
+            );
+        } else {
+            assert!(names.is_empty(), "{id:?}");
+        }
         for (ordinal, name) in names.iter().enumerate() {
             assert_eq!(
                 id.enum_from_name(name),
-                (!keywords).then_some(ordinal as u8),
+                enumeration.map(|_| ordinal as u8),
                 "{id:?}: {name}"
             );
             StyleProps::default()
@@ -778,6 +978,7 @@ fn dimension_pixel_strings_use_css_numbers_and_refuse_invalid_values_atomically(
 
 #[test]
 fn every_row_writes_its_own_field_and_no_other() {
+    exact_kernel::style::link_all();
     // Linked by use (LLP 1057.003), as every host that sets the rows links it.
     exact_kernel::timeline::link();
     exact_kernel::style::link_backdrop_filter();
@@ -804,7 +1005,9 @@ fn every_row_writes_its_own_field_and_no_other() {
         StyleValue::Text("y 30deg".into()),
         StyleValue::Text("blur(12px) saturate(1.14)".into()),
         StyleValue::Text("flip-block, flip-inline".into()),
+        StyleValue::Text("anchor(bottom)".into()),
         StyleValue::Text("\"wght\" 650".into()),
+        StyleValue::Text("--gap: 8px".into()),
     ];
     let mut unwritten = Vec::new();
     let base = StyleProps::default();
@@ -849,5 +1052,58 @@ fn style_ids_round_trip_through_their_names() {
     }
     for name in ["", "widt", "width ", "Width", "min_widthx"] {
         assert_eq!(StyleId::from_name(name), None, "{name:?}");
+    }
+}
+
+#[test]
+fn translate_velocity_takes_a_finite_pair_and_refuses_atomically() {
+    let mut style = StyleProps::default();
+    let row = StyleId::TranslateVelocity;
+    style
+        .set_dynamic(row, &StyleValue::Text("800 -600".into()))
+        .unwrap();
+    assert_eq!(
+        style.translate_velocity,
+        exact_kernel::Vec2 { x: 800., y: -600. }
+    );
+    for text in [
+        "", "1", "1 2 3", "1px 2px", "1,2", "NaN 0", "inf 0", "1e39 0", "0x10 0",
+    ] {
+        let before = style.clone();
+        assert!(
+            style
+                .set_dynamic(row, &StyleValue::Text(text.into()))
+                .is_err(),
+            "{text}"
+        );
+        assert_eq!(style, before, "{text}");
+    }
+    style
+        .set_dynamic(row, &StyleValue::Text("0 0".into()))
+        .unwrap();
+    assert!(style.mask.has(row));
+    assert_eq!(style.translate_velocity, exact_kernel::Vec2::default());
+    style.clear(exact_kernel::StyleMask::of(row));
+    assert!(!style.mask.has(row));
+}
+
+#[test]
+fn line_height_pixel_strings_use_css_numbers_and_case_insensitive_units() {
+    // As every other pixel row (`dimension_pixel_strings_use_css_numbers...`):
+    // CSS units are ASCII case-insensitive, and `1.` is no CSS number.
+    let mut style = StyleProps::default();
+    style
+        .set_dynamic(StyleId::LineHeight, &StyleValue::Text("24PX".into()))
+        .unwrap();
+    assert_eq!(style.line_height, exact_kernel::LineHeight::Length(24.0));
+    for text in ["1.px", "1.e1px", "infinitypx"] {
+        let before = style.clone();
+        assert!(
+            style
+                .set_dynamic(StyleId::LineHeight, &StyleValue::Text(text.into()))
+                .is_err(),
+            "{text}"
+        );
+        assert_eq!(style, before);
     }
 }

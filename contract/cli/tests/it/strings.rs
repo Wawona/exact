@@ -1,33 +1,35 @@
 //! @ref LLP 1060 — `t("key", name=value)` against `strings/<locale>.json`:
 //! checked at compile, baked into the plan, the locale a slot the host's
 //! place writes, so a switch re-renders exactly the texts `t` produced.
+use crate::source::{boxed, NoData, Source};
 use exact_kernel::{Kernel, PropId};
-use exact_runner::{DataError, DataSource, Runner, Value};
+use exact_runner::{Runner, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-
-struct NoData;
-impl DataSource for NoData {
-    fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
-        Err(DataError::UnknownSource(source.into()))
-    }
-}
 
 struct AppDir(PathBuf);
 
 impl AppDir {
     fn new(source: &str, tables: &[(&str, &str)]) -> AppDir {
+        let app = Self::without_strings(source, &[]);
+        std::fs::create_dir_all(app.0.join("strings")).unwrap();
+        for (name, json) in tables {
+            std::fs::write(app.0.join(name), json).unwrap();
+        }
+        app
+    }
+
+    fn without_strings(source: &str, files: &[(&str, &str)]) -> AppDir {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "exact-contract-strings-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir_all(dir.join("strings")).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("app.contract"), source).unwrap();
-        for (name, json) in tables {
-            let path = dir.join(name);
-            std::fs::write(path, json).unwrap();
+        for (name, content) in files {
+            std::fs::write(dir.join(name), content).unwrap();
         }
         AppDir(dir)
     }
@@ -65,17 +67,17 @@ fn tables() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
-fn text(r: &Runner<NoData>, id: &str) -> String {
+fn text(r: &Runner<Source>, id: &str) -> String {
     let key = r.kernel().find_by_test_id(id)[0];
     let node = r.kernel().node_by_key(key).unwrap();
     node.props.str(PropId::Text).unwrap_or("").to_string()
 }
 
-fn boot(plan: exact_plan::Plan) -> Runner<NoData> {
-    let plan = contract::bake(plan, NoData).unwrap();
+fn boot(plan: exact_plan::Plan) -> Runner<Source> {
+    let plan = contract::bake(plan, boxed(NoData)).unwrap();
     Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -187,6 +189,18 @@ fn an_initializer_may_call_t() {
 }
 
 #[test]
+fn a_fn_may_call_t_and_its_text_follows_the_locale() {
+    let app = AppDir::new(
+        "fn greeting(n: number): string = t(\"greeting\", name=\"Ada\", count=n)\n\ncomponent App\n  view\n    text greeting(2) testId=\"greeting\"\n",
+        &tables(),
+    );
+    let mut r = boot(app.compile().unwrap());
+    assert_eq!(text(&r, "greeting"), "Hi Ada, 2 entries");
+    r.set_place("fr-FR", "Europe/Paris", None).unwrap().unwrap();
+    assert_eq!(text(&r, "greeting"), "2 entrées, Ada");
+}
+
+#[test]
 fn the_manifest_names_the_base() {
     let app = AppDir::new(
         "component App\n  view\n    text t(\"title\") testId=\"title\"\n",
@@ -237,7 +251,7 @@ fn interpolation_refuses_expansion_past_the_vms_string_cap() {
     assert!(
         matches!(
             error,
-            exact_runner::RunnerError::Trap(exact_runner::vm::Trap::StringTooLong { .. })
+            exact_runner::RunnerError::Evaluation { ref error, .. } if matches!(**error, exact_runner::RunnerError::Trap(exact_runner::vm::Trap::StringTooLong { .. }))
         ),
         "{error:?}"
     );
@@ -315,6 +329,36 @@ fn every_table_refusal_is_reported_in_one_run() {
     assert_eq!(app.refusals(), ["strings-base-missing"]);
 }
 
+/// A base with no table is refused with both repairs: its table, or
+/// `strings.base` naming a table the app has.
+#[test]
+fn a_missing_base_table_names_strings_base() {
+    let message = |tables: &[(&str, &str)]| {
+        let app = AppDir::new("component App\n  view\n    text \"x\"\n", tables);
+        let errors = app.compile().expect_err("refused");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        errors[0].message.clone()
+    };
+    assert_eq!(
+        message(&[("strings/ur.json", r#"{"title": "سلام"}"#)]),
+        "the base locale is `en` (app.json names no `strings.base`), and it has no table: add `strings/en.json`, or make `ur` the base with `\"strings\": { \"base\": \"ur\" }` in app.json"
+    );
+    assert_eq!(
+        message(&[("strings/ur.json", "{}"), ("strings/ar.json", "{}")]),
+        "the base locale is `en` (app.json names no `strings.base`), and it has no table: add `strings/en.json`, or make one of `ar`, `ur` the base, as in `\"strings\": { \"base\": \"ar\" }` in app.json"
+    );
+    assert_eq!(
+        message(&[
+            ("strings/fr.json", "{}"),
+            (
+                "app.json",
+                r#"{"name":"S","app":{"id":"com.exact.s","name":"S"},"strings":{"base":"ur"}}"#,
+            )
+        ]),
+        "the base locale is `ur` (app.json's `strings.base`), and it has no table: add `strings/ur.json`, or make `fr` the base with `\"strings\": { \"base\": \"fr\" }` in app.json"
+    );
+}
+
 /// A child component's loop variable named like the string function does not
 /// hide it: expansion renames the child's locals, never a call's name.
 #[test]
@@ -324,6 +368,20 @@ fn a_loop_variable_named_t_leaves_t_callable_in_a_child() {
         &[("strings/en.json", r#"{"hi": "Hello"}"#)],
     );
     assert!(app.compile().is_ok(), "{:?}", app.refusals());
+}
+
+/// The root's action `t` is in the root's scope only (LLP 1089 D1): a
+/// child's `t("hi")` is still the strings call where the root inlines it.
+#[test]
+fn a_roots_action_named_t_leaves_t_callable_in_a_child() {
+    let app = AppDir::new(
+        "component App\n  state n = 0\n  action t(by: number)\n    n = n + by\n  view\n    column\n      button \"+\" press=t(1)\n      Greeting()\ncomponent Greeting\n  view\n    text t(\"hi\") testId=\"hi\"\n",
+        &[("strings/en.json", r#"{"hi": "Hello"}"#)],
+    );
+    let plan = app
+        .compile()
+        .unwrap_or_else(|_| panic!("{:?}", app.refusals()));
+    assert_eq!(text(&boot(plan), "hi"), "Hello");
 }
 
 #[test]
@@ -448,6 +506,48 @@ fn cldr_direction_follows_the_resolved_script_and_css_overrides_still_win() {
 }
 
 #[test]
+fn a_launch_direction_replaces_the_tables_and_css_overrides_still_win() {
+    let app = AppDir::new("component App\n  view\n    column testId=\"root\"\n      text t(\"title\") testId=\"title\"\n      text \"CSS\" direction=\"rtl\" testId=\"override\"\n", &[
+        ("strings/en.json", EN), ("strings/ar.json", EN),
+    ]);
+    let plan = app.compile().unwrap();
+    for host in [exact_kernel::Direction::Ltr, exact_kernel::Direction::Rtl] {
+        let launch = exact_runner::time::Launch {
+            place: Some(exact_runner::time::Place {
+                locale: "ar".into(),
+                ..Default::default()
+            }),
+            direction: Some(host),
+            ..exact_runner::time::Launch::NONE
+        };
+        let r = exact_runner::time::launching_with(launch, || boot(plan.clone()));
+        assert_eq!(r.resolved_locale(), "ar");
+        assert_eq!(r.direction(), host.name());
+        for id in ["root", "title", "override"] {
+            let node = r
+                .kernel()
+                .node_by_key(r.kernel().find_by_test_id(id)[0])
+                .unwrap();
+            let want = if id == "override" {
+                exact_kernel::Direction::Rtl
+            } else {
+                host
+            };
+            assert_eq!(
+                node.computed_style(exact_kernel::StyleMask::INHERITED)
+                    .direction,
+                want,
+                "{}: {id}",
+                host.name()
+            );
+        }
+        let state = exact_runner::agent::state(&r);
+        let language = format!(r#""language":{{"lang":"ar","dir":"{}"}}"#, host.name());
+        assert!(state.contains(&language), "{state}");
+    }
+}
+
+#[test]
 fn the_default_place_reanswers_resolved_locale_when_its_table_changes() {
     let app = AppDir::new("shape Time\n  resolvedLocale: string\ncomponent App\n  resource time = exactTime() as shape Time\n  view\n    text time.resolvedLocale testId=\"locale\"\n", &[
         ("strings/en.json", EN), ("strings/en-US.json", EN),
@@ -518,4 +618,504 @@ component App
         .replace("fastSeek(value,", "fastSeek(choice.value,");
     let app = AppDir::new(&fields, &[("strings/en.json", r#"{"hi":"Hi {name}"}"#)]);
     app.compile().unwrap();
+}
+
+/// The plan is a function of `strings/*.json` too (LLP 1060 D3), so the
+/// source graph lists them: a build script's `rerun_if_changed` and the dev
+/// session watch them, and editing one rebuilds the plan.
+#[test]
+fn the_source_graph_lists_the_strings_tables() {
+    let app = AppDir::new(
+        "component App\n  view\n    text t(\"greeting\")\n",
+        &[
+            ("strings/en.json", r#"{ "greeting": "Hello" }"#),
+            ("strings/fr.json", r#"{ "greeting": "Bonjour" }"#),
+        ],
+    );
+    let graph = contract::source_graph(&app.0.join("app.contract"));
+    let named = |file: &str| {
+        graph
+            .sources
+            .iter()
+            .any(|s| s.path.ends_with(format!("strings/{file}")))
+    };
+    assert!(named("en.json") && named("fr.json"), "{:?}", graph.sources);
+}
+
+/// The issue's settings row: System, English, Deutsch, the choice kept as
+/// persisted state and given to `setLocale`.
+const CHOOSER: &str = r#"shape Time
+  locale: string
+  formatLocale: string
+  resolvedLocale: string
+component App
+  state language = "system" persist
+  state first = t("greeting")
+  state zero = 0
+  resource time = exactTime() as shape Time
+  action pick(value: string)
+    language = value
+    setLocale(value == "system" ? "" : value)
+  action wrong
+    setLocale("de")
+    zero = 1 / zero
+  view
+    column
+      text t("greeting") testId="greeting"
+      text first testId="first"
+      text `${time.locale}|${time.formatLocale}|${time.resolvedLocale}` testId="place"
+"#;
+
+fn chooser_tables() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("strings/en.json", r#"{"greeting": "Hello"}"#),
+        ("strings/de.json", r#"{"greeting": "Hallo"}"#),
+    ]
+}
+
+/// A launch told `locale` before its boot, with the store's `snapshot`.
+fn launch(
+    plan: &exact_plan::Plan,
+    locale: &str,
+    snapshot: Vec<(String, Vec<u8>)>,
+) -> Runner<Source> {
+    let place = exact_runner::time::Place {
+        locale: locale.into(),
+        ..Default::default()
+    };
+    let launch = exact_runner::time::Launch {
+        place: Some(place),
+        ..exact_runner::time::Launch::NONE
+    };
+    exact_runner::time::launching_with(launch, || {
+        Runner::boot_stored(
+            contract::bake(plan.clone(), boxed(NoData)).unwrap(),
+            boxed(NoData),
+            Kernel::with_monospace(),
+            snapshot,
+            Default::default(),
+            "/",
+        )
+    })
+    .unwrap()
+}
+
+/// What the store keeps for the app's chosen language, by its writes.
+fn chosen(writes: Vec<exact_runner::StoreWrite>) -> Vec<Option<String>> {
+    writes
+        .into_iter()
+        .filter(|w| w.name == "exact.state.#locale")
+        .map(|w| w.value.map(|v| String::from_utf8(v).unwrap()))
+        .collect()
+}
+
+#[test]
+fn an_app_chooses_its_language_and_hands_it_back_to_the_host() {
+    let app = AppDir::new(CHOOSER, &chooser_tables());
+    let plan = app.compile().unwrap();
+    for device in ["en-US", "de-DE"] {
+        let mut r = launch(&plan, device, Vec::new());
+        let (hello, other) = if device == "en-US" {
+            ("Hello", "Hallo")
+        } else {
+            ("Hallo", "Hello")
+        };
+        let lang = &device[..2];
+        assert_eq!(text(&r, "greeting"), hello);
+        assert_eq!(text(&r, "place"), format!("{device}|{device}|{lang}"));
+        r.take_store_writes();
+        // The other language: its table, `lang`, and `resolvedLocale`; the
+        // viewer's own locale and regional format are still the device's.
+        let (to, other_lang) = if device == "en-US" {
+            ("de", "de")
+        } else {
+            ("en", "en")
+        };
+        r.act("pick", vec![Value::str(to)]).unwrap();
+        assert_eq!(text(&r, "greeting"), other);
+        assert_eq!(r.resolved_locale(), other_lang);
+        assert_eq!(text(&r, "place"), format!("{device}|{device}|{other_lang}"));
+        assert_eq!(chosen(r.take_store_writes()), [Some(format!("\"{to}\""))]);
+        assert!(r.take_commands().iter().all(|c| c.name != "setLocale"));
+        // The device's own language, chosen: its table, and kept as chosen.
+        r.act("pick", vec![Value::str(lang)]).unwrap();
+        assert_eq!(text(&r, "greeting"), hello);
+        assert_eq!(chosen(r.take_store_writes()), [Some(format!("\"{lang}\""))]);
+        // System: the choice is forgotten, and the host's locale reads again.
+        r.act("pick", vec![Value::str("other")]).unwrap();
+        r.act("pick", vec![Value::str("system")]).unwrap();
+        assert_eq!(text(&r, "greeting"), hello);
+        assert_eq!(text(&r, "place"), format!("{device}|{device}|{lang}"));
+        let writes = chosen(r.take_store_writes());
+        assert_eq!(writes.last(), Some(&None), "{writes:?}");
+        // With the host's locale followed, a place the host reports reads.
+        r.set_place("de-AT", "Europe/Vienna", None).unwrap();
+        assert_eq!(text(&r, "greeting"), "Hallo");
+    }
+}
+
+#[test]
+fn a_chosen_language_stands_over_the_host_and_reads_in_the_first_frame_of_the_next_launch() {
+    let app = AppDir::new(CHOOSER, &chooser_tables());
+    let plan = app.compile().unwrap();
+    let mut r = launch(&plan, "en-US", Vec::new());
+    r.act("pick", vec![Value::str("de")]).unwrap();
+    // The host's place moves; the app's choice stands.
+    r.set_place("en-GB", "Europe/London", None).unwrap();
+    assert_eq!(text(&r, "greeting"), "Hallo");
+    assert_eq!(text(&r, "place"), "en-GB|en-GB|de");
+    // The next launch: the store as the host kept it. An initializer's `t`
+    // and the first frame read German, whatever the device's locale.
+    let snapshot = r.store().snapshot();
+    let r = launch(&plan, "en-US", snapshot.clone());
+    assert_eq!(text(&r, "first"), "Hallo");
+    assert_eq!(text(&r, "greeting"), "Hallo");
+    assert_eq!(r.resolved_locale(), "de");
+    assert_eq!(r.slot("language"), Some(&Value::str("de")));
+    // A boot told no place reads the choice too.
+    let r = Runner::boot_stored(
+        contract::bake(plan.clone(), boxed(NoData)).unwrap(),
+        boxed(NoData),
+        Kernel::with_monospace(),
+        snapshot.clone(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    assert_eq!(text(&r, "first"), "Hallo");
+    // A version of the app that runs no `setLocale` follows the device,
+    // whatever an earlier one kept.
+    let plain = AppDir::new(APP, &[("strings/en.json", EN), ("strings/fr.json", FR)]);
+    let kept = vec![("exact.state.#locale".to_string(), b"\"fr\"".to_vec())];
+    let plain = plain.compile().unwrap();
+    let r = launch(&plain, "en-US", kept);
+    assert_eq!(text(&r, "title"), "Journal");
+    // A rendered page cannot read the reader's choice, so a page of an app
+    // that chooses never waits for interaction to start its runtime.
+    let chooser = AppDir::new(
+        "component App\n  action go\n    setLocale(\"de\")\n  view\n    button press=go\n      text t(\"greeting\")\n",
+        &chooser_tables(),
+    );
+    assert!(exact_runner::activation::runtime_kept(
+        &chooser.compile().unwrap()
+    ));
+    assert!(!exact_runner::activation::runtime_kept(&plain));
+}
+
+#[test]
+fn a_refused_tag_or_commit_chooses_nothing() {
+    let app = AppDir::new(CHOOSER, &chooser_tables());
+    let mut r = launch(&app.compile().unwrap(), "en-US", Vec::new());
+    r.take_store_writes();
+    // A tag no host would report: journaled, and nothing changes.
+    r.act("pick", vec![Value::str("de DE")]).unwrap();
+    assert_eq!(text(&r, "greeting"), "Hello");
+    assert!(
+        r.journal()
+            .any(|l| l.contains(r#"setLocale("de DE") refused"#)),
+        "{:?}",
+        r.journal().collect::<Vec<_>>()
+    );
+    // A commit refused after its `setLocale`: the choice is not kept.
+    assert!(r.act("wrong", vec![]).is_err());
+    assert_eq!(text(&r, "greeting"), "Hello");
+    assert_eq!(r.resolved_locale(), "en");
+    assert!(chosen(r.take_store_writes()).is_empty());
+    assert!(r
+        .store()
+        .snapshot()
+        .iter()
+        .all(|(k, _)| k != "exact.state.#locale"));
+}
+
+#[test]
+fn set_locale_takes_one_tag_and_needs_tables() {
+    let action = |call: &str| {
+        format!("component App\n  action go\n    {call}\n  view\n    button press=go\n      text t(\"greeting\")\n")
+    };
+    for (call, id) in [
+        ("setLocale(\"de_DE\")", "type-set-locale"),
+        ("setLocale(\"de--x\")", "type-set-locale"),
+        ("setLocale(1)", "type-set-locale"),
+        ("setLocale()", "type-set-locale"),
+        ("setLocale(\"de\", \"at\")", "type-set-locale"),
+    ] {
+        let app = AppDir::new(&action(call), &chooser_tables());
+        assert_eq!(app.refusals(), [id], "{call}");
+    }
+    let app = AppDir::new(&action("setLocale(\"\")"), &chooser_tables());
+    app.compile().unwrap();
+    // An app with no tables has no language to choose.
+    assert_eq!(
+        contract::compile("component App\n  action go\n    setLocale(\"de\")\n  view\n    button press=go\n      text \"go\"\n")
+            .unwrap_err()
+            .id,
+        "type-strings-missing"
+    );
+}
+
+/// LLP 1054.000.003 D6: the formatters follow the table the app shows.
+const FORMATS: &str = r#"component App
+  state at = 1790000000000
+  state n = 1234.5
+  state first = formatNumber(1234.5, "decimal")
+  action pick(value: string)
+    setLocale(value)
+  view
+    column
+      text `${formatNumber(n, "decimal")} ${formatDate(at, 0, "medium")} ${formatTime(at, 0, "short")}` testId="shown"
+      text first testId="first"
+"#;
+
+#[test]
+fn the_formatters_follow_the_shown_table_and_the_viewer_s_forced_hour_cycle() {
+    // With only English tables the plan carries no format data: en-US.
+    let english = AppDir::new(
+        FORMATS,
+        &[("strings/en.json", "{}"), ("strings/en-US.json", "{}")],
+    );
+    let plan = english.compile().unwrap();
+    assert!(plan.format.is_none());
+    assert!(plan
+        .locales
+        .iter()
+        .all(|row| plan.str(row.format).is_empty()));
+    let r = launch(&plan, "de-DE", Vec::new());
+    assert_eq!(text(&r, "shown"), "1,234.5 Sep 21, 2026 2:13 PM");
+
+    let app = AppDir::new(
+        FORMATS,
+        &[("strings/en.json", "{}"), ("strings/de.json", "{}")],
+    );
+    let plan = app.compile().unwrap();
+    assert!(plan.format.is_some());
+    // The first frame and an initializer read the launch's table.
+    let mut r = launch(&plan, "de-DE", Vec::new());
+    assert_eq!(text(&r, "shown"), "1.234,5 21.09.2026 14:13");
+    assert_eq!(text(&r, "first"), "1.234,5");
+    // A forced 12-hour clock is the viewer's; the region is the table's.
+    r.set_place_formatted("de-DE", "UTC", None, Some("en-GB-u-hc-h12"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(text(&r, "shown"), "1.234,5 21.09.2026 02:13 PM");
+    r.set_place_formatted("de-DE", "UTC", None, Some("de-DE"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(text(&r, "shown"), "1.234,5 21.09.2026 14:13");
+    // `setLocale` moves the formats with the text; `""` hands them back.
+    r.act("pick", vec![Value::str("en")]).unwrap();
+    assert_eq!(text(&r, "shown"), "1,234.5 Sep 21, 2026 2:13 PM");
+    r.act("pick", vec![Value::str("")]).unwrap();
+    assert_eq!(text(&r, "shown"), "1.234,5 21.09.2026 14:13");
+    // A place no table matches reads the base's, `en`'s data.
+    r.set_place("ja-JP", "Asia/Tokyo", None).unwrap();
+    assert_eq!(text(&r, "shown"), "1,234.5 Sep 21, 2026 2:13 PM");
+}
+
+/// A table named with a Unicode extension is that table: its format slot
+/// keeps the whole name, and the viewer's forced cycle follows a space.
+#[test]
+fn a_table_named_with_an_extension_formats_as_itself() {
+    let app = AppDir::new(
+        FORMATS,
+        &[
+            ("strings/en.json", "{}"),
+            ("strings/de-u-ca-gregory.json", "{}"),
+        ],
+    );
+    let plan = app.compile().unwrap();
+    let mut r = launch(&plan, "de-u-ca-gregory", Vec::new());
+    assert_eq!(text(&r, "shown"), "1.234,5 21.09.2026 14:13");
+    r.set_place_formatted("de-u-ca-gregory", "UTC", None, Some("de-DE-u-hc-h12"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(text(&r, "shown"), "1.234,5 21.09.2026 02:13 PM");
+    assert_eq!(r.slot("#format"), Some(&Value::str("de-u-ca-gregory h12")));
+}
+
+#[test]
+fn format_time_iso_skips_cldr_tables_and_stays_ascii_under_arabic_locale() {
+    let iso_only = "component App\n  state at = 1790000000000\n  view\n    text formatTime(at, 0, \"iso\") testId=\"shown\"\n";
+    let app = AppDir::new(
+        iso_only,
+        &[("strings/en.json", "{}"), ("strings/ar.json", "{}")],
+    );
+    let plan = app.compile().unwrap();
+    assert!(plan.format.is_none());
+    assert!(plan
+        .locales
+        .iter()
+        .all(|row| plan.str(row.format).is_empty()));
+    let r = launch(&plan, "ar-EG", Vec::new());
+    assert_eq!(text(&r, "shown"), "14:13:20");
+
+    // When another formatter loads CLDR tables, `formatTime(..., "iso")` still prints ASCII.
+    let mixed = "component App\n  state at = 1790000000000\n  view\n    column\n      text formatDate(at, 0, \"medium\") testId=\"d\"\n      text formatTime(at, 0, \"iso\") testId=\"shown\"\n";
+    let app = AppDir::new(
+        mixed,
+        &[("strings/en.json", "{}"), ("strings/ar.json", "{}")],
+    );
+    let plan = app.compile().unwrap();
+    assert!(plan.format.is_some());
+    let r = launch(&plan, "ar-EG", Vec::new());
+    assert_eq!(text(&r, "shown"), "14:13:20");
+}
+
+#[test]
+fn page_lang_and_dir_follow_tables_manifest_set_locale_and_host_direction() {
+    let source = r#"shape Time
+  resolvedLocale: string
+shape Page
+  lang: string
+  dir: enum<"ltr", "rtl">
+shape DirOnly
+  dir: string
+shape OnlineOnly
+  onLine: bool
+component App
+  resource time = exactTime() as shape Time
+  resource page = exactPage() as shape Page
+  resource dirOnly = exactPage() as shape DirOnly
+  resource onlineOnly = exactPage() as shape OnlineOnly
+  action pick(tag: string)
+    setLocale(tag)
+  view
+    column
+      text `${time.resolvedLocale}|${page.lang}|${page.dir}|${dirOnly.dir}|${onlineOnly.onLine}` testId="facts"
+      Badge()
+component Badge
+  resource page = exactPage() as shape Page
+  view
+    text `${page.lang}:${page.dir}` testId="child"
+"#;
+    // 1. Without strings tables and with no manifest lang: resolvedLocale is "",
+    //    exactPage().lang is "en", exactPage().dir is "ltr".
+    let bare = source.replace("  action pick(tag: string)\n    setLocale(tag)\n", "");
+    let app = AppDir::without_strings(&bare, &[]);
+    let plan = app.compile().unwrap();
+    contract::check(&plan).unwrap();
+    let r = boot(plan);
+    assert_eq!(r.resolved_locale(), "");
+    assert_eq!(r.page_lang(), "en");
+    assert_eq!(text(&r, "facts"), "|en|ltr|ltr|true");
+    assert_eq!(text(&r, "child"), "en:ltr");
+    assert!(
+        exact_runner::agent::state(&r).contains(r#""language":{"lang":"en","dir":"ltr"}"#),
+        "{}",
+        exact_runner::agent::state(&r)
+    );
+
+    // 2. Without strings tables, app.json's `lang` supplies exactPage().lang and
+    //    document presentation/inspection while exactTime().resolvedLocale stays "".
+    let app = AppDir::without_strings(
+        &bare,
+        &[(
+            "app.json",
+            r#"{"app":{"id":"test.lang","name":"Lang"},"lang":"pt-BR"}"#,
+        )],
+    );
+    let plan = app.compile().unwrap();
+    assert_eq!(plan.manifest_lang(), "pt-BR");
+    contract::check(&plan).unwrap();
+    let r = boot(plan);
+    assert_eq!(r.resolved_locale(), "");
+    assert_eq!(r.page_lang(), "pt-BR");
+    assert_eq!(text(&r, "facts"), "|pt-BR|ltr|ltr|true");
+    assert_eq!(text(&r, "child"), "pt-BR:ltr");
+    assert!(
+        exact_runner::agent::state(&r).contains(r#""language":{"lang":"pt-BR","dir":"ltr"}"#),
+        "{}",
+        exact_runner::agent::state(&r)
+    );
+
+    // 2b. A valid BCP 47 tag longer than 64 bytes (as `app.schema.json` admits) compiles.
+    let long_tag = "en-x-abcdefgh-ijklmnop-qrstuvwx-yz012345-abcdef01-abcdef02-abcdef03";
+    let long_app = AppDir::without_strings(
+        &bare,
+        &[(
+            "app.json",
+            &format!(r#"{{"app":{{"id":"test.lang","name":"Lang"}},"lang":"{long_tag}"}}"#),
+        )],
+    );
+    let long_plan = long_app.compile().unwrap();
+    assert_eq!(long_plan.manifest_lang(), long_tag);
+    contract::check(&long_plan).unwrap();
+    let r = boot(long_plan);
+    assert_eq!(r.page_lang(), long_tag);
+    assert_eq!(text(&r, "child"), format!("{long_tag}:ltr"));
+
+    // 3. Invalid app.json `lang` is refused at compile time.
+    let bad = AppDir::without_strings(
+        &bare,
+        &[(
+            "app.json",
+            r#"{"app":{"id":"test.lang","name":"Lang"},"lang":"en_US"}"#,
+        )],
+    );
+    assert_eq!(bad.refusals(), ["app-manifest"]);
+
+    // 4. With strings tables, the resolved table wins over manifest `lang`, and
+    //    both `set_place` and `setLocale` update `exactPage().lang` and `dir`.
+    let app = AppDir::new(
+        source,
+        &[
+            (
+                "app.json",
+                r#"{"app":{"id":"test.lang","name":"Lang"},"lang":"pt-BR"}"#,
+            ),
+            ("strings/en.json", EN),
+            ("strings/de.json", EN),
+            ("strings/ar.json", EN),
+        ],
+    );
+    let plan = app.compile().unwrap();
+    contract::check(&plan).unwrap();
+    let mut r = launch(&plan, "en-US", Vec::new());
+    assert_eq!(text(&r, "facts"), "en|en|ltr|ltr|true");
+    assert_eq!(text(&r, "child"), "en:ltr");
+
+    r.set_place("de-DE", "UTC", None).unwrap();
+    assert_eq!(text(&r, "facts"), "de|de|ltr|ltr|true");
+    assert_eq!(text(&r, "child"), "de:ltr");
+
+    r.set_place("ar-EG", "UTC", None).unwrap();
+    assert_eq!(text(&r, "facts"), "ar|ar|rtl|rtl|true");
+    assert_eq!(text(&r, "child"), "ar:rtl");
+
+    r.act("pick", vec![Value::str("de")]).unwrap();
+    assert_eq!(text(&r, "facts"), "de|de|ltr|ltr|true");
+    assert_eq!(text(&r, "child"), "de:ltr");
+
+    r.act("pick", vec![Value::str("ar")]).unwrap();
+    assert_eq!(text(&r, "facts"), "ar|ar|rtl|rtl|true");
+    assert_eq!(text(&r, "child"), "ar:rtl");
+
+    r.act("pick", vec![Value::str("")]).unwrap();
+    assert_eq!(text(&r, "facts"), "ar|ar|rtl|rtl|true");
+
+    r.set_place("en-US", "UTC", None).unwrap();
+    assert_eq!(text(&r, "facts"), "en|en|ltr|ltr|true");
+
+    // 5. A launch host direction (e.g. macOS process direction) overrides table dir.
+    let host_ltr = exact_runner::time::Launch {
+        place: Some(exact_runner::time::Place {
+            locale: "ar-EG".into(),
+            ..Default::default()
+        }),
+        direction: Some(exact_kernel::Direction::Ltr),
+        ..exact_runner::time::Launch::NONE
+    };
+    let r = exact_runner::time::launching_with(host_ltr, || boot(plan.clone()));
+    assert_eq!(text(&r, "facts"), "ar|ar|ltr|ltr|true");
+
+    // 6. `direction` is not a field on `exactPage`; bake refuses it naming `lang` and `dir`.
+    let bad_field = contract::compile(
+        "shape Page\n  direction: string\ncomponent App\n  resource page = exactPage() as shape Page\n  view\n    text page.direction\n",
+    )
+    .unwrap();
+    let err = contract::check(&bad_field).unwrap_err();
+    assert!(
+        format!("{err:?}").contains("bake-page-field") && format!("{err:?}").contains("dir"),
+        "{err:?}"
+    );
 }

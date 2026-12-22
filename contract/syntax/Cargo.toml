@@ -1,4 +1,4 @@
-# Contract syntax: lexer, parser, AST, spans. Depends on nothing.
+# Contract syntax: lexer, parser, AST, spans and component expansion.
 # @ref LLP 1004 D2.
 [package]
 name = "contract-syntax"
@@ -13,3 +13,6 @@ name = "contract_syntax"
 crate-type = ["rlib"]
 
 [dependencies]
+exact-motion = { path = "../../motion" }
+serde_json = "1.0"
+sha2 = "0.10"

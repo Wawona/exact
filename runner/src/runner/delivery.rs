@@ -11,8 +11,9 @@
 //! `deliveryActivate`) and the runner adds nothing for them: they reach the
 //! host through `take_commands` exactly as `setScheme` does.
 
-use super::{Carried, DataError, DataSource, Runner, RunnerError, RunnerLinks, Seed};
+use super::{Carried, DataError, DataSource, ModuleLinks, Runner, RunnerError, RunnerLinks, Seed};
 use crate::delivery::{Delivery, SOURCE};
+use crate::page::Platform;
 use exact_kernel::{CommitReceipt, Kernel};
 use exact_plan::{Plan, TypeKind, Value};
 
@@ -32,6 +33,7 @@ impl<D: DataSource> Runner<D> {
     ) -> Result<Runner<D>, RunnerError> {
         Runner::boot_inner(
             RunnerLinks::ALL,
+            ModuleLinks::ALL,
             plan,
             data,
             kernel,
@@ -46,22 +48,26 @@ impl<D: DataSource> Runner<D> {
 
     /// Boot fresh state at a supplied clock, before evaluating initializers
     /// and resource arguments. Rendering never advances it or fires timers.
+    /// Delivery facts are available to the first component state initializers.
+    #[allow(clippy::too_many_arguments)] // the host boot facts
     pub fn boot_at(
-        plan: Plan,
+        plan: impl Into<crate::Program>,
         data: D,
         kernel: Kernel,
         viewport: crate::Viewport,
         launch: &str,
         now_ms: f64,
+        delivery: Delivery,
     ) -> Result<Runner<D>, RunnerError> {
         Self::boot_inner(
             RunnerLinks::ALL,
+            ModuleLinks::ALL,
             plan,
             data,
             kernel,
             Seed::At(now_ms),
             Vec::new(),
-            Delivery::default(),
+            delivery,
             viewport,
             launch,
         )
@@ -83,6 +89,7 @@ impl<D: DataSource> Runner<D> {
     ) -> Result<Runner<D>, RunnerError> {
         Self::boot_with_delivery_linked(
             RunnerLinks::ALL,
+            ModuleLinks::ALL,
             plan,
             data,
             kernel,
@@ -99,6 +106,7 @@ impl<D: DataSource> Runner<D> {
     #[allow(clippy::too_many_arguments)] // the host boot facts
     pub fn boot_with_delivery_linked(
         links: RunnerLinks,
+        seams: ModuleLinks<D>,
         plan: Plan,
         data: D,
         kernel: Kernel,
@@ -108,10 +116,19 @@ impl<D: DataSource> Runner<D> {
         viewport: crate::Viewport,
         launch: &str,
     ) -> Result<Runner<D>, RunnerError> {
-        let snapshot = carried.map_or(snapshot, |value| value.store.clone());
-        let seed = carried.map_or(Seed::Fresh, Seed::Carried);
+        let snapshot = carried
+            .filter(|c| !c.fresh_state)
+            .map_or(snapshot, |value| value.store.clone());
+        let seed = carried.map_or(Seed::Fresh, Carried::seed);
+        // Apple can deliver image sizes after a collection fill retires their views.
+        let kernel = match Platform::at_boot() {
+            Platform::Ios | Platform::Macos | Platform::Tvos | Platform::Watchos => {
+                kernel.with_view_retirement_tracking()
+            }
+            _ => kernel,
+        };
         Self::boot_inner(
-            links, plan, data, kernel, seed, snapshot, delivery, viewport, launch,
+            links, seams, plan, data, kernel, seed, snapshot, delivery, viewport, launch,
         )
     }
 
@@ -124,18 +141,17 @@ impl<D: DataSource> Runner<D> {
     /// Tell the runner its delivery facts. Every resource reading
     /// [`crate::delivery::SOURCE`] is answered again in one commit; `None`
     /// when the facts did not change, or when no resource reads them.
+    /// A refused commit keeps the previous facts.
     pub fn set_delivery(
         &mut self,
         delivery: Delivery,
     ) -> Result<Option<CommitReceipt>, RunnerError> {
-        if delivery == self.delivery {
-            return Ok(None);
-        }
-        self.delivery = delivery;
-        let which: Vec<usize> = (0..self.plan.resources.len())
-            .filter(|i| self.plan.str(self.plan.resources[*i].source) == SOURCE)
-            .collect();
-        self.recommit(which, "delivery")
+        self.replace_fact(
+            |r| &mut r.delivery,
+            delivery,
+            SOURCE,
+            |r, _, readers| r.recommit(readers, "delivery"),
+        )
     }
 
     /// [`Runner::set_delivery`] with the binary's own three facts read out
@@ -154,7 +170,7 @@ impl<D: DataSource> Runner<D> {
     /// shape names its fields. A field the runner does not know is a
     /// refusal — bake catches it first, as `bake-delivery-field`.
     pub(super) fn delivery_answer(&self, i: usize) -> Result<Value, DataError> {
-        let row = &self.plan.resources[i];
+        let row = self.resource_row(i);
         if row.args.len > 0 {
             return Err(DataError::BadArguments(format!(
                 "{SOURCE} takes no arguments"
@@ -180,5 +196,57 @@ impl<D: DataSource> Runner<D> {
             }
         }
         Ok(Value::record(fields))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn boot_on_ios(kernel: Kernel) -> Runner<()> {
+        let plan = contract::compile(
+            r#"component App
+  state showing = true
+  action remove
+    showing = false
+  view
+    column
+      if showing
+        image "fixture.png" testId="image"
+"#,
+        )
+        .unwrap();
+        Platform::Ios
+            .boot(|| {
+                Runner::boot_with_delivery(
+                    plan,
+                    (),
+                    kernel,
+                    None,
+                    Vec::new(),
+                    Delivery::default(),
+                    Default::default(),
+                    "/",
+                )
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn apple_delivery_boot_accepts_a_detached_kernel() {
+        let runner = boot_on_ios(Kernel::detached());
+        assert!(runner.kernel().is_detached());
+    }
+
+    #[test]
+    fn apple_delivery_boot_tracks_views_after_an_inherited_epoch() {
+        let mut kernel = Kernel::with_monospace();
+        kernel.continue_epoch(41);
+        let mut runner = boot_on_ios(kernel);
+        assert!(runner.kernel().epoch() > 41);
+        let key = runner.kernel().find_first_by_test_id("image").unwrap();
+        let image = runner.kernel().node_by_key(key).unwrap().id;
+        runner.act("remove", Vec::new()).unwrap();
+        assert!(runner.kernel().view_was_removed(image));
     }
 }

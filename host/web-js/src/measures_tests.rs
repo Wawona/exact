@@ -10,14 +10,14 @@ fn plan(tag: &str, design: &str, view: &str) -> exact_plan::Plan {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("app.tamber"), design).unwrap();
+    std::fs::write(dir.join("app.forma"), design).unwrap();
     std::fs::write(dir.join("app.contract"), view).unwrap();
     let plan = contract::compile_path(&dir.join("app.contract")).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     plan
 }
 
-const DESIGN: &str = "tamber t\n\naxes\n  density = regular | compact\n\ntheme\n  space.row = 12px\n    when density=compact: 0.5rem\n  radius.card = 6px\n  size.title = -exact-title1\n  line.hair = -exact-hairline\n  opacity.faded: number = 0.5\n    when density=compact: 0.25\n  weight.strong = 600\n";
+const DESIGN: &str = "forma t\n\naxes\n  density = regular | compact\n\ntheme\n  space.row = 12px\n    when density=compact: 0.5rem\n  radius.card = 6px\n  size.title = -exact-title1\n  line.hair = -exact-hairline\n  opacity.faded: number = 0.5\n    when density=compact: 0.25\n  weight.strong = 600\n";
 
 #[test]
 fn a_varying_length_or_number_is_a_property_declared_by_each_tuples_rule() {
@@ -153,10 +153,72 @@ fn a_bound_row_maps_a_tokens_name_to_its_css() {
         out.js
     );
     assert!(
-        out.js.contains(",\"padding-top\",\"px\",()=>$tl("),
+        out.js
+            .split(",\"padding-top\",\"px\",")
+            .nth(1)
+            .is_some_and(|b| b.split(';').next().unwrap().contains("$tl(")),
         "{}",
         out.js
     );
+}
+
+fn bound_length_maps(tag: &str, rows: &str) {
+    let plan = plan(
+        tag,
+        DESIGN,
+        &format!("component App\n  state w = \"space.row\"\n  view\n    text \"a\" {rows}\n"),
+    );
+    for development in [false, true] {
+        let out = crate::emit::emit(&plan, false, development).unwrap();
+        let map = |property: &str, id| {
+            let binding = out
+                .js
+                .split(&format!(",\"{property}\",\"px\",()=>"))
+                .nth(1)
+                .unwrap_or_else(|| panic!("{}", out.js));
+            let name = crate::measures::map_name(id, false, false, false);
+            assert!(
+                binding.split(';').next().unwrap().contains(&name),
+                "{binding}"
+            );
+            let value = out
+                .js
+                .split(&format!("const {name}="))
+                .nth(1)
+                .and_then(|m| m.split(';').next())
+                .unwrap_or_else(|| panic!("{}", out.js));
+            (name, value)
+        };
+        let (width_name, width) = map("width", exact_kernel::StyleId::Width);
+        let (spacing_name, spacing) = map("letter-spacing", exact_kernel::StyleId::LetterSpacing);
+        assert!(
+            width.contains("\"space.row\":\"var(--x-space-row)\""),
+            "width: {width}"
+        );
+        assert!(
+            !spacing.contains("\"space.row\":"),
+            "letter-spacing: {spacing}"
+        );
+        assert_ne!(width_name, spacing_name);
+        for value in [width, spacing] {
+            let constant = if development {
+                "\"radius.card\":\"var(--x-radius-card)\""
+            } else {
+                "\"radius.card\":\"6px\""
+            };
+            assert!(value.contains(constant), "{value}");
+        }
+    }
+}
+
+#[test]
+fn width_before_letter_spacing_keeps_their_bound_length_maps_distinct() {
+    bound_length_maps("width-first", "width=w letter-spacing=w");
+}
+
+#[test]
+fn letter_spacing_before_width_keeps_their_bound_length_maps_distinct() {
+    bound_length_maps("spacing-first", "letter-spacing=w width=w");
 }
 
 /// Review round 1: two varying numbers each get a sentinel no other is a
@@ -165,7 +227,7 @@ fn a_bound_row_maps_a_tokens_name_to_its_css() {
 /// builds.
 #[test]
 fn sentinels_stay_apart_and_unitless_lengths_and_weights_are_handled() {
-    let design = "tamber t\n\naxes\n  density = regular | compact\n\ntheme\n  opacity.a: number = 0.5\n    when density=compact: 0.25\n  opacity.b: number = 0.75\n    when density=compact: 0.6\n  stroke.width = 2px\n  weight.strong = 600\n";
+    let design = "forma t\n\naxes\n  density = regular | compact\n\ntheme\n  opacity.a: number = 0.5\n    when density=compact: 0.25\n  opacity.b: number = 0.75\n    when density=compact: 0.6\n  stroke.width = 2px\n  weight.strong = 600\n";
     let plan = plan(
         "apart",
         design,
@@ -219,7 +281,11 @@ fn a_rows_map_takes_its_kinds_and_an_svg_attribute_writes_inline() {
             .unwrap_or_default()
             .to_string()
     };
-    assert!(width.starts_with("\"px\",()=>$tl("), "{}", out.js);
+    assert!(
+        width.starts_with("\"px\",") && width.split(';').next().unwrap().contains("$tl("),
+        "{}",
+        out.js
+    );
     assert!(
         !map("$tl").contains("weight.strong") && map("$tl").contains("space.row"),
         "{}",
@@ -230,7 +296,7 @@ fn a_rows_map_takes_its_kinds_and_an_svg_attribute_writes_inline() {
         "{}",
         out.js
     );
-    let tile = "tamber t\n\naxes\n  density = regular | compact\n\ntheme\n  tile = 8px\n  tile.varying = 8px\n    when density=compact: 6px\n";
+    let tile = "forma t\n\naxes\n  density = regular | compact\n\ntheme\n  tile = 8px\n  tile.varying = 8px\n    when density=compact: 6px\n";
     let view = |token: &str| {
         format!("component App\n  view\n    svg viewBox=\"0 0 24 24\" width=24 height=24\n      pattern id=\"p\" width=\"{token}\" height=\"{token}\"\n        path d=\"M0 0L4 4\"\n")
     };
@@ -256,7 +322,7 @@ fn a_rows_map_takes_its_kinds_and_an_svg_attribute_writes_inline() {
 /// test reads a constant token's value, and a varying one may be below 1.
 #[test]
 fn an_attribute_map_holds_constants_and_opacity_reads_a_tokens_value() {
-    let tile = "tamber t\n\naxes\n  density = regular | compact\n\ntheme\n  tile = 8px\n  tile.varying = 8px\n    when density=compact: 6px\n  dim: number = 1\n  faded: number = 0.5\n    when density=compact: 0.25\n";
+    let tile = "forma t\n\naxes\n  density = regular | compact\n\ntheme\n  tile = 8px\n  tile.varying = 8px\n    when density=compact: 6px\n  dim: number = 1\n  faded: number = 0.5\n    when density=compact: 0.25\n";
     let plan = plan(
         "attribute",
         tile,
@@ -287,7 +353,7 @@ fn an_attribute_map_holds_constants_and_opacity_reads_a_tokens_value() {
 /// is no use of it; the build goes on.
 #[test]
 fn a_compared_name_is_no_inline_use() {
-    let design = "tamber t\n\naxes\n  density = regular | compact\n\ntheme\n  weight.strong: number = 600\n    when density=compact: 700\n";
+    let design = "forma t\n\naxes\n  density = regular | compact\n\ntheme\n  weight.strong: number = 600\n    when density=compact: 700\n";
     let plan = plan(
         "compared",
         design,
@@ -300,7 +366,7 @@ fn a_compared_name_is_no_inline_use() {
 /// value per tuple is the row's CSS; a bound shadow row maps its name.
 #[test]
 fn a_varying_shadow_is_a_property_and_a_bound_row_maps_its_name() {
-    let design = "tamber t\n\naxes\n  density = regular | compact\n\ntheme\n  shade = #00000040\n    when density=compact: #00000080\n  shadow.card: box-shadow = 0 1px 3px shade, inset 0 0 0 1px #ffffff\n  glow: text-shadow = 0 0 2px #ff0000\n";
+    let design = "forma t\n\naxes\n  density = regular | compact\n\ntheme\n  shade = #00000040\n    when density=compact: #00000080\n  shadow.card: box-shadow = 0 1px 3px shade, inset 0 0 0 1px #ffffff\n  glow: text-shadow = 0 0 2px #ff0000\n";
     let plan = plan(
         "shadows",
         design,
@@ -331,14 +397,14 @@ fn a_varying_shadow_is_a_property_and_a_bound_row_maps_its_name() {
 /// so a mode boundary writes the channel again (`$th`).
 #[test]
 fn a_bound_text_shadow_token_marks_its_read() {
-    let design = "tamber t\n\naxes\n  density = regular | compact\n\ntheme\n  glow: text-shadow = 0 0 2px light-dark(#000000, #ffffff)\n";
+    let design = "forma t\n\naxes\n  density = regular | compact\n\ntheme\n  glow: text-shadow = 0 0 2px light-dark(#000000, #ffffff)\n";
     let plan = plan(
         "text-shadow-read",
         design,
         "component App\n  state on = false\n  view\n    text \"a\" text-shadow=(on ? \"glow\" : \"none\")\n",
     );
     let out = crate::emit::emit(&plan, false, false).unwrap();
-    assert!(out.js.contains("const $tt=(M=>v=>typeof v===\"string\"&&Object.hasOwn(M,v.trim())?((globalThis.exact??={}).$th=1,M[v.trim()])"), "{}", out.js);
+    assert!(out.js.contains("const $tti=(M=>v=>typeof v===\"string\"&&Object.hasOwn(M,v.trim())?((globalThis.exact??={}).$th=1,M[v.trim()])"), "{}", out.js);
 }
 
 /// Stage 6 C: a type or family token is written as the kernel resolves each
@@ -346,7 +412,7 @@ fn a_bound_text_shadow_token_marks_its_read() {
 /// maps it to that row's part; one that varies by an app axis is refused.
 #[test]
 fn a_type_token_is_its_parts_and_a_varying_one_is_refused() {
-    let design = "tamber t\n\naxes\n  density = regular | compact\n\ntheme\n  type.a = -exact-title1/1.2 Georgia, serif\n  type.b = 1.25rem/1.4 system-ui\n  family.mono: family = ui-monospace\n  type.vary = -exact-body/1.2\n    when density=compact: -exact-footnote/1.1\n";
+    let design = "forma t\n\naxes\n  density = regular | compact\n\ntheme\n  type.a = -exact-title1/1.2 Georgia, serif\n  type.b = 1.25rem/1.4 system-ui\n  family.mono: family = ui-monospace\n  type.vary = -exact-body/1.2\n    when density=compact: -exact-footnote/1.1\n";
     let fixed = plan(
         "type",
         design,
@@ -379,7 +445,7 @@ fn a_type_token_is_its_parts_and_a_varying_one_is_refused() {
     )
     .unwrap();
     std::fs::write(
-        dir.join("app.tamber"),
+        dir.join("app.forma"),
         format!("{design}  family.shipped = \"Exciting\", serif\n"),
     )
     .unwrap();
@@ -405,7 +471,7 @@ fn a_type_token_is_its_parts_and_a_varying_one_is_refused() {
 /// its name to the property; a constant one stays its literal, as before.
 #[test]
 fn a_varying_type_or_family_token_is_a_property_a_row() {
-    let design = "tamber t\n\naxes\n  density = regular | compact\n\ntheme\n  type.a = italic 400 -exact-title1/1.2 Georgia, serif\n  type.vary = italic 600 -exact-body/1.2 Georgia, serif\n    when density=compact: italic 700 -exact-footnote/1.1 system-ui\n  family.vary: family = ui-monospace\n    when density=compact: Georgia, serif\n";
+    let design = "forma t\n\naxes\n  density = regular | compact\n\ntheme\n  type.a = italic 400 -exact-title1/1.2 Georgia, serif\n  type.vary = italic 600 -exact-body/1.2 Georgia, serif\n    when density=compact: italic 700 -exact-footnote/1.1 system-ui\n  family.vary: family = ui-monospace\n    when density=compact: Georgia, serif\n";
     let p = plan(
         "type-vary",
         design,
@@ -450,7 +516,7 @@ fn a_varying_type_or_family_token_is_a_property_a_row() {
         assert!(c.contains(part), "{part}\n{css}");
     }
     assert!(
-        r.contains("--x-family-vary:ui-monospace") && c.contains("--x-family-vary:\"Georgia\""),
+        r.contains("--x-family-vary:ui-monospace") && c.contains("--x-family-vary:Georgia"),
         "{css}"
     );
     // A bound row maps the varying token's name to its property, the
@@ -472,7 +538,7 @@ fn a_varying_type_or_family_token_is_a_property_a_row() {
 /// each row's property and its CSS per tuple (`parts`), never `inline`.
 #[test]
 fn a_development_build_makes_every_type_token_properties() {
-    let design = "tamber t\n\ntheme\n  type.a = 600 18px/1.4 Georgia, serif\n";
+    let design = "forma t\n\ntheme\n  type.a = 600 18px/1.4 Georgia, serif\n";
     let p = plan(
         "type-dev",
         design,
@@ -523,7 +589,7 @@ fn a_development_build_makes_every_type_token_properties() {
 /// a node with children stands, while the same row on a text reads it.
 #[test]
 fn a_type_tokens_properties_hold_their_edges() {
-    let design = "tamber t\n\naxes\n  density = regular | compact\n\ntheme\n  type.a-b = 600 18px/1.4 Georgia, serif\n  type.a.b = 600 20px/1.4 Georgia, serif\n  family.vary: family = ui-monospace\n    when density=compact: Georgia, serif\n";
+    let design = "forma t\n\naxes\n  density = regular | compact\n\ntheme\n  type.a-b = 600 18px/1.4 Georgia, serif\n  type.a.b = 600 20px/1.4 Georgia, serif\n  family.vary: family = ui-monospace\n    when density=compact: Georgia, serif\n";
     let p = plan(
         "type-edges",
         design,
@@ -549,10 +615,10 @@ fn a_type_tokens_properties_hold_their_edges() {
         "{css}"
     );
     // The column's bound family: its map leaves the varying token standing.
-    assert!(dev.js.contains("const $tly67c="), "{}", dev.js);
+    assert!(dev.js.contains("const $tly67ic="), "{}", dev.js);
     let container = dev
         .js
-        .split("const $tly67c=")
+        .split("const $tly67ic=")
         .nth(1)
         .unwrap()
         .split(";")
@@ -565,7 +631,7 @@ fn a_type_tokens_properties_hold_their_edges() {
     // The text's, the same row with no children: its own map, the property.
     let leaf = dev
         .js
-        .split("const $tly67=")
+        .split("const $tly67i=")
         .nth(1)
         .unwrap_or_else(|| panic!("{}", dev.js))
         .split(";")
@@ -582,7 +648,7 @@ fn a_type_tokens_properties_hold_their_edges() {
 /// writes none, in a development build as in release.
 #[test]
 fn a_bound_font_keeps_its_styles_weight_in_a_development_build() {
-    let design = "tamber t\n\ntheme\n  type.a = -exact-body Georgia, serif\n  type.b = -exact-title1 Georgia, serif\n";
+    let design = "forma t\n\ntheme\n  type.a = -exact-body Georgia, serif\n  type.b = -exact-title1 Georgia, serif\n";
     let p = plan(
         "type-bound-style",
         design,
@@ -641,4 +707,23 @@ fn a_token_in_a_math_function_is_its_var_where_the_page_declares_it() {
         !release.contains("7000") && !dev.contains("7000"),
         "{release}\n{dev}"
     );
+}
+
+/// @ref LLP 1123 D17 — a form the browser has no counterpart for, set through a length token, writes nothing and is
+/// warned for, not refused for want of a declaration; one whose value is its initial one in a mode is warned for too
+#[test]
+fn a_browserless_form_set_through_a_token_is_warned_for() {
+    let design = "forma t\n\naxes\n  density = regular | compact\n\ntheme\n  space.row = 12px\n    when density=compact: 0.5rem\n  space.none = 0px\n    when density=compact: 4px\n";
+    let warned = |tag: &str, value: &str| {
+        let view = format!("component App\n  view\n    column overflow-y=\"scroll\" -exact-keyboard-dismiss-padding=\"{value}\"\n");
+        let out = crate::emit::emit(&plan(tag, design, &view), false, false).unwrap();
+        assert!(!out.css.contains("keyboard-dismiss"), "{}", out.css);
+        (out.warnings.iter())
+            .filter(|w| w.contains(exact_web::css::NO_BROWSER_FORM))
+            .count()
+    };
+    assert_eq!(warned("calc", "calc(space.row + 4px)"), 1);
+    assert_eq!(warned("zero", "space.none"), 1);
+    // 0 in the default mode and 4 points in the compact one, which a token that is very large resolves to 0 too
+    assert_eq!(warned("max", "max(0px, calc(12px - space.row))"), 1);
 }

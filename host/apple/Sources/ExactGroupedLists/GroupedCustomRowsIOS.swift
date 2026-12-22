@@ -3,7 +3,7 @@
 // UIKit's list draws a cell's image, and the line under it starting under
 // its content, where a standard cell's starts under its text.
 import ExactKit
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 
 /// What a custom row draws as a standard cell would: the leading symbol it
@@ -38,12 +38,14 @@ extension GroupedListHost {
 }
 
 extension GroupedListView {
+    static func direction(of owner: NodeView) -> UISemanticContentAttribute {
+        owner.style["direction"]?.string == "rtl" ? .forceRightToLeft : .forceLeftToRight
+    }
+
     /// Its cells, headers and separators follow the list's direction, as
     /// UIKit mirrors its own lists; a view's `semanticContentAttribute`
     /// reaches no subview, a trait does.
     func followDirection() {
-        let direction: UISemanticContentAttribute = owner.style["direction"]?.string == "rtl" ? .forceRightToLeft : .forceLeftToRight
-        guard collection.semanticContentAttribute != direction else { return }
         collection.semanticContentAttribute = direction
         collection.traitOverrides.layoutDirection = direction == .forceRightToLeft ? .rightToLeft : .leftToRight
     }

@@ -1,11 +1,63 @@
 <!--
 `contract vocab <name>` answers each concept below with its whole idiom (LLP 1116.004 D5.1):
 what a builder looked up a recipe or the grammar for, answered in one lookup. A section is
-`## <name>: <what it does>`, then `names: …`, the other names it answers to, then the answer:
+`## <name>: <what it does>`, then `names: …` lines for its aliases, then the answer:
 a sentence or two, the minimal complete code, and the recipe for depth. A name that is also a
 tag, attribute or function prints its entry first, then the concept. Every `contract` block
 compiles (`contract/cli/tests/it/vocab.rs`).
 -->
+
+## viewport-and-container-units: viewport and container lengths
+names: viewport-units, vw, vh, vmin, vmax, svw, svh, lvw, lvh, dvw, dvh
+names: cqw, cqh, cqi, cqb, cqmin, cqmax
+
+Write viewport lengths as quoted CSS strings: `width="100vw"` is the viewport's
+width. `vw` and `vh` are 1% of its width and height; `vmin` and `vmax` are 1% of
+its smaller and larger side. `svw`/`svh`, `lvw`/`lvh` and `dvw`/`dvh` use the
+small, large and dynamic viewports. Browsers resolve `vw`/`vh` against the large
+viewport; native windows have no retractable browser chrome, so those three
+sizes coincide. Lengths update on resize. On iOS and the Mac every viewport unit
+is the window's wherever it is written: in a sheet, and on the Mac in a list's
+column beside its detail, in the detail's pane and beside a sidebar.
+
+Dimension rows (width/height, their min/max, padding/margins, offsets and border
+radii) and scalar rows (`font-size`, `line-height`, `letter-spacing`,
+`text-indent`, gaps, border widths, border spacing and `shape-margin`) take
+them, including in `calc()`, `min()`, `max()` and `clamp()` where the row admits
+those forms. `padding-left="calc(100vw - 100%)"` is the viewport width minus the
+containing block's width. Property-specific subsets still apply: `translate`,
+grid tracks and pixel-only rows such as `perspective` refuse viewport units.
+Unsupported units include `vi`, `vb` and the `s`/`l`/`d` forms of `vmin`/`vmax`.
+
+```contract
+component App
+  view
+    column width="100%" min-height="100dvh" padding-left="calc(100vw - 100%)"
+      text "Viewport lengths"
+```
+
+Dimension rows also accept container units (`cqw`, `cqh`, `cqi`, `cqb`, `cqmin`,
+`cqmax`), alone or in a math function: a share of the nearest content owner's
+content root on each axis its host fixes, else of the small viewport
+(LLP 1123 D16). The text and spacing rows that take viewport units take them
+too; custom properties and inset overrides refuse them.
+The web keeps CSS's units, which use the small viewport until a content root
+declares a container there; an SVG attribute using one is left unwritten.
+
+docs/contract-for-agents.md#viewport-and-container-units; CSS Values 4: https://www.w3.org/TR/css-values-4/#viewport-relative-lengths
+
+## bluetooth: Bluetooth grants for an app's native module
+names: device.bluetooth, device.bluetooth-background
+
+Declare `device.bluetooth purpose.bluetooth` in the data module's grants and
+`"purpose.bluetooth": "Reads your heart rate from your strap."` in `strings/en.json`.
+Apple derives `NSBluetoothAlwaysUsageDescription`; a sandboxed Mac also gets its
+Bluetooth entitlement. Android derives connection permission and CompanionDeviceManager
+setup metadata; the module asks for runtime permission itself.
+For an iOS central receiving peripheral updates in the background, add
+`device.bluetooth-background` without a purpose key beside the Bluetooth line.
+It derives `bluetooth-central` in `UIBackgroundModes` on iOS only. The native
+module owns Bluetooth calls; see docs/reference.md#bluetooth-in-a-native-module.
 
 ## scroll: scrolling to the top, or to an item
 names: scrollTo, scrollToTop, scroll-to-top, scrollToIndex, scrollIntoView, scrollTop, scrollToEnd, scrollToBottom, scroll-to-bottom
@@ -58,7 +110,9 @@ names: spinner, skeleton, baked, bake, first-frame
 A resource's `else` is its value until the first answer: `else empty()` is its shape's zero
 (`false`, `""`, `0`, `[]`), so a `loaded: bool` the source always answers `true` tells the
 first frame from an empty answer. `pending(r)` is true while a request is out, `failed(r)`
-once one failed with no answer. `progress` with no `value` is the system spinner.
+once one failed with no answer, and `current(r)` once what it shows answers its current
+arguments: "loading" is `not current(r)`, so a refresh (`pending`, still current) keeps the
+rows. `progress` with no `value` is the system spinner.
 
 ```contract
 shape Feed
@@ -140,7 +194,7 @@ component App
 - Each option is one short `text` (or a symbol `image` with an `aria-label`); leave its
   look unsaid. A radio that paints itself (its own `background-color`, `border` or
   `border-radius`, LLP 1104 D2) makes the group your drawn control on every host, keys
-  and all; `appearance="none"` on the `radiogroup` says so whatever the radios write. Six or more options, or long labels: a `select` (`contract vocab select`). A setting on or off: `input
+  and all; `appearance="none"` on the `radiogroup` says so whatever the radios write. Six or more options, or labels that do not fit side by side at the largest text size (verify reads it): a `select` (`contract vocab select`). A setting on or off: `input
   type="checkbox" switch`.
 - An item checked off (a to-do, a shopping list) is a plain `input type="checkbox"`: on iOS
   the checklist's circle, as Reminders draws it, never a switch. Several of a fixed set (a
@@ -186,6 +240,9 @@ test "a course is picked"
 - In a test or a drive, `type` picks an option by its `value`; a tap does not open the menu.
 - An option whose `value` is `""` stands for none chosen ("None", "Choose…"). Two to five
   short options are a `choice` (a segmented control).
+- A `select` is no wider than what holds it (an implied `max-width: 100%`), however long its
+  options. Beside a label in a row it keeps its width until the row is full: let the row
+  wrap (`flex-wrap="wrap"`), or give the select `min-width=0` to shrink with the row.
 
 ## screen: a second screen, a list and its detail, and Back
 names: navigate, navigation, navigationBack, back, detail, route, routes, router, list-detail, master-detail, deep-link, deep link, protocol_handlers, openURL, url-scheme, react-router, back button, back-button, back title, backButtonDisplayMode, headerBackTitle, backButtonTitle, backBarButtonItem, navigationBackTitle, large title, large-title, largeTitle, prefersLargeTitles, navigation bar, navigation-bar, navbar, UINavigationBar, phase, stage, anchor, hashchange, location.hash
@@ -213,7 +270,7 @@ component App
     main navigationKey=`${top(nav).id}` navigationBack="back" navigate=follow width="100%" height="100%"
       for e in stack(nav) key=e.id
         if e.name == "recipes"
-          column navigationKey=`${e.id}` navigationScroll="list" position="absolute" inset=0 display="flex" flex-direction="column"
+          column navigationKey=`${e.id}` navigationSplit="split" navigationScroll="list" position="absolute" inset=0 display="flex" flex-direction="column"
             header padding="8px 16px"
               text "Recipes" role="heading" aria-level=1
             list id="list" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0
@@ -229,11 +286,16 @@ component App
             text "Two eggs, a cup of flour, a cup of milk." padding=16 testId="recipe-body"
 ```
 
-- A window 900 px wide or more on the web shows the list beside its detail, as a split view
-  does, with nothing to write: the first route's rows push (a `link`, or a `press` that writes the
-  router) and draw the `forward-chevron`; a chevron on a row that only selects is decoration. A
-  phone pushes. A row pressed while a detail shows pushes another; to swap the detail instead,
-  `open` replaces when one shows: `nav = top(nav).name == "recipe" ? replace(nav,
+- A wide window shows the list beside its detail, as a split view does, where the first route asks
+  with `navigationSplit="split"`: 840 px and up or across a hinge on the web, and on iOS UIKit's
+  split view where UIKit shows both columns: an iPad, in a tab too, and the iPhone Duo open, outside
+  a tab (LLP 1127); the Mac, the painted hosts and an iPad outside a tab split such a list unasked,
+  an iPad unless the list is written as a grid of columns (`contract vocab navigationSplit` says
+  what one is), and `"none"` pushes everywhere. The first route's rows push (a `link`, or a `press`
+  that writes the router) and draw the `forward-chevron`; a chevron on a row that only selects is
+  decoration. On iOS and the web a narrow window pushes, unless a hinge divides it on the web; the
+  Mac splits at any width. A row pressed while a detail shows pushes another; to swap the detail
+  instead, `open` replaces when one shows: `nav = top(nav).name == "recipe" ? replace(nav,
   path("recipe", name)) : push(nav, path("recipe", name))`.
 - The chevron is the row's last child with no colour or size of yours: UIKit's grey
   disclosure. A row that wraps (`flex-wrap`) at large text sizes wraps its parts in a `row
@@ -252,7 +314,10 @@ component App
   return by Back or a tab keeps its place. A test opens there with `at "/recipe/Ramen#steps"`.
 - A welcome shown at first launch only is not a second route: the main screen is the root
   route and shows the welcome while a `persist` flag is unset (docs/recipes/first-launch.md).
-  A stack's first visit keeps its root route: `replace` to another route is refused there.
+- `replace(nav, url)` swaps the screen shown for another in place, a stack's first included:
+  the stack keeps its depth and the visit its id, so a route keyed `${e.id}` stays mounted,
+  with no transition. At another path its scrollers open at their start, as a browser's new
+  page does, or at their `scrollTop=`; `scroll-restoration="manual"` keeps one where it was.
 - A route's first child, a `header` holding one heading, is iOS's navigation bar: an
   `aria-level=1` heading is its large title, a lower level the inline title. A pushed route
   has the platform's Back button and edge swipe with nothing written; a control whose `id`
@@ -300,7 +365,13 @@ A form you lay out (fields, Save, Cancel) is a route presented as a sheet:
 `navigationBack` names, so the iOS swipe down and the web's Escape press it, and the screen
 under it is inert. A question with buttons only is a `dialog role="alertdialog"`
 (`contract vocab confirm`). A `dialog` you lay out yourself is a smaller thing: the web's and
-macOS's modal `dialog`, and on iOS a sheet as tall as its content, with no bar.
+macOS's modal `dialog`, and on iOS a sheet as tall as its content, with no bar. The dialog
+has `fit-content` width, as in HTML: put `width="100%" box-sizing="border-box"` on the `dialog`
+itself to fill the iOS sheet between its side insets. A percentage width on a child alone
+resolves against the dialog's width. One whose own
+`background-color` or `background-image` you write is your box, not the platform's: on iOS it is
+HTML's top layer, over any sheet, centred, its own `animation` its entrance and, when an `if`
+removes it, its `-exact-exit-animation` its exit.
 `role="dialog"` on a `column` gets no Escape, focus or sheet anywhere. A `dialog` opens with
 `showModal(id)` or `commandfor=id command="show-modal"` and takes no `open`: in HTML `open` alone
 shows a dialog non-modally, and a dialog that state holds open is not available yet.
@@ -359,8 +430,8 @@ More: docs/recipes/navigation-stack.md (a list, its detail, a create sheet, a de
 names: confirmation, alert, alertdialog, delete-confirmation, Alert, showModal, prompt, rename, action sheet, action-sheet, actionSheet, ActionSheetIOS, showActionSheetWithOptions, UIAlertController
 
 A `dialog role="alertdialog"`: its `aria-label` the question, a `text` the message, each action
-a `button` with `press` that also closes it, and one Cancel (a closing button with no
-`press`). It is iOS's alert, the web's modal `dialog`, macOS's alert. Open it from an action
+a `button` with `press` that also closes it, and either one Cancel (a closing button with no
+`press`) or two actions with no Cancel. It is iOS's alert, the web's modal `dialog`, macOS's alert. Open it from an action
 with `showModal(id)` (an action that asks first), or from a button with
 `commandfor=id command="show-modal"`. It takes no `open`: in HTML `open` alone shows a dialog
 non-modally, and a dialog that state holds open is not available yet.
@@ -397,7 +468,10 @@ component App
   as its own text field, macOS's `NSAlert` beneath its message; each keystroke is the input's
   `input`, so the action's `press` reads `draft`. Return presses the first action that is not
   destructive (nothing while it is disabled), unless the field has a `submit`, which then has
-  Return alone. `disabled=(draft == "")` on Save dims it while the field is empty.
+  Return alone. `disabled=(draft == "")` on Save dims it while the field is empty. If Save's
+  `press` action clears `draft` (so the button becomes `disabled`), HTML skips its `command="close"`
+  and the alert stays open: call `close("id")` from the action instead of `commandfor`/`command="close"`,
+  or clear `draft` in the mutation's `then` or the dialog's `close` handler.
 - An alert that only tells ("Couldn't save.") is a `text` and one closing button, no action:
   the platform's one-button alert. Set the message in state, then `showModal(id)`
   (`contract vocab error-alert`). Leave `closedby` unwritten: iOS has no dismissible form of it.
@@ -461,8 +535,10 @@ More: docs/recipes/dates-and-days.md, docs/recipes/timers.md
 ## persist: keep a setting across launches
 names: persisted, remember, localStorage, AsyncStorage, UserDefaults
 
-A root `state` that ends in `persist` is read before the first frame and saved after every
-change (the page's `localStorage`, `UserDefaults` on Apple): no data module, grant or JSON.
+The host reads a root `state` declared `persist` from storage before the first frame.
+On the web JS target, an unsaved state starts writing to storage when a commit
+first leaves it at a different value. Once saved, a return to the initial value
+is also saved.
 
 ```contract
 component App
@@ -484,8 +560,19 @@ component App
 
 More: docs/recipes/persisted-setting.md
 
+## forget: reset a remembered setting
+
+On the web JS target, `forget <slot>` removes the stored value of a root state
+declared `persist` or `persist window`. The action restores the state's initial
+value in the same commit. The key stays absent until a commit leaves the state
+at a different storable value. A tab that sees a shared key's removal restores
+its own initial value. Runner hosts refuse the statement at build time
+(LLP 1018 D2).
+
+More: docs/recipes/persisted-setting.md
+
 ## swipe: a list row's swipe actions
-names: delete, swipe-actions, swipeActions, swipe-to-delete, swipeleft, swipeContent, swipeLeading, swipeTrailing, swipe actions
+names: delete, swipe-actions, swipeActions, swipe-to-delete, swipeContent, swipeLeading, swipeTrailing, swipe actions
 
 `delete=action` on a list row is its swipe to delete: a red Delete beside the row, which a
 full swipe performs. On iOS it is UIKit's own swipe action; on the web and the Mac the row
@@ -511,6 +598,14 @@ component App
 - On a row of a grouped list's `section`, or of a `list` whose rows go down the page;
   anywhere else it does nothing (warning `lower-delete-row`). A `list` with sections is a
   grouped list only with `appearance="auto"` (warning `lower-list-section`).
+- `swipe=action swipe-follow="left"` (or `"right"`) is not a swipe action: the node follows
+  the finger one way and the one action runs when it lifts at or past 64 points, with no
+  button revealed (a message's swipe to reply; `contract vocab swipe-follow`). A row that
+  shows Delete is `delete=`.
+- `swipe=action swipe-flick="down"` is not a swipe action either: the platform's discrete
+  swipe, which nothing follows, runs the action once (a flick down on a composer that puts the
+  keys away; `contract vocab swipe-flick`). An element takes one `swipe` and exactly one of
+  the two.
 - Other actions than Delete (Pin, Flag, a leading action, several) are the long form: a
   horizontal snap `scroll` laid out as a row (`display="flex"`), naming its content
   (`swipeContent`) and its actions (`swipeTrailing`, `swipeLeading`: buttons' `id`s, inside
@@ -555,8 +650,8 @@ More: docs/recipes/list-rows.md (search, filter, the long-press menu)
 ## task: a timer, once or repeating (every, after)
 names: every, after, timer, interval, setInterval, setTimeout, debounce
 
-A root `task` has one schedule: `every(ms, action)` repeats, `after(ms, action)` fires once,
-`every(frame, action)` ticks once a display frame. `task t mount` runs from launch; `task t
+A `task` has one schedule: `every(ms, action)` repeats, `after(ms, action)` fires once,
+`every(frame, action)` ticks once a display frame per armed instance. `task t mount` runs from mount; `task t
 when cond` only while `cond` holds, and `key=x` restarts it when `x` changes. The interval is
 a literal number of milliseconds, and the action takes no parameters.
 
@@ -581,10 +676,13 @@ More: docs/recipes/timers.md
 ## mutation: a write to the data module, and its reply (send)
 names: send, mutate, post, put, patch, request
 
-`mutation name as shape T` is the reply slot, an option (`none` until the reply lands);
-`send name = source(args)` in an action asks the data module's source. `pending(name)` is true
-while it is in flight; `refreshes res` asks a resource again when the reply lands, `then act`
-runs an action (no parameters) after it, `queue` keeps sends in order.
+`mutation name as shape T` holds `option<T>`, initially `none`. In an action,
+`send name = source(args)` asks the data module. `pending(name)` reports a
+request in flight. `refreshes res` asks `res` again when the reply lands.
+`then act` can pass the last admitted reply of type `T` before the action runs,
+even if the slot changed. Web JS uses a parameterless action that can read the slot.
+A send replaces the one in flight. `queue` sends in order. `parallel` allows
+overlap and takes no `then`.
 
 ```contract
 shape Reply
@@ -600,18 +698,19 @@ component App
       text `Add (${items.length})`
 ```
 
-- One send of a mutation per path (`analyze-send-twice`): a second write needs its own mutation or
-  `queue`. Read the reply with `match added { case some(r) => r.ok, case none => false }`.
+- To send twice on one path, use two mutations, `queue` or `parallel`
+  (`analyze-send-twice`).
 
 More: docs/recipes/after-a-write.md
 
 ## resource: a read from the data module
-names: source, sources, fetch, load, useEffect, useQuery, query
+names: sources, fetch, load, useEffect, useQuery, query
 
-`resource name = source(args) as shape T else empty()` asks the source in `app.ts` and shows its
-answer as `name`; the arguments are state, so a change asks again. Until the first answer it is
-`else empty()`, the shape's zero (`[]`, `""`, `0`, `false`). `pending(name)` is true while a
-request is in flight, `failed(name)` when it had no answer. Only the root declares one.
+`resource name = source(args) as shape T else empty()` asks the source in `app.ts`
+(or a declared `source`) and shows its answer as `name`; the arguments are state, so a change asks again. Until the first answer it is
+`else empty()`, the shape's zero. `pending(name)`: a request out; `failed(name)`: no answer;
+`current(name)`: it shows its arguments' answer. `when cond` asks nothing while `cond` is
+false. A root or a child at a bounded use may declare one; each instance owns its request.
 
 ```contract
 component App
@@ -625,10 +724,57 @@ component App
       text `${hits.length} found` testId="n"
 ```
 
-- The source answers exactly the shape (an extra field fails it), and a failed fetch is data, not
-  an exception. A child takes what it shows as props; `refresh name` in an action asks again.
+- `app.ts` answers exactly the shape; a failed fetch is data, not an exception.
+  `refresh name` in an action asks again.
+- `transient` after the shape: never kept for the next launch (`vocab transient`, `keep`).
 
 More: docs/recipes/fetch-loading-error.md
+
+## transient: whether a resource's answer is kept for the next launch
+names: keep, no-store, volatile, ephemeral
+
+A resource's answer is kept for the next launch unless the resource says otherwise, with one
+word after its shape. A stream's is not: once the host holds a resource's stream, its answers
+are kept only with `keep`, and the answer kept for it before is forgotten.
+
+- `transient`: the answer is never kept.
+- `keep`: a stream's answers are kept as another resource's are, and so is an `exactSurface`
+  reader's record. In an app whose Health, contacts, calendar or photo-library grant keeps no
+  answers, this one is kept: it is the author's word that the answer holds no data from those
+  stores. Elsewhere it changes nothing.
+
+## source: one HTTP request declared in Contract (a GET, a GraphQL query), with no data module
+names: declared, http, get, rest, endpoint, url, api, graphql, json, pointer
+
+`source name(param: type) as shape T`, at the top of `app.contract`, then `fetch()`'s lines:
+`url` (required; `{param}` puts the argument in, encoded), `method` (`GET` unless named),
+`header "Name" "value"` (`{param}`, or `{secret:name}` for a secret the data module keeps),
+`body json` (the parameters as one JSON object) or `graphql "…"` (a `POST` of the operation and
+its variables), and `pointer "/data/items"` (a JSON Pointer to the answer). The runner makes the
+request, so an app whose sources are all declared needs no `app.ts` and its native build links no
+JavaScript engine. The URL's origin is its grant. The answer reads the shape's fields by name
+and ignores the rest; an absent `option` field is `none`.
+
+```contract
+shape Current
+  temperature_2m: number
+
+source weather(latitude: number, longitude: number) as shape Current
+  url "https://api.open-meteo.com/v1/forecast?latitude={latitude}&longitude={longitude}&current=temperature_2m"
+  pointer "/current"
+
+component App
+  resource now = weather(52.52, 13.41) as shape Current
+  view
+    text `${now.temperature_2m}°` testId="temp"
+```
+
+- `failure(now)`: `offline`, `timeout` or `refused` as the network failed, `error` for a status
+  outside 200–299 or a GraphQL `errors` (its `extensions.code` is `reason`), `shape` for an answer
+  outside the shape. Token refresh, pagination, offline queues and overlays stay in `app.ts`.
+- A `send` may use one with `method "POST"` and `body json`; rename a field in a `derive`.
+
+More: docs/recipes/declared-source.md
 
 ## match: take an option apart (some, none)
 names: case, option, optional, null, undefined, nullable
@@ -650,6 +796,35 @@ component App
 ```
 
 - `if x` needs a bool, never an option: take it apart with `match`, or compare it.
+- `match` also chooses by a value, `case "a"` per arm: `vocab switch`.
+
+## switch: choose by a value with match (case, else)
+names: case-value, enum-match, exhaustive, default
+
+`match` chooses by a `string`, `number`, `bool` or `enum<…>`: one literal per `case`, the first
+equal one chosen, `else` last. Over an enum or a bool, leave out `else` and every member needs a
+case, so a new member is refused where it is not handled. Over a string or number an expression
+needs `else`; a view or action does not. A view and an action take each `case "x"` over its block.
+
+```contract
+fn label(status: string): string = match status {
+  case "triage" => "Triage",
+  case "in_progress" => "In Progress",
+  else => "Done"
+}
+
+component App
+  state status = "triage"
+  view
+    column
+      text label(status) testId="label"
+      match status
+        case "triage"
+          text "New" testId="badge"
+```
+
+- `case _` and `default` are `else`; one `match` takes an option or a value, never both.
+- In an action, a `case` arm may be empty (doing nothing while counting toward exhaustiveness); `else` needs a body.
 
 ## for: one node per item
 names: each, forEach, v-for, list-render, index
@@ -675,7 +850,8 @@ names: when, else, conditional, v-if, ternary
 
 `if cond` over indented nodes shows them while `cond` is true; `else if cond` and `else` follow
 at its indent. The condition is a bool, with no truthiness (`xs.length > 0`, not `xs`).
-A view and an action choose with `if`, an expression with `cond ? a : b`; `when` is a task's gate.
+A view and an action choose with `if`, an expression with `cond ? a : b`, and any of them by one
+value's cases with `match` (`vocab match`); `when` is a task's gate.
 
 ```contract
 component App
@@ -799,7 +975,7 @@ component Tag
       text label
 ```
 
-- Resources, mutations and tasks are the root's: a child takes their results as props.
+- A child at a bounded use owns its resources, mutations and tasks until destroyed. Gate hidden screens' work on activity.
 
 ## derive: a value computed from state
 names: computed, memo, useMemo, selector, getter
@@ -822,7 +998,7 @@ component App
 ## action: what a press, an input or a key does
 names: state, useState, handler, onClick, onPress, onChange, setState, reducer
 
-`action name(params)` over indented statements: `x = expr` on its own state, `let`, `send`, `refresh`,
+`action name(params)` over indented statements: `x = expr` on its own state, `let`, `send`, `refresh`, `forget`,
 `if`/`else`, `match`, a host command, or a call of another action. No loops, awaits or returns; the
 writes commit together. An event passes the arguments the handler captured, then its payload:
 `press=add(1)`, `input=edit` (the new text), `change=toggle(i.id)` (the new bool).
@@ -896,7 +1072,7 @@ along the gradient line. `background-attachment` takes `scroll` or `fixed`;
 hatch on separate rows does not establish one pattern across the list.
 
 ## menu: a pull-down menu of actions, and a long-press one
-names: menus, popover, dropdown, pulldown, pull-down, popupmenu, menu at the click, popup at point, contextPopover, UIMenu, context menu, context-menu, contextMenu, UIContextMenuInteraction, menuitemradio, menuitemcheckbox, checkmark
+names: menus, popover, dropdown, pulldown, pull-down, popupmenu, menu at the click, popup at point, contextPopover, UIMenu, context menu, context-menu, contextMenu, UIContextMenuInteraction, menuitemradio, menuitemcheckbox, checkmark, menuOrder, preferredMenuElementOrder, menu order, reversed menu, menu section, section title, displayInline, sectionHeader, keepsMenuPresented, keep menu open, multi-select menu, menuActionDismissBehavior
 
 A menu is HTML's: a `column popover="auto" role="menu"` of `button`s, opened by a button's
 `popovertarget` (on iOS a `UIMenu`; in a `header`, the bar item's pull-down). A long-press
@@ -936,16 +1112,40 @@ component App
 - A row's second `text`, under the first (a block `button`, or `flex-direction="column"`), is
   its grey subtitle: `text "Name"` then `text "A to Z"`. Side by side they stay one title.
 - An `hr` between rows starts a section; `destructive=true` paints a row red.
+- A titled section is a `column role="group" aria-label="Your presets"` holding its rows, as
+  WAI-ARIA groups a menu's items: iOS shows the title over the section
+  (`UIMenu(title:options: .displayInline)`), the Mac a section header, Android, Linux and
+  Windows a title row. The web draws the group as written, so to show the title there too,
+  write it inside as `text "Your presets" id="mine"` and name it with `aria-labelledby="mine"`
+  in place of `aria-label`: the native menus take that text as the title, not as a row.
+- iOS puts the first row nearest the finger, so a menu opening upward from near the bottom
+  of the screen shows its rows last first. `menuOrder="fixed"` on the trigger keeps them as
+  written; `"priority"` always puts the first row nearest the finger.
+- Several picks in one open menu (a filter's tags): `keepsMenuPresented=true` on the menu
+  or submenu column, or on one row (`false` on a row closes it again), and no
+  `popovertargetaction="hide"` on those rows. A row that hides its menu, follows a link or
+  opens something still closes it. iOS keeps the menu open and redraws its checks after
+  each pick, as the web does; the other hosts close it, and its next open shows the checks.
+  On iOS a row that hides only its submenu closes the whole menu, and so does a change to
+  the image of the bar button that opened it; a long-press menu that a keyboard's menu
+  key opened closes at every pick.
 - At the click, as Electron's `Menu.popup({x, y})`: the button's `press` action takes
-  `e: MouseEvent`, keeps `e.clientX`, `e.clientY` (both 0 from a key; then leave the insets
-  `auto`), and calls `showPopover("menu", source="button")`; the popover writes them as `left`
-  and `top` with `margin=0` and no `position-area`. iOS keeps the menu on its invoker (LLP 1021 D2).
+  `e: MouseEvent`, keeps `e.clientX`, `e.clientY`, and calls `showPopover("menu", source="button")`.
+  Leave the insets `auto` when the point is 0, 0 so the menu opens at its invoker. Presses
+  replayed during web page activation keep the click count and device and report 0, 0.
+  Otherwise write the point as `left` and `top` with `margin=0` and no
+  `position-area`. iOS keeps the menu on its invoker (LLP 1021 D2).
+- A viewport-fixed popover's literal `top` or `bottom` can use `anchor(top)`, `anchor(bottom)`, or
+  `anchor(center)` with `position-area` unset. Open it with `showPopover(id, source=…)`, use
+  `position-try-fallbacks="flip-block"` to flip to the opposite edge, and use `margin-top` or
+  `margin-bottom` for a gap. Both web targets place it; native builds emit `style-undrawn`
+  (LLP 1159.000) and terminal entries refuse it (LLP 1021 D2).
 
 A test opens one with `tap "sort"`, a long-press one with `tap "row-1" contextmenu`, then
 taps the item. A row whose `popovertarget` names another menu is its submenu.
 
-## search: the bar's search field, filtering a list or querying a server
-names: searchable, searchbar, search-bar, UISearchBar, UISearchController, search bar, search field, hidesSearchBarWhenScrolling, hideWhenScrolling, sticky search
+## search: the bar's search field, filtering a list or querying a server, and a search tab
+names: searchable, searchbar, search-bar, UISearchBar, UISearchController, search bar, search field, hidesSearchBarWhenScrolling, hideWhenScrolling, sticky search, search tab, UISearchTab, Tab(role: .search), automaticallyActivatesSearch
 
 An `input type="search"` in a route's `header` is the bar's search field: on iOS UIKit's
 search controller (a magnifier, a clear button, Cancel), on the web a field under the title.
@@ -977,9 +1177,10 @@ component App
                   text n
 ```
 
-- On iOS the field scrolls away with the content while it is empty, as UIKit's does;
-  `position="sticky" top=0` on the `input` keeps it shown (`hidesSearchBarWhenScrolling =
-  false`, React Navigation's `hideWhenScrolling={false}`).
+- Where iOS sets the field under the title, it scrolls away with the content while it is
+  empty, as UIKit's does; `position="sticky" top=0` on the `input` keeps it shown
+  (`hidesSearchBarWhenScrolling = false`, React Navigation's `hideWhenScrolling={false}`).
+  In a bar (a single stack's bottom bar on an iPhone from iOS 26) it stays.
 - `flex-wrap` and `width="100%"` give the field its own line on the web; iOS places it
   itself. A field in the content with a Search button beside it is a web form's, a tell.
 - While the person searches, iOS hides the bar and its buttons
@@ -1030,6 +1231,78 @@ component App
 
 More: docs/recipes/list-rows.md
 
+**A search tab.** The root tab that says `rel="search"` (HTML's link type for "an interface
+for searching") is the app's search tab, a destination of its own: it stays `role="tab"`, and is written last. On iOS 18 and later, in a bar of five tabs or
+fewer, it is a `UISearchTab` with the tab's own symbol and label; its root route's header
+`input type="search"` is its field, which UIKit moves into the bar when the tab is
+selected. On iOS 26 and later, `autofocus` on that field opens it each time the tab is
+selected. Where the tab is drawn is UIKit's default: iOS 26 sets it apart at the bar's
+trailing end, with a field or without; iOS 27 and later set it apart with `autofocus`, and
+draw it among the others without it or with no field (the HIG's standard search tab, over
+a landing page). The web, the Mac's sidebar and the other hosts keep the tab where it is
+written.
+
+```contract
+routes nav
+  tab home "/"
+  tab find "/find"
+
+component App
+  state query = ""
+  action pick(name: string)
+    nav = select(nav, name)
+  action follow(url: string)
+    nav = go(nav, url)
+  action edit(v: string)
+    query = v
+  view
+    main navigationKey=`${top(nav).id}` navigationBack="back" navigate=follow width="100%" height="100%"
+      display="flex" flex-direction="column"
+      column flex=1 min-height=0 position="relative"
+        for t in nav.tabs key=t.name
+          column role="tabpanel" id=`panel-${t.name}` position="absolute" inset=0
+            for e in t.stack key=e.id
+              column navigationKey=`${e.id}` position="absolute" inset=0 display="flex" flex-direction="column"
+                header
+                  text (e.name == "home" ? "Home" : "Speakers") role="heading" aria-level=1
+                  if e.name == "find"
+                    input type="search" autofocus value=query input=edit placeholder="Search speakers"
+                      testId="speaker-search"
+                scroll flex=1 min-height=0
+                  text query
+      row role="tablist"
+        button role="tab" aria-controls="panel-home" aria-selected=(nav.tab == "home") press=pick("home")
+          testId="tab-home" flex=1
+          image "symbol:home"
+          text "Home"
+        button role="tab" rel="search" aria-controls="panel-find" aria-selected=(nav.tab == "find")
+          press=pick("find") testId="tab-find" flex=1
+          image "symbol:people"
+          text "Speakers"
+```
+
+- A field on a list's own screen filters that list (`contract vocab search`); a search tab
+  searches the app. Never push a route for the bar's search.
+- `role="search"` on a tab (Expo's trigger) is refused: a tablist owns only tabs. A second
+  `rel="search"`, or one not on the last tab, is a warning.
+- A test taps the tab and types its field: `tap "tab-find"`, `type "speaker-search" "Ada"`.
+- To set the tab apart on iOS 27 with no field, name it in the `tabs` hatch of the app's
+  Swift module (`AppHatches`, which `bun exact.mjs hatch --app` writes), once. A bar of
+  more than five tabs has no `UISearchTab` to name. Never clear it: on the iPhone Duo's
+  rail, a bar that drops prominence and takes it again throws. A hatch runs after first
+  pixel, so at a cold launch the bar's first frame can show the tab among the others.
+
+```swift
+#if os(iOS)
+override func tabs(_ tabs: ExactTabs) {
+    guard #available(iOS 27.0, *), let search = tabs.controller.tabs.first(where: { $0 is UISearchTab }) else { return }
+    tabs.controller.prominentTabIdentifier = search.identifier
+}
+#endif
+```
+
+More: docs/recipes/tabs.md
+
 ## menubar: adding commands to the Mac menu bar
 names: -exact-menu, -exact-menu-remove, -exact-menu-keys
 
@@ -1037,23 +1310,25 @@ On a button, `-exact-menu` is a literal `about` (directly under About), `app`,
 `file`, `edit`, `view`, `go`, `window`, `help` or `none` (no item; the chord
 stays a shortcut). `dock` beside one of them, or alone, also files the button
 in the app's Dock menu (`-exact-menu="file dock"`). `status` alone presents the
-button as the app's status item: a menu bar item on macOS, a notification-area
-icon on Windows; it takes the button's place, its `popovertarget` menu is the
-item's menu, and with another id it fails `lower-menu-status` (LLP 1133.025).
+button as the app's status item, a menu bar item on macOS or a
+notification-area icon on Windows; it takes the button's place, its
+`popovertarget` menu is the item's menu, and with another id it fails
+`lower-menu-status` (LLP 1133.025).
 It adds an item even without a chord and overrides
 `aria-keyshortcuts` chord filing. The item's label is the button's accessible
 label or text; `disabled` disables it. An item in the app menu or Help is the
 app's: enabled with no key window, under a sheet and under a Contract modal dialog.
 Hidden/removed buttons leave the menu. Other hosts keep the ordinary button
 and ignore the hint. The agent taps the button. A root
-`-exact-menu-remove="show-tab-bar autofill close-all"` removes selected
-standard items and their menu equivalents. The fixed ids are `close-all`, `autofill`, `show-tab-bar`, `show-all-tabs`, `enter-full-screen`,
+`-exact-menu-remove="show-tab-bar close-all"` removes selected
+standard items and their menu equivalents. The fixed ids are `close-all`, `show-tab-bar`, `show-all-tabs`, `enter-full-screen`,
 `minimize`, `zoom`, `bring-all-to-front`, `show-previous-tab`, `show-next-tab`,
 `move-tab-to-new-window`, `merge-all-windows`, `back` (Go ▸ Back), `forward` (Go ▸ Forward), `develop` (the
 Develop menu; its chords stay), `paste-and-match-style`, `find`,
 `spelling-and-grammar`, `substitutions`, `transformations`, `app-help` (Help ▸
 *App* Help), `actual-size`, `zoom-in`, `zoom-out`, and `status-quit` (the
-host's Quit ending a status item's menu).
+host's Quit ending a status item's menu). AppKit's AutoFill submenu is not
+one: nothing public identifies it.
 The whitespace-separated list must be literal; unknown ids and nested use fail
 with `lower-menu-remove`, naming the set. Empty removes nothing; duplicates
 are harmless. The view’s root is a node, not a conditional. Root replacement and
@@ -1063,8 +1338,8 @@ A root `-exact-menu-keys="close-window=none"` keeps File ▸ Close Window with n
 chord, so ⌘W reaches the page; declare `-exact-menu-remove="close-all"` with it,
 or AppKit's Close All ⌥⌘W shows as a row of its own. `close-window=Meta+Shift+W`
 gives it ⇧⌘W. `close-window` is the one id; the chord is one `aria-keyshortcuts`
-chord with `Meta` that is not the host's or the system's own (⌘Q, ⌘W, ⌘H, ⌘M,
-⌘-comma and the like). Another id, an id named twice, a chord without `Meta`, a
+chord with `Meta` or `Mod` that is not the host's or the system's own (⌘Q, ⌘W, ⌘H, ⌘M,
+⌘-comma and the like). Another id, an id named twice, a chord without `Meta` or `Mod`, a
 standard chord and nested use fail with `lower-menu-keys`. An app command with
 the chord still takes it; without the declaration Close Window has ⌘W (LLP 1021
 §5.3.3).
@@ -1075,7 +1350,7 @@ component App
   action checkUpdates
     message = "Checking…"
   view
-    column -exact-menu-remove="show-tab-bar autofill close-all"
+    column -exact-menu-remove="show-tab-bar close-all"
       button "Check for Updates…" -exact-menu="app" press=checkUpdates testId="updates"
       text message
 ```
@@ -1108,17 +1383,101 @@ component App
 - `::before` and `::after` are refused: Contract has no generated box. Write what they would show as
   a child (a `text`, an `image`).
 
+## ::backdrop: what lies beneath a modal dialog
+names: backdrop, scrim, dim, dimming, modal overlay, overlay colour, backdropColor, UIDimmingView
+
+CSS's `::backdrop { background-color }` is a block: `::backdrop` on its own line under a `dialog`
+(before its children; there a value may compute) or in a `style`, then `background-color=…`
+indented beneath it. It admits `background-color` alone, with its own alpha (`transparent` lays
+nothing over the page), and fades in and out with the dialog. Without one each platform keeps its
+own dim (UIKit's beneath a sheet, the web's and the painted hosts' scrim).
+
+```contract
+component App
+  view
+    column
+      dialog id="confirm" background-color="#0000008C" width="100%" height="100%"
+        ::backdrop
+          background-color="transparent"
+        text "Panel" background-color="#14171D" color="#FFFFFF" padding=24
+```
+
+- Another property in the block (`backdrop-filter`, `opacity`) is refused; so is the block on any
+  element other than a `dialog`.
+
+## view-transition: a route's own entrance and exit
+names: ::view-transition-new, ::view-transition-old, view transition, route transition, screen transition, page transition, navigation animation, view-transition-name, stackAnimation, enterTransition, popExitTransition, transitionSpec, fade route, slide route
+
+A route (an element with `navigationKey`) chooses its own entrance and exit with CSS View
+Transitions' two parts: `::view-transition-new` plays when a push (or a `fullscreen`
+presentation) adds it, `::view-transition-old` when a pop (or the dismissal) removes it. Each
+holds one declaration, the `animation` shorthand, naming `keyframes` that move `opacity`,
+`translate`, `scale` and `rotate`, or `none` for a cut. Only the route added or removed moves;
+the route beneath stands still. Declaring a part replaces the platform's transition for that
+change; a route with no parts keeps the platform's push and pop. Write the parts in a `style`
+the route takes, or under the route before its children.
+
+```contract
+keyframes fade-in
+  from opacity=0
+keyframes fade-out
+  to opacity=0
+
+style Fades
+  ::view-transition-new
+    animation="fade-in 180ms ease-out both"
+  ::view-transition-old
+    animation="fade-out 150ms ease-in both"
+
+routes nav
+  home "/"
+  camera "/camera"
+
+component App
+  action open
+    nav = push(nav, path("camera"))
+  action back
+    nav = back(nav)
+  view
+    main navigationKey=`${top(nav).id}` navigationBack="close" width="100%" height="100%"
+      for e in stack(nav) key=e.id
+        if e.name == "camera"
+          column navigationKey=`${e.id}` navigationPresentation="fullscreen" class=Fades background-color="black"
+            button press=back id="close"
+              text "Close"
+        else
+          column navigationKey=`${e.id}`
+            button press=open
+              text "Camera"
+```
+
+- The longhands (`animation-duration`…) are refused: the shorthand resets every one, so no
+  browser default leaks in. An `infinite` or `paused` animation is refused, and a value is a
+  literal or a choice of literals (`still ? "none" : "fade-in 180ms"`).
+- A sheet (`navigationPresentation="modal"`), a route with `navigationSource` (the zoom), and
+  any element that is no route refuse the parts; an element that moves between states takes
+  `sharedElement` (paired with `-exact-layout-transition`) instead. A tab switch keeps the platform's.
+- Under reduce motion the change cuts. On iOS the edge swipe keeps UIKit's interactive pop;
+  Android's predictive Back scrubs the authored exit.
+
 ## glass: Liquid Glass, a material or a blur behind a box
-names: Liquid Glass, liquid-glass, liquidGlass, material, materials, vibrancy, blur, frosted, UIVisualEffectView, UIGlassEffect, BlurView, GlassView, expo-blur, expo-glass-effect
+names: Liquid Glass, liquid-glass, liquidGlass, material, materials, vibrancy, blur, frosted, UIVisualEffectView, UIGlassEffect, BlurView, GlassView, expo-blur, expo-glass-effect, tintColor, glass tint, tinted glass, isInteractive, UIBlurEffect, dark blur, blur tint, blur intensity, intensity
 
 Bars, tab bars, sheets and menus are the platform's, glass included: leave them unsaid. A
 surface of your own takes `backgroundMaterial`: `"glass"` or `"glass-clear"` is
 `UIGlassEffect` on iOS 26 and `NSGlassEffectView` on macOS 26; `"ultra-thin"`, `"thin"`,
-`"material"`, `"thick"` and `"chrome"` (each with `-light` and `-dark`) are UIKit's blurs,
-and `"sidebar"`, `"menu"`, `"popover"`, `"hud-window"` the Mac's. The web and Linux draw a
-blur that approximates each. A glass button is `buttonStyle="glass"` or
+`"material"`, `"thick"` and `"chrome"` (each with `-light` and `-dark`) are UIKit's materials,
+`"dark"`, `"light"`, `"extra-light"`, `"regular"` and `"prominent"` its plain blurs (`UIBlurEffect`
+`.dark` and so on: no material's grey wash, as expo-blur's `tint="dark"`), and `"sidebar"`,
+`"menu"`, `"popover"`, `"hud-window"` the Mac's. On macOS, `"sidebar"` blends with the
+content behind the window. The node's own fill and content still paint above it.
+The painted hosts (Android, Windows and Linux) approximate each material with its
+table tint and backdrop blur; `"glass"` and `"glass-clear"` have no Liquid Glass
+refraction or specular highlights there. Android before 12 draws only the tint.
+The web also approximates each with tint and blur. A glass button is `buttonStyle="glass"` or
 `"prominent-glass"`, and `glassGroup=<points>` on a box merges the glass inside it as
-SwiftUI's `GlassEffectContainer` does.
+SwiftUI's `GlassEffectContainer` does. On iOS a glass a tap adds to a group grows out of the
+nearest glass within that spacing, and one it removes is drawn back into it.
 
 ```contract
 component App
@@ -1131,10 +1490,27 @@ component App
 ```
 
 - CSS's `backdrop-filter="blur(12px) saturate(1.8)"` blurs what is behind on the web, macOS
-  and Linux; iOS draws a fixed light material for it, so a surface meant for iPhone says
-  `backgroundMaterial`, which wins when both are written.
+  and the painted hosts (Android 12 and later, Windows and Linux). iOS draws a fixed light
+  material for it, so a surface meant for iPhone says `backgroundMaterial`, which wins
+  when both are written.
+- A material's strength is the platform's: UIKit's blurs take no radius or intensity, so there
+  is no "dark at 40%" (expo-blur's `intensity` holds a paused animation part way). To darken
+  the blurred result, put the content in one child that fills the box and paints the colour,
+  as each host draws a material under the box's children:
+  `column backgroundMaterial="dark" border-radius=16` holding
+  `column flex=1 border-radius=16 padding=12 background-color="rgba(14,16,21,0.5)"`. The
+  box's own `background-color` is no way to do it, as each host differs: iOS paints it under
+  the blur, so it colours what is blurred; the Mac's material covers it; the web and
+  painted hosts paint a nontransparent background in place of the material's tint.
 - A navigation bar's buttons share one glass capsule on iOS 26; `buttonStyle="glass"` on
   each gives it a capsule of its own (`contract vocab bar-buttons`).
+- `-exact-glass-tint="rgba(10,12,16,0.55)"` tints the glass itself on iOS/tvOS 26
+  (`UIGlassEffect.tintColor`) and macOS 26 (`NSGlassEffectView.tintColor`); a
+  `background-color` is painted behind their glass. On the web and painted hosts,
+  the tint replaces the material table's tint unless a background colour overrides it.
+- On iOS and tvOS 26, glass reacts to a finger on a box with a `press` that is not disabled;
+  `glassInteractive=false` keeps it still, `true` makes it react without one. Other hosts
+  ignore `glassInteractive`.
 
 ## bar-buttons: the navigation bar's buttons, grouped or each in its own capsule
 names: bar button, bar-button, barbuttons, UIBarButtonItem, sharesBackground, headerRight, headerLeft, toolbarItem, ToolbarItem, ToolbarItemGroup
@@ -1143,7 +1519,9 @@ The buttons of a route's `header` are its bar's items: those before the heading 
 after it trail. iOS 26 puts adjacent ungrouped buttons on one shared glass capsule.
 `buttonStyle="glass"` on a bar button gives it a capsule of its own (`sharesBackground =
 false`), and a `row role="group"` around some keeps those on one capsule, set apart from the
-next group. Leave their size, colour and padding unsaid.
+next group. Leave their size, colour and padding unsaid. A button whose face is drawn as
+written (a status dot beside its label, or a label in a `font-family` of yours) keeps its
+left and right padding as room inside its capsule.
 
 ```contract
 routes nav
@@ -1197,22 +1575,85 @@ component App
       text `${n}`
 ```
 
-## status-bar: the colour of the iPhone's status bar
-names: status bar, statusbar, setStatusBarStyle, UIStatusBarStyle, preferredStatusBarStyle, expo-status-bar
+## symbol-effect: a symbol that bounces or pulses, once per change or while set
+names: -exact-symbol-effect, symbolEffectValue, symbolEffect, addSymbolEffect, SymbolEffect
+
+`-exact-symbol-effect` on a `symbol:` image plays an SF Symbol effect: `bounce`, `pulse`,
+`wiggle`, `breathe`, `rotate`, `variable-color` or `scale` (`replace` plays when the source
+changes). `symbolEffectValue` picks the form, as SwiftUI's `value:` and `isActive:` do. With
+it, the effect plays once each time the value changes; without it, the effect runs while it
+is set. `scale` has no once form, so it holds while set either way; `bounce`, `wiggle`,
+`breathe` and `rotate` need iOS 18 or macOS 15 to run while set, and `wiggle`, `breathe` and
+`rotate` to play at all. The web, Android, Linux and Windows stand in for `bounce`, `pulse`
+and `scale`, timed as UIKit's, and leave the others still.
+
+```contract
+component App
+  state taps = 0
+  action tap
+    taps = taps + 1
+  view
+    column
+      image "symbol:sf/bell.fill" -exact-symbol-effect="bounce" symbolEffectValue=`${taps}` testId="bell"
+      image "symbol:sf/wifi" -exact-symbol-effect="pulse" testId="waiting"
+      button press=tap testId="ring"
+        text "Ring"
+```
+
+## status-bar: the phone's status bar icons, and hiding the system bars
+names: status bar, statusbar, setStatusBarStyle, UIStatusBarStyle, preferredStatusBarStyle, expo-status-bar, system-bars-hidden, statusBarHidden, prefersStatusBarHidden, prefersHomeIndicatorAutoHidden, autoHideHomeIndicator, immersive
 
 `status-bar-style="light-content"` (light text, for a dark surface), `"dark-content"` or
-`"auto"` on any node, bound to state if it changes, sets an iPhone's status bar; of what the
-bar sits over, the declaration painted on top wins. `status-bar-animation="fade"` fades a
-change. Other hosts ignore both.
+`"auto"` on any node, bound to state if it changes, sets the status bar on iOS and Android;
+of what the bar sits over, the declaration painted on top wins. `auto` follows the winner's
+scheme; no valid declaration follows the page's scheme. Android's navigation bar icons
+follow the page's scheme independently (LLP 1105 D7). Android's modal routes are covering
+pages, with no native sheet detent or transition completion; see host/android/README.md,
+Edge to edge. `status-bar-animation="fade"` fades a change on iOS alone. Other hosts ignore
+both properties.
 
-More: docs/contract-for-agents.md (`status-bar-style`)
+`system-bars-hidden=true` (or `=toyOpen`) hides the status bar and auto-hides the home
+indicator on iOS, and hides the status and navigation bars on Android (a swipe from the edge
+shows them for a moment), while that node's screen is under them, resolved the same way: a
+`fullscreen` route's wins over the stack, a `medium` sheet's does not (iOS), and a
+descendant's `false` shows them again. A notch's or Dynamic Island's inset and the home
+indicator's stay while the bars hide, and a route's content stays clear of them: a route
+that must fill the screen (a game's canvas) takes `-exact-safe-area="none"` and places its
+controls with `var(--exact-safe-area-inset-*)`.
+
+More: docs/contract-for-agents.md (`status-bar-style`, `system-bars-hidden`)
+
+## live: telling a screen reader what changed (a live region, an announcement)
+names: aria-live, status, live-region, polite, assertive, announceForAccessibility, AccessibilityInfo, accessibilityLiveRegion, UIAccessibility
+
+No call announces. A screen reader reads a `text role="status"` politely as its text
+changes, and a `text role="alert"` at once where the platform allows (`aria-live="polite"`
+and `"assertive"` without the role). Keep the `text` mounted and change its text; put the
+role on the `text`, not on a box around it, and give it no `aria-label`.
+
+```contract
+component App
+  state picked = 0
+  action pick
+    picked = picked + 1
+  view
+    column padding=16 gap=8
+      button press=pick testId="pick"
+        text "Pick one"
+      text (picked == 0 ? "" : `${picked} selected`) role="status" testId="picked"
+```
+
+- iOS, tvOS and macOS post the platform's announcement, the web leaves it to the browser,
+  Android and Windows mark a live region, and on a Wayland desktop Orca reads the announced
+  text; watchOS says nothing yet (docs/contract-for-agents.md#announcing-a-change; `vocab
+  announce` for the recipe).
 
 ## toast: a message that shows for a moment
 names: Toast, snackbar, Snackbar, react-native-toast-message, burnt
 
 No host has a toast control, iOS included. A brief message is an overlay: a root child after
-the page (after the `tablist` in a tab app) shown while state holds the message, and a
-`task … when` that clears it with `after(ms, action)`.
+the page (after the `tablist` in a tab app) that stays mounted and shows while state holds
+the message, and a `task … when` that clears it with `after(ms, action)`.
 
 ```contract
 component App
@@ -1227,38 +1668,72 @@ component App
     column height="100%"
       button press=save testId="save"
         text "Save"
-      if toast != ""
-        text toast position="absolute" bottom=32 left=16 right=16 padding=12 border-radius=12 backgroundMaterial="thin" aria-live="polite" testId="toast"
+      text toast position="absolute" bottom=32 left=16 right=16 border-radius=12 text-align="center"
+        backgroundMaterial="thin" box-shadow="0 4px 16px rgba(0, 0, 0, 0.2)" pointer-events="none"
+        padding=(toast == "" ? 0 : 12) opacity=(toast == "" ? 0 : 1) aria-live="polite" testId="toast"
 ```
 
+- The text is a live region, which a screen reader reads when its words change, so it is
+  mounted before it has any: under an `if` it would arrive holding its words, which not
+  every host reads (`vocab live`). Empty, it draws nothing (`opacity`) and takes no room
+  over the page (`padding`).
+- A material takes the colour of what is behind it, so over a page of its own colour (a thin
+  material on a white page) only its shadow sets it apart; the shadow reads in both schemes.
+  On the Mac a `text`'s material covers its words: a `background-color` in its place shows
+  them.
+
+- In a tab app it stands above the tab bar: `bottom="calc(6rem + env(safe-area-inset-bottom))"`
+  clears the bar on every host at every text size (the web's bar is 3.5rem tall and grows
+  with the text; iOS 26's floating bar ends about 84 points above the screen's bottom).
+- `pointer-events="none"` lets taps through to what it lies over while it shows. verify
+  takes such an announcement (out of flow, `aria-live`, letting taps through) as lying over
+  the page by design, so a test may end while it shows.
 - The action the task runs clears the message whatever it reads: a gated task is armed at
   commits, not by the clock (docs/agent-pitfalls.md, "A gate reads state at commits").
 
-## titlebar: a row beside the Mac's traffic lights
+## titlebar: a row beside the window's caption controls
 names: titlebar-area, titlebar-area-x, titlebar-area-y, titlebar-area-width, titlebar-area-height, title-bar, traffic-lights, trafficLightPosition, window-controls-overlay, hiddenInset
 
 Window Controls Overlay's `env(titlebar-area-x|y|width|height)` is the part of the title
 bar the page may draw in, beside the window's controls. On the Mac, under
 `viewport-fit="cover"`, it is AppKit's title bar less the traffic lights: in a 900-point
-window `78 0 822×32`. It is all zero in full screen and while the window has a toolbar (an
-app with routes has one), and undefined elsewhere: in a browser tab, on iOS, Linux and
-Windows, and on a Mac window that does not cover its title bar. Give each a fallback.
+window `78 0 822×32` with a left-to-right title bar, `0 0 822×32` with a right-to-left one.
+It is all zero in full screen and while the session's toolbar fills the title bar.
+Once navigation history retains a toolbar, it stays (LLP 1115.000, retention as built).
+In a single-location app, a root header can bring a toolbar before history retains
+one; it goes away when that header hides or its route says `navigationBar="none"`.
+With no stack, or before any route has shown a bar while all mounted routes say
+`navigationBar="none"`, navigation brings no toolbar. An authored toolbar or sidebar
+can still supply one.
+Give each variable a fallback for hosts without an overlay, including ordinary
+browser tabs, iOS, Linux and windows that do not cover their title bar.
 `"display_override": ["window-controls-overlay"]` in `app.json` gives a Mac window the
 platform's tall title row (an empty unified toolbar, about 52 points) while it shows no
 toolbar of its own, whatever `viewport-fit` says, and the area is that row beside the
-traffic lights; `exactViewport().displayMode` is then `window-controls-overlay`.
+traffic lights. On Windows, if the first plan declares an app region and the
+manifest selects the overlay, the app gets the area beside the native caption
+buttons. Both hosts report `exactViewport().displayMode` as
+`window-controls-overlay` when enabled. On Windows, use `app-region="drag"` for the window's drag area
+and `app-region="no-drag"` on controls inside it. Every screen that shows the overlay
+needs a drag area.
 
 ```contract
 component App
   view
     main viewport-fit="cover" display="flex" flex-direction="column" width="100%" height="100%"
-      row margin-left="env(titlebar-area-x, 0px)" width="env(titlebar-area-width, 100%)" height="env(titlebar-area-height, 0px)" align-items="center"
+      row app-region="drag" margin-left="env(titlebar-area-x, 0px)" width="env(titlebar-area-width, 100%)" height="env(titlebar-area-height, 0px)" align-items="center"
         text "Drafts" role="heading" aria-level=1
       scroll flex=1 min-height=0 padding=16
         text "Body"
 ```
 
-- Nothing moves the traffic lights or sets the row's height: the title bar is AppKit's.
+- The operating system sets the caption controls' position and the title bar's height.
+- Under the Mac title bar, AppKit excludes a standard native button from the region that
+  moves the window. A painted pressable lies in that region. On macOS 27 a click presses
+  it (in an `app-region="drag"` row, once it says `no-drag`), and a drag from it moves the
+  window and presses nothing, `no-drag` or not. A report on macOS 26.6 has the click lost
+  without the tall row, so use the row for custom pressables, and put what takes its own
+  drag below the title bar. The row's empty ground drags the window.
 - More: docs/contract-grammar.md (lengths).
 
 ## share: the share sheet, with a link, words, a file or a picture of an element
@@ -1299,6 +1774,32 @@ component App
   `exactPage().canSharePictures` holds. An `app:/` file needs the `fs.read` grant
   (`contract vocab files-and-grants`).
 - More: docs/contract-grammar.md (host commands), LLP 1125 D12.
+
+## showFile: open a file in the platform viewer
+names: show-file, quicklook, Quick Look, QLPreviewController, QLPreviewView, preview-file, open-pdf
+
+`showFile(path, title=)` opens an `app:/` file behind the app's `fs.read` grant in the
+platform's file viewer. `title=` is optional and defaults to `path`'s basename.
+
+```contract
+component App
+  action open
+    showFile("app:/cache/plan.pdf", title="Plan.pdf")
+  view
+    button press=open testId="open"
+      text "Open Plan"
+```
+
+- On iOS it presents `QLPreviewController` over a read-only scratch copy; on macOS it opens
+  `QLPreviewView` in an owned window; on Android it launches `Intent.ACTION_VIEW` through the
+  app's `Files` content provider; on Windows it launches passive document/media extensions via
+  `Launcher.LaunchFileAsync`; on the web it opens passive inline types (`application/pdf`,
+  `text/plain;charset=utf-8`, raster images excluding SVG, audio, video) in a new tab and
+  downloads active or unknown types (`.html`, `.svg`, `.xml`, etc.); on tvOS, Linux and
+  Terminal it is refused `unavailable`.
+- Outcome is a journal line only (`showFile: closed`, `showFile: opened`, `showFile: dismissed`,
+  or `showFile: refused: <reason>`). Under the agent it is held for `tap @t closed` or `cancel`.
+- More: LLP 1069.012.
 
 ## use: an app in several `.contract` files
 names: import, imports, export, exports, require, include, multiple files, several files, split
@@ -1388,23 +1889,159 @@ component App
 ```
 
 - An icon the platform has is `image "symbol:<role>"`, drawn from each host's own set; a one-colour
-  SVG file is an `app.tamber` icon (docs/recipes/symbols.md), and an `.svg` asset is an
+  SVG file is an `app.forma` icon (docs/recipes/symbols.md), and an `.svg` asset is an
   `image` source too.
 - A `foreignObject` draws on the web only; on every host, place a box over the `svg`.
 
 More: apps/svg-gallery/app.contract (each element and attribute, drawn alike on every host but `foreignObject`)
 
+## env: a setting an app-local module reads, from the build or from a launch (import.meta.env)
+names: import.meta.env, process.env, .env, .env.local, dotenv, environment variable, launchEnvironment, SIMCTL_CHILD, API_BASE_URL
+
+`env()` in a length is CSS's: the concept `safe-area`. A setting is a name in app.json's `env`
+read in a top-level `const` of `app.ts` or an app-local module it imports transitively
+(type-only imports and re-exports read no settings):
+`const API = import.meta.env.API_BASE_URL ?? 'http://127.0.0.1:8080'`.
+Its value is the build's, inlined into the module: the environment,
+then `.env.local`, then `.env` beside app.json, then the default. Every value is public.
+Every read of a name must use the same default, including no default. A declared name
+must be read in this import graph; other captured files do not count. Packages may not
+read app settings. Server discovery and setting digests use the bake's recorded modules.
+Freshness also includes every file the TypeScript check loaded, including `import()` types
+and triple-slash references, plus resolution inputs such as manifests, configuration and
+the names a resolution would have chosen, present or absent, including inside packages; an
+unrelated file or directory is none. A source excluded from
+declaration capture is still recorded as a file when present. Web, Linux and Apple builds
+write the same discovery record beside the app. Type-only modules can type-check declared
+settings without reading their values or supplying defaults. Without a build record, the app needs a build.
+
+Server discovery prefers a local setting read by app.ts, else the first local setting
+in its imports, walked depth-first in source order with each module before its imports,
+else the first literal URL. If the first setting-owning module has different local values,
+keep the server's setting in app.ts and other clients' settings in their modules.
+
+`{ "name": "API_BASE_URL", "launch": true }` in `env` lets a launch replace it (a test, a
+benchmark, a debugger): the same read takes a non-empty value from the launched process's
+environment on Apple, Linux and Windows, and the build's on Android and the web. It is fixed
+for the launch.
+
+- iOS simulator: `SIMCTL_CHILD_API_BASE_URL=http://127.0.0.1:9000 xcrun simctl launch <udid> <bundle-id>`
+- XCUITest: `app.launchEnvironment["API_BASE_URL"] = "…"` before `app.launch()`
+- A phone: `xcrun devicectl device process launch --environment-variables '{"API_BASE_URL": "…"}' --device <id> <bundle-id>`
+- macOS, Linux, Windows: the process's environment (`API_BASE_URL=… ./app`)
+- Grants are fixed at build, so a grant over a marked name is refused: grant what a launch may
+  name (`net.fetch https:`, `net.fetch http:`, or each origin). A `fetch` to its origin outside
+  them is refused naming the setting.
+- A native module is not the way to read one: this read holds the value before the module's
+  first request.
+
+More: docs/reference.md ("A setting a launch gives")
+
+## edges: insets, scroll bars, the keyboard and the hinge
+names: insets, content inset, contentInset, scrollIndicatorInsets, scroll indicator, scroll bar, scrollbar, KeyboardAvoidingView, keyboard avoidance, keyboardVerticalOffset, keyboardLayoutGuide, iPhone Duo, Duo, fold, hinge, floating action button, FAB, bottom bar
+
+On a phone, measure none of these. Say what each part is, and the host keeps it clear of the bars, the home indicator and the docked keyboard:
+
+- **A list, a feed, an article, a form:** the `header`, then the scroller as the next child (`list`, or `scroll flex=1 min-height=0`). Padding goes inside the scroller: around it, it moves the scroll bar in.
+- **A row pinned at the bottom** (a composer, Save, a player): a `row` after the scroller.
+- **A floating button** over a scroller that ends the route: placed by the safe area, as `add` is below.
+- **A field:** nothing. The focused one is shown above the keyboard (`contract vocab keyboard-and-focus`).
+- **A list beside its detail:** `contract vocab navigationSplit`.
+- **Two parts that stand together** (lyrics and their player, a map and its list), either side of the hinge while the phone is open: `contract vocab arrangement`.
+- **One thing the hinge must not run through** (a timer, a dial): a box that starts at the viewport's left edge, padded there as `Timer` is below, which falls back to its padding where there is no hinge; for a hinge across the screen, a box at its top and `env(viewport-segment-top 0 1, 24px)`. Panes on either side: `contract vocab foldables`.
+- **A colour behind the bars:** the route's `background-color`. A picture there: `contract vocab safe-area`.
+
+```contract
+component Notes
+  state notes = ["Milk", "Bread"]
+  action add()
+    notes = notes.concat(["Eggs"])
+  view
+    column width="100%" height="100%"
+      column flex=1 min-height=0 position="relative"
+        scroll flex=1 min-height=0
+          column padding=16 gap=12
+            for n, i in notes key=`${i}`
+              text n
+        button press=add() buttonStyle="filled" position="absolute" right=16 bottom="calc(16px + var(--exact-safe-area-inset-bottom))" testId="add"
+          text "Add"
+```
+
+```contract
+component Timer
+  state running = false
+  action start()
+    running = not running
+  view
+    column width="100%" height="100%" box-sizing="border-box" align-items="center" justify-content="center" gap=12 padding="24px 24px 24px env(viewport-segment-left 1 0, 24px)"
+      text (running ? "24:59" : "25:00") font="-exact-large-title" font-variant-numeric="tabular-nums"
+      button press=start() buttonStyle="filled" testId="start"
+        text (running ? "Pause" : "Start")
+```
+
+A keyboard's height, a bar's, a device's name or its size is none of the layout's. Where there is an iPhone Duo simulator, `verify ios` also reads an iPhone app's first screen and the screens its passing tests end on in its poses, and with the keyboard up where a field raises one: `edge` is what lies outside the safe area, `hinge` what the hinge runs through while the phone is half open, `covered` what lies under a bar or the keys.
+
+More: `contract vocab safe-area`, docs/recipes/foldables.md, docs/recipes/keyboard-and-focus.md
+
 ## safe-area: the notch, the status bar and the home indicator
-names: env, env(), safe-area-inset, safe-area-inset-top, safe-area-inset-bottom, safe-area-inset-left, safe-area-inset-right, SafeAreaView, useSafeAreaInsets, react-native-safe-area-context, safeAreaInsets, notch, home indicator, home-indicator
+names: env(), safe-area-inset, safe-area-inset-top, safe-area-inset-bottom, safe-area-inset-left, safe-area-inset-right, SafeAreaView, useSafeAreaInsets, react-native-safe-area-context, safeAreaInsets, notch, home indicator, home-indicator, --exact-safe-area-inset-top, --exact-safe-area-inset-bottom, --exact-safe-area-inset-left, --exact-safe-area-inset-right, bar height, navigation bar height, headerHeight, useHeaderHeight, -exact-safe-area, ignoresSafeArea, contentInsetAdjustmentBehavior
 
 Inside a route, leave it unsaid: the host keeps the route's content clear of the status bar
 and its bars (UIKit's inset on the route's scroller, else the route's padding), and a
 scroller's end clear of the home indicator, as a hand-built screen is. `env()` is CSS's, in
 any length (`padding-bottom="calc(env(safe-area-inset-bottom) + 16px)"`). On a native host
 under the default `viewport-fit="auto"` it is 0, so `env()` padding inside a route adds
-nothing; under the root's `viewport-fit="cover"` it is the device's insets, and a route's
-content goes under the bar unless its column pads `env(safe-area-inset-top)`. On the web it is
-the browser's. `env(-exact-layout-margins-inset-left)` is UIKit's layout margin.
+nothing; under the root's `viewport-fit="cover"` it is the device's insets. While an edge
+stays cleared, `env()` padding on a box inside the route adds that device inset again.
+After `-exact-safe-area` turns that edge's clearance off, padding by either `env()` or
+`var(--exact-safe-area-inset-*)` clears the inset once; the latter includes the route's
+bars. On the web `env()` is the browser's. `env(-exact-layout-margins-inset-left)` is
+UIKit's layout margin.
+
+`var(--exact-safe-area-inset-top)` (and `-right`, `-bottom`, `-left`) is the safe area where
+the box is (LLP 1123 D9): inside a route, a tab or a sheet its own, the status bar, the bars
+and a large title included, as UIKit's `safeAreaInsets` and React Navigation's
+`useHeaderHeight` give it; outside every route the screen's, even where `env()` is 0. A
+background under the navigation bar is `margin-top="calc(-1 * var(--exact-safe-area-inset-top))"
+padding-top="var(--exact-safe-area-inset-top)"` on a box at the route's top. A route's
+clearance adds to its own padding unless that padding reads the inset (then the larger
+counts), and `-exact-safe-area="top"` (or `none`, or other edges) on the route turns it off,
+as SwiftUI's `ignoresSafeArea`: a scroller at the route's top then starts under the bar, and
+its first box pads `var(--exact-safe-area-inset-top)` itself. A box may set
+`--exact-safe-area-inset-bottom="0px"` for its subtree.
+On Android a bar of your own needs neither `cover` nor that margin: a box at the top or bottom
+of the page, with square corners there and nothing above it that clips or scrolls, paints its
+background on under the status or navigation bar (LLP 1115.001 D3.7).
+
+Backgrounds and pictures reach the display's edges; text and controls stay inside the safe
+area. The paragraphs above cover the top and the bottom. The sides are zero on an upright
+phone, so a screen written there shows nothing wrong until an iPhone Duo's side bar or a
+phone on its side insets them: a hero picture then stops short and leaves a strip of the
+page's colour. Turn
+the sides' clearance off on the route and pad the boxes that hold text and controls; the
+picture, a gradient, and a strip that scrolls sideways keep the full width:
+
+```contract
+routes nav
+  home "/"
+component App
+  action follow(url: string)
+    nav = go(nav, url)
+  view
+    main navigationKey=`${top(nav).id}` navigate=follow width="100%" height="100%"
+      for e in stack(nav) key=e.id
+        column navigationKey=`${e.id}` navigationScroll="page" navigationBar="transparent" -exact-safe-area="left right" position="absolute" inset=0 display="flex" flex-direction="column"
+          header
+            h2 "Two Sisters"
+          scroll id="page" flex=1 min-height=0
+            view height=320 background-image="linear-gradient(to bottom, #31506b, #9db7c9)"
+            column padding="20px calc(20px + var(--exact-safe-area-inset-right)) 0px calc(20px + var(--exact-safe-area-inset-left))"
+              text "Pierre-Auguste Renoir, 1881" font="-exact-headline"
+              text "Oil on canvas, in Gallery 201" color="-exact-secondary-label"
+```
+
+The build warns for a route that turns a side off where nothing in it reads that side's
+inset (`lower-safe-area-unpadded`).
 
 - A scroller's last row sits its `padding-bottom` above UIKit's inset: subtract the inset
   from the original's gap rather than adding `env(safe-area-inset-bottom)`.
@@ -1414,12 +2051,12 @@ More: docs/agent-pitfalls.md ("Native presentation and navigation (iOS)"), docs/
 ## var: a design token by CSS's `var(--name)`, and a stylesheet's custom properties
 names: var(), custom-property, custom-properties, tokens.css
 
-`var(--name)` in a style row is the token `name` of the app's design (`app.tamber`, or a root
+`var(--name)` in a style row is the token `name` of the app's design (`app.forma`, or a root
 `theme`), and compiles exactly as writing `name` does: folded, or on the web `var(--x-name)`
 where the token varies by an app mode. It is the build's reference, not the browser's: no
 stylesheet redefines it, and every host draws it. A name the design lacks is refused, naming
 the tokens the row could take, whether or not a fallback is written, so a misspelt name never
-ships the fallback; a declared name's fallback is ignored and warned (`tamber-var-fallback`).
+ships the fallback; a declared name's fallback is ignored and warned (`forma-var-fallback`).
 
 ```contract
 theme
@@ -1433,40 +2070,50 @@ component App
       text "3 patterns" color="ink"
 ```
 
-- `bun exact.mjs tamber import css tokens.css` writes a stylesheet's `:root` custom properties
-  into `app.tamber`, a `prefers-color-scheme: dark` redeclaration as `light-dark()`, between
-  `// tamber:import tokens.css` and `// tamber:end`; after an edit, import again. A `.dark` or
-  `[data-theme]` scope, or a value built around a `var()`, is refused by name.
+- `bun exact.mjs forma import css tokens.css` writes a stylesheet's `:root` custom properties
+  into `app.forma`, a `prefers-color-scheme: dark` redeclaration as `light-dark()`, between
+  `// forma:import tokens.css` and `// forma:end`; after an edit, import again. A `.dark` or
+  `[data-theme]` scope, or a value built around a `var()`, is refused by name. For `:root`
+  with `.dark` (the dark side of a colour pair) or a named theme (`.theme-blue`,
+  `[data-theme=blue]`), use `forma import shadcn`; for Tailwind v4 `@theme` themes, use
+  `forma import tailwind`. Both propose renamed tokens (`shadcn.*` and `tw.*` by default:
+  `var(--shadcn.ink)` for shadcn's `--ink`, `var(--tw.ink)` for Tailwind's `--color-ink`);
+  write each accepted token's name as it appears in `app.forma`.
 - A token of another kind (`color="var(--space)"` for a length) is refused as its name is.
 - JavaScript's `var`, a name inside an action, is `let` (`contract vocab let`).
 
-More: docs/recipes/tamber.md, docs/recipes/theme.md
+More: docs/recipes/forma.md, docs/recipes/theme.md
 
 ## media: a layout by width, where CSS has `@media`
 names: @media, responsive, media-query, media-queries, breakpoint, breakpoints, matchMedia, container-query
 
-There is no `@media` rule. Most layouts by width need none, as in CSS: a grid of
-`repeat(auto-fill, minmax(min(100%, 12rem), 1fr))` columns, or flex items that wrap at a basis
-(`flex-wrap="wrap"` and `flex="1 1 280px"`), fit as many columns as the width holds. To choose by
-width, read the viewport and branch: `viewport.width >= 640` is `@media (width >= 640px)`. A
-rendered page that compares it carries the comparison as a media query, so a page waiting for the
-reader wakes where the width differs.
+Use `@media` blocks inside a `style` declaration or directly under an element to switch CSS style
+properties by viewport width (`min-width`, `max-width`, `width`, or Level 4 ranges such as
+`width >= 640px` and `600px <= width < 1200px`, in `px` — LLP 1048.003 D3). Rows inside `@media`
+must be literal CSS style values, so static `render=build` pages emit pure CSS `@media` rules
+with zero JavaScript and no mobile-to-desktop flash, while native hosts evaluate them on viewport
+resize. With a conditional `class=`, put the breakpoint in the condition using `exactViewport()`
+in app components or the injected `snapshot_viewport.width` in snapshots.
+For fluid columns without breakpoints, use a grid of
+`repeat(auto-fill, minmax(min(100%, 12rem), 1fr))` or wrapping flex items; for structural
+branching (mounting different subtrees or reading preferences), read `exactViewport()`.
 
 ```contract
-shape Viewport
-  width: number
+style Layout
+  display="grid"
+  grid-template-columns="1fr"
+  gap=16
+  @media (min-width: 900px)
+    grid-template-columns="280px 1fr"
+    gap=32
 
 component App
-  resource viewport = exactViewport() as shape Viewport
   view
-    column gap=16 padding=16
-      column display="grid" grid-template-columns="repeat(auto-fill, minmax(min(100%, 12rem), 1fr))" gap=12
-        for n in ["Bulbasaur", "Ivysaur", "Venusaur"] key=n
-          text n testId=`card-${n}`
-      if viewport.width >= 640
-        text "Side by side" testId="wide"
-      else
-        text "Stacked" testId="narrow"
+    column class=Layout padding=16
+      @media (width >= 640px)
+        padding=24
+      text "Sidebar"
+      text "Content"
 ```
 
 More: docs/recipes/responsive-columns.md
@@ -1479,7 +2126,13 @@ styles, by CSS's name and value (`padding=16`, `font-family="Georgia, serif"`). 
 inherits are inherited, so `font-family` and `color` on the root reach every text below it. A
 `style Name` block at file scope is a class that an element takes with `class=Name`; its own
 attributes win over the class's. A stylesheet's custom properties become the app's design:
-`bun exact.mjs tamber import css tokens.css`, then `var(--name)` names one (`contract vocab var`).
+`bun exact.mjs forma import css tokens.css` writes `:root` and `prefers-color-scheme: dark`
+variables by name, `forma import shadcn` proposes `shadcn.*` tokens (by default) for `:root`,
+`.dark` (dark pairs), and named themes (`.theme-blue`, `[data-theme=blue]`), and
+`forma import tailwind` proposes `tw.*` tokens (by default) for Tailwind v4 `@theme`. Once in
+`app.forma`, write a token by its name in `app.forma` or as `var(--<name>)` — for example
+`var(--ink)`, `var(--shadcn.ink)` (from shadcn's `--ink`), or `var(--tw.ink)` (from Tailwind's
+`--color-ink`) (`contract vocab var`).
 
 ```contract
 style Card
@@ -1494,7 +2147,7 @@ component App
         text "Ivysaur"
 ```
 
-More: docs/recipes/web-look.md
+More: docs/recipes/web-look.md, docs/recipes/forma.md
 
 ## cache: keeping an API's answers (HTTP caching, memoizing)
 names: caching, http-cache, cache-control, max-age, memoize, memoization
@@ -1508,3 +2161,71 @@ module state lasts one render. An API that sends no `Cache-Control` is asked eve
 its answers, have it say how long they keep.
 
 More: docs/recipes/rest-backend.md
+
+## rtl: an app in Arabic, Hebrew, Persian or Urdu (right to left)
+names: right-to-left, RTL, dir, bidi, I18nManager, isRTL, forceRTL, writing-direction, layout-direction
+
+An app's direction comes from the strings table it shows (LLP 1060), except on hosts that fix
+their process layout direction at launch (such as macOS, where a left-to-right Mac process keeps
+rows and alignment left to right): with `strings/ur.json` shown, the web's document is
+`lang="ur" dir="rtl"`, and native hosts without a fixed launch direction lay out right to left so
+rows and alignment mirror with no `direction` written, while reading aloud uses the table's
+language. The table shown is the one for the person's language, else the base. The base is `en`
+unless app.json names another, so an app only in Urdu says:
+
+```json
+{ "strings": { "base": "ur" } }
+```
+
+`strings/ur.json` then holds every key a `t("key")` reads, as `{"title": "سلام"}`. Without
+that line, a build with no `strings/en.json` is refused (`strings-base-missing`). On the web the
+agent's `state` shows the page's as `language {"lang":"ur","dir":"rtl"}`. To read the page's
+writing direction or language in a component, declare `dir` (`"ltr"` | `"rtl"`) and `lang` on an
+`exactPage()` resource (`exactPage().dir`, `exactPage().lang`); on hosts that fix their process
+direction at launch (such as macOS), `exactPage().dir` reflects the process direction over the
+table's.
+
+`direction="rtl"` is CSS's, for one box: it mirrors that box's content and leaves the page's
+`lang` and `dir` alone. Use it for a run that reads against the page, as `direction="ltr"` on a
+phone number in Arabic text.
+
+More: docs/contract-for-agents.md (`t`, `setLocale`)
+
+## :active: Press feedback without app state
+names: active, pressed, press-translate
+
+`:active` takes `background-color`, `color`, `opacity`, `translate`,
+`-exact-press-scale` and the `transition` shorthand. The host shows the press
+on the innermost pressable node without a runner round trip. `translate` adds
+an x offset and an optional y offset to the node's own translation. Percentages
+use the border box by default. Use transitions for 3D motion. A computed target
+changes with ordinary app commits. `none` clears the offset. The node remains
+the containing block of its absolute descendants in either press state and
+when a computed target is `none` (LLP 1074).
+
+On the web, press-in uses the `:active` list, falling back to the node's list
+and then to platform timing. The node's list times the release, so a press with
+a `transition` only in `:active` releases on platform timing. A property left
+out of the selected list lands at once. Write `transition="none"` on the node
+for an immediate release. The `active-transition-host` build warning names
+shipped targets that still use their earlier press timing.
+
+Layout stays unchanged. On the web, the hit area moves with the paint, as
+CSS does, and the browser's click rules apply. Native hosts keep the unpressed
+hit area and use their press timing. Release or cancellation removes the offset.
+
+```contract
+style Press
+  transition = "translate 280ms cubic-bezier(0.34, 1.56, 0.64, 1)"
+  :active
+    translate = "0px 5px"
+    transition = "translate 60ms ease-out"
+
+component App
+  state n = 0
+  action count
+    n = n + 1
+  view
+    button class=Press press=count
+      text `Pressed ${n}`
+```

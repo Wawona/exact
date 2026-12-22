@@ -48,9 +48,7 @@ impl<D: DataSource> Runner<D> {
             return Ok(None);
         }
         let which: Vec<_> = self
-            .plan
-            .resources
-            .iter()
+            .resource_rows()
             .enumerate()
             .filter_map(|(i, row)| {
                 (self.plan.str(row.source) == SOURCE && surface_name(&self.plan, row) == Some(name))
@@ -61,7 +59,7 @@ impl<D: DataSource> Runner<D> {
             return Ok(None);
         }
         if let Some(bytes) = json.map(str::len).filter(|n| *n > MAX_BYTES) {
-            let resource: String = self.plan.str(self.plan.resources[which[0]].name).into();
+            let resource: String = self.plan.str(self.resource_row(which[0]).name).into();
             let why = oversize(bytes);
             self.log(format!("surface {name} refused: {resource}: {why}"));
             return Err(RunnerError::Data {
@@ -69,23 +67,23 @@ impl<D: DataSource> Runner<D> {
                 error: DataError::Unavailable(why),
             });
         }
-        let previous = match json {
-            Some(text) => self
-                .surface_records
-                .insert(name.to_owned(), text.to_owned()),
-            None => self.surface_records.remove(name),
-        };
-        let result = self.recommit(which, &format!("surface {name}"));
-        if result.is_err() {
-            match previous {
-                Some(text) => {
-                    self.surface_records.insert(name.to_owned(), text);
-                }
-                None => {
-                    self.surface_records.remove(name);
-                }
+        let mut records = self.surface_records.clone();
+        match json {
+            Some(text) => {
+                records.insert(name.to_owned(), text.to_owned());
+            }
+            None => {
+                records.remove(name);
             }
         }
-        result
+        let shown = !self.page.hidden;
+        self.as_shown(shown, |r| {
+            r.replace_fact(
+                |r| &mut r.surface_records,
+                records,
+                SOURCE,
+                |r, _, _| r.recommit(which, &format!("surface {name}")),
+            )
+        })
     }
 }

@@ -34,31 +34,56 @@ final class MetalCanvasView: NSView {
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
         layer?.contentsScale = window?.backingScaleFactor ?? 2
+        resized()
     }
+    override func setFrameSize(_ newSize: NSSize) {
+        let changed = frame.size != .zero && frame.size != newSize
+        super.setFrameSize(newSize)
+        if changed { resized() }
+    }
+    /// A canvas at rest draws again at its new size or scale; after a layout nothing else asks for a frame.
+    private func resized() { (superview as? NodeView)?.canvases?.session?.frames.requestCanvas() }
 }
 
 /// Every canvas on one session's page and its surface in the module — the
 /// module itself loaded once per process (LLP 1031 D12).
 final class CanvasesHost {
     lazy var lifecycle = CanvasLifecycle(self)
+    /// The canvases' haptics (LLP 1009 D10).
+    lazy var haptics = SurfaceHaptics.make()
     var editsAdmitted = false
     weak var session: ExactSession?
+    var performanceTimer: Timer?
     /// postMessage events waiting for a live canvas of their surface name.
     var pendingPosts: [(name: String, text: String, at: Double)] = []
     /// What packages wrote into the canvases' inputs (SensorRings.swift).
     let sensorRings = SensorRings()
+    /// Where a live canvas's asset files are read, one at a time in the order
+    /// asked, off the main thread (`readAssets`).
+    let assetReads = DispatchQueue(label: "exact.canvas.assets", qos: .userInitiated)
+    var assetReadSerial: UInt64 = 0
     final class Entry {
         let view: NodeView
         let name: String
-        var values: Any
+        var values: Data
         var id: UInt32 = 0
         var presentable = true
         var wants = false
+        /// The box (points and scale) its last render drew at.
+        var drawnBox: SIMD3<Float>?
+        var offscreenBox: SIMD3<Float>?
+        var offscreenPending = false
+        var presentedAt: Double?
+        var performance = false
         var wantsInput = false
         var logCursor = 0
         var restoreAttempted = false
         var controls: [Int: SurfaceControl] = [:]
         var recoveryRedelivery = false
+        /// Asset names being read off the main thread (`readAssets`), each
+        /// with its read's serial; read bytes arrive in `arrived`.
+        var reading: [String: UInt64] = [:]
+        var arrived: [(name: String, bytes: Result<Data?, Error>)] = []
         var restorePending = false
         var restoreError: String?
         /// The surface samples the children (LLP 1014 D2): the overlay is
@@ -87,7 +112,7 @@ final class CanvasesHost {
         var waiting = false
         /// The artifact whose surface this canvas is (LLP 1009 D6), once created.
         var module: GpuModule?
-        init(view: NodeView, name: String, values: Any) { self.view = view; self.name = name; self.values = values }
+        init(view: NodeView, name: String, values: Data) { self.view = view; self.name = name; self.values = values }
     }
     var entries: [UInt32: Entry] = [:]
     var publishers: [String: Entry] = [:]
@@ -161,7 +186,7 @@ final class CanvasesHost {
     }
 
     /// A surface op: new inputs for a canvas node.
-    func surface(view: NodeView, name: String, values: Any) {
+    func surface(view: NodeView, name: String, values: Data) {
         if let e = entries[view.id], e.view !== view || e.name != name { destroy(view: view.id) }
         if let e = entries[view.id] {
             e.values = values
@@ -179,8 +204,11 @@ final class CanvasesHost {
             if e.waiting { session?.frames.canvasLost() }
             retainEdits(e)
             e.view.canvasInput = nil
+            // By the canvas's view: a surface id is its module's, and two modules count from 1.
+            haptics.remove(view)
             if e.id != 0 { e.module?.destroy(e.id) }
             releasePublisher(e)
+            lifecycle.removedCanvas()
         }
     }
 
@@ -190,6 +218,7 @@ final class CanvasesHost {
     /// Load the module — once, after the first painted frame, only when a
     /// canvas exists. Returns whether a frame source is now wanted.
     func loadIfNeeded() {
+        updatePerformanceTimer()
         guard !entries.isEmpty, session?.firstDrawMs != nil else { return }
         // Each artifact the first time one of its canvases exists (LLP 1009
         // D6). A declared module loads on the next turn, after the frame that
@@ -240,14 +269,19 @@ final class CanvasesHost {
         e.id = bytes.withUnsafeBufferPointer { m.create($0.baseAddress, bytes.count, ptr, w, h) }
         e.presentable = e.id != 0
         if e.id == 0 { FileHandle.standardError.write(Data("exact gpu: \(m.error())\n".utf8)); return }
+        if let session, !m.giveStorage(e.id, session: session) {
+            failed = m.error(); m.destroy(e.id); e.id = 0; e.presentable = false; return
+        }
+        e.performance = false
         e.module = m
+        updatePerformanceTimer()
         lifecycle.deliver(e.id, module: m)
         bindNow(m, e)
         e.each = m.wantsChildrenEach(e.id) != 0
         e.through = e.each || m.wantsChildren(e.id) != 0
         e.wantsInput = m.wantsInput?(e.id) == 1 && m.input != nil
         deliverPosts() // a post held for this surface, if the canvas is live already
-        if e.wantsInput { e.view.canvasInput = CanvasInputHost(view: e.view) }
+        if e.wantsInput { e.view.canvasInput = CanvasInputHost(view: e.view); openPads(e) }
         if e.through { capture(m, e) }
     }
 
@@ -307,12 +341,20 @@ final class CanvasesHost {
 
     /// Every canvas whose children changed since its last capture is painted
     /// again (LLP 1014 D3): the overlay's subtree into a bitmap at the
-    /// window's scale, uploaded as the surface's children texture. Called at
-    /// the end of every batch, and once per run-loop turn for changes that
-    /// arrive outside one (D4 b, c).
+    /// window's scale, uploaded as the surface's children texture. Deepest-first
+    /// order ensures nested canvases upload before their enclosing ancestors.
     func captureIfNeeded() {
-        for e in Array(entries.values) where live(e.view.id) === e && e.presentable && e.through && e.view.needsCapture {
-            if let m = e.module { capture(m, e) }
+        guard entries.values.contains(where: { $0.through && $0.view.needsCapture }) else { return }
+        let ordered = entries.values.filter { $0.presentable && $0.through }.map { e in
+            var depth = 0, above = e.view.canvasAbove
+            while let canvas = above { depth += 1; above = canvas.canvasAbove }
+            return (e, depth)
+        }.sorted { $0.1 > $1.1 }
+        for (e, _) in ordered where live(e.view.id) === e && e.view.needsCapture {
+            if let m = e.module {
+                capture(m, e)
+                if let outer = e.view.canvasAbove, entries[outer.id]?.through == true { outer.needsCapture = true }
+            }
         }
     }
 
@@ -346,6 +388,10 @@ final class CanvasesHost {
             return
         }
         let t0 = CACurrentMediaTime()
+        let wasPainted = e.view.paintedThisTurn
+        var uploaded = false
+        e.view.paintedThisTurn = true
+        defer { if !uploaded { e.view.paintedThisTurn = wasPainted } }
         guard let rep = Capture.bitmap(of: overlay, scale: scale), let data = rep.bitmapData else { return }
         guard live(e.view.id) === e else { return }
         let t1 = CACurrentMediaTime()
@@ -353,14 +399,17 @@ final class CanvasesHost {
         let len = rep.pixelsHigh * rep.bytesPerRow
         let r = m.texture(e.id, w, h, UnsafePointer(data), len)
         let t2 = CACurrentMediaTime()
-        if r != 0 { FileHandle.standardError.write(Data("exact gpu: \(m.error())\n".utf8)); return }
+        if r != 0 {
+            FileHandle.standardError.write(Data("exact gpu: \(m.error())\n".utf8))
+            return
+        }
+        uploaded = true
         e.uploaded = true
         captures += 1
         // Painted through the surface from here on: the overlay stays laid
         // out — hit-testable, in the accessibility hierarchy — and is no
         // longer composited itself (D5: pixels may distort, boxes may not).
         overlay.alphaValue = 0
-        e.view.paintedThisTurn = true
         DispatchQueue.main.async { e.view.paintedThisTurn = false }
         if ExactEnv.agentMode {
             FileHandle.standardError.write(Data(String(format: "canvas %d: captured %dx%d in %.2f ms, uploaded %d KiB in %.2f ms\n", Int(e.view.id), Int(w), Int(h), (t1 - t0) * 1000, len / 1024, (t2 - t1) * 1000).utf8))
@@ -401,7 +450,7 @@ final class CanvasesHost {
         let scale = CGFloat(metal.layer?.contentsScale ?? 2)
         let w = Int((metal.bounds.width * scale).rounded()), h = Int((metal.bounds.height * scale).rounded())
         guard w > 0, h > 0,
-              let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: w * 4, bitsPerPixel: 32),
+              let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: w * 4, bitsPerPixel: 32)?.retagging(with: .sRGB),
               let data = rep.bitmapData
         else { return nil }
         rep.size = metal.bounds.size
@@ -427,9 +476,8 @@ final class CanvasesHost {
     /// and nothing wants a frame until the window is seen again, when the
     /// delegate asks `Frames` to run.
     var visible: Bool {
-        guard let viewport = session?.presenter.viewport else { return false }
-        // An unmounted view wants no frames (LLP 1031 D3).
-        return !NSApplication.shared.isHidden && (viewport.window?.occlusionState.contains(.visible) ?? false)
+        guard let window = session?.presenter.viewport.window else { return false }
+        return !NSApplication.shared.isHidden && window.isVisible && window.screenOcclusionState.contains(.visible)
     }
 
     /// Whether any surface has something to render — or an edit is under a
@@ -437,7 +485,7 @@ final class CanvasesHost {
     var wantsFrames: Bool {
         guard !modules.isEmpty, visible else { return false }
         return entries.values.contains { e in
-            e.needsFrame(dirty:(e.module?.dirty(e.id) ?? 0) != 0, editing:e.through && e.view.overlay.map { CanvasesHost.editing(under: $0) } == true)
+            e.needsFrame(dirty:(e.module?.dirty(e.id) ?? 0) != 0 || e.resized(e.view.canvasMetal.map(box)), editing:e.through && e.view.overlay.map { CanvasesHost.editing(under: $0) } == true)
         }
     }
 
@@ -459,12 +507,19 @@ final class CanvasesHost {
             // The agent owns presentation time even behind another window. An
             // offscreen target cannot starve and refreshes the same placements.
             if ExactEnv.agentMode {
-                for e in Array(entries.values) where !visible || e.starvedUntil > CACurrentMediaTime() {
-                    _ = readback(view: e.view)
+                for e in Array(entries.values) where !visible || e.waiting || e.starvedUntil > CACurrentMediaTime() {
+                    if let outer = e.view.canvasAbove, outer.overlay != nil, entries[outer.id]?.through == true { continue }
+                    if e.module?.renderOffscreen == nil {
+                        if readback(view: e.view) != nil { e.waiting = false }
+                        continue
+                    }
+                    if let metal = e.view.canvasMetal, settleOffscreen(e, box: box(metal), now: now), let m = e.module {
+                        readPlacements(m, e)
+                    }
                 }
             }
             for e in Array(entries.values) { messages(e) }
-            guard entries.values.contains(where: { $0.view.needsCapture }) else { return }
+            guard entries.values.contains(where: { $0.view.needsCapture || $0.offscreenPending }) else { return }
         }
     }
 
@@ -475,28 +530,36 @@ final class CanvasesHost {
         frameNow = now
         defer { frameNow = previous }
         drainSensors()
-        var more = false
-        for e in Array(entries.values) where live(e.view.id) === e && e.presentable {
+        let current = Array(entries.values)
+        for e in current where live(e.view.id) === e && e.presentable {
             guard let m = e.module else { continue }
             refreshChildren(m, e)
-            if e.through && e.view.needsCapture { capture(m, e) }
+            if let outer = e.view.canvasAbove, entries[outer.id]?.through == true,
+               m.dirty(e.id) != 0 || (e.wants && now != e.readAt) { outer.needsCapture = true }
+            // D4 (d): every frame while editing under the overlay — but not
+            // twice on the turn a batch already captured.
+            if e.through, !e.view.paintedThisTurn, let overlay = e.view.overlay, CanvasesHost.editing(under: overlay) { e.view.needsCapture = true }
+        }
+        captureIfNeeded()
+        var more = false
+        for e in current where live(e.view.id) === e && e.presentable {
+            guard let m = e.module else { continue }
             // Nested under a canvas painted through its surface (LLP 1014):
             // its Metal layer is never composited, so presenting to it would
             // block on a drawable nobody takes. It is only ever read back into
             // the ancestor's capture — which a change asks for here — and it
             // never wants frames of its own.
             if let outer = e.view.canvasAbove, outer.overlay != nil, entries[outer.id]?.through == true {
-                if m.dirty(e.id) != 0 || (e.wants && now != e.readAt) { outer.needsCapture = true }
                 continue
             }
-            // D4 (d): every frame while editing under the overlay — but not
-            // twice on the turn a batch already captured.
-            if e.through, !e.view.paintedThisTurn, let overlay = e.view.overlay, CanvasesHost.editing(under: overlay) { capture(m, e) }
             m.syncDynamicRange(e.id, view: e.view, layer: e.view.canvasMetal?.layer)
-            guard live(e.view.id) === e, e.wants || m.dirty(e.id) != 0, let metal = e.view.canvasMetal else { continue }
+            guard live(e.view.id) === e, let metal = e.view.canvasMetal, e.offscreenBox != nil || e.wants && (!settling || e.presentedAt != now) || m.dirty(e.id) != 0 || e.resized(box(metal)) else { continue }
             let wall = CACurrentMediaTime()
             if wall < e.starvedUntil { more = true; continue }
+            // Under its frame-rate cap (`Surface::max_fps`), a canvas skips the frames before its deadline.
+            if let due = m.due, due(e.id, now) == 0 { more = true; continue }
             let scale = Float(metal.layer?.contentsScale ?? 2)
+            e.drawnBox = box(metal)
             let r = m.render(e.id, Float(metal.bounds.width), Float(metal.bounds.height), scale, now)
             recorded(m)
             if CACurrentMediaTime() - wall > 0.2 {
@@ -507,8 +570,8 @@ final class CanvasesHost {
             rendered(e, r)
             rendered += 1
             // A render that drew nothing, as without its drawable, draws when one lands (`renderStarved`)
-            e.waiting = !(m.drew.map { $0(e.id) != 0 } ?? (m.starved?(e.id) != 1))
-            if !e.waiting { drawn += 1 }
+            e.waiting = (m.presentationFlags?(e.id) ?? 0) & 4 == 0 && !(m.drew.map { $0(e.id) != 0 } ?? (m.starved?(e.id) != 1))
+            if !e.waiting { e.presentedAt = now; e.offscreenPending = false; e.offscreenBox = nil; drawn += 1 }
             more = more || e.wants
             readPlacements(m, e)
             messages(e)
@@ -522,6 +585,10 @@ final class CanvasesHost {
 
     /// The frame time of the last tick: a starved canvas's late render draws that frame.
     private var lastTickNow: Double?
+
+    private func box(_ metal: MetalCanvasView) -> SIMD3<Float> {
+        SIMD3(Float(metal.bounds.width), Float(metal.bounds.height), Float(metal.layer?.contentsScale ?? 2))
+    }
 
     /// A starved canvas's drawable arrived (gpu/src/acquire.rs): the canvases
     /// whose render at the tick went without one draw the tick's frame now,
@@ -540,8 +607,8 @@ final class CanvasesHost {
             rendered(e, r)
             rendered += 1
             // A render that drew nothing, as without its drawable, draws when one lands (`renderStarved`)
-            e.waiting = !(m.drew.map { $0(e.id) != 0 } ?? (m.starved?(e.id) != 1))
-            if !e.waiting { drawn += 1 }
+            e.waiting = (m.presentationFlags?(e.id) ?? 0) & 4 == 0 && !(m.drew.map { $0(e.id) != 0 } ?? (m.starved?(e.id) != 1))
+            if !e.waiting { e.presentedAt = now; e.offscreenPending = false; e.offscreenBox = nil; drawn += 1 }
             readPlacements(m, e)
             messages(e)
         }

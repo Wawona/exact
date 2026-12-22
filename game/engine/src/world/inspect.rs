@@ -24,6 +24,13 @@ impl World {
         self
     }
 
+    /// Identity and mutation generation of a resource, including its replacement.
+    pub fn resource_revision<R: Resource>(&self) -> Option<(u64, u64)> {
+        self.resources
+            .typed::<R>()
+            .map(|s| (s.instance(), s.revision()))
+    }
+
     /// Mutation lease epoch, shared by all world storage; excluded from saves/hashes.
     pub fn mutation_epoch(&self) -> u64 {
         self.epoch.get()
@@ -107,7 +114,7 @@ impl World {
         } else {
             Vec::new()
         };
-        for (&name, storage) in &self.components {
+        for (&name, storage) in self.components.iter() {
             if self.registry[name].presentation {
                 continue;
             }
@@ -129,7 +136,7 @@ impl World {
                 reasons.len() < 8
             });
         }
-        for (&name, storage) in &self.resources {
+        for (&name, storage) in self.resources.iter() {
             if reasons.len() == 8 {
                 break;
             }
@@ -211,6 +218,45 @@ impl World {
         *self.journal.borrow_mut() = lines.into();
         self.journal_next.set(next);
     }
+    pub(crate) fn published_ref(
+        &self,
+    ) -> std::cell::Ref<'_, BTreeMap<String, crate::values::Stored>> {
+        self.published.borrow()
+    }
+    pub(crate) fn write_published(
+        &self,
+        p: &mut BTreeMap<String, crate::values::Stored>,
+        key: std::borrow::Cow<'_, str>,
+        value: crate::values::Stored,
+    ) {
+        let mut line = String::new();
+        value.append_json(&mut line, false);
+        // A large value (a whole inventory) journals its head and its size:
+        // 4,096 lines of a 16 MiB record would hold 64 GiB.
+        if line.len() > PUBLISH_LINE_BYTES {
+            let bytes = line.len();
+            line.truncate(line.floor_char_boundary(PUBLISH_LINE_BYTES));
+            line.push_str(&format!("… ({bytes} bytes)"));
+        }
+        self.log(format_args!("publish {key}: {line}"));
+        self.published_text.borrow_mut().remove(key.as_ref());
+        if let Some(stored) = p.get_mut(key.as_ref()) {
+            *stored = value;
+        } else {
+            p.insert(key.into_owned(), value);
+        }
+        self.published_pending.set(true);
+        self.mutated();
+    }
+    pub(crate) fn commit_published(&self, staged: BTreeMap<String, crate::values::Stored>) {
+        if staged.is_empty() {
+            return;
+        }
+        let mut p = self.published.borrow_mut();
+        for (key, value) in staged {
+            self.write_published(&mut p, std::borrow::Cow::Owned(key), value);
+        }
+    }
     pub(crate) fn publications(&self) -> BTreeMap<String, crate::values::Stored> {
         self.published.borrow().clone()
     }
@@ -262,15 +308,11 @@ impl World {
         self.storages_json(&self.resources, 0)
     }
     #[track_caller]
-    fn storages_json(
-        &self,
-        storages: &BTreeMap<&str, Box<dyn Erased>>,
-        index: usize,
-    ) -> Result<String, DataError> {
+    fn storages_json(&self, storages: &Storages, index: usize) -> Result<String, DataError> {
         self.check_reads(std::panic::Location::caller());
         let mut w = crate::json::Encoder::default(); // State round-trips; only layout is rounded.
         w.begin_struct();
-        for (name, s) in storages {
+        for (name, s) in storages.iter() {
             if s.has(index) {
                 w.field(name);
                 s.write_one(index, &mut w);

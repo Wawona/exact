@@ -1,10 +1,440 @@
 // `state <name>` (agent-inspect.mjs `stateOp`, LLP 1116.007 D3.9): a state, derive or resource (or a field of the record)
 // reads by name, down a dotted path, as `expect state` does, even where a view carries the name; a plain view's is the record.
 import { test, expect } from 'bun:test';
-import { render, renderTrace, renderFrameHealthReport, renderFrameHealthMetrics, perfOp, readTrack, renderPerf, stateOp, tapRefusal, nextCommitTasks, settleBound, planLocators, perfDelta } from './agent-inspect.mjs';
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { spawnSync } from 'node:child_process';
+import { render, renderTrace, renderFrameHealthReport, renderFrameHealthMetrics, perfOp, readTrack, renderPerf, stateOp, tapRefusal, nextCommitTasks, settleBound, planLocators, perfDelta, pidTrace, scaledScreenshot, readBox, NO_FINITE_RECT, worldTells, lookPicture } from './agent-inspect.mjs';
+import { layoutExpectation } from './agent-test.mjs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { open } from './agent-session.mjs';
+import { main } from './agent.mjs';
+import { launchFacts } from './agent-launch.mjs';
+import { compareOp } from './agent-compare.mjs';
+import { checkOp } from './agent-check.mjs';
+import { phoneScreenshot } from './agent-stdio.mjs';
+import { decodePng, encodePng, pngDimensions, readSrgbPng } from './png.mjs';
+import { pngPixels } from '../host/apple/image.mjs';
+
+function openPhone(ask, run, options) {
+  return open({ host: 'ios', device: true, ...options }, {
+    openDevice: async ({ host }) => ({
+      host,
+      ask,
+      close: async () => {},
+      reveal: id => ask({ op: 'reveal', id }),
+      input: (id, phase) => ask({ op: 'tap', id, phase }),
+      screenshot: (path, window, film, options) => phoneScreenshot({
+        udid: 'test-phone', appId: 'test.app', container: '/app/container', path, window, film, ...options, ask, run,
+      }),
+    }),
+  });
+}
+
+test.each(['playing video.png', 'playing video'])('a phone display screenshot to %s reports display geometry', async name => {
+  const dir = mkdtempSync(join(tmpdir(), 'exact-phone-display-'));
+  const png = encodePng({ width: 288, height: 192, data: new Uint8Array(288 * 192 * 4) });
+  try {
+    const path = join(dir, name), calls = [];
+    let destination;
+    const session = await openPhone(async req => {
+      if (req.op === 'state') return { world: [] };
+      calls.push(req);
+      return { screen: { w: 144, h: 96 }, statusBar: true, generation: 1,
+        safeArea: { top: 10, bottom: 6 }, front: true };
+    }, (cmd, args) => {
+      calls.push([cmd, ...args]);
+      destination = args.at(-1);
+      expect(destination).toEndWith('.png');
+      writeFileSync(destination, png);
+      return { status: 0 };
+    });
+    const reply = await session.screenshot(path);
+    expect(calls).toEqual([
+      { op: 'screenshot', window: 'display' },
+      ['xcrun', 'devicectl', 'device', 'capture', 'screenshot', '--device', 'test-phone', '--destination', destination],
+      { op: 'screenshot', window: 'display', probe: true },
+    ]);
+    expect(reply).toEqual({ screenshot: path, w: 144, h: 96, scale: 2, captureSpace: 'screen', statusBar: true,
+      safeArea: { top: 10, bottom: 6 }, front: true, pixels: 'display', generation: 1 });
+    expect(render('screenshot', reply)).toContain('pixels="display"');
+    expect(readFileSync(path)).toEqual(png);
+    expect(existsSync(destination)).toBe(false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a phone app screenshot and film frame copy the app-rendered PNG', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'exact-phone-app-picture-'));
+  const png = encodePng({ width: 4, height: 4, data: new Uint8Array(4 * 4 * 4) });
+  const calls = [];
+  const session = await openPhone(async req => {
+    if (req.op === 'state') return { world: [] };
+    calls.push(req);
+    return { screenshot: req.path, w: 4, h: 4, window: true, generation: 1 };
+  }, (cmd, args) => {
+    calls.push([cmd, ...args]);
+    writeFileSync(args.at(-1), png);
+    return { status: 0 };
+  });
+  const copy = (path, film) => [
+    { op: 'screenshot', path: '/app/container/tmp/exact-agent.png', window: true, ...(film ? { film: true } : {}) },
+    ['xcrun', 'devicectl', 'device', 'copy', 'from', '--quiet', '--device', 'test-phone',
+      '--domain-type', 'appDataContainer', '--domain-identifier', 'test.app', '--source', 'tmp/exact-agent.png',
+      '--destination', path],
+  ];
+  try {
+    const app = join(dir, 'app.png'), movie = join(dir, 'film.png');
+    expect(await session.screenshot(app, true, 'app')).toMatchObject({ screenshot: app, pixels: 'app' });
+    const reply = await session.screenshot(movie, { over: 0, every: 50, window: true });
+    expect(reply).toMatchObject({ screenshot: movie, pixels: 'app', frames: 1 });
+    expect(calls).toEqual([...copy(app, false), ...copy(join(reply.dir, '000-0ms.png'), true)]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a failed phone display capture reports the Xcode error', async () => {
+  const commands = [];
+  const session = await openPhone(async () => ({ screen: { w: 414, h: 896 } }), (_cmd, args) => {
+    commands.push(args[2]);
+    return { status: 1, stderr: 'device disconnected\n' };
+  });
+  await expect(session.screenshot(join(process.cwd(), 'app.png'))).rejects.toThrow('phone screenshot (devicectl capture): device disconnected');
+  expect(commands).toEqual(['capture']);
+});
+
+test('a phone captures the display with a detached viewport and a system overlay', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'exact-phone-fullscreen-'));
+  const path = join(dir, 'fullscreen.png'), calls = [];
+  const front = "the app's scene is not foreground-active";
+  try {
+    const session = await openPhone(async req => {
+      if (req.op === 'state') return { world: [] };
+      calls.push(req);
+      if (req.op === 'layout') return { nodes: [] };
+      return { screen: { w: 96, h: 144 }, front, generation: 1 };
+    }, (_cmd, args) => {
+      writeFileSync(args.at(-1), encodePng({ width: 192, height: 288, data: new Uint8Array(192 * 288 * 4) }));
+      return { status: 0 };
+    });
+    expect(await session.screenshot(path)).toMatchObject({ w: 96, h: 144, scale: 2, pixels: 'display', front,
+      note: `the capture may show another app or system overlay (${front})` });
+    expect(calls).toEqual([{ op: 'screenshot', window: 'display' }, { op: 'screenshot', window: 'display', probe: true }]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a phone refreshes screen geometry when the capture is rotated', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'exact-phone-rotation-'));
+  const path = join(dir, 'landscape.png'), calls = [];
+  try {
+    const session = await openPhone(async req => {
+      if (req.op === 'state') return { world: [] };
+      calls.push(req);
+      return { screen: req.probe ? { w: 144, h: 96 } : { w: 96, h: 144 }, front: true, generation: 1 };
+    }, (_cmd, args) => {
+      writeFileSync(args.at(-1), encodePng({ width: 288, height: 192, data: new Uint8Array(288 * 192 * 4) }));
+      return { status: 0 };
+    }, { scale: 1 });
+    expect(await session.screenshot(path)).toMatchObject({ w: 144, h: 96, scale: 1, pixels: 'display' });
+    expect(pngDimensions(readFileSync(path))).toEqual({ width: 144, height: 96 });
+    expect(calls).toEqual([{ op: 'screenshot', window: 'display' }, { op: 'screenshot', window: 'display', probe: true }]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test.each(['changed', 'unconfirmed'])('a phone reports %s focus after capturing at the same size', async focus => {
+  const dir = mkdtempSync(join(tmpdir(), 'exact-phone-focus-'));
+  const path = join(dir, 'screen.png');
+  try {
+    const session = await openPhone(async req => {
+      if (req.op === 'state') return { world: [] };
+      const screen = { w: 4, h: 4 };
+      if (!req.probe) return { screen, front: true, moving: true };
+      if (focus === 'unconfirmed') throw new Error('app disconnected');
+      return { screen, front: "the app's scene is not foreground-active" };
+    }, (_cmd, args) => {
+      writeFileSync(args.at(-1), encodePng({ width: 8, height: 8, data: new Uint8Array(8 * 8 * 4) }));
+      return { status: 0 };
+    });
+    const reply = await session.screenshot(path);
+    expect(reply).toMatchObject({ w: 4, h: 4, pixels: 'display', moving: true });
+    expect(reply.front).not.toBe(true);
+    expect(reply.note).toContain(focus === 'changed' ? 'focus changed' : 'focus could not be confirmed');
+    expect(existsSync(path)).toBe(true);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a phone keeps the display PNG when the app cannot supply its point geometry', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'exact-phone-no-geometry-'));
+  const path = join(dir, 'screen.png'), width = 12, height = 24;
+  const png = encodePng({ width, height, data: new Uint8Array(width * height * 4) });
+  try {
+    for (const suspended of [false, true]) {
+      const calls = [];
+      const session = await openPhone(async req => {
+        if (req.op !== 'screenshot' || suspended) throw new Error('app suspended');
+        return { screen: { w: 12, h: 6 }, front: 'the scene is inactive' };
+      }, (_cmd, args) => {
+        calls.push(args[2]);
+        writeFileSync(args.at(-1), png);
+        return { status: 0 };
+      }, { scale: 1 });
+      const reply = await session.screenshot(path);
+      expect(calls).toEqual(['capture']);
+      expect(reply).toMatchObject({ screenshot: path, w: width, h: height, pixels: 'display', scale: null });
+      expect(reply.front).not.toBe(true);
+      expect(reply.note).toContain('the capture may show another app or system overlay');
+      expect(reply.note).toContain('native pixel size');
+      expect(readFileSync(path)).toEqual(png);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test.each([
+  [375, 812, 1080, 2340, 1],
+  [100, 200, 200, 401, 1.5],
+  [375, 812, 1125, 2437, 3],
+])('a phone scales a rounded %d×%d-point display on both axes', async (w, h, width, height, scale) => {
+  const dir = mkdtempSync(join(tmpdir(), 'exact-phone-rounded-'));
+  const path = join(dir, 'screen.png'), calls = [];
+  try {
+    const session = await openPhone(async req => {
+      if (req.op === 'state') return { world: [] };
+      calls.push(req);
+      return { screen: { w, h }, front: true, generation: 1 };
+    }, (_cmd, args) => {
+      writeFileSync(args.at(-1), encodePng({ width, height, data: new Uint8Array(width * height * 4) }));
+      return { status: 0 };
+    }, { scale });
+    expect(await session.screenshot(path)).toMatchObject({ w, h, scale, pixels: 'display' });
+    expect(calls).toEqual([{ op: 'screenshot', window: 'display' }, { op: 'screenshot', window: 'display', probe: true }]);
+    expect(pngDimensions(readFileSync(path))).toEqual({ width: Math.round(w * scale), height: Math.round(h * scale) });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a scaled phone display screenshot keeps its Display P3 profile', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'exact-phone-profile-'));
+  const path = join(dir, 'screen.png');
+  try {
+    const png = readFileSync(new URL('../apps/ui-gallery/assets/icon.png', import.meta.url));
+    const original = pngPixels(png);
+    const w = original.width / 2, h = original.height / 2;
+    const session = await openPhone(async req => req.op === 'state' ? { world: [] } : {
+      screen: { w, h }, front: true, generation: 1,
+    }, (_cmd, args) => {
+      writeFileSync(args.at(-1), png);
+      return { status: 0 };
+    }, { scale: 1 });
+    expect(await session.screenshot(path)).toMatchObject({ w, h, scale: 1, pixels: 'display' });
+    const resized = pngPixels(readFileSync(path));
+    expect([resized.width, resized.height, resized.space]).toEqual([w, h, 3]);
+    expect(resized.profile).toEqual(original.profile);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the phone CLI captures the display before lifting a held contact', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'exact-phone-held-'));
+  const path = join(dir, 'held.png'), calls = [], output = [];
+  const log = console.log;
+  try {
+    writeFileSync(join(dir, 'app.json'), JSON.stringify({ name: 'Phone screenshot', app: { id: 'test.phone', name: 'Phone screenshot' } }));
+    writeFileSync(join(dir, 'app.contract'), '');
+    console.log = line => output.push(JSON.parse(line));
+    const session = await openPhone(async req => {
+      if (req.op === 'tree') return { nodes: [{ id: 7, props: { testId: 'play' } }] };
+      if (req.op === 'tap') { calls.push(req.phase); return { contact: req.phase === 'down' ? 7 : false, phase: req.phase, at: [2, 2], generation: 1 }; }
+      if (req.op === 'logs') return { lines: [] };
+      if (req.op === 'screenshot') calls.push(req);
+      return { screen: { w: 4, h: 4 }, front: true, generation: 1 };
+    }, (_cmd, args) => {
+      calls.push(args[2]);
+      writeFileSync(args.at(-1), encodePng({ width: 8, height: 8, data: new Uint8Array(8 * 8 * 4) }));
+      return { status: 0 };
+    }, { storage: 'held-test' });
+    expect(await main(['ios', '--device', '--app', dir, '--storage', 'held-test', '--json', 'tap play down', `screenshot '${path}'`, 'tap up'], {
+      open: async () => session, driveServer: async () => null,
+      resolveDevice: () => 'test-phone', exclusiveNativeStore: async (_, launch) => launch(),
+    })).toBe(0);
+    expect(output[1]).toMatchObject({ screenshot: path, pixels: 'display' });
+    expect(calls).toEqual(['down', { op: 'screenshot', window: 'display', skipMotion: true }, 'capture',
+      { op: 'screenshot', window: 'display', probe: true }, 'up']);
+  } finally {
+    console.log = log;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('compare places the app window’s nodes on the display', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'exact-phone-compare-'));
+  const screenshot = join(dir, 'shot.png'), reference = join(dir, 'ref.png');
+  const viewport = { x: 0, y: 0, w: 10, h: 10 };
+  const window = { ...viewport, y: 12 }, screen = { ...window, x: 20 };
+  const session = {
+    host: 'ios',
+    layout: async () => ({ nodes: [{ id: 1, ...viewport }] }),
+    tree: async () => ({ nodes: [{ id: 1, props: { testId: 'card' } }] }),
+    op: async () => ({ node: { space: { viewport, window, screen } } }),
+  };
+  const width = 40, height = 32, data = new Uint8Array(width * height * 4).fill(255);
+  try {
+    writeFileSync(reference, encodePng({ width, height, data }));
+    for (let y = screen.y; y < screen.y + screen.h; y++) {
+      for (let x = screen.x; x < screen.x + screen.w; x++) data.set([0, 0, 0, 255], (y * width + x) * 4);
+    }
+    writeFileSync(screenshot, encodePng({ width, height, data }));
+    const shot = { screenshot, w: width, h: height, captureSpace: 'screen', pixels: 'display', safeArea: { top: 4, bottom: 3 } };
+    const result = await compareOp(session, reference, async () => shot);
+    expect(result.text).toContain('under card [20,12 10×10]');
+    expect(result.text).toContain('the top 4 (status bar) and the bottom 3 (home indicator) not scored');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a phone check samples the display at the app window’s offset', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'exact-phone-check-'));
+  const path = join(dir, 'check.png'), calls = [];
+  try {
+    const w = 40, h = 50, width = 80, height = 100;
+    const data = new Uint8Array(width * height * 4).fill(255);
+    for (let y = 40; y < 70; y++) {
+      for (let x = 20; x < 50; x++) data.set([0, 0, 0, 255], (y * width + x) * 4);
+    }
+    const obs = { viewport: { w: 22, h: 20 }, scheme: 'light', target: 44,
+      capture: { w: 22, h: 20, window: true, screen: { x: 8, y: 18, w, h } },
+      items: [{ id: 2, x: 3, y: 3, w: 10, h: 8, text: 'Video caption', fg: [0, 0, 0, 1], size: 17, weight: 400 }] };
+    const session = await openPhone(async req => {
+      if (req.op === 'check') return req.release ? {} : obs;
+      if (req.op === 'tree') return { nodes: [] };
+      return { screen: { w, h }, front: true };
+    }, (_cmd, args) => {
+      calls.push(args[2]);
+      writeFileSync(args.at(-1), encodePng({ width, height, data }));
+      return { status: 0 };
+    });
+    const result = await checkOp(session, [], { shots: () => path });
+    expect(calls).toEqual(['capture']);
+    expect(result.check[0].findings).toEqual([expect.objectContaining({ kind: 'contrast', detail: expect.objectContaining({ bg: '#000000' }) })]);
+    expect(pngDimensions(readFileSync(path))).toEqual({ width: w, height: h });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a phone check retries uncertain focus with a fresh observation and capture', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'exact-phone-check-focus-'));
+  const path = join(dir, 'check.png'), w = 40, h = 50;
+  const pixels = value => {
+    const data = new Uint8Array(w * h * 4).fill(value);
+    for (let i = 3; i < data.length; i += 4) data[i] = 255;
+    return encodePng({ width: w, height: h, data });
+  };
+  try {
+    for (const recovers of [true, false]) {
+      let captures = 0, observations = 0, releases = 0;
+      const session = await openPhone(async req => {
+        if (req.op === 'check' && req.release) { releases++; return {}; }
+        if (req.op === 'check') {
+          if (req.capture) observations++;
+          return { viewport: { w, h }, scheme: 'light', target: 44,
+            capture: { w, h, window: true, screen: { x: 0, y: 0, w, h } },
+            items: [{ id: 2, x: 3, y: 3, w: 10, h: 8, text: 'Caption',
+              fg: observations === 2 ? [0, 0, 0, 1] : [255, 255, 255, 1], size: 17, weight: 400 }] };
+        }
+        if (req.op === 'tree') return { nodes: [] };
+        const front = req.probe ? recovers && captures === 2 : recovers && captures === 1;
+        return { screen: { w, h }, front: front || 'the scene is inactive' };
+      }, (_cmd, args) => {
+        captures++;
+        writeFileSync(args.at(-1), pixels(captures === 1 ? 255 : 0));
+        return { status: 0 };
+      });
+      const result = await checkOp(session, recovers ? [] : ['both'], { shots: () => path });
+      expect([observations, captures, releases]).toEqual([2, 2, 2]);
+      if (recovers) {
+        expect(result.check[0].findings).toEqual([expect.objectContaining({ kind: 'contrast' })]);
+        expect(result.check[0].incomplete).toBeUndefined();
+      } else {
+        expect(result.check[0].incomplete).toContain('focus');
+        expect(result.text).toContain('incomplete');
+        expect(result.text).not.toContain('no findings');
+      }
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform !== 'darwin')('compare matches the same red in Display P3 and sRGB', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'exact-compare-color-'));
+  const screenshot = join(dir, 'shot.png'), reference = join(dir, 'ref.png'), w = 20, h = 20;
+  try {
+    const icon = readFileSync(new URL('../apps/ui-gallery/assets/icon.png', import.meta.url));
+    const { colorChunks } = decodePng(icon, { preserveColor: true });
+    const patch = rgb => Uint8Array.from(Array.from({ length: w * h }, () => [...rgb, 255]).flat());
+    const p3 = encodePng({ width: w, height: h, data: patch([234, 51, 35]), colorChunks });
+    writeFileSync(screenshot, p3);
+    writeFileSync(reference, encodePng({ width: w, height: h, data: patch([255, 0, 0]) }));
+    const session = { host: 'ios', layout: async () => ({ nodes: [] }), tree: async () => ({ nodes: [] }) };
+    const reply = await compareOp(session, reference, async () => ({ screenshot, w, h, pixels: 'display' }));
+    expect(reply.compare.match).toBe(1);
+    expect(readFileSync(screenshot)).toEqual(p3);
+    const side = decodePng(readFileSync(reply.side));
+    const [r, g, b] = side.data.slice(-4);
+    expect(r).toBeGreaterThan(250);
+    expect(g).toBeLessThan(5);
+    expect(b).toBeLessThan(5);
+    const reversed = await compareOp(session, screenshot, async () => ({ screenshot: reference, w, h }));
+    expect(reversed.compare.match).toBe(1);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform !== 'darwin')('a grayscale ICC capture is converted to sRGB before comparison', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'exact-compare-gray-'));
+  const source = join(dir, 'gray.pgm'), screenshot = join(dir, 'gray.png'), reference = join(dir, 'ref.png');
+  const profiles = '/System/Library/ColorSync/Profiles', w = 2, h = 2;
+  try {
+    writeFileSync(source, Buffer.concat([Buffer.from(`P5\n${w} ${h}\n255\n`), Buffer.alloc(w * h, 128)]));
+    expect(spawnSync('sips', ['-s', 'format', 'png', '--embedProfile', join(profiles, 'Generic Gray Profile.icc'),
+      source, '--out', screenshot]).status).toBe(0);
+    expect(spawnSync('sips', ['--matchTo', join(profiles, 'sRGB Profile.icc'), screenshot, '--out', reference]).status).toBe(0);
+    const gray = readFileSync(screenshot);
+    expect(gray[25]).toBe(0);
+    expect(readSrgbPng(screenshot).data).toEqual(decodePng(readFileSync(reference)).data);
+    expect(readFileSync(screenshot)).toEqual(gray);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('rotated panel captures scale on image axes and compare against rotated layout boxes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'exact-rotated-capture-'));
+  const logical = { x: 10, y: 40, w: 60, h: 30 };
+  const cases = [
+    [0, 120, 200, { x: 10, y: 40, w: 60, h: 30 }],
+    [90, 200, 120, { x: 130, y: 10, w: 30, h: 60 }],
+    [180, 120, 200, { x: 50, y: 130, w: 60, h: 30 }],
+    [270, 200, 120, { x: 40, y: 50, w: 30, h: 60 }],
+  ];
+  const session = {
+    host: 'linux',
+    layout: async () => ({ viewport: { w: 120, h: 200 }, nodes: [{ id: 1, ...logical }] }),
+    tree: async () => ({ nodes: [{ id: 1, type: 'View', props: { testId: 'card' } }] }),
+  };
+  const picture = (w, h, box, color) => {
+    const data = new Uint8Array(w * h * 16).fill(255);
+    for (let y = box.y * 2; y < (box.y + box.h) * 2; y++)
+      for (let x = box.x * 2; x < (box.x + box.w) * 2; x++) data.set([...color, 255], (y * w * 2 + x) * 4);
+    return encodePng({ width: w * 2, height: h * 2, data });
+  };
+  try {
+    for (const [rotation, w, h, box] of cases) {
+      const shot = { screenshot: join(dir, 'shot.png'), w, h, rotation };
+      const reference = join(dir, 'ref.png');
+      writeFileSync(shot.screenshot, picture(w, h, box, [0, 0, 0]));
+      writeFileSync(reference, picture(w, h, box, [160, 0, 0]));
+      const full = scaledScreenshot(shot, 2, 'linux');
+      expect(full.shrunk).toBe(false);
+      const scaled = scaledScreenshot(shot, 1, 'linux');
+      expect([scaled.image.width, scaled.image.height]).toEqual([w, h]);
+      expect(scaled.shrunk).toBe(true);
+      expect(render('screenshot', shot)).toContain(`${w}×${h}`);
+      const result = await compareOp(session, reference, async () => shot);
+      expect(result.compare.regions.length).toBeGreaterThan(0);
+      expect(result.text).toContain(`under card [${box.x},${box.y} ${box.w}×${box.h}]`);
+      expect(await session.layout()).toEqual({ viewport: { w: 120, h: 200 }, nodes: [{ id: 1, ...logical }] });
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
 
 test('bounded frame report and capture controls bypass legacy perf collection', async () => {
   const asked = [];
@@ -54,16 +484,40 @@ test('health windows use finalized cursors and preserve the source without start
   await expect(perfOp(unobserved, ['frames', 'health', 'scroll'])).rejects.toThrow('unobserved');
 });
 
-test('Apple live windows use a host-side wait and release their lease on errors', async () => {
+test('Android live windows read their baseline once the lease lends the clock, and follow the clock it returns', async () => {
+  const requests = [], cursor = { version: 3 };
+  const s = { host: 'android', now: 500, op: async request => {
+    requests.push(request);
+    if (request.capture === 'start') return { capture: true, lent: true, clock: 500 };
+    if (request.capture === 'stop') return { capture: false, lent: false, clock: 1700 };
+    return request.cursor ? { available: true, source: request.source, window: { kind: 'delta' } } : { available: true, cursor };
+  }, perf: () => { throw new Error('legacy sampler'); } };
+  const reply = await perfOp(s, ['frames', 'live', '1']);
+  expect([reply.source, reply.windowFrames.source]).toEqual(['app', 'window']);
+  expect(renderFrameHealthMetrics(reply)).toContain('frame health · window');
+  expect(requests.map(request => request.capture ?? `${request.cursor ? 'delta' : 'health'} ${request.source}`)).toEqual(['start', 'health app', 'health window', 'delta app', 'delta window', 'stop']);
+  expect(s.now).toBe(1700);
+  // A capture the host cannot lend (a production bake, collection off) reads nothing
+  const refused = { host: 'android', op: async request => (request.capture ? { available: false, capture: false, reason: 'collection-disabled' } : {}) };
+  expect((await perfOp(refused, ['frames', 'live', '1'])).reason).toBe('collection-disabled');
+  await expect(perfOp(s, ['frames', 'live', '30001'])).rejects.toThrow();
+  // A manual stop's clock is the driver's from then on
+  await perfOp(s, ['frames', 'capture', 'stop']);
+  expect(s.now).toBe(1700);
+});
+
+test('Apple live windows read their baseline once the lease holds, use a host-side wait and release their lease on errors', async () => {
   const requests = [], cursor = { version: 1 };
+  let started = false;
   const s = { host: 'ios', op: async request => {
     requests.push(request);
-    if (request.capture) return { capture: request.capture === 'start' };
+    if (request.capture) { started = request.capture === 'start'; return { capture: started }; }
     if (request.cursor) throw new Error('disconnected');
-    return { available: true, cursor };
+    // An on-demand collector collects once the lease asks it to
+    return started ? { available: true, cursor } : { available: false, reason: 'collection-disabled' };
   }, perf: () => { throw new Error('legacy sampler'); } };
   await expect(perfOp(s, ['frames', 'live', '1'])).rejects.toThrow('disconnected');
-  expect(requests.map(request => request.capture ?? 'health')).toEqual(['health', 'start', 'health', 'stop']);
+  expect(requests.map(request => request.capture ?? (request.cursor ? 'delta' : 'health'))).toEqual(['health', 'start', 'health', 'delta', 'stop']);
   expect(requests.some(request => request.op === 'clock')).toBe(false);
   await expect(perfOp(s, ['frames', 'live', '30001'])).rejects.toThrow();
 });
@@ -74,9 +528,9 @@ test('compact reports expose measured stages and preserve unknown evidence', () 
     columns: ['sequence', 'capture', 'generation', 'age_us', 'flags', 'target_offset_us', 'period_us', 'requested_period_us', 'gap_us', 'callback_us',
       'before_gap_us', 'before_callback_us', 'after_offset_us', 'after_gap_us', 'after_callback_us',
       'owner_queued_offset_us', 'owner_began_offset_us', 'owner_finished_offset_us', 'main_landed_offset_us',
-      'apply_began_offset_us', 'apply_finished_offset_us', 'work_target_offset_us', 'operations'],
+      'apply_began_offset_us', 'apply_finished_offset_us', 'work_target_offset_us', 'operations', 'frame_start_offset_us'],
     hitches: [['12', '1', '0', 1000, 17, 8000, 8000, 8000, 24000, 1000, 8000, 500, null, null, null,
-      -10000, -9000, -5000, -3000, -3000, -1000, 0, 40]] };
+      -10000, -9000, -5000, -3000, -3000, -1000, 0, 40, null]] };
   const text = renderFrameHealthReport(report);
   expect(text).toContain('overwritten 7');
   expect(text).toContain('last observed apply ended 1.000 ms before event');
@@ -85,6 +539,17 @@ test('compact reports expose measured stages and preserve unknown evidence', () 
   expect(text).toContain('owner queue 1.000 ms · owner wall 4.000 ms · main wait 2.000 ms · apply 2.000 ms');
   expect(text).toContain('following gap/work unknown / unknown');
   expect(text).toContain('not causal attribution');
+  expect(text).toContain('since reset: ? callbacks · frame intervals ? · missed unknown · late unknown\n  frame time unmeasured · work unmeasured');
+  // Exact's frames as the card's Share gives them beside the screen's: every frame's timing since the reset, and the
+  // other source
+  const shared = { ...report, coreSinceReload: { callbacks: '600', frameIntervals: '599', missedFrames: '2', lateFrames: '3',
+      frameTimeBoundsNs: { median: [16500000, 17000000], p99: [33000000, 33500000], maximum: [48000000, null] },
+      workBoundsNs: { median: [4000000, 4500000], p99: [17000000, 17500000], maximum: [20000000, 20500000] } },
+    otherSources: [{ source: 'ui-update', retainedEvents: 16 }], selection: "one-source; the card's Share gives ui-update's report beside it" };
+  const sharedText = renderFrameHealthReport(shared);
+  expect(sharedText).toContain('since reset: 600 callbacks · frame intervals 599 · missed 2 · late 3');
+  expect(sharedText).toContain('frame time median 16.50–17.00 ms, p99 33.00–33.50 ms, maximum 48.00–∞ ms · work median 4.00–4.50 ms, p99 17.00–17.50 ms, maximum 20.00–20.50 ms');
+  expect(sharedText).toContain("other sources: ui-update (16 retained) · one-source; the card's Share gives ui-update's report beside it");
   const powered = structuredClone(report);
   powered.hitches[0][4] += 2 ** 23 + 2 ** 16 + 2 ** 33 + 2 ** 34 + 2 ** 36;
   expect(renderFrameHealthReport(powered)).toContain('workload motion · thermal serious · low power true');
@@ -96,6 +561,12 @@ test('compact reports expose measured stages and preserve unknown evidence', () 
   expect(render('perf', report)).toBe(text);
   expect(() => renderFrameHealthReport({ ...report, hitches: Array(17).fill(report.hitches[0]) })).toThrow();
   expect(() => renderFrameHealthReport({ ...report, hitches: [['bad']] })).toThrow();
+  const late = { ...report, hitches: [['13', '1', '0', 1000, 128, -4000, 0, 0, 0, 0, 0, 0, null, null, null,
+    null, null, null, null, null, null, null, null, -12000]] };
+  expect(renderFrameHealthReport(late)).toContain('frame work target overrun');
+  expect(renderFrameHealthReport(late)).toContain('work 12.000 ms · budget 8.000 ms · finished 4.000 ms past deadline');
+  late.hitches[0][4] |= 64;
+  expect(renderFrameHealthReport(late)).toContain('work unknown · budget unknown · finished unknown past deadline');
 });
 
 test("the screen's report gives each late frame's work against its deadline, and its neighbours' work", () => {
@@ -107,6 +578,9 @@ test("the screen's report gives each late frame's work against its deadline, and
       ['53', '1', '1', 531878, 2 ** 23 + 2, 12258, 13461, 10607, null, null, 0, null, 0, null]] };
   const text = renderFrameHealthReport(report);
   expect(text).toContain("the screen's UI updates against UIKit's deadlines");
+  expect(renderFrameHealthReport({ ...report, coreSinceReload: { callbacks: '3640', lateFrames: '95', frameTimeBoundsNs: null,
+    workBoundsNs: { median: [4000000, 4500000], p99: [17000000, 17500000], maximum: [62000000, 62500000] } } }))
+    .toContain('since reset: 3640 updates · late 95\n  work median 4.00–4.50 ms, p99 17.00–17.50 ms, maximum 62.00–62.50 ms');
   expect(text).toContain('#40 / capture 1 / generation 1 · 1329.860 ms ago · commit seen past its deadline');
   expect(text).toContain("work 39.821 ms · deadline 10.176 ms after its work's effective start, the commit less its work · previous update's work 3.695 ms · next update's effective start 39.830 ms after this one's, work 24.790 ms");
   const waitedPast = structuredClone(report);
@@ -215,16 +689,55 @@ test('ink traces retain phase and coverage information without inventing frame j
 
 test('--plan finds plans with a map beside them in a directory, and refuses one with none', () => {
   const dir = mkdtempSync(join(tmpdir(), 'plan-'));
-  mkdirSync(join(dir, 'bake', 'dev'), { recursive: true });
-  writeFileSync(join(dir, 'bake', 'dev', 'macos.plan.map.json'), '{}');
-  expect(planLocators(dir)).toEqual([join(dir, 'bake', 'dev', 'macos.plan')]);
-  expect(planLocators(join(dir, 'x.plan.map.json'))).toEqual([join(dir, 'x.plan')]);
-  expect(() => planLocators(join(dir, 'bake', 'dev', 'empty-dir-does-not-exist'))).toThrow();
+  try {
+    mkdirSync(join(dir, 'bake', 'dev'), { recursive: true });
+    writeFileSync(join(dir, 'bake', 'dev', 'macos.plan.map.json'), '{}');
+    expect(planLocators(dir)).toEqual([join(dir, 'bake', 'dev', 'macos.plan')]);
+    expect(planLocators(join(dir, 'x.plan.map.json'))).toEqual([join(dir, 'x.plan')]);
+    expect(() => planLocators(join(dir, 'bake', 'dev', 'empty-dir-does-not-exist'))).toThrow();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('perf during subtracts each handler\'s dispatches and drops the ones that did not run', () => {
   const read = (n) => ({ plan: 'p', incarnation: 1, seq: n, sites: [], handlers: [{ site: 3, event: 'hover in', dispatched: n, committed: n }, { site: 5, event: 'press', dispatched: 1, committed: 0 }] });
+  expect(() => perfDelta({...read(2), generation:1}, {...read(60), generation:3})).toThrow('generation 1 → 3');
   expect(perfDelta(read(2), read(60)).handlers).toEqual([{ site: 3, event: 'hover in', dispatched: 58, committed: 58 }]);
+});
+
+test('world perf during refuses replacement even when tick and restart counters match', async () => {
+  const before = { tick: 12, restarted: 0, spanTicks: 4, incarnation: 'module:7', generation: 1, spans: [] };
+  for (const [changed, reason] of [
+    [{ incarnation: 'module:8' }, 'world incarnation'],
+    [{ incarnation: 'replacement:7' }, 'world incarnation'],
+    [{ generation: 2 }, 'recording generation'],
+  ]) {
+    let current = before;
+    const s = { perf: async () => current };
+    await expect(perfOp(s, ['world:world', 'during'], 'perf world:world during "clock +0"', async () => {
+      current = { ...before, ...changed };
+    })).rejects.toThrow(reason);
+  }
+});
+
+test('world perf carries its recording cursor through the session and keeps valid spans', async () => {
+  const asked = [], spans = { incarnation: 'module:7', generation: 2, spanTicks: 4, spans: [{ name: 'tick.other', count: 1 }] };
+  const s = await open({ reuse: { host: 'web', browser: 'chrome', launchFacts: launchFacts({}), reset() {},
+    async ask(req) {
+      if (req.op === 'tree') return { nodes: [{ id: 1, props: { testId: 'world' }, depth: 0 }] };
+      asked.push(req);
+      return { world: { tick: 12, restarted: 0, perf: { tickSpans: spans } } };
+    },
+  } });
+  const got = await perfOp(s, ['world:world', 'during'], 'perf world:world during "clock +0"', async () => {});
+  expect(asked).toEqual([
+    { op: 'state', id: 1, world: true, perf: true },
+    { op: 'state', id: 1, world: true, perf: true, span_since: { incarnation: 'module:7', generation: 2, ticks: 4 } },
+  ]);
+  expect(got).toEqual({ target: 'world:world', tick: 12, restarted: 0, ...spans,
+    from: { tick: 12, incarnation: 'module:7', generation: 2, spanTicks: 4 } });
+  expect(renderPerf(got)).toContain('world incarnation module:7 · recording generation 2');
+  delete spans.generation;
+  await expect(s.perf('world:world')).rejects.toThrow('names no world incarnation or recording generation');
 });
 
 test('state world events uses the world seam and an optional type filter', async () => {
@@ -239,8 +752,9 @@ test('state world events uses the world seam and an optional type filter', async
 // A target covered by what may leave on a timer the frozen clock never reaches (euxy FRICTION 9): the refusal names the
 // tasks still waiting and the step that runs them; with none waiting it is as it was.
 test('a covered target\'s refusal names the tasks waiting on the clock', async () => {
-  const covered = (tasks, clock = 0) => tapRefusal({ state: async () => ({ clock, tasks }), tree: async () => ({ nodes: [] }) }, 'go', new Error('tap #333: node #6 covers its middle'));
+  const covered = (tasks, clock = 0, location = 'its middle') => tapRefusal({ state: async () => ({ clock, tasks }), tree: async () => ({ nodes: [] }) }, 'go', new Error(`tap #333: node #6 covers ${location}`));
   expect((await covered({ boot: 1, splash: 900, charge: null })).message).toBe('tap #333: node #6 covers its middle; the agent\'s clock stands at 0 ms, and the app\'s tasks wait on it (`boot` at 1 ms, `splash` at 900 ms): if what covers it leaves on a timer, `clock +900` runs them');
+  expect((await covered({ splash: 900 }, 0, 'the requested point')).message).toContain('clock +900');
   expect((await covered({ splash: 900 }, 1000)).message).toBe('tap #333: node #6 covers its middle');
   expect((await covered({})).message).toBe('tap #333: node #6 covers its middle');
 });
@@ -267,7 +781,37 @@ test('work deltas retain scope and refuse reset measurement windows', () => {
   expect(delta.hostWork.counts.ownerSync).toBe(12);
   const reset = read(10); reset.hostWork.since = 9;
   expect(() => perfDelta(read(3), reset)).toThrow('measurement coverage changed');
+  // Counting that stopped and started again between the reads, with the same start, gives no host difference either
+  const resumed = read(10); resumed.hostWork.interval = 2;
+  const broken = perfDelta({ ...read(3), hostWork: { ...read(3).hostWork, interval: 1 } }, resumed);
+  expect(broken.work.counts.kernelLayouts).toBe(7);
+  expect(broken.hostWork.unmeasured).toContain('stopped and started again');
+  // One read says when host work is not being counted
+  expect(renderPerf({ ...read(3), hostWork: { ...read(3).hostWork, measured: false } })).toContain('hostWork (counting stopped; totals until then)');
+  expect(renderPerf({ ...read(3), hostWork: { ...read(3).hostWork, since: null, measured: false } })).toContain('hostWork: no host work measured');
   expect(() => perfDelta(read(9), read(3))).toThrow('seq went back');
+  // Host work a read did not count gives no difference, and the sites' work still does
+  const uncounted = read(9); uncounted.hostWork = { ...uncounted.hostWork, since: null, measured: false, counts: { ownerSync: 0 } };
+  const kept = perfDelta({ ...read(3), hostWork: { ...read(3).hostWork, since: null, measured: false, counts: { ownerSync: 0 } } }, uncounted);
+  expect(kept.work.counts.kernelLayouts).toBe(6);
+  expect(kept.hostWork.counts).toBeUndefined();
+  expect(kept.hostWork.unmeasured).toContain('EXACT_SAMPLE_FRAMES=0');
+  expect(renderPerf(kept)).toContain('hostWork: not counted at the first read');
+  // Zero-omitted timer counters that first fire between reads default to 0 (#3021);
+  // optional counters like kernelLayouts still refuse unmeasured first reads.
+  const firstTimer = perfDelta(read(3), {
+    ...read(9),
+    work: { ...read(9).work, counts: { kernelLayouts: 9, timersIdle: 2, frameTasks: 1 } },
+  });
+  expect(firstTimer.work.counts).toEqual({ kernelLayouts: 6, timersIdle: 2, frameTasks: 1 });
+  expect(() => perfDelta(
+    { ...read(3), work: { ...read(3).work, counts: { timersIdle: 2 } } },
+    { ...read(9), work: { ...read(9).work, counts: {} } },
+  )).toThrow('work.timersIdle went backwards');
+  expect(() => perfDelta(
+    { ...read(3), work: { ...read(3).work, counts: {} } },
+    read(9),
+  )).toThrow('work.kernelLayouts was not measured in the first read');
 });
 
 test('resource declarations require the state reply’s own plan digest', async () => {
@@ -289,6 +833,21 @@ test('resource declarations refuse incomplete or malformed source spans', async 
   }
 });
 
+test('the live world row shows reported hook work and leaves absent measurements blank', () => {
+  const report = world => render('perf', { period: { ms: 16.7 }, lifetime: {}, world });
+  const perf = { ticksPerFrame: { max: 2, count: 1 } };
+  const prepare = { p50: 0.2, p95: 0.3, p99: 0.4, mean: 0.25, count: 4 };
+  const hooks = { cpuMs: { prepare }, frame: {
+    draws: { max: 3, count: 1 }, triangles: { max: 36, count: 1 }, uploadBytes: { max: 0, count: 1 },
+  } };
+  expect(report([{ canvas: 7, perf, renderHooks: hooks }])).toContain(
+    ' · hooks prepare p50 0.2 ms p95 0.3 ms p99 0.4 ms mean 0.25 ms · draws max 3 · triangles max 36 · upload max 0 B · ticks/frame max 2');
+  expect(report([{ canvas: 7, perf: {}, renderHooks: { frame: null } }])).toContain(
+    ' · hooks prepare — · draws max — · triangles max — · upload max — · ticks/frame max —');
+  expect(report([{ canvas: 7, perf, renderHooks: { frame: { draws: { max: 0, count: 0 } } } }])).toContain(' · draws max —');
+  expect(report([{ canvas: 7, perf }])).not.toContain(' · hooks prepare');
+});
+
 // LLP 1144 D3: a scroll handler that changed the tree on every event of a fling is said once, with what to do; one that
 // commits rarely, or a press, is only counted.
 test('perf names a scroll handler that commits on every event', () => {
@@ -308,9 +867,38 @@ test('perf … during subtracts each resource\'s asks', () => {
   expect(perfDelta(bare, bare).resources).toBeUndefined();
 });
 
+// LLP 1079 D2: a read past its bounds lists some sites only, so a difference from one is refused. A test's `perf`
+// block (LLP 1146 D3) takes the part both reads cover, with the counts no bound touches.
+test('a partial first read is refused, or differenced over the sites both reads list', () => {
+  const read = (seq, sites, truncated) => ({ plan: 'p', incarnation: 1, seq, clock: 0, walked: 513, truncated, resources: [{ name: 'hit', asked: seq }],
+    sites: sites.map(([site, created]) => ({ site, created })), handlers: sites.map(([site]) => ({ site, event: 'press', dispatched: seq, committed: seq })) });
+  const before = read(1, [[1, 2]], true), after = read(3, [[1, 5], [2, 9]], false);
+  expect(() => perfDelta(before, after)).toThrow('the first read was partial (513 walked)');
+  const delta = perfDelta(before, after, { partial: true });
+  // Site 2 is in the second read alone: its 9 may be its lifetime's.
+  expect([delta.sites, delta.handlers]).toEqual([[{ site: 1, created: 3 }], [{ site: 1, event: 'press', dispatched: 2, committed: 2 }]]);
+  expect([delta.resources, delta.truncated]).toEqual([[{ name: 'hit', asked: 2 }], true]);
+  const whole = perfDelta({ ...before, truncated: false }, { ...after, truncated: true }, { partial: true });
+  expect([whole.sites.map(x => x.site), whole.truncated]).toEqual([[1, 2], true]);
+  expect(perfDelta({ ...before, truncated: false }, after).truncated).toBe(false);
+});
+
+test('perf deltas match list members through reordering and removal', () => {
+  const member = (id, asked) => ({ name: 'items', member: `items[${id}]`, asked });
+  const read = resources => ({ plan: 'p', incarnation: 1, seq: 1, clock: 0, sites: [], resources });
+  const before = read([member(1, 1), member(2, 5)]);
+  expect(perfDelta(before, read([member(2, 5), member(1, 2)])).resources).toEqual([member(1, 1)]);
+  expect(perfDelta(before, read([member(1, 2), member(3, 1)])).resources).toEqual([member(1, 1), member(3, 1)]);
+  // Two uses of a child that owns `hit` are two rows of one name with no member key: counted together in each read.
+  const hit = asked => ({ name: 'hit', asked });
+  expect(perfDelta(read([hit(1), hit(2)]), read([hit(2), hit(2)])).resources).toEqual([hit(1)]);
+  // The walk count a truncated difference reports is the truncated read's.
+  expect(perfDelta({ ...before, truncated: true, walked: 513 }, { ...before, walked: 3 }, { partial: true }).walked).toBe(513);
+});
+
 test('layout shows what a pressed paint shows, beside the computed base', () => {
-  const lines = render('layout', { viewport: { w: 400, h: 300 }, clock: 0, nodes: [], node: { id: 3, type: 'View', style: {}, press_shown: { paint: 1, opacity: '0.4', backgroundColor: 'rgb(0, 0, 255)', color: 'rgb(255, 0, 0)' } } });
-  expect(lines).toContain('press shows opacity=0.4 background="rgb(0, 0, 255)" color="rgb(255, 0, 0)" (paint 1)');
+  const lines = render('layout', { viewport: { w: 400, h: 300 }, clock: 0, nodes: [], node: { id: 3, type: 'View', style: {}, press_shown: { opacity: '0.4', backgroundColor: 'rgb(0, 0, 255)', color: 'rgb(255, 0, 0)' } } });
+  expect(lines).toContain('press shows opacity=0.4 background="rgb(0, 0, 255)" color="rgb(255, 0, 0)"');
 });
 
 test('a scroll track starts on a node, keeps its cursor, and its stop joins the last page', async () => {
@@ -423,4 +1011,239 @@ test("tree shows Exact's picture-in-picture window on the floating image's row (
   const window = { presentation: 'window', title: 't3code://app', open: true, frame: [1051, 683, 284, 178], controls: ['minimize', 'back', 'close'], controlsShown: true };
   const text = render('tree', { epoch: 1, incarnation: 1, clock: 0, nodes: [{ id: 7, depth: 0, type: 'Image', props: { testId: 'pip' }, pictureInPicture: window }] });
   expect(text.split('\n')[1]).toBe('Image#7 [pip] pictureInPicture{window "t3code://app" open at 1051,683,284,178 controls minimize,back,close shown}');
+});
+
+test('tree shows what a node\'s drag carries, each named file with its name (LLP 1094.000 D10, D14)', () => {
+  const props = { testId: 'card-1016', draggable: true, dataTransferFiles: 'assets/apple/1016.jpg\nassets/apple/1017.jpg', dataTransferNames: 'Mount Fuji.jpg\n', dataTransferText: 'Mount Fuji' };
+  const text = render('tree', { epoch: 1, incarnation: 1, clock: 0, nodes: [{ id: 7, depth: 0, type: 'View', props }, { id: 8, depth: 1, type: 'View', props: { testId: 'off', draggable: false, dataTransferText: 'x' } }] });
+  expect(text.split('\n').slice(1)).toEqual([
+    'View#7 [card-1016] drag{image/jpeg assets/apple/1016.jpg as "Mount Fuji.jpg", image/jpeg assets/apple/1017.jpg, text/plain "Mount Fuji"}',
+    '  View#8 [off]',
+  ]);
+  // A granted path holding a control character is quoted with its escapes, never written raw to the terminal
+  const tabbed = render('tree', { epoch: 1, incarnation: 1, clock: 0, nodes: [{ id: 9, depth: 0, type: 'View', props: { draggable: true, dataTransferFiles: 'app:/data/a\tb.txt\napp:/data/c\u007fd.txt' } }] });
+  expect(tabbed.split('\n')[1]).toBe('View#9 drag{text/plain "app:/data/a\\tb.txt", text/plain "app:/data/c\\u007fd.txt"}');
+});
+
+test("a world's perf prints its counters; only `state <canvas> draws` is a draw list (#207)", () => {
+  // `state world.0.perf`: there `draws` is the last frame's draw count.
+  const perf = { wallClock: true, pixels: [1280, 720], draws: 15, instances: 11, triangles: 5425 };
+  expect(render('state', perf, { name: 'world.0.perf' }).split('\n')).toEqual(['wallClock true', 'pixels [1280,720]', 'draws 15', 'instances 11', 'triangles 5425']);
+  const draws = { tick: 4, hash: '0x1', draws: [{ pass: 'opaque', draw: 'mesh', winding: 'ccw', writes: 'color' }] };
+  expect(render('state', draws, { name: 'world', look: true })).toBe('tick 4 · hash 0x1\nopaque        · mesh · ccw · writes color');
+});
+
+test('trace --pid looks for a sandboxed Mac app\'s marker in its container (LLP 1030.005 D4)', async () => {
+  const sandbox = '<plist><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>';
+  const run = (signed) => (cmd, args) => ({ stdout: cmd === 'ps' ? (args[1] === 'comm=' ? '/b/Probe.app/Contents/MacOS/Probe\n' : 'Sat Nov 14 19:00:00 2026\n')
+    : cmd === 'codesign' ? signed : cmd === 'plutil' ? 'com.example.probe\n' : cmd === 'getconf' ? '/var/folders/x/T/\n' : '' });
+  await expect(pidTrace(4242, () => '/nowhere', run(sandbox))).rejects.toThrow(`no ${join(homedir(), 'Library/Containers/com.example.probe/Data/tmp/exact-trace-4242.ready')}`);
+  await expect(pidTrace(4242, () => '/nowhere', run('<plist><dict/></plist>'))).rejects.toThrow('no /var/folders/x/T/exact-trace-4242.ready');
+});
+
+
+test('logs retain session tags and read a replacement journal from its start', async () => {
+  let generation = 1, lines = ['first', 'second'];
+  const calls = [];
+  const carrier = {
+    host: 'web', browser: 'chrome', hostLines: [], launchFacts: launchFacts({}), reset() {},
+    async ask(req) {
+      calls.push(req);
+      return {
+        generation, epoch: generation, incarnation: 1, clock: 0,
+        from: Math.min(req.since, lines.length), next: lines.length, lines: lines.slice(req.since),
+      };
+    },
+  };
+  const s = await open({ reuse: carrier });
+  expect((await s.logs()).generation).toBe(1);
+  generation = 2;
+  lines = ['replacement generation 2'];
+  const reply = await s.logs();
+  expect(reply.generation).toBe(2);
+  expect(reply.epoch).toBe(2);
+  expect(reply.lines).toEqual(lines);
+  expect(calls.map(c => c.since)).toEqual([0, 2, 0]);
+});
+
+test('readBox, layoutExpectation and render handle null box coordinates without computing with NaN', async () => {
+  const finite = { id: 1, x: 10, y: 20, w: 30, h: 40 };
+  expect(readBox(finite, 1)).toBe(finite);
+  expect(readBox([10, 20, 30, 40], 1)).toEqual([10, 20, 30, 40]);
+  expect(readBox({ id: 2, type: 'Button' }, 2)).toBeNull();
+  expect(readBox({ id: 3, x: null, y: 0, w: 10, h: 10 })).toBeNull();
+  expect(readBox([0, null, 10, 10])).toBeNull();
+  for (const bad of [
+    { id: 7, x: null, y: 0, w: 10, h: 10 },
+    { id: 7, x: 0, y: 0, w: NaN, h: 10 },
+    [0, 0, Infinity, 10],
+  ]) {
+    expect(() => readBox(bad, 7)).toThrow(`#7: ${NO_FINITE_RECT}`);
+  }
+  const listed = render('layout', {
+    viewport: { w: 390, h: 844 }, clock: 0,
+    nodes: [
+      { id: 4, testId: 'wide', type: 'View', x: null, y: null, w: null, h: null },
+      { id: 5, testId: 'sibling', type: 'Button', x: 60, y: 240, w: 120, h: 44 },
+      { id: 6, testId: 'scroller', type: 'ScrollView', x: 0, y: 0, w: 390, h: 400, sx: 0, sy: 0, rx: 0, ry: 200, port: [null, null, null, null] },
+    ],
+    nonFinite: { reason: 'non-finite number', paths: [['nodes', 0, 'x'], ['nodes', 2, 'port', 0]], more: 0, counts: { nodes: 2 } },
+  });
+  expect(listed).toContain('#4 [wide] View unavailable (non-finite number)');
+  expect(listed).toContain('#5 [sibling] Button 60,240 120×44');
+  expect(listed).toContain('#6 [scroller] ScrollView 0,0 390×400 scroll 0,0 of 0,200 port unavailable (non-finite number)');
+  expect(listed).not.toContain('NaN');
+  const detail = render('layout', {
+    viewport: { w: 390, h: 844 }, clock: 0, nodes: [],
+    node: {
+      id: 4, testId: 'wide', type: 'View', epoch: 1, incarnation: 1,
+      frame: { x: 0, y: 0, w: 750, h: 131 },
+      space: {
+        viewport: { x: null, y: null, w: null, h: null },
+        window: { x: null, y: null, w: null, h: null },
+        screen: { x: null, y: null, w: null, h: null },
+        capture: { scale: 3 },
+      },
+      native: { subviews: { root: '#4', count: 1, depth: 0, entries: [{ depth: 0, class: 'NodeView', node: 4, alpha: 1, frame: { x: null, y: null, w: null, h: null } }] } },
+    },
+    nonFinite: { reason: 'non-finite number', paths: [['node', 'space', 'viewport', 'x']], more: 0, counts: { node: 1 } },
+  });
+  expect(detail).toContain('space viewport unavailable · frame 0,0 750×131 (kernel, in the parent or containing block) · window unavailable · screen unavailable · scale 3 · unavailable: non-finite number');
+  expect(detail).toContain('view NodeView #4 unavailable (non-finite number)');
+  const testNodes = [
+    { id: 4, props: { testId: 'wide' }, depth: 1, type: 'View' },
+    { id: 5, props: { testId: 'sibling' }, depth: 1, type: 'Button' },
+  ];
+  const testSession = {
+    layout: async (id) => ({
+      node: {
+        id,
+        space: {
+          viewport: id === 4 ? { x: null, y: null, w: null, h: null } : { x: 60, y: 240, w: 120, h: 44 },
+        },
+      },
+    }),
+  };
+  const badExp = await layoutExpectation(testSession, testNodes, { target: 'wide', dimension: 'width', comparison: 'equal', value: 0 });
+  expect(badExp?.message).toContain(`#4: ${NO_FINITE_RECT}`);
+  expect(await layoutExpectation(testSession, testNodes, { target: 'sibling', dimension: 'width', comparison: 'equal', value: 120 })).toBeNull();
+});
+
+test('targeted layout scopes nonFinite paths and remainder count after deleting reply.nodes', async () => {
+  const treeNodes = [
+    { id: 1, props: { testId: 'wide' }, depth: 1, type: 'View' },
+    { id: 2, props: { testId: 'sibling' }, depth: 1, type: 'Button' },
+  ];
+  let nextNonFinite = { paths: [['nodes', 0, 'x'], ['nodes', 0, 'y']], more: 0, counts: { nodes: 2 } };
+  const carrier = {
+    host: 'ios', browser: 'chrome', launchFacts: launchFacts({}), reset() {},
+    async ask(req) {
+      if (req.op === 'tree') return { nodes: treeNodes };
+      if (req.op === 'layout') return {
+        viewport: { w: 390, h: 844 }, clock: 0,
+        statusBar: { style: 'default', source: null, hidden: false, hiddenSource: null },
+        nodes: [{ id: 1, x: null, y: null, w: null, h: null }, { id: 2, x: 60, y: 240, w: 120, h: 44 }],
+        ...(req.id ? { node: { id: req.id, type: req.id === 1 ? 'View' : 'Button', props: { testId: req.id === 1 ? 'wide' : 'sibling' }, bare_reason: null, space: { viewport: req.id === 1 ? { x: null, y: null, w: null, h: null } : { x: 60, y: 240, w: 120, h: 44 } } } } : {}),
+        nonFinite: nextNonFinite,
+      };
+      return {};
+    },
+  };
+  const s = await open({ reuse: carrier });
+  const sibling = await s.layout('sibling');
+  expect(sibling.nodes).toBeUndefined();
+  expect(sibling.nonFinite).toBeUndefined();
+
+  // 17 unprojectable boxes in `nodes` overflow the 64-path cap (more = 4), while `statusBar` carries ordinary nulls.
+  nextNonFinite = { paths: Array.from({ length: 64 }, (_, i) => ['nodes', Math.floor(i / 4), ['x', 'y', 'w', 'h'][i % 4]]), more: 4, counts: { nodes: 68 } };
+  const siblingCapped = await s.layout('sibling');
+  expect(siblingCapped.nonFinite).toBeUndefined();
+
+  // A targeted node with its own path keeps exact remainder 0 and preserves reason despite `nodes` overflow and `statusBar` nulls.
+  nextNonFinite = {
+    reason: 'non-finite number',
+    paths: [['node', 'space', 'viewport', 'x'], ...Array.from({ length: 63 }, (_, i) => ['nodes', i, 'x'])],
+    more: 5,
+    counts: { node: 1, nodes: 68 },
+  };
+  const wide = await s.layout('wide');
+  expect(wide.nonFinite).toEqual({ reason: 'non-finite number', paths: [['node', 'space', 'viewport', 'x']], more: 0, counts: { node: 1 } });
+
+  // Omitted replacements in another kept top-level key (`viewport`) are preserved accurately.
+  nextNonFinite = {
+    reason: 'non-finite number',
+    paths: [['node', 'space', 'viewport', 'x'], ...Array.from({ length: 63 }, (_, i) => ['nodes', i, 'x'])],
+    more: 7,
+    counts: { node: 1, nodes: 68, viewport: 2 },
+  };
+  const wideWithViewport = await s.layout('wide');
+  expect(wideWithViewport.nonFinite).toEqual({ reason: 'non-finite number', paths: [['node', 'space', 'viewport', 'x']], more: 2, counts: { node: 1, viewport: 2 } });
+
+  // When `node` itself overflowed the 64-path cap, dropping `nodes` subtracts only `nodes`'s count.
+  nextNonFinite = {
+    paths: Array.from({ length: 64 }, (_, i) => ['node', 'native', 'subviews', 'entries', i, 'frame', 'x']),
+    more: 16,
+    counts: { node: 70, nodes: 10 },
+  };
+  const wideOverflow = await s.layout('wide');
+  expect(wideOverflow.nonFinite.paths).toHaveLength(64);
+  expect(wideOverflow.nonFinite.more).toBe(6);
+  expect(wideOverflow.nonFinite.counts).toEqual({ node: 70 });
+});
+
+test('nonFinite diagnostics never collide with existing unavailable flags in renderPerf, worldTells and lookPicture', async () => {
+  const diag = { reason: 'non-finite number', paths: [['records', 0, 'offset']], more: 0, counts: { records: 1 } };
+  expect(renderPerf({ unavailable: true, reason: 'no display link', nonFinite: diag })).toBe('this host observes no presented frames: no display link');
+  const rendered = renderPerf({
+    period: { ms: 8.33, source: 'display' },
+    lifetime: { presented: 3, late: 0, missed: 0, segments: 1 },
+    window: { from: 0, to: 100, samples: 3, dropped: 0, p50: 8.3, p95: 8.4, p99: 8.4, max: 8.4 },
+    nonFinite: diag,
+  });
+  expect(rendered).toContain('presented 3');
+  expect(rendered).not.toContain('observes no presented frames');
+
+  const told = await worldTells({
+    op: async () => ({ look: { tells: [{ line: 'look: ok' }] }, nonFinite: diag }),
+  }, { world: [{ canvas: 3 }] });
+  expect(told.look).toEqual(['look: ok']);
+  expect(told.lookGaps).toBeUndefined();
+
+  const dir = mkdtempSync(join(tmpdir(), 'exact-look-nonfinite-'));
+  try {
+    const out = join(dir, 'look.png');
+    const pic = await lookPicture({
+      target: async () => ({ id: 3 }),
+      op: async () => ({ width: 1, height: 1, w: 1, h: 1, data: Buffer.from([255, 0, 0, 255]).toString('base64'), tick: 1, hash: 'abc', look: {}, nonFinite: diag }),
+    }, out, 'world');
+    expect(pic.canvas).toBe(3);
+    expect(existsSync(out)).toBe(true);
+    await expect(lookPicture({
+      target: async () => ({ id: 3 }),
+      op: async () => ({ unavailable: 'no gpu', nonFinite: diag }),
+    }, out, 'world')).rejects.toThrow('look world: no gpu');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('renderPerf renders non-finite hatch timings as unavailable instead of 0 ms', () => {
+  const transcript = renderPerf({
+    seq: 1, plan: 'abcdef0123456789', measuring: true, truncated: false,
+    hatches: { 'element card': { calls: 1, ms: null, worst: 2.345 } },
+    calls: [{ hatch: 'element card', site: 7, moment: 'mount', calls: 1, ms: null }],
+    counters: {},
+    timings: {
+      module: {
+        huge: { count: 2, sum: null, max: 1e308, p50: 1e308, p95: 1e308, samples: 2, dropped: 0, measured: true },
+        missing: { count: 2, sum: null, max: null, p50: null, p95: null, samples: 2, dropped: 0 },
+      },
+    },
+    rejected: 0, abandoned: 0, limited: 0,
+    nonFinite: { reason: 'non-finite number', paths: [['timings', 'module', 'huge', 'sum']], more: 0, counts: { timings: 1 } },
+  });
+  expect(transcript).toContain('element card: 1 calls, unavailable, worst 2.35 ms');
+  expect(transcript).toContain('element card site 7 mount: 1 calls, unavailable');
+  expect(transcript).toContain('timing module huge: 2 samples, sum unavailable, max 1e+308 ms, p50 1e+308 ms, p95 1e+308 ms (measured)');
+  expect(transcript).toContain('timing module missing: 2 samples, sum unavailable, max unavailable, p50 unavailable, p95 unavailable');
+  expect(transcript).not.toContain('0 ms');
+  expect(transcript).not.toContain('Infinity ms');
 });

@@ -35,6 +35,7 @@ import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import dev.exact.canvas.Cause
 import dev.exact.canvas.AudioSource
 import dev.exact.canvas.ExactExtension
 import dev.exact.canvas.ExtensionContext
@@ -46,7 +47,10 @@ import dev.exact.canvas.TrackOwner
 import org.json.JSONArray
 import org.json.JSONObject
 
-class MediaCaptureModule(context: ExtensionContext) : ExactExtension(context), TrackOwner {
+class MediaCaptureModule internal constructor(
+    context: ExtensionContext, private val audioSource: AudioSource?,
+) : ExactExtension(context), TrackOwner {
+    constructor(context: ExtensionContext) : this(context, if (context.agent) null else Capture)
     companion object {
         /** The app's access hatch (D5): the builder, once per capture, after the module's words are set. */
         @JvmStatic var hatch: ((AudioRecord.Builder) -> Unit)? = null
@@ -59,13 +63,16 @@ class MediaCaptureModule(context: ExtensionContext) : ExactExtension(context), T
         )
     }
 
-    private class Track(val id: String, val stream: String, val label: String, val options: JSONObject) {
+    private class Track(val id: String, val stream: String, val label: String, val options: JSONObject, source: AudioSource?) {
+        val audio = source?.let(::TrackAudioSource)
         var enabled = true
+            set(value) { field = value; audio?.enabled = value }
         var muted = true
         var muteReason: String? = "idle"
         var readyState = "live"
-        val consumers = LinkedHashMap<TrackConsumer, Unit>()
+        val consumers = LinkedHashMap<TrackConsumer, Cause>()
         var active = false
+        var suspended = false
         var used = false
         var leased = false
         var platformMute: String? = null
@@ -85,19 +92,21 @@ class MediaCaptureModule(context: ExtensionContext) : ExactExtension(context), T
 
     init { if (!context.agent) Capture.listeners += this }
 
-    override fun later(name: String, args: JSONObject, reply: (JSONObject) -> Unit) {
+    override fun later(name: String, args: JSONObject, reply: (JSONObject) -> Unit) = later(name, args, null, Cause.none, reply)
+
+    override fun later(name: String, args: JSONObject, preferred: Any?, cause: Cause, reply: (JSONObject) -> Unit) {
         val t = tracks[args.optString("track")]
         if (cameras.owns(args.optString("track"))) {
             val id = args.optString("track")
             when (name) {
-                "applyConstraints" -> return cameras.applyConstraints(args, reply)
+                "applyConstraints" -> return cameras.applyConstraints(args, cause, reply)
                 "stopTrack" -> return reply(cameras.stop(id))
-                "setTrackEnabled" -> return reply(cameras.setEnabled(id, args.optBoolean("enabled", true)))
+                "setTrackEnabled" -> return reply(cameras.setEnabled(id, args.optBoolean("enabled", true), cause))
                 "mediaStreamTrack" -> return reply(cameras.state(id))
             }
         }
         when (name) {
-            "getUserMedia" -> if (args.optBoolean("video", false) || args.has("videoConstraints")) withCamera(args, reply) else getUserMedia(args, reply)
+            "getUserMedia" -> if (args.optBoolean("video", false) || args.has("videoConstraints")) withCamera(args, cause, reply) else getUserMedia(args, cause, reply)
             "applyConstraints" -> reply(error(if (t == null) "NotFoundError" else "NotSupportedError"))
             "cameraStatus" -> reply(cameras.status())
             "stopTrack" -> if (t == null) reply(error("NotFoundError")) else { end(t, "stopTrack"); reply(shape(t)) }
@@ -105,7 +114,9 @@ class MediaCaptureModule(context: ExtensionContext) : ExactExtension(context), T
                 if (t == null) return reply(error("NotFoundError"))
                 t.enabled = args.optBoolean("enabled", true)
                 // Turning a track back on is a start: it reopens an idle one that has consumers (D6).
-                if (t.enabled && !t.active && t.consumers.isNotEmpty() && t.readyState == "live") activate(t)
+                if (t.enabled && (!t.active || t.suspended) && t.readyState == "live" && cause.app && context.foreground) {
+                    t.consumers.values.firstOrNull(::starts)?.let { activate(t, it.lower(cause)) }
+                }
                 announce()
                 reply(shape(t))
             }
@@ -124,10 +135,10 @@ class MediaCaptureModule(context: ExtensionContext) : ExactExtension(context), T
     }
 
     /** A stream with a camera's track, and the microphone's first where it asks for both (LLP 1133.008 D1). */
-    private fun withCamera(args: JSONObject, reply: (JSONObject) -> Unit) {
+    private fun withCamera(args: JSONObject, cause: Cause, reply: (JSONObject) -> Unit) {
         val stream = "stream-${context.session}-${++next}"
         val video = { made: List<JSONObject> ->
-            cameras.open(args, stream) { v ->
+            cameras.open(args, stream, cause) { v ->
                 // What opened first is let go when the camera fails (LLP 1133.009 D3).
                 if (v.has("error")) {
                     made.forEach { m -> tracks[m.optString("id")]?.let { end(it, "the camera failed") } }
@@ -140,7 +151,7 @@ class MediaCaptureModule(context: ExtensionContext) : ExactExtension(context), T
             }
         }
         if (!args.optBoolean("audio", false) && !args.has("audioConstraints")) return video(emptyList())
-        getUserMedia(args) { a ->
+        getUserMedia(args, cause) { a ->
             if (a.has("error")) reply(a)
             else {
                 val made = a.getJSONArray("tracks")
@@ -150,9 +161,12 @@ class MediaCaptureModule(context: ExtensionContext) : ExactExtension(context), T
     }
 
     private fun error(code: String) = JSONObject().put("error", code)
-    private fun announce() = context.changed("media-capture.mediaStreamTrack")
+    private fun announce() {
+        context.changed("media-capture.mediaStreamTrack")
+        context.holdReplacement(tracks.values.any { it.readyState == "live" } || cameras.hasLiveTracks, "media-capture")
+    }
 
-    private fun getUserMedia(args: JSONObject, reply: (JSONObject) -> Unit) {
+    private fun getUserMedia(args: JSONObject, cause: Cause, reply: (JSONObject) -> Unit) {
         // No kind asked for is Media Capture's TypeError, before anything opens.
         if (!args.optBoolean("audio", false) && !args.has("audioConstraints")) return reply(error("TypeError"))
         // A recognizer holding the microphone exclusively (LLP 1133.012 D8): nothing opens beside it.
@@ -160,7 +174,7 @@ class MediaCaptureModule(context: ExtensionContext) : ExactExtension(context), T
         val make = {
             next += 1
             val t = Track("track-${context.session}-$next", "stream-${context.session}-$next",
-                if (context.agent) "Agent microphone" else "Microphone", args)
+                if (context.agent) "Agent microphone" else "Microphone", args, audioSource)
             t.platformMute = overlay
             tracks[t.id] = t
             opened = true
@@ -175,31 +189,58 @@ class MediaCaptureModule(context: ExtensionContext) : ExactExtension(context), T
         when (status().getString("state")) {
             "granted" -> make()
             "denied" -> reply(error("NotAllowedError"))
-            else -> ask { if (granted()) make() else reply(error("NotAllowedError")) }
+            else -> ask(cause) { if (granted()) make() else reply(error("NotAllowedError")) }
         }
     }
 
     // Tracks and leases (D6)
 
-    override fun subscribe(id: String, consumer: TrackConsumer, start: Boolean, origin: String): () -> Unit {
+    override fun subscribe(id: String, consumer: TrackConsumer, start: Boolean, cause: Cause): () -> Unit {
         val t = tracks[id] ?: throw TrackError("NotFoundError")
+        val pressStart = start && cause.origin == "press"
+        if (pressStart && (!starts(cause) || t.readyState == "ended")) throw TrackError("NotAllowedError")
         if (t.readyState == "ended") { consumer.ended(); return {} }
-        t.consumers[consumer] = Unit
-        when {
-            t.active -> {
-                consumer.live(if (context.agent) null else Capture)
-                if (t.muted) consumer.muted(t.muteReason ?: "idle")
-            }
-            // While a recognizer holds the microphone exclusively, a track stays idle (LLP 1133.012 D8).
-            origin == "app" && t.enabled && (!t.used || start) && !context.tracks.held("audio") -> activate(t)
-            else -> consumer.muted(t.muteReason ?: "idle")
-        }
-        return {
+        val leave = {
             if (t.consumers.remove(consumer) != null && t.consumers.isEmpty() && t.active) deactivate(t)
         }
+        val active = t.active
+        val used = t.used
+        val platformMute = t.platformMute
+        val consumerCause = if (cause.origin == "press" && !start) Cause.none else cause
+        try {
+            if (pressStart) {
+                // Complete device and service acquisition before the recorder commits its file. A refusal
+                // from live() still rolls back the lease this subscription took.
+                if (!t.active && t.enabled) activate(t, cause)
+                if (!starts(cause)) throw TrackError("NotAllowedError")
+                if (!leased(id)) throw TrackError("NotReadableError")
+            }
+            t.consumers[consumer] = consumerCause
+            when {
+                t.active && !t.suspended -> {
+                    consumer.live(t.audio)
+                    if (t.muted) consumer.muted(t.muteReason ?: "idle")
+                }
+                // While a recognizer holds the microphone exclusively, a track stays idle (LLP 1133.012 D8).
+                starts(consumerCause) && t.enabled && (!t.used || start) && !context.tracks.held("audio") -> activate(t, consumerCause)
+                else -> consumer.muted(t.muteReason ?: "idle")
+            }
+        } catch (e: Throwable) {
+            if (!active && t.active) {
+                t.consumers.remove(consumer)
+                t.used = used
+                t.platformMute = platformMute
+                val idle = t.muted && t.muteReason == "idle"
+                deactivate(t)
+                // Activation can fail before settle changes idle, but live callbacks already ran.
+                if (idle) each(t) { it.muted("idle") }
+            } else leave()
+            throw e
+        }
+        return leave
     }
 
-    override fun leased(id: String) = tracks[id]?.active == true
+    override fun leased(id: String) = tracks[id]?.let { it.leased || (context.agent && it.active && !it.suspended) } == true
 
     private fun each(t: Track, f: (TrackConsumer) -> Unit) = t.consumers.keys.toList().forEach(f)
 
@@ -219,7 +260,20 @@ class MediaCaptureModule(context: ExtensionContext) : ExactExtension(context), T
 
     private fun settle(t: Track) { t.platformMute?.let { mute(t, it) } ?: unmute(t) }
 
-    private fun activate(t: Track) {
+    /**
+     * Whether [cause] may open the microphone: the app's own, or a control's press the runner admitted to start this
+     * capture (`press`, LLP 1126.004 D4) while it still runs and an activity shows the app, which Android needs to hand
+     * it the microphone (D5).
+     */
+    private fun starts(cause: Cause) = (cause.app && context.foreground) || (cause.origin == "press" && context.visible && cause.pressLive())
+
+    /** The microphone for [t] under [cause], which [starts] admits at every acquisition, a return to the front's
+     * included: a track a press opened stays idle once the press has ended. */
+    private fun activate(t: Track, cause: Cause) {
+        if (!starts(cause) || context.tracks.held("audio")) {
+            if (t.suspended) deactivate(t)
+            return
+        }
         t.active = true; t.used = true
         if (!context.agent && !t.leased) {
             try {
@@ -228,11 +282,22 @@ class MediaCaptureModule(context: ExtensionContext) : ExactExtension(context), T
             } catch (e: Exception) {
                 context.log("media-capture: ${t.id} did not open: $e")
                 t.platformMute = "interrupted"
+                t.suspended = true
+                mute(t, "interrupted")
+                if (cause.origin == "press") throw TrackError("NotReadableError")
+                return
             }
         }
-        each(t) { it.live(if (context.agent) null else Capture) }
+        if (t.suspended && t.platformMute == "interrupted") t.platformMute = overlay
+        t.suspended = false
+        if (cause.origin == "press") {
+            if (!starts(cause)) throw TrackError("NotAllowedError")
+            if (!leased(t.id)) throw TrackError("NotReadableError")
+        }
+        t.audio?.capturing = t.leased || context.agent
+        each(t) { it.live(t.audio) }
         settle(t)
-        if (t.leased || context.agent) claimBackground()
+        if (t.leased || context.agent) claimBackground(cause)
     }
 
     private fun deactivate(t: Track) {
@@ -243,9 +308,9 @@ class MediaCaptureModule(context: ExtensionContext) : ExactExtension(context), T
     }
 
     /** Claim the `capture` service where the app's lines declare it, at a lease taken in the foreground (D5). */
-    private fun claimBackground() {
+    private fun claimBackground(cause: Cause) {
         if (background != null || !context.foregroundService.declared("capture", "microphone")) return
-        background = context.foregroundService.claim("capture", setOf("microphone"), context.origin, lost = { why ->
+        background = context.foregroundService.claim("capture", setOf("microphone"), cause.origin, lost = { why ->
             background = null
             context.log("media-capture: the background claim was refused after it was made: $why")
             if (!context.foreground) foreground(false)
@@ -260,6 +325,7 @@ class MediaCaptureModule(context: ExtensionContext) : ExactExtension(context), T
     }
 
     private fun release(t: Track) {
+        t.audio?.capturing = false
         if (!t.leased) return
         t.leased = false
         Capture.unlease()
@@ -268,6 +334,7 @@ class MediaCaptureModule(context: ExtensionContext) : ExactExtension(context), T
     private fun end(t: Track, why: String) {
         if (t.readyState != "live") return
         t.readyState = "ended"; t.active = false
+        t.audio?.removeTaps()
         release(t)
         context.log("media-capture: ${t.id} ended ($why)")
         each(t) { it.ended() }
@@ -293,11 +360,23 @@ class MediaCaptureModule(context: ExtensionContext) : ExactExtension(context), T
         cameras.foreground(shown)
         if (background != null) return
         for (t in tracks.values) {
-            if (t.readyState != "live" || !t.active) continue
+            if (t.readyState != "live") continue
+            if (shown && t.suspended) t.platformMute = overlay
+            if (!t.active) {
+                if (shown) t.suspended = false
+                continue
+            }
             if (shown) {
-                t.platformMute = overlay
-                activate(t)
+                // Under a consumer still there: one that left authorizes nothing.
+                if (!t.suspended) continue
+                val cause = t.consumers.values.firstOrNull(::starts)
+                if (cause == null || context.tracks.held("audio")) {
+                    deactivate(t)
+                    continue
+                }
+                try { activate(t, cause) } catch (_: TrackError) { deactivate(t) }
             } else {
+                t.suspended = true
                 t.platformMute = "background"
                 release(t)
                 settle(t)
@@ -324,11 +403,16 @@ class MediaCaptureModule(context: ExtensionContext) : ExactExtension(context), T
         ids.forEach(cameras::dispose)
     }
 
-    override fun resumed() { context.changed("media-capture.microphoneStatus") }
+    override fun resumed() {
+        context.changed("media-capture.microphoneStatus")
+        context.changed("media-capture.cameraStatus")
+    }
 
     override fun destroy(done: () -> Unit) {
         tracks.values.toList().forEach { end(it, "the session ended") }
         cameras.endAll("the session ended")
+        context.holdReplacement(false, "media-capture")
+        context.holdReplacement(false, "media-capture-video")
         Capture.listeners -= this
         done()
     }
@@ -351,10 +435,10 @@ class MediaCaptureModule(context: ExtensionContext) : ExactExtension(context), T
             .put("android", JSONObject().put("shouldShowRationale", rationale).put("permanentlyDenied", permanent))
     }
 
-    private fun ask(done: () -> Unit) {
-        context.requestPermissions(arrayOf(PERMISSION)) {
+    private fun ask(cause: Cause, done: () -> Unit) {
+        context.requestPermissions(cause, arrayOf(PERMISSION)) { answered ->
             val activity = context.activity
-            if (!granted() && activity != null && !activity.shouldShowRequestPermissionRationale(PERMISSION)) {
+            if (PERMISSION in answered && !granted() && activity != null && !activity.shouldShowRequestPermissionRationale(PERMISSION)) {
                 history.edit().putBoolean("permanent", true).apply()
             }
             context.changed("media-capture.microphoneStatus")
@@ -471,4 +555,37 @@ class MediaCaptureModule(context: ExtensionContext) : ExactExtension(context), T
             r.release()
         }
     }
+}
+
+/** Disabled audio is silence with the input's sample count; the shared microphone stays unchanged (LLP 1133.033 D8). */
+internal class TrackAudioSource(private val source: AudioSource) : AudioSource {
+    @Volatile var capturing = false
+    @Volatile var enabled = true
+    override val sampleRate get() = source.sampleRate
+    override val channels get() = source.channels
+    private val taps = java.util.concurrent.CopyOnWriteArrayList<() -> Unit>()
+
+    override fun tap(block: (ShortArray, Int) -> Unit): () -> Unit {
+        val active = java.util.concurrent.atomic.AtomicBoolean(true)
+        // Only this tap's capture callback accesses its reusable silence.
+        var silence = ShortArray(4096)
+        val upstream = source.tap { samples, n ->
+            if (active.get() && capturing) {
+                if (enabled) block(samples, n)
+                else {
+                    if (silence.size < n) silence = ShortArray(n)
+                    silence.fill(0, 0, n)
+                    block(silence, n)
+                }
+            }
+        }
+        lateinit var cancel: () -> Unit
+        cancel = {
+            if (active.getAndSet(false)) { upstream(); taps -= cancel }
+        }
+        taps += cancel
+        return cancel
+    }
+
+    fun removeTaps() { taps.toList().forEach { it() } }
 }

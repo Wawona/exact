@@ -6,12 +6,22 @@ use crate::params::{ComponentParam, ParamAttr, ParamValue, Params};
 use crate::parser::SyntaxError;
 use crate::tool::{Consequence, Tool};
 use crate::{ast::*, sequence::Sequence, ModuleDecl, ModuleKind, PlatformWords, Span};
+use std::sync::Arc;
 
 /// Visit every source range, without changing the AST's non-location fields.
 /// Destructuring is exhaustive so new syntax must account for its locations.
 pub trait VisitSpans {
     /// Apply `visit` to each range, including nested expressions and types.
     fn visit_spans(&mut self, visit: &mut impl FnMut(&mut Span));
+}
+
+impl VisitSpans for StateOperand {
+    fn visit_spans(&mut self, visit: &mut impl FnMut(&mut Span)) {
+        match self {
+            Self::Literal(value) => value.visit_spans(visit),
+            Self::State(_) => {}
+        }
+    }
 }
 
 impl VisitSpans for Span {
@@ -65,6 +75,18 @@ impl<K: VisitSpans + Ord, V: VisitSpans> VisitSpans for std::collections::BTreeM
     }
 }
 
+impl<K: VisitSpans + Ord> VisitSpans for std::collections::BTreeSet<K> {
+    fn visit_spans(&mut self, visit: &mut impl FnMut(&mut Span)) {
+        *self = std::mem::take(self)
+            .into_iter()
+            .map(|mut key| {
+                key.visit_spans(visit);
+                key
+            })
+            .collect();
+    }
+}
+
 macro_rules! leaves {
     ($($ty:ty),* $(,)?) => { $(
         impl VisitSpans for $ty {
@@ -74,16 +96,22 @@ macro_rules! leaves {
 }
 leaves!(
     String,
+    Box<str>,
     bool,
     f64,
+    u8,
     u16,
     [u16; 2],
     u32,
     usize,
     BinOp,
+    LayoutOperand,
+    StateComparison,
     UnOp,
     TaskKind,
+    MutationMode,
     TapForm,
+    TicketAnswer,
     PropertyKind,
     PropertyForm,
     ParamValue,
@@ -104,31 +132,34 @@ macro_rules! structs {
     )* };
 }
 structs! {
-    NameSpans { names, sources }
-    File { names, routes, uses, fonts, sounds, shapes, styles, decorations, decoration_scopes, atoms, atom_scopes, keyframes, timelines, color_profiles, theme, design, package_designs, library, library_packages, fns, modules, tests, properties, launch, components, members, deferred }
+    NameSpans { names, sources, written, view_ranges, margin_values, var_rewritten }
+    File { names, routes, uses, fonts, sounds, shapes, enums, styles, decorations, decoration_scopes, atoms, atom_scopes, keyframes, timelines, color_profiles, theme, design, design_searched, package_designs, library, library_packages, fns, sources, modules, tests, properties, launch, components, members, deferred }
     KeyframesDecl { name, frames, span }
     TimelineDecl { name, span }
     ColorProfileDecl { name, attrs, span }
     ThemeDecl { entries, span }
     DesignSource { path, home, text, source_id, bindable, package, root }
     KeyframeDecl { selectors, attrs, span }
-    RoutesDecl { slot, rows, span }
+    RoutesDecl { slot, fields, rows, span }
     RouteDecl { name, pattern, parent, tab, notfound, fields, span }
     FontDecl { name, faces, span }
     SoundDecl { source, span }
     FontFaceDecl { weight, italic, source, span }
     TestDecl { name, hosts, steps, span }
-    PropertyDecl { span, kind, name, lines }
+    PropertyDecl { span, kind, name, lines, actions }
     PropertyLine { span, form }
     FnDecl { name, params, ret, body, span }
-    ModuleDecl { name, declared, package, extension, kind, options, words, answers, args, raised, hold, budget, handler, live, request, sync, data_only, substitute, span }
+    SourceDecl { name, params, shape, lines, span }
+    SourceLine { key, words, span }
+    ModuleDecl { name, declared, package, extension, kind, options, words, answers, args, raised, hold, budget, handler, live, request, sync, data_only, imported, view_only, substitute, span }
     PlatformWords { platform, package, words }
     UseDecl { names, path, span }
     UseName { name, alias, span }
     StyleDecl { name, attrs, span }
     ShapeDecl { name, fields, span }
+    EnumDecl { name, values, span }
     Field { name, ty, span }
-    Component { name, props, injects, provides, slot, states, persist, derives, resources,
+    Component { name, props, injects, provides, exposes, slot, states, persist, derives, resources,
         mutations, actions, tools, tasks, sequences, view, params, anatomy, members, span }
     Tool { name, consequence, additive, idempotent, closed, description, action, returns, fails,
         available, span }
@@ -138,17 +169,17 @@ structs! {
     MembersLine { path, at, span }
     Anatomy { parts, marks }
     PartDecl { name, groups, span }
-    Mark { part, span, node, own }
+    Mark { part, span, literal, node, own }
     Params { identity, package, root, list }
     ComponentParam { name, kind, default, default_span, attrs, span }
     ParamAttr { name, value, span }
     Sequence { name, gate, key, tracks, options, ended, span }
-    Persist { name, span }
+    Persist { name, window, span }
     Binding { name, expr, span }
-    ResourceDecl { name, source, args, identity, shape, placeholder, each, span }
+    ResourceDecl { name, source, args, identity, shape, placeholder, each, transient, keep, gate, span }
     ResourceEach { item, list, key, span }
     Placeholder { source, args, span }
-    MutationDecl { name, shape, queue, refreshes, then, span }
+    MutationDecl { name, shape, mode, refreshes, then, span }
     Param { name, ty, span }
     Action { name, params, body, span }
     Task { name, kind, gate, key, timer, options, span }
@@ -168,15 +199,17 @@ macro_rules! record_variants {
 }
 record_variants! {
     Step {
-        Tap { target, form, modifiers, span }, Drag { target, dx, dy, to, from, mouse, press, over, hold, during, span },
+        Scroll { target, span }, Tap { target, form, at, modifiers, span }, Drag { target, dx, dy, to, from, mouse, into, press, over, hold, during, modifiers, path, span },
         Size { width, height, span }, At { location, span }, Epoch { value, span }, TimeZone { zone, span },
-        Locale { tag, span }, Prefer { name, value, span }, Seed { seed, span }, Fresh { seed, span }, BeforeData { span }, FailFetch { prefix, times, span }, PassFetch { prefix, span }, Request { method, path, body, persona, status, span }, Type { target, text, append, span }, Key { target, key, phase, duration, span },
-        Pick { target, paths, span }, Authorize { cancel, span }, Clipboard { target, edit, text, span },
-        Clock { arg, span }, Reload { span }, Close { span }, Back { span }, Resize { width, height, span }, Screenshot { path, span }, ExpectRefusal { target, span }, ExpectTree { target, present, span }, ExpectDisabled { target, disabled, span },
-        ExpectText { target, value, span }, ExpectState { name, value, span },
+        Locale { tag, span }, Prefer { name, value, span }, PreferExtension { key, value, span }, PreferPlatform { platform, span }, Seed { seed, span }, SignedIn { key, account, span }, Secret { name, value, span }, Stored { name, value, window, span }, Fresh { seed, span }, BeforeData { span }, FailFetch { prefix, times, span }, FailSource { source, message, times, span }, AnswerFetch { prefix, method, response, span }, AnswerStream { prefix, method, stream, span }, AnswerSource { source, value, span }, PassFetch { prefix, span }, HoldFetch { prefix, method, span }, ReleaseFetch { prefix, method, span }, PassSource { source, span }, PassStream { prefix, span }, Request { method, path, body, persona, status, span }, Type { target, text, append, span }, Key { target, key, phase, duration, span },
+        DropStream { prefix, span }, Pick { target, paths, span }, Authorize { cancel, span }, Presence { answer, span }, Ticket { target, answer, span }, TapListed { state, key, kind, choice, key_field, span }, Clipboard { target, edit, text, span },
+        Clock { arg, span }, Background { ms, span }, Fold { degrees, span }, Rotate { orientation, span }, KeyboardHeight { points, span }, AwaitKeyboard { overlap, span }, Reload { span }, Close { span }, Back { span }, Session { label, span }, Resize { width, height, span }, Screenshot { path, span }, ExpectRefusal { target, span }, ExpectTree { target, present, span }, ExpectDisabled { target, disabled, span }, ExpectFocused { target, span },
+        ExpectSample { target, x, y, color, tolerance, span }, ExpectScreenshot { target, reference, span },
+        ExpectLayout { target, dimension, comparison, value, tolerance, span },
+        ExpectText { target, value, span }, ExpectState { name, comparison, value, span }, ExpectSent { source, path, times, comparison, value, span }, ExpectFetch { prefix, method, check, span },
         ExpectSound { src, present, at, gain, ends, playback_rate, pan, by, span },
         ExpectMediaSession { field, value, span }, ExpectMediaSessionAction { action, present, span },
-        Midi { step, span }, ExpectWakelock { held, span },
+        Midi { step, span }, ExpectWakelock { held, span }, ExpectDrag { target, kind, present, value, name, span },
         Perf { steps, span }, ExpectPerf { subject, target, at_most, value, span }, ExpectNoFailures { span },
     }
 }
@@ -184,17 +217,32 @@ record_variants! {
 impl VisitSpans for crate::MidiStep {
     fn visit_spans(&mut self, _: &mut impl FnMut(&mut Span)) {}
 }
+impl VisitSpans for crate::FetchCheck {
+    fn visit_spans(&mut self, _: &mut impl FnMut(&mut Span)) {}
+}
+impl VisitSpans for crate::DuringOp {
+    fn visit_spans(&mut self, visit: &mut impl FnMut(&mut Span)) {
+        if let Self::Expect(step) = self {
+            step.visit_spans(visit);
+        }
+    }
+}
+impl VisitSpans for crate::DragLeg {
+    fn visit_spans(&mut self, visit: &mut impl FnMut(&mut Span)) {
+        self.during.visit_spans(visit);
+    }
+}
 record_variants! {
     Stmt {
         Let { name, expr, span }, Assign { target, expr, span }, Command { name, args, span },
-        Send { target, source, args, span }, Refresh { target, span },
+        Send { target, source, args, span }, Refresh { target, span }, Forget { target, span },
         If { cond, then, otherwise, span }, Match { subject, some, none, span },
         Call { action, args, body, authored, curried, binding, span },
     }
 }
 record_variants! {
     Node {
-        Element { tag, positional, attrs, children, span, instance }, Use { name, args, children, span },
+        Element { tag, positional, attrs, children, span, instance, place, panel }, Use { name, args, children, span },
         Children { span },
         When { tag, cond, then, otherwise, span }, Each { tag, var, index, list, key, body, span },
         Match { tag, subject, some, none, span },
@@ -231,10 +279,17 @@ impl VisitSpans for Expr {
                 parts.visit_spans(visit);
                 visit(span);
             }
+            Self::Typed(inner, ty, span) => {
+                inner.visit_spans(visit);
+                ty.visit_spans(visit);
+                visit(span);
+            }
+            Self::Member(inner, _, span) => {
+                Arc::make_mut(inner).visit_spans(visit);
+                visit(span);
+            }
             Self::NamedArg(_, inner, span)
-            | Self::Typed(inner, _, span)
             | Self::Some(inner, span)
-            | Self::Member(inner, _, span)
             | Self::Unary(_, inner, span) => {
                 inner.visit_spans(visit);
                 visit(span);
@@ -244,8 +299,8 @@ impl VisitSpans for Expr {
                 visit(span);
             }
             Self::Binary(_, lhs, rhs, span) => {
-                lhs.visit_spans(visit);
-                rhs.visit_spans(visit);
+                Arc::make_mut(lhs).visit_spans(visit);
+                Arc::make_mut(rhs).visit_spans(visit);
                 visit(span);
             }
             Self::Ternary(cond, then, otherwise, span) => {
@@ -292,7 +347,8 @@ impl Step {
     /// Where: the step's line.
     pub fn span(&self) -> Span {
         match self {
-            Step::Tap { span, .. }
+            Step::Scroll { span, .. }
+            | Step::Tap { span, .. }
             | Step::Drag { span, .. }
             | Step::Size { span, .. }
             | Step::At { span, .. }
@@ -300,29 +356,59 @@ impl Step {
             | Step::TimeZone { span, .. }
             | Step::Locale { span, .. }
             | Step::Prefer { span, .. }
+            | Step::PreferExtension { span, .. }
+            | Step::PreferPlatform { span, .. }
             | Step::Seed { span, .. }
+            | Step::SignedIn { span, .. }
+            | Step::Secret { span, .. }
+            | Step::Stored { span, .. }
             | Step::Fresh { span, .. }
             | Step::BeforeData { span }
             | Step::FailFetch { span, .. }
+            | Step::FailSource { span, .. }
+            | Step::AnswerFetch { span, .. }
+            | Step::AnswerStream { span, .. }
+            | Step::AnswerSource { span, .. }
             | Step::PassFetch { span, .. }
+            | Step::HoldFetch { span, .. }
+            | Step::ReleaseFetch { span, .. }
+            | Step::PassSource { span, .. }
+            | Step::PassStream { span, .. }
+            | Step::DropStream { span, .. }
             | Step::Request { span, .. }
             | Step::Type { span, .. }
             | Step::Key { span, .. }
             | Step::Pick { span, .. }
             | Step::Authorize { span, .. }
+            | Step::Presence { span, .. }
+            | Step::Ticket { span, .. }
+            | Step::TapListed { span, .. }
             | Step::Clipboard { span, .. }
             | Step::Clock { span, .. }
+            | Step::Background { span, .. }
+            | Step::Fold { span, .. }
+            | Step::Rotate { span, .. }
+            | Step::KeyboardHeight { span, .. }
+            | Step::AwaitKeyboard { span, .. }
             | Step::Reload { span, .. }
             | Step::Close { span }
             | Step::Back { span }
+            | Step::Session { span, .. }
             | Step::Resize { span, .. }
             | Step::Screenshot { span, .. }
             | Step::ExpectRefusal { span, .. }
             | Step::ExpectTree { span, .. }
             | Step::ExpectDisabled { span, .. }
+            | Step::ExpectFocused { span, .. }
+            | Step::ExpectLayout { span, .. }
+            | Step::ExpectSample { span, .. }
+            | Step::ExpectScreenshot { span, .. }
             | Step::ExpectText { span, .. }
             | Step::ExpectState { span, .. }
+            | Step::ExpectSent { span, .. }
+            | Step::ExpectFetch { span, .. }
             | Step::ExpectWakelock { span, .. }
+            | Step::ExpectDrag { span, .. }
             | Step::ExpectSound { span, .. }
             | Step::Midi { span, .. }
             | Step::ExpectMediaSession { span, .. }

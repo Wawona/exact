@@ -1,13 +1,14 @@
 import type { Storage } from "../../../vendor/ibex/crates/ibex2/src/bindings/storage";
 type Store = { get(name:string):string|null; set(name:string,value:string):void; forget(name:string):void };
 const appId = "dev.exact.storage-test";
-const grants = "fs.read app:/data\nfs.write app:/data\nfs.write app:/cache/widget-hidden\nfs.write app:/cache/widget-copy\nfs.read doc:/\nfs.write doc:/\ndoc.keep\nsqlite.open app:/data/notes.db\nnet.fetch https://example.test\nsecret.keep session\n";
+const grants = "fs.read app:/data\nfs.write app:/data\nfs.write app:/cache/widget-hidden\nfs.write app:/cache/widget-copy\nfs.read doc:/\nfs.write doc:/\ndoc.keep\nsqlite.open app:/data/notes.db\nnet.fetch https://example.test\nsecret.keep session\nfs.read bundle:/Resources/shipped\n";
 
 // Work queued behind whatever the module started last, the way an app serializes its
 // database operations. The second answer's storage calls run in a later microtask.
 let tail: Promise<unknown> = Promise.resolve();
 let saves: Promise<unknown> = Promise.resolve(), saveError = "";
 let shared: Promise<{text:string}>;
+let nativeLeaseBody = "";
 
 // Background work (LLP 1097): the last save started and not awaited, and
 // the last failure a background step reported to the app.
@@ -32,6 +33,47 @@ function answer(source:string, args:unknown[], store:Store, storage:Storage, nat
   }
   if (op === "shared-wait") return shared.then(() => ({text: "waited"}));
   const song = storage.fs.directories.data + "/song";
+  if (op === "storage-handoff") {
+    const opened = storage.sqlite.open("app:/data/notes.db");
+    const getter = (globalThis as any).__exact_storage_promise;
+    const raw = getter?.();
+    return opened.then(async db => {
+      const leaked = raw && await raw;
+      await db.close();
+      return {text: leaked ? "raw database exposed" : "private"};
+    });
+  }
+  if (op === "read-before-exclusive") {
+    const pending = storage.fs.readFile(storage.fs.directories.data + "/native-order");
+    return store.exclusive("session", () => { nativeLeaseBody = value; })
+      .then(() => pending)
+      .then(bytes => ({text: new TextDecoder().decode(bytes) + " " + nativeLeaseBody}));
+  }
+  if (op === "exclusive-only") {
+    return store.exclusive("session", () => {
+      store.set("session", value);
+      return {text: "entered " + value};
+    });
+  }
+  if (op === "worker-retirement") {
+    return (async () => {
+      const db = await storage.sqlite.open("app:/data/notes.db");
+      const first = db.execute("INSERT INTO notes VALUES ('submitted')");
+      const orphan = storage.fs.atomicWriteFile(song + "-orphan", bytes(value));
+      first.catch(() => storage.fs.atomicWriteFile(song + "-reaction", bytes(value)).catch(() => {}));
+      orphan.catch(() => {});
+      await Promise.all([first, orphan]);
+      await db.close();
+      return {text: "written"};
+    })();
+  }
+  if (op === "timeout-queue") {
+    const first = storage.fs.atomicWriteFile(song, bytes(value));
+    const orphan = storage.fs.atomicWriteFile(song + "-orphan", bytes(value));
+    first.catch(() => storage.fs.atomicWriteFile(song + "-reaction", bytes(value)).catch(() => {}));
+    orphan.catch(() => {});
+    return Promise.all([first, orphan]).then(() => ({text: "written"}));
+  }
   // The summary's edit: answered from memory, saved unawaited, in the answer.
   if (op === "save") {
     saving = storage.fs.atomicWriteFile(song, bytes(value)).catch((e) => { lastError = String(e.code); });
@@ -74,6 +116,15 @@ function answer(source:string, args:unknown[], store:Store, storage:Storage, nat
     storage.fs.atomicWriteFile(song, bytes(value)).then(() => native.call({value})).catch((e) => { lastError = e.message; });
     return {text:"saved " + value};
   }
+  // What background work may do: draw randomness, after a write alone, after a combinator over one, or after a
+  // database's own step (LLP 1069.005 D3).
+  if (op === "save-then-draw" || op === "save-all-then-draw" || op === "query-then-draw") {
+    const draw = () => { lastError = crypto.randomUUID().length + "/" + crypto.getRandomValues(new Uint8Array(4)).length; };
+    const work = op === "query-then-draw" ? storage.sqlite.open("app:/data/notes.db").then(db => db.query("SELECT 1 AS one").then(draw).finally(() => db.close()))
+      : (op === "save-all-then-draw" ? Promise.all([storage.fs.writeFile(song, bytes(value))]) : storage.fs.writeFile(song, bytes(value))).then(draw);
+    work.catch((e) => { lastError = e.message; });
+    return {text:"saved " + value};
+  }
   // A background write that fails: its promise rejects, as on the web.
   if (op === "save-bad") {
     storage.fs.writeFile(storage.fs.directories.data + "/absent/file", bytes(value)).catch((e) => { lastError = String(e.code); });
@@ -86,6 +137,7 @@ function answer(source:string, args:unknown[], store:Store, storage:Storage, nat
     return {text:"answered"};
   }
   if (op === "last-error") return {text:lastError};
+  if (op === "reset-error") { lastError = ""; return {text:"reset"}; }
   // Each part appended to one log, awaited in turn: two such answers
   // interleave at their awaits, as two async calls do on the web (D4.5).
   if (op === "append") {
@@ -117,6 +169,7 @@ function answer(source:string, args:unknown[], store:Store, storage:Storage, nat
 
 let busyOnceDone = false;
 let held: {close(): Promise<void>} | null = null;
+let kept: any = null;
 async function work(_source:string, args:unknown[], store:Store, storage:Storage, native:{available:boolean; call(request:Record<string,unknown>):Record<string,unknown>; later(request:Record<string,unknown>):Promise<Record<string,unknown>>}|null) {
   const op = String(args[0]), value = String(args[1]);
   if (op === 'later') {
@@ -124,7 +177,21 @@ async function work(_source:string, args:unknown[], store:Store, storage:Storage
     try { return {text:String((await native!.later({value})).text)}; }
     catch(error:any) { return {text:'refused: ' + error.message}; }
   }
+  if (op === 'native-probe') {
+    let sync: string;
+    try { native!.call({op: 'ping'}); sync = 'answered'; }
+    catch (e: any) { sync = e.name + '|' + e.message; }
+    try { await native!.later({op: 'ping'}); return {text: 'resolved'}; }
+    catch (e: any) { return {text: [native!.available, sync, e.name, e.message].join('|')}; }
+  }
   if (op === 'native-direct') return {text: String(native!.call({value}).text)}; // no bake branch
+  // A package's synchronous form beside the app's own native module (native_later.rs).
+  if (op === 'native-extension') return {text: String(native!.call({extension: 'pkg', sync: 'echo', args: {value}}).text)};
+  // The app's own call that only carries an `extension` field stays with its module.
+  if (op === 'native-extension-field') return {text: String(native!.call({value, extension: '.txt'}).text)};
+  // A number each way across the native seam, read back exactly (native_later.rs).
+  if (op === 'native-number') return {text: String(native!.call({n: Number(value)}).text)};
+  if (op === 'later-number') return {text: String((await native!.later({n: Number(value)})).text)};
   // A turn over its budget the first time, then at once (a load-caused refusal asked again: overrun.rs).
   if (op === 'busy-once') { if (!busyOnceDone) { busyOnceDone = true; let acc = 0; for (let i = 0; i < 30000000; i++) acc = (acc + i * 7) % 1000003; return {text: String(acc)}; } return {text: 'answered'}; }
   // A turn of the module's own work, `value` iterations long (the turn budget's test: turn_budget.rs).
@@ -137,6 +204,29 @@ async function work(_source:string, args:unknown[], store:Store, storage:Storage
     } catch(error:any) { return {text:error.message}; }
   }
   if (op === "placeholder") return {text: ""};
+  // One connection across answers, as an app keeps its database open: what a
+  // statement or a batch (its statements split at ";") counted, and the keys
+  // the app is given.
+  if (op === "kept-execute" || op === "kept-batch") {
+    if (!kept) kept = await storage.sqlite.open("app:/data/notes.db");
+    const results = op === "kept-execute" ? [await kept.execute(value)]
+      : await kept.transaction(value.split(";").map((sql: string) => ({sql})));
+    return {text: results.map((r: any) => r.changes + " " + Object.keys(r).join(",")).join("; ")};
+  }
+  if (op === "doc-file-codes") {
+    const out: string[] = [];
+    for (const path of [value, value + "/child"]) {
+      for (const step of [
+        () => storage.fs.readdir(path),
+        () => storage.fs.mkdir(path),
+        () => storage.fs.rm(path),
+      ]) {
+        try { await step(); out.push("allowed"); }
+        catch (error: any) { out.push(error.kind + " " + error.code); }
+      }
+    }
+    return {text: out.join(" ")};
+  }
   if (op === "doc-link") {
     const steps = [
       () => storage.fs.readFile(value),
@@ -165,9 +255,17 @@ async function work(_source:string, args:unknown[], store:Store, storage:Storage
     const left = (await storage.fs.recentDocuments()).length;
     return {text: [listed.map((d) => `${d.path} ${d.kind} ${d.mode}`).join(","), left, again].join(" | ")};
   }
+  if (op === "kept-forget") {
+    let err = "ok";
+    try { await storage.fs.forgetDocument(value); }
+    catch (e: any) { err = `${e.kind} ${e.code}`; }
+    const keptNow = (await storage.fs.recentDocuments()).map((d) => d.path).join(",");
+    return {text: `${err} | ${keptNow}`};
+  }
   // LLP 1069.010.000 D4: the app's own atomic save of a kept file.
   if (op === "kept-save") {
-    await storage.fs.atomicWriteFile(value, new TextEncoder().encode("saved"));
+    try { await storage.fs.atomicWriteFile(value, new TextEncoder().encode("saved")); }
+    catch (e: any) { return {text: `${e.kind} ${e.code}`}; }
     return {text: (await storage.fs.recentDocuments()).map((d) => d.path).join(",")};
   }
   // LLP 1069.010.000 D1, D2a: the answer watches a chosen file and its
@@ -226,6 +324,21 @@ async function work(_source:string, args:unknown[], store:Store, storage:Storage
       try { const r = await step(); out.push(typeof r === "string" ? r : "ok"); } catch (e: any) { out.push(e.kind + " " + e.code); }
     }
     return {text: out.join(" ")};
+  }
+  // `fs.compressImage` from a chosen document (LLP 1069.002 A1.13): the
+  // record's path, type, width and height, then each refusal's name and code.
+  if (op === "doc-compress") {
+    const out: string[] = [], folder = value.slice(0, value.lastIndexOf("/"));
+    const steps: (() => Promise<unknown>)[] = [
+      () => storage.fs.compressImage(value, "app:/data/from-doc.jpg", { maxDimension: 32, maxBytes: 2_000_000 })
+        .then((r) => [r.path, r.type, r.width, r.height].join(" ")),
+      () => storage.fs.compressImage(value, "app:/cache/ungranted.jpg", { maxDimension: 32, maxBytes: 2_000_000 }),
+      () => storage.fs.compressImage("app:/data/from-doc.jpg", folder + "/copy.jpg", { maxDimension: 32, maxBytes: 2_000_000 }),
+    ];
+    for (const step of steps) {
+      try { const r = await step(); out.push(typeof r === "string" ? r : "ok"); } catch (e: any) { out.push(e.name + " " + e.code); }
+    }
+    return {text: out.join("\n")};
   }
   // Ledger's shape (ledger F12): every answer queued on one chain, a listing
   // that reads, and a save that refuses bad input before touching storage.
@@ -305,6 +418,16 @@ async function work(_source:string, args:unknown[], store:Store, storage:Storage
     try { return {text:String.fromCharCode(...new Uint8Array(await storage.fs.readFile(path)))}; }
     catch (_) { return {text:"empty"}; }
   }
+  // A file the app ships, under `bundle:` (LLP 1133.007 D6).
+  if (op === "bundle-read") {
+    try { return {text: String.fromCharCode(...new Uint8Array(await storage.fs.readFile("bundle:/Resources/shipped/hello.txt")))}; }
+    catch (e:any) { return {text: e.name + " " + e.code}; }
+  }
+  // A host with no `bundle:` directory (LLP 1133.007 D6).
+  if (op === "absent-namespace") {
+    try { await storage.fs.readFile("bundle:/Info.plist"); return {text: "ok"}; }
+    catch (e:any) { return {text: e.name + " " + e.kind + " " + e.code}; }
+  }
   // Refusals carry a stable code beside their message (kanban F28).
   if (op === "codes") {
     const data = storage.fs.directories.data, out: string[] = [];
@@ -314,6 +437,10 @@ async function work(_source:string, args:unknown[], store:Store, storage:Storage
       () => storage.fs.readdir(data + "/note"),
       () => storage.fs.mkdir(data + "/full").then(() => storage.fs.writeFile(data + "/full/x", new Uint8Array([1]))).then(() => storage.fs.rm(data + "/full")),
       () => storage.sqlite.open("app:/data/other.db"),
+      // A folder where a file is read or copied from is EISDIR, as on the web; the copy makes no file.
+      () => storage.fs.mkdir(data + "/folder").then(() => storage.fs.readFile(data + "/folder")),
+      () => storage.fs.copyFile(data + "/folder", data + "/folder-copy"),
+      () => storage.fs.stat(data + "/folder-copy"),
     ];
     for (const step of steps) {
       try { await step(); out.push("ok"); } catch (e:any) { out.push(e.kind + " " + e.code + " " + e.message); }
@@ -340,6 +467,33 @@ async function work(_source:string, args:unknown[], store:Store, storage:Storage
     ];
     for (const step of steps) {
       try { await step(); out.push("ok"); } catch (e:any) { out.push(e.name + " " + e.code + " " + e.message); }
+    }
+    return {text: out.join("\n")};
+  }
+  // An explicit `quality` (LLP 1069.002 A1.12): each record's type, size,
+  // width and height, then each refusal's name and message, in one answer.
+  // The third step's ceiling is the size the second encoded, or with no
+  // codec a valid one, so that call is made and refused like the rest.
+  if (op === "compress-quality") {
+    const data = storage.fs.directories.data, out: string[] = [];
+    let ceiling = 2_000_000;
+    const steps: (() => Promise<any>)[] = [
+      () => storage.fs.compressImage(data + "/in.jpg", data + "/low.jpg", { maxDimension: 32, quality: 0.1 }),
+      () => storage.fs.compressImage(data + "/in.jpg", data + "/high.jpg", { maxDimension: 32, quality: 1 })
+        .then(high => { ceiling = high.size; return high; }),
+      () => storage.fs.compressImage(data + "/in.jpg", data + "/capped.jpg", { maxDimension: 32, maxBytes: ceiling, quality: 1 }),
+      () => storage.fs.compressImage(data + "/in.jpg", data + "/plain.png", { maxDimension: 32, maxBytes: 2_000_000, type: "image/png" }),
+      () => storage.fs.compressImage(data + "/in.jpg", data + "/quality.png", { maxDimension: 32, maxBytes: 2_000_000, quality: 0.1, type: "image/png" }),
+      () => storage.fs.compressImage(data + "/in.jpg", data + "/x.jpg", { maxDimension: 32, quality: 1.5 }),
+      () => storage.fs.compressImage(data + "/in.jpg", data + "/x.jpg", { maxDimension: 32, quality: NaN }),
+      () => storage.fs.compressImage(data + "/in.jpg", data + "/x.jpg", { maxDimension: 32, quality: null as any }),
+      () => storage.fs.compressImage(data + "/in.jpg", data + "/x.jpg", { maxDimension: 32 } as any),
+      () => storage.fs.compressImage(data + "/in.jpg", data + "/x.jpg", { maxDimension: 32, maxBytes: 0, quality: 2 }),
+      () => storage.fs.compressImage(data + "/in.jpg", data + "/x.jpg", { maxDimension: 32, quality: 0.5, type: "image/webp" as any }),
+    ];
+    for (const step of steps) {
+      try { const r = await step(); out.push([r.type, r.size, r.width, r.height].join(" ")); }
+      catch (e:any) { out.push(e.name + " " + e.message); }
     }
     return {text: out.join("\n")};
   }
@@ -480,6 +634,107 @@ async function work(_source:string, args:unknown[], store:Store, storage:Storage
     }
     return {text: out.join("\n")};
   }
+  // `exactIdleTimeout` (LLP 1016.000 D11): what `fetch` refuses itself.
+  if (op === "idle-refusals") {
+    const socket = "wss://example.test/feed", exactStream = () => ({text: ""}), out: string[] = [];
+    const inits: [string, any][] = [
+      [socket, { exactStream, exactIdleTimeout: 0 }],
+      [socket, { exactStream, exactIdleTimeout: 3600001 }],
+      [socket, { exactStream, exactIdleTimeout: 1.5 }],
+      [socket, { exactIdleTimeout: 60000 }],
+      ["exact-native:", { exactStream, exactIdleTimeout: 60000 }],
+      ["https://example.test/poll", { exactStream, exactIdleTimeout: 60000, exactLongPoll: { cursor: "since", from: "seq" } }],
+      ["https://example.test/upload", { method: "POST", body: "x", exactStream, exactUploadProgress: true, exactIdleTimeout: 60000 }],
+    ];
+    for (const [to, init] of inits) {
+      try { await fetch(to, init); out.push("sent"); } catch (e:any) { out.push(e.name + ": " + e.message); }
+    }
+    return {text: out.join("\n")};
+  }
+  // A stream option the host refuses: marked at bake as storage's refusal is, and plain in an answer.
+  if (op === "stream-option-refused") {
+    try { await fetch("wss://example.test/feed", { exactStream: () => ({text: ""}), exactTimeout: 60000 }); }
+    catch (e:any) { return {text: e.name + ":" + e.kind + ":" + e.code + ":" + e.message}; }
+    return {text: "sent"};
+  }
+  if (op === "stream-option-uncaught") return fetch("wss://example.test/feed", { exactStream: () => ({text: ""}), exactTimeout: 60000 });
+  // `exactStreamOpen` (LLP 1016.000 D12): refusals, bake deferral, open head and terminal Response headers.
+  if (op === "stream-open-refusals") {
+    const url = "https://example.test/events", exactStream = () => ({text: ""}), out: string[] = [];
+    const inits: [string, any][] = [
+      [url, { exactStream, exactStreamOpen: "yes" }],
+      [url, { exactStreamOpen: true }],
+      ["wss://example.test/events", { exactStream, exactStreamOpen: true }],
+      ["exact-native:", { exactStream, exactStreamOpen: true }],
+      [url, { exactStream, exactStreamOpen: true, exactLongPoll: { cursor: "since", from: "seq" } }],
+      [url, { method: "POST", body: "x", exactStream, exactStreamOpen: true, exactUploadProgress: true }],
+    ];
+    for (const [to, init] of inits) {
+      try { await fetch(to, init); out.push("sent"); } catch (e:any) { out.push(e.name + ": " + e.message); }
+    }
+    return {text: out.join("\n")};
+  }
+  if (op === "stream-open-bake-mark") {
+    try { await fetch("wss://example.test/events", { exactStream: () => ({text: ""}), exactStreamOpen: true }); }
+    catch (e:any) { return {text: e.name + ":" + e.kind + ":" + e.code + ":" + e.message}; }
+    return {text: "sent"};
+  }
+  if (op === "stream-open-uncaught") return fetch("wss://example.test/events", { exactStream: () => ({text: ""}), exactStreamOpen: true });
+  if (op === "stream-open-sse" || op === "stream-open-bytes" || op === "stream-open-error" || op === "stream-open-error-optin") {
+    const isErr = op === "stream-open-error";
+    const checkImmutable = (h: any) => {
+      const checks: string[] = [];
+      for (const fn of ["set", "append", "delete"]) {
+        try { if (fn === "delete") h.delete("x"); else h[fn]("x", "1"); checks.push(fn + ":ok"); }
+        catch (e: any) { checks.push(fn + ":" + e.name); }
+      }
+      return checks.join(",");
+    };
+    return fetch(value, {
+      ...(isErr ? {} : { exactStreamOpen: true }),
+      exactStream: (e: any) => {
+        if (e.type === "open" && e.headers !== undefined) {
+          return {text: `head ${e.status} sid=${e.headers.get("Mcp-Session-Id")} dup=${e.headers.get("x-dup")} cookie=${e.headers.get("set-cookie")} imm=${checkImmutable(e.headers)}`};
+        }
+        if (e.type === "open") return {text: `server-open ${e.data} id=${e.lastEventId} hasHeaders=${e.headers !== undefined}`};
+        if (e.type === "message") return {text: typeof e.data === "string" ? `msg ${e.data}` : `bytes ${e.data.byteLength}`};
+        if (e.type === "error") {
+          const hdr = e.headers ? `www=${e.headers.get("WWW-Authenticate")} sid=${e.headers.get("mcp-session-id")} cookie=${e.headers.get("set-cookie")} imm=${checkImmutable(e.headers)}` : "no-headers";
+          return {text: `err ${e.kind} ${e.status ?? ""} ${hdr} body=${e.data ?? ""}`};
+        }
+        return {text: e.type};
+      }
+    } as any);
+  }
+  if (op === "fetch-cookies") {
+    const res = await fetch(value);
+    const cloned = res.clone();
+    let imm = "ok";
+    try { res.headers.set("set-cookie", "tampered=1"); } catch (e: any) { imm = e.name; }
+    let cloneImm = "ok";
+    try { cloned.headers.append("set-cookie", "tampered=2"); } catch (e: any) { cloneImm = e.name; }
+    const entries: string[] = [];
+    res.headers.forEach((v, k) => { if (k === "set-cookie" || k === "set-cookie2") entries.push(`${k}=${v}`); });
+    return {
+      text: JSON.stringify({
+        list: res.headers.getSetCookie(),
+        combined: res.headers.get("set-cookie"),
+        cookie2: res.headers.get("set-cookie2"),
+        cloned: cloned.headers.getSetCookie(),
+        entries,
+        imm,
+        cloneImm,
+        body: await res.text(),
+      }),
+    };
+  }
+  if (op === "own-uncaught") throw new TypeError("the source's own");
+  // The source's own error, and an option of a fetch that is no stream, are never marked.
+  if (op === "own-error") {
+    try { await fetch("https://example.test/a", { exactTimeout: 0 }); }
+    catch (e:any) { return {text: e.name + ":" + e.kind + ":" + e.code + ":" + e.message}; }
+    return {text: "sent"};
+  }
   if (op === "write-slow") {
     await storage.fs.writeFile(storage.fs.directories.data + "/slow.jpg", bytes(value));
     return {text: "wrote " + value};
@@ -495,6 +750,19 @@ async function work(_source:string, args:unknown[], store:Store, storage:Storage
   if (op === "peek") {
     try { return {text: value + ":" + String.fromCharCode(...new Uint8Array(await storage.fs.readFile(storage.fs.directories.data + "/note")))}; }
     catch (_) { return {text: value + ":empty"}; }
+  }
+  // Each write of `value` from one buffer refilled after the call, behind an operation in flight: the file holds
+  // what was passed. (Returns each file's contents, joined.)
+  if (op === "reused-buffer") {
+    const data = storage.fs.directories.data, buffer = bytes(value), view = new Uint8Array(buffer.buffer, 1);
+    const writes = [storage.fs.mkdir(data + "/reused"),
+      storage.fs.writeFile(data + "/reused/write", buffer),
+      storage.fs.atomicWriteFile(data + "/reused/atomic", view),
+      storage.fs.appendFile(data + "/reused/append", buffer.buffer)];
+    buffer.fill(63);
+    await Promise.all(writes);
+    const read = async (name: string) => String.fromCharCode(...new Uint8Array(await storage.fs.readFile(data + "/reused/" + name)));
+    return {text:[await read("write"), await read("atomic"), await read("append")].join(",")};
   }
   if (op === "read-at") return {text:String.fromCharCode(...new Uint8Array(await storage.fs.readFile(storage.fs.directories.data + "/" + value)))};
   if (op === "read-size") {
@@ -548,6 +816,168 @@ async function work(_source:string, args:unknown[], store:Store, storage:Storage
       const [max,min,real,blob]=rows.rows[0];
       if(typeof max!=="bigint"||typeof min!=="bigint"||!(blob instanceof Uint8Array))throw new Error("SQL value types changed");
       return {text:[max,min,real,Array.from(blob).join(",")].join("/")};
+    }
+    if (op === "sql-batch-refused") {
+      try { await db.transaction([{sql:"CREATE TABLE IF NOT EXISTS a (x)"}, {sql:"PRAGMA foreign_keys=OFF"}]); return {text:"allowed"}; }
+      catch(e:any) { return {text:e.message}; }
+    }
+    if (op === "sql-batch-long") {
+      const sql = "INSERT INTO missing VALUES ('" + "\u{1F600}".repeat(200) + "')";
+      try { await db.transaction([{sql}]); return {text:"allowed"}; } catch(e:any) { return {text:e.message}; }
+    }
+    // What the app wrote (a comment, a literal, a name SQLite repeats) never
+    // decides a failure's code.
+    if (op === "sql-busy") {
+      try { await db.transaction([{sql: "INSERT INTO notes VALUES ('held')"}]); return {text: "allowed"}; }
+      catch (e:any) { return {text: e.code + " " + e.message}; }
+    }
+    if (op === "sql-code-words") {
+      const words = "busy, database is locked, denied: ";
+      const codes: string[] = [];
+      await db.execute("CREATE TABLE IF NOT EXISTS words(w TEXT NOT NULL UNIQUE)");
+      for (const run of [
+        () => db.transaction([{sql: `PRAGMA foreign_keys=OFF /* ${words} */`}]),
+        () => db.transaction([{sql: "INSERT INTO words VALUES (?)", params: [words]}, {sql: `INSERT INTO words VALUES ('${words}')`}]),
+        () => db.transaction([{sql: 'INSERT INTO "busy" VALUES (1)'}]),
+        () => db.execute('INSERT INTO "database is locked" VALUES (1)'),
+      ]) {
+        try { await run(); codes.push("allowed"); } catch (e:any) { codes.push(e.code); }
+      }
+      return {text: codes.join("/")};
+    }
+    if (op === "sql-vacuum-refused") {
+      const said: string[] = [];
+      for (const run of [() => db.execute("VACUUM INTO 'copy.db'"), () => db.query("SELECT * FROM pragma_foreign_keys")]) {
+        try { await run(); said.push("allowed"); } catch(e:any) { said.push(e.message); }
+      }
+      return {text:said.join("\n")};
+    }
+    // A migration's rebuild of a table other rows reference, as Drizzle
+    // writes it, in a `foreignKeys: "check"` batch (docs/reference.md).
+    if (op === "sql-migration") {
+      const said: string[] = [];
+      // SQLite names one mismatched child; which one differs between versions.
+      const said_ = (e:any) => e.message.includes('foreign key check failed, the batch is rolled back: foreign key mismatch - "') && e.message.includes('referencing "fk_t"') ? "mismatch"
+        : e.message.includes("foreign key check failed") ? e.message.slice(e.message.indexOf("foreign key check failed"))
+        : e.message.includes("not authorized: PRAGMA foreign_keys: ") && e.message.includes('foreignKeys: "check"') ? "refused"
+        : e.message.includes("FOREIGN KEY constraint failed") ? "enforced"
+        : e.message.includes("statement 2 of 2 (INSERT INTO missing VALUES (1)): ") ? "failed"
+        : e.message.includes("no such table: main.fk_lone") ? "unwritable" : e.message;
+      const run = async (sql: string[], options?: {foreignKeys: "check"}) => {
+        try { await db.transaction(sql.map(sql => ({sql})), options); said.push("ok"); } catch (e:any) { said.push(said_(e)); }
+      };
+      const children = async () => {
+        const of = (t:string) => `(SELECT group_concat(id || ':' || ifnull(p, 'null')) FROM ${t})`;
+        said.push((await db.query(`SELECT ${of("fk_plain")}, ${of("fk_gone")}, ${of("fk_nulled")}, ${of("fk_strict")}`)).rows[0].map(String).join(","));
+      };
+      await db.transaction(["DROP TABLE IF EXISTS fk_gc", "DROP TABLE IF EXISTS fk_gp", "DROP TABLE IF EXISTS fk_bp", "DROP TABLE IF EXISTS fk_orphaned", "DROP TABLE IF EXISTS fk_lone", "DROP TABLE IF EXISTS fk_plain", "DROP TABLE IF EXISTS fk_gone", "DROP TABLE IF EXISTS fk_nulled", "DROP TABLE IF EXISTS fk_strict", "DROP TABLE IF EXISTS fk_t",
+        "CREATE TABLE fk_t(id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE TABLE fk_plain(id INTEGER PRIMARY KEY, p INTEGER REFERENCES fk_t(id))",
+        "CREATE TABLE fk_gone(id INTEGER PRIMARY KEY, p INTEGER REFERENCES fk_t(id) ON DELETE CASCADE)",
+        "CREATE TABLE fk_nulled(id INTEGER PRIMARY KEY, p INTEGER REFERENCES fk_t(id) ON DELETE SET NULL)",
+        "CREATE TABLE fk_strict(id INTEGER PRIMARY KEY, p INTEGER NOT NULL REFERENCES fk_t(id) ON DELETE SET NULL)",
+        "INSERT INTO fk_t VALUES (1, 'a'), (2, 'b')", "INSERT INTO fk_plain VALUES (10, 1)", "INSERT INTO fk_gone VALUES (20, 1)",
+        "INSERT INTO fk_nulled VALUES (30, 1)", "INSERT INTO fk_strict VALUES (40, 2)"].map(sql => ({sql})));
+      const drizzle = (where: string) => ["PRAGMA foreign_keys=OFF",
+        "CREATE TABLE `__new_fk_t` (\n\t`id` integer PRIMARY KEY,\n\t`name` text,\n\t`extra` text\n)",
+        "INSERT INTO `__new_fk_t`(\"id\", \"name\") SELECT \"id\", \"name\" FROM `fk_t`" + where,
+        "DROP TABLE `fk_t`", "ALTER TABLE `__new_fk_t` RENAME TO `fk_t`", "PRAGMA foreign_keys=ON"];
+      const orphan = () => run(["INSERT INTO fk_plain VALUES (99, 99)"]);
+      await run(drizzle(""), {foreignKeys: "check"});
+      await children();
+      await orphan();
+      await run(drizzle(" WHERE id = 2"), {foreignKeys: "check"});
+      await children();
+      await orphan();
+      await run(drizzle(""));
+      // A failing statement; a parent made again without a key its children
+      // can name; a parent no row names, dropped for good: the check passes,
+      // and its child table refuses every write.
+      await run(["PRAGMA foreign_keys=OFF", "INSERT INTO missing VALUES (1)"], {foreignKeys: "check"});
+      await orphan();
+      await run(["CREATE TABLE __m(id INTEGER, name TEXT)", "INSERT INTO __m SELECT id, name FROM fk_t", "DROP TABLE fk_t", "ALTER TABLE __m RENAME TO fk_t"], {foreignKeys: "check"});
+      await orphan();
+      await run(["CREATE TABLE fk_lone(id INTEGER PRIMARY KEY)", "CREATE TABLE fk_orphaned(p INTEGER REFERENCES fk_lone(id))"]);
+      await run(["DROP TABLE fk_lone"], {foreignKeys: "check"});
+      try { await db.execute("INSERT INTO fk_orphaned VALUES (NULL)"); said.push("written"); } catch (e:any) { said.push(said_(e)); }
+      // Temporary tables are checked too.
+      await run(["CREATE TEMP TABLE fk_tp(id INTEGER PRIMARY KEY)", "CREATE TEMP TABLE fk_tc(pid INTEGER REFERENCES fk_tp(id))", "INSERT INTO fk_tc VALUES (1)"], {foreignKeys: "check"});
+      // More orphans than a query may return: three named, the rest counted.
+      const long = "fk_" + "x".repeat(1000), row = (id:number) => `${long} row ${id} (references fk_bp)`;
+      try {
+        await db.transaction(["CREATE TABLE fk_bp(id INTEGER PRIMARY KEY)", `CREATE TABLE ${long}(pid INTEGER REFERENCES fk_bp(id))`,
+          `WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 100001) INSERT INTO ${long} SELECT x FROM n`].map(sql => ({sql})), {foreignKeys: "check"});
+        said.push("ok");
+      } catch (e:any) {
+        said.push(e.message.endsWith(`foreign key check failed, the batch is rolled back: 100001 foreign-key violations: ${row(1)}, ${row(2)}, ${row(3)}, and 99998 more`) ? "counted" : e.message);
+      }
+      // Absent options, however spelt, enforce; anything but foreignKeys: "check" is
+      // refused as a storage error whose code is never read from its words.
+      for (const options of [null, undefined, {}]) await run(["INSERT INTO fk_plain VALUES (99, 99)"], options as any);
+      for (const options of [{busy: true}, {foreignKey: "check"}, "check", {foreignKeys: "off"}]) {
+        try { await db.transaction([{sql: "INSERT INTO fk_plain VALUES (99, 99)"}], options as any); said.push("ok"); }
+        catch (e:any) { said.push(`${e.name}/${e.kind}/${e.code}/${e.message}`); }
+      }
+      // The rows a failed check names: a rowid past 2^53 beside a small one, a
+      // WITHOUT ROWID table's row, names ordered by code point, and tables whose
+      // names are busy words (the code stays failed).
+      const named = async (sql: string[]) => {
+        try { await db.transaction(sql.map(sql => ({sql})), {foreignKeys: "check"}); said.push("ok"); }
+        catch (e:any) { said.push(`${e.code}/${e.message.slice(e.message.indexOf("foreign key check failed"))}`); }
+      };
+      await named(["CREATE TABLE fk_big(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES fk_t(id))", "INSERT INTO fk_big VALUES (1, 99), (9007199254740993, 99)"]);
+      await named(["CREATE TABLE fk_wr(k INTEGER PRIMARY KEY, pid INTEGER REFERENCES fk_t(id)) WITHOUT ROWID", "INSERT INTO fk_wr VALUES (1, 99)"]);
+      await named(["fk_\u{E000}1", "fk_\u{E000}2", "fk_\u{E000}3", "fk_\u{1F600}"].flatMap(t => [`CREATE TABLE "${t}"(pid INTEGER REFERENCES fk_t(id))`, `INSERT INTO "${t}" VALUES (99)`]));
+      await named(["busy", "database is locked"].flatMap(t => [`CREATE TABLE "${t}"(pid INTEGER REFERENCES fk_t(id))`, `INSERT INTO "${t}" VALUES (99)`]));
+      // One row with two broken references is two violations.
+      await named(["CREATE TABLE fk_q(id INTEGER PRIMARY KEY)", "CREATE TABLE fk_two(id INTEGER PRIMARY KEY, p INTEGER REFERENCES fk_t(id), q INTEGER REFERENCES fk_q(id))", "INSERT INTO fk_two VALUES (1, 99, 99)"]);
+      // `foreignKeys` read as every host reads it: a class's getter and an
+      // inherited property take the mode (the cascading child keeps its row,
+      // with no PRAGMA lines in the batch); a function is refused alike.
+      class MigrationOptions { get foreignKeys(): "check" { return "check"; } }
+      for (const options of [new MigrationOptions(), Object.create({foreignKeys: "check"})]) {
+        await db.transaction(["DROP TABLE IF EXISTS fk_gc", "DROP TABLE IF EXISTS fk_gp", "CREATE TABLE fk_gp(id INTEGER PRIMARY KEY)",
+          "CREATE TABLE fk_gc(id INTEGER PRIMARY KEY, p INTEGER REFERENCES fk_gp(id) ON DELETE CASCADE)", "INSERT INTO fk_gp VALUES (1)", "INSERT INTO fk_gc VALUES (5, 1)"].map(sql => ({sql})));
+        await db.transaction(["CREATE TABLE __new_gp(id INTEGER PRIMARY KEY, extra TEXT)", "INSERT INTO __new_gp(id) SELECT id FROM fk_gp", "DROP TABLE fk_gp", "ALTER TABLE __new_gp RENAME TO fk_gp"].map(sql => ({sql})), options);
+        said.push((await db.query("SELECT COUNT(*) FROM fk_gc")).rows[0][0] === 1n ? "kept" : "lost");
+      }
+      // Read at the call, not when the queue reaches it: with a call in
+      // flight, a change to the options or the batch after the call runs nothing.
+      for (const change of ["options", "batch"]) {
+        await db.transaction(["DROP TABLE IF EXISTS fk_gc", "DROP TABLE IF EXISTS fk_gp", "CREATE TABLE fk_gp(id INTEGER PRIMARY KEY)",
+          "CREATE TABLE fk_gc(id INTEGER PRIMARY KEY, p INTEGER REFERENCES fk_gp(id) ON DELETE CASCADE)", "INSERT INTO fk_gp VALUES (1)", "INSERT INTO fk_gc VALUES (5, 1)"].map(sql => ({sql})));
+        const options: any = {foreignKeys: "check"};
+        const batch = ["CREATE TABLE __new_gp(id INTEGER PRIMARY KEY, extra TEXT)", "INSERT INTO __new_gp(id) SELECT id FROM fk_gp", "DROP TABLE fk_gp", "ALTER TABLE __new_gp RENAME TO fk_gp"].map(sql => ({sql}));
+        const inflight = db.query("SELECT 1");
+        const done = db.transaction(batch, options);
+        if (change === "options") options.foreignKeys = undefined;
+        else { batch.push({sql: "DELETE FROM fk_gc"}); batch[0].sql = "SELECT nothing"; }
+        await inflight;
+        const ran = await done.then(() => true, () => false);
+        said.push(ran && (await db.query("SELECT COUNT(*) FROM fk_gc")).rows[0][0] === 1n ? "kept" : "lost");
+      }
+      // Each entry's params are read once; options are keys, whatever their
+      // names (`__proto__` from JSON, `constructor`), and a record with no
+      // prototype is options like any other.
+      let asked = 0;
+      await db.transaction(["DROP TABLE IF EXISTS fk_n", "CREATE TABLE fk_n(v)"].map(sql => ({sql})));
+      await db.transaction([{sql: "INSERT INTO fk_n VALUES (?)", get params() { return [++asked]; }} as any]);
+      said.push(`${asked}/${(await db.query("SELECT v FROM fk_n")).rows.map(r => String(r[0])).join(",")}`);
+      for (const options of [JSON.parse('{"__proto__": true}'), {constructor: 1}]) {
+        try { await db.transaction([{sql: "INSERT INTO fk_plain VALUES (99, 99)"}], options); said.push("ok"); }
+        catch (e:any) { said.push(`${e.code}/${e.message}`); }
+      }
+      const bare = Object.create(null);
+      bare.foreignKeys = "check";
+      await db.transaction(["DROP TABLE IF EXISTS fk_gc", "DROP TABLE IF EXISTS fk_gp", "CREATE TABLE fk_gp(id INTEGER PRIMARY KEY)",
+        "CREATE TABLE fk_gc(id INTEGER PRIMARY KEY, p INTEGER REFERENCES fk_gp(id) ON DELETE CASCADE)", "INSERT INTO fk_gp VALUES (1)", "INSERT INTO fk_gc VALUES (5, 1)"].map(sql => ({sql})));
+      await db.transaction(["CREATE TABLE __new_gp(id INTEGER PRIMARY KEY, extra TEXT)", "INSERT INTO __new_gp(id) SELECT id FROM fk_gp", "DROP TABLE fk_gp", "ALTER TABLE __new_gp RENAME TO fk_gp"].map(sql => ({sql})), bare);
+      said.push((await db.query("SELECT COUNT(*) FROM fk_gc")).rows[0][0] === 1n ? "kept" : "lost");
+      for (const options of [{foreignKeys: () => "check"}, {other: () => 1}, () => 1]) {
+        try { await db.transaction([{sql: "INSERT INTO fk_plain VALUES (99, 99)"}], options as any); said.push("ok"); }
+        catch (e:any) { said.push(`${e.code}/${e.message}`); }
+      }
+      return {text: said.join("|")};
     }
     if (op === "sql-refusals") {
       const kinds=[];

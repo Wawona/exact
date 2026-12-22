@@ -35,19 +35,35 @@ use crate::encode::Accepts;
 use std::io::Write;
 use std::net::TcpStream;
 
-/// The entry's `modulepreload`s in `shell`, as absolute paths: the shell's
-/// `<base href="/">` resolves `./app.js` to `/app.js`, where a `Link`
-/// header would resolve it against the request's path.
+/// The entry's `modulepreload`s in `shell`, resolved against its `<base
+/// href>` as the page's own preloads are (`/` from the build, a release's
+/// path from deploy), where a `Link` header would resolve them against the
+/// request's path (LLP 1153.004 D5).
 pub(crate) fn preload_paths(shell: &str) -> Vec<String> {
+    let base = shell
+        .find("<base href=\"")
+        .and_then(|at| {
+            let href = &shell[at + "<base href=\"".len()..];
+            href.find('"').map(|end| &href[..end])
+        })
+        .filter(|base| base.ends_with('/'))
+        .unwrap_or("/");
     let mut found = Vec::new();
     let mut rest = shell;
     while let Some(at) = rest.find("<link rel=\"modulepreload\" href=\"") {
         rest = &rest[at + "<link rel=\"modulepreload\" href=\"".len()..];
         let Some(end) = rest.find('"') else { break };
         let href = &rest[..end];
+        // Not the TypeScript seam's: a page loads it at its first ask (LLP
+        // 1047.003 D6).
+        let tag = &rest[end..rest.find('>').map_or(rest.len(), |at| at + 1)];
+        if tag.contains(crate::page::ASKS) {
+            rest = &rest[end..];
+            continue;
+        }
         if let Some(path) = href.strip_prefix("./") {
             if !path.contains(['<', '>', ',', ';', '\r', '\n', ' ']) {
-                found.push(format!("/{path}"));
+                found.push(format!("{base}{path}"));
             }
         }
         rest = &rest[end..];
@@ -108,7 +124,8 @@ pub(crate) struct Flush<'a> {
 impl<'a> Flush<'a> {
     /// Send a 200's headers — `cache` its `Cache-Control`, compressed as
     /// `accepts` allows (brotli at the quality a page is compressed at as
-    /// it is sent, else gzip) — and `head`, flushed through the encoder.
+    /// it is sent, else gzip), `csp` its CSP header lines — and `head`,
+    /// flushed through the encoder.
     pub(crate) fn open(
         out: &'a mut TcpStream,
         head: &str,
@@ -127,9 +144,7 @@ impl<'a> Flush<'a> {
             headers.push_str(encoding.name());
             headers.push_str("\r\n");
         }
-        headers.push_str("Content-Security-Policy: ");
         headers.push_str(csp);
-        headers.push_str("\r\n");
         headers.push_str(page);
         headers.push_str("X-Content-Type-Options: nosniff\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nTransfer-Encoding: chunked\r\n");
         headers.push_str(if keep {
@@ -215,4 +230,29 @@ pub(crate) fn idle(
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preload_paths;
+
+    /// A hint names the URL the page's own preload does: resolved against the
+    /// shell's base, the build's `/` or a release's path that deploy writes
+    /// (LLP 1153.004 D5).
+    #[test]
+    fn a_hint_names_the_url_of_the_pages_preload() {
+        for (base, url) in [
+            ("/", "/app-Ab12Cd34.js"),
+            (
+                "/.exact/root/web/releases/ab/",
+                "/.exact/root/web/releases/ab/app-Ab12Cd34.js",
+            ),
+        ] {
+            // The TypeScript seam's marked line is the shell's alone (LLP 1047.003 D6).
+            let shell = format!(
+                "<base href=\"{base}\">\n<link rel=\"modulepreload\" href=\"./app-Ab12Cd34.js\">\n<link rel=\"modulepreload\" href=\"./ts-data-Ab12Cd34.js\" data-exact-asks>\n"
+            );
+            assert_eq!(preload_paths(&shell), [url]);
+        }
+    }
 }

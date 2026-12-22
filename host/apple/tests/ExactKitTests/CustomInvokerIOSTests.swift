@@ -2,6 +2,7 @@
 import UIKit
 import XCTest
 @testable import ExactKit
+@testable import ExactDialogs
 
 final class CustomInvokerIOSTests: XCTestCase {
     private final class Controller: UIViewController {
@@ -83,7 +84,7 @@ final class CustomInvokerIOSTests: XCTestCase {
         // Agent needs a session, but this wire tree has no corresponding runner plan.
         // Layout covers, intrinsic reports and events must not apply that plan here.
         p.session = nil
-        p.onIntrinsic = nil; p.onCovers = nil; p.onClipboard = nil; p.onClose = nil
+        p.onIntrinsic = nil; p.onCovers = nil; p.onClipboard = nil; p.onClose = nil; p.onCancel = nil
         p.onPress = nil; p.onFocus = nil; p.onBlur = nil; p.onFocusEvent = nil; p.onKey = nil
         p.buttonFace = { _ in ButtonFace() }
         let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
@@ -198,6 +199,25 @@ final class CustomInvokerIOSTests: XCTestCase {
         p.apply(wireBatch([["op": "props", "id": 2, "set": ["disabled": "true"]]]))
         XCTAssertNil(source.press.dimmedAt, "disabling retires the look with its contact")
         XCTAssertFalse(parent.pressed)
+    }
+
+    /// The ancestor's press cancelled under the finger (disabled) leaves the lift nothing to press, and the
+    /// invoker between the touched text and the ancestor still hears the contact end: no look stays.
+    func testALiftEndsTheInvokersLookAfterItsAncestorsPressWasCancelled() throws {
+        let p = page(), source = try XCTUnwrap(p.views[2]), parent = try XCTUnwrap(p.views[1]), text = try XCTUnwrap(p.views[3])
+        var presses = 0
+        p.onPress = { _ in presses += 1 }
+        let touch = Touch(text)
+        text.touchesBegan([touch], with: nil)
+        XCTAssertTrue(parent.pressed)
+        XCTAssertNotNil(source.press.dimmedAt)
+        p.apply(wireBatch([["op": "props", "id": 1, "set": ["disabled": "true"]]]))
+        XCTAssertFalse(parent.pressed)
+        text.touchesEnded([touch], with: nil)
+        delivered()
+        XCTAssertEqual(presses, 0)
+        XCTAssertNil(source.press.dimmedAt, "the invoker's look ends with the touch")
+        XCTAssertFalse(source.hasPressContact)
     }
 
     /// The activation target is the nearest button naming a target, resolved

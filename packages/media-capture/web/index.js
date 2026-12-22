@@ -36,11 +36,11 @@ function constraints(args) {
 
 const failure = e => ({ error: typeof e?.name === 'string' && /Error$/.test(e.name) ? e.name : 'NotReadableError' });
 
-export function implementation({ changed, agent, log, tracks, audioSession, foreground: shown = () => true }) {
+export function implementation({ changed, agent, log, tracks, audioSession, now, foreground: shown = () => true }) {
   const media = typeof navigator === 'object' ? navigator.mediaDevices : undefined;
   let next = 0, opened = false, overlay = null, devices = null;
   // The cameras (video.js, LLP 1133.008).
-  const cameras = video({ changed, agent, log, tracks, nextId: () => ++next, media, shown });
+  const cameras = video({ changed, agent, log, tracks, nextId: () => ++next, media, shown, now });
   /** Each track this implementation opened: its record. */
   const own = new Map();
   const say = line => log?.(`media-capture: ${line}`);
@@ -70,6 +70,7 @@ export function implementation({ changed, agent, log, tracks, audioSession, fore
   /** The browser's track as this track's source: its events become the track's. */
   const adopt = (t, source) => {
     t.source = source;
+    source.enabled = t.enabled;
     t.settings = settingsOf(source);
     source.onmute = () => t.active && muteNow(t);
     source.onunmute = () => t.active && muteNow(t);
@@ -80,15 +81,19 @@ export function implementation({ changed, agent, log, tracks, audioSession, fore
   /** Take the lease: the capture runs (D6). */
   async function activate(t) {
     t.active = true; t.used = true;
+    // This activation's lease: one given back and taken again while the device opens is another, whose own open adopts.
+    const lease = t.lease = (t.lease ?? 0) + 1;
     t.claim ??= audioSession?.claim();
     if (!agent && (!t.source || t.source.readyState === 'ended')) {
       try {
         const stream = await media.getUserMedia({ audio: t.constraints });
-        if (!t.active || t.readyState !== 'live') { for (const s of stream.getTracks()) s.stop(); return; }
+        if (!t.active || t.lease !== lease || t.readyState !== 'live') { for (const s of stream.getTracks()) s.stop(); return; }
         adopt(t, stream.getAudioTracks()[0]);
         say(`${t.id}: opened again`);
       } catch (e) {
         say(`${t.id}: could not open again: ${failure(e).error}`);
+        // A superseded open's failure is not the track's: a later lease's open may already have adopted.
+        if (t.lease !== lease) return;
         t.active = false;
         return end(t, failure(e).error);
       }
@@ -99,7 +104,7 @@ export function implementation({ changed, agent, log, tracks, audioSession, fore
   }
   /** Give the lease back: the capture stops and the track is idle. */
   function deactivate(t) {
-    t.active = false;
+    t.active = false; t.lease = (t.lease ?? 0) + 1;
     if (!agent) stopSource(t);
     t.claim?.release(); t.claim = null;
     mute(t, 'idle');

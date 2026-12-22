@@ -1,13 +1,18 @@
 //! Optional Rust data executors: embedded first frame, replacement after first pixel.
 //! @ref LLP 1029.000 — independently built data modules, one encoded seam on every host.
 
+/// The placement proxy a Rust-only app's generated entry wraps its source in (`rust.placement`).
+#[cfg(not(target_arch = "wasm32"))]
+pub use exact_data;
 use exact_logic_abi as abi;
 #[doc(hidden)]
 pub use exact_plan;
 use exact_plan::{Plan, Value};
 #[doc(hidden)]
 pub use exact_runner;
-use exact_runner::{Answer, DataError, DataSource, Outcome, Store, Target};
+use exact_runner::{
+    Answer, DataError, DataSource, DrawReply, DrawRequest, Drawn, Outcome, Store, Target,
+};
 use sha2::{Digest, Sha256};
 
 /// Version of the data-only Rust module protocol this host accepts.
@@ -38,8 +43,49 @@ pub const TARGET: &str = env!("EXACT_LOGIC_TARGET");
 /// Maximum admitted compiled artifact, before any engine is created.
 pub const MAX_MODULE: usize = 32 << 20;
 
+const AWAITS_ACTIVATION: &str = "Rust module awaits post-pixel activation";
+const WASM_DRAW_UNAVAILABLE: &str =
+    "a replaced Rust module run as wasm, alone or tiered, does not draw Canvas 2D yet";
+
+/// Host clock context for one logic-module call (LLP 1069.005 D5, LLP 1195.000 D2).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CallContext {
+    pub(crate) clock_ms: f64,
+    pub(crate) epoch_at_zero: f64,
+    pub(crate) allow_ambient: bool,
+}
+
+/// Host-observed ambient clock and entropy reads from one logic-module call.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CallObservations {
+    pub(crate) clock: bool,
+    pub(crate) entropy: bool,
+}
+
 trait Executor {
     fn call(&mut self, bytes: &[u8]) -> Result<Vec<u8>, String>;
+    fn call_with(
+        &mut self,
+        bytes: &[u8],
+        _ctx: CallContext,
+    ) -> Result<(Vec<u8>, CallObservations), String> {
+        self.call(bytes)
+            .map(|out| (out, CallObservations::default()))
+    }
+    /// Why the module cannot draw Canvas 2D, or `None` when its draw export
+    /// is callable. Asked before a draw: a failed [`Executor::draw`] costs
+    /// the module its instance.
+    fn draw_unavailable(&self) -> Option<&'static str> {
+        Some(WASM_DRAW_UNAVAILABLE)
+    }
+    /// One draw or retirement through `exact_logic_draw`
+    /// (`exact_logic_abi::draw`): the request's bytes in, the reply's out.
+    fn draw(&mut self, _bytes: &[u8]) -> Result<Vec<u8>, String> {
+        Err(WASM_DRAW_UNAVAILABLE.into())
+    }
+    fn module_observations(&self) -> CallObservations {
+        CallObservations::default()
+    }
     #[cfg(any(
         target_os = "macos",
         target_os = "linux",
@@ -60,7 +106,12 @@ type Preloader = fn(&[u8]) -> Result<bool, String>;
 pub struct Swappable<D> {
     embedded: Option<D>,
     app_id: String,
+    /// Under a variant, the base app's id (LLP 1030.008 D2): a module's own
+    /// crate names it, and it is admitted where `app_id` is.
+    base: Option<String>,
     grants: String,
+    preloads: Vec<exact_runner::request::Preload>,
+    launch: Option<exact_runner::request::Launch>,
     mode: &'static str,
     loader: Option<Loader>,
     preloader: Option<Preloader>,
@@ -71,9 +122,17 @@ pub struct Swappable<D> {
     /// The embedded crate's Canvas 2D roster (LLP 1056 D1), kept across a
     /// replacement: the roster is part of the binary.
     canvas_surfaces: Vec<(String, usize)>,
+    /// Canvas generations recorded by the active instance.
+    drawn: Vec<(u64, u32)>,
+    /// Canvas generations whose recorders went with a discarded instance.
+    lost: Vec<(u64, u32)>,
     /// The source the binary compiled natively, and how to make that source
     /// again: a Rust candidate built from the same source runs it instead.
     native: Option<Native<D>>,
+    /// Sticky ambient clock/entropy taint observed from this Wasm module
+    /// (LLP 1069.005 D5, LLP 1195.000 D2), retained across trap re-instantiation.
+    module_clock: bool,
+    module_entropy: bool,
 }
 
 /// The source digest a binary compiled its data crate from, and its constructor.
@@ -83,7 +142,10 @@ impl<D: DataSource> Swappable<D> {
     fn configured(embedded: D, mode: &'static str, loader: Option<Loader>) -> Self {
         Self {
             app_id: embedded.app_id().into(),
+            base: None,
             grants: embedded.grants().into(),
+            preloads: embedded.preloads().to_vec(),
+            launch: embedded.launch(),
             canvas_surfaces: embedded.canvas_surfaces(),
             embedded: Some(embedded),
             mode,
@@ -93,13 +155,57 @@ impl<D: DataSource> Swappable<D> {
             revision: None,
             plan: None,
             executor: None,
+            drawn: Vec::new(),
+            lost: Vec::new(),
             native: None,
+            module_clock: false,
+            module_entropy: false,
         }
     }
-    /// Name the source digest (`scripts/app.mjs` `nativeSource`) the binary
+    /// The app's identity from its manifest (`app.json`'s `app.id`), for an
+    /// embedded source that names none (`DataSource::app_id`'s default). The
+    /// hosts key the app's storage roots, kept answers and persisted states by
+    /// this id; without one a native host gives the app no storage, and an
+    /// agent drive's named store (`--storage`) would be memory. A source that
+    /// names its own id keeps it: its users' files are already under it.
+    pub fn named(mut self, app: &str) -> Self {
+        if exact_runner::names_app(&self.app_id, app, None) {
+            self.app_id = app.into();
+        }
+        self
+    }
+    /// [`Self::named`] for a variant (LLP 1030.008 D2): `app` is the
+    /// variant's identity and `base` the app's, which a source naming its own
+    /// id names. Both take the variant's, so its storage is its own.
+    pub fn named_variant(mut self, app: &str, base: &str) -> Self {
+        if exact_runner::names_app(&self.app_id, app, Some(base)) {
+            self.app_id = app.into();
+        }
+        self.base = Some(base.into());
+        self
+    }
+    /// A replacement's source keeps the identity this one was admitted under.
+    fn admitted(mut self, app: &str, base: &Option<String>) -> Self {
+        self.app_id = app.into();
+        self.base = base.clone();
+        self
+    }
+    /// Whether `id`, as a module or candidate names itself, is this app.
+    fn names_this_app(&self, id: &str) -> bool {
+        id == self.app_id || self.base.as_deref() == Some(id)
+    }
+    /// Attach the binary's checked process-start requests (LLP 1162.000 D2).
+    pub fn with_preloads(mut self, preloads: &'static [exact_runner::request::Preload]) -> Self {
+        self.preloads = preloads.to_vec();
+        self
+    }
+
+    /// Name the source digest (`scripts/rust.mjs` `nativeSource`) the binary
     /// compiled `make`'s data crate from. A Rust candidate whose receipt names
     /// the same source is that code already: replacement makes it natively,
     /// so a module costs interpretation only while it differs from the binary.
+    /// The comparison is of source, never of the wasm module, whose bytes can
+    /// stay the same while a native-only arm changed (LLP 1030 D3a).
     pub fn with_native(mut self, source: &'static str, make: fn() -> D) -> Self {
         self.native = Some((source, make));
         self
@@ -187,18 +293,75 @@ impl<D: DataSource> Swappable<D> {
     }
     fn call(
         &mut self,
+        target: Option<Target>,
         store: &mut Store,
         source: &str,
         args: &[Value],
         outcome: Option<&Outcome>,
     ) -> Result<Answer, DataError> {
-        let request =
-            abi::call_request(store, source, args, outcome).map_err(DataError::Interface)?;
-        let engine = self.executor.as_mut().ok_or_else(|| {
-            DataError::Unavailable("Rust module awaits post-pixel activation".into())
-        })?;
-        let bytes = engine.call(&request).map_err(DataError::Interface)?;
+        let request = abi::call_request(target, store, source, args, outcome)
+            .map_err(DataError::Interface)?;
+        let ctx = CallContext {
+            clock_ms: store.clock_ms(),
+            epoch_at_zero: store.epoch_at_zero(),
+            allow_ambient: true,
+        };
+        let (bytes, obs) = self.run_with(|engine| engine.call_with(&request, ctx))?;
+        if obs.clock {
+            store.observe_clock();
+        }
+        if obs.entropy {
+            store.observe_entropy();
+        }
         abi::call_reply(&bytes, store)
+    }
+    /// Run one request on the active executor. A call that fails may have
+    /// run, and changed the module's own state, before it failed: a trap
+    /// leaves the instance's memory undefined, and a reply over the seam's
+    /// bound is refused after its answer ran. So the instance is discarded
+    /// and the module activated afresh (LLP 1029.000 §3). Affected canvases
+    /// recover their recorders in a fresh generation.
+    fn run_with<T>(
+        &mut self,
+        run: impl FnOnce(&mut dyn Executor) -> Result<T, String>,
+    ) -> Result<T, DataError> {
+        let engine = self
+            .executor
+            .as_deref_mut()
+            .ok_or_else(|| DataError::Unavailable(AWAITS_ACTIVATION.into()))?;
+        let result = run(engine);
+        let module_obs = engine.module_observations();
+        self.module_clock |= module_obs.clock;
+        self.module_entropy |= module_obs.entropy;
+        let error = match result {
+            Ok(out) => return Ok(out),
+            Err(error) => error,
+        };
+        self.executor = None;
+        self.lost.append(&mut self.drawn);
+        if let Err(again) = self.activate_module() {
+            return Err(DataError::Interface(format!(
+                "{error}; activating the module again failed: {again}"
+            )));
+        }
+        Err(DataError::Interface(error))
+    }
+    fn draw_unavailable(&self) -> Option<&'static str> {
+        match self.executor.as_deref() {
+            Some(engine) => engine.draw_unavailable(),
+            None => Some(AWAITS_ACTIVATION),
+        }
+    }
+    fn run_draw(&mut self, request: &[u8]) -> Result<DrawReply, String> {
+        self.run_with(|engine| abi::draw::read_draw_reply(&engine.draw(request)?))
+            .map_err(|error| error.to_string())
+    }
+    fn take_lost(&mut self, (canvas, generation): (u64, u32)) -> bool {
+        let Some(at) = self.lost.iter().position(|&(id, _)| id == canvas) else {
+            return false;
+        };
+        // A request in a different generation has already moved on.
+        self.lost.swap_remove(at).1 == generation
     }
     fn activate_module(&mut self) -> Result<(), String> {
         if self.executor.is_some() {
@@ -214,19 +377,29 @@ impl<D: DataSource> Swappable<D> {
             .loader
             .ok_or("Rust executor is disabled for this client")?(bytes)?;
         let (app, grants) = abi::metadata_reply(&engine.call(&abi::metadata_request())?)?;
-        if app != self.app_id || grants.trim() != self.grants.trim() {
+        if !self.names_this_app(&app) || grants.trim() != self.grants.trim() {
             return Err("loaded Rust module changes admitted app identity or grants".into());
         }
         if let Some(plan) = &self.plan {
             abi::unit_reply(&engine.call(&abi::bind_request(plan)?)?)?;
         }
         abi::unit_reply(&engine.call(&abi::activate_request())?)?;
+        let obs = engine.module_observations();
+        self.module_clock |= obs.clock;
+        self.module_entropy |= obs.entropy;
         self.executor = Some(engine);
         Ok(())
     }
 }
 
-impl<D: DataSource> DataSource for Swappable<D> {
+impl<D: DataSource> exact_runner::DataSourceWrapper for Swappable<D> {
+    fn queued_send_replacer(
+        &mut self,
+        source: Option<&str>,
+    ) -> Option<exact_runner::QueuedSendReplacer> {
+        self.embedded.as_mut()?.queued_send_replacer(source)
+    }
+
     fn prepare_snapshot(
         &mut self,
         module: Option<exact_runner::SnapshotModule<'_>>,
@@ -244,9 +417,21 @@ impl<D: DataSource> DataSource for Swappable<D> {
             .is_some_and(DataSource::take_storage_changed)
     }
 
+    fn note_storage_changed(&mut self) {
+        if let Some(embedded) = &mut self.embedded {
+            embedded.note_storage_changed();
+        }
+    }
+
     fn set_document_owner(&mut self, owner: u64) {
         if let Some(embedded) = &mut self.embedded {
             embedded.set_document_owner(owner);
+        }
+    }
+
+    fn render_web(&mut self) {
+        if let Some(embedded) = &mut self.embedded {
+            embedded.render_web();
         }
     }
 
@@ -258,6 +443,23 @@ impl<D: DataSource> DataSource for Swappable<D> {
             (Some(preload), Some(bytes)) => preload(bytes).map_err(DataError::Unavailable),
             _ => Ok(true),
         }
+    }
+    fn ambient_taint(&self, source: &str) -> (bool, bool) {
+        self.embedded
+            .as_ref()
+            .map_or((self.module_clock, self.module_entropy), |embedded| {
+                embedded.ambient_taint(source)
+            })
+    }
+    fn dropped_reply(&mut self, store: &mut Store, outcome: &Outcome) {
+        if let Some(embedded) = &mut self.embedded {
+            embedded.dropped_reply(store, outcome);
+        }
+    }
+    fn abandoned_work_in_flight(&self) -> bool {
+        self.embedded
+            .as_ref()
+            .is_some_and(DataSource::abandoned_work_in_flight)
     }
     fn when_preloaded(&self, wake: Box<dyn FnOnce() + Send>) {
         if let Some(embedded) = &self.embedded {
@@ -277,6 +479,13 @@ impl<D: DataSource> DataSource for Swappable<D> {
     fn app_id(&self) -> &str {
         &self.app_id
     }
+    fn launch(&self) -> Option<exact_runner::request::Launch> {
+        self.launch.clone()
+    }
+    fn preloads(&self) -> &[exact_runner::request::Preload] {
+        &self.preloads
+    }
+
     fn grants(&self) -> &str {
         &self.grants
     }
@@ -302,8 +511,22 @@ impl<D: DataSource> DataSource for Swappable<D> {
         }
         Ok(())
     }
+    fn configure_secrets(
+        &mut self,
+        secrets: std::sync::Arc<dyn exact_runner::SharedSecrets>,
+    ) -> Result<(), DataError> {
+        if let Some(embedded) = &mut self.embedded {
+            embedded.configure_secrets(secrets)?;
+        }
+        Ok(())
+    }
     fn continuation(&mut self, token: u64) -> Option<Box<dyn FnOnce() -> Outcome + Send>> {
         self.embedded.as_mut()?.continuation(token)
+    }
+    fn host_continuation(&self, token: u64) -> bool {
+        self.embedded
+            .as_ref()
+            .is_some_and(|embedded| embedded.host_continuation(token))
     }
     fn placement(&self) -> exact_runner::Placement {
         self.embedded
@@ -331,15 +554,19 @@ impl<D: DataSource> DataSource for Swappable<D> {
             return embedded.overlay(source, args, answer, writes);
         }
         // Before activation the module can't overlay: the answer shows.
-        let Some(engine) = self.executor.as_mut() else {
+        if self.executor.is_none() {
             return Ok(None);
-        };
+        }
         let request =
             abi::overlay_request(source, args, answer, writes).map_err(DataError::Interface)?;
-        let bytes = engine.call(&request).map_err(DataError::Interface)?;
+        let ctx = CallContext {
+            clock_ms: 0.0,
+            epoch_at_zero: 0.0,
+            allow_ambient: false,
+        };
+        let (bytes, _) = self.run_with(|engine| engine.call_with(&request, ctx))?;
         abi::overlay_reply(&bytes)
     }
-    /// A replaced Rust module parks nothing.
     fn forgotten(&mut self, store: &exact_runner::Store, in_flight: &[exact_runner::InFlight<'_>]) {
         if let Some(embedded) = &mut self.embedded {
             embedded.forgotten(store, in_flight);
@@ -389,12 +616,20 @@ impl<D: DataSource> DataSource for Swappable<D> {
             None => vec![None; let_go.len()],
         }
     }
+    fn keeps_sent(&self, fetch: u64) -> bool {
+        self.embedded
+            .as_ref()
+            .is_some_and(|embedded| embedded.keeps_sent(fetch))
+    }
     fn timer_before_reply(
         &mut self,
         store: &Store,
         in_flight: exact_runner::InFlight<'_>,
+        fetch: Option<u64>,
     ) -> Option<(u64, exact_runner::Request)> {
-        self.embedded.as_mut()?.timer_before_reply(store, in_flight)
+        self.embedded
+            .as_mut()?
+            .timer_before_reply(store, in_flight, fetch)
     }
     fn module_landed(
         &mut self,
@@ -407,12 +642,50 @@ impl<D: DataSource> DataSource for Swappable<D> {
             None => Ok(()),
         }
     }
+    fn take_reports(&mut self) -> Vec<exact_runner::Report> {
+        self.embedded
+            .as_mut()
+            .map_or_else(Vec::new, |embedded| embedded.take_reports())
+    }
+    fn module_delivery(
+        &mut self,
+        store: &mut Store,
+        token: u64,
+        outcome: Outcome,
+    ) -> Result<Option<exact_runner::Request>, DataError> {
+        match self.embedded.as_mut() {
+            Some(embedded) => embedded.module_delivery(store, token, outcome),
+            None => Ok(None),
+        }
+    }
     fn take_logs(&mut self) -> Vec<String> {
         self.embedded
             .as_mut()
             .map(DataSource::take_logs)
             .unwrap_or_default()
     }
+    fn parse_tool(
+        &mut self,
+        fetch: Option<u64>,
+        continuation: Option<u64>,
+        store: &mut Store,
+        source: &str,
+        args: &[Value],
+        outcome: Outcome,
+    ) -> Result<Answer, DataError> {
+        if let Some(source_impl) = &mut self.embedded {
+            source_impl.parse_tool(fetch, continuation, store, source, args, outcome)
+        } else {
+            self.call(None, store, source, args, Some(&outcome))
+        }
+    }
+
+    fn module_identity(&self, source: &str) -> Option<exact_runner::ModuleIdentity> {
+        self.embedded
+            .as_ref()
+            .and_then(|m| m.module_identity(source))
+    }
+
     fn take_aborted(&mut self) -> Vec<u64> {
         self.embedded
             .as_mut()
@@ -424,11 +697,16 @@ impl<D: DataSource> DataSource for Swappable<D> {
             embedded.abort_wake(wake);
         }
     }
+    fn changes(&mut self, changed: exact_runner::Changed) {
+        if let Some(embedded) = &mut self.embedded {
+            embedded.changes(changed);
+        }
+    }
     fn bind(&mut self, plan: &Plan) {
         if let Some(embedded) = &mut self.embedded {
             embedded.bind(plan);
         } else {
-            self.plan = Some(plan.encode());
+            self.plan = Some(plan.for_data_bind().encode());
         }
     }
     /// A replaced module is not told: its values cross as copies.
@@ -466,7 +744,8 @@ impl<D: DataSource> DataSource for Swappable<D> {
                 let embedded = embedded
                     .replacement(plan, receipt, module)
                     .map_err(|e| format!("{e:?}"))?;
-                let mut source = Self::configured(embedded, self.mode, self.loader);
+                let mut source = Self::configured(embedded, self.mode, self.loader)
+                    .admitted(&self.app_id, &self.base);
                 source.preloader = self.preloader;
                 source.native = self.native;
                 return Ok(source);
@@ -478,7 +757,11 @@ impl<D: DataSource> DataSource for Swappable<D> {
             {
                 return Err("unsupported Rust receipt or seam ABI".into());
             }
-            if self.app_id.is_empty() || meta["appId"].as_str() != Some(&self.app_id) {
+            if self.app_id.is_empty()
+                || !meta["appId"]
+                    .as_str()
+                    .is_some_and(|id| self.names_this_app(id))
+            {
                 return Err("Rust candidate names another app".into());
             }
             if meta["grants"].as_str().map(str::trim) != Some(self.grants.trim()) {
@@ -524,7 +807,9 @@ impl<D: DataSource> DataSource for Swappable<D> {
             }
             if let Some((source, make)) = self.native {
                 if meta["source"].as_str() == Some(source) {
-                    let mut native = Self::configured(make(), self.mode, self.loader);
+                    let mut native = Self::configured(make(), self.mode, self.loader)
+                        .admitted(&self.app_id, &self.base);
+                    native.preloads = self.preloads.clone();
                     native.preloader = self.preloader;
                     native.native = self.native;
                     return Ok(native);
@@ -536,16 +821,23 @@ impl<D: DataSource> DataSource for Swappable<D> {
             Ok(Self {
                 embedded: None,
                 app_id: self.app_id.clone(),
+                base: self.base.clone(),
                 grants: self.grants.clone(),
+                preloads: self.preloads.clone(),
+                launch: self.launch.clone(),
                 mode: self.mode,
                 loader: self.loader,
                 preloader: self.preloader,
                 revision: Some(format!("rust:{}:{:x}", self.mode, Sha256::digest(&module))),
                 bytes: Some(module),
-                plan: Some(plan.to_vec()),
+                plan: Some(decoded.for_data_bind().encode()),
                 executor: None,
                 canvas_surfaces: self.canvas_surfaces.clone(),
+                drawn: Vec::new(),
+                lost: Vec::new(),
                 native: self.native,
+                module_clock: false,
+                module_entropy: false,
             })
         };
         build().map_err(DataError::Unavailable)
@@ -553,32 +845,74 @@ impl<D: DataSource> DataSource for Swappable<D> {
     fn canvas_surfaces(&self) -> Vec<(String, usize)> {
         self.canvas_surfaces.clone()
     }
-    /// A replaced Rust module does not draw yet: its canvases report the
-    /// error through `state` (LLP 1056 stage 1; QUEUE).
+    /// A replaced module records by canvas and generation, which only
+    /// [`DataSource::draw`] names.
+    fn draw_2d(
+        &mut self,
+        surface: &str,
+        args: &[Value],
+        ctx: &exact_runner::exact_canvas::Context2d,
+        frame: &exact_runner::exact_canvas::Frame,
+    ) -> Result<bool, exact_runner::exact_canvas::DrawError> {
+        match self.embedded.as_mut() {
+            Some(embedded) => embedded.draw_2d(surface, args, ctx, frame),
+            None => {
+                Err("a replaced Rust module draws through `draw`, which names its canvas".into())
+            }
+        }
+    }
+
     fn draw(
         &mut self,
-        request: &exact_runner::DrawRequest<'_>,
+        request: &DrawRequest<'_>,
         ctx: &exact_runner::exact_canvas::Context2d,
-    ) -> exact_runner::Drawn {
-        match self.embedded.as_mut() {
-            Some(embedded) => embedded.draw(request, ctx),
-            None => exact_runner::Drawn::Now(exact_runner::DrawReply {
-                error: Some("a replaced Rust module does not draw Canvas 2D yet".into()),
-                ..Default::default()
-            }),
+    ) -> Drawn {
+        if let Some(embedded) = &mut self.embedded {
+            return embedded.draw(request, ctx);
         }
+        let key = (request.canvas, request.generation);
+        let reply = match self.draw_unavailable() {
+            Some(reason) => Err(reason.into()),
+            None if self.take_lost(key) => return Drawn::Lost,
+            None => abi::draw::draw_request(request).and_then(|bytes| self.run_draw(&bytes)),
+        };
+        Drawn::Now(match reply {
+            Ok(reply) => {
+                self.drawn.retain(|&(canvas, _)| canvas != request.canvas);
+                self.drawn.push(key);
+                reply
+            }
+            Err(error) => DrawReply {
+                error: Some(error),
+                ..Default::default()
+            },
+        })
     }
     fn canvases_retired(&mut self, retired: &[(u64, u32)]) {
         if let Some(embedded) = self.embedded.as_mut() {
             embedded.canvases_retired(retired);
+            return;
         }
+        for &key in retired {
+            let Some(at) = self.drawn.iter().position(|&drawn| drawn == key) else {
+                continue;
+            };
+            let (canvas, _) = self.drawn.swap_remove(at);
+            if abi::draw::retire_request(canvas)
+                .and_then(|bytes| self.run_draw(&bytes))
+                .is_err()
+            {
+                break;
+            }
+        }
+        self.lost.retain(|key| !retired.contains(key));
     }
     fn query(&mut self, source: &str, args: &[Value]) -> Result<Value, DataError> {
         if let Some(embedded) = &mut self.embedded {
             return embedded.query(source, args);
         }
         let mut store = Store::new(&self.grants, []);
-        match self.call(&mut store, source, args, None)? {
+        match self.call(None, &mut store, source, args, None)? {
             Answer::Now(v) => Ok(v),
             Answer::Later(_) => Err(DataError::Unavailable(
                 "Rust query needs a host request executor".into(),
@@ -594,7 +928,7 @@ impl<D: DataSource> DataSource for Swappable<D> {
         if let Some(embedded) = &mut self.embedded {
             embedded.answer(store, source, args)
         } else {
-            self.call(store, source, args, None)
+            self.call(None, store, source, args, None)
         }
     }
     fn parse(
@@ -607,11 +941,9 @@ impl<D: DataSource> DataSource for Swappable<D> {
         if let Some(embedded) = &mut self.embedded {
             embedded.parse(store, source, args, outcome)
         } else {
-            self.call(store, source, args, Some(&outcome))
+            self.call(None, store, source, args, Some(&outcome))
         }
     }
-    /// The embedded source keys by target; a replaced module's seam carries
-    /// no target, and a Rust source parks nothing between its calls.
     fn answer_for(
         &mut self,
         target: Target,
@@ -622,7 +954,29 @@ impl<D: DataSource> DataSource for Swappable<D> {
         if let Some(embedded) = &mut self.embedded {
             embedded.answer_for(target, store, source, args)
         } else {
-            self.call(store, source, args, None)
+            self.call(Some(target), store, source, args, None)
+        }
+    }
+    fn more_for(&mut self, target: Target) -> Vec<exact_runner::Request> {
+        self.embedded
+            .as_mut()
+            .map(|d| d.more_for(target))
+            .unwrap_or_default()
+    }
+    fn parse_fetch_for(
+        &mut self,
+        target: Target,
+        fetch: Option<u64>,
+        store: &mut Store,
+        source: &str,
+        args: &[Value],
+        outcome: Outcome,
+    ) -> Result<Option<Answer>, DataError> {
+        if let Some(embedded) = &mut self.embedded {
+            embedded.parse_fetch_for(target, fetch, store, source, args, outcome)
+        } else {
+            self.call(Some(target), store, source, args, Some(&outcome))
+                .map(Some)
         }
     }
     fn parse_for(
@@ -636,7 +990,7 @@ impl<D: DataSource> DataSource for Swappable<D> {
         if let Some(embedded) = &mut self.embedded {
             embedded.parse_for(target, store, source, args, outcome)
         } else {
-            self.call(store, source, args, Some(&outcome))
+            self.call(Some(target), store, source, args, Some(&outcome))
         }
     }
 }
@@ -644,5 +998,35 @@ impl<D: DataSource> DataSource for Swappable<D> {
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod target_tests;
+
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod native_tests;
+
+/// A test's directory, removed when dropped, so a test that fails or panics
+/// leaves nothing in the system temp directory.
+#[cfg(test)]
+pub(crate) struct TempDir(pub(crate) std::path::PathBuf);
+
+#[cfg(test)]
+impl std::ops::Deref for TempDir {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl AsRef<std::path::Path> for TempDir {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}

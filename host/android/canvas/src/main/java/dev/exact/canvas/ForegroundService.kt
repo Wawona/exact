@@ -32,12 +32,22 @@ open class ForegroundService : Service() {
     /** A call: types `phoneCall` and `microphone` (D11). */
     class Call : ForegroundService()
 
-    internal val kind: String get() = if (this is Call) "call" else "capture"
+    /** A person-started foreground location session: type `location` (LLP 1156.008.001 B2). */
+    class Location : ForegroundService()
+
+    internal val kind: String get() = when (this) {
+        is Call -> "call"
+        is Location -> "location"
+        else -> "capture"
+    }
+    /** The latest start delivered to [onStartCommand]; stopping with it avoids killing a newer start. */
+    internal var lastStartId = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        Claims.started(this)
+        lastStartId = startId
+        Claims.started(this, intent)
         // Not sticky: a process the system makes again holds no claim, and a service it would restart has none to show.
         return START_NOT_STICKY
     }
@@ -120,6 +130,15 @@ class ForegroundClaim internal constructor(
 
 /** What [ExtensionContext.foregroundService] gives a package: claims on the host's services (LLP 1133.033 D2). */
 class ForegroundServices internal constructor(private val application: Context, private val extension: String, private val agent: () -> Boolean) {
+    companion object {
+        /** The media service reports its own promotion after Android accepts the foreground notification. */
+        fun playbackPromoted(promoted: Boolean) {
+            if (Claims.playback == promoted) return
+            Claims.playback = promoted
+            Exact.executionChanged()
+        }
+    }
+
     /** Whether the app's lines declare a service of [kind]: the manifest has its class. */
     fun declared(kind: String): Boolean = Claims.declared(application, kind)
 
@@ -135,11 +154,12 @@ class ForegroundServices internal constructor(private val application: Context, 
 
     /**
      * Claim a service of [kind] with [types] for a capability started by [origin]. The service starts with the first
-     * claim of its kind and promotes itself with the union of its claims' types. A start needs the reader resumed,
-     * unless [permit] names the platform event that allows it; a claim joining a running service needs nothing. A
-     * `mediaProjection` claim needs a [ForegroundPermit.Consent] whatever the reader's state. Null, with the reason in
-     * the log, when the lines do not declare the kind with every type or the platform refuses the start; [lost] hears a
-     * refusal that comes after (the service's `startForeground` threw). [promoted] runs on the main thread once the
+     * claim of its kind and promotes itself with the union of its claims' types. A start needs the reader's activity to
+     * show (resumed, or paused under a dialog), unless [permit] names the platform event that allows it; a claim joining
+     * a running service needs nothing. A `mediaProjection` claim needs a [ForegroundPermit.Consent] whatever the
+     * reader's state. Null, with the reason in the log, when the lines do not declare the kind with every type or the
+     * platform refuses the start; [lost] hears a refusal that comes after (the service's `startForeground` threw).
+     * [promoted] runs on the main thread once the
      * service has called `startForeground` with every one of [types] (at once when it joins a service promoted with
      * them), never inside this call: work the platform allows only in a promoted service, such as
      * `getMediaProjection`, starts there. [notification] sets the claimant's parts of the notification after the
@@ -168,8 +188,16 @@ class ForegroundServices internal constructor(private val application: Context, 
         if ("microphone" in types && application.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             return refuse("SecurityException: RECORD_AUDIO is not granted")
         }
+        if ("location" in types &&
+            application.checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED &&
+            application.checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return refuse("SecurityException: ACCESS_FINE_LOCATION or ACCESS_COARSE_LOCATION is not granted")
+        }
         val running = Claims.held.any { it.kind == kind && !it.agent }
-        if (!running && !Extensions.resumedNow && permit == null) return refuse("ForegroundServiceStartNotAllowedException: the app is not in front")
+        // Android lets an app with a visible activity start one: paused under a dialog is visible (a permission's answer
+        // arrives before the resume), stopped is not.
+        if (!running && !Extensions.visibleNow && permit == null) return refuse("ForegroundServiceStartNotAllowedException: the app is not in front")
         Claims.held += claim
         if (running) {
             Claims.changed(claim)
@@ -177,7 +205,9 @@ class ForegroundServices internal constructor(private val application: Context, 
             return claim
         }
         return try {
-            application.startForegroundService(Intent(application, Claims.service(kind)))
+            val mask = Claims.mask(types)
+            Claims.remember(kind, mask)
+            application.startForegroundService(Intent(application, Claims.service(kind)).putExtra(Claims.EXTRA_TYPES, mask))
             Log.i("exact", "foreground service ${types.joinToString("|")}: claimed")
             claim
         } catch (e: Exception) {
@@ -190,11 +220,25 @@ class ForegroundServices internal constructor(private val application: Context, 
 
 /** Every claim in the process, and the services that carry them. */
 internal object Claims {
+    const val EXTRA_TYPES = "dev.exact.foregroundTypes"
     val held = ArrayList<ForegroundClaim>()
     private val services = HashMap<String, ForegroundService>()
-    private val ids = mapOf("capture" to 0x45584301, "call" to 0x45584302)
+    private val activeServices = HashSet<String>()
+    /** The last permitted type mask started per kind, used if `onStartCommand` arrives after early release. */
+    private val lastMasks = HashMap<String, Int>()
+    var playback = false
+    internal val keepsExecution: Boolean get() = playback || held.any { !it.agent && it.kind in activeServices }
+    private val ids = mapOf("capture" to 0x45584301, "call" to 0x45584302, "location" to 0x45584303)
 
-    fun service(kind: String): Class<out ForegroundService> = if (kind == "call") ForegroundService.Call::class.java else ForegroundService.Capture::class.java
+    fun mask(types: Set<String>): Int = types.fold(0) { mask, type -> mask or bit(type) }
+
+    fun remember(kind: String, mask: Int) { if (mask != 0) lastMasks[kind] = mask }
+
+    fun service(kind: String): Class<out ForegroundService> = when (kind) {
+        "call" -> ForegroundService.Call::class.java
+        "location" -> ForegroundService.Location::class.java
+        else -> ForegroundService.Capture::class.java
+    }
 
     fun declared(application: Context, kind: String): Boolean = try {
         application.packageManager.getServiceInfo(ComponentName(application, service(kind)), 0); true
@@ -210,6 +254,7 @@ internal object Claims {
     private fun bit(type: String): Int = when (type) {
         "phoneCall" -> ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
         "mediaProjection" -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        "location" -> ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
         "microphone" -> if (Build.VERSION.SDK_INT >= 30) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0
         else -> 0
     }
@@ -263,17 +308,32 @@ internal object Claims {
     }
 
     /** The service of [service]'s kind was started: it promotes itself at once, as Android requires. */
-    fun started(service: ForegroundService) {
+    fun started(service: ForegroundService, intent: Intent? = null) {
+        val fallback = intent?.getIntExtra(EXTRA_TYPES, 0)?.takeIf { it != 0 }
+            ?: lastMasks[service.kind]?.takeIf { it != 0 }
+            ?: if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_MANIFEST else 0
+        if (held.none { it.kind == service.kind && !it.agent }) {
+            // Every claim released before onStartCommand ran: satisfy Android's startForeground contract with a
+            // valid permitted type before stopping.
+            try {
+                service.startForeground(ids.getValue(service.kind), notification(service), fallback)
+            } catch (e: Exception) {
+                Log.i("exact", "foreground service ${service.kind}: refused: ${e.javaClass.simpleName}: ${e.message}")
+            }
+            stop(service)
+            return
+        }
         services[service.kind] = service
-        promote(service)
-        // A start with no claim (a process made again, or every claim released before it ran) promotes and stops.
-        if (held.none { it.kind == service.kind && !it.agent }) stop(service)
+        promote(service, fallback)
     }
 
-    private fun promote(service: ForegroundService) {
+    private fun promote(service: ForegroundService, fallback: Int = 0) {
         try {
             val types = types(service.kind)
-            service.startForeground(ids.getValue(service.kind), notification(service), types.fold(0) { mask, type -> mask or bit(type) })
+            val mask = mask(types).takeIf { it != 0 } ?: fallback
+            service.startForeground(ids.getValue(service.kind), notification(service), mask)
+            activeServices += service.kind
+            Exact.executionChanged()
             promoted(held.filter { it.kind == service.kind && !it.agent }, types)
         } catch (e: Exception) {
             // A `SecurityException` for a type whose permission or runtime grant is missing, or Android 12's
@@ -282,8 +342,9 @@ internal object Claims {
             Log.i("exact", "foreground service ${service.kind}: refused: $why")
             val lost = held.filter { it.kind == service.kind && !it.agent }
             held.removeAll(lost.toSet())
-            lost.forEach { it.released = true; it.lost(why) }
+            lost.forEach { it.released = true }
             stop(service)
+            lost.forEach { it.lost(why) }
         }
     }
 
@@ -302,11 +363,23 @@ internal object Claims {
     }
 
     private fun stop(service: ForegroundService) {
+        if (services[service.kind] === service) {
+            services.remove(service.kind)
+            activeServices -= service.kind
+            Exact.executionChanged()
+        }
         service.stopForeground(Service.STOP_FOREGROUND_REMOVE)
-        service.stopSelf()
+        if (service.lastStartId != 0) service.stopSelf(service.lastStartId) else service.stopSelf()
     }
 
     fun destroyed(service: ForegroundService) {
-        if (services[service.kind] === service) services.remove(service.kind)
+        if (services[service.kind] !== service) return
+        services.remove(service.kind)
+        activeServices -= service.kind
+        val lost = held.filter { it.kind == service.kind && !it.agent }
+        held.removeAll(lost.toSet())
+        lost.forEach { it.released = true }
+        Exact.executionChanged()
+        lost.forEach { it.lost("service destroyed") }
     }
 }

@@ -1,5 +1,6 @@
 // The page's facts (LLP 1069.000 D2, D3): whether any of the app can be
-// seen (`visibilityState`), whether the device is online (`onLine`), whether
+// seen (`visibilityState`), whether ordinary execution will stop (`frozen`),
+// whether the device is online (`onLine`), whether
 // a share sheet exists (`canShare`, LLP 1069.003 D5) and takes files and
 // pictures (`canShareFiles`, `canSharePictures`, LLP 1125 D12), whether
 // the document pickers do (`canOpenFiles`), whether the session's window has
@@ -17,16 +18,17 @@
 // person sees, not Exact's text at 17 points among controls at 53.
 #if os(macOS)
 import AppKit
-typealias FocusWindow = NSWindow
+package typealias FocusWindow = NSWindow
 #else
+import QuartzCore
 import UIKit
-typealias FocusWindow = UIWindow
+package typealias FocusWindow = UIWindow
 #endif
 import Network
 
 package enum PageFacts {
     /// What an agent's `prefer` set, in place of the platform's readings.
-    nonisolated(unsafe) static var agent = (hidden: false, onLine: true, canShare: true, canShareFiles: true, canSharePictures: true, canOpenFiles: true, hasFocus: true, iframePartition: true, rootFontSize: Double?.none) {
+    nonisolated(unsafe) static var agent = (hidden: false, frozen: false, onLine: true, canShare: true, canShareFiles: true, canSharePictures: true, canOpenFiles: true, hasFocus: true, iframePartition: true, rootFontSize: Double?.none) {
         didSet { changed() }
     }
     /// What the build channel's `pin` set (LLP 1122 D4), over the platform's
@@ -51,7 +53,7 @@ package enum PageFacts {
     /// The drive's values stand in for the machine's (LLP 1069.007 D2, D8).
     package static let substituted = ExactEnv.agentMode && ExactEnv.environment["EXACT_DEVICE"] != "real"
     private static let agentChanged = Notification.Name("ExactPageFactsChanged")
-    private static func changed() { NotificationCenter.default.post(name: agentChanged, object: nil) }
+    package static func changed() { NotificationCenter.default.post(name: agentChanged, object: nil) }
 
     /// One path monitor for the process, started at the first read of
     /// `onLine`: by a session whose plan reads it, or by a native module's
@@ -97,7 +99,7 @@ package enum PageFacts {
     /// `isVisible` is false for a minimized window). A window behind another
     /// is visible. A window not yet shown counts for nothing, so a page boots
     /// visible, as a browser's does.
-    static var hidden: Bool {
+    static package var hidden: Bool {
         // The drive can hide the page (`prefer visibility-state hidden`); it
         // cannot make a page visible that the system has put away. A real
         // background (the touch runner's Home, a system sheet over the
@@ -111,7 +113,7 @@ package enum PageFacts {
         #if os(macOS)
         if NSApp.isHidden { return true }
         let windows = NSApp.windows.filter { $0.isVisible || $0.isMiniaturized || closeHid.contains($0) || unshown.contains($0) }
-        return !windows.isEmpty && windows.allSatisfy { !$0.isVisible || $0.isMiniaturized || !$0.occlusionState.contains(.visible) }
+        return !windows.isEmpty && windows.allSatisfy { !$0.isVisible || $0.isMiniaturized || !$0.screenOcclusionState.contains(.visible) }
         #else
         return AppBackground.now
         #endif
@@ -133,6 +135,9 @@ package enum PageFacts {
     nonisolated(unsafe) private static var showWatch: [ObjectIdentifier: NSKeyValueObservation] = [:]
     /// Orders `window` out for a close that keeps its page, and tells the
     /// page it can no longer be seen.
+    /// Whether `window` is put away by its close (`hideForClose`) and not shown since.
+    package static func hiddenForClose(_ window: NSWindow) -> Bool { closeHid.contains(window) }
+
     package static func hideForClose(_ window: NSWindow) {
         closeHid.add(window)
         window.orderOut(nil)
@@ -207,13 +212,13 @@ package enum PageFacts {
         #endif
     }
 
-    static var onLine: Bool {
+    static package var onLine: Bool {
         if substituted { return agent.onLine }
         startMonitor()
         return satisfied
     }
     /// `onLine` as last read, starting no monitor: online until something reads it.
-    static var lastOnLine: Bool { substituted ? agent.onLine : satisfied }
+    static package var lastOnLine: Bool { substituted ? agent.onLine : satisfied }
     /// Both Apple platforms have a share sheet.
     static var canShare: Bool { substituted ? agent.canShare : true }
     /// iOS's and the Mac's sheets take file URLs and a node's picture
@@ -248,7 +253,7 @@ package enum PageFacts {
         #endif
     }
 
-    /// `document.hasFocus()` for a session in `window` (#114): the window the
+    /// `document.hasFocus()` for a session in `window`: the window the
     /// system's keyboard focus is in. macOS: the app is active and the window
     /// is its key window, so another app in front, another of its windows, or
     /// a sheet over it (an open panel, as a browser's file chooser blurs its
@@ -311,21 +316,22 @@ package enum PageFacts {
         #endif
     }
 
-    /// The system is about to suspend the app (LLP 1125 D4): iOS and tvOS
-    /// in the background, unless a `playback` session keeps it running. A
+    /// Ordinary execution will stop (LLP 1069.000 D2; LLP 1125 D4): iOS and tvOS
+    /// in the background, unless active audio keeps it running. A
     /// Mac app is never suspended for being hidden.
-    static var suspended: Bool {
-        #if os(macOS)
-        return false
+    static var frozen: Bool {
+        if substituted { return agent.frozen }
+        #if os(iOS) || os(tvOS)
+        return AppBackground.now && !(MediaLink.audioSession?.backgroundExecutionEligible() ?? false)
         #else
-        return hidden && !AudioSession.playsInBackground
+        return false
         #endif
     }
 
     /// The ABI's form (`exact_set_page`) for a session whose focus is read
     /// of `window` and whose view is in `page`: bit 0 hidden, bit 1 offline,
     /// bit 2 a share sheet, bit 3 the document pickers, bit 4 without focus,
-    /// bit 7 about to be suspended, bits 8 and 9 a share takes files and
+    /// bit 7 frozen, bits 8 and 9 a share takes files and
     /// pictures, bit 10 put away, bits 11–12 the GPU tier, bit 13 an
     /// iframe's `partition` honoured, bit 14 the background told apart from
     /// visibility and bit 15 its value (macOS), bits 16–31 the restores. A
@@ -333,7 +339,7 @@ package enum PageFacts {
     static func bits(_ window: FocusWindow?, page: FocusWindow? = nil, readsOnLine: Bool = true) -> UInt32 {
         let online = readsOnLine ? onLine : lastOnLine
         let transitions = (persisted(page) ? 1024 : 0) | UInt32(restores(page) & 0xFFFF) << 16
-        return (hidden ? 1 : 0) | (online ? 0 : 2) | (canShare ? 4 : 0) | (canOpenFiles ? 8 : 0) | (hasFocus(window) ? 0 : 16) | (suspended ? 128 : 0) | (canShareFiles ? 256 : 0) | (canSharePictures ? 512 : 0) | (tier & 3) << 11 | (iframePartition ? 8192 : 0) | backgroundBits | transitions
+        return (hidden ? 1 : 0) | (online ? 0 : 2) | (canShare ? 4 : 0) | (canOpenFiles ? 8 : 0) | (hasFocus(window) ? 0 : 16) | (frozen ? 128 : 0) | (canShareFiles ? 256 : 0) | (canSharePictures ? 512 : 0) | (tier & 3) << 11 | (iframePartition ? 8192 : 0) | backgroundBits | transitions
     }
 
     /// The background, apart from visibility (LLP 1133.025 D11 item 7). A
@@ -352,10 +358,10 @@ package enum PageFacts {
 
     /// Calls `changed` on the main queue when any reading may have changed;
     /// the caller holds the tokens and removes them.
-    static func observe(_ changed: @escaping () -> Void) -> [NSObjectProtocol] {
+    static package func observe(_ changed: @escaping () -> Void) -> [NSObjectProtocol] {
         #if os(macOS)
         // Visibility: hiding, occlusion, and a minimize or restore, which
-        // need not change the occlusion. Focus (#114): any window's key change
+        // need not change the occlusion. Focus: any window's key change
         // or the app's activation; each session reads its own window, and the
         // same facts again commit nothing.
         let workspace = [NSApplication.didHideNotification, NSApplication.didUnhideNotification,
@@ -366,25 +372,30 @@ package enum PageFacts {
         #else
         // A prewarmed launch (iOS starts the process in the background ahead
         // of a tap, often after an update) never posts willEnterForeground:
-        // becoming active is the only word that the app can be seen. Focus
-        // (#114) follows the scene's activation; a "will" precedes the
-        // state's update, so each is read again a main-queue turn later.
-        let workspace = [UIApplication.didEnterBackgroundNotification, UIApplication.willEnterForegroundNotification,
+        // becoming active is the only word that the app can be seen. Scene
+        // backgrounding precedes UIApplication.didEnterBackgroundNotification
+        // and the app-switcher snapshot (LLP 1069.000 D2). Focus follows the
+        // scene's activation; a "will" precedes the state's update, so
+        // non-background edges are read again a main-queue turn later.
+        let workspace = [UIScene.didEnterBackgroundNotification, UIScene.willEnterForegroundNotification,
+                         UIApplication.didEnterBackgroundNotification, UIApplication.willEnterForegroundNotification,
                          UIApplication.didBecomeActiveNotification, UIApplication.willResignActiveNotification,
                          UIScene.didActivateNotification, UIScene.willDeactivateNotification,
                          UIContentSizeCategory.didChangeNotification, agentChanged]
         #endif
-        return workspace.map {
-            NotificationCenter.default.addObserver(forName: $0, object: nil, queue: .main) { _ in
+        return workspace.map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { note in
                 #if !os(macOS)
-                AppBackground.invalidate()
-                DispatchQueue.main.async { changed() }
+                AppBackground.heard(name, object: note.object)
+                if name != UIApplication.didEnterBackgroundNotification && name != UIScene.didEnterBackgroundNotification {
+                    DispatchQueue.main.async { changed() }
+                }
                 #endif
                 changed()
             }
         }
     }
-    static func forget(_ tokens: [NSObjectProtocol]) {
+    static package func forget(_ tokens: [NSObjectProtocol]) {
         tokens.forEach(NotificationCenter.default.removeObserver)
     }
 }
@@ -392,19 +403,76 @@ package enum PageFacts {
 extension ExactSession {
     /// @ref LLP 1069.000 D2 — told after every boot and on each change; a
     /// change while iOS suspends the process lands with the foreground
-    /// notification, in the same turn.
+    /// notification, in the same turn. On UIKit background entry, drain
+    /// pending work, land zero-wait `change`/`then` reactions, flush scopes,
+    /// and commit UIKit/Core Animation synchronously before the callback
+    /// returns so the app-switcher snapshot sees any hidden-state cover.
     func tellPage() {
         guard booted, state != .destroyed else { return }
         #if canImport(UIKit)
+        let enteringBackground = AppBackground.now
+        let returningFromBackground = !enteringBackground && lastBackground
+        lastBackground = enteringBackground
         // Out of the foreground, a press hands nothing on (PressHandoffIOS).
         if view?.window?.windowScene?.activationState != .foregroundActive { presenter.supersedePress() }
+        let ownsBackgroundFlush = enteringBackground && !flushingBackground
+        if ownsBackgroundFlush { flushingBackground = true }
+        defer { if ownsBackgroundFlush { flushingBackground = false } }
+        if enteringBackground, !applying, !landing {
+            drainFill()
+            guard state != .destroyed else { return }
+        }
         #endif
+        // Keep URLSession running through the bounded close wait in setPage.
+        freezeCloseHold.moved(PageFacts.frozen)
+        defer { freezeCloseHold.moved(false) }
+        if clock == nil { followOffset() }
         let reads = runtime.readsOnLine()
         readsOnLineKnown = (generation, reads)
+        #if canImport(UIKit)
+        let landSync = enteringBackground || returningFromBackground
+        let holdAdvance = landSync && !advancingDue
+        if holdAdvance { advancingDue = true }
         apply(runtime.setPage(PageFacts.bits(pageWindow, page: view?.window, readsOnLine: reads)))
+        if let presentedHeld { apply(runtime.preferPresented(presentedHeld)) }
         apply(runtime.setRootFontSize(PageFacts.rootFontSize))
         tellDisplayScale()
+        if holdAdvance { advancingDue = false }
+        if landSync, state != .destroyed {
+            landDueForBackground()
+            if enteringBackground, state != .destroyed, !applying, !landing {
+                if ownerInFlight || hasPublished() || batchesWaiting { drainFill() }
+                guard state != .destroyed else { return }
+                natives.flushScopes()
+                flushForBackgroundSnapshot(refreshScene: false)
+            }
+        }
+        #else
+        apply(runtime.setPage(PageFacts.bits(pageWindow, page: view?.window, readsOnLine: reads)))
+        if let presentedHeld { apply(runtime.preferPresented(presentedHeld)) }
+        apply(runtime.setRootFontSize(PageFacts.rootFontSize))
+        tellDisplayScale()
+        #endif
     }
+    #if canImport(UIKit)
+    /// Commit pending modal dismissals, text rasters, UIKit layout and Core
+    /// Animation layers synchronously while in the background. When a later
+    /// background commit changes the UI (`refreshScene`), ask UIKit to refresh
+    /// the app-switcher snapshot via public scene-session API.
+    func flushForBackgroundSnapshot(refreshScene: Bool) {
+        guard state != .destroyed, !applying, !landing else { return }
+        let outer = flushingBackground
+        flushingBackground = true
+        defer { flushingBackground = outer }
+        presenter.modals.drainRetiredForBackground()
+        presenter.paintVisibleText()
+        view?.window?.layoutIfNeeded()
+        CATransaction.flush()
+        if refreshScene, let sceneSession = view?.window?.windowScene?.session {
+            UIApplication.shared.requestSceneSessionRefresh(sceneSession)
+        }
+    }
+    #endif
     /// LLP 1115.000 D10.3: the display's scale, told with the page's facts
     /// after every boot and again when the view's display changes
     /// (`ExactViewIOS`, `ExactViewMac`); the same scale again commits
@@ -432,9 +500,9 @@ extension ExactSession {
 /// Whether the app is in the background, read from UIKit once per change.
 /// `applicationState` crosses into the scene machinery on every read — about
 /// 5 ms/s of the iPhone's main thread when the canvases asked each frame of
-/// the Extra Heavy feed at rest — so it is read once and read again after a
-/// lifecycle notification: at it, and a main-queue turn later, since UIKit's
-/// "will" notifications precede the state's update.
+/// the Extra Heavy feed at rest — so UIKit is read at first use and
+/// lifecycle notifications update the cache. Background and foreground edges are
+/// authoritative even before UIKit updates `applicationState`.
 package enum AppBackground {
     nonisolated(unsafe) private static var cached: Bool?
     nonisolated(unsafe) private static var observing = false
@@ -446,13 +514,37 @@ package enum AppBackground {
         return value
     }
     package static func invalidate() { cached = nil }
+    private static func enterBackground() {
+        guard cached != true else { return }
+        cached = true
+        MediaLink.audioSession?.enteredBackground()
+    }
+    package static func heard(_ name: Notification.Name, object: Any? = nil) {
+        switch name {
+        case UIApplication.didEnterBackgroundNotification:
+            enterBackground()
+        case UIScene.didEnterBackgroundNotification:
+            if let leaving = object as? UIScene {
+                let anyForeground = UIApplication.shared.connectedScenes.contains { scene in
+                    guard scene !== leaving else { return false }
+                    return scene.activationState == .foregroundActive || scene.activationState == .foregroundInactive
+                }
+                if !anyForeground { enterBackground() }
+            } else {
+                enterBackground()
+            }
+        case UIScene.willEnterForegroundNotification, UIApplication.willEnterForegroundNotification, UIApplication.didBecomeActiveNotification:
+            cached = false
+        default: break
+        }
+    }
     private static func observe() {
         observing = true
-        for name in [UIApplication.willResignActiveNotification, UIApplication.didEnterBackgroundNotification,
+        for name in [UIScene.didEnterBackgroundNotification, UIScene.willEnterForegroundNotification,
+                     UIApplication.willResignActiveNotification, UIApplication.didEnterBackgroundNotification,
                      UIApplication.willEnterForegroundNotification, UIApplication.didBecomeActiveNotification] {
-            NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { _ in
-                invalidate()
-                DispatchQueue.main.async { invalidate() }
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { note in
+                heard(name, object: note.object)
             }
         }
     }

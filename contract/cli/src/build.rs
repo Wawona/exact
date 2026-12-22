@@ -1,8 +1,8 @@
 //! The build CLI's human and structured diagnostics. @ref LLP 1035.005 D2.
 
-use std::{io::Write, path::Path, process::ExitCode};
+use std::{path::Path, process::ExitCode};
 
-const USAGE: &str = "usage: contract build <file.contract> [-o <file.plan>] [--json] [--errors-only] [--map (requires -o)] [--entry <kind> (requires -o; no --map)]";
+pub(crate) const USAGE: &str = "usage: contract build <file.contract> [--stdin | --stdin-as <used.contract>] [-o <file.plan>] [--json] [--errors-only] [--map (requires -o)] [--entry <kind> (requires -o; no --map or --stdin)] [--surface terminal (no --entry)]";
 
 struct Options<'a> {
     input: &'a str,
@@ -10,20 +10,39 @@ struct Options<'a> {
     json: bool,
     errors_only: bool,
     map: bool,
+    /// The file's text is stdin's, read as if saved at `input` (an editor's
+    /// unsaved buffer): its `use` lines and diagnostics name that path.
+    stdin: bool,
+    /// `--stdin-as`: stdin's text is instead read as if saved at this file,
+    /// one the input uses (the unsaved buffer of a file built with its app).
+    stdin_as: Option<&'a str>,
     /// A widget entry's kind (LLP 1126 D2): its plan instead of the app's,
     /// compiled as the bake compiles it from `app.json` beside the input.
     entry: Option<&'a str>,
+    /// `--surface terminal`: the terminal's lowering of a GUI source, for
+    /// measuring it on the terminal host (LLP 1121 stage 11 C), which runs
+    /// only a terminal plan (LLP 1101.003 D9).
+    profile: contract_lower::Profile,
 }
 
 fn options(args: &[String]) -> Option<Options<'_>> {
     let (mut input, mut output, mut json, mut map, mut entry) = (None, None, false, false, None);
-    let mut errors_only = false;
+    let (mut errors_only, mut stdin, mut profile) = (false, false, None);
+    let mut stdin_as = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--json" if !json => json = true,
             "--errors-only" if !errors_only => errors_only = true,
             "--map" if !map => map = true,
+            "--stdin" if !stdin => stdin = true,
+            "--stdin-as" if !stdin => {
+                stdin = true;
+                stdin_as = Some(args.next()?.as_str());
+                if stdin_as?.starts_with('-') {
+                    return None;
+                }
+            }
             "-o" if output.is_none() => {
                 output = Some(args.next()?.as_str());
                 if output?.starts_with('-') {
@@ -36,12 +55,21 @@ fn options(args: &[String]) -> Option<Options<'_>> {
                     return None;
                 }
             }
+            "--surface" if profile.is_none() => {
+                profile = Some(match args.next()?.as_str() {
+                    "gui" => contract_lower::Profile::Web,
+                    "terminal" => contract_lower::Profile::Terminal,
+                    _ => return None,
+                });
+            }
             name if !name.starts_with('-') && input.is_none() => input = Some(name),
             _ => return None,
         }
     }
     // An entry plan has no source map yet: `--map` with `--entry` is refused.
-    if (map || entry.is_some()) && output.is_none() || (map && entry.is_some()) {
+    if (map || entry.is_some()) && output.is_none()
+        || (map || stdin || profile.is_some()) && entry.is_some()
+    {
         return None;
     }
     Some(Options {
@@ -50,7 +78,10 @@ fn options(args: &[String]) -> Option<Options<'_>> {
         json,
         errors_only,
         map,
+        stdin,
+        stdin_as,
         entry,
+        profile: profile.unwrap_or_default(),
     })
 }
 
@@ -115,8 +146,7 @@ fn report(error: &contract::CompileError, json: bool, code: u8) -> ExitCode {
     report_all(std::slice::from_ref(error), &[], json, code)
 }
 
-/// Every diagnostic, the refusals and then the warnings (LLP 1116 D6): one
-/// JSON array, or each on its own lines.
+/// The refusals as text, or the full diagnostic array (LLP 1116 D6).
 fn report_all(
     errors: &[contract::CompileError],
     warnings: &[contract::CompileError],
@@ -127,24 +157,129 @@ fn report_all(
         let all: Vec<String> = errors.iter().chain(warnings).map(|e| e.to_json()).collect();
         println!("[{}]", all.join(","));
     } else {
-        for error in errors {
-            eprintln!("{error}{}", contract::excerpt(error));
-        }
-        print_warnings(warnings);
+        print_errors(errors);
     }
     ExitCode::from(code)
 }
 
+fn print_errors(errors: &[contract::CompileError]) {
+    for error in errors {
+        eprintln!("{error}{}", contract::excerpt(error));
+    }
+}
+
+fn report_compile(
+    errors: &[contract::CompileError],
+    warnings: &[contract::CompileError],
+    omitted: usize,
+    options: &Options<'_>,
+    code: u8,
+) -> ExitCode {
+    debug_assert!(!options.json || omitted == 0);
+    let exit = report_all(errors, warnings, options.json, code);
+    if !options.json {
+        print_warnings(warnings);
+        if omitted > 0 {
+            let advice = if options.stdin {
+                "repeat the original pipeline with `--json` and the same input".into()
+            } else {
+                format!("`{}` lists them all", json_command(options))
+            };
+            eprintln!("  … and {omitted} more ({advice})");
+        }
+    }
+    exit
+}
+
 /// The warnings as text, in their rank's order (`contract::warning_rank`),
 /// with the SF Symbols only the web draws blank in one line
-/// (`contract::web_only_line`).
+/// (`contract::web_only_line`), and the literal colours that stay one in
+/// dark mode in one line past one (`warning_rank::one_scheme_line`).
 fn print_warnings(warnings: &[contract::CompileError]) {
+    use contract_lower::warning_rank::{one_scheme_close, one_scheme_line, one_scheme_site};
     let (web, rest): (Vec<_>, Vec<_>) = warnings.iter().partition(|w| contract::web_only(w));
+    let sites: Vec<String> = rest
+        .iter()
+        .filter(|w| one_scheme_site(&w.id, &w.message))
+        .map(|w| w.to_string())
+        .collect();
+    let close = rest.iter().find(|w| one_scheme_close(&w.id, &w.message));
+    let one = match close {
+        Some(close) if sites.len() > 1 => Some(one_scheme_line(&close.to_string(), &sites)),
+        _ => None,
+    };
+    let mut said = false;
     for warning in rest {
+        if let Some(line) = one.as_ref().filter(|_| {
+            one_scheme_site(&warning.id, &warning.message)
+                || one_scheme_close(&warning.id, &warning.message)
+        }) {
+            if !said {
+                eprintln!("{line}{}", contract::excerpt(warning));
+                said = true;
+            }
+            continue;
+        }
         eprintln!("{warning}{}", contract::excerpt(warning));
     }
     if let Some(first) = web.first() {
         eprintln!("{}", contract::web_only_line(&first.to_string(), web.len()));
+    }
+}
+
+fn json_command(options: &Options<'_>) -> String {
+    let shell_arg = |arg: &str| {
+        if arg
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_./:+-".contains(&c))
+        {
+            arg.to_owned()
+        } else if cfg!(windows) {
+            format!("'{}'", arg.replace('\'', "''"))
+        } else {
+            format!("'{}'", arg.replace('\'', "'\\''"))
+        }
+    };
+    let mut build = format!("build {} --json", shell_arg(options.input));
+    if options.profile == contract_lower::Profile::Terminal {
+        build.push_str(" --surface terminal");
+    }
+    if let Ok(script) = std::env::var("EXACT_CONTRACT_SCRIPT") {
+        let bun = std::env::var("EXACT_CONTRACT_BUN").unwrap_or_else(|_| "bun".into());
+        let call = if cfg!(windows) && bun != "bun" {
+            "& "
+        } else {
+            ""
+        };
+        if let Some(variant) = std::env::var("EXACT_CONTRACT_VARIANT")
+            .ok()
+            .filter(|name| !name.is_empty())
+        {
+            build.push_str(&format!(" --variant {}", shell_arg(&variant)));
+        }
+        format!(
+            "{call}{} {} contract {build}",
+            shell_arg(&bun),
+            shell_arg(&script)
+        )
+    } else {
+        let executable = std::env::current_exe().unwrap_or_else(|_| {
+            std::env::args_os()
+                .next()
+                .expect("compiler invocation")
+                .into()
+        });
+        let executable = shell_arg(&executable.to_string_lossy());
+        let root = shell_arg(&contract::root::sdk_root().to_string_lossy());
+        if cfg!(windows) {
+            format!(
+                "& {{ $savedRoot = $env:EXACT_ROOT; \
+                 try {{ $env:EXACT_ROOT = {root}; & {executable} {build} }} \
+                 finally {{ $env:EXACT_ROOT = $savedRoot }} }}"
+            )
+        } else {
+            format!("EXACT_ROOT={root} {executable} {build}")
+        }
     }
 }
 
@@ -153,30 +288,59 @@ pub(super) fn run(args: &[String]) -> ExitCode {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    let Some(Options {
-        input,
-        output,
-        json,
-        errors_only,
-        map,
-        entry,
-    }) = options(args)
-    else {
+    let Some(options) = options(args) else {
         return report(
             &error("contract-build-usage", USAGE.into(), None),
             args.iter().any(|arg| arg == "--json"),
             2,
         );
     };
-    if let (Some(kind), Some(output)) = (entry, output) {
-        return build_entry(input, kind, output, json);
+    if let (Some(kind), Some(output)) = (options.entry, options.output) {
+        return build_entry(options.input, kind, output, options.json);
     }
+    if !options.stdin {
+        return build(&options);
+    }
+    let mut text = String::new();
+    if let Err(cause) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut text) {
+        let message = format!("stdin: {cause}");
+        return report(
+            &error("contract-build-stdin", message, Some(options.input)),
+            options.json,
+            1,
+        );
+    }
+    let held = options.stdin_as.unwrap_or(options.input);
+    contract::with_contract_texts(vec![(held.into(), text)], || build(&options))
+}
+
+fn build(options: &Options) -> ExitCode {
+    let &Options {
+        input,
+        output,
+        json,
+        errors_only,
+        map,
+        stdin,
+        profile,
+        ..
+    } = options;
     // The map is always built: it prices each component for the summary.
     let want_map = map;
     // A game's surface arguments are checked apart: against a declaration
     // older than the game's Rust they are warnings, never hiding the
     // compile's own refusals (the platformer's diary, R4).
-    let surfaces = contract::surface_findings(Path::new(input));
+    let limit = if json {
+        usize::MAX
+    } else {
+        contract_lower::MAX_WARNINGS
+    };
+    let contract::Advised {
+        compiled: (compiled, mut warnings),
+        omitted,
+        surfaces,
+        clocks,
+    } = contract::compile_path_advised(Path::new(input), true, profile, limit);
     let mut refused = match &surfaces {
         Ok(s) if s.newer.is_none() => s.findings.clone(),
         Ok(_) => Vec::new(),
@@ -188,14 +352,28 @@ pub(super) fn run(args: &[String]) -> ExitCode {
             .collect(),
     };
     refused.extend(crate::ambient::check(Path::new(input)));
-    let clocks = contract::resource_clock_warnings(Path::new(input)).unwrap_or_default();
+    let mut words = 0;
+    if let Err(errors) = &compiled {
+        // Undeclared `data-*` words lead `compiled` (`Refused::join`) and stay
+        // outside `MAX_DIAGNOSTICS`, so text and JSON prepend them to what the
+        // build reports once those words are declared.
+        words = errors
+            .iter()
+            .take_while(|e| e.id == "bake-undeclared-data")
+            .count();
+        debug_assert!(errors[words..]
+            .iter()
+            .all(|e| e.id != "bake-undeclared-data"));
+        if !json {
+            print_errors(&errors[..words]);
+        }
+    }
     if !json && !errors_only {
         for finding in &clocks {
-            eprintln!("warning: {finding}");
+            eprintln!("{}", crate::warning(finding.clone()));
         }
     }
     // Warnings never fail the build; they follow its refusals (LLP 1116 D6).
-    let (compiled, mut warnings) = contract::compile_path_all_warned(Path::new(input), true);
     if let Ok(s) = &surfaces {
         if s.newer.is_some() && !json && !errors_only {
             crate::surface_warnings(s);
@@ -218,33 +396,59 @@ pub(super) fn run(args: &[String]) -> ExitCode {
     if errors_only {
         warnings.clear();
     }
+    let report = |errors: &[contract::CompileError], code| {
+        report_compile(
+            errors,
+            &warnings,
+            if errors_only { 0 } else { omitted },
+            options,
+            code,
+        )
+    };
     let (plan, map) = match compiled {
-        Ok(_) if !refused.is_empty() => return report_all(&refused, &warnings, json, 1),
+        Ok(_) if !refused.is_empty() => {
+            let errors = contract::CompileError::distinct(refused, usize::MAX);
+            return report(&errors, 1);
+        }
         Ok(compiled) => compiled,
         Err(mut errors) => {
-            errors.extend(refused);
-            if !errors
-                .iter()
-                .any(|e| contract_syntax::migrate::is_retired(&e.id))
+            let compile_refused = errors.len() > words;
+            let mut tail = errors.split_off(words);
+            tail.extend(refused);
+            debug_assert!(tail.iter().all(|e| e.id != "bake-undeclared-data"));
+            let limit = match compile_refused
+                && !tail
+                    .iter()
+                    .any(|e| contract_syntax::migrate::is_retired(&e.id))
             {
-                errors.truncate(contract::MAX_DIAGNOSTICS);
+                true => contract::MAX_DIAGNOSTICS,
+                false => usize::MAX,
+            };
+            let tail = contract::CompileError::distinct(tail, limit);
+            if json {
+                errors.extend(tail);
+                return report(&errors, 1);
             }
-            return report_all(&errors, &warnings, json, 1);
+            return report(&tail, 1);
         }
     };
+    let report_output_error = |error| report_all(&[error], &warnings, json, 1);
     // Existing declarations are an author's data seam. Refresh them from this
     // successful compile, including imported source changes, without creating
-    // declarations for builds that never requested TypeScript.
+    // declarations for builds that never requested TypeScript. Text that is
+    // not saved (`--stdin`) writes none: they stay the saved sources'.
     let declaration = format!("{input}.d.ts");
-    if Path::new(&declaration).is_file() {
+    if !stdin && Path::new(&declaration).is_file() {
         let exports = contract::design_exports(Path::new(&input));
-        let types = match contract::typescript_exporting(&plan, exports.as_deref()) {
+        let types = match contract::typescript_exporting(&plan, exports.as_deref(), &[]) {
             Ok(types) => types,
-            Err(message) => return report(&error("contract-types", message, Some(input)), json, 1),
+            Err(message) => {
+                return report_output_error(error("contract-types", message, Some(input)))
+            }
         };
         if std::fs::read(&declaration).ok().as_deref() != Some(types.as_bytes()) {
             if let Err(error) = write_output(&declaration, types.as_bytes()) {
-                return report(&error, json, 1);
+                return report_output_error(error);
             }
             if !json {
                 eprintln!("{declaration}: regenerated, since a source's signature changed (the types app.ts imports)");
@@ -260,18 +464,14 @@ pub(super) fn run(args: &[String]) -> ExitCode {
             if let Err(error) =
                 write_output(&format!("{output}.map.json"), map.json(&bytes).as_bytes())
             {
-                return report(&error, json, 1);
+                return report_output_error(error);
             }
         }
         if let Err(error) = write_output(output, &bytes) {
-            return report(&error, json, 1);
+            return report_output_error(error);
         }
     }
-    if json {
-        // A complete JSON value even on success, the warnings its only
-        // entries; no prose on either stream.
-        return report_all(&[], &warnings, true, 0);
-    } else {
+    if !json {
         println!(
             "{input}: {} slots, {} derives, {} resources, {} actions, {} nodes, {} regions, {} bytes",
             plan.slots.len(),
@@ -284,6 +484,21 @@ pub(super) fn run(args: &[String]) -> ExitCode {
         );
         // Every use is inlined: name what the plan's size is made of.
         if let Some(map) = &map {
+            let code = map.component_code_costs(&plan);
+            let top: Vec<_> = code
+                .iter()
+                .take(5)
+                .map(|(name, instances, bytes)| {
+                    format!(
+                        "{name}: {bytes} B ({instances} instance{})",
+                        if *instances == 1 { "" } else { "s" }
+                    )
+                })
+                .collect();
+            println!(
+                "  own plan code by component (shared bodies counted per use): {}",
+                top.join(", ")
+            );
             let costs = map.component_costs();
             if !costs.is_empty() {
                 let top: Vec<String> = costs
@@ -297,29 +512,13 @@ pub(super) fn run(args: &[String]) -> ExitCode {
                 );
             }
         }
-        print_warnings(&warnings);
     }
-    ExitCode::SUCCESS
+    report(&[], 0)
 }
 
-// A reader observes either complete output. Only a temporary file this
-// invocation successfully created is removed on failure.
 fn write_output(path: &str, bytes: &[u8]) -> Result<(), contract::CompileError> {
-    let temporary = format!("{path}.{}.tmp", std::process::id());
-    let refusal =
-        |cause: std::io::Error| error("contract-output-write", cause.to_string(), Some(path));
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .map_err(refusal)?;
-    let written = file.write_all(bytes);
-    drop(file);
-    let result = written.and_then(|_| std::fs::rename(&temporary, path));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result.map_err(refusal)
+    contract::write_output(std::path::Path::new(path), bytes)
+        .map_err(|cause| error("contract-output-write", cause.to_string(), Some(path)))
 }
 
 #[cfg(test)]

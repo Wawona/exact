@@ -26,6 +26,12 @@ def tabLiteral : Expr → Expr
   | .typed e _ => tabLiteral e
   | e => e
 
+/-- Whether a panel below this element belongs to a navigation root. -/
+def tabScope (tabs first : Bool) (props : List (String × Expr)) : Bool :=
+  if (lookupField "navigationKey" props).isSome then
+    first || (lookupField "navigationBack" props).isSome
+  else tabs
+
 structure TabInfo where
   path : TabId := []
   parent : Option TabId := .none
@@ -43,7 +49,9 @@ structure TabCx where
   path : TabId := []
   site : Nat := 0
   parent : Option TabId := .none
-  /-- The nearest ancestor binding `navigationKey` also binds `navigationBack`. -/
+  /-- No site of the expanded view precedes this one. -/
+  first : Bool := true
+  /-- The nearest keyed ancestor binds `navigationBack` or is the expanded view's first site. -/
   tabs : Bool := false
   opened : List TabId := []
   /-- Every panel is built as it is made (a page rendered ahead of its
@@ -52,23 +60,28 @@ structure TabCx where
   deriving Inhabited
 
 def TabCx.enter (cx : TabCx) (key : Value := .unit) (dup : Nat := 0) : TabCx :=
-  { cx with path := cx.path ++ [(cx.site, tabKey key, dup)], site := 0 }
+  { cx with path := cx.path ++ [(cx.site, tabKey key, dup)], site := 0, first := false }
 
-def TabCx.next (cx : TabCx) : TabCx := { cx with site := cx.site + 1 }
+/-- A use or slot fill extends the identity path without emitting a site. -/
+def TabCx.splice (cx : TabCx) : TabCx := { cx.enter with first := cx.first }
+
+def TabCx.next (cx : TabCx) (first : Bool := false) : TabCx :=
+  { cx with site := cx.site + 1, first }
 
 def TabCx.element (cx : TabCx) (props : List (String × Expr))
     (values : List (String × Value)) : TabInfo :=
   let path := (cx.enter).path
   let panel := cx.tabs && ((lookupField "role" props).map tabLiteral matches .some (.str "tabpanel"))
+  let values := if cx.first && (lookupField "navigationKey" props).isSome &&
+      (lookupField "navigationBack" props).isNone then
+    values ++ [("navigationBack", .str "")]
+  else values
   { path, parent := cx.parent, props := values, panel,
     opened := !panel || cx.every || cx.opened.contains path }
 
 def TabCx.children (cx : TabCx) (props : List (String × Expr)) : TabCx :=
   let inner := cx.enter
-  { inner with
-    parent := .some inner.path,
-    tabs := if (lookupField "navigationKey" props).isSome
-      then (lookupField "navigationBack" props).isSome else cx.tabs }
+  { inner with parent := .some inner.path, tabs := tabScope cx.tabs cx.first props }
 
 namespace Tabs
 
@@ -91,14 +104,14 @@ def rootOf (index : Index) (panel : TabInfo) : Option TabInfo :=
   go (index.length + 1) panel.parent
 
 /-- The first tablist with named panels, in tab order. A route's tablist
-belongs to that route, as in `head.rs` `tab_panels`. -/
+belongs to that route, as in `head.rs` `tab_panels`; a panel inside its
+tablist is a candidate too. -/
 def panels (index : Index) (root : TabInfo) : Index := Id.run do
   let rec scan : Nat → Index → Index
     | 0, _ => []
     | _ + 1, [] => []
     | fuel + 1, n :: rest =>
-      let kids := if (n.str "navigationKey").isNone && n.str "role" != .some "tablist"
-        then children index n.path else []
+      let kids := if (n.str "navigationKey").isNone then children index n.path else []
       n :: scan fuel (kids ++ rest)
   let zone := scan (index.length + 1) (children index root.path)
   let candidates := zone.filter (·.str "role" == .some "tabpanel")

@@ -1,9 +1,44 @@
-// @ref LLP 1043.000 §3 D7/D8 — pure glue tests, beside existing bun:test glue tests.
+import { hostFixtureFile, hostFixtureModule, wasmSource, glueClosure, glueDeclarations } from './tests/glue-fixture.mjs';
+// @ref LLP 1043.000 §3 D7/D8 — browser flow and its optional walker.
 import { test, expect } from 'bun:test';
 import { baselineIn, fragmentBaseline, fragmentDiff, framePhases, fontStyle, forgetTextBoxEdges, measurementCache, textBoxCut } from './textflow-glue.js';
 import { render } from '../../scripts/agent.mjs';
 import { cdpBrowser, chromium } from '../../scripts/agent-launch.mjs';
 import { timerWake, createTimerScheduler } from './timer-glue.js';
+import { buildFlow } from '../web-js/module.mjs';
+import { localImports } from '../web-js/glue.mjs';
+import { readFileSync } from 'node:fs';
+import { brotliCompressSync, constants, gzipSync } from 'node:zlib';
+
+test('the optional textflow walker stays below 96 KiB and preserves fractional geometry', async () => {
+  const bytes = readFileSync(await buildFlow());
+  // Compress the leaf separately, as scripts/metrics.mjs measures shipped files.
+  const brotli = brotliCompressSync(bytes, { params: {
+    [constants.BROTLI_PARAM_QUALITY]: 11, [constants.BROTLI_PARAM_SIZE_HINT]: bytes.length,
+  } }).length;
+  console.log(`textflow.wasm: ${bytes.length} raw, ${gzipSync(bytes, { level: 9 }).length} gzip-9, ${brotli} brotli-11 bytes (on demand)`);
+  expect(bytes.length).toBeLessThanOrEqual(96 * 1024);
+  const { instance: { exports: wasm } } = await WebAssembly.instantiate(bytes);
+  const request = (op, input) => {
+    const ptr = wasm.textflow_in(input.length);
+    new Uint8Array(wasm.memory.buffer, ptr, input.length).set(input);
+    const len = wasm.textflow_request(op, 1, input.length);
+    return JSON.parse(new TextDecoder().decode(new Uint8Array(wasm.memory.buffer, wasm.textflow_out(), len)));
+  };
+  const source = new Uint8Array(13);
+  source.set(new TextEncoder().encode('a'), 12);
+  expect(request(0, source).utf16_len).toBe(1);
+  expect(request(1, new Uint8Array(new Float32Array([0, 0.1]).buffer))).toEqual({ prepared: true });
+  const geometry = new ArrayBuffer(24), view = new DataView(geometry);
+  view.setFloat32(0, 100, true);
+  view.setFloat32(4, 0.1, true);
+  view.setFloat32(8, 1, true);
+  const result = request(2, new Uint8Array(geometry));
+  expect(result.line_height).toBe(0.1);
+  expect(result.height).toBe(0.1);
+  expect(result.fragments[0]).toMatchObject({ start: 0, end: 1, width: 0.1, available: 100 });
+  expect(result.complete).toBe(true);
+}, 60000);
 
 const { unavailable: browserUnavailable } = chromium();
 const browserTest = need('chrome', browserUnavailable);
@@ -132,6 +167,7 @@ function controllerFixture({ trim = false, clamp = false, empty = false, ascent 
     closest() { return null; }
     getBoundingClientRect() { events.push(['read', this.tagName]); return { ...this.box }; }
     getClientRects() { events.push(['read', this.tagName]); return [this.box]; }
+    querySelectorAll() { return []; }
     removeAttribute(name) { delete this.attrs[name]; }
     cloneNode() { const n = new Element(this.tagName); n.attrs = { ...this.attrs }; return n; }
     addEventListener() {}
@@ -265,7 +301,7 @@ test('quiet geometry keeps fast timers on RAF; a slow timer sleeps until its dea
   try {
     await f.controller.settle(); f.pause(true); f.timer(16);
     for (let i = 0; i < 5; i++) f.tick();
-    expect(f.frames.size).toBe(1); expect(f.timers.size).toBe(0);
+    expect(f.frames.size).toBe(1); expect(f.timers.size).toBe(1);
     f.timer(1000); expect(f.frames.size).toBe(0); expect(f.timers.size).toBe(1);
     f.events.length = 0; f.poll();
     expect(f.events.map(e => e[0])).toEqual(['commit', 'delay']); expect(f.events[1][1]).toBeCloseTo(1000); expect(f.frames.size).toBe(0);
@@ -539,12 +575,12 @@ test('one scheduler catches up once before paint, replaces wakes, and cancels on
   clock.update(1000); clock.update(2000);
   expect(frames.size).toBe(0); expect(timers.size).toBe(1);
   expect([...timers.values()][0].ms).toBe(2000);
-  clock.update(16); expect(timers.size).toBe(0); expect(frames.size).toBe(1);
+  clock.update(16); expect(timers.size).toBe(1); expect([...timers.values()][0].ms).toBe(16); expect(frames.size).toBe(1);
   // Worst realistic input: a 500ms hitch plus several invalidations in one frame.
   now = 500; clock.requestFrame(); clock.requestFrame();
   const callback = [...frames.values()][0]; frames.clear(); callback();
   expect(events).toEqual([['advance', 500], ['paint']]);
-  expect(frames.size).toBe(1); expect(timers.size).toBe(0);
+  expect(frames.size).toBe(1); expect(timers.size).toBe(1); expect([...timers.values()][0].ms).toBe(16);
   clock.dispose(); expect(frames.size + timers.size).toBe(0);
   clock.update(501); clock.requestFrame(); expect(frames.size + timers.size).toBe(0);
 });
@@ -569,45 +605,72 @@ test('a batch that wants frames presents every animation frame and keeps timer t
   agent.update(null, true); expect(frames.size).toBe(0);
 });
 
+const gpuListen = glueClosure(hostFixtureFile(new URL('./gpu-glue.js', import.meta.url), 'utf8'), ['listen'],
+  ['live', 'exact', 'gpu', 'messages', 'schedule', 'inertAncestor']);
+
 // A real DOM is needed here: document capture runs before the clone forwards
 // its event to the detached original. A mock dispatch misses the double route.
 // Run an in-page fixture (a function) in headless Chrome over these glue modules; its result by value.
-async function inChrome(fixture, modules = ['/textflow-glue.js', '/timer-glue.js', '/input-glue.js', '/prompt-glue.js', '/alert-message.js'], files = {}, runtime = false, drive = null) {
-  const served = new Set(['/navigation.js', ...modules, '/timer-waits-glue.js', '/timer-observations.js']);
-  const server = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch(req) {
+async function inChrome(fixture, { files = {}, runtime = false, drive } = {}) {
+  const js = source => new Response(source, { headers: { 'content-type': 'text/javascript' } });
+  const server = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
     const path = new URL(req.url).pathname;
-    if (files[path]) return new Response(Bun.file(files[path]));
-    if (path === '/timer-observations.js') return new Response(Bun.file(new URL('./timer-observations.js', import.meta.url)), { headers: { 'content-type': 'text/javascript' } });
-    if (runtime && path === '/names.js') return new Response('export const sourceTypes = {};', { headers: { 'content-type': 'text/javascript' } });
+    if (path === '/') return new Response('<!doctype html><body><main id="root"></main>', { headers: { 'content-type': 'text/html' } });
+    if (path === '/wasm-input.js') return js(glueDeclarations(wasmSource, ['attach']));
+    if (path === '/gpu-listen.js') return js(gpuListen);
+    if (files[path]) return new Response(hostFixtureFile(files[path]), { headers: { 'content-type': path.endsWith('.wasm') ? 'application/wasm' : 'text/javascript' } });
+    if (runtime && path === '/names.js') return js('export const sourceTypes = {};');
     if (runtime && path.endsWith('.js')) {
-      const js = Bun.file(new URL('../web-js' + path, import.meta.url));
-      return js.exists().then(exists => new Response(exists ? js : Bun.file(new URL('.' + path, import.meta.url)), { headers: { 'content-type': 'text/javascript' } }));
+      const file = Bun.file(new URL('../web-js' + path, import.meta.url));
+      if (path !== '/timer-observations.js' && await file.exists()) return js(localImports(await file.text()));
+      return js(hostFixtureFile(new URL('.' + path, import.meta.url)));
     }
-    return served.has(path) ? new Response(Bun.file(new URL('.' + path, import.meta.url)))
-      : new Response('<!doctype html><body><main id="root"></main>', { headers: { 'content-type': 'text/html' } });
+    const module = hostFixtureModule(path.slice(1));
+    return module ? js(module) : new Response(null, { status: 404 });
   }});
-  const suite = await cdpBrowser(), { cdp } = suite;
+  const suite = await cdpBrowser(), { cdp } = suite, thrown = [];
+  let heard;
   try {
     const { sessionId } = await suite.page();
+    // A page listener's uncaught error does not stop the fixture, whose result would hide it.
+    heard = msg => { if (msg.sessionId === sessionId && msg.method === 'Runtime.exceptionThrown') thrown.push(msg.params.exceptionDetails); };
+    cdp.listeners.push(heard);
+    await cdp.send('Runtime.enable', {}, sessionId);
     await cdp.send('Page.navigate', { url: `http://127.0.0.1:${server.port}` }, sessionId);
     const result = await cdp.send('Runtime.evaluate', { expression: `(${fixture})()`, awaitPromise: true, returnByValue: true }, sessionId);
-    if (result.exceptionDetails) throw Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
-    return drive ? await drive(cdp, sessionId, result.result.value) : result.result.value;
+    if (result.exceptionDetails) thrown.push(result.exceptionDetails);
+    const value = !thrown.length && drive ? await drive(cdp, sessionId, result.result.value) : result.result.value;
+    if (thrown.length) throw Error(thrown.map(details => details.exception?.description ?? details.text).join('\n'));
+    return value;
   } finally {
+    if (heard) cdp.listeners.splice(cdp.listeners.indexOf(heard), 1);
     await suite.close();
     server.stop(true);
   }
 }
 
 browserTest('flowed links keep press ownership and native Enter activation', async () => {
-  const result = await inChrome(flowInputFixture, undefined, {}, false, async (cdp, sessionId, deliveries) => {
+  const result = await inChrome(flowInputFixture, { drive: async (cdp, sessionId, deliveries) => {
+    const focus = await cdp.send('Runtime.evaluate', { expression: `(() => {
+      const link = document.querySelector('[data-flow-fragment] a');
+      globalThis.enterActivation = { clicks: [], navigations: [], errors: [] };
+      addEventListener('click', e => enterActivation.clicks.push({ trusted: e.isTrusted, prevented: e.defaultPrevented }));
+      navigation.addEventListener('navigate', e => enterActivation.navigations.push(new URL(e.destination.url).hash));
+      addEventListener('error', e => enterActivation.errors.push(e.message));
+      return { focused: document.activeElement === link, connected: link.isConnected, href: link.getAttribute('href') };
+    })()`, returnByValue: true }, sessionId);
+    expect(focus.result.value).toEqual({ focused: true, connected: true, href: '#story' });
     for (const type of ['rawKeyDown', 'keyUp']) await cdp.send('Input.dispatchKeyEvent', {
       type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13,
     }, sessionId);
-    const hash = await cdp.send('Runtime.evaluate', { expression: 'location.hash', returnByValue: true }, sessionId);
-    return { deliveries, hash: hash.result.value };
+    const activation = await cdp.send('Runtime.evaluate', {
+      expression: '({ hash: location.hash, ...enterActivation })', returnByValue: true,
+    }, sessionId);
+    return { deliveries, activation: activation.result.value };
+  } });
+  expect(result.activation).toEqual({
+    hash: '#story', clicks: [{ trusted: true, prevented: false }], navigations: ['#story'], errors: [],
   });
-  expect(result.hash).toBe('#story');
   expect(result.deliveries).toEqual([
     { press: 1, navigate: 0, prevented: true },
     { press: 1, navigate: 0, prevented: true },
@@ -621,20 +684,17 @@ browserTest('flowed links keep press ownership and native Enter activation', asy
 // test double that orders capture listeners itself. The dispatch sink stands in
 // for a Contract action; both hosts' actual listener functions run unchanged.
 browserTest('same-target capture precedes a key registered first in both web runtimes', async () => {
-  expect(await inChrome(targetKeyFixture, ['/glue.js'], {
-    '/rt.js': new URL('../web-js/rt.js', import.meta.url).pathname,
-  })).toEqual([
+  expect(await inChrome(targetKeyFixture, { runtime: true })).toEqual([
     [['capture', 'key'], ['capture']],
     [['capture', 'key'], ['capture']],
   ]);
 }, 60000);
 
 async function targetKeyFixture() {
-  const [glue, rt] = await Promise.all(['/glue.js', '/rt.js'].map(url => fetch(url).then(r => r.text())));
-  const attach = glue.slice(glue.indexOf('function attach('), glue.indexOf('function viewFor('));
-  const on = rt.slice(rt.indexOf('export function on('), rt.indexOf('// Each event family')).replace('export ', '');
-  // onKey hears a key with nothing focused through atBody, the line before it (0c3cf4405f).
-  const onKey = [rt.split('\n').find(line => line.startsWith('let BodyHeard;')), rt.split('\n').find(line => line.startsWith('export const onKey =')).replace('export ', '')].join('\n');
+  const { on, onKey, useCommands, Hosts } = await import('/rt.js');
+  const { stopPropagation } = await import('/commands.js');
+  useCommands({ stopPropagation });
+  const attach = await fetch('/wasm-input.js').then(r => r.text());
   const bindWasm = new Function('el', 'heard', `
     let keyEvent = null, bodyHeard; // glue.js declares both; attach reads them (0c3cf4405f)
     const views = new Map([[1, el]]), retiredViews = new WeakSet(), inputReady = true, page = null;
@@ -644,17 +704,14 @@ async function targetKeyFixture() {
       heard.push(kind === 44 ? 'capture' : 'key');
       if (kind === 44 && key === 'x') keyEvent.exactStopped = true;
     }};
+    const host = { inputReady, page, wasm, get keyEvent() { return keyEvent; }, set keyEvent(value) { keyEvent = value; } };
     ${attach}
     attach(el, 1, ['key', 'keycapture']);
   `);
-  const bindJs = new Function('el', 'heard', `
-    let KeyEvent = null, Propagating = null;
-    const clock = { agent: true, timers: [], now: 0 }, Mutations = [], OnHooks = {};
-    ${on}
-${onKey}
+  const bindJs = (el, heard) => {
     on(el, 'key', () => heard.push('key'), onKey);
-    on(el, 'keycapture', key => { heard.push('capture'); if (key === 'x') KeyEvent.$stopped = true; }, onKey);
-  `);
+    on(el, 'keycapture', key => { heard.push('capture'); if (key === 'x') Hosts.stopPropagation(); }, onKey);
+  };
   return [bindWasm, bindJs].map(bind => {
     const el = document.createElement('input'), heard = [], result = [];
     document.getElementById('root').append(el); bind(el, heard); el.focus();
@@ -667,10 +724,13 @@ ${onKey}
   });
 }
 
+browserTest('the text flow fixture resolves the JS runtime’s shared web imports', async () => {
+  expect(await inChrome(async () => typeof (await import('/admission.js')).fetchWith,
+    { runtime: true })).toBe('function');
+});
+
 browserTest('flowed keys reach ancestors once in both web runtimes', async () => {
-  const results = await inChrome(flowKeyFixture, undefined, {
-    '/glue.js': new URL('./glue.js', import.meta.url).pathname,
-  }, true);
+  const results = await inChrome(flowKeyFixture, { runtime: true });
   expect(results.length).toBe(4);
   for (const { runtime, nested, events, unflowed, flowed } of results) {
     const capture = ['column', ...(nested ? ['span-capture'] : []), 'capture'];
@@ -693,9 +753,7 @@ browserTest('flowed keys reach ancestors once in both web runtimes', async () =>
 }, 60000);
 
 for (const scenario of ['redispatch', 'retained copies', 'commits']) browserTest(`flowed keys preserve ${scenario}`, async () => {
-  const results = await inChrome(flowKeyFixture, undefined, {
-    '/glue.js': new URL('./glue.js', import.meta.url).pathname,
-  }, true);
+  const results = await inChrome(flowKeyFixture, { runtime: true });
   for (const { runtime, nested, redispatch } of results) {
     if (scenario === 'redispatch') for (const [first, second] of redispatch) {
       expect({ runtime, nested, heard: second }).toEqual({ runtime, nested, heard: first });
@@ -717,9 +775,7 @@ for (const scenario of ['redispatch', 'retained copies', 'commits']) browserTest
 }, 60000);
 
 browserTest('flowed keys reach page capture consumers once', async () => {
-  const results = await inChrome(flowKeyFixture, undefined, {
-    '/glue.js': new URL('./glue.js', import.meta.url).pathname,
-  }, true);
+  const results = await inChrome(flowKeyFixture, { runtime: true });
   for (const { runtime, nested, pageCaptures } of results) {
     for (const { kind, connected, type, unflowed, first, repeat } of pageCaptures) {
       expect({ runtime, nested, kind, connected, type, first }).toEqual({ runtime, nested, kind, connected, type,
@@ -735,14 +791,16 @@ browserTest('flowed Enter restores Back focus and Tab normalizes restored stops'
   expect(await inChrome(flowFocusFixture)).toEqual(
     ['link', 'pressable', 'radio', 'tab'].flatMap(kind => [false, true].map(flowed =>
       kind === 'link' || kind === 'pressable'
-        ? { kind, flowed, pushes: 1, pushedFocus: 'detail-title', returnFocus: 'original', connected: true }
-        : { kind, flowed, stops: [0, -1], connected: true })),
+        ? { kind, flowed, pushes: 1, pushedFocus: 'detail-title', returnFocus: 'original', connected: true,
+          ...(kind === 'link' && flowed ? { hrefs: ['/?tab=b#detail', '/?tab=b#detail'] } : {}) }
+        : { kind, flowed, paintedStop: 0, stops: [0, -1], connected: true })),
   );
 }, 20000);
 
 async function flowFocusFixture() {
   const { createTextFlow } = await import('/textflow-glue.js');
   const { createInputHandlers } = await import('/input-glue.js');
+  const { writeLinkHref } = await import('/navigation.js');
   const root = document.getElementById('root'), results = [];
   const input = createInputHandlers({ root, views: new Map(), retiredViews: new WeakSet(), ready: () => true,
     inertAncestor: el => el.closest('[inert]'), dispatch() {} });
@@ -753,9 +811,16 @@ async function flowFocusFixture() {
     const paragraph = context.firstElementChild, ball = context.lastElementChild;
     paragraph.innerHTML = kind === 'link' ? '<a id="original" href="#detail" tabindex="0">flowed link</a>'
       : kind === 'pressable' ? '<span id="original" tabindex="0" data-exact-on="press">flowed link</span>'
-      : `<span role="${kind === 'radio' ? 'radiogroup' : 'tablist'}"><span id="original" role="${kind}" tabindex="0" aria-${kind === 'radio' ? 'checked' : 'selected'}="true">flowed</span><span id="next" role="${kind}" tabindex="-1" aria-${kind === 'radio' ? 'checked' : 'selected'}="false"> link</span></span>`;
+      : `<span role="${kind === 'radio' ? 'radiogroup' : 'tablist'}"><span id="original" role="${kind}" tabindex="0" aria-${kind === 'radio' ? 'checked' : 'selected'}="true">flowed</span><span id="next" role="${kind}" tabindex="0" aria-${kind === 'radio' ? 'checked' : 'selected'}="false"> link</span></span>`;
     const original = paragraph.querySelector('#original'), next = paragraph.querySelector('#next');
-    if (next) original.tabIndex = -1; // the source normalizes the clones' stops before capture restores the originals
+    const pageLink = kind === 'link' && flowed;
+    if (pageLink) writeLinkHref(original, '#detail');
+    if (next) {
+      const state = kind === 'radio' ? 'aria-checked' : 'aria-selected';
+      original.setAttribute(state, 'false'); next.setAttribute(state, 'true');
+      original.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
+      original.setAttribute(state, 'true'); next.setAttribute(state, 'false');
+    }
     original.exactFlowEvents = ['keydown'];
     original.exactHandlers = kind === 'pressable' ? ['press', 'key'] : ['key'];
     const views = new Map([[1, context], [2, paragraph], [3, ball]]);
@@ -769,6 +834,11 @@ async function flowFocusFixture() {
     }
     const target = flowed ? paragraph.querySelector(navigation ? '[data-flow-fragment] [tabindex]' : `[data-flow-fragment] [role="${kind}"]`) : original;
     if (!target || flowed && (target === original || original.isConnected)) throw Error('must start from a flowed clone');
+    let paintedStop;
+    if (!navigation) {
+      target.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
+      paintedStop = target.tabIndex;
+    }
     let detail, pushes = 0;
     const push = () => {
       pushes++;
@@ -784,13 +854,16 @@ async function flowFocusFixture() {
       flow.beforeBatch(batch); ball.remove(); flow.afterBatch(batch);
     }, true);
     input.arrive(); target.focus();
+    if (pageLink) history.replaceState(null, '', '/?tab=b');
+    const paintedHref = target.getAttribute('href');
     const event = new KeyboardEvent('keydown', { key: navigation ? 'Enter' : 'Tab', bubbles: true, cancelable: true });
     target.dispatchEvent(event);
     if (navigation) {
       const pushedFocus = document.activeElement.id;
       detail?.remove(); nav.setAttribute('navigationKey', 'list'); input.arrive();
-      results.push({ kind, flowed, pushes, pushedFocus, returnFocus: document.activeElement.id, connected: original.isConnected });
-    } else results.push({ kind, flowed, stops: [original.tabIndex, next.tabIndex], connected: original.isConnected });
+      results.push({ kind, flowed, pushes, pushedFocus, returnFocus: document.activeElement.id, connected: original.isConnected,
+        ...(pageLink ? { hrefs: [paintedHref, original.getAttribute('href')] } : {}) });
+    } else results.push({ kind, flowed, paintedStop, stops: [original.tabIndex, next.tabIndex], connected: original.isConnected });
     flow.dispose();
   }
   return results;
@@ -801,17 +874,18 @@ async function flowKeyFixture() {
   const { createInputHandlers } = await import('/input-glue.js');
   const { createFrameSampler } = await import('/frames.js');
   const { groupController } = await import('/group-glue.js');
-  const gpuSource = await fetch('/gpu-glue.js').then(r => r.text());
-  const gpuListen = gpuSource.slice(gpuSource.indexOf('function listen('), gpuSource.indexOf('function agent('));
-  const { on, onKey, Hosts, act, sig, W, Before, After } = await import('/rt.js');
-  const glue = await fetch('/glue.js').then(r => r.text());
-  const attach = glue.slice(glue.indexOf('function attach('), glue.indexOf('function viewFor('));
+  const gpuListen = await fetch('/gpu-listen.js').then(r => r.text());
+  const { on, onKey, Hosts, useCommands, act, sig, W, Before, After } = await import('/rt.js');
+  const { preventDefault, stopPropagation } = await import('/commands.js');
+  useCommands({ preventDefault, stopPropagation });
+  const attach = await fetch('/wasm-input.js').then(r => r.text());
   const bindWasm = new Function(`
     let keyEvent = null, bodyHeard; // glue.js declares both; attach reads them (0c3cf4405f)
     const views = new Map(), callbacks = new Map(), retiredViews = new WeakSet(), inputReady = true, page = null;
     const send = () => {}, writeIn = s => s, now = () => 0, keyChord = e => e.key;
     const api = { stopPropagation() { keyEvent.exactStopped = true; }, preventDefault() { keyEvent.preventDefault(); } };
     const wasm = { exact_dispatch(id, kind, key) { callbacks.get(id)[{ 6: 'key', 44: 'keycapture', 43: 'keyup' }[kind]](key, api); } };
+    const host = { inputReady, page, wasm, get keyEvent() { return keyEvent; }, set keyEvent(value) { keyEvent = value; } };
     ${attach}
     return (el, handlers) => {
       const id = views.size + 1; views.set(id, el); callbacks.set(id, handlers);
@@ -918,7 +992,7 @@ async function flowKeyFixture() {
     host.innerHTML = '<canvas></canvas><button data-action="jump">Jump</button>';
     const entry = { host, el: host.firstElementChild, id: 1, view: 1 }, controls = [];
     new Function('entry', 'controls', `
-      const live = () => entry, recoveringDevice = null, exact = { now: () => 0 };
+      const live = () => entry, exact = { now: () => 0 };
       const inertAncestor = () => false, messages = () => {}, schedule = () => {};
       const gpu = { gpu_input: (_, json) => { controls.push(JSON.parse(json)); return true; } };
       ${gpuListen}
@@ -1009,7 +1083,8 @@ async function flowInputFixture() {
   const { createInputHandlers } = await import('/input-glue.js');
   const root = document.getElementById('root'), views = new Map(), results = [];
   let presses = 0, navigates = 0;
-  globalThis.exact = { wasm: { exact_route_match: () => 1, exact_log() {} }, writeIn: s => s,
+  // Only /story is routed; this fixture document's #story link uses native navigation.
+  globalThis.exact = { wasm: { exact_route_match: path => Number(path === '/story'), exact_log() {} }, writeIn: s => s,
     navigate() { navigates++; return { ops: [{ op: 'router' }] }; } };
   createInputHandlers({ root, views, retiredViews: new WeakSet(), ready: () => true, inertAncestor: () => false, dispatch() {} });
   for (const [press, navigate, modified] of [[true, true, false], [true, false, false], [false, true, false], [true, true, true], [false, false, false]]) {
@@ -1120,9 +1195,244 @@ browserTest('a flowed paragraph is trimmed to its own font\'s cap height, whatev
     const cut = textBoxCut({ textBoxTrim: 'trim-both', textBoxEdge: 'cap alphabetic' }, { font: '20px Arabic' }, 30, context);
     return { cap: baseline - cut.top, fallbackInk: m.actualBoundingBoxAscent };
   };
-  const { cap, fallbackInk } = await inChrome(fixture, ['/textflow-glue.js', '/timer-glue.js'], { '/arabic.ttf': new URL('../linux/tests/fonts/NotoSansArabic.ttf', import.meta.url) });
+  const { cap, fallbackInk } = await inChrome(fixture, { files: { '/arabic.ttf': new URL('../painted/tests/fonts/NotoSansArabic.ttf', import.meta.url) } });
   expect(Math.abs(cap - 20 * 0.416)).toBeLessThan(0.5);
   expect(Math.abs(fallbackInk - 20 * 0.416)).toBeGreaterThan(1); // the fallback's H is not the font's cap height
+}, 20000);
+
+// Paragraphs beside an exclusion, over a stand-in walker: compare CSS, measured and
+// painted widths, including clamped and hyphenated endings, or the refusal to flow.
+async function flowWidthFixture() {
+  const { createTextFlow } = await import('/textflow-glue.js');
+  const root = document.getElementById('root'), out = {};
+  // Roboto Flex's `wdth` axis answers every font-stretch from 25% to 151%.
+  document.fonts.add(await new FontFace('Flex', 'url(/flex.ttf)', { stretch: '25% 151%' }).load());
+  const cases = {
+    pre: ['a      b', 'white-space:pre'], preWrap: ['a      b', 'white-space:pre-wrap'], normal: ['a      b', ''],
+    condensed: ['Hamburgefonts', 'font-family:Flex;font-stretch:condensed'], expanded: ['Hamburgefonts', 'font-family:Flex;font-stretch:expanded'],
+    flex: ['Hamburgefonts', 'font-family:Flex'], between: ['Hamburgefonts', 'font-family:Flex;font-stretch:80%'],
+    condensedClamp: ['Hamburgefonts more', 'font-family:Flex;font-stretch:condensed;-webkit-line-clamp:1', 'clamp'],
+    condensedHyphen: ['Hambur\u00adgefonts', 'font-family:Flex;font-stretch:condensed', 'hyphen'],
+  };
+  for (const [name, [text, extra, ending]] of Object.entries(cases)) {
+    const style = `font:16px/24px serif;${extra}`, n = text.length;
+    const end = ending === 'hyphen' ? 7 : n, reference = ending === 'hyphen' ? 'Hambur-' : ending === 'clamp' ? 'Hambur…' : text;
+    const byteAt = i => new TextEncoder().encode(text.slice(0, i)).length;
+    root.innerHTML = `<span id="plain" style="${style}">${reference}</span><div id="context" style="position:relative;width:300px"><div id="paragraph" style="${style}">${text}</div><div id="ball" style="position:absolute;left:0;top:0;width:40px;height:40px"></div></div>`;
+    const views = new Map([[1, document.getElementById('context')], [2, document.getElementById('paragraph')], [3, document.getElementById('ball')]]);
+    let measured = null, skipped = null, hyphen = 0;
+    const css = document.getElementById('plain').getBoundingClientRect().width, available = ending === 'clamp' ? css + 0.1 : 260;
+    const request = (op, id, input) => {
+      if (op === 0) return { ranges: [[0, byteAt(end), 0, end]], graphemes: Array.from({ length: n }, (_, i) => [byteAt(i), byteAt(i + 1), i, i + 1]) };
+      if (op === 1) { const data = new DataView(input.buffer, input.byteOffset); hyphen = data.getFloat32(0, true); measured = data.getFloat32(4, true); return { prepared: true }; }
+      if (op !== 2) return {};
+      return { shapes: [], complete: ending !== 'clamp', clamped: ending === 'clamp', height: 24, line_height: 24,
+        fragments: [{ start: 0, end: byteAt(end), utf16_start: 0, utf16_end: end, paint_start: 0, paint_end: end, x: 40, y: 0,
+          width: measured + (ending === 'hyphen' ? hyphen : 0), available, line: 0, hyphenated: ending === 'hyphen' }] };
+    };
+    const flow = createTextFlow({ views, request, agentMode: true, advance() {}, log: line => { skipped = line; } });
+    flow.afterBatch({ ops: [{ op: 'textflow', contexts: [{ id: 1, exclusions: [3], paragraphs: [{ id: 2, definite: false, refusal: null }] }] }], timers: false });
+    await flow.settle();
+    const fragment = document.querySelector('[data-flow-fragment]'), piece = fragment?.firstElementChild;
+    out[name] = { css, measured: flow.facts(2)?.fragments?.[0]?.width ?? measured,
+      painted: fragment?.getBoundingClientRect().width ?? null, whiteSpace: piece?.style.whiteSpace ?? null, skipped: piece ? null : skipped,
+      endingStretch: !fragment ? null : ending === 'hyphen' ? getComputedStyle(fragment, '::after').fontStretch : ending === 'clamp' ? getComputedStyle(fragment.lastElementChild).fontStretch : null };
+    flow.dispose();
+  }
+  return out;
+}
+
+// `white-space: pre` keeps its runs of spaces beside an exclusion, as `pre-wrap` does and as CSS lays it out.
+// Condensed and expanded text is measured at its width: the canvas takes font-stretch's keywords, not the
+// percentage computed style gives, and a percentage with no keyword keeps ordinary layout.
+browserTest('a flowed paragraph is measured and painted at the width CSS gives it', async () => {
+  const { between, condensedClamp, condensedHyphen, ...got } = await inChrome(flowWidthFixture, { files: { '/flex.ttf': new URL('../painted/tests/fonts/RobotoFlex-subset.ttf', import.meta.url) } });
+  for (const [name, { css, measured, painted }] of Object.entries(got)) {
+    expect([name, Math.abs(measured - css) < 0.5, Math.abs(painted - css) < 0.5]).toEqual([name, true, true]);
+  }
+  expect([condensedClamp, condensedHyphen].map(({ css, measured, painted, endingStretch }) => ({
+    measured: Math.abs(measured - css) < 0.1, painted: Math.abs(painted - measured) < 0.1, stretch: endingStretch,
+  }))).toEqual([{ measured: true, painted: true, stretch: '75%' }, { measured: true, painted: true, stretch: '75%' }]);
+  expect(got.pre.css).toBeGreaterThan(got.normal.css + 10);
+  expect(got.condensed.css).toBeLessThan(got.flex.css - 3);
+  expect(got.expanded.css).toBeGreaterThan(got.flex.css + 3);
+  expect(between.skipped).toContain('font-stretch cannot be measured by canvas');
+  expect([got.pre.whiteSpace, got.preWrap.whiteSpace, got.normal.whiteSpace]).toEqual(['pre', 'pre', 'normal']);
+}, 20000);
+
+// The walker itself in Chrome, in the 48px beside an exclusion, against Chrome's own lines for the same
+// text in a 48px box: each line's letters, the width the walker measured and the width the fragment paints.
+async function controlLinesFixture() {
+  const { createTextFlow, createFlowRequest } = await import('/textflow-glue.js');
+  const request = await createFlowRequest(), root = document.getElementById('root'), out = [];
+  const texts = ['aaaaaa\rbbbbbb', 'aaaaaa\fbbbbbb', 'aaaaaa \r bbbbbb', 'aaaaaa\f bbbbbb', 'aaaaaa\u2028bbbbbb', 'aaaaaa \u2029bbbbbb',
+    'aaaaaa\nbbbbbb', 'aaaaaa bbbbbb', 'aaaaaa \r\u0301bbbbbb'];
+  for (const whiteSpace of ['pre-wrap', 'pre']) for (const text of texts) {
+    const style = `font:10px/18px monospace;white-space:${whiteSpace}`;
+    root.innerHTML = `<div id="plain" style="${style};width:48px"></div><div id="context" style="position:relative;width:88px"><div id="paragraph" style="${style}"></div><div id="ball" style="position:absolute;left:0;top:0;width:40px;height:200px"></div></div>`;
+    const [plain, context, paragraph, ball] = ['plain', 'context', 'paragraph', 'ball'].map(id => document.getElementById(id));
+    // Not markup: the parser would make each carriage return a line feed.
+    plain.textContent = paragraph.textContent = text;
+    const css = [], range = document.createRange();
+    for (let i = 0; i < text.length; i++) {
+      range.setStart(plain.firstChild, i); range.setEnd(plain.firstChild, i + 1);
+      const r = range.getBoundingClientRect(), line = css.find(l => l.top === r.top);
+      // A line's ink: its letters and whatever advance the font gives a separator, not the spaces it hangs.
+      if (/\s/.test(text[i]) && !/[\u2028\u2029]/.test(text[i]) || !r.width) continue;
+      const letter = /\w/.test(text[i]) ? text[i] : '';
+      if (line) { line.letters += letter; line.right = r.right; } else css.push({ top: r.top, letters: letter, left: r.left, right: r.right });
+    }
+    const flow = createTextFlow({ views: new Map([[1, context], [2, paragraph], [3, ball]]), request, agentMode: true, advance() {}, log() {} });
+    flow.afterBatch({ ops: [{ op: 'textflow', contexts: [{ id: 1, exclusions: [3], paragraphs: [{ id: 2, definite: false, refusal: null }] }] }], timers: false });
+    await flow.settle();
+    const measured = flow.facts(2)?.fragments ?? [];
+    out.push({ whiteSpace, text, css: css.map(l => [l.letters, Math.round(l.right - l.left)]),
+      flowed: [...document.querySelectorAll('[data-flow-fragment]')].map((f, i) =>
+        [f.textContent.replace(/\W/g, ''), Math.round(measured[i]?.width), Math.round(f.getBoundingClientRect().width)]) });
+    flow.dispose();
+  }
+  return out;
+}
+
+// Chrome forces a break only at a line feed. Preserved, a lone carriage return or form feed has no advance and no
+// break beside it, though a canvas measures each as a space; U+2028 and U+2029 are text a line may wrap after.
+browserTest('preserved flowed text breaks and measures around break controls as CSS lays it out', async () => {
+  const got = await inChrome(controlLinesFixture, { files: { '/textflow.wasm': await buildFlow() } });
+  expect(got.map(({ whiteSpace, text, flowed }) => [whiteSpace, text, flowed]))
+    .toEqual(got.map(({ whiteSpace, text, css }) => [whiteSpace, text, css.map(([letters, width]) => [letters, width, width])]));
+  const lines = (whiteSpace, text) => got.find(g => g.whiteSpace === whiteSpace && g.text === text).css.map(l => l[0]);
+  expect(lines('pre-wrap', 'aaaaaa\rbbbbbb')).toEqual(['aaaaaabbbbbb']);
+  expect(lines('pre-wrap', 'aaaaaa\fbbbbbb')).toEqual(['aaaaaabbbbbb']);
+  expect(lines('pre-wrap', 'aaaaaa\u2028bbbbbb')).toEqual(['aaaaaa', 'bbbbbb']);
+  expect(lines('pre', 'aaaaaa\nbbbbbb')).toEqual(['aaaaaa', 'bbbbbb']);
+  // A line starts before a carriage return that a space precedes and a combining mark follows.
+  expect(lines('pre-wrap', 'aaaaaa \r\u0301bbbbbb')).toEqual(['aaaaaa', 'bbbbbb']);
+}, 60000);
+
+// A clamped line's prefixes are measured as the walker measures the line: preserved, a carriage return or form
+// feed has no advance, though a canvas gives each a space's. Here the whole line and its ellipsis fit by half a space.
+browserTest('a clamped preserved line gives a carriage return or form feed no advance', async () => {
+  const got = await inChrome(async () => {
+    const { createTextFlow, createFlowRequest } = await import('/textflow-glue.js');
+    const request = await createFlowRequest(), root = document.getElementById('root'), out = [];
+    const canvas = document.createElement('canvas').getContext('2d'); canvas.font = '10px monospace';
+    const available = canvas.measureText('aaaabbbb…').width + canvas.measureText(' ').width / 2;
+    for (const whiteSpace of ['pre-wrap', 'pre']) for (const control of '\r\f') {
+      root.innerHTML = `<div id="context" style="position:relative;width:${40 + available}px"><div id="paragraph" style="font:10px/18px monospace;white-space:${whiteSpace};-webkit-line-clamp:1"></div><div id="ball" style="position:absolute;left:0;top:0;width:40px;height:200px"></div></div>`;
+      const paragraph = document.getElementById('paragraph'); paragraph.textContent = `aaaa${control}bbbb\nnext`;
+      const flow = createTextFlow({ views: new Map([[1, root.firstElementChild], [2, paragraph], [3, document.getElementById('ball')]]), request, agentMode: true, advance() {}, log() {} });
+      flow.afterBatch({ ops: [{ op: 'textflow', contexts: [{ id: 1, exclusions: [3], paragraphs: [{ id: 2, definite: false, refusal: null }] }] }], timers: false });
+      await flow.settle();
+      const span = paragraph.querySelector('[data-flow-fragment]');
+      out.push({ text: span.textContent, painted: span.getBoundingClientRect().width, measured: flow.facts(2).fragments[0].width, available });
+      flow.dispose();
+    }
+    return out;
+  }, { files: { '/textflow.wasm': await buildFlow() } });
+  expect(got.map(g => g.text)).toEqual(['aaaa\rbbbb…', 'aaaa\fbbbb…', 'aaaa\rbbbb…', 'aaaa\fbbbb…']);
+  for (const g of got) {
+    expect(Math.abs(g.painted - g.measured)).toBeLessThan(0.1);
+    expect(g.painted).toBeLessThanOrEqual(g.available);
+  }
+}, 60000);
+
+browserTest('a clamped pre line includes painted trailing spaces in its measured width', async () => {
+  const got = await inChrome(async () => {
+    const { createTextFlow } = await import('/textflow-glue.js');
+    const root = document.getElementById('root'), text = 'hello   world\nmore', n = text.length;
+    root.innerHTML = '<div id="context" style="position:relative;width:300px"><div id="paragraph" style="font:16px/24px monospace;white-space:pre;-webkit-line-clamp:1"></div><div id="ball" style="position:absolute;left:0;top:0;width:20px;height:20px"></div></div>';
+    const paragraph = document.getElementById('paragraph'); paragraph.textContent = text;
+    const canvas = document.createElement('canvas').getContext('2d'); canvas.font = '16px monospace';
+    const available = canvas.measureText('hello…').width + 0.1;
+    const views = new Map([[1, root.firstElementChild], [2, paragraph], [3, document.getElementById('ball')]]);
+    const request = op => {
+      if (op === 0) return { ranges: [[0, n, 0, n]], graphemes: Array.from({ length: n }, (_, i) => [i, i + 1, i, i + 1]) };
+      if (op === 1) return { prepared: true };
+      if (op !== 2) return {};
+      return { shapes: [], complete: false, clamped: true, height: 24, line_height: 24,
+        fragments: [{ start: 0, end: 14, utf16_start: 0, utf16_end: 14, paint_start: 0, paint_end: 13, x: 0, y: 0, width: 200, available, line: 0 }] };
+    };
+    const flow = createTextFlow({ views, request, agentMode: true, advance() {} });
+    flow.afterBatch({ ops: [{ op: 'textflow', contexts: [{ id: 1, exclusions: [3], paragraphs: [{ id: 2, definite: false }] }] }], timers: false });
+    await flow.settle();
+    const span = paragraph.querySelector('[data-flow-fragment]');
+    const result = { text: span.textContent, painted: span.getBoundingClientRect().width, measured: flow.facts(2).fragments[0].width, available };
+    flow.dispose(); return result;
+  });
+  expect(Math.abs(got.painted - got.measured)).toBeLessThan(0.1);
+  expect(got.text).toBe('hello…');
+  expect(got.painted).toBeLessThanOrEqual(got.available);
+}, 20000);
+
+// Tab advances depend on their column, which the walker's fixed segment widths
+// cannot express. Compare the retained DOM with ordinary CSS, including clamps.
+test('adding and removing a preserved tab restores and resumes flow', async () => {
+  const f = controllerFixture();
+  try {
+    f.p.computed.whiteSpace = 'pre';
+    await f.controller.settle();
+    expect(f.controller.facts(2).fragments.length).toBeGreaterThan(0);
+    const change = { ops: [{ op: 'props', id: 2 }], timers: false };
+    f.controller.beforeBatch(change); f.p.textContent = 'a\tb'; f.controller.afterBatch(change); await f.settle();
+    expect(f.controller.facts(2).skipped).toContain('preserved tabs');
+    expect(f.p.textContent).toBe('a\tb');
+    f.controller.beforeBatch(change); f.p.textContent = 'a b'; f.controller.afterBatch(change); await f.settle();
+    expect(f.controller.facts(2).fragments.length).toBeGreaterThan(0);
+    expect(f.controller.facts(2).skipped).toBeUndefined();
+  } finally { f.close(); }
+});
+
+async function preservedTabFixture() {
+  const { createTextFlow } = await import('/textflow-glue.js');
+  const root = document.getElementById('root'), results = [];
+  for (const whiteSpace of ['pre', 'pre-wrap']) for (const clamped of [false, true]) {
+    const text = clamped ? 'a\tbcdefghijklmnopqrstuvwxyz' : 'a\tb', n = text.length;
+    root.innerHTML = '<div id="context" style="position:relative;width:300px"><div id="paragraph"></div><div id="ball" style="position:absolute;left:0;top:0;width:20px;height:20px"></div></div><div id="plain"></div>';
+    const paragraph = document.getElementById('paragraph'), plain = document.getElementById('plain');
+    const canvas = document.createElement('canvas').getContext('2d'); canvas.font = '16px monospace';
+    const available = clamped ? canvas.measureText('a        …').width + 0.1 : 300;
+    const style = `font:16px/24px monospace;white-space:${whiteSpace};width:${available}px;` +
+      (clamped ? 'display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:1;overflow:hidden;' : 'text-align:right;');
+    for (const el of [paragraph, plain]) { el.style.cssText = style; el.textContent = text; }
+    const source = paragraph.firstChild;
+    const views = new Map([[1, document.getElementById('context')], [2, paragraph], [3, document.getElementById('ball')]]);
+    let measured = null;
+    const request = (op, id, input) => {
+      if (op === 0) return { ranges: [[0, n, 0, n]], graphemes: Array.from({ length: n }, (_, i) => [i, i + 1, i, i + 1]) };
+      if (op === 1) { measured = new DataView(input.buffer, input.byteOffset).getFloat32(4, true); return { prepared: true }; }
+      if (op !== 2) return {};
+      return { shapes: [], complete: !clamped, clamped, height: 24, line_height: 24,
+        fragments: [{ start: 0, end: n, utf16_start: 0, utf16_end: n, paint_start: 0, paint_end: n, x: 0, y: 0, width: measured, available, line: 0 }] };
+    };
+    const flow = createTextFlow({ views, request, agentMode: true, advance() {} });
+    flow.afterBatch({ ops: [{ op: 'textflow', contexts: [{ id: 1, exclusions: [3], paragraphs: [{ id: 2, definite: false }] }] }], timers: false });
+    await flow.settle();
+    const rangeBox = el => { const range = document.createRange(); range.selectNodeContents(el); return range.getBoundingClientRect(); };
+    const fragment = paragraph.querySelector('[data-flow-fragment]'), painted = rangeBox(paragraph), css = rangeBox(plain);
+    results.push({ whiteSpace, clamped, measured: flow.facts(2)?.fragments?.[0]?.width ?? painted.width,
+      painted: fragment?.getBoundingClientRect().width ?? painted.width, css: css.width, available,
+      right: painted.right - paragraph.getBoundingClientRect().left, cssRight: css.right - plain.getBoundingClientRect().left,
+      retained: paragraph.firstChild === source, fragments: paragraph.querySelectorAll('[data-flow-fragment]').length,
+      skipped: flow.facts(2)?.skipped, text: paragraph.textContent, source: text });
+    flow.dispose();
+  }
+  return results;
+}
+
+for (const clamped of [false, true]) browserTest(clamped
+  ? 'clamped preserved tabs keep ordinary CSS layout instead of an overwide prefix'
+  : 'right-aligned preserved tabs keep the measured and painted CSS width', async () => {
+  const cases = (await inChrome(preservedTabFixture)).filter(r => r.clamped === clamped);
+  expect(cases.map(r => [r.whiteSpace, Math.round((r.painted - r.measured) * 100) / 100,
+    r.fragments ? r.painted <= r.available : true])).toEqual([['pre', 0, true], ['pre-wrap', 0, true]]);
+  for (const r of cases) {
+    expect(r.retained).toBe(true);
+    expect(r.fragments).toBe(0);
+    expect(r.skipped).toContain('preserved tabs');
+    expect(r.text).toBe(r.source);
+    expect(Math.abs(r.painted - r.css)).toBeLessThan(0.1);
+    expect(Math.abs(r.right - r.cssRight)).toBeLessThan(0.1);
+  }
 }, 20000);
 
 // A line box shorter than the font grows when trimmed to its text edges, as

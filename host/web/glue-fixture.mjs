@@ -1,18 +1,18 @@
 // The real glue.js run with host doubles, for the agent tests (agent.test.mjs): its clock, its replies
 // and the public object, no browser.
-import { readFileSync } from 'node:fs';
+import { wasmSource, glueDeclarations } from './tests/glue-fixture.mjs';
 import vm from 'node:vm';
-import { focusController, placeReporter, timeReporter, launchLocation } from './navigation.js';
+import { focusController } from './navigation/focus.js';
+import { placeReporter, timeReporter, launchLocation, shortcutKeyboard } from './navigation/environment.js';
 import { backButton } from './input-glue.js';
 import { viewBox, layoutBoxes, scrollRange } from './agent-input.js';
+import { faultOperationError } from './agent-parameters.js';
 
 // Like http-body/request-refusal.test.mjs, run the actual glue with host doubles.
 // Include the real public object and nodeDetail so registration and flow facts
 // are covered too. No browser geometry or scheduling is simulated as evidence.
-export const source = readFileSync(new URL('./glue.js', import.meta.url), 'utf8');
-// A one-line declaration is the whole line (with any state it declares first).
-export const declaration = name => (source.match(new RegExp(`^(?:let [^;\\n]+; )?(?:async )?function ${name}\\(.*\\}$`, 'm'))
-  ?? source.match(new RegExp(`(?:async )?function ${name}\\([^]*?\\n\\}`)))[0];
+export const source = wasmSource;
+export const declaration = name => glueDeclarations(source, [name]);
 export const publicObject = source.match(/globalThis.exact = \{[^]*?\n\};/)[0];
 export function deferred() {
   let resolve, reject;
@@ -29,16 +29,19 @@ export function fixture(agentMode = true) {
     getBoundingClientRect: () => box, getClientRects: () => [box], hasAttribute: () => false };
   const root = { dataset: {}, replaceChildren() { events.push('replace'); } };
   // glue.js: `agentKeepsStore = !agentMode || ?storage`; the fixture's drive names no store.
-  const context = vm.createContext({ events, agentMode, agentKeepsStore: !agentMode, root, views: new Map([[1, el]]),
+  const context = vm.createContext({ events, agentMode, agentKeepsStore: !agentMode, root, faultOperationError, views: new Map([[1, el]]),
     state, outline, logs, textflow: null, flowLoading: null, flowContexts: [], flowDue: null, flowLanding: false, flowFrames: false, flowWaits: [], flowTolerance: 0, present() {}, lists: new Map(),
     Date: class extends Date { static now() { return 123; } }, performance: { now: () => 10 }, TextEncoder, Uint8Array,
     HTMLInputElement: class {}, HTMLTextAreaElement: class {}, HTMLIFrameElement: class {}, HTMLVideoElement: class {}, HTMLMediaElement: class {},
     foldBits: () => 0 /* no fold posture (LLP 1078 D6) */,
     document: { activeElement: null, body: {}, querySelector: () => null, getElementById: () => null, documentElement: { scrollWidth: 0, clientWidth: 0, scrollHeight: 0, clientHeight: 0 } }, // boot's last plan's theme: none; a page with nothing to scroll
     innerWidth: 300, innerHeight: 200, devicePixelRatio: 1, scrollX: 0, scrollY: 0,
-    INHERITED_CSS: {}, getComputedStyle: () => ({}), inertAncestor: () => false,
+    routeFlags: () => () => 0, INHERITED_CSS: {}, getComputedStyle: () => ({}), inertAncestor: () => false,
     viewBox: element => element.getBoundingClientRect(),
+    textBaseline: () => undefined, // The VM has no browser text layout.
     navigation: { observation: () => ({ location: '/' }), reset() {} },
+    // commit.js's record of the head it settled, and a page with no title and no address: a commit leaves the head alone.
+    headOp: null, headTitle: undefined, headAddress: undefined, pageSaid: () => [],
     presence: { live: null, pending: () => null, landed: async () => true },
     ask: req => req.op === 'state' ? state : req.op === 'logs' ? logs : req.op === 'node' ? { id: req.id, type: 'Text' }
       : req.op === 'tags' ? { epoch: 2, incarnation: 1, clock: 0 } : { error: 'unknown op' },
@@ -51,6 +54,7 @@ export function fixture(agentMode = true) {
     requestsPending: 0,
     wasm: { exact_in: () => 0, exact_plan: () => 1, exact_out: () => 0,
       exact_requests_pending: () => context.requestsPending,
+      exact_set_screen_reader: () => {},
       exact_plan_fonts: () => '[]', exact_boot: () => '{"ops":[],"timers":true}',
       exact_boot_plan: () => '{"ops":[],"timers":true}', exact_advance: () => '{"ops":[],"clock":16}' },
     devAssets: null, bootAttempt: 0, encoder: new TextEncoder(), location: { pathname: '/', search: '', href: 'https://fixture.invalid/' }, URL,
@@ -58,7 +62,7 @@ export function fixture(agentMode = true) {
     prepareFonts: async () => [], commitFonts() {}, releaseAssets() {}, appRootFontSize() {} /* no app root rule to drop (LLP 1069.000 D3) */, incarnation: 0,
     // Ordinary boot tests model an already-loaded post-paint scheduler.
     timerFactory: () => ({ update() { events.push('ticker'); }, dispose() {} }),
-    ticker: null, motion: { reset() {} }, arrange: { reset() {} }, pieces: { pending: () => null }, retiredViews: new WeakSet(), followedScrolls: new Map(),
+    ticker: null, motion: { reset() {} }, arrange: { reset() {} }, pieces: { pending: () => null, canvas2d() {} }, retiredViews: new WeakSet(), followedScrolls: new Map(),
     pendingScrolls: new Set(), collections: { reset() {} }, messageFrames: new Map(),
     storageRequests: null, controllers: new Set(), grants: [],
     commitTurns: [],
@@ -67,12 +71,21 @@ export function fixture(agentMode = true) {
     activateData: () => events.push('activate'), setInterval: () => { events.push('ticker'); return 1; },
     requestAnimationFrame: () => events.push('raf'), clearInterval() {},
     ready: Promise.resolve(), moduleReady: Promise.resolve(), inputReady: true, logicInfo: null, activeModule: null,
+    replacements: { pending: null, begin() {}, current: () => true, preparing() {}, end() {}, changed() {}, wait: () => Promise.resolve(true) }, // boot.js's, with nothing holding a replacement
     page: null, // a built document's boot (LLP 1048.000 D6); these pages have none
     loadStage: () => Promise.resolve(), stageLoaded: () => true, // every stage linked (LLP 1047.000 §9)
-    preferences: () => '{}', localAssetURL: source => source, pageFacts: {} /* `globalThis.exact` exposes it (LLP 1139.003 D2) */, sizes: new Set(), mediaAttached: (deadline, set = context.mediaAttaching) => Promise.all(set).then(() => true) /* glue.js's, unbounded */,
+    preferences: () => '{}', localAssetURL: source => source, pageFacts: { read: () => ({ 'screen-reader': 'unknown' }), screenReaderCode: () => 0 } /* `globalThis.exact` exposes it (LLP 1139.003 D2) */, sizes: new Set(), mediaAttached: (deadline, set = context.mediaAttaching) => Promise.all(set).then(() => true) /* glue.js's, unbounded */,
     launchLocation: () => launchLocation(context), // the launch path less the drive's facts (feed F16)
+    launchVisits: () => [],
+    // An empty navigator keeps a fixture given none from reading the test process's keyboard platform.
+    shortcutKeyboard: () => shortcutKeyboard(context.navigator ?? {}),
   });
-  vm.runInContext(`let toldOffset = null; const folded = () => false; /* no folded text here (LLP 1007.001) */ const backButton = ${backButton}; const viewBox = ${viewBox}; const layoutBoxes = ${layoutBoxes}; const scrollRange = ${scrollRange};\n` + ['let gpuLoading', 'const POST_BOUND', 'let frameSampler', 'const followOffset', 'const shownValue'].map(head => source.match(new RegExp(`^${head} = .*$`, 'm'))[0]).join('\n') + '\n' + source.match(/const heldNamed = r => \{.*? : r; \};/)[0] + '\n' + ['nodeDetail', 'agentInputReady', 'agent', 'agentNow', 'agentReply', 'settleGpu', 'gpuPendingReply', 'agentSettled', 'tagged', 'clock', 'startClock', 'mutate', 'boot', 'bootNow'].map(declaration).join('\n') + '\n' + publicObject, context);
+  context.host = context;
+  context.mutation = Promise.resolve();
+  context.gpuInPlay = () => Boolean(context.gpuLoading || context.exact?.gpu || context.exact?.pendingSurfaces?.length);
+  context.gpuLoading = null;
+  context.frameSampler = null;
+  vm.runInContext(`let toldOffset = null; const folded = () => false; /* no folded text here (LLP 1007.001) */ const backButton = ${backButton}; const viewBox = ${viewBox}; const layoutBoxes = ${layoutBoxes}; const scrollRange = ${scrollRange}; Object.assign(host, { backButton, viewBox, layoutBoxes, scrollRange });\n` + glueDeclarations(source, ['POST_BOUND', 'followOffset', 'shownValue', 'heldNamed', 'ModuleStopped', 'StageNotLoaded', 'guardedExports', 'stopModule']) + '\n' + ['nodeDetail', 'agentInputReady', 'agent', 'agentNow', 'agentReply', 'settleGpu', 'gpuPendingReply', 'agentSettled', 'tagged', 'clock', 'startClock', 'mutate', 'boot', 'bootNow', 'reportColors'].map(declaration).join('\n') + '\n' + publicObject, context);
   context.reportPlace = placeReporter(new URLSearchParams(agentMode ? 'agent=1' : ''), context);
   context.reportTime = timeReporter(new URLSearchParams(agentMode ? 'agent=1' : ''), context);
   return context;

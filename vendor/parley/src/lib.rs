@@ -132,9 +132,10 @@ mod tests;
 pub use linebender_resource_handle::FontData;
 pub use util::BoundingBox;
 
+pub use analysis::ComplexLineBreaks;
 pub use break_overrides::{
-    AsciiLineBreakTable, AsciiLineBreakTableBuilder, CHROMIUM_LINE_BREAK_OVERRIDE,
-    LineBreakContext, LineBreakOverrideFn,
+    AsciiLineBreakTable, AsciiLineBreakTableBuilder, LineBreakContext, LineBreakOverrideFn,
+    CHROMIUM_LINE_BREAK_OVERRIDE,
 };
 pub use builder::{BaseDirection, RangedBuilder, StyleRunBuilder, TreeBuilder};
 pub use context::LayoutContext;
@@ -142,6 +143,7 @@ pub use font::FontContext;
 pub use inline_box::{InlineBox, InlineBoxKind};
 #[doc(inline)]
 pub use layout::Layout;
+pub use shape::{AdvanceMeasure, AdvanceRequest, GlyphAdvance, RunAdvances};
 
 pub use editing::*;
 pub use layout::*;

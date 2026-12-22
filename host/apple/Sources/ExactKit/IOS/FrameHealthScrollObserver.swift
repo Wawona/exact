@@ -1,4 +1,4 @@
-#if (os(iOS) || os(tvOS)) && !targetEnvironment(macCatalyst)
+#if ((os(iOS) || os(visionOS)) || os(tvOS)) && !targetEnvironment(macCatalyst)
 import UIKit
 import QuartzCore
 
@@ -59,10 +59,13 @@ final class FrameHealthScrollObserver {
             return
         }
         let finished = CACurrentMediaTime()
+        owner?.expireCapture(at: began)
+        health.expireCapture(at: began)
         // UIUpdateInfo gives a completion deadline, not a complete VRR schedule. Keep period unknown.
         health.record(arrival: began, target: deadline, period: 0, finished: finished,
             flags: owner?.frameFlags(session.frames, session: session) ?? 0)
         began = 0
+        health.maintain(at: finished)
     }
 
     func end(_ scrollView: UIScrollView) { if self.scrollView === scrollView { stop() } }
@@ -93,11 +96,11 @@ extension FrameHealth {
             }
         } else { nativeCoverage = "native-scroll observer requires iOS/tvOS 18" }
     }
-    func beginScroll(_ view: UIScrollView, session: ExactSession) {
+    package func beginScroll(_ view: UIScrollView, session: ExactSession) {
         prepareScrollObservation(session: session)
         if #available(iOS 18.0, tvOS 18.0, *) { (scrollObserver as? FrameHealthScrollObserver)?.begin(view) }
     }
-    func endScroll(_ view: UIScrollView) {
+    package func endScroll(_ view: UIScrollView) {
         if #available(iOS 18.0, tvOS 18.0, *) { (scrollObserver as? FrameHealthScrollObserver)?.end(view) }
     }
     func stopScroll() {

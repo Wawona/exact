@@ -4,21 +4,32 @@
 // pinned and inspected them all).
 import { afterEach, expect, test } from 'bun:test';
 import { spawnOwned, stopAll } from '../../scripts/test-children.mjs';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, request } from 'node:http';
 import { connect, createServer as createSocketServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+import { dirname, join, resolve } from 'node:path';
 import { suiteBrowser } from '../../scripts/agent-launch.mjs';
+import { fileURLToPath } from 'node:url';
 
-const ROOT = resolve(new URL('../..', import.meta.url).pathname);
+const ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 afterEach(() => stopAll());
 
-test('a page that closes is no build of the loop any more, by 127.0.0.1 or by localhost', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'exact-page-streams-')), dist = mkdtempSync(join(tmpdir(), 'exact-page-streams-dist-'));
+test('pages join when a design appears and its writer releases the lock, and leave on close by IPv4 or IPv6', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'exact-page-streams-')), dist = join(mkdtempSync(join(tmpdir(), 'exact-page-streams-dist-')), 'dist');
   writeFileSync(join(dir, 'app.json'), JSON.stringify({ name: 'Streams', app: { id: 'com.exact.streams', name: 'Streams' } }));
   writeFileSync(join(dir, 'app.contract'), 'component App\n  view\n    text "streams"\n');
-  writeFileSync(join(dir, 'app.tamber'), 'tamber streams\n\ntheme\n  ink = #000000\n');
+  const design = join(dir, 'app.forma'), source = 'forma streams\n\ntheme\n  ink = #000000\n';
+  writeFileSync(design, source);
+  const writer = spawnOwned('cargo', ['run', '-q', '-p', 'contract', '--', 'forma', 'serve', '--stdio', dir], { cwd: ROOT, stdio: ['pipe', 'pipe', 'inherit'] });
+  const locked = new Promise((ok, fail) => {
+    createInterface({ input: writer.stdout }).once('line', line => JSON.parse(line).ok ? ok() : fail(new Error(line)));
+    writer.once('exit', code => fail(new Error(`standalone writer exited ${code}`)));
+  });
+  writer.stdin.write('{"method":"hello"}\n');
+  await locked;
+  rmSync(design);
   const listener = createServer();
   await new Promise(ok => listener.listen(0, '127.0.0.1', ok));
   const port = listener.address().port;
@@ -30,8 +41,8 @@ test('a page that closes is no build of the loop any more, by 127.0.0.1 or by lo
   const until = async (pass, ms, what) => { const end = Date.now() + ms; while (!(await pass())) { if (Date.now() > end) throw new Error(`${what}: not seen in ${out.slice(-2000)}`); await new Promise(ok => setTimeout(ok, 100)); } };
   const base = `http://127.0.0.1:${port}`;
   const builds = async () => {
-    const { token } = await (await fetch(`${base}/__tamber/token`)).json();
-    const hello = await (await fetch(`${base}/__tamber`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-exact-tamber-token': token }, body: '{"method":"hello"}' })).json();
+    const { token } = await (await fetch(`${base}/__forma/token`)).json();
+    const hello = await (await fetch(`${base}/__forma`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-exact-forma-token': token }, body: '{"method":"hello"}' })).json();
     return hello.ok.builds.length;
   };
   try {
@@ -39,6 +50,28 @@ test('a page that closes is no build of the loop any more, by 127.0.0.1 or by lo
     await until(() => out.includes(`127.0.0.1:${port}/`) && out.includes('plan ready'), 900_000, 'the first build');
     // localhost resolved to [::1] (as the design tool's canvas is reached first), not left to Chrome to choose.
     browser = await suiteBrowser('chromium', { args: ['--host-resolver-rules=MAP localhost [::1]'] });
+    const page = await browser.newPage();
+    await page.goto(base);
+    await until(() => out.includes('page connected'), 30_000, 'the page stream');
+    const status = async () => (await fetch(base + '/__forma/token')).status;
+    expect(await status()).toBe(404);
+    writeFileSync(design, source);
+    await until(() => out.includes('build registered:'), 20_000, 'the watcher enrolled the open page');
+    expect(await status()).toBe(200);
+    const token = (await (await fetch(base + '/__forma/token')).json()).token;
+    const hello = () => fetch(base + '/__forma', { method: 'POST', headers: { 'x-exact-forma-token': token }, body: '{"method":"hello"}' });
+    expect((await hello()).status).toBe(503);
+    expect((await fetch(base + '/__forma/subscribe', { method: 'POST', headers: { 'x-exact-forma-token': token } })).status).toBe(503);
+    expect((await fetch(base + '/__forma/events', { method: 'POST', headers: { 'x-exact-forma-token': token }, body: '{"after":0,"wait":false}' })).status).toBe(503);
+    writer.stdin.end();
+    await until(async () => (await hello()).status === 200, 30_000, 'writer handover');
+    await until(async () => await builds() === 1, 30_000, 'the existing page after the writer released its lock');
+    rmSync(design);
+    await until(async () => await status() === 404, 10_000, 'Forma gone with its design');
+    writeFileSync(design, source);
+    await until(async () => await status() === 200 && await builds() === 1, 30_000, 'the page after the design returned');
+    await page.close();
+    await until(async () => await builds() === 0, 10_000, 'the closed page');
     // IPv6 here at all (asked of a socket of its own, not of the loop): then the loop must answer on [::1].
     const six = await new Promise(ok => { const t = createSocketServer(); t.once('error', () => ok(false)); t.listen(0, '::1', () => t.close(() => ok(true))); });
     if (six) await new Promise((ok, fail) => { const c = connect(port, '::1'); c.once('connect', () => { c.destroy(); ok(); }); c.once('error', e => fail(new Error(`the loop does not answer on [::1]: ${e.code}`))); });
@@ -46,7 +79,7 @@ test('a page that closes is no build of the loop any more, by 127.0.0.1 or by lo
     // The development gate through the [::1] server (reload1's condition): a localhost request is local, so it is given
     // the token; another name at this port is refused.
     if (six) {
-      const token = (host) => new Promise((ok, fail) => request({ host: '::1', port, path: '/__tamber/token', headers: { host } }, (res) => { let body = ''; res.on('data', d => { body += d; }); res.on('end', () => ok({ status: res.statusCode, token: res.statusCode === 200 ? typeof JSON.parse(body).token : null })); }).on('error', fail).end());
+      const token = (host) => new Promise((ok, fail) => request({ host: '::1', port, path: '/__forma/token', headers: { host } }, (res) => { let body = ''; res.on('data', d => { body += d; }); res.on('end', () => ok({ status: res.statusCode, token: res.statusCode === 200 ? typeof JSON.parse(body).token : null })); }).on('error', fail).end());
       expect(await token(`localhost:${port}`)).toEqual({ status: 200, token: 'string' });
       expect((await token(`evil.example:${port}`)).status).toBe(421);
     }
@@ -61,17 +94,18 @@ test('a page that closes is no build of the loop any more, by 127.0.0.1 or by lo
     expect(await builds()).toBe(0);
   } finally {
     await browser?.close();
+    await writer.stop();
     await dev.stop(30_000);
     rmSync(dir, { recursive: true, force: true });
-    rmSync(dist, { recursive: true, force: true });
+    rmSync(dirname(dist), { recursive: true, force: true });
   }
 }, 1_200_000);
 
 test('a page stream on a socket handed to the loop\'s server ends with its client, by the res close backstop alone', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'exact-page-hand-off-')), dist = mkdtempSync(join(tmpdir(), 'exact-page-hand-off-dist-'));
+  const dir = mkdtempSync(join(tmpdir(), 'exact-page-hand-off-')), dist = join(mkdtempSync(join(tmpdir(), 'exact-page-hand-off-dist-')), 'dist');
   writeFileSync(join(dir, 'app.json'), JSON.stringify({ name: 'Streams', app: { id: 'com.exact.streams', name: 'Streams' } }));
   writeFileSync(join(dir, 'app.contract'), 'component App\n  view\n    text "streams"\n');
-  writeFileSync(join(dir, 'app.tamber'), 'tamber streams\n\ntheme\n  ink = #000000\n');
+  writeFileSync(join(dir, 'app.forma'), 'forma streams\n\ntheme\n  ink = #000000\n');
   const free = async () => { const l = createServer(); await new Promise(ok => l.listen(0, '127.0.0.1', ok)); const p = l.address().port; await new Promise(ok => l.close(ok)); return p; };
   const port = await free(), handOff = await free();
   const dev = spawnOwned(process.execPath, ['--preload', resolve(ROOT, 'host/web-js/hand-off.preload.mjs'), resolve(ROOT, 'host/web/dev.mjs'), '--app', dir, '--port', String(port)], { cwd: ROOT, env: { ...process.env, EXACT_WEB_DIST: dist, EXACT_TEST_HAND_OFF: `${port}:${handOff}` }, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -81,8 +115,8 @@ test('a page stream on a socket handed to the loop\'s server ends with its clien
   const until = async (pass, ms, what) => { const end = Date.now() + ms; while (!(await pass())) { if (Date.now() > end) throw new Error(`${what}: not seen in ${out.slice(-2000)}`); await new Promise(ok => setTimeout(ok, 100)); } };
   const base = `http://127.0.0.1:${port}`;
   const builds = async () => {
-    const { token } = await (await fetch(`${base}/__tamber/token`)).json();
-    const hello = await (await fetch(`${base}/__tamber`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-exact-tamber-token': token }, body: '{"method":"hello"}' })).json();
+    const { token } = await (await fetch(`${base}/__forma/token`)).json();
+    const hello = await (await fetch(`${base}/__forma`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-exact-forma-token': token }, body: '{"method":"hello"}' })).json();
     return hello.ok.builds.length;
   };
   try {
@@ -104,24 +138,20 @@ test('a page stream on a socket handed to the loop\'s server ends with its clien
     socket?.destroy();
     await dev.stop(30_000);
     rmSync(dir, { recursive: true, force: true });
-    rmSync(dist, { recursive: true, force: true });
+    rmSync(dirname(dist), { recursive: true, force: true });
   }
 }, 1_200_000);
 
 test('a page whose app replaces fetch still registers and inspects: the dev client keeps the page\'s own', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'exact-page-fetch-')), dist = mkdtempSync(join(tmpdir(), 'exact-page-fetch-dist-'));
+  const dir = mkdtempSync(join(tmpdir(), 'exact-page-fetch-')), dist = join(mkdtempSync(join(tmpdir(), 'exact-page-fetch-dist-')), 'dist');
   writeFileSync(join(dir, 'app.json'), JSON.stringify({ name: 'Fetched', app: { id: 'com.exact.fetched', name: 'Fetched' } }));
   writeFileSync(join(dir, 'app.contract'), 'component App\n  view\n    column gap=8\n      text "above"\n      text "fetched"\n');
-  writeFileSync(join(dir, 'app.tamber'), 'tamber fetched\n\ntheme\n  ink = #000000\n');
-  // As a fixture build does (the clone's copy, data/fixture.ts): every fetch after the app loads is the app's, which
-  // takes no relative URL.
-  writeFileSync(join(dir, 'app.ts'), [
-    "import type { Answer, Sources } from './app.contract.d.ts';",
-    "(globalThis as { fetch: unknown }).fetch = (u: unknown) => { if (!/^[a-z][a-z0-9+.-]*:/i.test(String(u))) throw new TypeError(\"Failed to construct 'URL': Invalid URL\"); return Promise.reject(new Error('the app answers no fetch')); };",
-    "export const appId = 'com.exact.fetched';",
-    "export const grants = '';",
-    "const sources: Sources = {};",
-    "export const answer: Answer = (source, args, store, storage, native) => sources[source](args, store, storage, native);",
+  writeFileSync(join(dir, 'app.forma'), 'forma fetched\n\ntheme\n  ink = #000000\n');
+  // Data modules have their own globals. A web hatch runs in the page and can replace its fetch.
+  mkdirSync(join(dir, 'modules/web'), { recursive: true });
+  writeFileSync(join(dir, 'modules/web/index.js'), [
+    "globalThis.fetch = function appFetch(u) { if (!/^[a-z][a-z0-9+.-]*:/i.test(String(u))) throw new TypeError(\"Failed to construct 'URL': Invalid URL\"); return Promise.reject(new Error('the app answers no fetch')); };",
+    'export function app() {}',
     '',
   ].join('\n'));
   const listener = createServer();
@@ -134,15 +164,20 @@ test('a page whose app replaces fetch still registers and inspects: the dev clie
   dev.stderr.on('data', d => { out = (out + d).slice(-8000); });
   const until = async (pass, ms, what) => { const end = Date.now() + ms; while (!(await pass())) { if (Date.now() > end) throw new Error(`${what}: not seen in ${out.slice(-2000)}`); await new Promise(ok => setTimeout(ok, 100)); } };
   const base = `http://127.0.0.1:${port}`;
-  const { token } = await until(() => out.includes(`127.0.0.1:${port}/`) && out.includes('plan ready'), 900_000, 'the first build').then(() => fetch(`${base}/__tamber/token`)).then(r => r.json());
-  const call = async (body) => (await fetch(`${base}/__tamber`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-exact-tamber-token': token }, body: JSON.stringify(body) })).json();
+  const { token } = await until(() => out.includes(`127.0.0.1:${port}/`) && out.includes('plan ready'), 900_000, 'the first build').then(() => fetch(`${base}/__forma/token`)).then(r => r.json());
+  const call = async (body) => (await fetch(`${base}/__forma`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-exact-forma-token': token }, body: JSON.stringify(body) })).json();
   const stream = new AbortController();
   try {
     // A present client, to turn inspect on, hearing what the page refuses.
-    const sub = await fetch(`${base}/__tamber/subscribe`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-exact-tamber-token': token }, body: '{"client":"probe"}', signal: stream.signal });
+    const sub = await fetch(`${base}/__forma/subscribe`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-exact-forma-token': token }, body: '{"client":"probe"}', signal: stream.signal });
     (async () => { const reader = sub.body.getReader(); for (;;) { const { value, done } = await reader.read(); if (done) return; events += new TextDecoder().decode(value); } })().catch(() => {});
     browser = await suiteBrowser('chromium');
     const page = await (await browser.newContext()).newPage();
+    // Register only after the hatch replaces fetch, so registration exercises the client's captured function too.
+    await page.route('**/__dev/page', async route => {
+      await page.waitForFunction(() => globalThis.fetch.name === 'appFetch');
+      await route.continue();
+    });
     const said = [];
     page.on('console', m => said.push(m.text()));
     await page.goto(`${base}/`);
@@ -166,6 +201,65 @@ test('a page whose app replaces fetch still registers and inspects: the dev clie
     await browser?.close();
     await dev.stop(30_000);
     rmSync(dir, { recursive: true, force: true });
-    rmSync(dist, { recursive: true, force: true });
+    rmSync(dirname(dist), { recursive: true, force: true });
+  }
+}, 1_200_000);
+
+test('an agent reads the tab whose person gave it the code and allowed it there, until that tab reloads', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'exact-page-attach-')), dist = join(mkdtempSync(join(tmpdir(), 'exact-page-attach-dist-')), 'dist');
+  writeFileSync(join(dir, 'app.json'), JSON.stringify({ name: 'Attached', app: { id: 'com.exact.attached', name: 'Attached' } }));
+  writeFileSync(join(dir, 'app.contract'), 'component App\n  state ticks = 0\n  state note = ""\n  task tick when true\n    every(250, step)\n  action step\n    ticks = ticks + 1\n  action edit(v: string)\n    note = v\n  view\n    column\n      text `ticks ${ticks}` testId="ticks"\n      input value=note input=edit aria-label="Note" testId="note"\n');
+  const listener = createServer();
+  await new Promise(ok => listener.listen(0, '127.0.0.1', ok));
+  const port = listener.address().port;
+  await new Promise(ok => listener.close(ok));
+  const dev = spawnOwned(process.execPath, [resolve(ROOT, 'host/web/dev.mjs'), '--app', dir, '--port', String(port)], { cwd: ROOT, env: { ...process.env, EXACT_WEB_DIST: dist }, stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = '', browser;
+  dev.stdout.on('data', d => { out += d; });
+  dev.stderr.on('data', d => { out = (out + d).slice(-8000); });
+  const until = async (pass, ms, what) => { const end = Date.now() + ms; while (!(await pass())) { if (Date.now() > end) throw new Error(`${what}: not seen in ${out.slice(-2000)}`); await new Promise(ok => setTimeout(ok, 100)); } };
+  const panel = (page) => page.evaluate(() => document.querySelector('exact-agent-attach')?.shadowRoot.querySelector('.box').innerText ?? null);
+  const press = async (page, label) => {
+    const box = await page.evaluate((l) => { const b = [...document.querySelector('exact-agent-attach').shadowRoot.querySelectorAll('button')].find(b => b.textContent === l).getBoundingClientRect(); return { x: b.x + b.width / 2, y: b.y + b.height / 2 }; }, label);
+    await page.mouse.click(box.x, box.y);
+  };
+  try {
+    await until(() => out.includes('plan ready'), 900_000, 'the first build');
+    browser = await suiteBrowser('chromium');
+    const context = await browser.newContext(), tabs = [await context.newPage(), await context.newPage()];
+    for (const [i, tab] of tabs.entries()) { await tab.goto(`http://127.0.0.1:${port}/`); await tab.getByTestId('note').fill(`tab ${i}`); }
+    await tabs[0].keyboard.press('Alt+Shift+KeyA');
+    let code;
+    await until(async () => (code = /[A-Z2-9]{4}(-[A-Z2-9]{4}){4}/.exec(await panel(tabs[0]) ?? '')?.[0]), 10_000, 'the pairing code');
+    const agent = spawnOwned(process.execPath, [resolve(ROOT, 'scripts/agent.mjs'), 'web', '--app', dir, '--attach', 'tree', 'clock until state ticks == 9999 within 60000'], { cwd: ROOT, stdio: ['pipe', 'pipe', 'pipe'] });
+    let said = '', err = '';
+    agent.stdout.on('data', d => { said += d; });
+    agent.stderr.on('data', d => { err += d; });
+    agent.stdin.end(`${code}\n`);
+    await until(async () => /asks to read/.test(await panel(tabs[0]) ?? ''), 30_000, `the ask (${err})`);
+    // A script's click is not the person's.
+    await tabs[0].evaluate(() => [...document.querySelector('exact-agent-attach').shadowRoot.querySelectorAll('button')].find(b => b.textContent === 'Allow').click());
+    await new Promise(ok => setTimeout(ok, 300));
+    expect(said).toBe('');
+    await press(tabs[0], 'Allow');
+    await until(() => said.includes('"tab 0"'), 30_000, `the tab's tree (${err})`);
+    expect(said).not.toContain('tab 1');
+    expect(await panel(tabs[0])).toContain('Agent Attached');
+    // The tab reloads: the wait ends, with the app's clock as it last read it.
+    await tabs[0].reload();
+    await until(() => agent.exitCode !== null, 15_000, 'the driver to end');
+    expect(err).toMatch(/ticks was \d+[^]*the tab reloaded/);
+    // A code is good once.
+    const again = spawnOwned(process.execPath, [resolve(ROOT, 'scripts/agent.mjs'), 'web', '--app', dir, '--attach', 'tree'], { cwd: ROOT, stdio: ['pipe', 'pipe', 'pipe'] });
+    let refusal = '';
+    again.stderr.on('data', d => { refusal += d; });
+    again.stdin.end(`${code}\n`);
+    await until(() => again.exitCode !== null, 30_000, 'the second driver');
+    expect(refusal).toContain('no tab on this dev loop shows that pairing code');
+  } finally {
+    await browser?.close();
+    await dev.stop(30_000);
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(dirname(dist), { recursive: true, force: true });
   }
 }, 1_200_000);

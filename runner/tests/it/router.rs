@@ -32,8 +32,10 @@ fn table() -> Table {
             parent,
             tab,
             notfound: false,
+            ..Default::default()
         })
         .collect(),
+        ..Default::default()
     }
 }
 fn boot(plan: Plan, launch: &str) -> Runner<Data> {
@@ -177,6 +179,42 @@ fn a_fragment_rides_on_the_visit_and_asks_one_scroll_per_activation() {
     assert_eq!((cleared.fragment.as_str(), cleared.scroll), ("", true));
     assert_eq!(fragment_scrolls(&mut r), [scroll(&visit, "", 5)]);
     assert_eq!(r.derive("fragment"), Some(&Value::str("")));
+
+    // A verb judges its location without an `_exact_share` no claim admits (LLP 1133.024 D3):
+    // to the fragment shown, it is the same visit and a new activation.
+    act(&mut r, "go", "/t/7#stats");
+    fragment_scrolls(&mut r);
+    let stripped = act(&mut r, "go", "/t/7?_exact_share=forged#stats").unwrap();
+    assert_eq!(
+        (stripped.top, stripped.url.as_str(), stripped.activation),
+        (launched.top, "/t/7", 7)
+    );
+    assert_eq!(fragment_scrolls(&mut r), [scroll(&visit, "stats", 7)]);
+}
+
+/// @ref LLP 1153 D5.1 — the same visit at another path is a new page: its
+/// route is asked to its opening position (no fragment), or to the fragment
+/// the location names; a new query alone keeps its place.
+#[test]
+fn a_visit_replaced_at_another_path_arrives_at_its_opening_position() {
+    let mut r = boot(fixture::plan(&table()), "/t/7");
+    let top = r.take_router_change().unwrap().top;
+    let visit = Value::Number(top as f64);
+    assert!(fragment_scrolls(&mut r).is_empty());
+    let swapped = act(&mut r, "replace", "/t/8").unwrap();
+    assert_eq!(
+        (swapped.top, swapped.fragment.as_str(), swapped.scroll),
+        (top, "", true)
+    );
+    assert_eq!(fragment_scrolls(&mut r), [scroll(&visit, "", 1)]);
+    assert!(!act(&mut r, "replace", "/t/8?q=a").unwrap().scroll);
+    assert!(fragment_scrolls(&mut r).is_empty());
+    let anchored = act(&mut r, "replace", "/t/9#moves").unwrap();
+    assert_eq!(
+        (anchored.fragment.as_str(), anchored.scroll),
+        ("moves", true)
+    );
+    assert_eq!(fragment_scrolls(&mut r), [scroll(&visit, "moves", 2)]);
 }
 
 /// @ref LLP 1153 D5 — a navigation is a router value assigned to the
@@ -203,17 +241,106 @@ fn only_a_navigation_assigned_to_the_router_scrolls() {
     assert_eq!(fragment_scrolls(&mut r), [scroll(&visit, "moves", 2)]);
 }
 
+/// A table counts its locations without the `notfound` row; a push of the
+/// one location it declares is no new visit.
 #[test]
-fn launch_fallback_is_journaled_and_notfound_preserves_the_location() {
-    let mut table = table();
-    let mut r = boot(fixture::plan(&table), "/absent");
+fn a_table_of_one_location_says_so() {
+    let route = |name: &str, pattern: &str, notfound: bool| Route {
+        name: name.into(),
+        pattern: pattern.into(),
+        parent: None,
+        tab: false,
+        notfound,
+        ..Default::default()
+    };
+    let one = |routes: Vec<Route>| {
+        boot(
+            fixture::plan(&Table {
+                routes,
+                ..Default::default()
+            }),
+            "/",
+        )
+        .route_one_location()
+    };
+    assert!(one(vec![route("home", "/", false)]));
+    assert!(!one(vec![
+        route("home", "/", false),
+        route("add", "/add", false)
+    ]));
+    assert!(one(vec![
+        route("home", "/", false),
+        route("notfound", "", true)
+    ]));
+    assert!(!boot(fixture::plan(&table()), "/").route_one_location());
+    let mut r = boot(
+        fixture::plan(&Table {
+            routes: vec![route("home", "/", false)],
+            ..Default::default()
+        }),
+        "/",
+    );
+    act(&mut r, "push", "/");
+    assert_eq!(
+        nav(&r).tabs[0].stack.len(),
+        1,
+        "a push of the one location is no visit"
+    );
+}
+
+// #527: a reloaded web page launches with the visits Back returns to beneath
+// it, one a line before the location, as `go` to each in turn leaves them.
+#[test]
+fn a_launch_after_earlier_visits_has_them_beneath_and_back_pops_to_each() {
+    let table = table();
+    let urls = |r: &Runner<Data>| -> Vec<String> {
+        nav(r).tabs[0].stack.iter().map(|e| e.url.clone()).collect()
+    };
+    let mut r = boot(fixture::plan(&table), "/\n/t/a\n/t/b\n/t/b/details");
+    let expected = ["/t/b", "/t/b/details"]
+        .into_iter()
+        .fold(Router::launch(&table, "/t/a").0, |r, v| {
+            exact_route::go(&table, r, v).0
+        });
+    assert_eq!(nav(&r), expected);
+    assert_eq!(urls(&r), ["/", "/t/a", "/t/b", "/t/b/details"]);
+    assert_eq!(r.slot("initial_url"), Some(&Value::str("/t/b/details")));
+    // The browser's Back hands the root's `navigate` the visit beneath: `go` pops to it.
+    act(&mut r, "go", "/t/b");
+    assert_eq!(urls(&r), ["/", "/t/a", "/t/b"]);
+    act(&mut r, "go", "/t/a");
+    assert_eq!(urls(&r), ["/", "/t/a"]);
+
+    // A visit the table no longer matches is left out; with none left, the launch is the location's chain.
+    let r = boot(fixture::plan(&table), "/gone\n/t/a\n/t/b/details");
+    assert_eq!(urls(&r), ["/", "/t/a", "/t/b/details"]);
+    let r = boot(fixture::plan(&table), "/gone\n/t/b/details");
+    assert_eq!(nav(&r), Router::launch(&table, "/t/b/details").0);
+
+    // A refused location launches `/` alone, whatever came before it.
+    let mut r = boot(fixture::plan(&table), "/t/a\n/absent");
     assert_eq!(nav(&r), Router::launch(&table, "/").0);
-    assert_eq!(r.take_router_change().unwrap().url, "/");
     assert_eq!(
         r.journal()
             .filter(|l| l.contains("router launch refused"))
             .count(),
         1
+    );
+    r.take_router_change();
+}
+
+#[test]
+fn launch_fallback_is_journaled_and_notfound_preserves_the_location() {
+    let mut table = table();
+    let mut r = boot(fixture::plan(&table), "/absent?_exact_share=forged");
+    assert_eq!(nav(&r), Router::launch(&table, "/").0);
+    assert_eq!(r.take_router_change().unwrap().url, "/");
+    // The refusal names the location without an `_exact_share` no claim admits (LLP 1133.024 D3).
+    assert_eq!(
+        r.journal()
+            .filter(|l| l.contains("router launch refused"))
+            .collect::<Vec<_>>(),
+        ["t=0 router launch refused: no route matches /absent"]
     );
     table.routes.push(Route {
         name: "notfound".into(),
@@ -221,6 +348,7 @@ fn launch_fallback_is_journaled_and_notfound_preserves_the_location() {
         parent: None,
         tab: false,
         notfound: true,
+        ..Default::default()
     });
     let mut r = boot(fixture::plan(&table), "/absent?q=1");
     assert_eq!(r.take_router_change().unwrap().url, "/absent?q=1");
@@ -281,7 +409,6 @@ fn drained_changes_describe_commits_across_all_tabs_and_refusals_do_not_change_s
         2
     );
     assert!(act(&mut r, "select", "absent").is_none());
-    assert!(act(&mut r, "replace", "/t/5").is_none());
     assert_eq!(r.slot("nav"), before.as_ref());
 }
 
@@ -609,9 +736,9 @@ fn several_commits_before_a_take_keep_the_latest_top_and_all_removals() {
     let mut r = boot(b.finish().unwrap(), "/t/1/details");
     let before = nav(&r);
     r.take_router_change();
-    // One seek makes two removals and then an unchanged commit before a drain.
+    // One seek makes two removals before a drain; its third firing changes nothing.
     let receipts: Vec<exact_kernel::CommitReceipt> = r.advance(3000.0).unwrap();
-    assert_eq!(receipts.len(), 3);
+    assert_eq!(receipts.len(), 2);
     let change = r.take_router_change().unwrap();
     assert_eq!(change.top, before.tabs[0].stack[0].id);
     assert_eq!(change.url, "/");
@@ -679,6 +806,7 @@ fn carry_rebuilds_when_tab_names_or_order_change() {
         parent: None,
         tab: true,
         notfound: false,
+        ..Default::default()
     });
     let mut reordered = t.clone();
     let new_index = [2, 3, 4, 0, 1];
@@ -987,4 +1115,346 @@ fn a_host_go_goes_to_a_location_as_its_own_commit() {
             .count(),
         1
     );
+}
+
+#[test]
+fn a_refused_forward_keeps_history_and_does_not_mark_the_next_commit() {
+    for handler in ["goAndTrap", "peek"] {
+        let mut b = fixture::builder(&table());
+        let action = b
+            .plan()
+            .actions
+            .iter()
+            .position(|a| b.plan().str(a.name) == handler)
+            .unwrap();
+        b.node(
+            exact_kernel::NodeType::View as u8,
+            Some(exact_plan::NodesId(0)),
+            None,
+            1,
+            &[],
+            &[(
+                exact_plan::EventKind::Navigate,
+                exact_plan::ActionsId(action as u32),
+                &[],
+            )],
+            None,
+        );
+        let mut r = boot(b.finish().unwrap(), "/");
+        for location in ["/t/a", "/t/b", "/t/a"] {
+            act(&mut r, "push", location);
+        }
+        act(&mut r, "back", "");
+        let before = nav(&r);
+        let root = r.roots()[0];
+        let target = r.kernel().node(root).unwrap().children()[0];
+        let result = r.host_forward(target);
+        assert_eq!(result.is_err(), handler == "goAndTrap", "{result:?}");
+        assert_eq!(nav(&r), before);
+        assert_eq!(r.location_ahead().as_deref(), Some("/t/a"));
+        // This is an ordinary Back to the same URL the refused Forward named.
+        act(&mut r, "go", "/t/a");
+        assert_eq!(r.location_ahead().as_deref(), Some("/t/b"));
+        let fallback_root = r.roots()[0];
+        r.host_forward(fallback_root).unwrap();
+        assert_eq!(r.location_ahead().as_deref(), Some("/t/a"));
+        r.host_forward(fallback_root).unwrap();
+        assert_eq!(r.location_ahead(), None);
+        assert!(r.host_forward(fallback_root).unwrap().is_none());
+
+        act(&mut r, "push", "/t/a");
+        act(&mut r, "push", "/t/b");
+        act(&mut r, "back", "");
+        act(&mut r, "replace", "/t/b#draft");
+        let before = nav(&r);
+        let result = r.host_forward(target);
+        assert_eq!(result.is_err(), handler == "goAndTrap", "{result:?}");
+        assert_eq!(nav(&r), before);
+        assert_eq!(r.location_ahead().as_deref(), Some("/t/b"), "{handler}");
+    }
+}
+
+#[test]
+fn forward_to_the_current_location_consumes_one_destination() {
+    for handler in [None, Some("go")] {
+        let mut b = fixture::builder(&table());
+        if let Some(handler) = handler {
+            let action = b
+                .plan()
+                .actions
+                .iter()
+                .position(|a| b.plan().str(a.name) == handler)
+                .unwrap();
+            b.node(
+                exact_kernel::NodeType::View as u8,
+                Some(exact_plan::NodesId(0)),
+                None,
+                1,
+                &[],
+                &[(
+                    exact_plan::EventKind::Navigate,
+                    exact_plan::ActionsId(action as u32),
+                    &[],
+                )],
+                None,
+            );
+        }
+        let mut r = boot(b.finish().unwrap(), "/");
+        for location in ["/t/a", "/t/b"] {
+            act(&mut r, "push", location);
+        }
+        act(&mut r, "replace", "/t/a");
+        act(&mut r, "push", "/t/b");
+        act(&mut r, "back", "");
+        act(&mut r, "back", "");
+        let before = nav(&r);
+        let root = r.roots()[0];
+        let target = match handler {
+            Some(_) => r.kernel().node(root).unwrap().children()[0],
+            None => root,
+        };
+        assert!(r.host_forward(target).unwrap().is_some(), "{handler:?}");
+        assert_eq!(nav(&r), before);
+        assert_eq!(r.location_ahead().as_deref(), Some("/t/b"));
+        r.host_forward(target).unwrap();
+        assert_eq!(exact_route::top(&nav(&r)).unwrap().url, "/t/b");
+        assert_eq!(r.location_ahead(), None);
+    }
+}
+
+/// LLP 1132 D1, "Cause": work that fell due runs before an input's own
+/// action in its dispatch, and a navigation it makes there is its own, not
+/// the input's.
+#[test]
+fn a_change_says_whether_work_that_fell_due_made_it() {
+    let plan = contract::compile(
+        r#"routes nav
+  home "/"
+  later "/later"
+  now "/now"
+
+component App
+  state armed = false
+  state count = 0
+  task soon when armed
+    after(1000, later)
+  action arm
+    armed = true
+  action later
+    armed = false
+    nav = push(nav, "/later")
+  action bump
+    count = count + 1
+  action now
+    nav = push(nav, "/now")
+  view
+    main navigationKey=`${top(nav).id}` testId="navigation"
+      for e in stack(nav) key=e.id
+        column navigationKey=`${e.id}`
+          button "arm" press=arm testId=`arm-${e.id}`
+          button "bump" press=bump testId=`bump-${e.id}`
+          button "now" press=now testId=`now-${e.id}`
+"#,
+    )
+    .unwrap();
+    let mut r = Runner::boot(
+        plan,
+        Data::default(),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let view = |r: &Runner<Data>, id: &str| {
+        let key = r.kernel().find_first_by_test_id(id).unwrap();
+        r.kernel().node_by_key(key).unwrap().id
+    };
+    let home = nav(&r).tabs[0].stack[0].id;
+    let press = |r: &mut Runner<Data>, id: String, at: f64| {
+        let a = r.dispatch_at(view(r, &id), exact_runner::Event::Press, at);
+        assert!(a.error.is_none(), "{:?}", a.error);
+    };
+    press(&mut r, format!("arm-{home}"), 0.0);
+    r.take_router_change();
+    // The timer is overdue when the press arrives: it pushes before `bump` runs
+    press(&mut r, format!("bump-{home}"), 1500.0);
+    let change = r.take_router_change().unwrap();
+    assert_eq!(change.url, "/later");
+    assert!(change.due, "the timer's push");
+    press(&mut r, format!("now-{home}"), 1600.0);
+    let change = r.take_router_change().unwrap();
+    assert_eq!(change.url, "/now");
+    assert!(!change.due, "the press's own push");
+}
+
+#[test]
+fn external_route_policy_enforces_cold_warm_and_preserves_internal_navigation() {
+    let plan = contract::compile(
+        r#"routes nav external=none fallback=notifUnknown
+  home "/"
+  notifItem "/notifications/item/:id" external=link
+  notifUnknown "/notifications/unknown" external=link
+  transfer "/transfer"
+  secret "/secret" external=none
+  notfound
+component App
+  action goTransfer
+    nav = push(nav, "/transfer")
+  action goSecret
+    nav = go(nav, "/secret")
+  view
+    text top(nav).url
+"#,
+    )
+    .unwrap();
+    // Wait: `secret` inherits table fallback unless no table fallback exists; also test a table without fallback.
+    let no_fb_plan = contract::compile(
+        r#"routes nav
+  home "/"
+  secret "/secret" external=none
+component App
+  action goSecret
+    nav = push(nav, "/secret")
+  view
+    text top(nav).url
+"#,
+    )
+    .unwrap();
+
+    // 1. Normal app icon launch (external_launch == false) opens `/` even when `home` is `external=none`.
+    let mut normal = Runner::boot(
+        plan.clone(),
+        Data::default(),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    assert_eq!(nav(&normal).tabs[0].stack[0].name, "home");
+    assert!(!normal.journal().any(|l| l.contains("refused")));
+
+    // 2. Internal Contract navigation still reaches `external=none` routes freely.
+    normal.act("goTransfer", vec![]).unwrap();
+    assert_eq!(exact_route::top(&nav(&normal)).unwrap().url, "/transfer");
+    normal.act("goSecret", vec![]).unwrap();
+    assert_eq!(exact_route::top(&nav(&normal)).unwrap().url, "/secret");
+    assert!(!normal.journal().any(|l| l.contains("refused")));
+
+    // 3. Warm `resolve_external` admits allowlisted route, redirects disallowed & unknown routes.
+    assert_eq!(
+        normal
+            .resolve_external("/notifications/item/42?src=push")
+            .unwrap(),
+        "/notifications/item/42?src=push"
+    );
+    // An admitted location is handed on without an `_exact_share` no claim admits
+    // (LLP 1133.024 D3). A plan with no router has nothing to strip it and hands the location
+    // on as given.
+    assert_eq!(
+        normal
+            .resolve_external("/notifications/item/42?src=push&_exact_share=forged#top")
+            .unwrap(),
+        "/notifications/item/42?src=push#top"
+    );
+    let no_router = contract::compile("component App\n  view\n    text \"hi\"\n").unwrap();
+    assert_eq!(
+        boot(no_router, "/")
+            .resolve_external("/item?_exact_share=forged")
+            .unwrap(),
+        "/item?_exact_share=forged"
+    );
+    assert_eq!(
+        normal.resolve_external("/transfer").unwrap(),
+        "/notifications/unknown"
+    );
+    assert_eq!(
+        normal.resolve_external("/bogus/path").unwrap(),
+        "/notifications/unknown"
+    );
+    assert!(normal
+        .journal()
+        .any(|l| l.contains("router external refused: route `transfer`")));
+    assert!(normal
+        .journal()
+        .any(|l| l.contains("router external refused: route `notfound`")));
+
+    // 4. Cold external launch (external_launch == true): admitted vs redirected.
+    let ext_launch = exact_runner::time::Launch {
+        external_launch: true,
+        ..exact_runner::time::Launch::NONE
+    };
+    let admitted = exact_runner::time::launching_with(ext_launch.clone(), || {
+        Runner::boot(
+            plan.clone(),
+            Data::default(),
+            Kernel::with_monospace(),
+            Default::default(),
+            "/notifications/item/9",
+        )
+        .unwrap()
+    });
+    assert_eq!(
+        exact_route::top(&nav(&admitted)).unwrap().url,
+        "/notifications/item/9"
+    );
+    let redirected = exact_runner::time::launching_with(ext_launch.clone(), || {
+        Runner::boot(
+            plan.clone(),
+            Data::default(),
+            Kernel::with_monospace(),
+            Default::default(),
+            "/transfer?amount=999",
+        )
+        .unwrap()
+    });
+    assert_eq!(
+        exact_route::top(&nav(&redirected)).unwrap().url,
+        "/notifications/unknown"
+    );
+    assert!(redirected
+        .journal()
+        .any(|l| l.contains("router external launch refused: route `transfer`")));
+
+    // 5. Cold external launch without fallback boots cleanly at `/` and journals refusal.
+    let refused_cold = exact_runner::time::launching_with(ext_launch, || {
+        Runner::boot(
+            no_fb_plan.clone(),
+            Data::default(),
+            Kernel::with_monospace(),
+            Default::default(),
+            "/secret",
+        )
+        .unwrap()
+    });
+    assert_eq!(exact_route::top(&nav(&refused_cold)).unwrap().url, "/");
+    assert!(refused_cold
+        .journal()
+        .any(|l| l.contains("router external launch refused: route `secret`")));
+
+    // 6. Headless-wake `host_launch` redirects with fallback and refuses without fallback.
+    let mut wake = Runner::boot(
+        plan,
+        Data::default(),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    assert!(wake.host_launch("/transfer").unwrap().is_some());
+    assert_eq!(
+        exact_route::top(&nav(&wake)).unwrap().url,
+        "/notifications/unknown"
+    );
+
+    let mut wake_no_fb = Runner::boot(
+        no_fb_plan,
+        Data::default(),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    assert!(wake_no_fb.host_launch("/secret").unwrap().is_none());
+    assert_eq!(exact_route::top(&nav(&wake_no_fb)).unwrap().url, "/");
+    assert!(wake_no_fb.resolve_external("/secret").is_err());
 }

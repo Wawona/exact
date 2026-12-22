@@ -1,6 +1,6 @@
 # Recipe: symbols
 
-`image "symbol:<role>"` is an icon each host draws from its own set (SF Symbols on Apple,
+`image "symbol:<role>"` is an icon each host draws from its set (SF Symbols on Apple,
 matching outlines elsewhere). `image "symbol:sf/<name>"` is any SF Symbol by Apple's name.
 
 ```contract
@@ -22,29 +22,33 @@ component Toolbar
         text "Tomorrow"
 ```
 
-The roles: `add`, `close`, `back`, `forward-chevron`, `chooser`, `compose`, `pencil`, `delete`,
-`search`, `filter` (narrowing a list: Apple's decreasing lines), `adjust` (sliders), `sort`,
-`more`, `ellipsis`, `menu` (a drawer or sidebar), `share`, `copy`, `link`, `pin`, `refresh`,
-`download`, `download-pending`, `install`, `open-app`, `package`, `mail`, `emoji`, `translate`,
-`bookmark`, `heart`, `star` (each with `-fill`), `checkmark`, `select`,
-`circle`, `minus`, `minus-circle`, `alert`, `info` (each with `-fill`), `lock`, `settings`, `home`,
-`person`, `people`, `follow`, `sign-out`, `messages`, `reply`, `send`, `quote`, `at`,
-`hashtag`, `notifications`, `calendar`, `chart`, `activity`, `book`, `document`,
-`list`, `cart`, `layers`, `photo`, `camera`, `microphone`, `waveform`, `speaker`,
-`speaker-mute`, `play`, `pause`, `stop`, `skip-back-15`, `skip-forward-15`, `repeat`,
-`reorder` (a drag handle), `sparkles`, `moon` and more `-fill`s (`home-fill`, `play-fill`…). Unknown literals fail the build; computed ones are checked at runtime.
-`contract vocab symbol` lists roles. A role also takes SF Symbols names and aliases (`gearshape`, `gear`, `trash`, `chevron-right`, `checkmark.circle.fill`): it builds as
-the role, with a warning that names it (`lower-symbol-alias`).
+`contract vocab symbol` lists every role. Unknown literals fail the build; computed
+ones are checked at runtime. Aliases (`gearshape`, `trash`, `chevron-right`)
+build with a `lower-symbol-alias` warning naming the role.
 
-- A role draws everywhere; `sf/<name>` on Apple only. Else add an icon token to
-  `app.tamber`'s `icons`, `icon.rain = icon(sf "cloud.rain", svg "icons/rain.svg")` (a
-  one-colour SVG), and write `symbol:icon.rain`.
+- A role draws everywhere; `sf/<name>` on Apple. Declare other icons in
+  `app.forma`'s `icons`: `icon.rain = icon(sf "cloud.rain", svg "icons/rain.svg")`,
+  used as `symbol:icon.rain`. Alias identical sources (`icon.shower = icon.rain`).
+  Non-template SVGs draw on web, Linux and Apple except watchOS; Apple builds
+  raster assets. `-exact-symbol-rendering="multicolor"` keeps their colours;
+  otherwise they are tinted. Changing a raster SVG needs a new Apple binary.
+  Package SVGs must be templates.
 - A symbol-only button needs an `aria-label`. A tab is a symbol over its text. A symbol beside
   text that says the same is decoration: `aria-hidden=true`, so VoiceOver reads it once.
 - `activity` is an ECG trace (heart, workouts). Done or not done is `DoneMark` (`exact:content`).
-- Leave a symbol's colour unsaid: in a button it is the tint, and it follows dark mode.
-  A `color` written on the symbol is its colour, as `currentcolor` paints an icon on the
-  web; a row's `forward-chevron` is already grey.
+- Leave a symbol's colour unsaid: in a plain button it is the tint, and it follows dark mode.
+  A `color` on the symbol sets its colour, as `currentcolor` paints an icon on the web;
+  a grouped row's `forward-chevron` is already grey.
   Emoji and characters (▦ ☏) aren't icons: they ignore the tint and differ by browser.
-- A symbol takes its text's size. Use `font="-exact-title1"` to follow the reader's
-  text size; `width` does not size its glyph.
+- `font` sets natural size; `font="-exact-title1"` follows text size.
+  A template without `sf` uses its viewBox's aspect, its longer side at one em.
+  An `sf` source keeps platform metrics; its SVG fallback meets the viewBox in an em square.
+  On pages, `width` and `height` size its box.
+  `object-fit="fill"` (default) fills the viewport, meeting the viewBox inside it;
+  `"contain"` fits the natural box; `"cover"` fills and clips; `"none"` keeps natural
+  size; `"scale-down"` only shrinks. `object-position` places it as for an SVG `<img>`.
+- On iOS, a titled native button's symbol follows its title's font; a symbol-only
+  button uses the platform's size. Its image's `font-size` overrides either.
+  Native button images take no `width`,
+  `height` or `object-fit`; to fit a symbol into an authored box, use
+  `button appearance="none"`. Native bars, tabs and menus use platform symbol sizes.

@@ -2,6 +2,9 @@
 import UIKit
 import XCTest
 @testable import ExactKit
+@testable import ExactDialogs
+@testable import ExactNavigation
+@testable import ExactNativeViews
 
 extension PopoverSheetIOSTests {
     func page(session: ExactSession? = nil) throws -> Presenter {
@@ -11,7 +14,7 @@ extension PopoverSheetIOSTests {
         kept = p
         // Agent's observations need a session, but the fixture owns this wire tree.
         p.session = nil
-        p.onIntrinsic = nil; p.onCovers = nil; p.onClipboard = nil; p.onClose = nil
+        p.onIntrinsic = nil; p.onCovers = nil; p.onClipboard = nil; p.onClose = nil; p.onCancel = nil
         p.onPress = nil; p.onFocus = nil; p.onBlur = nil; p.onFocusEvent = nil; p.onKey = nil
         window.frame = scene.screen.bounds
         let controller = UIViewController()
@@ -60,7 +63,7 @@ extension PopoverSheetIOSTests {
     func show(_ name: String = "form", in p: Presenter) throws -> DialogSheetController {
         p.dialogCommand("showModal", name)
         settle { !p.menus.inTransition }
-        let sheet = try XCTUnwrap(p.menus.sheets.top as? DialogSheetController)
+        let sheet = try XCTUnwrap(p.dialogHost.top as? DialogSheetController)
         XCTAssertNotNil(sheet.view.window)
         sheet.view.layoutIfNeeded()
         return sheet
@@ -91,9 +94,9 @@ extension PopoverSheetIOSTests {
         let route = try XCTUnwrap(p.views[30]), owner = try XCTUnwrap(window?.rootViewController)
         let navigation = UIViewController()
         navigation.view.addSubview(route)
-        p.modals.present(route, navigation: navigation, from: owner, preceding: nil, owner: owner)
-        settle { !p.modals.inTransition }
-        return try XCTUnwrap(p.modals.owner)
+        p.modalHost.present(route, navigation: navigation, from: owner, preceding: nil, owner: owner)
+        settle { !p.modalHost.inTransition }
+        return try XCTUnwrap(p.modalHost.owner)
     }
 
     func flushCallbacks() {
@@ -107,12 +110,14 @@ extension PopoverSheetIOSTests {
 final class SheetPresenter: UIViewController {
     let owner: UIViewController
     let transition: SheetDismissal?
+    var willPresent: (() -> Void)?
     init(_ owner: UIViewController, transition: SheetDismissal? = nil) {
         self.owner = owner; self.transition = transition
         super.init(nibName: nil, bundle: nil)
     }
     required init?(coder: NSCoder) { nil }
     override func present(_ controller: UIViewController, animated: Bool, completion: (() -> Void)? = nil) {
+        willPresent?()
         controller.modalPresentationStyle = .fullScreen
         controller.transitioningDelegate = transition
         owner.present(controller, animated: animated, completion: completion)
@@ -164,7 +169,7 @@ enum PopoverScreenModule {
         let set: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<UInt8>?, UInt32, UnsafeMutablePointer<UInt8>?, UInt32) -> Int32 = { _, _, _, _, _ in 0 }
         let destroy: @convention(c) (UnsafeMutableRawPointer?) -> Void = { Unmanaged<UIViewController>.fromOpaque($0!).release() }
         let none: @convention(c) (UnsafeMutableRawPointer?) -> Void = { _ in }
-        put(UInt32(3), at: 0); put(UInt32(168), at: 4); put(UnsafeRawPointer(roster), at: 8)
+        put(NativeViews.tableMajor, at: 0); put(UInt32(168), at: 4); put(UnsafeRawPointer(roster), at: 8)
         put(unsafeBitCast(create, to: UnsafeRawPointer.self), at: 16)
         put(unsafeBitCast(view, to: UnsafeRawPointer.self), at: 24)
         put(unsafeBitCast(set, to: UnsafeRawPointer.self), at: 32)

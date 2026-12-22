@@ -1,67 +1,94 @@
 //! Bounded keyed row realization, driven by actual nested-scrollport feedback.
 //! @ref LLP 1010 §6 / LLP 1041 §8. No historical instance or row-state cache.
 mod api;
+mod depth;
+mod fixed;
 mod index;
 mod inset;
 mod into_view;
 mod keep;
+mod laid_out;
 mod nest;
 mod reach;
+mod recalled;
+mod replacement;
+pub(super) use replacement::ListReading;
 mod rekey;
 mod reorder;
-mod reorder_api;
+pub(crate) use reorder::Offsets;
 mod reorder_group;
 #[cfg(test)]
 mod reorder_tests;
 mod reuse;
+mod sections;
 pub(crate) mod shown;
+mod sizing;
+mod snap;
+use depth::*;
 use shown::in_collection_row;
 mod start;
+mod state;
 #[cfg(test)]
 mod tests;
+mod text;
 mod traversal;
 pub(crate) mod views;
 mod within;
 pub(super) mod work;
 use super::*;
-pub use api::*;
+pub use crate::list_api::*;
 use exact_kernel::PropId;
 use exact_plan::EventKind;
 use index::{MeasurementToken, SizeIndex};
-pub use into_view::{Align, IntoView, IntoViewStatus};
-pub(crate) use keep::idents as keep_mounted;
-pub use reorder_api::*;
+use sizing::Sizing;
+pub(super) use state::{create_state, update_state};
 pub(super) use traversal::{collections_json, invalidate_typography};
 
-/// A collection's data update, through [`super::LISTS`] (LLP 1047.000 §9).
-pub(super) fn update_collection(
-    c: &mut Collection,
-    u: &mut Update<'_>,
-    frames: &[Frame],
-    follow: bool,
-    keep: Option<&Value>,
-) -> Result<(), InstanceError> {
-    c.follow_end(follow);
-    let remount = c.keep_mounted(keep);
-    c.update_data(u, frames, false, remount)
+pub(super) struct DataUpdate<'a> {
+    pub frames: &'a [Frame],
+    pub follow: bool,
+    pub smooth: bool,
+    pub align_end: bool,
+    pub keep: Option<&'a Value>,
+    pub sizing: [Option<&'a Value>; 2],
+    pub children: &'a [Child],
 }
 
-const BOOTSTRAP_ROWS: usize = 16;
-const ESTIMATED_HEIGHT: f64 = 32.0;
+/// A collection's data update, through [`super::LISTS`] (LLP 1047.000 §9).
+fn update_collection(
+    c: &mut Collection,
+    u: &mut Update<'_>,
+    data: DataUpdate<'_>,
+) -> Result<(), InstanceError> {
+    let DataUpdate {
+        frames,
+        follow,
+        smooth,
+        align_end,
+        keep,
+        sizing,
+        children,
+    } = data;
+    c.fixed_children(u, children)?;
+    c.smooth = smooth;
+    let align_changed = c.set_align_end(align_end);
+    c.follow_end(follow);
+    c.resize(u, frames, sizing[0], sizing[1])?;
+    let remount = c.keep_mounted(keep);
+    c.update_data(u, frames, false, remount)?;
+    if align_changed {
+        c.emit_children(u)?;
+    }
+    Ok(())
+}
+
 /// Travel the window leads by, past its viewport of overscan.
 const LEAD_SECONDS: f64 = 0.25;
-/// A mounted row farther than this many viewports from what shows retires
-/// with any report, whatever its limit.
-const FAR_VIEWPORTS: f64 = 2.0;
-
-/// What a window that leans ([`CollectionFill::lean`]) keeps behind its
-/// travel, in viewports.
-const LEAN_BEHIND: f64 = 0.5;
-
-/// How far the window reaches past the viewport, before and after it: one
-/// viewport each side, and toward the side the list travels, a quarter
-/// second of that travel more, up to two viewports. A fill that leans keeps
-/// [`LEAN_BEHIND`] of a viewport on the side it travels from.
+/// How far the window reaches past the viewport, before and after it:
+/// [`keep_viewports`] each side, and toward the side the list travels, one
+/// viewport and a quarter second of that travel more, up to three
+/// viewports. A fill that leans keeps [`LEAN_BEHIND`] of a viewport on the
+/// side it travels from.
 fn lead(viewport: f64, fill: CollectionFill) -> [f64; 2] {
     let velocity = fill.velocity;
     let extra = travel_lead(viewport, velocity);
@@ -69,12 +96,14 @@ fn lead(viewport: f64, fill: CollectionFill) -> [f64; 2] {
     let behind = if fill.lean && velocity != 0.0 {
         viewport * LEAN_BEHIND
     } else {
-        viewport
+        viewport * keep_viewports(fill)
     };
     if velocity > 0.0 {
         [behind * k, (viewport + extra) * k]
-    } else {
+    } else if velocity < 0.0 {
         [(viewport + extra) * k, behind * k]
+    } else {
+        [behind * k, behind * k]
     }
 }
 
@@ -84,54 +113,19 @@ fn travel_lead(viewport: f64, velocity: f64) -> f64 {
     (velocity.abs() * LEAD_SECONDS).min(viewport * 2.0)
 }
 
-/// 1.0's bits: the process's lead scale (a host may boot on one thread and
-/// run on another).
-static LEAD_SCALE: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0x3FF0_0000_0000_0000);
-
-/// How much of a window's lead past its viewport collections realize: 1,
-/// the default, all of it; a host drawing its first frame may ask for 0 (the
-/// rows that show), then 1 once that frame is out, so the rows past the
-/// viewport mount after the first frame instead of before it.
-pub fn set_lead_scale(scale: f64) {
-    LEAD_SCALE.store(
-        scale.clamp(0.0, 1.0).to_bits(),
-        std::sync::atomic::Ordering::Relaxed,
-    );
-}
-
-/// The provisional extent (px along the axis) a list with no port yet
-/// realizes rows for: by default sixteen 32 px rows' worth; a host that knows
-/// its viewport sets it ([`set_bootstrap_extent`]).
-static BOOTSTRAP_EXTENT: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new((BOOTSTRAP_ROWS as f64 * ESTIMATED_HEIGHT).to_bits());
-
-/// How far a new list's first rows reach before its port is reported: a
-/// host passes its viewport's extent, so the rows that can show are built
-/// with the list instead of in a second commit after the first layout (at
-/// most sixteen rows; a list's `initial-item-count` still wins).
-pub fn set_bootstrap_extent(px: f64) {
-    if px.is_finite() && px > 0.0 {
-        BOOTSTRAP_EXTENT.store(px.to_bits(), std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-/// Candidates from one accepted geometry report. The second edge may run only
-/// after a pure no-op first action. State changes defer it until settlement.
-pub(crate) struct CollectionEdges {
-    pub first: EventKind,
-    pub end_after_noop: bool,
-}
-
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Mounted {
     position: usize,
+    ident: Rc<str>,
     wrapper: ViewId,
     epoch: u64,
     token: MeasurementToken,
     preview_target: Option<f64>,
     /// Hidden while a ghost stands for it (LLP 1094 D6).
     preview_hidden: bool,
+    /// Its root says `display: none` in a list with a gap: its wrapper is
+    /// no flex item either, so no gap is laid out around it (`sizing.rs`).
+    undisplayed: bool,
     /// The position and count the wrapper last published (`aria-posinset`,
     /// `aria-setsize`), for hosts that select and copy across rows.
     published: (usize, usize),
@@ -141,12 +135,20 @@ struct Mounted {
     /// Past the window, kept for the next row it needs ([`reuse`]).
     held: bool,
 }
-#[derive(Debug)]
+
+// Both window publication paths share the sort, including under LTO.
+#[inline(never)]
+fn sort_mounted(rows: &mut [Mounted]) {
+    rows.sort_by_key(|row| row.position);
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct Collection {
     /// The app modes around the list (LLP 1121 D5): what a row it mounts
     /// later, on a report, is in.
     pub(crate) around: super::theme::Around,
     preview: Option<reorder::Preview>,
+    pending_drops: Vec<reorder::PendingDrop>,
     /// The gap a grouped session opens here as its target (LLP 1094 D4).
     incoming: Option<reorder_group::Incoming>,
     /// The dragged row's identity while a ghost stands for it (D6).
@@ -154,11 +156,16 @@ pub(crate) struct Collection {
     /// Emit preview offsets at once: the rows moved with them (D8).
     instant: bool,
     view: ViewId,
+    node: NodesId,
     /// Fixed at creation from the list's style (LLP 1070 H1).
     axis: ListAxis,
     region: RegionsId,
+    fixed: Option<fixed::Fixed>,
     index: SizeIndex,
     estimated_height: f64,
+    /// Its estimate and gap as last read (`sizing.rs`); `estimated_height`
+    /// is a row's extent before measurement, the gap after it included.
+    sizing: Sizing,
     bootstrap_rows: usize,
     /// The list's literal size along its axis, when it declares one.
     declared_port: Option<f64>,
@@ -169,27 +176,46 @@ pub(crate) struct Collection {
     string_keys: bool,
     mounted: Vec<Mounted>,
     any_awaiting: bool,
+    slack_spacer: Option<(ViewId, f64)>,
     spacers: Vec<(ViewId, f64)>,
     children: Vec<ViewId>,
     revision: u64,
+    /// Earliest revision sharing the current scroll coordinate space. Pure
+    /// build-only fills (`create_only`, no measurements, no correction, same
+    /// extent) advance `revision` without advancing `offset_revision`, so
+    /// quiet mailbox travel emitted before main applies that fill still
+    /// updates `g.offset` ahead of an intervening data update.
+    offset_revision: u64,
     /// Moves only when the list's keys changed (an item put in, taken out or
     /// moved), never for its window, a measurement or a scroll: a host tells
     /// authored row moves from the list's own by it, with a row's own resize
     /// ([`Tree::collection_data`]).
     data_generation: u64,
+    /// The unmounted sections' row kinds, computed only for a native table that asks.
+    section_rows: RefCell<Option<Rc<[SectionRun]>>>,
     next_epoch: u64,
     zero_heights: std::collections::BTreeSet<String>,
     geometry: Option<CollectionFeedback>,
     correction: Option<AnchorCorrection>,
     follow_end: bool,
-    /// The list's `scroll-behavior: smooth`: its end-follow and its smooth
-    /// `scrollIntoView` corrections ask the host to animate (LLP 1070.000 §6.2).
+    /// Whether the list's current `scroll-behavior` asks the host to animate
+    /// its end-follow corrections (LLP 1070.000 §11).
     smooth: bool,
+    /// `align-content: end | flex-end` on a vertical list: realized via safe
+    /// underflow slack outside [`SizeIndex`].
+    align_end: bool,
     edge_handlers: [bool; 2],
     reorderable: bool,
     edge_armed: [bool; 2],
     /// Each edge's row when it last fired ([`Collection::disarm_edge`]).
     edge_fired: [Option<Rc<str>>; 2],
+    /// A page landed before the first row: the start re-arms at the first
+    /// report whose window is measured ([`Collection::page_before_start`]).
+    start_owed: bool,
+    /// `reachstart` fired, and neither a change to the rows nor the start
+    /// re-arming has come since: rows put after a leading run at the top
+    /// are its page ([`Collection::end_list_anchor`]).
+    start_asked: bool,
     /// The last realization left window rows unbuilt or kept rows past it.
     pending: bool,
     /// The outer list whose row holds this one (LLP 1070 N1).
@@ -207,7 +233,7 @@ pub(crate) struct Collection {
     /// This list started where a kept position said.
     restored: bool,
     /// That position, until a host reports one.
-    restored_at: Option<(Rc<str>, f64)>,
+    restored_at: Option<nest::ReadingPosition>,
     /// A `scrollIntoView` under way (LLP 1070.000).
     target: Option<into_view::Target>,
     /// The last report said the reader's scroll is under way and a jump
@@ -216,6 +242,12 @@ pub(crate) struct Collection {
     /// The last report said the host animates a smooth correction
     /// ([`CollectionFill::animating`]).
     animating: bool,
+    /// The last report's window was deep ([`CollectionFill::deep`]): what
+    /// the runner realizes on its own (a data update, a pin change, new
+    /// estimates) keeps the window the host asks for.
+    deep: bool,
+    /// The actual port, when reports plan a destination instead.
+    view_offset: Option<f64>,
     /// A request ended or began while the host animated, which stops the
     /// animation where the port is: until a report says where, nothing
     /// anchors and a request waits.
@@ -236,6 +268,9 @@ pub(crate) struct Collection {
     keep: Vec<Rc<str>>,
     /// `scroll-start: end`, until the list has opened there.
     at_end: bool,
+    /// `scroll-start: end`, for good: rows put before its window keep its
+    /// last visible row (@ref LLP 1168.000 D1.2).
+    opens_at_end: bool,
     /// Consecutive reports that said the port was travelling, while it opens.
     end_travel: u8,
     /// The followed end last sent as a correction (`start::at_target`).
@@ -243,12 +278,17 @@ pub(crate) struct Collection {
     /// What a retiring row may be rebound to another item under (LLP 1078):
     /// `None` when no row of this list can be.
     reuse: Option<Rc<reuse::Reuse>>,
+    /// Plan slot indices owned by this collection's row arm.
+    row_slots: Vec<u32>,
+    /// It has shown its settled first rows (`live`), recorded by the report, or the commit that measures its rows,
+    /// that confirmed them.
+    live: bool,
 }
 fn index_error(e: index::IndexError) -> InstanceError {
-    InstanceError::Collection(e.to_string())
+    InstanceError::collection(e.to_string())
 }
 fn invalid(message: &str) -> InstanceError {
-    InstanceError::Collection(message.into())
+    InstanceError::collection(message)
 }
 // Only valid scalar keys may carry the prior ordered uniqueness proof. Keep
 // signed-zero changes on the normal path so the stored Value stays exact.
@@ -290,6 +330,82 @@ impl Collection {
         self.geometry = Some(g);
     }
 
+    /// @ref LLP 1010 §6.12 — whether the list has shown its settled first
+    /// rows, as a report, or the commit that measures them, confirmed them
+    /// (`note_settled`). Opening, restoring and a new incarnation are not
+    /// live, and what changes rows then moves none. Once live, it stays so.
+    pub(crate) fn live(&self) -> bool {
+        self.live
+    }
+
+    /// After an accepted report, or the commit that measures the rows the last one found
+    /// (`measure_laid_out`): it confirmed the list's first rows settled
+    /// when the host showed a port at rest (not animating toward a
+    /// destination), nothing is pending, no correction is outstanding (the
+    /// start at a list's end or a restored place included; a correction a
+    /// measurement asked for is outstanding until a report takes it), a list
+    /// that opens at its end has opened there, and its rows are there, each
+    /// displayed mounted one measured (an undisplayed one takes no room), one
+    /// of them with a size in the port: a port of fixed content alone, or of
+    /// undisplayed rows, shows no row an edit could move.
+    pub(super) fn note_settled(&mut self) {
+        let shown = self.geometry.as_ref().is_some_and(|g| g.port_main > 0.0);
+        if self.live
+            || !shown
+            || self.animating
+            || self.at_end
+            || self.pending
+            || self.correction.is_some()
+        {
+            return;
+        }
+        if self.rows_measured() && self.shows_a_row() {
+            self.live = true;
+        }
+    }
+
+    /// Whether the list's rows are there: it has rows (an empty list's are yet
+    /// to come), some are mounted, and each displayed mounted row is measured
+    /// (an undisplayed one takes no room, and a host reports no size for it).
+    /// Whether the rows it holds are there: it holds data or fixed content,
+    /// and each displayed mounted row is measured. None mounted passes, as
+    /// fixed content taller than the window leaves no data row in it.
+    pub(super) fn rows_measured(&self) -> bool {
+        (self.index.len() > 0 || self.fixed.is_some())
+            && self
+                .mounted
+                .iter()
+                .all(|m| m.undisplayed || self.index.is_measured_at(m.position))
+    }
+
+    /// Whether the port shows a row: a displayed, measured mounted one whose
+    /// own extent, the gap after it left out, has a size and overlaps the port
+    /// the host last reported.
+    fn shows_a_row(&self) -> bool {
+        let Some(g) = &self.geometry else {
+            return false;
+        };
+        let offset = self.view_offset.unwrap_or(g.offset);
+        self.mounted.iter().any(|m| {
+            if m.undisplayed || !self.index.is_measured_at(m.position) {
+                return false;
+            }
+            let (Some(start), Some(height)) =
+                (self.index.prefix(m.position), self.index.height(m.position))
+            else {
+                return false;
+            };
+            let body = (height - self.index.item_gap()).max(0.0);
+            body > 0.0 && start < offset + g.port_main && start + body > offset
+        })
+    }
+
+    pub(super) fn bump_revision(&mut self) -> Result<(), InstanceError> {
+        advance(&mut self.revision)?;
+        self.offset_revision = self.revision;
+        Ok(())
+    }
+
     pub(super) fn follow_end(&mut self, enabled: bool) {
         self.follow_end = enabled;
     }
@@ -315,232 +431,17 @@ impl Collection {
     ) -> Result<(), InstanceError> {
         self.end_preview(u)?;
         let anchor = self.anchor()?;
+        self.index.clear_recalled();
         self.invalidate_height_estimates()?;
-        self.restore_unless_unknown(anchor)?;
+        self.restore_unless_unknown(anchor, false)?;
         // Invalidated zeroes now have positive estimates. Re-select the window
         // and emit its spacers in this commit, even if no old rows were mounted;
         // otherwise the host has nothing to lay out and cannot measure again.
-        self.realize_window(u, frames, false, CollectionFill::default())?;
-        advance(&mut self.revision)?;
+        self.realize_window(u, frames, false)?;
+        self.bump_revision()?;
         Ok(())
     }
-    pub(super) fn create(
-        u: &mut Update<'_>,
-        node: NodesId,
-        view: ViewId,
-        frames: &[Frame],
-    ) -> Result<Option<Box<Self>>, InstanceError> {
-        let plan = u.env.plan;
-        let descriptor = plan.node(node);
-        let mut enabled = false;
-        let mut follow_end = false;
-        let mut smooth = false;
-        let mut at_end = false;
-        let mut reach = reach::Margin::default();
-        let mut keep = Vec::new();
-        let mut estimated_height = ESTIMATED_HEIGHT;
-        let mut initial: Option<usize> = None;
-        let mut axis = ListAxis::Vertical;
-        // The list's own literal size on each axis (`height=399`), which
-        // bounds the rows its first frame needs: [vertical, horizontal].
-        let mut declared: [Option<f64>; 2] = [None, None];
-        for binding in descriptor.bindings.iter().map(|b| plan.binding(b)) {
-            if binding.kind == BindingKind::Style {
-                use exact_kernel::StyleId;
-                let slot = match binding.id {
-                    id if id == StyleId::Height as u16 || id == StyleId::MaxHeight as u16 => {
-                        Some(0)
-                    }
-                    id if id == StyleId::Width as u16 || id == StyleId::MaxWidth as u16 => Some(1),
-                    _ => None,
-                };
-                if let Some(slot) = slot {
-                    if let Value::Number(n) = u.eval(binding.expr, frames)? {
-                        if n.is_finite() && n > 0.0 {
-                            declared[slot] = Some(declared[slot].map_or(n, |d: f64| d.min(n)));
-                        }
-                    }
-                }
-            }
-            // A flex list is CSS's row (the compiler refuses the other
-            // directions); its main axis is horizontal.
-            if binding.kind == BindingKind::Style
-                && binding.id == exact_kernel::StyleId::Display as u16
-                && u.eval(binding.expr, frames)?.as_str() == Some("flex")
-            {
-                axis = ListAxis::Horizontal;
-            }
-            if binding.kind == BindingKind::Style
-                && binding.id == exact_kernel::StyleId::ScrollBehavior as u16
-                && u.eval(binding.expr, frames)?.as_str() == Some("smooth")
-            {
-                smooth = true;
-            }
-            if binding.kind == BindingKind::Prop && binding.id == PropId::Virtualized as u16 {
-                enabled = u.eval(binding.expr, frames)? == Value::Bool(true);
-            }
-            if binding.kind == BindingKind::Prop && binding.id == PropId::ScrollFollowEnd as u16 {
-                follow_end = u.eval(binding.expr, frames)? == Value::Bool(true);
-            }
-            if binding.kind == BindingKind::Prop && binding.id == PropId::ReachMargin as u16 {
-                let margin = u.eval(binding.expr, frames)?;
-                reach = margin
-                    .as_str()
-                    .and_then(reach::Margin::parse)
-                    .ok_or_else(|| {
-                        invalid("reach margin must be one or two nonnegative px or % lengths")
-                    })?;
-            }
-            if binding.kind == BindingKind::Prop && binding.id == PropId::KeepMounted as u16 {
-                keep = keep::idents(&u.eval(binding.expr, frames)?).unwrap_or_default();
-            }
-            if binding.kind == BindingKind::Prop && binding.id == PropId::ScrollStart as u16 {
-                at_end = u.eval(binding.expr, frames)?.as_str() == Some("end");
-            }
-            if binding.kind == BindingKind::Prop
-                && (binding.id == PropId::EstimatedItemHeight as u16
-                    || binding.id == PropId::EstimatedItemWidth as u16)
-            {
-                let Value::Number(height) = u.eval(binding.expr, frames)? else {
-                    return Err(invalid("estimated item height must be a number"));
-                };
-                if !height.is_finite() || height <= 0.0 {
-                    return Err(invalid("estimated item height must be positive and finite"));
-                }
-                estimated_height = height;
-            }
-            if binding.kind == BindingKind::Prop && binding.id == PropId::InitialItemCount as u16 {
-                let Value::Number(count) = u.eval(binding.expr, frames)? else {
-                    return Err(invalid("initial item count must be a number"));
-                };
-                if !(count.fract() == 0.0 && (1.0..=64.0).contains(&count)) {
-                    return Err(invalid(
-                        "initial item count must be a whole number from 1 to 64",
-                    ));
-                }
-                initial = Some(count as usize);
-            }
-        }
-        if !enabled {
-            return Ok(None);
-        }
-        if descriptor.node_type != exact_kernel::NodeType::List as u8 {
-            return Err(invalid("virtualized requires List"));
-        }
-        let child_sites = u.sites.children(Some(node), descriptor.arm);
-        let [(_, Site::Region(region))] = child_sites else {
-            return Err(invalid("collection needs one direct `for`"));
-        };
-        let region = *region;
-        let row = plan.region(region);
-        if row.kind != RegionKind::Each || row.arms.len != 1 {
-            return Err(invalid("collection needs one `for` arm"));
-        }
-        if !matches!(
-            u.sites.children(None, row.arms.iter().next()),
-            [(_, Site::Node(_))]
-        ) {
-            return Err(invalid("collection row needs one flow root"));
-        }
-        let inner = traversal::validate_nesting(plan, u.sites, region)?;
-        let reuse = reuse::Reuse::new(plan, u.sites, region);
-        let nested = inner.is_some();
-        let port = declared[match axis {
-            ListAxis::Vertical => 0,
-            ListAxis::Horizontal => 1,
-        }];
-        // A list's reads of its own options are its structure, as a region's
-        // subject is: a trap here still poisons (LLP 1017.003 D3).
-        let mut manual = false;
-        for b in descriptor.bindings.iter().map(|b| plan.binding(b)) {
-            if b.kind == BindingKind::Prop && b.id == PropId::ScrollRestoration as u16 {
-                manual |= u.eval(b.expr, frames)?.as_str() == Some("manual");
-            }
-        }
-        let mut this = Box::new(Self {
-            // What a later row is in, not the visit's re-theme of the rest.
-            around: super::theme::Around {
-                retheme: false,
-                ..u.theme.clone()
-            },
-            preview: None,
-            incoming: None,
-            hidden: None,
-            instant: false,
-            view,
-            axis,
-            region,
-            index: SizeIndex::new(estimated_height).map_err(index_error)?,
-            estimated_height,
-            // The provisional extent ([`set_bootstrap_extent`]), capped at
-            // sixteen rows, unless the list says how many (`initial-item-count`).
-            // Actual nested-scrollport feedback determines the real window.
-            bootstrap_rows: initial.unwrap_or(
-                ((f64::from_bits(BOOTSTRAP_EXTENT.load(std::sync::atomic::Ordering::Relaxed))
-                    / estimated_height)
-                    .ceil()
-                    .min(
-                        port.filter(|_| in_collection_row(plan, frames))
-                            .map_or(f64::INFINITY, |p| (p / estimated_height).ceil() + 1.0),
-                    )
-                    .clamp(1.0, BOOTSTRAP_ROWS as f64)) as usize,
-            ),
-            declared_port: port,
-            items: Items::default(),
-            keys: Vec::new(),
-            dups: BTreeMap::new(),
-            string_keys: true,
-            mounted: Vec::new(),
-            any_awaiting: false,
-            spacers: Vec::new(),
-            children: Vec::new(),
-            revision: 0,
-            data_generation: 0,
-            next_epoch: 0,
-            zero_heights: Default::default(),
-            geometry: None,
-            correction: None,
-            follow_end,
-            smooth,
-            edge_handlers: [EventKind::Reachstart, EventKind::Reachend].map(|event| {
-                descriptor
-                    .handlers
-                    .iter()
-                    .any(|h| plan.handler(h).event == event)
-            }),
-            reorderable: descriptor
-                .handlers
-                .iter()
-                .any(|h| plan.handler(h).event == EventKind::Reorderdrop),
-            edge_armed: [true; 2],
-            edge_fired: [None, None],
-            pending: false,
-            parent: None,
-            nested,
-            inner,
-            inner_pins: Default::default(),
-            kept: Default::default(),
-            manual,
-            restored: false,
-            restored_at: None,
-            target: None,
-            scrolling: false,
-            animating: false,
-            port_unknown: false,
-            request: 0,
-            into_view_status: None,
-            covered: [0.0; 2],
-            start_offset: 0.0,
-            reach,
-            keep,
-            at_end,
-            end_travel: 0,
-            end_sent: f64::NAN,
-            reuse,
-        });
-        this.update_data(u, frames, true, false)?;
-        Ok(Some(this))
-    }
+
     /// Bring the rows up to date when the subject, the keys' other inputs or
     /// anything a mounted row reads changed; `fresh` on creation, `remount`
     /// when the rows it keeps mounted changed.
@@ -551,7 +452,7 @@ impl Collection {
         fresh: bool,
         remount: bool,
     ) -> Result<(), InstanceError> {
-        let deps = &u.sites.deps;
+        let deps = &u.sites.data.deps;
         let index = self.region.0 as usize;
         let keys_stale = fresh || u.stale_outside(&deps.keys[index], 1);
         let data_changed = keys_stale || u.stale(&deps.subjects[index]);
@@ -573,17 +474,39 @@ impl Collection {
         if changed {
             self.end_preview(u)?;
             self.unsettle_incoming();
+            self.section_rows.get_mut().take();
         }
         self.instant = instant;
         let anchor = if changed { self.anchor()? } else { None };
-        let drop_anchor = if changed { self.drop_anchor()? } else { None };
+        let bottom = if changed { self.bottom_anchor()? } else { None };
+        let drop_anchor = if changed {
+            self.drop_anchor(u.env.now_ms)?
+        } else {
+            None
+        };
         // Items that changed in place: the same keys in the same order, and
         // no input of the rows' bodies or keys changed (a live tick's prices).
         let mut in_place: Option<Vec<usize>> = None;
-        let (last, count) = (self.last_key(), self.index.len());
+        // A key put in, taken out or moved, or a row whose value is not
+        // equal: what ends a `reachstart` asked. An answer's other fields, a
+        // row body's or a key's inputs, and equal rows do not.
+        let mut rows_answered = false;
+        let (order, last, count) = (self.index.order(), self.last_key(), self.index.len());
         if data_changed {
             let descriptor = u.env.plan.region(self.region);
-            let Value::List(items) = u.eval(descriptor.subject, frames)? else {
+            let Value::List(items) = u
+                .eval_named(descriptor.subject, frames, || "each subject".into())
+                .map_err(|e| {
+                    e.at_view(
+                        self.view,
+                        u.env
+                            .plan
+                            .region(self.region)
+                            .parent
+                            .expect("collection parent"),
+                    )
+                })?
+            else {
                 return Err(InstanceError::SubjectKind {
                     region: self.region,
                 });
@@ -623,6 +546,11 @@ impl Collection {
                         .collect(),
                 );
             }
+            // Asked only while a `reachstart` is unanswered: a pass over the
+            // keys' identities and the rows, told apart as the JS target's
+            // `eq` tells them (signed zero apart, NaN itself).
+            rows_answered = self.start_asked
+                && reach::rows_answered(&order, &self.index.order(), &self.items, &items);
             self.items = items;
             self.forget_departed();
         }
@@ -638,6 +566,7 @@ impl Collection {
             }
             if self.index.len() == 0 {
                 self.edge_armed = [true; 2];
+                self.start_owed = false;
             }
             // @ref LLP 1010 (2026-09-29 ruling, provisional) — rows that
             // arrived are a new end: the old last row is still here with rows
@@ -650,20 +579,40 @@ impl Collection {
             if kept.is_some_and(|p| p + 1 < self.index.len() || self.index.len() > count) {
                 self.edge_armed[1] = true;
             }
+            if self.edge_handlers[0] && self.page_before_start(&order) {
+                self.start_owed = true;
+            }
+            let anchor = self.end_list_anchor(&order, anchor, bottom);
+            // An answer that changes the rows ends what `reachstart` asked:
+            // a page, a replacement or any other change to them. An empty
+            // or identical answer changes none, nor does one that changes
+            // only its other fields, and the start re-arming ends it then
+            // ([`Collection::geometric_edges`]).
+            if rows_answered {
+                self.start_asked = false;
+            }
             let anchor = self.committed_anchor(anchor, drop_anchor);
             self.cancel_if_row_left();
-            self.restore_unless_unknown(anchor)?;
+            self.restore_unless_unknown(anchor, true)?;
+        }
+        if fresh {
+            if let Some(seed) = u
+                .list_seeds
+                .and_then(|seeds| seeds.get(u.env.plan.region(self.region).parent?, frames))
+            {
+                self.seed_reading(seed)?;
+            }
         }
         self.start_at_end();
         // A changed set that mounts a row: the host measures it.
         let mounts = remount
             && !changed
             && (self.kept_rows().iter()).any(|p| !self.mounted.iter().any(|m| m.position == *p));
-        let realized = self.realize_window(u, frames, true, CollectionFill::default());
+        let realized = self.realize_window(u, frames, true);
         self.instant = false;
         realized?;
         if mounts {
-            advance(&mut self.revision)?;
+            self.bump_revision()?;
         }
         if changed {
             let unchanged = previous.is_some_and(|mut before| {
@@ -672,7 +621,7 @@ impl Collection {
                 before == now
             });
             if !unchanged {
-                advance(&mut self.revision)?;
+                self.bump_revision()?;
             }
         }
         Ok(())
@@ -713,14 +662,19 @@ impl Collection {
     fn restore_unless_unknown(
         &mut self,
         anchor: Option<index::Anchor>,
+        allow_smooth: bool,
     ) -> Result<(), InstanceError> {
         if self.port_unknown {
             self.correction = None;
             return Ok(());
         }
-        self.restore(anchor)
+        self.restore(anchor, allow_smooth)
     }
-    fn restore(&mut self, anchor: Option<index::Anchor>) -> Result<(), InstanceError> {
+    fn restore(
+        &mut self,
+        anchor: Option<index::Anchor>,
+        allow_smooth: bool,
+    ) -> Result<(), InstanceError> {
         if let (Some(anchor), Some(g)) = (anchor, &mut self.geometry) {
             let corrected = self
                 .index
@@ -740,18 +694,24 @@ impl Collection {
                     Some(_) => None,
                     None => Some(g.offset),
                 };
-                // A followed end that moved, once the list has opened, is the
-                // reader's own content arriving (a message sent): smooth if
-                // the list says so.
-                let smooth = self.smooth
+                // A followed end that moved in an authored update, once the
+                // list has opened, is the reader's own content arriving (a
+                // message sent): smooth if the list says so. Measurement and
+                // layout corrections stay instant.
+                let smooth = allow_smooth
+                    && self.smooth
                     && index::SizeIndex::follows_end(&anchor)
                     && !self.at_end
                     && from.is_none();
+                let to_end = index::SizeIndex::follows_end(&anchor)
+                    && from.is_none()
+                    && anchor.beyond() == 0.0;
                 self.correction = Some(AnchorCorrection {
                     scroll_sequence: g.scroll_sequence,
                     offset: corrected,
                     from,
                     smooth,
+                    to_end,
                 });
                 g.offset = corrected;
                 if self.restored_at.is_some() {
@@ -786,27 +746,29 @@ impl Collection {
             .and_then(|i| self.index.key(i))
             .map(str::to_owned)
     }
-    /// Realize the window: every row it owes (visible and pinned), then, on
-    /// a limited report, at most `fill.limit` more, nearest the viewport on
-    /// the side of travel first, retiring at most `max(2·limit, 4)` rows past
-    /// the window (none for a limit of zero), farthest first, more when the
-    /// rows kept past the window would outnumber the window's own, and every
-    /// row more than two viewports from what shows (@ref LLP 1050.000 §6). A
-    /// data update realizes the whole window. What a limit leaves undone is
-    /// `pending`.
+    /// Realize the whole window on the runner's own account (a data update,
+    /// new estimates, a pin released, a restored position), in the window
+    /// the last report asked for ([`Self::own_fill`]).
     fn realize_window(
         &mut self,
         u: &mut Update<'_>,
         frames: &[Frame],
         update: bool,
-        fill: CollectionFill,
     ) -> Result<(), InstanceError> {
-        self.realize_window_with_row(u, frames, update, fill, None, false)
+        let fill = self.own_fill();
+        self.realize_window_with_row(u, frames, update, fill, None, Leaving::Own)
     }
 
-    /// A requested row is owed even when its measured height or port is
-    /// zero. `retire_leaving`: every row past the window retires, whatever
-    /// the limit (the pins changed).
+    /// Realize the window: every row it owes (visible and pinned), then, on
+    /// a limited report, at most `fill.limit` more, nearest the viewport on
+    /// the side of travel first, retiring at most `max(2·limit, 4)` rows past
+    /// the window (none for a limit of zero, nor at rest in a deep window),
+    /// farthest first, more when the rows kept past the window would
+    /// outnumber the window's own, and every row more than
+    /// [`far_viewports`] from what shows (@ref LLP 1050.000 §6). An
+    /// unlimited report and a data update realize the whole window. What a
+    /// limit leaves undone is `pending`. A requested row is owed even when
+    /// its measured height or port is zero.
     fn realize_window_with_row(
         &mut self,
         u: &mut Update<'_>,
@@ -814,8 +776,9 @@ impl Collection {
         update: bool,
         fill: CollectionFill,
         required: Option<usize>,
-        retire_leaving: bool,
+        leaving_rows: Leaving,
     ) -> Result<(), InstanceError> {
+        self.fixed_window()?;
         let limit = fill.limit.filter(|_| !update);
         let glimpse = fill.glimpse && limit.is_some();
         let mut owed: Vec<std::ops::Range<usize>> = Vec::new();
@@ -865,14 +828,9 @@ impl Collection {
                 ranges.sort_unstable_by_key(|range| range.start);
             }
         }
-        let mut old: BTreeMap<String, Mounted> = std::mem::take(&mut self.mounted)
+        let mut old: BTreeMap<Rc<str>, Mounted> = std::mem::take(&mut self.mounted)
             .into_iter()
-            .map(|row| {
-                (
-                    super::ident(&row.row.key, row.row.dup).expect("validated"),
-                    row,
-                )
-            })
+            .map(|row| (Rc::clone(&row.ident), row))
             .collect();
         // The rows a glimpse leaves are optional, and none is admitted.
         if let (Some((middle, visible)), Some(limit)) = (glimpsed, limit) {
@@ -910,13 +868,13 @@ impl Collection {
         // With reuse, the rows nothing mounts are built once the retiring
         // rows are known, so one can be rebound to each (LLP 1078).
         let reusing = self.reusing(u);
-        let mut needed: Vec<(usize, String)> = Vec::new();
+        let mut needed: Vec<(usize, Rc<str>)> = Vec::new();
         for position in ranges.into_iter().flatten() {
-            let text = self.index.key(position).unwrap().to_owned();
-            let mounted = match old.remove(&text) {
+            let text = Rc::clone(self.index.shared_key(position).unwrap());
+            let mounted = match old.remove(text.as_ref()) {
                 Some(mut mounted) => {
                     mounted.held = false;
-                    let body = &u.sites.deps.bodies[self.region.0 as usize];
+                    let body = &u.sites.data.deps.bodies[self.region.0 as usize];
                     let dirty = self.reposition(&mut mounted, position, body.reads_position());
                     if update {
                         update_row(u, &mut mounted.row, frames, dirty, body)?;
@@ -941,7 +899,16 @@ impl Collection {
         // A build-only report retires nothing (LLP 1072 §5): rows past the
         // window stay, and the report is pending until an immediate one.
         if fill.create_only && !update {
-            self.build_needed(u, needed, Vec::new(), Vec::new(), None, 0, frames)?;
+            self.build_needed(
+                u,
+                needed,
+                Vec::new(),
+                Vec::new(),
+                None,
+                0,
+                far_viewports(fill),
+                frames,
+            )?;
             let mut kept = false;
             for (text, mut mounted) in old {
                 match self.index.position(&text) {
@@ -962,18 +929,23 @@ impl Collection {
                     }
                 }
             }
-            self.mounted.sort_by_key(|row| row.position);
+            sort_mounted(&mut self.mounted);
             self.pending = pending || kept;
             self.emit_children(u)?;
             self.emit_preview(u)?;
             return Ok(());
         }
-        // Rows past the window: all retire, unless a limited report bounds it.
-        let mut leaving: Vec<(f64, String, Mounted)> = Vec::new();
+        // Rows past the window: all retire, unless a limited report bounds
+        // it or the runner's own realization keeps a deep window at rest.
+        let bounded = limited.or_else(|| {
+            port.filter(|_| leaving_rows == Leaving::Own && keeps_at_rest(fill))
+                .map(|port| (0, port))
+        });
+        let mut leaving: Vec<(f64, Rc<str>, Mounted)> = Vec::new();
         let mut retiring: Vec<Mounted> = Vec::new();
-        let mut kept: Vec<(f64, String, Mounted)> = Vec::new();
+        let mut kept: Vec<(f64, Rc<str>, Mounted)> = Vec::new();
         for (text, mut mounted) in old {
-            match (limited, self.index.position(&text)) {
+            match (bounded, self.index.position(&text)) {
                 (Some((_, (top, end))), Some(p)) => {
                     leaving.push((self.distance(p, top, end).1, text, mounted))
                 }
@@ -990,13 +962,19 @@ impl Collection {
                 }
             }
         }
-        if let Some((limit, (top, end))) = limited {
+        if let Some((limit, (top, end))) = bounded {
             // A rescue (no limit past what shows) only builds; slices retire,
-            // but a row two viewports past what shows always goes: travel
-            // faster than slices retire must not keep every row it passed.
-            let cap = if retire_leaving {
+            // but a row past [`far_viewports`] always goes: travel faster
+            // than slices retire must not keep every row it passed. A deep
+            // window's slices retire none nearer: what a scroll's lead built
+            // ahead (up to three viewports) stays at rest, where a slice
+            // retired it, and the next scroll's lead built it again in its
+            // first frames (five rows of a grid, about 300 ms, at each start
+            // on a Mac). A moving list's retire-only reports retire as any
+            // window's do: only rest keeps what travel built.
+            let cap = if leaving_rows == Leaving::Retire {
                 usize::MAX
-            } else if limit == 0 {
+            } else if leaving_rows == Leaving::Keep || limit == 0 || keeps_at_rest(fill) {
                 0
             } else {
                 (2 * limit as usize).max(4)
@@ -1013,7 +991,7 @@ impl Collection {
                 .count();
             let cap = cap.max(leaving.len().saturating_sub(window + needed.len()));
             leaving.sort_by(|a, b| b.0.total_cmp(&a.0));
-            let far = leaving.partition_point(|row| row.0 > FAR_VIEWPORTS * (end - top));
+            let far = leaving.partition_point(|row| row.0 > far_viewports(fill) * (end - top));
             kept = leaving.split_off(far.max(cap).min(leaving.len()));
             for (_, text, mut gone) in leaving {
                 self.keep_positions(&mut gone, &text);
@@ -1023,14 +1001,29 @@ impl Collection {
         // Rows still needed after the retiring ones may take the kept rows
         // past the window, farthest first.
         let hold = port.filter(|_| reusing && !update);
-        let kept = self.build_needed(u, needed, retiring, kept, hold, more, frames)?;
-        pending |= !kept.is_empty();
+        let kept = self.build_needed(
+            u,
+            needed,
+            retiring,
+            kept,
+            hold,
+            more,
+            far_viewports(fill),
+            frames,
+        )?;
+        // What a deep window keeps at rest is its own, not a slice owed:
+        // counted pending, a `scrollIntoView` that landed never completed.
+        pending |= !kept.is_empty() && !keeps_at_rest(fill);
+        let body = &u.sites.data.deps.bodies[self.region.0 as usize];
         for (_, text, mut mounted) in kept {
             let position = self.index.position(&text).unwrap();
-            self.reposition(&mut mounted, position, true);
+            let dirty = self.reposition(&mut mounted, position, body.reads_position());
+            if update {
+                update_row(u, &mut mounted.row, frames, dirty, body)?;
+            }
             self.settle_mounted(u, mounted, &text)?;
         }
-        self.mounted.sort_by_key(|row| row.position);
+        sort_mounted(&mut self.mounted);
         self.pending = pending;
         self.emit_children(u)?;
         self.emit_preview(u)?;
@@ -1044,11 +1037,23 @@ impl Collection {
     /// row). An equivalent item keeps its object for nested memos.
     fn reposition(&self, mounted: &mut Mounted, position: usize, reads_position: bool) -> u64 {
         mounted.position = position;
-        let item = Some(self.items[position].clone());
-        let dirty = crate::compare::changed_fields(&mounted.row.frame.item, &item);
-        if dirty != 0 {
-            mounted.row.frame.item = item;
-        }
+        let next = &self.items[position];
+        let dirty = if mounted
+            .row
+            .frame
+            .item
+            .as_ref()
+            .is_some_and(|old| crate::compare::same(old, next))
+        {
+            0
+        } else {
+            let item = Some(next.clone());
+            let dirty = crate::compare::changed_fields(&mounted.row.frame.item, &item);
+            if dirty != 0 {
+                mounted.row.frame.item = item;
+            }
+            dirty
+        };
         let moved = mounted.row.frame.index != Some(position);
         mounted.row.frame.index = Some(position);
         if moved && reads_position {
@@ -1095,7 +1100,7 @@ impl Collection {
         &mut self,
         u: &mut Update<'_>,
         position: usize,
-        text: &str,
+        text: &Rc<str>,
         frames: &[Frame],
     ) -> Result<Mounted, InstanceError> {
         let token = self.index.invalidate_row(text).map_err(index_error)?;
@@ -1105,16 +1110,19 @@ impl Collection {
             views::row_wrapper(u, self.axis, roots_of(&row.roots), text, self.reorderable)?;
         let mut mounted = Mounted {
             position,
+            ident: Rc::clone(text),
             wrapper,
             epoch: advance(&mut self.next_epoch)?,
             token,
             preview_target: None,
             preview_hidden: false,
+            undisplayed: false,
             published: (usize::MAX, usize::MAX),
             row,
             awaiting: false,
             held: false,
         };
+        u.work.rows_built += 1;
         self.count_row(u, |w| w.row_constructed += 1);
         self.mounted_shown(u, &mut mounted);
         Ok(mounted)
@@ -1126,7 +1134,7 @@ impl Collection {
         frames: &[Frame],
     ) -> Result<Row, InstanceError> {
         let plan = u.env.plan;
-        let slots: RowSlots = Rc::new(RefCell::new(BTreeMap::new()));
+        let slots: RowSlots = crate::vm::Owned::shared();
         let frame = Frame {
             item: Some(self.items[position].clone()),
             index: Some(position),
@@ -1136,20 +1144,31 @@ impl Collection {
         };
         let mut inner = frames.to_vec();
         inner.push(frame.clone());
-        let arm = plan.region(self.region).arms.iter().next();
-        for (i, s) in plan.slots.iter().enumerate() {
-            if s.owner.is_some() && s.owner == arm {
-                let value = u.eval(s.init, &inner)?;
-                if !value.conforms(plan, s.ty) {
-                    return Err(InstanceError::slot_type(
-                        plan,
-                        &value,
-                        s.ty,
-                        plan.str(s.name),
-                    ));
-                }
-                slots.borrow_mut().insert(i as u32, value);
+        for &i in &self.row_slots {
+            let s = &plan.slots[i as usize];
+            let value = u
+                .eval_named(s.init, &inner, || {
+                    crate::RunnerError::state_initializer(plan.str(s.name))
+                })
+                .map_err(|e| {
+                    e.at_view(
+                        self.view,
+                        u.env
+                            .plan
+                            .region(self.region)
+                            .parent
+                            .expect("collection parent"),
+                    )
+                })?;
+            if !value.conforms(plan, s.ty) {
+                return Err(InstanceError::slot_type(
+                    plan,
+                    &value,
+                    s.ty,
+                    plan.str(s.name),
+                ));
             }
+            slots.borrow_mut().slots.insert(i, value);
         }
         let around = std::mem::replace(&mut u.theme, self.around.clone());
         let roots = realize(u, None, plan.region(self.region).arms.iter().next(), &inner);
@@ -1169,111 +1188,15 @@ impl Collection {
             slots: Some(slots),
         })
     }
-    /// Preflight the entire report before releasing any other collection's pins.
-    fn prepare_feedback(
-        &self,
-        feedback: &CollectionFeedback,
-        fill: CollectionFill,
-    ) -> Result<Option<BTreeMap<ViewId, usize>>, InstanceError> {
-        feedback
-            .validate()
-            .map_err(|_| invalid("invalid collection feedback"))?;
-        if feedback.view != self.view
-            || feedback.revision != self.revision
-            || self
-                .geometry
-                .as_ref()
-                .is_some_and(|g| feedback.scroll_sequence < g.scroll_sequence)
-        {
-            return Ok(None);
+    /// The fill for a realization the runner makes on its own: none of a
+    /// report's limits, in the window the last report asked for.
+    fn own_fill(&self) -> CollectionFill {
+        CollectionFill {
+            deep: self.deep,
+            ..CollectionFill::default()
         }
-        if [feedback.focus_view, feedback.interaction_view]
-            .into_iter()
-            .flatten()
-            .any(|view| self.pin(Some(view)).is_none())
-        {
-            return Ok(None);
-        }
-        // @ref LLP 1072 §5 — a build-only report keeps the port, width and
-        // pins: a report that changes them may retire, so it is immediate.
-        if fill.create_only
-            && self.geometry.as_ref().is_none_or(|g| {
-                (
-                    g.port_cross,
-                    g.port_main,
-                    g.cross,
-                    g.focus_view,
-                    g.interaction_view,
-                ) != (
-                    feedback.port_cross,
-                    feedback.port_main,
-                    feedback.cross,
-                    feedback.focus_view,
-                    feedback.interaction_view,
-                )
-            })
-        {
-            return Err(InstanceError::InvalidCollectionFeedback);
-        }
-        // Reject batches mentioning retired/unpublished wrappers or epochs atomically.
-        let by_view: BTreeMap<_, _> = self
-            .mounted
-            .iter()
-            .enumerate()
-            .map(|(i, r)| (r.wrapper, i))
-            .collect();
-        let mut max_value = self
-            .index
-            .total_height()
-            .max(feedback.padding[0])
-            .max(feedback.padding[1]);
-        for m in &feedback.measurements {
-            if by_view
-                .get(&m.view)
-                .is_none_or(|i| self.mounted[*i].epoch != m.epoch)
-            {
-                return Ok(None);
-            }
-            max_value = max_value.max(m.size);
-        }
-        let changed_width = self
-            .geometry
-            .as_ref()
-            .is_none_or(|g| g.cross != feedback.cross);
-        if changed_width && !self.zero_heights.is_empty() {
-            max_value = max_value.max(self.estimated_height);
-        }
-        if self.index.padded_extent_definitely_fits(max_value) {
-            return Ok(Some(by_view));
-        }
-        let mut preview = self.index.preview_heights();
-        if changed_width {
-            // Width invalidation revives confirmed zero rows at the estimate;
-            // measurements from the old width will be discarded.
-            for key in &self.zero_heights {
-                if let Some(position) = self.index.position(key) {
-                    preview.set_height(position, self.estimated_height);
-                }
-            }
-        } else {
-            // Linear subtraction/addition can round below the committed binary
-            // sum. Preview only changed leaves and their ancestors, without
-            // cloning/scanning the N-row index or allocating for equal samples.
-            for measurement in &feedback.measurements {
-                let position = self.mounted[by_view[&measurement.view]].position;
-                preview.set_height(position, self.index.denoised(position, measurement.size));
-            }
-        }
-        let extent = preview.total_height();
-        // Physical content size and relative end correction add padding in
-        // different orders; both must fit native geometry before any mutation.
-        let [leading, trailing] = feedback.padding;
-        let padded_extent = (extent + leading + trailing).max(extent + trailing + leading);
-        if !padded_extent.is_finite() || padded_extent > f32::MAX as f64 {
-            return Err(InstanceError::InvalidCollectionFeedback);
-        }
-        Ok(Some(by_view))
     }
+
     /// Called only after preflight and release of the transferred pin categories.
     fn feedback(
         &mut self,
@@ -1283,8 +1206,11 @@ impl Collection {
         by_view: &BTreeMap<ViewId, usize>,
         mut fill: CollectionFill,
     ) -> Result<(bool, Option<CollectionEdges>), InstanceError> {
+        self.with_gaps(&mut feedback.measurements, by_view);
         let waited = self.request_waits();
         self.animating = fill.animating;
+        self.deep = fill.deep;
+        self.view_offset = fill.view_offset;
         // A report gives where the port is, unless the host animates.
         self.port_unknown &= fill.animating;
         // @ref LLP 1010 §6.9 — the padding the host laid out, taken in now
@@ -1293,11 +1219,12 @@ impl Collection {
         // the new, so a followed end follows it.
         let padding = feedback.padding;
         let padding_changed = padding != self.padding();
-        if !padding_changed {
+        if !padding_changed && self.fixed.is_none() {
             if let Some(edge) = self.travel_within(u, &feedback, by_view, fill)? {
                 // No request, or one that waits on: the snapshot stays as it was.
                 self.scrolling = fill.scrolling;
                 self.reveal_shown(u);
+                self.note_settled();
                 return Ok((false, edge));
             }
         }
@@ -1305,14 +1232,17 @@ impl Collection {
             .geometry
             .as_ref()
             .is_none_or(|g| g.cross != feedback.cross);
+        let port_changed = self.geometry.as_ref().is_none_or(|g| {
+            (g.port_cross, g.port_main, g.cross)
+                != (feedback.port_cross, feedback.port_main, feedback.cross)
+        });
+        let had_measurements = !feedback.measurements.is_empty();
+        let had_target = self.target.is_some();
         // A new port size or width retires every row that left and builds
         // the whole window: only travel is sliced. A list's first report
         // retires nothing, so a slice there builds what shows and leaves its
         // lead pending (a tap's response frame, LLP 1072 §5).
-        if self.geometry.as_ref().is_some_and(|g| {
-            (g.port_cross, g.port_main, g.cross)
-                != (feedback.port_cross, feedback.port_main, feedback.cross)
-        }) {
+        if self.geometry.is_some() && port_changed {
             fill.limit = None;
         }
         // A new pin retires every row that left too, but keeps the report's
@@ -1339,6 +1269,7 @@ impl Collection {
             self.lose_preview_pin(u)?;
         }
         let previous = self.snapshot();
+        let prev_slack = self.slack_spacer.map_or(0.0, |(_, h)| h);
         self.scrolling = fill.scrolling;
         self.follow_into_view(fill);
         // A request that waited lands in the report that ends its wait (§2.6)
@@ -1346,34 +1277,46 @@ impl Collection {
         if landing {
             self.refuse_if_inner_gone(u, frames)?;
         }
-        // @ref LLP 1070 H4, Q3 (a): a row list anchors only an estimate
-        // replaced by a first measurement, the jump virtualization makes. A
-        // card measured again moves what follows it, as Chrome, which does
-        // not anchor on the inline axis, moves it. So its re-measurements
-        // land before the anchor is taken.
-        if self.axis == ListAxis::Horizontal && !changed_width {
-            let (again, first): (Vec<_>, Vec<_>) = feedback.measurements.drain(..).partition(|m| {
-                let row = &self.mounted[by_view[&m.view]];
-                self.index.is_measured_at(row.position)
-            });
-            for measurement in again {
-                self.measure(by_view, measurement)?;
+        if !changed_width {
+            self.measure_again_across(by_view, &mut feedback.measurements)?;
+        }
+        // The first port has no previous fixed range to anchor against.
+        // Decide end-follow only after its lead and trail have been measured.
+        if self.geometry.is_none() {
+            for measurement in &feedback.measurements {
+                if self.fixed_side(measurement.view).is_some() {
+                    self.measure(by_view, *measurement)?;
+                }
             }
-            feedback.measurements = first;
+            feedback
+                .measurements
+                .retain(|m| self.fixed_side(m.view).is_none());
         }
         let anchor_height = self
             .geometry
             .as_ref()
             .map_or(feedback.port_main, |g| g.port_main);
         self.leave_end_if_moved(fill.velocity);
-        let extent = self.index.total_height();
-        let anchor = Some(match self.restoring(&feedback) {
-            Some(anchor) => anchor,
-            None => {
-                let resized = anchor_height != feedback.port_main && fill.velocity == 0.0;
-                self.report_anchor(feedback.offset, anchor_height, padding, resized)?
-            }
-        });
+        let first_measured = if changed_width {
+            Vec::new()
+        } else {
+            self.first_measured(&feedback.measurements, by_view)
+        };
+        let anchor = Some(
+            match self.restoring(feedback.offset, fill.gesture || fill.velocity != 0.0) {
+                Some(anchor) => anchor,
+                None => {
+                    let resized = anchor_height != feedback.port_main && fill.velocity == 0.0;
+                    self.report_anchor(
+                        feedback.offset,
+                        anchor_height,
+                        padding,
+                        resized,
+                        &first_measured,
+                    )?
+                }
+            },
+        );
         self.set_padding(padding);
         self.set_geometry(CollectionFeedback {
             measurements: Vec::new(),
@@ -1381,22 +1324,28 @@ impl Collection {
         });
         self.correction = None;
         if changed_width {
+            self.index.clear_recalled();
             self.invalidate_height_estimates()?;
         }
         // Measurements from the previous width are deliberately discarded. A fresh
         // snapshot supplies the new epoch for the next post-layout feedback.
-        if !changed_width {
-            for measurement in feedback.measurements.drain(..) {
+        for measurement in feedback.measurements.drain(..) {
+            if !changed_width || self.fixed_side(measurement.view).is_some() {
                 self.measure(by_view, measurement)?;
             }
         }
         self.check_preview_height(u)?;
-        self.restore(anchor)?;
+        self.restore(anchor, false)?;
         let done_nested = self.settle_into_view(u, landing);
         // One that landed: its row is built with its window, and a nested
         // request's inner list begins its part.
         let row = if landing { self.target_row() } else { None };
-        self.realize_window_with_row(u, frames, false, fill, row, pins_changed)?;
+        let leaving = if pins_changed {
+            Leaving::Retire
+        } else {
+            Leaving::Report
+        };
+        self.realize_window_with_row(u, frames, false, fill, row, leaving)?;
         if let Some((key, inner)) = done_nested {
             // Done where the port stands: its inner part begins in the outer
             // row the port shows, as at rest; refused, nothing has moved.
@@ -1405,16 +1354,80 @@ impl Collection {
             self.begin_inner(u, frames)?;
         }
         self.reveal_shown(u);
-        self.settle_start(extent);
+        self.settle_start();
+        self.note_settled();
         let mut now = self.snapshot();
         // Receiving a newer sequence without changing rows/extent/correction is
         // a fact update, not a new frame (avoids post-layout feedback loops).
         now.scroll_sequence = previous.scroll_sequence;
-        let changed = padding_changed || previous != now;
+        let slack_changed = (self.slack_spacer.map_or(0.0, |(_, h)| h) - prev_slack).abs() > 0.01;
+        let changed = padding_changed || slack_changed || previous != now;
         if changed {
+            let same_coordinates = fill.create_only
+                && !had_measurements
+                && !changed_width
+                && !port_changed
+                && !padding_changed
+                && !had_target
+                && self.target.is_none()
+                && !waited
+                && self.correction.is_none()
+                && previous.correction.is_none()
+                && previous.total_extent.to_bits() == now.total_extent.to_bits();
             advance(&mut self.revision)?;
+            if !same_coordinates {
+                self.offset_revision = self.revision;
+            }
         }
         Ok((changed, self.edge_event(fill)?))
+    }
+    /// The rows `measurements` measure for the first time, whose height was
+    /// the list's estimate, as `measure` takes them: by a current token. One
+    /// measured at the estimate counts too: its place was the estimate's.
+    fn first_measured(
+        &self,
+        measurements: &[RowMeasurement],
+        by_view: &BTreeMap<ViewId, usize>,
+    ) -> Vec<Rc<str>> {
+        (measurements.iter())
+            .filter_map(|m| {
+                let row = self.mounted.get(*by_view.get(&m.view)?)?;
+                let first = self.fixed_side(m.view).is_none()
+                    && self.index.estimated(row.position)
+                    && self.index.measurement_token_at(row.position) == Some(row.token);
+                first.then(|| self.index.shared_key(row.position).cloned())?
+            })
+            .collect()
+    }
+    /// A row's extent in the index is its size and the gap after it, but for
+    /// a row that is not displayed, around which no gap is laid out.
+    fn with_gaps(&self, measurements: &mut [RowMeasurement], by_view: &BTreeMap<ViewId, usize>) {
+        for m in measurements {
+            m.size += self.gap_after(by_view.get(&m.view).and_then(|&i| self.mounted.get(i)));
+        }
+    }
+    /// @ref LLP 1070 H4, Q3 (a) — a row list anchors only an estimate
+    /// replaced by a first measurement, the jump virtualization makes. A card
+    /// measured again moves what follows it, as Chrome, which does not anchor
+    /// on the inline axis, moves it. So a row list's re-measurements land
+    /// here, before the anchor is taken, and only its first ones are left.
+    fn measure_again_across(
+        &mut self,
+        by_view: &BTreeMap<ViewId, usize>,
+        measurements: &mut Vec<RowMeasurement>,
+    ) -> Result<(), InstanceError> {
+        if self.axis != ListAxis::Horizontal {
+            return Ok(());
+        }
+        let (again, first): (Vec<_>, Vec<_>) = measurements.drain(..).partition(|m| {
+            let row = &self.mounted[by_view[&m.view]];
+            self.index.is_measured_at(row.position)
+        });
+        for measurement in again {
+            self.measure(by_view, measurement)?;
+        }
+        *measurements = first;
+        Ok(())
     }
     /// One mounted row's measured size into the index.
     fn measure(
@@ -1422,6 +1435,12 @@ impl Collection {
         by_view: &BTreeMap<ViewId, usize>,
         measurement: RowMeasurement,
     ) -> Result<(), InstanceError> {
+        if let Some(side) = self.fixed_side(measurement.view) {
+            return self
+                .index
+                .measure_fixed(side, measurement.size)
+                .map_err(index_error);
+        }
         let row = &self.mounted[by_view[&measurement.view]];
         let key = self.index.shared_key(row.position).unwrap().clone();
         let size = self.index.denoised(row.position, measurement.size);
@@ -1459,10 +1478,10 @@ impl Collection {
         if categories[1] {
             g.interaction_view = None;
         }
-        self.realize_window(u, frames, false, CollectionFill::default())?;
+        self.realize_window(u, frames, false)?;
         // Invalidate queued reports that still claim the former ownership,
         // even when its old pinned row happens to remain inside the window.
-        advance(&mut self.revision)?;
+        self.bump_revision()?;
         Ok(true)
     }
 }

@@ -21,17 +21,21 @@ package exact.mediacapture
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.util.Log
+import android.util.Range
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraInfo
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.CameraState
+import androidx.camera.core.SessionConfig
 import androidx.camera.core.UseCase
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
+import dev.exact.canvas.Cause
 import dev.exact.canvas.ExtensionContext
 import dev.exact.canvas.TrackConsumer
 import dev.exact.canvas.TrackEntry
@@ -53,10 +57,12 @@ internal class VideoTracks(private val context: ExtensionContext, private val ne
         var camera = "back"
         var settings = JSONObject()
         var capabilities = JSONObject()
-        val consumers = LinkedHashMap<TrackConsumer, String>()
+        val consumers = LinkedHashMap<TrackConsumer, Cause>()
+        val observers = LinkedHashSet<TrackConsumer>()
         var leased = false
-        var waiting: String? = null
+        var waiting: Cause? = null
         var platformMute: String? = null
+        var frameRate: Double? = null
     }
 
     private val tracks = LinkedHashMap<String, Track>()
@@ -64,27 +70,30 @@ internal class VideoTracks(private val context: ExtensionContext, private val ne
     private var opened = false
 
     fun owns(id: String?) = id != null && tracks.containsKey(id)
+    val hasLiveTracks: Boolean get() = tracks.values.any { it.readyState == "live" }
     private fun say(line: String) = context.log("media-capture: $line")
-    private fun announce() { context.changed("media-capture.mediaStreamTrack"); disclose() }
+    private fun announce() { context.changed("media-capture.mediaStreamTrack"); disclose(); context.holdReplacement(hasLiveTracks, "media-capture-video") }
 
     /** Under the agent, each track for `state.extensions` (LLP 1133.008 §9, Disclosure). */
     private fun disclose() = context.state(JSONObject().put("videoTracks", JSONArray(tracks.values.map { t ->
-        shape(t).put("consumers", JSONArray(t.consumers.values.sorted())).put("lease", t.leased).put("waiting", t.waiting ?: JSONObject.NULL)
+        shape(t).put("consumers", JSONArray(t.consumers.values.map { it.origin }.sorted())).put("observers", t.observers.size).put("lease", t.leased).put("waiting", t.waiting?.origin ?: JSONObject.NULL)
     })))
     private fun error(code: String) = JSONObject().put("error", code)
 
     // The names
 
-    fun open(args: JSONObject, stream: String, reply: (JSONObject) -> Unit) {
+    fun open(args: JSONObject, stream: String, cause: Cause, reply: (JSONObject) -> Unit) {
         val constraints = args.optJSONObject("videoConstraints") ?: JSONObject()
         val make = {
             val t = Track("track-${context.session}-${nextId()}", stream)
             t.camera = constraints.optString("deviceId").ifEmpty { if (constraints.optString("facingMode") == "user") "front" else "back" }
+            t.frameRate = FrameRates.requested(constraints.opt("frameRate"))
             read(t)
             t.platformMute = overlay
             tracks[t.id] = t
             opened = true
             val entry = TrackEntry(t.id, "video", owner = this)
+            entry.startedAt = context.now()
             entry.state = { shape(t) }
             entry.video = { if (t.leased && !context.agent) CameraCapture else null }
             context.tracks.add(entry)
@@ -98,28 +107,34 @@ internal class VideoTracks(private val context: ExtensionContext, private val ne
         when (context.permission(PERMISSION).state) {
             "granted" -> CameraCapture.provider(context.application) { make() }
             "denied" -> reply(error("NotAllowedError"))
-            else -> context.askPermission(PERMISSION) {
+            else -> context.askPermission(cause, PERMISSION) {
                 context.changed("media-capture.cameraStatus")
                 if (context.permission(PERMISSION).state == "granted") CameraCapture.provider(context.application) { make() } else reply(error("NotAllowedError"))
             }
         }
     }
 
-    fun applyConstraints(args: JSONObject, reply: (JSONObject) -> Unit) {
+    fun applyConstraints(args: JSONObject, cause: Cause, reply: (JSONObject) -> Unit) {
         val t = tracks[args.optString("track")] ?: return reply(error("NotFoundError"))
         if (t.readyState != "live") return reply(shape(t))
         val next = args.optString("deviceId").ifEmpty { null }
             ?: when (args.optString("facingMode")) { "user" -> "front"; "environment" -> "back"; else -> null }
+        val rate = FrameRates.requested(args.opt("frameRate"))
         if (next != null && next != t.camera) {
             // Another camera under the same id (D1): a capture start (D6), refused while another lease holds the camera.
-            if (context.origin != "app" || !context.foreground) return reply(error("NotAllowedError"))
+            if (!cause.app || !context.foreground) return reply(error("NotAllowedError"))
             if (t.leased && CameraCapture.holders.size > 1) return reply(error("NotReadableError"))
             t.camera = next
-            if (t.leased && !context.agent) CameraCapture.rebind(context.application, t.camera)
+            if (rate != null) t.frameRate = rate
+            if (t.leased && !context.agent) CameraCapture.rebind(t.camera, t.frameRate)
             read(t)
             say("${t.id}: moved to ${t.label}")
             announce()
             return reply(shape(t))
+        }
+        if (rate != null) {
+            t.frameRate = rate
+            if (t.leased && !context.agent) CameraCapture.rebind(t.camera, rate)
         }
         val kept = JSONObject()
         for (k in listOf("zoom", "torch")) if (args.has(k) && !args.isNull(k)) kept.put(k, args.get(k))
@@ -132,11 +147,11 @@ internal class VideoTracks(private val context: ExtensionContext, private val ne
 
     fun stop(id: String): JSONObject { val t = tracks.getValue(id); end(t, "stopTrack"); return shape(t) }
 
-    fun setEnabled(id: String, enabled: Boolean): JSONObject {
+    fun setEnabled(id: String, enabled: Boolean, cause: Cause): JSONObject {
         val t = tracks.getValue(id)
         t.enabled = enabled
         if (!enabled && t.leased) { release(t); mute(t, "idle") }
-        if (enabled && !t.leased && t.consumers.isNotEmpty() && t.readyState == "live") lease(t, context.origin)
+        if (enabled && !t.leased && cause.app) t.consumers.values.firstOrNull { it.app }?.let { lease(t, it) }
         announce()
         return shape(t)
     }
@@ -181,11 +196,22 @@ internal class VideoTracks(private val context: ExtensionContext, private val ne
 
     /** The activity stopped or started again: the capture's lifecycle follows, and its tracks mute `background`. */
     fun foreground(shown: Boolean) {
-        if (!context.agent) CameraCapture.foreground(shown)
+        if (context.agent) {
+            if (shown) tracks.values.forEach(::checkHolder)
+        } else CameraCapture.foreground(shown)
         for (t in tracks.values) {
-            if (t.readyState != "live" || !t.leased) continue
+            if (t.readyState != "live" || (!shown && !t.leased)) continue
             t.platformMute = if (shown) overlay else "background"
-            settle(t)
+            // A recreated viewfinder can subscribe before the foreground request reaches this extension.
+            if (shown && !t.leased && t.enabled) t.consumers.values.firstOrNull { it.app }?.let { lease(t, it) }
+            if (t.leased) settle(t)
+        }
+    }
+
+    fun checkHolder(t: Track) {
+        if (t.leased && t.consumers.values.none { it.app }) {
+            release(t)
+            mute(t, "idle")
         }
     }
 
@@ -194,36 +220,72 @@ internal class VideoTracks(private val context: ExtensionContext, private val ne
 
     // Leases (D3)
 
-    override fun subscribe(id: String, consumer: TrackConsumer, start: Boolean, origin: String): () -> Unit {
+    override fun subscribe(id: String, consumer: TrackConsumer, start: Boolean, cause: Cause): () -> Unit {
         val t = tracks[id] ?: throw TrackError("NotFoundError")
         if (t.readyState == "ended") { consumer.ended(); return {} }
-        t.consumers[consumer] = origin
-        when {
-            t.leased -> {
-                consumer.liveVideo(if (context.agent) null else CameraCapture)
-                if (t.muted) consumer.muted(t.muteReason ?: "idle")
-            }
-            origin == "app" && t.enabled && context.foreground -> {
-                say("${t.id}: a consumer takes the lease ($origin origin)")
-                lease(t, origin)
-                if (!t.leased) consumer.muted(t.muteReason ?: "idle")
-            }
-            else -> {
-                say("${t.id}: a consumer takes no lease ($origin origin)")
-                consumer.muted(t.muteReason ?: "idle")
-            }
-        }
-        disclose()
-        return {
+        val leave = {
             if (t.consumers.remove(consumer) != null && t.consumers.isEmpty()) {
                 t.waiting = null
                 if (t.leased) { release(t); mute(t, "idle") }
             }
             disclose()
         }
+        val leased = t.leased
+        t.consumers[consumer] = cause
+        try {
+            when {
+                t.leased -> {
+                    consumer.liveVideo(if (context.agent) null else CameraCapture)
+                    if (t.muted) consumer.muted(t.muteReason ?: "idle")
+                }
+                cause.app && t.enabled && context.foreground -> {
+                    say("${t.id}: a consumer takes the lease ($cause origin)")
+                    lease(t, cause)
+                    if (!t.leased) consumer.muted(t.muteReason ?: "idle")
+                }
+                else -> {
+                    say("${t.id}: a consumer takes no lease ($cause origin)")
+                    consumer.muted(t.muteReason ?: "idle")
+                }
+            }
+            disclose()
+        } catch (e: Throwable) {
+            if (!leased && t.leased) {
+                t.consumers.remove(consumer)
+                release(t)
+                val idle = t.muted && t.muteReason == "idle"
+                mute(t, "idle")
+                // Leasing can fail before settle changes idle, but live callbacks already ran.
+                if (idle) each(t) { it.muted("idle") }
+                disclose()
+            } else leave()
+            throw e
+        }
+        return leave
     }
 
-    private fun each(t: Track, f: (TrackConsumer) -> Unit) = t.consumers.keys.toList().forEach(f)
+    override fun observe(id: String, observer: TrackConsumer): () -> Unit {
+        val t = tracks[id] ?: throw TrackError("NotFoundError")
+        if (t.readyState == "ended") { observer.ended(); return {} }
+        t.observers += observer
+        say("${t.id}: an observer joins, taking no lease")
+        if (t.leased) {
+            observer.liveVideo(if (context.agent) null else CameraCapture)
+            if (t.muted) observer.muted(t.muteReason ?: "idle")
+        } else observer.muted(t.muteReason ?: "idle")
+        disclose()
+        return {
+            if (t.observers.remove(observer)) {
+                say("${t.id}: an observer leaves")
+                disclose()
+            }
+        }
+    }
+
+    private fun each(t: Track, f: (TrackConsumer) -> Unit) {
+        t.consumers.keys.toList().forEach(f)
+        t.observers.toList().forEach(f)
+    }
 
     private fun mute(t: Track, reason: String) {
         if (t.muted && t.muteReason == reason) return
@@ -243,10 +305,11 @@ internal class VideoTracks(private val context: ExtensionContext, private val ne
 
     private fun settle(t: Track) { t.platformMute?.let { mute(t, it) } ?: unmute(t) }
 
-    private fun lease(t: Track, origin: String) {
-        if (t.leased || t.readyState != "live") return
+    /** The camera for [t], under [cause]: only the app's own opens it (§14), here as at every other start. */
+    private fun lease(t: Track, cause: Cause) {
+        if (t.leased || t.readyState != "live" || !cause.app || !context.foreground) return
         if (!context.agent && !CameraCapture.lease(context.application, t, this)) {
-            t.waiting = origin
+            t.waiting = cause
             CameraCapture.wait(t, this)
             say("${t.id}: waits for the camera, in use by another lease")
             mute(t, "in-use")
@@ -265,11 +328,13 @@ internal class VideoTracks(private val context: ExtensionContext, private val ne
         if (!context.agent) CameraCapture.unlease(t)
     }
 
-    /** Another lease ended: a track of this session waiting for the camera takes it, with its kept origin. */
+    /** Another lease ended: a track of this session waiting for the camera takes it, under a consumer's that still
+     * stays. */
     fun retry(t: Track) {
-        val origin = t.waiting ?: return
+        t.waiting ?: return
         t.waiting = null
-        if (t.consumers.isNotEmpty() && t.readyState == "live" && t.enabled) lease(t, origin)
+        val cause = t.consumers.values.firstOrNull { it.app } ?: return
+        if (t.readyState == "live" && t.enabled) lease(t, cause)
     }
 
     fun interrupted(t: Track, reason: String?) { t.platformMute = reason ?: overlay; settle(t) }
@@ -283,6 +348,7 @@ internal class VideoTracks(private val context: ExtensionContext, private val ne
         say("${t.id}: ended ($why)")
         each(t) { it.ended() }
         t.consumers.clear()
+        t.observers.clear()
         announce()
     }
 
@@ -312,6 +378,8 @@ internal class VideoTracks(private val context: ExtensionContext, private val ne
         t.capabilities = JSONObject().put("torch", info.hasFlashUnit())
         facing?.let { t.capabilities.put("facingMode", JSONArray().put(it)) }
         zoom?.let { t.capabilities.put("zoom", JSONObject().put("min", it.minZoomRatio.toDouble()).put("max", it.maxZoomRatio.toDouble()).put("step", 0.1)) }
+        FrameRates.capability(info.supportedFrameRateRanges)?.let { t.capabilities.put("frameRate", it) }
+        if (t.leased) CameraCapture.frameRate?.let { t.settings.put("frameRate", it) }
     }
 
     private fun shape(t: Track): JSONObject {
@@ -341,6 +409,11 @@ internal object CameraCapture : VideoSource {
     }
     private var inFront = true
     private var selected = "back"
+    private var requestedFrameRate: Double? = null
+    var frameRate: Int? = null
+        private set
+    private data class Binding(val camera: String, val cases: List<UseCase>, val rate: Range<Int>?)
+    private var bound: Binding? = null
     private val useCases = LinkedHashSet<UseCase>()
     private val objects = HashMap<String, Any>()
     val holders = LinkedHashMap<VideoTracks.Track, VideoTracks>()
@@ -375,7 +448,7 @@ internal object CameraCapture : VideoSource {
         if (holders.isNotEmpty() && t.camera != selected) return false
         val first = holders.isEmpty()
         holders[t] = tracks
-        if (first) { selected = t.camera; bind(); started() }
+        if (first) { selected = t.camera; requestedFrameRate = t.frameRate; bind(); started() }
         return true
     }
 
@@ -384,6 +457,9 @@ internal object CameraCapture : VideoSource {
         owner.registry.currentState = Lifecycle.State.CREATED
         ready?.unbindAll()
         camera = null
+        bound = null
+        frameRate = null
+        requestedFrameRate = null
         useCases.clear()
         objects.clear()
         // A track waiting for the camera takes it.
@@ -394,19 +470,61 @@ internal object CameraCapture : VideoSource {
     fun wait(t: VideoTracks.Track, tracks: VideoTracks) { waiters += t to tracks }
     private fun waitingTracks() = waiters.filter { it.first.waiting != null }.also { waiters.clear() }
 
-    fun rebind(app: Context, next: String) { selected = next; bind() }
+    fun rebind(next: String, rate: Double?) { selected = next; requestedFrameRate = rate; bind() }
 
-    fun foreground(shown: Boolean) { inFront = shown; started() }
+    fun foreground(shown: Boolean) {
+        // Every holder shares this CameraX lifecycle, including tracks from other owners.
+        if (shown) holders.toList().forEach { (track, owner) -> owner.checkHolder(track) }
+        inFront = shown
+        started()
+    }
 
     private fun started() {
         owner.registry.currentState = if (holders.isNotEmpty() && inFront) Lifecycle.State.STARTED else Lifecycle.State.CREATED
     }
 
     /** The whole set bound in one call on main (CameraX binds use cases together). */
-    private fun bind() {
-        val provider = ready ?: return
+    private fun bind(): Boolean {
+        val provider = ready ?: return false
+        val cases = useCases.toList()
+        val rate = requestedFrameRate?.takeIf { cases.isNotEmpty() }?.let { ideal ->
+            info(selected)?.let { info ->
+                // CameraX's session filter can discard LEGACY ranges before their units are corrected.
+                val ranges = runCatching { info.getSupportedFrameRateRanges(SessionConfig.Builder(cases).build()) }
+                    .onFailure { Log.w("exact", "media-capture: frame-rate query failed (${it.message}); trying device ranges") }
+                    .getOrDefault(emptySet())
+                FrameRates.choose(ranges, ideal) ?: FrameRates.choose(info.supportedFrameRateRanges, ideal)
+            }
+        }
+        val next = Binding(selected, cases, rate)
+        if (bound == next) return true
+        // Unbinding all use cases resets CameraX controls. Keep them when the camera itself stays.
+        val previous = camera?.cameraInfo?.takeIf { bound?.camera == selected }
+        val zoom = previous?.zoomState?.value?.zoomRatio
+        val torch = previous?.takeIf { it.hasFlashUnit() }?.torchState?.value
+        bound = null
         provider.unbindAll()
-        camera = runCatching { provider.bindToLifecycle(owner, selector(selected), *useCases.toTypedArray()) }.getOrNull()
+        var result = runCatching {
+            if (rate == null) provider.bindToLifecycle(owner, selector(selected), *cases.toTypedArray())
+            else provider.bindToLifecycle(owner, selector(selected), SessionConfig.Builder(cases).setFrameRateRange(rate).build())
+        }
+        var applied = rate
+        if (rate != null && result.isFailure) {
+            Log.i("exact", "media-capture: camera refused $rate fps (${result.exceptionOrNull()?.message}); retrying its default")
+            provider.unbindAll()
+            applied = null
+            result = runCatching { provider.bindToLifecycle(owner, selector(selected), *cases.toTypedArray()) }
+        }
+        camera = result.getOrNull()
+        camera?.let {
+            bound = next.copy(rate = applied)
+            zoom?.let { ratio -> it.cameraControl.setZoomRatio(ratio) }
+            torch?.let { state -> it.cameraControl.enableTorch(state == 1) }
+        }
+        // Read the negotiated rate, including after a fallback; never publish a refused ideal as applied.
+        frameRate = if (result.isSuccess) (cases.firstNotNullOfOrNull {
+            it.attachedStreamSpec?.expectedFrameRateRange?.takeIf { range -> range.lower > 0 }
+        } ?: applied)?.upper else null
         camera?.cameraInfo?.cameraState?.observe(owner) { state ->
             val reason = when (state.error?.code) {
                 null -> null
@@ -415,9 +533,21 @@ internal object CameraCapture : VideoSource {
             }
             for ((t, tracks) in holders) tracks.interrupted(t, reason)
         }
+        for ((t, tracks) in holders) tracks.changed(t)
+        return result.isSuccess
     }
 
     override fun add(useCase: Any) { if (useCases.add(useCase as UseCase)) bind() }
+
+    override fun attach(useCase: Any): Boolean {
+        if (!useCases.add(useCase as UseCase)) return true
+        if (bind()) return true
+        useCases.remove(useCase)
+        // A rejected combination has already unbound the preview. Restore the set that worked.
+        bind()
+        return false
+    }
+
     override fun remove(useCase: Any) { if (useCases.remove(useCase as UseCase)) bind() }
 
     @Suppress("UNCHECKED_CAST")

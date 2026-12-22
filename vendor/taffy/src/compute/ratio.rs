@@ -31,6 +31,7 @@ pub(crate) struct Ratio {
 impl Ratio {
     /// The style's ratio, if it has a usable one. `pb_sum` is the resolved
     /// padding + border of each axis.
+    #[inline(always)]
     pub(crate) fn of(style: &impl CoreStyle, pb_sum: Size<f32>) -> Option<Self> {
         let ratio = style.aspect_ratio().filter(|r| r.is_finite() && *r > 0.0)?;
         let inset = if style.box_sizing() == BoxSizing::ContentBox || style.aspect_ratio_content_box() {
@@ -122,6 +123,7 @@ pub(crate) fn floors_height(style: &impl CoreStyle, min_height: Option<f32>) -> 
 
 /// A style's resolved border-box size, min and max through its ratio, if
 /// it has one; unchanged otherwise.
+#[inline(always)]
 pub(crate) fn sizes_through_ratio(
     style: &impl CoreStyle,
     pb_sum: Size<f32>,
@@ -139,6 +141,7 @@ pub(crate) fn sizes_through_ratio(
 /// no width and a supplied height treats the transferred width as a floor
 /// when min-width is auto and neither overflow axis scrolls. Wider content
 /// can exceed the transferred maximum; an indefinite-height probe keeps it.
+#[inline(always)]
 pub(crate) fn container_sizes_through_ratio(
     style: &impl CoreStyle,
     pb_sum: Size<f32>,
@@ -147,6 +150,10 @@ pub(crate) fn container_sizes_through_ratio(
     max: Size<Option<f32>>,
     sizing_mode: crate::SizingMode,
 ) -> (Size<Option<f32>>, Size<Option<f32>>, Size<Option<f32>>) {
+    // EXACT PATCH 89: without a ratio nothing transfers, and a box given no width has none to take.
+    if style.aspect_ratio().is_none() {
+        return (given, min, max);
+    }
     let authored_max_width = max.width;
     let (mut size, mut min, mut max) = sizes_through_ratio(style, pb_sum, given, min, max);
     // EXACT PATCH 56: the non-replaced content minimum combines content and
@@ -171,6 +178,7 @@ pub(crate) fn container_sizes_through_ratio(
 
 /// `limits` (a min or a max) transferred through `ratio` into the axes the
 /// style does not size (`sized`); a sized axis keeps its own limit only.
+#[inline(always)]
 pub(crate) fn transfer_into_unsized(
     limits: Size<Option<f32>>,
     ratio: Option<Ratio>,
@@ -217,6 +225,7 @@ pub(crate) fn percentage_height(style: &impl CoreStyle, pb: Size<f32>, width: Op
 /// The automatic inline minimum of a non-replaced ratio box combines its
 /// min-content width with the definite height's transfer, capped by max-width.
 /// A flexed border-box height replaces the preferred height when supplied.
+/// An auto-height content probe retains the maximum transferred from height.
 pub(crate) fn minimum_ratio_width(
     tree: &mut impl crate::LayoutPartialTree,
     node: crate::NodeId,
@@ -225,7 +234,10 @@ pub(crate) fn minimum_ratio_width(
 ) -> Option<f32> {
     use crate::{LayoutPartialTreeExt, MaybeResolve, ResolveOrZero};
     let style = tree.get_core_container_style(node);
-    if style.aspect_ratio().is_none() || !style.size().width.is_auto()
+    // EXACT PATCH 78: a content keyword width is sized as `auto` is for a box with a ratio.
+    let width = style.size().width;
+    let auto_width = width.is_auto() || (width.is_sizing_keyword() && !width.is_stretch());
+    if style.aspect_ratio().is_none() || !auto_width
         || !style.min_size().width.is_auto() || style.is_compressible_replaced()
         || style.overflow().x.is_scroll_container() || style.overflow().y.is_scroll_container() {
         return None;
@@ -245,10 +257,11 @@ pub(crate) fn minimum_ratio_width(
             .map(|height| (height + adjustment.height).maybe_clamp(min_height, max.height))
     })?;
     let transferred = ratio.width(height);
+    let content_height = if style.size().height.is_auto() { None } else { Some(height) };
     drop(style);
-    // EXACT PATCH 64: leaves and containers both use the supplied height
-    // as an inline floor while measuring content beyond its transferred cap.
-    let known = Size { width: None, height: Some(height) };
+    // A flexed auto height supplies the ratio transfer without making the
+    // intrinsic content probe definite and discarding its transferred cap.
+    let known = Size { width: None, height: content_height };
     let intrinsic = tree.measure_child_size(
         node,
         known,

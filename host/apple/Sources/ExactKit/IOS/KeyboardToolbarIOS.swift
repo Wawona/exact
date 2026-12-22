@@ -9,7 +9,7 @@
 // so they move with its duration and curve, finger-driven dismissal
 // included. This is how UIKit apps (Signal's input toolbar, pinned to the
 // keyboard layout guide over a collection view's bottom inset) do it.
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 
 final class KeyboardToolbars {
@@ -23,6 +23,15 @@ final class KeyboardToolbars {
     private var lifted = Set<UInt32>()
     private var rideQueued = false
     init(_ presenter: Presenter) { self.presenter = presenter }
+
+    func reset() {
+        for inset in insets.values {
+            if let sv = inset.scroll { adjust(-inset.amount, on: sv, keyboard: 0) }
+        }
+        insets.removeAll()
+        lifted.removeAll()
+        rideQueued = false
+    }
 
     /// Transfer an existing keyboard inset after replacement geometry settles.
     func backendChanged() {
@@ -46,15 +55,16 @@ final class KeyboardToolbars {
     func ride(overlap: CGFloat) {
         let toolbars = presenter.keyboardPolicy == "overlays-content" ? presenter.carrying("toolbarPlacement").filter {
             guard $0.props["toolbarPlacement"] == "keyboard", !$0.isHidden, $0.window != nil else { return false }
-            if !ExactEnv.authoredChrome, let route = ViewPresentation.controller(for: $0) as? RouteController {
-                return presenter.ownsKeyboard(in: route.view)
+            if !ExactEnv.authoredChrome, let route = ViewPresentation.controller(for: $0, layout: true) as? any RouteSurface {
+                return presenter.ownsKeyboard(in: route.surface)
             }
             return true
         } : []
         var still = Set<UInt32>(), owned = Set<UInt32>()
         for bar in toolbars {
             guard let window = bar.window else { continue }
-            var box = bar.convert(bar.bounds, to: window)
+            // From its laid-out box, which its reach draws past into the band (LLP 1123 D7, D13)
+            var box = bar.convert(bar.laidOutBox, to: window)
             // Work from the authored position, not the lift already applied
             // on a previous keyboard frame. Convert the outer translation
             // through the same parent/context transforms as applyTransform.
@@ -106,6 +116,7 @@ final class KeyboardToolbars {
 
     /// `keyboard`: the scroller's whole keyboard inset once `delta` is applied.
     private func adjust(_ delta: CGFloat, on sv: UIScrollView, keyboard: CGFloat) {
+        guard !sv.writerHolds else { return }
         let maximum = { max(-sv.adjustedContentInset.top, sv.contentSize.height + sv.adjustedContentInset.bottom - sv.bounds.height) }
         let atEnd = sv.contentOffset.y >= maximum() - 1
         // The content's least height leaves the keyboard's inset out (`scrollFloor`), set before
@@ -118,7 +129,7 @@ final class KeyboardToolbars {
         }
         sv.contentInset.bottom += delta
         sv.verticalScrollIndicatorInsets.bottom += delta
-        if atEnd { sv.contentOffset = PixelGrid.offset(CGPoint(x: sv.contentOffset.x, y: maximum()), in: sv) }
+        if atEnd { ScrollView.writingOffset { sv.contentOffset = PixelGrid.offset(CGPoint(x: sv.contentOffset.x, y: maximum()), in: sv) } }
     }
 }
 #endif

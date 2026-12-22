@@ -1,14 +1,27 @@
 //! Every example in the guides compiles (LLP 1086 D10): each fenced
-//! `contract` block in `docs/*.md`, the recipes (`docs/recipes/*.md`, LLP
-//! 1116 D3) and `README.md` compiles with no diagnostics, and each
+//! `contract` block in `docs/*.md`, `docs/recipes/*.md` (LLP 1116 D3),
+//! `game/recipes/*.md` and `README.md` compiles with no errors. Examples in the
+//! README, recipes and start-here guides compile without warnings. Each
 //! `contract-test` block parses. A deliberately partial block is fenced
-//! `text`. A `tamber` block is checked as a design, and is the design of
+//! `text`. A `forma` block is checked as a design, and is the design of
 //! the `contract` blocks after it in its section (LLP 1121 D2). Every
-//! failure is reported in one run. So does every starter
-//! pattern (`docs/patterns/<name>/`, LLP 1116.001 D3), and the async lane
-//! runs each one's tests in an app `exact new` made.
+//! failure is reported in one run. Starter patterns compile too
+//! (`docs/patterns/<name>/`, LLP 1116.001 D3), and the async lane
+//! verifies an app `exact new` made, untouched and with each pattern
+//! written into it.
 
-use std::path::{Path, PathBuf};
+use crate::scratch::Scratch;
+use crate::source::{boxed, Read};
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Clone)]
+struct Companion {
+    line: usize,
+    body: String,
+}
+
+pub(crate) const ENTRY: &str = "app.contract";
 
 /// One fenced block: its document, the line of its opening fence, its info
 /// string, its body, and the nearest `contract` block before it in the same
@@ -19,26 +32,126 @@ pub(crate) struct Block {
     pub(crate) info: String,
     pub(crate) body: String,
     pub(crate) contract: Option<String>,
-    /// The nearest `tamber` block before it in the same section: the app's
-    /// design (`app.tamber`, LLP 1121 D2), which a `contract` block names.
+    /// The nearest `forma` block before it in the same section: the app's
+    /// design (`app.forma`, LLP 1121 D2), which a `contract` block names.
     pub(crate) design: Option<String>,
     /// The `<!-- check: … -->` marker on the line before the fence, if any:
     /// `app`, `route <name>` or `file`. Marked blocks are parts of one app
     /// and are compiled assembled, not one by one.
     pub(crate) check: Option<String>,
+    /// Companion files shown before this block in the same section, with the
+    /// path after the fence language (for example, `contract feature/ui.contract`).
+    files: BTreeMap<PathBuf, Companion>,
 }
 
 impl Block {
     pub(crate) fn at(&self) -> String {
-        format!("{}:{}", self.doc.display(), self.line)
+        self.at_line(self.line)
+    }
+
+    fn at_line(&self, line: usize) -> String {
+        format!("{}:{line}", self.doc.display())
+    }
+
+    fn at_diagnostic(&self, dir: &Path, diagnostic: &contract::CompileError) -> String {
+        // The compiler may report a canonical path even when the fixture is under a symlink.
+        let canonical = dir.canonicalize().unwrap();
+        let fence = diagnostic
+            .file
+            .as_deref()
+            .map(|path| {
+                path.strip_prefix(dir)
+                    .or_else(|_| path.strip_prefix(&canonical))
+                    .unwrap_or(path)
+            })
+            .filter(|path| *path != Path::new(ENTRY))
+            .and_then(|path| self.files.get(path))
+            .map_or(self.line, |file| file.line);
+        self.at_line(fence + diagnostic.span.line as usize)
+    }
+
+    pub(crate) fn write_files(&self, dir: &Path, generated: &[&Path]) -> Vec<String> {
+        let entry = Path::new(ENTRY);
+        debug_assert!(generated.contains(&entry));
+        // The selected Contract supplies the entry even if an earlier fence names it.
+        let companions = self
+            .files
+            .iter()
+            .filter(|(name, _)| name.as_path() != entry);
+        let mut failures = Vec::new();
+        for (name, file) in companions.clone() {
+            let at = self.at_line(file.line);
+            for parent in name.ancestors().skip(1).filter(|path| *path != entry) {
+                if let Some(other) = self.files.get(parent) {
+                    failures.push(format!(
+                        "{at}: companion file `{}` conflicts with companion file `{}` at {}",
+                        name.display(),
+                        parent.display(),
+                        self.at_line(other.line)
+                    ));
+                }
+            }
+            for path in generated {
+                if name.starts_with(path) || path.starts_with(name) {
+                    failures.push(format!(
+                        "{at}: companion file `{}` conflicts with fixture file `{}`",
+                        name.display(),
+                        path.display()
+                    ));
+                }
+            }
+        }
+        if failures.is_empty() {
+            for (name, file) in companions {
+                if let Err(error) = write_fixture_file(dir, name, file.body.as_bytes()) {
+                    failures.push(format!(
+                        "{}: could not write companion file `{}`: {error}",
+                        self.at_line(file.line),
+                        name.display()
+                    ));
+                }
+            }
+        }
+        failures
+    }
+
+    pub(crate) fn write_generated(
+        &self,
+        dir: &Path,
+        name: &Path,
+        body: &[u8],
+    ) -> Result<(), String> {
+        write_fixture_file(dir, name, body).map_err(|error| {
+            format!(
+                "{}: could not write fixture file `{}`: {error}",
+                self.at(),
+                name.display()
+            )
+        })
     }
 }
 
-/// `README.md`, every `docs/*.md` and every recipe (`docs/recipes/*.md`),
-/// by path from the repo root.
+fn write_fixture_file(dir: &Path, name: &Path, body: &[u8]) -> std::io::Result<()> {
+    let path = dir.join(name);
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    std::fs::write(path, body)
+}
+
+fn companion_path(name: &str) -> Option<PathBuf> {
+    let path = Path::new(name);
+    let path = path.strip_prefix(".").unwrap_or(path);
+    if path.as_os_str().is_empty() || !path.components().all(|c| matches!(c, Component::Normal(_)))
+    {
+        return None;
+    }
+    // Pushing a component on its own can reinterpret it as a Windows drive prefix.
+    Some(path.to_path_buf())
+}
+
+/// `README.md`, `docs/*.md` and the recipes in `docs/recipes` and `game/recipes`.
 pub(crate) fn documents() -> Vec<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut docs: Vec<PathBuf> = ["docs", "docs/recipes"]
+    let mut docs: Vec<PathBuf> = ["docs", "docs/recipes", "game/recipes"]
         .iter()
         .flat_map(|dir| std::fs::read_dir(root.join(dir)).unwrap())
         .map(|entry| entry.unwrap().path())
@@ -49,84 +162,236 @@ pub(crate) fn documents() -> Vec<PathBuf> {
     docs
 }
 
+/// Whether a document's examples are ones a builder copies into an app:
+/// `README.md`'s, a recipe's and the start-here guides'.
+fn copied(doc: &Path) -> bool {
+    doc == Path::new("README.md")
+        || doc.parent().is_some_and(|dir| dir.ends_with("recipes"))
+        || doc
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("start-here"))
+}
+
 /// The fenced blocks of every document, in order. A heading outside a fence
 /// ends a section, so a `ts` block never pairs with an earlier section's
 /// Contract. A `ts` block after a split app's marked blocks pairs with the
 /// app they assemble, not with the last fragment.
-pub(crate) fn blocks() -> Vec<Block> {
+pub(crate) fn blocks() -> (Vec<Block>, Vec<String>) {
     let mut out = Vec::new();
+    let mut failures = Vec::new();
     for doc in documents() {
         let text = std::fs::read_to_string(&doc).unwrap();
         let shown = doc
             .strip_prefix(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
-            .unwrap_or(&doc)
-            .to_path_buf();
-        let mut open: Option<(usize, String, String)> = None;
-        let mut contract: Option<String> = None;
-        let mut design: Option<String> = None;
-        let mut marker: Option<String> = None;
-        let mut pending: Option<String> = None;
-        let mut split: Vec<(String, String)> = Vec::new();
-        let mut after_split = false;
-        for (index, line) in text.lines().enumerate() {
-            match &mut open {
-                Some((start, info, body)) => {
-                    if line.trim() == "```" {
-                        let mut block = Block {
-                            doc: shown.clone(),
-                            line: *start,
-                            info: std::mem::take(info),
-                            body: std::mem::take(body),
-                            contract: contract.clone(),
-                            design: design.clone(),
-                            check: pending.take(),
-                        };
-                        if block.info == "ts" && after_split {
-                            let parts: Vec<(&str, &str)> = split
-                                .iter()
-                                .map(|(c, b)| (c.as_str(), b.as_str()))
-                                .collect();
-                            block.contract = Some(assemble(&parts).0);
+            .unwrap_or(&doc);
+        collect_blocks(shown, &text, &mut out, &mut failures);
+    }
+    (out, failures)
+}
+
+fn collect_blocks(doc: &Path, text: &str, out: &mut Vec<Block>, failures: &mut Vec<String>) {
+    let mut open: Option<(usize, String, String)> = None;
+    let mut contract: Option<String> = None;
+    let mut design: Option<String> = None;
+    let mut marker: Option<String> = None;
+    let mut pending: Option<String> = None;
+    let mut files = BTreeMap::new();
+    let mut split: Vec<(String, String)> = Vec::new();
+    let mut after_split = false;
+    for (index, line) in text.lines().enumerate() {
+        match &mut open {
+            Some((start, info, body)) => {
+                if line.trim() == "```" {
+                    let mut block = Block {
+                        doc: doc.to_path_buf(),
+                        line: *start,
+                        info: std::mem::take(info),
+                        body: std::mem::take(body),
+                        contract: contract.clone(),
+                        design: design.clone(),
+                        check: pending.take(),
+                        files: files.clone(),
+                    };
+                    if let Some(("contract" | "ts" | "json", name)) =
+                        block.info.split_once(char::is_whitespace)
+                    {
+                        let name = name.trim();
+                        if let Some(path) = companion_path(name) {
+                            files.insert(
+                                path,
+                                Companion {
+                                    line: block.line,
+                                    body: block.body.clone(),
+                                },
+                            );
+                        } else {
+                            failures.push(format!(
+                                "{}: companion file name `{name}` must stay relative inside the fixture",
+                                block.at()
+                            ));
                         }
-                        if block.info == "tamber" {
-                            design = Some(block.body.clone());
-                        }
-                        if block.info == "contract" {
-                            contract = Some(block.body.clone());
-                            after_split = block.check.is_some();
-                            if let Some(check) = &block.check {
-                                split.push((check.clone(), block.body.clone()));
-                            }
-                        }
-                        out.push(block);
-                        open = None;
-                    } else {
-                        body.push_str(line);
-                        body.push('\n');
                     }
-                }
-                None => {
-                    if let Some(info) = line.strip_prefix("```") {
-                        pending = marker.take();
-                        open = Some((index + 1, info.trim().to_string(), String::new()));
-                    } else {
-                        marker = line
-                            .trim()
-                            .strip_prefix("<!-- check:")
-                            .and_then(|rest| rest.strip_suffix("-->"))
-                            .map(|m| m.trim().to_string());
-                        if line.starts_with('#') {
-                            contract = None;
-                            design = None;
-                            after_split = false;
+                    if block.info == "ts" && after_split {
+                        let parts: Vec<(&str, &str)> = split
+                            .iter()
+                            .map(|(c, b)| (c.as_str(), b.as_str()))
+                            .collect();
+                        block.contract = Some(assemble(&parts).0);
+                    }
+                    if block.info == "forma" {
+                        design = Some(block.body.clone());
+                    }
+                    if block.info == "contract" {
+                        contract = Some(block.body.clone());
+                        after_split = block.check.is_some();
+                        if let Some(check) = &block.check {
+                            split.push((check.clone(), block.body.clone()));
                         }
+                    }
+                    out.push(block);
+                    open = None;
+                } else {
+                    body.push_str(line);
+                    body.push('\n');
+                }
+            }
+            None => {
+                if let Some(info) = line.strip_prefix("```") {
+                    pending = marker.take();
+                    open = Some((index + 1, info.trim().to_string(), String::new()));
+                } else {
+                    marker = line
+                        .trim()
+                        .strip_prefix("<!-- check:")
+                        .and_then(|rest| rest.strip_suffix("-->"))
+                        .map(|m| m.trim().to_string());
+                    if line.starts_with('#') {
+                        contract = None;
+                        design = None;
+                        files.clear();
+                        after_split = false;
                     }
                 }
             }
         }
-        assert!(open.is_none(), "{}: unclosed fence", shown.display());
     }
-    out
+    if let Some((line, ..)) = open {
+        failures.push(format!("{}:{line}: unclosed fence", doc.display()));
+    }
+}
+
+#[test]
+fn companion_fences_keep_the_latest_file_and_its_diagnostic_location() {
+    let text = r#"```contract ./feature/ui.contract
+first version
+```
+```json ../escape.json
+{}
+```
+```ts /outside.ts
+export {};
+```
+```contract feature/ui.contract
+component Feature
+  view
+    text "new version" width=100
+```
+```contract app.contract
+an earlier entry
+```
+```contract
+use Feature from "./feature/ui.contract"
+component App
+  view
+    Feature()
+```
+"#;
+    let mut blocks = Vec::new();
+    let mut failures = Vec::new();
+    collect_blocks(Path::new("example.md"), text, &mut blocks, &mut failures);
+    assert_eq!(
+        failures,
+        [
+            "example.md:4: companion file name `../escape.json` must stay relative inside the fixture",
+            "example.md:7: companion file name `/outside.ts` must stay relative inside the fixture",
+        ]
+    );
+    let app = blocks.last().unwrap();
+    assert_eq!(app.files.len(), 2);
+    let dir = Scratch::new(format!("exact-companion-fences-{}", std::process::id()));
+    let entry = dir.join(ENTRY);
+    let entry_path = Path::new(ENTRY);
+    assert!(app.write_files(&dir, &[entry_path]).is_empty());
+    assert!(!entry.exists());
+    app.write_generated(&dir, entry_path, app.body.as_bytes())
+        .unwrap();
+    let (result, warnings) = contract::compile_path_all_warned(&entry, false);
+    result.unwrap();
+    let warning = warnings
+        .iter()
+        .find(|e| e.id == "lower-text-px-width")
+        .unwrap();
+    assert_eq!(app.at_diagnostic(&dir, warning), "example.md:13");
+
+    let companion = dir.join("feature/ui.contract");
+    let broken = std::fs::read_to_string(&companion)
+        .unwrap()
+        .replace("width=100", "width=true");
+    std::fs::write(companion, broken).unwrap();
+    let Err(errors) = contract::compile_path_all(&entry, false) else {
+        panic!("invalid companion compiled");
+    };
+    assert_eq!(errors[0].id, "lower-attr-value");
+    assert_eq!(app.at_diagnostic(&dir, &errors[0]), "example.md:13");
+}
+
+#[test]
+fn conflicting_companion_paths_report_every_conflict() {
+    let text = r#"```ts feature.ts
+export {};
+```
+```ts feature.ts/./data.ts
+export {};
+```
+```ts other.ts/data.ts
+export {};
+```
+```ts other.ts
+export {};
+```
+```ts app.ts/data.ts
+export {};
+```
+```ts app.contract.d.ts
+export {};
+```
+```json assets
+{}
+```
+```contract
+component App
+  view
+    text "ok"
+```
+"#;
+    let mut blocks = Vec::new();
+    let mut failures = Vec::new();
+    collect_blocks(Path::new("example.md"), text, &mut blocks, &mut failures);
+    assert!(failures.is_empty(), "{failures:?}");
+    let dir = Scratch::new(format!("exact-companion-conflict-{}", std::process::id()));
+    let generated = [ENTRY, "app.ts", "app.contract.d.ts", "assets/icon.svg"].map(Path::new);
+    let errors = blocks.last().unwrap().write_files(&dir, &generated);
+    assert_eq!(
+        errors,
+        [
+            "example.md:16: companion file `app.contract.d.ts` conflicts with fixture file `app.contract.d.ts`",
+            "example.md:13: companion file `app.ts/data.ts` conflicts with fixture file `app.ts`",
+            "example.md:19: companion file `assets` conflicts with fixture file `assets/icon.svg`",
+            "example.md:4: companion file `feature.ts/./data.ts` conflicts with companion file `feature.ts` at example.md:1",
+            "example.md:7: companion file `other.ts/data.ts` conflicts with companion file `other.ts` at example.md:10",
+        ]
+    );
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
 }
 
 #[test]
@@ -136,6 +401,7 @@ fn the_paging_columns_recipe_ignores_leave_and_loads_until_the_last_page() {
     use exact_runner::{Event, Runner};
 
     let source = blocks()
+        .0
         .into_iter()
         .find(|block| {
             block.doc.ends_with("recipes/responsive-columns.md")
@@ -146,7 +412,7 @@ fn the_paging_columns_recipe_ignores_leave_and_loads_until_the_last_page() {
         .body;
     let mut runner = Runner::boot(
         contract::compile(&source).unwrap(),
-        (),
+        boxed(()),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -187,20 +453,123 @@ fn the_paging_columns_recipe_ignores_leave_and_loads_until_the_last_page() {
 }
 
 #[test]
+fn the_long_list_recipe_appends_pages_and_stops_at_the_last() {
+    use exact_kernel::Kernel;
+    use exact_plan::Value;
+    use exact_runner::{DataError, DataSource, Runner};
+
+    struct Pager(usize);
+    impl DataSource for Pager {
+        fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
+            match source {
+                "loadCatalog" => Ok(Value::record(vec![
+                    Value::list(
+                        (0..self.0 * 10)
+                            .map(|row| {
+                                Value::record(vec![
+                                    Value::str(&(row * 2 + 1).to_string()),
+                                    Value::list(
+                                        (row * 2 + 1..=row * 2 + 2)
+                                            .map(|id| {
+                                                Value::record(vec![
+                                                    Value::str(&id.to_string()),
+                                                    Value::str(&format!("Product {id}")),
+                                                ])
+                                            })
+                                            .collect(),
+                                    ),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                    Value::Bool(self.0 < 3),
+                ])),
+                "nextPage" => {
+                    self.0 += 1;
+                    Ok(Value::record(vec![Value::Bool(true)]))
+                }
+                _ => Err(DataError::UnknownSource(source.into())),
+            }
+        }
+    }
+    let source = blocks()
+        .0
+        .into_iter()
+        .find(|b| b.doc.ends_with("recipes/long-lists.md") && b.info == "contract")
+        .expect("long list example")
+        .body;
+    let mut runner = Runner::boot(
+        contract::compile(&source).unwrap(),
+        boxed(Pager(1)),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    assert_eq!(runner.collections()[0].count, 10);
+    for pages in [2, 3, 3] {
+        runner.act("loadMore", vec![]).unwrap();
+        assert_eq!(runner.source::<Pager>().0, pages);
+        assert_eq!(runner.collections()[0].count, pages * 10);
+    }
+}
+
+#[test]
 fn every_contract_example_in_the_guides_compiles_and_every_test_parses() {
-    let dir = std::env::temp_dir().join(format!("exact-docs-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("app.contract");
+    let root = Scratch::new(format!("exact-docs-{}", std::process::id()));
+    let packages = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages");
+    for (name, from, files) in [
+        (
+            "@exact/app-icon",
+            "app-icon",
+            &["package.json", "exact.json", "apple/exact.json"][..],
+        ),
+        (
+            "@exact/model-viewer",
+            "model-viewer",
+            &["package.json", "exact.json"][..],
+        ),
+        (
+            "@exact/in-app-browser",
+            "in-app-browser",
+            &[
+                "package.json",
+                "exact.json",
+                "apple/exact.json",
+                "android/exact.json",
+                "web/exact.json",
+            ][..],
+        ),
+        (
+            "@fixture/camera-calibration",
+            "fixtures/camera-calibration",
+            &[
+                "package.json",
+                "exact.json",
+                "apple/exact.json",
+                "android/exact.json",
+            ][..],
+        ),
+    ] {
+        let package = root.join("node_modules").join(name);
+        for file in files {
+            std::fs::create_dir_all(package.join(file).parent().unwrap()).unwrap();
+            std::fs::copy(packages.join(from).join(file), package.join(file)).unwrap();
+        }
+    }
     let (mut compiled, mut parsed) = (0, 0);
-    let mut failures = Vec::new();
-    for block in blocks() {
-        // A diagnostic's line is the block's, so the document line is the
-        // fence's plus it.
-        let at = |line: u32| format!("{}:{}", block.doc.display(), block.line + line as usize);
+    let (blocks, mut failures) = blocks();
+    let sound = wav();
+    for block in blocks {
         match block.info.as_str() {
             "contract" if block.check.is_some() => {}
             "contract" => {
                 compiled += 1;
+                // Package lookup reaches the common install above each example.
+                let dir = root.join(compiled.to_string());
+                std::fs::create_dir(&dir).unwrap();
+                let path = dir.join(ENTRY);
+                let mut generated = vec![(PathBuf::from(ENTRY), block.body.as_bytes())];
                 // A declared sound the example names is a short WAV here
                 // (LLP 1096 D1: the compiler reads it).
                 for line in block.body.lines() {
@@ -208,53 +577,80 @@ fn every_contract_example_in_the_guides_compiles_and_every_test_parses() {
                         .strip_prefix("sound \"")
                         .and_then(|r| r.strip_suffix('"'))
                     {
-                        let file = dir.join(src);
-                        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-                        std::fs::write(&file, wav()).unwrap();
+                        generated.push((PathBuf::from(src), sound.as_slice()));
                     }
                 }
                 // A design shown before it in its section is the app's.
-                let tamber = dir.join("app.tamber");
-                match &block.design {
-                    Some(design) => {
-                        std::fs::write(&tamber, design).unwrap();
-                        // An icon's SVG the design names is a one-colour
-                        // triangle here (the compiler reads it).
-                        for src in design.split("svg \"").skip(1) {
-                            let file = dir.join("assets").join(src.split('"').next().unwrap());
-                            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-                            std::fs::write(&file, ICON_SVG).unwrap();
-                        }
+                if let Some(design) = &block.design {
+                    generated.push((PathBuf::from("app.forma"), design.as_bytes()));
+                    // An icon's SVG the design names is a one-colour
+                    // triangle here (the compiler reads it).
+                    for src in design.split("svg \"").skip(1) {
+                        let file = Path::new("assets").join(src.split('"').next().unwrap());
+                        generated.push((file, ICON_SVG.as_bytes()));
                     }
-                    None => {
-                        let _ = std::fs::remove_file(&tamber);
-                    }
+                }
+                let paths: Vec<&Path> = generated.iter().map(|(name, _)| name.as_path()).collect();
+                let errors = block.write_files(&dir, &paths);
+                if !errors.is_empty() {
+                    failures.extend(errors);
+                    continue;
+                }
+                let before = failures.len();
+                for (name, body) in generated {
+                    failures.extend(block.write_generated(&dir, &name, body).err());
+                }
+                if failures.len() != before {
+                    continue;
                 }
                 if let Err(all) = contract::compile_path_source_all(&path, &block.body, false) {
                     for e in all {
-                        failures.push(format!("{}: [{}] {}", at(e.span.line), e.id, e.message));
+                        failures.push(format!(
+                            "{}: [{}] {}",
+                            block.at_diagnostic(&dir, &e),
+                            e.id,
+                            e.message
+                        ));
+                    }
+                }
+                // `verify` counts a warning as a problem, so an example a
+                // builder copies as written must draw none; information it
+                // only says. The reference guides show some warnings on purpose.
+                if copied(&block.doc) {
+                    let warnings = contract::compile_path_all_warned(&path, false).1;
+                    for e in warnings.iter().filter(|w| !contract::information(w)) {
+                        failures.push(format!(
+                            "{}: [{}] {}",
+                            block.at_diagnostic(&dir, e),
+                            e.id,
+                            e.message
+                        ));
                     }
                 }
             }
-            "tamber" => {
+            "forma" => {
                 parsed += 1;
-                if let Err(all) = exact_tamber::check(&block.body, &contract_lower::tamber_vocab())
-                {
+                if let Err(all) = exact_forma::check(&block.body, &contract_lower::forma_vocab()) {
                     for d in all {
-                        failures.push(format!("{}: [{}] {}", at(d.line), d.id, d.message));
+                        let at = block.at_line(block.line + d.line as usize);
+                        failures.push(format!("{at}: [{}] {}", d.id, d.message));
                     }
                 }
             }
             "contract-test" => {
                 parsed += 1;
                 if let Err(e) = contract::tests(&block.body) {
-                    failures.push(format!("{}: [{}] {}", at(e.span.line), e.id, e.message));
+                    failures.push(format!(
+                        "{}: [{}] {}",
+                        block.at_line(block.line + e.span.line as usize),
+                        e.id,
+                        e.message
+                    ));
                 }
             }
             _ => {}
         }
     }
-    std::fs::remove_dir_all(&dir).unwrap();
     assert!(compiled > 0 && parsed > 0, "no examples found");
     assert!(
         failures.is_empty(),
@@ -271,11 +667,11 @@ fn every_contract_example_in_the_guides_compiles_and_every_test_parses() {
 /// block appended. The assembled app compiles with no diagnostics.
 #[test]
 fn every_split_app_in_the_guides_compiles_assembled() {
-    let dir = std::env::temp_dir().join(format!("exact-docs-app-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = Scratch::new(format!("exact-docs-app-{}", std::process::id()));
     let path = dir.join("app.contract");
     let mut docs: Vec<(PathBuf, Vec<Block>)> = Vec::new();
-    for block in blocks() {
+    let (blocks, mut failures) = blocks();
+    for block in blocks {
         if block.info != "contract" || block.check.is_none() {
             continue;
         }
@@ -288,7 +684,6 @@ fn every_split_app_in_the_guides_compiles_assembled() {
         !docs.is_empty(),
         "no split apps found (docs/recipes/navigation-stack.md has one)"
     );
-    let mut failures = Vec::new();
     for (doc, list) in &docs {
         let parts: Vec<(&str, &str)> = list
             .iter()
@@ -383,16 +778,18 @@ fn every_pattern_compiles_with_expected_diagnostics_and_its_tests_parse() {
     );
 }
 
-/// Each pattern, written by `bun exact.mjs pattern <name>` into one app
-/// `exact new` made, passes its own tests on the web: `test web`, which
-/// runs the pattern's server (rest's, site's) for them.
+/// The app `exact new` makes, untouched, and each pattern, written by `bun
+/// exact.mjs pattern <name>` into it, end `verify: clean` on the web, as
+/// `exact new` says an app is done: `verify --strict` fails on a test, on
+/// a finding (the largest text size's too) and on a compiler warning, and
+/// runs the pattern's server (rest's, site's) for its tests. The app's
+/// name is a long word, which a bar's title must fit beside its button.
 #[test]
-#[ignore = "async lane: makes an app with Bun and Cargo and drives every pattern's tests in Chrome; bun scripts/async.mjs runs it"]
-fn every_pattern_passes_its_tests_on_the_web() {
+#[ignore = "async lane: makes an app with Bun and Cargo and verifies it and every pattern in Chrome; bun scripts/async.mjs runs it"]
+fn the_new_app_and_every_pattern_verify_clean_on_the_web() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let parent = std::env::temp_dir().join(format!("exact-patterns-{}", std::process::id()));
-    std::fs::create_dir_all(&parent).unwrap();
-    let app = parent.join("patterns-check");
+    let parent = Scratch::new(format!("exact-patterns-{}", std::process::id()));
+    let app = parent.join("groceries");
     let run = |cwd: &Path, args: &[&str]| {
         let output =
             std::process::Command::new(std::env::var_os("BUN").unwrap_or_else(|| "bun".into()))
@@ -415,6 +812,10 @@ fn every_pattern_passes_its_tests_on_the_web() {
     );
     assert!(made, "exact new: {said}");
     let mut failures = Vec::new();
+    let (clean, said) = run(&app, &["exact.mjs", "verify", "--strict"]);
+    if !clean {
+        failures.push(format!("the new app (verify):\n{said}"));
+    }
     for dir in patterns() {
         let name = dir.file_name().unwrap().to_string_lossy().to_string();
         let (wrote, said) = run(&app, &["exact.mjs", "pattern", &name, "--force"]);
@@ -422,9 +823,9 @@ fn every_pattern_passes_its_tests_on_the_web() {
             failures.push(format!("pattern {name}: {said}"));
             continue;
         }
-        let (passed, said) = run(&app, &["exact.mjs", "test", "web"]);
-        if !passed {
-            failures.push(format!("{name} (test web):\n{said}"));
+        let (clean, said) = run(&app, &["exact.mjs", "verify", "--strict"]);
+        if !clean {
+            failures.push(format!("{name} (verify):\n{said}"));
         }
     }
     let _ = std::fs::remove_dir_all(&parent);
@@ -563,15 +964,207 @@ fn wav() -> Vec<u8> {
 #[test]
 fn content_design_readout_has_no_width_ceiling_warning() {
     let block = blocks()
+        .0
         .into_iter()
         .find(|b| b.doc.ends_with("recipes/content-design.md") && b.info == "contract")
         .expect("content design readout");
-    let dir = std::env::temp_dir().join(format!("exact-content-design-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = Scratch::new(format!("exact-content-design-{}", std::process::id()));
     let path = dir.join("app.contract");
     std::fs::write(&path, block.body).unwrap();
     let (result, warnings) = contract::compile_path_all_warned(&path, false);
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(result.is_ok(), "{:?}", result.err());
     assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+#[test]
+fn the_unit_tests_recipe_runs_under_bun_test() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let recipe = std::fs::read_to_string(root.join("docs/recipes/unit-tests.md")).unwrap();
+    let (all, failures) = blocks();
+    assert!(failures.is_empty(), "{failures:?}");
+    let find = |info: &str| {
+        all.iter()
+            .find(|b| b.doc.ends_with("recipes/unit-tests.md") && b.info == info)
+            .unwrap_or_else(|| panic!("docs/recipes/unit-tests.md must contain a `{info}` block"))
+            .body
+            .as_str()
+    };
+    let contract_src = find("contract");
+    let app_ts = find("ts app.ts");
+    let test_ts = find("ts app.test.ts");
+
+    let dir = Scratch::new(format!("exact-unit-tests-recipe-{}", std::process::id()));
+    let app = dir.join("app");
+    let stage = dir.join("stage");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::create_dir_all(&stage).unwrap();
+
+    let plan = contract::compile(contract_src).expect("unit-tests recipe contract compiles");
+    let declarations =
+        contract::typescript(&plan).expect("unit-tests recipe emits TypeScript types");
+    // Clipboard reads require user input (`origin: "input"`), so `paste` must be a mutation, not a mount resource.
+    assert!(
+        declarations.contains("export type MutationSource = \"paste\";"),
+        "expected paste() to be a mutation in app.contract.d.ts:\n{declarations}"
+    );
+    std::fs::write(app.join("app.contract"), contract_src).unwrap();
+    std::fs::write(app.join("app.contract.d.ts"), &declarations).unwrap();
+    std::fs::write(app.join("app.ts"), app_ts).unwrap();
+    std::fs::write(app.join("app.test.ts"), test_ts).unwrap();
+
+    let src_pkg = root.join("packages/clipboard");
+    let dst_pkg = app.join("node_modules/@exact/clipboard");
+    for file in [
+        "package.json",
+        "exact.json",
+        "android/exact.json",
+        "apple/exact.json",
+        "web/exact.json",
+        "windows/exact.json",
+    ] {
+        let dst = dst_pkg.join(file);
+        std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        std::fs::copy(src_pkg.join(file), dst).unwrap();
+    }
+
+    let bun = std::env::var_os("BUN").unwrap_or_else(|| "bun".into());
+
+    // LLP 1086 D10: type-check app.ts against app.contract.d.ts and Exact's generated @exact/clipboard binding.
+    std::fs::write(stage.join("app.contract.d.ts"), &declarations).unwrap();
+    std::fs::write(stage.join("app.ts"), app_ts).unwrap();
+    std::fs::write(
+        stage.join("__exact_entry.ts"),
+        "import * as app from './app';\n\
+         import type { Answer } from './app.contract.d.ts';\n\
+         export const grants: string = app.grants;\n\
+         export const answer: Answer = app.answer;\n",
+    )
+    .unwrap();
+    let check_script = r#"
+import { realpathSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { dirname, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+const [root, app, stage] = process.argv.slice(1).map((p) => realpathSync.native(p));
+writeFileSync(resolve(stage, '__exact_paths.json'), JSON.stringify({ app, mounts: [] }));
+const { configure, check } = await import(pathToFileURL(resolve(root, 'js/bake/src/typescript.mjs')).href);
+const req = createRequire(resolve(root, 'package.json'));
+const { parseSync } = await import(pathToFileURL(req.resolve('rolldown/utils')).href);
+const { rolldown } = await import(pathToFileURL(req.resolve('rolldown')).href);
+const libraries = resolve(dirname(req.resolve(`@typescript/typescript-${process.platform}-${process.arch}/package.json`)), 'lib');
+const tsc = resolve(libraries, process.platform === 'win32' ? 'tsc.exe' : 'tsc');
+await configure(stage, false, parseSync, false, rolldown);
+await check(stage, tsc, libraries);
+"#;
+    let typed = std::process::Command::new(&bun)
+        .args(["--input-type=module", "-e", check_script])
+        .arg(&root)
+        .arg(&app)
+        .arg(&stage)
+        .current_dir(&stage)
+        .env_remove("EXACT_BACKEND_ORIGIN")
+        .env_remove("EXACT_BACKEND_PROVENANCE")
+        .env_remove("EXACT_UPDATE_TRUST")
+        .env_remove("EXACT_TEST_TIMING")
+        .env_remove("EXACT_CHECK_BOUND_MS")
+        .output()
+        .expect("bun runs Exact's TypeScript check");
+    assert!(
+        typed.status.success(),
+        "unit-tests recipe app.ts failed tsc against app.contract.d.ts and @exact/clipboard:\n{}{}",
+        String::from_utf8_lossy(&typed.stdout),
+        String::from_utf8_lossy(&typed.stderr)
+    );
+    let binding = std::fs::read_to_string(stage.join("__exact_modules/exact__clipboard.ts"))
+        .expect("configure generated Exact's @exact/clipboard binding");
+    assert!(
+        binding.contains("export function readText("),
+        "generated clipboard binding did not declare readText:\n{binding}"
+    );
+
+    // Without mock.module, Bun reads @exact/clipboard's exact.json and refuses the named import.
+    let bare = std::process::Command::new(&bun)
+        .args(["-e", "await import('./app.ts')"])
+        .current_dir(&app)
+        .output()
+        .expect("bun runs");
+    assert!(
+        !bare.status.success(),
+        "expected bare import of app.ts to fail against @exact/clipboard/exact.json"
+    );
+    let bare_err = format!(
+        "{}{}",
+        String::from_utf8_lossy(&bare.stdout),
+        String::from_utf8_lossy(&bare.stderr)
+    );
+    assert!(
+        bare_err.contains("Export named 'readText' not found") && bare_err.contains("exact.json"),
+        "unexpected bare import failure:\n{bare_err}"
+    );
+
+    // With the recipe's app.test.ts, both tests run and pass.
+    let ran = std::process::Command::new(&bun)
+        .args(["test", "app.test.ts"])
+        .current_dir(&app)
+        .output()
+        .expect("bun test runs");
+    let out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&ran.stdout),
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    assert!(ran.status.success(), "bun test failed:\n{out}");
+    assert!(
+        out.contains("2 pass") && out.contains("0 fail"),
+        "expected both recipe tests to pass:\n{out}"
+    );
+
+    // The recipe's clock preload flag must load under Bun when .exact/checkout is linked.
+    let preload = recipe
+        .split("--preload ")
+        .skip(1)
+        .filter_map(|rest| rest.split(['`', ' ', '\n']).next())
+        .find(|path| path.ends_with("test-clock-preload.mjs"))
+        .expect("docs/recipes/unit-tests.md must name the test-clock preload path");
+    let link = std::process::Command::new(&bun)
+        .args([
+            "-e",
+            "const { mkdirSync, realpathSync, symlinkSync } = require('node:fs');\n\
+             const { join } = require('node:path');\n\
+             const [root, app] = process.argv.slice(1);\n\
+             mkdirSync(join(app, '.exact'), { recursive: true });\n\
+             symlinkSync(realpathSync(root), join(app, '.exact/checkout'), process.platform === 'win32' ? 'junction' : 'dir');",
+        ])
+        .arg(&root)
+        .arg(&app)
+        .output()
+        .expect("bun links .exact/checkout");
+    assert!(
+        link.status.success(),
+        "failed to link .exact/checkout:\n{}{}",
+        String::from_utf8_lossy(&link.stdout),
+        String::from_utf8_lossy(&link.stderr)
+    );
+    let preloaded = std::process::Command::new(&bun)
+        .args(["test", "--preload", preload, "app.test.ts"])
+        .current_dir(&app)
+        .env_remove("EXACT_TEST_EPOCH")
+        .env_remove("EXACT_TEST_SEED")
+        .env_remove("EXACT_TEST_TIME_ZONE")
+        .output()
+        .expect("bun test with clock preload runs");
+    let preloaded_out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&preloaded.stdout),
+        String::from_utf8_lossy(&preloaded.stderr)
+    );
+    assert!(
+        preloaded.status.success(),
+        "bun test --preload {preload} failed:\n{preloaded_out}"
+    );
+    assert!(
+        preloaded_out.contains("2 pass") && preloaded_out.contains("0 fail"),
+        "expected both recipe tests to pass with clock preload:\n{preloaded_out}"
+    );
 }

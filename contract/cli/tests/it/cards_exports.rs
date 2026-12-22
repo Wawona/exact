@@ -12,6 +12,8 @@
 //! is exported too, its trailing control in its slot.
 #![cfg(unix)]
 
+use crate::scratch::Scratch;
+use crate::source::{boxed, NoData};
 use std::path::{Path, PathBuf};
 
 fn repo() -> PathBuf {
@@ -44,9 +46,10 @@ component App
 "#;
 
 /// A consumer app in a fresh directory, `@exact/cards` the repository's.
-fn consumer(tag: &str, source: &str) -> PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("exact2-cards-exports-{tag}-{}", std::process::id()));
+fn consumer(tag: &str, source: &str) -> Scratch {
+    let dir = Scratch::adopt(
+        std::env::temp_dir().join(format!("exact2-cards-exports-{tag}-{}", std::process::id())),
+    );
     let _ = std::fs::remove_dir_all(&dir);
     copy(
         &repo().join("packages/cards"),
@@ -54,8 +57,8 @@ fn consumer(tag: &str, source: &str) -> PathBuf {
     );
     std::fs::write(dir.join("app.contract"), source).unwrap();
     std::fs::write(
-        dir.join("app.tamber"),
-        "tamber consumer\n\ntheme\n  ink = #111111\n",
+        dir.join("app.forma"),
+        "forma consumer\n\ntheme\n  ink = #111111\n",
     )
     .unwrap();
     std::fs::write(
@@ -160,7 +163,7 @@ fn a_consumer_uses_person_row_from_the_package_with_its_trailing_slot() {
     assert!(libs.contains(&identity), "no {identity} in {libs:?}");
     let mut r = exact_runner::Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -240,16 +243,4 @@ fn a_consumer_uses_person_row_from_the_package_with_its_trailing_slot() {
     r.dispatch(link, exact_runner::Event::Press).unwrap();
     assert_eq!(r.slot("opened"), Some(&exact_runner::Value::Number(1.0)));
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-struct NoData;
-
-impl exact_runner::DataSource for NoData {
-    fn query(
-        &mut self,
-        source: &str,
-        _: &[exact_runner::Value],
-    ) -> Result<exact_runner::Value, exact_runner::DataError> {
-        Err(exact_runner::DataError::UnknownSource(source.into()))
-    }
 }

@@ -2,6 +2,7 @@
 import UIKit
 import XCTest
 @testable import ExactKit
+@testable import ExactFlights
 
 /// LLP 1013.000 D4.4 as amended (2026-10-05): a flying view that is not an
 /// image keeps its own layout and is scaled whole to the shown width,
@@ -86,6 +87,40 @@ final class FlightScaleIOSTests: XCTestCase {
         XCTAssertEqual(text.convert(text.bounds, to: nil), CGRect(x: 100, y: 362, width: 200, height: 40))
     }
 
+    /// A card that plays a transform animation flies by the flight's scale
+    /// alone, about its top left: the animation comes off its layer for the
+    /// flight and goes back on, in phase, when it lands.
+    func testAFlightOwnsTheTransformOfACardThatAnimatesIt() throws {
+        let scene = Scene(), card = scene.card
+        let key = "pulse#0#transform.scale.x"
+        scene.p.apply(wireBatch([["op": "animations", "id": 2, "specs": [["id": key, "k": "transform.scale.x", "s": 0.0, "dl": 0.0,
+            "d": 1.0, "n": -1.0, "t": [0.0, 1.0], "v": [0.5, 1.5], "c": [], "fill": 0.0]]]]))
+        let began = try XCTUnwrap(card.layer.animation(forKey: key)).beginTime
+        scene.fly(0.5)
+        let s = 229.0 / 402.0
+        XCTAssertNil(card.layer.animation(forKey: key), "the flight's scale is the card's whole transform")
+        XCTAssertEqual(card.transform, CGAffineTransform(scaleX: s, y: s))
+        let corner = card.convert(CGPoint.zero, to: card.superview)
+        XCTAssertEqual(corner.x, 0, accuracy: 0.01, "at the clip's top left")
+        XCTAssertEqual(corner.y, 0, accuracy: 0.01)
+        scene.p.landFlight(try XCTUnwrap(scene.p.flights[2]))
+        XCTAssertEqual(card.layer.animation(forKey: key)?.beginTime, began, "it plays again once landed, from the same start")
+        XCTAssertEqual(card.transform, .identity)
+        XCTAssertEqual(card.convert(card.bounds, to: nil), CGRect(x: 0, y: 62, width: 402, height: 714))
+    }
+
+    /// A card that starts to leave while it flies is released and flies on;
+    /// destroyed, nothing of the flight's hold on its transform is kept.
+    func testACardDestroyedInFlightLeavesNoAnimationStateBehind() throws {
+        let scene = Scene()
+        scene.fly(0.5)
+        scene.p.apply(wireBatch([["op": "exit", "id": 2]]))
+        scene.p.presentFlight(2, 0.75); scene.p.flightsBatchApplied()
+        scene.p.apply(wireBatch([["op": "destroy", "id": 2]]))
+        XCTAssertNil(scene.p.flights[2])
+        XCTAssertFalse(scene.p.boxAnimations.tracks(2))
+    }
+
     /// Its slot under an ancestor scaled by half: the layout is the slot's
     /// own size, not its shown one, so at the end the card is its own size
     /// scaled by half, as it will stand once landed.
@@ -99,6 +134,25 @@ final class FlightScaleIOSTests: XCTestCase {
         XCTAssertEqual(scene.card.transform.a, 0.5, accuracy: 0.001)
         let clip = try XCTUnwrap(scene.card.superview as? FlightClip)
         XCTAssertEqual(clip.layer.cornerRadius, 20, accuracy: 0.01, "its 40 at half scale")
+    }
+
+    /// A destination taller than its scroller comes into view by CSSOM
+    /// View's `nearest` (LLP 1013.000 D5), as Chrome scrolls it: a 600-point
+    /// card in a 400-point port showing 1000 to 1400 stays put when it
+    /// covers the port, and otherwise aligns its end, which is the edge
+    /// nearer the port.
+    func testATallDestinationScrollsByNearest() {
+        for (top, expected) in [(CGFloat(900), CGFloat(1000)), (700, 900), (300, 500)] {
+            let scroll = UIScrollView(frame: CGRect(x: 0, y: 0, width: 402, height: 400))
+            scroll.contentInsetAdjustmentBehavior = .never
+            scroll.contentSize = CGSize(width: 402, height: 3000)
+            let scene = Scene(cardIn: scroll)
+            scene.screen.addSubview(scroll)
+            scroll.contentOffset.y = 1000
+            scene.card.frame = CGRect(x: 0, y: top, width: 402, height: 600)
+            scene.fly(0.5)
+            XCTAssertEqual(scroll.contentOffset.y, expected, "a card at \(top)")
+        }
     }
 
     /// Two flights overlapping in the flight layer paint by their views'
@@ -139,8 +193,9 @@ final class FlightScaleIOSTests: XCTestCase {
         XCTAssertEqual(source.radius, 26, accuracy: 0.01)
     }
 
-    /// Its place gone before it lands: it stands at its clip's top left,
-    /// unscaled, at its own size, and the clip goes.
+    /// Its place gone before it lands: it goes back to the parent it flew
+    /// from, where it lay at lift, unscaled, and the clip goes (LLP
+    /// 1156.008.001 A2), so it takes touches there again.
     func testALandingWithoutItsPlaceDropsTheClipAndTheScale() throws {
         let scene = Scene()
         scene.fly(0.5)
@@ -150,8 +205,8 @@ final class FlightScaleIOSTests: XCTestCase {
         XCTAssertNil(clip.superview)
         XCTAssertEqual(scene.card.transform, .identity)
         XCTAssertNil(scene.card.flightLook)
-        XCTAssertNotNil(scene.card.superview)
-        XCTAssertEqual(scene.card.convert(scene.card.bounds, to: nil), CGRect(x: 150, y: 331, width: 402, height: 714))
+        XCTAssertTrue(scene.card.superview === scene.screen)
+        XCTAssertEqual(scene.card.convert(scene.card.bounds, to: nil), CGRect(x: 0, y: 62, width: 402, height: 714))
     }
 
     private static func radii(_ tl: Double, _ tr: Double, _ br: Double, _ bl: Double) -> NodeStyle {

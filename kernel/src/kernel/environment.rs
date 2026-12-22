@@ -2,6 +2,42 @@
 use super::*;
 
 impl Kernel {
+    /// The published epoch: bumps on every commit that changed something.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// What moves whenever a trial measure (`Kernel::measure_block`) could
+    /// answer differently: the incarnation, the epoch (a commit that changed
+    /// something) and the layout publications. A host that keeps measures
+    /// keeps them while this stands: a change a trial would read either is
+    /// such a commit or waits for a layout (`measure_block` refuses until).
+    pub fn layout_stamp(&self) -> (u64, u64, u64) {
+        (self.incarnation, self.epoch, self.arena.last_pass())
+    }
+
+    /// The kernel incarnation: bumps on every [`Kernel::reset`]. Keys from an
+    /// earlier incarnation never resolve.
+    pub fn incarnation(&self) -> u64 {
+        self.incarnation
+    }
+
+    /// Continue a session's commit sequence in a replacement kernel (LLP 1029.000.002 D10).
+    pub fn continue_epoch(&mut self, previous: u64) {
+        self.epoch = self.epoch.max(previous);
+    }
+
+    /// Restore the host's previous scale report after a refused update, including
+    /// its absence. An absent report uses the layout default of one.
+    pub fn restore_display_scale_report(&mut self, scale: Option<f32>) -> Result<(), KernelError> {
+        self.set_display_scale(scale.unwrap_or(1.0))?;
+        if scale.is_none() {
+            self.arena.display_scale = None;
+            self.arena.display_scale_next = None;
+        }
+        Ok(())
+    }
+
     /// Format an instant with the same host that measures its reserved width.
     pub fn format_time(&mut self, request: &crate::time::TimeRequest<'_>) -> Option<String> {
         self.measurer.format_time(request)
@@ -50,17 +86,23 @@ impl Kernel {
             .map(|slot| self.arena.measure_owner(slot))
             .collect();
         for &owner in &owners {
-            self.arena.revise_text(owner, true);
-            self.arena
-                .flags_mut(owner)
-                .insert(crate::NodeFlags::TEXT_DIRTY);
-            if let (Some(node), Some(layout)) =
-                (self.arena.taffy(owner), self.layout.as_deref_mut())
-            {
-                layout.mark_dirty(node);
-            }
+            self.remeasure_paragraph(owner);
         }
         !owners.is_empty()
+    }
+
+    /// Say whether text whose direction is unsaid takes each paragraph's
+    /// base direction from its first strong character (LLP 1060.000 D3): a
+    /// host whose platform fixes the layout direction for the process, and
+    /// draws its own text so, says it before the first commit. Every
+    /// paragraph is measured again. Whether it changed.
+    pub fn set_natural_text(&mut self, on: bool) -> bool {
+        if self.arena.natural_text == on {
+            return false;
+        }
+        self.arena.natural_text = on;
+        self.remeasure_text();
+        true
     }
 
     /// Say whether Bold Text is on (LLP 1115.000 D12.3): the person's
@@ -89,15 +131,22 @@ impl Kernel {
         self.provisional_layouts
     }
 
-    /// Set the insets, the layout regions (LLP 1123 D10), the title-bar area and control text
-    /// styles of the environment — what the host reports with the viewport (a
+    /// How many layouts the kernel has made whose frames and observations stand, a trial's
+    /// not among them: a reader of the layout's facts compares it to know a new layout from
+    /// a report the next layout has yet to take (LLP 1123 D6).
+    pub fn layouts(&self) -> u64 {
+        self.layouts
+    }
+
+    /// Set the insets, the layout regions (LLP 1123 D10), the default padding (D11), the
+    /// title-bar area and control text styles of the environment — what the host reports with the viewport (a
     /// rotation changes them); the segment grid
     /// `env` carries is ignored, [`Kernel::set_segments`] being its twin.
     /// Every node whose style holds an `env()` length gets its engine style
     /// re-derived and is marked dirty; returns whether any did (a layout is
     /// owed then). Changed control fonts immediately re-resolve `em` rows and
-    /// invalidate the controls that read them. Non-finite/nonpositive font sizes
-    /// and non-finite insets are refused. A `reset` keeps the
+    /// invalidate the controls that read them. Non-finite/nonpositive font sizes,
+    /// non-finite insets and a negative default padding are refused. A `reset` keeps the
     /// environment: it is the host's.
     pub fn set_env(&mut self, env: Env) -> Result<bool, KernelError> {
         if !env.is_finite() {
@@ -110,12 +159,42 @@ impl Kernel {
         let next = Env {
             control_text_styles: env.control_text_styles,
             button_fonts: env.button_fonts,
+            bar_item_font: env.bar_item_font,
             screen: env.screen,
             regions: env.regions,
+            default_padding: env.default_padding,
             titlebar_area: env.titlebar_area,
             ..next
         };
         self.replace_env(next)
+    }
+
+    /// Current layout viewport basis for retained `Translate` and `PressTranslate` rows.
+    pub fn viewport_basis(&self) -> (f32, f32) {
+        self.arena.translate_viewport_basis()
+    }
+
+    /// Update the layout viewport basis (`viewport_width`, `viewport_height`)
+    /// for retained `Translate` and `PressTranslate` rows before a resize commit,
+    /// leaving `env` and all layout-affecting viewport lengths to the next layout
+    /// pass. Returns `Ok(false)` (layout is never owed); `Translate` and
+    /// `PressTranslate` changes are recorded for [`Kernel::take_restated`].
+    pub fn set_viewport_basis(&mut self, width: f32, height: f32) -> Result<bool, KernelError> {
+        if !width.is_finite() || !height.is_finite() || width < 0.0 || height < 0.0 {
+            return Err(LayoutError::InvalidEnv.into());
+        }
+        if self.arena.translate_viewport_basis() == (width, height) {
+            return Ok(false);
+        }
+        if self.arena.env().screen.is_some() || self.arena.relative.all.is_empty() {
+            self.arena.set_translate_viewport(Some((width, height)));
+            return Ok(false);
+        }
+        let old_env = self.arena.translate_env().into_owned();
+        self.arena.set_translate_viewport(Some((width, height)));
+        let new_env = self.arena.translate_env().into_owned();
+        self.restate_viewport_translates(&old_env, &new_env);
+        Ok(false)
     }
 
     /// Set the viewport segments (LLP 1078 D3): `cols × rows` rects,
@@ -134,6 +213,8 @@ impl Kernel {
         if !next.segments_consistent() || !next.is_finite() {
             return Err(LayoutError::InvalidSegments.into());
         }
+        // A box outside every owner that reads an owner segment reads the document's (LLP 1123
+        // D16), and its calculation is derived again with every other
         self.replace_env(next)
     }
 
@@ -175,20 +256,76 @@ impl Kernel {
         let _ = self.replace_env(next);
     }
 
+    pub(super) fn apply_layout_viewport(&mut self, offer: Offer) -> Result<bool, KernelError> {
+        use crate::AxisOffer::Definite;
+        if !matches!((offer.width, offer.height), (Definite(w), Definite(h)) if w >= 0.0 && h >= 0.0)
+        {
+            return Ok(false);
+        }
+        let next = self.arena.env().with_viewport(offer);
+        if *self.arena.env() == next {
+            if self.arena.translate_viewport.is_some() {
+                let old_tr = self.arena.translate_env().into_owned();
+                self.arena.set_translate_viewport(None);
+                let new_tr = self.arena.env().clone();
+                self.restate_viewport_translates(&old_tr, &new_tr);
+            }
+            return Ok(false);
+        }
+        self.replace_env_inner(next, true)
+    }
+
     pub(super) fn replace_env(&mut self, env: Env) -> Result<bool, KernelError> {
+        self.replace_env_inner(env, false)
+    }
+
+    fn replace_env_inner(&mut self, env: Env, adopt_viewport: bool) -> Result<bool, KernelError> {
         if *self.arena.env() == env {
             return Ok(false);
         }
         let control_changed = self.arena.env().control_text_styles != env.control_text_styles
-            || self.arena.env().button_fonts != env.button_fonts;
+            || self.arena.env().button_fonts != env.button_fonts
+            || self.arena.env().bar_item_font != env.bar_item_font;
+        let next_tr_basis = (!adopt_viewport)
+            .then_some(self.arena.translate_viewport)
+            .flatten();
+        let viewport_users: Vec<_> = if self.arena.relative.all.is_empty() {
+            Vec::new()
+        } else {
+            let old_tr = self.arena.translate_env();
+            let new_tr = NodeArena::env_with_translate_basis(&env, next_tr_basis);
+            self.arena
+                .relative
+                .all
+                .iter()
+                .filter(|&slot| {
+                    self.arena
+                        .style(slot)
+                        .relative
+                        .iter_specs()
+                        .any(|(_, spec)| match spec {
+                            crate::style::relative::LengthSpec::Translate(_) => {
+                                spec.reads_viewport_change(&old_tr, &new_tr)
+                            }
+                            _ => spec.reads_viewport_change(self.arena.env(), &env),
+                        })
+                })
+                .collect()
+        };
         // Host border and cell rules can change plain px lengths too.
         let box_rules_changed = self.arena.env().cell_spaces != env.cell_spaces
             || self.arena.env().cell_borders != env.cell_borders
             || self.arena.env().border_scale != env.border_scale;
+        // Restyle a box padded by default, which moves with the default (LLP 1123 D11)
+        let padding_changed = self.arena.env().default_padding != env.default_padding;
         let before: Vec<_> = if control_changed {
             self.arena
                 .iter_live()
-                .filter(|&s| self.arena.is_native_text_control(s) || self.arena.is_native_button(s))
+                .filter(|&s| {
+                    self.arena.is_native_text_control(s)
+                        || self.arena.is_native_button(s)
+                        || self.arena.hosted_readout(s)
+                })
                 .map(|s| {
                     (
                         s,
@@ -201,26 +338,22 @@ impl Kernel {
             Vec::new()
         };
         self.arena.set_env(env);
+        self.arena.set_translate_viewport(next_tr_basis);
         if let Some(r) = &mut self.region {
             r.invalidate();
         }
-        let mut users: Vec<u32> = self
+        let users: Vec<u32> = self
             .arena
             .iter_live()
             // A covered box too: its top cover can hold an inset (cover.rs).
             .filter(|s| {
                 box_rules_changed
                     || uses_env(self.arena.style(*s))
+                    || padding_changed && block::reservation::pads_by_default(self.arena.style(*s))
                     || self.arena.cover(*s).is_some()
                     || self.arena.neutral_alert(*s)
             })
             .collect();
-        // And a covered box's absolute children, placed past that inset.
-        let positioned: Vec<u32> = (users.iter())
-            .filter(|&&s| matches!(self.arena.cover(s), Some(super::HostCover::Edges(_))))
-            .flat_map(|&s| super::cover::positioned_children(&self.arena, s))
-            .collect();
-        users.extend(positioned);
         for slot in &users {
             if let (Some(node), Some(layout)) =
                 (self.arena.taffy(*slot), self.layout.as_deref_mut())
@@ -230,6 +363,10 @@ impl Kernel {
             }
             self.arena.flags_mut(*slot).insert(NodeFlags::STYLE_DIRTY);
             self.inline_image_resized(*slot);
+            // A run's padding, border and margin are its paragraph's measurement.
+            if self.arena.is_inline_run(*slot) {
+                self.remeasure_paragraph(*slot);
+            }
         }
         // A replayed row checks its styles, which a handle leaves as they
         // were, not what the handle now resolves to
@@ -242,24 +379,88 @@ impl Kernel {
         let mut unmirrored = Unmirrored;
         let layout = self.layout.as_deref_mut().unwrap_or(&mut unmirrored);
         for (slot, old, old_family) in before {
+            self.arena.relative.invalidate(slot);
             let changed = old.changed_mask(&self.arena.computed_inherited(slot));
             let family_changed = !self.arena.style(slot).mask.has(StyleId::FontFamily)
                 && old_family.as_deref()
                     != self.arena.control_font(slot).map(|f| f.family.as_str());
             if !changed.is_empty() || family_changed {
-                txn::control_env_changed(&mut self.arena, layout, slot);
+                if self.arena.hosted_readout(slot) {
+                    crate::arena::bar_text::bar_type_changed(&mut self.arena, layout, slot);
+                } else {
+                    txn::control_env_changed(&mut self.arena, layout, slot);
+                }
                 controls_dirty = true;
             }
         }
-        let mut relative_receipt = CommitReceipt::default();
-        if control_changed {
-            txn::relative::resolve(
-                &mut self.arena,
-                layout,
-                &mut Vec::new(),
-                &mut relative_receipt,
-            );
+        for &slot in &viewport_users {
+            self.arena.relative.invalidate(slot);
         }
-        Ok(!users.is_empty() || controls_dirty || relative_receipt.layout_invalidated)
+        let resolved = (control_changed || !viewport_users.is_empty())
+            && txn::relative::resolve_queued(&mut self.arena, layout);
+        #[cfg(debug_assertions)]
+        self.assert_viewport_translates_synced(&self.arena.translate_env());
+        Ok(!users.is_empty() || controls_dirty || resolved)
+    }
+
+    fn restate_viewport_translates(&mut self, old_env: &Env, new_env: &Env) {
+        if self.arena.relative.all.is_empty() {
+            return;
+        }
+        let slots: Vec<u32> = self
+            .arena
+            .relative
+            .all
+            .iter()
+            .filter(|&slot| {
+                self.arena
+                    .style(slot)
+                    .relative
+                    .iter_specs()
+                    .any(|(_, spec)| {
+                        matches!(spec, crate::style::relative::LengthSpec::Translate(_))
+                            && spec.reads_viewport_change(old_env, new_env)
+                    })
+            })
+            .collect();
+        for slot in slots {
+            let mut next = StyleProps::clone(self.arena.style(slot));
+            let mut changed = StyleMask::EMPTY;
+            for (id, spec) in self.arena.style(slot).relative.iter_specs() {
+                if let Some(v) = spec.vec2(new_env) {
+                    if next.set_resolved_vec2(id, v) {
+                        changed.set(id);
+                    }
+                }
+            }
+            if changed.is_empty() {
+                continue;
+            }
+            self.arena.set_resolved_translate(slot, next);
+            let (key, live) = (self.arena.key(slot), self.arena.live_count());
+            self.arena.relative.record_restated(key, changed, live);
+            self.arena.mark_export_dirty(slot, NodeFlags::PAINT_DIRTY);
+        }
+        #[cfg(debug_assertions)]
+        self.assert_viewport_translates_synced(new_env);
+    }
+
+    #[cfg(debug_assertions)]
+    fn assert_viewport_translates_synced(&self, env: &Env) {
+        for slot in self.arena.relative.all.iter() {
+            if self.arena.is_live(slot) {
+                let s = self.arena.style(slot);
+                for (id, spec) in s.relative.iter_specs() {
+                    if let Some(expected) = spec.vec2(env) {
+                        let actual = match id {
+                            StyleId::Translate => s.translate,
+                            StyleId::PressTranslate => s.press_translate,
+                            _ => unreachable!(),
+                        };
+                        debug_assert_eq!(actual, expected, "viewport translate row out of sync");
+                    }
+                }
+            }
+        }
     }
 }

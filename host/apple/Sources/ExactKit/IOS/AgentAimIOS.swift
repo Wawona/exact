@@ -2,46 +2,38 @@
 // D4, LLP 1116.003): a header button's item in the navigation bar under
 // `--chrome platform`. The authored node stays hidden in the content, so
 // its own box is not where a person would touch.
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 
-extension NavigationHost {
-    /// The search field a shown route projects into UIKit's search bar.
-    func drawnSearch(_ node: NodeView) -> UITextField? {
-        #if os(iOS)
-        guard !ExactEnv.authoredChrome else { return nil }
-        for c in controllers.values {
-            guard let nav = c.navigationController, nav.topViewController === c, barShows(nav),
-                  c.viewIfLoaded?.window != nil, let search = c.search, search.field === node else { continue }
-            return search.controller.searchBar.searchTextField
-        }
-        #endif
-        return nil
-    }
-
-    /// Under `--chrome platform`, the navigation bar a header button's item
-    /// sits in and the item's box in it: where a finger aims, and where its
-    /// pull-down opens. Nil for any other node; a refusal for an item UIKit
-    /// has not placed.
-    func barItem(_ node: NodeView) -> Result<(bar: UIView, item: CGRect), BarItemMissing>? {
-        #if os(iOS)
-        guard !ExactEnv.authoredChrome else { return nil }
-        let testId = node.props["testId"]
-        for c in controllers.values {
-            guard let controller = c.navigationController, controller.topViewController === c, barShows(controller),
-                  c.viewIfLoaded?.window != nil else { continue }
-            let items = (c.navigationItem.leftBarButtonItems ?? []) + (c.navigationItem.rightBarButtonItems ?? [])
-            // A pull-down's item has no target: its test id names it.
-            guard let item = items.first(where: { ($0.target as? BarPress)?.id == node.id })
-                    ?? items.first(where: { $0.target == nil && testId != nil && $0.accessibilityIdentifier == testId }) else { continue }
-            let bar = controller.navigationBar
-            guard let frame = item.frame(in: bar), frame.width > 0, frame.height > 0 else { return .failure(BarItemMissing()) }
-            return .success((bar, frame))
-        }
+#if os(iOS)
+extension UIBarItem {
+    /// UIKit can place an item's view outside the bar that owns it (LLP 1035.003).
+    var agentBackingView: UIView? {
+        #if EXACT_INSPECT
+        if responds(to: NSSelectorFromString("view")) { return value(forKey: "view") as? UIView }
         #endif
         return nil
     }
 }
+
+extension UITabBarItem {
+    func backingTabControl(in bar: UITabBar) -> UIView? {
+        guard let window = bar.window, let view = agentBackingView, view.window === window,
+              RouteGeometry.shownBar(view) != nil else { return nil }
+        let middle = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
+        return bar.bounds.contains(view.convert(middle, to: bar)) && window.bounds.contains(view.convert(middle, to: window)) ? view : nil
+    }
+}
+
+extension UIBarButtonItem {
+    /// UIKit can project the button into the tab rail, outside its navigation bar (LLP 1035.003).
+    func projectedControl(in window: UIWindow?) -> UIView? {
+        let control = customView ?? agentBackingView
+        guard !isHidden, let window, control?.window === window else { return nil }
+        return control
+    }
+}
+#endif
 
 extension Agent {
     /// A compact control can occupy only one end of its authored box.
@@ -55,45 +47,145 @@ extension Agent {
         return .at(point, pressReach(node, at: toWindow(middle), in: window) ?? .nothing)
     }
 
-    /// Under `--chrome platform`, the navigation bar a header button's item
-    /// sits in and the item's box in it (r5 weather's Cities, r5 mood
-    /// journal's sheet Save). Nil for any other node; a refusal for an item
-    /// UIKit has not placed.
+    /// The view and region to aim at. An item in the overflow menu has More's presentation
+    /// frame, or an empty frame on the Duo. Neither is a touch on the item itself.
     func barItem(_ node: NodeView) -> Result<(bar: UIView, item: CGRect), BarItemMissing>? {
-        presenter.navigation.barItem(node)
+        #if os(iOS)
+        if let bar = presenter.navigation.backButtonBar(node) {
+            guard bar.backItem != nil, let control = bar.drawnBackControl() else { return .failure(BarItemMissing()) }
+            return .success((control, control.bounds))
+        }
+        #if EXACT_INSPECT
+        // UIKit can draw the toolbar button under the tabs. Its control still
+        // identifies the item when the center hit belongs to a tab.
+        if let (item, nav) = presenter.navigation.bottomItem(node.id) {
+            guard let control = item.projectedControl(in: nav.viewIfLoaded?.window) else { return .failure(BarItemMissing()) }
+            return .success((control, control.bounds))
+        }
+        #endif
+        if let (bar, item, owner) = presenter.navigation.barButtonItem(node) {
+            guard !item.isHidden else { return .failure(BarItemMissing()) }
+            if let more = owner.overflowPresentationSource?.frame(in: bar), !more.isEmpty {
+                let frame = item.frame(in: bar) ?? .zero
+                if frame.isEmpty || more.contains(CGPoint(x: frame.midX, y: frame.midY)) {
+                    return .failure(BarItemMissing(overflowed: true))
+                }
+            }
+            guard let control = item.projectedControl(in: bar.window) else { return .failure(BarItemMissing()) }
+            return .success((control, control.bounds))
+        }
+        #endif
+        return presenter.navigation.barItem(node)
     }
 
-    /// The control UIKit shows for the item standing for the tab `node` is
-    /// (or is in), as VoiceOver and XCUITest find it (a `UITabBarItem` has no
-    /// public frame): in the tab bar its tablist is drawn as (`drawnItem`),
-    /// or under `--chrome platform` in UIKit's tab bar, the one accessibility
-    /// element with the item's identifier. Nil for any other node; a refusal
-    /// when none, or more than one, shows, or the item is outside the window.
-    func tabItem(_ node: NodeView) -> Result<UIView, AimRefusal>? {
+    /// The control UIKit presents for a tab or one of its children.
+    func tabItem(_ node: NodeView, forPress: Bool = false) -> Result<UIView, AimRefusal>? {
         #if os(iOS)
-        if let (bar, item) = presenter.segments.barItem(of: node) { return drawnItem(item, in: bar) }
+        if let (bar, item) = presenter.segments.barItem(of: node) { return presentedTabItem(item, in: bar) }
         let nav = presenter.navigation
         guard nav.tabBarShows, let tabs = nav.container.flatMap({ NavigationTabs.of($0, presenter) }),
               let index = tabs.tabs.firstIndex(where: { node === $0 || node.isDescendant(of: $0) }),
-              let controller = nav.tabController, let items = controller.tabBar.items, index < items.count else { return nil }
-        // By the item's identifier (its tab's test id, `syncItems`), which
-        // UIKit gives the control it shows for it, in the bar or, on an
-        // iPad, at the top or in the sidebar; by its title only without one.
-        let item = items[index], id = item.accessibilityIdentifier ?? "", title = item.title ?? ""
-        guard !id.isEmpty || !title.isEmpty else { return .failure(AimRefusal(why: "its tab has neither a test id nor a title UIKit's tab bar shows; give it a testId")) }
-        let found = Self.elements(under: controller.view.subviews).filter { v in
-            let box = v.convert(v.bounds, to: nil)
-            return (id.isEmpty ? v.accessibilityLabel == title : v.accessibilityIdentifier == id) && v.window?.bounds.contains(CGPoint(x: box.midX, y: box.midY)) == true
+              let controller = nav.tabController else { return nil }
+        // Find the tab's item by its controller: a tab whose item the bar does not show is a row of More's list
+        guard let item = nav.barItem(ofTab: index) else {
+            return .failure(AimRefusal(why: "its tab is a row of UIKit's More list, which the bar has no item for; tap More, then its row"))
         }
-        guard found.count == 1 else {
-            return .failure(AimRefusal(why: found.isEmpty ? "UIKit's tab bar shows no item for its tab; `clock settle` first waits out a transition"
-                : "UIKit shows \(found.count) tab items as \(id.isEmpty ? "\"\(title)\"" : id); give each tab its own testId"))
+        let bar = controller.shownTabBar
+        if forPress, let id = tabs.tabs[index].props["testId"], !id.isEmpty {
+            for (other, peer) in tabs.tabs.enumerated() where other != index && peer.props["testId"] == id {
+                if let otherItem = nav.barItem(ofTab: other), case .success = presentedTabItem(otherItem, in: bar, controller: controller) {
+                    return .failure(AimRefusal(why: "multiple visible tabs have the test id \(id); give each tab its own testId"))
+                }
+            }
         }
-        return .success(found[0])
+        return presentedTabItem(item, in: bar, controller: controller)
         #else
         return nil
         #endif
     }
+
+    /// For a tab whose tablist is drawn as a tab bar (LLP 1059), the bar's item for it, or why the bar
+    /// shows none; nil for any other node.
+    func tablistBarItem(_ node: NodeView) -> Result<UIView, AimRefusal>? {
+        #if os(iOS)
+        guard node.props["accessibilityRole"] == "tab", let (bar, item) = presenter.segments.barItem(of: node) else { return nil }
+        return presentedTabItem(item, in: bar)
+        #else
+        return nil
+        #endif
+    }
+
+    #if os(iOS)
+    func presentedTabItem(_ item: UITabBarItem, in bar: UIView?, controller: UITabBarController? = nil) -> Result<UIView, AimRefusal> {
+        guard let bar = RouteGeometry.shownBar(bar) else { return .failure(AimRefusal(why: "its tab bar is not shown")) }
+        if let controller, let list = bar as? UICollectionView {
+            guard let view = RouteGeometry.shownBar(controller.floatingTabView(for: item, in: list)),
+                  view.window?.bounds.contains(Self.middle(view)) == true else {
+                return .failure(AimRefusal(why: "its tab bar shows no item for its tab; `clock settle` first waits out a transition"))
+            }
+            return .success(view)
+        }
+        if let classic = bar as? UITabBar, let control = item.backingTabControl(in: classic) { return .success(control) }
+        guard let controller else { return drawnItem(item, in: bar, among: Self.elements(under: [bar])) }
+        // A vertical bar can place its accessible buttons outside its own view.
+        let id = item.accessibilityIdentifier ?? "", title = item.title ?? ""
+        guard !id.isEmpty || !title.isEmpty else { return .failure(AimRefusal(why: "its tab has neither a test id nor a title UIKit's tab bar shows; give it a testId")) }
+        let shown = Self.elements(under: controller.view.subviews).filter { $0.window?.bounds.contains(Self.middle($0)) == true }
+        let found = shown.filter { id.isEmpty ? $0.accessibilityLabel == title : $0.accessibilityIdentifier == id }
+        if found.isEmpty {
+            let place = bar.convert(bar.bounds, to: nil)
+            return drawnItem(item, in: bar, among: shown.filter { place.contains(Self.middle($0)) })
+        }
+        guard found.count == 1 else {
+            return .failure(AimRefusal(why: "UIKit shows \(found.count) tab items as \(id.isEmpty ? "\"\(title)\"" : id); give each tab its own testId"))
+        }
+        return .success(found[0])
+    }
+    #endif
+
+    /// The segment or bar button item UIKit draws in `node`'s place, where a
+    /// finger aims at it and what covers it is judged. The node's own box is
+    /// not that place: a header the bar covers whole is laid out as
+    /// `display: none`, so its nodes' boxes are no place on the screen (LLP
+    /// 1080.000 D4). `region` is in `view`'s space; `barred`, that a bar
+    /// draws it. A bar item's hit must belong to its control.
+    func drawnPlace(_ node: NodeView) -> Result<(view: UIView, region: CGRect, barred: Bool, inBar: Bool), AimRefusal>? {
+        #if os(iOS)
+        if node.headerSearch != nil {
+            if let editor = presenter.navigation.drawnSearch(node) { return .success((editor, editor.bounds, true, false)) }
+            if let button = presenter.navigation.collapsedSearch(node) { return .success((button.view, button.box, true, false)) }
+            return .failure(AimRefusal(why: "no visible UIKit search control for the current route"))
+        }
+        #endif
+        if let (control, segment) = presenter.segments.drawn(node) {
+            return .success((control, segment, presenter.navigation.barSegment(node) != nil, false))
+        }
+        var item = barItem(node)
+        if case .success(let place)? = item, let window = place.bar.window,
+           !place.bar.isHidden, place.bar.alpha > 0.01,
+           sequence(first: place.bar, next: \.superview).dropFirst().contains(where: { $0.alpha == 0 }) {
+            // UIKit attaches an entering item's control before its glass fades in. Let the
+            // transition deliver its frames, then resolve again in case UIKit replaced the item.
+            let deadline = Date(timeIntervalSinceNow: 1.5)
+            while place.bar.window === window, RouteGeometry.shownBar(place.bar) == nil, Date() < deadline {
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.016))
+            }
+            item = barItem(node)
+        }
+        switch item {
+        case .success(let place)? where RouteGeometry.shownBar(place.bar) != nil:
+            return .success((place.bar, place.item, true, true))
+        case .failure(let missing)? where missing.overflowed:
+            return .failure(AimRefusal(why: "its bar item is in the navigation bar's overflow menu (UIKit's More button), which the agent does not open; the bar has no room for it"))
+        case .success?, .failure?:
+            return .failure(AimRefusal(why: "its bar item is not placed in the navigation bar; `clock settle` first waits out a push or sheet still moving"))
+        case nil: return nil
+        }
+    }
+
+    /// The view that shows `node`: its own, or the segmented control that draws it as a segment, which the host
+    /// hides the node's own behind.
+    func shownView(_ node: NodeView) -> UIView { presenter.segments.drawn(node)?.control ?? node }
 
     #if os(iOS)
     /// The views under `roots` that an accessibility client reads as
@@ -112,19 +204,23 @@ extension Agent {
         return found
     }
 
-    /// The control the tab bar a tablist is drawn as (LLP 1059) shows for
-    /// `item`. That bar centres its items in a pill narrower than its box, so
-    /// the hidden tab's box is not where its item is. By the item's
-    /// identifier, else by its name or title: iOS 27.1's tab button carries
-    /// its item's identifier only once an accessibility client has asked. The
-    /// bar draws each button twice for its glass, so copies at one box count
-    /// once: the copy a finger at its middle reaches.
-    private func drawnItem(_ item: UITabBarItem, in bar: UITabBar) -> Result<UIView, AimRefusal> {
+    private static func middle(_ v: UIView) -> CGPoint { v.convert(CGPoint(x: v.bounds.midX, y: v.bounds.midY), to: nil) }
+
+    /// The one of `elements` that a tab bar shows for `item`: UIKit's, or the
+    /// one a tablist is drawn as (LLP 1059), which centres its items in a pill
+    /// narrower than its box, so the hidden tab's box is not where its item
+    /// is. By the item's identifier, else by its name or title: iOS 27.1's
+    /// tab button carries its item's identifier only once an accessibility
+    /// client has asked, and one made since (a tab out of More, as the bar
+    /// widens) has none. The bar draws each button twice for its glass, so
+    /// copies at one box count once: the copy a finger at its middle reaches.
+    private func drawnItem(_ item: UITabBarItem, in bar: UIView, among elements: [UIView]) -> Result<UIView, AimRefusal> {
         let id = item.accessibilityIdentifier ?? "", names = [item.accessibilityLabel, item.title].compactMap { $0 }.filter { !$0.isEmpty }
-        let controls = Self.elements(under: [bar]).filter { $0 is UIControl }
+        let controls = elements.filter { $0 is UIControl }
         var found = id.isEmpty ? [] : controls.filter { $0.accessibilityIdentifier == id }
         let byName = found.isEmpty
         if byName { found = controls.filter { $0.accessibilityLabel.map(names.contains) == true } }
+        if found.isEmpty, let bar = bar as? UITabBar, let view = drawnTabControl(item, in: bar) { found = [view] }
         var shown: [(box: CGRect, control: UIView)] = []
         for v in found {
             let box = v.convert(v.bounds, to: nil), middle = CGPoint(x: box.midX, y: box.midY)
@@ -134,9 +230,9 @@ extension Agent {
             } else { shown.append((box, v)) }
         }
         guard shown.count == 1 else {
-            return .failure(AimRefusal(why: shown.isEmpty ? "the tab bar its tablist is drawn as shows no item for its tab; `clock settle` first waits out a transition"
-                : byName ? "the tab bar its tablist is drawn as shows \(shown.count) items named \"\(names.first ?? "")\"; give each tab its own name"
-                : "the tab bar its tablist is drawn as shows \(shown.count) items as \(id); give each tab its own testId"))
+            return .failure(AimRefusal(why: shown.isEmpty ? "its tab bar shows no item for its tab; `clock settle` first waits out a transition"
+                : byName ? "its tab bar shows \(shown.count) items named \"\(names.first ?? "")\"; give each tab its own name"
+                : "its tab bar shows \(shown.count) items as \(id); give each tab its own testId"))
         }
         let (box, control) = shown[0]
         guard control.window?.bounds.contains(CGPoint(x: box.midX, y: box.midY)) == true else {
@@ -146,33 +242,26 @@ extension Agent {
     }
     #endif
 
+    /// A second control inside the button intercepts the touch before it reaches the button.
+    /// If an app disables interaction on the backing control of an enabled item, refuse even the glass that fires it,
+    /// because a hit on that ancestor cannot establish which button it belongs to (LLP 1035.003).
+    static func barItemReceives(_ hit: UIView, in button: UIView) -> Bool {
+        sequence(first: hit, next: \.superview).first { $0 === button || $0 is UIControl } === button
+    }
+
     /// Why a finger would not reach the segment or bar item UIKit draws in
     /// `node`'s place (a sheet over it, the keyboard), or nil: the tap that
     /// activates either is refused as a covered node's is.
-    func drawnCovered(_ node: NodeView) -> String? {
-        let target: UIView, region: CGRect, inBar: Bool
-        if let (control, segment) = presenter.segments.drawn(node) { (target, region, inBar) = (control, segment, false) }
-        else if case .success(let (bar, frame))? = barItem(node) { (target, region, inBar) = (bar, frame, true) }
-        else { return nil }
-        guard let win = target.window else { return nil }
-        let p = target.convert(CGPoint(x: region.midX, y: region.midY), to: nil)
+    func drawnCovered(_ node: NodeView, request: [String: Any] = [:]) -> String? {
+        guard let place = drawnPlace(node) else { return nil }
+        if case .failure(let refusal) = place { return refusal.why }
+        guard case .success(let drawn) = place, let win = drawn.view.window else { return "the tap point is off the window" }
+        let frame = box(drawn.view, region: drawn.region)
+        guard let point = tapPoint(request, node: node, drawn: frame), frame.contains(point) else { return "the point is outside its control" }
+        let p = windowPoint(point)
         awaitAppOverlay(at: p, in: win)
-        guard let hit = win.hitTest(p, with: nil) else { return "its middle is off the window" }
-        return obscured(inBar ? barItemTarget(node, bar: target, hit: hit) : target, at: p, hit: hit)
-    }
-
-    /// What a hit at a bar item's middle must land in: the item's own button
-    /// when the hit is in it, found by the identifier Exact gives the item
-    /// (its test id) among the views this session shows, since UIKit can host
-    /// a glass item's button outside the bar's views; otherwise the bar. An
-    /// item without a test id has no identifier to find its button by, so
-    /// only the bar counts for it.
-    func barItemTarget(_ node: NodeView, bar: UIView, hit: UIView) -> UIView {
-        guard let id = node.props["testId"] else { return bar }
-        let chain = sequence(first: hit, next: { $0.superview })
-        // Fall back to the bar in a nested session's view, which `Agent.shows` counts through this session's view
-        if let nearest = chain.lazy.compactMap({ $0 as? ExactView }).first, nearest.session !== session { return bar }
-        return chain.first { $0.accessibilityIdentifier == id && Agent.shows(session, $0) } ?? bar
+        guard let hit = win.hitTest(p, with: nil) else { return "the tap point is off the window" }
+        return obscured(drawn.view, at: p, hit: hit, barItem: drawn.inBar, request: request)
     }
 
     /// Whether `view` is in what `session` shows: its viewport, its view, or
@@ -181,13 +270,10 @@ extension Agent {
     static func shows(_ session: ExactSession, _ view: UIView) -> Bool {
         if session.presenter.mounts(view) || session.view.map({ view.isDescendant(of: $0) }) == true { return true }
         // A dialog's sheet holds the session's own nodes, outside its view (LLP 1115.000 D11.5).
-        if session.presenter.menus.sheets.shows(view) { return true }
+        if session.presenter.dialogs.shows(view) { return true }
         let nav = session.presenter.navigation
         if let tabs = nav.tabController, view.isDescendant(of: tabs.view) { return true }
         return nav.allNavigations.contains { $0.viewIfLoaded.map { view.isDescendant(of: $0) } == true }
     }
 }
-
-/// A header button's bar item that UIKit has not placed in its bar.
-struct BarItemMissing: Error {}
 #endif

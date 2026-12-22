@@ -4,6 +4,8 @@
 // counts only `anywhere`'s extra breaks (CSS Text 3 §5.5).
 import XCTest
 import CoreText
+import CExact
+@testable import ExactCore
 @testable import ExactKit
 
 final class OverflowWrapTests: XCTestCase {
@@ -105,6 +107,23 @@ final class OverflowWrapTests: XCTestCase {
         XCTAssertEqual(engine.unbreakablePieces("two\u{00A0}words here"), ["two\u{00A0}words", "here"], "a no-break space joins")
     }
 
+    /// A run's end inside a word is no break (CSS Text 3, "Line Breaking
+    /// Details"): a word a span cuts has the min-content of the same text in
+    /// one run, as in Chrome, and a `break-word` paragraph laid out at it
+    /// keeps the word whole.
+    func testMinContentDoesNotBreakAWordAtARunBoundary() {
+        for (text, split, expected) in [
+            ("See example.", ["See ", "example", "."], ["See ", "example."]),
+            ("an unbreakable word", ["an un", "break", "able word"], ["an ", "unbreakable ", "word"]),
+        ] {
+            let whole = engine.minContentWidth(spec(text, wrap: 1))
+            var s = spec(text, wrap: 1)
+            s.runs = split.map { var r = s.runs[0]; r.text = $0; return r }
+            XCTAssertEqual(engine.minContentWidth(s), whole, accuracy: 0.01, "\(split)")
+            XCTAssertEqual(lines(s, width: engine.minContentWidth(s)), expected)
+        }
+    }
+
     /// #128: a path under `pre-wrap` breaks where Chrome's does. No line ends
     /// after a solidus before a letter (CFStringTokenizer's and CoreText's
     /// opportunity); a word too long for its line breaks inside at the room
@@ -188,6 +207,37 @@ final class OverflowWrapTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(started), 1)
     }
 
+    func testHyphenationCacheAndMaxContentShrinkWrapPublish() {
+        var first = spec("internationalization café antidisestablishmentarianism", wrap: 1)
+        first.hyphens = 2; first.language = "en"
+        var second = first
+        first.hyphenateAuto()
+        second.hyphenateAuto()
+        XCTAssertEqual(first.runs[0].text, second.runs[0].text, "cached hyphenation matches first run")
+        XCTAssertEqual(first.source.inserted, second.source.inserted)
+
+        let painter = TextEngine(resolve: { _ in nil })
+        let measuring = TextEngine(resolve: { _ in nil })
+        painter.connect(measurer: measuring, answerBytes: 1 << 20)
+        var plain = spec("Short chat bubble", wrap: 0)
+        plain.strut = plain.runs[0]
+        var req = ExactMeasureRequest()
+        let utf8 = Array(plain.runs[0].text.utf8)
+        let metrics = utf8.withUnsafeBufferPointer { buf -> ExactMetrics in
+            var run = ExactTextRun()
+            run.text = buf.baseAddress; run.len = buf.count
+            run.font_size = 17; run.font_weight = 400; run.font_stretch = 100; run.has_line_height = 1; run.line_height = 20
+            return withUnsafePointer(to: run) { ptr in
+                req.runs = ptr; req.count = 1; req.strut = run; req.width = EXACT_MAX_CONTENT
+                return measuring.measure(req)
+            }
+        }
+        let published = painter.measuredBreaks(plain, width: CGFloat(metrics.width) + 2)
+        XCTAssertNotNil(published, "maxContent publish satisfies greedy shrink-wrap width")
+        XCTAssertEqual(published?.ranges.count, 1)
+    }
+
+    #if os(macOS)
     /// The region worker breaks as the ordinary paragraph does, forced
     /// breaks and emergency breaks included.
     func testRegionWorkerBreaksAsTheParagraphDoes() {
@@ -195,6 +245,7 @@ final class OverflowWrapTests: XCTestCase {
             for text in ["Look " + url, "hi\n   world", "aa hello\r\nworld", "aa hello   \nworld", "Look " + String(repeating: "a", count: 60), "WWW\u{00AD}q", "hi WWW \u{00AD}q"] {
                 var s = spec(text, wrap: wrap); s.whiteSpace = 1
                 let source = RegionTextSource.capture(s, engine: engine)
+                s.hyphenateAuto()
                 for width: CGFloat in [50, 83.25, 200, 280] {
                     let ordinary = engine.paragraph(s, width: width).lines.map { CTLineGetStringRange($0) }
                     let done = DispatchSemaphore(value: 0)
@@ -209,4 +260,5 @@ final class OverflowWrapTests: XCTestCase {
             }
         }
     }
+    #endif
 }

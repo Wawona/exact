@@ -1,5 +1,75 @@
 use super::*;
 
+#[test]
+fn a_native_buttons_cleared_display_matches_the_wasm_face() {
+    let plan = contract::compile(
+        r#"component App
+  state visible = true
+  view
+    button appearance="auto" display=(visible ? "flex" : "none")
+      text "Lock"
+      image "symbol:lock"
+"#,
+    )
+    .unwrap();
+    let js = crate::emit::emit(&plan, false, false).unwrap().js;
+    let start = js.find("v=>v===\"none\"?\"none\":\"grid\"").unwrap();
+    let arguments = js[start..].split("));").next().unwrap();
+    let tree = include_str!("../../tree.js");
+    let at = tree.find("export const mapped = ").unwrap() + "export const mapped = ".len();
+    let mapped = &tree[at..at + tree[at..].find(";\n").unwrap()];
+    let actual = run(
+        &format!("v=>({mapped})(v,{arguments})"),
+        &["", " \t", "flex", "none"],
+    );
+    let sites = crate::emit::Sites::new(&plan).unwrap();
+    let (mut kernel, _) = static_tree(&plan, &sites).unwrap();
+    let mut patch = exact_kernel::StyleProps::default();
+    patch.written.set(StyleId::Display);
+    kernel
+        .apply(
+            1,
+            2,
+            &[Op::SetStyle {
+                id: 1,
+                patch: Box::new(patch),
+            }],
+        )
+        .unwrap();
+    let css = exact_web::host::template::parts(&kernel, &plan, 1)
+        .unwrap()
+        .css;
+    let display = css
+        .split(';')
+        .filter_map(|d| d.strip_prefix("display:"))
+        .next_back()
+        .unwrap();
+    assert_eq!(display, "grid");
+    assert_eq!(
+        actual,
+        serde_json::json!([display, display, display, "none"])
+    );
+}
+
+#[test]
+fn mapped_css_clears_leave_timeline_companions_absent() {
+    let plan = contract::compile(
+        "component App\n  state c = \"\"\n  view\n    view cursor=c animation-timeline=c testId=\"v\"\n",
+    )
+    .unwrap();
+    let js = crate::emit::emit(&plan, false, false).unwrap().js;
+    for (name, clear) in [
+        ("\"cursor\"", true),
+        ("\"--exact-animation-timeline\"", false),
+        ("\"animation-play-state\"", false),
+    ] {
+        let at = js.find(name).unwrap_or_else(|| panic!("{name}:\n{js}"));
+        let write = js[at..].split(";S").next().unwrap();
+        assert!(write.contains("mapped(("), "{name}: {write}");
+        assert_eq!(write.contains(",\"unset\")"), clear, "{name}: {write}");
+    }
+}
+
 /// @ref LLP 1095 D4 — a bound colour naming a theme entry or an
 /// overridden role writes the entry's CSS, as the literal path does.
 #[test]
@@ -45,12 +115,10 @@ fn a_bound_theme_name_writes_its_entry() {
 /// expression, bound, read their folded colours as the kernel does.
 #[test]
 fn a_bound_design_name_and_synthetic_token_write_their_values() {
-    let dir = std::env::temp_dir().join(format!("exact-web-js-tamber-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::TestDir::new("exact-web-js-forma");
     std::fs::write(
-        dir.join("app.tamber"),
-        "tamber t\n\ntheme\n  brand = #c8102e\n  surface.card = #000000\n",
+        dir.join("app.forma"),
+        "forma t\n\ntheme\n  brand = #c8102e\n  surface.card = #000000\n",
     )
     .unwrap();
     std::fs::write(dir.join("app.contract"), "component App\n  state c: string = \"brand\"\n  view\n    column\n      text \"a\" color=c\n      text \"b\" color=\"light-dark(brand, surface.card)\"\n").unwrap();
@@ -111,6 +179,10 @@ fn a_bound_accent_role_leaves_the_inherited_accent_unset() {
             (
                 "--exact-accent",
                 serde_json::json!([null, null, "#5856d6", "AccentColor", "inherit"])
+            ),
+            (
+                "--exact-accent-said",
+                serde_json::json!([null, null, null, "var(--exact-accent-design)", null])
             )
         ]
     );
@@ -119,8 +191,9 @@ fn a_bound_accent_role_leaves_the_inherited_accent_unset() {
 #[test]
 fn mapped_clears_and_invalid_values_keep_declarations_but_none_removes_them() {
     for (id, invalid) in [
+        (StyleId::ZIndex, "2.5"),
         (StyleId::Cursor, "not-a-cursor"),
-        (StyleId::ClipPath, "circle(20%)"),
+        (StyleId::ClipPath, "rect(0 0 10px 10px)"),
         (StyleId::ColorScheme, "orange"),
         (StyleId::CornerShape, "-apple-continuous"),
     ] {
@@ -219,6 +292,68 @@ fn bound_font_smoothing_writes_the_prefixed_property() {
     assert!(writes[1].map.unwrap().contains("grayscale"));
 }
 
+/// LLP 1093 §5: bound `box-decoration-break` writes both the `-webkit-` and
+/// unprefixed CSS properties.
+#[test]
+fn bound_box_decoration_break_writes_both_spellings() {
+    let writes = style_writes(StyleId::BoxDecorationBreak as u16, false, true).unwrap();
+    assert_eq!(writes.len(), 2);
+    assert_eq!(writes[0].name, "-webkit-box-decoration-break");
+    assert_eq!(writes[0].map, None);
+    assert_eq!(writes[1].name, "box-decoration-break");
+    assert_eq!(writes[1].map, None);
+}
+
+/// The write of `property` on the node with test id `v` in `view`, a view
+/// line under `state s = ""`.
+fn bound_write(view: &str, property: &str) -> String {
+    let source = format!("component App\n  state s = \"\"\n  view\n    {view}\n");
+    let js = crate::emit::emit(&contract::compile(&source).unwrap(), false, false)
+        .unwrap()
+        .js;
+    let at = js
+        .find(&format!(",\"{property}\","))
+        .unwrap_or_else(|| panic!("no {property} write:\n{js}"));
+    js[at..].split(";S").next().unwrap().to_string()
+}
+
+/// A cleared row writes `unset` for each property a value writes, as
+/// css.rs's clear does: the stroke shorthand for its two longhands, Firefox's
+/// font smoothing beside WebKit's, and a bare button's copy of its padding.
+/// (A write with no map is `unset` by rt.js `cssText`.)
+#[test]
+fn a_blank_clears_every_property_its_value_writes() {
+    for (view, property) in [
+        ("text \"a\" -webkit-text-stroke=s", "-webkit-text-stroke"),
+        (
+            "text \"a\" -webkit-font-smoothing=s",
+            "-moz-osx-font-smoothing",
+        ),
+        (
+            "button appearance=\"none\" padding-left=s\n      text \"a\"",
+            "--exact-padding-left",
+        ),
+    ] {
+        let write = bound_write(view, property);
+        assert!(
+            write.contains("mapped(") && write.contains(",\"unset\"))"),
+            "{property}: {write}"
+        );
+    }
+}
+
+/// A bound size on a native button is the author's while it is declared, a
+/// clear included, as the kernel's written bit says a literal one
+/// (element.rs `data-exact-said`).
+#[test]
+fn a_native_buttons_cleared_width_stays_said() {
+    let write = bound_write(
+        "button appearance=\"auto\" width=s\n      text \"a\"",
+        "data-exact-width",
+    );
+    assert!(write.contains("return v==null?null:\"\""), "{write}");
+}
+
 /// LLP 1104 D3: a bound `::placeholder` colour writes css.rs's
 /// private property, which index.html's `::placeholder` rule reads.
 #[test]
@@ -226,6 +361,23 @@ fn a_bound_placeholder_colour_writes_the_private_property() {
     let writes = style_writes(StyleId::PlaceholderColor as u16, false, true).unwrap();
     assert_eq!(writes.len(), 1);
     assert_eq!(writes[0].name, "--exact-placeholder-color");
+    let map = writes[0].map.unwrap();
+    assert_eq!(
+        run(
+            &format!("v=>({map})(JSON.parse(v))"),
+            &["null", "\"unset\"", "\"#123456\""]
+        ),
+        serde_json::json!([null, "initial", "#123456"])
+    );
+}
+
+/// LLP 1035.001 D11: a bound `::backdrop` colour writes the private property
+/// that neutral.css's `::backdrop` rule reads; cleared, the scrim returns.
+#[test]
+fn a_bound_backdrop_colour_writes_the_private_property() {
+    let writes = style_writes(StyleId::BackdropColor as u16, false, true).unwrap();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].name, "--exact-backdrop-color");
     let map = writes[0].map.unwrap();
     assert_eq!(
         run(
@@ -254,8 +406,10 @@ fn a_bound_tint_clear_restores_the_symbol_role() {
     );
 }
 
-/// The role's CSS, as the literal path writes it.
+/// The role's CSS, as the literal path writes it, in the web's column, which
+/// [`SYSTEM_COLOR_MAP`] is built in.
 pub(crate) fn role(name: &str) -> String {
+    exact_kernel::style::roles::set_column(exact_kernel::style::roles::Column::Neutral);
     let id = exact_kernel::COLOR_ROLES
         .iter()
         .position(|r| r.name == name)
@@ -273,7 +427,8 @@ fn mapped(values: &[&str]) -> Vec<String> {
 /// `map` run by Bun over each value.
 pub(crate) fn run(map: &str, values: &[&str]) -> serde_json::Value {
     let script = format!(
-        "console.log(JSON.stringify({}.map({map})))",
+        "import {{cssNames}} from {:?};console.log(JSON.stringify({}.map({map})))",
+        concat!(env!("CARGO_MANIFEST_DIR"), "/regions.js"),
         serde_json::to_string(values).unwrap(),
     );
     let out = std::process::Command::new(std::env::var("BUN").unwrap_or_else(|_| "bun".into()))
@@ -299,11 +454,20 @@ fn a_bound_text_style_is_its_rem() {
             " -Apple-System-Headline ",
             "1.5rem",
             "-exact-nope",
+            "min(-exact-subheadline, 14px)",
+            "clamp(12px, calc(-exact-title-1 / 2), 31px)",
         ],
     );
     assert_eq!(
         out,
-        serde_json::json!(["1.6875rem", "1rem", "1.5rem", "-exact-nope"])
+        serde_json::json!([
+            "1.6875rem",
+            "1rem",
+            "1.5rem",
+            "-exact-nope",
+            "min(0.875rem, 14px)",
+            "clamp(12px, calc(1.6875rem / 2), 31px)"
+        ])
     );
 }
 
@@ -352,7 +516,10 @@ fn a_computed_transition_is_checked_as_an_authors() {
         "animation-trigger 1s, --exact-π 1s",
     ];
     assert_eq!(
-        run(TRANSITION_MAP.as_str(), &values),
+        run(
+            &transition_map(&transition_entries(&transition_spring()), false, false),
+            &values
+        ),
         serde_json::json!([
             "--exact-tint 1s",
             "opacity 1s",
@@ -366,10 +533,36 @@ fn a_computed_transition_is_checked_as_an_authors() {
 
 #[test]
 fn bound_spring_transitions_match_the_static_css_writer() {
-    assert_spring_transitions(&TRANSITION_MAP);
+    exact_kernel::style::link_all();
+    assert_spring_transitions(
+        &transition_map(&transition_entries(&transition_spring()), false, false),
+        false,
+    );
 }
 
-pub(crate) fn assert_spring_transitions(map: &str) {
+pub(crate) fn assert_spring_transitions(map: &str, pressed: bool) {
+    let expected = |value: &str| {
+        let mut style = exact_kernel::StyleProps::default();
+        style
+            .set_dynamic(
+                StyleId::Transition,
+                &exact_kernel::StyleValue::Text(value.into()),
+            )
+            .unwrap();
+        if pressed {
+            style
+                .set_dynamic(StyleId::PressScale, &exact_kernel::StyleValue::Number(0.9))
+                .unwrap();
+        }
+        let css = exact_web::css::css_text(&style, &[]).0;
+        css.split("transition:")
+            .nth(1)
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string()
+    };
     let values = [
         "color -exact-spring()",
         "font-weight -exact-spring(100, 20, 1)",
@@ -385,17 +578,14 @@ pub(crate) fn assert_spring_transitions(map: &str) {
         "color 0.25s ease 0s, color -exact-spring()",
         "all -exact-spring(), color 0.25s ease 0s",
         "translate -exact-spring(), scale -exact-spring(), rotate -exact-spring(), opacity -exact-spring(), height -exact-spring()",
+        // #49: in any ASCII case, as motion reads it.
+        "COLOR -EXACT-SPRING(100, 20, 1)",
+        "All -Exact-Spring() 0S 100MS",
+        "Background-Color -exact-spring(250, 3, 0.01), Opacity 0.25S Ease 0S",
     ];
     let actual = run(map, &values);
     for (i, value) in values.iter().enumerate() {
-        let transitions = exact_motion::Transitions::parse(value).unwrap();
-        let (expected, _) = exact_web::css::transition_css(&transitions);
-        let expected = if expected.is_empty() {
-            "none"
-        } else {
-            &expected
-        };
-        assert_eq!(actual[i], expected, "{value}");
+        assert_eq!(actual[i], expected(value), "{value}");
     }
     let values: Vec<_> = [0.0001, 0.1, 1.0, 100.0, 10000.0]
         .into_iter()
@@ -413,12 +603,7 @@ pub(crate) fn assert_spring_transitions(map: &str) {
         .collect();
     let actual = run(map, &values.iter().map(String::as_str).collect::<Vec<_>>());
     for (i, value) in values.iter().enumerate() {
-        let transitions = exact_motion::Transitions::parse(value).unwrap();
-        assert_eq!(
-            actual[i],
-            exact_web::css::transition_css(&transitions).0,
-            "{value}"
-        );
+        assert_eq!(actual[i], expected(value), "{value}");
     }
 }
 
@@ -549,4 +734,202 @@ fn a_bound_side_is_written_as_its_author_wrote_it() {
             "{row:?}"
         );
     }
+}
+
+#[test]
+fn bound_basic_clips_reach_css() {
+    let writes = style_writes(StyleId::ClipPath as u16, false, true).unwrap();
+    let values = [
+        "polygon(0% 25%, 100% 0%, 50% 100%)",
+        "inset(4px round 8px)",
+        "circle(30%)",
+        "ellipse(30% 40%)",
+    ];
+    assert_eq!(
+        run(writes[0].map.unwrap(), &values),
+        serde_json::json!(values)
+    );
+}
+
+#[test]
+fn computed_basic_clip_admission_matches_the_kernel() {
+    exact_kernel::style::link_all();
+    let values = [
+        "circle()",
+        "ellipse()",
+        "circle(30% at right bottom)",
+        "ellipse(closest-side farthest-side at 25% 60%)",
+        "inset(4px round 8px)",
+        "inset(10% 20% 30% 5px round 8px 20% 3px / 10% 5px)",
+        "polygon(0 0)",
+        "polygon(evenodd,0 0,100% 0,0 100%)",
+        "polygon(0 0,)",
+        "polygon(1 0)",
+        "circle(-2px)",
+        "circle(1em)",
+        "circle(calc(10% + 1px))",
+        "circle(10% at left right)",
+        "circle(10% at top 20px)",
+        "inset(0 round -1px)",
+        "inset(1pxround 2px)",
+        "inset(0 round 1px / 2px / 3px)",
+        "circle(1.px)",
+        "circle(1e39px)",
+    ];
+    let map = style_writes(StyleId::ClipPath as u16, false, true).unwrap()[0]
+        .map
+        .unwrap();
+    let actual = run(map, &values);
+    let expected: Vec<_> = values
+        .iter()
+        .map(|s| {
+            if exact_kernel::clip::ClipPath::parse(s).is_some() {
+                *s
+            } else {
+                "unset"
+            }
+        })
+        .collect();
+    assert_eq!(actual, serde_json::json!(expected));
+}
+
+#[test]
+fn svg_children_emit_basic_clip_css_on_both_web_targets() {
+    for tag in [
+        "rect width=100 height=80",
+        "g",
+        "text \"Hello\"",
+        "svg x=40 y=30",
+    ] {
+        let plan = contract::compile(&format!(
+            "component App\n  view\n    svg\n      {tag} clip-path=\"inset(25%)\"\n"
+        ))
+        .unwrap();
+        let output = crate::emit::emit(&plan, false, false).unwrap();
+        assert!(output.css.contains("clip-path:inset(25%"), "{}", output.css);
+        let sites = crate::emit::Sites::new(&plan).unwrap();
+        let (kernel, _) = static_tree(&plan, &sites).unwrap();
+        let css = exact_web::host::template::parts(&kernel, &plan, 2)
+            .unwrap()
+            .css;
+        assert!(css.contains("clip-path:inset(25%"), "{css}");
+    }
+}
+
+#[test]
+fn llp_1123_rows_write_nothing_on_the_js_target() {
+    // @ref LLP 1123 D17 — the forms the browser has no counterpart for, as on the web host
+    let prefixes = [
+        "SafeAreaIgnore",
+        "AdditionalSafeArea",
+        "SafeAreaPadding",
+        "SafeAreaBar",
+        "LayoutMargin",
+        "ScrollContentInset",
+        "ScrollVerticalIndicatorInsets",
+        "ScrollHorizontalIndicatorInsets",
+        "ScrollInsetAdjustment",
+        "ScrollIndicatorAdjustment",
+        "SafeAreaTrack",
+        "SafeAreaAspectFit",
+        "ScrollEdgeEffectSoft",
+        "ScrollEdgeEffectHard",
+        "ScrollEdgeEffectHidden",
+        "SafeAreaReach",
+        "SafeAreaExtend",
+    ];
+    let rows: Vec<_> = exact_kernel::StyleId::ALL
+        .iter()
+        .filter(|id| prefixes.iter().any(|p| format!("{id:?}").starts_with(p)))
+        .collect();
+    assert_eq!(rows.len(), 46);
+    for id in rows {
+        assert!(
+            style_writes(*id as u16, false, true).unwrap().is_empty(),
+            "{id:?}"
+        );
+    }
+}
+
+#[test]
+fn a_class_that_writes_opacity_carries_the_dim_exclusion_marker() {
+    let plan = contract::compile(
+        r#"component App
+  state dimmed = false
+  action toggle
+    dimmed = not dimmed
+  view
+    column
+      view press=toggle opacity=1 testId="opaque"
+      view press=toggle opacity=0.5 testId="faded"
+      view press=toggle opacity=(dimmed ? 0.5 : 1) testId="bound"
+      view press=toggle testId="unsaid"
+"#,
+    )
+    .unwrap();
+    let sites = crate::emit::Sites::new(&plan).unwrap();
+    let parts = crate::style::project(&plan, &sites, &mut Vec::new()).unwrap();
+    let marked: Vec<_> = parts
+        .iter()
+        .flatten()
+        .filter(|part| part.props.contains_key("data-exact-opacity"))
+        .map(|part| part.props.get("data-testid").unwrap().as_str())
+        .collect();
+    // A bound opacity is the element's own style, which the dim check reads directly.
+    assert_eq!(marked, ["opaque", "faded"]);
+}
+
+/// The static tree holds no bound `popover`, so its node's implied position
+/// (LLP 1074 T1) is asked for as a popover's; a box that binds none keeps
+/// `position: relative`.
+#[test]
+fn a_bound_popovers_implied_position_is_written_as_a_popovers() {
+    let plan = contract::compile(
+        r#"component App
+  state on = false
+  view
+    column
+      column id="drawer" popover=(on ? some("auto") : none) backdrop-filter="blur(8px)" testId="drawer"
+        view position="absolute" top=8 right=8 width=20 height=20
+      column id="placed" popover=(on ? some("auto") : none) position="relative" backdrop-filter="blur(8px)" testId="placed"
+        view position="absolute" top=8 right=8 width=20 height=20
+      column backdrop-filter="blur(8px)" testId="box"
+        view position="absolute" top=8 right=8 width=20 height=20
+"#,
+    )
+    .unwrap();
+    let sites = crate::emit::Sites::new(&plan).unwrap();
+    let parts = crate::style::project(&plan, &sites, &mut Vec::new()).unwrap();
+    let css = |id: &str| {
+        let part = parts
+            .iter()
+            .flatten()
+            .find(|part| part.props.get("data-testid").map(String::as_str) == Some(id));
+        part.unwrap().css.clone()
+    };
+    let held = "position:var(--exact-popover-position,relative);";
+    assert!(css("drawer").contains(held), "{}", css("drawer"));
+    for id in ["placed", "box"] {
+        assert!(css(id).contains("position:relative;"), "{}", css(id));
+    }
+}
+
+#[test]
+fn anchor_insets_map_to_top_and_bottom_and_refuse_dynamic_style_row() {
+    use exact_kernel::{StyleId, StyleProps, StyleValue};
+    assert_eq!(super::css_property(StyleId::AnchorTop), "top");
+    assert_eq!(super::css_property(StyleId::AnchorBottom), "bottom");
+    assert!(super::style_row(StyleId::AnchorTop as u16, true).is_err());
+    assert!(super::style_row(StyleId::AnchorBottom as u16, true).is_err());
+
+    let mut s = StyleProps::default();
+    s.set_dynamic(
+        StyleId::AnchorTop,
+        &StyleValue::Text("anchor(bottom)".into()),
+    )
+    .unwrap();
+    let (css, skipped) = exact_web::css::css_text_relative(&s, &[]);
+    assert!(skipped.is_empty(), "{skipped:?}");
+    assert!(css.contains("top:anchor(bottom);"), "{css}");
+    assert!(css.contains("position-anchor:auto;"), "{css}");
 }

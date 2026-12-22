@@ -20,12 +20,14 @@
 
 pub mod anatomy;
 pub mod ast;
+pub mod class;
 mod clock;
 mod colours;
 pub mod fmt;
 pub mod idioms;
 pub mod inline;
 pub mod lexer;
+pub mod media;
 pub mod members;
 mod midi;
 pub mod migrate;
@@ -42,24 +44,31 @@ pub mod state;
 mod tap;
 mod test_steps;
 pub mod tool;
+mod walk;
+
+/// The graphical hosts named by native view declarations and platform cases.
+pub const MODULE_PLATFORMS: [&str; 7] =
+    ["ios", "tvos", "macos", "web", "linux", "windows", "android"];
 
 pub use ast::*;
 pub use clock::{resolve_clock_timelines, resolve_clock_timelines_in};
 pub use inline::{
     expand, expand_all, expand_checked, expand_mapped, expand_typed, hygiene, inline, Expanded,
-    Instance, Owner,
+    Instance, OwnedUse, Owner, Repeat,
 };
 pub use lexer::{Lexer, Token, TokenKind};
 pub use midi::MidiStep;
 pub use module_decl::{ModuleDecl, ModuleKind, PlatformWords};
-pub use notfound::implicit_notfound;
+pub use notfound::{implicit_notfound, implicit_notfound_view};
 pub use parser::{
-    is_launch, is_reserved, parse, parse_source, parse_source_all, parse_source_partial,
-    same_launch, Partial, SyntaxError,
+    inherited_launch, is_launch, is_reserved, parse, parse_source, parse_source_all,
+    parse_source_partial, parse_source_with_view_ranges, same_launch, value_match_cases,
+    value_match_site, Partial, SyntaxError,
 };
 pub use sequence::Sequence;
 pub use share::share_calls;
 pub use spans::VisitSpans;
+pub use walk::{Binds, Rewrite, Walk, WalkWith};
 
 /// A token range in one source file. Lines and byte columns are 1-based.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, PartialOrd, Ord)]
@@ -115,13 +124,11 @@ pub const HOST_COMMANDS: &[&str] = &[
     "haptic",
     "openURL",
     "load",
-    // `requestFullscreen("id")`: the `video` with that HTML id takes the
-    // screen, as HTML's Element.requestFullscreen(); `fullscreenchange` says
-    // when it did and when it left.
+    // @ref LLP 1069.010, LLP 1042 §3 — `requestFullscreen()` takes the window
+    // full screen. With a video id it asks the element to take the screen.
     "requestFullscreen",
-    // @ref LLP 1069.010 — `exitFullscreen()`: the document leaves full
-    // screen, as the web's `document.exitFullscreen()`; on the Mac the
-    // session's window leaves its full-screen space.
+    // @ref LLP 1069.010 — `exitFullscreen()` leaves the window's full screen
+    // on macOS and Windows, or the document's full screen on the web.
     "exitFullscreen",
     // `requestPictureInPicture("id")`: the `image` with that HTML id floats
     // in the platform's picture-in-picture window, which shows each picture
@@ -151,11 +158,15 @@ pub const HOST_COMMANDS: &[&str] = &[
     "relaunch",
     "removeAllRanges",
     "selectText",
-    // A field's range, or a reader text's source range (issue #274), by id.
+    // A field's range, or a reader text's source range, by id.
     // `setSelectionRange("editor", 4, 4)`.
     "setSelectionRange",
     "setRangeText",
     "setScheme",
+    // `setLocale("de")`: the language the app's strings read, over the
+    // host's locale and kept across launches; `setLocale("")` hands it
+    // back. The runner's own.
+    "setLocale",
     // @ref LLP 1069.000 D3 — `:root { font-size }`: `setRootFontSize(px)`
     // sets the root size `rem` follows, over the host's; `"medium"` hands it
     // back. The runner's own; the web also sets it on the document.
@@ -187,6 +198,8 @@ pub const HOST_COMMANDS: &[&str] = &[
     "hidePopover",
     "togglePopover",
     "share",
+    // @ref LLP 1069.012 — preview an `app:/` file in the platform's viewer.
+    "showFile",
     // @ref LLP 1069.010 D3 — export: the host copies an `app:/` file out.
     "saveFile",
     // @ref LLP 1069.010 D2 — the File System Access API's pickers.
@@ -198,6 +211,7 @@ pub const HOST_COMMANDS: &[&str] = &[
     "requestPermission",
     // @ref LLP 1070.000 — a virtualized list's row brought into view, by key.
     "scrollIntoView",
+    "cancelReorder",
     // @ref LLP 1101.004 R3 — `Element.scrollBy(x, y)` by the scroller's
     // `id`, in pixels: a reader's `j` and `k`.
     "scrollBy",
@@ -211,11 +225,13 @@ pub const HOST_COMMANDS: &[&str] = &[
     // `event.stopPropagation()` for the same event: no ancestor's `key`
     // handler hears it, and its default still happens (files diary F8).
     "stopPropagation",
-    // Observe's custom event, attributes added to every later event, and a
-    // caught error. The Observe module sends them when the app links it.
+    // Observe's custom event, attributes added to every later event, a
+    // caught error and user feedback. The Observe module sends them when the
+    // app links it.
     "observe",
     "observeAttributes",
     "observeError",
+    "observeFeedback",
     // `window.close()` (studio diary R17): the window closes without asking
     // its `beforeunload` again — what an app calls once its own "Save
     // changes?" is answered. An action prop named `close` may be bound, but
@@ -225,12 +241,27 @@ pub const HOST_COMMANDS: &[&str] = &[
     // drawn at that opacity, 0 to 1, as Electron's `BrowserWindow.setOpacity`.
     // The Mac's; the web refuses it (a page has no window to fade).
     "setWindowOpacity",
-    // @ref LLP 1096 D2 — `playSound(src, at=, gain=, group=, playbackRate=, pan=)`,
-    // `playSounds(hits)` and `stopSounds(group=)`: the runner keeps the voice
-    // table, so every host skips them as the runner's own.
+    "setWindowAlwaysOnTop",
+    "setWindowIgnoreMouseEvents",
+    "setBounds",
+    "setAspectRatio",
+    // @ref LLP 1133.025 D4 — `hideWindow()`: the session's window is put
+    // away as a person's close puts it away under `keepRunning` or a placed
+    // status item, the app still running, as Electron's `BrowserWindow.hide`.
+    // The Mac's; a host or an app that cannot keep running refuses it.
+    "hideWindow",
+    // @ref LLP 1013.003 — `startViewTransition()`: the action's commit
+    // cross-fades the whole window from how it looked before, as the web's
+    // `document.startViewTransition()` with the root's default animation.
+    "startViewTransition",
+    // @ref LLP 1096 D2, D14 — `playSound(src, at=, gain=, group=, playbackRate=, pan=)`,
+    // `playSounds(hits)`, `stopSounds(group=)` and `setSounds(group=, gain=,
+    // playbackRate=, pan=, ramp=)`: the runner keeps the voice table, so
+    // every host skips them as the runner's own.
     "playSound",
     "playSounds",
     "stopSounds",
+    "setSounds",
     // @ref LLP 1125 D6, D7 — `requestMIDIAccess()` and `sendMIDI(output,
     // data, at=)`: the runner keeps the MIDI queue and answers `exactMIDI()`,
     // so every host skips them as the runner's own.

@@ -15,14 +15,17 @@
 //!
 //! Row order is source order everywhere, so two compilations of one source
 //! are byte-identical.
-
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
-
 mod alert_parts;
+mod alert_role;
 pub mod anatomy;
+mod anchor_inset;
+mod aspect_fit;
 mod atoms;
 mod box_transform;
+mod bundled;
+pub use bundled::{image_svg_paths, image_svg_paths_from_view};
 mod buttons;
 mod cells;
 mod class;
@@ -34,12 +37,15 @@ pub mod controls;
 pub mod dataset;
 mod decorations;
 mod disabled_look;
+mod disclosure;
 mod edits;
 mod error;
 pub mod expr;
+mod fetches;
 mod fields;
 mod font_axes;
 mod fonts;
+pub mod formats;
 mod frames;
 mod grouped;
 mod handlers;
@@ -52,21 +58,33 @@ mod keyframes;
 mod lint;
 mod live_time;
 mod media;
+mod media_rules;
 mod menu_rows;
 mod menus;
 mod metrics;
+mod module_sources;
 pub mod motion;
 mod native;
 mod native_typed;
 mod nodes;
 mod overflow;
+mod overscan;
+mod panels;
 pub mod params;
 mod popover_surface;
+mod prose;
+mod provenance;
+mod prune;
 mod resource_args;
+mod roles;
 mod root_names;
+mod route_parts;
 mod routes;
 mod row_look;
 mod scale;
+mod scroll_bounds;
+mod shape_types;
+mod sharing;
 mod shorthands;
 mod sites;
 mod sounds;
@@ -74,7 +92,9 @@ mod spelling;
 mod states;
 mod stmts;
 mod strings;
+mod style_hosts;
 pub mod style_names;
+mod surface;
 mod svg;
 mod swipe_rows;
 mod symbols;
@@ -82,7 +102,10 @@ mod tables;
 pub mod tags;
 mod theme;
 mod timers;
+mod tips;
 mod tools;
+mod transfer;
+mod transform_drag;
 mod type_tokens;
 mod values;
 pub mod var_tokens;
@@ -90,78 +113,37 @@ pub mod warning_rank;
 pub use shorthands::style_values;
 pub mod vocab;
 mod warnings;
+mod zoom;
 
 pub use dataset::{data_words, hatch_words};
-pub use error::LowerError;
 pub(crate) use error::{err, err_one};
+pub use error::{DistinctSet, LowerError};
 pub use fields::Profile;
 pub use identity::compiler_identity;
-pub use lint::lint;
+pub use lint::{lint, lint_unused};
 use lint::{unknown_attr, unknown_tag};
-pub use native::{is_module_tag, module_tags};
+pub use native::{is_module_tag, module_tags, CONTROL_PROPS};
 pub use native_typed::{DeclaredView, DeclaredViews, EVENT_MARKER};
-pub use sites::{ButtonSite, Declared, NodeSite, Origin, Sites, Written};
+pub use sites::{ButtonSite, Declared, NodeSite, Origin, Sites, SourceOutput, Written};
 pub use states::PRESS_OPACITY_TO;
-pub use theme::vocab as tamber_vocab;
+pub use swipe_rows::expand_row_deletes;
+pub use theme::{names_tokens_outside_views, vocab as forma_vocab};
 
-/// The base scale's names (LLP 1121 stage 11, the lead's ruling 2).
-pub const BASE_SCALE: [&str; 9] = theme::packages::BASE;
-
-/// A line of a design joined with its packages' (LLP 1121 D11): the
-/// package design's index and its line in that file; none for the app's.
-pub fn package_line(line: u32) -> Option<(usize, u32)> {
-    theme::packages::band(line)
-}
-
-/// `design` (the app's, or none) with its packages' designs' tokens joined,
-/// as the build folds them (LLP 1121 D11); what it refuses of them is the
-/// build's to say.
-pub fn with_package_designs(
-    design: Option<exact_tamber::Design>,
-    packages: &[contract_syntax::DesignSource],
-) -> Option<exact_tamber::Design> {
-    theme::packages::merge(design, packages).0
-}
-
-/// [`with_package_designs`], and what the build refuses of the packages'
-/// designs before the fold (each at its line in its file).
-pub fn join_package_designs(
-    design: Option<exact_tamber::Design>,
-    packages: &[contract_syntax::DesignSource],
-) -> (Option<exact_tamber::Design>, Vec<LowerError>) {
-    theme::packages::merge(design, packages)
-}
-
-/// What the build refuses of a folded joined design's package tokens: a
-/// name, a pair or a dial that isn't theirs to name (LLP 1121 D11).
-pub fn package_references(
-    folding: &exact_tamber::Folding,
-    packages: &[contract_syntax::DesignSource],
-    all: &[params::ParamToken],
-    identities: &[String],
-) -> Vec<LowerError> {
-    theme::packages::references(folding, packages, all, identities)
-}
-
-/// Package `band`'s `line` as a joined design numbers it, and a message's
-/// `line N` in a band as its file's line (LLP 1121 D11).
-pub fn package_band_line(band: usize, line: u32) -> u32 {
-    theme::packages::banded(band, line)
-}
-
-/// A message with each `line N` in a package's band as that file's line.
-pub fn package_unband(message: &str) -> String {
-    theme::packages::unband(message)
-}
+pub use theme::packages::{
+    join_package_designs, package_band_line, package_line, package_references, package_unband,
+    with_package_designs, BASE_SCALE,
+};
 /// What a design is checked against (LLP 1121 D2): the schema's roles.
-pub use theme::retained::retention_only;
-pub use theme::rows;
-pub use theme::{retention, synthetic_candidates};
-pub use warnings::{warnings, MAX_WARNINGS};
+pub use theme::retained::{
+    before_view, first_refusal, offer_design_scan, retention_only, take_design_scan,
+    with_design_scan, DesignScan,
+};
+pub use theme::{retention, rows, synthetic_candidates};
+pub use warnings::{warnings, WarningSelection, MAX_WARNINGS};
 
 use contract_analyze::Analysis;
 use contract_syntax::{Attr, Expr, File, FnDecl, Node, Owner, Span};
-use contract_types::{Checked, Ref, Scope, Ty, Types};
+use contract_types::{Checked, EventRecordFields, Ref, Scope, Ty, Types};
 use exact_kernel::{NodeType, StyleId};
 use exact_plan::asm::Asm;
 use exact_plan::builder::PlanBuilder;
@@ -169,8 +151,21 @@ use exact_plan::{
     ArmsId, BindingKind, BindingsRow, Code, EventKind, NodesId, Plan, RegionKind, StacksId,
     TypeKind, TypesId, Value,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
+
+/// A test's file or directory, removed when dropped (on a panic too).
+#[cfg(test)]
+pub(crate) struct TestPath(pub std::path::PathBuf);
+
+#[cfg(test)]
+impl Drop for TestPath {
+    fn drop(&mut self) {
+        if std::fs::remove_dir_all(&self.0).is_err() {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}
 
 /// A row the compiler implies, which no author wrote (LLP 1115.000 D2): a
 /// tag's fixed row, a heading's style, a sheet's row, one derived from
@@ -202,14 +197,25 @@ pub(crate) fn prop_row(id: exact_kernel::PropId, expr: Code, written: bool) -> B
 
 pub(crate) struct Lowerer<'a> {
     pub b: PlanBuilder,
+    window_margin_themes: std::cell::OnceCell<Vec<exact_kernel::style::theme::Table>>,
+    margin_values:
+        &'a std::collections::BTreeMap<contract_syntax::Span, (contract_syntax::Span, Box<str>)>,
+    source_places: Option<&'a contract_syntax::Expanded>,
     /// The app's theme, resolved (LLP 1095 D4).
     pub theme: Vec<theme::ThemeEntry>,
+    var_tokens: &'a var_tokens::FileTokens<'a>,
     sites: Option<Sites>,
     text_styles: Option<&'a mut warnings::TextStyles>,
     pub types: &'a Types,
+    sharing: sharing::Sharing,
     pub root: &'a contract_syntax::Component,
+    file: &'a File,
+    whole_literals: std::cell::OnceCell<theme::WholeLiterals<'a>>,
+    picture_ids: std::cell::OnceCell<stmts::PictureIds<'a>>,
     pub canvas_targets: std::collections::BTreeSet<String>,
     pub ty_ids: BTreeMap<String, TypesId>,
+    event_fields: EventRecordFields,
+    used_event_fields: EventRecordFields,
     pub slots: Vec<exact_plan::SlotsId>,
     pub derives: Vec<exact_plan::DerivesId>,
     pub resources: Vec<exact_plan::ResourcesId>,
@@ -225,15 +231,17 @@ pub(crate) struct Lowerer<'a> {
     pub actions: Vec<exact_plan::ActionsId>,
     /// The file's `style` declarations, by name (LLP 1017 P6).
     pub styles: BTreeMap<String, Vec<Attr>>,
+    /// Unexpanded non-literal inset spans, populated only for `Profile::Terminal`:
+    /// a terminal draws no `anchor()` and its admission pass reads the file before expansion.
+    non_literal_insets: std::collections::BTreeSet<Span>,
     /// Literal decoration rows and the aliases visible to each source file.
     pub decorations: BTreeMap<String, serde_json::Value>,
     pub decoration_scopes: BTreeMap<u32, Vec<(String, String)>>,
-    /// The `atom` declarations by name, and the aliases each source file sees
-    /// (LLP 1045.000 D3).
+    /// The `atom` declarations by name, and the aliases each source file sees (LLP 1045.000 D3).
     pub(crate) atoms: BTreeMap<String, atoms::Declared>,
     pub atom_scopes: BTreeMap<u32, Vec<(String, String)>>,
     /// The `keyframes` declarations, by name, with what each animates (LLP 1055 D5).
-    pub keyframes: BTreeMap<String, Vec<exact_motion::Property>>,
+    pub keyframes: BTreeMap<String, exact_motion::Keyframes>,
     /// The file's `fn` declarations, by name, expanded inline at each call
     /// (LLP 1017 P5), each with its body's repeated calls bound once.
     pub fns: BTreeMap<&'a str, (&'a FnDecl, &'a Expr)>,
@@ -241,6 +249,8 @@ pub(crate) struct Lowerer<'a> {
     /// index, with the scope in force inside it: what a lifted child state
     /// owned by that arm is initialized in (LLP 1017 P4c).
     pub arm_scopes: BTreeMap<(u32, u8), (exact_plan::ArmsId, Scope)>,
+    /// The arms that own a lifted declaration (`prune::declaration_arms`).
+    declaration_arms: HashSet<(u32, u8)>,
     /// Every generic and declared family name to its stack id.
     pub font_stacks: BTreeMap<String, StacksId>,
     /// Declared families, for the literal weight/style synthesis diagnostic.
@@ -248,16 +258,19 @@ pub(crate) struct Lowerer<'a> {
     /// Each font file whose faces' weights `declare_fonts` read from it, as
     /// it was then (the design server's write check, `theme::rows`).
     font_files: Vec<theme::rows::FontFile>,
-    /// How many `fn` bodies are being expanded right now (a guard; the type
-    /// pass already refuses a cycle).
-    pub fn_depth: u32,
+    /// Inline `fn` expansion depth and work budget (the type pass refuses cycles).
+    pub fn_budget: expr::FnBudget,
+    panel_action: Option<exact_plan::ActionsId>,
     /// Tags' fixed row values already built (`Lowerer::fixed`).
     fixed: BTreeMap<(bool, &'static str), Code>,
-    /// Refusals so far: an element or attribute that fails is recorded and
-    /// its siblings are lowered anyway.
+    /// Refusals so far: an element or attribute that fails is recorded, its siblings lowered anyway.
     errors: Vec<LowerError>,
     /// The locale slot, once a `t` call made it (LLP 1060 D4).
     locale: Option<exact_plan::SlotsId>,
+    /// The format locale's slot, once the first localized formatter's call
+    /// decided it: `Some(None)` when no table formats otherwise than `en`
+    /// (LLP 1054.000.003 D6).
+    format: Option<Option<exact_plan::SlotsId>>,
     /// Every key a `t` call names, the only ones baked.
     texts_used: std::collections::BTreeSet<String>,
     /// The surface the plan is for: a terminal entry's block link is not tinted.
@@ -292,21 +305,28 @@ pub(crate) struct Lowerer<'a> {
     /// parent): the node a site is placed under, as a page's tree has it (`NodeSite::parent`, stage 15 D3).
     site_parent: Option<u32>,
     parent_bounded_column: bool,
+    parent_stacks: bool,
     parent_horizontal_flex: Option<bool>,
     /// Where a native button may not be, from the nearest ancestor that says.
     pub(crate) button_context: Option<&'static str>,
-    /// Whether the element being lowered is a popover's direct child.
-    pub(crate) popover_child: bool,
+    pub(crate) guards: Vec<Expr>,
+    /// Enclosing view `match`/`for` bindings (`Some(subject)` for `match some(x)`, `None` for `for`).
+    pub(crate) view_bindings: Vec<(String, Option<Expr>)>,
+    /// Memoized `alertdialog` role evaluation for root `state`s/`derive`s and state assigners.
+    pub(crate) role_cache: alert_role::RoleCache<'a>,
+    /// Which menu container, if any, supplies the element being lowered as a row.
+    menu_parent: Option<menu_rows::Parent>,
     /// Where the element being lowered sits relative to a navigation root.
     nav_place: routes::NavPlace,
+    /// Whether the element being lowered is inside a navigation bar or toolbar (not a popover/dialog/menu inside it).
+    bar_context: bool,
     host_transforms: std::collections::BTreeSet<(Span, u32)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 struct DeclaredFont {
     stack: StacksId,
-    /// Each face's heaviest weight (a variable face's range reaches it) and
-    /// whether it is italic.
+    /// Each face's heaviest weight (a variable face's range reaches it) and whether it is italic.
     faces: Vec<(u16, bool)>,
 }
 
@@ -317,14 +337,8 @@ struct FontUse {
     italic: Option<bool>,
 }
 
-/// At most this many refusals from one lowering.
+/// At most this many distinct refusals from one lowering.
 pub const MAX_REFUSALS: usize = 20;
-
-impl From<LowerError> for Vec<LowerError> {
-    fn from(e: LowerError) -> Self {
-        vec![e]
-    }
-}
 
 /// Lower a checked file to a plan.
 pub fn lower(
@@ -332,58 +346,111 @@ pub fn lower(
     _analysis: &Analysis,
     asset_root: Option<&Path>,
 ) -> Result<Plan, LowerError> {
-    lower_with_sites(checked, _analysis, asset_root, false, Profile::Web, None)
+    lower_all(checked, _analysis, asset_root, false, Profile::Web, None)
         .map(|(plan, _)| plan)
-        .map_err(|all| theme::shown_errors(all).swap_remove(0))
+        .map_err(|mut all| all.swap_remove(0))
 }
 
-/// Lower, reporting every independent refusal: each element and each of its
-/// attributes is lowered whatever its siblings' fate (at most
-/// [`MAX_REFUSALS`]). `mapped` also returns the development source sites;
-/// `profile` is the surface the plan is for. `warned` collects diagnostics using
-/// the same control appearance decisions as the plan.
+/// Lower every element and attribute, reporting up to [`MAX_REFUSALS`] independent refusals.
+/// `mapped` requests development source sites. Collected warnings use the plan's control
+/// appearance decisions. Every row's grammar is linked (LLP 1053.000 §2).
 pub fn lower_all(
     checked: &Checked<'_>,
-    analysis: &Analysis,
+    _analysis: &Analysis,
     asset_root: Option<&Path>,
-    mapped: bool,
+    output: impl Into<SourceOutput>,
     profile: Profile,
-    warned: Option<&mut Vec<LowerError>>,
+    warned: Option<(&WarningSelection, &mut Vec<LowerError>)>,
 ) -> Result<(Plan, Option<Sites>), Vec<LowerError>> {
-    if mapped && checked.expanded.instances.is_empty() {
+    exact_kernel::style::link_all();
+    let output = output.into();
+    if output == SourceOutput::Mapped && checked.expanded.instances.is_empty() {
         return Err(vec![LowerError {
             id: "lower-source-sites",
             message: "mapped lowering needs source provenance from `check_all(file, true)`".into(),
             span: checked.expanded.root.span,
         }]);
     }
+    let mut var_tokens = var_tokens::FileTokens::new(checked.file);
+    let (carried, fallbacks) = var_tokens::carry(checked, &mut var_tokens);
+    let checked = carried.as_ref().unwrap_or(checked);
+    let pruned = prune::prune_checked(checked);
+    let lifted = panels::lift_checked(checked, pruned);
+    let checked = lifted.as_ref().unwrap_or(checked);
+    let (mut asset_errors, mut notes) = asset_root
+        .filter(|_| !theme::retained::stops_at_retention())
+        .map(|root| {
+            let checking = contract_checking::Checking::new(checked);
+            bundled::check(&checking.expanded(), root)
+        })
+        .unwrap_or_default();
+    asset_errors.extend(tags::id_refusals(checked));
     let mut text_styles = warnings::TextStyles::new();
-    let result = lower_with_sites(
-        checked,
-        analysis,
-        asset_root,
-        mapped,
-        profile,
-        warned.as_ref().map(|_| &mut text_styles),
-    );
-    if let Some(out) = warned {
-        out.extend(warnings::with_text_styles(checked, &text_styles));
+    let lower = |text_styles: &mut warnings::TextStyles, fields: &mut EventRecordFields| {
+        lower_with_sites(
+            checked,
+            &var_tokens,
+            asset_root,
+            output,
+            profile,
+            warned.as_ref().map(|_| text_styles),
+            fields,
+        )
+    };
+    // The first pass preserves the installed plan's pools. Replay lowering
+    // only when emitted reads or placeholder values need an expanded record.
+    let mut fields = EventRecordFields::default();
+    let result = match lower(&mut text_styles, &mut fields) {
+        Ok(Some(plan)) => Ok(plan),
+        Ok(None) => {
+            text_styles.clear();
+            lower(&mut text_styles, &mut fields)
+                .map(|plan| plan.expect("record shapes cannot change which fields lowering uses"))
+        }
+        Err(errors) => Err(errors),
+    };
+    asset_errors.extend(routes::placed(checked, &mut notes));
+    if let Some((selection, out)) = warned {
+        notes.extend(var_tokens::fallback_warning(&fallbacks));
+        // Lowering's refusals hold the placement warning (`warnings::with_text_styles`)
+        out.extend(warnings::with_text_styles(
+            checked,
+            &var_tokens,
+            &text_styles,
+            result.is_err(),
+            notes,
+            selection,
+        ));
     }
-    result.map_err(theme::shown_errors)
+    asset_errors.extend(warnings::header_bar::refused(checked, profile));
+    let result = match result {
+        Ok(built) if asset_errors.is_empty() => Ok(built),
+        Ok(_) => Err(asset_errors),
+        Err(errors) => {
+            asset_errors.extend(errors);
+            Err(asset_errors)
+        }
+    };
+    result.map_err(|all| {
+        let mut errors = theme::shown_distinct(all, MAX_REFUSALS);
+        values::name_template_holes(checked, &mut errors);
+        errors
+    })
 }
+
+type Lowered = (Plan, Option<Sites>);
 
 fn lower_with_sites(
     checked: &Checked<'_>,
-    _analysis: &Analysis,
+    var_tokens: &var_tokens::FileTokens<'_>,
     asset_root: Option<&Path>,
-    capture_sites: bool,
+    output: SourceOutput,
     profile: Profile,
     text_styles: Option<&mut warnings::TextStyles>,
-) -> Result<(Plan, Option<Sites>), Vec<LowerError>> {
-    // An earlier compile's targets and roles go first: lowering may stop
-    // before the design is read, and the warnings still run.
+    event_fields: &mut EventRecordFields,
+) -> Result<Option<Lowered>, Vec<LowerError>> {
+    // Warnings can run even if lowering stops before the design is read.
     control_roles::unlowered();
-    // Keep the exact expansion whose root and row slots inference checked.
     let Checked {
         file,
         types,
@@ -396,19 +463,30 @@ fn lower_with_sites(
         .iter()
         .map(|f| contract_syntax::share_calls(&f.body, &is_fn))
         .collect();
+    let source_places = (output != SourceOutput::Comparison).then_some(ex);
     let mut l = Lowerer {
-        b: PlanBuilder::new(exact_kernel::SCHEMA_DIGEST, compiler_identity()),
+        b: nodes::builder(source_places),
+        window_margin_themes: std::cell::OnceCell::new(),
+        margin_values: &checked.file.names.margin_values,
+        source_places,
         theme: Vec::new(),
-        sites: capture_sites.then(|| Sites::declared(ex)),
+        var_tokens,
+        sites: (output == SourceOutput::Mapped).then(|| Sites::declared(ex)),
         text_styles,
         types,
+        sharing: sharing::Sharing::new(ex),
         root,
+        file,
+        whole_literals: Default::default(),
+        picture_ids: Default::default(),
         canvas_targets: file
             .components
             .iter()
             .flat_map(|c| stmts::canvas_targets(&c.view))
             .collect(),
         ty_ids: BTreeMap::new(),
+        event_fields: *event_fields,
+        used_event_fields: EventRecordFields::default(),
         slots: Vec::new(),
         derives: Vec::new(),
         resources: Vec::new(),
@@ -419,6 +497,11 @@ fn lower_with_sites(
         mutation_names: root_names::first(root.mutations.iter().map(|m| m.name.as_str())),
         actions: Vec::new(),
         styles: BTreeMap::new(),
+        non_literal_insets: if profile == Profile::Terminal {
+            anchor_inset::non_literal_insets(checked)
+        } else {
+            Default::default()
+        },
         decorations: BTreeMap::new(),
         decoration_scopes: file.decoration_scopes.clone(),
         atoms: BTreeMap::new(),
@@ -430,7 +513,7 @@ fn lower_with_sites(
             .zip(&shared)
             .map(|(f, body)| (f.name.as_str(), (f, body)))
             .collect(),
-        fn_depth: 0,
+        fn_budget: expr::FnBudget::default(),
         svg_depth: 0,
         in_dl_group: false,
         element_children: false,
@@ -438,18 +521,26 @@ fn lower_with_sites(
         parent_positioned: true,
         site_parent: None,
         parent_bounded_column: false,
+        parent_stacks: true,
         parent_horizontal_flex: Some(false),
         button_context: None,
-        popover_child: false,
+        guards: Vec::new(),
+        view_bindings: Vec::new(),
+        role_cache: alert_role::RoleCache::default(),
+        menu_parent: None,
         nav_place: Default::default(),
+        bar_context: false,
         host_transforms: Default::default(),
         arm_scopes: BTreeMap::new(),
+        declaration_arms: prune::declaration_arms(ex),
         font_stacks: BTreeMap::new(),
         declared_fonts: BTreeMap::new(),
         font_files: Vec::new(),
+        panel_action: None,
         fixed: BTreeMap::new(),
         errors: Vec::new(),
         locale: None,
+        format: None,
         texts_used: Default::default(),
         profile,
         control_parts: Vec::new(),
@@ -458,28 +549,31 @@ fn lower_with_sites(
         library_nodes: Vec::new(),
     };
     // A refusal that stops lowering is said after those collected before it
-    // (a refused token, then a statement no plan can hold), never in their
-    // place.
+    // (a refused token, then a statement no plan can hold), never in their place.
     match lower_body(&mut l, checked, asset_root) {
+        Ok(()) if l.used_event_fields != *event_fields => {
+            *event_fields = l.used_event_fields;
+            Ok(None)
+        }
         Ok(()) => {
-            let plan = l.b.finish().map_err(|e| LowerError {
+            let mut plan = l.b.finish().map_err(|e| LowerError {
                 id: "lower-invalid-plan",
                 message: format!("{e:?}"),
                 span: root.span,
             })?;
-            Ok((plan, l.sites))
+            // LLP 1101.003 D9: the plan says which medium it was written for.
+            plan.surface = match profile {
+                Profile::Terminal => "terminal",
+                // The watch runs the GUI's runner and kernel.
+                Profile::Web | Profile::WebJs | Profile::Watch => "gui",
+            }
+            .into();
+            Ok(Some((plan, l.sites)))
         }
         Err(fatal) => {
-            let mut all = std::mem::take(&mut l.errors);
-            for e in fatal {
-                if !all
-                    .iter()
-                    .any(|o| o.id == e.id && o.span == e.span && o.message == e.message)
-                {
-                    all.push(e);
-                }
-            }
-            all.truncate(MAX_REFUSALS);
+            let mut all = l.errors;
+            all.extend(fatal);
+            handlers::swipe::supersede(&mut all);
             Err(all)
         }
     }
@@ -500,6 +594,8 @@ fn lower_body(
     } = checked;
     let root = &ex.root;
     let root_types = &types.components[0];
+    let params = params::tokens(file);
+    theme::set_shown(params.clone());
     l.declare_fonts(file, asset_root)?;
     l.declare_sounds(file, asset_root)?;
     // Bound before any style is parsed, the profiles first: an entry may be
@@ -510,79 +606,47 @@ fn lower_body(
         root,
         names_tokens_outside_views(file, root_types),
         asset_root,
+        params,
     );
     // The design server's build: what it reads is known (`retention_only`).
     if theme::retained::stops_at_retention() {
         return Err(Vec::new());
     }
+    if theme::retained::stops_at_refusal() && !l.errors.is_empty() {
+        return Err(Vec::new());
+    }
+    // @ref LLP 1084.000 D1 — each row's chevron, found once the app's icons are declared; its refusals
+    // join the rest
+    l.errors
+        .extend(disclosure::find_row_disclosures(l, checked));
     l.declare_decorations(file)?;
     l.declare_atoms(file)?;
-    // Styles: rows only, literal only (the parser holds the second), by name.
-    for s in &file.styles {
-        for a in &s.attrs {
-            // A state part's row is checked as the row it is; which rows a
-            // state takes is the fold's (`states`, LLP 1121 D8).
-            let name =
-                contract_syntax::state::state_of(&a.name).map_or(a.name.as_str(), |(_, row)| row);
-            // Lowering's own row for `:active`'s opacity (LLP 1121 D8).
-            let name = if name == states::PRESS_OPACITY_TO {
-                ""
-            } else {
-                name
-            };
-            match tags::attr_valued(name, &a.value) {
-                Some(tags::AttrTarget::Styles(_) | tags::AttrTarget::Flex | tags::AttrTarget::Shorthand) => {}
-                Some(tags::AttrTarget::Prop(p)) if p.styleable() => {} // LLP 1069.011 D12
-                Some(_) => l.errors.push(LowerError {
-                    id: "lower-style-attr",
-                    message: format!(
-                        "`{}` cannot be in `style {}`: a style holds style rows (and `buttonStyle`) only — no `testId`, no handlers, no other props",
-                        a.name, s.name
-                    ),
-                    span: a.span,
-                }),
-                None => {
-                    let hint = (name.is_empty() && !a.name.is_empty())
-                        .then(|| "; the press's opacity is `opacity` in an `:active` part (LLP 1121 D8)".to_string())
-                        .or_else(|| fields::placeholder_hint(&a.name))
-                        .or_else(|| lint::css_hint(&a.name))
-                        .or_else(|| tags::renamed(&a.name).map(|n| {
-                            if n.starts_with(":active ") { lint::active_migration_hint(&a.name, n) }
-                            else { format!("; `{}` is spelled `{n}` here", a.name) }
-                        }))
-                        .or_else(|| tags::similar_attr(&a.name, true).map(|n| format!("; did you mean `{n}`?")))
-                        .unwrap_or_default();
-                    l.errors.push(LowerError {
-                        id: "lower-unknown-attr",
-                        message: format!("`style {}` has no attribute `{}`{hint}", s.name, a.name),
-                        span: a.span,
-                    });
-                }
-            }
-        }
-        if l.styles.insert(s.name.clone(), s.attrs.clone()).is_some() {
-            l.errors.push(LowerError {
-                id: "lower-style-duplicate",
-                message: format!("`style {}` is declared twice", s.name),
-                span: s.span,
-            });
-        }
+    l.declare_styles(file);
+    {
+        let mut refusals = error::Refusals::new();
+        lint::action_targets(checked, &mut refusals);
+        transform_drag::check_view(checked, &mut refusals);
+        l.errors.extend(refusals.into_vec());
     }
-    // Each component's parts and the rows its classes bring them (LLP 1139 D2).
     l.check_anatomy(file);
+    l.errors.extend(provenance::check(checked));
     let refused = l.declare_keyframes(file);
     l.errors.extend(refused);
-    // Shapes first, in declaration order, so type ids are stable.
-    for s in &file.shapes {
-        l.ty_id(&Ty::Record(s.name.clone()))?;
-    }
+    l.declare_shapes(file)?;
     // Ids for every declaration before any body, so bodies may reference any
     // of them; each starts with the one placeholder body its own replaces.
     let placeholder = l.b.constant(&Value::Unit);
     for (i, s) in root.states.iter().enumerate() {
         let ty = l.ty_id(&root_types.slots[i])?;
         let id = l.b.slot(&s.name, ty, placeholder);
-        l.b.set_slot_persist(id, root.persists(&s.name));
+        if let Some(persist) = root.persistence(&s.name) {
+            let scope = if persist.window {
+                exact_plan::PersistScope::Window
+            } else {
+                exact_plan::PersistScope::App
+            };
+            l.b.set_slot_persist(id, scope);
+        }
         l.slots.push(id);
     }
     l.declare_routes(file);
@@ -594,79 +658,12 @@ fn lower_body(
     for (i, r) in root.resources.iter().enumerate() {
         let ty = l.ty_id(&root_types.resources[i])?;
         let id = l.b.resource(&r.name, &r.source, &[], ty, None);
+        if r.transient {
+            l.b.set_resource_transient(id);
+        }
         l.resources.push(id);
     }
-    // The seam's signatures (LLP 1027 D2), in name order; a native module's
-    // names among them are routed to the native slot (LLP 1133.002 D13).
-    // A used module's other names are there too, unread: its substitute reads
-    // them (its status, the source a send answers from).
-    let mut sources = root_types.sources.clone();
-    // An event the root hears uses its module too (LLP 1133.004 D6), and so
-    // does a name data code alone calls (LLP 1133.011 D12), which Contract
-    // never reads: a package of such names alone (`@exact/clipboard`, LLP
-    // 1133.006) is used once a `use` reads its declaration.
-    let used: Vec<&str> = (file.modules.iter())
-        .filter(|m| sources.contains_key(&m.name) || m.handler.is_some() || m.data_only)
-        .map(|m| m.extension.as_str())
-        .collect();
-    // An `img` scheme is one package's (LLP 1133.019 D11 item 1).
-    let mut schemes: std::collections::BTreeMap<String, &str> = Default::default();
-    for m in (file.modules.iter()).filter(|m| used.contains(&m.extension.as_str())) {
-        let sub: serde_json::Value = serde_json::from_str(&m.substitute).unwrap_or_default();
-        let Some(scheme) = sub["images"]["scheme"].as_str() else {
-            continue;
-        };
-        match schemes.insert(scheme.to_owned(), &m.package) {
-            Some(other) if other != m.package => {
-                return Err(vec![LowerError {
-                    id: "bake-scheme-twice",
-                    message: format!(
-                        "the image scheme `{scheme}:` is declared by {other} and by {}: a scheme is one package's, so the app uses one of them",
-                        m.package
-                    ),
-                    span: m.span,
-                }])
-            }
-            _ => {}
-        }
-    }
-    for m in file.modules.iter().filter(|m| {
-        used.contains(&m.extension.as_str()) && m.kind != contract_syntax::ModuleKind::Event
-    }) {
-        let options = format!("{}__options", m.name);
-        let params = match l.types.shapes.map.contains_key(&options) {
-            true => vec![Ty::Record(options)],
-            false => Vec::new(),
-        };
-        // A send that answers nothing answers `unit` (LLP 1133.004 D5).
-        let answers = match &m.answers {
-            Some(a) => l.types.shapes.resolve(a),
-            None => Ok(Ty::Unit),
-        };
-        if let Ok(ty) = answers {
-            sources.entry(m.name.clone()).or_insert((params, ty));
-        }
-    }
-    for (name, (params, ty)) in &sources {
-        let mut ids = Vec::with_capacity(params.len());
-        for p in params {
-            ids.push(l.ty_id(p)?);
-        }
-        let ty = l.ty_id(ty)?;
-        let id = l.b.source(name, &ids, ty);
-        if let Some(m) = file.modules.iter().find(|m| m.name == *name) {
-            l.b.module(
-                id,
-                &m.extension,
-                &m.declared,
-                m.kind == contract_syntax::ModuleKind::Send,
-                m.live,
-                &m.request,
-                m.sync.as_deref().unwrap_or(""),
-                &m.substitute,
-            );
-        }
-    }
+    l.declare_module_sources(file, root_types, &root.view)?;
     // A mutation is a slot of `option<T>`, `none` at boot, plus its row.
     for (i, m) in root.mutations.iter().enumerate() {
         let t = l.ty_id(&root_types.mutations[i])?;
@@ -707,6 +704,7 @@ fn lower_body(
     }
     // Bodies.
     let scope = types.component_scope(root, root_types);
+    l.sharing.root_scope = scope.clone();
     for (i, s) in root.states.iter().enumerate() {
         if ex.owners[i] == Owner::Root && !(i == 0 && file.routes.is_some()) {
             let code = l.expr_code(&s.expr, &scope, 0)?;
@@ -717,7 +715,7 @@ fn lower_body(
         let code = l.expr_code(&d.expr, &scope, 0)?;
         l.b.set_derive_body(l.derives[i], code);
     }
-    l.resource_args(root, &scope)?;
+    l.resource_args(root, &ex.resource_owners, &scope)?;
     // @ref LLP 1048.003 D6 — a declared placeholder is a row of its own,
     // after every authored row; its arguments read no state.
     for (i, r) in root.resources.iter().enumerate() {
@@ -730,6 +728,7 @@ fn lower_body(
                 &l.types.shapes,
                 &r.name,
                 p.span,
+                Some((l.event_fields, &mut l.used_event_fields)),
             )
             .map_err(|errors| LowerError {
                 id: errors[0].id,
@@ -772,12 +771,18 @@ fn lower_body(
         l.b.set_action_body(l.actions[i], code);
     }
     for (i, m) in root.mutations.iter().enumerate() {
-        if m.queue {
-            l.b.set_mutation_queue(l.mutations[i]);
-        }
+        let mode = match m.mode {
+            contract_syntax::MutationMode::Newest => exact_plan::MutationMode::Newest,
+            contract_syntax::MutationMode::Queue => exact_plan::MutationMode::Queue,
+            contract_syntax::MutationMode::Parallel => exact_plan::MutationMode::Parallel,
+        };
+        l.b.set_mutation_mode(l.mutations[i], mode);
         if let Some((name, _)) = &m.then {
-            let action = l.actions[l.action_names[name.as_str()]];
-            l.b.set_mutation_then(l.mutations[i], action);
+            let ai = l.action_names[name.as_str()];
+            let captures = ex.mutation_then_args[i].len();
+            let params = root.actions[ai].params.len();
+            debug_assert!(params == captures || params == captures + 1);
+            l.b.set_mutation_then(l.mutations[i], l.actions[ai], params > captures);
         }
     }
     // Each module event the root hears, and the action it runs (LLP 1133.004 D6).
@@ -787,7 +792,7 @@ fn lower_body(
             continue;
         };
         l.b.module_event(
-            &m.extension,
+            (&m.extension, &m.package),
             &m.declared,
             l.actions[i],
             &m.raised,
@@ -796,7 +801,6 @@ fn lower_body(
         );
     }
     l.tools(file)?;
-    l.timers(&root.tasks, &scope)?;
     l.sequences(&root.sequences, &scope)?;
     // The view, inlined (by `expand`, above).
     let view = &root.view;
@@ -835,16 +839,23 @@ fn lower_body(
             view[0].span(),
         ));
     }
+    if theme::retained::stops_before_view() {
+        return Err(Vec::new());
+    }
     l.host_transforms = tags::host_transform_recipients(l, view);
     l.nodes(view, None, None, &scope, 0, None)?;
     if !l.errors.is_empty() {
         // Row slots name regions a refused element may not have lowered.
         return Err(Vec::new());
     }
+    l.owned_resource_args(root, ex, &scope)?;
+    l.owned_mutations(root, ex, &scope)?;
+    l.timers(&root.tasks, ex, &scope)?;
     // Child state (LLP 1017 P4c): each lifted state is initialized where its
     // instance is created — in its owning arm's scope, now that the arms
     // exist, or, for a use outside every region, at the boot render.
     for (i, owner) in ex.owners.iter().enumerate() {
+        l.sharing.instance = ex.state_instances[i];
         let state = &root.states[i];
         match *owner {
             Owner::Root => {}
@@ -866,7 +877,9 @@ fn lower_body(
                             ),
                             span: state.span,
                         })?;
+                l.sharing.arm = Some(id);
                 let init = l.expr_code(&state.expr, &arm_scope, 0)?;
+                l.sharing.arm = None;
                 l.b.set_slot_init(l.slots[i], init);
                 l.b.set_slot_owner(l.slots[i], id);
             }
@@ -890,7 +903,18 @@ impl<'a> Lowerer<'a> {
         Ok(match t {
             Ty::Number => self.b.primitive(TypeKind::Number),
             Ty::String => self.b.primitive(TypeKind::String),
-            Ty::Enum(values) => self.b.string_enum(values),
+            Ty::Enum(e) => {
+                if let Some(name) = &e.name {
+                    if let Some(id) = self.ty_ids.get(name) {
+                        return Ok(*id);
+                    }
+                    let id = self.b.named_string_enum(name, &e.values);
+                    self.ty_ids.insert(name.clone(), id);
+                    id
+                } else {
+                    self.b.string_enum(&e.values)
+                }
+            }
             Ty::Bool => self.b.primitive(TypeKind::Bool),
             Ty::Unit => self.b.primitive(TypeKind::Unit),
             Ty::Option(inner) => {
@@ -905,7 +929,13 @@ impl<'a> Lowerer<'a> {
                 if let Some(id) = self.ty_ids.get(name) {
                     return Ok(*id);
                 }
-                let fields = self.types.shapes.map.get(name).cloned().unwrap_or_default();
+                let fields = self
+                    .types
+                    .shapes
+                    .map
+                    .get(name)
+                    .map_or(&[][..], Vec::as_slice);
+                let fields = self.event_fields.select(name, fields).to_vec();
                 let mut resolved = Vec::new();
                 for (fname, fty) in &fields {
                     resolved.push((fname.clone(), self.ty_id(fty)?));
@@ -924,21 +954,6 @@ impl<'a> Lowerer<'a> {
                 )
             }
         })
-    }
-
-    /// A tag's fixed row value as a constant body, built once per compile.
-    fn fixed(&mut self, style: bool, value: &'static str) -> Code {
-        if let Some(code) = self.fixed.get(&(style, value)) {
-            return *code;
-        }
-        // A fixed style is an enum's name or a number in points.
-        let v = match value.parse::<f64>() {
-            Ok(n) if style => Value::Number(n),
-            _ => Value::str(value),
-        };
-        let code = self.b.constant(&v);
-        self.fixed.insert((style, value), code);
-        code
     }
 
     pub(crate) fn expr_code(
@@ -966,24 +981,6 @@ impl<'a> Lowerer<'a> {
     /// Lower sibling nodes under (`parent`, `arm`); `parent_tag` is the
     /// nearest enclosing element's tag (a region does not change it).
     #[allow(clippy::too_many_arguments)]
-    fn nodes(
-        &mut self,
-        nodes: &[Node],
-        parent: Option<NodesId>,
-        arm: Option<ArmsId>,
-        scope: &Scope,
-        locals: u16,
-        parent_tag: Option<&str>,
-    ) -> Result<(), LowerError> {
-        for (order, n) in nodes.iter().enumerate() {
-            if let Err(e) = self.node(n, parent, arm, order as u32, scope, locals, parent_tag) {
-                self.errors.push(e);
-            }
-        }
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn node(
         &mut self,
         n: &Node,
@@ -995,51 +992,18 @@ impl<'a> Lowerer<'a> {
         parent_tag: Option<&str>,
     ) -> Result<(), LowerError> {
         match n {
-            Node::Element { .. } => {
+            Node::Element { panel, span, .. } => {
                 let step = self
                     .prepare_element(n, parent, arm, order, scope, locals, parent_tag)
                     .map_err(|e| native::name_the_fix(n, e))?;
-                self.svg_depth += step.enters as u32;
-                let parent_positioned =
-                    std::mem::replace(&mut self.parent_positioned, step.positioned);
-                let new_button_context = step.button_context.or(self.button_context);
-                let button_context =
-                    std::mem::replace(&mut self.button_context, new_button_context);
-                let popover_child = std::mem::replace(&mut self.popover_child, step.popover_child);
-                let bounded = std::mem::replace(&mut self.parent_bounded_column, step.bounded);
-                let nav_place = std::mem::replace(&mut self.nav_place, step.nav_place);
-                let parent_axis =
-                    std::mem::replace(&mut self.parent_horizontal_flex, step.horizontal_flex);
-                // A grouped list's rows are its sections' group's (a
-                // `column`), not a header's or footer's text.
-                let below = match step.rows {
-                    0 if self.row_depth == 2 && step.tag != "column" => 0,
-                    0 => self.row_depth.saturating_sub(1),
-                    n => n,
-                };
-                let row_depth = std::mem::replace(&mut self.row_depth, below);
-                let site_parent = self.site_parent.replace(step.id.0);
-                let group = parent_tag == Some("dl") && tables::is_div(step.tag);
-                let in_dl_group = std::mem::replace(&mut self.in_dl_group, group);
-                let lowered = self.nodes(
-                    step.children.as_ref(),
-                    Some(step.id),
+                self.lower_element_children(
+                    step,
+                    panel.map(|tag| (tag, *span)),
                     arm,
                     scope,
                     locals,
-                    Some(step.tag),
-                );
-                self.site_parent = site_parent;
-                self.in_dl_group = in_dl_group;
-                self.parent_horizontal_flex = parent_axis;
-                self.nav_place = nav_place;
-                self.row_depth = row_depth;
-                self.parent_bounded_column = bounded;
-                self.button_context = button_context;
-                self.popover_child = popover_child;
-                self.parent_positioned = parent_positioned;
-                self.svg_depth -= step.enters as u32;
-                lowered
+                    parent_tag,
+                )
             }
             Node::Use { name, span, .. } => err(
                 "lower-uninlined-use",
@@ -1057,19 +1021,19 @@ impl<'a> Lowerer<'a> {
                 then,
                 otherwise,
                 ..
-            } => {
-                let subject = self.expr_code(cond, scope, locals)?;
-                let unit = self.b.constant(&Value::Unit);
-                let (_r, arms) =
-                    self.b
-                        .region(RegionKind::When, parent, arm, order, subject, unit, 2);
-                let mut inner = scope.clone();
-                inner.push_none();
-                self.arm_scopes.insert((*tag, 0), (arms[0], inner.clone()));
-                self.arm_scopes.insert((*tag, 1), (arms[1], inner.clone()));
-                self.nodes(then, None, Some(arms[0]), &inner, locals, parent_tag)?;
-                self.nodes(otherwise, None, Some(arms[1]), &inner, locals, parent_tag)
-            }
+            } => self.lower_when(
+                *tag,
+                cond,
+                parent,
+                arm,
+                order,
+                scope,
+                locals,
+                |l, arm, inner, index| {
+                    let children = [then, otherwise][index];
+                    l.nodes(children, None, Some(arm), inner, locals, parent_tag)
+                },
+            ),
             Node::Each {
                 tag,
                 var,
@@ -1083,16 +1047,33 @@ impl<'a> Lowerer<'a> {
                 let mut inner = scope.clone();
                 inner.push_each_of(var, index.as_deref(), list_ty);
                 let key = self.expr_code(key, &inner, locals)?;
-                let (_r, arms) =
+                let (region, arms) =
                     self.b
                         .region(RegionKind::Each, parent, arm, order, subject, key, 1);
+                if let Some(&step) = self.source_places.and_then(|ex| ex.each_steps.get(tag)) {
+                    self.b
+                        .set_region_place(region, exact_plan::PlaceStepsId(step));
+                }
+                if let Some(sites) = &mut self.sites {
+                    sites.region(*tag);
+                }
                 self.arm_scopes.insert((*tag, 0), (arms[0], inner.clone()));
-                self.nodes(body, None, Some(arms[0]), &inner, locals, parent_tag)
+                self.under_view_binding(var, None, |l| {
+                    let shadow = |l: &mut Self| {
+                        l.under_repeat(n.scoped_child_lists()[0].1, |l| {
+                            l.nodes(body, None, Some(arms[0]), &inner, locals, parent_tag)
+                        })
+                    };
+                    match index.as_deref() {
+                        Some(idx) => l.under_view_binding(idx, None, shadow),
+                        None => shadow(l),
+                    }
+                })
             }
             Node::Match {
                 tag,
                 subject,
-                some,
+                some: (name, body),
                 none,
                 ..
             } => {
@@ -1101,18 +1082,17 @@ impl<'a> Lowerer<'a> {
                 let (_r, arms) =
                     self.b
                         .region(RegionKind::Match, parent, arm, order, code, unit, 2);
-                let mut some_scope = scope.clone();
-                some_scope.push_some_of(&some.0, subject_ty);
-                self.arm_scopes
-                    .insert((*tag, 0), (arms[0], some_scope.clone()));
-                self.nodes(
-                    &some.1,
-                    None,
-                    Some(arms[0]),
-                    &some_scope,
-                    locals,
-                    parent_tag,
-                )?;
+                if let Some(sites) = &mut self.sites {
+                    sites.region(*tag);
+                }
+                let mut inner = scope.clone();
+                inner.push_some_of(name, subject_ty);
+                self.arm_scopes.insert((*tag, 0), (arms[0], inner.clone()));
+                self.under_view_binding(name, Some(subject), |l| {
+                    l.under_bindings(n.scoped_child_lists()[0].1, |l| {
+                        l.nodes(body, None, Some(arms[0]), &inner, locals, parent_tag)
+                    })
+                })?;
                 let mut none_scope = scope.clone();
                 none_scope.push_none();
                 self.arm_scopes
@@ -1134,6 +1114,7 @@ impl<'a> Lowerer<'a> {
         handlers: &mut Vec<(EventKind, exact_plan::ActionsId, Vec<Code>)>,
         surface: &mut Option<exact_plan::SurfacesId>,
         font: &[FontUse],
+        whole: bool,
     ) -> Result<(), LowerError> {
         match a.name.as_str() {
             "decorations" => return self.bind_decorations(tag, a, scope, locals, bindings),
@@ -1142,14 +1123,18 @@ impl<'a> Lowerer<'a> {
             "keep-mounted" => return self.bind_keep_mounted(a, scope, locals, bindings),
             _ => {}
         }
-        let Some(mut target) = tags::attr_valued(&a.name, &a.value) else {
+        if let Some((row, css)) = anchor_inset::row(a) {
+            bindings.push(style_row(row, self.b.constant(&Value::str(css)), true));
+            return Ok(());
+        }
+        let Some(mut target) = handlers::swipe::attr_valued(tag, a) else {
             return Err(unknown_attr(tag, a));
         };
         // A reset that writes no row (`tags::attr_valued`).
         if matches!(target, tags::AttrTarget::Styles([])) {
             return Ok(());
         }
-        crate::var_tokens::carried(a)?;
+        crate::var_tokens::carried(a, self.var_tokens)?;
         // @ref LLP 1021 §5.3, LLP 1133.025 D11 item 4 — stable menu ids,
         // never localized titles.
         if a.name == "-exact-menu" {
@@ -1207,7 +1192,7 @@ impl<'a> Lowerer<'a> {
             );
         }
         if let Some(why) = shorthands::text_box_trim_refusal(&a.name, tag, module)
-            .or_else(|| fields::placeholder_refusal(&a.name, tag, control))
+            .or_else(|| fields::part_refusal(&a.name, tag, control))
         {
             return err("lower-attr-tag", why, a.span);
         }
@@ -1215,6 +1200,13 @@ impl<'a> Lowerer<'a> {
             return err(
                 "lower-attr-tag",
                 format!("`alt` belongs to `image`, not `{tag}`; another element's accessible name is `aria-label`"),
+                a.span,
+            );
+        }
+        if a.name == "decoding" && tag != "image" {
+            return err(
+                "lower-attr-tag",
+                format!("`decoding` belongs to `image`, not `{tag}`"),
                 a.span,
             );
         }
@@ -1310,27 +1302,30 @@ impl<'a> Lowerer<'a> {
                 }
             }
             tags::AttrTarget::Styles(rows) => {
+                let fallback = values::fallback_tokens(a, rows)?;
+                let unchanged_fallback = matches!(fallback, std::borrow::Cow::Borrowed(_));
+                let a = &*fallback;
                 if rows == [StyleId::FontFamily] {
                     if self.family_token(a, scope, locals, bindings)? {
                         return Ok(());
                     }
                     let stacks = self.family_stacks(&a.value)?;
                     let (code, ty) = self.typed_code(&stacks, scope, locals)?;
-                    // Literal families are stack numbers, an empty one `none`.
+                    // Validated literal choices contain stack ids or string clears.
                     let literal = Self::literal_family_arms(&a.value);
-                    if ty != Ty::String
-                        && !(literal && matches!(ty, Ty::Number | Ty::Option(_)))
-                        && !matches!(ty, Ty::Option(ref inner) if **inner == Ty::String)
+                    if !ty.is_string()
+                        && !(literal && matches!(ty, Ty::Number | Ty::Unknown))
+                        && !matches!(ty, Ty::Option(ref inner) if inner.is_string())
                     {
                         return err("lower-attr-type", "`font-family` needs a string", a.span);
                     }
+                    self.enum_family_bundled(&ty, a.span)?;
                     bindings.push(style_row(StyleId::FontFamily, code, a.written));
                     return Ok(());
                 }
                 // CSS's one-to-four-value box shorthands: a binding a side.
                 if values::four_sided(rows) {
-                    let fns = &self.fns;
-                    shorthands::computed_list(&a.name, &a.value, &|f| fns.get(f).map(|(_, b)| *b))?;
+                    shorthands::computed_list(self, scope, &a.name, &a.value)?;
                     if let Some(sides) = shorthands::sides(&a.name, &a.value)? {
                         for (&row, value) in rows.iter().zip(sides) {
                             let (code, ty) = self.typed_code(&value, scope, locals)?;
@@ -1350,8 +1345,11 @@ impl<'a> Lowerer<'a> {
                         matches!(
                             r,
                             StyleId::Transition
+                                | StyleId::PressTransition
                                 | StyleId::Animation
                                 | StyleId::ExitAnimation
+                                | StyleId::ViewTransitionNew
+                                | StyleId::ViewTransitionOld
                                 | StyleId::LayoutTransition
                         )
                     })
@@ -1365,7 +1363,24 @@ impl<'a> Lowerer<'a> {
                     .or_else(|| values::grid_tokens(a, rows).map(|g| vec![g]));
                 let a = written.as_ref().map_or(a, |m| &m[0]);
                 let (code, ty) = self.typed_code(&a.value, scope, locals)?;
-                self.check_style(a, rows, &ty, font, scope)?;
+                let pressed = rows
+                    .contains(&StyleId::PressTranslate)
+                    .then(|| crate::lint::press_translation_arms(a, self.root, scope));
+                values::check_whole_style_value(
+                    pressed.as_ref().unwrap_or(a),
+                    rows,
+                    &ty,
+                    font,
+                    scope,
+                    &self.types.shapes,
+                    || {
+                        whole
+                            && unchanged_fallback
+                            && written.is_none()
+                            && pressed.is_none()
+                            && self.is_authored_whole(a)
+                    },
+                )?;
                 for &row in rows {
                     bindings.push(style_row(row, code, a.written));
                 }
@@ -1381,6 +1396,7 @@ impl<'a> Lowerer<'a> {
             }
             tags::AttrTarget::Prop(prop) => {
                 let glass;
+                values::check_numeric_prop(a, prop, scope, &self.types.shapes)?;
                 let aria_bool = values::aria_bool_literal(&a.name, prop, &a.value);
                 let value = if prop == exact_kernel::PropId::GlassGroup {
                     glass = values::glass_group(&a.value)?;
@@ -1388,13 +1404,16 @@ impl<'a> Lowerer<'a> {
                 } else if prop == exact_kernel::PropId::IntersectMargin {
                     glass = crate::intersect::margin(&a.value, a.span)?;
                     &glass
-                } else if let Some(width) = values::split_width(prop, &a.value) {
-                    glass = width;
+                } else if let Some(text) = values::split_literal(prop, &a.value) {
+                    glass = text;
                     &glass
                 // @ref LLP 1116.007 D3.1 — a symbol by another spelling is its role.
-                } else if let Some(role) = (prop == exact_kernel::PropId::ImageSource)
-                    .then(|| symbols::roles(&a.value))
-                    .flatten()
+                } else if let Some(role) = matches!(
+                    prop,
+                    exact_kernel::PropId::ImageSource | exact_kernel::PropId::TipImage
+                )
+                .then(|| symbols::roles(&a.value))
+                .flatten()
                 {
                     glass = role;
                     &glass
@@ -1405,12 +1424,15 @@ impl<'a> Lowerer<'a> {
                 let mut ty = expr::compile(self, &mut asm, value, scope, &mut depth)?;
                 // @ref LLP 1125 D8 — `midiinputs=[…]` as the prop carries it, joined by newlines.
                 if prop == exact_kernel::PropId::MidiInputs
-                    && matches!(&ty, Ty::List(t) if matches!(**t, Ty::String | Ty::Unknown))
+                    && matches!(&ty, Ty::List(t) if matches!(**t, Ty::String | Ty::Enum(_) | Ty::Unknown))
                 {
                     asm.str(self.b.str("\n"));
                     asm.call(exact_plan::Stdlib::Join);
                     ty = Ty::String;
                 }
+                self.lower_transfer_prop(
+                    prop, value, a.span, scope, locals, &mut asm, &mut depth, &mut ty,
+                )?;
                 values::check_prop_value(&a.name, value, a.span, prop, &ty)?;
                 // ARIA's word-valued states; a bool is written as `true`/`false`.
                 if values::aria_words(prop).is_some_and(|(_, w)| values::aria_takes_bool(w))
@@ -1448,38 +1470,14 @@ impl<'a> Lowerer<'a> {
                         )
                     }
                 };
-                let mut codes = Vec::new();
-                for arg in args {
-                    let (name, value) = match arg {
-                        Expr::NamedArg(name, value, _) => (name.as_str(), value.as_ref()),
-                        _ => ("", arg),
-                    };
-                    codes.push((name, self.expr_code(value, scope, locals)?));
-                }
-                *surface = Some(self.b.surface(name, &codes));
+                *surface = Some(self.lower_surface(name, args, scope, locals)?);
             }
             tags::AttrTarget::Handler(event) => {
                 self.handler(tag, event, control, a, scope, locals, handlers)?;
             }
             tags::AttrTarget::MediaMetadata => self.media_metadata(a, scope, locals, bindings)?,
+            tags::AttrTarget::DataTransfer => self.data_transfer(a, scope, locals, bindings)?,
         }
         Ok(())
     }
-}
-
-/// @ref LLP 1121 D7, D12 — whether an app can name a design token outside its
-/// views, so its plan keeps every token (or its design's `exports`) for the
-/// bindings: the one test for "an app with generated bindings". It has a
-/// data module (an `app.ts` or a Rust data crate beside it, or a source of
-/// the seam it reads, not one the runner answers) or a native module (a
-/// custom element its views show, or modules or hatches its `app.json`
-/// declares). The driver finds what is on disk (`DesignSource::bindable`).
-pub fn names_tokens_outside_views(file: &File, root: &contract_types::ComponentTypes) -> bool {
-    file.design.as_ref().is_some_and(|d| d.bindable)
-        || file.package_designs.iter().any(|d| d.bindable)
-        || root
-            .sources
-            .keys()
-            .any(|s| !exact_plan::runner_owned_source(s))
-        || !native::module_tags(file).is_empty()
 }

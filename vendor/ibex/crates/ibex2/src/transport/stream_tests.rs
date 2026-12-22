@@ -13,7 +13,7 @@ fn transports() -> Vec<Arc<dyn Transport>> {
         Arc::new(RustlsHttpTransport::new()),
     ]
 }
-fn request_head(socket: &mut TcpStream) {
+pub(super) fn request_head(socket: &mut TcpStream) {
     socket
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
@@ -25,7 +25,9 @@ fn request_head(socket: &mut TcpStream) {
         assert!(head.len() < 64 * 1024);
     }
 }
-fn server(work: impl FnOnce(TcpStream) + Send + 'static) -> (String, std::thread::JoinHandle<()>) {
+pub(super) fn server(
+    work: impl FnOnce(TcpStream) + Send + 'static,
+) -> (String, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let thread = std::thread::spawn(move || {
@@ -88,11 +90,18 @@ fn abort_interrupts_waiting_for_headers_and_closes_the_socket() {
 #[test]
 fn abort_interrupts_body_reads_and_drop_closes_an_unread_body() {
     for transport in transports() {
-        for abort in [true, false] {
+        for (abort, event_stream) in [(true, false), (false, false), (true, true), (false, true)] {
             let (url, peer) = server(move |mut socket| {
-                socket
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n")
-                    .unwrap();
+                let content_type = if event_stream {
+                    "text/event-stream"
+                } else {
+                    "text/plain"
+                };
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: 10\r\n\r\n"
+                )
+                .unwrap();
                 assert_eq!(socket.read(&mut [0]).unwrap(), 0);
             });
             let control = AbortController::new();
@@ -109,10 +118,13 @@ fn abort_interrupts_body_reads_and_drop_closes_an_unread_body() {
                 });
                 entry.recv_timeout(Duration::from_secs(3)).unwrap();
                 control.abort();
-                assert!(completion
-                    .recv_timeout(Duration::from_secs(1))
-                    .unwrap()
-                    .is_err());
+                assert_eq!(
+                    completion
+                        .recv_timeout(Duration::from_secs(1))
+                        .unwrap()
+                        .unwrap_err(),
+                    control.signal().check().unwrap_err()
+                );
                 worker.join().unwrap();
             } else {
                 drop(response);
@@ -253,12 +265,14 @@ fn an_unread_response_does_not_hold_up_another_request() {
 
 #[test]
 fn portable_request_timeout_bounds_waiting_for_headers_and_body() {
-    for body in [false, true] {
+    for content_type in [None, Some("text/plain"), Some("text/event-stream")] {
         let (url, peer) = server(move |mut socket| {
-            if body {
-                socket
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nx")
-                    .unwrap();
+            if let Some(content_type) = content_type {
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: 2\r\n\r\nx"
+                )
+                .unwrap();
             }
             // The configured attempt timeout closes the stalled request.
             assert_eq!(socket.read(&mut [0]).unwrap(), 0);
@@ -269,6 +283,48 @@ fn portable_request_timeout_bounds_waiting_for_headers_and_body() {
         assert!(result.is_err(), "stalled response unexpectedly completed");
         peer.join().unwrap();
     }
+}
+
+fn event(body: &mut crate::stdlib::fetch::Body) -> Result<Vec<u8>, crate::boundary::HostError> {
+    let mut event = Vec::new();
+    while !event.ends_with(b"\n\n") {
+        let mut byte = [0];
+        if body.read(&mut byte)? == 0 {
+            break;
+        }
+        event.push(byte[0]);
+        assert!(event.len() < 1024);
+    }
+    Ok(event)
+}
+
+#[test]
+fn a_portable_event_stream_delivers_later_events_and_closes_when_released() {
+    let (release, released) = mpsc::channel();
+    let (url, peer) = server(move |mut socket| {
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: Text/Event-Stream; charset=utf-8\r\n\r\ndata: first\n\n",
+            )
+            .unwrap();
+        for event in [b"data: later\n\n".as_slice(), b"data: final\n\n"] {
+            released.recv_timeout(Duration::from_secs(3)).unwrap();
+            socket.write_all(event).unwrap();
+        }
+        assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+    });
+    let control = AbortController::new();
+    let mut body = RustlsHttpTransport::new()
+        .open(&Request::get(&url), &control.signal())
+        .unwrap()
+        .body;
+    assert_eq!(event(&mut body).unwrap(), b"data: first\n\n");
+    release.send(()).unwrap();
+    assert_eq!(event(&mut body).unwrap(), b"data: later\n\n");
+    release.send(()).unwrap();
+    assert_eq!(event(&mut body).unwrap(), b"data: final\n\n");
+    drop(body);
+    peer.join().unwrap();
 }
 
 /// An upload's progress (Exact patch 23): the portable transport tells each
@@ -321,4 +377,100 @@ fn the_portable_transport_tells_an_uploads_bytes_sent() {
     assert!(told.windows(2).all(|w| w[0].0 < w[1].0), "{told:?}");
     assert!(told.iter().all(|&(_, total)| total == 1 << 20), "{told:?}");
     assert_eq!(told.last(), Some(&(1 << 20, 1 << 20)));
+}
+
+/// A file body held in memory, read from its first byte for each attempt.
+struct MemoryFile(Arc<Vec<u8>>);
+impl crate::stdlib::fetch::FileBody for MemoryFile {
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+    fn reader(&self) -> std::io::Result<Box<dyn Read + Send>> {
+        Ok(Box::new(std::io::Cursor::new(self.0.clone().to_vec())))
+    }
+}
+
+fn file_upload(url: &str, bytes: Vec<u8>) -> (Request, Arc<std::sync::Mutex<Vec<(u64, u64)>>>) {
+    use crate::stdlib::fetch::{BodyFile, Sent};
+    let told = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = told.clone();
+    let mut request = Request::get(url);
+    request.method = "POST".into();
+    request.body_file = Some(BodyFile(Arc::new(MemoryFile(Arc::new(bytes)))));
+    request.sent = Some(Sent(
+        Arc::new(move |loaded, total| seen.lock().unwrap().push((loaded, total))),
+        None,
+    ));
+    (request, told)
+}
+
+/// A file body (Exact patch 46) goes out framed by its length, byte for
+/// byte, its progress the bytes written, rising to the whole.
+#[test]
+fn the_portable_transport_streams_a_file_body_by_its_length() {
+    let bytes: Vec<u8> = (0..3_000_000u32)
+        .map(|i| (i * 31 + i / 977) as u8)
+        .collect();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/up", listener.local_addr().unwrap());
+    let peer = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut head = Vec::new();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            socket.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        let mut body = vec![0; 3_000_000];
+        socket.read_exact(&mut body).unwrap();
+        socket
+            .write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .unwrap();
+        (String::from_utf8(head).unwrap().to_ascii_lowercase(), body)
+    });
+    let (request, told) = file_upload(&url, bytes.clone());
+    let response = RustlsHttpTransport::new().send(&request).unwrap();
+    assert_eq!(response.status, 201);
+    let (head, body) = peer.join().unwrap();
+    assert!(
+        head.contains("content-length: 3000000") && !head.contains("transfer-encoding"),
+        "{head}"
+    );
+    assert!(body == bytes, "the body differs from the file");
+    let told = told.lock().unwrap();
+    assert!(told.windows(2).all(|w| w[0].0 < w[1].0), "{told:?}");
+    assert_eq!(told.last(), Some(&(3_000_000, 3_000_000)));
+}
+
+/// A server that answers before it has read the body: progress stops at
+/// the bytes written, never `total` (LLP 1133.008.000 D4). The portable
+/// transport may read the 413 or fail on the closed connection; either way
+/// it tells no byte it did not write.
+#[test]
+fn an_early_reply_leaves_progress_at_the_bytes_written() {
+    let total = 32u64 << 20;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/up", listener.local_addr().unwrap());
+    let peer = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        request_head(&mut socket);
+        let mut some = vec![0; 64 << 10];
+        socket.read_exact(&mut some).unwrap();
+        let _ = socket.write_all(
+            b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let _ = socket.shutdown(std::net::Shutdown::Both);
+    });
+    let (request, told) = file_upload(&url, vec![1; total as usize]);
+    let result = RustlsHttpTransport::new().send(&request);
+    peer.join().unwrap();
+    if let Ok(response) = &result {
+        assert_eq!(response.status, 413);
+    }
+    let told = told.lock().unwrap();
+    let last = told.last().map_or(0, |&(loaded, _)| loaded);
+    assert!(last < total, "told {last} of {total}: {result:?}");
 }

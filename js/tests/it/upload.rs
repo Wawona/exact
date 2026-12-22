@@ -82,6 +82,8 @@ fn mapped(op: &str, body: &[u8], wait: Duration) -> (Option<u32>, Vec<String>) {
     let deadline = request.timeout_ms;
     request.url = format!("http://127.0.0.1:{port}/upload");
     let out = RequestOut {
+        completion: None,
+        class: exact_runner::RequestClass::Ordered,
         ticket: 1,
         target: "upload".into(),
         request,
@@ -163,6 +165,70 @@ fn an_upload_waits_out_a_reply_past_the_portable_transports_own_limits() {
     );
 }
 
+/// LLP 1016.000 D11: an idle timeout out of range, or on anything but a
+/// WebSocket, event or byte stream, is a TypeError before any request.
+#[test]
+fn an_idle_timeout_fetch_refuses_is_a_type_error_before_any_request() {
+    let root = Root::new();
+    let mut m = root.module();
+    m.activate().unwrap();
+    let mut s = Store::new(super::storage::GRANTS, Vec::<(String, Vec<u8>)>::new());
+    let refused = call(&mut m, &mut s, "idle-refusals", "");
+    let range =
+        "TypeError: exactIdleTimeout must be an integer number of milliseconds from 1 to 3600000";
+    let socket =
+        "TypeError: exactIdleTimeout: only a WebSocket, event or byte stream takes an idle timeout";
+    assert_eq!(
+        refused.lines().collect::<Vec<_>>(),
+        [range, range, range, socket, socket, socket, socket],
+        "{refused}"
+    );
+    assert_eq!(m.in_flight(), 0);
+}
+
+/// A stream option the host refuses is marked at bake as storage's refusal
+/// is (`code: "bake"`), so a source that lets it through keeps its
+/// placeholder; in an answer it is the plain TypeError, and an option of a
+/// fetch that is no stream is never marked.
+#[test]
+fn a_refused_stream_option_is_marked_at_bake_and_plain_in_an_answer() {
+    let root = Root::new();
+    let mut m = root.module();
+    m.activate().unwrap();
+    let mut s = Store::new(super::storage::GRANTS, Vec::<(String, Vec<u8>)>::new());
+    let plain = "TypeError:undefined:undefined:exactTimeout: a stream has no timeout";
+    assert_eq!(call(&mut m, &mut s, "stream-option-refused", ""), plain);
+    // The bake's module (`Module::inspect`).
+    let mut bake = exact_js::Module::inspect(super::storage::HBC.to_vec()).unwrap();
+    bake.set_budget_ms(f64::INFINITY);
+    bake.bind(&super::storage::plan());
+    let baked = bake
+        .query("work", &super::storage::args("stream-option-refused", ""))
+        .unwrap();
+    assert_eq!(
+        super::storage::text(baked),
+        "TypeError:Unavailable:bake:exactTimeout: a stream has no timeout"
+    );
+    let own = bake
+        .query("work", &super::storage::args("own-error", ""))
+        .unwrap();
+    assert!(
+        super::storage::text(own).starts_with("TypeError:undefined:undefined:exactTimeout must be"),
+    );
+    // Let through, it is the bake's deferral, which keeps the resource's
+    // placeholder; the source's own TypeError fails the bake as before.
+    let deferred = bake.query("work", &super::storage::args("stream-option-uncaught", ""));
+    assert!(
+        matches!(&deferred, Err(exact_runner::DataError::DeferredAtBake { message: m, warning: true }) if m.contains("a stream has no timeout")),
+        "{deferred:?}"
+    );
+    let fatal = bake.query("work", &super::storage::args("own-uncaught", ""));
+    assert!(
+        matches!(&fatal, Err(exact_runner::DataError::Unavailable(m)) if m.contains("the source's own")),
+        "{fatal:?}"
+    );
+}
+
 /// What `fetch` refuses itself, before any request: each a TypeError.
 #[test]
 fn an_upload_fetch_refuses_is_a_type_error_before_any_request() {
@@ -186,4 +252,310 @@ fn an_upload_fetch_refuses_is_a_type_error_before_any_request() {
         "{refused}"
     );
     assert_eq!(m.in_flight(), 0);
+}
+
+/// LLP 1016.000 D12: `exactStreamOpen` refusals are TypeErrors before any
+/// request, and marked for bake deferral at bake time.
+#[test]
+fn stream_open_refusals_and_bake_mark() {
+    let root = Root::new();
+    let mut m = root.module();
+    m.activate().unwrap();
+    let mut s = Store::new(super::storage::GRANTS, Vec::<(String, Vec<u8>)>::new());
+    let refused = call(&mut m, &mut s, "stream-open-refusals", "");
+    let only =
+        "TypeError: exactStreamOpen: only an HTTP event or byte stream takes exactStreamOpen";
+    assert_eq!(
+        refused.lines().collect::<Vec<_>>(),
+        [
+            "TypeError: exactStreamOpen is true or false",
+            "TypeError: exactStreamOpen reports an HTTP stream's response head on open: give exactStream too",
+            only,
+            only,
+            only,
+            only,
+        ],
+        "{refused}"
+    );
+    assert_eq!(m.in_flight(), 0);
+
+    assert_eq!(
+        call(&mut m, &mut s, "stream-open-bake-mark", ""),
+        "TypeError:undefined:undefined:exactStreamOpen: only an HTTP event or byte stream takes exactStreamOpen"
+    );
+    let mut bake = exact_js::Module::inspect(super::storage::HBC.to_vec()).unwrap();
+    bake.set_budget_ms(f64::INFINITY);
+    bake.bind(&super::storage::plan());
+    let marked = bake
+        .query("work", &super::storage::args("stream-open-bake-mark", ""))
+        .unwrap();
+    assert_eq!(
+        super::storage::text(marked),
+        "TypeError:Unavailable:bake:exactStreamOpen: only an HTTP event or byte stream takes exactStreamOpen"
+    );
+    let deferred = bake.query("work", &super::storage::args("stream-open-uncaught", ""));
+    assert!(
+        matches!(&deferred, Err(exact_runner::DataError::DeferredAtBake { message: msg, warning: true }) if msg.contains("exactStreamOpen")),
+        "{deferred:?}"
+    );
+}
+
+/// LLP 1016.000 D12 end-to-end on Hermes + portable executor: `exactStreamOpen: true`
+/// delivers status and immutable `Headers` before SSE events or byte chunks without
+/// colliding with a server-sent `event: open`, and a non-2xx terminal `Response` error
+/// carries immutable `Headers` even when `exactStreamOpen` is omitted.
+#[test]
+fn stream_open_and_terminal_response_headers_through_hermes() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for _ in 0..4 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            if req.starts_with("GET /sse ") {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nMcp-Session-Id: mcp-99\r\nX-Dup: a\r\nX-Dup: b\r\nSet-Cookie: sid=secret\r\nConnection: close\r\n\r\nevent: open\nid: srv-id-1\ndata: payload\n\ndata: next\n\n"
+                );
+            } else if req.starts_with("GET /bin ") {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nMcp-Session-Id: bin-7\r\nX-Dup: x\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(&[1, 2, 3, 4]);
+            } else {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"mcp\"\r\nMcp-Session-Id: err-5\r\nSet-Cookie: sid=secret\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope"
+                );
+            }
+            let _ = stream.flush();
+        }
+    });
+
+    let run = |op: &str, path: &str, expect_open: bool| -> Vec<String> {
+        let root = Root::new();
+        let mut m = root.module();
+        m.activate().unwrap();
+        let mut s = Store::new(super::storage::GRANTS, Vec::<(String, Vec<u8>)>::new());
+        let url = format!("http://127.0.0.1:{port}{path}");
+        let executor = exact_render::Executor::start(&format!("net.fetch http://127.0.0.1:{port}"));
+        let a = args(op, &url);
+        let Answer::Later(request) = m.answer(&mut s, "work", &a).unwrap() else {
+            panic!("stream is a request");
+        };
+        assert_eq!(request.stream_open, expect_open);
+        executor
+            .run(
+                RequestOut {
+                    completion: None,
+                    class: exact_runner::RequestClass::Ordered,
+                    ticket: 1,
+                    target: op.into(),
+                    request,
+                    forced: false,
+                },
+                None,
+            )
+            .unwrap();
+        let (mut said, until) = (Vec::new(), Instant::now() + Duration::from_secs(10));
+        loop {
+            let drained = executor.drain();
+            if drained.is_empty() {
+                assert!(Instant::now() < until, "no end after {said:?}");
+                executor.wait(until);
+                continue;
+            }
+            for (_, outcome, _) in drained {
+                let items = match outcome {
+                    Outcome::Messages(ms) => ms.into_iter().map(Outcome::Message).collect(),
+                    other => vec![other],
+                };
+                for item in items {
+                    let ended = !matches!(item, Outcome::Message(_));
+                    let Answer::Now(value) = m.parse(&mut s, "work", &a, item).unwrap() else {
+                        panic!("mapper answers now");
+                    };
+                    said.push(text(value));
+                    if ended {
+                        return said;
+                    }
+                }
+            }
+        }
+    };
+
+    let imm = "set:TypeError,append:TypeError,delete:TypeError";
+    let sse = run("stream-open-sse", "/sse", true);
+    assert_eq!(
+        sse[0],
+        format!("head 200 sid=mcp-99 dup=a, b cookie=sid=secret imm={imm}"),
+        "{sse:?}"
+    );
+    assert!(
+        sse.iter()
+            .any(|l| l == "server-open payload id=srv-id-1 hasHeaders=false"),
+        "{sse:?}"
+    );
+    assert!(sse.iter().any(|l| l == "msg next"), "{sse:?}");
+
+    let bin = run("stream-open-bytes", "/bin", true);
+    assert_eq!(
+        bin[0],
+        format!("head 200 sid=bin-7 dup=x cookie=null imm={imm}"),
+        "{bin:?}"
+    );
+    assert!(bin.iter().any(|l| l == "bytes 4"), "{bin:?}");
+
+    let err = run("stream-open-error", "/err", false);
+    assert_eq!(
+        err,
+        [format!(
+            "err Response 401 www=Bearer realm=\"mcp\" sid=err-5 cookie=sid=secret imm={imm} body=nope"
+        )]
+    );
+
+    let err_optin = run("stream-open-error-optin", "/err", true);
+    assert_eq!(
+        err_optin,
+        [format!(
+            "err Response 401 www=Bearer realm=\"mcp\" sid=err-5 cookie=sid=secret imm={imm} body=nope"
+        )]
+    );
+
+    // Direct Message::http_open preserves duplicate headers and Set-Cookie on native hosts.
+    let root = Root::new();
+    let mut m = root.module();
+    m.activate().unwrap();
+    let mut s = Store::new(super::storage::GRANTS, Vec::<(String, Vec<u8>)>::new());
+    let a = args("stream-open-sse", "https://example.test/sse");
+    let Answer::Later(_) = m.answer(&mut s, "work", &a).unwrap() else {
+        panic!("stream is a request");
+    };
+    let dup = exact_runner::Message::http_open(
+        200,
+        vec![
+            ("Mcp-Session-Id".into(), "dup-1".into()),
+            ("X-Dup".into(), "first".into()),
+            ("x-dup".into(), "second".into()),
+            ("Set-Cookie".into(), "sid=secret".into()),
+            ("Set-Cookie2".into(), "old=secret".into()),
+        ],
+    );
+    let Answer::Now(v) = m.parse(&mut s, "work", &a, Outcome::Message(dup)).unwrap() else {
+        panic!("mapper answers now");
+    };
+    assert_eq!(
+        text(v),
+        format!("head 200 sid=dup-1 dup=first, second cookie=sid=secret imm={imm}")
+    );
+}
+
+#[test]
+fn native_fetch_exposes_set_cookie_and_get_set_cookie_while_ssr_strips_them() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().take(2) {
+            let Ok(mut stream) = stream else { return };
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\n\
+                 Set-Cookie: sid=abc; Expires=Wed, 21 Oct 2026 07:28:00 GMT; HttpOnly; Path=/\r\n\
+                 Set-Cookie: csrf=xyz; SameSite=Strict; Path=/\r\n\
+                 Set-Cookie2: old=1\r\n\
+                 Content-Length: 2\r\n\
+                 Connection: close\r\n\r\n\
+                 ok"
+            );
+            let _ = stream.flush();
+        }
+    });
+
+    let drive = |render_ssr: bool| -> serde_json::Value {
+        let root = Root::new();
+        let mut m = root.module();
+        if render_ssr {
+            m.render_web();
+        }
+        m.activate().unwrap();
+        let mut s = Store::new(super::storage::GRANTS, Vec::<(String, Vec<u8>)>::new());
+        let url = format!("http://127.0.0.1:{port}/login");
+        let executor = exact_render::Executor::start(&format!("net.fetch http://127.0.0.1:{port}"));
+        let a = args("fetch-cookies", &url);
+        let Answer::Later(request) = m.answer(&mut s, "work", &a).unwrap() else {
+            panic!("fetch is a request");
+        };
+        executor
+            .run(
+                RequestOut {
+                    completion: None,
+                    class: exact_runner::RequestClass::Ordered,
+                    ticket: 1,
+                    target: "fetch-cookies".into(),
+                    request,
+                    forced: false,
+                },
+                None,
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(Instant::now() < deadline, "fetch timed out");
+            let ready = executor.drain();
+            if ready.is_empty() {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            let (_, outcome, _) = ready.into_iter().next().unwrap();
+            let mut outcome = outcome;
+            loop {
+                match m.parse(&mut s, "work", &a, outcome).unwrap() {
+                    Answer::Now(v) => return serde_json::from_str(&text(v)).unwrap(),
+                    Answer::Later(request) => {
+                        let token = request.continuation.expect("response body read");
+                        outcome = m.continuation(token).unwrap()();
+                    }
+                }
+            }
+        }
+    };
+
+    let native = drive(false);
+    let expected = serde_json::json!([
+        "sid=abc; Expires=Wed, 21 Oct 2026 07:28:00 GMT; HttpOnly; Path=/",
+        "csrf=xyz; SameSite=Strict; Path=/"
+    ]);
+    assert_eq!(native["list"], expected);
+    assert_eq!(native["cloned"], expected);
+    assert_eq!(
+        native["combined"],
+        "sid=abc; Expires=Wed, 21 Oct 2026 07:28:00 GMT; HttpOnly; Path=/, csrf=xyz; SameSite=Strict; Path=/"
+    );
+    assert_eq!(native["cookie2"], "old=1");
+    assert_eq!(
+        native["entries"],
+        serde_json::json!([
+            "set-cookie=sid=abc; Expires=Wed, 21 Oct 2026 07:28:00 GMT; HttpOnly; Path=/",
+            "set-cookie=csrf=xyz; SameSite=Strict; Path=/",
+            "set-cookie2=old=1"
+        ])
+    );
+    assert_eq!(native["imm"], "TypeError");
+    assert_eq!(native["cloneImm"], "TypeError");
+    assert_eq!(native["body"], "ok");
+
+    let ssr = drive(true);
+    assert_eq!(ssr["list"], serde_json::json!([]));
+    assert_eq!(ssr["cloned"], serde_json::json!([]));
+    assert!(ssr["combined"].is_null());
+    assert!(ssr["cookie2"].is_null());
+    assert_eq!(ssr["entries"], serde_json::json!([]));
+    assert_eq!(ssr["body"], "ok");
 }

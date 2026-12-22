@@ -17,7 +17,7 @@ export const run = (cmd, args, cwd, env = process.env) => {
 /** The fixture app's directory and its bundle id; `synthesis` is the dependency (`file:` this package by default). */
 export function makeFixture({ synthesis = `file:${pkg}` } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'exact-speech-synthesis-')), app = join(dir, 'synthfixture');
-  run('bun', [resolve(root, 'scripts/exact.mjs'), 'new', app], root);
+  run('bun', [resolve(root, 'scripts/exact.mjs'), 'new', app, '--with', 'ios,mac'], root);
   for (const f of ['app.contract', 'app.ts', 'strings']) cpSync(join(here, 'fixture', f), join(app, f), { recursive: true });
   rmSync(join(app, 'app.test.contract'), { force: true });
   const id = JSON.parse(readFileSync(join(app, 'app.json'), 'utf8')).app.id;

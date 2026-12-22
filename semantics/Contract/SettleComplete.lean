@@ -57,8 +57,8 @@ theorem lookup_isSome_append_self {x : String} {l : List (String × Value)} {v :
     (h : (lookup x l).isSome = false) : (lookup x (l ++ [(x, v)])).isSome = true := by
   rw [lookup_append]; cases hl : lookup x l <;> simp_all [lookup]
 
-theorem settle_pass_complete {p : Program} {o : Oracle} {slots now prev force} :
-    ∀ n st r, settle.pass p o slots now prev force n st = .ok r →
+theorem settle_pass_complete {p : Program} {o : Oracle} {slots now prev force lateReady} :
+    ∀ n st r, settle.pass p o slots now prev force lateReady n st = .ok r →
       (∀ d ∈ p.derives, (lookup d.name r.derives).isSome = true) ∧
       (∀ x ∈ p.resources, (lookup x.name r.resources).isSome = true)
   | 0, _, _, h => by simp [settle.pass] at h
@@ -125,6 +125,15 @@ theorem settle_pass_complete {p : Program} {o : Oracle} {slots now prev force} :
           · exact .inr rfl
         · first | exact absurd hf K | simp [throw, throwThe, MonadExceptOf.throw] at hf
       split at hf
+      · cases hf
+        rcases hs d hd with h | h
+        · exact .inl h
+        · exact .inr rfl
+      · first | exact absurd hf K | simp [throw, throwThe, MonadExceptOf.throw] at hf
+      · split at hf
+        · first | exact absurd hf K | simp [throw, throwThe, MonadExceptOf.throw] at hf
+        · cases hf; exact hs d hd
+      split at hf
       · split at hf
         · cases hf; exact hs d hd
         · simp only [bind, Except.bind] at hf
@@ -151,6 +160,12 @@ theorem settle_pass_complete {p : Program} {o : Oracle} {slots now prev force} :
         · cases hf
         · first | exact absurd hf K | simp [throw, throwThe, MonadExceptOf.throw] at hf
       split at hf
+      · cases hf
+      · first | exact absurd hf K | simp [throw, throwThe, MonadExceptOf.throw] at hf
+      · split at hf
+        · first | exact absurd hf K | simp [throw, throwThe, MonadExceptOf.throw] at hf
+        · cases hf
+      split at hf
       · split at hf
         · cases hf
         · simp only [bind, Except.bind] at hf
@@ -176,6 +191,12 @@ theorem settle_pass_complete {p : Program} {o : Oracle} {slots now prev force} :
           · cases hf; exact .inl (lookup_isSome_append_self (by simpa using hns))
         · cases hf; exact .inr rfl
         · first | exact absurd hf K | simp [throw, throwThe, MonadExceptOf.throw] at hf
+      split at hf
+      · cases hf; exact .inr rfl
+      · first | exact absurd hf K | simp [throw, throwThe, MonadExceptOf.throw] at hf
+      · split at hf
+        · first | exact absurd hf K | simp [throw, throwThe, MonadExceptOf.throw] at hf
+        · cases hf; exact .inl (lookup_isSome_append_self (by simpa using hns))
       split at hf
       · split at hf
         · cases hf; exact .inl (lookup_isSome_append_self (by simpa using hns))
@@ -206,6 +227,15 @@ theorem settle_pass_complete {p : Program} {o : Oracle} {slots now prev force} :
         · cases hf; exact .inr rfl
         · first | exact absurd hf K | simp [throw, throwThe, MonadExceptOf.throw] at hf
       split at hf
+      · cases hf; exact .inr rfl
+      · first | exact absurd hf K | simp [throw, throwThe, MonadExceptOf.throw] at hf
+      · split at hf
+        · first | exact absurd hf K | simp [throw, throwThe, MonadExceptOf.throw] at hf
+        · cases hf
+          rcases hc with hc | hc
+          · exact .inl (lookup_isSome_append hc)
+          · exact .inr hc
+      split at hf
       · split at hf
         · cases hf; exact keep rfl
         · simp only [bind, Except.bind] at hf
@@ -228,6 +258,12 @@ theorem settle_pass_complete {p : Program} {o : Oracle} {slots now prev force} :
           · cases hf
         · cases hf
         · first | exact absurd hf K | simp [throw, throwThe, MonadExceptOf.throw] at hf
+      split at hf
+      · cases hf
+      · first | exact absurd hf K | simp [throw, throwThe, MonadExceptOf.throw] at hf
+      · split at hf
+        · first | exact absurd hf K | simp [throw, throwThe, MonadExceptOf.throw] at hf
+        · cases hf
       split at hf
       · split at hf
         · cases hf
@@ -256,8 +292,8 @@ theorem settle_pass_complete {p : Program} {o : Oracle} {slots now prev force} :
 
 /-- **Settlement is complete**: a settlement that succeeds has settled
 every derive and every resource. -/
-theorem settle_complete {p : Program} {o : Oracle} {slots now prev force st}
-    (h : settle p o slots now prev force = .ok st) :
+theorem settle_complete {p : Program} {o : Oracle} {slots now prev force lateReady st}
+    (h : settle p o slots now prev force lateReady = .ok st) :
     (∀ d ∈ p.derives, (lookup d.name st.derives).isSome = true) ∧
       (∀ x ∈ p.resources, (lookup x.name st.resources).isSome = true) :=
   settle_pass_complete _ _ _ h

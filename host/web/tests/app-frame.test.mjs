@@ -1,3 +1,4 @@
+import { hostFixtureFile, glueDeclarations } from './glue-fixture.mjs';
 import { test, expect } from 'bun:test';
 import { resolve } from 'node:path';
 import { suiteBrowser } from '../../../scripts/agent-launch.mjs';
@@ -11,7 +12,7 @@ async function browserTest(run) {
     const name = path.slice(1);
     for (const dir of ['host/web-js', 'host/web', 'host']) {
       const file = Bun.file(resolve(dir, name));
-      if (await file.exists()) return new Response(file);
+      if (await file.exists()) return new Response(hostFixtureFile(file.name), { headers: { 'content-type': file.type } });
     }
     return new Response('missing', { status: 404 });
   } });
@@ -30,6 +31,7 @@ test('app file frames load typed documents, report missing files, and release th
     page.on('pageerror', error => errors.push(error.message));
     await page.goto(server.url.href);
     await page.evaluate(async () => {
+      await import('/iframes.js');
       globalThis.rt = await import('/rt.js');
       globalThis.exact = {};
       rt.data.appId = 'app-frame-test';
@@ -85,6 +87,7 @@ test('app file frames load typed documents, report missing files, and release th
 test('an unchanged app source retains the guest document across record updates', () => browserTest(async (page, server) => {
   await page.goto(server.url.href);
   await page.evaluate(async () => {
+    await import('/iframes.js');
     globalThis.rt = await import('/rt.js'); globalThis.exact = {};
     rt.data.appId = 'unchanged-frame';
     const { createFileStore } = await import('/storage-fs.js');
@@ -115,6 +118,7 @@ test('an unchanged app source retains the guest document across record updates',
 test('bound sandbox changes preserve app frames after switching from data documents', () => browserTest(async (page, server) => {
   await page.goto(server.url.href);
   await page.evaluate(async () => {
+    await import('/iframes.js');
     globalThis.rt = await import('/rt.js'); globalThis.exact = {};
     rt.data.appId = 'sandbox-source-switch';
     const { createFileStore } = await import('/storage-fs.js');
@@ -149,8 +153,8 @@ test('bound sandbox changes preserve app frames after switching from data docume
 }), 90000);
 
 test('wasm iframe events before activation settle and dispatch once after activation', () => browserTest(async (page, server) => {
-  const glue = await Bun.file('host/web/glue.js').text();
-  const attach = glue.slice(glue.indexOf('function attach('), glue.indexOf('function viewFor('));
+  const glue = hostFixtureFile('host/web/glue.js', 'utf8');
+  const attach = glueDeclarations(glue, ['attach']);
   await page.goto(server.url.href);
   const result = await page.evaluate(async attach => {
     // Production listener attachment, with the data executor held until both events arrive.
@@ -159,6 +163,7 @@ test('wasm iframe events before activation settle and dispatch once after activa
       let inputReady = false, ready;
       const moduleReady = new Promise(r => ready = r), events = [];
       const wasm = {exact_dispatch: (...args) => args}, send = e => events.push(e), writeIn = s => s, now = () => 0;
+      const host = { get inputReady() { return inputReady; }, page, wasm };
       ${attach}
       return {views, retiredViews, iframeLoading, events, attach, activate() {inputReady = true; ready();}};
     `)();
@@ -180,9 +185,9 @@ test('wasm iframe events before activation settle and dispatch once after activa
 }), 90000);
 
 test('wasm holds boot-frame posts until activation and discards retired or unauthorized guests', () => browserTest(async (page, server) => {
-  const glue = await Bun.file('host/web/glue.js').text();
-  const listener = glue.slice(glue.indexOf('function ensureMessageListener('), glue.indexOf('visualViewport?.addEventListener', glue.indexOf('function ensureMessageListener(')));
-  const attach = glue.slice(glue.indexOf('function attach('), glue.indexOf('function viewFor('));
+  const glue = hostFixtureFile('host/web/glue.js', 'utf8');
+  const listener = glueDeclarations(glue, ['ensureMessageListener']);
+  const attach = glueDeclarations(glue, ['attach']);
   await page.goto(server.url.href);
   const result = await page.evaluate(async ({listener, attach}) => {
     const {commitGuestOrigin, guestMessageAuthorized} = await import('/navigation.js');
@@ -193,6 +198,7 @@ test('wasm holds boot-frame posts until activation and discards retired or unaut
       const moduleReady = new Promise(r => ready = r), events = [];
       const wasm = {exact_dispatch: (...args) => args}, send = e => events.push(e), writeIn = s => s, now = () => 0;
       ${listener}
+      const host = { get inputReady() { return inputReady; }, page, wasm };
       ${attach}
       return {views, retiredViews, events, attach, activate() {inputReady = true; ready();}};
     `)(guestMessageAuthorized);
@@ -243,6 +249,7 @@ test('opaque sandbox loads app text like Chrome, while sandboxed PDFs report err
   const xref = pdf.length;
   pdf += `xref\n0 5\n0000000000 65535 f \n${offsets.slice(1).map(n => `${String(n).padStart(10, '0')} 00000 n \n`).join('')}trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
   await page.evaluate(async ({literal, pdf}) => {
+    await import('/iframes.js');
     globalThis.exact = {}; globalThis.rt = await import('/rt.js'); rt.data.appId = 'sandbox-frames';
     const { createFileStore } = await import('/storage-fs.js');
     const files = createFileStore(rt.data.appId);
@@ -312,6 +319,7 @@ const ODD = ['report #2.pdf', 'a&b.pdf', 'a+b.pdf', '100%.pdf', 'my file.pdf'];
 async function givenSetup(page, server) {
   await page.goto(server.url.href);
   await page.evaluate(async ({ dot, odd }) => {
+    await import('/iframes.js');
     globalThis.rt = await import('/rt.js'); globalThis.exact = {};
     rt.data.appId = 'given-files';
     const { createFileStore } = await import('/storage-fs.js');
@@ -429,10 +437,11 @@ test('a given file a browser would run as a document is given as bytes', () => b
 }), 60000);
 
 test('a javascript: source with an app: value never runs on either web host', () => browserTest(async (page, server) => {
-  const glue = await Bun.file('host/web/glue.js').text();
-  const appFrameSource = glue.slice(glue.indexOf('function appFrameSource('), glue.indexOf('\n', glue.indexOf('function appFrameSource(')));
+  const glue = hostFixtureFile('host/web/glue.js', 'utf8');
+  const appFrameSource = glueDeclarations(glue, ['appFrameSource']);
   await page.goto(server.url.href);
   const result = await page.evaluate(async ({ appFrameSource, scripted }) => {
+    await import('/iframes.js');
     globalThis.rt = await import('/rt.js'); globalThis.exact = {};
     const nav = await import('/navigation.js'), picker = await import('/picker-glue.js');
     const settle = () => new Promise(r => setTimeout(r, 300));

@@ -1,17 +1,39 @@
-//! A node's dynamic style rows as the compiler writes them (rt.js `S`,
-//! `Sm`), where a node's static rows must be inline too, and its bound
-//! `data-*` words.
+//! Dynamic style rows (rt.js `S`, `Sm`), their inline static rows, and bound `data-*` words.
 
 use super::Em;
 use crate::style;
-use exact_kernel::PropId;
-use exact_kernel::{NodeType, StyleId};
+use exact_kernel::{NodeType, PropId, StyleId};
 use exact_plan::{BindingKind, BindingsRow, NodesId};
 use exact_web::host::template::Parts;
 use std::fmt::Write as _;
 
 #[path = "text_style.rs"]
 mod text_style;
+
+/// A node's bindings with their indices, a tinted image's source last:
+/// image-pass.js `template` reads the tint when the source arrives, and a source
+/// written before its tint would be no template. Its style rows stay together
+/// (lower.rs `Interleaved`).
+pub(super) fn source_after_tint(
+    plan: &exact_plan::Plan,
+    node_type: NodeType,
+    bindings: impl Iterator<Item = exact_plan::BindingsId>,
+) -> Vec<(usize, exact_plan::BindingsId)> {
+    let mut order: Vec<_> = bindings.enumerate().collect();
+    let is = |b, kind, id| {
+        let b = plan.binding(b);
+        b.kind == kind && b.id == id
+    };
+    if node_type == NodeType::Image
+        && order.iter().any(|&(_, b)| {
+            is(b, BindingKind::Style, StyleId::TintColor as u16)
+                || is(b, BindingKind::Prop, PropId::Decoding as u16)
+        })
+    {
+        order.sort_by_key(|&(_, b)| is(b, BindingKind::Prop, PropId::ImageSource as u16));
+    }
+    order
+}
 
 impl Em<'_> {
     /// Clock ticks format cached instants without evaluating app code.
@@ -66,26 +88,31 @@ impl Em<'_> {
         Ok(())
     }
 
-    /// Whether image `i` needs symbols.js — it draws a symbol, its source is
-    /// bound, or its source is an `app:/` file, which symbols.js resolves
-    /// (`data-app-src`, LLP 1069.002 D7) — and whether its source is bound.
-    pub(super) fn image_piece(&self, i: u32, parts: &Parts) -> Option<bool> {
+    /// What image `i` asks of the page's image modules, if anything.
+    pub(super) fn image_piece(&self, i: u32, parts: &Parts) -> Option<crate::symbols::Piece> {
         let plan = self.plan;
-        let bound = plan
-            .node(NodesId(i))
-            .bindings
-            .iter()
-            .map(|b| plan.binding(b))
-            .any(|b| {
-                b.kind == BindingKind::Prop
-                    && b.id == PropId::ImageSource as u16
-                    && style::literal(plan, plan.code(b.expr)).is_none()
-            });
-        let app = parts
-            .props
-            .get("src")
-            .is_some_and(|s| s.starts_with("app:/"));
-        (bound || app || parts.props.contains_key("data-symbol-path")).then_some(bound)
+        let row = plan.node(NodesId(i));
+        let rows = || row.bindings.iter().map(|b| plan.binding(b));
+        let source = rows().find(|b| {
+            b.kind == BindingKind::Prop
+                && b.id == PropId::ImageSource as u16
+                && style::literal(plan, plan.code(b.expr)).is_none()
+        });
+        let tinted = parts.css.contains("--exact-tint:")
+            || rows().any(|b| b.kind == BindingKind::Style && b.id == StyleId::TintColor as u16);
+        let src = parts.props.get("src");
+        // `data-app-src`, LLP 1069.002 D7.
+        let app = src.is_some_and(|s| s.starts_with("app:/"));
+        let symbol = parts.props.contains_key("data-symbol-path");
+        let tint = parts.props.contains_key("data-exact-tinted");
+        let bound = source.is_some();
+        (bound || app || symbol || tint).then(|| crate::symbols::Piece {
+            bound,
+            start: app || symbol,
+            tinted: tint || (bound && tinted),
+            names: source
+                .is_some_and(|b| style::can_be(plan, plan.code(b.expr), &crate::symbols::named)),
+        })
     }
 
     /// @ref LLP 1055.002 — a synced animation: the web host's clocks
@@ -120,18 +147,46 @@ impl Em<'_> {
     }
 
     /// A bound paint fact for the CSS sibling-order rule. The expression is
-    /// pure; the same effect scope as its style owns this attribute.
-    pub(super) fn paint_binding(&mut self, kind: NodeType, b: &BindingsRow, e: &str, f: &str) {
+    /// pure; the same effect scope as its style owns it. Its bits are kept
+    /// on the element (tree.js `Pf`), under the binding's kind and row; a
+    /// bound `z-index` is the `data-exact-zi` attribute paint.js reads, which node `i`'s entry of the node table
+    /// names so that a served element carries it.
+    pub(super) fn paint_binding(
+        &mut self,
+        i: u32,
+        kind: NodeType,
+        b: &BindingsRow,
+        e: &str,
+        f: &str,
+    ) {
         if !self.paint || kind.is_svg_element() || kind.is_metadata() {
             return;
         }
-        if let Some((name, value)) = crate::paint::binding(self.plan, kind, b) {
+        let needs_props = b.kind == BindingKind::Style
+            && b.id == StyleId::PressScale as u16
+            && self.plan.theme.iter().any(|r| r.kind == 2);
+        let props: Option<&[(String, String)]> = if needs_props {
+            Some(self.answers.properties())
+        } else {
+            Some(&[])
+        };
+        if let Some((name, value)) =
+            crate::paint::binding_with_props(self.plan, kind, b, props, |parser| {
+                parser.emit(self.plan, &mut self.uses)
+            })
+        {
             let f = if b.kind == BindingKind::Style && b.id == StyleId::BackdropFilter as u16 {
                 format!("()=>{}(({f})(),false)", self.uses.rt("backdropValue"))
             } else {
                 f.to_string()
             };
-            let p = self.uses.rt("P");
+            let (p, name) = match name.strip_prefix("data-exact-f-") {
+                Some(fact) => (self.uses.rt("Pf"), fact),
+                None => {
+                    self.nodes.bind(i, b.id, &name, false);
+                    (self.uses.rt("P"), &*name)
+                }
+            };
             let _ = write!(
                 self.out,
                 "{p}({e},\"{name}\",()=>{{const v=({f})();return {value}}});"
@@ -140,18 +195,28 @@ impl Em<'_> {
     }
 
     /// A development build's binding `k` of node `i`, counted (LLP 1079 D1,
-    /// perf.js): declared once, as `p{i}_{k}`, which every write it feeds
-    /// reads, so a mapped write does not make a counter per evaluation.
-    pub(super) fn counted(&mut self, i: u32, k: usize, f: String) -> String {
+    /// perf.js): declared once, which every write it feeds reads, so a mapped
+    /// write does not make a counter per evaluation.
+    pub(super) fn counted(
+        &mut self,
+        i: u32,
+        e: &str,
+        k: usize,
+        scope: &crate::code::Scope,
+        f: String,
+    ) -> String {
         if !self.site_attrs {
             return f;
         }
         let pf = self.uses.rt("pf");
-        let _ = write!(self.out, "const p{i}_{k}={pf}({i},{f});");
-        format!("p{i}_{k}")
+        let site = self.site_number(scope, i);
+        let name = e
+            .strip_prefix('e')
+            .map_or_else(|| format!("p{e}_{k}"), |n| format!("p{n}_{k}"));
+        let _ = write!(self.out, "const {name}={pf}({site},{f});");
+        name
     }
 
-    /// One dynamic style binding `b` of node `i` (element `e`, value `f`).
     pub(super) fn style_row(
         &mut self,
         i: u32,
@@ -162,21 +227,44 @@ impl Em<'_> {
         scope: &crate::code::Scope,
     ) -> Result<(), String> {
         let plan = self.plan;
+        let given = f;
         let row = &plan.node(NodesId(i));
-        let press = parts.css.contains("--exact-press:");
+        let shift = parts.css.contains("--exact-translate-composes:1");
         let binding = |id: StyleId| {
             row.bindings
                 .iter()
                 .map(|b| plan.binding(b))
                 .find(|b| b.kind == BindingKind::Style && b.id == id as u16)
         };
-        // A clock (LLP 1055.002) plays on the page's timeline: only a drag
-        // timeline's consumer is paused for the drag to seek.
+        let press = parts.css.contains("--exact-press:")
+            || binding(StyleId::PressScale)
+                .is_some_and(|b| style::literal(plan, plan.code(b.expr)).is_none());
+        let has_press = exact_web::css::PRESS_ROWS
+            .iter()
+            .any(|(id, _)| binding(*id).is_some());
+        // A clock (LLP 1055.002) plays on the page's timeline: only a non-clock
+        // timeline needs `after_shorthand` and (with drag timelines) pausing.
+        // Dynamic expressions (e.g. a state variable) have no literal value and
+        // may evaluate to any timeline at runtime, so treat them as timelines.
         let clock = |s: &str| s.trim_start().starts_with("-exact-clock(");
-        let timeline = binding(StyleId::AnimationTimeline)
-            .is_some_and(|t| style::can_be(plan, plan.code(t.expr), &|s| !clock(s)));
+        let timeline = binding(StyleId::AnimationTimeline).is_some_and(|t| {
+            style::literal(plan, plan.code(t.expr))
+                .is_none_or(|v| v.as_str().is_some_and(|s| !clock(s)))
+        });
         let id = StyleId::from_bit(b.id as u32).ok_or("unknown style row")?;
         let kind = NodeType::from_wire(row.node_type).ok_or("unknown node type")?;
+        // Safe end alignment on virtualized lists is owned by list.js underflow
+        // slack, never raw CSS `align-content`.
+        if kind == NodeType::List && id == StyleId::AlignContent && self.virtualized(i)? {
+            return Ok(());
+        }
+        let leading = (id == StyleId::LineHeight).then(|| {
+            let read = self.uses.rt("lineHeight");
+            format!("()=>{read}({e},({f})())")
+        });
+        let f = leading.as_deref().unwrap_or(f);
+        let checked_animation = self.svg_animation(i, id, e, f, scope)?;
+        let f = checked_animation.as_deref().unwrap_or(f);
         // @ref LLP 1115.002 D6 — a metric the binding may name is its value
         // in the web's column before the row's own map sees it.
         let metric = style::metric_map(plan, plan.code(b.expr))
@@ -203,6 +291,14 @@ impl Em<'_> {
             format!("()=>{map}(({f})())")
         });
         let f = measure.as_deref().unwrap_or(f);
+        let length = style::length_value(id, f, &mut self.uses);
+        // The binding's own value, with the lengths it names read: a keyword is still itself.
+        let given = if f == given {
+            length.as_deref().unwrap_or(f)
+        } else {
+            given
+        };
+        let f = length.as_deref().unwrap_or(f);
         // A list on a corner is the elliptical radius no row holds, which
         // the browser would draw: refused whole, as the kernel refuses it.
         let corner = (exact_kernel::style::sides::FAMILIES[8].contains(&id)
@@ -246,10 +342,36 @@ impl Em<'_> {
             let _ = write!(self.out, "{p}({e},\"data-x-pin\",{f});");
             return Ok(());
         }
-        // Mark bound rows while they hold a value: grouped separators yield to
-        // authored edges and images (LLP 1084 D7), and a native button's floor
-        // yields to authored size and padding. Literal rows use data-exact-said.
+        // Mark bound rows while they are declared, a clear included, as the
+        // kernel's written bit marks a literal one (data-exact-said): grouped
+        // separators yield to authored edges and images (LLP 1084 D7), a native
+        // button's floor yields to authored size and padding, a touch
+        // screen's tab keeps its padding even under an authored cap, and a
+        // select of an authored height keeps the normal leading (index.html).
         let button = kind == NodeType::Control && parts.props.contains_key("data-button-style");
+        let image = kind == NodeType::Image;
+        let select = parts.tag == "select";
+        // The rows that size an image beside its width and height (host/web `element_symbol.rs`).
+        let sizes = |b: &BindingsRow| {
+            use StyleId::{
+                AlignSelf, AspectRatio, Bottom, BoxSizing, FlexBasis, FlexGrow, Left, Right, Top,
+            };
+            let sizing = matches!(
+                StyleId::from_bit(b.id as u32),
+                Some(
+                    AspectRatio
+                        | BoxSizing
+                        | Top
+                        | Right
+                        | Bottom
+                        | Left
+                        | FlexGrow
+                        | FlexBasis
+                        | AlignSelf
+                )
+            );
+            b.kind == BindingKind::Style && b.written && sizing
+        };
         let mark = match id {
             StyleId::BorderWidthTop if b.written => Some("data-exact-top-width"),
             StyleId::BorderStyleTop if b.written => Some("data-exact-top-style"),
@@ -262,25 +384,54 @@ impl Em<'_> {
             {
                 Some("data-exact-hidden")
             }
-            StyleId::Width if b.written && button => Some("data-exact-width"),
-            StyleId::Height if b.written && button => Some("data-exact-height"),
+            StyleId::Width if b.written && (button || image) => Some("data-exact-width"),
+            StyleId::Height if b.written && (button || image || select) => {
+                Some("data-exact-height")
+            }
+            StyleId::MaxHeight if b.written && button => Some("data-exact-max-height"),
             StyleId::PaddingTop if b.written && button => Some("data-exact-padding-top"),
             StyleId::PaddingRight if b.written && button => Some("data-exact-padding-right"),
             StyleId::PaddingBottom if b.written && button => Some("data-exact-padding-bottom"),
             StyleId::PaddingLeft if b.written && button => Some("data-exact-padding-left"),
+            // A literal sizing row holds a value always, and its mark is the template's.
+            _ if sizes(b) && image && !parts.props.contains_key("data-symbol-sized") => {
+                Some("data-symbol-sized")
+            }
             _ => None,
         };
         if let Some(name) = mark {
+            self.nodes.bind(i, b.id, name, false);
             let p = self.uses.rt("P");
-            let when = if id == StyleId::Display {
-                "v===\"none\"?\"\":null"
+            if name == "data-symbol-sized" {
+                // An image's sizing rows share this mark, which is there while any of them holds a value: the
+                // first one's binding asks them all, and the others write nothing.
+                let rows: Vec<_> = (row.bindings.iter().map(|b| plan.binding(b)))
+                    .filter(|b| sizes(b) && style::literal(plan, plan.code(b.expr)).is_none())
+                    .collect();
+                if rows.first().is_some_and(|first| first.id == b.id) {
+                    let mut unheld = Vec::new();
+                    for other in &rows {
+                        let f = if other.id == b.id {
+                            f.to_string()
+                        } else {
+                            self.bound(i, e, other, scope)?
+                        };
+                        unheld.push(format!("({f})()==null"));
+                    }
+                    let unheld = unheld.join("&&");
+                    let _ = write!(self.out, "{p}({e},\"{name}\",()=>{unheld}?null:\"\");");
+                }
             } else {
-                "v==null||v===\"\"?null:\"\""
-            };
-            let _ = write!(
-                self.out,
-                "{p}({e},\"{name}\",()=>{{const v=({f})();return {when}}});"
-            );
+                let when = if id == StyleId::Display {
+                    "v===\"none\"?\"\":null"
+                } else {
+                    "v==null?null:\"\""
+                };
+                let _ = write!(
+                    self.out,
+                    "{p}({e},\"{name}\",()=>{{const v=({f})();return {when}}});"
+                );
+            }
         }
         let refuse = |why: &str| Err(format!("node {i}: {why} is not in the JS target"));
         // @ref LLP 1077 D13 — a bound colour may name a system colour, which
@@ -313,14 +464,23 @@ impl Em<'_> {
                     ("user-select".into(), String::new(), unsaid()),
                 ]
             }
-            // @ref LLP 1077 D8 — the `rotate` and `translate` attributes bind
-            // these with the same value: the angle's and xy's declaration
-            // writes the author's whole text.
-            StyleId::RotateAxis | StyleId::TranslateZ | StyleId::TranslatePercent => {
-                let pair = if id == StyleId::RotateAxis { StyleId::Rotate } else { StyleId::Translate };
-                if binding(pair).is_some_and(|o| plan.code(o.expr) == plan.code(b.expr)) {
-                    return Ok(());
-                }
+            StyleId::BoxDecorationBreak => vec![
+                ("-webkit-box-decoration-break".into(), String::new(), None),
+                ("box-decoration-break".into(), String::new(), None),
+            ],
+            StyleId::PressTranslate => {
+                let press = self.uses.rt("pressFeedback");
+                let _ = write!(self.out, "{press}();");
+                style::press_translation_writes()
+            }
+            // @ref LLP 1077 D8 — rotation keeps its axis beside the angle, each as css.rs writes it: `none` is the
+            // zero angle the kernel holds for it, and the z axis, CSS's own, is left unsaid. Each translation's
+            // parts share the author's whole text.
+            StyleId::Rotate => vec![("rotate".into(), "deg".into(), Some("v=>/^\\s*none\\s*$/i.test(v)?0:v".into()))],
+            StyleId::RotateAxis => one("--exact-rotate-axis", Some("v=>{const w=String(v??'').trim().split(/\\s+/),a=w.length===2?w.find(x=>/^[xy]$/i.test(x)):w.length===4&&w.slice(0,3).join(' ');return a&&a!=='0 0 1'?a:null}".into())),
+            StyleId::TranslateZ | StyleId::TranslatePercent | StyleId::PressTranslatePercent => {
+                let pair = if id == StyleId::PressTranslatePercent { StyleId::PressTranslate } else { StyleId::Translate };
+                if binding(pair).is_some_and(|o| plan.code(o.expr) == plan.code(b.expr)) { return Ok(()); }
                 return refuse("a dynamic 3D part without its `rotate` or `translate`");
             }
             // @ref LLP 1077 D7 — the shorthand binds both rows with the
@@ -362,6 +522,7 @@ impl Em<'_> {
             StyleId::LineClamp if parts.props.contains_key("data-button-style") => vec![
                 ("--exact-button-clamp".into(), String::new(), Some("v=>v>0?v:null".into())),
                 ("--exact-button-title-display".into(), String::new(), Some("v=>v>0?\"-webkit-box\":null".into())),
+                ("--exact-button-title-overflow".into(), String::new(), Some("v=>v>0?\"hidden\":null".into())),
             ],
             StyleId::LineClamp => {
                 let display = parts.css.split(';').find_map(|d| d.strip_prefix("display:"));
@@ -384,6 +545,7 @@ impl Em<'_> {
                     ("overflow".into(), String::new(), when("\"hidden\"")),
                     ("--exact-button-clamp".into(), String::new(), Some("v=>v==null?null:v>0?v:0".into())),
                     ("--exact-button-title-display".into(), String::new(), Some("v=>v==null?null:v>0?\"-webkit-box\":\"block\"".into())),
+                    ("--exact-button-title-overflow".into(), String::new(), Some("v=>v==null?null:v>0?\"hidden\":\"clip\"".into())),
                 ]
             }
             // @ref LLP 1077 D14 — host-owned, as `-exact-press-scale`: the custom
@@ -399,6 +561,7 @@ impl Em<'_> {
             | StyleId::PressOpacityTo
             | StyleId::PressBackgroundColor
             | StyleId::PressColor => {
+                self.press_paint = true;
                 let press = self.uses.rt("pressFeedback");
                 let _ = write!(self.out, "{press}();");
                 let name = match id {
@@ -407,45 +570,61 @@ impl Em<'_> {
                     StyleId::PressBackgroundColor => "--exact-press-background-color",
                     _ => "--exact-press-color",
                 };
-                let none = "v==null||/^\\s*unset\\s*$/i.test(v)?null:";
-                one(name, Some(match &cm {
-                    Some(cm) => format!("v=>{none}{cm}(v)"),
-                    None => format!("v=>{none}v"),
-                }))
+                let numeric = matches!(id, StyleId::PressOpacity | StyleId::PressOpacityTo);
+                let check = format!(
+                    "v=>{{if(v==null)return null;const r={};if(r==null)return null;const t=String(r).trim();if(!t||/^(?:unset|initial|inherit|revert|revert-layer)$/i.test(t))return null;{}return r}}",
+                    match &cm {
+                        Some(cm) => format!("{cm}(v)"),
+                        None => "v".to_string(),
+                    },
+                    if numeric {
+                        "if(!Number.isFinite(Number(t))&&!/^(?:[+-]?(?:\\d+\\.?\\d*|\\.\\d+)%|(?:var|calc)\\()/i.test(t))return null;"
+                    } else {
+                        ""
+                    }
+                );
+                one(name, Some(check))
             }
-            // @ref LLP 1116.001 D1.4 — what navigation.js `fitText` reads, inline.
-            StyleId::Fit => {
-                let fit = self.uses.rt("fitTexts");
-                let _ = write!(self.out, "{fit}();");
-                one("--exact-fit", Some("v=>v===\"shrink\"?v:null".into()))
+            // @ref LLP 1116.001 D1.4, LLP 1077 D12 — what navigation.js `fitText` and
+            // `playSymbolEffects` read, inline.
+            StyleId::Fit | StyleId::SymbolEffect => {
+                let (piece, name, map) = match id {
+                    StyleId::Fit => ("fitTexts", "--exact-fit", "v=>v===\"shrink\"?v:null"),
+                    _ => ("symbolEffects", "--exact-symbol-effect", "v=>/^(bounce|pulse|scale)$/.test(v)?v:null"),
+                };
+                let piece = self.uses.rt(piece);
+                let _ = write!(self.out, "{piece}();");
+                one(name, Some(map.into()))
             }
-            // The feedback's factor, and `scale` as its product (css.rs), on
-            // a node whose own `scale` does not also compose through it.
             StyleId::PressScale => {
-                if [StyleId::Scale, StyleId::Transition, StyleId::Animation]
-                    .into_iter()
-                    .any(|r| binding(r).is_some())
-                {
-                    return refuse("a dynamic `-exact-press-scale` beside `scale`, `transition` or `animation`");
+                if binding(StyleId::Scale).is_some() || binding(StyleId::Animation).is_some() {
+                    return refuse("a dynamic `-exact-press-scale` beside `scale` or `animation`");
                 }
                 let press = self.uses.rt("pressFeedback");
                 let _ = write!(self.out, "{press}();");
+                let invalid = "v==null||!String(v).trim()||/^\\s*(?:unset|initial|inherit|revert|revert-layer)\\s*$/i.test(String(v))||(Number.isFinite(Number(v))?Number(v)===1:!/^\\s*(?:var|calc)\\(/i.test(String(v)))";
                 vec![
-                    ("--exact-press".into(), String::new(), Some("v=>v==null||v===1||/^\\s*unset\\s*$/i.test(v)?null:v".into())),
+                    ("--exact-press".into(), String::new(), Some(format!("v=>{invalid}?null:v"))),
                     (
                         "scale".into(),
                         String::new(),
-                        Some("v=>v==null||v===1||/^\\s*unset\\s*$/i.test(v)?null:\"calc(var(--exact-scale,1) * var(--exact-press-factor,1))\"".into()),
+                        Some(format!("v=>{invalid}?null:\"calc(var(--exact-scale,1) * var(--exact-press-factor,1)) calc(var(--exact-scale-y,1) * var(--exact-press-factor,1))\"")),
                     ),
                 ]
             }
             StyleId::FontSize if parts.tag != "img" => {
                 let styles = self.answers.styles();
-                text_style::font_size(plan, row, parts, styles, &mut |map| self.uses.share('m', map))
+                let writes = text_style::font_size(plan, row, parts, styles, &mut |map| self.uses.share('m', map));
+                for (name, _, _) in writes.iter().filter(|(name, _, _)| name.starts_with("--exact-style-")) {
+                    let shell = name.ends_with("-line-height") && text_style::shell_leading(parts);
+                    self.nodes.bind(i, b.id, name, shell);
+                }
+                writes
             }
             StyleId::FontSize | StyleId::FontWeight if parts.tag == "img" => {
                 let size = id == StyleId::FontSize;
-                let mut writes = vec![(if size { "font-size" } else { "font-weight" }.into(), if size { "px" } else { "" }.into(), None)];
+                let map = size.then(|| self.uses.share('m', style::TEXT_STYLE_MAP.to_string()));
+                let mut writes = vec![(if size { "font-size" } else { "font-weight" }.into(), if size { "px" } else { "" }.into(), map)];
                 writes.push((if size { "--exact-symbol-size-authored" } else { "--exact-symbol-weight-authored" }.into(), String::new(), Some("v=>v==null?null:1".into())));
                 writes
             }
@@ -460,10 +639,35 @@ impl Em<'_> {
                 let (name, _) = style::style_marker(id);
                 one(&name, Some("v=>v==null||/^\\s*none\\s*$/i.test(v)?null:v".into()))
             }
-            // On a pressed node an animation of `scale` plays its rule's
-            // `-exact-press` copy, and `scale` transitions as `--exact-scale`
-            // (css.rs `keyframes_name`, `css_text`).
-            StyleId::Animation if press => {
+            // Animate the authored transform bases under the press factors
+            StyleId::Translate if shift => {
+                let tp = self.uses.rt("translateParts");
+                ["x", "y", "z"]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, axis)| {
+                        (
+                            format!("--exact-translate-{axis}"),
+                            String::new(),
+                            Some(format!("v=>{tp}(v)?.[{i}]??'0px'")),
+                        )
+                    })
+                    .chain(one("translate", None))
+                    .chain(one(
+                        "--exact-base-translated",
+                        Some(format!("v=>{tp}(v)?'1':null")),
+                    ))
+                    .collect()
+            }
+            StyleId::Scale if press => {
+                let sa = self.uses.rt("scaleAxis");
+                ["--exact-scale", "--exact-scale-y"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, name)| (name.into(), String::new(), Some(format!("v=>{sa}(v,{i})"))))
+                    .collect()
+            }
+            StyleId::Animation if press || shift => {
                 let names: Vec<String> = self.press_keyframes.clone();
                 let names = serde_json::to_string(&names).unwrap();
                 let mut w = vec![(
@@ -471,24 +675,56 @@ impl Em<'_> {
                     String::new(),
                     Some(format!("v=>v==null||/^\\s*none\\s*$/i.test(v)?null:v.split(/,(?![^(]*\\))/).map(p=>p.replace(/[\\w-]+/g,n=>{names}.includes(n)?n+\"-exact-press\":n)).join(\",\")")),
                 )];
-                if timeline {
+                if timeline && self.drag_timelines {
                     w.push(("animation-play-state".into(), String::new(), Some("v=>v==null||/^\\s*none\\s*$/i.test(v)?null:\"paused\"".into())));
                 }
                 w
             }
-            StyleId::Transition if press => one(
-                "transition",
-                Some(pressed_transition_map()),
-            ),
-            // Presence maps source literals through the kernel; other values clear the row.
-            StyleId::LayoutTransition | StyleId::ExitAnimation => {
-                let (property, name, values) = if id == StyleId::LayoutTransition {
-                    ("--exact-layout-transition", "layout-transition", crate::presence::layout_transitions(plan, plan.code(b.expr)))
+            StyleId::Transition => {
+                let spring = self.uses.constant("$transitionSpring", style::transition_spring);
+                let entries = self.uses.constant("$transitionEntries", || style::transition_entries(&spring));
+                let mut writes = one("transition", Some(self.uses.share('m', style::transition_map(&entries, press, shift))));
+                if has_press {
+                    let parser = crate::paint::Parser::Transition.emit(plan, &mut self.uses);
+                    let map = crate::paint::press_timing_map(&parser, &spring, b.written, None);
+                    writes.extend(one("--exact-press-timing", Some(self.uses.share('m', map))));
+                }
+                writes
+            }
+            StyleId::PressTransition => {
+                if has_press {
+                    let spring = self.uses.constant("$transitionSpring", style::transition_spring);
+                    let parser = crate::paint::Parser::Transition.emit(plan, &mut self.uses);
+                    let (say, view) = (self.uses.rt("say"), self.uses.rt("viewId"));
+                    let map = crate::paint::press_timing_map(&parser, &spring, b.written, Some((&say, &view)));
+                    let map = self.uses.share('m', map);
+                    one("--exact-press-timing-in", Some(format!("v=>{map}(v,{e})")))
                 } else {
-                    ("--exact-exit-animation", "exit-animation", crate::presence::exit_animations(plan, plan.code(b.expr), press))
-                };
+                    vec![]
+                }
+            }
+            StyleId::LayoutTransition => {
+                let parser = crate::paint::Parser::Transition.emit(plan, &mut self.uses);
                 let (say, view) = (self.uses.rt("say"), self.uses.rt("viewId"));
-                one(property, Some(crate::presence::declaration_map(&values, &format!("{view}({e})"), &say, name)))
+                one("--exact-layout-transition", Some(crate::presence::layout_transition_map(&parser, &format!("{view}({e})"), &say)))
+            }
+            StyleId::ExitAnimation => {
+                let values = crate::presence::exit_animations(plan, plan.code(b.expr), press || shift);
+                let (say, view) = (self.uses.rt("say"), self.uses.rt("viewId"));
+                one("--exact-exit-animation", Some(crate::presence::declaration_map(&values, &format!("{view}({e})"), &say, "exit-animation")))
+            }
+            // @ref LLP 1013.001 D1 — a route's entrance and exit, read by
+            // shared.js from the route's own style as the change happens.
+            StyleId::ViewTransitionNew | StyleId::ViewTransitionOld => {
+                let values = crate::presence::route_parts(plan, plan.code(b.expr), id);
+                let (say, view) = (self.uses.rt("say"), self.uses.rt("viewId"));
+                let name = crate::presence::route_part_property(id);
+                one(name, Some(crate::presence::declaration_map(&values, &format!("{view}({e})"), &say, &name[2..])))
+            }
+            // @ref LLP 1123 D17 — a form the browser has no counterpart for writes nothing, and the build says so
+            id if style::owner_rows::unwritten(id) => {
+                self.warnings.extend(style::owner_rows::warning(i as usize, id));
+                vec![]
             }
             // A side is the author's when they wrote it or the other of its
             // pair (css.rs `unsaid_side`): only a side the sheet alone sets mirrors.
@@ -519,14 +755,70 @@ impl Em<'_> {
                     } else {
                         map
                     };
+                    let map = if matches!(id, StyleId::Top | StyleId::Bottom | StyleId::Left | StyleId::Right) {
+                        let has = self.uses.rt("hasCssFunction");
+                        let say = self.uses.rt("say");
+                        let reason = exact_kernel::position_try::anchor::BOUND_ANCHOR;
+                        let name = id.name();
+                        let inner = map.unwrap_or_else(|| "v=>v".into());
+                        Some(format!(
+                            "v=>{{if(typeof v==='string'&&{has}(v,'anchor')){{{say}(`{reason}: invalid {name} value ${{JSON.stringify(v)}}; unset`);return 'unset'}}return({inner})(v)}}"
+                        ))
+                    } else {
+                        map
+                    };
                     (w.name, w.unit, map)
                 })
                 .collect(),
         };
+        // A native button's face reads these rows' copies from the button itself, where the sheet resets each
+        // (button_css.rs `face`, index.html): no other element writes them, a bare `<button>` included.
+        if !button
+            && matches!(
+                id,
+                StyleId::ColumnGap
+                    | StyleId::RowGap
+                    | StyleId::FlexDirection
+                    | StyleId::WhiteSpace
+                    | StyleId::TextAlign
+            )
+        {
+            writes.retain(|(name, _, _)| !name.starts_with("--exact-button-"));
+        }
         // A progress's or canvas's alignment, and its parent's (sized.rs).
         let sized = crate::sized::writes(id, parts);
         if !sized.is_empty() {
             self.uses.rt("normal");
+        }
+        let play_state = crate::timelines::play_state(self.drag_timelines);
+        if id == StyleId::AnimationTimeline && !self.drag_timelines {
+            crate::timelines::css_writes(&mut writes);
+        }
+        // An animation shorthand resets the play state, the timeline and the
+        // range, so read them live again after it.
+        if id == StyleId::Animation && timeline {
+            let getter = self.bound(i, e, &binding(StyleId::AnimationTimeline).unwrap(), scope)?;
+            writes.push((
+                "--exact-animation-play-state".into(),
+                String::new(),
+                Some(style::AUTHORED_PLAY_STATE.into()),
+            ));
+            if !self.drag_timelines {
+                writes.retain(|(name, _, _)| name != "animation-play-state");
+            } else {
+                for (name, _, map) in &mut writes {
+                    if name == "animation-play-state" {
+                        let inner = map.take().unwrap();
+                        *map = Some(format!(
+                            "v=>({inner})(v)==null?null:({play_state})(({getter})())"
+                        ));
+                    }
+                }
+            }
+            let range = (binding(StyleId::AnimationRange))
+                .map(|r| self.bound(i, e, &r, scope))
+                .transpose()?;
+            crate::timelines::after_shorthand(&mut writes, self.drag_timelines, &getter, range);
         }
         writes.extend(sized);
         if matches!(id, StyleId::FontWeight | StyleId::LineHeight) {
@@ -595,18 +887,18 @@ impl Em<'_> {
         // so its `--exact-accent` naming one that names the accent would name
         // itself: that token's colour stands by tuple (`data-x-accent`), as
         // css.rs leaves a self-reference out; a clear there writes nothing.
-        // A bound `color` that decides a symbol's ink (style.rs
-        // `symbol_marks`) keeps whether its binding has a value now, a clear
-        // included, whatever its map writes: symbols.js `inked` reads it.
-        let inked = (id == StyleId::TextColor
-            && parts.props.get("data-exact-ink").is_some_and(|w| w != "b"))
-        .then(|| format!("()=>{{const v=({f})();{e}.$ink=v!=null;return v}}"));
-        let f = inked.as_deref().unwrap_or(f);
         // A blank text row clears its start; `none` leaves that start exposed.
         let clear = matches!(id, StyleId::FontWeight | StyleId::LineHeight).then(|| {
             format!("()=>{{const v=({f})();return typeof v===\"string\"&&!v.trim()?\"unset\":v}}")
         });
         let f = clear.as_deref().unwrap_or(f);
+        let clear_css = style::clear_css(id, press, has_press);
+        // The row's one declaration, of the binding's value as given or as the colour map leaves it.
+        if let [(name, _, map)] = &writes[..] {
+            if f == given && *map == cm && *name == exact_web::css::property_name(id) {
+                self.nodes.texts(plan, i, b.id, plan.code(b.expr));
+            }
+        }
         for (name, unit, map) in writes {
             let modes = self.answers.modes;
             let channel = crate::modes::CHANNELS
@@ -615,17 +907,28 @@ impl Em<'_> {
                     *p == name || name == "-webkit-text-stroke" && *p == "-webkit-text-stroke-color"
                 })
                 .filter(|_| modes);
-            let map = match map {
-                Some(m) if modes && name == "--exact-accent" => Some(format!(
-                    "v=>{{v=({m})(v);if(!{e}.hasAttribute(\"data-x-b\"))return v;{e}.removeAttribute(\"data-x-accent\");if(v==null||/^\\s*(unset|inherit)?\\s*$/i.test(v))return null;const n={}.find(p=>v.includes(`var(${{p}})`));if(n){{{e}.setAttribute(\"data-x-accent\",n);return null}}return v}}",
-                    self.answers.accent()
-                )),
-                map => map,
-            };
+            let clear = style::cleared(&clear_css, &name)
+                .filter(|_| {
+                    id != StyleId::Display || !parts.props.contains_key("data-button-style")
+                })
+                .map(|v| format!(",{}", serde_json::to_string(v).unwrap()));
+            let map =
+                map.or_else(|| (name.starts_with("--") && clear.is_some()).then(|| "v=>v".into()));
             let value = match map {
-                // An empty string declares nothing before the map reads it.
-                Some(m) => format!("()=>({m})({}(({f})()))", self.uses.rt("blank")),
+                Some(m) => format!(
+                    "()=>{}(({f})(),{m}{})",
+                    self.uses.rt("mapped"),
+                    clear.unwrap_or_default()
+                ),
                 None => f.to_string(),
+            };
+            let value = if modes && name == "--exact-accent" {
+                format!(
+                    "()=>{{const v=({value})();if(!{e}.hasAttribute(\"data-x-b\"))return v;{e}.removeAttribute(\"data-x-accent\");if(v==null||/^\\s*(unset|inherit)?\\s*$/i.test(v))return null;const n={}.find(p=>v.includes(`var(${{p}})`));if(n){{{e}.setAttribute(\"data-x-accent\",n);return null}}return v}}",
+                    self.answers.accent()
+                )
+            } else {
+                value
             };
             match channel {
                 Some(j) => {
@@ -633,24 +936,20 @@ impl Em<'_> {
                 }
                 None => {
                     let _ = write!(self.out, "{s}({e},\"{name}\",\"{unit}\",{value});");
+                    // The root's bound background is the page's canvas too (no modes channel carries it).
+                    if i == self.sites.root && id == StyleId::BackgroundColor {
+                        let (write, opaque) = (self.uses.rt("S"), self.uses.rt("canvasColor"));
+                        self.out
+                            .push_str(&crate::canvas::bound(&write, &opaque, &value));
+                    }
                 }
             }
         }
-        // Presence asks which values declare the row before each tree update (rt.js `lt`).
+        // Probe the new region value while presence can still measure the old box.
         if id == StyleId::LayoutTransition {
-            let values = crate::presence::layout_transitions(plan, plan.code(b.expr));
-            let declaring: Vec<&String> = values
-                .held
-                .iter()
-                .filter(|(_, css)| css.is_some())
-                .map(|(v, _)| v)
-                .collect();
+            let parser = crate::paint::Parser::Transition.emit(plan, &mut self.uses);
             let lt = self.uses.rt("lt");
-            let _ = write!(
-                self.out,
-                "{lt}({e},{},{f});",
-                serde_json::to_string(&declaring).unwrap()
-            );
+            let _ = write!(self.out, "{lt}({e},{parser},{f});");
         }
         Ok(())
     }
@@ -781,7 +1080,7 @@ pub(super) fn press_keyframes(plan: &exact_plan::Plan) -> Vec<String> {
         .iter()
         .filter(|k| {
             exact_motion::Keyframes::parse(plan.str(k.css))
-                .is_ok_and(|f| f.css().contains("scale:"))
+                .is_ok_and(|f| f.css().contains("scale:") || f.css().contains("translate:"))
         })
         .map(|k| plan.str(k.name).to_string())
         .collect()
@@ -804,29 +1103,43 @@ pub(super) fn presence_decls(css: &mut String) -> String {
     for decl in css.split_inclusive(';') {
         // The drag timelines' too (LLP 1057.003 D2, D4): motion-glue.js
         // reads each from the element's own declaration.
-        if [
-            "--exact-layout-transition:",
-            "--exact-exit-animation:",
-            "--exact-drag-timeline:",
-            "--exact-animation-timeline:",
-            // A synced animation's clock (LLP 1055.002), read the same way.
-            "--exact-animation-clock:",
-            "--exact-animation-range:",
-            "--exact-timeline-scope:",
-            // The press feedback's factor (LLP 1061) and haptic (LLP 1077
-            // D14), which input-glue.js reads from the element's own style.
-            "--exact-press:",
-            "--exact-press-haptic:",
-            // The pressed paint (LLP 1061 D7), read the same way.
-            "--exact-press-opacity:",
-            "--exact-press-opacity-to:",
-            "--exact-press-background-color:",
-            "--exact-press-color:",
-            // A fitted text's (LLP 1116.001 D1.4), which navigation.js finds by it.
-            "--exact-fit:",
-        ]
-        .iter()
-        .any(|p| decl.starts_with(p))
+        if super::motion::PRESENCE_ROWS
+            .iter()
+            .chain(&[
+                "--exact-drag-timeline:",
+                "--exact-animation-timeline:",
+                "--exact-animation-play-state:",
+                // A synced animation's clock (LLP 1055.002), read the same way.
+                "--exact-animation-clock:",
+                "--exact-animation-range:",
+                "--exact-timeline-scope:",
+                "--exact-scroll-timeline:",
+                // A browser timeline's consumer, which index.html's `[style*=…]` finds.
+                "--exact-css-timeline:",
+                "--exact-view-timeline:",
+                // The press feedback's factor (LLP 1061) and haptic (LLP 1077
+                // D14), which input-glue.js reads from the element's own style.
+                "--exact-press:",
+                "--exact-press-haptic:",
+                // The pressed paint (LLP 1061 D7), read the same way.
+                "--exact-press-translate:",
+                "--exact-press-x:",
+                "--exact-press-y:",
+                "--exact-base-translated:",
+                "--exact-press-timing:",
+                "--exact-press-timing-in:",
+                "--exact-press-opacity:",
+                "--exact-press-opacity-to:",
+                "--exact-press-background-color:",
+                "--exact-press-color:",
+                // A fitted text's (LLP 1116.001 D1.4) and a symbol effect's (LLP 1077
+                // D12), which navigation.js finds by them.
+                "--exact-fit:",
+                "--exact-symbol-effect:",
+                // A hit slop's sides, which index.html's `[style*=…]` finds.
+                "--exact-hit-slop-",
+            ])
+            .any(|p| decl.starts_with(p))
         {
             taken.push_str(decl);
         } else {
@@ -838,19 +1151,51 @@ pub(super) fn presence_decls(css: &mut String) -> String {
 }
 
 impl Em<'_> {
-    /// What an element needs once made: a canvas's surface, a native
-    /// module's mount (LLP 1024 D3), a hatched node's page-module hatch (LLP
-    /// 1075.003.000, `data-hatch` among its static attributes), and the
-    /// constant values settled once its tree is in place, as bound ones are
-    /// (rt.js `drain`): a select's, which its options carry (calendar diary
-    /// F6), and a scroller's offsets (F8).
+    /// Mount surfaces and extensions (LLP 1024, 1075.003.000), then settle
+    /// constant values after mounting, as rt.js `drain` does for bindings.
     pub(crate) fn element_extras(
         &mut self,
+        i: u32,
+        node_type: NodeType,
         tag: &str,
         e: &str,
         attrs: &[(String, String)],
         props: &exact_kernel::SortedMap<String, String>,
     ) {
+        // Clear stale attributes for literal `""` values stripped by `omits_empty`
+        // when adoption reuses a served element from another branch.
+        let mut omitted: Vec<(PropId, Option<String>)> = Vec::new();
+        for b in self
+            .plan
+            .node(NodesId(i))
+            .bindings
+            .iter()
+            .map(|b| self.plan.binding(b))
+        {
+            if b.kind != BindingKind::Prop {
+                continue;
+            }
+            let Some(prop) =
+                PropId::from_wire(b.id).filter(|p| p.kind() == exact_kernel::PropKind::Str)
+            else {
+                continue;
+            };
+            let entry = style::literal(self.plan, self.plan.code(b.expr))
+                .filter(|v| v.as_str() == Some(""))
+                .and_then(|_| style::prop_name(node_type, prop).ok())
+                .filter(|name| exact_web::host::template::omits_empty(prop, name));
+            if let Some(slot) = omitted.iter_mut().find(|(p, _)| *p == prop) {
+                slot.1 = entry;
+            } else if entry.is_some() {
+                omitted.push((prop, entry));
+            }
+        }
+        let omitted: Vec<String> = omitted.into_iter().filter_map(|(_, name)| name).collect();
+        if !omitted.is_empty() {
+            let po = self.uses.rt("Po");
+            let names = serde_json::to_string(&omitted).unwrap();
+            let _ = write!(self.out, "{po}({e},{names});");
+        }
         for name in ["value", "scrollTop", "scrollLeft"] {
             if let Some(v) = props
                 .get(name)
@@ -897,10 +1242,18 @@ pub(super) fn attributes(
     props: &exact_kernel::SortedMap<String, String>,
 ) -> (Vec<(String, String)>, Option<String>, String) {
     let mut attrs = Vec::new();
+    // Off the page's thread by default, and always before `src` (LLP 1145 D3, D6).
+    if element == "img" {
+        let decoding =
+            exact_web::host::template::image_decoding(props.get("decoding").map(String::as_str));
+        attrs.push(("decoding".into(), decoding.into()));
+    }
     let mut content = None;
     let mut css = String::new();
     for (name, value) in props {
         match name.as_str() {
+            "decoding" if element == "img" => {}
+            "aria-keyshortcuts" if exact_plan::shortcut::portable(value) => {}
             "scrollFollowEnd" | "scrollTop" | "scrollLeft" => {}
             // An authored `autofocus=false` is kept for the agent's tree
             // (the runner reports it); the attribute would mean true.
@@ -986,8 +1339,6 @@ pub(super) fn attributes(
             _ => attrs.push((name.clone(), value.clone())),
         }
     }
-    // Off the page's thread, so an arrival does not hold a frame (LLP 1145 D3).
-    attrs.extend((element == "img").then(|| ("decoding".into(), "async".into())));
     // A role the element has natively is not restated, as the live host leaves it off.
     let implicit = exact_web::host::implicit_role(element, |name| {
         attrs
@@ -999,6 +1350,44 @@ pub(super) fn attributes(
         attrs.retain(|(k, v)| !(k == "role" && Some(v.as_str()) == implicit));
     }
     (attrs, content, css)
+}
+
+/// Places `loading="lazy"` before `src` on repeated images unless `decoding="sync"`,
+/// and defers a static `src` behind a dynamic `decoding` binding (LLP 1145 D6).
+pub(super) fn image_hints(
+    plan: &exact_plan::Plan,
+    element: &str,
+    id: NodesId,
+    attrs: &mut Vec<(String, String)>,
+) -> (bool, bool) {
+    if element != "img" {
+        return (false, false);
+    }
+    let repeated = exact_runner::rows::repeated(plan, id);
+    let dynamic_decoding = plan.node(id).bindings.iter().any(|b| {
+        let b = plan.binding(b);
+        b.kind == BindingKind::Prop
+            && b.id == PropId::Decoding as u16
+            && style::literal(plan, plan.code(b.expr)).is_none()
+    });
+    if dynamic_decoding {
+        let symbol = attrs.iter().any(|(k, _)| k == "data-symbol-source");
+        if !symbol {
+            let had_src = attrs.iter().any(|(k, _)| k == "src");
+            attrs.retain(|(k, _)| k != "src");
+            return (repeated, had_src);
+        }
+        return (repeated, false);
+    }
+    let sync = attrs.iter().any(|(k, v)| k == "decoding" && v == "sync");
+    if repeated && !sync {
+        let at = attrs
+            .iter()
+            .position(|(k, _)| k == "decoding")
+            .map_or(0, |i| i + 1);
+        attrs.insert(at, ("loading".into(), "lazy".into()));
+    }
+    (repeated, false)
 }
 
 /// Whether `src` begins with a scheme a package may serve: a lowercase word
@@ -1035,458 +1424,33 @@ fn sandboxed_source<'a>(
     })
 }
 
-/// A pressed node's computed `transition`: an author's entries
-/// ([`crate::style::TRANSITION_ENTRIES`]), with `scale` moved to the
-/// `--exact-scale` the press composes with.
-pub(crate) fn pressed_transition_map() -> String {
-    format!(
-                    "v=>{{if(v==null)return v;{}const o=p.map(t=>t.replace(/^scale(?=\\s)/,\"--exact-scale\")),m=p.filter(t=>/^(scale|all)(\\s|$)/.test(t)).pop();if(m)o.push(\"scale 0s\",m.replace(/^(scale|all)/,\"--exact-scale\"));return o.join(\",\")||\"none\"}}",
-                    crate::style::TRANSITION_ENTRIES.as_str()
-                )
+/// Props that belong to native hosts alone and carry no DOM representation on the web
+/// (system bars, LLP 1105 D7; UIKit glass/menus/tips, LLP 1035.006.000 D4; Apple webview
+/// gestures/magnification; warm OTA delivery hold).
+pub(crate) fn native_only_prop(id: u16) -> bool {
+    matches!(
+        PropId::from_wire(id),
+        Some(
+            PropId::AppleMagnification
+                | PropId::AppleAllowsMagnification
+                | PropId::AppleAllowsBackForwardNavigationGestures
+                | PropId::AppleInactiveSchedulingPolicy
+                | PropId::StatusBarStyle
+                | PropId::StatusBarAnimation
+                | PropId::SystemBarsHidden
+                | PropId::GlassInteractive
+                | PropId::MenuOrder
+                | PropId::KeepsMenuPresented
+                | PropId::Arrangement
+                | PropId::Tip
+                | PropId::TipMessage
+                | PropId::TipImage
+                | PropId::TipDone
+                | PropId::DeliveryHold
+        )
+    )
 }
+
 #[cfg(test)]
-mod tests {
-    #[test]
-    fn data_names_added_by_attribute_and_canvas_writers_are_reserved() {
-        let plan = contract::compile(
-            "component App\n  view\n    canvas bitmap-width=16 bitmap-height=16 color-space=\"display-p3\" color-type=\"float16\"\n",
-        )
-        .unwrap();
-        let mut attrs = Vec::new();
-        for node in plan.nodes.iter() {
-            attrs.extend(crate::style::canvas_bitmap(&plan, &node).unwrap());
-        }
-        let mut props = exact_kernel::SortedMap::default();
-        props.insert("src".into(), "app:/movie.mp4".into());
-        props.insert("poster".into(), "app:/poster.png".into());
-        props.insert("autofocus".into(), "false".into());
-        for tag in ["img", "video", "audio", "iframe", "input"] {
-            attrs.extend(super::attributes(tag, &props).0);
-        }
-        let names: std::collections::BTreeSet<_> = attrs
-            .iter()
-            .map(|(name, _)| name.as_str())
-            .filter(|name| name.starts_with("data-"))
-            .collect();
-        let mut picture = exact_kernel::SortedMap::default();
-        picture.insert("src".into(), "swatch:red".into());
-        let picture_attrs = super::attributes("img", &picture).0;
-        assert!(picture_attrs.contains(&("decoding".into(), "async".into())));
-        assert!(
-            !picture_attrs.iter().any(|(name, _)| name == "src"),
-            "a package's scheme is never fetched"
-        );
-        let names: std::collections::BTreeSet<_> = names
-            .into_iter()
-            .chain(picture_attrs.iter().map(|(n, _)| n.as_str()))
-            .filter(|name| name.starts_with("data-"))
-            .collect();
-        for name in [
-            "data-app-poster",
-            "data-color-space",
-            "data-color-type",
-            "data-exact-picture",
-        ] {
-            assert!(names.contains(name), "writer did not emit {name}");
-        }
-        let mut unreserved = Vec::new();
-        for name in names {
-            let source = format!("component App\n  view\n    column {name}=\"x\"\n");
-            match contract::compile(&source) {
-                Err(error) if error.id == "lower-data-word" => {}
-                _ => unreserved.push(name),
-            }
-        }
-        assert!(unreserved.is_empty(), "not reserved: {unreserved:?}");
-    }
-
-    #[test]
-    fn a_native_buttons_bound_display_preserves_the_semantic_grid() {
-        let plan = contract::compile(
-            r#"component App
-  state visible = true
-  view
-    button appearance="auto" display=(visible ? "flex" : "none")
-      text "Lock"
-      image "symbol:lock"
-"#,
-        )
-        .unwrap();
-        let js = crate::emit::emit(&plan, false, false).unwrap().js;
-        assert!(js.contains("v=>v===\"none\"?\"none\":\"grid\""), "{js}");
-    }
-
-    #[test]
-    fn a_literal_data_frame_is_shown_by_its_sandbox() {
-        // A literal opaque sandbox decides here; a bound one, in rt.js `P`,
-        // which is handed the source (no attribute until then); a
-        // same-origin one refuses it.
-        let attrs = |sandbox: Option<&str>| {
-            let mut props = exact_kernel::SortedMap::default();
-            props.insert("src".to_string(), "data:text/html,hi".to_string());
-            if let Some(s) = sandbox {
-                props.insert("sandbox".to_string(), s.to_string());
-            }
-            let (attrs, _, _) = super::attributes("iframe", &props);
-            attrs.into_iter().find(|(k, _)| k == "src").map(|a| a.1)
-        };
-        assert_eq!(attrs(Some("allow-scripts")).unwrap(), "data:text/html,hi");
-        assert_eq!(
-            attrs(Some("allow-scripts allow-same-origin")).unwrap(),
-            "about:blank"
-        );
-        assert_eq!(attrs(None), None);
-        let plan = contract::compile(
-            r#"component App
-  state sandbox = "allow-scripts"
-  view
-    column
-      iframe "data:text/html,a" sandbox=sandbox
-      iframe "data:text/html,b" sandbox="allow-scripts allow-same-origin"
-      iframe "https://e.dev/c"
-"#,
-        )
-        .unwrap();
-        let js = crate::emit::emit(&plan, false, false).unwrap().js;
-        assert!(js.contains(",\"src\",()=>\"data:text/html,a\")"), "{js}");
-        assert!(!js.contains("()=>\"data:text/html,b\""), "{js}");
-        assert!(!js.contains("()=>\"https://e.dev/c\""), "{js}");
-        // Each frame grants its guest fullscreen (LLP 1020.002 D5).
-        assert_eq!(js.matches(r#""allow":"fullscreen *""#).count(), 3, "{js}");
-    }
-
-    #[test]
-    fn a_pressed_nodes_computed_transition_is_checked_as_an_authors() {
-        // LLP 1081 D5, as `style`'s map, then `scale` moved to the press's
-        // `--exact-scale`.
-        assert_eq!(
-            crate::style::tests::run(
-                &super::pressed_transition_map(),
-                &[
-                    "-exact-tint-color 1s",
-                    "tint-color 1s, opacity 1s",
-                    "/**/--exact-tint 1s",
-                    "opacity 1s -exact-spring(1, 2, 3), scale 1s",
-                    "press-scale 1s",
-                    "animation-trigger 1s, --exact-π 1s",
-                ]
-            ),
-            serde_json::json!([
-                "--exact-tint 1s",
-                "opacity 1s",
-                "none",
-                "--exact-scale 1s,scale 0s,--exact-scale 1s",
-                "none",
-                "none"
-            ])
-        );
-        crate::style::tests::assert_spring_transitions(&super::pressed_transition_map());
-    }
-
-    use crate::style::{
-        color_map,
-        tests::{role, run},
-    };
-
-    /// A bound `filter` (LLP 1095 D1) is written through the colour map:
-    /// the emitted binding wraps its value in `color_map(plan)`, a module
-    /// constant every colour site shares (`$cm`), which turns
-    /// a role into its CSS, an admitted `-exact-platform-color()` literal into its
-    /// fallback, and refuses one the plan does not hold.
-    #[test]
-    fn a_bound_filter_goes_through_the_colour_map() {
-        let literal =
-            "drop-shadow(0px 2px 4px -exact-platform-color(ios webJsFilterColor, #010203))";
-        let source = format!(
-            r#"component App
-  state on = false
-  action flip
-    on = !on
-  view
-    column
-      button press=flip testId="flip"
-        text "Flip"
-      text "Shadow" filter=(on ? "{literal}" : "drop-shadow(0px 2px 4px -exact-system-orange)")
-"#
-        );
-        let plan = contract::compile(&source).unwrap();
-        let js = crate::emit::emit(&plan, false, false).unwrap().js;
-        let map = color_map(&plan);
-        assert!(
-            map.contains("webJsFilterColor"),
-            "the plan admits the literal"
-        );
-        assert!(
-            js.contains(&format!("const $cm={map};\n"))
-                && js.contains(",\"filter\",\"\",()=>($cm)(blank(("),
-            "the bound filter is not mapped:\n{js}"
-        );
-        // One constant, however many sites; none where no site maps a colour.
-        assert_eq!(js.matches("const $cm=").count(), 1);
-        let plain = contract::compile(
-            "component App\n  state on = false\n  view\n    text \"Plain\" opacity=(on ? 0.5 : 1)\n",
-        )
-        .unwrap();
-        let plain = crate::emit::emit(&plain, false, false).unwrap().js;
-        assert!(
-            plain.contains("\"opacity\"") && !plain.contains("$cm"),
-            "{plain}"
-        );
-        assert_eq!(
-            run(
-                &map,
-                &[
-                    "drop-shadow(0px 2px 4px -exact-system-orange)",
-                    literal,
-                    "drop-shadow(0px 2px 4px -exact-platform-color(ios webJsOtherColor, #010203))",
-                ]
-            ),
-            serde_json::json!([
-                format!("drop-shadow(0px 2px 4px {})", role("system-orange")),
-                "drop-shadow(0px 2px 4px #010203ff)",
-                "unset",
-            ])
-        );
-    }
-
-    /// A grouped row whose flag is bound chooses between two metrics as it
-    /// runs (LLP 1115.002 D6): the page, which keeps no kernel, reads each
-    /// name as its value in the web's column, as the kernel reads a literal
-    /// one. A number takes the row's `px`, a role goes on through the colour
-    /// map, and a metric with no row on the web unsets the row.
-    #[test]
-    fn a_bound_metric_is_its_value_in_the_webs_column() {
-        let plan = contract::compile(
-            r#"component App
-  state gone = false
-  action flip
-    gone = !gone
-  view
-    list appearance="auto" flex=1
-      section
-        button press=flip destructive=gone testId="row"
-          if gone
-            image "symbol:sf/trash"
-          text "Remove"
-"#,
-        )
-        .unwrap();
-        let js = crate::emit::emit(&plan, false, false).unwrap().js;
-        assert!(
-            !js.contains("\"-exact-grouped-") || js.contains("Object.hasOwn(M,v)?M[v]:v"),
-            "a metric's name is bound and nothing reads it:\n{js}"
-        );
-        let named = |row: &str| {
-            let binding = plan
-                .bindings
-                .iter()
-                .find(|b| {
-                    b.kind == exact_plan::BindingKind::Style
-                        && exact_kernel::StyleId::from_bit(b.id as u32)
-                            .is_some_and(|id| id.name() == row)
-                        && crate::style::literal(&plan, plan.code(b.expr)).is_none()
-                        && crate::style::metric_map(&plan, plan.code(b.expr)).is_some()
-                })
-                .unwrap_or_else(|| panic!("no bound {row} names a metric"));
-            crate::style::metric_map(&plan, plan.code(binding.expr)).unwrap()
-        };
-        // The row's content starts at its inset, the row spanning its card
-        // (LLP 1084 D7).
-        assert_eq!(
-            run(
-                &named("padding_left"),
-                &[
-                    "-exact-grouped-row-inset",
-                    "-exact-grouped-button-padding-start",
-                    "12px"
-                ]
-            ),
-            serde_json::json!([16, 16, "12px"])
-        );
-        // Red when destructive, by its role; the label's colour is no metric.
-        assert_eq!(
-            run(
-                &named("text_color"),
-                &["-exact-grouped-destructive-color", "-exact-label"]
-            ),
-            serde_json::json!(["-exact-system-red", "-exact-label"])
-        );
-        // The Mac's push button's margin is no row on the web.
-        assert_eq!(
-            run(
-                &named("margin_left"),
-                &["-exact-grouped-button-margin-inline", "unset"]
-            ),
-            serde_json::json!([null, "unset"])
-        );
-    }
-
-    /// A bound `column-count` of 0 is CSS `auto` (LLP 1093 §1), as css.rs
-    /// writes the row. The JS target must write that string: `setProperty`
-    /// rejects `"0"`, the inline declaration drops, a class rule stays, and
-    /// the journal records the refusal. Toggling 2 then 0 computes `auto`.
-    #[test]
-    fn a_bound_column_count_of_zero_computes_to_auto() {
-        let plan = contract::compile(
-            r#"component App
-  state n = 2
-  action auto
-    n = 0
-  view
-    view column-count=n testId="flow"
-      view
-"#,
-        )
-        .unwrap();
-        let js = crate::emit::emit(&plan, false, false).unwrap().js;
-        let marker = "\"column-count\",\"";
-        let at = js
-            .find(marker)
-            .unwrap_or_else(|| panic!("no column-count write:\n{js}"));
-        let rest = &js[at + marker.len()..];
-        let (unit, after) = rest.split_once('"').expect("unit");
-        let map = after.strip_prefix(",()=>(").and_then(|mapped| {
-            mapped
-                .find(")(blank((")
-                .map(|end| mapped[..end].to_string())
-        });
-        let map_src = map.unwrap_or_else(|| "v=>v".into());
-        let script = format!(
-            "const map={map_src};const unit={unit:?};const write=v=>{{const m=map(v);return m==null?null:typeof m===\"number\"?m+unit:String(m)}};console.log(JSON.stringify([write(0),write(2),write(null)]))"
-        );
-        let bun = std::process::Command::new(std::env::var("BUN").unwrap_or_else(|_| "bun".into()))
-            .args(["-e", &script])
-            .output()
-            .expect("bun");
-        assert!(
-            bun.status.success(),
-            "{}",
-            String::from_utf8_lossy(&bun.stderr)
-        );
-        let written: serde_json::Value = serde_json::from_slice(&bun.stdout).unwrap();
-        assert_eq!(
-            written,
-            serde_json::json!(["auto", "2", null]),
-            "column-count write unit={unit:?} map={map_src}\n{js}"
-        );
-        let dir = std::env::temp_dir().join(format!("exact-column-count-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let page = dir.join("col.html");
-        let cursor_writes =
-            crate::style::style_writes(exact_kernel::StyleId::Cursor as u16, false, true).unwrap();
-        let cursor_map = cursor_writes[0].map.unwrap();
-        let html = format!(
-            r#"<!doctype html><meta charset="utf-8"><style>#flow{{column-count:3;width:320px}}button{{cursor:default}}</style><div id="flow">column</div><div style="cursor:grab"><button id="cursor">Cursor</button></div><pre id="out"></pre><script>
-const journal=[];globalThis.exact={{journal,now:()=>0}};
-function css(e,prop,unit,v){{const t=v==null?null:typeof v==="number"?v+unit:String(v);if(t==null){{e.style.removeProperty(prop);return}}e.style.removeProperty(prop);e.style.setProperty(prop,t);if(!e.style.getPropertyValue(prop))journal.push(`unset ${{prop}}: ${{JSON.stringify(v)}} is not a value it takes`)}}
-const map={map_src};const unit={unit:?};const flow=document.getElementById("flow");
-const apply=v=>css(flow,"column-count",unit,map(v));
-apply(2);const after2=getComputedStyle(flow).columnCount;const journal2=journal.slice();journal.length=0;
-apply(0);const after0=getComputedStyle(flow).columnCount;
-const journal0=journal.slice();journal.length=0;
-const cursorMap={cursor_map},cursor=document.getElementById("cursor");
-const cursors=["pointer","inherit","unset","not-a-cursor",null].map(v=>{{css(cursor,"cursor","",cursorMap(v));return getComputedStyle(cursor).cursor}});
-document.getElementById("out").textContent=JSON.stringify({{after2,after0,journal2,journal0,inline:flow.style.getPropertyValue("column-count"),cursors,cursorJournal:journal}});
-</script>"#
-        );
-        std::fs::write(&page, html).unwrap();
-        // Use the same provisioned browser carrier as the app proofs. Chrome's
-        // --dump-dom can stay alive indefinitely on Linux even after the script ran.
-        let browser_script = format!(
-            r#"
-import {{ chromium }} from 'playwright-core';
-const browser = await chromium.launch({{executablePath: process.env.CHROME, headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage']}});
-try {{
-  const page = await browser.newPage();
-  await page.goto({});
-  process.stdout.write(await page.locator('#out').textContent());
-}} finally {{ await browser.close(); }}
-"#,
-            serde_json::to_string(&format!("file://{}", page.display())).unwrap()
-        );
-        let result =
-            std::process::Command::new(std::env::var("BUN").unwrap_or_else(|_| "bun".into()))
-                .args(["--eval", &browser_script])
-                .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
-                .output()
-                .expect("Bun runs the provisioned browser");
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        let computed: serde_json::Value =
-            serde_json::from_slice(&result.stdout).expect("computed styles");
-        assert_eq!(computed["after2"], "2", "{computed}");
-        assert_eq!(computed["after0"], "auto", "{computed}");
-        assert_eq!(computed["journal2"], serde_json::json!([]), "{computed}");
-        assert_eq!(computed["journal0"], serde_json::json!([]), "{computed}");
-        assert_eq!(computed["inline"], "auto", "{computed}");
-        assert_eq!(
-            computed["cursors"],
-            serde_json::json!(["pointer", "grab", "grab", "grab", "default"]),
-            "{computed}"
-        );
-        assert_eq!(
-            computed["cursorJournal"].as_array().unwrap().len(),
-            1,
-            "{computed}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A computed corner given a list (`10px 20px`, `10px / 20px`) is
-    /// refused whole with a journal line, as the kernel refuses it; a calc
-    /// is one value.
-    #[test]
-    fn a_computed_corner_list_is_refused_as_the_kernel_refuses_it() {
-        let plan = contract::compile(
-            "component App\n  state r = \"10px 20px\"\n  view\n    view border-top-left-radius=r testId=\"c\"\n",
-        )
-        .unwrap();
-        let js = crate::emit::emit(&plan, false, false).unwrap().js;
-        assert!(
-            js.contains("unset border-top-left-radius: ") && js.contains(",say,"),
-            "{js}"
-        );
-        let map = crate::style::corner_list(exact_kernel::StyleId::BorderRadiusTopLeft);
-        let script = format!(
-            "const journal=[];const say=l=>journal.push(l);const m={map};console.log(JSON.stringify({{out:[\"10px 20px\",\"10px/20px\",\"calc(10px + 2px)\",\"12px\",8,null].map(m),journal:journal.length}}))"
-        );
-        let bun = std::process::Command::new(std::env::var("BUN").unwrap_or_else(|_| "bun".into()))
-            .args(["-e", &script])
-            .output()
-            .expect("bun");
-        assert!(
-            bun.status.success(),
-            "{}",
-            String::from_utf8_lossy(&bun.stderr)
-        );
-        let got: serde_json::Value = serde_json::from_slice(&bun.stdout).unwrap();
-        assert_eq!(
-            got,
-            serde_json::json!({"out": ["unset", "unset", "calc(10px + 2px)", "12px", 8, null], "journal": 2})
-        );
-    }
-
-    /// An empty string declares nothing before a row's map reads it: the
-    /// mapped rows (`cursor`, `animation-timeline` and its companions) see
-    /// `null` (rt.js `blank`), never a value to diagnose.
-    #[test]
-    fn an_empty_value_reaches_a_mapped_row_as_nothing() {
-        let plan = contract::compile(
-            "component App\n  state c = \"\"\n  view\n    view cursor=c animation-timeline=c testId=\"v\"\n",
-        )
-        .unwrap();
-        let js = crate::emit::emit(&plan, false, false).unwrap().js;
-        for name in [
-            "\"cursor\"",
-            "\"--exact-animation-timeline\"",
-            "\"animation-play-state\"",
-        ] {
-            let at = js.find(name).unwrap_or_else(|| panic!("{name}:\n{js}"));
-            let write = js[at..].split(";S").next().unwrap();
-            assert!(write.contains("blank(("), "{name}: {write}");
-        }
-    }
-}
+#[path = "rows_tests.rs"]
+mod tests;

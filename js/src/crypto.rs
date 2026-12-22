@@ -1,7 +1,7 @@
-//! `crypto.subtle` on the Hermes executor (LLP 1069.005): the byte work
-//! behind the prelude's `SubtleCrypto`, through `__exact_bytes`. The prelude
-//! owns the WebCrypto shapes (algorithm names, errors, promises); this owns
-//! the arithmetic.
+//! The Hermes executor's bytes door (`__exact_bytes`): WebCrypto
+//! (LLP 1069.005) and byte transfers that bypass the string door. The
+//! prelude owns the WebCrypto shapes (algorithm names, errors, promises);
+//! this owns the arithmetic.
 //!
 //! @ref LLP 1069.005 D1 — digests are pure: no read, no mark, any time.
 
@@ -60,7 +60,7 @@ fn ec(state: &mut HostState, op: u32, a: &str, data: &[u8]) -> Result<String, St
         | DataError::Unavailable(m)
         | DataError::UnknownSource(m)
         | DataError::Interface(m)
-        | DataError::DeferredAtBake(m)
+        | DataError::DeferredAtBake { message: m, .. }
         | DataError::Overrun(m)
         | DataError::Failed(_, m, _) => m,
     };
@@ -74,24 +74,39 @@ fn ec(state: &mut HostState, op: u32, a: &str, data: &[u8]) -> Result<String, St
     let key = |state: &HostState, text: &str| -> Result<EcKey, String> {
         text.parse::<u64>()
             .ok()
-            .and_then(|i| state.keys.get(&i).cloned())
+            .and_then(|i| match state.keys.get(&i) {
+                Some(crate::crypto_subtle::NativeKey::Ec(k)) => Some(k.clone()),
+                _ => None,
+            })
             .ok_or_else(|| "InvalidAccessError: not a live CryptoKey".to_string())
     };
-    let push = |state: &mut HostState, k: EcKey| {
+    const MAX_KEYS: usize = crate::crypto_subtle::MAX_KEYS;
+    let push = |state: &mut HostState, k: EcKey| -> Result<u64, String> {
+        if state.keys.len() >= MAX_KEYS {
+            return Err("QuotaExceededError: too many live CryptoKeys".into());
+        }
         let handle = state.next_key;
         state.next_key += 1;
-        state.keys.insert(handle, k);
-        handle
+        state
+            .keys
+            .insert(handle, crate::crypto_subtle::NativeKey::Ec(k));
+        Ok(handle)
     };
-    let pair = |state: &mut HostState, p: EcKeyPair| {
-        let private = push(state, p.private);
-        let public = push(state, p.public);
-        format!("{{\"private\":{private},\"public\":{public}}}")
+    let pair = |state: &mut HostState, p: EcKeyPair| -> Result<String, String> {
+        if state.keys.len() + 2 > MAX_KEYS {
+            return Err("QuotaExceededError: too many live CryptoKeys".into());
+        }
+        let private = push(state, p.private)?;
+        let public = push(state, p.public)?;
+        Ok(format!("{{\"private\":{private},\"public\":{public}}}"))
     };
     match op {
+        2 | 3 if store_ptr.is_none() && state.between_answers && !state.in_background => {
+            Err(super::door::no_store("crypto"))
+        }
         2 => {
             let p = c::generate_p256(store, a == "1").map_err(message)?;
-            Ok(pair(state, p))
+            pair(state, p)
         }
         3 => Ok(hex(
             &c::sign_es256(store, &key(state, a)?, data).map_err(message)?
@@ -101,7 +116,7 @@ fn ec(state: &mut HostState, op: u32, a: &str, data: &[u8]) -> Result<String, St
             let jwk = Jwk::from_json(&v["jwk"].to_string()).map_err(message)?;
             let k = EcKey::from_jwk(&jwk, v["extractable"].as_bool().unwrap_or(false))
                 .map_err(message)?;
-            Ok(push(state, k).to_string())
+            Ok(push(state, k)?.to_string())
         }
         5 => Ok(key(state, a)?.to_jwk().map_err(message)?.to_json()),
         // No store here (a let-go chain, background work): refused, never
@@ -129,7 +144,7 @@ fn ec(state: &mut HostState, op: u32, a: &str, data: &[u8]) -> Result<String, St
             Ok(String::new())
         }
         7 => match c::kept_key(store, a).map_err(message)? {
-            Some(p) => Ok(pair(state, p)),
+            Some(p) => pair(state, p),
             None => Ok(String::new()),
         },
         _ => Err(format!("__exact_bytes: no op {op}")),
@@ -141,7 +156,12 @@ fn ec(state: &mut HostState, op: u32, a: &str, data: &[u8]) -> Result<String, St
 /// under the agent only, which copies the bytes at `a`'s offset and length
 /// and drops them; 9 the
 /// binary message being mapped, written into the buffer, which the prelude
-/// made its size; 10 releases an unreachable key after the shim's weak-owner sweep.
+/// made its size; 10 releases an unreachable key or codec after the shim's
+/// weak-owner sweep; 11 admits a fetch with its body copied from the buffer
+/// (`a` is its ticket, a space, then the request metadata as JSON);
+/// 12–15 the Compression standard's codecs
+/// (`compression.rs` [`crate::compression::door`]; 15 copies what the last
+/// write or end yielded into the buffer, which the prelude made its size).
 ///
 /// # Safety
 /// Called by the shim on the engine's thread with `ctx` the `HostState` the
@@ -159,17 +179,22 @@ pub(crate) unsafe extern "C" fn bytes_door(
     // Op 9 writes: no shared slice of the buffer may live while it does.
     // SAFETY: the shim hands over JSI's `ArrayBuffer::data`, the prelude's
     // own buffer, writable and `len` long for this call.
-    if op == 9 {
-        let (status, text) = if len == state.binary.len() {
+    if op == 9 || op == 15 {
+        let (source, what) = if op == 9 {
+            (&mut state.binary, "message")
+        } else {
+            (&mut state.codec_out, "codec")
+        };
+        let (status, text) = if len == source.len() {
             if len > 0 {
-                std::ptr::copy_nonoverlapping(state.binary.as_ptr(), bytes as *mut u8, len);
+                std::ptr::copy_nonoverlapping(source.as_ptr(), bytes as *mut u8, len);
+            }
+            if op == 15 {
+                crate::compression::release_output(source);
             }
             (0, String::new())
         } else {
-            (
-                1,
-                "message: a buffer that is not the message's size".to_string(),
-            )
+            (1, format!("{what}: a buffer that is not the output's size"))
         };
         *out = c_string(&text);
         return status;
@@ -182,11 +207,35 @@ pub(crate) unsafe extern "C" fn bytes_door(
     let reply = match op {
         1 => digest(&a, data),
         2..=7 => ec(state, op, &a, data),
+        16..=22 => crate::crypto_subtle::door(state, op, &a, data),
         10 => {
             if let Ok(handle) = a.parse::<u64>() {
                 state.keys.remove(&handle);
+                state.codecs.remove(&handle);
+                state.bodies.close(handle);
             }
             Ok(String::new())
+        }
+        11 => match a.split_once(' ') {
+            Some((ticket, wire)) => {
+                crate::door::fetch(state, ticket, wire, Some(data)).map(|_| String::new())
+            }
+            None => Err("fetch: no ticket or request metadata".into()),
+        },
+        12..=14 => {
+            let limits = crate::compression::Limits::for_heap(state.heap_limit());
+            let watch = state.watch.as_ref();
+            let interrupted = || watch.is_some_and(|w| w.is_interrupted());
+            crate::compression::door(
+                &mut state.codecs,
+                &mut state.next_key,
+                &mut state.codec_out,
+                limits,
+                &interrupted,
+                op,
+                &a,
+                data,
+            )
         }
         8 if state.agent.is_none() => Err("decode: the gate's stub decode is the agent's".into()),
         8 => {
@@ -303,11 +352,7 @@ mod tests {
         let (status, text) = call(&mut state, 9, "", &mut wrong);
         assert_eq!(
             (status, text.as_str(), wrong),
-            (
-                1,
-                "message: a buffer that is not the message's size",
-                [0, 0]
-            )
+            (1, "message: a buffer that is not the output's size", [0, 0])
         );
         let mut right = [0u8; 3];
         assert_eq!(call(&mut state, 9, "", &mut right).0, 0);

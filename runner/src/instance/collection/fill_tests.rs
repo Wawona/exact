@@ -2,6 +2,125 @@
 use super::*;
 
 #[test]
+fn built_extents_require_measurements_and_keep_pins_out_of_retirement() {
+    let mut h = Harness::new(1_000, false, false);
+    h.send(h.feedback(3200.0));
+    assert!(h.snapshot().window.is_none());
+    let mut f = h.feedback(3200.0);
+    f.measurements = h
+        .snapshot()
+        .rows
+        .iter()
+        .map(|r| RowMeasurement {
+            view: r.view,
+            epoch: r.epoch,
+            size: r.size,
+        })
+        .collect();
+    h.send(f);
+    let window = h.snapshot().window.unwrap();
+    assert_eq!(window.built, [2880.0, 3840.0]);
+    assert_eq!(window.retire, [2912.0, 3808.0]);
+    assert_eq!(window.edges, [32.0, 31968.0]);
+    assert_eq!(window.margin, [320.0; 2]);
+    let pin = h.snapshot().rows[0].root;
+    let mut f = h.feedback(3200.0);
+    f.interaction_view = Some(pin);
+    h.send(f);
+    let mut f = h.feedback(6400.0);
+    f.interaction_view = Some(pin);
+    h.send(f);
+    let mut f = h.feedback(6400.0);
+    f.interaction_view = Some(pin);
+    f.measurements = h
+        .snapshot()
+        .rows
+        .iter()
+        .map(|r| RowMeasurement {
+            view: r.view,
+            epoch: r.epoch,
+            size: r.size,
+        })
+        .collect();
+    h.send(f);
+    let window = h.snapshot().window.unwrap();
+    assert_eq!(
+        window.built,
+        [6080.0, 7040.0],
+        "a pin across a gap is no coverage"
+    );
+    assert_eq!(window.retire, [6112.0, 7008.0], "the distant pin may stay");
+    h.slots[3] = Value::Number(40.0);
+    h.update().unwrap();
+    assert!(
+        h.snapshot().window.is_none(),
+        "a new row epoch needs measurement"
+    );
+}
+
+#[test]
+fn offset_only_reports_do_not_walk_and_changed_geometry_and_pins_do() {
+    let mut h = Harness::new(1000, false, false);
+    h.send(h.feedback(641.));
+    let before = h.snapshot();
+    let walks = h.tree.collection_walks;
+    for n in 0..100 {
+        assert!(!h.send(h.feedback(641. + f64::from(n) / 100.)));
+    }
+    assert_eq!(h.tree.collection_walks, walks);
+    assert_eq!(h.snapshot().rows, before.rows);
+    assert_eq!(h.snapshot().revision, before.revision);
+    assert_eq!(h.snapshot().scroll_sequence, before.scroll_sequence + 100);
+
+    for input in 0..7 {
+        let mut f = h.feedback(642.);
+        let row = h.snapshot().rows[0].clone();
+        match input {
+            0 => f.measurements.push(RowMeasurement {
+                view: row.view,
+                epoch: row.epoch,
+                size: row.size + 20.,
+            }),
+            1 => f.cross += 10.,
+            2 => f.port_main += 10.,
+            3 => f.port_cross += 10.,
+            4 => f.padding[0] += 10.,
+            5 => f.focus_view = Some(row.root),
+            6 => f.interaction_view = Some(row.root),
+            _ => unreachable!(),
+        }
+        let walks = h.tree.collection_walks;
+        h.send(f);
+        assert_eq!(h.tree.collection_walks, walks + 1, "input {input}");
+        if input == 0 {
+            assert_eq!(h.snapshot().rows[0].size, row.size + 20.);
+        }
+    }
+    let walks = h.tree.collection_walks;
+    h.send(h.feedback(3200.));
+    assert_eq!(
+        h.tree.collection_walks,
+        walks + 1,
+        "the offset left its band"
+    );
+    assert!(h.snapshot().rows.iter().any(|r| r.index >= 100));
+
+    let mut h = Harness::new(1000, false, false);
+    h.send(h.feedback(641.));
+    let pin = h.snapshot().rows[0].root;
+    let mut f = h.feedback(641.);
+    f.focus_view = Some(pin);
+    h.send(f);
+    let walks = h.tree.collection_walks;
+    for n in 0..100 {
+        let mut f = h.feedback(641. + f64::from(n) / 100.);
+        f.focus_view = Some(pin);
+        assert!(!h.send(f));
+    }
+    assert_eq!(h.tree.collection_walks, walks, "an unchanged current pin");
+}
+
+#[test]
 fn a_limited_report_builds_what_it_owes_then_leads_in_travel_order() {
     let mut h = Harness::new(1_000, false, false);
     let rows = |h: &Harness| {
@@ -414,7 +533,7 @@ fn a_rejected_report_s_padding_changes_nothing() {
     // A request after them aligns within the list's style's scroll padding,
     // which no report carries
     let mut u = Update::new(env(&h.plan, &h.slots), &h.sites, &mut h.ids);
-    let style = |_| [12.0, 0.0, 0.0, 0.0];
+    let style = |_, _| [12.0, 0.0, 0.0, 0.0];
     u.scroll_padding = Some(&style);
     let Child::Node(root) = &mut h.tree.children[0] else {
         panic!()
@@ -535,7 +654,7 @@ fn padded_extent_overflow_is_rejected_before_any_geometry_mutation() {
             assert!(
                 matches!(
                     h.try_send_filled(f, fill),
-                    Err(InstanceError::InvalidCollectionFeedback)
+                    Err(InstanceError::InvalidCollectionFeedback { .. })
                 ),
                 "variant {variant}"
             );
@@ -638,7 +757,7 @@ fn aggregate_preview_matches_binary_sums_and_both_padding_orders() {
                 matches!(
                     r.collection_feedback(f),
                     Err(crate::RunnerError::Instance(
-                        InstanceError::InvalidCollectionFeedback
+                        InstanceError::InvalidCollectionFeedback { .. }
                     ))
                 ),
                 "variant {variant}/{horizontal}"
@@ -700,4 +819,393 @@ fn a_pin_that_changes_while_moving_keeps_the_reports_limit() {
     assert!(h.snapshot().pending);
     // A new pin still retires every row that left the window.
     assert!(now.iter().all(|&i| i >= 105), "{now:?}");
+}
+
+#[test]
+fn a_view_offset_crosses_the_wire_and_rejects_invalid_geometry() {
+    let h = Harness::new(100, false, false);
+    let feedback = h.feedback(1000.0);
+    let fill = CollectionFill {
+        animating: true,
+        view_offset: Some(100.0),
+        ..Default::default()
+    };
+    let bytes = feedback.encode_with(fill).unwrap();
+    assert_eq!(
+        CollectionFeedback::decode_with_fill(&bytes).unwrap(),
+        (feedback.clone(), fill)
+    );
+    for offset in [f64::NAN, f64::INFINITY, f64::MAX] {
+        assert!(feedback
+            .encode_with(CollectionFill {
+                view_offset: Some(offset),
+                ..fill
+            })
+            .is_err());
+        let mut invalid = bytes.clone();
+        let at = invalid.len() - 8;
+        invalid[at..].copy_from_slice(&offset.to_le_bytes());
+        assert!(CollectionFeedback::decode_with_fill(&invalid).is_err());
+    }
+    assert!(CollectionFeedback::decode_with_fill(&bytes[..bytes.len() - 1]).is_err());
+}
+
+#[test]
+fn snapshot_json_preserves_u64_metadata_as_decimal_strings() {
+    let snapshot = CollectionSnapshot {
+        window: None,
+        fixed: Vec::new(),
+        view: 1,
+        axis: ListAxis::Vertical,
+        parent: None,
+        restored: false,
+        live: false,
+        at_end: false,
+        seeking: false,
+        waiting: false,
+        request: 0,
+        revision: (1_u64 << 53) + 1,
+        scroll_sequence: u64::MAX - 1,
+        count: 3,
+        total_extent: 96.0,
+        rows: vec![CollectionRow {
+            view: 2,
+            root: 3,
+            index: 1,
+            start: 32.0,
+            size: 32.0,
+            epoch: u64::MAX,
+            measured: true,
+        }],
+        correction: Some(AnchorCorrection {
+            scroll_sequence: (1_u64 << 53) + 3,
+            offset: 16.5,
+            from: None,
+            smooth: false,
+            to_end: false,
+        }),
+        pending: true,
+    };
+    let expected = concat!(
+        r#"{"view":1,"axis":"y","revision":"9007199254740993","scrollSequence":"18446744073709551614","count":3,"totalExtent":96,"rows":["#,
+        r#"{"view":2,"root":3,"index":1,"start":32,"size":32,"epoch":"18446744073709551615","measured":true}],"pending":true,"#,
+        r#""correction":{"scrollSequence":"9007199254740995","offset":16.5}}"#,
+    );
+    assert_eq!(snapshot.json(), expected);
+    assert_eq!(
+        snapshots_json(std::slice::from_ref(&snapshot)),
+        format!("[{expected}]")
+    );
+    let mut batch = String::from("prefix:");
+    snapshot.write_json(&mut batch);
+    assert_eq!(batch, format!("prefix:{expected}"));
+
+    let mut initial = snapshot;
+    initial.revision = 1;
+    initial.scroll_sequence = 0;
+    initial.rows[0].epoch = 1;
+    initial.correction.as_mut().unwrap().scroll_sequence = 0;
+    let json = initial.json();
+    assert!(json.contains(r#""revision":"1","scrollSequence":"0""#));
+    assert!(json.contains(r#""epoch":"1""#));
+    assert!(json.contains(r#""correction":{"scrollSequence":"0""#));
+}
+
+#[test]
+fn queued_build_uses_mailbox_travel_and_never_retires() {
+    let mut h = Harness::new(1_000, false, false);
+    h.send(h.feedback(3200.0));
+    let before: Vec<_> = h.snapshot().rows.iter().map(|r| r.view).collect();
+    let queued = h.feedback(3520.0);
+    let sequence = queued.scroll_sequence + 1;
+    h.tree
+        .collection_travel(queued.view, queued.revision, sequence, 6400.0);
+    h.send_filled(
+        queued,
+        CollectionFill {
+            create_only: true,
+            limit: None,
+            ..CollectionFill::default()
+        },
+    );
+    let snapshot = h.snapshot();
+    assert_eq!(snapshot.scroll_sequence, sequence);
+    assert!(before
+        .iter()
+        .all(|view| snapshot.rows.iter().any(|r| r.view == *view)));
+    assert!(
+        snapshot.rows.iter().any(|r| r.index == 200),
+        "build at current travel, not the queued offset"
+    );
+}
+
+#[test]
+fn quiet_travel_acknowledges_a_correction_before_the_next_prepend() {
+    let mut h = Harness::new(100, false, false);
+    h.send(h.feedback(642.0));
+    let list = |n: i32| Value::list((-n..100).map(|i| Value::Number(f64::from(i))).collect());
+    h.slots[0] = list(1);
+    h.update().unwrap();
+    assert_eq!(h.snapshot().correction.unwrap().from, Some(642.0));
+    let walks = h.tree.collection_walks;
+    let travel = h.feedback(680.0);
+    h.tree.collection_travel(
+        travel.view,
+        travel.revision,
+        travel.scroll_sequence,
+        travel.offset,
+    );
+    assert_eq!(
+        h.tree.collection_walks, walks,
+        "travel neither walks nor commits"
+    );
+    assert!(
+        h.snapshot().correction.is_none(),
+        "the applied correction was acknowledged"
+    );
+    let before = h.snapshot();
+    h.tree.collection_travel(
+        travel.view,
+        travel.revision,
+        travel.scroll_sequence - 1,
+        1.0,
+    );
+    h.tree.collection_travel(
+        travel.view,
+        travel.revision,
+        travel.scroll_sequence + 1,
+        f64::NAN,
+    );
+    assert_eq!(
+        h.snapshot(),
+        before,
+        "stale and nonfinite mailbox facts change nothing"
+    );
+    h.slots[0] = list(2);
+    h.update().unwrap();
+    let held = h.snapshot().correction.unwrap();
+    assert_eq!((held.offset, held.from), (712.0, Some(680.0)));
+    // Main moves again while this publication is held. Its relative correction
+    // still adds 32 points to the current offset, rather than replacing it.
+    assert_eq!(690.0 + held.offset - held.from.unwrap(), 722.0);
+    let mut stale = h.feedback(1.0);
+    stale.revision -= 1;
+    h.tree.collection_travel(
+        stale.view,
+        stale.revision,
+        stale.scroll_sequence,
+        stale.offset,
+    );
+    assert_eq!(
+        h.snapshot().correction,
+        Some(held),
+        "an old snapshot acknowledges nothing"
+    );
+}
+
+#[test]
+fn follow_end_emits_built_window_until_an_end_correction_is_outstanding() {
+    let mut h = Harness::new(1_000, false, true);
+    let measure = |h: &Harness, offset: f64| {
+        let mut f = h.feedback(offset);
+        f.measurements = h
+            .snapshot()
+            .rows
+            .iter()
+            .map(|r| RowMeasurement {
+                view: r.view,
+                epoch: r.epoch,
+                size: r.size,
+            })
+            .collect();
+        f
+    };
+    // Settled off-end: follow_end keeps a built_window for quiet travel.
+    h.send(h.feedback(3200.0));
+    h.send(measure(&h, 3200.0));
+    let off_end = h
+        .snapshot()
+        .window
+        .expect("settled off-end follow_end list emits window");
+    assert_eq!(off_end.built, [2880.0, 3840.0]);
+    // Settled at the end: window is still emitted when no correction is pending.
+    let end = 1_000.0 * 32.0 - 320.0;
+    h.send(h.feedback(end));
+    h.send(measure(&h, end));
+    assert!(h.snapshot().correction.is_none());
+    assert!(
+        h.snapshot().window.is_some(),
+        "settled at-end follow_end list without correction emits window"
+    );
+    // Quiet travel off-end via the mailbox prevents end-follow on append.
+    let away = h.feedback(end - 120.0);
+    h.tree
+        .collection_travel(away.view, away.revision, away.scroll_sequence, away.offset);
+    h.slots[0] = values(1_001);
+    h.update().unwrap();
+    assert!(
+        h.snapshot().correction.is_none(),
+        "mailbox offset off-end disables end-follow on append"
+    );
+    // Quiet travel back to the end restores end-follow on the next append,
+    // which emits a correction and suppresses built_window until acknowledged.
+    let new_end = 1_001.0 * 32.0 - 320.0;
+    h.send(measure(&h, new_end - 120.0));
+    assert!(h.snapshot().window.is_some());
+    let back = h.feedback(new_end);
+    h.tree
+        .collection_travel(back.view, back.revision, back.scroll_sequence, back.offset);
+    h.slots[0] = values(1_002);
+    h.update().unwrap();
+    let appended = h.snapshot();
+    assert_eq!(
+        appended.correction.map(|c| c.offset),
+        Some(1_002.0 * 32.0 - 320.0),
+        "mailbox travel back to end anchors follow_end on append"
+    );
+    assert!(
+        appended.window.is_none(),
+        "an outstanding follow_end correction suppresses built_window"
+    );
+}
+
+#[test]
+fn mailbox_travel_survives_unpublished_create_only_fill_race_on_follow_end() {
+    let mut h = Harness::new(1_000, false, true);
+    let measure = |h: &Harness, offset: f64| {
+        let mut f = h.feedback(offset);
+        f.measurements = h
+            .snapshot()
+            .rows
+            .iter()
+            .map(|r| RowMeasurement {
+                view: r.view,
+                epoch: r.epoch,
+                size: r.size,
+            })
+            .collect();
+        f
+    };
+    let end = 1_000.0 * 32.0 - 320.0;
+    h.send(h.feedback(end));
+    h.send(measure(&h, end));
+    let view = h.snapshot().view;
+    let before_fill = h.snapshot().revision;
+    // An off-main create-only fill AT `end` (leading upward with negative velocity,
+    // no measurements) advances revision while keeping `g.offset == end` and
+    // leaving the scroll coordinate space unchanged.
+    let mut fill_req = h.feedback(end);
+    fill_req.measurements.clear();
+    h.send_filled(
+        fill_req,
+        CollectionFill {
+            velocity: -2_000.0,
+            limit: Some(2),
+            create_only: true,
+            ..CollectionFill::default()
+        },
+    );
+    let after_fill = h.snapshot().revision;
+    assert_eq!(after_fill, before_fill + 1);
+    assert_eq!(
+        h.collection().geometry.as_ref().unwrap().offset,
+        end,
+        "fill itself kept g.offset at the end"
+    );
+    // Before main applies `after_fill`, main records quiet travel off-end against
+    // `before_fill`, then an append arrives on the owner.
+    let seq = h.snapshot().scroll_sequence + 1;
+    h.tree
+        .collection_travel(view, before_fill, seq, end - 120.0);
+    h.slots[0] = values(1_001);
+    h.update().unwrap();
+    assert!(
+        h.snapshot().correction.is_none(),
+        "quiet travel off-end against the pre-fill revision prevents a stale end-follow snap"
+    );
+    // Reverse direction: settled off-end, an unpublished create-only fill runs,
+    // and main returns within END_SLACK (fractional end) before an append.
+    let new_end = 1_001.0 * 32.0 - 320.0;
+    h.send(measure(&h, new_end - 120.0));
+    let rev_off = h.snapshot().revision;
+    let mut lead_fill = h.feedback(new_end - 120.0);
+    lead_fill.measurements.clear();
+    h.send_filled(
+        lead_fill,
+        CollectionFill {
+            velocity: -2_000.0,
+            limit: Some(2),
+            create_only: true,
+            ..CollectionFill::default()
+        },
+    );
+    assert_eq!(h.snapshot().revision, rev_off + 1);
+    let seq2 = h.snapshot().scroll_sequence + 1;
+    h.tree.collection_travel(view, rev_off, seq2, new_end - 0.5);
+    h.slots[0] = values(1_002);
+    h.update().unwrap();
+    let appended = h.snapshot();
+    assert_eq!(
+        appended.correction.map(|c| c.offset),
+        Some(1_002.0 * 32.0 - 320.0),
+        "quiet travel back to fractional end against the pre-fill revision still follows end"
+    );
+    assert!(appended.window.is_none());
+    // A revision bumped by an append/correction rejects older-revision travel
+    // without touching correction, offset, or scroll_sequence.
+    let stale_rev = appended.revision - 1;
+    let expected_offset = h.collection().geometry.as_ref().unwrap().offset;
+    let expected_seq = appended.scroll_sequence;
+    h.tree
+        .collection_travel(view, stale_rev, expected_seq + 1, 0.0);
+    assert_eq!(h.snapshot().correction, appended.correction);
+    assert_eq!(
+        h.collection().geometry.as_ref().unwrap().offset,
+        expected_offset,
+        "stale travel across a coordinate-changing revision leaves offset unchanged"
+    );
+    assert_eq!(
+        h.snapshot().scroll_sequence,
+        expected_seq,
+        "stale travel across a coordinate-changing revision leaves sequence unchanged"
+    );
+    // A create-only fill with cancelling row height changes (+8 and -8, same
+    // total_extent) still bumps offset_revision and rejects pre-fill travel.
+    let settled = 1_002.0 * 32.0 - 320.0;
+    h.send(measure(&h, settled - 200.0));
+    let before_measured_fill = h.snapshot().revision;
+    let rows = h.snapshot().rows;
+    let mut measured_fill = h.feedback(settled - 200.0);
+    measured_fill.measurements = vec![
+        RowMeasurement {
+            view: rows[0].view,
+            epoch: rows[0].epoch,
+            size: rows[0].size + 8.0,
+        },
+        RowMeasurement {
+            view: rows[1].view,
+            epoch: rows[1].epoch,
+            size: rows[1].size - 8.0,
+        },
+    ];
+    h.send_filled(
+        measured_fill,
+        CollectionFill {
+            velocity: 2_000.0,
+            limit: Some(2),
+            create_only: true,
+            ..CollectionFill::default()
+        },
+    );
+    assert_eq!(h.snapshot().revision, before_measured_fill + 1);
+    let after_offset = h.collection().geometry.as_ref().unwrap().offset;
+    let after_seq = h.snapshot().scroll_sequence;
+    h.tree
+        .collection_travel(view, before_measured_fill, after_seq + 1, 0.0);
+    assert_eq!(
+        h.collection().geometry.as_ref().unwrap().offset,
+        after_offset,
+        "measurements inside a create-only fill fence pre-fill travel even when total_extent is unchanged"
+    );
+    assert_eq!(h.snapshot().scroll_sequence, after_seq);
 }

@@ -22,7 +22,7 @@ export const run = (cmd, args, cwd, env = process.env) => {
 export function makeFixture(name, { grants, reads = true } = {}) {
   const pkg = resolve(root, 'packages', name), here = join(pkg, 'test/fixture');
   const dir = mkdtempSync(join(tmpdir(), `exact-${name}-`)), app = join(dir, `${name}fixture`);
-  run('bun', [resolve(root, 'scripts/exact.mjs'), 'new', app], root);
+  run('bun', [resolve(root, 'scripts/exact.mjs'), 'new', app, '--with', 'ios,mac,linux'], root);
   for (const f of ['app.contract', 'app.ts', 'strings']) cpSync(join(here, f), join(app, f), { recursive: true });
   rmSync(join(app, 'app.test.contract'), { force: true });
   const id = JSON.parse(readFileSync(join(app, 'app.json'), 'utf8')).app.id;

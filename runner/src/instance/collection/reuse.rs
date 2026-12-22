@@ -27,7 +27,8 @@ use exact_kernel::StyleId;
 /// What a collection may rebind: the sites of its row body that refuse.
 #[derive(Debug, Default)]
 pub(super) struct Reuse {
-    refused: std::collections::HashSet<NodesId>,
+    refused: Vec<NodesId>,
+    may_hold_collection: bool,
 }
 
 const REFUSED_TYPES: &[NodeType] = &[
@@ -47,6 +48,8 @@ const REFUSED_PROPS: &[PropId] = &[
     PropId::ScrollLeft,
     PropId::HeightDragFor,
     PropId::TransformDragFor,
+    PropId::TransformDragAxis,
+    PropId::TransformDragBounds,
     PropId::BackgroundMaterial,
     PropId::GlassGroup,
     PropId::Popover,
@@ -61,6 +64,11 @@ const REFUSED_STYLES: &[StyleId] = &[
     StyleId::AnimationTimeline,
     StyleId::AnimationRange,
     StyleId::TimelineScope,
+    StyleId::ScrollTimelineName,
+    StyleId::ScrollTimelineAxis,
+    StyleId::ViewTimelineName,
+    StyleId::ViewTimelineAxis,
+    StyleId::ViewTimelineInset,
 ];
 
 /// Whether a rebind could carry state of this site's into another item's row.
@@ -95,7 +103,10 @@ impl Reuse {
             match site {
                 Site::Node(node) => {
                     if site_refused(plan, node) {
-                        this.refused.insert(node);
+                        this.refused.push(node);
+                    }
+                    if sites.data.may_be_list[node.0 as usize] {
+                        this.may_hold_collection = true;
                     }
                     let arm = plan.node(node).arm;
                     stack.extend(sites.children(Some(node), arm).iter().map(|(_, s)| *s));
@@ -114,20 +125,29 @@ impl Reuse {
         }) {
             return None;
         }
+        this.refused.sort_unstable();
+        this.refused.dedup();
         Some(Rc::new(this))
     }
 
     /// Whether this mounted row holds nothing a rebind refuses.
     pub(super) fn admits(&self, roots: &[Child]) -> bool {
+        if self.refused.is_empty() && !self.may_hold_collection {
+            return true;
+        }
+        self.admits_walk(roots)
+    }
+
+    fn admits_walk(&self, roots: &[Child]) -> bool {
         roots.iter().all(|c| match c {
             Child::Node(n) => {
-                n.collection().is_none()
-                    && !self.refused.contains(&n.node)
-                    && self.admits(&n.children)
+                (!self.may_hold_collection || n.collection().is_none())
+                    && self.refused.binary_search(&n.node).is_err()
+                    && self.admits_walk(&n.children)
             }
             Child::Region(r) => match &r.active {
-                Active::Arm { roots, .. } => self.admits(roots),
-                Active::Rows { rows } => rows.iter().all(|row| self.admits(&row.roots)),
+                Active::Arm { roots, .. } => self.admits_walk(roots),
+                Active::Rows { rows } => rows.iter().all(|row| self.admits_walk(&row.roots)),
             },
         })
     }
@@ -137,7 +157,7 @@ impl Reuse {
 pub(super) const HOLD: usize = 4;
 
 /// Which way an item would likely steer its row's `if` and `match` arms:
-/// per field, whether an option is present, a flag set, a list empty.
+/// per field, whether an option is present, a flag set, a string or list non-empty.
 fn steer(item: Option<&Value>) -> u64 {
     let Some(Value::Record(fields)) = item else {
         return 0;
@@ -148,21 +168,23 @@ fn steer(item: Option<&Value>) -> u64 {
             Value::Option(o) => o.is_some(),
             Value::Bool(b) => *b,
             Value::List(l) => !l.is_empty(),
-            _ => false,
+            _ => field.as_str().is_some_and(|s| !s.is_empty()),
         };
         bits |= u64::from(on) << i;
     }
     bits
 }
 
-/// The spare to rebind to `item`: the latest whose item steers its arms as
-/// `item` does, so the fewest views are destroyed and built, else the latest.
+/// The spare to rebind to `item`: the latest whose item steers its arms closest
+/// to `item`, so the fewest views are destroyed and built.
 pub(super) fn take_spare(spares: &mut Vec<Mounted>, item: &Value) -> Option<Mounted> {
     let want = steer(Some(item));
     let at = spares
         .iter()
-        .rposition(|m| steer(m.row.frame.item.as_ref()) == want)
-        .or(spares.len().checked_sub(1))?;
+        .enumerate()
+        .rev()
+        .min_by_key(|(_, m)| (steer(m.row.frame.item.as_ref()) ^ want).count_ones())
+        .map(|(i, _)| i)?;
     Some(spares.remove(at))
 }
 
@@ -209,13 +231,14 @@ impl Collection {
     pub(super) fn build_needed(
         &mut self,
         u: &mut Update<'_>,
-        needed: Vec<(usize, String)>,
+        needed: Vec<(usize, Rc<str>)>,
         mut retiring: Vec<Mounted>,
-        mut kept: Vec<(f64, String, Mounted)>,
+        mut kept: Vec<(f64, Rc<str>, Mounted)>,
         hold: Option<(f64, f64)>,
         more: usize,
+        far_viewports: f64,
         frames: &[Frame],
-    ) -> Result<Vec<(f64, String, Mounted)>, InstanceError> {
+    ) -> Result<Vec<(f64, Rc<str>, Mounted)>, InstanceError> {
         let mut gone = Vec::new();
         let mut spares = Vec::new();
         // Nearest the port first: a rebind takes the last.
@@ -235,8 +258,20 @@ impl Collection {
         }
         let reusing = self.reusing(u);
         for (position, text) in needed {
-            let spare = take_spare(&mut spares, &self.items[position]).or_else(|| {
-                let at = kept.iter().position(|(_, _, m)| reusing && self.spare(m))?;
+            let item = &self.items[position];
+            let spare = take_spare(&mut spares, item).or_else(|| {
+                if !reusing {
+                    return None;
+                }
+                let want = steer(Some(item));
+                let at = kept
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, _, m))| self.spare(m))
+                    .min_by_key(|(_, (_, _, m))| {
+                        (steer(m.row.frame.item.as_ref()) ^ want).count_ones()
+                    })
+                    .map(|(i, _)| i)?;
                 Some(kept.remove(at).2)
             });
             let mounted = match spare {
@@ -245,7 +280,7 @@ impl Collection {
             };
             self.settle_mounted(u, mounted, &text)?;
         }
-        let reach = hold.map_or(0.0, |(top, end)| FAR_VIEWPORTS * (end - top));
+        let reach = hold.map_or(0.0, |(top, end)| far_viewports * (end - top));
         let held = spares
             .iter()
             .take(HOLD)
@@ -258,7 +293,7 @@ impl Collection {
         };
         for mut mounted in spares.drain(..held) {
             mounted.held = true;
-            let text = super::super::ident(&mounted.row.key, mounted.row.dup).expect("validated");
+            let text = Rc::clone(&mounted.ident);
             self.settle_mounted(u, mounted, &text)?;
         }
         gone.extend(spares.into_iter().map(|m| {
@@ -289,12 +324,12 @@ impl Collection {
         u: &mut Update<'_>,
         mut mounted: Mounted,
         position: usize,
-        text: &str,
+        text: &Rc<str>,
         frames: &[Frame],
     ) -> Result<Mounted, InstanceError> {
         let plan = u.env.plan;
         let token = self.index.invalidate_row(text).map_err(index_error)?;
-        let slots: RowSlots = Rc::new(RefCell::new(BTreeMap::new()));
+        let slots: RowSlots = crate::vm::Owned::shared();
         let row = &mut mounted.row;
         row.frame = Frame {
             item: Some(self.items[position].clone()),
@@ -303,11 +338,24 @@ impl Collection {
             region: Some(self.region.0),
             row: Some(slots.clone()),
         };
-        let inner = with_frame(frames, row.frame.clone());
-        let arm = plan.region(self.region).arms.iter().next();
-        for (i, s) in plan.slots.iter().enumerate() {
-            if s.owner.is_some() && s.owner == arm {
-                let value = u.eval(s.init, &inner)?;
+        if !self.row_slots.is_empty() {
+            let inner = with_frame(frames, row.frame.clone());
+            for &i in &self.row_slots {
+                let s = &plan.slots[i as usize];
+                let value = u
+                    .eval_named(s.init, &inner, || {
+                        crate::RunnerError::state_initializer(plan.str(s.name))
+                    })
+                    .map_err(|e| {
+                        e.at_view(
+                            self.view,
+                            u.env
+                                .plan
+                                .region(self.region)
+                                .parent
+                                .expect("collection parent"),
+                        )
+                    })?;
                 if !value.conforms(plan, s.ty) {
                     return Err(InstanceError::slot_type(
                         plan,
@@ -316,12 +364,13 @@ impl Collection {
                         plan.str(s.name),
                     ));
                 }
-                slots.borrow_mut().insert(i as u32, value);
+                slots.borrow_mut().slots.insert(i, value);
             }
         }
         row.slots = Some(slots);
         row.key = self.keys[position].clone();
         row.dup = self.dups.get(&position).copied().unwrap_or(0);
+        mounted.ident = Rc::clone(text);
         if row.dup > 0 {
             u.notes.push(super::super::repeated(
                 self.region,
@@ -333,12 +382,15 @@ impl Collection {
         // create emits, less what the row already shows.
         let full = std::mem::replace(&mut u.full, true);
         let around = std::mem::replace(&mut u.theme, self.around.clone());
-        let body = &u.sites.deps.bodies[self.region.0 as usize];
+        let body = &u.sites.data.deps.bodies[self.region.0 as usize];
         let updated = update_row(u, row, frames, !0, body);
         u.full = full;
         u.theme = around;
         updated?;
         views::rekey(u, mounted.wrapper, text);
+        if mounted.preview_hidden {
+            views::style(u, mounted.wrapper, &[("visibility", Value::str("visible"))])?;
+        }
         mounted.position = position;
         mounted.token = token;
         mounted.epoch = advance(&mut self.next_epoch)?;
@@ -353,5 +405,42 @@ impl Collection {
         u.work.rows_rebound += 1;
         self.count_row(u, |w| w.row_rebound += 1);
         Ok(mounted)
+    }
+}
+
+#[cfg(test)]
+mod steer_tests {
+    use super::steer;
+    use exact_plan::Value;
+
+    #[test]
+    fn steer_distinguishes_empty_and_nonempty_strings() {
+        let plain =
+            Value::Record(vec![Value::str("title"), Value::str(""), Value::Bool(false)].into());
+        let with_media = Value::Record(
+            vec![
+                Value::str("title"),
+                Value::str("img.png"),
+                Value::Bool(false),
+            ]
+            .into(),
+        );
+        let with_both = Value::Record(
+            vec![
+                Value::str("title"),
+                Value::str("img.png"),
+                Value::Bool(true),
+            ]
+            .into(),
+        );
+        assert_ne!(steer(Some(&plain)), steer(Some(&with_media)));
+        assert_eq!(
+            (steer(Some(&with_media)) ^ steer(Some(&with_both))).count_ones(),
+            1
+        );
+        assert_eq!(
+            (steer(Some(&plain)) ^ steer(Some(&with_both))).count_ones(),
+            2
+        );
     }
 }

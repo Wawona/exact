@@ -9,6 +9,15 @@
 (function (global) {
   'use strict';
   var toString = Object.prototype.toString, defineProperty = Object.defineProperty, keysOf = Object.keys;
+  // Explicit Resource Management well-known symbols (TC39 / ES2026) before hardening
+  // freezes `Symbol`, so libraries using `Symbol.dispose` / `Symbol.asyncDispose`
+  // (e.g. compiled `using` / `await using` helpers) match browser realms.
+  if (typeof Symbol.dispose !== 'symbol') {
+    defineProperty(Symbol, 'dispose', { value: Symbol('Symbol.dispose'), writable: false, enumerable: false, configurable: false });
+  }
+  if (typeof Symbol.asyncDispose !== 'symbol') {
+    defineProperty(Symbol, 'asyncDispose', { value: Symbol('Symbol.asyncDispose'), writable: false, enumerable: false, configurable: false });
+  }
   var NativeDate = global.Date, NativeMap = global.Map, NativeSet = global.Set, NativeRegExp = global.RegExp;
   var TypedArray = Object.getPrototypeOf(Uint8Array.prototype).constructor;
   function method(target, name, fn) {
@@ -45,12 +54,18 @@
   function cloneError(what) {
     return new global.DOMException(what + ' could not be cloned.', 'DataCloneError');
   }
+  var cloneBlob = null;
+  global.__exact_set_blob_clone = function (fn) { cloneBlob = fn; };
   var errors = ['Error', 'EvalError', 'RangeError', 'ReferenceError', 'SyntaxError', 'TypeError', 'URIError'];
   function clone(value, memo) {
     if (typeof value === 'symbol') throw cloneError(String(value));
     if (typeof value === 'function') throw cloneError(value.name ? 'function ' + value.name : 'A function');
     if (value === null || typeof value !== 'object') return value;
     if (memo.has(value)) return memo.get(value);
+    if (cloneBlob) {
+      var clonedBlob = cloneBlob(value);
+      if (clonedBlob !== undefined) { memo.set(value, clonedBlob); return clonedBlob; }
+    }
     var out, typed = typedName.call(value);
     for (var b = 0; b < boxes.length && out === undefined; b++) {
       if (brand(boxes[b][1], value)) out = Object(boxes[b][1].call(value));
@@ -101,12 +116,20 @@
     return clone(value, new NativeMap());
   });
 
-  // A microtask: a callback's throw is reported, as the web reports it, and
-  // never rejects anything the module awaits.
+  // A microtask: a callback's throw is reported as the web reports it, an
+  // `error` event on the global (Ibex's `reportError`, taken before the app
+  // can replace it; LLP 1175 D2), and never rejects anything the module
+  // awaits. Its journal line is the runtime's (js/src/errors.js), not the app's.
+  // The callback runs as the answer current when it was queued (prelude.js
+  // `__exact_async_context`, as an async function's step does), so one an
+  // error event's listener queues runs with none (LLP 1175 D3).
+  var report = global.reportError;
   method(global, 'queueMicrotask', function queueMicrotask(callback) {
     if (typeof callback !== 'function') throw new TypeError('queueMicrotask requires a function');
+    var context = global.__exact_async_context, at = context ? context.current() : undefined;
     Promise.resolve().then(function () {
-      try { callback(); } catch (e) { global.console.error('Uncaught ' + (e && e.stack ? e.stack : String(e))); }
+      var before = context ? context.swap(at) : undefined;
+      try { callback(); } catch (e) { report(e); } finally { if (context) context.swap(before); }
     });
   });
 
@@ -139,7 +162,7 @@
     return copy;
   });
 
-  // ECMA-402's `Intl.Locale`, which Hermes has not built (issue #118): a
+  // ECMA-402's `Intl.Locale`, which Hermes has not built: a
   // tag parsed and canonicalized as UTS 35 says (case, sorted variants,
   // extensions and `-u-` keywords, a `true` value dropped), the options that
   // replace its parts, their getters, and the Intl Locale Info proposal's
@@ -153,9 +176,8 @@
   // other `get…()` lists (docs/reference.md).
   if (global.Intl && typeof global.Intl.Locale !== 'function') (function () {
     // CLDR's tables are built at the first getWeekInfo(), not at boot: splitting
-    // them is about 90 KB of heap, half of it garbage, in every runtime. Built
-    // after hardening, they have no prototype: a property bootstrap planted on
-    // Object.prototype is frozen by then and would refuse a write of its name.
+    // them is about 90 KB of heap, half of it garbage, in every runtime. They
+    // have no prototype so a locale lookup cannot see bootstrap's properties.
     var week;
     function weekData() {
       if (week) return week;
@@ -333,7 +355,7 @@
   })();
 
   // `AbortSignal.timeout` is an answer's timer, on the runner's clock: the
-  // prelude installs it (binary.js `timers`). Ibex's internal hooks
+  // prelude installs it (time.js `timers`). Ibex's internal hooks
   // (`__ibex2_abort`) stay for the prelude's `fetch`, which takes and
   // deletes them before any module runs.
 })(globalThis);

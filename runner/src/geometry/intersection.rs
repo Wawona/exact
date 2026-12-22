@@ -10,18 +10,17 @@ pub(crate) enum Root {
     Scrollport(NodeKey),
 }
 
-pub(crate) fn intersection(
-    kernel: &Kernel,
+pub(crate) fn intersection<'a>(
+    kernel: &'a Kernel,
     scrolled: &Scrolled,
     view: ViewId,
-) -> (Option<Root>, String, bool, f64) {
+) -> (Option<Root>, &'a str, bool, f64) {
     let arena = kernel.arena();
     let key = arena.key_of(view).expect("a mounted handler");
     let margin = arena
         .props(key.index)
         .str(PropId::IntersectMargin)
-        .unwrap_or("0px")
-        .to_owned();
+        .unwrap_or("0px");
     // The nearest scroller on the steps the target is shown through, the
     // ones the mapping below takes (`shown_in`): none above a box its host
     // lifts to the top layer, and none a placed block's root steps past
@@ -44,7 +43,9 @@ pub(crate) fn intersection(
         };
         let implicit =
             !s.mask.has(StyleId::OverflowY) && arena.node_type(slot).scrolls_by_default();
-        if implicit || scrolls(s.overflow_x) || scrolls(s.overflow_y) {
+        // A bar on a scroller's scrollport does not scroll in it, which only clips it (LLP 1123 D12)
+        let stationary = arena.on_scrollport(at);
+        if !stationary && (implicit || scrolls(s.overflow_x) || scrolls(s.overflow_y)) {
             root = Some(Root::Element(arena.key(slot)));
             break;
         }
@@ -56,9 +57,15 @@ pub(crate) fn intersection(
         while let Some(slot) = ancestor {
             // A box its host replaces whole (a closed `dialog` or popover on
             // iOS, `closed.rs`) lays out nothing under it, as `display: none`
-            // does; the box itself answers by its native frame below.
-            let replaced =
-                slot != key.index && arena.cover(slot) == Some(exact_kernel::HostCover::Whole);
+            // does; the box itself answers by its native frame below. A node a
+            // bar shows in a view of its own is not placed in the page
+            // either (LLP 1141.004 D2). A box whose room a bar keeps shows
+            // the bar or its accessory, so neither it nor what it holds is
+            // (LLP 1083.000 D4).
+            let replaced = arena.cover(slot).is_some_and(|cover| {
+                (slot != key.index && cover.hides_content())
+                    || matches!(cover, exact_kernel::HostCover::Room(_))
+            });
             if arena.style(slot).display == Display::None
                 || arena.flags(slot).has(NodeFlags::HIDDEN)
                 || replaced
@@ -83,16 +90,28 @@ pub(crate) fn intersection(
             }
             let f = arena.frame(slot);
             let element_root = root == Some(Root::Element(arena.key(slot)));
-            let clips_overflow =
-                s.overflow_x != Overflow::Visible || s.overflow_y != Overflow::Visible;
+            let own = placed_transform(kernel, scrolled, slot, f);
+            let root_clip = scrolled
+                .placed_block(kernel, slot)
+                .filter(|(entry, _)| element_root && entry.clip_only)
+                .and_then(|_| block_clip(kernel, scrolled, slot, f));
+            // A `scroll` or `list` that says no `overflow-y` clips as the scroller it is
+            let (ox, oy) = arena.overflow(slot);
+            let clips_overflow = ox != Overflow::Visible || oy != Overflow::Visible;
             if element_root || (!rooted && slot != key.index && clips_overflow) {
                 let mut bounds = padding_box(kernel, slot);
+                // A clipped scroll root's allocation defines its visible bounds,
+                // so rejection there is a leave, even when its CSS box is wider.
+                if let Some(allocation) = root_clip {
+                    bounds = clip(map(own, bounds), allocation)?;
+                    transform = mul(own, transform);
+                }
                 if !element_root {
-                    if s.overflow_x == Overflow::Visible {
+                    if ox == Overflow::Visible {
                         bounds[0] = f64::NEG_INFINITY;
                         bounds[2] = f64::INFINITY;
                     }
-                    if s.overflow_y == Overflow::Visible {
+                    if oy == Overflow::Visible {
                         bounds[1] = f64::NEG_INFINITY;
                         bounds[3] = f64::INFINITY;
                     }
@@ -100,7 +119,7 @@ pub(crate) fn intersection(
                 clipped = clip(
                     map(transform, clipped),
                     if element_root {
-                        expand(bounds, &margin)
+                        expand(bounds, margin)
                     } else {
                         bounds
                     },
@@ -109,23 +128,24 @@ pub(crate) fn intersection(
                 rooted |= element_root;
             }
             if !rooted && slot != key.index {
-                if let Some(bounds) = path_bounds(&s.rare.clip_path) {
+                if let Some(bounds) = path_bounds(&s.rare.clip_path.resolved(f.width, f.height)) {
                     clipped = clip(map(transform, clipped), bounds)?;
                     transform = IDENTITY;
                 }
             }
-            transform = mul(
-                placed_transform(kernel, scrolled, slot, arena.frame(slot)),
-                transform,
-            );
+            if root_clip.is_none() {
+                transform = mul(own, transform);
+            }
             // A route's native scrollport wraps its authored CSS scroll root, so it lies above that root
-            if !rooted || (element_root && !scrolled.is_scrollport(kernel, slot)) {
+            if root_clip.is_none()
+                && (!rooted || (element_root && !scrolled.is_scrollport(kernel, slot)))
+            {
                 if let Some(bounds) = block_clip(kernel, scrolled, slot, f) {
                     let scrollport_root = root == Some(Root::Scrollport(arena.key(slot)));
                     let Some(visible) = clip(
                         map(transform, clipped),
                         if scrollport_root {
-                            expand(bounds, &margin)
+                            expand(bounds, margin)
                         } else {
                             bounds
                         },
@@ -158,7 +178,7 @@ pub(crate) fn intersection(
                             f64::from(env.viewport_width),
                             f64::from(env.viewport_height),
                         ];
-                        clipped = clip(clipped, expand(viewport, &margin))?;
+                        clipped = clip(clipped, expand(viewport, margin))?;
                     }
                     return Some((true, ratio(clipped, area)));
                 }
@@ -264,23 +284,29 @@ fn ratio(r: Rect, area: f64) -> f64 {
     }
 }
 fn expand(r: Rect, text: &str) -> Rect {
-    let lengths: Vec<_> = text
-        .split_whitespace()
-        .map(|word| {
-            let percentage = word.ends_with('%');
-            let number = word
-                .strip_suffix('%')
-                .or_else(|| word.strip_suffix("px"))
-                .unwrap_or(word);
-            (exact_num::parse_f64(number).unwrap_or(0.0), percentage)
-        })
-        .collect();
-    let sides = match lengths.as_slice() {
+    if text == "0px" {
+        return r;
+    }
+    let mut lengths = [(0.0, false); 4];
+    let mut count = 0;
+    for word in text.split_whitespace() {
+        if count == lengths.len() {
+            return r;
+        }
+        let percentage = word.ends_with('%');
+        let number = word
+            .strip_suffix('%')
+            .or_else(|| word.strip_suffix("px"))
+            .unwrap_or(word);
+        lengths[count] = (exact_num::parse_f64(number).unwrap_or(0.0), percentage);
+        count += 1;
+    }
+    let sides = match &lengths[..count] {
         [a] => [*a; 4],
         [a, b] => [*a, *b, *a, *b],
         [a, b, c] => [*a, *b, *c, *b],
         [a, b, c, d] => [*a, *b, *c, *d],
-        _ => [(0.0, false); 4],
+        _ => return r,
     };
     // Chrome's rootMargin resolves vertical percentages against height,
     // horizontal ones against width (LLP 1001's recorded spec deviation).
@@ -322,4 +348,38 @@ fn path_bounds(path: &exact_kernel::clip::ClipPath) -> Option<Rect> {
             f64::from(y + h),
         ]
     })
+}
+
+/// The native allocation's clip in its block root's border-box coordinates.
+/// A placement without a block clips the ordinary frame in its parent's space.
+/// Scrolling moves content inside this fixed allocation. None for implied
+/// popover blocks, which supply layout space and allow visible overflow.
+pub(crate) fn block_clip(
+    kernel: &Kernel,
+    scrolled: &Scrolled,
+    slot: u32,
+    frame: Frame,
+) -> Option<[f64; 4]> {
+    let view = kernel.arena().local_id(slot);
+    if kernel.host_block_implied(view) {
+        return None;
+    }
+    let placed = scrolled.placed_block(kernel, slot);
+    if let Some((entry, parent)) = placed.filter(|(entry, _)| entry.clip_only) {
+        let arena = kernel.arena();
+        let up = arena.frame(parent);
+        let (sx, sy) = scrolled.offset(arena.key(parent));
+        let x = entry.rect[0] + f64::from(up.x) + sx - f64::from(frame.x);
+        let y = entry.rect[1] + f64::from(up.y) + sy - f64::from(frame.y);
+        return Some([x, y, x + entry.rect[2], y + entry.rect[3]]);
+    }
+    let (w, h) = kernel.host_block_size(view)?;
+    let offset = placed
+        .and_then(|(entry, _)| entry.offset)
+        .unwrap_or([0.0; 2]);
+    let (x, y) = (
+        offset[0] - f64::from(frame.x),
+        offset[1] - f64::from(frame.y),
+    );
+    Some([x, y, x + f64::from(w), y + f64::from(h)])
 }

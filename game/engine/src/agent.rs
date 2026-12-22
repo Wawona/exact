@@ -1,6 +1,7 @@
 use crate::values::quote;
 use crate::{
-    json, spatial, Clock, Data, DataError, Entity, Game, Parent, Reader, Sim, Vec2, Vec3, World,
+    json, spatial, Clock, Data, DataError, Entity, Game, Parent, Reader, Sim, TickObserver, Vec2,
+    Vec3, World,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -200,15 +201,27 @@ impl<G: Game> Sim<G> {
                 .get(name)
                 .is_some_and(|deps| deps.iter().all(|n| ready(n)))
     }
+    /// A generated model's identity, its content digest (`hash::of`): the
+    /// renderer's digest for it too, so the model is hashed once.
+    pub fn model_identity(&self, name: &str) -> Option<u64> {
+        self.world.assets.identity(name)
+    }
     /// Current renderer requests, including pending dependencies.
     pub fn presentation_assets(&self) -> impl Iterator<Item = &str> {
         self.world.assets.states.keys().map(String::as_str)
     }
-    /// Named content failures; readiness must never hide a failed declaration.
+    /// Failures that keep a frame from being ready. Streamed audio failures remain in asset diagnostics.
     pub fn asset_failures(&self) -> impl Iterator<Item = &str> {
-        self.world.assets.states.values().filter_map(|s| match s {
-            crate::asset::AssetState::Failed(reason) => Some(reason.as_str()),
-            _ => None,
+        let assets = &self.world.assets;
+        assets.states.iter().filter_map(|(name, state)| {
+            let crate::asset::AssetState::Failed(reason) = state else {
+                return None;
+            };
+            let streamed_sound = assets
+                .sound_catalog
+                .as_deref()
+                .is_some_and(|catalog| catalog.contains_key(name));
+            (!streamed_sound).then_some(reason.as_str())
         })
     }
 
@@ -243,9 +256,18 @@ impl<G: Game> Sim<G> {
         after: impl FnMut(&World, u32),
         inspect: impl Fn(&World, Entity, bool) -> Result<String, String>,
     ) -> String {
+        self.agent_observed(request, after, inspect)
+    }
+    #[doc(hidden)]
+    pub fn agent_observed(
+        &mut self,
+        request: &str,
+        observer: impl TickObserver,
+        inspect: impl Fn(&World, Entity, bool) -> Result<String, String>,
+    ) -> String {
         match Request::parse(request)
             .map_err(|e| e.to_string())
-            .and_then(|q| self.reply(q, after, inspect))
+            .and_then(|q| self.reply(q, observer, inspect))
         {
             Ok(reply) => reply,
             Err(error) => {
@@ -261,7 +283,7 @@ impl<G: Game> Sim<G> {
     fn reply(
         &mut self,
         q: Request,
-        after: impl FnMut(&World, u32),
+        observer: impl TickObserver,
         inspect: impl Fn(&World, Entity, bool) -> Result<String, String>,
     ) -> Result<String, String> {
         if q.width.is_some() != q.height.is_some() {
@@ -271,7 +293,7 @@ impl<G: Game> Sim<G> {
             self.viewport(w, h);
         }
         if let Some(now) = q.now {
-            self.advance_with(now, Clock::Seekable, after);
+            self.advance_observed(now, Clock::Seekable, observer);
         }
         let w = &self.world;
         let tick = w.tick();
@@ -350,8 +372,9 @@ impl<G: Game> Sim<G> {
             "clock" => {
                 let quiescent = self.quiescent();
                 let deadline = if quiescent { String::new() } else { format!(",\"settleAt\":{}", crate::data::text::Float(self.settle_at(q.settle))) };
+                let next = if quiescent || G::paused(&self.args) { String::new() } else { format!(",\"nextTickAt\":{}", crate::data::text::Float(self.next_tick_at())) };
                 let changing = encode(&self.changing(quiescent))?;
-                Ok(format!("{{\"tick\":{tick},\"hash\":\"0x{:016x}\",\"quiescent\":{quiescent},\"changing\":{changing}{deadline}}}", w.hash()))
+                Ok(format!("{{\"tick\":{tick},\"hash\":\"0x{:016x}\",\"quiescent\":{quiescent},\"changing\":{changing}{deadline}{next}}}", w.hash()))
             },
             "logs" => Ok(w.journal_json(q.since)),
             "type" | "tap" => self.synthesize_pad(&q),

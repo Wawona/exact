@@ -38,8 +38,8 @@ fn random(seed: i64) -> i64 {
 
 impl Lattice {
     fn new(seed: f32) -> Lattice {
-        // SVG: the seed is rounded (Chrome rounds half away from zero).
-        let mut seed = seed.round() as i64;
+        // Filter Effects 1 requires truncation toward zero before seed normalization.
+        let mut seed = seed.trunc() as i64;
         if seed <= 0 {
             seed = -(seed % (RAND_M - 1)) + 1;
         }
@@ -78,25 +78,25 @@ impl Lattice {
 
     fn noise2(&self, channel: usize, v: [f64; 2], stitch: Option<&Stitch>) -> f64 {
         let t = v[0] + PERLIN_N;
-        let (mut bx0, rx0) = ((t as i64) & BM, t - (t as i64) as f64);
-        let mut bx1 = (bx0 + 1) & BM;
+        let (mut bx0, rx0) = (t as i64, t - (t as i64) as f64);
+        let mut bx1 = bx0.wrapping_add(1);
         let rx1 = rx0 - 1.0;
         let t = v[1] + PERLIN_N;
-        let (mut by0, ry0) = ((t as i64) & BM, t - (t as i64) as f64);
-        let mut by1 = (by0 + 1) & BM;
+        let (mut by0, ry0) = (t as i64, t - (t as i64) as f64);
+        let mut by1 = by0.wrapping_add(1);
         let ry1 = ry0 - 1.0;
         if let Some(s) = stitch {
             if bx0 >= s.wrap_x {
-                bx0 -= s.width;
+                bx0 = bx0.wrapping_sub(s.width);
             }
             if bx1 >= s.wrap_x {
-                bx1 -= s.width;
+                bx1 = bx1.wrapping_sub(s.width);
             }
             if by0 >= s.wrap_y {
-                by0 -= s.height;
+                by0 = by0.wrapping_sub(s.height);
             }
             if by1 >= s.wrap_y {
-                by1 -= s.height;
+                by1 = by1.wrapping_sub(s.height);
             }
         }
         let (bx0, bx1, by0, by1) = (
@@ -168,8 +168,8 @@ pub(crate) fn turbulence(w: usize, h: usize, linear: bool, rect: Rect, s: Space,
         stitch = Some(Stitch {
             width,
             height,
-            wrap_x: (tx * fx + PERLIN_N) as i64 + width,
-            wrap_y: (ty * fy + PERLIN_N) as i64 + height,
+            wrap_x: ((tx * fx + PERLIN_N) as i64).wrapping_add(width),
+            wrap_y: ((ty * fy + PERLIN_N) as i64).wrapping_add(height),
         });
     }
     for y in rect.1..rect.3 {
@@ -188,11 +188,15 @@ pub(crate) fn turbulence(w: usize, h: usize, linear: bool, rect: Rect, s: Space,
                     sum += if p.fractal { n } else { n.abs() } / ratio;
                     vec = [vec[0] * 2.0, vec[1] * 2.0];
                     ratio *= 2.0;
+                    // The spec's `int`s double each octave and outgrow `i64`
+                    // within `MAX_OCTAVES`, sooner over a vast tile. They wrap,
+                    // as in a release build: over a tile narrower than 2^50
+                    // lattice cells, only octaves adding under 2^-12 see it.
                     if let Some(s) = st.as_mut() {
-                        s.width *= 2;
-                        s.wrap_x = 2 * s.wrap_x - PERLIN_N as i64;
-                        s.height *= 2;
-                        s.wrap_y = 2 * s.wrap_y - PERLIN_N as i64;
+                        s.width = s.width.wrapping_mul(2);
+                        s.wrap_x = s.wrap_x.wrapping_mul(2).wrapping_sub(PERLIN_N as i64);
+                        s.height = s.height.wrapping_mul(2);
+                        s.wrap_y = s.wrap_y.wrapping_mul(2).wrapping_sub(PERLIN_N as i64);
                     }
                 }
                 let value = if p.fractal { (sum + 1.0) / 2.0 } else { sum };
@@ -204,4 +208,93 @@ pub(crate) fn turbulence(w: usize, h: usize, linear: bool, rect: Rect, s: Space,
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unstitched_noise_accepts_large_coordinates() {
+        let lattice = Lattice::new(3.0);
+        for point in [[1e20, 0.25], [0.25, 1e20], [1e20, 1e20]] {
+            for channel in 0..4 {
+                assert!(lattice.noise2(channel, point, None).is_finite());
+            }
+        }
+    }
+
+    /// `numOctaves` at the kernel's cap, stitched, or over a vast tile:
+    /// the stitch values outgrow `i64` and the noise is still drawn.
+    #[test]
+    fn stitched_turbulence_survives_every_octave_and_any_tile() {
+        for tile in [(0.0, 0.0, 100.0, 100.0), (0.0, 0.0, 3.0e38, 3.0e38)] {
+            let img = turbulence(
+                8,
+                8,
+                false,
+                (0, 0, 8, 8),
+                Space {
+                    origin: (0.0, 0.0),
+                    scale: (1.0, 1.0),
+                },
+                Params {
+                    base: (0.05, 0.05),
+                    octaves: exact_svg_filter::MAX_OCTAVES,
+                    seed: 1.0,
+                    fractal: true,
+                    stitch: true,
+                    tile,
+                },
+            );
+            assert!(img.px.iter().all(|v| v.is_finite()), "{tile:?}");
+            assert!(img.px.iter().any(|v| *v > 0.0), "{tile:?}");
+        }
+    }
+
+    #[test]
+    fn turbulence_stitches_opposite_tile_edges() {
+        for (origin, size, base) in [
+            ((0.0, 0.0), (50, 50), (0.033, 0.033)),
+            ((7.0, -13.0), (40, 30), (0.07, 0.11)),
+        ] {
+            let (w, h) = (size.0 + 1, size.1 + 1);
+            for fractal in [false, true] {
+                for octaves in [1, 2, 4] {
+                    // Include both endpoints to compare the continuous tile's edges.
+                    let img = turbulence(
+                        w,
+                        h,
+                        true,
+                        (0, 0, w, h),
+                        Space {
+                            origin,
+                            scale: (1.0, 1.0),
+                        },
+                        Params {
+                            base,
+                            octaves,
+                            seed: 3.0,
+                            fractal,
+                            stitch: true,
+                            tile: (origin.0, origin.1, size.0 as f32, size.1 as f32),
+                        },
+                    );
+                    let pixel = |x, y| &img.px[(y * w + x) * 4..(y * w + x + 1) * 4];
+                    let edges = (0..h)
+                        .map(|y| (pixel(0, y), pixel(w - 1, y)))
+                        .chain((0..w).map(|x| (pixel(x, 0), pixel(x, h - 1))));
+                    for (start, end) in edges {
+                        for (a, b) in start.iter().zip(end) {
+                            assert!(
+                                (a - b).abs() < 1e-6,
+                                "origin={origin:?}, fractal={fractal}, octaves={octaves}: {a} != {b}"
+                            );
+                        }
+                    }
+                    assert!(img.px.as_chunks::<4>().0.iter().any(|p| p != pixel(0, 0)));
+                }
+            }
+        }
+    }
 }

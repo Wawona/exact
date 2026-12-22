@@ -12,8 +12,9 @@
 //   already redacted (a country, a region, a city, a postal code), and the full one comes with the payment.
 // - The final handler's answer is D6's table: `success` closes the sheet; `fail`, `unknown` and `retry` are Google's
 //   error result, which keeps the sheet up for another card or a corrected address.
-// - A call let go cannot withdraw Google's activity: the request is abandoned, and an authorization that arrives is
-//   answered as failed without calling the app (D6 phase 3).
+// - A call let go cannot withdraw Google's activity once it shows: the request is abandoned, and an authorization that
+//   arrives is answered as failed without calling the app (D6 phase 3). Let go before it shows (its start waiting for
+//   the activity's resume, or Google's answer not yet in), the sheet is never opened.
 package exact.payments
 
 import android.app.Activity
@@ -32,6 +33,7 @@ import com.google.android.gms.wallet.WalletConstants
 import com.google.android.gms.wallet.button.ButtonConstants
 import com.google.android.gms.wallet.button.ButtonOptions
 import com.google.android.gms.wallet.button.PayButton
+import dev.exact.canvas.Cause
 import dev.exact.canvas.ExactExtension
 import dev.exact.canvas.ExtensionContext
 import org.json.JSONArray
@@ -44,6 +46,20 @@ private const val BUDGET = 25_000L
 internal fun objectOf(value: Any?): JSONObject? = when (value) {
     is JSONObject -> value
     is String -> try { JSONObject(value) } catch (e: org.json.JSONException) { null }
+    else -> null
+}
+
+/** Non-null, non-empty string at [key], ignoring `JSONObject.NULL` (which `optString` turns into `"null"`). */
+private fun JSONObject.text(key: String): String? =
+    if (isNull(key)) null else (opt(key) as? String)?.ifEmpty { null }
+
+/** Any JSON value (object, array, or primitive) encoded as JSON text, or null for JSON `null`. */
+internal fun jsonText(value: Any?): String? = when (value) {
+    null, JSONObject.NULL -> null
+    is JSONObject, is JSONArray -> value.toString()
+    is String -> JSONObject.quote(value)
+    is Boolean -> value.toString()
+    is Number -> try { JSONObject.numberToString(value) } catch (_: org.json.JSONException) { null }
     else -> null
 }
 
@@ -66,14 +82,18 @@ class PaymentsModule(context: ExtensionContext) : ExactExtension(context) {
         var authorizing = false
         var result: JSONObject? = null
         var option: String? = null
+        /** Withdraws the sheet's start while it waits for the resume ([ExtensionContext.startIntentSenderForResult]). */
+        var withdraw: () -> Boolean = { false }
         val details = JSONObject(args.optJSONObject("details")?.toString() ?: "{}")
     }
     private var sheet: Sheet? = null
 
-    override fun later(name: String, args: JSONObject, reply: (JSONObject) -> Unit) {
+    override fun later(name: String, args: JSONObject, reply: (JSONObject) -> Unit) = later(name, args, null, Cause.none, reply)
+
+    override fun later(name: String, args: JSONObject, preferred: Any?, cause: Cause, reply: (JSONObject) -> Unit) {
         when (name) {
             "paymentRequestStatus" -> status(args, reply)
-            "showPaymentRequest" -> show(args, reply)
+            "showPaymentRequest" -> show(args, cause, reply)
             else -> reply(JSONObject().put("error", "NotSupportedError"))
         }
     }
@@ -105,8 +125,8 @@ class PaymentsModule(context: ExtensionContext) : ExactExtension(context) {
         }
     }
 
-    private fun amount(value: JSONObject?): String = value?.optJSONObject("amount")?.optString("value") ?: "0.00"
-    private fun currency(value: JSONObject?): String = value?.optJSONObject("amount")?.optString("currency") ?: "USD"
+    private fun amount(value: JSONObject?): String = value?.optJSONObject("amount")?.text("value") ?: "0.00"
+    private fun currency(value: JSONObject?): String = value?.optJSONObject("amount")?.text("currency") ?: "USD"
 
     /** The details as Google's `transactionInfo`. */
     private fun transaction(details: JSONObject, country: String?): JSONObject {
@@ -137,8 +157,8 @@ class PaymentsModule(context: ExtensionContext) : ExactExtension(context) {
         return JSONObject().put("shippingOptions", options).put("defaultSelectedOptionId", selected ?: options.getJSONObject(0).getString("id"))
     }
 
-    private fun show(args: JSONObject, reply: (JSONObject) -> Unit) {
-        if (context.origin != "app") return reply(JSONObject().put("error", "NotAllowedError").put("message", "person-required"))
+    private fun show(args: JSONObject, cause: Cause, reply: (JSONObject) -> Unit) {
+        if (!cause.app) return reply(JSONObject().put("error", "NotAllowedError").put("message", "person-required"))
         if (sheet != null) return reply(JSONObject().put("error", "AbortError").put("message", "a payment sheet is up"))
         val data = googleData(args) ?: return reply(JSONObject().put("error", "NotSupportedError"))
         val details = args.optJSONObject("details") ?: JSONObject()
@@ -155,25 +175,35 @@ class PaymentsModule(context: ExtensionContext) : ExactExtension(context) {
             request.put("shippingOptionRequired", true)
             shippingOptions(details.optJSONArray("shippingOptions"))?.let { request.put("shippingOptionParameters", it) }
         }
-        if (options.optBoolean("requestBillingAddress")) {
+        // Without shipping, the payer's name and phone come with the card's billing address (its `MIN` format has the
+        // name), as Apple Pay's contact fields give them whatever the shipping.
+        val payer = !shipping && (options.optBoolean("requestPayerName") || options.optBoolean("requestPayerPhone"))
+        if (options.optBoolean("requestBillingAddress") || payer) {
             val methods = request.optJSONArray("allowedPaymentMethods") ?: JSONArray()
-            for (i in 0 until methods.length()) methods.getJSONObject(i).optJSONObject("parameters")?.put("billingAddressRequired", true)
+            for (i in 0 until methods.length()) methods.getJSONObject(i).optJSONObject("parameters")?.let { p ->
+                p.put("billingAddressRequired", true)
+                if (!shipping && options.optBoolean("requestPayerPhone")) {
+                    p.put("billingAddressParameters", (p.optJSONObject("billingAddressParameters") ?: JSONObject()).put("phoneNumberRequired", true))
+                }
+            }
         }
         val intents = JSONArray().put("PAYMENT_AUTHORIZATION")
-        if (shipping && args.has("onshippingaddresschange")) intents.put("SHIPPING_ADDRESS")
-        if (shipping && args.has("onshippingoptionchange")) intents.put("SHIPPING_OPTION")
+        if (shipping && !args.isNull("onshippingaddresschange")) intents.put("SHIPPING_ADDRESS")
+        if (shipping && !args.isNull("onshippingoptionchange")) intents.put("SHIPPING_OPTION")
         request.put("callbackIntents", intents)
         val ours = PaymentDataRequest.fromJson(request.toString())
         val made = paymentDataRequest?.invoke(ours) ?: ours
-        val s = Sheet(context.request ?: 0, details.optString("id").ifEmpty { java.util.UUID.randomUUID().toString() }, args, reply)
+        val s = Sheet(cause.request ?: 0, details.optString("id").ifEmpty { java.util.UUID.randomUUID().toString() }, args, reply)
         sheet = s
         current = this
         context.log("payments: ${s.id}: shown, $GOOGLE")
         client.loadPaymentData(made).addOnCompleteListener { task ->
             when {
                 task.isSuccessful -> finish(s, Activity.RESULT_OK, task.result)
+                // Let go before Google answered: nothing opens.
+                task.exception is ResolvableApiException && s.letGo -> finish(s, Activity.RESULT_CANCELED, null)
                 task.exception is ResolvableApiException -> {
-                    context.startIntentSenderForResult((task.exception as ResolvableApiException).resolution.intentSender) { code, intent ->
+                    s.withdraw = context.startIntentSenderForResult((task.exception as ResolvableApiException).resolution.intentSender) { code, intent ->
                         finish(s, code, intent?.let { PaymentData.getFromIntent(it) }, intent)
                     }
                 }
@@ -201,12 +231,12 @@ class PaymentsModule(context: ExtensionContext) : ExactExtension(context) {
 
     /** Run the app's handler named by [keyword] for the sheet up; null past the budget or on an error. */
     private fun ask(s: Sheet, keyword: String, arg: JSONObject, done: (JSONObject?) -> Unit) {
-        val handler = s.args.optString(keyword).ifEmpty { return done(null) }
+        val handler = s.args.text(keyword) ?: return done(null)
         var answered = false
         val finish = { value: JSONObject? -> if (!answered) { answered = true; done(value) } }
         main.postDelayed({ if (!answered) { context.log("payments: $handler for ${s.id}: past its budget"); finish(null) } }, BUDGET)
         context.invoke("request:${s.request}", handler, arg) { answer ->
-            finish(answer.optString("text").ifEmpty { null }?.let { objectOf(it) })
+            finish(answer.text("text")?.let { objectOf(it) })
         }
     }
 
@@ -232,17 +262,18 @@ class PaymentsModule(context: ExtensionContext) : ExactExtension(context) {
                 .put("city", it.optString("locality")).put("postalCode", it.optString("postalCode")) } ?: JSONObject.NULL)
         val keyword = if (trigger == "SHIPPING_OPTION") "onshippingoptionchange" else "onshippingaddresschange"
         ask(s, keyword, shown) { u ->
+            if (s.letGo) return@ask complete("{}")
             val update = JSONObject()
             val details = s.details
             if (u == null) return@ask complete(update.put("error", JSONObject().put("reason", "OTHER_ERROR").put("message", "unavailable").put("intent", "SHIPPING_ADDRESS")).toString())
-            for (k in listOf("total", "displayItems", "shippingOptions")) if (u.has(k)) details.put(k, u.get(k))
+            for (k in listOf("total", "displayItems", "shippingOptions")) if (!u.isNull(k)) details.put(k, u.get(k))
             update.put("newTransactionInfo", transaction(details, null))
             shippingOptions(details.optJSONArray("shippingOptions"))?.let { p ->
                 s.option?.let { chosen -> p.put("defaultSelectedOptionId", chosen) }
                 update.put("newShippingOptionParameters", p)
             }
-            val error = u.optString("error").ifEmpty { u.optJSONObject("shippingAddressErrors")?.let { e -> e.keys().asSequence().map { e.optString(it) }.firstOrNull() } ?: "" }
-            if (error.isNotEmpty()) update.put("error", JSONObject().put("reason", "SHIPPING_ADDRESS_UNSERVICEABLE").put("message", error).put("intent", "SHIPPING_ADDRESS"))
+            val error = u.text("error") ?: u.optJSONObject("shippingAddressErrors")?.let { e -> e.keys().asSequence().mapNotNull { e.text(it) }.firstOrNull() }
+            if (error != null) update.put("error", JSONObject().put("reason", "SHIPPING_ADDRESS_UNSERVICEABLE").put("message", error).put("intent", "SHIPPING_ADDRESS"))
             complete(update.toString())
         }
     }
@@ -259,40 +290,49 @@ class PaymentsModule(context: ExtensionContext) : ExactExtension(context) {
         }
         val ship = payment.optJSONObject("shippingAddress")
         val info = payment.optJSONObject("paymentMethodData")
+        // The payer's name and phone come from the shipping address, or without shipping from the card's billing address,
+        // and only when the call asked for them: otherwise they are null, as the spec and the runner's sheet have them.
+        val o = s.args.optJSONObject("options") ?: JSONObject()
+        val contact = ship ?: info?.optJSONObject("info")?.optJSONObject("billingAddress")
+        val name = contact?.takeIf { o.optBoolean("requestPayerName") }?.text("name")
+        val phone = contact?.takeIf { o.optBoolean("requestPayerPhone") }?.text("phoneNumber")
         val response = JSONObject().put("requestId", s.id).put("methodName", GOOGLE).put("details", payment)
             .put("shippingAddress", address(ship) ?: JSONObject.NULL).put("shippingOption", s.option ?: JSONObject.NULL)
-            .put("payerName", ship?.optString("name") ?: JSONObject.NULL).put("payerEmail", payment.optString("email").ifEmpty { null } ?: JSONObject.NULL)
-            .put("payerPhone", ship?.optString("phoneNumber")?.ifEmpty { null } ?: JSONObject.NULL)
+            .put("payerName", name ?: JSONObject.NULL).put("payerEmail", payment.text("email") ?: JSONObject.NULL)
+            .put("payerPhone", phone ?: JSONObject.NULL)
         s.authorizing = true
         ask(s, "onpaymentauthorized", response) { value ->
             s.authorizing = false
             val retry = value?.optJSONObject("retry")
             if (retry != null) {
-                val field = retry.optJSONObject("shippingAddress")?.let { e -> e.keys().asSequence().map { e.optString(it) }.firstOrNull() }
+                val field = retry.optJSONObject("shippingAddress")?.let { e -> e.keys().asSequence().mapNotNull { e.text(it) }.firstOrNull() }
                 return@ask complete(if (field != null) failed(field, "SHIPPING_ADDRESS", "SHIPPING_ADDRESS_INVALID")
-                    else failed(retry.optString("error").ifEmpty { "Try another card." }, "PAYMENT_AUTHORIZATION", "PAYMENT_DATA_INVALID"))
+                    else failed(retry.text("error") ?: "Try another card.", "PAYMENT_AUTHORIZATION", "PAYMENT_DATA_INVALID"))
             }
-            val result = value?.optString("result")?.takeIf { it in listOf("success", "fail", "unknown") } ?: "fail"
+            val result = value?.text("result")?.takeIf { it in listOf("success", "fail", "unknown") } ?: "fail"
             val out = JSONObject().put("requestId", s.id).put("methodName", GOOGLE).put("result", result)
                 .put("shippingAddress", response.opt("shippingAddress")).put("shippingOption", response.opt("shippingOption"))
                 .put("payerName", response.opt("payerName")).put("payerEmail", response.opt("payerEmail")).put("payerPhone", response.opt("payerPhone"))
-                .put("android", JSONObject().put("paymentMethodDescription", info?.optString("description") ?: "").put("cardNetwork", info?.optJSONObject("info")?.optString("cardNetwork") ?: ""))
+                .put("android", JSONObject().put("paymentMethodDescription", info?.text("description") ?: "").put("cardNetwork", info?.optJSONObject("info")?.text("cardNetwork") ?: ""))
             if (value == null) out.put("message", "authorize-timeout")
-            value?.opt("data")?.let { out.put("data", it.toString()) }
+            if (value != null && !value.isNull("data")) jsonText(value.opt("data"))?.let { out.put("data", it) }
             s.result = out
             context.log("payments: ${s.id}: $result")
-            // Past the budget the request is abandoned: no later authorization calls the app (D6).
-            if (value == null) s.letGo = true
+            // Past the budget the request ends for the app (D6): the send answers the failure now, though Google's
+            // sheet stays up, and the request is abandoned, so no later authorization calls the app.
+            if (value == null && !s.letGo) { s.letGo = true; s.reply(out) }
             complete(if (result == "success") JSONObject().put("transactionState", "SUCCESS").toString()
                 else failed("The payment didn’t go through.", "PAYMENT_AUTHORIZATION", "PAYMENT_DATA_INVALID"))
         }
     }
 
-    /** The call was let go: Google's activity stays, so the request is abandoned (D6 phase 3). */
+    /** The call was let go: a sheet waiting to open never does; one up stays, so the request is abandoned (D6
+     * phase 3). A final handler running then finishes, and its answer is Google's; a later authorization calls none. */
     override fun cancel(request: Int) {
         val s = sheet ?: return
-        if (s.request != request || s.authorizing) return
+        if (s.request != request) return
         s.letGo = true
+        if (s.withdraw()) return finish(s, Activity.RESULT_CANCELED, null)
         context.log("payment ${s.id}: abandoned, its call was let go; the sheet stays until it is closed")
     }
 

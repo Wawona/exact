@@ -2,16 +2,9 @@
 //! post's date line and its like count, formatted in the view from numbers
 //! the view holds, so an optimistic `+1` is a view change.
 
+use crate::source::{boxed, NoData, Source};
 use exact_kernel::{Kernel, PropId};
-use exact_runner::{DataError, DataSource, Runner, Value};
-
-struct NoData;
-
-impl DataSource for NoData {
-    fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
-        Err(DataError::UnknownSource(source.into()))
-    }
-}
+use exact_runner::{Runner, Value};
 
 const SRC: &str = r#"component App
   state createdAt = 1790000000000
@@ -28,11 +21,51 @@ const SRC: &str = r#"component App
       text (likes > 0 ? formatNumber(likes, "compact") : "") testId="likes"
 "#;
 
-fn text(r: &Runner<NoData>, id: &str) -> String {
+fn text(r: &Runner<Source>, id: &str) -> String {
     let k = r.kernel();
     let key = k.find_by_test_id(id)[0];
     let node = k.node_by_key(key).unwrap();
     node.props.str(PropId::Text).unwrap_or("").to_string()
+}
+
+#[test]
+fn a_date_input_s_day_key_has_a_label() {
+    let src = r#"fn label(day: string): string = formatDate(day, -420, "medium")
+component App
+  state due = "2026-10-16"
+  action pick(day: string)
+    due = day
+  view
+    column
+      input type="date" value=due change=pick
+      text label(due) testId="due"
+      text formatDate(due, 840, "iso") testId="key"
+"#;
+    let plan = contract::compile(src).unwrap();
+    let mut r = Runner::boot(
+        plan,
+        boxed(NoData),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    assert_eq!(text(&r, "due"), "Oct 16, 2026");
+    assert_eq!(text(&r, "key"), "2026-10-16");
+    r.act("pick", vec![Value::str("2024-02-29")]).unwrap();
+    assert_eq!(text(&r, "due"), "Feb 29, 2024");
+    r.act("pick", vec![Value::str("2026-02-29")]).unwrap();
+    assert_eq!(text(&r, "due"), "");
+    for call in [
+        r#"formatDate(true, 0, "medium")"#,
+        r#"formatDate(["2026-10-16"], 0, "medium")"#,
+        r#"formatDate(some("2026-10-16"), 0, "medium")"#,
+        r#"formatTime("2026-10-16", 0, "short")"#,
+    ] {
+        let err =
+            contract::compile(&format!("component A\n  view\n    text {call}\n")).unwrap_err();
+        assert_eq!(err.id, "type-argument", "{call}: {err}");
+    }
 }
 
 #[test]
@@ -41,7 +74,7 @@ fn a_post_s_date_and_count_are_formatted_in_the_view() {
     assert_eq!(exact_runner::uses(&plan).to_string(), "format");
     let mut r = Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -88,7 +121,7 @@ fn a_style_is_a_listed_literal() {
     assert_eq!(e.id, "type-format-style", "{e}");
     assert!(
         e.message
-            .contains(r#"one of `"day"`, `"day-time"`, `"list"`"#),
+            .contains(r#"one of `"day"`, `"day-time"`, `"list"`, `"section"`"#),
         "{e}"
     );
     // A wrapper can't forward a style: its parameter is an expression.
@@ -129,7 +162,7 @@ fn the_roster_names_are_the_roster_s() {
         assert_eq!(exact_runner::uses(&plan).to_string(), "", "{src}");
         let r = Runner::boot(
             plan,
-            NoData,
+            boxed(NoData),
             Kernel::with_monospace(),
             Default::default(),
             "/",
@@ -142,8 +175,9 @@ fn the_roster_names_are_the_roster_s() {
     let e = contract::compile("component A\n  view\n    text formatDate(0, 0)\n").unwrap_err();
     assert_eq!(e.id, "type-arity", "{e}");
     assert!(
-        e.message
-            .contains(r#"formatDate(number, number, "medium" | "month-year" | "iso")"#),
+        e.message.contains(
+            r#"formatDate(number | string, number, "medium" | "month-year" | "month-day" | "iso")"#
+        ),
         "{e}"
     );
 }
@@ -170,7 +204,7 @@ fn a_field_s_number_an_age_and_an_iso_day() {
     assert_eq!(exact_runner::uses(&plan).to_string(), "");
     let mut r = Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -186,7 +220,7 @@ fn a_field_s_number_an_age_and_an_iso_day() {
     assert_eq!(exact_runner::uses(&plan).to_string(), "format");
     let r = Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -205,9 +239,11 @@ fn a_field_s_number_an_age_and_an_iso_day() {
     assert_eq!(e.id, "type-argument", "{e}");
 }
 
-/// LLP 1102 §3.2 (decided (c)): `toFixed` and `formatDecimal` are linked
-/// `format` entries; `digits` is a whole-number literal in each one's range,
-/// written at the call, as a style is.
+/// LLP 1102 §3.2 (decided (c)), LLP 1054.000.003 D9: `toFixed` and
+/// `formatDecimal` are linked `format` entries; `formatDecimal`'s `digits`
+/// stays a whole-number literal (`0..=20`), while `toFixed`'s and
+/// `formatNumber(..., "decimal", ...)`'s are checked at compile time when
+/// written as literals.
 #[test]
 fn money_is_format_decimal_and_a_measure_is_to_fixed() {
     let src = r#"component App
@@ -222,7 +258,7 @@ fn money_is_format_decimal_and_a_measure_is_to_fixed() {
     assert_eq!(exact_runner::uses(&plan).to_string(), "format");
     let r = Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -237,23 +273,243 @@ fn money_is_format_decimal_and_a_measure_is_to_fixed() {
     for (call, given) in [
         ("(1.5).toFixed(101)", "given `101`"),
         ("(1.5).toFixed(2.5)", "given `2.5`"),
-        ("(1.5).toFixed(1 + 1)", "given an expression"),
+        ("(1.5).toFixed(-1)", "given `-1`"),
         ("formatDecimal(5, 21)", "given `21`"),
+        ("formatDecimal(5, -1)", "given `-1`"),
+        ("formatDecimal(5, 1 + 1)", "given an expression"),
+        (r#"formatNumber(1, "decimal", 101)"#, "given `101`"),
+        (r#"formatNumber(1, "decimal", 1.5)"#, "given `1.5`"),
+        (r#"formatNumber(1, "decimal", -1)"#, "given `-1`"),
     ] {
         let e = contract::compile(&format!("component A\n  view\n    text {call}\n")).unwrap_err();
         assert_eq!(e.id, "type-literal-digits", "{call}: {e}");
         assert!(e.message.contains(given), "{call}: {e}");
     }
-    let e = contract::compile("component A\n  view\n    text (1.5).toFixed(-1)\n").unwrap_err();
-    assert_eq!(e.id, "type-literal-digits", "{e}");
-    // A wrapper can't forward the digits: its parameter is an expression.
+    // `formatDecimal`'s digits stay a literal: a wrapper cannot forward them.
     let e = contract::compile(
-        "fn money(v: number, d: number): string = v.toFixed(d)\ncomponent A\n  view\n    text money(1, 2)\n",
+        "fn dec_units(v: number, d: number): string = formatDecimal(v, d)\ncomponent A\n  view\n    text dec_units(100, 2)\n",
     )
     .unwrap_err();
     assert_eq!(e.id, "type-literal-digits", "{e}");
     let e = contract::compile("component A\n  view\n    text \"1.5\".toFixed(2)\n").unwrap_err();
     assert_eq!(e.id, "type-argument", "{e}");
+}
+
+/// LLP 1054.000.003 D7/D9 (expo/exact#2786): `formatNumber`'s currency code and
+/// decimal digit count, and `toFixed`'s digit count, take computed values of
+/// their type; values outside the 24 codes or 0..=100 print `""`.
+#[test]
+fn computed_currency_code_and_digit_count_compile_and_format() {
+    let codes: Vec<&str> = exact_plan::Stdlib::FormatNumber.params()[2]
+        .split(" | ")
+        .filter(|c| c.starts_with('"'))
+        .map(|c| c.trim_matches('"'))
+        .collect();
+    let literals: String = codes
+        .iter()
+        .map(|c| {
+            format!("      text formatNumber(1234.5, \"currency\", \"{c}\") testId=\"lit-{c}\"\n")
+        })
+        .collect();
+    let src = format!(
+        r#"fn dec(v: number, d: number): string = formatNumber(v, "decimal", d)
+fn cur(v: number, c: string): string = formatNumber(v, "currency", c)
+fn fix(v: number, d: number): string = v.toFixed(d)
+
+component App
+  state amount = 1.5
+  state code = "USD"
+  state n = 2
+  state zero = 0
+  action setCode(c: string)
+    code = c
+  action setDigits(d: number)
+    n = d
+  action setAmount(a: number)
+    amount = a
+  view
+    column
+      text formatNumber(amount, "currency", code) testId="cur"
+      text formatNumber(amount, "decimal", n) testId="dec"
+      text amount.toFixed(n) testId="fix"
+      text formatNumber(amount, "decimal", zero / zero) testId="dec-nan"
+      text formatNumber(amount, "decimal", 1 / zero) testId="dec-inf"
+      text amount.toFixed(zero / zero) testId="fix-nan"
+      text amount.toFixed(1 / zero) testId="fix-inf"
+      text cur(amount, code) testId="fn-cur"
+      text dec(amount, n) testId="fn-dec"
+      text fix(amount, n) testId="fn-fix"
+      Price(amount=amount, code=code, digits=n)
+      LiteralPrice(amount=1.5, code="XXX", digits=-0)
+{literals}
+component Price
+  props
+    amount: number
+    code: string
+    digits: number
+  view
+    column
+      text formatNumber(amount, "currency", code) testId="prop-cur"
+      text formatNumber(amount, "decimal", digits) testId="prop-dec"
+      text amount.toFixed(digits) testId="prop-fix"
+
+component LiteralPrice
+  props
+    amount: number
+    code: string
+    digits: number
+  view
+    column
+      text formatNumber(amount, "currency", code) testId="lit-prop-cur"
+      text formatNumber(amount, "decimal", digits) testId="lit-prop-dec"
+      text amount.toFixed(digits) testId="lit-prop-fix"
+"#
+    );
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = TempDir(std::env::temp_dir().join(format!(
+        "exact-contract-format-computed-{}",
+        std::process::id()
+    )));
+    std::fs::create_dir_all(dir.0.join("strings")).unwrap();
+    std::fs::write(dir.0.join("app.contract"), &src).unwrap();
+    std::fs::write(dir.0.join("strings/en.json"), "{}").unwrap();
+    std::fs::write(dir.0.join("strings/de.json"), "{}").unwrap();
+    let (plan, _) = contract::compile_path_all(&dir.0.join("app.contract"), false).unwrap();
+    assert_eq!(exact_runner::uses(&plan).to_string(), "format");
+    let mut r = Runner::boot(
+        plan,
+        boxed(NoData),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    for (locale, usd_15, dec_15, cad_12345) in [
+        ("en-US", "$1.50", "1.50", "CA$1,234.50"),
+        ("de-DE", "1,50\u{a0}$", "1,50", "1.234,50\u{a0}CA$"),
+    ] {
+        r.set_place(locale, "UTC", None).unwrap();
+        r.act("setAmount", vec![Value::Number(1.5)]).unwrap();
+        r.act("setCode", vec![Value::str("USD")]).unwrap();
+        r.act("setDigits", vec![Value::Number(2.0)]).unwrap();
+        for id in ["cur", "fn-cur", "prop-cur"] {
+            assert_eq!(text(&r, id), usd_15, "{locale} {id}");
+        }
+        for id in ["dec", "fn-dec", "prop-dec"] {
+            assert_eq!(text(&r, id), dec_15, "{locale} {id}");
+        }
+        for id in ["fix", "fn-fix", "prop-fix"] {
+            assert_eq!(text(&r, id), "1.50", "{locale} {id}");
+        }
+        for id in ["dec-nan", "dec-inf", "fix-nan", "fix-inf"] {
+            assert_eq!(text(&r, id), "", "{locale} {id}");
+        }
+        // Literal props substituted into a child keep their runtime semantics.
+        assert_eq!(text(&r, "lit-prop-cur"), "", "{locale} lit-prop-cur");
+        assert_eq!(text(&r, "lit-prop-dec"), "2", "{locale} lit-prop-dec");
+        assert_eq!(text(&r, "lit-prop-fix"), "2", "{locale} lit-prop-fix");
+        // Every one of the 24 codes computed equals its literal's string.
+        r.act("setAmount", vec![Value::Number(1234.5)]).unwrap();
+        for &c in &codes {
+            r.act("setCode", vec![Value::str(c)]).unwrap();
+            let want = text(&r, &format!("lit-{c}"));
+            if c == "CAD" {
+                assert_eq!(want, cad_12345, "{locale} CAD");
+            }
+            assert_eq!(text(&r, "cur"), want, "{locale} {c}");
+            assert_eq!(text(&r, "prop-cur"), want, "{locale} prop {c}");
+        }
+        // Invalid computed codes print `""` without trapping.
+        for bad in ["XXX", "usd", " USD", ""] {
+            r.act("setCode", vec![Value::str(bad)]).unwrap();
+            assert_eq!(text(&r, "cur"), "", "{locale} code {bad:?}");
+        }
+        // Invalid computed counts print `""`, and `-0` equals `0`.
+        r.act("setAmount", vec![Value::Number(1.5)]).unwrap();
+        for bad in [-1.0, 101.0, 2.5] {
+            r.act("setDigits", vec![Value::Number(bad)]).unwrap();
+            assert_eq!(text(&r, "dec"), "", "{locale} decimal {bad}");
+            assert_eq!(text(&r, "fix"), "", "{locale} toFixed {bad}");
+        }
+        r.act("setDigits", vec![Value::Number(-0.0)]).unwrap();
+        assert_eq!(text(&r, "dec"), "2", "{locale} decimal -0");
+        assert_eq!(text(&r, "fix"), "2", "{locale} toFixed -0");
+    }
+}
+
+/// Keyframe declarations are not component-expanded, so bad formatter literals
+/// (including negated numbers) stay refused beside child components and beside
+/// valid substituted-prop calls, without changing non-formatter roster calls or
+/// enum-comparison handling; expanded views still infer and fold substituted
+/// props cleanly.
+#[test]
+fn keyframes_still_refuse_bad_formatter_literals_beside_components() {
+    let layouts = [
+        (
+            "single",
+            "component App\n  view\n    text \"a\" animation=\"k 1s\"\n",
+        ),
+        (
+            "two-components",
+            "component App\n  view\n    column\n      text \"a\" animation=\"k 1s\"\n      Child()\ncomponent Child\n  view\n    text \"b\"\n",
+        ),
+        (
+            "with-deferred-prop",
+            "component App\n  view\n    column\n      text \"a\" animation=\"k 1s\"\n      Price(code=\"XXX\", digits=-1)\ncomponent Price\n  props\n    code: string\n    digits: number\n  view\n    column\n      text formatNumber(1.5, \"currency\", code)\n      text `${(1.5).toFixed(digits)}`\n",
+        ),
+    ];
+    for (label, body) in layouts {
+        for bad in [
+            "(1).toFixed(101).length",
+            "(1).toFixed(-1).length",
+            "(1).toFixed(-0).length",
+            r#"sum([0].map(i => i == 0 ? 1 : formatNumber(1, "currency", "XXX").length))"#,
+            r#"sum([0].map(i => i == 0 ? 1 : formatNumber(1, "decimal", -1).length))"#,
+            r#"sum([0].map(i => i == 0 ? 1 : formatNumber(1, "decimal", 101).length))"#,
+        ] {
+            let src = format!("keyframes k\n  from opacity={bad}\n  to opacity=1\n{body}");
+            let err = contract::compile(&src).unwrap_err();
+            assert_eq!(err.id, "lower-keyframes", "{label} {bad}: {err}");
+        }
+        // Computed values forwarded via a `fn` parameter and non-formatter calls
+        // in untaken branches keep folding in keyframes.
+        for ok in [
+            "fn show(d: number): number = (1).toFixed(d).length\nkeyframes k\n  from opacity=show(-1)\n  to opacity=show(101)\n",
+            "keyframes k\n  from opacity=(1).toFixed(0).length\n  to opacity=1\n",
+            "keyframes k\n  from opacity=sum([0].map(i => i == 0 ? 1 : sum(range(-1))))\n  to opacity=1\n",
+        ] {
+            let src = format!("{ok}{body}");
+            contract::compile(&src).unwrap_or_else(|e| panic!("{label} {ok}: {e}"));
+        }
+    }
+
+    // Keyframe formatter checks stay independent of enum-comparison handling.
+    let enum_kf = "enum Mode\n  \"a\"\n  \"b\"\nfn ms(): Mode[] = []\nkeyframes k\n  from opacity=max(ms().includes(\"a\") ? 0 : 1, 0)\n  to opacity=1\n";
+    for (label, body) in layouts {
+        let src = format!("{enum_kf}{body}");
+        contract::compile(&src).unwrap_or_else(|e| panic!("{label} enum-kf: {e}"));
+    }
+
+    // Expanded view lowering still infers substituted-prop formatter calls as `string`
+    // (for example refusing a computed string branch on `opacity`, rather than losing its type).
+    let expanded_style = r#"component App
+  state on = true
+  view
+    Price(on=on, code="XXX")
+component Price
+  props
+    on: bool
+    code: string
+  view
+    box opacity=(on ? 1 : formatNumber(1.5, "currency", code))
+"#;
+    let err = contract::compile(expanded_style).unwrap_err();
+    assert_eq!(err.id, "lower-attr-type", "{err}");
 }
 
 /// LLP 1116 D8: a bill's grouped total, its currency and a share as a
@@ -272,12 +528,13 @@ fn a_total_its_currency_and_a_share() {
       text formatNumber(total, "currency", "USD") testId="usd"
       text formatNumber(total, "currency", "JPY") testId="yen"
       text formatNumber(share, "percent") testId="share"
+      text formatNumber(total, "decimal", 2) testId="cents"
 "#;
     let plan = contract::compile(src).unwrap();
     assert_eq!(exact_runner::uses(&plan).to_string(), "format");
     let mut r = Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -287,6 +544,7 @@ fn a_total_its_currency_and_a_share() {
     assert_eq!(text(&r, "usd"), "$1,481.47");
     assert_eq!(text(&r, "yen"), "¥1,481");
     assert_eq!(text(&r, "share"), "26%");
+    assert_eq!(text(&r, "cents"), "1,481.47");
     r.act("refund", vec![]).unwrap();
     assert_eq!(text(&r, "usd"), "-$5.00");
     for (call, says) in [
@@ -303,6 +561,15 @@ fn a_total_its_currency_and_a_share() {
             r#"given `"XYZ"`"#,
         ),
         (r#"formatNumber(total, "money")"#, r#"given `"money"`"#),
+        // expo/exact#491: a digit count is `decimal`'s only.
+        (
+            r#"formatNumber(total, "currency", 2)"#,
+            r#"fraction digit count only with `"decimal"`"#,
+        ),
+        (
+            r#"formatNumber(total, "percent", 0)"#,
+            r#"fraction digit count only with `"decimal"`"#,
+        ),
     ] {
         let e =
             contract::compile(&src.replace(r#"formatNumber(total, "decimal")"#, call)).unwrap_err();
@@ -313,8 +580,55 @@ fn a_total_its_currency_and_a_share() {
     assert_eq!(e.id, "type-arity", "{e}");
     assert!(
         e.message.contains(
-            r#"formatNumber(number, "compact" | "decimal" | "currency" | "percent", "USD" | "EUR" | …?)"#
+            r#"formatNumber(number, "compact" | "decimal" | "currency" | "percent", "USD" | "EUR" | … | 0..=100?)"#
         ),
         "{e}"
     );
+    // Listed currency codes in backticks are string literals, never shape type mismatches.
+    let e = contract::compile(
+        "shape USD\n  amount: number\nshape EUR\n  amount: number\ncomponent App\n  view\n    text formatNumber(1.5, \"currency\", 2)\n",
+    )
+    .unwrap_err();
+    assert_eq!(e.id, "type-format-style", "{e}");
+    assert!(
+        e.message
+            .contains(r#"fraction digit count only with `"decimal"`"#)
+            && !e.message.contains("have the same fields"),
+        "{e}"
+    );
+}
+
+#[test]
+fn format_time_iso_formats_24_hour_seconds_without_loading_format_tables() {
+    let src = r#"component App
+  state at = 1790000000000
+  state offset = 0
+  action shift(ms: number, off: number)
+    at = ms
+    offset = off
+  view
+    column
+      text formatTime(at, offset, "iso") testId="iso"
+"#;
+    let plan = contract::compile(src).unwrap();
+    assert!(plan.format.is_none());
+    assert_eq!(exact_runner::uses(&plan).to_string(), "");
+    let mut r = Runner::boot(
+        plan,
+        boxed(NoData),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    assert_eq!(text(&r, "iso"), "14:13:20");
+    r.act("shift", vec![Value::Number(-1000.0), Value::Number(0.0)])
+        .unwrap();
+    assert_eq!(text(&r, "iso"), "23:59:59");
+    r.act("shift", vec![Value::Number(-0.5), Value::Number(0.0)])
+        .unwrap();
+    assert_eq!(text(&r, "iso"), "00:00:00");
+    r.act("shift", vec![Value::Number(0.0), Value::Number(1081.0)])
+        .unwrap();
+    assert_eq!(text(&r, "iso"), "");
 }

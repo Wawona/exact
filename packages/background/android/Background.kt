@@ -11,7 +11,7 @@
 //   the floor holds (D12's `flexInterval`).
 // - When WorkManager runs [BackgroundWorker], the live session's module raises the tag's event and the worker returns
 //   once its invocation ended. With no session in the process (the app's activity gone) the worker retries a `sync`
-//   at WorkManager's backoff and skips a `periodicsync`: the headless session is not built (§14 stage 3), and a `sync`
+//   at WorkManager's backoff and skips a `periodicsync`: the worker boots no session yet (§14 stage 3), and a `sync`
 //   still fires at the next launch.
 // - The status is `denied` while `ActivityManager.isBackgroundRestricted()` is true (D14), with the standby bucket.
 package exact.background
@@ -56,6 +56,7 @@ class BackgroundModule(context: ExtensionContext) : ExactExtension(context) {
                                var minInterval: Double? = null, var lastRun: Double? = null)
 
     private val main = Handler(Looper.getMainLooper())
+    private val epochAtZero = System.currentTimeMillis().toDouble() - context.now()
     private val app: Context get() = context.application
     private val prefs get() = app.getSharedPreferences("exact.background", Context.MODE_PRIVATE)
     private val work get() = WorkManager.getInstance(app)
@@ -107,7 +108,10 @@ class BackgroundModule(context: ExtensionContext) : ExactExtension(context) {
         }
     }
 
-    override fun resumed() = context.changed("background.backgroundSyncStatus")
+    override fun resumed() {
+        context.changed("background.backgroundSyncStatus")
+        fire()
+    }
 
     private fun error(code: String) = JSONObject().put("error", code)
 
@@ -137,6 +141,10 @@ class BackgroundModule(context: ExtensionContext) : ExactExtension(context) {
 
     // Registrations
 
+    // Persist epoch times: outside the agent read live wall time so sleep-pausing
+    // monotonic clocks do not lag behind WorkManager deadlines.
+    private fun now() = if (context.agent) epochAtZero + context.now() else System.currentTimeMillis().toDouble()
+
     private fun read() {
         val kept = try { JSONObject(prefs.getString("tags", "{}") ?: "{}") } catch (e: Exception) { JSONObject() }
         for (kind in kept.keys()) {
@@ -163,7 +171,7 @@ class BackgroundModule(context: ExtensionContext) : ExactExtension(context) {
 
     private fun register(kind: String, tag: String, interval: Double?) {
         if ("$kind $tag" in raised) again += "$kind $tag"
-        val r = tags[kind]?.get(tag) ?: Registration(context.now())
+        val r = tags[kind]?.get(tag) ?: Registration(now())
         r.minInterval = interval
         tags.getOrPut(kind) { HashMap() }[tag] = r
         keep(kind)
@@ -177,7 +185,7 @@ class BackgroundModule(context: ExtensionContext) : ExactExtension(context) {
         val connected = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
         val data = Data.Builder().putString("kind", kind).putString("tag", tag).build()
         if (kind == "sync") {
-            val delay = maxOf(0.0, (r.notBefore ?: 0.0) - context.now()).toLong()
+            val delay = maxOf(0.0, (r.notBefore ?: 0.0) - now()).toLong()
             val request = OneTimeWorkRequestBuilder<BackgroundWorker>().setConstraints(connected).setInputData(data)
                 .setInitialDelay(delay, TimeUnit.MILLISECONDS).build()
             work.enqueueUniqueWork(work(kind, tag), ExistingWorkPolicy.REPLACE, request)
@@ -192,7 +200,7 @@ class BackgroundModule(context: ExtensionContext) : ExactExtension(context) {
     private fun fire() {
         if (!online || context.agent) return
         main.removeCallbacks(look)
-        val now = context.now()
+        val now = now()
         var soonest = Double.POSITIVE_INFINITY
         for ((tag, r) in tags["sync"].orEmpty().toMap()) {
             if ("sync $tag" in raised) continue
@@ -227,7 +235,7 @@ class BackgroundModule(context: ExtensionContext) : ExactExtension(context) {
         when {
             r == null -> done(true)
             "$kind $tag" in raised -> done(true)
-            kind == "sync" && (r.notBefore ?: 0.0) > context.now() -> done(true)
+            kind == "sync" && (r.notBefore ?: 0.0) > now() -> { enqueue(kind, tag, r); done(true) }
             else -> { context.log("background: WorkManager ran $kind $tag"); raise(kind, tag, done) }
         }
     }
@@ -236,7 +244,7 @@ class BackgroundModule(context: ExtensionContext) : ExactExtension(context) {
     private fun ended(kind: String, tag: String, outcome: String, registered: Boolean) {
         val r = tags[kind]?.get(tag) ?: return
         if (kind == "periodicsync") {
-            if (outcome == "completed") { r.lastRun = context.now(); r.attempts = 0 }
+            if (outcome == "completed") { r.lastRun = now(); r.attempts = 0 }
             return keep(kind)
         }
         if (outcome == "completed" && !registered || outcome == "unheard") {
@@ -253,9 +261,9 @@ class BackgroundModule(context: ExtensionContext) : ExactExtension(context) {
                 return keep(kind)
             }
             r.attempts = 0
-            r.notBefore = context.now() + LONGEST
+            r.notBefore = now() + LONGEST
         } else {
-            r.notBefore = context.now() + minOf(BACKOFF * Math.pow(2.0, (r.attempts - 1).toDouble()), LONGEST)
+            r.notBefore = now() + minOf(BACKOFF * Math.pow(2.0, (r.attempts - 1).toDouble()), LONGEST)
         }
         keep(kind)
         enqueue(kind, tag, r)

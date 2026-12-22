@@ -16,42 +16,41 @@ use crate::analysis::{Boundary, CharInfo};
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) struct ClusterData {
     pub(crate) info: ClusterInfo,
-    /// Cluster flags (see impl methods for details).
-    pub(crate) flags: u16,
-    /// Style index for this cluster.
-    pub(crate) style_index: u16,
-    /// Number of glyphs in this cluster (0xFF = single glyph stored inline)
-    pub(crate) glyph_len: u8,
-    /// Number of text bytes in this cluster
-    pub(crate) text_len: u8,
-    /// If `glyph_len == 0xFF`, then `glyph_offset` is a glyph identifier,
+    /// Number of glyphs in this cluster.
+    pub(crate) glyph_len: u32,
+    /// For an inline glyph, `glyph_offset` is a glyph identifier,
     /// otherwise, it's an offset into the glyph array with the base
     /// taken from the owning run.
     pub(crate) glyph_offset: u32,
     /// Offset into the text for this cluster
-    pub(crate) text_offset: u16,
+    pub(crate) text_offset: u32,
     /// Advance width for this cluster
     pub(crate) advance: f32,
 }
 
 impl ClusterData {
-    pub(crate) const LIGATURE_START: u16 = 1;
-    pub(crate) const LIGATURE_COMPONENT: u16 = 2;
+    const LIGATURE_START: u8 = 1;
+    const LIGATURE_COMPONENT: u8 = 2;
+    const INLINE_GLYPH: u8 = 4;
+
+    pub(crate) fn has_inline_glyph(self) -> bool {
+        self.info.flags & Self::INLINE_GLYPH != 0
+    }
 
     #[inline(always)]
     pub(crate) fn is_ligature_start(self) -> bool {
-        self.flags & Self::LIGATURE_START != 0
+        self.info.flags & Self::LIGATURE_START != 0
     }
 
     #[inline(always)]
     pub(crate) fn is_ligature_component(self) -> bool {
-        self.flags & Self::LIGATURE_COMPONENT != 0
+        self.info.flags & Self::LIGATURE_COMPONENT != 0
     }
 
     #[inline(always)]
     pub(crate) fn text_range(self, run: &RunData) -> Range<usize> {
         let start = run.text_range.start + self.text_offset as usize;
-        start..start + self.text_len as usize
+        start..start + self.info.source_char().len_utf8()
     }
 }
 
@@ -59,16 +58,11 @@ impl ClusterData {
 pub(crate) struct ClusterInfo {
     boundary: Boundary,
     source_char: char,
+    flags: u8,
+    pub(crate) style_index: u16,
 }
 
 impl ClusterInfo {
-    pub(crate) fn new(boundary: Boundary, source_char: char) -> Self {
-        Self {
-            boundary,
-            source_char,
-        }
-    }
-
     // Returns the boundary type of the cluster.
     pub(crate) fn boundary(self) -> Boundary {
         self.boundary
@@ -154,6 +148,24 @@ pub enum BreakReason {
     Emergency,
 }
 
+/// Exact patch 25: inline-box cloned break insets for one canonical run
+/// (`box-decoration-break: clone`, CSS Fragmentation 3 §5.1).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CloneSpan {
+    /// Byte range in the layout's text covered by this run (empty for an inline box).
+    pub range: Range<usize>,
+    /// Extra start room when a continuation line starts strictly inside `range`.
+    pub start: f32,
+    /// Extra end room when a line breaks strictly inside `range`.
+    pub end: f32,
+    /// Extra start room from continuing cloned ancestors at `range.start` (or this box).
+    pub join_start: f32,
+    /// Extra end room from continuing cloned ancestors at `range.end` (or this box).
+    pub join_end: f32,
+    /// Inline box id when this span belongs to an in-flow `InlineBox`.
+    pub inline_box: Option<u64>,
+}
+
 #[derive(Clone, Default, Debug, PartialEq)]
 pub(crate) struct LineData {
     /// Range of the source text.
@@ -170,6 +182,10 @@ pub(crate) struct LineData {
     pub(crate) num_spaces: usize,
     /// Text indent applied to this line.
     pub(crate) indent: f32,
+    /// Exact patch 25: cloned inline-box start room added to this line.
+    pub(crate) clone_start: f32,
+    /// Exact patch 25: cloned inline-box end room added to this line.
+    pub(crate) clone_end: f32,
 }
 
 impl LineData {
@@ -313,6 +329,8 @@ pub(crate) struct LayoutData<B: Brush> {
     pub(crate) tabs: Vec<(usize, u32, f32)>,
     /// The spaces justification widened, with their own advances.
     pub(crate) justified: Vec<(usize, f32)>,
+    /// Exact patch 25: per-run cloned break insets (`box-decoration-break: clone`).
+    pub(crate) clone_spans: Vec<CloneSpan>,
 }
 
 impl<B: Brush> Default for LayoutData<B> {
@@ -346,6 +364,7 @@ impl<B: Brush> Default for LayoutData<B> {
             hyphenated: Vec::new(),
             tabs: Vec::new(),
             justified: Vec::new(),
+            clone_spans: Vec::new(),
         }
     }
 }
@@ -374,6 +393,94 @@ impl<B: Brush> LayoutData<B> {
         self.hyphenated.clear();
         self.tabs.clear();
         self.justified.clear();
+        self.clone_spans.clear();
+    }
+
+    /// Exact patch 25: cloned start room when a continuation line begins at
+    /// text byte `byte`.
+    pub(crate) fn clone_start_at(&self, byte: usize) -> f32 {
+        for span in &self.clone_spans {
+            if span.inline_box.is_none() && span.range.start <= byte && byte < span.range.end {
+                return if byte == span.range.start {
+                    span.join_start
+                } else {
+                    span.start
+                };
+            }
+        }
+        0.0
+    }
+
+    /// Exact patch 25: cloned end room when a line breaks immediately before
+    /// text byte `byte` (i.e. ends at `byte`).
+    pub(crate) fn clone_end_before(&self, byte: usize) -> f32 {
+        for span in &self.clone_spans {
+            if span.inline_box.is_none() && span.range.start < byte && byte <= span.range.end {
+                return if byte == span.range.end {
+                    span.join_end
+                } else {
+                    span.end
+                };
+            }
+        }
+        0.0
+    }
+
+    /// Exact patch 25: cloned start room when a continuation line begins at
+    /// inline box `id`.
+    pub(crate) fn clone_start_for_box(&self, id: u64) -> f32 {
+        self.clone_spans
+            .iter()
+            .find(|s| s.inline_box == Some(id))
+            .map_or(0.0, |s| s.join_start)
+    }
+
+    /// Exact patch 25: cloned end room when a line breaks immediately after
+    /// inline box `id`.
+    pub(crate) fn clone_end_for_box(&self, id: u64) -> f32 {
+        self.clone_spans
+            .iter()
+            .find(|s| s.inline_box == Some(id))
+            .map_or(0.0, |s| s.join_end)
+    }
+
+    /// Exact patch 18: the cluster holding text byte `index`, with its run's
+    /// first glyph.
+    fn cluster_at(&self, index: usize) -> Option<(usize, usize)> {
+        let run = self.runs.iter().find(|r| r.text_range.contains(&index))?;
+        let c = run
+            .cluster_range
+            .clone()
+            .find(|&c| self.clusters[c].text_range(run).contains(&index))?;
+        Some((c, run.glyph_start))
+    }
+
+    /// Exact patch 18: `amount` more advance after the cluster holding text
+    /// byte `index`, as letter spacing adds it (`finish`): on the cluster and
+    /// its last glyph.
+    pub(crate) fn add_advance_after(&mut self, index: usize, amount: f32) {
+        let Some((c, glyph_start)) = self.cluster_at(index) else {
+            return;
+        };
+        let cluster = &mut self.clusters[c];
+        cluster.advance += amount;
+        if !cluster.has_inline_glyph() {
+            let start = glyph_start + cluster.glyph_offset as usize;
+            let end = start + cluster.glyph_len as usize;
+            if let Some(last) = self.glyphs[start..end].last_mut() {
+                last.advance += amount;
+            }
+        }
+    }
+
+    /// Exact patch 18: `amount` more advance before the glyphs of the cluster
+    /// holding text byte `index`: on the cluster alone, so breaking and
+    /// content widths keep it with the cluster, and the host draws its
+    /// glyphs that much further on.
+    pub(crate) fn add_lead(&mut self, index: usize, amount: f32) {
+        if let Some((c, _)) = self.cluster_at(index) {
+            self.clusters[c].advance += amount;
+        }
     }
 
     /// A tab's space glyph and stop interval.
@@ -390,7 +497,7 @@ impl<B: Brush> LayoutData<B> {
             return;
         };
         let data = &mut self.clusters[cluster];
-        if data.glyph_len != 0xFF {
+        if !data.has_inline_glyph() {
             return;
         }
         self.hyphenated.push((cluster, *data));
@@ -416,7 +523,7 @@ impl<B: Brush> LayoutData<B> {
             return 0.0;
         };
         let data = &mut self.clusters[cluster];
-        if data.glyph_len != 0xFF {
+        if !data.has_inline_glyph() {
             return 0.0;
         }
         self.hyphenated.push((cluster, *data));
@@ -452,6 +559,7 @@ impl<B: Brush> LayoutData<B> {
         font_attrs: fontique::Attributes,
         synthesis: fontique::Synthesis,
         glyph_buffer: &harfrust::GlyphBuffer,
+        advances: Option<&crate::RunAdvances>,
         bidi_level: u8,
         style_index: u16,
         word_spacing: f32,
@@ -550,6 +658,7 @@ impl<B: Brush> LayoutData<B> {
         let glyph_positions = glyph_buffer.glyph_positions();
         let scale_factor = font_size / units_per_em;
         let cluster_range_start = self.clusters.len();
+        self.clusters.reserve(char_infos.len());
         let is_rtl = bidi_level & 1 == 1;
         if !is_rtl {
             run.advance = process_clusters(
@@ -559,6 +668,7 @@ impl<B: Brush> LayoutData<B> {
                 scale_factor,
                 glyph_infos,
                 glyph_positions,
+                advances.map(|a| a.glyphs.as_slice()),
                 char_infos,
                 source_text.char_indices(),
             );
@@ -570,6 +680,7 @@ impl<B: Brush> LayoutData<B> {
                 scale_factor,
                 glyph_infos,
                 glyph_positions,
+                advances.map(|a| a.glyphs.as_slice()),
                 char_infos,
                 source_text.char_indices().rev(),
             );
@@ -585,12 +696,13 @@ impl<B: Brush> LayoutData<B> {
             let space = {
                 use skrifa::MetadataProvider;
                 font_ref.charmap().map(' ').map(|glyph| {
-                    let metrics = font_ref
-                        .glyph_metrics(skrifa::prelude::Size::new(font_size), coords);
+                    let metrics =
+                        font_ref.glyph_metrics(skrifa::prelude::Size::new(font_size), coords);
                     (glyph.to_u32(), metrics.advance_width(glyph).unwrap_or(0.0))
                 })
             };
             if let Some((glyph, advance)) = space {
+                let advance = advances.and_then(|a| a.space).unwrap_or(advance);
                 let interval = 8.0 * (advance + letter_spacing + word_spacing);
                 if interval > 0.0 {
                     for index in run.cluster_range.clone() {
@@ -601,18 +713,19 @@ impl<B: Brush> LayoutData<B> {
                 }
             }
         }
-        if source_text.contains('\u{ad}') {
+        if !source_text.is_ascii() && source_text.contains('\u{ad}') {
             let font = &self.fonts[font_index];
             let font_ref = skrifa::FontRef::from_index(font.data.as_ref(), font.index).unwrap();
             let hyphen = {
                 use skrifa::MetadataProvider;
                 font_ref.charmap().map('-').map(|glyph| {
-                    let metrics = font_ref
-                        .glyph_metrics(skrifa::prelude::Size::new(font_size), coords);
+                    let metrics =
+                        font_ref.glyph_metrics(skrifa::prelude::Size::new(font_size), coords);
                     (glyph.to_u32(), metrics.advance_width(glyph).unwrap_or(0.0))
                 })
             };
             if let Some((glyph, advance)) = hyphen {
+                let advance = advances.and_then(|a| a.hyphen).unwrap_or(advance);
                 for index in run.cluster_range.clone() {
                     if self.clusters[index].info.source_char() == '\u{ad}' {
                         self.soft_hyphens.push((index, glyph, advance));
@@ -645,7 +758,7 @@ impl<B: Brush> LayoutData<B> {
                 }
                 if !nearly_zero(spacing) {
                     cluster.advance += spacing;
-                    if cluster.glyph_len != 0xFF {
+                    if !cluster.has_inline_glyph() {
                         let start = run.glyph_start + cluster.glyph_offset as usize;
                         let end = start + cluster.glyph_len as usize;
                         let glyphs = &mut self.glyphs[start..end];
@@ -690,7 +803,11 @@ impl<B: Brush> LayoutData<B> {
         // The same for the max-content line, whose tabs can stand elsewhere.
         let mut trailing_max = 0.0_f32;
         let mut text_wrap_mode = TextWrapMode::Wrap;
-        for item in &self.items {
+        let has_clone = !self.clone_spans.is_empty();
+        let mut seen_content = false;
+        let mut prev_break_byte = 0_usize;
+        let mut after_wrapped_box = false;
+        for (item_pos, item) in self.items.iter().enumerate() {
             match item.kind {
                 LayoutItemKind::TextRun => {
                     let run = &self.runs[item.index];
@@ -698,9 +815,16 @@ impl<B: Brush> LayoutData<B> {
                     for (offset, cluster) in clusters.iter().enumerate() {
                         let index = run.cluster_range.start + offset;
                         let boundary = cluster.info.boundary();
-                        let style = &self.styles[cluster.style_index as usize];
+                        let style = &self.styles[cluster.info.style_index as usize];
                         let prev_text_wrap_mode = text_wrap_mode;
                         text_wrap_mode = style.text_wrap_mode;
+                        let range = cluster.text_range(run);
+                        if after_wrapped_box {
+                            if has_clone {
+                                running_min_width += self.clone_start_at(range.start);
+                            }
+                            after_wrapped_box = false;
+                        }
                         if boundary == Boundary::Mandatory
                             || (prev_text_wrap_mode == TextWrapMode::Wrap
                                 && (boundary == Boundary::Line
@@ -712,15 +836,28 @@ impl<B: Brush> LayoutData<B> {
                                 .filter(|_| boundary == Boundary::Line)
                                 .and_then(|i| self.soft_hyphen(i))
                                 .map_or(0.0, |h| h.1);
+                            let clone_end = if !has_clone || !seen_content {
+                                0.0
+                            } else if boundary == Boundary::Mandatory {
+                                self.clone_end_before(prev_break_byte)
+                            } else {
+                                self.clone_end_before(range.start)
+                            };
                             min_width = min_width
-                                .max(running_min_width - trailing_whitespace + hyphen);
+                                .max(running_min_width - trailing_whitespace + hyphen + clone_end);
+                            let clone_start = if has_clone {
+                                self.clone_start_at(range.start)
+                            } else {
+                                0.0
+                            };
                             if boundary == Boundary::Mandatory {
-                                max_width = max_width.max(running_max_width - trailing_max);
-                                running_max_width = indent_for(opts.each_line);
-                                running_min_width = indent_for(opts.each_line);
+                                max_width =
+                                    max_width.max(running_max_width - trailing_max + clone_end);
+                                running_max_width = indent_for(opts.each_line) + clone_start;
+                                running_min_width = indent_for(opts.each_line) + clone_start;
                                 max_line_start = running_max_width;
                             } else {
-                                running_min_width = indent_for(false);
+                                running_min_width = indent_for(false) + clone_start;
                             }
                             min_line_start = running_min_width;
                         }
@@ -750,6 +887,10 @@ impl<B: Brush> LayoutData<B> {
                         };
                         running_min_width += min_advance;
                         running_max_width += max_advance;
+                        seen_content = true;
+                        if whitespace != Whitespace::Newline {
+                            prev_break_byte = range.end;
+                        }
                         if whitespace.is_space_or_nbsp() || whitespace == Whitespace::Tab {
                             trailing_whitespace += min_advance;
                             trailing_max += max_advance;
@@ -765,12 +906,42 @@ impl<B: Brush> LayoutData<B> {
                     if ibox.kind == InlineBoxKind::InFlow {
                         running_max_width += ibox.width;
                         if text_wrap_mode == TextWrapMode::Wrap {
-                            min_width = min_width.max(running_min_width - trailing_whitespace);
-                            min_width = min_width.max(ibox.width);
+                            let before_end = if has_clone && seen_content {
+                                self.clone_end_before(prev_break_byte)
+                            } else {
+                                0.0
+                            };
+                            min_width =
+                                min_width.max(running_min_width - trailing_whitespace + before_end);
+                            let box_start = if has_clone && seen_content {
+                                self.clone_start_for_box(ibox.id)
+                            } else {
+                                0.0
+                            };
+                            let has_after =
+                                self.items[item_pos + 1..]
+                                    .iter()
+                                    .any(|next| match next.kind {
+                                        LayoutItemKind::TextRun => {
+                                            !self.runs[next.index].cluster_range.is_empty()
+                                        }
+                                        LayoutItemKind::InlineBox => {
+                                            self.inline_boxes[next.index].kind
+                                                == InlineBoxKind::InFlow
+                                        }
+                                    });
+                            let box_end = if has_clone && has_after {
+                                self.clone_end_for_box(ibox.id)
+                            } else {
+                                0.0
+                            };
+                            min_width = min_width.max(box_start + ibox.width + box_end);
                             running_min_width = 0.0;
+                            after_wrapped_box = true;
                         } else {
                             running_min_width += ibox.width;
                         }
+                        seen_content = true;
                     }
                     trailing_whitespace = 0.0;
                     trailing_max = 0.0;
@@ -785,6 +956,137 @@ impl<B: Brush> LayoutData<B> {
             min: min_width,
             max: max_width,
         }
+    }
+
+    /// Exact patch 19: where `BreakLines` may end a line before its first
+    /// forced break (a newline cluster, which `break_next` ends a line
+    /// after), in logical order, the last that break or the layout's end. A
+    /// text boundary is one as `break_next` marks it (wrapping, outside a
+    /// ligature, past the layout's start); an in-flow inline box has one
+    /// before it and one after. Read from clusters no line breaking has
+    /// changed (`Layout::break_lines`).
+    pub(crate) fn break_opportunities(&self) -> Vec<BreakOpportunity> {
+        let mut out: Vec<BreakOpportunity> = Vec::new();
+        let mut push = |opportunity: BreakOpportunity| {
+            if out
+                .last()
+                .is_none_or(|last| last.place() != opportunity.place())
+            {
+                out.push(opportunity);
+            }
+        };
+        // The advance from the layout's start, and where the white space
+        // that would hang at a break here begins.
+        let (mut x, mut end) = (0.0_f32, 0.0_f32);
+        let mut text_wrap_mode = TextWrapMode::Wrap;
+        let mut cluster_idx = 0;
+        // Where the lines end: the layout's end, or past the first newline
+        // cluster, which stays on the line it ends.
+        let mut last = BreakOpportunity {
+            item: self.items.len(),
+            cluster: self.clusters.len(),
+            end: 0.0,
+            next: 0.0,
+            hyphen: false,
+        };
+        'items: for (item_idx, item) in self.items.iter().enumerate() {
+            match item.kind {
+                LayoutItemKind::TextRun => {
+                    let run = &self.runs[item.index];
+                    for index in run.cluster_range.clone() {
+                        let cluster = &self.clusters[index];
+                        if cluster.info.whitespace() == Whitespace::Newline {
+                            last.item = item_idx;
+                            last.cluster = index + 1;
+                            // An inline box's break just before it would
+                            // leave the next line only the newline.
+                            if out.last().is_some_and(|o| o.place() == (item_idx, index)) {
+                                out.pop();
+                            }
+                            break 'items;
+                        }
+                        let wrapped = text_wrap_mode == TextWrapMode::Wrap;
+                        text_wrap_mode =
+                            self.styles[cluster.info.style_index as usize].text_wrap_mode;
+                        if cluster.info.boundary() == Boundary::Line
+                            && wrapped
+                            && !cluster.is_ligature_component()
+                            && x != 0.0
+                        {
+                            let hyphen = index.checked_sub(1).and_then(|i| self.soft_hyphen(i));
+                            push(BreakOpportunity {
+                                item: item_idx,
+                                cluster: index,
+                                end: end + hyphen.map_or(0.0, |h| h.1),
+                                next: x,
+                                hyphen: hyphen.is_some(),
+                            });
+                        }
+                        x += cluster.advance;
+                        if cluster.info.whitespace() == Whitespace::None {
+                            end = x;
+                        }
+                    }
+                    cluster_idx = run.cluster_range.end;
+                }
+                LayoutItemKind::InlineBox => {
+                    let ibox = &self.inline_boxes[item.index];
+                    if ibox.kind != InlineBoxKind::InFlow {
+                        continue;
+                    }
+                    if text_wrap_mode == TextWrapMode::Wrap && x != 0.0 {
+                        push(BreakOpportunity {
+                            item: item_idx,
+                            cluster: cluster_idx,
+                            end,
+                            next: x,
+                            hyphen: false,
+                        });
+                    }
+                    x += ibox.width;
+                    end = x;
+                    push(BreakOpportunity {
+                        item: item_idx + 1,
+                        cluster: cluster_idx,
+                        end,
+                        next: x,
+                        hyphen: false,
+                    });
+                }
+            }
+        }
+        (last.end, last.next) = (end, x);
+        if out.last().is_some_and(|o| o.place() == last.place()) {
+            out.pop();
+        }
+        out.push(last);
+        out
+    }
+}
+
+/// Exact patch 19: a place a line may end ([`BreakLines::opportunities`]),
+/// which [`BreakLines::break_next_at`] ends a line at.
+///
+/// [`BreakLines::opportunities`]: crate::BreakLines::opportunities
+/// [`BreakLines::break_next_at`]: crate::BreakLines::break_next_at
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BreakOpportunity {
+    /// The breaker's place before what the next line starts with.
+    item: usize,
+    cluster: usize,
+    /// Where a line that ends here ends, as an advance from the layout's
+    /// start (`text-indent` apart): the white space that hangs left out, a
+    /// soft hyphen's shown hyphen included.
+    pub end: f32,
+    /// Where the next line's content starts, as that advance.
+    pub next: f32,
+    /// Whether a line that ends here shows a soft hyphen's hyphen.
+    pub hyphen: bool,
+}
+
+impl BreakOpportunity {
+    pub(crate) fn place(&self) -> (usize, usize) {
+        (self.item, self.cluster)
     }
 }
 
@@ -812,6 +1114,7 @@ fn process_clusters<I: Iterator<Item = (usize, char)>>(
     scale_factor: f32,
     glyph_infos: &[harfrust::GlyphInfo],
     glyph_positions: &[harfrust::GlyphPosition],
+    advances: Option<&[crate::GlyphAdvance]>,
     char_infos: &[(CharInfo, u16)],
     char_indices_iter: I,
 ) -> f32 {
@@ -864,7 +1167,9 @@ fn process_clusters<I: Iterator<Item = (usize, char)>>(
         Direction::Rtl => char_infos.len() as u32,
     };
 
-    for (glyph_info, glyph_pos) in glyph_infos.iter().zip(glyph_positions.iter()) {
+    for (index, (glyph_info, glyph_pos)) in
+        glyph_infos.iter().zip(glyph_positions.iter()).enumerate()
+    {
         // Flush previous cluster if we've reached a new cluster
         if cluster_id != glyph_info.cluster {
             run_advance += cluster_advance;
@@ -954,10 +1259,16 @@ fn process_clusters<I: Iterator<Item = (usize, char)>>(
         let glyph = Glyph {
             id: glyph_info.glyph_id,
             style_index: char_info.1,
-            x: (glyph_pos.x_offset as f32) * scale_factor,
+            x: advances.map_or_else(
+                || glyph_pos.x_offset as f32 * scale_factor,
+                |a| a[index].x_offset,
+            ),
             // Convert from font space (Y-up) to layout space (Y-down)
             y: -(glyph_pos.y_offset as f32) * scale_factor,
-            advance: (glyph_pos.x_advance as f32) * scale_factor,
+            advance: advances.map_or_else(
+                || (glyph_pos.x_advance as f32) * scale_factor,
+                |a| a[index].advance,
+            ),
         };
         cluster_advance += glyph.advance;
         // Push any pending glyph. If it was a zero-offset, single glyph cluster, it would
@@ -1090,7 +1401,7 @@ enum ClusterType {
     Newline,
 }
 
-impl From<&ClusterType> for u16 {
+impl From<&ClusterType> for u8 {
     fn from(cluster_type: &ClusterType) -> Self {
         match cluster_type {
             ClusterType::LigatureStart => ClusterData::LIGATURE_START,
@@ -1160,23 +1471,25 @@ fn push_cluster(
     cluster_type: ClusterType,
     inline_glyph_id: Option<u32>,
 ) {
-    let glyph_len = (total_glyphs - glyph_offset) as u8;
+    let glyph_len = total_glyphs - glyph_offset;
+    let mut flags = (&cluster_type).into();
 
     let (final_glyph_len, final_glyph_offset, final_advance) = match cluster_type {
         ClusterType::LigatureComponent => {
             // Ligature components have no glyphs, only advance.
             debug_assert_eq!(glyph_len, 0);
-            (0_u8, 0_u32, advance)
+            (0, 0, advance)
         }
         ClusterType::Newline => {
             // Newline clusters are stripped of their glyph contribution.
             debug_assert_eq!(glyph_len, 1);
-            (0_u8, 0_u32, 0.0)
+            (0, 0, 0.0)
         }
         _ if inline_glyph_id.is_some() => {
             // Inline glyphs are stored inline within `ClusterData`
             debug_assert_eq!(glyph_len, 0);
-            (0xFF_u8, inline_glyph_id.unwrap(), advance)
+            flags |= ClusterData::INLINE_GLYPH;
+            (1, inline_glyph_id.unwrap(), advance)
         }
         ClusterType::Regular | ClusterType::LigatureStart => {
             // Regular and ligature start clusters maintain their glyphs and advance.
@@ -1186,13 +1499,15 @@ fn push_cluster(
     };
 
     clusters.push(ClusterData {
-        info: ClusterInfo::new(char_info.0.boundary, cluster_start_char.1),
-        flags: (&cluster_type).into(),
-        style_index: char_info.1,
+        info: ClusterInfo {
+            boundary: char_info.0.boundary,
+            source_char: cluster_start_char.1,
+            flags,
+            style_index: char_info.1,
+        },
         glyph_len: final_glyph_len,
-        text_len: cluster_start_char.1.len_utf8() as u8,
         glyph_offset: final_glyph_offset,
-        text_offset: cluster_start_char.0 as u16,
+        text_offset: cluster_start_char.0 as u32,
         advance: final_advance,
     });
 }

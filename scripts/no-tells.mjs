@@ -27,7 +27,7 @@
  * literals are the palette, not tells, and a colour property naming an entry
  * (`color="brand"`, `light-dark(brand, ink)`) names what the colour is. Lowering
  * refuses an entry spelled as a CSS colour name, so a name here is never one.
- * So is an app's design (`app.tamber`, or the file `app.json`'s `"tamber"`
+ * So is an app's design (`app.forma`, or the file `app.json`'s `"forma"`
  * names, LLP 1121): a token name is not a literal, and neither is an
  * expression over tokens and roles (`color-mix(in oklab, accent.fill 40%,
  * surface.card)`, `rgb(from surface.card r g b / 0.5)`), which the build folds.
@@ -251,7 +251,7 @@ export function tellsIn(source, tokens = new Set()) {
     if (property === 'font-size' || property === 'font-weight' || property === 'font') {
       const words = literals(value);
       const computed = !words.length && value !== '';
-      const bad = computed ? value : words.find(word => !TEXT_STYLE.test(word.trim()) && !['inherit', 'unset'].includes(word.trim()));
+      const bad = computed ? value : words.find(word => !TEXT_STYLE.test(word.trim()) && !['inherit', 'unset'].includes(word.trim()) && !tokens.has(word.trim()));
       if (bad !== undefined) found.push({ line, column, property: name, value, kind: 'type' });
     } else if (COLOUR_PROPERTY.test(property)) {
       for (const literal of literals(value)) {
@@ -395,20 +395,20 @@ function contractBlocks(text) {
   let open = null;
   text.split('\n').forEach((line, i) => {
     if (open) { if (line.trim() === '```') { blocks.push(open); open = null; } else open.lines.push(line); }
-    else if (line.startsWith('```')) open = line.slice(3).trim() === 'contract' ? { at: i + 1, lines: [] } : { skip: true, lines: [] };
+    else if (line.startsWith('```')) open = /^contract(?:\s|$)/.test(line.slice(3).trim()) ? { at: i + 1, lines: [] } : { skip: true, lines: [] };
   });
   return blocks.filter(b => !b.skip).map(b => ({ at: b.at, source: b.lines.join('\n') }));
 }
 
 /** The token names of the design beside `file`'s app (LLP 1121 D2): the
- * `"tamber"` file `app.json` names, else `app.tamber`, in the nearest
+ * `"forma"` file `app.json` names, else `app.forma`, in the nearest
  * directory up that has either. Its `theme` block's entries, each `name = …`
  * at the block's own indent, with or without a kind (`name: color = …`). */
 export function designTokens(file) {
   for (let dir = resolve(file, '..'); ; dir = resolve(dir, '..')) {
     let named = null;
-    try { named = JSON.parse(readFileSync(join(dir, 'app.json'), 'utf8')).tamber ?? null; } catch {}
-    const path = named ? join(dir, named) : join(dir, 'app.tamber');
+    try { named = JSON.parse(readFileSync(join(dir, 'app.json'), 'utf8')).forma ?? null; } catch {}
+    const path = named ? join(dir, named) : join(dir, 'app.forma');
     if (existsSync(path)) {
       // The block's entries share one indent, its first's; a `when` line is deeper.
       const names = new Set();
@@ -444,7 +444,7 @@ screenshot had, which miss dark mode, Increased Contrast, Dynamic Type and the n
   Leave the accent unsaid too (the platform's); if written, a role or one
   light-dark(light, dark) pair on accent-color (docs/contract-for-agents.md, "Colours:
   say a role, not a value").
-  An app's own palette is its design (app.tamber, LLP 1121) or its root \`theme\`
+  An app's own palette is its design (app.forma, LLP 1121) or its root \`theme\`
   block, and rows name its tokens.
 - Type: leave body text unsaid; say a heading (h1 .. h4) or
   a text style (font="-exact-footnote", -exact-headline, -exact-caption1 …)

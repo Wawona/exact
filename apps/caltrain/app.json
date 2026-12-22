@@ -6,7 +6,7 @@
   "start_url": "/",
   "display": "standalone",
   "theme_color": "#1e3a5f",
-  "background_color": "#ffffff",
+  "background_color": "#05081a",
   "icons": [
     {
       "src": "assets/caltrain.png",
@@ -35,6 +35,11 @@
         "accessoryInline",
         "accessoryCorner"
       ],
+      "configuration": {
+        "title": "Departures",
+        "parameters": [{ "name": "rows", "type": "enum", "title": "Departures", "default": "two",
+          "values": [{ "value": "one", "title": "1" }, { "value": "two", "title": "2" }] }]
+      },
       "component": "NextTrains",
       "props": "NextTrainsProps",
       "refresh": "nextTrains",
@@ -90,7 +95,7 @@
       }
     }
   ],
-  "rust": { "module": { "package": "caltrain-logic" } },
+  "rust": { "data": { "crate": "caltrain-data", "type": "caltrain_data::Caltrain", "source": "caltrain_data::Caltrain" }, "module": { "package": "caltrain-logic" } },
   "host": {
     "ios": {
       "minimumOS": "17.0",
@@ -99,13 +104,21 @@
         "ipad"
       ],
       "localNetworking": "Exact connects to your dev server on the local network to load the app you are working on.",
-      "backgroundModes": [],
-      "associatedDomains": false
+      "backgroundModes": []
     },
     "macos": {
       "minimumOS": "14.0"
     },
     "linux": {},
+    "windows": {
+      "painter": "cpu",
+      "window": {
+        "width": 1024,
+        "height": 720,
+        "minWidth": 360,
+        "minHeight": 500
+      }
+    },
     "web": {}
   },
   "deploy": {
@@ -124,7 +137,8 @@
     "store": {
       "ios": "A",
       "macos": "A",
-      "linux": "A"
+      "linux": "A",
+      "windows": "0"
     },
     "channels": {
       "prod": "https://caltrain.exact.invalid"

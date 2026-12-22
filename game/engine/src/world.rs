@@ -171,10 +171,16 @@ struct Registration {
     edit: Option<ComponentEdit>,
 }
 
+pub(crate) enum AttachmentPose {
+    None,
+    Pose(crate::Affine3A),
+    Cycle,
+}
 #[derive(Clone, Copy)]
 // Installed together by the linked attachment component, never saved as state.
 pub(crate) struct Attachments {
-    pub pose: fn(&World, Entity, usize) -> Option<crate::Affine3A>,
+    pub pose: fn(&World, Entity, &mut Vec<Entity>) -> AttachmentPose,
+    pub validate: fn(&World, &mut dyn Reader) -> Result<(), DataError>,
 }
 
 /// One journal event. Reads never generate per-tick samples.
@@ -192,6 +198,8 @@ pub struct Event {
 
 /// The most of one published value a journal line holds.
 const PUBLISH_LINE_BYTES: usize = 4096;
+pub(crate) const PRESENTED_KEY_ERROR: &str =
+    "`presented` is the host's field in the canvas's record (whether its picture is on screen); publish under another name";
 
 /// Retained, opaque identity for derived caches. Moves keep it; new worlds differ.
 /// Holding a token prevents its identity from being recycled after the world drops.
@@ -222,6 +230,8 @@ pub struct World {
     pub(crate) followed: std::cell::Cell<bool>,
     // Whether this tick's emitters have stepped (emitter::step or the Sim's own).
     pub(crate) emitted: std::cell::Cell<bool>,
+    // Last emitter refusal per entity; diagnostics only, never saved or hashed.
+    pub(crate) emitter_errors: RefCell<BTreeMap<Entity, String>>,
     // Inside Game::present: only presentation components may change.
     pub(crate) presenting: std::cell::Cell<bool>,
     pub(crate) attachments: Option<Attachments>,
@@ -235,8 +245,8 @@ pub struct World {
     pub(crate) event_types: BTreeMap<&'static str, crate::events::Registration>,
     pub(crate) event_overflow: RefCell<BTreeSet<&'static str>>,
     registry: BTreeMap<&'static str, Registration>,
-    components: BTreeMap<&'static str, Box<dyn Erased>>,
-    resources: BTreeMap<&'static str, Box<dyn Erased>>,
+    components: Storages,
+    resources: Storages,
     // Registered queries over `components`; never saved, replaced with them on load.
     pub(crate) leases: Leases,
     // Animation-owned derived data, populated only when animation is linked and used; never saved.
@@ -284,6 +294,7 @@ impl World {
             followed: std::cell::Cell::new(false),
             presenting: std::cell::Cell::new(false),
             emitted: std::cell::Cell::new(false),
+            emitter_errors: RefCell::default(),
             attachments: None,
             detach: None,
             state: State {
@@ -297,8 +308,8 @@ impl World {
             event_types: BTreeMap::new(),
             event_overflow: RefCell::default(),
             registry: BTreeMap::new(),
-            components: BTreeMap::new(),
-            resources: BTreeMap::new(),
+            components: Storages::default(),
+            resources: Storages::default(),
             leases: Leases::default(),
             animation_runtime: RefCell::new(None),
             journal: RefCell::new(VecDeque::new()),
@@ -326,6 +337,17 @@ impl World {
     /// Device assets keyed by name/content digest survive it. Excluded from saves/hashes.
     pub fn presentation_generation(&self) -> u64 {
         self.presentation_generation
+    }
+    /// Declare a new picture after replacing app data in this world.
+    /// The canvas's `presented` waits for a complete frame whose shown models and
+    /// textures are delivered and prepared, as after restore; the world keeps
+    /// ticking meanwhile. Presentation histories reset; simulation,
+    /// saves and hashes do not change. This does not rerun `Game::first_frame`.
+    pub fn invalidate_presentation(&mut self) {
+        self.presentation_generation = self
+            .presentation_generation
+            .checked_add(1)
+            .expect("presentation generation exhausted");
     }
     /// Register a component before loading. Registration itself is not state.
     pub fn register<C: Component>(&mut self) -> &mut Self {
@@ -361,7 +383,7 @@ impl World {
         reg
     }
     pub(crate) fn storage<C: Component>(&self) -> Option<&Storage<C>> {
-        self.components.get(C::NAME)?.any().downcast_ref()
+        self.components.typed::<C>()?.any().downcast_ref()
     }
     /// Spawn in the lowest free slot.
     pub fn spawn(&mut self, bundle: impl Bundle) -> Entity {
@@ -420,9 +442,7 @@ impl World {
             .checked_add(1)
             .expect("entity generation exhausted");
         self.leases.restructure();
-        for s in self.components.values_mut() {
-            s.remove(e.index as usize);
-        }
+        self.components.remove_entity(e.index as usize);
         self.index_name(e.index, false);
         let slot = &mut self.state.slots[e.index as usize];
         slot.generation = generation;
@@ -580,10 +600,9 @@ impl World {
         // @ref llp/1046.003-game-engine-as-built.explainer.md#row-leases-2026-09-23
         self.leases.restructure();
         self.components
-            .entry(C::NAME)
             // Presentation rows have an epoch of their own: rebuilding them never
             // counts as a simulation mutation (settling, observation).
-            .or_insert_with(|| {
+            .get_or_insert::<C>(C::NAME, || {
                 let epoch = if C::PRESENTATION {
                     self.presentation_epoch.clone()
                 } else {
@@ -629,10 +648,15 @@ impl World {
         }
         self.leases.restructure();
         self.components
-            .get_mut(C::NAME)?
+            .typed_mut::<C>()?
             .any_mut()
             .downcast_mut::<Storage<C>>()?
             .remove(e.index as usize)
+    }
+    /// Resolve a component column once for repeated row reads (LLP 1172.022.004 F3).
+    /// The handle borrows this world; values and row-borrow checks remain live.
+    pub fn components<C: Component>(&self) -> Components<'_, C> {
+        Components::new(self)
     }
     /// Test membership without borrowing the component's values.
     pub fn has<C: Component>(&self, e: Entity) -> bool {
@@ -652,15 +676,9 @@ impl World {
         self.get_mut_at(target, Location::caller())
     }
     pub(crate) fn get_at<C: Component>(&self, target: impl Target, at: At) -> Option<Ref<'_, C>> {
-        self.sim_reads::<C>();
-        let e = target.entity(self)?;
-        if !self.contains(e) {
-            return None;
-        }
-        let (s, i) = (self.storage::<C>()?, e.index as usize);
-        s.get(i, &self.leases, at)
-            .unwrap_or_else(|_| self.refuse(s.row_conflict(i, false, &self.leases, at)))
+        self.components::<C>().get_at(target, at)
     }
+
     pub(crate) fn get_mut_at<C: Component>(
         &self,
         target: impl Target,
@@ -918,8 +936,9 @@ impl World {
         self.sim_writes(format_args!("inserted resource `{}`", R::NAME));
         self.register_resource::<R>();
         self.resources
-            .entry(R::NAME)
-            .or_insert_with(|| storage::make_cell::<R>(R::NAME, self.epoch.clone()))
+            .get_or_insert::<R>(R::NAME, || {
+                storage::make_cell::<R>(R::NAME, self.epoch.clone())
+            })
             .any_mut()
             .downcast_mut::<storage::Singleton<R>>()
             .unwrap()
@@ -927,7 +946,7 @@ impl World {
     }
     fn resource_storage<R: Resource>(&self) -> &storage::Singleton<R> {
         self.resources
-            .get(R::NAME)
+            .typed::<R>()
             .and_then(|s| s.any().downcast_ref())
             .unwrap_or_else(|| panic!("resource {} is absent", R::NAME))
     }
@@ -935,7 +954,7 @@ impl World {
     #[track_caller]
     pub fn try_resource<R: Resource>(&self) -> Option<Ref<'_, R>> {
         self.resources
-            .get(R::NAME)?
+            .typed::<R>()?
             .any()
             .downcast_ref::<storage::Singleton<R>>()?
             .get(Location::caller())
@@ -1026,38 +1045,20 @@ impl World {
     pub fn journal(&self) -> Vec<Event> {
         self.journal.borrow().iter().cloned().collect()
     }
-    /// Publish to the app and journal only changes to this key.
+    /// Publish to the app and journal only changes to this key. `presented`
+    /// is the host's (whether the canvas's picture is on screen, LLP 1009)
+    /// and panics.
     pub fn publish<'a>(&self, key: &str, value: impl Into<crate::Published<'a>>) {
         self.publish_value(key, value.into().0);
     }
     pub(crate) fn publish_value(&self, key: &str, value: crate::values::Incoming<'_>) {
+        assert!(key != "presented", "{}", PRESENTED_KEY_ERROR);
         self.sim_writes(format_args!("published `{key}`"));
         let mut p = self.published.borrow_mut();
-        let stored = p.get_mut(key);
-        if stored
-            .as_deref()
-            .is_some_and(|stored| value.matches(stored))
-        {
+        if p.get(key).is_some_and(|stored| value.matches(stored)) {
             return;
         }
-        let value = value.into_stored();
-        let mut line = crate::json::to_string(&value).unwrap_or_else(|e| e.to_string());
-        // A large value (a whole inventory) journals its head and its size:
-        // 4,096 lines of a 16 MiB record would hold 64 GiB.
-        if line.len() > PUBLISH_LINE_BYTES {
-            let bytes = line.len();
-            line.truncate(line.floor_char_boundary(PUBLISH_LINE_BYTES));
-            line.push_str(&format!("… ({bytes} bytes)"));
-        }
-        self.log(format_args!("publish {key}: {line}"));
-        self.published_text.borrow_mut().remove(key);
-        if let Some(stored) = stored {
-            *stored = value;
-        } else {
-            p.insert(key.into(), value);
-        }
-        self.published_pending.set(true);
-        self.mutated();
+        self.write_published(&mut p, std::borrow::Cow::Borrowed(key), value.into_stored());
     }
     /// Queue a string event for the canvas's `message=` handler, in order, once.
     pub fn emit(&self, text: impl Into<String>) {
@@ -1100,7 +1101,7 @@ impl World {
         ] {
             w.field(kind);
             w.begin_struct();
-            for (name, s) in storages {
+            for (name, s) in storages.iter() {
                 if self.registry[name].presentation {
                     continue;
                 }
@@ -1284,7 +1285,7 @@ impl World {
                         } else {
                             &mut self.components
                         };
-                        if dest.insert(key, s).is_some() {
+                        if dest.insert(key, reg.id, s).is_some() {
                             return Err(DataError::new("duplicate storage").at(name));
                         }
                     }
@@ -1453,3 +1454,9 @@ mod handle;
 
 mod builders;
 pub use builders::{PropBuilder, SpriteBuilder};
+
+mod storages;
+use storages::Storages;
+
+mod components;
+pub use components::Components;

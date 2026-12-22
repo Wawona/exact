@@ -2,36 +2,79 @@
 // turns a file's `test` blocks into steps, and this drives them through the
 // session the operations use (`agent.mjs`'s `open`). `agent.mjs` re-exports it.
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
-import { connect } from 'node:net';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { faultRequest as rawFaultRequest, PREFERENCES, preferGroups } from './agent-prefer.mjs';
+import { basename, dirname, resolve } from 'node:path';
+import { ROOT, contractTool } from './tools.mjs';
+import { packageClock, preferExtension, preferGroups } from './agent-prefer.mjs';
 import { open } from './agent.mjs';
-import { duringOp } from './agent-drag.mjs';
-import { perfDelta } from './agent-inspect.mjs';
-import { driveStore, faultSpecOf, launchFacts } from './agent-launch.mjs';
+import { evaluateDragCheckpoints, planDragStep } from './agent-drag-during.mjs';
+import { dragExpectation } from './agent-drag-out.mjs';
+import { equalJson } from '../host/web-js/declared-values.js';
+import { compareBox, offsetBoxMeasure, samplePoints } from './agent-compare.mjs';
+import { perfDelta, readBox } from './agent-inspect.mjs';
+import { compareWithFreshBuild } from './agent-rebuild.mjs';
+import { backendClock, backendClockNote, backendHead } from './agent-backend-clock.mjs';
+import { driveStore, faultSpecOf, launchFacts, unsupportedPlatformView } from './agent-launch.mjs';
+import { NO_FAILURES, failureMark, unarranged, churnLines, leadingFaultStep, runFaultStep, evaluateFetchExpectation, listedEntry } from './agent-launch-facts.mjs';
+export { NO_FAILURES, failureMark, unarranged, churnLines, fetchExpectation, listedEntry } from './agent-launch-facts.mjs';
+import { macAppGroup, macSandboxed } from './agent-build.mjs';
 import { resolveApp, webDist as defaultWebDist } from './app.mjs';
-import { onThisMachine, serverUrl } from './verify.mjs';
-import { backendOrigin, backendOriginSelection, staticFacts } from '../js/bake/src/typescript.mjs';
-import { declaredSettings, inlineSettings, settingValues } from '../js/bake/src/__exact_env.mjs';
-import { createRequire } from 'node:module';
-// Snapback's client (snapback4/) is optional: a checkout without it builds every app that does not mount it.
-const snapbackDevice = existsSync(new URL('../snapback4/web/device-build.mjs', import.meta.url)) ? await import('../snapback4/web/device-build.mjs') : null;
+import { moduleDirectory, moduleRoster } from './launch-modules.mjs';
+import { requestServer } from './app-server.mjs';
+import { cleanRemoteStore, collectAppSecretGrants, validateSecretSteps } from './agent-secrets.mjs';
+import { createCookieJar, fetchWithJar, personaJar } from './agent-test-cookies.mjs';
+import { formatStatePathError, formatStateValue, needsReveal, readStatePath, resolveStatePath } from './agent-test-state.mjs';
+export { formatStatePathError, resolveStatePath } from './agent-test-state.mjs';
+import {
+  backendFetchPrefixes,
+  backendOriginSource,
+  backendPreflight,
+  faultRequest,
+  fetchOrigins,
+  loopbackOrigins,
+  nativeFetchOrigins,
+  prefixMatchesGrants,
+  resolveFaultPrefix,
+} from './agent-origins.mjs';
+export {
+  backendFetchPrefixes,
+  backendOriginSource,
+  backendPreflight,
+  faultRequest,
+  fetchOrigins,
+  loopbackOrigins,
+  nativeFetchOrigins,
+  resolveFaultPrefix,
+} from './agent-origins.mjs';
 
-/** The text `expect text` reads (kanban F19, shop F15): the node's own `text`, else a checkbox's `checked` as `true` or `false`, else a control's value (a select's options
- * are its choices, not its text; LLP 1087 wizard trials), else its descendants' in order — the web's `textContent`, a button's
- * label — else a field's value. `nodes` is a `tree` reply's, in preorder. */
+/** The text `expect text` reads (kanban F19, shop F15): the node's own `text`, which is what it draws, else a checkbox's
+ * `checked` as `true` or `false`, else a control's value (a select's options are its choices, not its text; LLP 1087
+ * wizard trials), else its descendants' in order — the web's `textContent`, a button's label — else a field's value.
+ * A descendant with a `text` speaks for what it holds: the kernel's hosts draw no run of a text that has a value, and
+ * the web's tree gives such a text its runs' words too (agent.js). A `text` that draws nothing reads as "".
+ * `nodes` is a `tree` reply's, in preorder. */
 export function textOf(nodes, node, live = false) {
   if (node.props.text != null) return node.props.text;
-  const at = nodes.indexOf(node), runs = [];
   // A checkbox or switch (only those take `checked`): `true` or `false`.
   if (node.type === 'Control' && node.props.checked != null) return String(node.props.checked);
   if (node.type === 'Control' && node.props.value != null) return node.props.value;
-  // `live`: only what an active screen shows (a covered descendant's text is not this node's name).
-  for (let i = at + 1; i < nodes.length && nodes[i].depth > node.depth; i++) if (nodes[i].props.text != null && !(live && nodes[i].inactive)) runs.push(nodes[i].props.text);
-  return runs.length ? runs.join('') : node.props.value;
+  const runs = runsOf(nodes, node, live);
+  return runs.length ? runs.join('') : node.props.value ?? (/^(Text|SvgText|SvgTSpan)$/.test(node.type) ? '' : undefined);
+}
+// The descendants' texts `textOf` joins. `live`: only what an active screen shows (a covered descendant's text is not
+// this node's name).
+function runsOf(nodes, node, live = false) {
+  const runs = [];
+  for (let i = nodes.indexOf(node) + 1, under = Infinity; i < nodes.length && nodes[i].depth > node.depth; i++) {
+    if (nodes[i].depth > under) continue;
+    under = Infinity;
+    if (nodes[i].props.text == null || live && nodes[i].inactive) continue;
+    runs.push(nodes[i].props.text);
+    under = nodes[i].depth;
+  }
+  return runs;
 }
 
 /** For a target no view carries: the tab panels never opened, whose contents do not exist until their tab is first
@@ -54,8 +97,7 @@ const targetNode = (nodes, target) => { const matches = nodes.filter((n) => n.pr
  * navigation bar leaves out, which the agent's own chrome still paints (LLP 1116 D2). No clock can change that. */
 export function textExpectation(nodes, target, value) {
   const n = targetNode(nodes, target), got = n ? textOf(nodes, n) : undefined;
-  const runs = [];
-  if (n && n.props.text == null && got !== n.props.value) for (let i = nodes.indexOf(n) + 1; i < nodes.length && nodes[i].depth > n.depth; i++) if (nodes[i].props.text != null) runs.push(nodes[i].props.text);
+  const runs = n && n.props.text == null && got !== n.props.value ? runsOf(nodes, n) : [];
   const parts = runs.length > 1 ? ` (joined from its descendants: ${runs.map((r) => JSON.stringify(r)).join(' + ')}; to assert one, give that text its own testId)` : '';
   if (got !== value) return { message: `text of "${target}" is ${n ? JSON.stringify(got) : `absent (no view carries that testId${unopenedHint(nodes)})`}, expected ${JSON.stringify(value)}${parts}` };
   return n.unshown ? { message: `text of "${target}" is ${JSON.stringify(got)}, but ${n.unshown}`, unshown: true } : null;
@@ -82,11 +124,95 @@ export function disabledExpectation(nodes, target, disabled) {
   return readsDisabled(n) === disabled ? null : { message: `expected "${target}" ${word}, it was ${disabled ? 'enabled' : 'disabled'}` };
 }
 
+/** `expect focused <target>`: null when a node the target names holds the focus, which every host's tree marks
+ * (`focused`), else `{ message }` naming what holds it. */
+export function focusedExpectation(nodes, target) {
+  if (nodes.some((n) => n.props.testId === target && n.focused)) return null;
+  const holder = nodes.find((n) => n.focused);
+  const was = !targetNode(nodes, target) ? 'no view carries that testId' : !holder ? 'nothing has the focus' : `${holder.props.testId != null ? JSON.stringify(holder.props.testId) : `${holder.type}#${holder.id}`} has it`;
+  return { message: `expected "${target}" focused, ${was}` };
+}
+
+/** Read presented boxes in viewport points. Both sides of a comparison use the same tree snapshot. */
+export async function layoutExpectation(s, nodes, st) {
+  const round = v => Math.round(v * 100) / 100;
+  async function measure({ target, dimension }) {
+    const n = targetNode(nodes, target), said = `${dimension} of "${target}"`;
+    if (!n) return { message: `${said} is absent (no view carries that testId${unopenedHint(nodes)})` };
+    if (n.unshown) return { message: `testId "${target}" is in the tree, but ${n.unshown}`, unshown: true };
+    const space = (await s.layout(n.id)).node?.space;
+    let box;
+    try { box = readBox(space?.viewport, n.id); } catch (e) { return { message: `${said} is unknown: ${e.message}` }; }
+    if (!box) return { message: `${said} is unknown: ${space?.unavailable ?? 'the host reports no box for it'}` };
+    const { x, y, w, h } = box;
+    if (dimension === 'baseline' && !Number.isFinite(space.baseline))
+      return { message: `${said} is unknown: the host reports no text baseline for it` };
+    const values = { baseline: space.baseline, width: w, height: h, x, left: x, y, top: y, right: x + w, bottom: y + h, centerX: x + w / 2, centerY: y + h / 2 };
+    return { value: round(values[dimension]), said, size: `${round(w)}×${round(h)}` };
+  }
+  const lhs = await measure(st);
+  if (lhs.message) return lhs;
+  const rhs = typeof st.value === 'number' ? { value: st.value } : await measure(st.value);
+  if (rhs.message) return rhs;
+  const offset = st.value?.offset;
+  const shifted = offset === undefined || offset === 0 ? null : offsetBoxMeasure(lhs.value, rhs.value, offset, st.tolerance ?? 0);
+  const delta = shifted?.delta ?? lhs.value - rhs.value;
+  const tolerance = shifted?.tolerance ?? (st.tolerance ? st.tolerance + Number.EPSILON * Math.max(1, Math.abs(lhs.value), Math.abs(rhs.value)) : 0);
+  const holds = { equal: delta >= -tolerance && delta <= tolerance, 'at-least': delta >= -tolerance, 'at-most': delta <= tolerance };
+  if (holds[st.comparison]) return null;
+  const sign = { equal: offset === undefined ? '' : '== ', 'at-least': '>= ', 'at-most': '<= ' }[st.comparison];
+  let expected = rhs.said ? `${rhs.said} (${rhs.value})` : rhs.value;
+  if (offset !== undefined) {
+    const move = offset < 0 ? `- ${-offset}` : `+ ${offset}`;
+    expected = `${rhs.said} ${move} (${rhs.value} ${move} = ${shifted?.formatTarget() ?? rhs.value})`;
+  }
+  const within = st.tolerance === undefined ? '' : ` within ${st.tolerance} pt`;
+  return { message: `${lhs.said} is ${lhs.value}, expected ${sign}${expected}${within} (its box is ${lhs.size})` };
+}
+
+async function paintExpectation(s, st, file) {
+  const nodes = (await s.tree()).nodes, node = targetNode(nodes, st.target);
+  if (!node) return `no view carries testId "${st.target}"${unopenedHint(nodes)}`;
+  if (node.unshown) return `testId "${st.target}" is in the tree, but ${node.unshown}`;
+  const space = (await s.layout(node.id)).node?.space;
+  let box;
+  try { box = readBox(space?.viewport, node.id); } catch (e) { return e.message; }
+  if (!box) return space?.unavailable ?? `the host reports no viewport box for "${st.target}"`;
+  if (st.op === 'expect-screenshot') return compareBox(s, box, resolve(dirname(file), st.reference));
+  if (!(st.x >= 0 && st.x < box.w && st.y >= 0 && st.y < box.h))
+    return `sample (${st.x}, ${st.y}) is outside "${st.target}" (${box.w}×${box.h})`;
+  const sampled = await samplePoints(s, [[box.x + st.x, box.y + st.y]], true);
+  if (sampled.error) return sampled.error;
+  const rgba = sampled.values?.[0];
+  if (!['extended-linear-srgb', 'srgb'].includes(sampled.space) || rgba?.length !== 4 || !rgba.every(Number.isFinite))
+    return `the host returned no sRGB pixel for "${st.target}"`;
+  const bytes = rgba.map((v, i) => {
+    if (i < 3 && sampled.space === 'extended-linear-srgb') v = v <= 0.0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055;
+    return Math.round(Math.max(0, Math.min(1, v)) * 255);
+  });
+  const expected = st.color.slice(1).match(/../g).map(c => parseInt(c, 16));
+  if (expected.length === 3) expected.push(255);
+  if (bytes.every((v, i) => Math.abs(v - expected[i]) <= st.tolerance)) return null;
+  const actual = '#' + bytes.map(b => b.toString(16).padStart(2, '0')).join('');
+  return `"${st.target}" at (${st.x}, ${st.y}) is ${actual}, expected ${st.color} within ${st.tolerance} per channel`;
+}
+
+/** Touch mode for an iOS authored test: drags, swipes, and apps with Apple native views open XCTest (`drag`) before launch so native-view taps route through real touches without switching presentation mode (#2722). */
+export function iosTestTouch(host, touch, steps, selected) {
+  if (touch !== 'agent') return touch;
+  if (!['ios', 'host-ios'].includes(host)) return 'agent';
+  const dragged = (list) => list.some((st) => st.op === 'drag' || (st.op === 'tap' && st.form === 'swipe') || (st.steps && dragged(st.steps)));
+  const nativeViews = Boolean(selected?.dir && existsSync(moduleDirectory(selected.dir, 'ios')))
+    || moduleRoster(selected?.manifest?.modules).tagsFor('ios').length > 0
+    || Boolean(selected?.manifest?.hatches?.ios?.length);
+  return dragged(steps) || nativeViews ? 'drag' : 'agent';
+}
+
 /** A press on a disabled control does nothing, and each host said so its own way (the web's silently, a native one in the words of the view
  * that took the touch), so a step that presses one fails the same on every host (LLP 1116.010 D3): the test of a refusal is `expect disabled`.
  * Context requests ignore disabled on containers and links, as HTML does; other non-press forms below bypass this guard. */
 export async function refuseDisabled(s, node, target, opts = {}) {
-  if (node.entity !== undefined || ['hover', 'wheel', 'pinch', 'drag', 'drop', 'into', 'history', 'mediaSession', 'gesture'].some((k) => opts[k] !== undefined && opts[k] !== false)) return;
+  if (node.entity !== undefined || ['hover', 'wheel', 'pinch', 'drag', 'drop', 'dragenter', 'dragleave', 'into', 'history', 'mediaSession', 'gesture'].some((k) => opts[k] !== undefined && opts[k] !== false)) return;
   const read = await s.op({ op: 'tree', target: node.id, shallow: true }).catch(() => null);
   const current = read?.nodes?.find((n) => n.id === node.id);
   const control = ['Pressable', 'TextInput', 'Control'].includes(current?.type) && !(current.type === 'Pressable' && typeof current.props?.href === 'string' && current.props.href.length > 0);
@@ -97,7 +223,7 @@ export async function refuseDisabled(s, node, target, opts = {}) {
 // What a person activates, most direct first: a control, or a view a press or an edit acts on (2); one taking a gesture
 // or focus (1); none (0) — a `scroll` or `pointermove` handler only watches.
 const PRESSES = new Set(['press', 'change', 'input', 'submit', 'select', 'dblclick']);
-const GESTURES = new Set(['contextmenu', 'focus', 'swiperight', 'pan', 'drop']);
+const GESTURES = new Set(['contextmenu', 'focus', 'swiperight', 'swipeleft', 'pan', 'drop']);
 const tier = (n) => n.type === 'Control' || n.type === 'TextInput' || (n.handlers ?? []).some((h) => PRESSES.has(h)) ? 2 : (n.handlers ?? []).some((h) => GESTURES.has(h)) ? 1 : 0;
 const interactive = (n) => tier(n) > 0;
 const name = (n) => n.props.testId ?? (n.props.accessibilityLabel ? `"${n.props.accessibilityLabel}"` : null);
@@ -119,8 +245,15 @@ export function nodeNamed(nodes, target) {
     for (const o of open) ends.set(o.n, [o.i, nodes.length]);
   };
   const passes = [true, false].flatMap((live) => [(n) => n.props.accessibilityLabel, (n) => textOf(nodes, n, live)].map((read) => [live, read]));
+  // A node under a closed popover or a hidden box is drawn nowhere, so the live passes leave it out
+  let byId = null;
+  const unshown = (n) => {
+    byId ??= new Map(nodes.map((m) => [m.id, m]));
+    for (let m = n; m; m = byId.get(m.parent)) if (m.hidden || m.open === false) return true;
+    return false;
+  };
   for (const [live, read] of passes) {
-    let found = nodes.filter((n) => { if (live && n.inactive) return false; const v = read(n); return v != null && String(v).trim() === target; });
+    let found = nodes.filter((n) => { if (live && (n.inactive || unshown(n))) return false; const v = read(n); return v != null && String(v).trim() === target; });
     if (!found.length) continue;
     const top = found.reduce((t, n) => Math.max(t, tier(n)), 0);
     found = found.filter((n) => tier(n) === top);
@@ -153,83 +286,24 @@ export function targetsIn(nodes, limit = 12) {
  * sessions are the Mac's and the iPhone's. */
 export const testScope = (host) => ({ mac: 'macos', host: 'macos', 'host-ios': 'ios' })[host] ?? host;
 
-/** Where a native host keeps a drive's scratch stores (host/apple and host/linux `configure_storage`), or
- * null where the driver cannot reach them: an iOS simulator's are in its app container and go with the app. */
-export function storeBase(appId, host, env = process.env, home = homedir()) {
-  if (host === 'macos' || host === 'mac') return resolve(home, 'Library/Caches/exact', appId, 'agent');
+/** What an authored `pick` that found no picker held says to do first. A tap on the file input holds one on the
+ * web, and on Linux only when the input has an id; macOS and iOS hold one for `showPicker(id)` alone. */
+export const pickHint = (host) => host === 'web'
+  ? '; first tap the visible file input or a button whose action calls showPicker("<input id>")'
+  : '; first tap a button whose action calls showPicker("<input id>"); the file input needs id as well as testId';
+
+/** Where a native host keeps a drive's scratch stores (host/apple and host/painted `app_dirs`), or null where the
+ * driver has no path to them: an iOS simulator's or phone's are in the device's containers (`cleanRemoteStore` removes
+ * a simulator's). A sandboxed Mac build's (`sandboxed`: `mac --sandbox`, LLP 1030.005 D4) are in its container, whose
+ * HOME it takes. A Mac build with an App Group (`group`: `macAppGroup`) keeps them in the group's container, which
+ * [macOS puts](https://developer.apple.com/documentation/foundation/filemanager/containerurl(forsecurityapplicationgroupidentifier:))
+ * in `~/Library/Group Containers`. */
+export function storeBase(appId, host, env = process.env, home = homedir(), sandboxed = false, group = null) {
+  if (host === 'macos' || host === 'mac') return resolve(home, ...(group ? ['Library/Group Containers', group] : sandboxed ? ['Library/Containers', appId, 'Data'] : []), 'Library/Caches/exact', appId, 'agent');
   if (host === 'linux') return resolve(env.XDG_CACHE_HOME?.startsWith('/') ? env.XDG_CACHE_HOME : resolve(home, '.cache'), 'exact', appId, 'agent');
+  if (host === 'windows') return env.LOCALAPPDATA ? resolve(env.LOCALAPPDATA, 'exact', appId, 'agent') : null;
   return null;
 }
-/** The origins a web build's data module may fetch: its `net.fetch` grants, as host/web-js/build.mjs writes them
- * into the page's admission data (none for a wasm build). */
-export function fetchOrigins(dist) {
-  let text = ''; try { text = readFileSync(resolve(dist, '.gen/admission-data.js'), 'utf8'); } catch { return []; }
-  return [...new Set([...text.matchAll(/"net\.fetch (https?:\/\/[^/"\s]+)[/"]/g)].map((m) => m[1]))];
-}
-/** The loopback ones: a backend on this machine the tests talk to. */
-export const loopbackOrigins = (dist) => fetchOrigins(dist).filter((o) => /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/.test(o));
-/** The source that selected the built backend, with a stale build stated explicitly. */
-export function backendOriginSource(app, origin, env=process.env) {
-  const dir=typeof app==='string' ? app : app.dir;
-  if (!dir) return 'built net.fetch grant';
-  const selected=backendOriginSelection(dir,env);
-  if (selected?.origin===origin) return selected.source;
-  let code=''; try { code=readFileSync(resolve(dir,'app.ts'),'utf8'); } catch { /* no TypeScript source */ }
-  const literal=/\bconst\s+origin\s*=\s*['"`](https?:\/\/[^'"`]+)['"`]/.exec(code)?.[1]?.replace(/\/+$/,'');
-  if (!selected && literal===origin) return 'app.ts origin literal';
-  // A setting (`import.meta.env`, LLP 1153 D4) at this origin that the exported grants fetch from, as the bake evaluates
-  // them (`inlineSettings`, `staticFacts`), each setting read as an origin of its own: the grants then name those they take.
-  const at=value=>{ try { return new URL(value).origin; } catch { return null; } };
-  const names=declaredSettings(dir), placeholder=name=>`http://${name.toLowerCase().replaceAll('_','-')}.setting.invalid`;
-  let grants='';
-  try { const parse=createRequire(import.meta.url)('rolldown/utils').parseSync; grants=staticFacts(inlineSettings(code,dir,parse,Object.fromEntries(names.map(name=>[name,placeholder(name)]))).code,parse).grants ?? ''; }
-  catch { /* an app.ts the bake refuses: no setting is named */ }
-  const fetched=new Set(grants.split('\n').map(line=>/^\s*(?:development\s+)?net\.fetch\s+(\S+)/.exec(line)?.[1]).filter(Boolean).map(at));
-  const setting=Object.entries(settingValues(dir,names,env)).find(([name,s])=>s && at(s.value)===origin && fetched.has(at(placeholder(name))));
-  return setting ? `import.meta.env.${setting[0]} from ${setting[1].source}` : 'built net.fetch grant (rebuild after changing the backend selection)';
-}
-const listening = (origin, ms = 1000) => new Promise((done) => {
-  const { hostname, port, protocol } = new URL(origin), socket = connect({ host: hostname.replace(/^\[|\]$/g, ''), port: Number(port || (protocol === 'https:' ? 443 : 80)) });
-  const end = (ok) => { socket.destroy(); done(ok); };
-  socket.setTimeout(ms, () => end(false)).once('connect', () => end(true)).once('error', () => end(false));
-});
-/** Before a web run, every loopback origin the app fetches is asked whether anything listens (app farm wave 1: four
- * builds' tests failed as data mismatches with no `snapback4 dev` running). An app whose data is a Snapback client
- * (it mounts snapback4/ts) cannot open a partition that never synced, so every test would fail: the run is refused,
- * naming the origin. Any other app is told, and runs (its tests may be of the error path). */
-export async function backendPreflight(app, dist, say = console.error) {
-  const down = [];
-  for (const origin of loopbackOrigins(dist)) if (!(await listening(origin))) down.push(origin);
-  if (!down.length) return snapbackDevice?.devicePreflight(app, fetchOrigins(dist));
-  const what = `no backend at ${down.map(origin=>`${origin} (source: ${backendOriginSource(app,origin)})`).join(', ')}: nothing listens there, and app.ts fetches it (a net.fetch grant)`;
-  if (!snapbackDevice?.mountsSnapback(app)) return say(`note: ${what}; a test that loads from it fails`);
-  throw new Error(`${what}. The app's Snapback client cannot open data that has never synced, so every test would fail. Start the server first, from the backend's directory (\`npx snapback4 dev --port ${new URL(down[0]).port || 80}\`, seeded if the tests read seeded rows), then run the tests again.`);
-}
-/** A `snapback4 dev` server's commit head (`seq` of `GET /changes`), asked as its first declared persona; null for
- * any other backend (no `/dev/status`: `serve`, a server of another kind), one not reached, or a refused ask. The
- * tests of a run share that server and every write before the run (sb4 farm wave 7, E1: six builds read a rerun's
- * or an earlier test's rows as an app bug), so a failed test says how many commits it began with. Advice only. */
-export async function backendHead(origin, ms = 1000) {
-  const get = async (path, headers) => { const r = await fetch(origin + path, { headers, signal: AbortSignal.timeout(ms) }); return r.ok ? r.json() : null; };
-  try {
-    const status = await get('/dev/status');
-    if (typeof status?.storeId !== 'string') return null;
-    const changes = await get('/changes?since=0', { 'x-snapback-persona': status.personas?.[0] ?? 'exact' });
-    return Number.isInteger(changes?.seq) ? changes.seq : null;
-  } catch { return null; }
-}
-export async function backendClock(origin, ms = 1000) {
-  try {
-    const response = await fetch(`${origin}/dev/status`, {signal: AbortSignal.timeout(ms)});
-    const status = response.ok ? await response.json() : null;
-    return typeof status?.storeId === 'string' && Number.isFinite(status.now) ? status.now : null;
-  } catch { return null; }
-}
-export function backendClockNote(epoch, now, origin) {
-  if (!Number.isFinite(epoch) || !Number.isFinite(now) || Math.abs(epoch - now) <= 86_400_000) return null;
-  return `drive epoch ${new Date(epoch).toISOString()} differs from the backend clock at ${origin} (${new Date(now).toISOString()}) by more than a day; deadlines, ages and windows use different clocks. Write \`epoch now\` to follow real time, or set both clocks deliberately.`;
-}
-
 export function rosterRefusalNote(reset, schema, refusals) {
   if (!reset || reset.seed != null || !refusals?.size || !/^[ \t]+insert[ \t]*<-[ \t]*deny[ \t]*(?:--[^\n]*)?\r?$/m.test(schema)) return null;
   const authorization = /\b(?:E_RULE|E_AUTH|E_PERMISSION|E_FORBIDDEN|FORBIDDEN|DENIED|NOT_(?:OWNER|ADMIN|MANAGER|MEMBER|STAFF|AUTHORIZED|ALLOWED))\b/;
@@ -290,34 +364,27 @@ export function sweepTestStores(base, storage) {
   const ours = new RegExp(`^${storage.replace(/[.]/g, '\\.')}\\.r(\\d+)-[0-9a-z]+\\.t\\d+$`);
   for (const name of names) { const m = name.match(ours); if (m && !alive(Number(m[1]))) rmSync(resolve(base, name), { recursive: true, force: true }); }
 }
-/** `"backend"` follows the app's single net.fetch origin at test runtime. Literal prefixes stay literal. */
-export function backendFetchPrefixes(tests, origins) {
-  const unique = [...new Set(origins.map(o => o.replace(/\/+$/, '')))];
-  for (const t of tests) for (const step of t.steps) {
-    if (!['fail-fetch', 'pass-fetch'].includes(step.op)) continue;
-    step.prefix = resolveFaultPrefix(step.prefix, unique);
-  }
-  return tests;
-}
 
 /** Each mutation whose reply was refused, and why, from the journal line both runners write when they let its request
  * go (`request N (name) failed and is no longer pending: <it ends unsent | it is not retried>: <why>`). A mutation has no
  * `state.failed`: its slot keeps what it had and its `then` never runs, so this is the only place the reason is said
  * (sb4 farm wave 6, E3: an answer's undeclared field voided a reply, 25 minutes with nothing naming the field). */
-export function refusedReplies(lines) {
+export function refusedReplies(lines, { resources = false } = {}) {
   const refused = new Map();
+  const outcome = resources ? 'it ends unsent|it is not retried|it keeps its last value' : 'it ends unsent|it is not retried';
+  const requestRe = new RegExp(`request \\d+ \\(([^)]+)\\) failed and is no longer pending: (?:${outcome}): (.*)$`);
   for (const l of Array.isArray(lines) ? lines : []) {
-    const m = (typeof l === 'string' ? l : JSON.stringify(l)).match(/request \d+ \(([^)]+)\) failed and is no longer pending: (?:it ends unsent|it is not retried): (.*)$/)
-      ?? (typeof l === 'string' ? l : JSON.stringify(l)).match(/send ([^ ]+) failed: (.*); it ends unsent$/);
+    const text = typeof l === 'string' ? l : JSON.stringify(l);
+    const m = text.match(requestRe) ?? text.match(/send ([^ ]+) failed: (.*); it ends unsent$/);
     if (m) refused.set(m[1], m[2]);
   }
   return refused;
 }
-/** Assert a mutation's observed refusal, preserving only its matching journal lines for verify. */
+/** Assert a mutation's or resource's observed refusal, preserving only its matching journal lines for verify. */
 export function refusalExpectation(logs, target) {
   const lines=Array.isArray(logs?.lines) ? logs.lines : [];
   for (let i=lines.length-1;i>=0;i--) {
-    const why=refusedReplies([lines[i]]).get(target);
+    const why=refusedReplies([lines[i]], { resources: true }).get(target);
     if (why==null) continue;
     const expected=[String(lines[i])];
     // A failed reply's transaction line precedes the request's terminal failure.
@@ -328,55 +395,14 @@ export function refusalExpectation(logs, target) {
     }
     return { expected };
   }
-  return { message: `expected mutation ${JSON.stringify(target)} to refuse, but no refused reply was observed; clock data or clock settle lands a send` };
-}
-
-/** What had failed when a test launched: nothing (LLP 1146 D4). */
-export const NO_FAILURES = Object.freeze({ failures: {}, failed: {}, mutations: {}, faults: {}, journal: 0 });
-
-/** What has failed so far, to compare with an earlier mark (`unarranged`): each resource's refusals (`state.failures`,
- * a development build's) and its latest reason, each send's failure, how often each fetch fault fired, and the
- * journal's cursor. */
-export async function failureMark(s) {
-  const state = await s.state();
-  const journal = (await s.op({ op: 'logs', since: Number.MAX_SAFE_INTEGER }).catch(() => null))?.next ?? 0;
-  return {
-    failures: Object.fromEntries(Object.entries(state.failures ?? {}).map(([name, f]) => [name, f.count])),
-    failed: state.failed ?? {}, mutations: state.mutationFailures ?? {},
-    faults: Object.fromEntries((state.faults ?? []).map((f) => [f.prefix, f.hits])), journal,
-  };
-}
-
-/** The failures between two marks that the test did not arrange (LLP 1146 D4): a resource refused while no fetch fault
- * fired (a fault's failures are the test's), a send that failed whose name no `expect refusal` gives, and the runner's
- * churn alerts. One line each. */
-export function unarranged(was, now, { refusals = [], churn = [] } = {}) {
-  const out = [];
-  const faulted = Object.entries(now.faults).some(([prefix, hits]) => hits > (was.faults[prefix] ?? 0));
-  if (!faulted) {
-    for (const [name, count] of Object.entries(now.failures)) {
-      const more = count - (was.failures[name] ?? 0);
-      if (more > 0) out.push(`resource ${name} was refused ${more === 1 ? 'once' : `${more} times`}${now.failed[name] ? ` (${now.failed[name]})` : ''}`);
-    }
-    // A host that counts no refusals still names what failed.
-    for (const [name, why] of Object.entries(now.failed)) if (!(name in now.failures) && !(name in was.failed)) out.push(`resource ${name} failed (${why})`);
-  }
-  for (const [name, f] of Object.entries(now.mutations)) {
-    if (refusals.includes(name) || JSON.stringify(f) === JSON.stringify(was.mutations[name])) continue;
-    out.push(`send ${name} failed (${f.code}: ${f.message})`);
-  }
-  return [...out, ...churn];
-}
-
-/** The runner's churn alerts in journal lines (`query.rs` `count_churn`), without their time stamps. */
-export function churnLines(lines) {
-  return (Array.isArray(lines) ? lines : []).map(String).filter((l) => / was asked \d+ times in a second/.test(l)).map((l) => l.replace(/^t=\S+\s+/, ''));
+  return { message: `expected ${JSON.stringify(target)} to refuse, but no refused reply was observed; clock data or clock settle lands a request` };
 }
 
 /** An `expect perf` line against the last `perf` block's counts (LLP 1146 D3); null when it holds, else what was
  * counted. `query` reads a resource's asks; `built` the views created and virtual rows constructed, and `evaluated`
  * the bindings evaluated, at a component's plan sites (the development source map's names), else under the view
- * with that `testId`. A component the map declares that did no work counts 0. */
+ * with that `testId`. A component the map declares that did no work counts 0. A read past `perf`'s bounds lists
+ * some sites only, so a count of sites over it is refused; a resource's asks are whole whatever the page's size. */
 export function perfExpectation(measured, st, resources = []) {
   if (!measured) return 'no `perf` block has run before this line';
   const said = `${st.subject} ${st.subject === 'query' ? st.target : JSON.stringify(st.target)}`;
@@ -384,12 +410,13 @@ export function perfExpectation(measured, st, resources = []) {
   if (st.subject === 'query') {
     if (!measured.whole.resources) return `this host counts no resource asks, so \`expect perf ${said}\` cannot be read`;
     if (resources.length && !resources.includes(st.target)) return `no resource is named ${st.target} (${resources.join(', ')})`;
-    got = measured.whole.resources.find((r) => r.name === st.target)?.asked ?? 0;
+    got = measured.whole.resources.reduce((n, r) => n + (r.name === st.target ? r.asked : 0), 0);
   } else {
     const count = st.subject === 'built' ? (x) => (x.created ?? 0) + (x.rowConstructed ?? 0) : (x) => x.evaluated ?? 0;
-    let sites = measured.whole.sites.filter((x) => x.source?.component === st.target);
-    if (!sites.length && !measured.components?.has(st.target)) sites = measured.under.get(st.target)?.sites;
+    let read = measured.whole, sites = read.sites.filter((x) => x.source?.component === st.target);
+    if (!sites.length && !measured.components?.has(st.target)) { read = measured.under.get(st.target); sites = read?.sites; }
     if (!sites) return `"${st.target}" names no component in the development source map and no view on screen when the \`perf\` block at line ${measured.line} began`;
+    if (read.truncated) return `\`expect perf ${said}\` cannot be counted: the \`perf\` block at line ${measured.line} read ${read === measured.whole ? 'the whole page' : 'that view'} past a \`perf\` read's bounds (500 sites, 20000 views; ${read.walked} walked), which leaves sites out; name the \`testId\` of a view that holds fewer`;
     got = sites.reduce((n, x) => n + count(x), 0);
     by = sites.filter((x) => count(x) > 0).sort((a, b) => count(b) - count(a)).slice(0, 3)
       .map((x) => `${x.source?.status === 'compatible' ? `${x.source.file.split('/').pop()}:${x.source.line}` : `site ${x.site}`} ${count(x)}`);
@@ -466,7 +493,8 @@ export function driveNotes(s, { host, storage, origins = [] }) {
   const INPUTS = ['tap', 'type', 'clock'], READS = ['tree', 'screenshot', 'layout'];
   const said = new Set(), note = (key, text) => { if (!said.has(key)) { said.add(key); console.error(`note: ${text}`); } };
   const bounded = (p, ms) => Promise.race([p.catch(() => null), new Promise((done) => setTimeout(() => done(null), ms))]);
-  let peek = 0, probes = 0, clocked = false, replies = 0, checkedClock = false;
+  const peek = new Map(), replies = new Map(); // journal cursors, by session label
+  let probes = 0, clocked = false, checkedClock = false;
   return async (op, reply) => {
     if (s.carrier?.installNote) note('install', s.carrier.installNote); // a Release build replaced for the drive (devices.mjs `keepInstalledRelease`)
     // The agent paints a menu where the app presents UIKit's pull-down: the euxy port read it as an app bug.
@@ -498,17 +526,17 @@ export function driveNotes(s, { host, storage, origins = [] }) {
     // sources were refused their storage reads as an app bug (the euxy port). Not here when an input's reply said it.
     if (storage === undefined && !said.has('storage') && !s.storageSaid && ++probes <= 20) {
       try {
-        const j = await bounded(peekLogs(s, peek), 3000);
+        const label = s.session, j = await bounded(peekLogs(s, peek.get(label) ?? 0), 3000);
         if (Array.isArray(j?.lines)) {
-          peek = j.next;
+          peek.set(label, j.next);
           if (j.lines.some((l) => STORAGE_REFUSED.test(typeof l === 'string' ? l : JSON.stringify(l)))) note('storage', STORAGE_NOTE);
         }
       } catch { /* advice only */ }
     }
     if (!(end || early || (host === 'web' && INPUTS.includes(op)))) return;
     try {
-      const j = await bounded(peekLogs(s, replies), 3000);
-      if (Array.isArray(j?.lines)) replies = j.next;
+      const label = s.session, j = await bounded(peekLogs(s, replies.get(label) ?? 0), 3000);
+      if (Array.isArray(j?.lines)) replies.set(label, j.next);
       for (const [name, why] of refusedReplies(j?.lines)) note(`reply ${name} ${why}`, replyNote(name, why));
       const silent = undeclaredSound(j?.lines);
       if (silent) note('sound', soundNote(silent));
@@ -516,23 +544,25 @@ export function driveNotes(s, { host, storage, origins = [] }) {
       // Resource failures are normal authored states (failed/failure gates). Keep them in state/logs;
       // request-shape refusals above and failing assertions below still get actionable notes.
       if (process.env.EXACT_AGENT_DEBUG) for (const [name, why] of Object.entries(state?.failed ?? {})) note(`failed ${name} ${why}`, `resource ${name} failed: ${why}`);
-      const pending = (state?.pending ?? []).filter((p) => !p.device && !p.held).map((p) => p.name);
+      const pending = (state?.pending ?? []).filter((p) => !p.device && !p.held && !p.hold).map((p) => p.name);
       if (early && pending.length) note('early', `${op} read the app with ${pending.length} request${pending.length === 1 ? '' : 's'} in flight (${pending.join(', ')}): a reply has surely landed only after a clock step, so a drive that reads the app's data starts with "clock data"`);
     } catch { /* advice only */ }
   };
 }
 /** A test's `request` line (LLP 1116.006 D8): `st.path` under `base`, the server URL the app calls (or a whole URL),
- * its body as JSON, `as` the bearer token, as the rest pattern names a persona. A status outside 200 through 299 or no
+ * its body as JSON, `as` the bearer token and per-test cookie jar (`jar`), as the rest pattern names a persona. A status outside 200 through 299 or no
  * answer throws, saying what came back; with `expect <status>` (LLP 1116.010 D3) that status is what passes, and any other
- * throws: the test of a refusal. */
-export async function serverRequest(base, st) {
+ * throws: the test of a refusal. `why`: the reason a page served elsewhere has no `base` (`requestServer`). */
+export async function serverRequest(base, st, why, jar) {
   const whole = /^https?:\/\//.test(st.path);
-  if (!whole && !base) throw new Error(`request: app.ts calls no local server (http://127.0.0.1:<port>), so ${JSON.stringify(st.path)} is under nothing; write the whole URL`);
+  if (!whole && !base) throw new Error(`request: ${why ?? 'app.ts calls no local server (http://127.0.0.1:<port>)'}, so ${JSON.stringify(st.path)} is under nothing; ${why ? 'name a server on this machine with --backend <url>, or ' : ''}write the whole URL`);
+  if (!st.as && jar) throw new Error('request: a request with no persona cannot take a cookie jar');
   const url = whole ? st.path : `${base}${st.path}`, said = `request ${st.method} ${url}${st.as ? ` as ${st.as}` : ''}`;
   const headers = { ...(st.body != null ? { 'content-type': 'application/json' } : {}), ...(st.as ? { authorization: `Bearer ${st.as}` } : {}) };
+  const init = { method: st.method, headers, body: st.body ?? undefined, signal: AbortSignal.timeout(60_000) };
   let res;
   // A bound only for a hanging server (docs/testing.md): a request that waits for the app, as an OAuth fixture's `await`, may take a loaded machine a while.
-  try { res = await fetch(url, { method: st.method, headers, body: st.body ?? undefined, signal: AbortSignal.timeout(60_000) }); }
+  try { res = await (st.as ? fetchWithJar(url, init, jar ?? createCookieJar()) : fetch(url, init)); }
   catch (e) { throw new Error(`${said}: nothing answered (${e.message}); test and verify start the app's server (server.ts, at the address app.ts calls) for a run; a server of its own that they leave alone must be running`); }
   const text = (await res.text().catch(() => '')).trim();
   const answered = `the server answered ${res.status}${text ? ` ${text.slice(0, 300)}` : ''}`;
@@ -541,6 +571,67 @@ export async function serverRequest(base, st) {
 
 /** A launch line's op and the `open` option it sets (`size` aside: it is two numbers). */
 const LAUNCH = { epoch: 'epoch', 'time-zone': 'timeZone', locale: 'locale', seed: 'seed' };
+
+/** Comparisons never coerce JSON types; equality and membership are structural. */
+export function stateHolds(got, step) {
+  const equal = value => equalJson(got, value);
+  switch (step.comparison) {
+    case 'equal': return equal(step.value);
+    case 'not-equal': return !equal(step.value);
+    case 'at-least': return typeof got === 'number' && typeof step.value === 'number' && got >= step.value;
+    case 'at-most': return typeof got === 'number' && typeof step.value === 'number' && got <= step.value;
+    case 'in': return Array.isArray(step.value) && step.value.some(equal);
+    default: throw new Error(`unknown state comparison ${step.comparison}`);
+  }
+}
+
+/** Both paths read one state reply. Set `revealed` when `state` came from `{ reveal: true }` (LLP 1156.001 D6). */
+export function stateExpectation(state, step, { revealed = false } = {}) {
+  const got = resolveStatePath(state, step.name);
+  if (!got.ok) return { message: formatStatePathError(got, revealed) };
+  const expected = step.state === undefined ? { ok: true, value: step.value } : resolveStatePath(state, step.state);
+  if (!expected.ok) return { message: formatStatePathError(expected, revealed) };
+  if (!revealed && needsReveal(got.value, expected.value, step)) return { needsReveal: true };
+  if (!stateHolds(got.value, { ...step, value: expected.value })) {
+    const op = { equal: step.state === undefined ? '' : '== ', 'not-equal': '!= ', 'at-least': '>= ', 'at-most': '<= ', in: 'in ' }[step.comparison];
+    const rhs = step.state === undefined ? JSON.stringify(expected.value) : `state ${step.state} (${formatStateValue(expected.value, revealed)})`;
+    return { message: `${step.name.startsWith('.') ? `state${step.name}` : step.name} is ${formatStateValue(got.value, revealed)}, expected ${op}${rhs}` };
+  }
+}
+
+/** Compare the last arguments or call count recorded for a mutation source (#2458). */
+export function sentExpectation(state, step) {
+  const entry = state.sent?.[step.source];
+  const expected = step.state === undefined ? { value: step.value } : readStatePath(state, step.state);
+  if (expected.message) return expected;
+  const operator = { equal: step.state === undefined ? '' : '== ', 'not-equal': '!= ', 'at-least': '>= ', 'at-most': '<= ', in: 'in ' }[step.comparison];
+  const operand = step.state === undefined ? JSON.stringify(expected.value) : `state ${step.state} (${JSON.stringify(expected.value)})`;
+  if (step.times) {
+    const got = entry?.times ?? 0;
+    if (!stateHolds(got, { ...step, value: expected.value })) {
+      return { message: `sent ${step.source} times is ${got}, expected ${operator}${operand}` };
+    }
+    return;
+  }
+  if (!entry || entry.times === 0) return { message: `source "${step.source}" has not been sent` };
+  let value = entry.last, path = `sent ${step.source}`;
+  if (step.path) {
+    for (const field of step.path.split('.')) {
+      if (value === null || typeof value !== 'object' || !Object.hasOwn(value, field)) {
+        const description = value !== null && typeof value === 'object' && !Array.isArray(value)
+          ? `its fields: ${Object.keys(value).join(', ')}` : `it is ${JSON.stringify(value).slice(0, 200)}`;
+        return { message: `${path} has no field "${field}" (${description})` };
+      }
+      value = value[field]; path += `.${field}`;
+    }
+  }
+  if (!stateHolds(value, { ...step, value: expected.value })) {
+    const listHint = !step.path && Array.isArray(value) && !Array.isArray(expected.value) && (step.comparison === 'equal' || step.comparison === 'not-equal')
+      ? ` (sent arguments are a list; use \`expect sent ${step.source}.0 ...\` or \`expect sent ${step.source} == [...]\`)`
+      : '';
+    return { message: `${path} is ${JSON.stringify(value)}, expected ${operator}${operand}${listHint}` };
+  }
+}
 
 /** Literal `always` predicates over the driver's JSON values (LLP 1151 D8). */
 export function propertyHolds(line, state, previous) {
@@ -566,13 +657,28 @@ export function propertyHolds(line, state, previous) {
   }
 }
 
+function positionedTap(step) {
+  if (!step.at || !['press', 'contextmenu', 'dblclick'].includes(step.form)) return null;
+  const form = step.form === 'press' ? '' : step.form;
+  return {
+    operation: `tap ${JSON.stringify(step.target)}${form ? ` ${form}` : ''} at ${step.at.join(' ')}`,
+    options: { ...(form ? { [form]: true } : {}), at: step.at },
+  };
+}
+
 async function propertyFailure(p, line, state, previous, s, file, test, step, index, host) {
-  const label = ['boot', 'reload'].includes(step.op) ? step.op : step.op === 'clock' ? `clock ${step.arg}` : `${step.op} ${JSON.stringify(step.target)}${step.op === 'type' ? ` ${JSON.stringify(step.text)}` : ''}`;
+  const label = ['boot', 'reload'].includes(step.op) ? step.op
+    : step.op === 'clock' ? `clock ${step.arg}`
+    : step.op === 'rotate' ? `rotate ${step.orientation}`
+    : step.op === 'fold' ? `fold ${step.degrees}`
+    : step.op === 'presence' ? `presence ${step.answer}`
+    : step.op === 'ticket' ? (step.text !== undefined ? `type ${JSON.stringify(`@${step.target}`)} ${JSON.stringify(step.text)}` : `tap ${JSON.stringify(`@${step.target}`)} ${/^\S+$/.test(step.choice) ? step.choice : JSON.stringify(step.choice)}`)
+    : (step.op === 'tap' && positionedTap(step)?.operation) || `${step.op} ${JSON.stringify(step.target)}${step.op === 'type' ? ` ${JSON.stringify(step.text)}` : ''}`;
   const location = at => `${at.file}:${at.line}:${at.col}`;
   const out = [`PROPERTY ${JSON.stringify(p.name)} is false on ${host}`,
     `  property line: ${file}:${line.line}`,
     `  at step ${index + 1}: ${label} (${file}:${step.line}; test ${JSON.stringify(test)})`];
-  if (step.target) {
+  if (step.target && step.op !== 'ticket') {
     const at = (await s.layout(step.target).catch(() => null))?.node?.sourceMap;
     if (at?.status === 'compatible') out.push(`  the element ${JSON.stringify(step.target)} is ${location(at)}`);
   }
@@ -599,6 +705,8 @@ async function propertyFailure(p, line, state, previous, s, file, test, step, in
  * earlier run sees another's writes. The app's data lands before the first step (and after a `reload`), unless
  * the test says `before data`. A failed expect names the test, the line, and what
  * was seen. Returns `{ passed, failed, results }`, each result `{ name, failures, notes }`: notes are advice, never a failure.
+ * `testIndex` selects one test by its zero-based ordinal in the compiled file, before name or host filtering.
+ * Results keep that ordinal as `index`, including skipped tests.
  * `atEnd(s, { name, index, size, store, failures, reload, launch, reached, restart, typed, touched })` (verify's, LLP 1116.005 D7; `launch`: the epoch, zone, locale
  * and seed the test launched with, LLP 1116.007 D3.4; `reached`: the epoch a relaunch starts at, the date it launched at plus the virtual
  * time it reached, as a `reload` relaunches, LLP 1116.009 D1; `restart`: on the web, the `reload` step itself, run on the session so the page loads
@@ -606,135 +714,204 @@ async function propertyFailure(p, line, state, previous, s, file, test, step, in
  * `end.keep` keeps the test's store for a later launch (the result's `store`), which the caller then removes.
  * `atStep(s, { name, line, op })` runs on the session after each input step (and `reload`) lands; returning 'stop' ends
  * that test there, 'done' every test from there (verify's tour of the screens the tests pass through).
+ * `atLine({ name, index, line, last, op })` runs before each step of a test, `atResult(result)` as each test's result
+ * lands: a run's caller says where a long test is and what each test did as it goes, not only at the run's end.
  */
-export async function runTests({ host, browser, file, plan, app, size, env, webDist, device = false, phone, url, seed, locale, formatLocale, timeZone, epoch, failFetch, storage = 'test', touch = 'agent', chrome: bars = 'agent', scale, atEnd, atStep, port } = {}) {
-  const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
-  if (host === 'web' && !url) await backendPreflight(resolveApp(app), resolve(webDist ?? defaultWebDist()));
+/** The net.fetch grants used to resolve rooted fault prefixes: on web, read the build's grants; under `--url`, read
+ * them only when a build path was explicitly named (`webDist` or `EXACT_WEB_DIST`). */
+export function faultGrants({ host, url, webDist, env = process.env } = {}) {
+  if (host !== 'web') return [];
+  const dist = url ? (webDist ?? env?.EXACT_WEB_DIST) : webDist;
+  return dist ? fetchOrigins(resolve(dist)) : [];
+}
+
+export async function runTests({ host, browser, file, plan, app, size, env, webDist, device = false, phone, reader, url, seed, locale, formatLocale, timeZone, epoch, platform, failFetch, storage = 'test', touch = 'agent', chrome: bars = 'agent', scale, atEnd, atStep, atLine, atResult, port, running, appServerUrl = running?.url, only, testIndex, replayLaunch, replayShots, ax, onMissingCompiler } = {}) {
+  const selected = resolveApp(app);
+  // The APK carrier runs at the phone's size (agent-stdio.mjs reads `reader` the same way).
+  const apk = host === 'android' && (reader ?? !!process.env.EXACT_ANDROID_READER);
+  if (apk && size) throw new Error('test android: --size does not reach the APK, which runs at the phone\'s size; --headless takes it');
+  const explicitWebDist = webDist;
+  webDist ??= defaultWebDist(selected);
+  if (host === 'web' && !url) await backendPreflight(selected, resolve(webDist));
   // A fetch prefix outside every grant fails nothing (sb4 farm wave 4, lane 070: an origin moved in app.ts only).
-  const granted = host === 'web' && !url ? fetchOrigins(resolve(webDist ?? defaultWebDist())) : [];
+  const granted = faultGrants({ host, url, webDist: url ? explicitWebDist : webDist, env: { ...process.env, ...(env ?? {}) } });
   // The Snapback dev servers the tests share, and each one's head before the first test (`backendHead`).
-  const snapback = Object.values(resolveApp(app).manifest?.typescript?.sources ?? {}).some(p => /(?:^|\/)snapback4\/(?:ts|online)\/?$/.test(p));
-  const shared = host === 'web' && !url && snapback ? loopbackOrigins(resolve(webDist ?? defaultWebDist())) : [];
+  const snapback = Object.values(selected.manifest?.typescript?.sources ?? {}).some(p => /(?:^|\/)snapback4\/(?:ts|online)\/?$/.test(p));
+  const shared = host === 'web' && !url && snapback ? loopbackOrigins(resolve(webDist)) : [];
   const atStart = await Promise.all(shared.map((o) => backendHead(o)));
   const clocks = await Promise.all(shared.map(o => backendClock(o)));
   let schema = '';
-  try { schema = readFileSync(resolve(resolveApp(app).dir, '../snapback/schema.q'), 'utf8'); } catch { /* No schema beside this app. */ }
+  try { schema = readFileSync(resolve(selected.dir, '../snapback/schema.q'), 'utf8'); } catch { /* No schema beside this app. */ }
   // What `fresh` resets: every loopback origin the app's web build fetches (its net.fetch grants).
-  const backends = url ? [] : loopbackOrigins(resolve(webDist ?? defaultWebDist()));
-  // Cargo owns target selection and freshness, including CARGO_TARGET_DIR.
-  const c = spawnSync('cargo', ['run', '-q', '-p', 'contract', '--', 'test', resolve(file)], { cwd: root, encoding: 'utf8' });
-  if (c.status !== 0) throw new Error(c.stderr?.trim() || c.error?.message || 'contract test compiler failed');
+  const backends = url ? [] : loopbackOrigins(resolve(webDist));
+  const compiler = contractTool({ targetDir: process.env.CARGO_TARGET_DIR, onMissing: onMissingCompiler });
+  if (!compiler) throw new Error('cannot compile the authored tests without the Contract compiler');
+  const c = spawnSync(compiler.cmd, [...compiler.pre, 'test', resolve(file), '--app', selected.dir],
+    { cwd: ROOT, env: compiler.env, encoding: 'utf8', maxBuffer: 64 << 20 });
+  if (c.error || c.status !== 0) throw new Error(c.stderr?.trim() || c.error?.message || 'contract test compiler failed');
   // Native runs use the origin their build selected (LLP 1142 D13), else the scaffold's declared one, else the grants
   // app.ts names as the build evaluates them, when no web admission file exists.
-  const appOrigins = host !== 'web' ? nativeFetchOrigins(resolveApp(app).dir, { ...process.env, ...(env ?? {}) }) : [];
+  const appOrigins = host !== 'web' ? nativeFetchOrigins(selected.dir, { ...process.env, ...(env ?? {}) }) : [];
   const authored = JSON.parse(c.stdout), properties = authored.properties.filter(p => p.kind === 'always');
   const unchecked = authored.properties.filter(p => p.kind !== 'always').reduce((n, p) => n + Math.max(1, p.lines.length), 0);
   if (unchecked) console.error(`properties on ${host}: ${unchecked} lines not checked (after, its frames and commands, and never refuses); the driver exposes no commit trace`);
   let propertyChecks = 0, propertyFalse = 0;
-  const tests = backendFetchPrefixes(authored.tests, granted.length ? granted : appOrigins);
+  const tests = backendFetchPrefixes(authored.tests.map((t, index) => ({ ...t, index }))
+    .filter(t => (only == null || t.name.includes(only)) && (testIndex == null || t.index === testIndex)), granted.length ? granted : appOrigins, { host });
   const reseeded = tests.filter(t => t.steps.some(s => s.op === 'fresh')).length;
   if (reseeded) console.error(`fresh: reseeding before each of ${reseeded} tests`);
-  const results = [];
+  const results = [], landed = (result) => { results.push(result); atResult?.(result); };
   // Where the host keeps its stores, as it will see its environment (a drive's env overrides the driver's).
   const launched = { ...process.env, ...(env ?? {}) };
-  const selected = resolveApp(app), id = selected.id, chrome = host === 'web' && (browser ?? launched.EXACT_WEB_BROWSER ?? 'chrome') === 'chrome';
-  const base = device ? null : chrome ? driveStore(selected, storage, env).base : host === 'web' ? null : storeBase(id, host, launched, launched.HOME || homedir());
+  const id = selected.id, chrome = host === 'web' && (browser ?? launched.EXACT_WEB_BROWSER ?? 'chrome') === 'chrome';
+  const base = device ? null : chrome ? driveStore(selected, storage, env).base : host === 'web' ? null : storeBase(id, host, launched, launched.HOME || homedir(), (host === 'macos' || host === 'mac') && macSandboxed(selected), host === 'macos' || host === 'mac' ? macAppGroup(selected) : null);
   // A run's own names where the driver can remove them; a simulator's (one drive at a time: a launch ends the
   // last) reuse one store a test, emptied at launch, so they cannot pile up in its app container.
   // Android's stores are on the device, out of the driver's reach, but a run's names stay its own there too (LLP 1107).
   const tag = base || host === 'android' ? `.r${process.pid}-${Math.random().toString(36).slice(2, 8)}` : '';
   sweepTestStores(base, storage);
-  // Where a `request` line's path is (LLP 1116.006 D8): the backend the build selected when it is on this
-  // machine (a checkout's fixture port, LLP 1142 D13), else the address app.ts calls.
-  const chosen = backendOrigin(selected.dir, launched);
-  const server = chosen && onThisMachine(chosen) ? chosen.replace(/\/+$/, '') : serverUrl(selected.dir);
+  const elsewhere = host === 'web' && /^https?:\/\//i.test(url ?? '');
+  const { url: server, why: unserved } = requestServer(selected.dir, launched, elsewhere && { dist: webDist, id: selected.id });
   let done = false;
   const scope = testScope(host), timing = launched.EXACT_AGENT_TIMING;
-  for (const [n, t] of tests.entries()) {
+  for (const t of tests) {
+    const n = t.index;
     if (done) break;
-    if (t.hosts && !t.hosts.includes(scope)) { results.push({ name: t.name, failures: [], notes: [], skipped: `on ${t.hosts.join(', ')}` }); continue; }
-    const failures = [], expectedRefusals = [];
-    const refusalCursors = new Map();
+    if (t.hosts && !t.hosts.includes(scope)) { landed({ name: t.name, index: n, failures: [], notes: [], skipped: `on ${t.hosts.join(', ')}` }); continue; }
+    const failures = [], expectedRefusals = [], index = n;
+    const refusalCursors = new Map(), personaJars = new Map();
     let end = null;
     // The app's server is the auth fixture: a sign-in held for its origin shows its whole URL, for `authorize` (LLP 1146 D4).
     const fixture = server ? { EXACT_AUTH_FIXTURE: new URL(server).origin } : {};
     const store = base || host !== 'web' ? `${storage}${tag}.t${n}` : storage, fresh = { ...(env ?? {}), ...fixture, EXACT_AGENT_STORAGE_FRESH: '1' };
     // A test's launch lines lead its steps and override the drive's flags (habits F7).
     // The drive's `--fail-fetch` is every test's, with its own leading `fail fetch` lines added (LLP 1103 D3).
-    const facts = { size, seed, locale, formatLocale, timeZone, epoch, failFetch };
-    const lines = [], preferences = [];
-    const media = {};
+    const facts = { size, seed, locale, formatLocale, timeZone, epoch, platform, failFetch };
+    let platformLine = null;
+    const substitutes = {};
+    const retainSubstitute = ({ key, value, clear }, table = substitutes) => {
+      if (clear) delete table[key]; else table[key] = value;
+    };
+    const lines = [], preferences = [], stored = [], sessions = [], secrets = [];
+    const media = {}, permissions = {}; // the latest of each, which a `reload` applies again
     let beforeData = false, leading = 0, reset = null, opensAt = null; // `at`'s location, where the app opens (LLP 1153 D5)
-    // `fail fetch` lines that lead the steps are armed before the app's first data load (LLP 1103 D3).
-    const armed = new Map(); // prefix -> the line that armed it with a count
+    // `fail fetch` / `fail source` lines that lead the steps are armed before the app's first data load (LLP 1103 D3).
+    const armed = new Map(), armedSources = new Map(); // prefix/source -> the line that armed it with a count
     // Advice beside the verdict, never a failure: a `fail fetch` armed before the app's data first loaded (app farm
     // round 2: six builds read the failed first load as a broken app; a client that must sync once cannot open offline).
     const notes = [], shots = []; // `shots`: the paths of the test's own `screenshot` steps (verify --shots copies them)
-    for (const st of granted.length ? t.steps : []) if ((st.op === 'fail-fetch' || st.op === 'pass-fetch') && !granted.some((o) => o.startsWith(st.prefix) || st.prefix.startsWith(o))) notes.push(`line ${st.line}: \`${st.op.replace('-', ' ')} ${JSON.stringify(st.prefix)}\` names no origin app.ts fetches (its net.fetch grants: ${granted.join(', ')}), so it changes nothing`);
+    for (const st of granted.length ? t.steps : []) if (['fail-fetch', 'pass-fetch', 'hold-fetch', 'release-fetch', 'answer-stream', 'pass-stream'].includes(st.op) && !prefixMatchesGrants(st.prefix, granted)) notes.push(`line ${st.line}: \`${st.op.replace('-', ' ')} ${JSON.stringify(st.prefix)}\` names no origin app.ts fetches (its net.fetch grants: ${granted.join(', ')}), so it changes nothing`);
     const early = (st) => notes.push(`line ${st.line}: \`fail fetch ${JSON.stringify(st.prefix)}\` is armed before the app has loaded its data, so every first load to it fails; a client that must sync once before it works offline (Snapback4's) cannot open its data at all. To test going offline after a load, put \`clock data\` before it; a launch with no network is what it tests as written`);
     for (const st of t.steps) {
       if (st.op === 'before-data') beforeData = true;
       else if (st.op === 'fresh') reset = st;
-      else if (st.op === 'fail-fetch') { early(st); facts.failFetch = [facts.failFetch, st.times == null ? st.prefix : `${st.prefix}\t${st.times}`].filter(Boolean).join('\n'); if (st.times != null) armed.set(st.prefix, st.line); }
+      else if (st.op === 'signed-in') sessions.push(st);
+      else if (st.op === 'secret') secrets.push(st);
+      else if (st.op === 'stored') stored.push([st.window ? '#window.' + st.name : st.name, st.json]);
+      else if (leadingFaultStep(st, facts, armed, armedSources, early)) {}
       else if (st.op === 'size') facts.size = [st.width, st.height];
       else if (st.op === 'at') opensAt = st.value;
+      else if (st.op === 'prefer-extension') retainSubstitute(st);
+      else if (st.op === 'prefer-platform') { facts.platform = st.platform; platformLine = st.line; }
       else if (st.op === 'prefer') preferences.push(st);
       else if (LAUNCH[st.op]) facts[LAUNCH[st.op]] = st.value;
       else break;
       lines.push(st.line);
       leading++;
     }
+    if (opensAt && elsewhere) opensAt = new URL(opensAt, url).href;
+    // Replay uses the already-resolved facts, including an authored `epoch now` (LLP 1116.007 D3.4).
+    if (replayLaunch) Object.assign(facts, replayLaunch);
+    facts.substitutes = substitutes;
+    delete facts.restoreSubstitutes;
+    // A size the carrier cannot give: run at another, the test would fail on what that size was to show.
+    if (apk && facts.size) { landed({ name: t.name, index: n, failures: [], notes, skipped: `size ${facts.size.join('x')}: the APK runs at the phone's size; --headless takes it` }); continue; }
     // A zone or locale the driver refuses fails this test at its line, not the run. `epoch now` is read here, once
     // a test, so a `reload` relaunches from the same date on every host. `facts.epoch` is the date at the clock's zero
     // of the launch now running: a `reload` moves it on by the virtual time that launch reached (LLP 1116.009 D1).
-    try { facts.epoch = launchFacts({ ...facts, env: env ?? {} }).epoch; } catch (e) {
-      results.push({ name: t.name, failures: [`${t.name}: ${lines.length ? `line ${lines.join(', ')}` : "the drive's launch flags"}: ${e.message}`] });
+    try { facts.epoch = launchFacts({ ...facts, env: env ?? {} }, host).epoch; } catch (e) {
+      landed({ name: t.name, index: n, failures: [`${t.name}: ${lines.length ? `line ${lines.join(', ')}` : "the drive's launch flags"}: ${e.message}`] });
       continue;
     }
     for (const [i, origin] of shared.entries()) {
       const warning = backendClockNote(facts.epoch, clocks[i], origin);
       if (warning) notes.push(warning);
     }
-    // `fresh`: the backend emptied (and seeded) before the app opens; a refusal fails this test at its line.
-    if (reset) try { await resetBackends(backends, freshRows(file, reset.seed), 10000, selected); } catch (e) {
-      results.push({ name: t.name, failures: [`${t.name}: line ${reset.line}: ${e.message}`], notes });
+    try {
+      await running?.beforeTest();
+    } catch (e) {
+      landed({ name: t.name, index: n, failures: [`${t.name}: ${e.message}`], notes });
       continue;
     }
+    // `fresh`: the backend emptied (and seeded) before the app opens; a refusal fails this test at its line.
+    if (reset) try { await resetBackends(backends, freshRows(file, reset.seed), 10000, selected); } catch (e) {
+      landed({ name: t.name, index: n, failures: [`${t.name}: line ${reset.line}: ${e.message}`], notes });
+      continue;
+    }
+    if (sessions.length || secrets.length) {
+      try {
+        if (sessions.length && !server) throw new Error('signed-in needs the local OAuth fixture as the app server');
+        const secretGrants = collectAppSecretGrants(selected, { launched, webDist, host, elsewhere });
+        validateSecretSteps({ secrets, sessions, grants: secretGrants, host });
+        for (const st of secrets) stored.push(['#secret.' + st.name, st.value]);
+        if (sessions.length) {
+          const { signedInSession } = await import('../packages/oauth/test/fixture.ts');
+          for (const st of sessions) stored.push(['#oauth.' + st.key, await signedInSession(server, st.key, st.account)]);
+        }
+      } catch (e) {
+        landed({ name: t.name, index: n, failures: [`${t.name}: ${e.message}`], notes });
+        continue;
+      }
+    }
+    if (stored.length) {
+      // A fixture and its reload share the named scratch store, even under a live driver's EXACT_STORE=real.
+      fixture.EXACT_STORE = 'memory';
+      Object.assign(fresh, fixture, { EXACT_AGENT_STORED: JSON.stringify(stored) });
+    }
     const heads = await Promise.all(shared.map((o) => backendHead(o)));
-    // A drag on an iOS simulator is the touch runner's real gesture (LLP 1080.000 §11; chat2 diary: an authored
-    // test could not drag there); every other step stays the agent's. A phone has no runner yet: its drag says so.
-    // `--touch platform` makes every tap a real touch too (splitter rough 12: a test of what a finger reaches).
-    const drags = !device && ['ios', 'host-ios'].includes(host) && t.steps.some((st) => st.op === 'drag');
-    const fingers = touch !== 'agent' ? touch : drags ? 'drag' : 'agent';
+    // An authored drag, swipe, or tap on an app's own Apple native view uses XCTest on iOS (LLP 1057.001 §8.3, #2722). Other taps opt in with `--touch platform` (LLP 1080.000 §11).
+    const fingers = iosTestTouch(host, touch, t.steps, selected);
     // The date a relaunch starts at: this launch's date at the clock's zero plus the virtual time the test has reached
     // (every `clock +N`, settle and timer), as the runner reports it; whole milliseconds, which every host takes.
     const first = facts.epoch; // the test's launch date, which a `reload` moves `facts.epoch` on from
     const reached = async () => { const { clock } = await s.op({ op: 'tags' }).catch(() => ({})); return facts.epoch + Math.floor(Number.isFinite(clock) ? clock : s.now); };
-    const launch = (environment) => open({ host, browser, plan, ...facts, env: { ...environment, EXACT_AGENT_EPHEMERAL_PORT: '1' }, app, webDist, device, phone, url: opensAt ?? url, storage: store, touch: fingers, chrome: bars, scale, port });
-    let s = await launch(fresh);
+    const launch = (environment) => open({ host, browser, plan, ...facts, env: { ...environment, EXACT_AGENT_EPHEMERAL_PORT: '1' }, app, appServerUrl, webDist, device, phone, reader, url: opensAt ?? url, storage: store, touch: fingers, chrome: bars, scale, port, ax });
+    let s;
+    try { s = await launch(fresh); } catch (e) {
+      if ((!running && !e.retrySimulator) || e.missingBuild) throw e; // no build: the next test would say the same
+      let why = e.message;
+      try { running?.check(); } catch (dead) { why = dead.message; }
+      landed({ name: t.name, index: n, failures: [`${t.name}: ${why}`], notes });
+      continue;
+    }
     const prefer = async (st) => {
-      const facts = { [st.name]: st.value };
-      preferGroups(facts); // Keep the driver's diagnostic for a bad name or value.
-      if (!Object.hasOwn(PREFERENCES, st.name)) throw new Error(`test prefer: expected a CSS media feature: ${Object.keys(PREFERENCES).join(', ')}`);
+      const name = st.name.toLowerCase().replace(/[^a-z]/g, '').replace(/^prefers?/, '');
+      if (['posture', 'segments', 'gap', 'mode'].includes(name)) throw new Error(`test prefer: ${st.name} is drive-only for now; authored tests cannot set folds (posture, segments, gap) or mode pins`);
+      const parsed = preferGroups({ [st.name]: st.value });
+      if (Object.keys(parsed.midi).length) throw new Error('test prefer: use prefer midi inside a test for MIDI facts');
+      const facts = { ...parsed.media, ...parsed.page, ...Object.fromEntries(Object.entries(parsed.extension.permission ?? {}).map(([name, value]) => [`permission.${name}`, value])) };
       const r = await s.prefer(facts);
       if (r?.error) throw new Error(r.error);
+      const retained = parsed.extension.permission ? permissions : media;
       // Preserve last-application order: pointer and hover emulation affect each other.
-      delete media[st.name];
-      Object.assign(media, facts);
+      for (const [name, value] of Object.entries(facts)) { delete retained[name]; retained[name] = value; }
     };
-    const mutationClock = testMutationClock();
+    // Each session's own: its mutation count, the state its properties last held, its failures and refusals read.
+    const mutationClocks = new Map(), mutationClock = () => mutationClocks.get(s.session) ?? mutationClocks.set(s.session, testMutationClock()).get(s.session);
     // The app's data lands before the first step, as `clock data` lands it: activation and every request in flight,
     // the clock unmoved and no timer fired (habits, pomodoro, kanban: a store opened at launch raced the first step).
     // `before data` does not wait (what has landed then is the host's: a native app ran on real time before the
-    // driver connected). An unsettled wait leaves the expects to name what is still in flight.
-    const data = async () => { if (!beforeData) await s.clock('data'); };
+    // driver connected). An unsettled wait leaves the expects to name what is still in flight; a data module that did
+    // not load fails the test here, with its own error.
+    const data = async () => { if (beforeData) return; const r = await s.clock('data'); if (r?.error) throw new Error(r.error); };
     // `reload`: the app restarts on the store it had (mail F19, kanban F25): the web page loads again in its
     // profile, keeping what the origin stored; a native app relaunches on the same scratch store, not emptied; both
     // at the virtual time the test had reached, as a phone restarted at 9:05 wakes at 9:05 (LLP 1116.009 D1).
     // It asks what persists, so storage the app started and did not await finishes first, as `clock data` lands it
     // (LLP 1097 D9): a write lost at `reload` is what a crash does. The next `logs` begins with what it waited for.
     const reload = async () => {
-      mutationClock.reset();
+      facts.restoreSubstitutes = true;
+      mutationClocks.clear();
       const b = (await s.state().catch(() => ({}))).background, waiting = b ? b.queued + b.inFlight : 0;
       if (waiting) {
         const r = await s.clock('data');
@@ -746,9 +923,21 @@ export async function runTests({ host, browser, file, plan, app, size, env, webD
       const now = await s.state().catch((e) => { throw new Error(`reload: could not read the fault table to carry: ${e.message}`); });
       const failFetch = now.faults ? faultSpecOf(now.faults) : undefined;
       facts.epoch = await reached();
-      if (s.host === 'web') { await s.carrier.reset({ keep: true, failFetch, epoch: facts.epoch }); s.now = 0; resetLogs(s); s.notes = notes; return; }
-      await s.close(); s = await open({ host, browser, plan, ...facts, failFetch: failFetch ?? facts.failFetch, env: { ...(env ?? {}), ...fixture }, app, webDist, device, phone, url, storage: store, touch: fingers, chrome: bars, scale, port }); s.notes = notes;
-      for (const [name, value] of Object.entries(media)) {
+      if (s.host === 'web') { await s.carrier.reset({ keep: true, failFetch, substitutes, epoch: facts.epoch }); s.now = 0; s.contact = null; resetLogs(s); }
+      else {
+        const environment = { ...(env ?? {}), ...fixture };
+        if (now.store?.some(name => name.startsWith('exact.state.#window.'))) {
+          const id = randomUUID().replaceAll('-', '');
+          const reply = await s.op({ op: 'saveWindow', id });
+          if (!reply.saved) throw new Error(reply.error ?? 'reload: could not save the window');
+          environment.EXACT_AGENT_RESTORE_WINDOW = id;
+        }
+        await s.close();
+        s = await open({ host, browser, plan, ...facts, failFetch: failFetch ?? facts.failFetch, env: environment, app, appServerUrl, webDist, device, phone, reader, url, storage: store, touch: fingers, chrome: bars, scale, port, ax });
+      }
+      s.notes = notes;
+      // A module's permission is the runner's, which starts again, as a phone keeps a granted one across a restart.
+      for (const [name, value] of Object.entries({ ...media, ...permissions })) {
         const r = await s.prefer({ [name]: value });
         if (r?.error) throw new Error(r.error);
       }
@@ -774,8 +963,8 @@ export async function runTests({ host, browser, file, plan, app, size, env, webD
     // left on real time) is named: the expect read the value before its reply (workout F1).
     // A resource that failed is named first, with why (app farm round 1: a shape refusal read as a timing problem), then a
     // mutation whose reply was refused (sb4 farm wave 6, E3: the same refusal, with no `state.failed` to show it).
-    const fail = async (message) => {
-      const state = await s.state().catch(() => ({}));
+    const fail = async (message, masked) => {
+      const state = masked ?? await s.state().catch(() => ({}));
       const failed = Object.entries(state.failed ?? {}).map(([name, why]) => ` (resource ${name} failed: ${why}; it shows its placeholder or last value)`).join('')
         + [...refusedReplies((await peekLogs(s, 0).catch(() => null))?.lines)].map(([name, why]) => ` (${replyNote(name, why)})`).join('');
       // One the server holds (`exactHeld`, LLP 1016.000 D9) no clock lands: named apart, whatever else is said.
@@ -783,11 +972,12 @@ export async function runTests({ host, browser, file, plan, app, size, env, webD
       const held = heldBy.length ? ` (held by the server, which no clock waits on: ${heldBy.join(', ')}; after an action whose push you read, \`clock held\` waits for its reply)` : '';
       if (unpolled != null) return failures.push(`${message}${failed} (line ${unpolled} wrote to the server, and the clock has not moved past the app's next read since: \`clock +<its poll's ms>\`, then \`clock data\`)${held}`);
       if (input != null) return failures.push(`${message}${failed} (the clock has not moved since line ${input}'s input: a reply, a mutation's \`then\` or a transition lands at \`clock settle\`; a timer fires when the clock reaches its time, \`clock +N\`)${held}`);
-      const pending = (state.pending ?? []).filter((p) => !p.device && !p.held).map((p) => p.name);
+      const pending = (state.pending ?? []).filter((p) => !p.device && !p.held && !p.hold).map((p) => p.name);
       failures.push(`${message}${failed}${pending.length ? ` (${pending.length} request${pending.length === 1 ? '' : 's'} still in flight: ${pending.join(', ')}; a reply lands at a \`clock\` step, as \`clock settle\`)` : ''}${held}`);
     };
-    let previous;
+    const held = new Map();
     const checkProperties = async (state, step, index) => {
+      const previous = held.get(s.session);
       for (const p of properties) for (const line of p.lines) {
         propertyChecks++;
         if (!propertyHolds(line, state, previous)) {
@@ -795,14 +985,19 @@ export async function runTests({ host, browser, file, plan, app, size, env, webD
           failures.push(await propertyFailure(p, line, state, previous, s, file, t.name, step, index, host));
         }
       }
-      previous = state;
+      held.set(s.session, state);
     };
     try {
       if (properties.length) await checkProperties(await s.state(), { op: 'boot', line: t.line }, -1);
       for (const st of preferences) {
         try { await prefer(st); } catch (e) { failures.push(`${t.name}: line ${st.line}: ${e.message}`); break; }
       }
-      try { if (!failures.length) await data(); } catch (e) { failures.push(`${t.name}: waiting for the app's data before the first step: ${e.message}`); }
+      const checkPlatformViews = async () => {
+        if (!facts.platform || facts.platform === scope) return;
+        const why = unsupportedPlatformView((await s.tree().catch(() => null))?.nodes, selected.manifest, scope, facts.platform, platformLine ?? 1, t.name);
+        if (why) failures.push(`${t.name}: ${why}`);
+      };
+      try { if (!failures.length) { await data(); await checkPlatformViews(); } } catch (e) { failures.push(`${t.name}: waiting for the app's data before the first step: ${e.message}`); }
       if (properties.length && !beforeData && !failures.length) await checkProperties(await s.state(), { op: 'clock', arg: 'data', line: t.line }, -1);
       // A counted fault that matched no fetch fails the test at the line that armed it (LLP 1103 D3).
       // A table the host never made (no fetch consulted it) matched nothing either; an unreadable state is said so.
@@ -812,57 +1007,112 @@ export async function runTests({ host, browser, file, plan, app, size, env, webD
         armed.delete(prefix);
         let state;
         try { state = await s.state(); } catch (e) { failures.push(`${t.name}: line ${line}: fail fetch ${JSON.stringify(prefix)}: could not read whether it fired: ${e.message}`); return; }
-        const f = (state.faults ?? []).find((e) => e.prefix === prefix);
+        const f = (state.faults ?? []).find((e) => (e.family ?? 'fetch') === 'fetch' && e.prefix === prefix && e.method === undefined);
         if (!f || f.hits === 0) failures.push(`${t.name}: line ${line}: fail fetch ${JSON.stringify(prefix)} times ${f?.times ?? '?'} matched no fetch`);
+      };
+      const unfiredSource = async (source) => {
+        const line = armedSources.get(source);
+        if (line == null) return;
+        armedSources.delete(source);
+        let state;
+        try { state = await s.state(); } catch (e) { failures.push(`${t.name}: line ${line}: fail source ${JSON.stringify(source)}: could not read whether it fired: ${e.message}`); return; }
+        const f = (state.faults ?? []).find((e) => e.family === 'source' && e.prefix === source);
+        if (!f || f.hits === 0) failures.push(`${t.name}: line ${line}: fail source ${JSON.stringify(source)} times ${f?.times ?? '?'} matched no source call`);
       };
       // Before an input while counted faults are outstanding: those that fired leave the check, so a press the app
       // answers with `close()` cannot take an unfired one's evidence with it (LLP 1103 D3).
-      const INPUTS = new Set(['tap', 'drag', 'type', 'key', 'pick', 'authorize', 'clipboard', 'resize', 'back']);
+      const INPUTS = new Set(['tap', 'tap-listed', 'drag', 'type', 'key', 'pick', 'authorize', 'presence', 'ticket', 'clipboard', 'resize', 'fold', 'rotate', 'keyboard-height', 'await-keyboard', 'back']);
       const settleFired = async () => {
-        if (!armed.size) return;
+        if (!armed.size && !armedSources.size) return;
         const faults = (await s.state()).faults ?? [];
-        for (const f of faults) if (f.hits > 0) armed.delete(f.prefix);
+        for (const f of faults) {
+          if ((f.family ?? 'fetch') === 'fetch' && f.method === undefined && f.hits > 0) armed.delete(f.prefix);
+          if (f.family === 'source' && f.hits > 0) armedSources.delete(f.prefix);
+        }
       };
       // The last `perf` block's counts, and what had failed at launch or at the last `expect no failures` (LLP 1146 D3, D4).
       // The launch's mark is empty: a failure while the app booted is one the test did not arrange.
-      let measured = null, mark = NO_FAILURES;
-      const refusals = t.steps.filter((x) => x.op === 'expect-refusal').map((x) => x.target);
+      let measured = null;
+      // The sessions the test has read (`session <label>`): the failure checks read each one's journal.
+      const marks = new Map(), visited = new Set([s.session]), acrossVisited = (f) => (visited.size > 1 ? s.across(visited, f) : f(s.session));
+      const inSession = (label, lines) => (visited.size > 1 ? lines.map((l) => `in session ${label}, ${l}`) : lines);
+      const refusalsIn = (label, at = s.session) => t.steps.filter((x) => (x.op === 'session' && (at = x.label), x.op === 'expect-refusal' && at === label)).map((x) => x.target); // by the window each is expected in
       // One step: an input, a read, an expect, or a `perf` block, whose steps run here in turn (LLP 1146 D3).
+      // The test's last line, a `perf` block's steps included.
+      const last = Math.max(...t.steps.flatMap((x) => [x.line, ...(x.steps ?? []).map((y) => y.line)]));
       const runStep = async (st, n, at) => {
+        current = st.line;
+        atLine?.({ name: t.name, index, line: st.line, last, op: st.op });
+        if (n < leading) return;
         if (INPUTS.has(st.op)) await settleFired();
         if (st.op === 'type') { typed.add(st.target); touched.add(st.target); } else if (INPUTS.has(st.op) || st.op === 'reload') typed.clear();
         switch (st.op) {
-          case 'size': case 'at': case 'epoch': case 'time-zone': case 'locale': case 'seed': case 'before-data': case 'fresh': break; // the session opened with it
+          case 'size': case 'at': case 'epoch': case 'time-zone': case 'locale': case 'seed': case 'before-data': case 'fresh': case 'stored': case 'signed-in': case 'secret': case 'prefer-platform': break; // the session opened with it
+          case 'prefer-extension':
+            if (n >= leading) {
+              const next = {...substitutes};
+              retainSubstitute(st, next);
+              // The package callback may itself open the next document.
+              await s.carrier.installSubstitutes?.(next, true);
+              try {
+                await preferExtension(s, { op: 'prefer', extension: { [st.key]: st.clear ? 'clear' : st.value }, ...(st.value === 'clear' ? { literal: true } : {}) });
+              } catch (e) {
+                await s.carrier.installSubstitutes?.(substitutes, true);
+                throw e;
+              }
+              retainSubstitute(st);
+            }
+            break;
           case 'prefer': if (n >= leading) await prefer(st); break;
-          // A driver fault (LLP 1103): a leading one was a launch line; a later one arms (or re-arms) now, a `pass` stops it.
-          case 'fail-fetch': {
-            if (n < leading) break;
-            // Under `before data` nothing has loaded until a clock step (or a reload) waits for it.
-            if (beforeData && !loaded) early(st);
-            await unfired(st.prefix);
-            const r = await s.op({ op: 'prefer', faults: { fail: st.prefix, ...(st.times != null ? { times: st.times } : {}) } });
-            if (r?.error) throw new Error(r.error);
-            if (st.times != null) armed.set(st.prefix, st.line);
+          // Driver faults, fixtures and holds (LLP 1103, LLP 1158.000).
+          case 'fail-fetch': case 'answer-fetch': case 'pass-fetch':
+          case 'hold-fetch': case 'release-fetch':
+          case 'fail-source': case 'pass-source': case 'answer-source':
+          case 'answer-stream': case 'pass-stream': case 'drop-stream':
+            await runFaultStep(st, { s, n, leading, beforeData, loaded, host, early, unfired, unfiredSource, armed, armedSources, data });
+            break;
+          case 'scroll': {
+            const node = await s.find(st.target);
+            await s.reveal(node.id);
             break;
           }
-          case 'pass-fetch': { const r = await s.op({ op: 'prefer', faults: { pass: st.prefix } }); if (r?.error) throw new Error(r.error); break; }
           // The driver's `tap` forms (feed F10): `into` brings a virtualized list's row into view by its key.
           case 'tap': {
-            const opts = st.form === 'into' ? { into: { key: st.key } }
+            const opts = positionedTap(st)?.options ?? (st.form === 'into' ? { into: { key: st.key } }
               : st.form === 'pinch' ? { pinch: st.scale, ...(st.at ? { at: st.at } : {}) }
+              : st.form === 'dblclick' && st.touch ? { dblclick: true, touch: true }
+              : st.form === 'swipe' ? { swipe: st.direction, ...(st.at ? { at: st.at } : {}) }
               : st.form === 'wheel' ? { wheel: st.wheel }
+              : st.form === 'history' ? { history: st.history }
+              : st.form === 'drop' || st.form === 'dragenter' ? { [st.form]: st.files.map((f) => resolve(dirname(file), f)), ...(st.text != null ? { text: st.text } : {}), ...(st.url != null ? { url: st.url } : {}), ...(st.items ? { items: st.items } : {}) }
               : st.form === 'mediasession' ? { mediaSession: st.action, ...(st.seconds != null ? { seconds: st.seconds } : {}) }
               : st.form !== 'press' ? { [st.form]: true }
-              : st.modifiers ? { modifiers: st.modifiers } : undefined;
+              : st.modifiers ? { modifiers: st.modifiers } : undefined);
+            // `refused` passes only on the host's own refusal of the drop, which leaves its `dragleave`s sent (LLP 1094.002 D6)
+            if (st.refused) {
+              const since = (await peekLogs(s, Number.MAX_SAFE_INTEGER).catch(() => null))?.next, hostMark = s.carrier?.hostLines?.length ?? 0;
+              const r = await s.tap(st.target, opts).catch((error) => { if (error?.refused) return null; throw error; });
+              if (r) { delivered(r); throw new Error('the host took the drop that this step expects it to refuse'); }
+              // A page that threw meanwhile, as in a leave of the drag, may owe what the next steps check: no refusal of the step's
+              const thrown = (s.carrier?.hostLines ?? []).slice(hostMark).find((line) => line.startsWith('exception: '));
+              if (thrown) throw new Error(`the host refused the drop, but the page threw meanwhile: ${thrown}`);
+              // The drop's own refusal (`drop: refused: …`) is what the step expects, so `verify` counts it as none of the app's; with no journal position from before the drop, none is known to be its own
+              expectedRefusals.push(...(since === undefined ? [] : (await peekLogs(s, since).catch(() => null))?.lines ?? []).filter((line) => /^(?:t=[\d.]+\s+)?(?:\w+(?:\.\w+)?: )?(?:exact: )?drop: refused: /.test(line)));
+              input = st.line; break;
+            }
             delivered(await s.tap(st.target, opts)); input = st.line; break;
           }
           // MIDI (LLP 1125 §4): the ports a request finds, and a message from an input now.
           case 'prefer-midi': { const r = await s.op({ op: 'prefer', midi: { ...(st.state ? { state: st.state } : {}), ...(st.inputs ? { inputs: st.inputs } : {}), ...(st.outputs ? { outputs: st.outputs } : {}) } }); if (r?.error) throw new Error(r.error); await s.clock('settle'); break; }
           case 'tap-midi': delivered(await s.tap(null, { midi: st.clock ? { input: st.input, clock: st.clock } : { input: st.input, data: st.data } })); input = st.line; break;
           case 'drag': {
-            const drag = { ...(st.to != null ? { to: st.to, ...(st.at ? { at: st.at } : {}) } : { dx: st.dx, dy: st.dy }), ...(st.from ? { from: st.from } : {}), ...(st.mouse ? { mouse: true } : {}), ...(st.press != null ? { press: st.press } : {}), ...(st.over != null ? { over: st.over } : {}), ...(st.hold != null ? { hold: st.hold } : {}) };
-            if (st.during?.length) drag.during = st.during.map((op) => () => duringOp(s, op));
-            delivered(await s.tap(st.target, { drag })); input = st.line; break;
+            const { drag, checkpoints } = planDragStep(s, st);
+            const reply = await s.tap(st.target, { drag });
+            delivered(reply);
+            for (const message of evaluateDragCheckpoints(checkpoints, reply, { resolveStatePath, formatStatePathError, stateExpectation, treeExpectation, textExpectation }, { to: st.to != null })) {
+              failures.push(`${at}: ${message}`);
+            }
+            input = st.line; break;
           }
           case 'type': {
             // `append`: after the field's value as the tree shows it, the text a keyboard would add (feed F8).
@@ -875,12 +1125,39 @@ export async function runTests({ host, browser, file, plan, app, size, env, webD
             }
             delivered(await s.type(st.target, text)); input = st.line; break;
           }
-          case 'reload': await reload(); refusalCursors.clear(); expectedRefusals.length = 0; await data(); input = null; loaded = true; break;
+          case 'reload': await reload(); refusalCursors.clear(); expectedRefusals.length = 0; marks.clear(); visited.clear(); visited.add(s.session); await data(); await checkPlatformViews(); input = null; loaded = true; break; // a reload restarts the app in its first window alone
           case 'key': delivered(await s.type(st.target, { key: st.key, ...(st.phase ? { phase: st.phase } : {}), ...(st.for != null ? { for: st.for } : {}) })); input = st.line; break;
           // A held picker, by the node its answer arrives at or its capability (files F11); paths are the test file's.
           case 'pick': {
             try { delivered(st.paths.length ? await s.type(`@${st.target}`, st.paths.map((p) => resolve(dirname(resolve(file)), p)).join('\n') + '\n') : await s.tap(`@${st.target}`, { choice: 'cancel' })); }
-            catch (error) { if (error.message.includes('held: none')) error.message += '; first tap a button whose action calls showPicker("<input id>"); the file input needs id as well as testId'; throw error; }
+            catch (error) { if (error.message.includes('held: none')) error.message += pickHint(host); throw error; }
+            input = st.line; break;
+          }
+          case 'presence': {
+            const r = await s.clock('data');
+            if (r?.error || r?.settled === false) throw new Error(`presence: waiting for the prompt: ${r.error ?? r.diagnostic ?? r.reason}`);
+            try { delivered(await s.tap('@presence', { choice: st.answer })); }
+            catch (error) {
+              const missing = error.message.includes('no held device request');
+              error.message = `presence: ${error.message}${missing ? '; tap the control that calls authenticate or unlocks a presence secret first' : ''}`;
+              throw error;
+            }
+            input = st.line; break;
+          }
+          case 'ticket': {
+            const r = await s.clock('data');
+            if (r?.error || r?.settled === false) throw new Error(`@${st.target}: waiting for held ticket: ${r.error ?? r.diagnostic ?? r.reason}`);
+            if (st.text !== undefined) {
+              const held = ((await s.state())?.pending ?? []).find((p) => p.device && (p.device.capability === st.target || p.name === st.target));
+              if (['pick', 'open-file', 'open-directory', 'save-file', 'export'].includes(held?.device?.capability ?? st.target)) throw new Error(`type "@${st.target}": file pickers use \`pick "${st.target}" "<path>"\` (or \`pick "${st.target}" cancel\`) so paths resolve from the test file`);
+            }
+            delivered(st.text !== undefined ? await s.type(`@${st.target}`, st.text) : await s.tap(`@${st.target}`, { choice: st.choice }));
+            input = st.line; break;
+          }
+          case 'tap-listed': {
+            const found = listedEntry(await s.state(), st);
+            if (found.message) throw new Error(found.message);
+            delivered(await s.tap(`@${found.ref}`, st.choice != null ? { choice: st.choice } : undefined));
             input = st.line; break;
           }
           // The held sign-in, completed against the app's own server (LLP 1146 D4): its authorization URL is
@@ -901,38 +1178,70 @@ export async function runTests({ host, browser, file, plan, app, size, env, webD
             delivered(await s.type(`@${ticket}`, location)); input = st.line; break;
           }
           case 'clipboard': delivered(await s.type(st.target, { clipboard: st.edit, text: st.text })); input = st.line; break;
-          case 'clock': await s.clock(st.arg); input = null; loaded = true; if (/^\+?\d/.test(st.arg)) unpolled = null; break;
+          case 'background': await s.background(st.ms); input = null; break;
+          case 'clock': await packageClock(s, st.arg); input = null; loaded = true; if (/^\+?\d/.test(st.arg)) unpolled = null; break;
           // The driver writes through the app's server as another person (LLP 1116.006 D8), not the app: nothing it
           // shows changes until it reads again.
-          case 'request': await serverRequest(server, st); unpolled = st.line; break;
+          case 'request': await serverRequest(server, st, unserved, st.as ? personaJar(personaJars, st.as) : undefined); unpolled = st.line; break;
+          case 'rotate': delivered(await s.rotate(st.orientation)); input = st.line; break;
+          case 'keyboard-height': delivered(await s.keyboardHeight(st.clear ? null : st.points)); input = st.line; break;
+          case 'await-keyboard': delivered(await s.awaitKeyboard(st.overlap)); input = st.line; break;
+          case 'fold': {
+            const r = await s.fold(st.degrees);
+            delivered(r);
+            if (r.reason === 'hinge') throw new Error(`fold: the app did not take ${st.degrees}° within 5 s; \`state\` says whether its scene can`);
+            input = st.line;
+            break;
+          }
           case 'resize': delivered(await s.resize(st.width, st.height)); input = st.line; break;
           // The window's close button (studio diary R17): a window a `beforeunload` keeps stays and the test goes on;
           // one that closed takes the session, so a step after it fails naming it.
           // Counted faults are checked first: a window that closes takes the table with it.
-          case 'close': for (const prefix of [...armed.keys()]) await unfired(prefix); delivered(await s.closeWindow()); input = st.line; break;
+          case 'close': for (const prefix of [...armed.keys()]) await unfired(prefix); for (const src of [...armedSources.keys()]) await unfiredSource(src); delivered(await s.closeWindow()); input = st.line; break;
           // The platform's Back (LLP 1116.006 D4): an open dialog's cancel, else the top sheet's dismissal, else the pushed
           // route popped. Nothing to go back from fails the step; a Back the app refuses (a disabled control, closedby="none") is a note.
           case 'back': { const r = await s.back(); delivered(r); if (r?.refused) notes.push(`line ${st.line}: back refused: ${r.refused}`); input = st.line; break; }
-          case 'screenshot': await s.screenshot(st.path); shots.push(resolve(st.path)); break;
+          case 'screenshot': {
+            const path = replayShots ? resolve(replayShots, `t${n}-s${t.steps.indexOf(st)}-${basename(st.path)}`) : resolve(st.path);
+            if (replayShots) mkdirSync(replayShots, { recursive: true });
+            await s.screenshot(path); shots.push(path); break;
+          }
           case 'expect-tree': {
             const tree = await s.tree();
             const f = treeExpectation(tree.nodes, st.target, st.present);
             // The first step of a test that waited for data cannot see the boot's loading view (authoring bench).
-            const first = !beforeData && t.steps.slice(0, t.steps.indexOf(st)).every((p) => p.op in LAUNCH || p.op === 'size' || p.op === 'at' || p.op === 'prefer');
+            const first = !beforeData && n === leading;
             if (f?.unshown) failures.push(`${at}: ${f.message}`);
             else if (f) await fail(`${at}: ${f.message}${first && st.present ? ' (the test waited for the app\'s data before its first step; `before data`, a launch line, starts without that wait)' : ''}`);
             break;
           }
           case 'expect-refusal': {
-            const logs=await s.op({op:'logs',since:refusalCursors.get(st.target) ?? 0});
+            const key = `${s.session}\n${st.target}`, logs = await s.op({ op: 'logs', since: refusalCursors.get(key) ?? 0 });
             const refusal=refusalExpectation(logs,st.target);
             if (refusal.message) await fail(`${at}: ${refusal.message}`);
-            else { expectedRefusals.push(...refusal.expected); refusalCursors.set(st.target,logs.next); }
+            else { expectedRefusals.push(...refusal.expected); refusalCursors.set(key, logs.next); }
             break;
           }
           case 'expect-disabled': {
             const f = disabledExpectation((await s.tree()).nodes, st.target, st.disabled);
             if (f) await fail(`${at}: ${f.message}`);
+            break;
+          }
+          case 'expect-focused': {
+            const f = focusedExpectation((await s.tree()).nodes, st.target);
+            if (f) await fail(`${at}: ${f.message}`);
+            break;
+          }
+          case 'expect-sample':
+          case 'expect-screenshot': {
+            const message = await paintExpectation(s, st, file);
+            if (message) await fail(`${at}: ${message}`);
+            break;
+          }
+          case 'expect-layout': {
+            const f = await layoutExpectation(s, (await s.tree()).nodes, st);
+            if (f?.unshown) failures.push(`${at}: ${f.message}`);
+            else if (f) await fail(`${at}: ${f.message}`);
             break;
           }
           case 'expect-text': {
@@ -943,17 +1252,26 @@ export async function runTests({ host, browser, file, plan, app, size, env, webD
           }
           case 'expect-state': {
             const state = await s.state();
-            const bag = { ...(state.resources ?? {}), ...(state.derives ?? {}), ...(state.slots ?? {}) };
-            // A field or a list index at any depth, `name.field` or `rows.0` (feed F10, drums R7).
-            const [name, ...fields] = st.name.split('.');
-            if (!(name in bag)) { failures.push(`${at}: no state named "${name}"`); break; }
-            let got = bag[name], path = name, missing = null;
-            for (const field of fields) {
-              if (got === null || typeof got !== 'object' || !(field in got)) { missing = field; break; }
-              got = got[field]; path += `.${field}`;
-            }
-            if (missing != null) { await fail(`${at}: ${path} has no field "${missing}" (${got !== null && typeof got === 'object' && !Array.isArray(got) ? `its fields: ${Object.keys(got).join(', ')}` : `it is ${JSON.stringify(got).slice(0, 200)}`})`); break; }
-            if (JSON.stringify(got) !== JSON.stringify(st.value)) await fail(`${at}: ${st.name} is ${JSON.stringify(got)}, expected ${JSON.stringify(st.value)}`);
+            let f = stateExpectation(state, st);
+            const revealed = Boolean(f?.needsReveal);
+            if (revealed) f = stateExpectation(await s.state(undefined, undefined, false, false, { reveal: true }), st, { revealed: true });
+            if (f) await fail(`${at}: ${f.message}`, revealed ? undefined : state);
+            break;
+          }
+          case 'expect-sent': {
+            const state = await s.state(undefined, undefined, false, false, { reveal: true });
+            const f = sentExpectation(state, st);
+            if (f) await fail(`${at}: ${f.message}`);
+            break;
+          }
+          case 'expect-fetch': {
+            const f = await evaluateFetchExpectation(s, st);
+            if (f) await fail(`${at}: ${f.message}`);
+            break;
+          }
+          case 'expect-drag': {
+            const f = dragExpectation(targetNode((await s.tree()).nodes, st.target), st);
+            if (f) await fail(`${at}: ${f.message}`);
             break;
           }
           case 'expect-wakelock': {
@@ -1021,35 +1339,41 @@ export async function runTests({ host, browser, file, plan, app, size, env, webD
             const under = new Map();
             for (const name of new Set(named)) if (!components.has(name)) { try { under.set(name, await s.perf(name)); } catch { /* neither a component nor a view on screen: its expect says so */ } }
             for (const inner of st.steps) await runStep(inner, Infinity, `${t.name}: line ${inner.line}`);
-            measured = { line: st.line, components, whole: perfDelta(whole, await s.perf()), under: new Map() };
-            for (const [name, before] of under) measured.under.set(name, perfDelta(before, await s.perf(name)));
+            current = st.line;
+            measured = { line: st.line, components, whole: perfDelta(whole, await s.perf(), { partial: true }), under: new Map() };
+            for (const [name, before] of under) measured.under.set(name, perfDelta(before, await s.perf(name), { partial: true }));
             break;
           }
           case 'expect-perf': {
-            const f = perfExpectation(measured, st, Object.keys((await s.state()).resources ?? {}));
+            // A child's resources are listed under each instance (LLP 1035.005.004 D8).
+            const state = await s.state();
+            const names = [...Object.keys(state.resources ?? {}), ...(state.owned ?? [])];
+            const f = perfExpectation(measured, st, [...new Set(names)]);
             if (f) failures.push(`${at}: ${f}`);
             break;
           }
           // No failure the test did not arrange since launch or the last of these (LLP 1146 D4).
           case 'expect-no-failures': {
-            const now = await failureMark(s);
-            const lines = unarranged(mark, now, { refusals, churn: churnLines((await peekLogs(s, mark.journal).catch(() => null))?.lines) });
+            const lines = await acrossVisited(async (label) => {
+              const was = marks.get(label) ?? NO_FAILURES, now = await failureMark(s);
+              marks.set(label, now);
+              return inSession(label, unarranged(was, now, { refusals: refusalsIn(label), churn: churnLines((await peekLogs(s, was.journal).catch(() => null))?.lines) }));
+            });
             if (lines.length) failures.push(`${at}: expected no failures the test did not arrange; ${lines.join('; ')}`);
-            mark = now;
             break;
           }
+          case 'session': await s.use(st.label); visited.add(s.session); break;
           default: failures.push(`${at}: unknown step ${st.op}`);
         }
-        if (closedAt == null) await mutationClock.advance(s, properties.length ? async (state, delta) => {
-          if (delta || ['tap', 'type', 'clock', 'key', 'reload'].includes(st.op)) {
+        if (closedAt == null) await mutationClock().advance(s, properties.length ? async (state, delta) => {
+          if (delta || ['tap', 'type', 'clock', 'key', 'reload', 'presence', 'ticket', 'fold', 'rotate', 'session'].includes(st.op)) {
             await checkProperties(state, delta ? { ...st, op: 'clock', arg: '+' + delta } : st, n);
-          } else previous = state;
+          } else held.set(s.session, state);
         } : undefined);
       };
       for (const [n, st] of (failures.length ? [] : t.steps).entries()) {
         const at = `${t.name}: line ${st.line}`;
         if (closedAt != null) { failures.push(`${at}: the window closed at line ${closedAt}, so nothing after it runs`); break; }
-        current = st.line;
         try {
           await runStep(st, n, at);
           if (atStep && closedAt == null && (INPUTS.has(st.op) || st.op === 'reload')) {
@@ -1058,20 +1382,26 @@ export async function runTests({ host, browser, file, plan, app, size, env, webD
             if (next === 'stop' || next === 'done') break;
           }
         } catch (e) {
-          failures.push(`${at}: ${e.message}`);
+          failures.push(`${t.name}: line ${current}: ${e.message}`);
           break;
         }
       }
-      if (closedAt == null) for (const prefix of [...armed.keys()]) await unfired(prefix);
-      else for (const [prefix, line] of armed) failures.push(`${t.name}: line ${line}: fail fetch ${JSON.stringify(prefix)} matched no fetch before the window closed at line ${closedAt}`);
+      if (closedAt == null && !failures.length) await checkPlatformViews();
+      if (closedAt == null) { for (const prefix of [...armed.keys()]) await unfired(prefix); for (const src of [...armedSources.keys()]) await unfiredSource(src); }
+      else {
+        for (const [prefix, line] of armed) failures.push(`${t.name}: line ${line}: fail fetch ${JSON.stringify(prefix)} matched no fetch before the window closed at line ${closedAt}`);
+        for (const [src, line] of armedSources) failures.push(`${t.name}: line ${line}: fail source ${JSON.stringify(src)} matched no source call before the window closed at line ${closedAt}`);
+      }
       // What failed that the test did not arrange, and the requests it ended with in flight (LLP 1146 D4). Advice only.
       if (closedAt == null) try {
-        const now = await failureMark(s), state = await s.state();
-        for (const line of unarranged(NO_FAILURES, now, { refusals, churn: churnLines((await peekLogs(s, 0).catch(() => null))?.lines) })) notes.push(`unarranged: ${line}`);
-        const pending = (state.pending ?? []).filter((p) => !p.device && !p.held && !p.stream).map((p) => p.name);
+        for (const line of await acrossVisited(async (label) => inSession(label, unarranged(NO_FAILURES, await failureMark(s), { refusals: refusalsIn(label), churn: churnLines((await peekLogs(s, 0).catch(() => null))?.lines) })))) notes.push(`unarranged: ${line}`);
+        const state = await s.state();
+        const pending = (state.pending ?? []).filter((p) => !p.device && !p.held && !p.hold && !p.stream).map((p) => p.name);
         if (pending.length) notes.push(`ended with ${pending.length} request${pending.length === 1 ? '' : 's'} in flight (${pending.join(', ')}): a reply lands at a clock step, so what the test read last may not include it`);
       } catch { /* advice only */ }
-      if (atEnd && closedAt == null) end = await atEnd(s, { name: t.name, index: n, size: facts.size, store, failures, reload: t.steps.some((st) => st.op === 'reload'), launch: { ...launchFacts({ ...facts, epoch: first, env: env ?? {} }), media: { ...media } }, reached: await reached(), typed: [...typed], touched: [...touched], expectedRefusals: [...expectedRefusals], ...(s.host === 'web' ? { restart: async () => { await reload(); await data(); } } : {}) }).catch((e) => ({ error: e.message }));
+      // The screen the test ended on against a fresh build (UIKit hosts); not under `verify`, whose end checks read it
+      if (closedAt == null && !failures.length && !atEnd && ['ios', 'host-ios'].includes(host)) await compareWithFreshBuild(s, t.name, notes, failures);
+      if (atEnd && closedAt == null) end = await atEnd(s, { name: t.name, index: n, size: facts.size, store, failures, reload: t.steps.some((st) => st.op === 'reload'), seeded: stored.length > 0, launch: { ...launchFacts({ ...facts, epoch: first, env: env ?? {} }, host), media: { ...media }, permissions: { ...permissions } }, reached: await reached(), typed: [...typed], touched: [...touched], expectedRefusals: [...expectedRefusals], ...(s.host === 'web' ? { restart: async () => { await reload(); await data(); } } : {}) }).catch((e) => ({ error: e.message }));
       // A failed test shows what the data module logged, the last lines of it (sb4 farm wave 7, E1: 093 rendered
       // values into the view to see them; `logs` had them all along). Advice only.
       if (failures.length && closedAt == null) try {
@@ -1084,49 +1414,19 @@ export async function runTests({ host, browser, file, plan, app, size, env, webD
         if (said.length) notes.push(`the data module logged${said.length > 8 ? ` (the last 8 of ${said.length})` : ''}: ${said.slice(-8).join(' | ')}`);
       } catch { /* advice only */ }
     } finally {
+      if (apk && !end?.keep && closedAt == null) await s.op({ op: 'clean_store', appId: id, store }).catch(() => {});
       // A window the test closed took its session (on macOS, the app) with it: nothing is left to close but the carrier.
       await s.close().catch((e) => { if (closedAt == null) throw e; });
     }
+    try { running?.check(); } catch (e) { failures.push(`${t.name}: ${e.message}`); }
     if (failures.length && !reset) shared.forEach((o, i) => { if (heads[i] > 0 && atStart[i] != null) notes.push(sharedBackendNote(o, atStart[i], heads[i] - atStart[i])); });
-    results.push({ name: t.name, failures, notes, ...(shots.length ? { shots } : {}), ...(end ? { end } : {}), ...(end?.keep ? { store } : {}) });
+    landed({ name: t.name, index: n, ...(facts.platform ? { platform: facts.platform } : {}), failures, notes, ...(shots.length ? { shots } : {}), ...(end ? { end } : {}), ...(end?.keep ? { store } : {}) });
     if (base && !end?.keep) rmSync(resolve(base, store), { recursive: true, force: true });
+    else if (!base && !end?.keep) cleanRemoteStore({ host, appId: id, store, env: launched, udid: s.carrier?.udid, serial: s.carrier?.serial, apk });
   }
   const failed = results.filter((r) => r.failures.length).length, skipped = results.filter((r) => r.skipped).length;
   if (properties.length) console.error(`properties on ${host}: ${propertyChecks} always line checks at boot, after authored inputs, reloads and clocks; ${propertyFalse} false${propertyChecks ? '' : '; not exercised'}`);
   return { passed: results.length - failed - skipped, failed, skipped, results };
-}
-
-/** The origins a native run's fetch faults resolve against, with no web build's admission data to read: the backend its
- * build selected (LLP 1142 D13), else app.ts's literal `const origin`, else the origins its `net.fetch` grants name as the
- * build evaluates them, a setting's value (`import.meta.env.API_BASE_URL`, LLP 1153 D4) in place of its read. */
-export function nativeFetchOrigins(dir, env = process.env) {
-  let code; try { code = readFileSync(resolve(dir, 'app.ts'), 'utf8'); } catch { return []; }
-  const origin = backendOrigin(dir, env) ?? /const origin\s*=\s*['"`](https?:\/\/[^'"`]+)['"`]/.exec(code)?.[1];
-  if (origin) return [origin];
-  let grants = '';
-  try { const parse = createRequire(import.meta.url)('rolldown/utils').parseSync; grants = staticFacts(inlineSettings(code, dir, parse, env).code, parse).grants ?? ''; }
-  catch { return []; } // the bake refuses it, and says why when it builds
-  return [...new Set(grants.split('\n').map(line => /^\s*(?:development\s+)?net\.fetch\s+(https?:\/\/[^/\s]+)/.exec(line)?.[1]).filter(Boolean))];
-}
-/** Resolve the built grant alias and diagnose a fault that cannot meet a granted URL. */
-export function resolveFaultPrefix(prefix, origins, say=console.warn) {
-  const unique=[...new Set(origins.map(o=>o.replace(/\/+$/,'')))];
-  // A path (`/api/v9/channels`) is under the backend, as a `request` line's is: the test names what it
-  // fails without the port a checkout's fixture was given.
-  if (prefix==='backend' || prefix.startsWith('/')) {
-    const loopback=unique.filter(origin=>/^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/.test(origin));
-    const candidates=loopback.length ? loopback : unique;
-    if (candidates.length!==1) throw new Error(`fetch ${JSON.stringify(prefix)} needs exactly one net.fetch origin; found ${candidates.length}. Use a literal URL for a multi-backend app.`);
-    return prefix==='backend' ? candidates[0] : candidates[0]+prefix;
-  }
-  if (!unique.some(origin => origin.startsWith(prefix) || prefix.startsWith(origin+'/') || prefix===origin))
-    say(`warning: fetch fault prefix ${JSON.stringify(prefix)} matches no granted origin (${unique.join(', ') || 'none'}); it will not intercept the backend`);
-  return prefix;
-}
-
-export function faultRequest(op, args, origins = [], say = console.warn) {
-  if (args[0] !== 'fetch' || !args[1]) return rawFaultRequest(op, args);
-  return rawFaultRequest(op, [args[0], resolveFaultPrefix(args[1], origins, say), ...args.slice(2)]);
 }
 
 /** The same persistence/fault behavior as an authored test's web reload. A native drive is one launch, so the
@@ -1140,7 +1440,8 @@ export async function reloadWeb(s) {
   }
   const now=await s.state();
   await s.carrier.reset({keep:true, failFetch: now.faults ? faultSpecOf(now.faults) : undefined});
-  s.now=0; resetLogs(s);
+  // The carrier released the contact; the new document has none.
+  s.now=0; s.contact=null; resetLogs(s);
   return {reloaded:true};
 }
 

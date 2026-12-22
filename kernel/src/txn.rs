@@ -12,16 +12,27 @@
 //! never a silent skip and never a panic.
 
 use crate::id::{IdMap, IdSet};
-use crate::sorted::{SortedMap, SortedSet};
+use crate::sorted::SortedSet;
 
 use crate::arena::NodeArena;
 use crate::error::{ApplyError, StyleDomainError};
-use crate::generated::{InheritedStyle, NodeType, PropId, StyleMask};
+use crate::generated::{Display, InheritedStyle, NodeType, PropId, StyleMask};
 use crate::id::{NodeFlags, NodeKey, ViewId};
 use crate::layout::LayoutMirror;
+use crate::segmented;
 use crate::selector::SelectorIndex;
+use crate::style::prose;
 use crate::wire::Op;
+mod animation;
+mod capacity;
 mod defaults;
+mod inherited;
+mod receipt;
+mod staged;
+use inherited::{inherited_changed, propagate_inherited, written_direction};
+use receipt::rendered;
+pub use receipt::{CommitReceipt, Exit};
+use staged::{Staged, State, Walk};
 mod text_style;
 
 /// The deepest a node may sit below the top of its tree (a root is 0). Layout
@@ -33,273 +44,13 @@ mod text_style;
 /// process on a stack overflow (20,000 levels did).
 pub const MAX_DEPTH: u32 = 128;
 
-/// A destroyed node that leaves with its `-exact-exit-animation` (LLP 1063): the
-/// root of a destroyed subtree whose parent survived the batch and that no
-/// batch-local creation owns, or a virtualized list's row whose item left the
-/// data. Its descendants go with it; their own exit rows never play.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Exit {
-    /// The destroyed node; it resolves to nothing after the commit.
-    pub key: NodeKey,
-    /// The surviving parent it leaves from.
-    pub parent: NodeKey,
-    /// Its `-exact-exit-animation` row as it was when destroyed.
-    pub animations: exact_motion::Animations,
-}
-
-/// What a committed batch changed. Every key is generation-checked; a
-/// `destroyed` key resolves to nothing after the commit by construction.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct CommitReceipt {
-    /// Producer batch number from the frame (0 for structured apply without one).
-    pub batch: u64,
-    /// Root scope from the frame (0 = whole kernel).
-    pub root_id: u32,
-    /// The kernel epoch after this commit.
-    pub epoch: u64,
-    /// Nodes allocated by this batch and still live at its end, in allocation order.
-    pub created: Vec<NodeKey>,
-    /// Nodes destroyed by this batch (subtrees included), in destruction order.
-    pub destroyed: Vec<NodeKey>,
-    /// Live nodes whose props, style, or children changed (created nodes excluded).
-    pub touched: Vec<NodeKey>,
-    /// Whether any change can move geometry; a host that only paints may skip layout otherwise.
-    pub layout_invalidated: bool,
-    /// The destroyed nodes that play an exit before a host removes them.
-    pub exits: Vec<Exit>,
-    /// Shared-element names handed from a destroyed node to a created one
-    /// (LLP 1013.000 D3).
-    pub handoffs: Vec<crate::Handoff>,
-    /// Live nodes whose `display` changed: their descendants' animations
-    /// are cancelled or restarted (LLP 1055.000 D15; CSS Animations 1 §3).
-    pub display_changed: Vec<NodeKey>,
-    /// Consumers whose `animation-timeline` name resolves to another
-    /// timeline after this commit, beyond those it created or touched (LLP
-    /// 1057.003 D4): a node inserted, removed or moved, or a row set on
-    /// another node, can change what a name finds.
-    pub timelines: Vec<NodeKey>,
-    /// Live nodes a producer reused for a new mount (LLP 1078: a list row
-    /// rebound to another item), whatever else the batch did to them: to
-    /// motion and to a host's per-node state each is a node destroyed and
-    /// created by this commit (no transition from what it showed, its
-    /// animations from their start). The kernel never fills it; the producer
-    /// that rebinds does.
-    pub renewed: Vec<NodeKey>,
-    /// List rows that showed in their port for the first time since they
-    /// were mounted out of it ([`crate::Kernel::reveal`]; LLP 1055 D13):
-    /// the animations below them that waited for that start now. The
-    /// producer that mounts rows fills it, as it does `renewed`.
-    pub revealed: Vec<NodeKey>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum State {
-    Live(NodeType),
-    Created(NodeType),
-    Destroyed,
-    Unknown,
-}
-
-/// How an ancestor walk ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Walk {
-    Ended,
-    TooDeep,
-    Cycle,
-}
-
-/// The batch's view of the tree during validation: the arena plus overrides.
-struct Staged<'a> {
-    arena: &'a NodeArena,
-    created: IdMap<ViewId, NodeType>,
-    destroyed: IdSet<ViewId>,
-    parents: IdMap<ViewId, Option<ViewId>>,
-    children: IdMap<ViewId, Vec<ViewId>>,
-    roots_added: IdSet<ViewId>,
-    roots_removed: IdSet<ViewId>,
-}
-
-impl<'a> Staged<'a> {
-    fn new(arena: &'a NodeArena) -> Self {
-        Staged {
-            arena,
-            created: IdMap::default(),
-            destroyed: IdSet::default(),
-            parents: IdMap::default(),
-            children: IdMap::default(),
-            roots_added: IdSet::default(),
-            roots_removed: IdSet::default(),
-        }
-    }
-
-    fn state(&self, id: ViewId) -> State {
-        if self.destroyed.contains(&id) {
-            return State::Destroyed;
-        }
-        if let Some(t) = self.created.get(&id) {
-            return State::Created(*t);
-        }
-        match self.arena.slot_of(id) {
-            Some(slot) => State::Live(self.arena.node_type(slot)),
-            None => State::Unknown,
-        }
-    }
-
-    /// The node type of a live-or-created id, or the rejection for anything else.
-    fn require(&self, op_index: usize, id: ViewId) -> Result<NodeType, ApplyError> {
-        match self.state(id) {
-            State::Live(t) | State::Created(t) => Ok(t),
-            State::Destroyed => Err(ApplyError::DestroyedInBatch { op_index, id }),
-            State::Unknown => Err(ApplyError::UnknownView { op_index, id }),
-        }
-    }
-
-    fn parent_of(&self, id: ViewId) -> Option<ViewId> {
-        if let Some(p) = self.parents.get(&id) {
-            return *p;
-        }
-        let slot = self.arena.slot_of(id)?;
-        self.arena.parent(slot).map(|p| self.arena.local_id(p))
-    }
-
-    /// The staged children of `id`. A child that left in this batch still
-    /// sits in the list it left (so leaving is O(1)); its staged parent
-    /// says it is gone.
-    fn children_of(&self, id: ViewId) -> Vec<ViewId> {
-        let kept = |c: &ViewId| self.parent_of(*c) == Some(id);
-        if let Some(c) = self.children.get(&id) {
-            #[cfg(test)]
-            count(c.len(), 0);
-            return c.iter().copied().filter(kept).collect();
-        }
-        match self.arena.slot_of(id) {
-            Some(slot) => {
-                #[cfg(test)]
-                count(self.arena.children(slot).len(), 0);
-                self.arena
-                    .children(slot)
-                    .iter()
-                    .map(|c| self.arena.local_id(*c))
-                    .filter(kept)
-                    .collect()
-            }
-            None => Vec::new(),
-        }
-    }
-
-    fn is_root(&self, id: ViewId) -> bool {
-        if self.roots_removed.contains(&id) {
-            return false;
-        }
-        if self.roots_added.contains(&id) {
-            return true;
-        }
-        self.arena
-            .slot_of(id)
-            .is_some_and(|s| self.arena.is_root(s))
-    }
-
-    /// Every ancestor of `id`, walked once per `SetChildren` rather than once
-    /// per child, and at most [`MAX_DEPTH`] steps up: with that many above
-    /// `id`, its children would already sit past the bound. Every validated
-    /// SetChildren rejects cycles, so a revisit is impossible; it is refused
-    /// as one rather than looping.
-    fn ancestors(&self, id: ViewId) -> (IdSet<ViewId>, Walk) {
-        let mut out = IdSet::default();
-        let mut cur = self.parent_of(id);
-        while let Some(p) = cur {
-            if !out.insert(p) {
-                return (out, Walk::Cycle);
-            }
-            if out.len() >= MAX_DEPTH as usize {
-                return (out, Walk::TooDeep);
-            }
-            cur = self.parent_of(p);
-        }
-        (out, Walk::Ended)
-    }
-
-    /// Every node this batch attached somewhere, and its subtree, ends at most
-    /// [`MAX_DEPTH`] below the top of its tree. Depths are memoized upward and
-    /// a checked subtree is not entered again, so a batch walks each affected
-    /// node once.
-    fn check_depth(&self, arrivals: &[(usize, ViewId)]) -> Result<(), ApplyError> {
-        let mut depths: IdMap<ViewId, u32> = IdMap::default();
-        let mut checked: IdSet<ViewId> = IdSet::default();
-        for &(op_index, top) in arrivals {
-            if checked.contains(&top)
-                || matches!(self.state(top), State::Destroyed | State::Unknown)
-            {
-                continue;
-            }
-            let mut stack = vec![(top, self.depth(top, &mut depths))];
-            while let Some((id, depth)) = stack.pop() {
-                if depth > MAX_DEPTH {
-                    return Err(ApplyError::TooDeep {
-                        op_index,
-                        id,
-                        depth,
-                    });
-                }
-                if checked.insert(id) {
-                    stack.extend(self.children_of(id).into_iter().map(|c| (c, depth + 1)));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// How many ancestors `id` has in the staged tree, memoized along the way.
-    /// A walk past [`MAX_DEPTH`] stops there: that is already a refusal.
-    fn depth(&self, id: ViewId, memo: &mut IdMap<ViewId, u32>) -> u32 {
-        let mut path = Vec::new();
-        let mut cur = id;
-        let mut depth = loop {
-            if let Some(&known) = memo.get(&cur) {
-                break known;
-            }
-            if path.len() > MAX_DEPTH as usize {
-                return MAX_DEPTH + 1;
-            }
-            match self.parent_of(cur) {
-                Some(parent) => {
-                    path.push(cur);
-                    cur = parent;
-                }
-                None => {
-                    memo.insert(cur, 0);
-                    break 0;
-                }
-            }
-        };
-        for node in path.into_iter().rev() {
-            depth += 1;
-            memo.insert(node, depth);
-        }
-        depth
-    }
-
-    fn destroy(&mut self, id: ViewId) {
-        // Its parent's staged list keeps it; `children_of` filters it out.
-        self.parents.insert(id, None);
-        if self.is_root(id) {
-            self.roots_added.remove(&id);
-            self.roots_removed.insert(id);
-        }
-        let mut stack = vec![id];
-        while let Some(n) = stack.pop() {
-            self.destroyed.insert(n);
-            self.created.remove(&n);
-            stack.extend(self.children_of(n));
-        }
-    }
-}
-
-fn validate(arena: &NodeArena, ops: &[Op]) -> Result<(), ApplyError> {
-    let mut staged = Staged::new(arena);
+fn validate(arena: &NodeArena, ops: &[Op]) -> Result<capacity::Batch, ApplyError> {
+    let capacity = capacity::Batch::new(arena, ops);
+    let mut staged = Staged::new(arena, &capacity);
     let mut creates: u64 = 0;
     // Children placed under a parent they did not have: what can deepen a tree.
     let mut arrivals: Vec<(usize, ViewId)> = Vec::new();
+    let mut scratch: Vec<ViewId> = Vec::new();
     for (op_index, op) in ops.iter().enumerate() {
         match op {
             Op::CreateView { id, node_type } => match staged.state(*id) {
@@ -323,7 +74,7 @@ fn validate(arena: &NodeArena, ops: &[Op]) -> Result<(), ApplyError> {
             },
             Op::DestroyView { id } => {
                 staged.require(op_index, *id)?;
-                staged.destroy(*id);
+                staged.destroy(*id, &mut scratch);
             }
             Op::SetProp { id, prop, value } => {
                 staged.require(op_index, *id)?;
@@ -371,6 +122,9 @@ fn validate(arena: &NodeArena, ops: &[Op]) -> Result<(), ApplyError> {
                         }
                         StyleDomainError::PercentNotAdmitted(style) => {
                             ApplyError::PercentNotAdmitted { op_index, style }
+                        }
+                        StyleDomainError::KeywordNotAdmitted(style) => {
+                            ApplyError::KeywordNotAdmitted { op_index, style }
                         }
                         StyleDomainError::TooManyTracks { style, count } => {
                             ApplyError::TooManyTracks {
@@ -464,10 +218,14 @@ fn validate(arena: &NodeArena, ops: &[Op]) -> Result<(), ApplyError> {
                         depth: MAX_DEPTH + 1,
                     });
                 }
-                for old in staged.children_of(*id) {
+                scratch.clear();
+                staged.for_each_child(*id, |old| {
                     if !seen.contains(&old) {
-                        staged.parents.insert(old, None);
+                        scratch.push(old);
                     }
+                });
+                for &old in &scratch {
+                    staged.parents.insert(old, None);
                 }
                 // A child arriving from another parent leaves it by this
                 // write alone: that parent's staged list filters it out.
@@ -490,12 +248,13 @@ fn validate(arena: &NodeArena, ops: &[Op]) -> Result<(), ApplyError> {
         }
     }
     staged.check_depth(&arrivals)?;
+    animation::validate(arena, &staged, ops)?;
     // Conservative: ignores free-slot reuse, so it only ever refuses a batch that
     // would have fit within a few slots of the four-billion-node ceiling.
     if arena.slot_space() as u64 + creates > u32::MAX as u64 {
         return Err(ApplyError::SlotSpaceExhausted);
     }
-    Ok(())
+    Ok(capacity)
 }
 
 /// Everything the apply engine writes.
@@ -595,7 +354,7 @@ pub(crate) fn continue_document(
     language: Option<(&str, crate::Direction)>,
     commit: &mut DocumentCommit,
 ) -> Result<(), ApplyError> {
-    validate(target.arena, ops)?;
+    let capacity = validate(target.arena, ops)?;
     let Target {
         arena,
         layout,
@@ -609,7 +368,11 @@ pub(crate) fn continue_document(
         leavers,
         ..
     } = commit;
-    let mut detach = Detach::default();
+    created.reserve(capacity.created);
+    let mut detach = Detach {
+        seen: IdSet::with_capacity_and_hasher(capacity.destroyed, Default::default()),
+        ..Detach::default()
+    };
     // A node this batch creates and then styles: its first engine style
     // would be derived twice, at the create (from the default style) and at
     // the style. It is created with the engine's default instead and derived
@@ -639,6 +402,7 @@ pub(crate) fn continue_document(
                     if arena.slot_of(*id).is_some() {
                         continue; // live no-op
                     }
+                    selectors.references.clear();
                     let slot = arena
                         .alloc(*id, *node_type)
                         .map_err(|_| ApplyError::Internal {
@@ -673,6 +437,7 @@ pub(crate) fn continue_document(
                 }
                 Op::DestroyView { id } => {
                     let slot = live_slot(arena, op_index, *id)?;
+                    selectors.references.clear();
                     if let Some(exit) = exit(arena, created, left, slot) {
                         receipt.exits.push(exit);
                     }
@@ -685,7 +450,10 @@ pub(crate) fn continue_document(
                         touched.push(arena.key(parent));
                     }
                     detach.begin();
-                    for s in arena.subtree(slot) {
+                    let subtree = (!arena.children(slot).is_empty()).then(|| arena.subtree(slot));
+                    let single = [slot];
+                    let victims = subtree.as_deref().unwrap_or(&single);
+                    for &s in victims {
                         if let Some(test_id) = arena.props(s).str(PropId::TestId) {
                             detach.selectors.push((test_id.to_string(), s));
                         }
@@ -711,6 +479,8 @@ pub(crate) fn continue_document(
                         continue;
                     }
                     let starts = defaults::before_prop(arena, slot, *prop);
+                    let font = relative::before_prop(arena, slot);
+                    let was_out_of_flow = text_style::is_out_of_flow(arena, slot);
                     let old = arena.set_prop(slot, *prop, value.clone());
                     if *prop == PropId::TestId {
                         selectors.update(
@@ -729,8 +499,10 @@ pub(crate) fn continue_document(
                     arena.mark_export_dirty(slot, NodeFlags::PROPS_DIRTY);
                     view_box_changed(arena, layout, slot, *prop, receipt);
                     // A first `value` makes a `progress` the bar (LLP 1116 D8).
+                    let changed = (*prop, old.as_ref());
                     receipt.layout_invalidated |=
-                        crate::style::top_layer::prop_changed(arena, layout, slot, *prop);
+                        crate::style::top_layer::prop_changed(arena, layout, slot, changed);
+                    text_style::flow_changed(arena, slot, was_out_of_flow);
                     if matches!(
                         prop,
                         PropId::Type | PropId::AccessibilityRole | PropId::Href
@@ -751,15 +523,27 @@ pub(crate) fn continue_document(
                         }
                     }
                     defaults::after_prop(arena, layout, starts, touched, receipt);
+                    relative::after_prop(arena, layout, slot, font, touched, receipt);
                     source_changed(arena, slot, *prop, receipt);
                     text_style::shorthand_changed(arena, layout, slot, *prop, touched, receipt);
                     receipt.layout_invalidated |=
-                        crate::rows::prop_changed(arena, layout, slot, *prop, touched);
+                        crate::rows::prop_changed(arena, layout, slot, changed, touched);
+                    receipt.layout_invalidated |=
+                        segmented::prop_changed(arena, layout, slot, *prop, touched);
+                    if *prop == PropId::NavigationBar
+                        && (old.as_ref().and_then(|v| v.as_str()) == Some("transparent"))
+                            != (value.as_str() == Some("transparent"))
+                    {
+                        arena.observations.invalidate_band(Some(slot));
+                        receipt.layout_invalidated = true;
+                    }
                     touched.push(arena.key(slot));
                 }
                 Op::ClearProp { id, prop } => {
                     let slot = live_slot(arena, op_index, *id)?;
                     let starts = defaults::before_prop(arena, slot, *prop);
+                    let font = relative::before_prop(arena, slot);
+                    let was_out_of_flow = text_style::is_out_of_flow(arena, slot);
                     if let Some(old) = arena.remove_prop(slot, *prop) {
                         if *prop == PropId::TestId {
                             selectors.update(slot, old.as_str(), None);
@@ -769,8 +553,10 @@ pub(crate) fn continue_document(
                         }
                         arena.mark_export_dirty(slot, NodeFlags::PROPS_DIRTY);
                         view_box_changed(arena, layout, slot, *prop, receipt);
+                        let changed = (*prop, Some(&old));
                         receipt.layout_invalidated |=
-                            crate::style::top_layer::prop_changed(arena, layout, slot, *prop);
+                            crate::style::top_layer::prop_changed(arena, layout, slot, changed);
+                        text_style::flow_changed(arena, slot, was_out_of_flow);
                         if matches!(
                             prop,
                             PropId::Type | PropId::AccessibilityRole | PropId::Href | PropId::Value
@@ -790,10 +576,17 @@ pub(crate) fn continue_document(
                             }
                         }
                         defaults::after_prop(arena, layout, starts, touched, receipt);
+                        relative::after_prop(arena, layout, slot, font, touched, receipt);
                         source_changed(arena, slot, *prop, receipt);
                         text_style::shorthand_changed(arena, layout, slot, *prop, touched, receipt);
                         receipt.layout_invalidated |=
-                            crate::rows::prop_changed(arena, layout, slot, *prop, touched);
+                            crate::rows::prop_changed(arena, layout, slot, changed, touched);
+                        receipt.layout_invalidated |=
+                            segmented::prop_changed(arena, layout, slot, *prop, touched);
+                        if *prop == PropId::NavigationBar && old.as_str() == Some("transparent") {
+                            arena.observations.invalidate_band(Some(slot));
+                            receipt.layout_invalidated = true;
+                        }
                         touched.push(arena.key(slot));
                     }
                 }
@@ -809,21 +602,29 @@ pub(crate) fn continue_document(
                     if changed.is_empty() {
                         continue;
                     }
+                    let before = crate::kernel::owner::before_style(arena, slot, changed);
                     let excluded = crate::flow::is_exclusion(arena, slot);
                     let named = arena.named_text_style(slot).is_some();
+                    let was_out_of_flow = text_style::is_out_of_flow(arena, slot);
                     arena.patch_style(slot, patch);
                     arena.update_exclusion_count(slot, excluded);
+                    text_style::flow_changed(arena, slot, was_out_of_flow);
                     if changed.has(crate::StyleId::Display) {
                         receipt.display_changed.push(arena.key(slot));
                     }
                     // A text style's weight and leading move with its size.
                     let changed = text_style::with_style_rows(arena, slot, changed, named);
                     style_changed(arena, layout, slot, changed, receipt);
+                    receipt.layout_invalidated |=
+                        segmented::style_changed(arena, layout, slot, changed, touched);
                     if changed.intersects(StyleMask::LAYOUT) {
                         unstyled.remove(&slot);
                     }
                     touched.push(arena.key(slot));
                     propagate_inherited(arena, layout, slot, changed, touched, receipt);
+                    crate::kernel::owner::after_style(
+                        arena, layout, slot, before, touched, receipt,
+                    );
                 }
                 Op::ClearStyle { id, mask, written } => {
                     let slot = live_slot(arena, op_index, *id)?;
@@ -831,17 +632,25 @@ pub(crate) fn continue_document(
                     if changed.is_empty() {
                         continue;
                     }
+                    let before = crate::kernel::owner::before_style(arena, slot, changed);
                     let excluded = crate::flow::is_exclusion(arena, slot);
                     let named = arena.named_text_style(slot).is_some();
+                    let was_out_of_flow = text_style::is_out_of_flow(arena, slot);
                     arena.clear_style(slot, *mask, *written);
                     arena.update_exclusion_count(slot, excluded);
+                    text_style::flow_changed(arena, slot, was_out_of_flow);
                     if changed.has(crate::StyleId::Display) {
                         receipt.display_changed.push(arena.key(slot));
                     }
                     let changed = text_style::with_style_rows(arena, slot, changed, named);
                     style_changed(arena, layout, slot, changed, receipt);
+                    receipt.layout_invalidated |=
+                        segmented::style_changed(arena, layout, slot, changed, touched);
                     touched.push(arena.key(slot));
                     propagate_inherited(arena, layout, slot, changed, touched, receipt);
+                    crate::kernel::owner::after_style(
+                        arena, layout, slot, before, touched, receipt,
+                    );
                 }
                 Op::SetChildren { id, children } => {
                     let slot = live_slot(arena, op_index, *id)?;
@@ -856,26 +665,84 @@ pub(crate) fn continue_document(
                     if arena.children(slot) == new.as_slice() {
                         continue;
                     }
+                    selectors.references.clear();
                     let context = arena.default_context(slot);
-                    let old: Vec<u32> = arena.children(slot).to_vec();
-                    let retained: IdSet<u32> = new.iter().copied().collect();
-                    let detached: Vec<_> = old
+                    let (old, retained, detached) = if arena.children(slot).is_empty() {
+                        (Vec::new(), IdSet::default(), Vec::new())
+                    } else {
+                        let old: Vec<u32> = arena.children(slot).to_vec();
+                        let retained: IdSet<u32> = new.iter().copied().collect();
+                        let detached: Vec<_> = old
+                            .iter()
+                            .copied()
+                            .filter(|o| !retained.contains(o))
+                            .map(|o| (o, arena.computed_inherited(o), arena.default_context(o)))
+                            .collect();
+                        (old, retained, detached)
+                    };
+                    let arriving_count = new
                         .iter()
-                        .copied()
-                        .filter(|o| !retained.contains(o))
-                        .map(|o| (o, arena.computed_inherited(o), arena.default_context(o)))
-                        .collect();
+                        .filter(|n| arena.parent(**n) != Some(slot))
+                        .count();
                     // Whether a grouped list's margins reach each box that
                     // arrives or leaves, read before any parent changes.
-                    let reached: Vec<(u32, bool)> = {
-                        let arriving = new.iter().filter(|n| arena.parent(**n) != Some(slot));
-                        let leaving = detached.iter().map(|d| &d.0);
-                        let at = |n: &u32| (*n, crate::grouped::reached(arena, *n));
-                        arriving.chain(leaving).map(at).collect()
-                    };
+                    let reached: Vec<(u32, bool)> =
+                        if arena.has_grouped_margins() || arena.has_prop(PropId::ListRows) {
+                            let arriving = new.iter().filter(|n| arena.parent(**n) != Some(slot));
+                            let leaving = detached.iter().map(|d| &d.0);
+                            let at = |n: &u32| (*n, crate::grouped::reached(arena, *n));
+                            arriving.chain(leaving).map(at).collect()
+                        } else {
+                            Vec::new()
+                        };
+                    let written = written_direction(
+                        arena,
+                        new.iter()
+                            .copied()
+                            .filter(|n| arena.parent(*n) != Some(slot))
+                            .chain(detached.iter().map(|d| d.0)),
+                    );
+                    // Whether a list holds each child that moves decides its
+                    // lists' margins (`prose::apply`); only two lists can nest.
+                    let lists =
+                        arena.prose_lists >= 2 && (arriving_count > 0 || !detached.is_empty());
+                    let nested = lists && prose::list_ancestors(arena, Some(slot)).next().is_some();
+                    // A child arriving from another parent takes its inherited
+                    // rows from its new ancestors: remember what it computed
+                    // under the old ones, to propagate only what differs. Orphans
+                    // and fresh nodes already compute their own/default rows too.
+                    // That, and whether a list held it, are read before any
+                    // parent changes: a child that leaves in the loop below
+                    // may be above one that arrives.
+                    let mut moved = Vec::with_capacity(arriving_count);
+                    // The last old parent asked, and whether a list held it:
+                    // siblings arrive from one parent.
+                    let mut held = (None, false);
+                    for &n in &new {
+                        let parent = arena.parent(n);
+                        if parent != Some(slot) {
+                            let before = arena.computed_inherited(n);
+                            if lists && parent != held.0 {
+                                let in_list = prose::list_ancestors(arena, parent).next().is_some();
+                                held = (parent, in_list);
+                            }
+                            let list_changed = lists && held.1 != nested;
+                            moved.push((n, before, arena.default_context(n), list_changed));
+                        }
+                    }
                     for o in &old {
                         if !retained.contains(o) {
+                            // @ref LLP 1003.003 D6 — every child detached,
+                            // which motion reads as the commit leaves it: a
+                            // leaf this batch made is synced whole as created
+                            if !created.contains(o) || !arena.children(*o).is_empty() {
+                                receipt.reparented.push(arena.key(*o));
+                            }
                             arena.set_parent(*o, None);
+                            // One that leaves a box a bar keeps the room of takes its space back
+                            if crate::kernel::is_room(arena, slot) {
+                                crate::kernel::restyle_cover(arena, layout, &[*o]);
+                            }
                             // A producer detaches before it destroys: the
                             // parent an exit leaves from is the one it had.
                             if leaving_with(arena, *o).is_some() {
@@ -883,24 +750,35 @@ pub(crate) fn continue_document(
                             }
                         }
                     }
-                    // A child arriving from another parent takes its inherited
-                    // rows from its new ancestors: remember what it computed
-                    // under the old ones, to propagate only what differs. Orphans
-                    // and fresh nodes already compute their own/default rows too.
-                    let moved: Vec<_> = new
-                        .iter()
-                        .copied()
-                        .filter(|n| arena.parent(*n) != Some(slot))
-                        .map(|n| {
-                            let before = arena.computed_inherited(n);
-                            (n, before, arena.default_context(n))
-                        })
-                        .collect();
+                    // @ref LLP 1003.003 D6 — a node brought from elsewhere
+                    // whose subtree this op takes into or out of being
+                    // rendered. Until a batch has changed what renders (a
+                    // `display`, a detach, a root), each node renders as the
+                    // engine last heard; after, the op's view may not be
+                    // what the engine heard, so every such node is observed
+                    // as the commit leaves it.
+                    let shaken =
+                        !receipt.reparented.is_empty() || !receipt.display_changed.is_empty();
+                    let slot_rendered = !shaken && rendered(arena, slot);
+                    for (m, ..) in &moved {
+                        // A node this batch made is synced whole as created,
+                        // but what it holds may not be
+                        if created.contains(m) && arena.children(*m).is_empty() {
+                            continue;
+                        }
+                        let now = slot_rendered && arena.style(*m).display != Display::None;
+                        if shaken || rendered(arena, *m) != now {
+                            receipt.reparented.push(arena.key(*m));
+                        }
+                    }
                     // Each arriving child leaves its previous parent, and each
                     // such parent is pruned once — one pass and one engine update
                     // however many of its children moved here.
                     let mut sources = Vec::new();
                     let mut seen: IdSet<u32> = IdSet::default();
+                    // A child that comes into a box a bar keeps the room of, or
+                    // leaves one, takes no space there or takes it back
+                    let rooms = crate::kernel::room_moves(arena, slot, &new);
                     for n in &new {
                         if let Some(p) = arena.parent(*n) {
                             if p != slot && seen.insert(p) {
@@ -909,6 +787,7 @@ pub(crate) fn continue_document(
                         }
                         arena.set_parent(*n, Some(slot));
                     }
+                    crate::kernel::restyle_cover(arena, layout, &rooms);
                     for (p, context) in sources {
                         if arena.node_type(p) == NodeType::Text {
                             invalidate_text(arena, layout, p);
@@ -943,9 +822,14 @@ pub(crate) fn continue_document(
                             text_nodes.push(arena.key(orphan));
                         }
                         defaults::changed(arena, layout, orphan, context, touched, receipt);
-                        inherited_after_move(arena, layout, orphan, before, touched, receipt);
+                        inherited_after_move(
+                            arena, layout, orphan, before, &written, touched, receipt,
+                        );
+                        if nested {
+                            prose::restyle_outer_lists(arena, layout, orphan, touched);
+                        }
                     }
-                    for (m, before, context) in moved {
+                    for (m, before, context, list_changed) in moved {
                         if arena.node_type(m) == NodeType::Image
                             || arena.node_type(m) == NodeType::Text
                                 && (earlier_creations || !created.contains(&m))
@@ -953,13 +837,17 @@ pub(crate) fn continue_document(
                             text_nodes.push(arena.key(m));
                         }
                         defaults::changed(arena, layout, m, context, touched, receipt);
-                        inherited_after_move(arena, layout, m, before, touched, receipt);
+                        inherited_after_move(arena, layout, m, before, &written, touched, receipt);
+                        if list_changed {
+                            prose::restyle_outer_lists(arena, layout, m, touched);
+                        }
                     }
                 }
                 Op::AttachRoot { id } => {
                     let slot = live_slot(arena, op_index, *id)?;
                     if !arena.is_root(slot) {
                         arena.set_root(slot, true);
+                        receipt.reparented.push(arena.key(slot));
                         // A root's engine style differs from a child's (a static
                         // root is positioned): re-derive it now that the node is one.
                         if let Some(node) = arena.taffy(slot) {
@@ -996,7 +884,7 @@ pub(crate) fn continue_document(
                         .inherited_source(slot, crate::StyleId::Direction)
                         .is_none()
                 {
-                    inherited_changed(arena, layout, slot, rows, receipt);
+                    inherited_changed(arena, layout, slot, rows, touched, receipt);
                     touched.push(arena.key(slot));
                 } else if changed
                     && matches!(arena.node_type(slot), NodeType::Text | NodeType::TextInput)
@@ -1060,6 +948,13 @@ pub(crate) fn finish_document(arena: &NodeArena, commit: DocumentCommit) -> Comm
             .display_changed
             .retain(|key| arena.resolve(*key).is_some());
     }
+    if !receipt.reparented.is_empty() {
+        receipt.reparented.sort_unstable();
+        receipt.reparented.dedup();
+        receipt
+            .reparented
+            .retain(|key| arena.resolve(*key).is_some());
+    }
     receipt
 }
 
@@ -1075,6 +970,7 @@ fn sync_text_nodes(arena: &mut NodeArena, layout: &mut dyn LayoutMirror, nodes: 
         };
         if arena.in_paragraph(slot) {
             if let Some(node) = arena.taffy(slot) {
+                arena.fit_scales.remove(&slot);
                 layout.remove(node);
                 arena.set_taffy(slot, None);
             }
@@ -1142,27 +1038,15 @@ fn leaving_with(arena: &NodeArena, slot: u32) -> Option<&exact_motion::Animation
 
 /// Push the arena's child list for `parent` into the layout engine. A `Text`
 /// parent's children are inline runs: they are measured with it, not laid out.
-fn sync_children(arena: &NodeArena, layout: &mut dyn LayoutMirror, parent: u32) {
+pub(crate) fn sync_children(arena: &mut NodeArena, layout: &mut dyn LayoutMirror, parent: u32) {
     let Some(node) = arena.taffy(parent) else {
         return;
     };
     let _entries = layout.sync_children(arena, parent, node);
-    // An alert's defaults read its children: whether it is grouped or a part
-    // box empty (its own and, for its actions' margin, its siblings'), and a
-    // row's place among them (arena/alert.rs)
-    if arena.neutral_alert(parent) || arena.alert_group(parent) {
-        layout.restyle(arena, parent, node);
-        let siblings = match arena.parent(parent) {
-            Some(alert) if arena.alert_group(parent) => arena.children(alert),
-            _ => &[],
-        };
-        for child in arena.children(parent).iter().chain(siblings) {
-            if let Some(node) = arena.taffy(*child) {
-                layout.restyle(arena, *child, node);
-                layout.mark_dirty(node);
-            }
-        }
-    }
+    // Styles that read a box's children.
+    arena.alert_children_changed(layout, parent, node);
+    crate::segmented::children_changed(arena, layout, parent);
+    crate::kernel::bar::children_changed(arena, layout, parent, node);
     #[cfg(test)]
     count(_entries, 0);
 }
@@ -1217,15 +1101,16 @@ impl Detach {
             }
         }
         self.seen.clear();
-        let mut leaving: SortedMap<String, IdSet<u32>> = SortedMap::new();
-        for (test_id, slot) in self.selectors.drain(..) {
-            leaving
-                .get_or_insert_with(test_id, IdSet::default)
-                .insert(slot);
+        // Sorted once and taken a name at a time: inserting each name into a
+        // sorted map moves its tail, N²/2 moves when the names descend.
+        self.selectors.sort_unstable();
+        let mut slots = IdSet::default();
+        for run in self.selectors.chunk_by(|a, b| a.0 == b.0) {
+            slots.clear();
+            slots.extend(run.iter().map(|&(_, slot)| slot));
+            selectors.remove_all(&run[0].0, &slots);
         }
-        for (test_id, slots) in leaving {
-            selectors.remove_all(&test_id, &slots);
-        }
+        self.selectors.clear();
         // A later op can only have destroyed an ancestor of an earlier one's
         // root (a destroyed node's descendants go with it), and each subtree
         // lists its root first. Removing the ops' nodes in reverse therefore
@@ -1270,7 +1155,7 @@ fn source_changed(arena: &mut NodeArena, slot: u32, prop: PropId, receipt: &mut 
 }
 
 /// A system symbol's font changed, its own or an inherited size or weight
-fn symbol_font_changed(
+pub(crate) fn symbol_font_changed(
     arena: &mut NodeArena,
     slot: u32,
     rows: StyleMask,
@@ -1297,12 +1182,25 @@ fn invalidate_text(arena: &mut NodeArena, layout: &mut dyn LayoutMirror, slot: u
     arena.flags_mut(owner).insert(NodeFlags::TEXT_DIRTY);
     if let Some(node) = arena.taffy(owner) {
         layout.mark_dirty(node);
+        if let Some(tree) = layout.tree() {
+            tree.runs_changed(arena, owner, node);
+        }
     }
 }
 
 /// A changed logical ancestry can change run-origin navigation/paint metadata
 /// without changing metrics. Scratch is bounded by this subtree's live owners.
 fn invalidate_text_sources(arena: &mut NodeArena, slot: u32) {
+    if !arena.has_type(NodeType::Text) && !arena.has_type(NodeType::TextInput) {
+        return;
+    }
+    if arena.children(slot).is_empty() {
+        if matches!(arena.node_type(slot), NodeType::Text | NodeType::TextInput) {
+            let owner = arena.measure_owner(slot);
+            arena.revise_text(owner, false);
+        }
+        return;
+    }
     let owners: SortedSet<u32> = arena
         .subtree(slot)
         .into_iter()
@@ -1319,6 +1217,7 @@ fn inherited_after_move(
     layout: &mut dyn LayoutMirror,
     slot: u32,
     before: InheritedStyle,
+    written: &[u32],
     touched: &mut Vec<NodeKey>,
     receipt: &mut CommitReceipt,
 ) {
@@ -1328,10 +1227,21 @@ fn inherited_after_move(
         invalidate_text(arena, layout, slot);
     }
     invalidate_text_sources(arena, slot);
+    receipt.layout_invalidated |= crate::kernel::owner::moved(arena, layout, slot);
     let after = arena.computed_inherited(slot);
-    let changed = before.changed_mask(&after);
+    let mut changed = before.changed_mask(&after);
+    // Natural text turns on whether a `direction` is authored above, which a
+    // move can change while every value stays (LLP 1060.000 D3).
+    if arena.natural_text
+        && written.contains(&slot)
+            != arena
+                .inherited_source(slot, crate::StyleId::Direction)
+                .is_some()
+    {
+        changed = changed.union(StyleMask::of(crate::StyleId::Direction));
+    }
     if !changed.is_empty() {
-        inherited_changed(arena, layout, slot, changed, receipt);
+        inherited_changed(arena, layout, slot, changed, touched, receipt);
         touched.push(arena.key(slot));
         propagate_inherited(arena, layout, slot, changed, touched, receipt);
     }
@@ -1357,20 +1267,25 @@ fn view_box_changed(
     receipt.layout_invalidated = true;
 }
 
-fn style_changed(
+pub(crate) fn style_changed(
     arena: &mut NodeArena,
     layout: &mut dyn LayoutMirror,
     slot: u32,
     mask: StyleMask,
     receipt: &mut CommitReceipt,
 ) {
+    if mask.has(crate::StyleId::FontSize) {
+        arena.relative.invalidate(slot);
+    }
     if (mask.has(crate::StyleId::Appearance) && arena.node_type(slot) == NodeType::TextInput)
         || (mask.has(crate::StyleId::ControlSize) && arena.is_native_button(slot))
     {
         control_env_changed(arena, layout, slot);
         receipt.layout_invalidated = true;
     }
-    if mask.intersects(StyleMask::LAYOUT) {
+    if mask.intersects(StyleMask::LAYOUT)
+        || crate::style::fixed::style_changed(arena, layout, slot, &mask)
+    {
         arena.flags_mut(slot).insert(NodeFlags::STYLE_DIRTY);
         if let Some(node) = arena.taffy(slot) {
             layout.restyle(arena, slot, node);
@@ -1393,6 +1308,14 @@ fn style_changed(
         }
         // What a cover takes of the box's parent or covered box (`cover::style_changed`).
         crate::kernel::cover_style_changed(arena, layout, slot, &mask);
+        // A bar's parent places it: one that becomes or stops being a bar restyles it,
+        // and moves in an ordered parent's child list, where `order` moves no bar
+        for parent in crate::kernel::bar::style_changed(arena, layout, slot, &mask)
+            .into_iter()
+            .flatten()
+        {
+            sync_children(arena, layout, parent);
+        }
         receipt.layout_invalidated = true;
     }
     if arena.remeasures(slot, mask) {
@@ -1402,79 +1325,13 @@ fn style_changed(
     symbol_font_changed(arena, slot, mask, receipt);
     if !mask.minus(StyleMask::LAYOUT).is_empty() {
         arena.mark_export_dirty(slot, NodeFlags::PAINT_DIRTY);
-        if !mask.intersects(StyleMask::TEXT) {
-            arena.revise_text(slot, false);
-        }
-    }
-}
-
-/// CSS inheritance: an inherited row that changed on `slot` changes the
-/// computed value of every logical descendant that does not set the row
-/// itself. Mark and touch them, stopping under a descendant that overrides
-/// every changed row, so the receipt names what changed and no host has to
-/// re-derive descendants per frame (LLP 1035.000 D4).
-fn propagate_inherited(
-    arena: &mut NodeArena,
-    layout: &mut dyn LayoutMirror,
-    slot: u32,
-    changed: StyleMask,
-    touched: &mut Vec<NodeKey>,
-    receipt: &mut CommitReceipt,
-) {
-    let changed = changed.intersect(StyleMask::INHERITED);
-    if changed.is_empty() {
-        return;
-    }
-    let mut stack: Vec<(u32, StyleMask)> =
-        arena.children(slot).iter().map(|c| (*c, changed)).collect();
-    while let Some((s, rows)) = stack.pop() {
-        let stopped = arena
-            .style_starts(s)
-            .fold(StyleMask::EMPTY, |rows, start| rows.union(start.mask))
-            .minus(arena.style(s).written);
-        let pass = rows.minus(arena.style(s).mask).minus(stopped);
-        if pass.is_empty() {
-            continue;
-        }
-        inherited_changed(arena, layout, s, pass, receipt);
-        touched.push(arena.key(s));
-        stack.extend(arena.children(s).iter().map(|c| (*c, pass)));
-    }
-}
-
-/// What a changed inherited value does at a node: text rows remeasure its
-/// paragraph (the nearest measure owner); layout rows such as direction
-/// also rederive the engine style of containers.
-fn inherited_changed(
-    arena: &mut NodeArena,
-    layout: &mut dyn LayoutMirror,
-    slot: u32,
-    rows: StyleMask,
-    receipt: &mut CommitReceipt,
-) {
-    if rows.intersects(StyleMask::LAYOUT) {
-        if let Some(node) = arena.taffy(slot) {
-            layout.restyle(arena, slot, node);
-        }
-        receipt.layout_invalidated = true;
-    }
-    if rows.intersects(StyleMask::TEXT)
-        && matches!(arena.node_type(slot), NodeType::Text | NodeType::TextInput)
-    {
-        invalidate_text(arena, layout, slot);
-        receipt.layout_invalidated = true;
-    }
-    symbol_font_changed(arena, slot, rows, receipt);
-    if !rows.minus(StyleMask::TEXT).is_empty() {
-        arena.mark_export_dirty(slot, NodeFlags::PAINT_DIRTY);
-        if !rows.intersects(StyleMask::TEXT) {
-            arena.revise_text(slot, false);
-        }
+        text_style::paint_changed(arena, slot, mask);
     }
 }
 
 /// A control's computed starting style changed outside an authored commit.
 pub(crate) fn control_env_changed(arena: &mut NodeArena, layout: &mut dyn LayoutMirror, slot: u32) {
+    arena.relative.invalidate(slot);
     arena.flags_mut(slot).insert(NodeFlags::STYLE_DIRTY);
     arena.mark_export_dirty(slot, NodeFlags::PAINT_DIRTY);
     invalidate_text(arena, layout, slot);

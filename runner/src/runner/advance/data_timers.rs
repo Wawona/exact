@@ -23,7 +23,7 @@
 //! a module turn, and the answer's continuation goes out in its place,
 //! landing as a released wait does ([`DataSource::timer_before_reply`]). So
 //! `Promise.race([fetch, timeout])` gives up on time, as a browser's does.
-use super::super::{DataSource, Dispatch, InFlight, RequestOut, Runner};
+use super::super::{DataSource, Dispatch, RequestOut, Runner};
 
 /// What the runner keeps for answers' timers.
 #[derive(Default)]
@@ -54,6 +54,9 @@ impl<D: DataSource> Runner<D> {
         &mut self,
         requests: Vec<RequestOut>,
     ) -> Vec<RequestOut> {
+        self.prune_fixture_replies();
+        self.prune_held_fetches();
+        self.prune_stream_fixtures();
         let now = self.now_ms;
         let mut out = Vec::with_capacity(requests.len());
         for r in requests {
@@ -65,7 +68,11 @@ impl<D: DataSource> Runner<D> {
                 (Some(wake), Some(token)) => {
                     self.clock.data.wakes.push((r.ticket, token, wake as f64))
                 }
-                (Some(wake), None) => self.clock.data.races.push((r.ticket, wake as f64)),
+                (Some(wake), None)
+                    if !self.clock.data.races.iter().any(|(t, _)| *t == r.ticket) =>
+                {
+                    self.clock.data.races.push((r.ticket, wake as f64));
+                }
                 _ => {}
             }
             out.push(r);
@@ -109,7 +116,10 @@ impl<D: DataSource> Runner<D> {
         let wakes = (data.wakes.iter())
             .filter(|(t, _, _)| *t == ticket)
             .map(|(_, _, at)| *at);
-        held.chain(wakes).find(|at| *at > now)
+        held.chain(wakes)
+            .chain(self.fixture_due(Some(ticket)))
+            .filter(|at| *at > now)
+            .reduce(f64::min)
     }
 
     /// When the earliest answer's timer the runner waits for is due, of
@@ -126,7 +136,10 @@ impl<D: DataSource> Runner<D> {
         let races = (data.races.iter())
             .filter(|(ticket, _)| self.racing(*ticket))
             .map(|(_, at)| *at);
-        held.chain(wakes).chain(races).reduce(f64::min)
+        held.chain(wakes)
+            .chain(races)
+            .chain(self.fixture_due(None))
+            .reduce(f64::min)
     }
 
     /// Whether a timer's continuation an advance released is still out:
@@ -188,8 +201,7 @@ impl<D: DataSource> Runner<D> {
     /// source can resume the answer, the request runs on as module work and
     /// the answer's continuation takes its place. Whether that went out.
     fn timer_first(&mut self, ticket: u64) -> bool {
-        // A plain request out with the host: not a refused one, a held one,
-        // an upload or a re-ask's wait, which end as their own.
+        // Only plain requests out with the host use this continuation path.
         let plain = |p: &&super::super::PendingReq| {
             p.continuation.is_none()
                 && p.stream.is_none()
@@ -198,35 +210,32 @@ impl<D: DataSource> Runner<D> {
                 && !p.long_poll
                 && p.refusal.is_none()
                 && !p.refused
-                && p.reask_at.is_none()
+                && !p.unsent()
         };
         let Some(pos) = (self.pending.iter()).position(|p| p.ticket == ticket && plain(&p)) else {
             return false;
         };
         let p = &self.pending[pos];
-        let in_flight = InFlight {
-            target: p.target,
-            source: &p.source,
-            args: &p.args,
-            continuation: None,
-        };
-        let Some((token, mut request)) = self.data.timer_before_reply(&self.store, in_flight)
+        let Some((token, mut request)) =
+            self.data
+                .timer_before_reply(&self.store, p.source_flight(), p.fetch)
         else {
             return false;
         };
         self.keep_running(ticket, token, self.pending[pos].fetch);
         let next = self.next_ticket;
         self.next_ticket += 1;
-        request.reach = self.reach_of(self.ticket_origin(ticket));
+        request.reach = self.reach_of(self.ticket_cause(ticket));
         let p = &mut self.pending[pos];
         p.ticket = next;
+        p.completion = None;
         p.continuation = request.continuation;
         p.fetch = None;
         p.keepable = None;
         p.effects = false;
         p.grant = None;
         let target = p.target;
-        self.pass_on(ticket, next);
+        self.restamp(ticket, next);
         let name = self.target_name(target);
         self.log(format!(
             "request {ticket} ({name}): its answer's timer came due first; it runs on as {}, and request {next} resumes the answer",
@@ -234,6 +243,8 @@ impl<D: DataSource> Runner<D> {
         ));
         self.clock.data.landing.push(next);
         self.requests.push(RequestOut {
+            completion: None,
+            class: crate::RequestClass::Ordered,
             ticket: next,
             target: name,
             request,

@@ -22,7 +22,7 @@ const LUMINANCE: [f32; 3] = [0.2126, 0.7152, 0.0722];
 /// takes the luminance of the premultiplied colour (`mask-type:
 /// luminance`); otherwise the alpha (`mask-type: alpha`).
 pub fn mask_coverage(pixels: &mut [u8], luminance: bool) {
-    for px in pixels.chunks_exact_mut(4) {
+    for px in pixels.as_chunks_mut::<4>().0 {
         let c = if luminance {
             let l = LUMINANCE[0] * px[0] as f32
                 + LUMINANCE[1] * px[1] as f32
@@ -39,7 +39,9 @@ pub fn mask_coverage(pixels: &mut [u8], luminance: bool) {
 /// or the alpha of a [`mask_coverage`] image when `stride` is 4), in place.
 pub fn apply_coverage(target: &mut [u8], coverage: &[u8], stride: usize) {
     for (px, c) in target
-        .chunks_exact_mut(4)
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
         .zip(coverage.chunks_exact(stride))
     {
         let k = c[stride - 1] as u32;
@@ -67,22 +69,29 @@ pub fn backdrop_blur(pixels: &mut [u8], w: usize, h: usize, sigma: f32) {
         if w == 1 && h == 1 {
             return;
         }
+        // Each reduced pixel averages an equal `rx` × `ry` share of the backdrop
+        // (2 × 2 unless a size is odd), so the reduced grid, and the edge it
+        // mirrors at, ends where the backdrop does, as Ink's does.
         let (sw, sh) = (w.div_ceil(2), h.div_ceil(2));
+        let (rx, ry) = (w as f32 / sw as f32, h as f32 / sh as f32);
+        let (columns, rows) = (cells(w, sw), cells(h, sh));
         let mut small = vec![0u8; sw * sh * 4];
-        for y in 0..sh {
-            for x in 0..sw {
-                let mut sum = [0u32; 4];
-                let mut count = 0;
-                for sy in 2 * y..(2 * y + 2).min(h) {
-                    for sx in 2 * x..(2 * x + 2).min(w) {
+        for (y, (top, wy)) in rows.iter().enumerate() {
+            for (x, (left, wx)) in columns.iter().enumerate() {
+                let (mut sum, mut total) = ([0f64; 4], 0.0);
+                for (j, wy) in wy.iter().enumerate() {
+                    for (i, wx) in wx.iter().enumerate() {
+                        let at = ((top + j) * w + left + i) * 4;
                         for c in 0..4 {
-                            sum[c] += pixels[(sy * w + sx) * 4 + c] as u32;
+                            sum[c] += f64::from(pixels[at + c]) * wx * wy;
                         }
-                        count += 1;
+                        total += wx * wy;
                     }
                 }
+                // Floored, so an even size's 2 × 2 average is the integer one; the
+                // allowance keeps a whole average whole through the shares' rounding.
                 for c in 0..4 {
-                    small[(y * sw + x) * 4 + c] = (sum[c] / count) as u8;
+                    small[(y * sw + x) * 4 + c] = (sum[c] / total + 1e-9) as u8;
                 }
             }
         }
@@ -90,12 +99,12 @@ pub fn backdrop_blur(pixels: &mut [u8], w: usize, h: usize, sigma: f32) {
         // Interpolate between the averaged pixel centers; repeating each pixel
         // creates visible steps in the blurred gradient.
         for y in 0..h {
-            let sy = (y as f32 * 0.5 - 0.25).max(0.0);
+            let sy = ((y as f32 + 0.5) / ry - 0.5).max(0.0);
             let y0 = (sy as usize).min(sh - 1);
             let y1 = (y0 + 1).min(sh - 1);
             let fy = sy.fract();
             for x in 0..w {
-                let sx = (x as f32 * 0.5 - 0.25).max(0.0);
+                let sx = ((x as f32 + 0.5) / rx - 0.5).max(0.0);
                 let x0 = (sx as usize).min(sw - 1);
                 let x1 = (x0 + 1).min(sw - 1);
                 let fx = sx.fract();
@@ -154,6 +163,23 @@ pub fn backdrop_blur(pixels: &mut [u8], w: usize, h: usize, sigma: f32) {
     }
 }
 
+/// The `n` pixels along an axis under each of `small` equal cells: each cell's
+/// first pixel and the part of each pixel it covers.
+fn cells(n: usize, small: usize) -> Vec<(usize, Vec<f64>)> {
+    (0..small)
+        .map(|i| {
+            let lo = (i * n) as f64 / small as f64;
+            let hi = ((i + 1) * n) as f64 / small as f64;
+            let first = lo.floor() as usize;
+            let last = (hi.ceil() as usize).min(n);
+            let parts = (first..last)
+                .map(|p| (hi.min(p as f64 + 1.0) - lo.max(p as f64)).max(0.0))
+                .collect();
+            (first, parts)
+        })
+        .collect()
+}
+
 /// CSS `saturate()` (Filter Effects 1 §9.6) in encoded sRGB. The matrix is
 /// linear, so it can act directly on premultiplied RGB; clamp to alpha after
 /// each operation, leaving alpha unchanged. Amounts above one remain allowed.
@@ -161,7 +187,7 @@ pub fn backdrop_saturate(pixels: &mut [u8], amount: f32) {
     if !amount.is_finite() || amount < 0.0 || amount == 1.0 {
         return;
     }
-    for px in pixels.chunks_exact_mut(4) {
+    for px in pixels.as_chunks_mut::<4>().0 {
         let gray = 0.213 * px[0] as f64 + 0.715 * px[1] as f64 + 0.072 * px[2] as f64;
         let alpha = px[3] as f64;
         for channel in &mut px[..3] {
@@ -195,7 +221,7 @@ mod tests {
         // Symmetric about the edge between pixels 19 and 20.
         assert!((250..=260).contains(&(at(w / 2 - 1) as u32 + at(w / 2) as u32)));
         assert!(at(w / 2 - 3) > 0 && at(w / 2 + 2) < 255);
-        assert!(px.chunks_exact(4).all(|p| p[3] == 255));
+        assert!(px.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
     }
 
     #[test]
@@ -217,11 +243,23 @@ mod tests {
     }
 
     #[test]
+    fn an_odd_sized_flat_backdrop_keeps_its_colour_through_each_halving() {
+        for (w, h) in [(35, 55), (279, 219)] {
+            let original: Vec<u8> = (0..w * h).flat_map(|_| [100, 150, 200, 255]).collect();
+            for sigma in [20.0, 100.0] {
+                let mut px = original.clone();
+                backdrop_blur(&mut px, w, h, sigma);
+                assert_eq!(px, original, "{w} × {h}, σ {sigma}");
+            }
+        }
+    }
+
+    #[test]
     fn a_large_backdrop_blur_has_a_smooth_edge() {
         let (w, h) = (128, 4);
         let mut px = vec![0; w * h * 4];
         for row in px.chunks_exact_mut(w * 4) {
-            for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+            for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let value = if x < w / 2 { 0 } else { 255 };
                 pixel.copy_from_slice(&[value, value, value, 255]);
             }
@@ -230,7 +268,7 @@ mod tests {
         for x in w / 2 - 10..w / 2 + 10 {
             assert!(px[x * 4] < px[(x + 1) * 4], "flat step at {x}");
         }
-        assert!(px.chunks_exact(4).all(|pixel| pixel[3] == 255));
+        assert!(px.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255));
     }
 
     #[test]

@@ -35,11 +35,13 @@ import android.speech.RecognitionSupport
 import android.speech.RecognitionSupportCallback
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import dev.exact.canvas.AppDirectory
+import dev.exact.canvas.Cause
 import dev.exact.canvas.ExactExtension
 import dev.exact.canvas.ExtensionContext
 import dev.exact.canvas.TrackConsumer
 import dev.exact.canvas.TrackError
-import java.io.File
+import java.io.IOException
 import java.util.concurrent.Executors
 import org.json.JSONArray
 import org.json.JSONObject
@@ -68,7 +70,10 @@ class SpeechRecognitionModule(context: ExtensionContext) : ExactExtension(contex
     private var next = 0
 
     internal fun say(line: String) = context.log("speech-recognition: $line")
-    internal fun announce() = context.changed("speech-recognition.speechRecognitionState")
+    internal fun announce() {
+        context.changed("speech-recognition.speechRecognitionState")
+        context.holdReplacement(recognitions.values.any { it.state != "ended" }, "speech-recognition")
+    }
     private fun error(code: String) = JSONObject().put("error", code)
 
     private fun noInfo() = JSONObject().put("id", "").put("leavesDevice", false).put("finalCount", 0).put("transcript", JSONObject.NULL)
@@ -79,11 +84,13 @@ class SpeechRecognitionModule(context: ExtensionContext) : ExactExtension(contex
 
     // ------------------------------------------------------------ the names
 
-    override fun later(name: String, args: JSONObject, reply: (JSONObject) -> Unit) {
+    override fun later(name: String, args: JSONObject, reply: (JSONObject) -> Unit) = later(name, args, null, Cause.none, reply)
+
+    override fun later(name: String, args: JSONObject, preferred: Any?, cause: Cause, reply: (JSONObject) -> Unit) {
         val id = args.optString("recognition")
         val r = recognitions[id]
         when (name) {
-            "startSpeechRecognition" -> start(args, reply)
+            "startSpeechRecognition" -> start(args, cause, reply)
             "stopSpeechRecognition" -> when {
                 id.isEmpty() -> reply(noInfo())
                 r == null -> reply(error("NotFoundError"))
@@ -122,7 +129,9 @@ class SpeechRecognitionModule(context: ExtensionContext) : ExactExtension(contex
         }
         val device = onDevice()
         val available = if (local(args)) device else SpeechRecognizer.isRecognitionAvailable(context.application)
-        return JSONObject().put("available", available).put("state", context.permission(Manifest.permission.RECORD_AUDIO).state)
+        val state = context.permission(Manifest.permission.RECORD_AUDIO).state
+        said = state
+        return JSONObject().put("available", available).put("state", state)
             .put("inputs", JSONArray(if (available) listOf("microphone") else emptyList()))
             .put("local", local(args) && device).put("apple", JSONObject.NULL)
             .put("android", JSONObject().put("service", service(args)?.flattenToString() ?: JSONObject.NULL).put("onDeviceAvailable", device))
@@ -135,7 +144,8 @@ class SpeechRecognitionModule(context: ExtensionContext) : ExactExtension(contex
         val recognizer = recognizer(args) ?: return answer(null)
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
         val done = { s: RecognitionSupport? -> main.post { recognizer.destroy(); answer(s) }; Unit }
-        recognizer.checkRecognitionSupport(intent, Executors.newSingleThreadExecutor(), object : RecognitionSupportCallback {
+        // On main, which costs no thread: an executor of its own per check would leave its thread waiting forever.
+        recognizer.checkRecognitionSupport(intent, context.application.mainExecutor, object : RecognitionSupportCallback {
             override fun onSupportResult(recognitionSupport: RecognitionSupport) = done(recognitionSupport)
             override fun onError(error: Int) = done(null)
         })
@@ -194,7 +204,7 @@ class SpeechRecognitionModule(context: ExtensionContext) : ExactExtension(contex
 
     // ------------------------------------------------------------ starting
 
-    private fun start(args: JSONObject, reply: (JSONObject) -> Unit) {
+    private fun start(args: JSONObject, cause: Cause, reply: (JSONObject) -> Unit) {
         val given = listOfNotNull(
             "track".takeIf { args.optString("track").isNotEmpty() },
             "microphone".takeIf { args.optBoolean("microphone", false) },
@@ -202,6 +212,9 @@ class SpeechRecognitionModule(context: ExtensionContext) : ExactExtension(contex
         )
         if (given.size != 1) return reply(error("TypeError"))
         val input = given[0]
+        // The microphone opens for the app's own call alone (LLP 1133.012 D12 item 5), as admission says: a call of any
+        // other cause, or none, fails closed here too.
+        if (input == "microphone" && !cause.app) return reply(error("NotAllowedError"))
         val s = status(args)
         val local = local(args)
         // `processLocally` where the recognizer cannot keep audio on the device (D9) opens nothing.
@@ -213,8 +226,8 @@ class SpeechRecognitionModule(context: ExtensionContext) : ExactExtension(contex
             if (!context.agent) {
                 when (s.getString("state")) {
                     "denied" -> return reply(error("NotAllowedError"))
-                    "prompt" -> return context.askPermission(Manifest.permission.RECORD_AUDIO) {
-                        if (context.permission(Manifest.permission.RECORD_AUDIO).state == "granted") start(args, reply) else reply(error("NotAllowedError"))
+                    "prompt" -> return context.askPermission(cause, Manifest.permission.RECORD_AUDIO) {
+                        if (context.permission(Manifest.permission.RECORD_AUDIO).state == "granted") start(args, cause, reply) else reply(error("NotAllowedError"))
                     }
                 }
             }
@@ -230,15 +243,15 @@ class SpeechRecognitionModule(context: ExtensionContext) : ExactExtension(contex
                 return reply(error(e.code))
             }
         }
-        args.optString("transcript").takeIf { it.isNotEmpty() }?.let { path -> context.file(path)?.let { r.transcript = path to it } }
+        args.optString("transcript").takeIf { it.isNotEmpty() }?.let { path -> if (context.directory(path) != null) r.transcript = path }
         r.prepareTranscript()
         recognitions[r.id] = r
         say("${r.id}: ${if (input == "track") "on ${args.getString("track")}" else if (input == "file") "of ${args.getString("path")}" else "on the microphone"}" +
-            "${r.transcript?.let { ", transcript ${it.first}" } ?: ""}, ${if (leaves) "may leave the device" else "on the device"}")
+            "${r.transcript?.let { ", transcript $it" } ?: ""}, ${if (leaves) "may leave the device" else "on the device"}")
         if (refused) { r.finish("service-not-allowed"); return reply(r.info()) }
         if (input == "track") {
             try {
-                r.subscription = context.tracks.subscribe(args.getString("track"), r, true, "app")
+                r.subscription = context.tracks.subscribe(args.getString("track"), r, true, cause)
             } catch (e: TrackError) {
                 recognitions.remove(r.id)
                 return reply(error(e.code))
@@ -340,6 +353,19 @@ class SpeechRecognitionModule(context: ExtensionContext) : ExactExtension(contex
         }
     }
 
+    /** The `state` of the status last answered, which [resumed] compares with: the grant is what Settings moves,
+     * and a status's other members depend on its arguments. */
+    private var said: String? = null
+
+    /** The activity is in front again: `RECORD_AUDIO` granted in Settings meanwhile is a change. */
+    override fun resumed() {
+        val before = said ?: return
+        val now = context.permission(Manifest.permission.RECORD_AUDIO).state
+        if (now == before) return
+        said = now
+        context.changed("speech-recognition.speechRecognitionStatus")
+    }
+
     /** Recognition is a foreground activity: leaving the foreground aborts every one (D10). */
     override fun foreground(shown: Boolean) {
         if (shown) return
@@ -352,6 +378,7 @@ class SpeechRecognitionModule(context: ExtensionContext) : ExactExtension(contex
     }
 
     override fun destroy(done: () -> Unit) {
+        context.holdReplacement(false, "speech-recognition")
         val live = recognitions.values.filter { it.state != "ended" }
         if (live.isEmpty()) return done()
         var left = live.size
@@ -376,7 +403,9 @@ internal class Recognition(private val module: SpeechRecognitionModule, val id: 
     var interim: JSONObject? = null
     private var error: String? = null
     private var message: String? = null
-    var transcript: Pair<String, File>? = null
+    var transcript: String? = null
+    /** Held transcript directory descriptor, opened on [writer] in [prepareTranscript] and closed in [finish]. */
+    private var transcriptDir: AppDirectory? = null
     private var files = 0
     private var fileSize = 0
     var subscription: (() -> Unit)? = null
@@ -393,7 +422,7 @@ internal class Recognition(private val module: SpeechRecognitionModule, val id: 
     private var recognizer: SpeechRecognizer? = null
 
     fun info(): JSONObject = JSONObject().put("id", id).put("leavesDevice", leavesDevice).put("finalCount", finalCount)
-        .put("transcript", transcript?.first ?: JSONObject.NULL).put("files", files)
+        .put("transcript", transcript ?: JSONObject.NULL).put("files", files)
         .put("error", if (state == "ended") error ?: JSONObject.NULL else JSONObject.NULL)
 
     fun shape(): JSONObject {
@@ -438,20 +467,29 @@ internal class Recognition(private val module: SpeechRecognitionModule, val id: 
 
     // ------------------------------------------------------------ the transcript (D7, D12 item 7)
 
-    /** The directory, emptied as the recognition starts, so a replacement leaves no stale file. */
+    /** The directory, emptied as the recognition starts and held open by descriptor for every write, so a
+     * replacement leaves no stale file and a link swapped at any ancestor redirects nothing. */
     fun prepareTranscript() {
-        val dir = transcript?.second ?: return
-        writer.execute { dir.deleteRecursively(); dir.mkdirs() }
+        val path = transcript ?: return
+        writer.execute {
+            transcriptDir?.close()
+            transcriptDir = module.context.replaceDirectory(path)
+        }
     }
 
     private fun write(result: JSONObject) {
-        val dir = transcript?.second ?: return
+        if (transcript == null) return
         val line = (result.toString() + "\n").toByteArray()
         if (files == 0 || fileSize + line.size > SpeechRecognitionModule.FILE_BYTES) { files += 1; fileSize = 0 }
         fileSize += line.size
-        val file = File(dir, String.format("%05d.jsonl", files - 1))
+        val name = String.format("%05d.jsonl", files - 1)
         writer.execute {
-            try { file.appendBytes(line) } catch (e: Exception) { main.post { module.say("$id: ${file.name} not written: ${e.message}") } }
+            try {
+                val dir = transcriptDir ?: throw IOException("transcript directory unavailable")
+                dir.write(name, line, append = true)
+            } catch (e: Exception) {
+                main.post { module.say("$id: $name not written: ${e.message}") }
+            }
         }
     }
 
@@ -468,7 +506,11 @@ internal class Recognition(private val module: SpeechRecognitionModule, val id: 
         recognizer?.destroy(); recognizer = null
         module.say("$id: ended${error?.let { " ($it)" } ?: ""}${message?.let { ": $it" } ?: ""}, $finalCount final results")
         module.announce()
-        writer.execute { main.post { val i = info(); waiting.toList().forEach { it(i) }; waiting.clear() } }
+        writer.execute {
+            runCatching { transcriptDir?.close() }
+            transcriptDir = null
+            main.post { val i = info(); waiting.toList().forEach { it(i) }; waiting.clear() }
+        }
         writer.shutdown()
     }
 

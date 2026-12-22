@@ -58,8 +58,9 @@ async function load(storage: Storage): Promise<Saved> {
       try {
         text = decode(await storage.fs.readFile(FILE));
       } catch (error) {
-        if ((error as { code?: string }).code === 'bake') throw error;
-        text = null; // first launch: no file yet
+        // Only a missing file is a first launch. Any other failure (and the
+        // build's 'bake') fails the load, so no edit saves the seed over it.
+        if ((error as { code?: string }).code !== 'ENOENT') throw error;
       }
       let saved: Saved = { books: SEED.map((b) => ({ ...b })), goal: 12 };
       if (text) {
@@ -98,6 +99,8 @@ async function persist(storage: Storage): Promise<void> {
 // An edit applies to the newest state, read and set with no await between:
 // two edits that waited on the same first load would otherwise both start
 // from its snapshot, and the later persist would drop the earlier edit.
+// A failed write forgets the library in memory, so the next answer reads the
+// file again and shows only what is stored.
 async function change(storage: Storage, edit: (s: Saved) => Saved): Promise<Result<'removeBook'>> {
   try {
     await load(storage);
@@ -106,6 +109,8 @@ async function change(storage: Storage, edit: (s: Saved) => Saved): Promise<Resu
     return { ok: true };
   } catch (error) {
     console.log(`shelf: save failed: ${String(error)}`);
+    state = null;
+    loading = null;
     return { ok: false };
   }
 }
@@ -127,6 +132,20 @@ function patchBook(storage: Storage, id: string, patch: Partial<Book>) {
 }
 
 // Shelf's own NDEF record: an external type whose data is the book's id.
+const SHELVES: Record<string, string> = { want: 'Want to Read', reading: 'Reading', done: 'Finished' };
+const statusTitle = (shelf: string) => SHELVES[shelf] ?? shelf;
+
+// A widget shows a book before anybody chooses one, and where the host offers
+// no choice (LLP 1126.005 D2): the chosen book, else the first on the chosen
+// shelf, else the one being read.
+function shownBook(books: Book[], shelf?: string | null, book?: string | null) {
+  const chosen = books.find((b) => b.id === book);
+  if (chosen) return chosen;
+  if (shelf) return books.find((b) => b.status === shelf);
+  return books.find((b) => b.status === 'reading') ?? books[0];
+}
+const noBook = (shelf?: string | null) => (shelf ? `No books on ${statusTitle(shelf)}` : 'Add your first book');
+
 const BOOK_RECORD = 'com.exact.shelf:book';
 
 /** A failed write's cause: the module's (D3 puts it after the error's name), else ours. */
@@ -141,10 +160,24 @@ function tagCause(e: unknown): string {
 }
 
 const sources: Sources = {
-  widgetLibrary: async ([date], _store, storage) => {
+  // A placement shows the book chosen for it. With none chosen, or one the
+  // library no longer has, it shows the latest addition.
+  widgetLibrary: async ([date, { book }], _store, storage) => {
     const { books } = await load(storage);
-    const latest = [...books].sort((a, b) => b.addedAt - a.addedAt)[0]?.title ?? 'Add your first book';
-    return [{ date, props: { count: books.length, latest } }];
+    const shown = books.find((b) => b.id === book) ?? [...books].sort((a, b) => b.addedAt - a.addedAt)[0];
+    return [{ date, props: { count: books.length, latest: shown?.title ?? 'Add your first book' } }];
+  },
+
+  widgetProgress: async ([date, { shelf, book }], _store, storage) => {
+    const { books } = await load(storage);
+    const shown = shownBook(books, shelf, book);
+    return [{ date, props: { title: shown?.title ?? noBook(shelf), percent: shown?.pages ? Math.round((shown.currentPage / shown.pages) * 100) : 0 } }];
+  },
+
+  widgetCover: async ([date, { shelf, book }], _store, storage) => {
+    const { books } = await load(storage);
+    const shown = shownBook(books, shelf, book);
+    return [{ date, props: { title: shown?.title ?? noBook(shelf), author: shown?.author ?? '' } }];
   },
 
   library: async (_args, _store, storage) => {
@@ -279,7 +312,9 @@ const sources: Sources = {
           key: String(w.key),
           title: String(w.title),
           author: w.authors?.[0]?.name ?? 'Unknown author',
-          pages: 300, // the subjects endpoint has no page counts; default and let the user edit
+          // The subjects endpoint has no page counts: the length is unknown,
+          // so the book shows and counts no progress.
+          pages: 0,
           coverUrl: w.cover_id ? `https://covers.openlibrary.org/b/id/${w.cover_id}-M.jpg` : '',
         })),
       };

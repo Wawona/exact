@@ -3,13 +3,17 @@
 //! fields in the head; the settled page follows, hiding it and removing it
 //! before the runtime adopts.
 
-use super::serve::{dist, get, header, unchunk, BOUND, JS_SHELL};
+use super::serve::{dist, get, header, unchunk, BOUND};
 use exact_plan::Value;
 use exact_render::{Serve, Server};
 use exact_runner::{Answer, DataError, DataSource, Outcome, Request, Response, Store};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
+
+/// The host work these tests hand out (LLP 1047.001 D12).
+struct TestWork;
+impl exact_runner::HostWork for TestWork {}
 
 const SRC: &str = r#"
 routes nav
@@ -21,8 +25,9 @@ routes nav
 component Cards
   resource cards = cards(params(nav, "speed")) as shape string[]
   view
-    column
+    column viewport-fit="contain"
       head title="Cards"
+      image "assets/hero.png" alt="Hero" crossorigin="anonymous"
       if cards.length == 0
         text "Loading cards" testId="loading"
       for c in cards key = c
@@ -45,7 +50,7 @@ impl DataSource for Cards {
         let fast = matches!(args.first(), Some(Value::List(speed)) if speed.first().and_then(Value::as_str) == Some("fast"));
         match source {
             "cards" if fast => Ok(Answer::Now(Value::list(vec![Value::str("quick")]))),
-            "cards" => Ok(Answer::Later(Request::continuation(1))),
+            "cards" => Ok(Answer::Later(Request::continuation::<TestWork>(1))),
             other => Err(DataError::UnknownSource(other.into())),
         }
     }
@@ -85,7 +90,7 @@ impl DataSource for Cards {
 /// A browser's navigation of `target`: the page's bytes as they came, and
 /// how long until its boot document (the bytes up to `data-boot`'s `</div>`)
 /// had arrived, if it had one.
-fn navigate(addr: std::net::SocketAddr, target: &str) -> (String, Option<Duration>) {
+pub(super) fn navigate(addr: std::net::SocketAddr, target: &str) -> (String, Option<Duration>) {
     let started = Instant::now();
     let mut stream = TcpStream::connect_timeout(&addr, BOUND).unwrap();
     stream.set_read_timeout(Some(BOUND)).unwrap();
@@ -106,7 +111,8 @@ fn navigate(addr: std::net::SocketAddr, target: &str) -> (String, Option<Duratio
         let text = String::from_utf8_lossy(&bytes);
         if boot.is_none() {
             if let Some(at) = text.find("data-boot=\"\"") {
-                if text[at..].contains("Loading cards</div></div></div>") {
+                // The placeholder, then the anchors of its `if` and of the empty `for`.
+                if text[at..].contains("Loading cards</div><!----><!----><!----></div></div>") {
                     boot = Some(started.elapsed());
                 }
             }
@@ -123,9 +129,9 @@ fn navigate(addr: std::net::SocketAddr, target: &str) -> (String, Option<Duratio
 fn a_boot_document_goes_before_the_answers_and_the_settled_page_replaces_it() {
     super::warm_transport();
     let dir = dist("boot");
-    std::fs::write(dir.join("shell.html"), JS_SHELL).unwrap();
+    super::js_site(&dir, &contract::compile(SRC).unwrap());
     let serve = Serve {
-        dist: dir,
+        dist: dir.to_path_buf(),
         port: 0,
         name: "Cards".into(),
         origin: None,
@@ -148,14 +154,16 @@ fn a_boot_document_goes_before_the_answers_and_the_settled_page_replaces_it() {
     // In order: the head's fields (the boot document's), the boot document,
     // the style that hides it, the settled root, the script that removes
     // the boot document, then the checkpoint.
+    let hide = "<style>#exact-root[data-boot]{display:none}</style>";
     let order = [
         "<title>Cards</title>",
         "<div id=\"exact-root\" data-boot=\"\">",
         ">Loading cards<",
-        "<style>#exact-root[data-boot]{display:none}</style>",
+        hide,
         "<div id=\"exact-root\">",
         ">first<",
-        &format!("</div><script>{}</script>", exact_render::boot_swap_js()),
+        "</div><script data-to=\"",
+        &format!("\">{}</script>", exact_render::boot_swap_js()),
         "application/vnd.exact.checkpoint",
     ];
     let mut from = 0;
@@ -168,9 +176,16 @@ fn a_boot_document_goes_before_the_answers_and_the_settled_page_replaces_it() {
     // Nothing of the head lands in the body: one title, one viewport meta.
     assert_eq!(page.matches("<title>").count(), 1, "{page}");
     assert_eq!(page.matches("<meta name=\"viewport\"").count(), 1, "{page}");
+    // The root's fit goes into the viewport meta whatever its value, `contain` as well as `cover`
+    assert!(page.contains("viewport-fit=contain"), "{page}");
     // The settled root holds no placeholder.
     let settled = &page[page.find("<div id=\"exact-root\">").unwrap()..];
     assert!(!settled.contains(">Loading cards<"), "{settled}");
+    // The boot document's hero and the settled page's are each preloaded as
+    // their `<img>` asks.
+    let at = page.find(hide).unwrap();
+    super::direct::assert_preload_makes_the_heros_request(&page[..at]);
+    super::direct::assert_preload_makes_the_heros_request(&page[at..]);
 
     // A page with nothing to wait for has no boot document.
     let (page, boot) = navigate(addr, "/fast/fast");

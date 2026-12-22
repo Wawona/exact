@@ -1,18 +1,20 @@
 // @ref LLP 1116.003 D8 — `check`: what is wrong with the presented screen, in text (scripts/agent-check.mjs judging
 // host/web-js/check.js's observations and a capture's pixels): one fixture view per finding class, found on the page in
 // each scheme and absent from a page that has none; and a screenshot shows a transition where it ends, unless filmed.
-import { test, expect } from 'bun:test';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { afterAll, test, expect } from 'bun:test';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { open } from '../../scripts/agent.mjs';
 import { checkOp, judge, ratio } from '../../scripts/agent-check.mjs';
-import { decodePng } from '../../scripts/png.mjs';
+import { decodePng, encodePng } from '../../scripts/png.mjs';
 import { serveBuildTree } from './serve.mjs';
+import { fileURLToPath } from 'node:url';
+import { webCompiler } from '../web-js/module.mjs';
 
-const ROOT = resolve(new URL('../..', import.meta.url).pathname);
+const ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 const compiler = resolve(process.env.CARGO_TARGET_DIR ?? resolve(ROOT, 'target'), 'debug', process.platform === 'win32' ? 'contract.exe' : 'contract');
 
 // One view per finding class, each named by its testId; `fits`, `ellipsis`, `covered-card` (a card under a view drawn over
@@ -68,7 +70,10 @@ const BROKEN = `component CheckFixture
       column testId="swatch" press=toggle width=100 height=100 background-color=(on ? "#ff0000" : "#0000ff") transition="background-color 400ms linear"
 `;
 // The same kinds of views, as the platform would have them: nothing to find in either scheme.
-const CLEAN = `component CleanFixture
+// Exact's own Badge reads in either scheme: the accent and the system blue as a tint under the label's ink (white on the
+// solid system blue is 3.5:1, short of a caption's 4.5:1), red under white ink and green under dark.
+const CLEAN = `use Badge from "exact:content"
+component CleanFixture
   state n = 0
   action bump
     n = n + 1
@@ -80,11 +85,19 @@ const CLEAN = `component CleanFixture
         text testId="detail" color="-exact-secondary-label" "Secondary detail"
       button testId="go" press=bump buttonStyle="bordered-prominent"
         text "Go"
+      button testId="start" press=bump buttonStyle="tinted" accent-color="-exact-system-green"
+        text "Start"
       row gap=8
         button testId="one" press=bump
           text "One"
         button testId="two" press=bump
           text "Two"
+      row gap=8 flex-wrap="wrap"
+        Badge(label="Accent", tint=some("AccentColor"))
+        Badge(label="Swap", tint=some("-exact-system-blue"))
+        Badge(label="Cancelled", tint=some("-exact-system-red"))
+        Badge(label="Open", tint=some("-exact-system-green"))
+        Badge(label="Locked", tint=none)
 `;
 // LLP 1116.009 D5 (focus-timer, recipe-finder, round 11): a written percentage width and the padding it does not include,
 // past what the parent gives it, inside the `scroll` that holds the overflow so nothing else sees it. `card` is the finding;
@@ -215,11 +228,58 @@ const BUBBLES = `component BubbleFixture
           text "Two"
 `;
 
+// A reading screen (#392): verses as runs of one paragraph, each a number and its words with a `press`, narrow enough
+// that runs wrap and share lines; `nudged` is drawn back over the run before it, and `alone` is the only run of its
+// paragraph, so in no sentence.
+const VERSES = `component VerseFixture
+  state n = 0
+  action tap(v: number)
+    n = v
+  view
+    column testId="root" padding=16 width=240
+      text testId="chapter"
+        text "1 " press=tap(1) testId="number-1" font-weight=700
+        text "In the beginning God created the heaven and the earth. " press=tap(1) testId="verse-1"
+        text "2 " press=tap(2) testId="number-2" font-weight=700
+        text "And the earth was without form, and void; and darkness was upon the face of the deep. " press=tap(2) testId="verse-2"
+        text "3 " press=tap(3) testId="number-3" font-weight=700
+        text "And God said, Let there be light. " press=tap(3) testId="verse-3"
+      text margin-top=24
+        text "Light " press=tap(4) testId="before"
+        text "dark" press=tap(5) testId="nudged" position="relative" left=-30
+      text margin-top=24
+        text "4" press=tap(6) testId="alone"
+`;
+
+// A toast (#394): an announcement laid over the page while it shows. `toast` lets taps through and lies over the row
+// beneath by design; `stuck` takes them, so it covers the button under it and overlaps its label. `low` lets taps
+// through and runs past the screen's bottom, which cuts it all the same.
+const TOAST = `component ToastFixture
+  state n = 0
+  action bump
+    n = n + 1
+  view
+    column testId="root" height="100%" position="relative"
+      text testId="under" padding=16 "A sentence the toast lies over while it shows"
+      button testId="beneath" press=bump margin-top=40
+        text "Beneath the stuck one"
+      text "Saved" position="absolute" top=16 left=16 right=16 padding=12 border-radius=12 background-color="-exact-secondary-background"
+        pointer-events="none" aria-live="polite" testId="toast"
+      text "Stuck" position="absolute" top=72 left=16 right=16 padding=12 border-radius=12 background-color="-exact-secondary-background"
+        aria-live="polite" testId="stuck"
+      text "Past the screen's bottom" position="absolute" left=16 bottom=-24 height=48 pointer-events="none" testId="low"
+`;
+
+const fixtures = [];
+afterAll(() => { for (const dir of fixtures) rmSync(dir, { recursive: true, force: true }); });
+
 const built = (() => {
   const ready = new Map();
   return (name, source) => {
     if (!ready.has(name)) ready.set(name, (async () => {
-      const dir = mkdtempSync(join(tmpdir(), `exact-check-${name}-`)), contract = join(dir, 'app.contract'), plan = join(dir, 'app.plan'), dist = join(dir, 'dist');
+      const dir = mkdtempSync(join(tmpdir(), `exact-check-${name}-`));
+      fixtures.push(dir);
+      const contract = join(dir, 'app.contract'), plan = join(dir, 'app.plan'), dist = join(dir, 'dist');
       writeFileSync(contract, source);
       const compile = spawnSync(compiler, ['build', contract, '-o', plan], { encoding: 'utf8' });
       if (compile.status !== 0) throw new Error(compile.stderr);
@@ -348,10 +408,18 @@ test('judging: WCAG ratios, the floors, a clamp asked for, a reachable cover, th
   const paleAccent = judge(obs([{ ...white, bg: [104, 165, 254], on: 'own', onAccentFill: true }]), null);
   expect(paleAccent.map((f) => [f.kind, f.detail.need])).toEqual([['contrast', 3]]);
   expect(paleAccent[0].hint).toContain('leave the accent unsaid');
+  // White on a fill in a system hue is the platform's pair, as that hue on white is: iOS's badge, the dark scheme's label
+  // on its red (3.4:1), is held to 3:1. The same white on a red of the author's own stays 4.5:1.
+  expect(found([{ ...white, bg: [255, 66, 69], on: 'own' }], { scheme: 'dark' })).toEqual([]);
+  expect(found([{ ...white, bg: [240, 60, 60], on: 'own' }], { scheme: 'dark' })).toEqual(['contrast:1']);
   // Overlap is judged on what is presented of each box: a row its scroller cuts at y = 10 overlaps nothing below.
   const row = { id: 6, x: 0, y: 0, w: 40, h: 20, control: 'press', sized: 'platform' }, tab = { id: 7, x: 0, y: 10, w: 40, h: 20, control: 'press', sized: 'platform' };
   expect(found([row, tab])).toEqual(['overlap:6']);
   expect(found([{ ...row, vis: { x: 0, y: 0, w: 40, h: 10 } }, tab])).toEqual([]);
+  // A control observed by its slop alone has no box on the screen for a neighbour's to overlap.
+  const outside = { ...tab, x: -16, y: 0, w: 16, h: 16, tapAreaOnly: true, reach: [[0, 0, 12, 16]] };
+  const crossing = { ...row, x: -4, y: 4, w: 20, h: 16, reach: [[12, 4, 16, 16], [0, 16, 16, 20]] };
+  expect(found([crossing, outside])).toEqual([]);
   // LLP 1116.007 D3.8: what a bar is drawn over is covered, not presented (`vis` empty): a text wholly under it is not judged for
   // contrast, nor a control for size; one partly under it is judged on the fill under the part that shows (here the grey).
   const under = { ...text, fg: [130, 130, 130, 1] };
@@ -371,6 +439,107 @@ test('judging: WCAG ratios, the floors, a clamp asked for, a reachable cover, th
 });
 
 // LLP 1115.000 D4: a role known only by its drawn value is read in what its host draws, as the page says it (`palette`).
+test('target counts the region a press reaches, including clipped and competing hit slop', async () => {
+  const session = await open({ host: 'web', url: await built('hit-slop', `component App
+  state taps = 0
+  action go
+    taps = taps + 1
+  view
+    column padding=24 gap=16 align-items="flex-start"
+      button press=go appearance="none" min-height=36 padding="0px 12px" border-radius=18 -exact-hit-slop="4px 0px" testId="pill"
+        text "Edit"
+      column press=go width=53 height=36 testId="bare"
+      column press=go width=53 height=36 -exact-hit-slop="3px 0px" testId="short"
+      column width=53 height=36 overflow="hidden"
+        column press=go width=53 height=36 -exact-hit-slop="4px 0px" testId="clipped"
+      column press=go width=53 height=36 overflow="hidden" -exact-hit-slop="4px 0px" testId="own-clip"
+      column press=go width=36 height=36 -exact-hit-slop="1px 6px 7px 2px" testId="asymmetric"
+      row gap=4
+        column press=go width=36 height=44 -exact-hit-slop-right="8px" testId="back"
+        column press=go width=36 height=44 -exact-hit-slop-left="8px" testId="front"
+`) });
+  try {
+    const obs = await session.op({ op: 'check' });
+    const names = new Map((await session.op({ op: 'tree' })).nodes.map(n => [n.id, n.props?.testId]));
+    // Use the phone minimum without the web's spacing exception to inspect the measured regions.
+    const sizes = Object.fromEntries(judge({ ...obs, target: 44 }, null, { host: 'ios' })
+      .filter(f => f.kind === 'target').map(f => [names.get(f.id), f.detail.tap]));
+    expect(sizes).toEqual({ bare: [53, 36], short: [53, 42], clipped: [53, 36], 'own-clip': [53, 36], back: [32, 44] });
+    expect(judge({ ...obs, target: 44 }, null).filter(f => f.kind === 'target').map(f => names.get(f.id))).toEqual(['back']);
+    // A transform scales the clipping ancestor's padding box too.
+    await session.carrier.evaluate(`(() => {
+      const child = document.querySelector('[data-testid="clipped"]');
+      child.parentElement.style.cssText = 'position:relative;overflow:hidden;width:10px;height:16px;box-sizing:content-box;border:solid transparent;border-width:0 5px 0 8px;scale:2;transform-origin:top left';
+      child.style.cssText = 'position:absolute;left:-8px;top:0;width:23px;height:16px';
+    })()`);
+    const scaled = await session.op({ op: 'check' });
+    expect(judge({ ...scaled, target: 44 }, null, { host: 'ios' })
+      .find(f => f.kind === 'target' && names.get(f.id) === 'clipped').detail.tap).toEqual([20, 32]);
+  } finally { await session.close(); }
+}, 120_000);
+
+test('check observes tap areas in the viewport even when their boxes are not', async () => {
+  const session = await open({ host: 'web', url: await built('tap-area', `component App
+  state taps = 0
+  action go
+    taps = taps + 1
+  view
+    column position="relative" height=200
+      column press=go position="absolute" left=-16 top=20 width=16 height=16 -exact-hit-slop-right="12px" testId="outside"
+      column press=go position="absolute" left=14 top=20 width=16 height=16 testId="neighbor"
+      column press=go role="" position="absolute" left=100 top=100 width=0 height=0 -exact-hit-slop="22px" testId="point"
+      column press=go position="absolute" left=-40 top=60 width=16 height=16 -exact-hit-slop-right="12px" testId="far"
+      column position="absolute" left=-16 top=140 width=16 height=16 overflow="hidden"
+        column press=go width=16 height=16 -exact-hit-slop-right="12px" testId="cut"
+      column position="absolute" left=-200 top=160 width=188 height=16
+        column press=go width="100%" padding-left=12 height=16 -exact-hit-slop-right="12px" testId="padded"
+      text press=go position="absolute" left=300 top=100 width=0 height=16 -exact-hit-slop="22px" testId="word" "Tap"
+`) });
+  try {
+    const obs = await session.op({ op: 'check' });
+    const names = new Map((await session.op({ op: 'tree' })).nodes.map(n => [n.id, n.props?.testId]));
+    // `far`'s slop ends before the viewport, and a clipping parent off the screen cuts `cut`'s.
+    const controls = obs.items.filter(it => it.control).map(it => ({ ...it, id: names.get(it.id) }));
+    expect(controls.map(it => it.id)).toEqual(['outside', 'neighbor', 'point', 'padded', 'word']);
+    // The same items as AgentCheckTapAreaIOSTests.swift observes.
+    const press = { control: 'press', sized: 'author', tapAreaOnly: true };
+    expect(controls[0]).toEqual({ id: 'outside', x: -16, y: 20, w: 16, h: 16, ...press, reach: [[0, 20, 12, 36]] });
+    expect(controls[1]).toMatchObject({ x: 14, y: 20, w: 16, h: 16 });
+    expect([controls[1].reach, controls[1].tapAreaOnly]).toEqual([undefined, undefined]);
+    // An empty role names no kind of control.
+    expect(controls[2]).toEqual({ id: 'point', x: 100, y: 100, w: 0, h: 0, ...press, reach: [[78, 78, 122, 122]] });
+    // A box its padding pushes past its parent keeps that finding on an item of its own.
+    expect(controls[3]).toEqual({ id: 'padded', x: -200, y: 160, w: 200, h: 16, ...press, reach: [[0, 160, 12, 176]] });
+    expect(obs.items.filter(it => it.padded).map(it => [names.get(it.id), it.control])).toEqual([['padded', undefined]]);
+    // A text with no width is a control too.
+    expect(controls[4]).toEqual({ id: 'word', x: 300, y: 100, w: 0, h: 16, ...press, reach: [[278, 78, 322, 138]] });
+    // The 2 px gap fails WCAG 2.5.8's spacing exception. The 44 px target needs none, and `padded` stands alone.
+    expect(judge(obs, null).map(f => [f.kind, names.get(f.id), f.detail.tap])).toEqual([['overflow', 'padded', undefined], ['target', 'outside', [12, 16]], ['target', 'neighbor', [16, 16]]]);
+  } finally { await session.close(); }
+}, 120_000);
+
+test('an interrupted tap region must fit the minimum in one rectangle', () => {
+  const item = { id: 1, x: 10, y: 10, w: 36, h: 44, control: 'press', sized: 'author' };
+  const finding = reach => judge({ items: [{ ...item, reach }], viewport: { w: 200, h: 200 }, target: 44 },
+    null, { host: 'ios' }).find(f => f.kind === 'target');
+  // A front control has taken the top-right 10×10. Neither remaining rectangle fits 44×44.
+  expect(finding([[10, 10, 44, 20], [10, 20, 54, 54]]).detail.tap.sort((a, b) => a - b)).toEqual([34, 44]);
+  // A 44×44 square fits across both adjoining strips.
+  expect(finding([[10, 10, 64, 32], [20, 32, 64, 54]])).toBeUndefined();
+  expect(finding([]).detail.tap).toEqual([0, 0]);
+  const underKeyboard = { ...item, y: 100, vis: { h: 0 }, reach: [[10, 76, 46, 100]] };
+  expect(judge({ items: [underKeyboard], target: 44, viewport: { w: 200, h: 200 }, keyboard: 100 }, null, { host: 'ios' })
+    .find(f => f.kind === 'target').detail.tap).toEqual([36, 24]);
+  const partial = { ...item, w: 16, h: 16, reach: [[10, 10, 26, 20]], scrollGain: [0, 6] };
+  const obs = { items: [partial], viewport: { w: 200, h: 200 }, target: 24 };
+  expect(judge(obs, null, { host: 'ios' }).find(f => f.kind === 'target').detail.tap).toEqual([16, 10]);
+  const clippedPeer = { ...item, id: 2, x: 6, y: 68, w: 24, h: 24, reach: [[6, 68, 30, 70]], scrollGain: [0, 22] };
+  expect(judge({ ...obs, items: [{ ...item, x: 13, y: 50, w: 10, h: 10 }, clippedPeer] }, null)
+    .filter(f => f.kind === 'target')).toEqual([]);
+  const link = { ...item, id: 2, x: 27, w: 20, h: 16, inline: true };
+  expect(judge({ ...obs, items: [partial, link] }, null).filter(f => f.kind === 'target').map(f => f.id)).toEqual([1]);
+});
+
 test('an ink and a page\'s ground are known by what the page draws each role in', () => {
   const png = { width: 40, height: 20, data: new Uint8Array(40 * 20 * 4).fill(255) };
   const obs = (items, extra = {}) => ({ viewport: { w: 40, h: 20 }, scheme: 'light', target: 24, items, ...extra });
@@ -415,6 +584,39 @@ test('a padded percentage width past its parent is an overflow that names its ca
   expect(judge({ viewport: { w: 40, h: 20 }, scheme: 'light', target: 24, items: [{ ...padded, outX: 14 }] }, png)).toHaveLength(1);
 });
 
+test('a graphic past the viewport needs fitting or clipping, including one hidden from accessibility', async () => {
+  const nodes = new Map([
+    [1, { id: 1, type: 'Svg', props: { testId: 'chart' } }],
+    [2, { id: 2, type: 'Svg', props: { testId: 'decoration', accessibilityElementsHidden: true } }],
+    [3, { id: 3, type: 'Image', props: { testId: 'photo' } }],
+    [4, { id: 4, type: 'Control', props: { testId: 'button' } }],
+    [5, { id: 5, type: 'Text', props: { testId: 'caption' } }],
+  ]);
+  const obs = { viewport: { w: 402, h: 874 }, scheme: 'light', target: 44, items: [...nodes.keys()].map((id) => ({
+    id, x: 0, y: (id - 1) * 100, w: 420, h: 80, outX: 18, ...(id === 4 ? { control: 'button', sized: 'author' } : id === 5 ? { text: 'Caption' } : {}),
+  })) };
+  const graphic = 'fit the graphic (`width="100%"`), or clip it in its containing box (`overflow="hidden"`)';
+  const layout = 'let it wrap (`flex-wrap: wrap` with a `flex-basis` in rem, `min-width: 0`, `max-width: 100%`), or scroll it inside its own box';
+  for (const host of ['web', 'ios']) {
+    const found = judge(obs, null, { host, nodes });
+    expect(found.map((f) => [f.kind, f.id, f.box, f.detail])).toEqual([...nodes.keys()].map((id) => [
+      'overflow', id, [0, (id - 1) * 100, 420, 80], { past: 18, width: 402, unit: host === 'web' ? 'px' : 'pt' },
+    ]));
+    expect(found.map((f) => f.hint)).toEqual([graphic, graphic, graphic, layout, layout]);
+  }
+  const png = encodePng({ width: 402, height: 874, data: new Uint8Array(402 * 874 * 4).fill(255) });
+  const session = {
+    host: 'ios',
+    op: async ({ op }) => op === 'check' ? obs : { nodes: [...nodes.values()] },
+    carrier: { screenshot: async (path) => writeFileSync(path, png) },
+    tagged: (result) => result,
+  };
+  const run = (await checkOp(session)).check[0];
+  expect(run.findings.map((f) => [f.node, f.hint])).toEqual([
+    ['chart', graphic], ['decoration', graphic], ['photo', graphic], ['button', layout], ['caption', layout],
+  ]);
+});
+
 test('two texts drawn over each other run together, unless one stands on the opaque fill of the view laid over the other', () => {
   const vp = { viewport: { w: 200, h: 100 }, scheme: 'light', target: 24 };
   const row = { id: 3, text: 'Row 5', x: 0, y: 40, w: 60, h: 20 }, tab = { id: 7, text: 'Tab', x: 10, y: 45, w: 30, h: 20, on: 6 };
@@ -429,6 +631,21 @@ test('two texts drawn over each other run together, unless one stands on the opa
   // A list's section header pinned over its rows as they pass under it (contacts at the largest text size, bake-off r28).
   expect(kindsOf([row, { ...tab, pinned: true }])).toEqual([]);
   expect(judge({ ...vp, items: [{ ...row, control: 'press' }, { ...tab, pinned: true }] }, null)).toEqual([]);
+});
+
+test('a run of a paragraph that wraps is judged by its lines, and one drawn over its neighbour still overlaps it', () => {
+  const vp = { viewport: { w: 300, h: 200 }, scheme: 'light', target: 24 };
+  // "1 In the beginning … earth." ends mid-line; the next run starts there: their boxes meet, their lines do not.
+  const one = { id: 1, control: 'press', inline: true, x: 16, y: 16, w: 268, h: 36, lines: [{ x: 30, y: 16, w: 254, h: 18 }, { x: 16, y: 34, w: 120, h: 18 }] };
+  const two = { id: 2, control: 'press', inline: true, x: 16, y: 34, w: 268, h: 36, lines: [{ x: 136, y: 34, w: 148, h: 18 }, { x: 16, y: 52, w: 200, h: 18 }] };
+  const kindsOf = (items) => judge({ ...vp, items }, null).map((f) => `${f.id} ${f.kind}`);
+  expect(kindsOf([one, two])).toEqual([]);
+  expect(kindsOf([one, { ...two, lines: [{ x: 120, y: 34, w: 164, h: 18 }, two.lines[1]] }])).toEqual(['1 overlap']); // drawn back over it
+  const box = ({ lines, ...it }) => it;
+  expect(kindsOf([box(one), box(two)])).toEqual(['1 overlap']); // judged by its box, as before
+  // A block control beside it meets only its lines.
+  const button = { id: 3, control: 'button', sized: 'author', x: 230, y: 52, w: 60, h: 30 };
+  expect(kindsOf([button, two])).toEqual([]);
 });
 
 test('a page with every finding class has each found, by testId, in the scheme it shows in; a clean page has none', async () => {
@@ -533,6 +750,7 @@ test('a text is judged on the fill under it in each scheme, and a row its scroll
   const session = await open({ host: 'web', url: await built('bubbles', BUBBLES) });
   try {
     const dir = mkdtempSync(join(tmpdir(), 'exact-check-bubbles-'));
+    fixtures.push(dir);
     const [light, dark] = (await checkOp(session, ['both'], { shots: (_, scheme) => join(dir, `${scheme}.png`) })).check;
     expect(kinds(light)).toEqual({}); // white on the indigo bubble reads, though its box's corners show the white page
     expect(kinds(dark)).toEqual({ own: ['contrast'], in: ['contrast'], 'own-light': ['contrast'] }); // on the pale bubbles, not the black page
@@ -553,10 +771,49 @@ test('a text is judged on the fill under it in each scheme, and a row its scroll
   } finally { await session.close(); }
 }, 900000);
 
+test('pressable runs of a paragraph are targets in a sentence, judged by their lines', async () => {
+  const session = await open({ host: 'web', url: await built('verses', VERSES), size: [390, 844] });
+  try {
+    const obs = await session.op({ op: 'check' }), ids = new Map(((await session.op({ op: 'tree' })).nodes ?? []).map((n) => [n.props?.testId, n.id]));
+    const item = (testId) => obs.items.find((it) => it.id === ids.get(testId));
+    expect(item('verse-2').lines?.length).toBeGreaterThan(1); // it wraps
+    expect(['number-1', 'verse-1', 'verse-2', 'nudged'].map((t) => item(t).inline)).toEqual([true, true, true, true]);
+    expect(item('alone').inline).toBeUndefined(); // the only words of its paragraph: no sentence to be in
+    const found = judge(obs, null).map((f) => `${[...ids].find(([, id]) => id === f.id)?.[0]} ${f.kind}`);
+    // The verses wrap into each other's lines and are drawn once: nothing. The nudged run is drawn over "Light ".
+    expect(found.sort()).toEqual(['before covered', 'before overlap']);
+    // Judged by their boxes, the runs that share a line overlapped, and a finger at a wrapped run's box's middle met the next.
+    const boxes = judge({ ...obs, items: obs.items.map(({ lines, ...it }) => it) }, null).filter((f) => f.kind === 'overlap').map((f) => f.id);
+    expect(boxes).toContain(ids.get('verse-1'));
+    expect(item('verse-1').cover).toBeUndefined();
+  } finally { await session.close(); }
+}, 900000);
+
+test('a toast that lets taps through lies over the page by design; one that takes them covers what is under it', async () => {
+  const session = await open({ host: 'web', url: await built('toast', TOAST), size: [390, 844] });
+  try {
+    // Contract has no `fixed`; the page pins `low` to the viewport, where nothing scrolls to what runs past its bottom.
+    await session.carrier.evaluate(`[...document.querySelectorAll('#exact-root [data-exact-text]')].find((e) => e.textContent.startsWith('Past the screen')).style.position = 'fixed'`);
+    const obs = await session.op({ op: 'check' }), ids = new Map(((await session.op({ op: 'tree' })).nodes ?? []).map((n) => [n.props?.testId, n.id]));
+    const item = (testId) => obs.items.find((it) => it.id === ids.get(testId));
+    expect([item('toast').overlay, item('stuck').overlay]).toEqual([true, undefined]);
+    expect(item('toast').cover).toBeUndefined(); // a hit test passes through it, so cannot say what lies over it
+    expect(item('low').cut).toMatchObject({ edge: 'bottom' }); // what lets taps through is still cut by the screen's edge
+    const name = (id) => [...ids].find(([, n]) => n === id)?.[0];
+    const found = judge(obs, null).map((f) => `${name(f.id) ?? name(f.of)} ${f.kind}${f.detail?.with != null ? ` ${name(f.detail.with)}` : ''}`);
+    expect(found.filter((f) => /toast/.test(f))).toEqual([]);
+    expect(found).toContain('beneath covered');
+    // Without the mark, the toast and the sentence it lies over run together.
+    const unmarked = judge({ ...obs, items: obs.items.map(({ overlay, ...it }) => it) }, null).map((f) => `${name(f.id)} ${f.kind} ${name(f.detail?.with)}`);
+    expect(unmarked.some((f) => /overlap/.test(f) && /toast/.test(f) && /under/.test(f)), unmarked.join('\n')).toBe(true);
+  } finally { await session.close(); }
+}, 900000);
+
 test('a screenshot shows a transition where it ends, the clock unmoved; a film\'s frames are the clock\'s', async () => {
   const session = await open({ host: 'web', url: await built('broken', BROKEN) });
   try {
     const dir = mkdtempSync(join(tmpdir(), 'exact-check-shot-'));
+    fixtures.push(dir);
     const swatch = (await session.layout('swatch')).node.space.viewport;
     const at = (file) => { const png = decodePng(readFileSync(file)), x = Math.floor(swatch.x + swatch.w / 2), y = Math.floor(swatch.y + swatch.h / 2), i = (y * png.width + x) * 4; return [...png.data.slice(i, i + 3)]; };
     await session.tap('swatch');
@@ -577,5 +834,347 @@ test('a screenshot shows a transition where it ends, the clock unmoved; a film\'
     await session.resize(390, 844);
     const small = await session.screenshot(join(dir, 'small.png')), png = decodePng(readFileSync(join(dir, 'small.png')));
     expect([small.w, small.h, png.width, png.height]).toEqual([390, 844, 390, 844]);
+  } finally { await session.close(); }
+}, 900000);
+
+test('folded captions over pictures use captured pixels unless their own fill covers the picture', async () => {
+  const source = `component Captions
+  view
+    column background-color="black" color="white" padding=16 gap=16
+      column position="relative" height=48
+        image "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='400' height='48'%3E%3Cpath fill='%2300ff00' d='M0 0h400v48H0z'/%3E%3C/svg%3E" position="absolute" inset=0 width="100%" height="100%"
+        column position="relative" testId="caption"
+          text "Caption on a picture"
+      column position="relative" height=48
+        image "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='400' height='48'%3E%3Cpath fill='%2300ff00' d='M0 0h400v48H0z'/%3E%3C/svg%3E" position="absolute" inset=0 width="100%" height="100%"
+        column position="relative" background-color="black" testId="opaque-caption"
+          text "Caption on its own fill"
+`;
+  const session = await open({ host: 'web', url: await built('folded-captions', source) });
+  try {
+    const display = await session.carrier.evaluate(`getComputedStyle(document.querySelector('[data-testid="caption"] [data-exact-text]')).display`);
+    expect(display).toBe('contents');
+    const ids = new Map((await session.op({ op: 'tree' })).nodes.map(n => [n.props.testId, n.id]));
+    const obs = await session.op({ op: 'check' });
+    expect(obs.items.find(it => it.text === 'Caption on a picture').bg).toBeUndefined();
+    expect(obs.items.find(it => it.text === 'Caption on its own fill')).toMatchObject({ bg: [0, 0, 0], on: ids.get('opaque-caption') });
+    const runs = (await checkOp(session, ['both'])).check;
+    expect(runs.map(run => run.findings.map(f => [f.text, f.kind]))).toEqual([
+      [['Caption on a picture', 'contrast']], [['Caption on a picture', 'contrast']],
+    ]);
+    for (const run of runs) expect(run.findings[0].detail.bg).toBe('#00ff00');
+  } finally { await session.close(); }
+}, 120_000);
+
+// Spark's swipe stamps: `pointer-events: none` takes a text out of hit testing, so the scan starts at its card.
+test('a text outside hit testing stands on its own fill, and on captured pixels without one', async () => {
+  const picture = `"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='400' height='48'%3E%3Cpath fill='%2300ff00' d='M0 0h400v48H0z'/%3E%3C/svg%3E"`;
+  const source = `component Stamps
+  view
+    column background-color="black" color="white" padding=16 gap=16
+      column position="relative" height=48
+        image ${picture} position="absolute" inset=0 width="100%" height="100%"
+        column position="relative" testId="card"
+          text testId="stamp" pointer-events="none" background-color="black" "Stamp on its own fill"
+      column position="relative" height=48
+        image ${picture} position="absolute" inset=0 width="100%" height="100%"
+        column position="relative"
+          text pointer-events="none" "Stamp on a picture"
+`;
+  const session = await open({ host: 'web', url: await built('unhit-stamps', source) });
+  try {
+    const ids = new Map((await session.op({ op: 'tree' })).nodes.map(n => [n.props.testId, n.id]));
+    const obs = await session.op({ op: 'check' });
+    expect(obs.items.find(it => it.text === 'Stamp on its own fill')).toMatchObject({ bg: [0, 0, 0], on: 'own', solid: true });
+    expect(obs.items.find(it => it.text === 'Stamp on a picture').bg).toBeUndefined();
+    expect(ids.has('stamp')).toBe(true);
+  } finally { await session.close(); }
+}, 120_000);
+
+// Spark's card beneath the one being dragged: its name's right corners lie under the top card's white name.
+test('a corner another view is drawn over is not read as the ground of the text under it', async () => {
+  const source = `component Overdrawn
+  view
+    column background-color="black" padding=16
+      column position="relative" width=300 height=48
+        image "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='300' height='48'%3E%3Cpath fill='%2300ff00' d='M0 0h300v48H0z'/%3E%3C/svg%3E" position="absolute" inset=0 width="100%" height="100%"
+        text position="relative" color="white" font-size=24 "Partly under a card"
+        column position="absolute" top=24 left=0 right=0 bottom=0 background-color="white"
+        column position="absolute" top=0 left=150 right=0 bottom=0 background-color="white"
+`;
+  const session = await open({ host: 'web', url: await built('overdrawn', source) });
+  try {
+    const item = (await session.op({ op: 'check' })).items.find(it => it.text === 'Partly under a card');
+    expect(item.bg).toBeUndefined();
+    expect(item.drawnOver).toEqual([1, 2, 3]);
+    // Its one uncovered corner is no majority: the text is left unjudged, never judged white on white.
+    const runs = (await checkOp(session, ['both'])).check;
+    expect(runs.map(run => run.findings.filter(f => f.kind === 'contrast'))).toEqual([[], []]);
+  } finally { await session.close(); }
+}, 120_000);
+
+test('Shared Elements keeps Zoom Close painted, observed and usable after repeated flights in both schemes', async () => {
+  if (webCompiler().cmd === 'cargo') throw new Error('build the compiler first: cargo build -p exact-web-js');
+  const root = resolve(import.meta.dir, '../..'), dir = mkdtempSync(resolve(root, 'target/shared-elements-agent-'));
+  let browser, server;
+  try {
+    const build = Bun.spawn([process.execPath, 'host/web-js/build.mjs', 'shared-elements', '--out', dir, '--render', 'none'], {
+      cwd: root, stdout: 'pipe', stderr: 'pipe',
+    });
+    const [status, stdout, stderr] = await Promise.all([build.exited, new Response(build.stdout).text(), new Response(build.stderr).text()]);
+    expect({ status, error: status ? stdout + stderr : '' }).toEqual({ status: 0, error: '' });
+    server = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
+      const path = new URL(req.url).pathname, file = Bun.file(resolve(dir, path === '/' ? 'index.html' : path.slice(1)));
+      return await file.exists() ? new Response(file) : new Response('not found', { status: 404 });
+    } });
+    browser = await open({ host: 'web', app: 'shared-elements', url: server.url.href, size: [420, 780] });
+    const settle = async () => expect((await browser.clock('settle')).settled).toBe(true);
+    const tap = async id => { await browser.tap(id); await settle(); };
+    const scheme = async value => { await browser.prefer({ 'prefers-color-scheme': value }); await settle(); };
+    await settle();
+    for (const appearance of ['light', 'dark', 'light', 'dark']) {
+      await scheme(appearance);
+      await tap('tab-grid'); await tap('open-p1'); await tap('close');
+      await scheme(appearance === 'light' ? 'dark' : 'light');
+      await tap('tab-cards'); await tap('card-c1'); await tap('close-card');
+      await scheme(appearance);
+      await tap('tab-tasks'); await tap('task-t1');
+      await tap('tab-zoom'); await tap('zoom-open-p1');
+      const button = (await browser.op({ op: 'tree' })).nodes.find(n => n.props.testId === 'zoom-close');
+      const bounds = await browser.carrier.evaluate(`(() => {
+        const label = document.querySelector('[data-testid="zoom-close"] [data-exact-text]');
+        const range = document.createRange(); range.selectNodeContents(label);
+        return range.getBoundingClientRect().toJSON();
+      })()`);
+      const shot = resolve(dir, 'zoom.png');
+      await browser.screenshot(shot);
+      const png = decodePng(readFileSync(shot));
+      let ink = 0;
+      for (let y = Math.ceil(bounds.top); y < Math.floor(bounds.bottom); y++) {
+        for (let x = Math.ceil(bounds.left); x < Math.floor(bounds.right); x++) {
+          const i = (y * png.width + x) * 4;
+          if (Math.min(png.data[i], png.data[i + 1], png.data[i + 2]) > 200) ink++;
+        }
+      }
+      expect(ink).toBeGreaterThan(10);
+      const checked = await browser.op({ op: 'check' });
+      expect(checked.items.some(item => item.text === 'Close' && item.of === button.id)).toBe(true);
+      await tap('zoom-close');
+      expect((await browser.op({ op: 'tree' })).nodes.some(n => n.props.testId === 'zoom-close')).toBe(false);
+    }
+    await tap('zoom-open-p1');
+    for (const [style, visible] of [
+      ['label.style.visibility = "hidden"', false],
+      ['button.style.visibility = "hidden"; label.style.visibility = "visible"', true],
+      ['button.style.opacity = "0"', false],
+      ['button.style.display = "none"', false],
+      ['button.style.contentVisibility = "hidden"', false],
+      ['button.inert = true', false],
+      ['label.style.opacity = "0"', true],
+    ]) {
+      await browser.carrier.evaluate(`(() => {
+        const button = document.querySelector('[data-testid="zoom-close"]'), label = button.querySelector('[data-exact-text]');
+        button.style.cssText = ''; button.inert = false; label.style.cssText = '';
+        ${style};
+      })()`);
+      const label = (await browser.op({ op: 'check' })).items.find(item => item.text === 'Close');
+      expect(!!label).toBe(visible);
+      if (label) expect(label.fg[3]).toBe(1);
+    }
+  } finally {
+    await browser?.close(); server?.stop(true); rmSync(dir, { recursive: true, force: true });
+  }
+}, 120_000);
+
+test('check on the wasm web target names the target and where check runs', async () => {
+  const session = { host: 'web', op: async () => { throw Object.assign(new Error('check: unknown op: check'), { reply: { error: 'unknown op: check' } }); } };
+  await expect(checkOp(session)).rejects.toThrow('this web build is the wasm target (a game, or `--wasm`), which carries no check; the JS web target and iOS do, so run `agent ios check`');
+  const failed = { host: 'web', op: async () => { throw new Error('display failed'); } };
+  await expect(checkOp(failed)).rejects.toThrow('display failed');
+});
+
+// On the web a sheet's header is a dialog's (docs/recipes/web-look.md): one grid over the whole sheet, its title on top and its
+// buttons at its foot. A row resting under the buttons scrolls up clear of them, so it is not covered; the header's own box, which
+// spans the sheet, is not what covers it.
+const SHEET_FOOT = `routes nav
+  home "/"
+  edit "/edit"
+component SheetFootFixture
+  action open
+    nav = go(nav, "/edit")
+  action back
+    nav = back(nav)
+  action follow(url: string)
+    nav = go(nav, url)
+  view
+    main navigationKey=\`\${top(nav).id}\` navigate=follow width="100%" height="100%"
+      for e in stack(nav) key=e.id
+        if e.name == "edit"
+          column navigationKey=\`\${e.id}\` navigationPresentation="modal" navigationScroll="form" position="absolute" inset=0
+            header
+              button press=back testId="cancel"
+                text "Cancel"
+              text "Edit Item" role="heading" aria-level=2
+              button press=back testId="save"
+                text "Save"
+            list id="form" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0
+              section
+                for i in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20] key=i
+                  row
+                    text \`Row \${i}\` testId=\`row-\${i}\`
+        else
+          column navigationKey=\`\${e.id}\` position="absolute" inset=0
+            header
+              text "Home" role="heading" aria-level=1
+            button press=open testId="open"
+              text "Edit"
+`;
+
+test("a row resting under a web sheet's foot buttons scrolls clear of them, so it is not covered", async () => {
+  const session = await open({ host: 'web', url: await built('sheet-foot', SHEET_FOOT), size: [402, 874] });
+  try {
+    await session.tap('open');
+    await session.clock('settle');
+    const run = (await checkOp(session, ['light'])).check[0];
+    expect(kinds(run)).toEqual({});
+    // Under the buttons at rest: the row is drawn there, so the check had something to judge.
+    const obs = await session.op({ op: 'check' }), ids = new Map(((await session.op({ op: 'tree' })).nodes ?? []).map((n) => [n.props?.testId, n.id]));
+    const under = obs.items.find((it) => it.beneath && it.id === ids.get('row-15'));
+    expect(under).toBeDefined();
+  } finally { await session.close(); }
+}, 900000);
+
+const SQUEEZED = `routes nav
+  home "/"
+    sheet "/sheet"
+component SqueezedFixture
+  action follow(url: string)
+    nav = go(nav, url)
+  view
+    main navigationKey=\`\${top(nav).id}\` navigate=follow width="100%" height="100%"
+      for e in stack(nav) key=e.id
+        if e.name == "sheet"
+          column navigationKey=\`\${e.id}\` navigationPresentation="modal" navigationDetent="200 large" position="absolute" inset=0 display="flex" flex-direction="column"
+            text "Sheet heading" height=300 flex-shrink=0
+            list testId="sheet-list" flex=1 min-height=0
+              for i in range(40) key=i
+                text \`Row \${i}\` padding=16
+        else
+          scroll navigationKey=\`\${e.id}\` position="absolute" inset=0
+            column gap=4
+              link href=path("sheet") testId="open"
+                text "Open sheet"
+              column height=100 flex-shrink=0 display="flex" flex-direction="column"
+                text "Fixed" height=100 flex-shrink=0
+                scroll testId="sq-scroll" flex=1 min-height=0
+                  column
+                    for i in range(20) key=i
+                      text \`Row \${i}\` padding=16
+              column height=100 flex-shrink=0 display="flex" flex-direction="column"
+                text "Fixed" height=100 flex-shrink=0
+                list testId="sq-list" virtualized=true estimated-item-height=48 flex=1 min-height=0
+                  for i in range(20) key=i
+                    text \`Row \${i}\` padding=16
+              column height=100 flex-shrink=0 display="flex" flex-direction="column"
+                text "Fixed" height=100 flex-shrink=0
+                list testId="empty" virtualized=true estimated-item-height=48 flex=1 min-height=0
+                  for i in range(0) key=i
+                    text \`Row \${i}\`
+              column height=100 flex-shrink=0 display="flex" flex-direction="column"
+                text "Fixed" height=90 flex-shrink=0
+                scroll testId="fits" flex=1 min-height=0
+                  column height=5
+              column height=32 display="flex" flex-direction="column"
+                scroll testId="small-rows" flex=1 min-height=0
+                  for i in range(8) key=i
+                    text "A" height=8
+              scroll testId="chips" overflow-x="auto" overflow-y="hidden" height=36 flex-shrink=0
+                row gap=8
+                  for i in range(20) key=i
+                    text \`Chip \${i}\` padding=8 flex-shrink=0
+              row testId="tabs" gap=6 padding=4 overflow-x="scroll" flex-shrink=0
+                for i in range(20) key=i
+                  text \`Tab \${i}\` padding=4 flex-shrink=0
+              scroll testId="sized" height=20 flex-shrink=0
+                column
+                  for i in range(20) key=i
+                    text \`Row \${i}\` padding=16
+              column display="none"
+                column height=100 display="flex" flex-direction="column"
+                  text "Fixed" height=100 flex-shrink=0
+                  scroll testId="hidden" flex=1 min-height=0
+                    column
+                      for i in range(20) key=i
+                        text \`Row \${i}\` padding=16
+              row height=60 flex-shrink=0
+                text "Fixed" width="23.5rem" flex-shrink=0
+                scroll testId="sq-x" overflow-x="auto" overflow-y="hidden" flex=1 min-width=0
+                  row
+                    for i in range(20) key=i
+                      text \`Chip \${i}\` padding=8 flex-shrink=0
+              scroll testId="pager" overflow-x="scroll" overflow-y="hidden" height=100 flex-shrink=0
+                row
+                  column width="100vw" height=100 flex-shrink=0
+                    text "Page one"
+                  column width="100vw" height=100 flex-shrink=0 display="flex" flex-direction="column"
+                    text "Fixed" height=100 flex-shrink=0
+                    scroll testId="off" flex=1 min-height=0
+                      column
+                        for i in range(20) key=i
+                          text \`Row \${i}\` padding=16
+`;
+
+test('a scroller squeezed along its axis to less than a row is squeezed; one short on purpose or with nothing past its port is not', async () => {
+  const session = await open({ host: 'web', url: await built('squeezed', SQUEEZED), size: [402, 874] });
+  try {
+    const squeezed = (run) => run.findings.filter((f) => f.kind === 'squeezed').map((f) => f.node).sort();
+    const run = (await checkOp(session, ['light'])).check[0];
+    expect(squeezed(run)).toEqual(['sq-list', 'sq-scroll', 'sq-x']);
+    const list = run.findings.find((f) => f.node === 'sq-list');
+    expect(list.detail).toMatchObject({ axis: 'y', port: 0, unit: 'px' });
+    expect(list.detail.content).toBeGreaterThan(44);
+    expect(run.findings.find(f => f.node === 'sq-x').detail.axis).toBe('x');
+    const update = css => session.carrier.evaluate(`document.querySelector('[data-testid="sq-scroll"]').style.cssText = ${JSON.stringify(css)}`);
+    // An unrelated ceiling leaves a squeeze. An author-chosen flex basis gives a small port on purpose.
+    await update('max-height:600px');
+    expect(squeezed((await checkOp(session)).check[0])).toContain('sq-scroll');
+    await update('flex:0 0 20px');
+    expect(squeezed((await checkOp(session)).check[0])).not.toContain('sq-scroll');
+    await update('');
+    await session.carrier.evaluate(`(() => {
+      const e = document.querySelector('[data-testid="sq-scroll"]');
+      e.parentElement.style.cssText = 'width:10px;height:110px';
+      e.style.overflowX = 'auto';
+      e.firstElementChild.style.width = '800px';
+    })()`);
+    expect((await checkOp(session)).check[0].findings.filter(f => f.node === 'sq-scroll' && f.kind === 'squeezed').map(f => f.detail.axis).sort()).toEqual(['x', 'y']);
+    await session.carrier.evaluate(`(() => {
+      const e = document.querySelector('[data-testid="sq-scroll"]');
+      for (const node of [e, e.parentElement, e.firstElementChild]) node.style.cssText = '';
+    })()`);
+    // The same squeezed port disappears under an inert ancestor, a closed disclosure or a clipped, parked page.
+    for (const wrap of [
+      "const w = document.createElement('div'); w.inert = true",
+      "const w = document.createElement('details')",
+      "const w = document.createElement('div'); w.style.cssText = 'height:0;width:0;overflow:hidden'",
+    ]) {
+      await session.carrier.evaluate(`(() => {
+        const s = document.querySelector('[data-testid="sq-scroll"]'), group = s.parentElement;
+        ${wrap}; group.before(w); w.append(group);
+      })()`);
+      expect(squeezed((await checkOp(session)).check[0])).not.toContain('sq-scroll');
+      await session.carrier.evaluate(`(() => {
+        const group = document.querySelector('[data-testid="sq-scroll"]').parentElement;
+        group.parentElement.replaceWith(group);
+      })()`);
+    }
+    await session.prefer({ 'root-font-size': 53 });
+    await session.clock('settle');
+    expect(squeezed((await checkOp(session, ['light'])).check[0])).toEqual(['sq-list', 'sq-scroll']);
+    await session.prefer({ 'root-font-size': 16 });
+    await session.tap('open');
+    expect(squeezed((await checkOp(session)).check[0])).toEqual([]);
+    await session.clock('settle');
+    expect(squeezed((await checkOp(session, ['light'])).check[0])).toEqual([]);
   } finally { await session.close(); }
 }, 900000);

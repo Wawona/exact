@@ -7,10 +7,13 @@
 //! form of its animations. The presenter keeps one `CAShapeLayer` per shape,
 //! diffs by element id, and never restarts an animation whose spec is
 //! unchanged. A box's own `opacity` animation goes out as an `animations`
-//! op on its view, and on iOS its `translate`, `scale`, `rotate` and
-//! `background-color` too ([`BOX_LOWERED`]). The engine runs lowered for
+//! op on its view, along with its `translate`, `scale`, `rotate` and
+//! `background-color` ([`BOX_LOWERED`]). The engine runs lowered for
 //! these properties: it tracks each animation's start and pause, and never
 //! samples it per frame.
+
+#[path = "svg_bin.rs"]
+mod svg_bin;
 
 use super::svg_lower::{specs, specs_in, transition_specs};
 use crate::batch::Batch;
@@ -36,13 +39,12 @@ pub(crate) const LOWERED: [Property; 7] = [
     Property::Stroke,
 ];
 
-/// On iOS, a box's transform and background colour too (LLP 1055.001):
-/// UIKit anchors a view's layer at its centre, CSS's initial
+/// A box's transform and background colour too (LLP 1055.001):
+/// both presenters anchor an animated box at its centre, CSS's initial
 /// `transform-origin`, and Core Animation's `transform.translation`,
-/// `transform.rotation.z` and `transform.scale` key paths replace one
+/// `transform.rotation.z` and `transform.scale.x`/`.y` key paths replace one
 /// component of the layer's transform and keep the others, composed
-/// translate, rotate, scale: CSS's individual transform properties. AppKit
-/// anchors a layer at its corner, so macOS samples them.
+/// translate, rotate, scale: CSS's individual transform properties.
 pub(crate) const BOX_LOWERED: [Property; 4] = [
     Property::Translate,
     Property::Scale,
@@ -72,6 +74,19 @@ pub(crate) fn lowered(box_motion: bool) -> Vec<Property> {
 /// A content box: x, y, width, height.
 type Rect = (f32, f32, f32, f32);
 
+#[derive(Debug, PartialEq)]
+enum SentScene {
+    Empty,
+    Json(String),
+    Simple(Vec<u8>),
+}
+
+impl SentScene {
+    fn clear(&mut self) {
+        *self = Self::Empty;
+    }
+}
+
 /// What the Apple host knows about SVG scenes and lowered animations.
 #[derive(Debug, Default)]
 pub(crate) struct SvgState {
@@ -79,10 +94,14 @@ pub(crate) struct SvgState {
     elements: IdMap<ViewId, ViewId>,
     /// Scenes to rebuild.
     dirty: IdSet<ViewId>,
+    /// Live `svg` roots whose layout updated since the last emit (checked for `content_box` changes).
+    resized: IdSet<ViewId>,
     #[cfg(test)]
     pub(crate) scene_builds: usize,
     /// The last scene sent per `svg`, and its content box.
-    sent: IdMap<ViewId, (String, Rect)>,
+    sent: IdMap<ViewId, (SentScene, Rect)>,
+    /// SVG roots whose cost-limit warning was logged during this node's lifetime.
+    over_warned: IdSet<ViewId>,
     /// Environment used by the cached scenes, including the window unit basis.
     environment: Option<exact_kernel::Env>,
     /// Boxes whose lowered animations may have changed, and their last spec.
@@ -103,10 +122,12 @@ pub(crate) struct SvgState {
     /// (LLP 1055.000 D13, refused on this host).
     foreign: bool,
     /// Whether boxes' transforms and background colours are lowered
-    /// ([`BOX_LOWERED`]): iOS.
+    /// ([`BOX_LOWERED`]).
     pub(crate) box_motion: bool,
+    /// Whether filtered SVG scenes follow their layers on the GPU: UIKit.
+    pub(crate) live_filters: bool,
     /// Whether Core Animation plays boxes' eligible transforms, opacity and
-    /// background-colour transitions (`svg_lower::hand_over_transitions`): iOS.
+    /// background-colour transitions (`svg_lower::hand_over_transitions`).
     pub(crate) play_transitions: bool,
 }
 
@@ -115,6 +136,7 @@ impl SvgState {
     pub(crate) fn new(box_motion: bool) -> Self {
         Self {
             box_motion,
+            live_filters: cfg!(any(target_os = "ios", target_os = "tvos")),
             play_transitions: box_motion,
             ..Self::default()
         }
@@ -139,7 +161,11 @@ impl SvgState {
                     up = p.parent;
                 }
             }
-            if !node.style.animation.0.is_empty() || self.box_sent.contains_key(&id) {
+            // An inline run has no view for an `animations` op: its
+            // animations are sampled (`svg_lower::eligibility`).
+            if !node.is_inline_run()
+                && (!node.style.animation.0.is_empty() || self.box_sent.contains_key(&id))
+            {
                 self.boxes.insert(id);
             }
             return None;
@@ -161,6 +187,21 @@ impl SvgState {
         None
     }
 
+    /// Record `svg` roots present in a layout receipt so `emit_scenes` checks
+    /// only resized/re-laid-out SVGs instead of scanning every live SVG each turn.
+    pub(crate) fn note_layout_updated(&mut self, kernel: &Kernel, updated: &[NodeKey]) {
+        if self.sent.is_empty() {
+            return;
+        }
+        for &key in updated {
+            if let Some(node) = kernel.node_by_key(key) {
+                if self.sent.contains_key(&node.id) {
+                    self.resized.insert(node.id);
+                }
+            }
+        }
+    }
+
     /// A presented value moved on an `svg` or an SVG element: its scene is
     /// rebuilt. `false` for any other node.
     pub(crate) fn touch(&mut self, kernel: &Kernel, id: ViewId) -> bool {
@@ -169,7 +210,7 @@ impl SvgState {
                 self.dirty.insert(id);
                 true
             }
-            Some(t) if t.is_svg_element() => self.presented(id),
+            Some(t) if t.is_svg_element() => self.presented(kernel, id),
             _ => false,
         }
     }
@@ -178,6 +219,31 @@ impl SvgState {
     /// (LLP 1095 D1). An unchanged scene is not sent again.
     pub(crate) fn all_dirty(&mut self) {
         self.dirty.extend(self.sent.keys().copied());
+    }
+
+    /// Mark only the sent SVG scenes affected by `view`: `view` itself (if it
+    /// is an `svg` or an SVG element) and any sent `svg` that has `view` as an
+    /// ancestor. Unrelated SVGs keep their cached scenes (#1375).
+    pub(crate) fn dirty_in_subtree(&mut self, kernel: &Kernel, view: ViewId) {
+        if self.touch(kernel, view) || self.sent.is_empty() {
+            return;
+        }
+        let affected: Vec<ViewId> = self
+            .sent
+            .keys()
+            .copied()
+            .filter(|&svg| {
+                let mut at = kernel.node(svg).and_then(|n| n.parent);
+                while let Some(id) = at {
+                    if id == view {
+                        return true;
+                    }
+                    at = kernel.node(id).and_then(|n| n.parent);
+                }
+                false
+            })
+            .collect();
+        self.dirty.extend(affected);
     }
 
     /// Whether an SVG element handles presses; its scene says so.
@@ -201,6 +267,8 @@ impl SvgState {
         self.pressable.remove(&id);
         self.played.remove(&id);
         self.sent.remove(&id);
+        self.resized.remove(&id);
+        self.over_warned.remove(&id);
         self.box_sent.remove(&id);
         self.box_size.remove(&id);
         self.boxes.remove(&id);
@@ -213,6 +281,19 @@ impl SvgState {
         }
     }
 
+    /// A view renewed for another list item (LLP 1078): the presenter drops
+    /// its scene and its box's animations, so an `svg`'s scene is owed whole
+    /// and a box's animations are sent as a new view's are.
+    pub(crate) fn renewed(&mut self, id: ViewId) {
+        self.played.remove(&id);
+        self.box_sent.remove(&id);
+        self.box_size.remove(&id);
+        if let Some((scene, _)) = self.sent.get_mut(&id) {
+            scene.clear();
+            self.dirty.insert(id);
+        }
+    }
+
     /// Owes every scene sent again, as the presenter may not have it.
     pub(crate) fn resend(&mut self) {
         for (id, (scene, _)) in &mut self.sent {
@@ -221,8 +302,20 @@ impl SvgState {
         }
     }
 
+    /// Whether `id` is an SVG element: its scene paints it, and it has no view.
+    pub(crate) fn is_element(&self, id: ViewId) -> bool {
+        self.elements.contains_key(&id)
+    }
+
     /// A presented value moved on an element: its scene is rebuilt.
-    pub(crate) fn presented(&mut self, id: ViewId) -> bool {
+    pub(crate) fn presented(&mut self, kernel: &Kernel, id: ViewId) -> bool {
+        if self.elements.contains_key(&id) {
+            for root in self.sent.keys() {
+                if crate::link::families::scene_sources(kernel, *root).contains(&id) {
+                    self.dirty.insert(*root);
+                }
+            }
+        }
         match self.elements.get(&id) {
             Some(root) => {
                 self.dirty.insert(*root);
@@ -232,8 +325,15 @@ impl SvgState {
         }
     }
 
-    /// The `svg` and `animations` ops this batch owes.
-    pub(crate) fn emit(&mut self, kernel: &Kernel, engine: &Engine, batch: &mut Batch) {
+    /// The `svg` ops this batch owes, and new cost-limit warnings.
+    pub(crate) fn emit_scenes(
+        &mut self,
+        kernel: &Kernel,
+        engine: &Engine,
+        appearance: &exact_kernel::motion::PaintMotion,
+        batch: &mut Batch,
+    ) -> Vec<String> {
+        let mut notes = Vec::new();
         let environment = kernel.arena().env();
         if self.environment.as_ref() != Some(environment) {
             // A fixed content box can contain window-relative geometry, including
@@ -241,16 +341,17 @@ impl SvgState {
             self.all_dirty();
             self.environment = Some(environment.clone());
         }
-        // A resized `svg` needs a new transform.
+        // Only check live `svg` roots touched by layout since the last emit.
         let moved: Vec<ViewId> = self
-            .sent
-            .iter()
-            .filter(|(id, (_, bx))| {
-                kernel
-                    .node(**id)
-                    .is_some_and(|n| content_box(kernel, &n) != *bx)
+            .resized
+            .drain()
+            .filter(|id| {
+                self.sent.get(id).is_some_and(|(_, bx)| {
+                    kernel
+                        .node(*id)
+                        .is_some_and(|n| content_box(kernel, &n) != *bx)
+                })
             })
-            .map(|(id, _)| *id)
             .collect();
         self.dirty.extend(moved);
         let mut dirty: Vec<ViewId> = self.dirty.drain().collect();
@@ -265,12 +366,64 @@ impl SvgState {
             {
                 self.scene_builds += 1;
             }
-            let scene = scene(kernel, engine, &self.pressable, &node, bx);
-            if self.sent.get(&root).is_none_or(|(s, _)| *s != scene) {
-                batch.svg(root, &scene);
-                self.sent.insert(root, (scene, bx));
+            // Sampled motion contributes its value; lowered motion carries its spec.
+            let resolved = exact_kernel::svg::scene::resolve(
+                kernel,
+                &node,
+                bx,
+                &Sampled(engine),
+                appearance.dark(node.key),
+            );
+            let note = resolved
+                .over
+                .map(|limit| format!("{limit}; drawing nothing"))
+                .or_else(|| resolved.refused.map(str::to_string));
+            if let Some(note) = note {
+                if self.over_warned.insert(root) {
+                    notes.push(format!("svg #{root}: {note}"));
+                }
+            }
+            if batch.is_binary() {
+                if let Some(bytes) =
+                    svg_bin::try_encode_simple(&resolved, engine, &self.pressable, bx)
+                {
+                    let encoded = SentScene::Simple(bytes);
+                    if self.sent.get(&root).is_none_or(|(s, _)| *s != encoded) {
+                        if let SentScene::Simple(ref bytes) = encoded {
+                            batch.svg_simple(root, bytes);
+                        }
+                        self.sent.insert(root, (encoded, bx));
+                    }
+                    continue;
+                }
+            }
+            let scene = serialize(&resolved, engine, &self.pressable, bx);
+            let encoded = SentScene::Json(scene);
+            if self.sent.get(&root).is_none_or(|(s, _)| *s != encoded) {
+                if let SentScene::Json(ref scene) = encoded {
+                    batch.svg(root, scene);
+                }
+                self.sent.insert(root, (encoded, bx));
             }
         }
+        notes
+    }
+
+    pub(super) fn withdraw_replaced_animations(
+        &self,
+        old: &Self,
+        batch: &mut Batch,
+        material: impl Fn(ViewId) -> bool,
+    ) {
+        for id in old.box_sent.keys() {
+            if material(*id) && !batch.creates(*id) && !self.box_sent.contains_key(id) {
+                batch.animations(*id, "[]");
+            }
+        }
+    }
+
+    /// The `animations` ops a box's CSS animations and played transitions owe.
+    pub(crate) fn emit_boxes(&mut self, kernel: &Kernel, engine: &Engine, batch: &mut Batch) {
         let resized: Vec<ViewId> = self
             .box_size
             .iter()
@@ -309,7 +462,7 @@ impl SvgState {
                     engine.target(key, p).unwrap_or(Value::ZERO),
                     std::f64::consts::PI / 180.0,
                 ),
-                Property::Scale => (engine.target(key, p).unwrap_or(Value::scalar(1.0)), 1.0),
+                Property::Scale => (engine.target(key, p).unwrap_or(Value::new(1.0, 1.0)), 1.0),
                 _ => (engine.target(key, p).unwrap_or(Value::ZERO), 1.0),
             };
             let props: &[Property] = if self.box_motion {
@@ -333,7 +486,9 @@ impl SvgState {
             );
             let played = transition_specs(engine, key, size, &mut self.played_specs);
             if played.is_empty() {
-                self.played.remove(&id);
+                if !engine.picture_held() {
+                    self.played.remove(&id);
+                }
             } else {
                 specs.pop();
                 if specs.len() > 1 {
@@ -368,7 +523,7 @@ pub(crate) fn image_scene(
     bx: (f32, f32, f32, f32),
 ) -> Result<String, String> {
     let engine = Engine::new();
-    let resolved = exact_kernel::svg::scene::resolve(kernel, node, bx, &Sampled(&engine));
+    let resolved = exact_kernel::svg::scene::resolve(kernel, node, bx, &Sampled(&engine), false);
     match resolved.over {
         Some(limit) => Err(limit.to_string()),
         None => Ok(serialize(&resolved, &engine, &IdSet::default(), bx)),
@@ -377,22 +532,7 @@ pub(crate) fn image_scene(
 
 /// `{"box":[x,y,w,h],"t":[a,b,c,d,e,f]|null,"els":[…]}`: `t` null renders
 /// nothing (a view box with no area). The scene is the kernel's resolved
-/// one (LLP 1055.000 D1); this only serializes it with the lowered
-/// animations of each item.
-fn scene(
-    kernel: &Kernel,
-    engine: &Engine,
-    press: &IdSet<ViewId>,
-    node: &NodeRef<'_>,
-    bx: (f32, f32, f32, f32),
-) -> String {
-    // A sampled animation's value now; a lowered one is Core Animation's,
-    // so the scene carries its underlying value and the spec.
-    let resolved = exact_kernel::svg::scene::resolve(kernel, node, bx, &Sampled(engine));
-    serialize(&resolved, engine, press, bx)
-}
-
-/// A resolved scene as [`scene`] sends it.
+/// one (LLP 1055.000 D1), serialized with each item's lowered animations.
 fn serialize(
     resolved: &exact_kernel::svg::Scene,
     engine: &Engine,
@@ -430,8 +570,8 @@ fn serialize(
 }
 
 /// The engine's values as a scene presents them: a sampled animation's
-/// value now, and a path's `d` while a transition moves it (LLP 1055.000
-/// D15).
+/// value now, and a path's `d` (LLP 1055.000 D15) or a `filter` (LLP
+/// 1003.002) while a transition moves it.
 struct Sampled<'e>(&'e Engine);
 
 impl exact_kernel::svg::scene::Present for Sampled<'_> {
@@ -440,6 +580,9 @@ impl exact_kernel::svg::scene::Present for Sampled<'_> {
     }
     fn path(&self, key: NodeKey) -> Option<exact_motion::PathValue> {
         self.0.presented_path(motion_node(key))
+    }
+    fn filter(&self, key: NodeKey) -> Option<exact_motion::FilterValue> {
+        self.0.presented_filter(motion_node(key))
     }
 }
 
@@ -680,7 +823,7 @@ fn element(
             s.push_str(",\"m\":");
             affine_json(t.matrix, s);
             // The individual properties' lowered animations, for the outer
-            // layer (iOS: LLP 1055.001, as a box's), over the row's values.
+            // layer (LLP 1055.001, as a box's), over the row's values.
             let turns: Vec<Property> = [Property::Translate, Property::Rotate, Property::Scale]
                 .into_iter()
                 .filter(|p| engine.is_lowered(*p))
@@ -690,10 +833,13 @@ fn element(
                     Property::Translate => {
                         (Value::new(t.translate.0 as f64, t.translate.1 as f64), 1.0)
                     }
-                    Property::Rotate => {
-                        (Value::scalar(t.rotate as f64), std::f64::consts::PI / 180.0)
-                    }
-                    Property::Scale => (Value::scalar(t.scale as f64), 1.0),
+                    Property::Rotate => (
+                        engine
+                            .target(key, Property::Rotate)
+                            .unwrap_or(Value::scalar(t.rotate as f64)),
+                        std::f64::consts::PI / 180.0,
+                    ),
+                    Property::Scale => (Value::new(t.scale.0 as f64, t.scale.1 as f64), 1.0),
                     _ => (Value::ZERO, 1.0),
                 };
                 let specs = specs(engine, key, &turns, &underlying);
@@ -880,6 +1026,12 @@ fn shape_json(
             None => paint_json(local(paint.as_ref()).as_ref(), s),
         }
     }
+    // @ref LLP 1055.000 D17 — which paints take hits, as `pointer-events`
+    // reads them: a set fill that draws nothing (an empty gradient) still
+    // does, so the presenter cannot tell from the paints above.
+    if let Some((fill, stroke)) = shape.hit_paints() {
+        let _ = write!(s, ",\"hp\":[{},{}]", fill as u8, stroke as u8);
+    }
     if shape.order != [0, 1, 2] {
         let _ = write!(
             s,
@@ -965,8 +1117,9 @@ fn shape_json(
 
 /// A `d` transition Core Animation plays (LLP 1115.003 D4,
 /// `svg_lower::hand_over_paths`): a `path` spec between the paths at its ends,
-/// in the shape's own space, held at its start through any delay (fill both).
-/// An easing that is no cubic, and a spring's frames, become linear keys.
+/// in the shape's own space, held at its start through any delay (backwards
+/// fill: the model's path shows once it ends), on the track
+/// [`super::clip_handover::PathKeys::track`] makes.
 fn path_spec(engine: &Engine, key: u64) -> Option<String> {
     let (from, to, start, curve) = engine.played_path(key)?;
     let at = |t: f64| {
@@ -977,36 +1130,11 @@ fn path_spec(engine: &Engine, key: u64) -> Option<String> {
         );
         out
     };
-    let (duration, keys, cubic): (f64, Vec<(f64, f64)>, Option<[f64; 4]>) = match &curve {
-        exact_motion::PlayedCurve::Easing { easing, duration } => {
-            match super::svg_lower::bezier(easing) {
-                Some(c) => (*duration, vec![(0.0, 0.0), (1.0, 1.0)], Some(c)),
-                None => {
-                    let xs: Vec<f64> = (0..=32).map(|j| j as f64 / 32.0).collect();
-                    (
-                        *duration,
-                        xs.iter().map(|x| (*x, easing.progress(*x))).collect(),
-                        None,
-                    )
-                }
-            }
-        }
-        exact_motion::PlayedCurve::Frames { duration, values } => {
-            let last = values.len().saturating_sub(1).max(1) as f64;
-            let keys = values
-                .iter()
-                .enumerate()
-                .map(|(i, v)| (i as f64 / last, v.x))
-                .collect();
-            (*duration, keys, None)
-        }
-    };
-    if duration <= 0.0 || keys.len() < 2 {
-        return None;
-    }
-    let times: Vec<String> = keys.iter().map(|(t, _)| num(*t as f32)).collect();
-    let values: Vec<String> = keys.iter().map(|(_, p)| at(*p)).collect();
-    let curves = cubic.map_or(String::new(), |c| {
+    let keys = super::clip_handover::path_keys(&curve)?;
+    let (times, progress) = keys.track();
+    let times: Vec<String> = times.into_iter().map(|t| num(t as f32)).collect();
+    let values: Vec<String> = progress.into_iter().map(at).collect();
+    let curves = keys.cubic.map_or(String::new(), |c| {
         format!(
             "[{},{},{},{}]",
             num(c[0] as f32),
@@ -1016,9 +1144,11 @@ fn path_spec(engine: &Engine, key: u64) -> Option<String> {
         )
     });
     Some(format!(
-        "{{\"id\":\"d#{start}#path\",\"k\":\"path\",\"s\":{start},\"dl\":0,\"d\":{duration},\"n\":1,\"t\":[{}],\"v\":[{}],\"c\":[{curves}],\"fill\":3,\"h\":null}}",
+        "{{\"id\":\"d#{start}#path\",\"k\":\"path\",\"s\":{start},\"dl\":0,\"d\":{},\"n\":1,\"t\":[{}],\"v\":[{}],\"c\":[{curves}],\"fill\":2,\"m\":{},\"h\":null}}",
+        keys.duration,
         times.join(","),
-        values.join(",")
+        values.join(","),
+        u8::from(keys.discrete)
     ))
 }
 
@@ -1177,7 +1307,7 @@ fn clip_json(clip: &Clip, s: &mut String) {
     s.push('}');
 }
 
-fn path_json(path: Option<&Path>, s: &mut String) {
+pub(crate) fn path_json(path: Option<&Path>, s: &mut String) {
     s.push('[');
     let mut first = true;
     let mut push = |s: &mut String, vals: &[f32]| {

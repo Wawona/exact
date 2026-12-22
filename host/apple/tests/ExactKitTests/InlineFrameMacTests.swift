@@ -1,12 +1,44 @@
 import XCTest
+import CoreText
 @testable import ExactKit
 #if os(macOS)
 import AppKit
 
 final class InlineFrameMacTests: XCTestCase {
+    func testInlineFragmentsFollowMixedDirectionGlyphs() throws {
+        _ = NSApplication.shared
+        let session = ExactApp.shared.makeSession(label: "inline-direction")
+        defer { session.destroy() }
+        let presenter = session.presenter
+        presenter.apply(batchFixture(ops: [
+            ["op": "create", "id": 1, "kind": "text", "props": ["text": "abc אבג def"],
+             "style": ["font_size": 16.0]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 300, "h": 40],
+        ], timers: false, motion: false, clock: nil, error: nil))
+        let node = try XCTUnwrap(presenter.views[1])
+        let paragraph = try XCTUnwrap(node.paragraphLayout())
+        let line = try XCTUnwrap(paragraph.lines.first)
+        let origin = node.paragraphBox().minX + paragraph.origin(0, align: 0, width: 300)
+        let font = TextEngine(resolve: { _ in nil }).font(size: 16, weight: 400, family: 0, italic: false) as CTFont
+        for range in [NSRange(location: 4, length: 3), NSRange(location: 1, length: 5)] {
+            let rects = node.shapedRects(range.location, NSMaxRange(range), empty: false, font: font)
+            let expected = TextEngine.selectionSpans(line, range: range)
+            XCTAssertEqual(rects.count, expected.count)
+            for (rect, span) in zip(rects, expected) {
+                XCTAssertEqual(rect.minX, origin + span.lowerBound, accuracy: 0.001)
+                XCTAssertEqual(rect.maxX, origin + span.upperBound, accuracy: 0.001)
+            }
+        }
+    }
+
     func testEmptyRunHasAnEncodableFrameAtItsInsertionPoint() throws { try checkEdgeCase("empty") }
     func testSmallRunUsesItsOwnFontMetrics() throws { try checkEdgeCase("small") }
     func testHangingSpaceDoesNotAddAClientRect() throws { try checkEdgeCase("wrap") }
+    func testPaddedRunAnswersItsBorderBox() throws { try checkEdgeCase("padded") }
+    func testBoxAroundBoxesAnswersItsBorderBox() throws { try checkEdgeCase("nested") }
+    func testEmptyPaddedRunAnswersItsBorderBox() throws { try checkEdgeCase("padded-empty") }
+    func testRightToLeftWrappedRunAnswersItsBorderBox() throws { try checkEdgeCase("rtl-wrap") }
 
     private func checkEdgeCase(_ name: String) throws {
         _ = NSApplication.shared
@@ -119,15 +151,30 @@ enum InlineFrameFixture {
             "empty": CGRect(x: 15.109375, y: 1, width: 0, height: 17),
             "small": CGRect(x: 0, y: 35, width: 18.015625, height: 14),
             "wrap": CGRect(x: 0, y: 21, width: 36.46875, height: 17),
+            // Border boxes: padding and border around the glyphs, no margin.
+            "padded": CGRect(x: 29.5625, y: -6.5, width: 43.015625, height: 32),
+            "nested": CGRect(x: 19.5625, y: -5, width: 55.703125, height: 29),
+            // An empty run's padding and border take room after "Hi".
+            "padded-empty": CGRect(x: 15.109375, y: -4, width: 14, height: 27),
+            // Two lines: its start on the first's right, its end on the second's left.
+            "rtl-wrap": CGRect(x: 20.609375, y: -4, width: 159.390625, height: 47),
         ]
         let want = try XCTUnwrap(expected[name])
         let fragments = host.inlineRects(run)
-        XCTAssertEqual(fragments.count, 1, name)
+        XCTAssertEqual(fragments.count, name == "rtl-wrap" ? 2 : 1, name)
         let detail = agent.layout(["id": Int(run.id)])
         XCTAssertTrue(JSONSerialization.isValidJSONObject(detail), "every coordinate must be finite: \(name)")
         let node = try XCTUnwrap(detail["node"] as? [String: Any])
         let space = try XCTUnwrap(node["space"] as? [String: Any])
         let viewport = try XCTUnwrap(space["viewport"] as? [String: Any])
+        if run.range.length == 0 {
+            XCTAssertNil(space["baseline"])
+        } else {
+            let baseline = try XCTUnwrap(space["baseline"] as? Double)
+            let first = agent.box(host, region: try XCTUnwrap(fragments.first))
+            XCTAssertGreaterThan(baseline, first.minY)
+            XCTAssertLessThan(baseline, first.maxY)
+        }
         let frame = try XCTUnwrap(p.inlineFrame(run.id), "mounted empty runs also have a frame")
         let origin = agent.box(host)
         let values = [frame.minX, frame.minY, frame.width, frame.height]

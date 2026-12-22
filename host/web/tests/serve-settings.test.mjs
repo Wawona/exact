@@ -7,9 +7,10 @@ import { join, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { need } from '../../../scripts/coverage.mjs';
 import { WEB_TOOLCHAIN } from '../../../scripts/app.mjs';
+import { builtFile } from '../../web-js/content-names.mjs';
 
 const serve = resolve(import.meta.dir, '../serve.mjs'), build = resolve(import.meta.dir, '../build.mjs');
-const changed = 'import.meta.env.API_BASE_URL was built as "http://a.example" (environment) and is "http://b.example" (environment) here';
+const changed = 'import.meta.env.API_BASE_URL was built from environment and is environment here';
 
 /** A new app in `root` whose data module answers and grants the setting API_BASE_URL, and the environment its builds
  * and servers run in. */
@@ -73,7 +74,7 @@ test('serve builds a changed setting again beside its sources, and refuses a cop
     server = await served(dist, port, { ...env, API_BASE_URL: 'http://b.example' });
     expect(server.listening, server.log()).toBe(true);
     expect(server.log()).toContain(`${changed}: building it again`);
-    const module = await (await fetch(`http://127.0.0.1:${port}/app.js`)).text();
+    const module = await (await fetch(`http://127.0.0.1:${port}/${builtFile(dist, 'app.js')}`)).text();
     expect(module).toContain('http://b.example');
     expect(module).not.toContain('http://a.example');
     // Another build with other settings replaces it while it serves (a test run's, for its own API): the next
@@ -82,7 +83,7 @@ test('serve builds a changed setting again beside its sources, and refuses a cop
     expect(other.status, other.stderr).toBe(0);
     expect((await fetch(`http://127.0.0.1:${port}/`, { headers: { accept: 'text/html' } })).status).toBe(200);
     expect(server.log()).toContain('the build has other settings than this server (API_BASE_URL): building it again');
-    expect(await (await fetch(`http://127.0.0.1:${port}/app.js`)).text()).toContain('http://b.example');
+    expect(await (await fetch(`http://127.0.0.1:${port}/${builtFile(dist, 'app.js')}`)).text()).toContain('http://b.example');
   } finally {
     await stop(server?.child);
     rmSync(root, { recursive: true, force: true });
@@ -95,11 +96,15 @@ test('serve refuses a copied wasm-target build whose setting the environment cha
   const { app, env } = wasmApp, dist = join(wasmRoot, 'baked');
   const built = spawnSync(process.execPath, [build, app, '--bake'], { env: { ...env, EXACT_WEB_DIST: dist, API_BASE_URL: 'http://a.example' }, encoding: 'utf8' });
   expect(built.status, built.stderr).toBe(0);
-  const marker = JSON.parse(readFileSync(join(dist, '.exact-build.json'), 'utf8'));
-  expect([marker.target ?? null, marker.env]).toEqual([null, { API_BASE_URL: { value: 'http://a.example', source: 'environment' } }]);
+  const markerRaw = readFileSync(join(dist, '.exact-build.json'), 'utf8');
+  expect(markerRaw).not.toContain('http://a.example');
+  const marker = JSON.parse(markerRaw);
+  expect([marker.target ?? null, marker.env.API_BASE_URL.source, marker.env.API_BASE_URL.length, marker.env.API_BASE_URL.value]).toEqual([null, 'environment', 'http://a.example'.length, undefined]);
   const refused = spawnSync(process.execPath, [serve, '--port', String(freePort()), '--loopback', '--origin', dist], { env: { ...env, API_BASE_URL: 'http://b.example' }, encoding: 'utf8', timeout: 60_000 });
   expect(refused.status).toBe(2);
   expect(refused.stderr).toContain(`${changed}, and the app's sources are not beside this build`);
+  expect(refused.stderr).not.toContain('http://a.example');
+  expect(refused.stderr).not.toContain('http://b.example');
 }, 1_800_000);
 
 // Why the wasm target cannot link here, or null: the pinned nightly's own linker (WEB_TOOLCHAIN, scripts/app.mjs).

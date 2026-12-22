@@ -1,27 +1,31 @@
 #!/usr/bin/env bun
 // Drive an app through the agent API (LLP 1012), its app.test.contract and generic host
 // fixtures; Caltrain's interactions run when its fixture root is present.
-// `bun scripts/smoke.mjs <web|macos|ios|linux> [--shot <png>]`; ios --device selects a phone.
+// `bun scripts/smoke.mjs <web|macos|ios|tvos|linux> [--shot <png>]`; ios --device selects a phone.
 // Build native apps first with host/apple/build.mjs [--ios] or cargo build --profile host-dev
 // -p <app>-linux. The web builds here. --app-only skips bare-plan host fixtures and their
 // all-capabilities web build (LLP 1047 D7), keeping the app drive and its Contract tests.
 import { spawnSync } from 'node:child_process';
-import { createHash, randomUUID, verify } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { basename, resolve } from 'node:path';
 import { browserDiagnosticNoise, open as openAgent, render, runTests as runAgentTests } from './agent.mjs';
-import { driveStore, pollUntil } from './agent-launch.mjs';
+import { pollUntil } from './agent-launch.mjs';
 import { HOST_DEV, authoredTests, resolveApp, withAppFixture } from './app.mjs';
-import { agree, explainNode, hostSections, httpFrameSmoke, formControlsSmoke, poolingDrive, messageKeys, rebooted } from './smoke-inspect.mjs';
+import { agree, appDriveStore, explainNode, hostSections, httpFrameSmoke, formControlsSmoke, poolingDrive, messageKeys, rebooted, replacementGenerations, isDeckURL, webSmokeBuild, webSmokeSweep } from './smoke-inspect.mjs';
 import { DirectoryOrigin, parseWebRoot, webReleasePath, webRootPath } from './origin.mjs';
 import { jsTargetBuild, readStaticFile, serveStatic } from '../host/web/serve.mjs';
-import { canonicalBytes, publicKeyFromRaw, webRelease } from './deploy.mjs';
+import { canonicalBytes, readAssetIndex, webRelease } from './deploy.mjs';
+import { admitHead } from './deploy-heads.mjs';
+import { channelOf } from './origin.mjs';
 import { crop, decodePng, diff, encodePng } from './png.mjs';
+import { requireNativeBuilds } from './parity.mjs';
+import { fileURLToPath } from 'node:url';
 
 const argv = process.argv.slice(2);
-const ROOT = resolve(new URL('..', import.meta.url).pathname);
+const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const appName = argv.includes('--app') ? argv[argv.indexOf('--app') + 1] : undefined;
 const app = resolveApp(appName);
 // Exact Live's job fixture on loopback, for its stream drive (step 16): the
@@ -35,10 +39,12 @@ if (app.name === 'exact-live' && ['web', 'macos', 'linux'].includes(argv[0])) {
 }
 let selectedWebDist = null;
 let fixtureWebDist = null; // the router sweep's wasm build, linking every capability (LLP 1047 D7)
+let fixtureOptions = null;
 const device = argv.includes('--device');
 const phone = argv.includes('--phone') ? argv[argv.indexOf('--phone') + 1] : undefined;
-const open = (options) => openAgent({ device, phone, ...options, app: options.app ?? app.name, webDist: options.webDist ?? selectedWebDist }); // a plan: its JS build (`--plan`)
-const runTests = (options) => runAgentTests({ device, phone, ...options, app: options.app ?? app.name, webDist: options.webDist ?? selectedWebDist });
+const open = (options) => openAgent({ device, phone, ...options, app: options.app ?? appName, webDist: options.webDist ?? selectedWebDist }); // a plan: its JS build (`--plan`)
+const openFixture = (options) => open({ ...options, ...fixtureOptions });
+const runTests = (options) => runAgentTests({ device, phone, ...options, app: options.app ?? appName, webDist: options.webDist ?? selectedWebDist });
 
 // 0. The transcript form (LLP 1012 §7): the one text rendering of the
 // replies, pinned by a fixture — `scripts/fixtures/transcript.json` rendered
@@ -51,8 +57,8 @@ const transcript = () => {
 };
 const pinned = resolve(ROOT, 'scripts/fixtures/transcript.txt');
 if (argv.includes('--record')) { writeFileSync(pinned, transcript()); console.log(`recorded ${pinned.replace(ROOT + '/', '')}`); process.exit(0); }
-const host = argv[0] === 'macos' || argv[0] === 'mac' ? 'macos' : argv[0] === 'web' ? 'web' : argv[0] === 'ios' ? 'ios' : argv[0] === 'linux' ? 'linux' : argv[0] === 'host' ? 'host' : argv[0] === 'host-ios' ? 'host-ios' : argv[0] === 'deploy' ? 'deploy' : argv[0] === 'svg' ? 'svg' : argv[0] === 'canvas' ? 'canvas' : argv[0] === 'motion' ? 'motion' : argv[0] === 'duo' ? 'duo' : argv[0] === 'shortcuts' ? 'shortcuts' : null;
-if (!host) { console.error('usage: bun scripts/smoke.mjs <web|macos|ios|linux|host|host-ios|deploy|svg|canvas|motion|duo|shortcuts> [--app <name>] [--shot <png>] [--hosts linux,macos,ios] | --record'); process.exit(2); }
+const host = argv[0] === 'macos' || argv[0] === 'mac' ? 'macos' : argv[0] === 'web' ? 'web' : argv[0] === 'ios' ? 'ios' : argv[0] === 'linux' ? 'linux' : argv[0] === 'host' ? 'host' : argv[0] === 'host-ios' ? 'host-ios' : argv[0] === 'deploy' ? 'deploy' : argv[0] === 'svg' ? 'svg' : argv[0] === 'canvas' ? 'canvas' : argv[0] === 'motion' ? 'motion' : argv[0] === 'duo' ? 'duo' : argv[0] === 'shortcuts' ? 'shortcuts' : argv[0] === 'tvos' ? 'tvos' : null;
+if (!host) { console.error('usage: bun scripts/smoke.mjs <web|macos|ios|tvos|linux|host|host-ios|deploy|svg|canvas|motion|duo|shortcuts> [--app <name>] [--shot <png>] [--hosts linux,macos,ios] | --record'); process.exit(2); }
 
 // The two Apple presenters share one Canvases: children captured through the
 // surface, placements (LLP 1014 D2, D5) — what the canvas steps below assert.
@@ -61,14 +67,13 @@ const shot = argv.includes('--shot') ? argv[argv.indexOf('--shot') + 1] : proces
 // --record-canvas rewrites this host's reference picture of the canvas
 // fixture (step 10) after a deliberate change to what it shows.
 const recordCanvas = argv.includes('--record-canvas');
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const failures = [];
-const check = (ok, what) => { if (!ok) failures.push(what); return ok; };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms)), failures = [], check = (ok, what) => { if (!ok) failures.push(what); return ok; };
 const t0 = Date.now();
 const byTestId = (t, id) => t.nodes.find((n) => n.props.testId === id);
 const box = (l, id) => l.nodes.find((n) => n.testId === id);
 if (host === 'shortcuts') { /* LLP 1132 D11: a world's focused canvas never hears a shown button's shortcut, each host's run of the fixture's proof (continuous, Save and FreshGame on linux and web) */ const simulator = process.platform === 'darwin' && /\((?:iPhone|iPad)|^\s+(?:iPhone|iPad)/m.test(spawnSync('xcrun', ['simctl', 'list', 'devices', 'available'], { encoding: 'utf8' }).stdout ?? ''); if (process.platform === 'darwin' && !argv.includes('--hosts') && !simulator) console.log('shortcuts smoke: ios skipped: no available iOS simulator (xcrun simctl list devices available)'); const hosts = (argv.includes('--hosts') ? argv[argv.indexOf('--hosts') + 1] : process.platform === 'darwin' ? `linux,web,macos${simulator ? ',ios' : ''}` : 'linux,web').split(','); for (const h of hosts) check(spawnSync(process.execPath, [resolve(ROOT, 'game/games/shortcut-fixture/proof.mjs'), h, ...(['linux', 'web'].includes(h) ? ['--paranoid'] : [])], { stdio: 'inherit' }).status === 0, `shortcut fixture on ${h}`); console.log(`shortcuts smoke: ${failures.length ? `${failures.length} failure(s)` : 'ok'} in ${((Date.now() - t0) / 1000).toFixed(1)} s`); for (const f of failures) console.error('  ' + f); process.exit(failures.length ? 1 : 0); }
 if (host === 'duo') { const { duoSmoke } = await import('./smoke-duo.mjs'); const r = await duoSmoke({ open: (o) => openAgent({ device, phone, ...o }), check }); console.log(`duo smoke: ${r === 'unsupported' ? 'unsupported' : failures.length ? `${failures.length} failure(s)` : 'ok'} in ${((Date.now() - t0) / 1000).toFixed(1)} s`); for (const f of failures) console.error('  ' + f); process.exit(failures.length ? 1 : 0); }
+if (host === 'tvos') { const { tvosSmoke } = await import('./smoke-tvos.mjs'); const r = await tvosSmoke({ app: appName, shot, check }); console.log(`tvos smoke: ${r === 'unsupported' ? 'unsupported' : failures.length ? `${failures.length} failure(s)` : 'ok'} in ${((Date.now() - t0) / 1000).toFixed(1)} s`); for (const f of failures) console.error('  ' + f); process.exit(failures.length ? 1 : 0); }
 
 // A source-checkout invariant for destructive-looking smokes: names,
 // contents, modes, sizes, and mtimes are identical before and after, even
@@ -110,26 +115,16 @@ check(!browserDiagnosticNoise('console.error: exact: failed'), 'page/runtime err
 check(browserDiagnosticNoise('[1:2:0927/223530.638588:ERROR:components/page_load_metrics/browser/page_load_metrics_update_dispatcher.cc:179] Invalid first_paint 0.059 s for first_image_paint 0.057 s'), 'Chrome\'s paint-timing bookkeeping is no longer classified as browser noise');
 check(!browserDiagnosticNoise('[1:2:0927/223530.286557:ERROR:components/os_crypt/common/keychain_password_mac.mm:102] Keychain lookup failed'), 'a keychain lookup must fail the smoke: the carrier launches Chrome with a mock keychain');
 
-// SVG parity (LLP 1055.000 §5): apps/svg-gallery on each native host against
-// Chrome's, fixture by fixture (scripts/svgparity.mjs).
-if (host === 'svg') {
-  const { svgParity } = await import('./svgparity.mjs');
+// SVG (LLP 1055.000 §5) and motion parity (LLP 1011.000, LLP 1055 D7): each
+// gallery on the requested native hosts against Chrome's at fixed clock times.
+// Missing native builds are reported together before any capture starts.
+if (host === 'svg' || host === 'motion') {
   const hosts = argv.includes('--hosts') ? argv[argv.indexOf('--hosts') + 1].split(',') : ['linux', ...(process.platform === 'darwin' ? ['macos', 'ios'] : [])];
-  await svgParity({ open: (o) => openAgent({ device, phone, ...o }), check, hosts });
-  console.log(`svg smoke: ${failures.length ? `${failures.length} failure(s)` : 'ok'} in ${((Date.now() - t0) / 1000).toFixed(1)} s`);
-  if (failures.length) { for (const f of failures) console.error('  ' + f); process.exit(1); }
-  process.exit(0);
-}
-
-// Motion parity (LLP 1011.000, LLP 1055 D7): apps/motion-gallery's animated
-// images and keyframes on each native host against Chrome's at fixed clock
-// times (scripts/motionparity.mjs).
-if (host === 'motion') {
-  const { motionParity } = await import('./motionparity.mjs');
-  const hosts = argv.includes('--hosts') ? argv[argv.indexOf('--hosts') + 1].split(',') : ['linux', ...(process.platform === 'darwin' ? ['macos', 'ios'] : [])];
-  await motionParity({ open: (o) => openAgent({ device, phone, ...o }), check, hosts });
-  console.log(`motion smoke: ${failures.length ? `${failures.length} failure(s)` : 'ok'} in ${((Date.now() - t0) / 1000).toFixed(1)} s`);
-  for (const f of failures) console.error('  ' + f); process.exit(failures.length ? 1 : 0);
+  requireNativeBuilds(`${host}-gallery`, hosts, { device });
+  const parity = host === 'svg' ? (await import('./svgparity.mjs')).svgParity : (await import('./motionparity.mjs')).motionParity;
+  await parity({ open: (o) => openAgent({ device, phone, ...o }), check, hosts });
+  console.log(`${host} smoke: ${failures.length ? `${failures.length} failure(s)` : 'ok'} in ${((Date.now() - t0) / 1000).toFixed(1)} s`);
+  for (const f of failures) console.error('FAIL ' + f); process.exit(failures.length ? 1 : 0);
 }
 
 // Canvas 2D parity (LLP 1056 §4): apps/canvas-gallery on each native host
@@ -180,7 +175,7 @@ if (host === 'deploy') {
   manifest.deploy.signing.keys[keyId] ??= Buffer.alloc(32).toString('base64');
   writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
   fixture.git(['add', '-A']); fixture.git(['commit', '--allow-empty', '-qm', 'Diagnostic publishing policy']);
-  const channel = manifest.deploy?.channel ?? 'prod';
+  const channel = channelOf(manifest);
   const assetName = existsSync(resolve(fixtureApp, 'assets')) ? readdirSync(resolve(fixtureApp, 'assets')).find((n) => statSync(resolve(fixtureApp, 'assets', n)).isFile()) : null;
   const assetPath = assetName ? resolve(fixtureApp, 'assets', assetName) : null;
   const asset0 = assetPath ? readFileSync(assetPath) : null;
@@ -241,8 +236,9 @@ if (host === 'deploy') {
         }
         check(src?.includes('/.exact/root/web/releases/'), `the published deck loaded from its immutable release: ${src}`);
       }
-      // The program is the JS target's `app.js` when it takes the app, else `app.wasm` (LLP 1071 §7, delivery).
-      check(requests.some((p) => /^\/\.exact\/root\/web\/releases\/[0-9a-f]{64}\/app\.(?:js|wasm)$/.test(p))
+      // The program is the JS target's entry (`app-<hash>.js`, LLP 1153.004) when it takes the app, else `app.wasm`
+      // (LLP 1071 §7, delivery).
+      check(requests.some((p) => /^\/\.exact\/root\/web\/releases\/[0-9a-f]{64}\/app(?:-[\w-]{8}\.js|\.wasm)$/.test(p))
         && !requests.some((p) => /^\/(assets|deck|shaders)\//.test(p)), `the browser used immutable local resources: ${requests.join(', ')}`);
       const lines = browser.carrier.hostLines;
       check(!lines.some((line) => /exception:|console.error: exact:/.test(line)), `published browser diagnostics: ${lines.join(' | ')}`);
@@ -250,12 +246,14 @@ if (host === 'deploy') {
     const blobs1 = readdirSync(resolve(origin, '.exact/blobs')).length;
     check(blobs1 >= 1, 'blobs were written');
     for (const id of ids) {
-      const head = JSON.parse(headOf(id).toString('utf8'));
-      const ok = verify(null, canonicalBytes(head), publicKeyFromRaw(Buffer.from(publicKey, 'base64')), Buffer.from(head.signature.ed25519, 'base64'));
-      check(ok && head.stream.seq === 1 && head.stream.compatibilityId === id && head.stream.channel === channel && head.signature.keyId === keyId, `the head of ${id.slice(0, 8)} verifies and names its stream`);
-      const cards = [head.plan, ...head.assets];
+      const stream = { channel, compatibilityId: id }, adapter = new DirectoryOrigin(origin);
+      const found = await adapter.head(stream), head = found.json;
+      const admitted = await admitHead(adapter, found, { ...app, manifest }, stream);
+      check(admitted.usable && admitted.authenticated && admitted.seq === 1 && head.signature.keyId === keyId
+        && admitted.cohort?.compat.id === id, `the head of ${id.slice(0, 8)} verifies and names its cohort receipt`);
+      const blob = (card) => resolve(origin, '.exact', 'blobs', card.sha256), listed = head.assets ? readAssetIndex(head.assets, readFileSync(blob(head.assets))) : [];
       check(!existsSync(resolve(origin, '.exact', channel, id, 'app.plan'))
-        && cards.every((card) => card.url === `../../blobs/${card.sha256}` && existsSync(resolve(origin, '.exact', 'blobs', card.sha256)))
+        && [head.plan, head.cohortReceipt, ...(head.assets ? [head.assets] : []), ...listed].every((card) => card.url === (listed.includes(card) ? `./${card.sha256}` : `../../blobs/${card.sha256}`) && existsSync(blob(card)))
         && readdirSync(resolve(origin, '.exact', channel, id, 'releases')).length === 1,
       `the stream ${id.slice(0, 8)} points at immutable blobs and has one release record`);
     }
@@ -294,7 +292,7 @@ if (host === 'deploy') {
       check([...oldEntries].every(entry => pathOf(entry) === pointerPath || newEntries.has(entry))
         && [...newEntries].every(entry => oldEntries.has(entry) || allowed.has(pathOf(entry))), 'repeat publication rewrote or added files outside its new graph and pointer');
     }
-    // 4. An asset edit: bundle seq 2 naming it; the record's previous is the old head's digest; the old blob is kept.
+    // 4. An asset edit: bundle seq 2 naming it; the record's previous is the old head's digest; the old blobs are kept (the asset's and the index's).
     if (assetPath) {
       const first = ids[0];
       const prev = sha(headOf(first));
@@ -304,7 +302,7 @@ if (host === 'deploy') {
       const pub2 = table('--yes', '--dirty');
       const head2 = JSON.parse(headOf(first).toString('utf8'));
       const record = JSON.parse(readFileSync(resolve(origin, '.exact', channel, first, 'releases', `${pub2.release}.json`), 'utf8'));
-      check(head2.stream.seq === 2 && record.previous === prev && record.seq === 2 && readdirSync(resolve(origin, '.exact/blobs')).length === blobs1 + 1, `seq 2: head seq ${head2.stream.seq}, previous ${record.previous === prev}, blobs ${readdirSync(resolve(origin, '.exact/blobs')).length} (was ${blobs1})`);
+      check(head2.stream.seq === 2 && record.previous === prev && record.seq === 2 && readdirSync(resolve(origin, '.exact/blobs')).length === blobs1 + 2, `seq 2: head seq ${head2.stream.seq}, previous ${record.previous === prev}, blobs ${readdirSync(resolve(origin, '.exact/blobs')).length} (was ${blobs1})`);
       writeFileSync(assetPath, asset0);
     }
     // 5. A publisher meets its stream locked (the restored asset makes the
@@ -336,6 +334,10 @@ if (host === 'deploy') {
     const deadRow = streams(retired).find((r) => r.compatibilityId === dead);
     check(deadRow?.action === 'binary' && retired.refused.some((r) => r.compatibilityId === dead) && retired.failed.length === 0 && streams(retired).filter((r) => r.compatibilityId !== dead).every((r) => r.action !== 'binary'), `the retired stream: ${JSON.stringify({ row: deadRow?.action, refused: retired.refused.length, failed: retired.failed, others: streams(retired).filter((r) => r.compatibilityId !== dead).map((r) => r.action) })}`);
     check(retired.notes.some((n) => n.includes(dead) && n.includes('does not verify')), 'the table names the retired stream\'s head as one no binary would take');
+    // 7. A native package configuration value (LLP 1133.021 §9 item 7) is a new binary on each native stream, its key unsaid.
+    const native = [...new Set(streams(pub1).map((r) => r.platform))], key = `smoke-config-${process.pid}-sentinel`, save = () => writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n'); manifest.packages = { '@exact/smoke-config': Object.fromEntries(native.map((p) => [p, { apiKey: { env: 'EXACT_SMOKE_CONFIG_KEY' } }])) }; save(); deployEnv.EXACT_SMOKE_CONFIG_KEY = key;
+    try { const r = deploy([app.name, '--origin', origin, '--json', '--dirty']), said = r.stdout + r.stderr, rows = JSON.parse(r.stdout).rows.filter((row) => row.kind === 'binary' && row.pendingInputs?.includes('packages.@exact/smoke-config')); check(native.length && native.every((p) => rows.some((row) => row.platform === p)) && !said.includes(key), `a configuration value is a binary change on ${native.join(', ')}, unsaid: ${JSON.stringify(rows.map((row) => row.platform))}, printed ${said.includes(key)}`);
+    } finally { delete deployEnv.EXACT_SMOKE_CONFIG_KEY; delete manifest.packages; save(); }
   } catch (e) {
     check(false, `the deploy smoke stopped: ${e.message}`);
   }
@@ -396,48 +398,48 @@ component App
         let tree = await cold.tree();
         hcheck(byTestId(tree, 'location')?.props.text === '/thread/42', `embedded launch location survives view attachment: ${JSON.stringify(byTestId(tree, 'location')?.props)}`);
         hcheck(byTestId(tree, 'got')?.props.text === 'none', 'a cold notification location does not run the warm navigate action');
-        cold.session = 'a'; hcheck(byTestId(await cold.tree(), 'location')?.props.text === '/', 'the other embedded session keeps its launch route');
-        cold.session = 'b'; await cold.type('root', '/thread/43'); tree = await cold.tree();
+        await cold.use('a'); hcheck(byTestId(await cold.tree(), 'location')?.props.text === '/', 'the other embedded session keeps its launch route');
+        await cold.use('b'); await cold.type('root', '/thread/43'); tree = await cold.tree();
         hcheck(byTestId(tree, 'location')?.props.text === '/thread/43' && byTestId(tree, 'got')?.props.text === '/thread/43', 'a mounted embedded session hears warm navigation');
       } finally { await cold.close(); }
     }
     hcheck(Array.isArray(s.sessions) && s.sessions.join(',') === 'a,b', `the host announced sessions ${JSON.stringify(s.sessions)}, not a,b`);
     // 1. Two sessions of one plan, overlapping ids, answering apart.
     const ta = await s.tree();
-    s.session = 'b';
+    await s.use('b');
     const tb = await s.tree();
     hcheck(byTestId(ta, 'caltrain-main') && byTestId(tb, 'caltrain-main'), 'both sessions show the plan');
     hcheck(ta.roots[0] === tb.roots[0], `node ids overlap across sessions (${ta.roots[0]} vs ${tb.roots[0]}): ids are the runner's, not the process's`);
-    const la = await (async () => { s.session = 'a'; return s.layout(); })();
-    const lb = await (async () => { s.session = 'b'; return s.layout(); })();
+    const la = await (async () => { await s.use('a'); return s.layout(); })();
+    const lb = await (async () => { await s.use('b'); return s.layout(); })();
     hcheck(la.viewport.w > 200 && lb.viewport.w > 200, `each session lays out at its pane's width (${la.viewport.w}, ${lb.viewport.w})`);
     // 2. Interleaved operations: a tap on b opens its station picker; a is untouched; a clock on a moves only a.
     await s.tap('change-station');
     await s.clock('settle');
     const tb2 = await s.tree();
     hcheck(byTestId(tb2, 'station-search') != null, 'b opened its station picker');
-    s.session = 'a';
+    await s.use('a');
     const ta2 = await s.tree();
     hcheck(byTestId(ta2, 'station-search') == null && byTestId(ta2, 'change-station') != null, 'a is untouched by b\'s tap');
     await s.clock('+60000');
     const sa = await s.state();
-    s.session = 'b';
+    await s.use('b');
     const sb = await s.state();
     hcheck(sa.clock === 60000 && (sb.clock ?? 0) < 60000, `each session has its own clock (a ${sa.clock}, b ${sb.clock})`);
     // 3. A command from b pushes a native screen over a (unmounted, alive), then pops it.
     await s.tap('scheme-dark');
     await s.clock('settle');
     await settleHost();
-    s.session = 'a';
+    await s.use('a');
     const laGone = await s.layout();
     const taAlive = await s.tree();
     hcheck(laGone.nodes.length === 0, `a is unmounted under the native screen (${laGone.nodes.length} boxes on screen)`);
     hcheck(taAlive.nodes.length === ta2.nodes.length, 'a is alive while unmounted: its tree still answers');
-    s.session = 'b';
+    await s.use('b');
     await s.tap('scheme-light');
     await s.clock('settle');
     await settleHost();
-    s.session = 'a';
+    await s.use('a');
     const laBack = await s.layout();
     hcheck(laBack.nodes.length > 0 && laBack.viewport.w > 200, `a remounted and laid out again (${laBack.nodes.length} boxes, ${laBack.viewport.w} wide)`);
     hcheck(byTestId(await s.tree(), 'change-station') != null, 'a kept its state across unmount and remount');
@@ -445,33 +447,33 @@ component App
     // field with the keyboard up; a is tapped on its own ground, which ends
     // a's editing and nobody else's; b is still editing, its inset intact.
     if (host === 'host-ios') {
-      s.session = 'b';
+      await s.use('b');
       if (byTestId(await s.tree(), 'station-search')) {
         await s.type('station-search', 'Pa');
         // UIKit's keyboard notification lands asynchronously (LLP 1008 §9): poll for the inset.
         let shown = 0;
         for (let i = 0; i < 40 && !(shown > 0); i++) { await sleep(50); shown = (await s.layout()).env['keyboard-inset-height']; }
-        s.session = 'a';
+        await s.use('a');
         // The page's left padding below the host's bar, whose scroll-edge
         // view covers its top left. The reported inset includes that bar.
         await s.tap('caltrain-main', { at: [2, laBack.env['safe-area-inset-top'] + 20] });
-        s.session = 'b';
+        await s.use('b');
         const kept = (await s.layout()).env['keyboard-inset-height'];
         const sb3 = await s.state();
         hcheck(shown > 0 && kept === shown && sb3.slots.searchFocused === true, `a's blur reached b: keyboard ${shown} → ${kept}, searchFocused ${sb3.slots.searchFocused}`);
         // Keep b's picker and editor for the refusal and destruction checks.
       }
-      s.session = 'a';
+      await s.use('a');
     }
-    for (const label of ['a', 'b']) { s.session = label; await agree(s, `host session ${label}: after the push, pop and blur`, { host, check: hcheck }); } // 7a
-    s.session = 'a';
+    for (const label of ['a', 'b']) { await s.use(label); await agree(s, `host session ${label}: after the push, pop and blur`, { host, check: hcheck }); } // 7a
+    await s.use('a');
     // 4. A bad candidate plan is refused; both keep their running apps.
     const bad = resolve(dir, 'bad.plan');
     writeFileSync(bad, 'not an Exact plan');
     say(`apply ${bad}`);
     await settleHost(500);
     hcheck(byTestId(await s.tree(), 'change-station') != null, 'a kept its app after a refused candidate');
-    s.session = 'b';
+    await s.use('b');
     hcheck(byTestId(await s.tree(), 'station-search') != null, 'b kept its state after a refused candidate');
     const logs = await s.logs();
     hcheck(logs.host.some((l) => /apply .*refused/.test(l)), `the host reported the refusal: ${logs.host.filter((l) => /apply/.test(l)).join(' | ')}`);
@@ -479,11 +481,10 @@ component App
     // 5. Destroy a under b: a's handle is refused by name; b still answers.
     say('destroy a');
     await settleHost(500);
-    s.session = 'a';
     let refused = null;
-    try { await s.tree(); } catch (e) { refused = e.message; }
+    try { await s.use('a'); await s.tree(); } catch (e) { refused = e.message; }
     hcheck(refused != null && /no such runtime|destroyed/.test(refused), `a's handle is refused by name after destroy: ${refused}`);
-    s.session = 'b';
+    await s.use('b');
     const tbAfter = await s.tree();
     hcheck(byTestId(tbAfter, 'station-search') != null, 'b still answers, its state intact, after a was destroyed');
     // The blur assertion is complete; leave the editor before pressing the page's header again.
@@ -504,30 +505,20 @@ component App
 // it stages nothing), into this smoke's private dist before its many sessions. Another
 // build cannot swap a different app under the run; agent.open proves its identity.
 if (host === 'web') {
-  const webBuild = mkdtempSync(resolve(tmpdir(), 'exact-smoke-web-'));
-  selectedWebDist = resolve(webBuild, 'dist');
-  process.on('exit', () => rmSync(webBuild, { recursive: true, force: true }));
-  const built = spawnSync(process.execPath, [resolve(ROOT, 'host/web/build.mjs'), app.crate('web')], { cwd: ROOT, stdio: 'inherit', env: { ...process.env, EXACT_WEB_DIST: selectedWebDist } });
-  if (built.status !== 0) process.exit(built.status ?? 1);
-  if (!argv.includes('--app-only')) { // the router sweep swaps plans into a page: the wasm runner's
-    fixtureWebDist = resolve(webBuild, 'fixtures');
-    const fixtures = spawnSync(process.execPath, [resolve(ROOT, 'host/web/build.mjs'), app.crate('web'), '--wasm'], { cwd: ROOT, stdio: 'inherit', env: { ...process.env, EXACT_WEB_DIST: fixtureWebDist, EXACT_WEB_LINK: 'all' } });
-    if (fixtures.status !== 0) process.exit(fixtures.status ?? 1);
-  }
+  ({ selectedWebDist, fixtureWebDist, fixtureOptions } = webSmokeBuild(app, argv.includes('--app-only')));
 }
 
-// A fresh named store admits app storage without sharing another drive's profile or port.
-const appDrive = host === 'web' ? { storage: `smoke-${randomUUID()}`, env: { EXACT_AGENT_EPHEMERAL_PORT: '1' } } : app.name === 'messages' ? { storage: `smoke-${randomUUID()}`, touch: host === 'ios' ? 'platform' : 'agent' } : app.name === 'recorder' ? { storage: `smoke-${randomUUID()}` } : {};
-const s = await open({ host, browser: 'chrome', ...appDrive });
+const appDrive = appDriveStore(app, host);
+const s = await open({ host, browser: 'chrome', ...appDrive.options, ...(app.name === 'messages' && host === 'ios' ? { touch: 'platform' } : {}) }).catch(async (error) => { await appDrive.remove().catch((kept) => console.error(`the app drive's store stays: ${kept.message}`)); throw error; });
 // A web artifact's staged capabilities (LLP 1047.000 §9): the page boots
 // without them, and the first agent call loads inspection before it asks.
 const stages = async () => host === 'web' && !jsTargetBuild(selectedWebDist) ? JSON.parse(await s.carrier.evaluate('JSON.stringify(exact.stages())')) : {};
-const staged = await stages();
-check(Object.values(staged).every((state) => state === 'staged'), `the page booted with a stage already loaded: ${JSON.stringify(staged)}`);
 let caltrainFixture = false;
 let deckFixture = false;
 let appCoversViewport = false;
 try {
+  const staged = await stages();
+  check(Object.values(staged).every((state) => state === 'staged'), `the page booted with a stage already loaded: ${JSON.stringify(staged)}`);
   // 1. Every resolved app must produce a tree and a rendered root. A
   // `caltrain-main` root admits Caltrain's fixture; once admitted, every
   // landmark its later steps need is required rather than silently skipped.
@@ -577,7 +568,8 @@ try {
     }, ({ frameNode, deckState }) => frameNode?.loading === false && deckState.slots.deckLoaded === true && deckState.slots.deckMessage === 'deck-ready');
     tree = loaded.tree;
     let { frameNode, deckState } = loaded;
-    check(frameNode?.type === 'WebView' && frameNode.url === '/deck/index.html', `the iframe tree node is ${JSON.stringify(frameNode)}`);
+    const frameBase = host === 'web' ? await s.carrier.evaluate('document.baseURI') : null;
+    check(frameNode?.type === 'WebView' && isDeckURL(frameNode.url, frameBase), `the iframe tree node is ${JSON.stringify(frameNode)}`);
     check(frameNode?.loading === false, `the iframe is still loading: ${JSON.stringify(frameNode)}`);
     check(deckState?.slots.deckLoaded === true, `load did not record its flag: ${JSON.stringify(deckState?.slots)}`);
     check(deckState?.slots.deckMessage === 'deck-ready', `message recorded ${JSON.stringify(deckState?.slots.deckMessage)}, not "deck-ready"`);
@@ -648,21 +640,21 @@ try {
   if (caltrainFixture) {
     // 3. The clock: a minute later every countdown still shown is one less —
     // sixty timer fires from one seek, and nothing waited.
-    const before = new Map(countdowns.map((n) => [n.props.testId, Number(n.props.text)]));
+    const before = new Map(countdowns.map((n) => [n.props.testId, Number(n.props.text)])), start = await s.state(); // the clock may have moved: on Apple the deck's push settles in 100 ms
     await s.clock('+60000');
     tree = await s.tree();
     const after = tree.nodes.filter((n) => n.props.testId?.startsWith('countdown-') && before.has(n.props.testId));
     const wrong = after.filter((n) => Number(n.props.text) !== before.get(n.props.testId) - 1).map((n) => `${n.props.testId} ${before.get(n.props.testId)}→${n.props.text}`);
     check(after.length > 0 && wrong.length === 0, `after +60 s every countdown is one less; not: ${wrong.join(', ') || 'none left'}`);
     let state = await s.state();
-    check(state.clock === 60000 && state.slots.nowMs === 1787915400000 + 60000, `state after +60 s: clock ${state.clock}, nowMs ${state.slots.nowMs}`);
+    check(state.clock === start.clock + 60000 && state.slots.nowMs === start.slots.nowMs + 60000, `state after +60 s: clock ${start.clock} to ${state.clock}, nowMs ${start.slots.nowMs} to ${state.slots.nowMs}`);
     journal = await s.logs();
     // A jump stops only after a timer that sends (LLP 1012 §2), and a long one
     // steps by the driver's growing split (clockSpan): sixty fire in all, the
     // last at the seek's end.
-    const fired = journal.lines.map((l) => /^t=(\d+) advance → (\d+) timers? fired/.exec(l)).filter((m) => m && Number(m[1]) > 0 && Number(m[1]) <= 60000);
+    const fired = journal.lines.map((l) => /^t=(\d+) advance → (\d+) timers? fired/.exec(l)).filter((m) => m && Number(m[1]) > start.clock && Number(m[1]) <= start.clock + 60000);
     const firedSum = fired.reduce((n, m) => n + Number(m[2]), 0);
-    check(firedSum === 60 && fired.at(-1)?.[1] === '60000', `the journal does not show sixty timers firing over the seek: ${firedSum} across ${fired.length} advances`);
+    check(firedSum === 60 && fired.at(-1)?.[1] === String(start.clock + 60000), `the journal does not show sixty timers firing over the seek: ${firedSum} across ${fired.length} advances`);
 
   // 4. One interaction through the host's real input path: change station,
   // search, pick, home.
@@ -769,12 +761,12 @@ try {
     check(inside, `the aurora's title ${JSON.stringify(title)} is not inside the aurora ${JSON.stringify(aurora)}`);
   }
 
-  // 7. The journal: a boot, the presses, the change, the timers — no refusal,
-  // no host error.
+  // 7. The journal: a boot, the presses, the change, the timers — no refusal, no host error.
+  // The boot's line follows what the boot itself says: its asks, its kept answers.
   journal ??= await s.logs();
   const logs = await s.logs();
   const lines = [...journal.lines, ...logs.lines];
-  check(lines[0]?.includes('boot: '), 'no boot line in the journal');
+  check(lines.some((l) => /^t=\S+ boot: \d+ nodes, epoch \d+/.test(l)), `no boot line in the journal, which opens ${JSON.stringify(lines.slice(0, 3))}`);
   check(journal.dropped === 0 && logs.dropped === 0, 'the journal ring dropped lines in a short run');
   const bad = lines.filter((l) => /refused|poisoned/.test(l));
   check(bad.length === 0, 'refusals in the journal:\n    ' + bad.join('\n    '));
@@ -785,14 +777,12 @@ try {
   // A driver refusal is one finding; the rest of the smoke still runs.
   failures.push(`the ${app.name} drive stopped: ${error.message}`);
 } finally {
-  await s.close();
-  if (appDrive.storage) rmSync(driveStore(app, appDrive.storage, appDrive.env).profile, { recursive: true, force: true });
+  try { await s.close(); } finally { await appDrive.remove(s).catch((kept) => failures.push(`the app drive's store stays: ${kept.message}`)); }
 }
 // 8. The nested case (LLP 1010, the scroll fixture): a scroll node that
 // overflows on a page that overflows. A wheel over the node scrolls it; at
 // its edge the wheel chains to the page.
-// A paired module client cannot boot unrelated bare plans. --app-only keeps
-// the complete app drive and its Contract tests, excluding host-only fixtures.
+// --app-only keeps the selected app's drive and Contract tests; generic web plans have their own carrier.
 if (!argv.includes('--app-only')) {
 if (apple && !device) await httpFrameSmoke({ host, open, check });
 // Launch facts reach a real runner on every carrier, including Linux's t() table.
@@ -806,11 +796,15 @@ if (apple && !device) await httpFrameSmoke({ host, open, check });
   writeFileSync(source, 'shape Time\n  locale: string\n  formatLocale: string\n  resolvedLocale: string\n  timeZone: string\n  seed: number\n  epochAtZero: number\n  utcOffset: number\ncomponent App\n  resource time = exactTime() as shape Time\n  state minute = 0\n  action tick\n    minute = time.epochAtZero + performanceNow()\n  task minutes mount\n    every(60000, tick)\n  view\n    column\n      text `${time.locale}|${time.resolvedLocale}|${time.timeZone}|${time.seed}|${time.formatLocale}` testId="place"\n      text `${time.epochAtZero}|${time.utcOffset}|${minute}` testId="date"\n      text t("greeting") testId="greeting"\n');
   const compiled = spawnSync('cargo', ['run', '-q', '--profile', HOST_DEV, '-p', 'contract', '--', 'build', source, '-o', plan], {cwd:ROOT, encoding:'utf8'});
   check(compiled.status === 0, 'launch facts fixture compiles: ' + compiled.stderr);
+  // The Mac lays out in AppKit's process direction (LLP 1060.000 D1), which a probe process reads as the fixture's would while
+  // the system's settings decide it: the fixture is launched with no `Apple…` arguments.
+  const macDir = host === 'macos' ? spawnSync('xcrun', ['swift', '-'], { input: 'import AppKit; print(NSApplication.shared.userInterfaceLayoutDirection == .rightToLeft ? "rtl" : "ltr")', encoding: 'utf8' }).stdout.trim() : null;
+  if (host === 'macos') check(macDir === 'ltr' || macDir === 'rtl', `the AppKit direction probe answers: ${macDir}`);
   if (compiled.status === 0) for (const options of [{}, {}, {seed:42, locale:'fr-CA', timeZone:'America/Toronto', epoch:'2026-09-21T14:13:20Z'}, {seed:42, locale:'ar-EG', timeZone:'UTC'}, {epoch:'now'}, {locale:'en-US', formatLocale:'en-KR'}]) {
-    const launched = Date.now(), f = await open({host, browser: 'chrome', plan, ...options});
+    const launched = Date.now(), f = await openFixture({host, browser: 'chrome', plan, ...options});
     try {
       const lang = options.locale === 'ar-EG' ? 'ar' : options.locale?.startsWith('fr') ? 'fr' : 'en';
-      const dir = lang === 'ar' ? 'rtl' : 'ltr';
+      const dir = macDir ?? (lang === 'ar' ? 'rtl' : 'ltr');
       const expected = `${options.locale ?? 'en-US'}|${lang}|${options.timeZone ?? 'UTC'}|${options.seed ?? 1}|${options.formatLocale ?? options.locale ?? 'en-US'}`; // the Region's format: the drive's, else the locale
       const tree = await f.tree();
       check(byTestId(tree, 'place')?.props.text === expected, `launch facts: expected ${expected}, got ${byTestId(tree, 'place')?.props.text}`);
@@ -827,10 +821,11 @@ if (apple && !device) await httpFrameSmoke({ host, open, check });
       if (host === 'web') {
         const attrs = await f.carrier.evaluate('({lang:document.documentElement.lang,dir:document.documentElement.dir})');
         check(attrs.lang === lang && attrs.dir === dir, 'the document element carries lang and dir');
-        if (jsTargetBuild(selectedWebDist)) { // a JS page (the plan compiled ahead) reloads, its launch facts in its URL
+        if (jsTargetBuild(fixtureOptions?.webDist ?? selectedWebDist)) { // a JS page reloads, its launch facts in its URL
+          const before = await f.carrier.evaluate('performance.timeOrigin');
           await f.carrier.evaluate('location.reload()').catch(() => {});
-          await rebooted(f.carrier);
-          await f.carrier.evaluate('exact.ready'); } else await f.carrier.evaluate('fetch("/__plan").then(r => r.arrayBuffer()).then(b => exact.reload(new Uint8Array(b)))');
+          await rebooted(f.carrier, before);
+        } else await f.carrier.evaluate('fetch("/__plan").then(r => r.arrayBuffer()).then(b => exact.reload(new Uint8Array(b)))');
         check(byTestId(await f.tree(), 'place')?.props.text === expected, 'web reload retains launch facts');
         const attrsAfter = await f.carrier.evaluate('({lang:document.documentElement.lang,dir:document.documentElement.dir})');
         check(attrsAfter.lang === lang && attrsAfter.dir === dir, 'web reload retains lang and dir');
@@ -841,14 +836,14 @@ if (apple && !device) await httpFrameSmoke({ host, open, check });
   rmSync(tmp, {recursive:true, force:true});
   console.log(`${host} launch facts: date, defaults, repeated drive, overrides, translation, lang/dir${host === 'web' ? ', reload' : ''}`);
 }
-if (!device) await formControlsSmoke({ host, open, check });
+if (!device) await formControlsSmoke({ host, open: openFixture, check });
 
 const tmp = mkdtempSync(resolve(tmpdir(), 'exact-smoke-'));
 const plan = resolve(tmp, 'scroll.plan');
 const c = spawnSync('cargo', ['run', '-q', '--profile', HOST_DEV, '-p', 'contract', '--', 'build', resolve(ROOT, 'contract/corpus/scroll.contract'), '-o', plan], { cwd: ROOT, encoding: 'utf8' });
 if (c.status !== 0) failures.push('the scroll fixture did not compile: ' + c.stderr);
 else {
-  const f = await open({ host, browser: 'chrome', plan });
+  const f = await openFixture({ host, browser: 'chrome', plan });
   try {
     let l = await f.layout();
     check(box(l, 'rows') && box(l, 'root'), 'the fixture did not boot');
@@ -869,14 +864,16 @@ else {
       check(box(await f.layout(), 'rows').sy === 0, 'the rows did not return to the top after the contact');
     }
     await f.tap('row-1', { wheel: [0, 100] });
+    check((await f.clock('settle')).settled === true, 'the wheel scroll settled');
     l = await f.layout();
     check(box(l, 'rows').sy === 100, `the scroll node took a wheel of 100: scrolled ${box(l, 'rows').sy}`);
     check(box(l, 'root').y === 0, 'the page moved for a wheel the scroll node consumed');
     for (let i = 0; i < 12; i++) await f.tap('rows', { wheel: [0, 400] });
+    check((await f.clock('settle')).settled === true, 'the chained scroll settled');
     l = await f.layout();
     const limit = box(l, 'rows').sy;
-    // 652 is a parity number: the fixture's rows under each host's text
-    // metrics. If it moves on one host, the hosts have parted.
+    // 652 is a parity number: the fixture's rows at the line height it pins.
+    // If it moves on one host, the hosts have parted.
     check(limit === 652, `the scroll node stops at ${limit}, not 652 (the same limit on both hosts)`);
     check(box(l, 'root').y < 0, `a scroll node at its edge (${limit}) did not chain to the page (root at ${box(l, 'root').y})`);
     check(box(l, 'rows').sy === limit, 'the scroll node moved past its edge');
@@ -907,6 +904,7 @@ if (caltrainFixture) {
     // over the pinned font the driver sets (§5): the same bytes on every
     // machine, so the reference below is exact, not a band — the GPU painter
     // is held to it by `tests/paint.rs`'s band instead.
+    // This plan uses Caltrain's surfaces, so it keeps the selected app's module.
     const f = await open({ host, browser: 'chrome', plan, env: host === 'linux' ? { EXACT_PAINTER: 'cpu' } : undefined });
     try {
       let t = await f.tree();
@@ -1055,7 +1053,7 @@ if (deckFixture) {
   else {
     const w = (l, id) => box(l, id)?.w, x = (l, id) => box(l, id)?.x, both = l => [w(l, 'timed'), x(l, 'slid') - x(l, 'linear')]; // `slid`: 0 to 100 right of `linear` (unscaled here) under its layout transition
     const near = (a, b, tol = 0.05) => Math.abs(a - b) <= tol;
-    const m = await open({ host, browser: 'chrome', plan });
+    const m = await openFixture({ host, browser: 'chrome', plan });
     try {
       await m.tap('toggle');
       // Frozen: the press started two transitions; a wall-clock pause between
@@ -1086,10 +1084,10 @@ if (deckFixture) {
     }
     // One seek across the timer versus stepping across it: the transition is
     // born at the timer's due time either way.
-    const once = await open({ host, browser: 'chrome', plan });
+    const once = await openFixture({ host, browser: 'chrome', plan });
     let oneShot;
     try { await once.clock(1250); oneShot = both(await once.layout()); await once.clock(1500); oneShot.push(...both(await once.layout())); } finally { await once.close(); }
-    const steps = await open({ host, browser: 'chrome', plan });
+    const steps = await openFixture({ host, browser: 'chrome', plan });
     let stepwise;
     try { await steps.clock(1000); stepwise = both(await steps.layout()); await steps.clock(1250); stepwise.push(...both(await steps.layout())); await steps.clock(1500); stepwise.push(...both(await steps.layout())); } finally { await steps.close(); }
     check(oneShot.join() === '75,50,100,100', `one seek to 1250 then 1500 across the timer, the scaled box's width and the slid box's offset: ${oneShot.join(', ')} (expected 75, 50, 100, 100)`);
@@ -1114,7 +1112,7 @@ if (deckFixture) {
   const c = spawnSync('cargo', ['run', '-q', '--profile', HOST_DEV, '-p', 'contract', '--', 'build', resolve(ROOT, 'contract/corpus/precedence.contract'), '-o', plan], { cwd: ROOT, encoding: 'utf8' });
   if (c.status !== 0) failures.push('the precedence fixture did not compile: ' + c.stderr);
   else {
-    const g = await open({ host, browser: 'chrome', plan });
+    const g = await openFixture({ host, browser: 'chrome', plan });
     try {
       const slots = async () => { const { slots } = await g.state(); return `${slots.replies}/${slots.panned}/${slots.pressed}`; };
       const drag = async (target, at, moves) => {
@@ -1166,7 +1164,7 @@ if (deckFixture) {
   const c = spawnSync('cargo', ['run', '-q', '--profile', HOST_DEV, '-p', 'contract', '--', 'build', resolve(ROOT, 'contract/corpus/insets.contract'), '-o', plan], { cwd: ROOT, encoding: 'utf8' });
   if (c.status !== 0) failures.push('the insets fixture did not compile: ' + c.stderr);
   else {
-    const f = await open({ host, browser: 'chrome', plan });
+    const f = await openFixture({ host, browser: 'chrome', plan });
     try {
       let l = await f.layout();
       const env = l.env ?? {};
@@ -1201,6 +1199,9 @@ if (deckFixture) {
       check(st.slots.note === 'hi' && (host === 'linux' || st.slots.focused === true), `typing focused the field and set it: ${JSON.stringify(st.slots)}`);
       let kb = 0;
       for (let i = 0; i < 40; i++) { l = await f.layout(); kb = l.env['keyboard-inset-height']; if (host !== 'ios' || kb > 0) break; await sleep(50); }
+      check((await f.clock('settle')).settled === true, 'the keyboard reveal settled');
+      l = await f.layout();
+      kb = l.env['keyboard-inset-height'];
       const note = box(l, 'note');
       check(l.viewport.h === viewport0.h && box(l, 'root').h === rootBox.h, `the layout viewport does not change for a keyboard: ${JSON.stringify(l.viewport)}, root ${JSON.stringify(box(l, 'root'))}`);
       if (host === 'ios') {
@@ -1237,6 +1238,8 @@ if (deckFixture) {
       st = await f.state();
       check(st.slots.focused === false, `the dismiss button took the focus: ${JSON.stringify(st.slots)}`);
       for (let i = 0; i < 40; i++) { l = await f.layout(); if (l.env['keyboard-inset-height'] === 0) break; await sleep(50); }
+      check((await f.clock('settle')).settled === true, 'the keyboard dismissal settled');
+      l = await f.layout();
       check(l.env['keyboard-inset-height'] === 0 && box(l, 'note').y === noteBefore.y, `after the keyboard went the field is back: keyboard ${l.env['keyboard-inset-height']}, the field at ${box(l, 'note').y} (was ${noteBefore.y})`);
     } catch (error) {
       failures.push(`the insets fixture stopped: ${error.message}`);
@@ -1258,7 +1261,7 @@ if (deckFixture) {
   const c = spawnSync('cargo', ['run', '-q', '--profile', HOST_DEV, '-p', 'contract', '--', 'build', resolve(ROOT, 'contract/corpus/keyboard-bar.contract'), '-o', plan], { cwd: ROOT, encoding: 'utf8' });
   if (c.status !== 0) failures.push('the keyboard-bar fixture did not compile: ' + c.stderr);
   else {
-    const f = await open({ host, browser: 'chrome', plan });
+    const f = await openFixture({ host, browser: 'chrome', plan });
     try {
       let l = await f.layout();
       const viewport0 = l.viewport, bottom0 = l.env['safe-area-inset-bottom'];
@@ -1314,7 +1317,7 @@ if ((host === 'web' || apple || host === 'linux') && !argv.includes('--app-only'
   const c = spawnSync('cargo', ['run', '-q', '--profile', HOST_DEV, '-p', 'contract', '--', 'build', resolve(ROOT, 'contract/corpus/accessibility.contract'), '-o', plan], { cwd: ROOT, encoding: 'utf8' });
   check(c.status === 0, 'accessibility fixture compiles: ' + c.stderr);
   if (c.status === 0) {
-    const f = await open({host, browser: 'chrome', plan, ...(host === 'macos' ? {env:{EXACT_DEV_PLAN:plan}} : {})});
+    const f = await openFixture({host, browser: 'chrome', plan, ...(host === 'macos' ? {env:{EXACT_DEV_PLAN:plan}} : {})});
     try {
       let t = await f.tree();
       check(byTestId(t, 'first')?.focused === true, 'autofocus takes focus after mount');
@@ -1335,11 +1338,7 @@ if ((host === 'web' || apple || host === 'linux') && !argv.includes('--app-only'
       check((await f.state()).focus.logical === byTestId(t, 'other')?.id, 'state agrees with tree focus');
       if (host === 'macos') {
         const source = resolve(tmp, 'reload.contract');
-        writeFileSync(source, readFileSync(resolve(ROOT, 'contract/corpus/accessibility.contract'), 'utf8').replace('text "Other"', 'text "Other reloaded"'));
-        const rebuilt = spawnSync('cargo', ['run', '-q', '--profile', HOST_DEV, '-p', 'contract', '--', 'build', source, '-o', plan], {cwd:ROOT, encoding:'utf8'});
-        check(rebuilt.status === 0, 'reload fixture compiles: ' + rebuilt.stderr);
-        let tree; for (let i = 0; i < 100; i++) { tree = await axName('other'); if (tree === 'Other reloaded') break; await sleep(20); }
-        check(tree === 'Other reloaded', 'development plan reloaded in the same session: ' + JSON.stringify(await f.logs()));
+        await replacementGenerations(f, { root: ROOT, source, plan, original: readFileSync(resolve(ROOT, 'contract/corpus/accessibility.contract'), 'utf8'), check });
         const reloaded = await f.tree();
         check(byTestId(reloaded, 'first')?.focused !== true, 'reload does not steal focus for First');
         check(byTestId(reloaded, 'other')?.focused === true, 'reload keeps the focus on Other, at its place in the tree');
@@ -1358,7 +1357,7 @@ if ((host === 'web' || apple || host === 'linux') && !argv.includes('--app-only'
   const c = spawnSync('cargo', ['run', '-q', '--profile', HOST_DEV, '-p', 'contract', '--', 'build', resolve(ROOT, 'contract/corpus/share.contract'), '-o', plan], { cwd: ROOT, encoding: 'utf8' });
   check(c.status === 0, 'share fixture compiles: ' + c.stderr);
   if (c.status === 0) {
-    const f = await open({host, browser: 'chrome', plan, ...(host === 'macos' ? {env:{EXACT_DEV_PLAN:plan}} : {})});
+    const f = await openFixture({host, browser: 'chrome', plan, ...(host === 'macos' ? {env:{EXACT_DEV_PLAN:plan}} : {})});
     try {
       await f.tap('share-link');
       const held = (await f.state()).pending?.find((p) => p.device?.capability === 'share');
@@ -1386,7 +1385,7 @@ if ((host === 'web' || apple || host === 'linux') && !argv.includes('--app-only'
   const c = spawnSync('cargo', ['run', '-q', '--profile', HOST_DEV, '-p', 'contract', '--', 'build', resolve(ROOT, 'contract/corpus/file-pickers.contract'), '-o', plan], { cwd: ROOT, encoding: 'utf8' });
   check(c.status === 0, 'pickers fixture compiles: ' + c.stderr);
   if (c.status === 0) {
-    const f = await open({host, browser: 'chrome', plan, ...(host === 'macos' ? {env:{EXACT_DEV_PLAN:plan}} : {})});
+    const f = await openFixture({host, browser: 'chrome', plan, ...(host === 'macos' ? {env:{EXACT_DEV_PLAN:plan}} : {})});
     const held = async (capability) => (await f.state()).pending?.find((p) => p.device?.capability === capability);
     const text = async (id) => byTestId(await f.tree(), id)?.props.text;
     try {
@@ -1411,6 +1410,9 @@ if ((host === 'web' || apple || host === 'linux') && !argv.includes('--app-only'
       await f.tap('open'); h = await held('open-file');
       await f.tap(`@${h?.ticket}`, { choice: 'cancel' }); await f.clock('settle');
       check(await text('cancels') === '1', `tap @N cancel fires cancel: ${await text('cancels')}`);
+      // `startIn=` (LLP 1173 D2) is in the held picker's summary: a name, or a handle chosen earlier.
+      for (const [button, capability, want] of [['open-pictures', 'open-file', 'pictures'], ['save-beside', 'save-file', await text('folder-value')]]) {
+        await f.tap(button); h = await held(capability); check(h?.device.args.startIn === want, `${button} is held with startIn ${want}: ${JSON.stringify(h)}`); await f.tap(`@${h?.ticket}`, { choice: 'cancel' }); await f.clock('settle'); }
     } catch (error) {
       failures.push(`the pickers fixture stopped: ${error.message}`);
     } finally { await f.close(); }
@@ -1427,13 +1429,13 @@ for (const file of authoredTests(app.dir)) {
 }
 
 // 14. Native modules (LLP 1024 D8): the fixture's whole seam, when the app is it.
-if (app.modules.tags.includes('exact-fixture') && ['web', 'macos', 'ios'].includes(host)) {
+if (app.modulesFor(host).tags.includes('exact-fixture') && ['web', 'macos', 'ios'].includes(host)) {
   const { nativeSmoke } = await import('./smoke-native.mjs');
   await nativeSmoke({ host, open, check, webDist: selectedWebDist, device });
 }
 // A painting host loads no module; the fixture's hatches run there (LLP 1075.003.000.001 §8 stage 4).
-if (app.modules.tags.includes('exact-fixture') && host === 'linux') await (await import('./smoke-native.mjs')).paintingHatchSmoke({ host, open, check });
-if (app.modules.tags.includes('exact-swatch') && ['macos', 'ios'].includes(host)) await (await import('./smoke-tamber.mjs')).tamberSmoke({ host, open, check }); // LLP 1121 D12
+if (app.modulesFor(host).tags.includes('exact-fixture') && host === 'linux') await (await import('./smoke-native.mjs')).paintingHatchSmoke({ host, open, check });
+if (app.modulesFor(host).tags.includes('exact-swatch') && ['macos', 'ios'].includes(host)) await (await import('./smoke-forma.mjs')).formaSmoke({ host, open, check }); // LLP 1121 D12
 // 15. The recorder (LLP 1133.009 §11): the microphone through the standard packages.
 if (app.id === 'com.exact.recorder' && ['web', 'macos', 'ios'].includes(host)) {
   const { recorderSmoke } = await import('./smoke-recorder.mjs');
@@ -1459,7 +1461,7 @@ if (host === 'macos' && app.manifest.file_handlers?.length && [app.manifest.laun
     const seen = (await d.state()).documents;
     check(seen?.windows?.length === 2, `documents: two windows for two documents, got ${JSON.stringify(seen?.windows)}`);
     for (const [i, w] of (seen?.windows ?? []).entries()) {
-      d.session = w.session;
+      await d.use(w.session);
       const tree = await d.tree();
       const head = tree.nodes.find((n) => n.type === 'Head')?.props.headTitle;
       // The field holds the document path the host minted (LLP 1069.010 D1).
@@ -1488,9 +1490,7 @@ if (streamFixture) {
 
 // The oracle sweep is explicit browser work, never an implicit Cargo pass.
 if (host === 'web' && !argv.includes('--app-only')) {
-  const sweep = spawnSync('cargo', ['test', '-p', 'exact-web', '--test', 'it', 'navigation::', '--', '--ignored', '--nocapture'], {
-    cwd: ROOT, stdio: 'inherit', env: { ...process.env, EXACT_ROUTER_DIST: fixtureWebDist }, // its own plan, on the wasm runner
-  });
+  const sweep = webSmokeSweep(fixtureWebDist);
   check(sweep.status === 0, 'router browser sweep failed');
 }
 

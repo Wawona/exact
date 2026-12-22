@@ -7,14 +7,16 @@ use exact_kernel::StyleId;
 
 use crate::tags::rows;
 
-/// Rows that place, size or show a native button without changing its face.
-/// `display` is here because admission (`check_native_button`) takes only the
-/// button's own `flex` or `none`.
+/// Rows that place, size or show a native button without changing its face,
+/// and the layout transition that moves it between its places (LLP 1069.011
+/// D6). `display` is here because admission (`check_native_button`) takes only
+/// the button's own `flex` or `none`.
 fn layout(id: StyleId) -> bool {
     use StyleId::*;
     matches!(
         id,
         Display
+            | LayoutTransition
             | Width
             | Height
             | MinWidth
@@ -150,6 +152,8 @@ impl Lowerer<'_> {
     fn styled_button_face(&self, nodes: &[Node]) -> Result<bool, LowerError> {
         for node in nodes {
             let styled = match node {
+                // A tab or bar button's badge is the author's own box, drawn as written.
+                node if crate::controls::is_badge(&self.styles, node) => false,
                 Node::Element { attrs, .. } => {
                     let class = self
                         .class_rows(attrs)?
@@ -228,14 +232,11 @@ impl Lowerer<'_> {
                         .chain(attrs)
                         .any(|a| rows(a).into_iter().any(crate::fields::disables))
                 }
-                Node::When {
-                    then, otherwise, ..
-                } => self.paints_a_radio(then)? || self.paints_a_radio(otherwise)?,
-                Node::Each { body, .. } => self.paints_a_radio(body)?,
-                Node::Match { some, none, .. } => {
-                    self.paints_a_radio(&some.1)? || self.paints_a_radio(none)?
+                Node::Element { .. } | Node::Use { .. } | Node::Children { .. } => false,
+                node => {
+                    let [first, second] = node.child_lists();
+                    self.paints_a_radio(first)? || self.paints_a_radio(second)?
                 }
-                _ => false,
             };
             if paints {
                 return Ok(true);

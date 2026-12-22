@@ -5,16 +5,9 @@
 //! long message while the rest stays in view. A shape it cannot prove stays
 //! as written.
 
+use crate::source::{boxed, NoData, Source};
 use exact_kernel::{Kernel, PropId, ViewId};
-use exact_runner::{DataError, DataSource, Runner, Value};
-
-struct NoData;
-
-impl DataSource for NoData {
-    fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
-        Err(DataError::UnknownSource(source.into()))
-    }
-}
+use exact_runner::Runner;
 
 /// A component whose view is `dialog`, indented under one `column`.
 fn app(dialog: &str) -> String {
@@ -29,7 +22,7 @@ fn parts(dialog: &str) -> String {
     let plan = contract::compile(&app(dialog)).unwrap_or_else(|e| panic!("{e}"));
     let r = Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -73,6 +66,39 @@ const UNLABELLED: &str = "dialog id=\"c\" role=\"alertdialog\" testId=\"c\"";
 const OK: &str = "  button commandfor=\"c\" command=\"close\" testId=\"ok\"\n    text \"OK\"";
 const SAVE: &str =
     "  button press=go commandfor=\"c\" command=\"close\" testId=\"save\"\n    text \"Save\"";
+
+#[test]
+fn a_written_alert_family_warns_that_apple_keeps_the_system_face() {
+    for own in ["font-family=\"serif\"", "class=Face", ""] {
+        let src = format!(
+            "style Face\n  font-family=\"serif\"\n{}",
+            app(&format!("{LABELLED} {own}\n  text \"Body\"\n{OK}"))
+                .replace("    column\n", "    column font-family=\"serif\"\n")
+        );
+        let (result, warnings) = contract::compile_warned(&src);
+        assert!(result.is_ok(), "{result:?}");
+        let warnings: Vec<_> = warnings
+            .iter()
+            .filter(|w| w.id == "lower-alert-font")
+            .collect();
+        assert_eq!(warnings.len(), usize::from(!own.is_empty()), "{own}");
+        if let Some(warning) = warnings.first() {
+            assert!(warning.is_warning());
+            assert!(warning
+                .message
+                .contains("iOS and macOS keep the system face"));
+            let line = if own == "class=Face" {
+                2
+            } else {
+                src.lines()
+                    .position(|line| line.contains("alertdialog"))
+                    .unwrap() as u32
+                    + 1
+            };
+            assert_eq!(warning.span.line, line);
+        }
+    }
+}
 
 fn text(id: &str) -> String {
     format!("  text \"Words\" testId=\"{id}\"")
@@ -212,13 +238,13 @@ fn rows_in_a_part_keep_their_keys_bindings_and_actions() {
     let plan = contract::compile(src).unwrap_or_else(|e| panic!("{e}"));
     let mut r = Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
     )
     .unwrap();
-    let rows = |r: &Runner<NoData>| {
+    let rows = |r: &Runner<Source>| {
         let k = r.kernel();
         let dialog = k.node_by_key(k.find_by_test_id("c")[0]).unwrap();
         let message = k.node(dialog.children()[0]).unwrap();
@@ -261,7 +287,7 @@ fn the_message_box_is_a_group_named_by_the_title() {
         let plan = contract::compile(&app(dialog)).unwrap_or_else(|e| panic!("{e}"));
         let r = Runner::boot(
             plan,
-            NoData,
+            boxed(NoData),
             Kernel::with_monospace(),
             Default::default(),
             "/",

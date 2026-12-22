@@ -22,14 +22,6 @@ final class AsyncAdvanceTests: XCTestCase {
     #else
     private var windows: [NSWindow] = []
     #endif
-    private var wasAsync = false
-
-    override func setUp() {
-        super.setUp()
-        wasAsync = ExactSession.asyncFills
-        // Read when a session wires itself; the Mac keeps advances synchronous in the app.
-        ExactSession.asyncFills = true
-    }
 
     override func tearDown() {
         sessions.forEach { $0.destroy() }
@@ -40,7 +32,6 @@ final class AsyncAdvanceTests: XCTestCase {
         windows.forEach { $0.close() }
         #endif
         windows = []
-        ExactSession.asyncFills = wasAsync
         super.tearDown()
     }
 
@@ -79,7 +70,7 @@ final class AsyncAdvanceTests: XCTestCase {
 
     private func logs(_ session: ExactSession) -> String { session.agent(#"{"op":"logs"}"#) }
 
-    /// A task's timer is Foundation's (#1144): once its first row is due, its
+    /// A task's timer is Foundation's: once its first row is due, its
     /// firing, delivered as the run loop delivers it (`deliverNativeTimer`):
     /// posted to the owner. The row it fired.
     @discardableResult private func deliverTask(_ session: ExactSession, beforeDelivery: () -> Void = {}) throws -> NativeTimerWake {
@@ -182,6 +173,24 @@ final class AsyncAdvanceTests: XCTestCase {
         XCTAssertGreaterThan(next, seen)
         XCTAssertLessThanOrEqual(next, seen + 40)
         XCTAssertEqual((next - due).truncatingRemainder(dividingBy: 40), 0, accuracy: 0.001, "on the phase of the beat it was scheduled for")
+    }
+
+    func testADueTimeLabelAdvancesAfterTheBatchThatFoundItsDeadline() throws {
+        let session = try booted()
+        session.presenter.onPress?(try XCTUnwrap(id(session, "show-time")))
+        session.drainFill()
+        let label = try XCTUnwrap(session.presenter.views.values.first { $0.props["testId"] as? String == "elapsed" })
+        let before = label.drawnContent
+        let due = try XCTUnwrap(session.timerDue)
+        // Let the label fall due while this main-thread turn still owns the screen.
+        Thread.sleep(forTimeInterval: max(0, due + 1 - session.now()) / 1000)
+        session.applyUnlessEmpty(Batch(ops: [], timers: true, motion: false, clock: nil, error: nil, timerDueMs: due))
+        XCTAssertTrue(session.advanceInFlight, "the batch posted the clock advance")
+        XCTAssertEqual(label.drawnContent, before)
+        session.frames.submitMotionTick(now: session.now(), frame: session.now())
+        XCTAssertTrue(session.tickInFlight, "a display callback posts its tick behind the advance")
+        session.drainFill()
+        XCTAssertNotEqual(label.drawnContent, before, "the owner's update reached the label")
     }
 
     /// A task's native wake is posted to the owner; it does not run while main

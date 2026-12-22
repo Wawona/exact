@@ -155,14 +155,10 @@ fn literal(text: &str, span: Span) -> Result<[Expr; 3], String> {
             return Err(format!("`{rest}` is not a transform function"));
         };
         let name = rest[..open].trim();
-        let Some(close) = rest[open..].find(')').map(|c| c + open) else {
+        let Some(close) = closing(rest, open) else {
             return Err(format!("`{}(` has no closing parenthesis", name));
         };
-        let args: Vec<&str> = rest[open + 1..close]
-            .split(',')
-            .map(str::trim)
-            .filter(|a| !a.is_empty())
-            .collect();
+        let args = arguments(&rest[open + 1..close]);
         let (index, value) = function(name, &args, span)?;
         match last {
             Some(l) if l == index => {
@@ -183,9 +179,43 @@ fn literal(text: &str, span: Span) -> Result<[Expr; 3], String> {
     Ok(rows)
 }
 
+/// The index of the parenthesis that closes the one at `open`, past any
+/// nested in it (`translate(calc(50% - 12px), 0)`).
+fn closing(text: &str, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, c) in text[open..].char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' if depth == 1 => return Some(open + i),
+            ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A function's arguments: its text split at the commas outside any nested
+/// function, each trimmed, empty ones dropped.
+fn arguments(text: &str) -> Vec<&str> {
+    let (mut out, mut depth, mut start) = (Vec::new(), 0usize, 0);
+    for (i, c) in text.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                out.push(text[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(text[start..].trim());
+    out.retain(|a| !a.is_empty());
+    out
+}
+
 /// A function as its row's index and value. The row's own parser reads a
-/// length or an angle when the row lowers; a number is read here, since
-/// `scale(x, y)` must be one factor and the `scale` row is a number.
+/// length or an angle when the row lowers; scale factors are read here.
 fn function(name: &str, args: &[&str], span: Span) -> Result<(usize, Expr), String> {
     let lower = name.to_ascii_lowercase();
     let one_factor = |a: &str| -> Result<f64, String> {
@@ -212,20 +242,13 @@ fn function(name: &str, args: &[&str], span: Span) -> Result<(usize, Expr), Stri
         ("scale", [n]) => (2, Expr::Number(one_factor(n)?, span)),
         ("scale", [x, y]) => {
             let (x, y) = (one_factor(x)?, one_factor(y)?);
-            if x != y {
-                return Err(format!(
-                    "`scale({}, {})` scales the axes differently; the `scale` row is one factor for both",
-                    args[0], args[1]
-                ));
-            }
-            (2, Expr::Number(x, span))
+            (2, Expr::Str(format!("{x} {y}"), span))
         }
+        ("scalex", [x]) => (2, Expr::Str(format!("{} 1", one_factor(x)?), span)),
+        ("scaley", [y]) => (2, Expr::Str(format!("1 {}", one_factor(y)?), span)),
         ("scale", _) => return Err("`scale(…)` takes one or two numbers".into()),
-        ("scalex" | "scaley" | "scalez" | "scale3d", _) => {
-            return Err(format!(
-                "`{name}(…)` scales one axis; the `scale` row is one factor for both"
-            ));
-        }
+        ("scalex" | "scaley", _) => return Err(format!("`{name}(…)` takes one number")),
+        ("scalez" | "scale3d", _) => return Err(format!("`{name}(…)` is a 3D function")),
         ("matrix" | "matrix3d" | "skew" | "skewx" | "skewy", _) => {
             return Err(format!("`{name}(…)` has no individual property"));
         }

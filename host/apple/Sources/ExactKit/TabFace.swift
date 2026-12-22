@@ -10,23 +10,25 @@ import AppKit
 import UIKit
 #endif
 
-struct TabFace: Equatable {
+package struct TabFace: Equatable {
     /// The symbol without a `.fill` ending: a bar chooses the variant it
     /// draws (UIKit's the filled one for the selected tab). An svg-only
     /// icon's path token (`FaceSymbol`, stage 9 A2) has no variant.
     /// `accessibilityDisabled`: `aria-disabled`, which reads as disabled
     /// and still presses.
-    let base: String?, title: String, disabled: Bool, accessibilityDisabled: Bool
+    package let base: String?, title: String, disabled: Bool, accessibilityDisabled: Bool
     /// A child image's bundled raster (`app:/…` or a bundle-relative name)
     /// where the tab has no symbol: drawn as the item's template glyph.
-    let raster: String?
+    package let raster: String?
     /// A filled box holding a text among the tab's children: the item's
     /// badge (LLP 1075.003 §9.9), as the web paints it on the tab.
-    let badge: String?
+    package let badge: String?
     /// An svg-only icon's token name (`icon.reply`) where the face says it:
     /// the agent's name for a path `base`.
-    let icon: String?
-    init(_ tab: NodeView) {
+    package let icon: String?
+    /// Whether the tab spring-loads: it declares `springload="true"` and is neither disabled nor inert (LLP 1094.002 D5).
+    package let springload: Bool
+    package init(_ tab: NodeView) {
         var icon: String?, raster: String?
         var symbol: String?, label = tab.props["accessibilityLabel"] ?? "", badges: [String] = []
         if tab.isNativeButton, let face = tab.face {
@@ -34,11 +36,13 @@ struct TabFace: Equatable {
             symbol = face.symbol
             icon = face.symbolIcon
             if let title = face.title, !title.isEmpty { label = title }
+            // Its children are its face and draw no views: the kernel reads its badge.
+            if let badge = face.badge { badges.append(badge) }
         }
-        for case let child as NodeView in tab.container.subviews {
+        for child in tab.childNodes {
             if child.kind == "image", let name = child.faceSymbol { symbol = name }
             else if child.kind == "image", let source = child.props["imageSource"], Self.isLocalRaster(source) { raster = source }
-            else if child.isParagraph, !child.accessibleText.isEmpty { label = child.accessibleText }
+            else if child.isParagraph, !child.drawnContent.isEmpty { label = child.drawnContent }
             else if let text = Self.badgeText(child) { badges.append(text) }
         }
         // One badge box, or none: two are not a badge.
@@ -49,10 +53,11 @@ struct TabFace: Equatable {
         title = label
         disabled = tab.disabled
         accessibilityDisabled = tab.ariaUnavailable
+        springload = tab.props["springload"] == "true" && !tab.disabled && !tab.inert
     }
     /// `symbol` without a `.fill` ending (`base`); a path token as it is.
-    static func base(_ symbol: String) -> String {
-        symbol.hasSuffix(".fill") && !FaceSymbol.isPath(symbol) ? String(symbol.dropLast(5)) : symbol
+    package static func base(_ symbol: String) -> String {
+        symbol.hasSuffix(".fill") && !FaceSymbol.isCustom(symbol) ? String(symbol.dropLast(5)) : symbol
     }
     /// A source the bar can read without fetching: the app's own file or a
     /// bundled asset, never a `symbol:`, `data:` or remote one.
@@ -63,15 +68,15 @@ struct TabFace: Equatable {
     #if canImport(UIKit)
     /// A tab bar's selected glyph for `base`: its `.fill` variant, nil for a
     /// path or a symbol without one.
-    static func filled(_ base: String) -> UIImage? {
-        FaceSymbol.isPath(base) ? nil : UIImage(systemName: base + ".fill")
+    package static func filled(_ base: String) -> UIImage? {
+        FaceSymbol.isCustom(base) ? nil : UIImage(systemName: base + ".fill")
     }
-    /// The raster at `url` as a tab bar item's glyph: fitted in `points`
-    /// square at the screen's scale and template-rendered, so the bar tints
-    /// it as it tints an SF Symbol (UIKit renders a tab's image as a
-    /// template whatever its mode). Nil for a file that is no image.
-    static func rasterImage(at url: URL, points: CGFloat) -> UIImage? {
-        guard points > 0, let image = UIImage(contentsOfFile: url.path), image.size.width > 0, image.size.height > 0 else { return nil }
+    /// `image` as a tab bar item's glyph: fitted in `points` square at the
+    /// screen's scale and template-rendered, so the bar tints it as it tints
+    /// an SF Symbol (UIKit renders a tab's image as a template whatever its
+    /// mode). Nil for an empty image.
+    package static func rasterImage(_ image: UIImage, points: CGFloat) -> UIImage? {
+        guard points > 0, image.size.width > 0, image.size.height > 0 else { return nil }
         let fit = min(points / image.size.width, points / image.size.height)
         let size = CGSize(width: (image.size.width * fit).rounded(), height: (image.size.height * fit).rounded())
         let format = UIGraphicsImageRendererFormat.default()
@@ -88,10 +93,10 @@ struct TabFace: Equatable {
         let shown = { (v: NodeView) in !v.isHidden && v.style["display"]?.string != "none" && v.shownAlpha > 0 }
         guard !box.isParagraph, box.kind != "image", shown(box),
               let fill = box.channels("background_color"), fill[3] > 0, !box.holdsFlatLeaves else { return nil }
-        let children = box.container.subviews.compactMap { $0 as? NodeView }
+        let children = box.childNodes
         guard children.count == 1, let text = children.first, text.isParagraph, shown(text),
-              !text.accessibleText.isEmpty else { return nil }
-        return text.accessibleText
+              !text.drawnContent.isEmpty else { return nil }
+        return text.drawnContent
     }
 }
 

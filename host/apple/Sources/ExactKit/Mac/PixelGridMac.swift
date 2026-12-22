@@ -2,18 +2,21 @@
 // draws them on iOS and as a browser paints them. Layout's frames are
 // fractional (LLP 1001 §6). Drawn where they fall, a view's layer sits a
 // fraction of a device pixel off the grid and Core Animation blends it, its
-// edges and its text, across two device rows. Chromium rounds every painted
-// rectangle's edges to device pixels at their absolute positions
-// (`PhysicalRect::PixelSnappedIntRect`, each edge rounded half up by
-// `LayoutUnit::Round`), so edges that meet in layout meet when drawn. Here
-// too: each box keeps its absolute layout origin and its absolute drawn
-// origin in whole device pixels, so the rounding is exact however deep the
-// tree. An absolute edge is taken to Chromium's layout unit (1/64 of a CSS
-// px) before it is rounded. A device pixel is the backing scale times the
-// page zoom (`ZoomMac.swift`: 2.5 at 125% on a 2x display), so the scale
-// here is not always whole, as iOS's is. A container AppKit places (the
-// page, a dialog's or a popover's place, a table's cell) is an origin on
-// the grid.
+// edges and its text, across two device rows. Each box is drawn between its
+// absolute edges, each taken to the nearest layout unit of 1/64 point (a CSS
+// px) and then scaled and rounded half up to a device pixel, so edges that
+// meet in layout meet when drawn, as a browser snaps a painted rectangle in
+// its own pixels (Chromium's `ToPixelSnappedRect`, WebKit's
+// `snapRectToDevicePixels`). For a box whose two edges round to the same
+// pixel, `place` gives a drawn rectangle (`GridPlace.drawn`) with no size
+// along that axis, as on iOS, where the header of `IOS/PixelGridIOS.swift`
+// says why. Each box keeps its absolute layout origin, fractional, in
+// points, and its absolute drawn origin in whole device pixels, so the
+// rounding is exact however deep the tree. The device pixels per layout
+// point are the backing scale times the page zoom (`ZoomMac.swift`: 2.5 at
+// 125% on a 2x display), so the scale here is not always whole, as iOS's is.
+// A container AppKit places (the page, a dialog's or a popover's place, a
+// table's cell) is an origin on the grid.
 #if os(macOS)
 import AppKit
 
@@ -38,7 +41,7 @@ package struct GridPlace: Equatable {
 }
 
 package enum PixelGrid {
-    /// Layout units in `v` points, as Chromium's `LayoutUnit` takes a length.
+    /// `v` points in layout units of 1/64 point, to the nearest.
     static func units(_ v: CGFloat) -> Int {
         let u = (v * 64).rounded()
         return u.isFinite ? Int(max(-1e15, min(1e15, u))) : 0
@@ -98,12 +101,13 @@ extension Presenter {
     package var gridScale: CGFloat { session?.devicePixelScale ?? root.pixelScale ?? 1 }
     /// The scale to place a box under `parent` at: the parent's own, so a
     /// subtree stays on one grid until the scale pass reaches it; else the page's.
-    func gridScale(under parent: GridOrigin) -> CGFloat { parent.scale > 0 ? parent.scale : gridScale }
+    package func gridScale(under parent: GridOrigin) -> CGFloat { parent.scale > 0 ? parent.scale : gridScale }
 
     /// The absolute origin `view` is placed from: that of the node whose
     /// children it is among, else a container on the grid.
-    func gridOrigin(above view: NSView) -> GridOrigin {
+    package func gridOrigin(above view: NSView) -> GridOrigin {
         guard let holder = view.superview else { return .zero }
+        if let fixed = fixedOverlay.gridOrigin(above: holder) { return fixed }
         var ancestor: NSView? = holder
         while let a = ancestor, !(a is NodeView) { ancestor = a.superview }
         guard let node = ancestor as? NodeView, node.container === holder else { return .zero }
@@ -116,12 +120,12 @@ extension Presenter {
     func gridPlace(_ v: NodeView, _ rect: CGRect) -> GridPlace {
         if hostPlaces(v) { return GridPlace(layout: rect, drawn: rect, origin: GridOrigin(scale: PixelGrid.scale(v.superview?.pixelScale ?? gridScale))) }
         // A flying box is placed from its slot, where it lands.
-        let at: NSView = flights[v.id].flatMap { $0.view === v ? $0.slot : nil } ?? v
+        let at: NSView = flightHost.slot(of: v) ?? v
         let origin = gridOrigin(above: at)
         return PixelGrid.place(rect, in: origin, scale: gridScale(under: origin))
     }
     private func hostPlaces(_ v: NodeView) -> Bool {
-        dialogs.owns(v) || menus.owns(v) || v.superview is TableRowCell
+        dialogs.owns(v) || menus.owns(v) || v.superview is TableRowCell || v.superview is DataTableCell
     }
 
     /// A frame layout sent for `v`, drawn on the grid; a box whose origin
@@ -132,13 +136,20 @@ extension Presenter {
         v.grid = place
         defer { if moved { if isApplying { gridMoved.append(v) } else { regridChildren(of: v) } } }
         let frame = v.frameInScrollDocument(place.drawn)
-        if flightFrame(v.id, frame) { return }
+        if flightHost.frame(v.id, frame) { return }
         // A host that places the box is given layout's frame, as before the grid.
         let laid = v.frameInScrollDocument(rect)
-        if !dialogs.frame(v, laid) && !menus.frame(v, laid) && !tables.frame(v, laid) { v.frame = frame }
+        if let cell = v.superview as? DataTableCell { cell.place() }
+        else if !dialogs.frame(v, laid) && !menus.frame(v, laid) && !tables.frame(v, laid) {
+            // A box that does not scroll is drawn past its frame by its reach, its children where layout put them (LLP 1123 D13)
+            let reached = v.reached(place)
+            v.frame = reached.map { v.frameInScrollDocument($0.frame) } ?? frame
+            if let origin = reached?.origin ?? (v.bounds.origin == .zero ? nil : .zero) { v.setBoundsOrigin(origin) }
+        }
         v.arrangeShift = .zero
         v.textRasterGeometryChanged()
-        v.scroll?.frame = v.bounds
+        v.scroll?.frame = v.scrollFrame
+        ScrollportBars.raise(in: v); fixedOverlay.raise(in: v)
         v.layoutField()
         v.layoutTextArea()
         v.metal?.frame = v.bounds
@@ -148,6 +159,10 @@ extension Presenter {
         v.fitScroll()
         v.applyTransform()
         if v.surface != nil { v.applySurface() } // its size is the laid-out one plus `layoutResize`
+        if v.kind == "image" {
+            v.hasPresenterFrame = true
+            if v.hasLayoutBox, v.bounds.width <= 0 || v.bounds.height <= 0, v.flightLook == nil { session?.rasters?.resized(v) }
+        }
         v.layoutContent()
         stickies.regridded(v.id)
     }
@@ -155,8 +170,30 @@ extension Presenter {
     /// `parent`'s children drawn again from its origin: those whose drawn
     /// frame changes, and theirs in turn.
     func regridChildren(of parent: NodeView) {
+        let origin = fixedOverlay.gridOrigin(above: parent.container) ?? parent.grid?.origin ?? .zero
+        let scale = gridScale(under: origin)
         for case let child as NodeView in parent.container.subviews {
-            guard let old = child.grid, gridPlace(child, old.layout) != old else { continue }
+            guard let old = child.grid else { continue }
+            let direct = !hostPlaces(child) && flightHost.slot(of: child) == nil
+            let place = direct
+                ? PixelGrid.place(old.layout, in: origin, scale: scale)
+                : gridPlace(child, old.layout)
+            guard place != old else { continue }
+            // Drawn where it was in its parent (which moved by whole pixels) at the same scale,
+            // with no reach outset or arrange shift: keep the view's frame and only advance its
+            // grid origin for descendants.
+            let dx = place.origin.layoutX - old.origin.layoutX
+            let dy = place.origin.layoutY - old.origin.layoutY
+            let wholeShift = abs(dx * scale - CGFloat(place.origin.pixelX - old.origin.pixelX)) < 1e-6
+                && abs(dy * scale - CGFloat(place.origin.pixelY - old.origin.pixelY)) < 1e-6
+            if direct && wholeShift && place.drawn == old.drawn && place.origin.scale == old.origin.scale
+                && NSEdgeInsetsEqual(child.reach, NSEdgeInsetsZero) && child.arrangeShift == .zero {
+                child.grid = place
+                if child.scroll != nil { child.fitScroll() }
+                stickies.regridded(child.id)
+                regridChildren(of: child)
+                continue
+            }
             applyFrame(child, old.layout)
         }
     }
@@ -173,20 +210,9 @@ extension Presenter {
             gridMoved = []
             for (v, _) in round where v.grid != nil { regridChildren(of: v) }
         }
-        regridSlots()
+        flightHost.regridSlots()
     }
 
-    /// Each flight's slot, where its view lands, from its parent's final
-    /// origin: the slot is no node, so no parent's pass reaches it.
-    func regridSlots() {
-        for f in flights.values {
-            guard let view = f.view, let slot = f.slot, slot.superview != nil, let layout = view.grid?.layout else { continue }
-            let origin = gridOrigin(above: slot)
-            let place = PixelGrid.place(layout, in: origin, scale: gridScale(under: origin))
-            view.grid = place
-            _ = flightFrame(view.id, view.frameInScrollDocument(place.drawn))
-        }
-    }
 
     /// Every box drawn again on a new grid (another display's backing scale,
     /// another page zoom), parents first; a flying view is placed from its
@@ -194,13 +220,14 @@ extension Presenter {
     func regridAll() {
         func depth(_ v: NSView) -> Int { var d = 0, s = v.superview; while let x = s { d += 1; s = x.superview }; return d }
         for (v, _) in views.values.map({ ($0, depth($0)) }).sorted(by: { $0.1 < $1.1 }) {
+            if v.layerBoxEligible && v.hasBoxPaint { v.layerPaintCache = nil; v.needsDisplay = true }
             if let layout = v.grid?.layout { applyFrame(v, layout) }
         }
         regridMoved()
     }
 
     /// `view`, newly among its parent's children (or the roots), drawn from there.
-    func regrid(_ view: NodeView) {
+    package func regrid(_ view: NodeView) {
         guard let old = view.grid, gridPlace(view, old.layout) != old else { return }
         applyFrame(view, old.layout)
     }

@@ -21,13 +21,20 @@ fn main() {
     let target = std::env::var("TARGET").unwrap_or_default();
     let platform = match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
         // tvOS and watchOS reuse the manifest's iOS policy, including interpreted Rust updates.
-        Ok("ios" | "tvos" | "watchos") => "ios",
+        Ok("ios" | "tvos" | "visionos" | "watchos") => "ios",
         _ => "macos",
     };
     let manifest = contract::Manifest::read(&app_dir).unwrap_or_else(|e| panic!("app.json: {e}"));
     let grants = carousel_data::Cards.grants();
-    let compat = exact_bake::compatibility_id(&app_dir, platform, &target, &manifest, Some(grants))
-        .unwrap_or_else(|e| panic!("compatibility id: {e}"));
+    let compat = exact_bake::compatibility_id(
+        &app_dir,
+        platform,
+        &target,
+        &manifest,
+        Some(grants),
+        exact_bake::hands_out_work!(carousel_data::Cards),
+    )
+    .unwrap_or_else(|e| panic!("compatibility id: {e}"));
     let host = if compat.inputs["store"]["L"] == "0" {
         "exact_apple"
     } else {
@@ -43,7 +50,8 @@ fn main() {
             contract::rust_entry(
                 "carousel_data::Cards",
                 "carousel_data::Cards",
-                compat.inputs["rustMode"].as_str().unwrap()
+                compat.inputs["rustMode"].as_str().unwrap(),
+                &compat.inputs,
             )
             .unwrap(),
             linked

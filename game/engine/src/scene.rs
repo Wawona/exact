@@ -109,27 +109,35 @@ pub enum Projection {
     },
 }
 /// Perspective or orthographic camera, sharing projection math with spatial reads.
-#[derive(Clone, Copy, Debug, PartialEq, Component)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Camera {
     /// Projection choice; always encoded, including perspective.
     pub projection: Projection,
     /// Vertical field of view in degrees.
     pub fov_y_degrees: f32,
+    /// Optional perspective field of view for entities marked [`ViewModel`].
+    /// `None` keeps viewmodel geometry on the camera projection.
+    pub viewmodel_fov_y_degrees: Option<f32>,
     /// Near clipping distance.
     pub near: f32,
     /// Far clipping distance.
     pub far: f32,
     /// Whether this camera is eligible for presentation.
     pub active: bool,
+    /// Image displacement in normalized device coordinates: positive X is right,
+    /// positive Y is up. Independent of depth, aspect ratio and camera pose.
+    pub shift: crate::Vec2,
 }
 impl Default for Camera {
     fn default() -> Self {
         Self {
             projection: Projection::Perspective,
             fov_y_degrees: 60.0,
+            viewmodel_fov_y_degrees: None,
             near: 0.1,
             far: 1000.0,
             active: true,
+            shift: crate::Vec2::ZERO,
         }
     }
 }
@@ -164,79 +172,7 @@ impl MouseLook {
     }
 }
 
-impl Camera {
-    /// Orthographic vertical extent in world units, looking along negative Z.
-    pub fn orthographic(height: f32) -> Self {
-        Self {
-            projection: Projection::Orthographic {
-                height,
-                integer_scale: false,
-            },
-            ..Self::default()
-        }
-    }
-    /// Snap the orthographic ratio down to whole CSS pixels per world unit. Extra world
-    /// area becomes visible at noninteger ratios; smaller canvases crop at 1x.
-    pub fn integer_scale(mut self) -> Self {
-        if let Projection::Orthographic { integer_scale, .. } = &mut self.projection {
-            *integer_scale = true;
-        }
-        self
-    }
-    /// Validate camera selection in both the renderer and spatial reads.
-    pub fn valid(self) -> bool {
-        self.active
-            && self.near.is_finite()
-            && self.far.is_finite()
-            && self.near > 0.
-            && self.far > self.near
-            && match self.projection {
-                Projection::Perspective => self.fov_y_degrees > 0. && self.fov_y_degrees < 180.,
-                Projection::Orthographic { height, .. } => height.is_finite() && height > 0.,
-            }
-    }
-    /// Shared WebGPU-depth projection. Size is the CSS-pixel viewport on every
-    /// surface, so layout/pick and rendering agree across display scales.
-    pub fn matrix(self, size: crate::Vec2) -> glam::Mat4 {
-        match self.projection {
-            Projection::Perspective => glam::camera::rh::proj::directx::perspective(
-                self.fov_y_degrees.to_radians(),
-                size.x / size.y,
-                self.near,
-                self.far,
-            ),
-            Projection::Orthographic {
-                height,
-                integer_scale,
-            } => {
-                let height = if integer_scale {
-                    size.y / crate::math::floor(size.y / height).max(1.)
-                } else {
-                    height
-                };
-                let width = height * size.x / size.y;
-                glam::Mat4::from_cols_array(&[
-                    2. / width,
-                    0.,
-                    0.,
-                    0.,
-                    0.,
-                    2. / height,
-                    0.,
-                    0.,
-                    0.,
-                    0.,
-                    1. / (self.near - self.far),
-                    0.,
-                    0.,
-                    0.,
-                    self.near / (self.near - self.far),
-                    1.,
-                ])
-            }
-        }
-    }
-}
+mod camera;
 
 /// Dimensioned geometry. Metres, Y up, centred on the origin; capsules and
 /// cylinders run along Y and height is tip to tip. Planes lie in XZ facing +Y.
@@ -522,15 +458,23 @@ impl Default for DirectionalLight {
 }
 
 /// An omnidirectional light at the entity's position.
-#[derive(Clone, Copy, Debug, PartialEq, Component)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PointLight {
     /// Linear RGB light color.
     pub color: [f32; 3],
-    /// Luminous intensity in candela: `d` metres away it delivers
-    /// `intensity / d²` lux, on the same scale as `DirectionalLight::illuminance`.
+    /// Luminous intensity in candela at the default `decay`: `d` metres away
+    /// it delivers `intensity / d²` lux, on the same scale as
+    /// `DirectionalLight::illuminance`. At another `decay` it is the
+    /// illuminance 1 m away, an artistic scale.
     pub intensity: f32,
-    /// Maximum influence distance.
+    /// Maximum influence distance. Light fades smoothly to zero at it, whatever
+    /// the `decay`.
     pub range: f32,
+    /// The exponent of distance the light falls off by: `intensity / d^decay`.
+    /// 2 (the default) is physical inverse-square falloff; 0 is none, so only
+    /// the range window, a spot's cone and the surface's angle shape the light
+    /// (three.js `decay`). Negative values are 0.
+    pub decay: f32,
 }
 impl Default for PointLight {
     fn default() -> Self {
@@ -538,8 +482,13 @@ impl Default for PointLight {
             color: [1.0; 3],
             intensity: 100.0,
             range: 10.0,
+            decay: 2.0,
         }
     }
+}
+crate::data::opt_in_record!(PointLight { color, intensity, range } opt_in { decay });
+impl Component for PointLight {
+    const NAME: &'static str = "PointLight";
 }
 
 /// Marks a `PointLight` or `SpotLight` that casts shadows; lights are
@@ -550,18 +499,21 @@ pub struct LightShadows;
 
 /// A cone of light along the entity's −Z, the way a camera looks: a flashlight
 /// or a street lamp. Intensity is candela on the axis, as `PointLight`'s.
-#[derive(Clone, Copy, Debug, PartialEq, Component)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpotLight {
     /// Linear RGB light color.
     pub color: [f32; 3],
     /// Luminous intensity on the axis in candela.
     pub intensity: f32,
-    /// Maximum influence distance.
+    /// Maximum influence distance, where the light has faded to zero.
     pub range: f32,
     /// Half-angle in radians inside which the cone is at full intensity.
     pub inner: f32,
     /// Half-angle in radians at which the cone reaches zero; at most π/2.
     pub outer: f32,
+    /// The exponent of distance the light falls off by, as `PointLight::decay`
+    /// (default 2; at another value `intensity` is an artistic scale).
+    pub decay: f32,
 }
 impl Default for SpotLight {
     fn default() -> Self {
@@ -571,8 +523,13 @@ impl Default for SpotLight {
             range: 20.0,
             inner: 0.3,
             outer: 0.45,
+            decay: 2.0,
         }
     }
+}
+crate::data::opt_in_record!(SpotLight { color, intensity, range, inner, outer } opt_in { decay });
+impl Component for SpotLight {
+    const NAME: &'static str = "SpotLight";
 }
 
 /// Draws this entity in the camera's viewmodel layer: a first-person weapon or
@@ -610,6 +567,7 @@ impl Default for NodeMaterial {
 pub struct NodeMaterials(pub Vec<NodeMaterial>);
 
 /// One model material's look on one instance: see `MaterialOverrides`.
+/// Name the fields you set and end with `..Default::default()`.
 #[derive(Clone, Debug, Default, PartialEq, crate::Data)]
 pub struct MaterialOverride {
     /// The model's material index (the glTF material's index in its file).
@@ -617,13 +575,75 @@ pub struct MaterialOverride {
     /// Replaces the material's base colour factor (linear RGBA; textures and
     /// vertex colours still multiply it), zero channels included. `None` keeps it.
     pub color: Option<[f32; 4]>,
+    /// Replaces the material's roughness factor before its texture channel.
+    /// Scalars are clamped to [0, 1]; non-finite values and `None` keep the
+    /// material's factor. Custom materials ignore them.
+    pub roughness: Option<f32>,
+    /// Replaces the metallic factor before its texture channel.
+    pub metallic: Option<f32>,
+    /// Replaces the clear-coat factor; zero removes the coat. Enabling a coat
+    /// on an uncoated material selects a layered renderer variant.
+    pub clearcoat: Option<f32>,
+    /// Replaces the clear-coat roughness factor.
+    pub clearcoat_roughness: Option<f32>,
     /// Linear emission added wherever the material draws.
     pub emissive: [f32; 3],
+    /// Replaces the material's textures on this instance: one model per shape,
+    /// its skin chosen per instance. Each named `.tex` asset is requested while
+    /// an instance names it and released when none does. Until all of an
+    /// instance's named textures can draw, it keeps the textures it drew before
+    /// (the model's own the first time), so it never draws blank.
+    pub textures: TextureSlots,
+    /// Added to the material's base colour and emission texture coordinates
+    /// on this instance, after the material's own UV transform (glTF
+    /// `KHR_texture_transform`), in the transformed space: a ribbon's tail
+    /// scrolled each frame, flowing water, a shield's pattern. The sampler's
+    /// wrap mode applies past the edge. Normal, metallic-roughness and
+    /// occlusion maps stay put; a `CustomMaterial` ignores it. Changing it
+    /// patches the instance in place; its first appearance rebatches once.
+    /// `None` draws as before.
+    pub uv_offset: Option<[f32; 2]>,
+    /// The offset at the previous world tick, interpolated to `uv_offset` at
+    /// each rendered frame. `None` keeps the current offset at every frame.
+    /// Use unwrapped coordinates across repeats (for example 0.9 to 1.1,
+    /// not 0.9 to 0.1). Ignored without `uv_offset` or by a custom material.
+    pub uv_offset_previous: Option<[f32; 2]>,
+}
+/// Texture names replacing a model material's own, by slot; `None` keeps the
+/// material's. A slot the material samples no texture in stays untextured,
+/// and the material's UV transforms apply to the replacement.
+#[derive(Clone, Debug, Default, PartialEq, crate::Data)]
+pub struct TextureSlots {
+    /// Base colour (sRGB).
+    pub base_color: Option<String>,
+    /// Tangent-space normal map.
+    pub normal: Option<String>,
+    /// glTF metallic-roughness: roughness in G, metallic in B.
+    pub metallic_roughness: Option<String>,
+    /// Ambient occlusion in R.
+    pub occlusion: Option<String>,
+    /// Emission (sRGB).
+    pub emissive: Option<String>,
+}
+impl TextureSlots {
+    /// The names in the order of `asset::MaterialData`'s texture fields: base
+    /// colour, normal, metallic-roughness, emissive, occlusion.
+    pub fn names(&self) -> [Option<&str>; 5] {
+        [
+            &self.base_color,
+            &self.normal,
+            &self.metallic_roughness,
+            &self.emissive,
+            &self.occlusion,
+        ]
+        .map(Option::as_deref)
+    }
 }
 /// Per-material looks of a model instance: one soldier model in every team's
 /// armour colour, one crop model in each mutation's look. Every part with that
-/// material changes, merged or not, and instances with different overrides still
-/// draw together. Applies before `NodeMaterials`, under the entity's `Material`.
+/// material changes, merged or not, and instances with different colours still
+/// draw together, as do instances with the same textures. Applies before
+/// `NodeMaterials`, under the entity's `Material`.
 /// Presentation state: write it from `Game::present`; never saved or hashed.
 #[derive(Clone, Debug, Default, PartialEq, crate::Presentation)]
 pub struct MaterialOverrides(pub Vec<MaterialOverride>);
@@ -756,7 +776,11 @@ impl World {
             crate::data::limits::reserve(r, &mut self.hierarchy.path, count)?;
             crate::data::limits::reserve(r, &mut self.hierarchy.broken, count)?;
         }
-        self.resolve_hierarchy(true)
+        self.resolve_hierarchy(true)?;
+        if let Some(attachments) = self.attachments {
+            (attachments.validate)(self, r)?;
+        }
+        Ok(())
     }
     fn resolve_hierarchy(&mut self, reject: bool) -> Result<(), crate::DataError> {
         if !self.hierarchy.ready() && self.storage::<Parent>().is_none_or(|s| s.is_empty()) {
@@ -875,51 +899,74 @@ impl World {
         self.current_global_at(e, std::panic::Location::caller())
     }
     pub(crate) fn current_global_at(&self, e: Entity, at: crate::storage::At) -> Option<Affine3A> {
-        self.current_global_depth_at(e, self.len() + 1, at)
+        let mut visited = Vec::new();
+        self.current_global_visited_at(e, &mut visited, at)
+            .ok()
+            .flatten()
     }
     #[track_caller]
-    pub(crate) fn current_global_depth(&self, e: Entity, remaining: usize) -> Option<Affine3A> {
-        self.current_global_depth_at(e, remaining, std::panic::Location::caller())
-    }
-    // Each link leases one row at a time, reported at the author's call.
-    fn current_global_depth_at(
+    pub(crate) fn current_global_visited(
         &self,
         e: Entity,
-        remaining: usize,
+        visited: &mut Vec<Entity>,
+    ) -> Result<Option<Affine3A>, ()> {
+        self.current_global_visited_at(e, visited, std::panic::Location::caller())
+    }
+    // Each link leases one row at a time, reported at the author's call.
+    fn current_global_visited_at(
+        &self,
+        e: Entity,
+        visited: &mut Vec<Entity>,
         caller: crate::storage::At,
-    ) -> Option<Affine3A> {
-        if remaining == 0 {
-            return None;
+    ) -> Result<Option<Affine3A>, ()> {
+        if let Some(attachments) = self.attachments {
+            match (attachments.pose)(self, e, visited) {
+                crate::world::AttachmentPose::Pose(pose) => return Ok(Some(pose)),
+                crate::world::AttachmentPose::Cycle => return Err(()),
+                crate::world::AttachmentPose::None => {}
+            }
         }
-        if let Some(pose) = self
-            .attachments
-            .and_then(|attachments| (attachments.pose)(self, e, remaining))
-        {
-            return Some(pose);
-        }
-        let mut pose = self.copied_at::<Transform>(e, caller)?.affine();
+        let Some(mut pose) = self
+            .copied_at::<Transform>(e, caller)
+            .map(Transform::affine)
+        else {
+            return Ok(None);
+        };
         let mut at = e;
-        for _ in 0..self.len() {
+        let mut slow = e;
+        let (mut steps, mut limit) = (0usize, 1usize);
+        loop {
             let Some(parent) = self
                 .copied_at::<Parent>(at, caller)
                 .map(|p| p.0)
                 .filter(|p| self.contains(*p))
             else {
-                return Some(pose);
+                return Ok(Some(pose));
             };
-            if let Some(parent_pose) = self
-                .attachments
-                .and_then(|attachments| (attachments.pose)(self, parent, remaining - 1))
-            {
-                return Some(parent_pose * pose);
+            if parent == slow {
+                return Err(()); // A runtime Parent cycle has not yet been repaired by propagate.
+            }
+            if let Some(attachments) = self.attachments {
+                match (attachments.pose)(self, parent, visited) {
+                    crate::world::AttachmentPose::Pose(parent_pose) => {
+                        return Ok(Some(parent_pose * pose));
+                    }
+                    crate::world::AttachmentPose::Cycle => return Err(()),
+                    crate::world::AttachmentPose::None => {}
+                }
             }
             pose = self
                 .copied_at::<Transform>(parent, caller)
                 .map_or(Affine3A::IDENTITY, |t| t.affine())
                 * pose;
             at = parent;
+            steps += 1;
+            if steps == limit {
+                slow = at;
+                limit = limit.saturating_mul(2);
+                steps = 0;
+            }
         }
-        None // A runtime cycle has not yet been repaired by propagate.
     }
     /// Set a discontinuous local pose with a distinct interpolation start.
     /// For a landing followed by movement within one tick, `previous` is the
@@ -946,6 +993,8 @@ impl World {
     }
 }
 
+mod pan;
+pub use pan::PointerPan;
 mod globals;
 pub use globals::Globals;
 mod hierarchy;
@@ -1255,6 +1304,7 @@ impl Follow {
 /// so both translation and rotation stop exactly. Missing targets leave the pose alone.
 #[track_caller]
 pub fn follow(world: &World) {
+    world.sim_writes(format_args!("stepped followers"));
     let _span = world.span("scene::follow");
     if world.in_tick && world.followed.replace(true) {
         return;
@@ -1266,11 +1316,18 @@ pub(crate) fn place_followers(world: &World) {
 }
 #[track_caller]
 fn follow_inner(world: &World, placement_only: bool) {
-    for (e, follow) in world.query::<&mut Follow>().iter() {
+    let followers = world.components::<Follow>();
+    for e in followers.entities() {
+        let mut follow = followers.get(e).unwrap();
         let target = follow.target.resolve(world);
         if target != follow.resolved {
-            follow.initialized = false;
-            follow.resolved = target;
+            drop(follow);
+            {
+                let mut changed = world.require_mut::<Follow>(e);
+                changed.initialized = false;
+                changed.resolved = target;
+            }
+            follow = followers.get(e).unwrap();
         }
         if placement_only && follow.initialized {
             continue;
@@ -1335,10 +1392,16 @@ fn follow_inner(world: &World, placement_only: bool) {
                 scale,
             };
         }
-        if let Some(mut transform) = world.get_mut::<Transform>(e) {
-            *transform = pose;
+        if world
+            .get::<Transform>(e)
+            .is_some_and(|current| *current != pose)
+        {
+            *world.require_mut::<Transform>(e) = pose;
         }
-        follow.initialized = true;
+        if !follow.initialized {
+            drop(follow);
+            world.require_mut::<Follow>(e).initialized = true;
+        }
     }
 }
 

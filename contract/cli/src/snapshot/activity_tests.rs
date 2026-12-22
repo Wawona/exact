@@ -67,6 +67,7 @@ fn activity() -> Activity {
         description: None,
         push: true,
         frequent: false,
+        android: None,
     }
 }
 
@@ -483,4 +484,234 @@ fn a_source_text_activity_names_no_members_file() {
         source("text title").replace("  inject\n", "  members \"./more.contract\"\n  inject\n");
     let errors = compile_activity(&src, &activity()).unwrap_err();
     assert_eq!(errors[0].id, "contract-use-unresolved", "{errors:?}");
+}
+
+#[test]
+fn android_mapping_names_state_fields_of_the_kind_shown() {
+    // The state is `title: string` with these added fields.
+    let src = source("text title").replacen(
+        "shape State\n  title: string\n",
+        "shape State\n  title: string\n  done: number\n  eta: option<string>\n  late: option<number>\n",
+        1,
+    )
+    .replacen(
+        "  props\n    title: string\n",
+        "  props\n    title: string\n    done: number\n    eta: option<string>\n    late: option<number>\n",
+        1,
+    );
+    let mut a = activity();
+    a.preview = json!({"title":"Next train","done":40,"eta":null,"late":null});
+    let android = |title: &str, text: Option<&str>, progress: Option<&str>| {
+        crate::manifest::AndroidActivity {
+            channel: "default".into(),
+            title: title.into(),
+            text: text.map(Into::into),
+            progress: progress.map(Into::into),
+            chip: None,
+            when: None,
+        }
+    };
+    a.android = Some(android("title", Some("eta"), Some("late")));
+    compile_activity(&src, &a).unwrap();
+    let mut timed = android("title", None, None);
+    timed.when = Some("done".into());
+    a.android = Some(timed.clone());
+    compile_activity(&src, &a).unwrap();
+    timed.when = Some("eta".into());
+    for (mapping, edit) in [
+        (timed, "android.when names `eta`, which is not a number of Unix milliseconds"),
+        (android("titel", None, None), "android.title names `titel`, which the state shape does not declare; use one of title, done, eta, late"),
+        (android("title", None, Some("eta")), "android.progress names `eta`, which is not a number from 0 to 1"),
+        (android("done", None, None), "android.title names `done`, which is not a string"),
+        (android("eta", None, None), "android.title names `eta`, which is not a string"),
+        (android("title", Some("done"), None), "android.text names `done`, which is not a string or option<string>"),
+    ] {
+        a.android = Some(mapping);
+        let errors = compile_activity(&src, &a).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.id == "snapshot-activity-android" && e.message.contains(edit)),
+            "{errors:?}"
+        );
+    }
+}
+
+#[test]
+fn android_mapping_refuses_unknown_keys_and_needs_a_title() {
+    let m = Manifest {
+        json: json!({"live_activities":[{"kind":"train","component":"Activity","state":"State","preview":{},
+            "android":{"title":"title","progress":"done"}}]}),
+        id: "test.activities".into(),
+        name: "Activities".into(),
+        declared: true,
+    };
+    let android = m.live_activities().unwrap()[0].android.clone().unwrap();
+    assert_eq!(
+        (android.channel.as_str(), android.progress.as_deref()),
+        ("default", Some("done"))
+    );
+    for (value, edit) in [
+        (
+            json!({"title":"title","subtitle":"x"}),
+            "android.subtitle is unknown; use channel, title, text, progress, chip, when",
+        ),
+        (json!({"text":"title"}), "android.title is required"),
+        (json!({"title":""}), "android.title must name a field"),
+        (
+            json!({"title":"title","channel":""}),
+            "android.channel must be a channel id",
+        ),
+        (json!("title"), "android must be an object"),
+    ] {
+        let mut bad = m.clone();
+        bad.json["live_activities"][0]["android"] = value;
+        let error = bad.live_activities().unwrap_err();
+        assert!(error.contains(edit), "{error}");
+    }
+}
+
+#[test]
+fn snapshot_widget_and_activity_plans_carry_manifest_lang() {
+    let dir = std::env::temp_dir().join(format!(
+        "exact-snapshot-lang-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = r#"shape CardProps
+  title: string
+
+component App
+  view
+    text "App"
+
+component Card
+  props
+    title: string
+  view
+    text title
+
+component Activity
+  props
+    title: string
+  view
+    view slot="lockScreen"
+      text title
+    view slot="compactLeading"
+      text title
+    view slot="compactTrailing"
+      text title
+    view slot="minimal"
+      text title
+    view slot="expanded"
+      view slot="leading"
+        text title
+      view slot="trailing"
+        text title
+      view slot="center"
+        text title
+      view slot="bottom"
+        text title
+"#;
+    std::fs::write(dir.join("app.contract"), source).unwrap();
+    std::fs::write(
+        dir.join("watch.contract"),
+        "shape Page\n  lang: string\ncomponent WatchApp\n  resource page = exactPage() as shape Page\n  view\n    text page.lang\n",
+    )
+    .unwrap();
+    // A stray app.json beside a nested entry must be ignored in favour of the owning app's.
+    std::fs::create_dir_all(dir.join("views")).unwrap();
+    std::fs::write(
+        dir.join("views/app.json"),
+        r#"{"app":{"id":"test.stray","name":"Stray"},"lang":"fr"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("views/detail.contract"),
+        "shape Page\n  lang: string\n  dir: string\ncomponent Detail\n  resource page = exactPage() as shape Page\n  view\n    text `${page.lang}|${page.dir}`\n",
+    )
+    .unwrap();
+    let manifest_json = json!({
+        "app": { "id": "test.snapshot.lang", "name": "Snapshot Lang" },
+        "lang": "pt-BR",
+        "widgets": [{
+            "kind": "card",
+            "component": "Card",
+            "props": "CardProps",
+            "refresh": "refreshCard",
+            "families": ["systemSmall"],
+            "preview": { "title": "Olá" }
+        }],
+        "live_activities": [{
+            "kind": "live-card",
+            "component": "Activity",
+            "state": "CardProps",
+            "preview": { "title": "Olá" }
+        }],
+        "watch": {
+            "source": "watch.contract",
+            "component": "WatchApp"
+        }
+    });
+    std::fs::write(dir.join("app.json"), manifest_json.to_string()).unwrap();
+    struct NoData;
+    impl exact_runner::DataSource for NoData {
+        fn query(
+            &mut self,
+            source: &str,
+            _: &[exact_runner::Value],
+        ) -> Result<exact_runner::Value, exact_runner::DataError> {
+            Err(exact_runner::DataError::UnknownSource(source.into()))
+        }
+    }
+    let manifest = Manifest::read(&dir).unwrap();
+    let app_plan = crate::compile_path(&dir.join("app.contract")).unwrap();
+    let (nested_plan, _) =
+        crate::compile_path_in_app_with_warnings(&dir.join("views/detail.contract"), &dir, false)
+            .0
+            .unwrap();
+    let direct_watch = crate::compile_watch(&dir, &manifest.watch().unwrap().unwrap()).unwrap();
+    let entries = compile_entries(&dir, &manifest).unwrap();
+    assert_eq!(app_plan.manifest_lang(), "pt-BR");
+    assert_eq!(nested_plan.manifest_lang(), "pt-BR");
+    assert_eq!(nested_plan.app_id, "test.snapshot.lang");
+    assert_eq!(direct_watch.manifest_lang(), "pt-BR");
+    assert_eq!(entries["watch"].plan.manifest_lang(), "pt-BR");
+    for kind in ["card", "live-card"] {
+        let plan = &entries[kind].plan;
+        assert_eq!(
+            plan.manifest_lang(),
+            "pt-BR",
+            "snapshot entry {kind} carries manifest lang"
+        );
+        let decoded = exact_plan::Plan::decode_snapshot(&plan.encode(), kind).unwrap();
+        assert_eq!(decoded.manifest_lang(), "pt-BR");
+        let runner = exact_runner::Runner::boot(
+            decoded,
+            NoData,
+            exact_kernel::Kernel::with_monospace(),
+            exact_runner::Viewport::sized(320.0, 200.0),
+            "/",
+        )
+        .unwrap();
+        assert_eq!(runner.page_lang(), "pt-BR");
+    }
+    let nested_runner = exact_runner::Runner::boot(
+        nested_plan,
+        NoData,
+        exact_kernel::Kernel::with_monospace(),
+        exact_runner::Viewport::sized(320.0, 200.0),
+        "/",
+    )
+    .unwrap();
+    assert_eq!(nested_runner.page_lang(), "pt-BR");
+    let mut bad = manifest.clone();
+    bad.json["lang"] = json!("pt_BR");
+    let errors = compile_entries(&dir, &bad).unwrap_err();
+    assert!(
+        errors.iter().any(|e| e.id == "snapshot-manifest"),
+        "{errors:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

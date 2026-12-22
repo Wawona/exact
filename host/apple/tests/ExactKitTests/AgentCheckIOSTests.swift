@@ -1,8 +1,13 @@
 #if os(iOS)
 import XCTest
 @testable import ExactKit
+@testable import ExactNativeViews
 @testable import ExactGroupedLists
 import UIKit
+
+private final class CheckPopoverDelegate: NSObject, UIPopoverPresentationControllerDelegate {
+    func adaptivePresentationStyle(for controller: UIPresentationController, traitCollection: UITraitCollection) -> UIModalPresentationStyle { .none }
+}
 
 private final class CheckScrollDecoration: UIView {
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
@@ -36,6 +41,388 @@ final class AgentCheckIOSTests: XCTestCase {
         p.apply(wireBatch(ops))
         p.viewport.layoutIfNeeded()
         return Agent(session: session)
+    }
+
+    func testTargetReachEndsWhereTheFrontSiblingTakesThePress() throws {
+        let agent = mounted([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "view", "handlers": ["press"], "style": ["hit_slop_right": 8]],
+            ["op": "create", "id": 3, "kind": "view", "handlers": ["press"], "style": ["hit_slop_left": 8]],
+            ["op": "children", "id": 1, "ids": [2, 3]], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 400, "h": 800],
+            ["op": "frame", "id": 2, "x": 40, "y": 100, "w": 36, "h": 44],
+            ["op": "frame", "id": 3, "x": 80, "y": 100, "w": 36, "h": 44],
+        ])
+        let items = try XCTUnwrap(agent.check([:])["items"] as? [[String: Any]])
+        func reach(_ id: Int) -> [[Double]]? { items.first { $0["id"] as? Int == id }?["reach"] as? [[Double]] }
+        XCTAssertEqual(reach(2), [[40, 100, 72, 144]])
+        XCTAssertEqual(reach(3), [[72, 100, 116, 144]])
+        let front = try XCTUnwrap(session?.presenter.views[3]), point = CGPoint(x: 75, y: 120)
+        XCTAssertTrue(window?.hitTest(point, with: nil) === front)
+        XCTAssertTrue(front.activationTarget(at: point) === front)
+        XCTAssertTrue(front.pressInside(at: point), "lifting within the slop completes the press")
+    }
+
+    func testARowItsPortCutsIsMeasuredByWhatScrollingShows() throws {
+        let agent = mounted([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "scroll", "style": ["overflow_y": "scroll"]],
+            ["op": "create", "id": 3, "kind": "view", "handlers": ["press"]],
+            ["op": "create", "id": 4, "kind": "view", "handlers": ["press"]],
+            ["op": "children", "id": 1, "ids": [2, 4]], ["op": "children", "id": 2, "ids": [3]], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 400, "h": 800],
+            ["op": "frame", "id": 2, "x": 0, "y": 0, "w": 400, "h": 800], ["op": "content", "id": 2, "w": 400, "h": 1600],
+            ["op": "frame", "id": 3, "x": 0, "y": 700, "w": 400, "h": 60], ["op": "frame", "id": 4, "x": 0, "y": 720, "w": 400, "h": 80],
+        ])
+        let p = try XCTUnwrap(session).presenter, scroll = try XCTUnwrap(p.views[2]?.scroll)
+        func row() throws -> (passing: Bool, reach: [[Double]]?) {
+            let item = try XCTUnwrap((agent.check([:])["items"] as? [[String: Any]])?.first { $0["id"] as? Int == 3 })
+            return (item["passing"] as? Bool == true, item["reach"] as? [[Double]])
+        }
+        // Its scroller's port ends 10 points into it, and a bar takes its presses from 20 points down
+        scroll.contentInset.bottom = 90
+        XCTAssertTrue(try row().passing)
+        XCTAssertEqual(try row().reach, [[0, 700, 400, 720]])
+        scroll.contentOffset.y = 60
+        XCTAssertFalse(try row().passing, "shown whole")
+        XCTAssertNil(try row().reach, "and taking presses over its box")
+        scroll.contentOffset.y = 0
+        scroll.contentSize.height = 715
+        XCTAssertFalse(try row().passing, "5 points of travel leave it under the bar")
+        scroll.contentSize.height = 1600
+        try XCTUnwrap(p.views[3]).style["position"] = .string("sticky")
+        XCTAssertFalse(try row().passing, "no travel moves one that sticks")
+        p.apply(wireBatch([
+            ["op": "style", "id": 2, "style": ["overflow_x": "hidden", "overflow_y": "scroll"]],
+            ["op": "style", "id": 3, "style": [:]],
+            ["op": "content", "id": 2, "w": 600, "h": 1600],
+            ["op": "frame", "id": 3, "x": 350, "y": 700, "w": 100, "h": 60],
+        ]))
+        scroll.contentOffset.y = 60
+        XCTAssertEqual(scroll.contentSize.width, 600)
+        XCTAssertEqual(try row().reach, [[350, 640, 400, 700]])
+        XCTAssertFalse(try row().passing, "a hidden axis cannot bring the rest of the row into reach")
+    }
+
+    func testVerticalTapBandStopsAtItsOwnOrItsParentsClip() throws {
+        var ops: [[String: Any]] = [
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 6, "kind": "view", "style": ["overflow_y": "hidden"]],
+        ]
+        for id in 2...5 {
+            var style: [String: Any] = ["hit_slop_top": id == 3 ? 3 : 4, "hit_slop_bottom": id == 3 ? 3 : 4]
+            if id == 4 { style["overflow_y"] = "hidden" }
+            ops.append(["op": "create", "id": id, "kind": "view", "handlers": ["press"], "style": style])
+        }
+        ops += [["op": "children", "id": 6, "ids": [5]], ["op": "children", "id": 1, "ids": [2, 3, 4, 6]],
+                ["op": "roots", "ids": [1]], ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 400, "h": 800]]
+        for (id, y) in [(2, 60), (3, 120), (4, 180), (5, 0), (6, 240)] {
+            ops.append(["op": "frame", "id": id, "x": id == 5 ? 0 : 24, "y": y, "w": 53, "h": 36])
+        }
+        let items = try XCTUnwrap(mounted(ops).check([:])["items"] as? [[String: Any]])
+        for (id, y, height) in [(2, 56, 44), (3, 117, 42), (4, 180, 36), (5, 240, 36)] {
+            let item = try XCTUnwrap(items.first { $0["id"] as? Int == id })
+            if height == 36 { XCTAssertNil(item["reach"]); XCTAssertEqual(item["h"] as? Double, 36) }
+            else { XCTAssertEqual(item["reach"] as? [[Double]], [[24, Double(y), 77, Double(y + height)]]) }
+        }
+    }
+
+    func testASystemAlertNamesTheCoverOverThePage() throws {
+        guard hostedWindowScene() != nil else { throw missing("scene", "a system alert presents in a scene's window") }
+        let agent = mounted([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "text", "props": ["text": "Profile"]],
+            ["op": "children", "id": 1, "ids": [2]], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 400, "h": 800],
+            ["op": "frame", "id": 2, "x": 16, "y": 78, "w": 370, "h": 33],
+        ])
+        let root = try XCTUnwrap(window?.rootViewController)
+        let alert = UIAlertController(title: "Remove Profile?", message: "This can't be undone.", preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        let shown = expectation(description: "alert presented")
+        root.present(alert, animated: false) { shown.fulfill() }
+        wait(for: [shown], timeout: 5)
+        defer { root.dismiss(animated: false) }
+        let items = try XCTUnwrap(agent.check([:])["items"] as? [[String: Any]])
+        let text = try XCTUnwrap(items.first { $0["id"] as? Int == 2 })
+        let cover = try XCTUnwrap(text["cover"] as? [String: Any], "\(text)")
+        XCTAssertEqual(cover["kind"] as? String, "alert")
+        XCTAssertEqual(cover["name"] as? String, "a system alert")
+    }
+
+    func testAnAlertPopoverCoversOnlyWhereItIsPresented() throws {
+        guard hostedWindowScene() != nil else { throw missing("scene", "an alert popover presents in a scene's window") }
+        let agent = mounted([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "text", "props": ["text": "Outside"]],
+            ["op": "create", "id": 3, "kind": "text", "props": ["text": "Underneath"]],
+            ["op": "children", "id": 1, "ids": [2, 3]], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 400, "h": 800],
+            ["op": "frame", "id": 2, "x": 16, "y": 78, "w": 370, "h": 33],
+        ])
+        let root = try XCTUnwrap(window?.rootViewController)
+        let alert = UIAlertController(title: "Choose", message: nil, preferredStyle: .actionSheet)
+        alert.addAction(UIAlertAction(title: "Remove", style: .destructive))
+        let popover = try XCTUnwrap(alert.popoverPresentationController), delegate = CheckPopoverDelegate()
+        popover.delegate = delegate
+        popover.sourceView = root.view
+        popover.sourceRect = CGRect(x: 190, y: 500, width: 20, height: 20)
+        let shown = expectation(description: "popover presented")
+        root.present(alert, animated: false) { shown.fulfill() }
+        wait(for: [shown], timeout: 5)
+        defer { root.dismiss(animated: false) }
+        let viewport = try XCTUnwrap(session?.presenter.viewport)
+        let box = alert.view.convert(alert.view.bounds, to: viewport)
+        session?.presenter.apply(wireBatch([
+            ["op": "frame", "id": 3, "x": Double(box.midX - 40), "y": Double(box.midY - 15), "w": 80, "h": 30],
+        ]))
+        let items = try XCTUnwrap(agent.check([:])["items"] as? [[String: Any]])
+        let outside = try XCTUnwrap(items.first { $0["id"] as? Int == 2 })
+        XCTAssertNil(outside["cover"], "\(outside)")
+        let inside = try XCTUnwrap(items.first { $0["id"] as? Int == 3 })
+        XCTAssertEqual((inside["cover"] as? [String: Any])?["kind"] as? String, "alert", "\(inside)")
+        withExtendedLifetime(delegate) {}
+    }
+
+    func testCheckLeavesANativeMenusSubstituteOutAndStillReadsThePage() throws {
+        let agent = mounted([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "button", "props": ["id": "open", "popovertarget": "choices"]],
+            ["op": "create", "id": 3, "kind": "view", "props": ["popover": "auto", "id": "choices", "accessibilityRole": "menu"]],
+            ["op": "create", "id": 4, "kind": "button", "handlers": ["press"]],
+            ["op": "create", "id": 5, "kind": "text", "props": ["text": "Choice"]],
+            ["op": "create", "id": 6, "kind": "button", "handlers": ["press"]],
+            ["op": "create", "id": 7, "kind": "button", "handlers": ["press"]],
+            ["op": "children", "id": 1, "ids": [2, 6, 7, 3]],
+            ["op": "children", "id": 3, "ids": [4]], ["op": "children", "id": 4, "ids": [5]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 400, "h": 800],
+            ["op": "frame", "id": 2, "x": 20, "y": 100, "w": 100, "h": 44],
+            ["op": "frame", "id": 3, "x": 0, "y": 0, "w": 250, "h": 1000],
+            ["op": "frame", "id": 4, "x": 0, "y": 0, "w": 250, "h": 1000],
+            ["op": "frame", "id": 5, "x": 0, "y": 0, "w": 250, "h": 1000],
+            ["op": "frame", "id": 6, "x": 40, "y": 250, "w": 100, "h": 44],
+            ["op": "frame", "id": 7, "x": 40, "y": 250, "w": 100, "h": 44],
+        ])
+        let p = try XCTUnwrap(session?.presenter), pop = try XCTUnwrap(p.views[3]), source = try XCTUnwrap(p.views[2])
+        XCTAssertTrue(pop.menuShaped)
+        p.menus.invoke(source)
+        XCTAssertTrue(p.menus.isOpen(pop))
+        let reply = agent.check([:]), items = try XCTUnwrap(reply["items"] as? [[String: Any]])
+        XCTAssertFalse(items.contains { [3, 4, 5].contains($0["id"] as? Int ?? -1) }, "the painted substitute does not measure UIMenu")
+        let covered = try XCTUnwrap(items.first { $0["id"] as? Int == 6 })
+        XCTAssertEqual((covered["cover"] as? [String: Any])?["by"] as? Int, 7, "the page beneath still has its real covering control")
+        XCTAssertTrue(items.contains { $0["id"] as? Int == 7 })
+        XCTAssertTrue(p.menus.isOpen(pop), "checking does not dismiss the menu")
+        XCTAssertFalse(pop.isHidden, "the next agent tap can still choose a row")
+
+        // A command opens these same rows as content, even with role=menu.
+        for args in [["choices"], ["choices", "open"]] {
+            p.menus.drop("choices")
+            p.menus.action("showPopover", args)
+            let content = try XCTUnwrap(agent.check(["capture": true])["items"] as? [[String: Any]])
+            XCTAssertTrue(content.contains { $0["id"] as? Int == 4 }, "an actual in-page presentation stays judged")
+            XCTAssertFalse(pop.isHidden, "a positioning source does not make content a native-menu substitute")
+            _ = agent.check(["release": true])
+        }
+    }
+
+    func testCheckCapturesThePageWithoutAnOverflowingMenuRowOrItsShadow() throws {
+        guard hostedWindowScene() != nil else { throw missing("scene", "UIKit captures the overflowing row in its window") }
+        let agent = mounted([
+            ["op": "create", "id": 1, "kind": "view", "style": ["background_color": [0, 0, 0, 255]]],
+            ["op": "create", "id": 2, "kind": "button", "props": ["popovertarget": "choices"]],
+            ["op": "create", "id": 3, "kind": "view", "props": ["popover": "auto", "id": "choices", "accessibilityRole": "menu"]],
+            ["op": "create", "id": 4, "kind": "button", "handlers": ["press"], "style": ["appearance": "none", "background_color": [255, 255, 255, 255]]],
+            ["op": "children", "id": 1, "ids": [2, 3]], ["op": "children", "id": 3, "ids": [4]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 400, "h": 800],
+            ["op": "frame", "id": 2, "x": 20, "y": 100, "w": 100, "h": 44],
+            ["op": "frame", "id": 3, "x": 0, "y": 0, "w": 250, "h": 40],
+            ["op": "frame", "id": 4, "x": 0, "y": 0, "w": 250, "h": 200],
+        ])
+        let p = try XCTUnwrap(session?.presenter), win = try XCTUnwrap(window)
+        let pop = try XCTUnwrap(p.views[3]), row = try XCTUnwrap(p.views[4])
+        p.viewport.contentSize = win.bounds.size
+        p.menus.invoke(try XCTUnwrap(p.views[2]))
+        _ = agent.settleForPicture()
+        _ = agent.settleMotion()
+        pop.frame = CGRect(x: 20, y: 200, width: 250, height: 40)
+        row.layer.shadowColor = UIColor.white.cgColor
+        row.layer.shadowOpacity = 1
+        row.layer.shadowRadius = 10
+        row.layer.shadowOffset = .zero
+        row.layer.shadowPath = UIBezierPath(rect: row.bounds).cgPath
+        let point = row.convert(CGPoint(x: 100, y: 100), to: win)
+        let shadow = row.convert(CGPoint(x: row.bounds.maxX + 5, y: 100), to: win)
+        XCTAssertTrue(win.bounds.contains(point), "the overflowing row stays on screen: \(point)")
+        XCTAssertFalse(pop.convert(pop.bounds, to: win).contains(point), "the row paints beyond its popover")
+        let before = UIGraphicsImageRenderer(size: win.bounds.size).image { _ in
+            win.drawHierarchy(in: win.bounds, afterScreenUpdates: true)
+        }
+        func red(_ image: UIImage, scale: CGFloat, at: CGPoint? = nil) throws -> UInt8 {
+            let point = at ?? point
+            return try XCTUnwrap(SharePictureCase.rgba(try XCTUnwrap(image.cgImage), x: Int(point.x * scale), y: Int(point.y * scale))).0
+        }
+        XCTAssertGreaterThan(try red(before, scale: before.scale), 240, "the overflowing row is visible in a normal capture")
+        XCTAssertGreaterThan(try red(before, scale: before.scale, at: shadow), 15, "the shadow paints outside the row")
+        let reply = agent.check(["capture": true])
+        defer { _ = agent.check(["release": true]) }
+        XCTAssertNil((reply["capture"] as? [String: Any])?["png"], "the carrier composes the picture")
+        XCTAssertTrue(pop.isHidden)
+        p.menus.sync()
+        XCTAssertTrue(pop.isHidden, "a reentrant batch cannot show the substitute")
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        defer { try? FileManager.default.removeItem(at: path) }
+        let capture = agent.screenshot(["path": path.path, "window": true])
+        let image = try XCTUnwrap(UIImage(contentsOfFile: path.path))
+        XCTAssertLessThan(try red(image, scale: CGFloat(try XCTUnwrap(capture["scale"] as? Double))), 15, "judgment sees the black page under the overflowing row")
+        XCTAssertLessThan(try red(image, scale: CGFloat(try XCTUnwrap(capture["scale"] as? Double)), at: shadow), 15, "the shadow is absent from judgment")
+        XCTAssertTrue(pop.isHidden, "the simulator's display read still needs the substitute hidden")
+        _ = agent.check(["release": true])
+        XCTAssertFalse(pop.isHidden)
+        XCTAssertTrue(p.menus.isOpen(pop))
+    }
+
+    func testAMenuOverTheKeyboardIsOutOfTheHeldCaptureWhichStillCarriesTheKeyboard() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "the software keyboard and materials need a hosted window") }
+        let session = ExactApp.shared.makeSession(label: "check-keyboard-material")
+        self.session = session
+        let view = ExactView(session: session), win = UIWindow(windowScene: scene)
+        self.window = win
+        win.frame = win.screen.bounds
+        win.rootViewController = UIViewController()
+        // A session view that has not booted boots the baked app at its first layout, over a tree applied by hand.
+        XCTAssertNil(session.boot(plan: try fixturePlan("FIELDLESS"), size: win.bounds.size).error)
+        view.frame = win.bounds
+        win.rootViewController!.view.addSubview(view)
+        win.makeKeyAndVisible()
+        view.layoutIfNeeded()
+        let p = session.presenter, agent = Agent(session: session)
+        p.apply(wireBatch([
+            ["op": "create", "id": 100, "kind": "view", "style": ["background_color": [0, 0, 0, 255]]],
+            ["op": "create", "id": 101, "kind": "button", "props": ["popovertarget": "choices"]],
+            ["op": "create", "id": 102, "kind": "view", "props": ["popover": "auto", "id": "choices", "accessibilityRole": "menu"]],
+            ["op": "create", "id": 103, "kind": "button", "handlers": ["press"], "style": ["appearance": "none", "background_color": [255, 255, 255, 255]]],
+            ["op": "create", "id": 104, "kind": "input", "props": ["value": ""], "handlers": ["input"]],
+            ["op": "children", "id": 100, "ids": [101, 104, 102]], ["op": "children", "id": 102, "ids": [103]], ["op": "roots", "ids": [100]],
+            // Shorter than the page above the keys, so focusing the field scrolls nothing.
+            ["op": "frame", "id": 100, "x": 0, "y": 0, "w": Double(win.bounds.width), "h": 400],
+            ["op": "frame", "id": 101, "x": 20, "y": 20, "w": 100, "h": 44],
+            ["op": "frame", "id": 102, "x": 0, "y": 0, "w": 250, "h": 88],
+            ["op": "frame", "id": 103, "x": 0, "y": 0, "w": 250, "h": 88],
+            ["op": "frame", "id": 104, "x": 20, "y": 200, "w": 250, "h": 44],
+        ]))
+        let pop = try XCTUnwrap(p.views[102]), row = try XCTUnwrap(p.views[103]), field = try XCTUnwrap(p.views[104]?.field)
+        let material = UIVisualEffectView(effect: UIBlurEffect(style: .systemMaterial))
+        material.frame = field.convert(field.bounds, to: p.viewport).offsetBy(dx: 0, dy: 80)
+        p.viewport.addSubview(material)
+        XCTAssertTrue(field.becomeFirstResponder())
+        defer { win.endEditing(true) }
+        waitFor("the software keyboard") { agent.keyboardTopForCheck().map { $0 < win.bounds.height } == true }
+        p.menus.invoke(try XCTUnwrap(p.views[101]))
+        _ = agent.settleForPicture()
+        _ = agent.settleMotion()
+        let keys = try XCTUnwrap(agent.keyboardTopForCheck(), "opening the menu leaves the keyboard up")
+        XCTAssertTrue(p.menus.platformMenus.contains { $0.popover === pop }, "a person sees UIKit's menu for this popover")
+        let shown = row.convert(row.bounds, to: win), point = CGPoint(x: shown.midX, y: shown.midY)
+        XCTAssertLessThan(shown.maxY, keys, "the menu's row is above the keys: \(shown)")
+        XCTAssertFalse(agent.backdropRects(win).contains { $0.intersects(shown) }, "the row is over the page alone: \(shown)")
+        func red(_ image: UIImage, scale: CGFloat) throws -> UInt8 {
+            try XCTUnwrap(SharePictureCase.rgba(try XCTUnwrap(image.cgImage), x: Int(point.x * scale), y: Int(point.y * scale))).0
+        }
+        let before = UIGraphicsImageRenderer(size: win.bounds.size).image { _ in win.drawHierarchy(in: win.bounds, afterScreenUpdates: true) }
+        XCTAssertGreaterThan(try red(before, scale: before.scale), 240, "the open menu's row is painted over the page")
+
+        let observation = agent.check(["capture": true])
+        defer { _ = agent.check(["release": true]) }
+        XCTAssertEqual(observation["keyboard"] as? Double, InspectionValue.r2(keys), "the observation has the keyboard's top")
+        XCTAssertEqual((observation["advice"] as? [[String: Any]])?.compactMap { $0["id"] as? Int }, [102])
+        let items = try XCTUnwrap(observation["items"] as? [[String: Any]])
+        XCTAssertFalse(items.contains { [102, 103].contains($0["id"] as? Int ?? -1) })
+        XCTAssertTrue(pop.isHidden)
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        defer { try? FileManager.default.removeItem(at: path) }
+        let capture = agent.screenshot(["path": path.path, "window": true])
+        XCTAssertNil(capture["error"])
+        let image = try XCTUnwrap(UIImage(contentsOfFile: path.path))
+        XCTAssertLessThan(try red(image, scale: CGFloat(try XCTUnwrap(capture["scale"] as? Double))), 15, "the judged picture has the black page where the menu's row was")
+        // What the simulator driver composes the display from (devices.mjs `withDisplay`): the keyboard's band from
+        // `windowTop` down, and the rest once the display shows the app's drawing at `opaque`.
+        let keyboard = try XCTUnwrap(capture["keyboard"] as? [String: Any])
+        XCTAssertEqual(keyboard["visible"] as? Bool, true)
+        XCTAssertEqual(keyboard["windowTop"] as? Double, InspectionValue.r2(keys), "the keyboard's pixels come from the display")
+        XCTAssertEqual(capture["front"] as? Bool, true, "the display is read only for an app in front")
+        let opaque = try XCTUnwrap(capture["opaque"] as? [[Double]]).map { CGPoint(x: $0[0], y: $0[1]) }
+        let glass = material.convert(material.bounds, to: win)
+        XCTAssertFalse(opaque.contains { glass.contains($0) }, "the material's pixels come from the display")
+        XCTAssertTrue(opaque.contains { shown.contains($0) }, "the display must show the page where the menu's row was hidden")
+        XCTAssertTrue(pop.isHidden, "the display is read after this picture")
+        XCTAssertTrue(field.isFirstResponder)
+
+        _ = agent.check(["release": true])
+        XCTAssertFalse(pop.isHidden)
+        XCTAssertTrue(p.menus.isOpen(pop))
+        XCTAssertEqual(agent.keyboardTopForCheck(), keys, "the keyboard stays up through the check")
+    }
+
+    func testSnapshotCallbacksFinishBeforeObservationAndClosedMenusStayHidden() throws {
+        CheckSnapshotModule.table.withUnsafeBytes { NativeViews.install(table: $0.baseAddress!) }
+        defer { CheckSnapshotModule.callback = nil; NativeViews.uninstallTable() }
+        let agent = mounted([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "button", "props": ["popovertarget": "choices"]],
+            ["op": "create", "id": 3, "kind": "view", "props": ["popover": "auto", "id": "choices", "accessibilityRole": "menu"]],
+            ["op": "create", "id": 4, "kind": "button", "handlers": ["press"]],
+            ["op": "create", "id": 5, "kind": "text", "props": ["text": "Before"]],
+            ["op": "children", "id": 1, "ids": [2, 3, 5]], ["op": "children", "id": 3, "ids": [4]], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 400, "h": 800],
+            ["op": "frame", "id": 2, "x": 20, "y": 100, "w": 100, "h": 44],
+            ["op": "frame", "id": 3, "x": 0, "y": 0, "w": 250, "h": 100],
+            ["op": "frame", "id": 4, "x": 0, "y": 0, "w": 250, "h": 44],
+            ["op": "frame", "id": 5, "x": 20, "y": 400, "w": 200, "h": 30],
+        ])
+        let session = try XCTUnwrap(session), p = session.presenter, pop = try XCTUnwrap(p.views[3])
+        session.nativeViews!.install(module: UnsafeMutableRawPointer(bitPattern: 1)!)
+        let guest = NodeView(id: 10, kind: "native", presenter: p)
+        guest.frame = CGRect(x: 0, y: 500, width: 20, height: 20)
+        p.viewport.addSubview(guest); p.views[10] = guest
+        session.natives.create(owner: guest)
+        guest.props = ["nativeViewModuleName": "check-snapshot", "nativeViewProps": "{}"]
+        session.natives.update(guest)
+        defer { session.natives.destroy(id: 10) }
+        for closes in [false, true] {
+            p.menus.invoke(try XCTUnwrap(p.views[2]))
+            var callbacks = 0
+            CheckSnapshotModule.callback = {
+                callbacks += 1
+                XCTAssertFalse(pop.isHidden, "snapshot preparation must finish before suppression")
+                p.apply(wireBatch([
+                    ["op": "props", "id": 5, "set": ["text": "After"]],
+                    ["op": "props", "id": 4, "set": ["accessibilityLabel": "Updated choice"]],
+                ]))
+                if closes { p.menus.drop("choices") }
+            }
+            let reply = agent.check(["capture": true])
+            XCTAssertEqual(callbacks, 1)
+            let items = try XCTUnwrap(reply["items"] as? [[String: Any]])
+            XCTAssertEqual(items.first { $0["id"] as? Int == 5 }?["text"] as? String, "After")
+            XCTAssertTrue(pop.isHidden)
+            p.menus.sync()
+            XCTAssertTrue(pop.isHidden)
+            let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+            defer { try? FileManager.default.removeItem(at: path) }
+            XCTAssertNil(agent.screenshot(["path": path.path, "window": true])["error"])
+            XCTAssertEqual(callbacks, 1, "the held capture reuses prepared snapshots")
+            _ = agent.check(["release": true])
+            XCTAssertEqual(pop.isHidden, closes)
+            if !closes {
+                _ = agent.check(["capture": true])
+                p.menus.drop("choices")
+                _ = agent.check(["release": true])
+                XCTAssertTrue(pop.isHidden, "closing during the display capture stays closed")
+            }
+        }
     }
 
     func testFrameHealthControlsAreExcludedFromAppOcclusionFindings() throws {
@@ -182,6 +569,32 @@ final class AgentCheckIOSTests: XCTestCase {
         XCTAssertEqual(sent["onAccentFill"] as? Bool, true, "\(sent)")
         let painted = try XCTUnwrap(items.first { $0["text"] as? String == "Painted" }, "\(items)")
         XCTAssertNil(painted["onAccentFill"], "\(painted)")
+    }
+
+    /// Each translucent view's opacity counts once in the ink and the fill under it.
+    func testATranslucentViewsOpacityCountsOnce() throws {
+        let agent = mounted([
+            ["op": "create", "id": 1, "kind": "view", "style": ["background_color": [255, 255, 255, 255]]],
+            ["op": "create", "id": 2, "kind": "view", "style": ["background_color": [255, 0, 0, 255]]],
+            ["op": "create", "id": 4, "kind": "view"],
+            ["op": "create", "id": 3, "kind": "text", "props": ["text": "Faded"], "style": ["text_color": [0, 0, 0, 255], "font_size": 17]],
+            ["op": "children", "id": 1, "ids": [2]], ["op": "children", "id": 2, "ids": [4]], ["op": "children", "id": 4, "ids": [3]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 400.0, "h": 800.0],
+            ["op": "frame", "id": 2, "x": 16.0, "y": 20.0, "w": 120.0, "h": 36.0],
+            ["op": "frame", "id": 4, "x": 0.0, "y": 0.0, "w": 120.0, "h": 36.0],
+            ["op": "frame", "id": 3, "x": 12.0, "y": 8.0, "w": 96.0, "h": 20.0],
+            ["op": "present", "id": 2, "property": "opacity", "x": 0.5, "y": 0.0],
+            ["op": "present", "id": 4, "property": "opacity", "x": 0.5, "y": 0.0],
+        ])
+        XCTAssertEqual(session?.presenter.views[2]?.alpha, 0.5)
+        XCTAssertEqual(session?.presenter.views[4]?.alpha, 0.5)
+        let items = try XCTUnwrap(agent.check([:])["items"] as? [[String: Any]])
+        let faded = try XCTUnwrap(items.first { $0["text"] as? String == "Faded" }, "\(items)")
+        XCTAssertEqual((faded["fg"] as? [Double])?.last, 0.25, "\(faded)")
+        // Half red over the white page.
+        let bg = try XCTUnwrap(faded["bg"] as? [Double], "\(faded)")
+        XCTAssertEqual(bg[1], 127.5, accuracy: 1, "\(faded)")
     }
 
     func testCheckObservesInkFitCoverTargetsOverflowCardsAndOverlap() throws {
@@ -353,10 +766,12 @@ final class AgentCheckIOSTests: XCTestCase {
             box(10, ["overflow_x": "auto", "overflow_y": "auto"]), box(2, [:]),
             box(11, ["overflow_x": "auto", "overflow_y": "hidden", "written": ["overflow_x", "overflow_y"]]), box(3, [:]),
             box(12, ["overflow_x": "hidden", "written": ["overflow_x"]]), box(4, [:]),
-            ["op": "children", "id": 1, "ids": [10, 11, 12]],
+            box(13, ["overflow_x": "hidden", "overflow_y": "auto", "written": ["overflow_x"]]), box(5, [:]),
+            ["op": "children", "id": 1, "ids": [10, 11, 12, 13]],
             ["op": "children", "id": 10, "ids": [2]],
             ["op": "children", "id": 11, "ids": [3]],
             ["op": "children", "id": 12, "ids": [4]],
+            ["op": "children", "id": 13, "ids": [5]],
             ["op": "roots", "ids": [1]],
             ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 400.0, "h": 800.0],
             ["op": "frame", "id": 10, "x": 0.0, "y": 0.0, "w": 400.0, "h": 200.0],
@@ -365,12 +780,15 @@ final class AgentCheckIOSTests: XCTestCase {
             ["op": "frame", "id": 3, "x": 16.0, "y": 0.0, "w": 430.0, "h": 40.0],   // in a strip that scrolls sideways
             ["op": "frame", "id": 12, "x": 0.0, "y": 300.0, "w": 400.0, "h": 60.0],
             ["op": "frame", "id": 4, "x": 16.0, "y": 0.0, "w": 430.0, "h": 40.0],   // in an authored clip
+            ["op": "frame", "id": 13, "x": 0.0, "y": 380.0, "w": 400.0, "h": 60.0],
+            ["op": "frame", "id": 5, "x": 16.0, "y": 0.0, "w": 430.0, "h": 40.0],   // in a scroller with the same clip, drawn into a band
         ])
+        try XCTUnwrap(session?.presenter.views[13]).setPageBand(UIEdgeInsets(top: 20, left: 0, bottom: 0, right: 0))
         let reply = agent.check([:])
         XCTAssertNil(reply["error"], "\(reply)")
         let items = try XCTUnwrap(reply["items"] as? [[String: Any]])
         XCTAssertEqual(items.first { $0["id"] as? Int == 2 }?["outX"] as? Double, 46, "#2 in \(items)")
-        for id in [3, 4] { XCTAssertNil(items.first { $0["id"] as? Int == id }?["outX"], "#\(id) is held: \(items)") }
+        for id in [3, 4, 5] { XCTAssertNil(items.first { $0["id"] as? Int == id }?["outX"], "#\(id) is held: \(items)") }
     }
 
     /// Round 21's event-rsvp at the largest text size: a centred caption wider than its flex column runs past both of
@@ -550,6 +968,71 @@ final class AgentCheckIOSTests: XCTestCase {
     /// meets lies below the row's middle (a navigation bar's title); a row
     /// under a bar at its bottom is not, though the touch meets the bar's
     /// top half.
+    /// A toast (#394): an announcement laid over the page that lets touches through is no target and is not covered
+    /// by what its hit test reaches under it, and the judge takes it as lying over the page (`overlay`); one that takes
+    /// touches stays a cover of what is under it, and is no overlay.
+    func testAToastThatLetsTouchesThroughIsLaidOverThePage() throws {
+        let gray: [Double] = [230, 230, 230, 255]
+        let agent = mounted([
+            ["op": "create", "id": 1, "kind": "view", "style": ["background_color": [255, 255, 255, 255]]],
+            ["op": "create", "id": 2, "kind": "text", "props": ["text": "A sentence the toast lies over", "testId": "under"], "style": ["font_size": 17]],
+            ["op": "create", "id": 3, "kind": "view", "handlers": ["press"], "props": ["testId": "beneath"]],
+            ["op": "create", "id": 4, "kind": "text", "props": ["text": "Saved", "testId": "toast", "accessibilityLive": "polite"],
+             "style": ["font_size": 17, "position_type": "absolute", "pointer_events": "none", "background_color": gray]],
+            ["op": "create", "id": 5, "kind": "text", "props": ["text": "Stuck", "testId": "stuck", "accessibilityLive": "polite"],
+             "style": ["font_size": 17, "position_type": "absolute", "background_color": gray]],
+            ["op": "children", "id": 1, "ids": [2, 3, 4, 5]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 400.0, "h": 800.0],
+            ["op": "frame", "id": 2, "x": 16.0, "y": 100.0, "w": 368.0, "h": 24.0],
+            ["op": "frame", "id": 3, "x": 16.0, "y": 300.0, "w": 368.0, "h": 44.0],
+            ["op": "frame", "id": 4, "x": 16.0, "y": 96.0, "w": 368.0, "h": 32.0],
+            ["op": "frame", "id": 5, "x": 16.0, "y": 300.0, "w": 368.0, "h": 44.0],
+        ])
+        let reply = agent.check([:])
+        let items = try XCTUnwrap(reply["items"] as? [[String: Any]], "\(reply)")
+        func item(_ id: Int) throws -> [String: Any] { try XCTUnwrap(items.first { $0["id"] as? Int == id }, "\(items)") }
+        XCTAssertTrue(window?.hitTest(CGPoint(x: 200, y: 112), with: nil) === session?.presenter.views[2], "a touch passes through the toast")
+        XCTAssertEqual(try item(4)["overlay"] as? Bool, true)
+        XCTAssertNil(try item(4)["cover"], "what its hit test reaches under it does not cover it: \(items)")
+        XCTAssertNil(try item(5)["overlay"])
+        XCTAssertEqual((try item(3)["cover"] as? [String: Any])?["by"] as? Int, 5, "one that takes touches covers the button under it")
+    }
+
+    /// The view whose safe area a control is in, with its box and area, and how far a scroller can move it from each edge
+    /// (LLP 1188 D4): on the page, in a scroller scrolled partway, in one without range, and stuck in one with range.
+    func testAnItemSaysWhoseSafeAreaItIsInAndHowFarAScrollerMovesIt() throws {
+        let press: (Int, [String: Any]) -> [String: Any] = { ["op": "create", "id": $0, "kind": "view", "handlers": ["press"], "style": $1] }
+        let vertical: [String: Any] = ["overflow_y": "auto"]
+        let agent = mounted([
+            ["op": "create", "id": 1, "kind": "view"], press(2, [:]),
+            ["op": "create", "id": 10, "kind": "scroll", "style": vertical], press(11, [:]), press(12, ["position": "sticky"]),
+            ["op": "create", "id": 20, "kind": "scroll", "style": vertical], press(21, [:]),
+            ["op": "children", "id": 1, "ids": [10, 20, 2]], ["op": "children", "id": 10, "ids": [11, 12]], ["op": "children", "id": 20, "ids": [21]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 400.0, "h": 800.0], ["op": "frame", "id": 2, "x": 300.0, "y": 740.0, "w": 60.0, "h": 44.0],
+            ["op": "frame", "id": 10, "x": 0.0, "y": 0.0, "w": 400.0, "h": 300.0], ["op": "content", "id": 10, "w": 400.0, "h": 900.0],
+            ["op": "frame", "id": 11, "x": 0.0, "y": 350.0, "w": 400.0, "h": 60.0], ["op": "frame", "id": 12, "x": 0.0, "y": 250.0, "w": 400.0, "h": 60.0],
+            ["op": "frame", "id": 20, "x": 0.0, "y": 300.0, "w": 400.0, "h": 300.0], ["op": "content", "id": 20, "w": 400.0, "h": 200.0],
+            ["op": "frame", "id": 21, "x": 0.0, "y": 100.0, "w": 400.0, "h": 60.0],
+        ])
+        let root = try XCTUnwrap(window?.rootViewController)
+        root.additionalSafeAreaInsets = UIEdgeInsets(top: 0, left: 0, bottom: 34, right: 84)
+        window?.layoutIfNeeded()
+        try XCTUnwrap(session?.presenter.views[10]?.scroll).contentOffset.y = 250
+        let reply = agent.check([:])
+        let items = try XCTUnwrap(reply["items"] as? [[String: Any]]), owners = try XCTUnwrap(reply["owners"] as? [[String: Any]])
+        func item(_ id: Int) throws -> [String: Any] { try XCTUnwrap(items.first { $0["id"] as? Int == id && $0["control"] != nil }, "#\(id) in \(items)") }
+        XCTAssertEqual(try item(11)["room"] as? [String: Double], ["top": 250, "bottom": 350], "250 of its 600 points scrolled")
+        for id in [2, 12, 21] { XCTAssertNil(try item(id)["room"], "#\(id): nothing moves it") }
+        XCTAssertEqual(try [2, 11, 12, 21].map { try item($0)["scrolls"] as? Bool }, [nil, true, nil, true], "a scroller holds it, one that fits too")
+        XCTAssertEqual(try [2, 11, 12, 21].map { try item($0)["owner"] as? Int }, [0, 0, 0, 0], "the session's own controller holds them")
+        let safe = try XCTUnwrap(owners[0]["safe"] as? [String: Any]), inset = root.view.safeAreaInsets
+        XCTAssertEqual(["x", "y", "w", "h"].map { safe[$0] as? Double ?? -1 },
+                       [inset.left, inset.top, 400 - inset.left - inset.right, 800 - inset.top - inset.bottom].map { Double(($0 * 100).rounded() / 100) }, "\(owners)")
+        XCTAssertEqual([owners[0]["w"] as? Double, owners[0]["h"] as? Double], [400, 800])
+    }
+
     func testACoverIsJudgedWholeAndARowPastItsScrollerIsNotCovered() throws {
         let gray: [Double] = [200, 200, 200, 255]
         let scrolls: [String: Any] = ["overflow_y": "scroll"]
@@ -750,6 +1233,22 @@ final class AgentCheckIOSTests: XCTestCase {
         XCTAssertNil(vis(4), "below the bar it is whole: \(items)")
     }
 
+    /// A bar down a side, as the iPhone Duo's tab bar is, cuts what lies past its inner edge and nothing beside it.
+    func testABarAlongASideCutsOnlyWhatLiesPastIt() throws {
+        let agent = mounted([
+            ["op": "create", "id": 1, "kind": "view"], ["op": "create", "id": 2, "kind": "text", "props": ["text": "Beside"]],
+            ["op": "create", "id": 3, "kind": "text", "props": ["text": "Past"]],
+            ["op": "children", "id": 1, "ids": [2, 3]], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 400, "h": 800],
+            ["op": "frame", "id": 2, "x": 16, "y": 300, "w": 100, "h": 20], ["op": "frame", "id": 3, "x": 300, "y": 300, "w": 60, "h": 20],
+        ])
+        let bar = UINavigationBar(frame: CGRect(x: 330, y: 0, width: 70, height: 800)) // any bar: the box says which side
+        try XCTUnwrap(window?.rootViewController?.view).addSubview(bar)
+        let items = try XCTUnwrap(agent.check([:])["items"] as? [[String: Any]])
+        XCTAssertNil(try XCTUnwrap(items.first { $0["id"] as? Int == 2 })["vis"], "nothing is over it: \(items)")
+        XCTAssertEqual((items.first { $0["id"] as? Int == 3 }?["vis"] as? [String: Any])?["w"] as? Double, 30, "\(items)")
+    }
+
     /// A text scrolled above a top bar's inner edge, where a touch meets UIKit's edge effect, is covered by the bar, which
     /// scrolling back clears. UIKit sizes the edge effect far past the bar (chat's transcript in landscape with the keyboard
     /// up: 118 of its 128 points, from the screen's top over a bar 24 points down); judged on its box, the text was "under
@@ -784,6 +1283,73 @@ final class AgentCheckIOSTests: XCTestCase {
             XCTAssertEqual(item["cover"] == nil, cleared, cleared ? "scrolling back clears it from under the bar: \(item)" : "nothing clears it from under \(view): \(item)")
             session?.destroy(); session = nil; window?.isHidden = true; window = nil
         }
+    }
+
+    func testAScrollerSqueezedAlongItsAxisIsObservedWithItsPortAndContent() throws {
+        func scroller(_ id: Int, _ style: [String: Any], handlers: [String] = []) -> [String: Any] { ["op": "create", "id": id, "kind": "scroll", "handlers": handlers, "style": style] }
+        let vertical: [String: Any] = ["overflow_y": "auto"]
+        let agent = mounted([
+            ["op": "create", "id": 1, "kind": "view"],
+            scroller(10, vertical), ["op": "create", "id": 11, "kind": "view"],
+            scroller(20, vertical, handlers: ["scroll"]), ["op": "create", "id": 21, "kind": "view"],
+            scroller(30, ["overflow_x": "auto", "overflow_y": "hidden", "written": ["overflow_x", "overflow_y"]]), ["op": "create", "id": 31, "kind": "view"],
+            scroller(40, ["overflow_y": "auto", "written": ["height"]]), ["op": "create", "id": 41, "kind": "view"],
+            scroller(50, ["overflow_x": "auto", "overflow_y": "auto", "written": ["overflow_x"]]), ["op": "create", "id": 51, "kind": "view"],
+            scroller(60, vertical),
+            ["op": "create", "id": 70, "kind": "view", "style": ["display": "none"]], scroller(71, vertical), ["op": "create", "id": 72, "kind": "view"],
+            ["op": "create", "id": 80, "kind": "view", "style": ["overflow_x": "hidden", "overflow_y": "hidden"]], scroller(81, vertical), ["op": "create", "id": 82, "kind": "view"],
+            ["op": "children", "id": 1, "ids": [10, 20, 30, 40, 50, 60, 70, 80]],
+            ["op": "children", "id": 10, "ids": [11]], ["op": "children", "id": 20, "ids": [21]], ["op": "children", "id": 30, "ids": [31]],
+            ["op": "children", "id": 40, "ids": [41]], ["op": "children", "id": 50, "ids": [51]], ["op": "children", "id": 70, "ids": [71]],
+            ["op": "children", "id": 71, "ids": [72]], ["op": "children", "id": 80, "ids": [81]], ["op": "children", "id": 81, "ids": [82]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 400.0, "h": 800.0],
+            ["op": "frame", "id": 10, "x": 0.0, "y": 100.0, "w": 400.0, "h": 0.0], ["op": "frame", "id": 11, "x": 0.0, "y": 0.0, "w": 400.0, "h": 1000.0],
+            ["op": "content", "id": 10, "w": 400.0, "h": 1000.0],
+            ["op": "frame", "id": 20, "x": 0.0, "y": 200.0, "w": 400.0, "h": 3.33], ["op": "frame", "id": 21, "x": 0.0, "y": 0.0, "w": 400.0, "h": 1000.0],
+            ["op": "content", "id": 20, "w": 400.0, "h": 1000.0],
+            ["op": "frame", "id": 30, "x": 370.0, "y": 300.0, "w": 30.0, "h": 40.0], ["op": "frame", "id": 31, "x": 0.0, "y": 0.0, "w": 800.0, "h": 40.0],
+            ["op": "content", "id": 30, "w": 800.0, "h": 40.0],
+            ["op": "frame", "id": 40, "x": 0.0, "y": 400.0, "w": 400.0, "h": 20.0], ["op": "frame", "id": 41, "x": 0.0, "y": 0.0, "w": 400.0, "h": 1000.0],
+            ["op": "content", "id": 40, "w": 400.0, "h": 1000.0],
+            ["op": "frame", "id": 50, "x": 0.0, "y": 450.0, "w": 400.0, "h": 36.0], ["op": "frame", "id": 51, "x": 0.0, "y": 0.0, "w": 800.0, "h": 38.0],
+            ["op": "content", "id": 50, "w": 800.0, "h": 38.0],
+            ["op": "frame", "id": 60, "x": 0.0, "y": 500.0, "w": 400.0, "h": 0.0],
+            ["op": "frame", "id": 70, "x": 0.0, "y": 550.0, "w": 400.0, "h": 100.0], ["op": "frame", "id": 71, "x": 0.0, "y": 100.0, "w": 400.0, "h": 0.0],
+            ["op": "frame", "id": 72, "x": 0.0, "y": 0.0, "w": 400.0, "h": 1000.0], ["op": "content", "id": 71, "w": 400.0, "h": 1000.0],
+            ["op": "frame", "id": 80, "x": 0.0, "y": 650.0, "w": 400.0, "h": 100.0], ["op": "frame", "id": 81, "x": 400.0, "y": 100.0, "w": 400.0, "h": 0.0],
+            ["op": "frame", "id": 82, "x": 0.0, "y": 0.0, "w": 400.0, "h": 1000.0], ["op": "content", "id": 81, "w": 400.0, "h": 1000.0],
+        ])
+        let reply = agent.check([:])
+        XCTAssertNil(reply["error"], "\(reply)")
+        let items = try XCTUnwrap(reply["items"] as? [[String: Any]])
+        func squeezed(_ id: Int) -> [String: Any]? { items.first { $0["id"] as? Int == id && $0["squeezed"] is [String: Any] }?["squeezed"] as? [String: Any] }
+        XCTAssertNotNil(session?.presenter.views[20]?.scrollView, "#20 is one it has")
+        for (id, axis, port, content) in [(10, "y", 0.0, 1000.0), (20, "y", 3.33, 1000.0), (30, "x", 30.0, 800.0)] {
+            let s = try XCTUnwrap(squeezed(id), "#\(id) in \(items)")
+            XCTAssertEqual(s["axis"] as? String, axis, "#\(id)")
+            XCTAssertEqual(s["port"] as? Double ?? -1, port, accuracy: 0.01, "#\(id)")
+            XCTAssertEqual(s["content"] as? Double ?? -1, content, accuracy: 0.01, "#\(id)")
+        }
+        for id in [40, 50, 60, 71, 81] { XCTAssertNil(squeezed(id), "#\(id) is not squeezed: \(items)") }
+    }
+
+    func testAWindowedListWithNoMountedRowsNeedsALaidOutPort() throws {
+        let agent = mounted([
+            ["op": "create", "id": 1, "kind": "list", "style": ["overflow_y": "scroll"]],
+            ["op": "roots", "ids": [1]],
+            ["op": "collections", "items": [["view": 1, "revision": 1, "scrollSequence": 0,
+                "count": 1000, "totalExtent": 73031, "rows": []]]],
+        ])
+        func findings() throws -> [[String: Any]] {
+            try XCTUnwrap(agent.check([:])["items"] as? [[String: Any]]).compactMap { $0["squeezed"] as? [String: Any] }
+        }
+        XCTAssertTrue(try findings().isEmpty)
+        session?.presenter.apply(wireBatch([["op": "frame", "id": 1, "x": 18, "y": 700, "w": 366, "h": 0]]))
+        let found = try XCTUnwrap(findings().first)
+        XCTAssertEqual(found["axis"] as? String, "y")
+        XCTAssertEqual(found["port"] as? Double, 0)
+        XCTAssertEqual(found["content"] as? Double, 73031)
     }
 
     /// LLP 1116.009 D5 (round 11: book-club, expense-tracker, the grouped-form recipe's Quantity row, the dashboard
@@ -868,4 +1434,48 @@ private final class FloatingBarHostingView: UIView {
     }
 }
 private final class UIPlatformGlassInteractionView: UIView {}
+
+private enum CheckSnapshotModule {
+    typealias Reply = @convention(c) (UnsafeMutableRawPointer?, UInt32, UInt32, UInt32, UnsafePointer<UInt8>?, UInt32) -> Void
+    final class Instance {
+        let view = UIView()
+        let nonce: UInt32
+        let reply: Reply
+        init(_ nonce: UInt32, _ reply: @escaping Reply) { self.nonce = nonce; self.reply = reply }
+    }
+    nonisolated(unsafe) static var callback: (() -> Void)?
+    static let roster = strdup(#"{"check-snapshot":{"snapshot":true}}"#)!
+    static let table: [UInt8] = {
+        var table = [UInt8](repeating: 0, count: 104)
+        func put<T>(_ value: T, _ offset: Int) {
+            withUnsafeBytes(of: value) { for (i, byte) in $0.enumerated() { table[offset + i] = byte } }
+        }
+        let create: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<UInt8>?, UInt32, UnsafePointer<UInt8>?, UInt32,
+            UnsafeRawPointer?, Reply?, UnsafeMutableRawPointer?, UInt32, UnsafeMutablePointer<UInt8>?, UInt32) -> UnsafeMutableRawPointer? = {
+            _, _, _, _, _, _, reply, _, nonce, _, _ in Unmanaged.passRetained(Instance(nonce, reply!)).toOpaque()
+        }
+        let view: @convention(c) (UnsafeMutableRawPointer?) -> UnsafeMutableRawPointer? = {
+            Unmanaged.passUnretained(Unmanaged<Instance>.fromOpaque($0!).takeUnretainedValue().view).toOpaque()
+        }
+        let set: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<UInt8>?, UInt32, UnsafeMutablePointer<UInt8>?, UInt32) -> Int32 = { _, _, _, _, _ in 0 }
+        let snapshot: @convention(c) (UnsafeMutableRawPointer?, UInt32) -> Void = { raw, token in
+            let instance = Unmanaged<Instance>.fromOpaque(raw!).takeUnretainedValue()
+            DispatchQueue.main.async {
+                callback?()
+                let data = UIGraphicsImageRenderer(size: CGSize(width: 1, height: 1)).pngData { _ in }
+                data.withUnsafeBytes { instance.reply(nil, instance.nonce, token, 0, $0.bindMemory(to: UInt8.self).baseAddress, UInt32($0.count)) }
+            }
+        }
+        let destroy: @convention(c) (UnsafeMutableRawPointer?) -> Void = { Unmanaged<Instance>.fromOpaque($0!).release() }
+        let none: @convention(c) (UnsafeMutableRawPointer?) -> Void = { _ in }
+        put(NativeViews.tableMajor, 0); put(UInt32(104), 4); put(UnsafeRawPointer(roster), 8)
+        put(unsafeBitCast(create, to: UnsafeRawPointer.self), 16)
+        put(unsafeBitCast(view, to: UnsafeRawPointer.self), 24)
+        put(unsafeBitCast(set, to: UnsafeRawPointer.self), 32)
+        put(unsafeBitCast(snapshot, to: UnsafeRawPointer.self), 40)
+        put(unsafeBitCast(destroy, to: UnsafeRawPointer.self), 48)
+        for offset in [72, 80, 88, 96] { put(unsafeBitCast(none, to: UnsafeRawPointer.self), offset) }
+        return table
+    }()
+}
 #endif

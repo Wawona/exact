@@ -2,6 +2,7 @@
 // scroll ranges `layout` reports, and the glides `clock settle` waits for. Loaded only where the agent drives the
 // page (glue.js `agentInputReady`, the JS target's agent.js); the input glue keeps what a person's input needs.
 import { backButton } from "./input-glue.js";
+import { withOpenPopovers } from "./navigation.js";
 // A same-origin guest joins `tree` as a compact, bounded outline. Access to
 // a sandboxed or cross-origin document is simply absent (@ref LLP 1020 D4).
 export function guestOutline(frame) {
@@ -41,19 +42,43 @@ export function guestTap(frame, request) {
   if (access.error) return { guest: true, error: access.error };
   const { document } = access;
   const guest = document.defaultView;
-  const x = Number.isFinite(request.x) ? request.x : guest.innerWidth / 2;
-  const y = Number.isFinite(request.y) ? request.y : guest.innerHeight / 2;
   let target;
   try { target = request.selector ? document.querySelector(request.selector) : null; }
   catch { return { guest: true, malformed: true, error: "guest tap has an invalid selector" }; }
-  target ||= document.elementFromPoint(x, y) || document.body;
+  const box = target?.getBoundingClientRect();
+  let x = request.x ?? (box ? box.left + box.width / 2 : guest.innerWidth / 2);
+  let y = request.y ?? (box ? box.top + box.height / 2 : guest.innerHeight / 2);
+  if (request.at && !request.selector && request.x == null && request.y == null) {
+    // The driver measures from the displayed border box. elementFromPoint
+    // takes CSS pixels from the guest viewport, inside the padding and border.
+    for (let el = frame; el; el = el.parentElement ?? el.getRootNode().host) {
+      const style = getComputedStyle(el);
+      const m = new DOMMatrixReadOnly(style.transform === "none" ? undefined : style.transform);
+      if (!m.is2D || m.b || m.c || m.a <= 0 || m.d <= 0 || style.rotate !== "none" ||
+          style.perspective !== "none" || style.offsetPath !== "none" || style.scale.split(" ").some(n => parseFloat(n) <= 0))
+        return { guest: true, error: "guest tap cannot map the frame's transform" };
+    }
+    const rect = frame.getBoundingClientRect(), style = getComputedStyle(frame);
+    const px = name => parseFloat(style[name]);
+    const left = px("borderLeftWidth") + px("paddingLeft"), top = px("borderTopWidth") + px("paddingTop");
+    const borderBox = style.boxSizing === "border-box";
+    const width = px("width") + (borderBox ? 0 : left + px("borderRightWidth") + px("paddingRight"));
+    const height = px("height") + (borderBox ? 0 : top + px("borderBottomWidth") + px("paddingBottom"));
+    x = request.at[0] * width / rect.width - left;
+    y = request.at[1] * height / rect.height - top;
+    if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x >= guest.innerWidth || y >= guest.innerHeight)
+      return { guest: true, error: "guest tap point is outside the frame's viewport" };
+    target = document.elementFromPoint(x, y);
+  } else {
+    target ||= document.elementFromPoint(x, y) || document.body;
+  }
   if (!target) return { guest: true, error: "guest tap found no target" };
   // Script input is intentionally untrusted (@ref LLP 1020 D4;
   // exact1 20260806-webview-frame-guest-click-delivery).
   target.dispatchEvent(new guest.PointerEvent("pointerdown", { bubbles: true, composed: true, clientX: x, clientY: y, button: 0, buttons: 1 }));
   target.dispatchEvent(new guest.PointerEvent("pointerup", { bubbles: true, composed: true, clientX: x, clientY: y, button: 0, buttons: 0 }));
   target.dispatchEvent(new guest.MouseEvent("click", { bubbles: true, composed: true, clientX: x, clientY: y, button: 0 }));
-  return { tapped: request.id, guest: true };
+  return { tapped: request.id, guest: true, delivery: "synthetic", inputPath: "dispatchEvent" };
 }
 export function guestType(frame, request) {
   const access = guestDocument(frame);
@@ -82,7 +107,7 @@ export function guestType(frame, request) {
   target.dispatchEvent(new guest.Event("change", { bubbles: true, composed: true }));
   return { typed: request.id, guest: true, value: guestValue(target) };
 }
-// What a guest field holds, as the reply shows it: a password's is a fixed mark, whatever its length (#134).
+// What a guest field holds, as the reply shows it: a password's is a fixed mark, whatever its length.
 const guestValue = (target) => "value" in target ? (target.type === "password" && target.value ? "•••" : target.value) : target.textContent;
 
 // The agent's `reveal` (ledger F7, shop F11): before a tap or a type, a
@@ -122,7 +147,7 @@ function clear(el, middle) {
   const [x, y] = middle(), root = el.getRootNode() ?? document, hit = root.elementFromPoint(x, y);
   if (!hit || el === hit || el.contains(hit)) return null;
   // (Anything of the top layer over it, a popover or a modal, is no scroll's to clear, whatever holds it.)
-  const above = a => a.closest(":popover-open, dialog[open], :modal");
+  const above = a => a.closest(withOpenPopovers("dialog[open], :modal"));
   if (above(hit)) return null;
   const pinned = a => { const p = getComputedStyle(a).position; return p === "sticky" || p === "fixed"; };
   // The sticky or fixed box a hit at a point is in, or null.
@@ -183,6 +208,24 @@ export function viewBox(el) {
   return stretch ? new DOMRect(left, t.y, right - left, t.height) : t;
 }
 
+// An empty inline block's bottom margin edge is its CSS baseline. Put it in
+// the first text run's line box so mixed font sizes and line heights are included.
+export function textBaseline(el) {
+  const text = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  for (let node; (node = text.nextNode());) {
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    if (![...range.getClientRects()].some(r => r.width && r.height)) continue;
+    const parent = node.parentElement;
+    if (!parent || /flex|grid/.test(getComputedStyle(parent).display)) return undefined;
+    const marker = document.createElement('span');
+    marker.style.cssText = 'all: initial !important; display: inline-block !important; width: 0 !important; height: 0 !important; overflow: hidden !important; vertical-align: baseline !important';
+    parent.insertBefore(marker, node);
+    try { return Math.round(marker.getBoundingClientRect().bottom * 100) / 100; }
+    finally { marker.remove(); }
+  }
+}
+
 // How far a scroller's offset travels on each axis from one end to the other (LLP 1012 `rx`/`ry`), whether or not the
 // person can scroll it that way: `overflow: hidden` keeps a programmatic range.
 export function scrollRange(el) {
@@ -238,6 +281,21 @@ export function selectAll(el) {
   if (was === null || now === null) requestAnimationFrame(() => requestAnimationFrame(heard));
   return event;
 }
+// Refusal before setting a control or delivering text via CDP: disabled, inert, or read-only fields.
+// HTML's `readonly` applies to a textarea, text-like and date/time inputs, and Exact's Markdown editor;
+// a checkbox, range, color or select ignores it.
+export function typeRefusal(el, request, inertAncestor) {
+  if (!el) return null;
+  const id = request.id;
+  if (el.disabled || el.hasAttribute?.("disabled") || inertAncestor(el)) {
+    return { handled: true, error: `view ${id} is disabled or inert` };
+  }
+  const readonlyField =
+    (el.readOnly && (el instanceof HTMLTextAreaElement || /^(text|search|url|tel|email|password|date|month|week|time|datetime-local|number)$/.test(el.type)))
+    || (el.exactMarkup && el.hasAttribute?.("readonly"));
+  if (request.key == null && readonlyField) return { handled: true, error: `view ${id} is readonly` };
+  return null;
+}
 // LLP 1069.001 D9: `type <id> <value>` sets a control's value as the platform would on a choice or a release: HTML's
 // `input`, then `change`. A select takes one of its enabled options by value, else by its one label (Playwright's
 // `selectOption`, the diaries' kanban F17 and shop F10); a checkbox takes `true` or `false` and is clicked when that
@@ -245,10 +303,8 @@ export function selectAll(el) {
 export function typeControl(el, request, inertAncestor, settleValue) {
   let text = String(request.text ?? "");
   const id = request.id;
-  if (el.disabled || inertAncestor(el)) return { handled: true, error: `view ${id} is disabled or inert` };
-  // A read-only field takes no value a person could enter. HTML's `readonly` applies to a textarea and the
-  // text-like and date/time inputs only; a checkbox, range, color or select ignores it.
-  if (el.readOnly && (el instanceof HTMLTextAreaElement || /^(text|search|url|tel|email|password|date|month|week|time|datetime-local|number)$/.test(el.type))) return { handled: true, error: `view ${id} is read-only` };
+  const refused = typeRefusal(el, request, inertAncestor);
+  if (refused) return refused;
   if (el.type === "checkbox") {
     if (text !== "true" && text !== "false") return { handled: true, error: `checkbox ${id} takes true or false, not ${JSON.stringify(text)}` };
     if (el.checked !== (text === "true")) el.click();
@@ -267,8 +323,22 @@ export function typeControl(el, request, inertAncestor, settleValue) {
       return { handled: true, error: `select ${id} has no enabled option ${JSON.stringify(text)}${labelled.length > 1 ? " (that label is on more than one option: choose by value)" : ""} (options: ${enabled.map((o) => `${JSON.stringify(o.value)} ${JSON.stringify(o.label)}`).join(", ")})` };
   }
   if (el.type === "range" && !(text.trim() !== "" && Number.isFinite(Number(text)))) return { handled: true, error: `${JSON.stringify(text)} is not a number` };
+  const previous = el.value;
   el.value = text;
-  if (el.value !== text && el instanceof HTMLInputElement && el.type !== "range") return settleValue(el), { handled: true, error: `${JSON.stringify(text)} is not a value an input type=${el.type} takes; it sanitized to ${JSON.stringify(el.value)}` };
+  if (el instanceof HTMLInputElement) {
+    // HTML sanitizes valid dates, colors and text too. Only a lost typed
+    // value (or a color replaced by the default) is a refusal.
+    const refused = /^(date|time|datetime-local|month|week|number)$/.test(el.type)
+      ? text !== "" && el.value === ""
+      : el.type === "color" ? el.value.toLowerCase() !== text.toLowerCase()
+      : !/^(range|text|search|tel|email|url|password)$/.test(el.type) && el.value !== text;
+    if (refused) {
+      const sanitized = el.value;
+      el.value = previous;
+      settleValue(el);
+      return { handled: true, error: `${JSON.stringify(text)} is not a value an input type=${el.type} takes; it sanitized to ${JSON.stringify(sanitized)}` };
+    }
+  }
   el.dispatchEvent(new Event("input", { bubbles: true }));
   el.dispatchEvent(new Event("change", { bubbles: true }));
   return { typed: id, value: el.value, delivery: "recognized", handled: true };
@@ -308,5 +378,5 @@ export async function glidesSettled(budget) {
     budget.ms = Math.max(0, budget.ms - (performance.now() - started));
   }
 }
-export const agentInput = { backButton, guestOutline, guestTap, guestType, reveal, viewBox, layoutBoxes, scrollRange, selectAll, typeControl, watchGlides, glidesSettled, scrollsSeen };
+export const agentInput = { backButton, guestOutline, guestTap, guestType, reveal, viewBox, textBaseline, layoutBoxes, scrollRange, selectAll, typeControl, typeRefusal, watchGlides, glidesSettled, scrollsSeen };
 if (globalThis.exact) Object.assign(globalThis.exact, { agentInput });

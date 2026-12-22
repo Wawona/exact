@@ -8,6 +8,9 @@ export const x_max = Math.max, x_min = Math.min;
 export const x_toString = v => String(v);
 export const x_startsWith = (a, b) => a.startsWith(b), x_endsWith = (a, b) => a.endsWith(b);
 export const x_trim = s => s.trim();
+/** `cssValue` (LLP 1094.000 D19; `css_value` in plan/src/drag_html/css.rs): ASCII letters and digits, U+0020,
+ * `# . , % - / ( )` and every character from U+00A0 up but a lone surrogate, which the `u` flag reads as its own. */
+export const x_cssValue = s => s.replace(/[^A-Za-z0-9 #.,%\-/()\u{a0}-\u{d7ff}\u{e000}-\u{10ffff}]/gu, "");
 export const x_first = l => l.length ? l[0] : null;
 /** `Array.prototype.at`, `none` where JavaScript answers undefined (`Stdlib::At`). */
 export const x_at = (l, i) => { const v = l.at(i); return v === undefined ? null : v; };
@@ -15,6 +18,7 @@ export const x_at = (l, i) => { const v = l.at(i); return v === undefined ? null
 export const x_ceil = Math.ceil, x_round = Math.round;
 // The native runners' `libm` and the engine's `Math` may differ in the last bits (format.json `sin`).
 export const x_sin = Math.sin, x_cos = Math.cos;
+export const x_cbrt = Math.cbrt, x_atan2 = Math.atan2;
 /** `parseNumber`: `trim`'s whitespace, a sign, digits and an optional fraction (or a fraction alone), an optional exponent;
  * `Number()`'s correctly rounded value, or null for other text, a result past the largest finite, or a nonzero numeral
  * that rounds to zero. `\d` without the `u` flag is ASCII only, as the runner's grammar is. */
@@ -24,13 +28,7 @@ export const x_parseNumber = s => {
   const n = Number(t);
   return Number.isFinite(n) && (n !== 0 || !/[1-9]/.test(m[1])) ? n : null;
 };
-/** A `YYYY-MM-DD` date (years 0–9999, a real day of the month), or null. */
-const isoDate = s => {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
-  if (!m) return null;
-  const y = +m[1], mo = +m[2], d = +m[3], leap = y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
-  return mo >= 1 && mo <= 12 && d >= 1 && d <= [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][mo - 1] ? [y, mo, d] : null;
-};
+import { isoDate } from "./format.js";
 const before = (a, b) => a[0] < b[0] || a[0] === b[0] && (a[1] < b[1] || a[1] === b[1] && a[2] < b[2]);
 /** `calendarDiff`: whole years or months counted as an age is (Temporal's `PlainDate.until`), negated when `to` is
  * earlier; a zero count is +0, as the runner's integer is. */

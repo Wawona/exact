@@ -12,6 +12,16 @@ extension ExactEnv {
     /// refuses them again, whatever a bundle carries.
     public static let openURLSchemes = Set((appMetadata["ExactOpenURLSchemes"] as? [String] ?? []).map { $0.lowercased() })
         .subtracting(["javascript", "vbscript", "data", "file", "filesystem", "blob", "about", "view-source", "jar", "intent", "content"])
+
+    /// What a refused `openURL` names: its scheme, lowercased (`unknown:`), or
+    /// that it has none. A path or query can carry a token, so the rest of the
+    /// URL stays out, as in the painted and web hosts' refusals.
+    public static func refusedOpenName(_ target: String) -> String {
+        let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        // RFC 3986's `scheme`: a letter, then letters, digits, `+`, `-` or `.`.
+        guard let scheme = trimmed.range(of: "^[A-Za-z][A-Za-z0-9+.-]*:", options: .regularExpression) else { return "a URL with no scheme" }
+        return trimmed[scheme].lowercased()
+    }
 }
 
 extension ExactSession {
@@ -20,25 +30,36 @@ extension ExactSession {
     /// open the system could not perform (no app registered) is journaled too.
     /// `answer` hears whether it opened; under the agent, whether `registered`
     /// finds an app for it (true where the host cannot ask).
-    public func openDeclaredScheme(_ url: URL, open: (URL, @escaping (Bool) -> Void) -> Void,
-                                   registered: (URL) -> Bool = { _ in true }, answer: @escaping (Bool) -> Void = { _ in }) -> Bool {
-        guard let scheme = url.scheme?.lowercased(), ExactEnv.openURLSchemes.contains(scheme) else { return false }
+    package func openDeclaredScheme(_ url: URL, open: (URL, @escaping (Bool) -> Void) -> Void,
+                                   registered: (URL) -> Bool = { _ in true },
+                                   schemes: Set<String> = ExactEnv.openURLSchemes, agent: Bool = ExactEnv.agentMode,
+                                   answer: @escaping (Bool) -> Void = { _ in }) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), schemes.contains(scheme) else { return false }
         let shown = url.absoluteString.prefix(200)
-        log("openURL \(scheme): \(shown)\(ExactEnv.agentMode ? " (journaled, not opened under the agent)" : "")")
+        log(agent ? "openURL \(scheme): \(shown) (journaled, not opened under the agent)"
+                  : "openURL \(scheme): opens the declared scheme")
         let done = { [weak self] (opened: Bool) in
-            if !opened { self?.log("openURL \(scheme): not opened, no app registered for \(scheme): (\(shown))") }
+            if !opened {
+                self?.log("openURL \(scheme): not opened, no app registered for \(scheme):\(agent ? " (\(shown))" : "")")
+            }
             answer(opened)
         }
-        if ExactEnv.agentMode { done(registered(url)) } else { open(url, done) }
+        if agent { done(registered(url)) } else { open(url, done) }
         return true
     }
 
-    /// `openURL(url, id)`: `change` at `id` hears `opened` or `failed`
-    /// (LLP 1133.000 §2). `args` are the command's; one with no `id` is not
-    /// answered.
-    public func answerOpenURL(_ args: [Any], opened: Bool) {
-        guard state != .destroyed, args.count > 1, let id = args[1] as? String else { return }
-        guard let view = (runtime.command(["command": "openURL", "id": id])["view"] as? NSNumber)?.uint32Value else { return }
-        apply(runtime.change(view, opened ? "opened" : "failed", now: now()))
+    /// The answer to `openURL(url, id)`, for the platform's completion:
+    /// `change` at `id` hears `opened` or `failed` (LLP 1133.000 §2). `args`
+    /// are the command's; one with no `id` is not answered. `id` is looked
+    /// up in the runner that asked, so an answer that comes after a reload
+    /// or the session's end is dropped: the replacement may have its own
+    /// node by that id, which never asked.
+    public func openURLAnswer(_ args: [Any]) -> (Bool) -> Void {
+        let issued = SessionLease(self)
+        return { opened in
+            guard let session = issued.session, args.count > 1, let id = args[1] as? String,
+                  let view = (session.runtime.command(["command": "openURL", "id": id])["view"] as? NSNumber)?.uint32Value else { return }
+            session.apply(session.runtime.change(view, opened ? "opened" : "failed", now: session.now()))
+        }
     }
 }

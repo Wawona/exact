@@ -8,15 +8,20 @@
 //!
 //!  (a) runs the Lean expander (`Contract.Expand`, a transcription of
 //!      inline.rs) on the component-level embedding and compares its output
-//!      with Rust's, declaration by declaration and node by node (types
-//!      apart: a child's declarations carry the types the checker gave the
-//!      child standalone, which may be less precise than the expansion's);
+//!      with Rust's, declaration by declaration and node by node, Lean's
+//!      lifted names read as Rust's (`ExpandCheck.structDiff`: Rust names a
+//!      lifted member by the hash of its use's place, Lean by the expansion
+//!      counter), types apart: a child's declarations carry the types the
+//!      checker gave the child standalone, which may be less precise than
+//!      the expansion's;
 //!  (b) runs the component-level semantics (`Contract.CompSem`) on the
 //!      unexpanded file and the flat semantics on Rust's expansion over the
 //!      case's events, the oracle the runner's transcript, and compares the
-//!      observations: every line but the slots the expansion lifted out of
-//!      children (`slot name#n …`), which the component-level semantics
-//!      keeps per instance, not as root slots.
+//!      observations, omitting commit traces (`ran …`), which the component
+//!      semantics does not emit, and the slots and resources the expansion
+//!      lifted out of children (`slot name#<digest> …`,
+//!      `resource name#<digest> …`), which it keeps per instance, not as
+//!      the root's.
 //!
 //! A structural difference is a disagreement between the two expanders; an
 //! observational one is a disagreement between the expansion and the
@@ -87,20 +92,8 @@ fn prepare(case: &Case, i: usize) -> Result<Prepared, Verdict> {
     Ok(Prepared {
         flat,
         comp,
-        oracle: data.map_or_else(String::new, |o| o.text()),
-        // Component semantics refuses `then` and queue mutations. Its remaining
-        // programs have no modeled work for `land` to deliver.
-        events: case
-            .events
-            .iter()
-            .filter(|e| {
-                !matches!(
-                    e,
-                    crate::script::Event::Land | crate::script::Event::InputLand
-                )
-            })
-            .map(crate::script::Event::lean)
-            .collect(),
+        oracle: data.as_ref().map_or_else(String::new, |o| o.text()),
+        events: crate::script::lean_events(&case.events, data.as_ref()),
     })
 }
 
@@ -114,7 +107,7 @@ fn module(cases: &[(usize, Prepared)]) -> String {
         s.push('\n');
         s.push_str(&c.comp);
         s.push_str(&format!(
-            "\ndef o{i} : Oracle := OracleText.parse! {}\n\ndef e{i} : List Observe.Event := [{}]\n\n",
+            "\ndef o{i} : Oracle := OracleText.parse! {}\n\ndef e{i} : List Observe.ScriptEvent := [{}]\n\n",
             contract::lean::string(&c.oracle),
             c.events.join(", ")
         ));
@@ -131,19 +124,37 @@ fn module(cases: &[(usize, Prepared)]) -> String {
     s
 }
 
-/// Comparable lines: `#` commentary dropped, a multi-line outcome split,
-/// and (for the flat side) the lifted slots.
+/// Compare outcomes and configurations, omitting commentary, commit traces
+/// (the component semantics has none), and the flat side's lifted slots and
+/// resources.
 fn comparable(lines: &[String], flat: bool) -> Vec<String> {
     lines
         .iter()
         .flat_map(|l| l.lines().map(str::to_string).collect::<Vec<_>>())
-        .filter(|l| !l.starts_with('#'))
+        .filter(|l| !l.starts_with('#') && !l.starts_with("ran "))
         .filter(|l| {
+            let name = |prefix| {
+                l.strip_prefix(prefix)
+                    .and_then(|r: &str| r.split(' ').next())
+            };
+            // A lifted member's name holds its use's namespace, a SHA-256 in
+            // hexadecimal: `name#h`, and `name#h#else` for a lifted resource's
+            // placeholder row. The root's placeholder row `name#else` is the
+            // root's own.
+            let lifted = |n: &str, row: &str| {
+                n.strip_suffix(row)
+                    .and_then(|n| n.split_once('#'))
+                    .is_some_and(|(base, digest)| {
+                        !base.is_empty()
+                            && digest.len() == 64
+                            && digest
+                                .bytes()
+                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    })
+            };
             !flat
-                || !l
-                    .strip_prefix("slot ")
-                    .and_then(|r| r.split(' ').next())
-                    .is_some_and(|name| name.contains('#'))
+                || !(name("slot ").is_some_and(|n| lifted(n, ""))
+                    || name("resource ").is_some_and(|n| lifted(n, "") || lifted(n, "#else")))
         })
         .collect()
 }
@@ -175,6 +186,8 @@ fn verdict(lines: &[String]) -> (Verdict, Option<String>) {
             comp.push(l.clone());
         }
     }
+    // The component semantics prints one step per input.
+    let flat = crate::fold_due(&flat);
     let (flat, comp) = (comparable(&flat, true), comparable(&comp, false));
     let at = flat
         .iter()
@@ -375,4 +388,96 @@ fn keep(dir: &Path, i: usize, case: &Case, flat: &[String], comp: &[String]) -> 
     let _ = std::fs::write(stem.with_extension("flat.txt"), flat.join("\n"));
     let _ = std::fs::write(stem.with_extension("comp.txt"), comp.join("\n"));
     format!("{}.{{contract,events,flat.txt,comp.txt}}", stem.display())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commits_do_not_make_equal_configurations_diverge() {
+        let lines = [
+            "#struct ok",
+            "#flat",
+            "== tap \"go\"",
+            "outcome ok",
+            "ran task tick ok",
+            "ran then finished ok",
+            "ran handler go ok",
+            "slot count n3ff0000000000000",
+            "slot local#4cd4f46b8db074e40790b91996ac043b958e1ed527bfa7dbd14cbdb4e62e5335 n4000000000000000",
+            "#comp",
+            "== tap \"go\"",
+            "outcome ok",
+            "slot count n3ff0000000000000",
+        ]
+        .map(str::to_string);
+        assert!(matches!(verdict(&lines).0, Verdict::Agree));
+    }
+
+    #[test]
+    fn lifted_slots_and_resources_are_omitted_and_other_names_kept() {
+        let digest = "4cd4f46b8db074e40790b91996ac043b958e1ed527bfa7dbd14cbdb4e62e5335";
+        let owned = format!("resource got#{digest} \"a\"");
+        let owned_placeholder = format!("resource got#{digest}#else u");
+        let root_placeholder = "resource data#else n0000000000000000";
+        let digits = "resource data#12 u";
+        let upper = format!("resource data#{} u", digest.to_ascii_uppercase());
+        let short = format!("resource data#{} u", &digest[..63]);
+        let long = format!("resource data#{digest}0 u");
+        let unexpected = format!("resource data#{digest}#unexpected u");
+        let twice = format!("resource data#{digest}#else#else u");
+        let unnamed = format!("resource #{digest} u");
+        let slot_placeholder = format!("slot local#{digest}#else u");
+        let kept = [
+            root_placeholder,
+            digits,
+            &upper,
+            &short,
+            &long,
+            &unexpected,
+            &twice,
+            &unnamed,
+            "slot local#1 u",
+            &slot_placeholder,
+        ];
+        let agree = [
+            "#flat",
+            &owned,
+            &owned_placeholder,
+            root_placeholder,
+            "#comp",
+            root_placeholder,
+        ]
+        .map(str::to_string);
+        assert!(matches!(verdict(&agree).0, Verdict::Agree));
+        for line in kept {
+            let differ = ["#flat", line, "#comp"].map(str::to_string);
+            assert!(
+                matches!(verdict(&differ).0, Verdict::Diverge { .. }),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn differences_after_a_commit_remain_visible() {
+        for (flat, comp) in [
+            ("outcome ok", "outcome refused\n# missing handler"),
+            (
+                "slot count n3ff0000000000000",
+                "slot count n4000000000000000",
+            ),
+            ("command focus \"a\"", "command focus \"b\""),
+            ("view \"label\" \"a\"", "view \"label\" \"b\""),
+            ("trace disagrees", ""),
+        ] {
+            let lines = ["#flat", "ran handler go ok", flat, "#comp", comp].map(str::to_string);
+            let Verdict::Diverge { at, flat: got, .. } = verdict(&lines).0 else {
+                panic!("{flat:?} and {comp:?} must differ")
+            };
+            assert_eq!(at, 0);
+            assert_eq!(got, [flat]);
+        }
+    }
 }

@@ -22,6 +22,7 @@ pub(super) struct Resolved {
     /// the target (resolving into it at 4x), and no tone pass follows.
     pub direct: bool,
     pub bilinear: bool,
+    pub measure: bool,
     /// CPU stage times: prepare, compute, opaque, background, surface, post.
     pub times: [Option<f64>; 6],
     /// Engine draws beyond the retained per-batch count.
@@ -61,13 +62,51 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
             None,
             crate::HookTime::default(),
             &Default::default(),
+            None,
         )
         .expect("empty hooks cannot refuse")
     }
 
+    /// Total pipelines contributing to the shared pipeline cache:
+    /// engine pipelines plus monotonically accumulated hook pipelines.
+    pub(crate) fn pipeline_cache_work(&self) -> u64 {
+        self.residency_work()
+            .pipeline_creations
+            .saturating_add(self.hook_pipelines)
+            .saturating_add(
+                self.custom_material_pipelines
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            )
+            .saturating_add(
+                self.hook_metrics
+                    .as_ref()
+                    .map_or(0, |metrics| metrics.engine.pipelines),
+            )
+    }
+
+    fn record_hook_pipelines<H: crate::Hooks>(&mut self, hooks: &H) {
+        if let Some(work) = hooks.work() {
+            let delta = if work.pipelines >= self.hook_pipelines_last {
+                work.pipelines - self.hook_pipelines_last
+            } else {
+                // A lower count is a new hook value (device loss or hot reload).
+                work.pipelines
+            };
+            self.hook_pipelines = self.hook_pipelines.saturating_add(delta);
+            self.hook_pipelines_last = work.pipelines;
+        }
+    }
+
     /// After the encoded frame's submit: map what it copied for reading.
     pub(crate) fn submitted(&mut self) {
-        if let Some(cache) = self.shadows.as_mut().and_then(|s| s.cached.as_mut()) {
+        // A look keeps its saved levels until submission; it cannot validate
+        // cache writes from an earlier, discarded live encoder.
+        if let Some(cache) = self
+            .shadows
+            .as_mut()
+            .and_then(|s| s.cached.as_mut())
+            .filter(|_| self.look_levels.is_none())
+        {
             if cache.encoded.replace(false) {
                 cache.valid = true;
             }
@@ -75,14 +114,11 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
         self.pipelines.reap_specializations();
         self.cull.map_counts();
         if self.pipelines.cache.handle.is_some() {
-            let work = self.residency_work().pipeline_creations;
+            let work = self.pipeline_cache_work();
             self.pipelines.cache.save(work);
         }
     }
 
-    // Order: skinning → hook compute → culling → shadows → forward (opaque, hook
-    // opaque, sky, background[, translucent]) → [surface + translucent] → post →
-    // bloom → tone. @ref llp/1046.006.000-render-hooks.rfc.md#d3-optional-services-the-scene-copy
     #[allow(clippy::too_many_arguments)]
     /// Encode the frame into `encoder` (the GPU module's, LLP 1009 D7); the
     /// caller submits it and then calls [`Self::submitted`].
@@ -96,18 +132,63 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
         world: Option<&exact_game::World>,
         time: crate::HookTime,
         poses: &crate::hooks::Poses,
+        cpu: Option<(&mut crate::perf::Perf, bool)>,
     ) -> Result<Stats, RenderError> {
+        if self.probe.is_none() {
+            self.end_look();
+        }
         self.timed.set(0);
         if H::ENABLED && self.hook_metrics.is_none() {
             self.hook_metrics = Some(Box::default());
         }
+        let mut ran_hook_stage = false;
+        let result = self.encode_frame(
+            encoder,
+            target,
+            size_px,
+            frame,
+            hooks,
+            world,
+            time,
+            poses,
+            cpu,
+            &mut ran_hook_stage,
+        );
+        if H::ENABLED {
+            self.record_hook_pipelines(hooks);
+            self.hook_metrics.as_mut().unwrap().record_frame(
+                hooks,
+                ran_hook_stage,
+                self.probe.is_none(),
+            );
+        }
+        result
+    }
+
+    // Order: skinning → hook compute → culling → shadows → forward (opaque, hook
+    // opaque, sky, background[, translucent]) → [surface + translucent] → post →
+    // bloom → tone. @ref llp/1046.006.000-render-hooks.rfc.md#d3-optional-services-the-scene-copy
+    #[allow(clippy::too_many_arguments)]
+    fn encode_frame<H: crate::Hooks>(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size_px: (u32, u32),
+        frame: &FrameInput<'_>,
+        hooks: &mut H,
+        world: Option<&exact_game::World>,
+        time: crate::HookTime,
+        poses: &crate::hooks::Poses,
+        cpu: Option<(&mut crate::perf::Perf, bool)>,
+        ran_hook_stage: &mut bool,
+    ) -> Result<Stats, RenderError> {
         self.upload_overrides(frame);
         let size = (size_px.0.max(1), size_px.1.max(1));
         let capacity = (
             size.0.div_ceil(64).max(self.targets.size.0 / 64) * 64,
             size.1.div_ceil(64).max(self.targets.size.1 / 64) * 64,
         );
-        let view = crate::FrameView {
+        let mut view = crate::FrameView {
             frame,
             time,
             pixels: size,
@@ -115,11 +196,14 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
             color_format: wgpu::TextureFormat::Rgba16Float,
             depth_format: wgpu::TextureFormat::Depth32Float,
             sample_count: self.pipelines.samples,
+            rung: self.rung,
             poses,
         };
         let mut times = [None; 6];
+        let measure = cpu.is_some();
         let needs = if H::ENABLED {
-            self.prepare_hooks(hooks, world, &view, &mut times)?;
+            *ran_hook_stage = world.is_some();
+            self.prepare_hooks(hooks, world, &mut view, &mut times, measure)?;
             hooks.needs()
         } else {
             crate::Needs::NONE
@@ -128,7 +212,7 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
             self.hook_metrics
                 .as_mut()
                 .unwrap()
-                .record(times, hooks.work(), false);
+                .record_stages(times, hooks, false, cpu);
             return Ok(self.encode_assets(encoder, target, size_px, frame));
         }
         if H::ENABLED && ASSETS {
@@ -151,9 +235,10 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
         // follows the soft particles actually drawn.
         if self.probe.is_none() {
             // No look frame's state outlives it, even one whose encode failed,
-            // nor its retained direct attachments (a phone's are tens of MB).
+            // nor its retained attachments (a phone's are tens of MB).
             self.quads.disarm();
             self.look_direct = None;
+            self.look_hdr = None;
         }
         self.quads.observed = self.probe.is_some().then(Vec::new);
         if let Some(probe) = &mut self.probe {
@@ -166,10 +251,8 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
         self.quads.order::<ASSETS>(&self.device, &self.queue);
         // Soft particles read the opaque depth: the translucent pass splits from
         // the opaque one (not under a scene copy, whose continuation draws them
-        // hard). Depth stays retained once they have drawn, so toggling them
-        // never recreates the targets (and drops bloom and SSAO).
+        // hard).
         let soft = self.quads.soft_drawn() && !needs.contains(crate::Needs::SCENE_COPY);
-        self.soft_retained |= soft;
         // A look frame counts its particle draws, which read the scene's depth
         // in a translucent pass of their own, as soft particles do
         // (quad_coverage.rs), on the path the live frame takes: into the HDR
@@ -179,16 +262,31 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
         let counting = particles && !needs.contains(crate::Needs::SCENE_COPY);
         let direct = self.direct_frame::<H>(frame, soft);
         let shafts = crate::water::shafts(frame, self.water_effects);
+        // Keep depth retained after an effect reads it: toggling the effect or
+        // crossing water must not replace the attachments, bloom and SSAO.
+        self.effects_retained |= soft || shafts;
         // A direct frame leaves the HDR attachments as they are, unused.
         let scene_copy = if direct {
             self.prepare_direct(target.texture().size(), counting);
             false
         } else {
-            self.prepare_targets(
+            let scene_copy = self.prepare_targets(
                 size,
                 needs,
-                frame.ambient_occlusion.is_some() || self.soft_retained || counting || shafts,
-            )
+                frame.ambient_occlusion.is_some() || self.effects_retained,
+            );
+            if counting && !self.targets.retained {
+                let look = self
+                    .look_hdr
+                    .take()
+                    .filter(|t| t.resolved == self.targets.resolved)
+                    .unwrap_or_else(|| {
+                        self.texture_creations += if self.pipelines.samples == 1 { 1 } else { 2 };
+                        self.targets.for_counting(&self.device)
+                    });
+                self.live_hdr = Some(std::mem::replace(&mut self.targets, look));
+            }
+            scene_copy
         };
         self.water.prepare(
             &self.device,
@@ -243,6 +341,24 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
         uniform[31] *= self.environment.ambient_scale();
         crate::water::write(&mut uniform, frame, self.water_effects);
         self.queue.write_buffer(&self.uniform, 0, bytes(&uniform));
+        self.has_viewmodel_proj = frame.viewmodel_proj.is_some();
+        if let Some(proj) = frame.viewmodel_proj {
+            let mut viewmodel_uniform = uniform;
+            // `FrameInput::viewmodel_proj` is view-to-clip; compose with the
+            // frame view so world-space ViewModel entities keep camera pose.
+            let viewmodel = proj * frame.view;
+            viewmodel_uniform[..16].copy_from_slice(&viewmodel.to_cols_array());
+            if frame::has_sky(frame, self.sky_ready) || frame.water.is_some() {
+                viewmodel_uniform[48..64].copy_from_slice(&viewmodel.inverse().to_cols_array());
+            }
+            // Match `frame::uniform` for projection-dependent `toon.z` (metres
+            // per CSS pixel at unit depth) and `toon.w` (orthographic flag).
+            viewmodel_uniform[186] =
+                2. / (proj.y_axis.y * frame.viewport_css_height.unwrap_or(size.1 as f32).max(1.));
+            viewmodel_uniform[187] = f32::from(proj.w_axis.w == 1.);
+            self.queue
+                .write_buffer(&self.viewmodel_uniform, 0, bytes(&viewmodel_uniform));
+        }
         self.prepare_cull(
             frame,
             cascades.as_ref(),
@@ -254,6 +370,10 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
             let split = [self.depth_split()];
             let at = (crate::water::SPLIT * 4) as u64;
             self.queue.write_buffer(&self.uniform, at, bytes(&split));
+            if self.has_viewmodel_proj {
+                self.queue
+                    .write_buffer(&self.viewmodel_uniform, at, bytes(&split));
+            }
         }
         self.probe_size();
         // Soft particles after `prepare_cull`, then the look frame's counting,
@@ -277,7 +397,7 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
         if let Some(probe) = &mut self.probe {
             probe.uncounted = uncounted;
         }
-        self.prepare_shadow_cache(cascades.as_ref(), frame, hooks.materials());
+        let cached_shadows = self.prepare_shadow_cache(cascades.as_ref(), frame, hooks.materials());
         let lean = self.lights.info[0] == 0. && frame.fill.is_none() && self.grids == 0;
         let early = self.pipelines.early;
         let e = &frame.environment;
@@ -288,6 +408,7 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
             .and_then(|s| s.shadows)
             .is_some_and(|s| matches!(s.filter, crate::ShadowFilter::Bilinear { .. }));
         let mut state = Resolved {
+            measure,
             bilinear,
             size,
             needs,
@@ -337,6 +458,15 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
         if self.environment.mapped() {
             // The GPU-projected SH replaces the uniform's CPU irradiance.
             encoder.copy_buffer_to_buffer(&self.environment.sh, 0, &self.uniform, 144 * 4, 144);
+            if self.has_viewmodel_proj {
+                encoder.copy_buffer_to_buffer(
+                    &self.environment.sh,
+                    0,
+                    &self.viewmodel_uniform,
+                    144 * 4,
+                    144,
+                );
+            }
         }
         if ASSETS {
             if let Some(skin) = &self.models.skinning {
@@ -346,7 +476,8 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
             }
         }
         if H::ENABLED {
-            let start = (!time.seekable).then(crate::perf::Stamp::now);
+            *ran_hook_stage = true;
+            let start = measure.then(crate::perf::Stamp::now);
             timing::encoder_stamp(&self.device, encoder, frame.timestamps, 17, false);
             hooks
                 .compute(encoder, &view)
@@ -364,7 +495,7 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
             self.mark(timing::CULL);
         }
         self.encode_local_culls(encoder);
-        state.draws += self.encode_shadows(encoder, frame, hooks.materials());
+        state.draws += self.encode_shadows(encoder, frame, hooks.materials(), cached_shadows);
         state.draws += self.encode_local_shadows(encoder, hooks.materials(), frame.timestamps);
         state.draws += self.encode_depth_prepass(encoder, frame, state.size, state.direct);
         self.encode_forward(encoder, target, &mut state, frame, hooks, &view)?;
@@ -424,7 +555,7 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
             self.encode_post(encoder, target, &mut state, frame, hooks, &view)?;
         }
         self.cull.copy_counts(&self.device, encoder);
-        Ok(self.finish_stats(hooks, &state))
+        Ok(self.finish_stats(hooks, &state, cpu))
     }
 
     /// Whether this frame draws straight into the target, with no HDR image (README
@@ -526,8 +657,9 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
         &mut self,
         hooks: &mut H,
         world: Option<&exact_game::World>,
-        view: &crate::FrameView<'_>,
+        view: &mut crate::FrameView<'_>,
         times: &mut [Option<f64>; 6],
+        measure: bool,
     ) -> Result<(), RenderError> {
         let device = &self.device;
         let binding = self
@@ -546,23 +678,48 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
                 models: &self.models,
                 pipelines: &self.pipelines,
                 instance: &binds.layout,
+                created: &self.custom_material_pipelines,
             })
         } else {
             None
         };
-        let gpu = crate::HookGpu {
+        let gpu = crate::HookGpu::new(
             materials,
             device,
-            queue: &self.queue,
-            frame_binding: &binding.bind,
-            frame_layout: &binding.layout,
-        };
-        let start = (!view.time.seekable).then(crate::perf::Stamp::now);
-        hooks
-            .prepare(&gpu, view, &crate::RenderWorld(world))
-            .map_err(|e| hook_error("prepare", e))?;
-        times[0] = start.map(|s| s.elapsed());
-        Ok(())
+            &self.queue,
+            &binding.bind,
+            &binding.layout,
+            self.pipelines.cache.handle.as_ref(),
+        );
+        let deadline = view.time.deadline;
+        let start = (measure || deadline.is_some()).then(crate::perf::Stamp::now);
+        if let Some((deadline, start)) = deadline.zip(start) {
+            view.time.allowance = crate::hooks::budget::entry_allowance(
+                view.time.allowance,
+                deadline.remaining_at(start),
+            );
+        }
+        if let Some(reads) = &mut self.idle_hook_reads {
+            reads.get_mut().clear();
+        }
+        let result = hooks.prepare(
+            &gpu,
+            view,
+            &crate::RenderWorld(world, self.idle_hook_reads.as_ref()),
+        );
+        if let Some((deadline, start)) = deadline.zip(start) {
+            let end = crate::perf::Stamp::now();
+            let duration_ms = start.elapsed_at(end);
+            self.hook_metrics.as_mut().unwrap().prepare_budget =
+                Some(crate::hooks::budget::PrepareSample {
+                    remaining_ms: deadline.remaining_at(end),
+                    end,
+                });
+            times[0] = Some(duration_ms);
+        } else if result.is_ok() {
+            times[0] = start.map(|start| start.elapsed());
+        }
+        result.map_err(|e| hook_error("prepare", e))
     }
 
     fn check_custom_materials(
@@ -657,9 +814,10 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
             );
             self.texture_creations += targets.texture_count();
             if let Some(metrics) = &mut self.hook_metrics {
+                let depth = u64::from(targets.has_depth_pipeline());
                 metrics.engine.textures += targets.texture_count();
-                metrics.engine.pipelines += u64::from(retained);
-                metrics.engine.buffers += u64::from(retained);
+                metrics.engine.pipelines += depth;
+                metrics.engine.buffers += depth;
             }
             self.hook_targets = Some(targets);
             self.bloom = None;
@@ -673,6 +831,9 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
             .sun
             .filter(|sun| sun.illuminance != 0.0)
             .and_then(|s| s.shadows)
+            // A shadow distance at or before the near plane shadows nothing
+            // the camera sees: no cascades, and their maps are released.
+            .filter(|s| Cascades::reach(frame, *s).is_some())
             .map(|s| Cascades::new(frame, s));
         if let Some(c) = &cascades {
             if self.shadows.as_ref().is_none_or(|s| {
@@ -746,11 +907,6 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
                 })
                 .collect();
         }
-        if self.levels.changed {
-            if let Some(skinning) = &mut self.models.skinning {
-                skinning.activate(&self.queue, &self.levels.hidden);
-            }
-        }
     }
 
     fn order_translucent(&mut self, frame: &FrameInput<'_>) {
@@ -758,7 +914,7 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
             return;
         }
         let camera = crate::cull::planes(frame.proj * frame.view);
-        for (_, slot, depth) in &mut self.models.transparent {
+        for (batch, slot, depth) in &mut self.models.transparent {
             let index = (self.slot_list[*slot as usize] - crate::RENDER_SLOT_BASE) as usize;
             if self.levels.hidden.get(index).copied().unwrap_or(false) {
                 *depth = f32::NAN;
@@ -781,7 +937,8 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
                 m.y_axis.truncate().abs(),
                 m.z_axis.truncate().abs(),
             );
-            if record.skin.is_none()
+            if !self.batches[*batch].viewmodel
+                && record.skin.is_none()
                 && !self.cull.keep_all
                 && !crate::cull::sphere_visible(&camera, position, (abs * mesh.half).length())
             {
@@ -805,7 +962,12 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
         }
     }
 
-    fn finish_stats<H: crate::Hooks>(&mut self, hooks: &H, state: &Resolved) -> Stats {
+    fn finish_stats<H: crate::Hooks>(
+        &mut self,
+        hooks: &H,
+        state: &Resolved,
+        cpu: Option<(&mut crate::perf::Perf, bool)>,
+    ) -> Stats {
         let mut stats = self.counts;
         stats.draws += state.draws;
         stats.instances += self.quads.instances() + state.hull_instances;
@@ -837,10 +999,11 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
             metrics.attachment_bytes = u64::from(self.targets.size.0)
                 * u64::from(self.targets.size.1)
                 * (if self.pipelines.samples == 1 { 12 } else { 56 } + extra);
-            metrics.record(
+            metrics.record_stages(
                 state.times,
-                hooks.work(),
+                hooks,
                 !needs.contains(crate::Needs::PENDING) && hooks.error().is_none(),
+                cpu,
             );
         }
         stats
@@ -851,6 +1014,157 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
 mod tests {
     use exact_game::*;
     use exact_gpu::{fixture, wgpu};
+
+    #[derive(Default)]
+    struct FailedLook;
+    impl crate::Hooks for FailedLook {
+        fn compute(
+            &mut self,
+            _: &mut wgpu::CommandEncoder,
+            _: &crate::FrameView<'_>,
+        ) -> Result<(), crate::RenderError> {
+            Err(crate::RenderError::scene("look failed".into()))
+        }
+    }
+
+    #[test]
+    fn hdr_particle_looks_preserve_live_targets_and_effects() {
+        let Some(gpu) = crate::test_device::device_or_skip(fixture::device()) else {
+            return;
+        };
+        eprintln!("HDR look lifecycle adapter: {:?}", gpu.adapter.get_info());
+        for occlusion in [false, true] {
+            let mut world = World::new(60, 1);
+            world.insert_resource(Environment {
+                background: Some([0.; 3].into()),
+                fog: None,
+                ..Default::default()
+            });
+            if occlusion {
+                world.insert_resource(AmbientOcclusion::default());
+            }
+            world.spawn((Transform::at(0., 0., 5.), Camera::orthographic(4.)));
+            world.spawn((
+                Transform::default(),
+                Mesh::cube(2.),
+                Material::glow([3.; 3]),
+            ));
+            world.spawn((
+                Transform::at(0., 0., 2.),
+                Emitter {
+                    rate: 0.,
+                    lifetime: 30.,
+                    speed: 0.,
+                    gravity: Vec3::ZERO,
+                    size: [1.; 2],
+                    color: [[0., 0., 0., 0.5]; 2],
+                    additive: false,
+                    ..Default::default()
+                }
+                .burst(1),
+            ));
+            emitter::step(&world);
+            let mut renderer = crate::Renderer::with_samples(
+                &gpu.device,
+                &gpu.queue,
+                wgpu::TextureFormat::Rgba8Unorm,
+                SceneSamples::Four,
+            );
+            renderer.set_direct(false);
+            let mut feed = crate::Feed::default();
+            feed.feed(&world, &mut renderer).unwrap();
+            let frame = feed.frame(&world, 1., 1.);
+            let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("HDR look lifecycle"),
+                size: wgpu::Extent3d {
+                    width: 128,
+                    height: 128,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&Default::default());
+            renderer.draw(&view, (128, 128), &frame);
+            assert_eq!(renderer.targets.retained, occlusion);
+            assert_eq!(renderer.ssao.is_some(), occlusion);
+            assert!(renderer.quads.particles_drawn());
+            let live = fixture::read(&gpu, &texture).unwrap();
+            let targets = [
+                &renderer.targets.color,
+                &renderer.targets.depth,
+                &renderer.targets.resolved,
+            ]
+            .map(Clone::clone);
+            let tone = renderer.targets.tone_bind.clone();
+            let bloom = renderer.bloom.as_ref().unwrap().binds.clone();
+            let creations = renderer.texture_creations;
+            let mut look_depth = None;
+            for _ in 0..2 {
+                renderer.arm_probe(true);
+                renderer.draw(&view, (128, 128), &frame);
+                assert_eq!(renderer.targets.samples, 4);
+                assert!(renderer.targets.retained);
+                assert_eq!(renderer.live_hdr.is_some(), !occlusion);
+                assert_eq!(renderer.targets.resolved, targets[2]);
+                assert!(renderer.probe.as_ref().unwrap().counted.is_some());
+                assert_eq!(fixture::read(&gpu, &texture).unwrap(), live);
+                renderer.end_look();
+                assert_eq!(renderer.look_hdr.is_some(), !occlusion);
+                if let Some(look) = &renderer.look_hdr {
+                    assert_ne!(look.color, targets[0]);
+                    assert_ne!(look.depth, targets[1]);
+                    if let Some(depth) = &look_depth {
+                        assert_eq!(&look.depth, depth);
+                    }
+                    look_depth = Some(look.depth.clone());
+                }
+                assert_eq!(
+                    renderer.texture_creations,
+                    creations + if occlusion { 0 } else { 2 }
+                );
+                assert_eq!(renderer.targets.retained, occlusion);
+                assert_eq!(renderer.targets.color, targets[0]);
+                assert_eq!(renderer.targets.depth, targets[1]);
+                assert_eq!(renderer.targets.resolved, targets[2]);
+                assert_eq!(renderer.targets.tone_bind, tone);
+                assert_eq!(renderer.bloom.as_ref().unwrap().binds, bloom);
+                assert_eq!(renderer.ssao.is_some(), occlusion);
+            }
+            renderer.arm_probe(true);
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            let failed = renderer.encode_hooked(
+                &mut encoder,
+                &view,
+                (128, 128),
+                &frame,
+                &mut FailedLook,
+                Some(&world),
+                crate::HookTime::default(),
+                &Default::default(),
+                None,
+            );
+            assert!(failed.unwrap_err().to_string().contains("look failed"));
+            drop(encoder);
+            renderer.disarm_probe();
+            assert!(renderer.live_hdr.is_none());
+            assert_eq!(renderer.targets.color, targets[0]);
+            assert_eq!(renderer.targets.depth, targets[1]);
+            let creations = renderer.texture_creations;
+            renderer.draw(&view, (128, 128), &frame);
+            assert!(renderer.look_hdr.is_none() && renderer.live_hdr.is_none());
+            assert_eq!(renderer.texture_creations, creations);
+            assert_eq!(renderer.targets.color, targets[0]);
+            assert_eq!(renderer.targets.depth, targets[1]);
+            assert_eq!(renderer.targets.resolved, targets[2]);
+            assert_eq!(renderer.bloom.as_ref().unwrap().binds, bloom);
+            assert_eq!(fixture::read(&gpu, &texture).unwrap(), live);
+        }
+    }
 
     #[test]
     fn single_sample_town_settings_draw_direct_or_keep_one_hdr_attachment() {

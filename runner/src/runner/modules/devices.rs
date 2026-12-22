@@ -35,8 +35,9 @@
 //! the runner then discards is not answered again (LLP 1133.022 D19 item 5
 //! is not built).
 
+use super::super::provenance::Cause;
 use super::super::{DataSource, Runner};
-use super::{CallOrigin, Decision, Json, ModulesRow, Waits};
+use super::{Decision, Json, ModulesRow, Waits};
 use crate::agent::{base64, unbase64};
 use crate::HoldAnswer;
 use serde_json::{json, Map};
@@ -346,12 +347,31 @@ impl<D: DataSource> Runner<D> {
         self.extensions.devices.app.clone().unwrap_or_default()
     }
 
-    /// A new connection on the device `args` names.
+    /// A new connection on the device `args` names, or `InvalidStateError`
+    /// when the device is exclusive and open in any session of the app.
     fn opened(&mut self, row: &ModulesRow, device: &Json, args: &Json) -> Json {
         let by = device["by"].as_str().unwrap_or("device");
         let id = args[by].as_str().unwrap_or_default().to_owned();
         let extension = self.plan.str(row.extension).to_owned();
         let sub = self.substitute(row);
+        // Checked and claimed under one lock, since another session may open
+        // the device between a check and a claim made apart, and on Android
+        // the open waits on a permission ticket after `device_open`'s check.
+        if sub["devices"]["exclusive"] == true {
+            let key = format!("{extension} {id}");
+            let app = self.device_app();
+            let mut state = app.lock().unwrap_or_else(|e| e.into_inner());
+            let open = state.entry(OPEN.to_owned()).or_insert_with(|| json!({}));
+            if !open.is_object() {
+                *open = json!({});
+            }
+            if open[&key] == true {
+                return json!({ "error": "InvalidStateError", "message": "already open" });
+            }
+            open[&key] = json!(true);
+            drop(state);
+            self.extensions.devices.exclusive.insert(key);
+        }
         let kind = sub["devices"]["kind"]
             .as_str()
             .unwrap_or("device")
@@ -366,17 +386,6 @@ impl<D: DataSource> Runner<D> {
                     options[k] = v.clone();
                 }
             }
-        }
-        if sub["devices"]["exclusive"] == true {
-            let key = format!("{extension} {id}");
-            let app = self.device_app();
-            let mut state = app.lock().unwrap_or_else(|e| e.into_inner());
-            if !state.get(OPEN).is_some_and(Json::is_object) {
-                state.insert(OPEN.into(), json!({}));
-            }
-            state.get_mut(OPEN).expect("the open record")[&key] = json!(true);
-            drop(state);
-            self.extensions.devices.exclusive.insert(key);
         }
         let devices = &mut self.extensions.devices;
         devices.connections.insert(
@@ -748,9 +757,10 @@ impl<D: DataSource> Runner<D> {
     pub(super) fn device_ticket(
         &self,
         row: &ModulesRow,
-        origin: CallOrigin,
+        cause: Cause,
         call: &Json,
     ) -> (String, Json, Vec<String>) {
+        let origin = cause.origin();
         let declared = self.plan.str(row.declared).to_owned();
         match self
             .device_role(row)

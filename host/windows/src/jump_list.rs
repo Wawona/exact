@@ -1,7 +1,7 @@
 //! The taskbar's jump list (LLP 1133.023 D3, D17): the app manifest's
 //! `shortcuts` as its tasks, each a shell link running this executable with
 //! the item's location as its one argument, which the next launch reads as
-//! its launch location (`exact_linux::app::launch_location`). The items
+//! its launch location (`exact_painted::app::launch_location`). The items
 //! come from the build's compatibility record, which carries the manifest's
 //! `shortcuts` for every native binary (`bake/src/compat.rs`).
 //!
@@ -133,7 +133,7 @@ pub(crate) fn set_from_compat(compat: &str) {
 #[cfg(windows)]
 fn set(tasks: &[Task]) -> windows::core::Result<()> {
     let exe = std::env::current_exe().map_err(|_| windows::core::Error::from_thread())?;
-    let exe = HSTRING::from(exe.as_os_str());
+    let exe = crate::shell_path(&exe)?;
     with_list(|list| set_list(list, tasks, &exe))
 }
 
@@ -218,7 +218,7 @@ mod tests {
     #[test]
     fn empty_and_populated_task_lists_commit() {
         with_list(|list| {
-            let exe = HSTRING::from(std::env::current_exe().unwrap().as_os_str());
+            let exe = crate::shell_path(&std::env::current_exe().unwrap())?;
             let app = HSTRING::from(format!("Exact.JumpListTest.{}", std::process::id()));
             unsafe {
                 list.SetAppID(&app)?;

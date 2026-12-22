@@ -104,7 +104,8 @@ fn resume_and_replay_every_tick() {
     assert_eq!(format!("0x{:016x}", a.world().hash()), pins["pile-600"]);
 }
 // Convex hulls (sharp, rounded and a static rock) and CCD bodies continue
-// identically when replayed, resumed or rebuilt, and every die settles on a face.
+// identically when replayed, resumed or rebuilt, and every die settles on a face,
+// or a rounded one against the rock.
 #[test]
 fn dice_settle_on_a_face_and_continue_identically() {
     let mut a = scene("dice").paranoid(Paranoid::Off);
@@ -136,12 +137,26 @@ fn dice_settle_on_a_face_and_continue_identically() {
     }
     assert!(slept > 0, "the dice never slept");
     let w = a.world();
-    for (i, faces) in [4, 8, 20, 20].into_iter().enumerate() {
+    let rock = w.named("rock").unwrap();
+    for (i, (faces, round)) in [(4, 0.0), (8, 0.05), (20, 0.0), (20, 0.03)]
+        .into_iter()
+        .enumerate()
+    {
         let e = w.named(&format!("die-{i}")).unwrap();
         let pose = *w.get::<Transform>(e).unwrap();
         eprintln!("d{faces} rests at {pose:?} from tick {slept}");
         assert!(pose.position.y > 0.0, "d{faces} fell through the ground");
-        assert!(on_face(&die(faces, 0.4), pose), "d{faces} rests off a face");
+        // A rounded die may come to rest leaning on the rock, its own shape in
+        // contact with it, and then not on a face. A sharp die must be on a face.
+        let shape = Shape::ConvexHull {
+            points: die(faces, 0.4),
+            round,
+        };
+        let leaning = round > 0.0 && physics::overlap(w, &shape, pose, u32::MAX).contains(&rock);
+        assert!(
+            leaning || on_face(&die(faces, 0.4), pose),
+            "d{faces} rests off a face"
+        );
     }
 }
 #[test]
@@ -403,6 +418,78 @@ fn sensors_filter_events_and_journal() {
     w.get_mut::<Transform>(b).unwrap().position.y = 0.0;
     physics::step(&mut w);
     assert!(physics::events(&w).is_empty());
+}
+
+#[test]
+fn a_touch_within_one_step_keeps_event_and_journal_order() {
+    for moving_sensor in [false, true] {
+        let mut w = World::new(60, 0);
+        physics::register(&mut w);
+        let gate = w.spawn_named(
+            "gate",
+            (
+                Transform::default(),
+                physics::Announce,
+                Collider {
+                    sensor: true,
+                    shape: Shape::Box {
+                        half: Vec3::new(0.01, 1.0, 1.0),
+                    },
+                    ..Collider::default()
+                },
+            ),
+        );
+        let ball = w.spawn_named(
+            "ball",
+            (
+                Transform::at(-1.0, 0.0, 0.0),
+                Body {
+                    velocity: Vec3::X * 6.0,
+                    gravity: 0.0,
+                    ..Body::default()
+                },
+                Collider {
+                    shape: Shape::Sphere { radius: 0.03 },
+                    ..Collider::default()
+                },
+            ),
+        );
+        let mover = if moving_sensor {
+            gate
+        } else {
+            w.spawn((Transform::at(500.0, 0.0, 0.0), Collider::default()))
+        };
+        w.insert(
+            mover,
+            Body {
+                kind: BodyKind::Kinematic,
+                ..Body::default()
+            },
+        );
+        for _ in 0..10 {
+            physics::step(&mut w);
+            assert!(physics::events(&w).is_empty());
+        }
+        w.get_mut::<Transform>(mover).unwrap().position.z += 2.0;
+        physics::step(&mut w);
+        let events: Vec<_> = physics::events(&w)
+            .iter()
+            .map(|e| (e.a, e.b, e.began))
+            .collect();
+        assert_eq!(events, [(gate, ball, true), (gate, ball, false)]);
+        let journal = w.journal();
+        let lines: Vec<_> = journal
+            .iter()
+            .filter(|e| e.line.ends_with("gate × ball"))
+            .map(|e| e.line.as_str())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].ends_with(" touch gate × ball"), "{lines:?}");
+        assert!(lines[1].ends_with(" untouch gate × ball"), "{lines:?}");
+        drop(journal);
+        physics::step(&mut w);
+        assert!(physics::events(&w).is_empty());
+    }
 }
 
 #[test]

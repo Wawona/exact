@@ -13,7 +13,7 @@
 // handler, a paint row, a child that is a view, motion other than opacity)
 // promotes it: it gets its `NodeView` at the same place, and so do the flat
 // boxes above it.
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 
 /// No implicit animations on a flat leaf's layer.
@@ -28,21 +28,26 @@ private final class FlatRunAction: NSObject, CALayerDelegate {
     func action(for layer: CALayer, forKey event: String) -> CAAction? { NSNull() }
 }
 
-final class FlatLeaf {
-    let id: UInt32
-    let layer = CALayer()
-    var style: NodeStyle
+package final class FlatLeaf {
+    package let id: UInt32
+    let layer: CALayer = FlatLeafLayer()
+    package var style: NodeStyle
     /// Its paint, read from `style` on the owner thread (LLP 1072 stage 4).
     var paint: FlatPaint
     /// Its frame drawn, on the device's pixel grid, in its parent's drawn
     /// coordinates, and as layout sent it (`PixelGridIOS.swift`).
-    var frame = CGRect.zero, layout = CGRect.zero
+    package internal(set) var frame = CGRect.zero
+    package internal(set) var layout = CGRect.zero
+    /// Whether this flat leaf participates in normal document flow (matches `RouteGeometry.inFlow`).
+    package var isInFlow: Bool {
+        !paint.hidden && RouteGeometry.isInFlowPosition(NodeView.layoutPosition(style, popover: false))
+    }
     /// Its absolute origin on the grid, which its children are placed from.
     var origin = GridOrigin.zero
     /// Its content box and padding as layout sent them (`fieldContent`),
     /// kept for the view it becomes: a leaf paints only its fill.
     var content: (box: CGRect, padding: [CGFloat?]?)?
-    var opacity: Float = 1
+    package var opacity: Float = 1
     /// Its paint rank among its siblings (LLP 1083.000): zero for a root.
     var rank: Int64 = 0
     /// The node whose children op placed it: a view, or a flat box.
@@ -59,10 +64,10 @@ final class FlatLeaf {
     }
 }
 
-final class FlatLeaves {
+package final class FlatLeaves {
     unowned let presenter: Presenter
     init(_ presenter: Presenter) { self.presenter = presenter }
-    private(set) var leaves: [UInt32: FlatLeaf] = [:]
+    private(set) package var leaves: [UInt32: FlatLeaf] = [:]
     /// Each parent's children in order: a view's when it holds a flat
     /// leaf, and a flat box's when it has any (all of them flat).
     private var order: [UInt32: [UInt32]] = [:]
@@ -70,7 +75,17 @@ final class FlatLeaves {
     /// layer, not a view.
     func holdsLeaves(_ parent: UInt32) -> Bool { order[parent]?.isEmpty == false }
     /// `parent`'s children in order, its flat leaves among them, when it holds one.
-    func children(of parent: UInt32) -> [UInt32]? { order[parent] }
+    package func children(of parent: UInt32) -> [UInt32]? { order[parent] }
+    /// The box a flat leaf paints over, in its parent's coordinates: its box as layout sent it, or,
+    /// where it has no area, its flat children's together, as CSS paints a box's overflow; empty
+    /// where it paints nothing. Nil for an id that is no leaf.
+    package func paintedBox(of id: UInt32) -> CGRect? {
+        guard let leaf = leaves[id] else { return nil }
+        guard leaf.layout.isEmpty else { return leaf.layout }
+        let origin = leaf.layout.origin
+        return (order[id] ?? []).compactMap { paintedBox(of: $0) }.filter { !$0.isEmpty }
+            .reduce(CGRect.null) { $0.union($1.offsetBy(dx: origin.x, dy: origin.y)) }
+    }
     /// Since launch: made flat, and promoted to views (`state`).
     private(set) var made = 0, promoted = 0
     private(set) var placements = 0
@@ -96,9 +111,11 @@ final class FlatLeaves {
     /// view (LLP 1075.003 §3.3): on iOS a hatch reads them only from a route;
     /// and `faceBoxSize`, which only a box holding a text or a symbol (a
     /// face, `BoxFace`) is read for, and such a box is never flat.
+    private static func isViewless(_ key: String) -> Bool {
+        key == "dataset" || key == "faceBoxSize"
+    }
     static func onlyData(_ op: BatchOp) -> Bool {
-        let viewless: Set<String> = ["dataset", "faceBoxSize"]
-        return op.props.keys.allSatisfy(viewless.contains) && op.clear.allSatisfy(viewless.contains)
+        op.props.keys.allSatisfy(isViewless) && op.clear.allSatisfy(isViewless)
     }
     /// A props op for `id`: kept (true), or the caller promotes it.
     func props(_ id: UInt32, _ op: BatchOp) -> Bool {
@@ -120,10 +137,16 @@ final class FlatLeaves {
         return at
     }
     /// The view a flat leaf is drawn in.
-    func host(of id: UInt32) -> NodeView? { hostID(of: id).flatMap { presenter.views[$0] } }
+    package func host(of id: UInt32) -> NodeView? { hostID(of: id).flatMap { presenter.views[$0] } }
+    /// The nearest of a leaf and the flat boxes it is drawn in that is hidden or at `opacity: 0`.
+    func hiddenBox(of id: UInt32) -> UInt32? {
+        var at = leaves[id]
+        while let leaf = at, !leaf.layer.isHidden, leaf.opacity != 0 { at = leaf.parent.flatMap { leaves[$0] } }
+        return at?.id
+    }
     /// `id`, a view or a flat box, as the view it is drawn in.
     private func drawing(_ id: UInt32) -> NodeView? { leaves[id] != nil ? host(of: id) : presenter.views[id] }
-    /// A leaf's drawn frame in its host view's coordinates.
+    /// A leaf's drawn frame in the view its layer is in: its host view's `container`.
     func frameInHost(_ id: UInt32) -> CGRect? {
         guard var leaf = leaves[id] else { return nil }
         var r = leaf.frame
@@ -144,12 +167,14 @@ final class FlatLeaves {
         return reach
     }
 
+    private static let ownOps: Set<BatchOp.Kind> = [.create, .children, .frame, .content, .fieldContent, .style, .destroy, .present, .rank]
+
     /// The nodes this batch creates flat: eligible, holding only nodes made
     /// flat, and placed by the batch under a flat box or, at rank zero and
     /// not positioned, under a plain box (one it creates, or a view already there).
     private(set) var batchFlat = Set<UInt32>()
     func begin(_ batch: Batch) {
-        batchFlat.removeAll()
+        batchFlat.removeAll(keepingCapacity: true)
         var candidates = Set<UInt32>(), kinds: [UInt32: String] = [:], paints: [UInt32: FlatPaint] = [:]
         for op in batch.ops where op.op == .create {
             kinds[op.id] = op.kind
@@ -157,25 +182,30 @@ final class FlatLeaves {
         }
         guard !candidates.isEmpty else { return }
         // Nor is one flat that an op other than the box's own names, or a drag binding, reaches.
-        let own: Set<BatchOp.Kind> = [.create, .children, .frame, .content, .fieldContent, .style, .destroy, .present, .rank]
         var parentOf: [UInt32: UInt32] = [:], kids: [UInt32: [UInt32]] = [:], ranks: [UInt32: Int64] = [:]
         for op in batch.ops {
             if op.op == .children { kids[op.id] = op.ids; for child in op.ids { parentOf[child] = op.id } }
-            if op.op == .rank { ranks[op.id] = (op.payload["rank"] as? NSNumber)?.int64Value ?? 0 }
-            if !own.contains(op.op) { candidates.remove(op.id) }
+            if op.op == .rank { ranks[op.id] = op.rank ?? 0 }
+            if !Self.ownOps.contains(op.op) { candidates.remove(op.id) }
             if op.op == .transformDrag || op.op == .heightDrag {
-                for key in ["target", "clip"] { if let v = (op.payload[key] as? Int).flatMap(UInt32.init(exactly:)) { candidates.remove(v) } }
+                if let v = (op.payload["target"] as? Int).flatMap(UInt32.init(exactly:)) { candidates.remove(v) }
+                if let v = (op.payload["clip"] as? Int).flatMap(UInt32.init(exactly:)) { candidates.remove(v) }
             }
         }
         // A box holds children as a layer only when every one is flat too,
         // and it does not clip them.
+        var toRemove: [UInt32] = []
         var pruned = true
         while pruned {
             pruned = false
-            for id in Array(candidates) {
+            toRemove.removeAll(keepingCapacity: true)
+            for id in candidates {
                 guard let ids = kids[id], !ids.isEmpty else { continue }
-                if paints[id]?.clips == true || ids.contains(where: { !candidates.contains($0) }) { candidates.remove(id); pruned = true }
+                if paints[id]?.clips == true || ids.contains(where: { !candidates.contains($0) }) {
+                    toRemove.append(id); pruned = true
+                }
             }
+            for id in toRemove { candidates.remove(id) }
         }
         var decided: [UInt32: Bool] = [:]
         func flat(_ id: UInt32) -> Bool {
@@ -207,16 +237,21 @@ final class FlatLeaves {
         return true
     }
     func isFlat(_ id: UInt32) -> Bool { leaves[id] != nil }
+
+    /// `parent`'s leaves drawn again at the next flush: the omitted boxes
+    /// that bound its runs changed.
+    func boundsChanged(_ parent: UInt32) { if order[parent] != nil { dirty.insert(parent) } }
     /// The node a flat leaf's children op placed it in.
     func parent(of id: UInt32) -> UInt32? { leaves[id]?.parent }
     /// `id`'s children moved to another container view (a material or a
     /// glass group came or went): its leaves follow at the next flush.
-    func containerChanged(_ id: UInt32) { if order[id] != nil { dirty.insert(id) } }
+    package func containerChanged(_ id: UInt32) { if order[id] != nil { dirty.insert(id) } }
 
     /// A style op for `id`: applied (true), or the leaf was promoted.
-    func style(_ id: UInt32, _ op: BatchOp) -> Bool {
+    package func style(_ id: UInt32, _ op: BatchOp) -> Bool {
         guard let leaf = leaves[id] else { return false }
         let style = op.style
+        presenter.anchorChanges.note(id, from: leaf.style, to: style, popover: false)
         guard let flat = op.flat ?? FlatPaint(style), !(flat.clips && holdsLeaves(id)),
               !isRoot(leaf) || (leaf.rank == 0 && !flat.positioned) else { promote(id, style: style); return false }
         leaf.style = style
@@ -283,14 +318,18 @@ final class FlatLeaves {
         // A view's CSS animations are its layer's: one holding any stays a view.
         guard let view = presenter.views[id], view.kind == "view", view.paintRank == 0,
               view.handlers.isEmpty, view.props.isEmpty, view.subviews.isEmpty, !holdsLeaves(id),
-              view.surface == nil, view.boxFilter == nil, !presenter.svg.animatesBox(id),
+              view.layoutHits == nil, view.surface == nil, view.boxFilter == nil, !presenter.boxAnimations.animatesBox(id),
+              (presenter.viewport as? Viewport)?.authoredBars[id] == nil, view.reach == .zero,
               let flat = FlatPaint(view.style), !flat.positioned else { return }
         var ancestor = view.superview
         while let v = ancestor, !(v is NodeView) { ancestor = v.superview }
         guard let parent = ancestor as? NodeView, Self.parents.contains(parent.kind),
               view.superview === parent.container, parent.scroll == nil, parent.overlay == nil,
               parent.canvasAbove == nil, parent.surface == nil else { return }
-        if order[parent.id] == nil { order[parent.id] = parent.container.subviews.compactMap { ($0 as? NodeView)?.id } }
+        // A node lifted over the tab container is among them (LLP 1083.000 D4)
+        if order[parent.id] == nil {
+            order[parent.id] = presenter.navigation.lifted?.recordedIDs(of: parent) ?? parent.container.subviews.compactMap { ($0 as? NodeView)?.id }
+        }
         let leaf = FlatLeaf(id: id, style: view.style, paint: flat)
         leaf.layout = view.grid?.layout ?? view.frame
         leaf.content = view.kernelContentBox.map { ($0, view.kernelPadding) }
@@ -305,9 +344,8 @@ final class FlatLeaves {
         leaf.layer.opacity = leaf.opacity
     }
 
-    func content(_ id: UInt32, _ payload: [String: Any]) {
-        let r = payload["rect"] as? [Double]
-        leaves[id]?.content = r.flatMap { $0.count == 4 ? (CGRect(x: $0[0], y: $0[1], width: $0[2], height: $0[3]), NodeView.sentPadding(payload)) : nil }
+    func content(_ id: UInt32, _ op: BatchOp) {
+        leaves[id]?.content = op.contentRect.map { ($0, op.contentPadding) }
     }
 
     func frame(_ id: UInt32, _ rect: CGRect) {
@@ -339,6 +377,8 @@ final class FlatLeaves {
         for parent in order.keys { if let v = presenter.views[parent], admits(v) { regrid(parent: v) } }
     }
     /// `parent`'s leaves drawn again from its origin, where that moves them.
+    func hasChildren(of parent: UInt32) -> Bool { order[parent]?.isEmpty == false }
+
     func regrid(parent: NodeView) {
         for id in order[parent.id] ?? [] {
             guard let leaf = leaves[id] else { continue }
@@ -354,7 +394,7 @@ final class FlatLeaves {
         dirty.insert(p)
         if leaves[p] != nil, let host = hostID(of: leaf.id) { dirty.insert(host) }
     }
-    func opacity(_ id: UInt32, _ value: Float) {
+    package func opacity(_ id: UInt32, _ value: Float) {
         guard let leaf = leaves[id] else { return }
         leaf.opacity = value
         if leaf.layer.opacity != value { leaf.layer.opacity = value; changed(leaf); touch(leaf) }
@@ -389,22 +429,39 @@ final class FlatLeaves {
         let bounds = CGRect(origin: .zero, size: leaf.frame.size)
         let fill = s.fill(dark: leaf.dark)
         let r = s.radii
-        let sums = [r[0] + r[1], r[3] + r[2], r[0] + r[3], r[1] + r[2]]
-        let edges = [bounds.width, bounds.width, bounds.height, bounds.height]
-        var factor: CGFloat = 1
-        for i in 0..<4 where sums[i] > 0 { factor = min(factor, edges[i] / sums[i]) }
-        let radii = r.map { $0 * factor }
-        let radius = radii.max() ?? 0
-        let oneRadius = radii.allSatisfy { $0 == 0 || abs($0 - radius) < 0.01 }
-            && radius <= min(bounds.width, bounds.height) / 2 + 0.01
+        let r0 = r[0], r1 = r[1], r2 = r[2], r3 = r[3]
+        let a0: CGFloat, a1: CGFloat, a2: CGFloat, a3: CGFloat
+        let radius: CGFloat
+        let oneRadius: Bool
+        var corners: CACornerMask = []
+        if r0 == 0 && r1 == 0 && r2 == 0 && r3 == 0 {
+            a0 = 0; a1 = 0; a2 = 0; a3 = 0
+            radius = 0; oneRadius = true
+        } else {
+            var factor: CGFloat = 1
+            let s0 = r0 + r1; if s0 > 0 { factor = min(factor, bounds.width / s0) }
+            let s1 = r3 + r2; if s1 > 0 { factor = min(factor, bounds.width / s1) }
+            let s2 = r0 + r3; if s2 > 0 { factor = min(factor, bounds.height / s2) }
+            let s3 = r1 + r2; if s3 > 0 { factor = min(factor, bounds.height / s3) }
+            a0 = r0 * factor; a1 = r1 * factor; a2 = r2 * factor; a3 = r3 * factor
+            radius = max(max(a0, a1), max(a2, a3))
+            oneRadius = (a0 == 0 || abs(a0 - radius) < 0.01)
+                && (a1 == 0 || abs(a1 - radius) < 0.01)
+                && (a2 == 0 || abs(a2 - radius) < 0.01)
+                && (a3 == 0 || abs(a3 - radius) < 0.01)
+                && radius <= min(bounds.width, bounds.height) / 2 + 0.01
+            if a0 > 0 { corners.insert(.layerMinXMinYCorner) }
+            if a1 > 0 { corners.insert(.layerMaxXMinYCorner) }
+            if a2 > 0 { corners.insert(.layerMaxXMaxYCorner) }
+            if a3 > 0 { corners.insert(.layerMinXMaxYCorner) }
+        }
         // An HDR fill needs its own layer's range (LLP 1100 D8): promote it.
         if fill != nil, !oneRadius || ColorRange.isHDR(fill) { promote(leaf.id, style: leaf.style); return }
-        var corners: CACornerMask = []
-        let masks: [CACornerMask] = [.layerMinXMinYCorner, .layerMaxXMinYCorner, .layerMaxXMaxYCorner, .layerMinXMaxYCorner]
-        for (v, mask) in zip(radii, masks) where v > 0 { corners.insert(mask) }
         let l = leaf.layer
-        CATransaction.begin(); CATransaction.setDisableActions(true)
-        defer { CATransaction.commit() }
+        let shadows = bounds.width > 0 && bounds.height > 0 && s.shadow != nil ? BoxShadowSpec.list(s.shadow, dark: leaf.dark) : []
+        let needTransaction = !shadows.isEmpty || leaf.shadow != nil
+        if needTransaction { CATransaction.begin(); CATransaction.setDisableActions(true) }
+        defer { if needTransaction { CATransaction.commit() } }
         if l.backgroundColor != fill { l.backgroundColor = fill }
         let cornerRadius = oneRadius ? radius : 0
         if l.cornerRadius != cornerRadius { l.cornerRadius = cornerRadius }
@@ -413,14 +470,13 @@ final class FlatLeaves {
         if l.cornerCurve != .circular { l.cornerCurve = .circular }
         let hidden = s.hidden
         if l.isHidden != hidden { l.isHidden = hidden }
-        let shadows = bounds.width > 0 && bounds.height > 0 ? BoxShadowSpec.list(s.shadow, dark: leaf.dark) : []
         if shadows.isEmpty {
             leaf.shadow?.removeFromSuperlayer(); leaf.shadow = nil
         } else {
             let caster = leaf.shadow ?? ShadowCaster()
             if caster.superlayer !== l { l.insertSublayer(caster, at: 0) }
             leaf.shadow = caster
-            let sizes = radii.map { CGSize(width: $0, height: $0) }
+            let sizes = [CGSize(width: a0, height: a0), CGSize(width: a1, height: a1), CGSize(width: a2, height: a2), CGSize(width: a3, height: a3)]
             let outline = BorderPaint.roundedRect(bounds, sizes)
             caster.cast(box: bounds, outline: outline, shadows: shadows.map { spec in
                 guard spec.spread != 0 else { return (outline, spec) }
@@ -439,6 +495,14 @@ final class FlatLeaves {
     /// stay flat under this parent.
     func place(_ parent: NodeView, _ ids: [UInt32]) -> [UInt32] {
         placements += 1
+        let kept = Set(ids)
+        for old in order[parent.id] ?? [] where !kept.contains(old) {
+            if let gone = leaves[old], gone.parent == parent.id {
+                gone.layer.removeFromSuperlayer()
+                gone.layer.flatHit = nil
+                gone.parent = nil
+            }
+        }
         let flat = ids.filter { leaves[$0] != nil }
         guard !flat.isEmpty else {
             if order.removeValue(forKey: parent.id) != nil { dirty.insert(parent.id) }
@@ -459,7 +523,11 @@ final class FlatLeaves {
         guard let leaf = leaves[id], ids.allSatisfy({ leaves[$0] != nil }), ids.isEmpty || !leaf.paint.clips else { return false }
         placements += 1
         for old in order[id] ?? [] where !ids.contains(old) {
-            if let gone = leaves[old], gone.parent == id { gone.layer.removeFromSuperlayer() }
+            if let gone = leaves[old], gone.parent == id {
+                gone.layer.removeFromSuperlayer()
+                gone.layer.flatHit = nil
+                gone.parent = nil
+            }
         }
         order[id] = ids.isEmpty ? nil : ids
         for kid in ids.compactMap({ leaves[$0] }) {
@@ -501,7 +569,7 @@ final class FlatLeaves {
     /// boxes (step 2), any other leaf as its own layer. Under a view, each
     /// directly above the child before it, or below the first view when
     /// none is before it; under a flat box, by rank, then tree order.
-    func flush() {
+    package func flush() {
         // Promotions create views while ops are applied; each affected
         // parent's latest child list is mounted once before drawing runs.
         mountPromoted()
@@ -531,6 +599,7 @@ final class FlatLeaves {
             for id in ids { leaves[id]?.layer.removeFromSuperlayer() }
             var made: [CAShapeLayer] = []
             var previous: CALayer?
+            let bounds = parent?.layoutHits?.bounds ?? []
             func put(_ layer: CALayer, at i: Int, frames: [CGRect]) {
                 layer.flatHit = parent.map { FlatHit(owner: $0, frames: frames) }
                 if let previous {
@@ -551,10 +620,10 @@ final class FlatLeaves {
                 }
                 var j = i + 1
                 if let key = runKey(leaf) {
-                    while j < ids.count, let next = leaves[ids[j]], runKey(next) == key { j += 1 }
+                    while j < ids.count, !bounds.contains(ids[j]), let next = leaves[ids[j]], runKey(next) == key { j += 1 }
                 }
                 if j - i >= 2 {
-                    let run = CAShapeLayer()
+                    let run = FlatRunLayer()
                     run.delegate = FlatRunAction.shared
                     let path = CGMutablePath()
                     for id in ids[i..<j] {
@@ -573,6 +642,7 @@ final class FlatLeaves {
                 i = j
             }
             if !made.isEmpty { runs[parentID] = made }
+            parent?.overflowClipGeometryChanged()
             if let host = drawing(parentID), let c = host.canvasAbove { c.needsCapture = true; host.canvases?.scheduleCapture() }
         }
     }
@@ -582,7 +652,7 @@ final class FlatLeaves {
     /// parent is a view, so a flat box above it is promoted first; its own
     /// children stay flat in it where a view can hold them so.
     @discardableResult
-    func promote(_ id: UInt32, style: NodeStyle? = nil) -> NodeView? {
+    package func promote(_ id: UInt32, style: NodeStyle? = nil) -> NodeView? {
         if let p = leaves[id]?.parent, leaves[p] != nil { promote(p) }
         guard let leaf = leaves.removeValue(forKey: id) else { return presenter.views[id] }
         promoted += 1
@@ -597,7 +667,7 @@ final class FlatLeaves {
             view.frame = placed.drawn
             view.grid = placed
             if let content = leaf.content { view.applyKernelContentBox(content.box, padding: content.padding) }
-            view.alpha = CGFloat(leaf.opacity)
+            view.presentOpacity(CGFloat(leaf.opacity))
         }
         presenter.views[id] = view
         if leaf.rank != 0 { view.setRank(leaf.rank) }

@@ -22,13 +22,21 @@ pub(crate) fn layout_position(arena: &NodeArena, slot: u32) -> PositionType {
 /// no author's, and the box goes to the top layer as any other popover.
 pub(crate) fn of(style: &crate::StyleProps, props: &crate::PropList) -> PositionType {
     let authored = style.position_type;
-    let sticky =
-        authored == PositionType::Sticky && style.written.has(crate::StyleId::PositionType);
-    if props.str(crate::PropId::Popover).is_some() && !sticky {
+    if props.str(crate::PropId::Popover).is_some() && !wrote_sticky(style) {
         PositionType::Absolute
     } else {
         authored
     }
+}
+
+/// Whether the author wrote `position: sticky` in `style`. A platform
+/// start's sticky is not the author's: `written` names none of its rows.
+/// A popover keeps this sticky and no other ([`of`]), so a grouped list's
+/// section header that is also a popover answers as its layout does: `true`
+/// with an authored sticky, which keeps it in its section's flow, and
+/// `false` without one, which puts it in the top layer.
+pub(crate) fn wrote_sticky(style: &crate::StyleProps) -> bool {
+    style.position_type == PositionType::Sticky && style.written.has(crate::StyleId::PositionType)
 }
 
 /// Whether `slot` is in the top layer: a popover its author didn't make
@@ -36,6 +44,14 @@ pub(crate) fn of(style: &crate::StyleProps, props: &crate::PropList) -> Position
 pub(crate) fn lifted(arena: &NodeArena, slot: u32) -> bool {
     arena.props(slot).str(crate::PropId::Popover).is_some()
         && layout_position(arena, slot) == PositionType::Absolute
+}
+
+/// Whether `slot` is a top-layer box, laid out apart from its parent's
+/// subtree. An inline run or image that says `popover` is lifted but
+/// stays in its paragraph's text: `Kernel::imply_blocks` gives it
+/// no block, and a content region publishes it with its paragraph.
+pub(crate) fn is_box(arena: &NodeArena, slot: u32) -> bool {
+    arena.top_layer_slots.contains(slot) && !arena.in_paragraph(slot)
 }
 
 /// A top-layer box's engine style: absolute, out of flow, its insets
@@ -47,7 +63,8 @@ pub(crate) fn lifted(arena: &NodeArena, slot: u32) -> bool {
 pub(crate) fn apply(arena: &NodeArena, slot: u32, s: &mut taffy::style::Style) {
     if layout_position(arena, slot) == PositionType::Absolute {
         s.position = taffy::style::Position::Absolute;
-        let (style, env) = (arena.effective_style(slot), arena.env());
+        let (style, env) = (arena.effective_style(slot), arena.env_of(slot));
+        let env = &*env;
         s.inset = taffy::geometry::Rect {
             top: style.top.to_lpa(env),
             right: style.right.to_lpa(env),
@@ -65,12 +82,31 @@ pub(crate) fn prop_changed(
     arena: &mut NodeArena,
     layout: &mut dyn crate::layout::LayoutMirror,
     slot: u32,
-    prop: crate::PropId,
+    (prop, old): (crate::PropId, Option<&crate::PropValue>),
 ) -> bool {
+    if prop == crate::PropId::SemanticTag
+        && (arena.props(slot).str(prop) == Some("dialog")
+            || old.and_then(|v| v.as_str()) == Some("dialog"))
+    {
+        if arena.props(slot).str(prop) != Some("dialog") {
+            arena.alert_state.measured_dialogs.remove(slot);
+        }
+        if let Some(node) = arena.taffy(slot) {
+            layout.restyle(arena, slot, node);
+        }
+        return true;
+    }
+    if prop == crate::PropId::BackgroundMaterial {
+        return crate::style::fixed::sync_cb(arena, layout, slot);
+    }
     if prop != crate::PropId::Popover {
         return false;
     }
-    arena.refresh_sticky(slot);
+    // No longer a popover, it is none its host shows: a popover again, it starts closed
+    if arena.props(slot).str(prop).is_none() {
+        arena.alert_state.shown.remove(slot);
+    }
+    arena.refresh_style_sets(slot);
     if let Some(node) = arena.taffy(slot) {
         layout.restyle(arena, slot, node);
     }

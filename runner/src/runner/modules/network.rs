@@ -8,23 +8,13 @@
 
 use super::super::{DataSource, Runner};
 use super::{CallOrigin, Json, ModulesRow, Route};
-use crate::local_network::{Reach, State};
+use crate::local_network::State;
 use serde_json::json;
 
 /// The permission whose state the hop rule reads.
 pub(super) const PERMISSION: &str = "local-network";
 
 impl<D: DataSource> Runner<D> {
-    /// What a request asked under `origin` carries: under the agent, with the
-    /// app's local-network permission answered by the substitute, that
-    /// permission's state stands for the host's fact.
-    pub(in crate::runner) fn reach_of(&self, origin: CallOrigin) -> Reach {
-        Reach {
-            origin,
-            substitute: self.local_network_substitute(),
-        }
-    }
-
     /// Whether permission `name`'s fact is the host's (`"fact": "host"`), so
     /// `unknown` is a state the agent may prefer.
     pub(super) fn host_keeps(&self, name: &str) -> bool {
@@ -34,7 +24,7 @@ impl<D: DataSource> Runner<D> {
         })
     }
 
-    fn local_network_substitute(&self) -> Option<State> {
+    pub(super) fn local_network_substitute(&self) -> Option<State> {
         let row = (self.plan.modules.iter())
             .find(|m| self.substitute(m)["permission"]["name"] == PERMISSION)?;
         if self.route(row) == Route::Real {
@@ -85,28 +75,6 @@ impl<D: DataSource> Runner<D> {
         Some(found.map_or_else(|| json!({ "error": "NotFoundError" }), service_info))
     }
 
-    /// Whether a preferred value for a `browse` source is a network: each
-    /// entry names its instance, type, host and port.
-    pub(super) fn network_checked(&self, value: &Json) -> Result<(), String> {
-        let entries = value
-            .as_array()
-            .ok_or("the network is a list of services")?;
-        for e in entries {
-            let fields = e["name"].is_string()
-                && e["type"]
-                    .as_str()
-                    .is_some_and(exact_grants::is_service_type)
-                && e["host"].is_string()
-                && e["port"].as_u64().is_some_and(|p| (1..=65535).contains(&p));
-            if !fields {
-                return Err(format!(
-                    "each service has a `name`, a `type` (`_<name>._tcp`), a `host` and a `port`: {e}"
-                ));
-            }
-        }
-        Ok(())
-    }
-
     /// The keys a change to `key`'s preferred value asks again: its own, and
     /// each source that reads its network (`"from"`).
     pub(super) fn network_dependents(&self, key: &str) -> Vec<String> {
@@ -132,8 +100,13 @@ impl<D: DataSource> Runner<D> {
         let readers = self.extensions.readers.get(&self.key(row));
         readers.into_iter().flatten().any(|(i, group)| {
             groups.contains(group)
-                && self.resources.get(*i).is_some_and(Option::is_some)
-                && self.origin_asked(*i).is_none_or(|o| o == CallOrigin::App)
+                && self
+                    .resources
+                    .get(*i)
+                    .is_some_and(|row| row.state.is_some())
+                && self
+                    .asked_cause(*i)
+                    .is_none_or(|c| c.origin() == CallOrigin::App)
         })
     }
 }
@@ -164,4 +137,26 @@ fn service_info(e: &Json) -> Json {
         },
         "txt": txt,
     })
+}
+
+/// Whether a preferred value for a `browse` source is a network: each
+/// entry names its instance, type, host and port.
+pub(super) fn network_checked(value: &Json) -> Result<(), String> {
+    let entries = value
+        .as_array()
+        .ok_or("the network is a list of services")?;
+    for e in entries {
+        let fields = e["name"].is_string()
+            && e["type"]
+                .as_str()
+                .is_some_and(exact_grants::is_service_type)
+            && e["host"].is_string()
+            && e["port"].as_u64().is_some_and(|p| (1..=65535).contains(&p));
+        if !fields {
+            return Err(format!(
+                "each service has a `name`, a `type` (`_<name>._tcp`), a `host` and a `port`: {e}"
+            ));
+        }
+    }
+    Ok(())
 }

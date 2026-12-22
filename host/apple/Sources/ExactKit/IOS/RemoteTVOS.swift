@@ -21,6 +21,7 @@ extension NodeView {
         if isNativeButton { return false } // UIKit owns the single focus stop (LLP 1104 D6).
         if let index = explicitTabIndex, index < 0 { return false }
         if cssVisibilityHidden { return false } // no remote stop, nor Select (e28279b3b)
+        if placedAncestor != nil { return false } // the focus engine would find it at its own frame, not where the surface draws it
         return canBecomeFirstResponder || (!disabled && !inert && handlers.contains("press")) || focusableScroller
     }
 
@@ -116,6 +117,8 @@ extension ScrollView {
     /// Scrolls most of a screenful toward `heading`, when there is more that
     /// way; false at the edge, where the move leaves.
     func remoteStep(_ heading: UIFocusHeading) -> Bool {
+        let vertical = heading.contains(.down) || heading.contains(.up)
+        guard vertical ? scrollsY : scrollsX else { return false }
         let inset = adjustedContentInset, end = maxOffset
         let now = CACurrentMediaTime()
         // One input is one step: the Simulator (and a keyboard) sends an
@@ -123,7 +126,9 @@ extension ScrollView {
         if let last = remoteStepTarget, now - last.at < 0.06 { return true }
         // A step's animation runs about 0.3 s; a press during it adds to its target.
         let pending = remoteStepTarget.flatMap { now - $0.at < 0.35 ? $0.offset : nil }
-        let start = pending ?? contentOffset
+        // Along the axes it steps, since a script may have moved one the style hides after the step began
+        let here = contentOffset
+        let start = CGPoint(x: scrollsX ? (pending?.x ?? here.x) : here.x, y: scrollsY ? (pending?.y ?? here.y) : here.y)
         var offset = start
         if heading.contains(.down) { offset.y = min(offset.y + bounds.height * 0.8, end.y - inset.top) }
         else if heading.contains(.up) { offset.y = max(offset.y - bounds.height * 0.8, -inset.top) }
@@ -214,7 +219,7 @@ extension Presenter {
     /// While a video's full-screen player shows, AVKit handles the remote:
     /// the session's own Menu and Play/Pause recognizers come off.
     var remoteKeysSuspended: Bool { views.values.contains { $0.video?.isFullscreen == true } }
-    func remoteKeysChanged() {
+    package func remoteKeysChanged() {
         menuKey.sync()
         playPauseKey.sync()
     }
@@ -228,7 +233,7 @@ final class PlayPauseKey: NSObject {
 
     init(presenter: Presenter) { self.presenter = presenter }
 
-    private var video: VideoView? {
+    private var video: (any VideoPlaying)? {
         presenter.views.values.filter { $0.video != nil && $0.window != nil }.min { $0.id < $1.id }?.video
     }
 
@@ -268,12 +273,24 @@ final class MenuKey: NSObject {
         }
     }
 
-    /// The shown, enabled press target that declares Escape as its key.
+    /// The shown, enabled press target that declares Escape as its key, scoped
+    /// to the active modal boundary and topmost open layer without stealing
+    /// light-dismiss from an open auto popover.
     private var escapeControl: NodeView? {
-        presenter.carrying("accessibilityKeyShortcuts").first {
-            $0.window != nil && !sequence(first: $0 as UIView, next: \.superview).contains(where: \.isHidden) && !$0.disabled && !$0.inert && $0.handlers.contains("press")
-                && ($0.props["accessibilityKeyShortcuts"] ?? "").split(whereSeparator: \.isWhitespace).contains("Escape")
+        let modal = presenter.shortcutModal
+        let autoFloor = presenter.shortcutAutoEscapeFloor()
+        var best: NodeView?
+        var bestRank = -1
+        for node in presenter.carrying("accessibilityKeyShortcuts") {
+            guard node.window != nil && !sequence(first: node as UIView, next: \.superview).contains(where: \.isHidden)
+                && !node.disabled && !node.inert && node.handlers.contains("press")
+                && (node.props["accessibilityKeyShortcuts"] ?? "").split(whereSeparator: \.isWhitespace).contains("Escape")
+                && (modal == nil || presenter.shortcutWithin(node, modal!)) else { continue }
+            let rank = presenter.shortcutLayerRank(of: node)
+            if autoFloor > 0 && rank < autoFloor { continue }
+            if rank > bestRank { best = node; bestRank = rank }
         }
+        return best
     }
 
     @objc private func menu() {

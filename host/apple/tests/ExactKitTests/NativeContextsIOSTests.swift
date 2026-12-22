@@ -2,6 +2,8 @@
 import UIKit
 import XCTest
 @testable import ExactKit
+@testable import ExactControls
+@testable import ExactCollections
 
 /// LLP 1069.011.000 on UIKit: a native button goes where a button goes, read
 /// through its face (D1) — a swipe action drawn from its symbol and accent
@@ -11,14 +13,15 @@ import XCTest
 final class NativeContextsIOSTests: XCTestCase {
     private var window: UIWindow!
 
-    private func presenter(_ ops: [[String: Any]], faces: [UInt32: ButtonFace]) -> Presenter {
+    /// `ops` applied in a window with `faces` for its native buttons, and what the kernel decides UIKit draws for each group in `segments`.
+    private func presenter(_ ops: [[String: Any]], faces: [UInt32: ButtonFace], segments: [[String: Any]] = []) -> Presenter {
         let p = Presenter()
         p.buttonFace = { faces[$0] ?? ButtonFace() }
         window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 400))
         p.viewport.frame = window.bounds
         window.addSubview(p.viewport)
         window.makeKeyAndVisible()
-        p.apply(wireBatch(ops))
+        p.apply(segments.isEmpty ? wireBatch(ops) : wireBatch(ops, segments: segments))
         return p
     }
     private func face(_ title: String?, symbol: String? = nil, label: String? = nil) -> ButtonFace {
@@ -141,7 +144,7 @@ final class NativeContextsIOSTests: XCTestCase {
             faces: [4: face("Delete", symbol: "trash"), 5: face(nil, symbol: "bell", label: "Hide alerts"), 6: face("Pin", symbol: "pin", label: "Pin"), 9: face("Flag", symbol: "flag", label: "Flag"),
                     11: face(nil, symbol: "archivebox", label: "Archive")])
         let owner = try XCTUnwrap(p.views[1])
-        p.swipeActions.touch(owner)
+        p.swipeHost.touch(owner)
         let table = try XCTUnwrap(owner.subviews.compactMap { $0 as? UITableView }.first)
         XCTAssertTrue(table.touchesShouldCancel(in: NativeButtonIOS(configuration: .bordered())), "a pan takes a native body button's touch")
         let configuration = try XCTUnwrap(table.delegate?.tableView?(table, trailingSwipeActionsConfigurationForRowAt: IndexPath(row: 0, section: 0)))
@@ -168,57 +171,86 @@ final class NativeContextsIOSTests: XCTestCase {
         XCTAssertEqual(pressed, [5])
     }
 
-    private func tablist(_ faces: [UInt32: ButtonFace], labels: [Int: String] = [:], role: String = "tablist") -> Presenter {
-        var ops = view(1, ["accessibilityRole": role])
+    private func tablist(_ faces: [UInt32: ButtonFace], labels: [Int: String] = [:]) -> Presenter {
+        var ops = view(1, ["accessibilityRole": "tablist"])
         for (i, id) in [2, 3, 4].enumerated() {
-            var props = ["accessibilityRole": role == "radiogroup" ? "radio" : "tab"]
-            if i == 0 { props[role == "radiogroup" ? "accessibilityChecked" : "accessibilitySelected"] = "true" }
+            var props = ["accessibilityRole": "tab"]
+            if i == 0 { props["accessibilitySelected"] = "true" }
             if let label = labels[id] { props["accessibilityLabel"] = label }
             ops += native(id, props, x: Double(i) * 100, w: 100)
         }
-        return presenter(ops + [["op": "children", "id": 1, "ids": [2, 3, 4]], ["op": "roots", "ids": [1]]], faces: faces)
+        // A tab bar where each tab is a symbol over its words, as the kernel decides (`NodeArena::apple_group`)
+        let bar = faces.values.allSatisfy { $0.symbol != nil && $0.title != nil }
+        return presenter(ops + [["op": "children", "id": 1, "ids": [2, 3, 4]], ["op": "roots", "ids": [1]]], faces: faces,
+                         segments: [bar ? tabBar(1, [2, 3, 4]) : segmented(1, [2, 3, 4])])
     }
 
     /// A written `appearance="none"` keeps a radio group's authored keys, as it
     /// keeps a tablist's: the author's design, not `UISegmentedControl`, with
     /// WAI-ARIA's radio group keys: one Tab stop (the checked radio), and the
-    /// arrows focus and press the next or previous radio, wrapping.
+    /// arrows focus and press the next or previous radio, wrapping. The
+    /// kernel decides them (LLP 1166.000), so the group is booted from
+    /// tests/fixtures/painted-groups.contract, whose own buttons change what
+    /// the group shows.
     func testAWrittenAppearanceNoneKeepsAnAuthoredRadioGroup() throws {
-        let p = tablist([2: face("Day"), 3: face("Week"), 4: face("Month")], role: "radiogroup")
-        XCTAssertNotNil(p.segments.control(of: 1), "a radio group is a segmented control")
-        p.apply(wireBatch([["op": "style", "id": 1, "style": ["appearance": "none", "written": ["appearance"]]]]))
-        XCTAssertNil(p.segments.control(of: 1))
-        XCTAssertFalse(try XCTUnwrap(p.views[2]).isHidden, "its authored radios show")
+        let path = try XCTUnwrap(ProcessInfo.processInfo.environment["EXACT_PAINTED_GROUPS_PLAN"])
+        let session = ExactApp.shared.makeSession(label: "painted-groups")
+        defer { session.destroy() }
+        let controller = UIViewController()
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: .zero)
+        window.frame = CGRect(x: 0, y: 0, width: 400, height: 850)
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        session.presenter.viewport.frame = window.bounds
+        controller.view.addSubview(session.presenter.viewport)
+        XCTAssertNil(session.boot(plan: try Data(contentsOf: URL(fileURLWithPath: path)), size: window.bounds.size).error)
+        window.layoutIfNeeded()
+        let p = session.presenter
+        let node = { (id: String) in try XCTUnwrap(p.views.values.first { $0.props["testId"] == id }, id) }
+        let act = { (id: String) in session.apply(session.runtime.press(try node(id).id, now: session.now())) }
+        let group = try node("period").id
+        XCTAssertNotNil(p.segments.control(of: group), "a radio group is a segmented control")
+        try act("paint")
+        XCTAssertNil(p.segments.control(of: group))
+        let (day, week, month) = (try node("period-Day"), try node("period-Week"), try node("period-Month"))
+        XCTAssertFalse(day.isHidden, "its authored radios show")
         var pressed: [UInt32] = []
-        p.onPress = { pressed.append($0) }
-        p.press(3)
-        XCTAssertEqual(pressed, [3])
-        let (day, week, month) = (try XCTUnwrap(p.views[2]), try XCTUnwrap(p.views[3]), try XCTUnwrap(p.views[4]))
+        let press = p.onPress
+        p.onPress = { pressed.append($0); press?($0) }
+        p.press(week.id)
+        XCTAssertEqual(pressed, [week.id])
         XCTAssertEqual([day, week, month].map(\.ariaRadioTabStop), [true, false, false], "the checked radio is the one stop")
         pressed = []
-        XCTAssertTrue(p.controls.radioKey(day, "ArrowRight", held: ""))
-        XCTAssertTrue(p.controls.radioKey(day, "ArrowLeft", held: ""))
-        XCTAssertFalse(p.controls.radioKey(day, "a", held: ""))
-        XCTAssertEqual(pressed, [3, 4], "the next radio, then the previous one wrapping")
-        p.apply(wireBatch([["op": "props", "id": 2, "set": ["accessibilityChecked": "false"]], ["op": "props", "id": 3, "set": ["accessibilityChecked": "true"]]]))
+        XCTAssertTrue(p.controls.roleKey(day, "ArrowRight", held: ""))
+        XCTAssertTrue(p.controls.roleKey(day, "ArrowLeft", held: ""))
+        XCTAssertFalse(p.controls.roleKey(day, "a", held: ""))
+        XCTAssertEqual(pressed, [week.id, month.id], "the next radio, then the previous one wrapping")
+        try act("choose-Week")
+        // While a member has the focus it is the stop whatever is checked
+        // (LLP 1166.000 D1); with the focus out of the group, the checked radio.
+        XCTAssertEqual([day, week, month].map(\.ariaRadioTabStop), [false, false, true], "the focused radio is the stop")
+        XCTAssertTrue(month.resignFirstResponder())
         XCTAssertEqual([day, week, month].map(\.ariaRadioTabStop), [false, true, false])
         // Right-to-left swaps Left and Right; a hidden radio is no target and no stop.
-        p.apply(wireBatch([["op": "style", "id": 1, "style": ["appearance": "none", "written": ["appearance"], "direction": "rtl"]]]))
+        try act("flip")
         pressed = []
-        XCTAssertTrue(p.controls.radioKey(week, "ArrowRight", held: ""))
-        XCTAssertTrue(p.controls.radioKey(week, "ArrowLeft", held: ""))
-        XCTAssertTrue(p.controls.radioKey(week, "ArrowDown", held: ""))
-        XCTAssertEqual(pressed, [2, 4, 4])
-        p.apply(wireBatch([["op": "style", "id": 1, "style": ["appearance": "none", "written": ["appearance"]]],
-                           ["op": "style", "id": 4, "style": ["visibility": "hidden"]]]))
+        XCTAssertTrue(p.controls.roleKey(week, "ArrowRight", held: ""))
+        XCTAssertTrue(p.controls.roleKey(week, "ArrowLeft", held: ""))
+        XCTAssertTrue(p.controls.roleKey(week, "ArrowDown", held: ""))
+        XCTAssertEqual(pressed, [day.id, month.id, month.id])
+        try act("flip")
+        try act("hide")
         pressed = []
-        XCTAssertTrue(p.controls.radioKey(week, "ArrowDown", held: ""))
-        XCTAssertEqual(pressed, [2], "the hidden radio is passed over")
-        p.apply(wireBatch([["op": "props", "id": 3, "set": ["accessibilityChecked": "false"]], ["op": "props", "id": 4, "set": ["accessibilityChecked": "true"]]]))
+        XCTAssertTrue(p.controls.roleKey(week, "ArrowDown", held: ""))
+        XCTAssertEqual(pressed, [day.id], "the hidden radio is passed over")
+        try act("choose-Month")
+        XCTAssertTrue(day.resignFirstResponder())
         XCTAssertEqual([day, week, month].map(\.ariaRadioTabStop), [true, false, false], "a hidden checked radio is not the stop")
-        p.apply(wireBatch([["op": "style", "id": 1, "style": ["appearance": "auto", "written": ["appearance"]]]]))
+        try act("paint")
         XCTAssertNil(day.ariaRadioGroup, "a projected group's keys are the segmented control's")
-        XCTAssertNotNil(p.segments.control(of: 1))
+        XCTAssertNotNil(p.segments.control(of: group))
     }
 
     /// Opacity only paints (CSS); `visibility: hidden` and `inert` take input away.
@@ -270,6 +302,9 @@ final class NativeContextsIOSTests: XCTestCase {
         XCTAssertFalse(control.isEnabled, "authored inert still disables the control")
     }
 
+    /// A choice and a new box that a tablist no frame has shown yet takes in an animation UIKit has open take effect
+    /// at once, with no animation left on its control (`Presenter.moveOrPlace`); a tablist that showed moves with the
+    /// animation (`ShownIOSTests`).
     func testModelSelectionAndFinalSegmentLayoutDoNotInheritRouteAnimations() throws {
         guard hostedWindowScene() != nil else {
             throw missing("scene", "UIKit's rendered selection needs an app's window")
@@ -299,29 +334,30 @@ final class NativeContextsIOSTests: XCTestCase {
     }
 
     func testSegmentLabelsKeepSelectionAndAvailabilityCurrent() throws {
+        guard Presenter.axRuntimeLoaded else { throw missing("accessibility", "UIKit makes a segment's element only for an assistive client") }
         let control = LabelledSegmentedControl(items: ["One", "Two"])
         control.frame = CGRect(x: 0, y: 0, width: 300, height: 32)
         control.segmentIDs = ["one", "two"]
         control.selectedSegmentIndex = 0
         control.layoutIfNeeded()
-        let segments = control.segmentViews
+        let segments = control.accessibilitySegments
         XCTAssertEqual(segments.count, 2)
         guard segments.count == 2 else { return }
         XCTAssertTrue(segments[0].accessibilityTraits.contains(.selected))
         control.selectedSegmentIndex = 1
-        control.labelSegments()
+        _ = control.accessibilitySegments
         XCTAssertFalse(segments[0].accessibilityTraits.contains(.selected))
         XCTAssertTrue(segments[1].accessibilityTraits.contains(.selected))
         control.segmentUnavailable = [false, true]
-        control.labelSegments()
+        _ = control.accessibilitySegments
         XCTAssertTrue(segments[1].accessibilityTraits.contains(.notEnabled))
         control.isEnabled = false
-        control.labelSegments()
+        _ = control.accessibilitySegments
         XCTAssertTrue(segments.allSatisfy { $0.accessibilityTraits.contains(.notEnabled) })
         control.isEnabled = true
         control.segmentUnavailable = [false, false]
         control.selectedSegmentIndex = 0
-        control.labelSegments()
+        _ = control.accessibilitySegments
         XCTAssertTrue(segments[0].accessibilityTraits.contains(.selected))
         XCTAssertFalse(segments[1].accessibilityTraits.contains(.selected))
         XCTAssertFalse(segments.contains { $0.accessibilityTraits.contains(.notEnabled) })
@@ -343,7 +379,8 @@ final class NativeContextsIOSTests: XCTestCase {
         XCTAssertEqual(control.backgroundColor?.cgColor.components, [0, 0, 1, 1])
         p.apply(wireBatch([["op": "style", "id": 1, "style": [:]]]))
         XCTAssertNil(control.backgroundColor, "removing the colour restores UIKit's appearance")
-        p.apply(wireBatch([["op": "style", "id": 1, "style": ["appearance": "none", "background_color": [255, 0, 0, 255], "written": ["appearance"]]]]))
+        p.apply(wireBatch([["op": "style", "id": 1, "style": ["appearance": "none", "background_color": [255, 0, 0, 255], "written": ["appearance"]]]],
+                          segments: [authored(1)]))
         owner.layer.displayIfNeeded()
         XCTAssertNil(p.segments.control(of: 1))
         XCTAssertEqual(owner.layer.backgroundColor?.components, [1, 0, 0, 1], "the authored box draws its own background again")
@@ -357,6 +394,11 @@ final class NativeContextsIOSTests: XCTestCase {
         XCTAssertEqual(bar.items?.map(\.title), ["Inbox", "Sent", "Trash"])
         XCTAssertEqual(bar.items?.map(\.accessibilityLabel), ["Inbox, three unread", "Sent", "Trash"], "a tab's label names its item")
         XCTAssertTrue(bar.selectedItem === bar.items?.first)
+        // A tab that takes drops keeps the tablist authored, as a drop over the bar would reach no tab (LLP 1094.002 D5)
+        try XCTUnwrap(p.views[3]).handlers.insert("drop")
+        p.segments.sync()
+        XCTAssertNil(p.views[1]?.subviews.compactMap { $0 as? UITabBar }.first)
+        XCTAssertFalse(try XCTUnwrap(p.views[3]).isHidden, "the tab that takes drops shows")
         // Titles alone: segments with those titles.
         p = tablist([2: face("Day"), 3: face("Week"), 4: face("Month")])
         var segments = try XCTUnwrap(p.views[1]?.subviews.compactMap { $0 as? UISegmentedControl }.first)
@@ -404,7 +446,8 @@ final class NativeContextsIOSTests: XCTestCase {
         XCTAssertEqual(segments.selectedSegmentIndex, 0)
         // A tablist that gains a tab gets a new control, which shows the selection.
         p.buttonFace = { [unowned self] id in self.face(["Day", "Week", "Month", "Year"][Int(id) - 2]) }
-        p.apply(wireBatch(native(5, ["accessibilityRole": "tab"], x: 300, w: 100) + [["op": "children", "id": 1, "ids": [2, 3, 4, 5]]]))
+        p.apply(wireBatch(native(5, ["accessibilityRole": "tab"], x: 300, w: 100) + [["op": "children", "id": 1, "ids": [2, 3, 4, 5]]],
+                          segments: [segmented(1, [2, 3, 4, 5])]))
         p.segments.sync()
         let rebuilt = try XCTUnwrap(p.views[1]?.subviews.compactMap { $0 as? UISegmentedControl }.first)
         XCTAssertEqual(rebuilt.numberOfSegments, 4)
@@ -418,7 +461,10 @@ final class NativeContextsIOSTests: XCTestCase {
             ops += native(id, ["accessibilityRole": "radio", "accessibilityChecked": id == checked ? "true" : "false", "testId": "tip-\(id)"],
                           x: Double(i) * 100, w: 100)
         }
-        return presenter(ops + [["op": "children", "id": 1, "ids": [2, 3, 4]], ["op": "roots", "ids": [1]]], faces: faces)
+        // A segment where each radio's face is its words alone or its symbol alone, as the kernel decides
+        let shown = faces.values.allSatisfy { ($0.title == nil) != ($0.symbol == nil) }
+        return presenter(ops + [["op": "children", "id": 1, "ids": [2, 3, 4]], ["op": "roots", "ids": [1]]], faces: faces,
+                         segments: shown ? [segmented(1, [2, 3, 4])] : [])
     }
 
     /// LLP 1116.004 D5.2: a value chosen from a few is a radio group, and a
@@ -511,7 +557,9 @@ final class NativeContextsIOSTests: XCTestCase {
 
     /// LLP 1116.003 (r5 weather: "ExactSegmentedControl covers its middle"):
     /// a real touch on a tab a segmented control draws aims at its segment,
-    /// the control taking the touch, never at the hidden authored tab.
+    /// the control taking the touch, never at the hidden authored tab. The
+    /// control is what shows the tab, which an attached tap checks before it
+    /// aims (LLP 1012.000).
     func testARealTouchAimsAtTheSegmentItsControlDraws() throws {
         let session = ExactApp.shared.makeSession(label: "segment-aim")
         defer { session.destroy() }
@@ -528,10 +576,14 @@ final class NativeContextsIOSTests: XCTestCase {
         window.rootViewController?.view.addSubview(p.viewport)
         var ops = view(1, ["accessibilityRole": "tablist"])
         for (i, id) in [2, 3, 4].enumerated() { ops += native(id, ["accessibilityRole": "tab"], x: Double(i) * 100, w: 100) }
-        p.apply(wireBatch(ops + [["op": "children", "id": 1, "ids": [2, 3, 4]], ["op": "roots", "ids": [1]]]))
+        p.apply(wireBatch(ops + [["op": "children", "id": 1, "ids": [2, 3, 4]], ["op": "roots", "ids": [1]]], segments: [segmented(1, [2, 3, 4])]))
         let control = try XCTUnwrap(p.views[1]?.subviews.compactMap { $0 as? UISegmentedControl }.first)
         control.layoutIfNeeded()
-        let reply = Agent(session: session).aim(["id": 3, "aim": ["press": true]])
+        let agent = Agent(session: session), tablist = try XCTUnwrap(p.views[1]), week = try XCTUnwrap(p.views[3])
+        XCTAssertTrue(week.isHidden, "the host hides the tab its control draws")
+        XCTAssertTrue(agent.shownView(week) === control, "the control shows the tab")
+        XCTAssertTrue(agent.shownView(tablist) === tablist, "a node drawn as itself shows itself")
+        let reply = agent.aim(["id": 3, "aim": ["press": true]])
         try requireFront(window)
         let aim = try XCTUnwrap(reply["aim"] as? [String: Any], "\(reply)")
         let w = try XCTUnwrap(aim["window"] as? [Double])
@@ -736,6 +788,27 @@ final class NativeContextsIOSTests: XCTestCase {
         XCTAssertEqual(sheet.midX, invoker.midX, accuracy: 2, "centred across it")
     }
 
+    /// `position-area: left` on the sheet: to its invoker's left, as CSS
+    /// places the left column and the Mac's popover takes `.minX`; UIKit's
+    /// arrow then points right, at the invoker.
+    func testALeftColumnSheetOpensToItsInvokersLeft() throws {
+        let (p, controller, scene) = chooser({ Self.providers })
+        defer { p.menus.reset(); window.isHidden = true }
+        p.apply(wireBatch([["op": "style", "id": 2, "style": ["position_area": "left"]],
+                           ["op": "children", "id": 2, "ids": [3, 4, 5]],
+                           ["op": "frame", "id": 1, "x": 300.0, "y": 150.0, "w": 90.0, "h": 40.0]]))
+        let source = try XCTUnwrap(p.views[1])
+        XCTAssertEqual(p.menus.activate(source), true)
+        let alert = try XCTUnwrap(controller.presentedViewController as? UIAlertController)
+        let presentation = try XCTUnwrap(alert.popoverPresentationController)
+        XCTAssertEqual(presentation.permittedArrowDirections, .right)
+        XCTAssertFalse(presentation.canOverlapSourceViewRect)
+        guard scene else { throw missing("scene", "a presentation completes only in a scene's window") }
+        settle(p) { !p.menus.inTransition }
+        let sheet = alert.view.convert(alert.view.bounds, to: nil), invoker = source.convert(source.bounds, to: nil)
+        XCTAssertLessThanOrEqual(sheet.maxX, invoker.minX + 1, "sheet \(sheet) left of invoker \(invoker)")
+    }
+
     /// With no `position-area`, a sheet points at its whole invoker with
     /// UIKit's arrow on the side UIKit picks and never covers it, as a
     /// UIAlertController presented from a control does by default. Without a
@@ -838,8 +911,62 @@ final class NativeContextsIOSTests: XCTestCase {
         XCTAssertTrue(try row().image === img.image, "a symbol img, as itself")
         let context = try XCTUnwrap(CGContext(data: nil, width: 64, height: 32, bitsPerComponent: 8, bytesPerRow: 256,
             space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
-        XCTAssertEqual(MenuHost.rowImage(try XCTUnwrap(context.makeImage())).size, CGSize(width: 24, height: 12),
+        XCTAssertEqual(MenuHost.rowImage(try XCTUnwrap(context.makeImage()), template: false).size, CGSize(width: 24, height: 12),
                        "a bitmap, fit in the row's icon box with its ratio kept")
+    }
+
+    func testATintedRasterMenuRowUsesTemplateRenderingAndUpdatesImageKey() throws {
+        final class StubBitmap: ImageBitmap {
+            let image: CGImage
+            let naturalSize: CGSize
+            let headroom: Float = 0
+            let isHDR = false
+            init(_ image: CGImage) {
+                self.image = image
+                self.naturalSize = CGSize(width: image.width, height: image.height)
+            }
+        }
+        final class StubLease: ImageLease {
+            let id: UInt64 = 1
+            let image: any ImageBitmap
+            init(_ bitmap: StubBitmap) { image = bitmap }
+        }
+        let p = presenter(
+            [["op": "create", "id": 1, "kind": "button", "handlers": [], "props": ["popovertarget": "actions"], "style": [:]],
+             ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 100.0, "h": 40.0]]
+                + view(2, ["popover": "auto", "id": "actions", "accessibilityRole": "menu"])
+                + [["op": "create", "id": 3, "kind": "button", "handlers": ["press"], "props": ["popovertarget": "actions", "popovertargetaction": "hide"], "style": [:]],
+                   ["op": "frame", "id": 3, "x": 0.0, "y": 0.0, "w": 200.0, "h": 40.0],
+                   ["op": "create", "id": 4, "kind": "image", "handlers": [], "props": ["imageSource": "assets/icons/apple-app-store.png"], "style": [:]],
+                   ["op": "frame", "id": 4, "x": 0.0, "y": 0.0, "w": 24.0, "h": 24.0],
+                   ["op": "children", "id": 3, "ids": [4]], ["op": "children", "id": 2, "ids": [3]], ["op": "roots", "ids": [1, 2]]],
+            faces: [3: face("View in App Store Connect")])
+        let pop = try XCTUnwrap(p.views[2])
+        let rowView = try XCTUnwrap(p.views[3])
+        let img = try XCTUnwrap(p.views[4])
+        let ctx = try XCTUnwrap(CGContext(data: nil, width: 72, height: 72, bitsPerComponent: 8, bytesPerRow: 288,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        img.raster = StubLease(StubBitmap(try XCTUnwrap(ctx.makeImage())))
+        func actionImage() throws -> UIImage {
+            try XCTUnwrap((p.menus.items(of: pop).first as? UIAction)?.image)
+        }
+        XCTAssertEqual(try actionImage().renderingMode, .alwaysOriginal, "untinted raster menu row stays original")
+        let untintedKey = p.menus.imageKey(of: rowView)
+
+        p.apply(wireBatch([["op": "style", "id": 4, "style": ["tint_color": [[28, 32, 36, 255], [237, 238, 240, 255]]]]]))
+        XCTAssertEqual(try actionImage().renderingMode, .alwaysTemplate, "tinted raster menu row renders as template")
+        let tintedKey = p.menus.imageKey(of: rowView)
+        XCTAssertNotEqual(untintedKey, tintedKey, "imageKey changes when tint_color toggles template mode")
+
+        p.apply(wireBatch([["op": "style", "id": 4, "style": ["tint_color": NSNull()]]]))
+        XCTAssertEqual(try actionImage().renderingMode, .alwaysOriginal, "null tint_color is treated as untinted")
+        XCTAssertEqual(p.menus.imageKey(of: rowView), untintedKey)
+
+        p.apply(wireBatch([["op": "props", "id": 4, "set": ["imageSource": "symbol:sf/square.and.arrow.up", "symbolName": "square.and.arrow.up"], "clear": []]]))
+        XCTAssertNotNil(p.menus.image(of: rowView), "symbol row resolves its SF Symbol")
+        let symbolKeyUntinted = p.menus.imageKey(of: rowView)
+        p.apply(wireBatch([["op": "style", "id": 4, "style": ["tint_color": [28, 32, 36, 255]]]]))
+        XCTAssertEqual(p.menus.imageKey(of: rowView), symbolKeyUntinted, "symbol imageKey ignores raster tint_color")
     }
 }
 #endif

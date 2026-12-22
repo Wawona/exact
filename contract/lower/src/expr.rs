@@ -9,6 +9,47 @@ use contract_types::{Ref, Scope, Ty};
 use exact_plan::asm::Asm;
 use exact_plan::{Opcode, Stdlib};
 
+/// `observe`, `observeAttributes` and `observeFeedback` as hosts receive them. A record goes
+/// positionally, each field name before its value in the order the call names
+/// them: `observe(name, Shape(a=x), sev)` is `name, sev, "a", x` (`sev` is
+/// `"info"` when left out), `observeAttributes(Shape(a=x))` is `"a", x` and
+/// `observeFeedback(id, message, 4, Shape(a=x))` is `id, message, 4, none, none, "a", x`.
+/// `None` for any other command. The lowerer and the Lean embedding both read
+/// it, so the plan and the semantics cannot disagree.
+pub fn observe_args(name: &str, args: &[Expr]) -> Option<Vec<Expr>> {
+    let (mut flat, record) = match name {
+        "observe" => {
+            let severity = args
+                .get(2)
+                .cloned()
+                .unwrap_or_else(|| Expr::Str("info".into(), args[0].span()));
+            (vec![args[0].clone(), severity], args.get(1))
+        }
+        "observeAttributes" => (Vec::new(), args.first()),
+        // `id, message, rating, min, max`, `none` for each one left out. The
+        // Observe module puts a rating without a scale on 0 to 10.
+        "observeFeedback" => {
+            let span = args[0].span();
+            let shape = args.len() > 2 && args.last().is_some_and(Expr::constructs_shape);
+            let numbers = &args[2..args.len() - usize::from(shape)];
+            let mut flat = vec![args[0].clone(), args[1].clone()];
+            flat.extend(numbers.iter().cloned());
+            flat.resize(5, Expr::None(span));
+            (flat, args.last().filter(|_| shape))
+        }
+        _ => return None,
+    };
+    if let Some(Expr::Call(_, fields, _)) = record {
+        for field in fields {
+            if let Expr::NamedArg(key, value, span) = field {
+                flat.push(Expr::Str(key.clone(), *span));
+                flat.push(value.as_ref().clone());
+            }
+        }
+    }
+    Some(flat)
+}
+
 /// A host command's arguments in the order its hosts read them. `share`'s
 /// are named (LLP 1069.003 D1) and lower as `(title, text, url, files)`,
 /// `None` for an absent one, so the plan's `Command` op stays positional.
@@ -62,8 +103,48 @@ pub fn command_args<'e>(name: &str, args: &'e [Expr]) -> Vec<Option<&'e Expr>> {
     }
     // `saveFile(id, text=, suggestedName=)` lowers as `(id, none,
     // suggestedName, text)`: four, where the copy of a file is three.
-    if name == "saveFile" && args.iter().any(|a| matches!(a, Expr::NamedArg(..))) {
-        return vec![args.first(), None, named("suggestedName"), named("text")];
+    // @ref LLP 1173 D2 — `startIn=` makes either five, `(id, from,
+    // suggestedName, none, startIn)` or `(id, none, suggestedName, text,
+    // startIn)`, and trails each picker's: `(id, multiple, startIn)`
+    // (`multiple` `none` when absent), `(id, startIn)`, `(id,
+    // suggestedName, startIn)`. The optional `apple.message` follows
+    // `startIn`, which gets a `none` slot when only the message is supplied.
+    let start_in = named("startIn");
+    if name == "showFile" {
+        let path = args.iter().find(|a| !matches!(a, Expr::NamedArg(..)));
+        return vec![path, named("title")];
+    }
+    if name == "saveFile" {
+        let mut positional = args.iter().filter(|a| !matches!(a, Expr::NamedArg(..)));
+        let id = positional.next();
+        let mut out = match named("text") {
+            Some(text) => vec![id, None, named("suggestedName"), Some(text)],
+            None => vec![id, positional.next(), positional.next()],
+        };
+        if start_in.is_some() {
+            out.resize(4, None);
+            out.push(start_in);
+        }
+        return out;
+    }
+    if matches!(
+        name,
+        "showOpenFilePicker" | "showDirectoryPicker" | "showSaveFilePicker"
+    ) {
+        let mut out: Vec<_> = args
+            .iter()
+            .filter(|a| !matches!(a, Expr::NamedArg(..)))
+            .map(Some)
+            .collect();
+        let message = named("apple.message");
+        if start_in.is_some() || message.is_some() {
+            out.resize(if name == "showDirectoryPicker" { 1 } else { 2 }, None);
+            out.push(start_in);
+            if message.is_some() {
+                out.push(message);
+            }
+        }
+        return out;
     }
     // @ref LLP 1096 D2, LLP 1125 D10 — the sound first, then `at`, `gain`,
     // `group`, `playbackRate` and `pan`, `none` where the author left the
@@ -74,16 +155,23 @@ pub fn command_args<'e>(name: &str, args: &'e [Expr]) -> Vec<Option<&'e Expr>> {
             .chain(["at", "gain", "group", "playbackRate", "pan"].map(named))
             .collect();
     }
+    // @ref LLP 1133.000 §2 — `openURL(url[, id], target=)`: `(url, id, target)`
+    // (`none` for an absent `id`) when `target` is given; plain calls stay unchanged.
+    if name == "openURL" && args.iter().any(|a| matches!(a, Expr::NamedArg(..))) {
+        let mut positional = args.iter().filter(|a| !matches!(a, Expr::NamedArg(..)));
+        return vec![positional.next(), positional.next(), named("target")];
+    }
     // @ref LLP 1125 D7 — the output and the data, then `at` (`none` for now).
     if name == "sendMIDI" {
         let mut positional = args.iter().filter(|a| !matches!(a, Expr::NamedArg(..)));
         return vec![positional.next(), positional.next(), named("at")];
     }
-    // The Web Share API's members and `stopSounds`' group, in a fixed
-    // order, `none` where the author gave none.
+    // The Web Share API's members, `stopSounds`' group and `setSounds`'
+    // options, in a fixed order, `none` where the author gave none.
     let order: &[&str] = match name {
         "share" => &["title", "text", "url", "files"],
         "stopSounds" => &["group"],
+        "setSounds" => &["group", "gain", "playbackRate", "pan", "ramp"],
         _ => return args.iter().map(Some).collect(),
     };
     order
@@ -114,6 +202,18 @@ pub(crate) fn compile_or_none(
     }
 }
 
+/// Bounds inline `fn` expansion depth and total work per top-level call.
+#[derive(Default)]
+pub(crate) struct FnBudget {
+    depth: u32,
+    expansions: u32,
+    steps: u32,
+}
+
+const MAX_FN_DEPTH: u32 = 32;
+const MAX_FN_EXPANSIONS: u32 = 4096;
+const MAX_FN_STEPS: u32 = 32_768;
+
 /// Emit `e` onto `asm` in `scope` and return its type. `locals` counts
 /// inline-`match` bindings in force, so nested ones index the VM's locals
 /// stack correctly.
@@ -124,6 +224,24 @@ pub(crate) fn compile(
     scope: &Scope,
     locals: &mut u16,
 ) -> Result<Ty, LowerError> {
+    if l.fn_budget.depth > 0 {
+        if l.fn_budget.steps >= MAX_FN_STEPS {
+            return err(
+                "lower-fn-size",
+                format!(
+                    "`fn` expansion exceeded {MAX_FN_STEPS} steps: each `fn` call expands inline; move shared work into a `derive`"
+                ),
+                e.span(),
+            );
+        }
+        l.fn_budget.steps += 1;
+    }
+    if !scope.in_action() {
+        if let Some((row, ty)) = l.shared_expression(e, scope)? {
+            asm.load_derive(row);
+            return Ok(ty);
+        }
+    }
     Ok(match e {
         Expr::Number(n, _) => {
             asm.number(*n);
@@ -141,7 +259,7 @@ pub(crate) fn compile(
         Expr::NamedArg(_, _, span) => {
             return err(
                 "lower-named-argument",
-                "named arguments go to a component use, a shape's call (`Row(title=…)`), `empty(…)`, `t(…)`, a canvas `surface=` binding and `share`, `scrollIntoView`; another call's arguments are positional",
+                "named arguments go to a component use, a shape's call (`Row(title=…)`), `empty(…)`, `t(…)`, a canvas `surface=` binding and `share`, `scrollIntoView`, `saveFile` and the file pickers' `startIn=` and `apple.message=`; another call's arguments are positional",
                 *span,
             )
         }
@@ -270,10 +388,10 @@ pub(crate) fn compile(
         },
         Expr::Member(obj, field, span) => {
             let t = compile(l, asm, obj, scope, locals)?;
-            let Some((index, ty)) = l.types.shapes.member(&t, field) else {
-                let Ty::Record(shape) = t else {
-                    return err("lower-not-a-record", format!("`{t}` has no fields"), *span);
-                };
+            let Ty::Record(shape) = t else {
+                return err("lower-not-a-record", format!("`{t}` has no fields"), *span);
+            };
+            let Some((index, ty)) = l.types.shapes.field(&shape, field) else {
                 return err(
                     "lower-unknown-field",
                     format!("`{shape}` has no field `{field}`"),
@@ -281,6 +399,7 @@ pub(crate) fn compile(
                 );
             };
             let ty = ty.clone();
+            l.used_event_fields.include(&shape, index);
             asm.field(index as u16);
             ty
         }
@@ -290,7 +409,7 @@ pub(crate) fn compile(
                 return compile(l, asm, &template, scope, locals);
             }
             if !l.fns.contains_key(name.as_str())
-                && contract_types::strings::is_text_call(name, scope)
+                && contract_types::strings::is_text_call(name, *span, scope, &l.types.shapes)
             {
                 return l.text_call(asm, args, *span, scope, locals);
             }
@@ -311,6 +430,17 @@ pub(crate) fn compile(
                 }
                 if name == "failed" { return Ok(Ty::Bool); }
                 return Ok(Ty::Option(Box::new(Ty::Record("Failure".into()))));
+            }
+            if name == "current" {
+                // Typed already: one name, a resource (LLP 1161.001 D2).
+                let [Expr::Ident(target, _)] = args.as_slice() else {
+                    return err("lower-current", "`current(x)` names one resource", *span);
+                };
+                let Some((Ref::Resource(i), _)) = scope.lookup(target) else {
+                    return err("lower-current", format!("`{target}` is not a resource"), *span);
+                };
+                asm.current_resource(l.resources[i as usize]);
+                return Ok(Ty::Bool);
             }
             if name == "pending" {
                 // Typed already: one name, a resource or a mutation.
@@ -342,7 +472,7 @@ pub(crate) fn compile(
                 // as a local, the body compiled in a scope of the parameters
                 // only, the locals dropped after — no new opcode, no table,
                 // and (the type pass having refused a cycle) no recursion.
-                if l.fn_depth > 32 {
+                if l.fn_budget.depth > MAX_FN_DEPTH {
                     return err(
                         "lower-fn-depth",
                         format!("`{name}` expands too deeply"),
@@ -355,6 +485,20 @@ pub(crate) fn compile(
                     asm.bind_local();
                     *locals += 1;
                 }
+                if l.fn_budget.depth == 0 {
+                    l.fn_budget.expansions = 0;
+                    l.fn_budget.steps = 0;
+                }
+                if l.fn_budget.expansions >= MAX_FN_EXPANSIONS {
+                    return err(
+                        "lower-fn-size",
+                        format!(
+                            "`{name}` expands past {MAX_FN_EXPANSIONS} calls: each `fn` call expands inline; move shared work into a `derive`"
+                        ),
+                        *span,
+                    );
+                }
+                l.fn_budget.expansions += 1;
                 let param_tys = &l.types.shapes.fns[name].0;
                 let mut inner = Scope::default();
                 inner.push(
@@ -370,9 +514,9 @@ pub(crate) fn compile(
                         })
                         .collect(),
                 );
-                l.fn_depth += 1;
+                l.fn_budget.depth += 1;
                 let body = compile(l, asm, shared, &inner, locals);
-                l.fn_depth -= 1;
+                l.fn_budget.depth -= 1;
                 body?;
                 for _ in &f.params {
                     *locals -= 1;
@@ -427,6 +571,17 @@ pub(crate) fn compile(
                         let id = l.b.str(s);
                         asm.str(id);
                     }
+                }
+            }
+            if f.localized() {
+                if matches!(
+                    (f, args.get(2)),
+                    (Stdlib::FormatTime, Some(Expr::Str(s, _))) if s == "iso"
+                ) {
+                    let empty = l.b.str("");
+                    asm.str(empty);
+                } else {
+                    l.push_format_locale(asm)?;
                 }
             }
             asm.call(f);
@@ -770,4 +925,40 @@ fn callback_body(
     let result = result?;
     asm.place(end);
     Ok(result)
+}
+
+#[cfg(test)]
+mod open_url_tests {
+    use super::command_args;
+    use contract_syntax::{Expr, Span};
+
+    fn s(v: &str) -> Expr {
+        Expr::Str(v.into(), Span::default())
+    }
+
+    #[test]
+    fn open_url_lowers_named_target_in_slot_three() {
+        let plain = [s("https://example.com")];
+        assert_eq!(command_args("openURL", &plain).len(), 1);
+        let with_id = [s("https://example.com"), s("opened")];
+        assert_eq!(command_args("openURL", &with_id).len(), 2);
+        let self_only = [
+            s("https://example.com"),
+            Expr::NamedArg("target".into(), Box::new(s("_self")), Span::default()),
+        ];
+        let lowered = command_args("openURL", &self_only);
+        assert_eq!(lowered.len(), 3);
+        assert!(lowered[0].is_some());
+        assert!(lowered[1].is_none());
+        assert!(matches!(lowered[2], Some(Expr::Str(v, _)) if v == "_self"));
+        let both = [
+            s("https://example.com"),
+            s("opened"),
+            Expr::NamedArg("target".into(), Box::new(s("_self")), Span::default()),
+        ];
+        let lowered_both = command_args("openURL", &both);
+        assert_eq!(lowered_both.len(), 3);
+        assert!(matches!(lowered_both[1], Some(Expr::Str(v, _)) if v == "opened"));
+        assert!(matches!(lowered_both[2], Some(Expr::Str(v, _)) if v == "_self"));
+    }
 }

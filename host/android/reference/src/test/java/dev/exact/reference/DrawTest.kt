@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
+import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.darkColorScheme
@@ -96,8 +97,17 @@ class DrawTest(private val id: String, private val scheme: String) {
         // minimumInteractiveComponentSize puts round it: Exact lays a control out at its drawn size and its padding,
         // and answers the 48 dp as a touch target apart (LLP 1115.001.001 §5 Q5). Anything else's is the tagged box.
         val control = tagged.children.firstOrNull { it.config.getOrNull(SemanticsProperties.Role) in CONTROLS }
+        // A selectable group's (a segmented row) is its controls' together, for the same reason: the row is only as
+        // tall as the 48 dp round each of them.
+        val group = tagged.children.singleOrNull()?.takeIf { SemanticsProperties.SelectableGroup in it.config }
+        val members = group?.children.orEmpty().filter { it.config.getOrNull(SemanticsProperties.Role) in CONTROLS }
+        val layout = control?.boundsInRoot
+            ?: members.map { it.boundsInRoot }.reduceOrNull { a, b ->
+                Rect(minOf(a.left, b.left), minOf(a.top, b.top), maxOf(a.right, b.right), maxOf(a.bottom, b.bottom))
+            }
+            ?: tagged.boundsInRoot
         val facts = JSONObject().put("id", id).put("scheme", scheme).put("density", density.toDouble())
-            .put("layout", box((control ?: tagged).boundsInRoot, density)).put("nodes", nodes).put("texts", texts)
+            .put("layout", box(layout, density)).put("nodes", nodes).put("texts", texts)
         File(out, "$name.json").writeText(facts.toString(2))
     }
 
@@ -143,6 +153,7 @@ class InputsTest {
         for (name in listOf("light", "dark")) schemes.put(name, scheme(DrawTest.schemeOf(name)))
         File(out, "schemes.json").writeText(schemes.toString(2))
         val padding = ButtonDefaults.ContentPadding
+        val segment = SegmentedButtonDefaults.ContentPadding
         val defaults = JSONObject()
             .put("TextFieldDefaults.MinHeight", TextFieldDefaults.MinHeight.value)
             .put("TextFieldDefaults.MinWidth", TextFieldDefaults.MinWidth.value)
@@ -154,6 +165,12 @@ class InputsTest {
             .put("ButtonDefaults.ContentPadding.top", padding.calculateTopPadding().value)
             .put("ButtonDefaults.ContentPadding.end", padding.calculateEndPadding(LayoutDirection.Ltr).value)
             .put("ButtonDefaults.ContentPadding.bottom", padding.calculateBottomPadding().value)
+            .put("ButtonDefaults.TextButtonContentPadding.start", ButtonDefaults.TextButtonContentPadding.calculateStartPadding(LayoutDirection.Ltr).value)
+            .put("ButtonDefaults.ButtonWithIconContentPadding.start", ButtonDefaults.ButtonWithIconContentPadding.calculateStartPadding(LayoutDirection.Ltr).value)
+            .put("ButtonDefaults.TextButtonWithIconContentPadding.end", ButtonDefaults.TextButtonWithIconContentPadding.calculateEndPadding(LayoutDirection.Ltr).value)
+            .put("ButtonDefaults.IconSize", ButtonDefaults.IconSize.value)
+            .put("SegmentedButtonDefaults.ContentPadding.start", segment.calculateStartPadding(LayoutDirection.Ltr).value)
+            .put("SegmentedButtonDefaults.ContentPadding.top", segment.calculateTopPadding().value)
             .put("CheckboxDefaults.StrokeWidth", CheckboxDefaults.StrokeWidth.value)
             .put("LocalMinimumInteractiveComponentSize", touch)
         File(out, "defaults.json").writeText(defaults.toString(2))

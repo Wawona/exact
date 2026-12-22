@@ -22,6 +22,14 @@ abstract class ExactExtension(val context: ExtensionContext) {
      */
     open fun later(name: String, args: JSONObject, preferred: Any?, reply: (JSONObject) -> Unit) = later(name, args, reply)
 
+    /**
+     * [later] under the call's [cause] (LLP 1133.023 D7a). An implementation whose answer depends on who called, or
+     * that registers work acting for the call later (a track's subscription, a permission's answer, a prompt),
+     * overrides this one and hands [cause] to that work.
+     */
+    open fun later(name: String, args: JSONObject, preferred: Any?, cause: Cause, reply: (JSONObject) -> Unit) =
+        later(name, args, preferred, reply)
+
     /** The last reader of live source [name] is gone: stop what it started (LLP 1133.002 D5). */
     open fun release(name: String) {}
 
@@ -37,10 +45,13 @@ abstract class ExactExtension(val context: ExtensionContext) {
      */
     open fun preferred(values: JSONObject) {}
 
+    /** Refresh a substitute at the session clock before a drive reads its frames. */
+    open fun clock() {}
+
     /** Handles a reply carried that the runner dropped, never the app's (LLP 1133.009 D10 item 10). */
     open fun dispose(ids: List<String>) {}
 
-    /** The send numbered [request] ([ExtensionContext.request]) was let go: what it started stops (LLP 1133.016 D15
+    /** The send numbered [request] ([Cause.request]) was let go: what it started stops (LLP 1133.016 D15
      * item 2). */
     open fun cancel(request: Int) {}
 
@@ -60,11 +71,16 @@ abstract class ExactExtension(val context: ExtensionContext) {
     /**
      * Picture [source] of the interface's `img` scheme (`photos:<id>`, LLP 1133.019 D2, D11 item 1) for a box of
      * [width] by [height] device pixels at `object-fit` [fit], once the runner admitted it: [reply] once, from any
-     * thread, with the picture upright and no larger than the box needs, or null and an error code (`NotFoundError`),
-     * which empties the box. [owned]: admitted as the app's own item alone (D6), drawn only where the platform says it
-     * is.
+     * thread, with the picture upright and no larger than the box needs, null and an error code (`NotFoundError`) on
+     * permanent failure (which empties the box), or `(null, null)` on a retryable provider-side cancellation while
+     * [cancel] is still live. [owned]: admitted as the app's own item alone (D6), drawn only where the platform says it
+     * is. [cancel] is retired immediately when the host hides, replaces, or revokes the picture before it finishes
+     * (LLP 1145 D5); implementations check [PictureCancellation.isCanceled] before entering queued work, wrap cancellable
+     * platform calls in [PictureCancellation.whenSignal] (or [PictureCancellation.withSignal] / [PictureCancellation.acquireSignal]
+     * on dedicated worker threads), and register callbacks via [PictureCancellation.onCancel].
      */
-    open fun picture(source: String, width: Int, height: Int, fit: String, owned: Boolean, reply: (android.graphics.Bitmap?, String?) -> Unit) =
+    open fun picture(source: String, width: Int, height: Int, fit: String, owned: Boolean,
+                     cancel: PictureCancellation, reply: (android.graphics.Bitmap?, String?) -> Unit) =
         reply(null, "NotSupportedError")
 
     /** The state the runner holds of each permission this extension's interfaces declare, by name, told with
@@ -89,17 +105,27 @@ abstract class ExactExtension(val context: ExtensionContext) {
     /** Every prop of a view [view] made, replaced. */
     open fun update(view: android.view.View, props: JSONObject) {}
 
+    /** Bind a package view's preferred content size for this use of its node. */
+    open fun sizing(view: android.view.View, events: NativeViewSizing) {}
+
     /** The view's node is gone. */
     open fun destroyView(view: android.view.View) {}
+    /** The hosted view's activity lifecycle, separate from the session's foreground fact (LLP 1133.021). */
+    open fun viewLifecycle(view: android.view.View, event: ViewLifecycle, state: android.os.Bundle?) {}
+    /** Drag axes this package view claims over an ancestor `pan`, same-axis scroller or sheet (LLP 1133.008 D8 item 6). */
+    open fun dragAxes(view: android.view.View): Int = 0
 
     /**
-     * View [id] of [session] was displayed or hidden, by the origin of the commit that did it (`app`, `tool` or
-     * `wake`; LLP 1133.008 D8 item 2).
+     * View [id] of [session] was displayed or hidden, by [cause], the commit that did it (LLP 1133.008 D8 item 2).
      */
-    open fun displayed(session: String, id: String, shown: Boolean, origin: String) {}
+    open fun displayed(session: String, id: String, shown: Boolean, cause: Cause) {}
 
-    /** Prop [prop] of view [id], which binds a device, changed, by the origin of the commit that changed it. */
-    open fun bound(session: String, id: String, prop: String, origin: String) {}
+    /** Prop [prop] of view [id], which binds a device, changed, by [cause], the commit that changed it. */
+    open fun bound(session: String, id: String, prop: String, cause: Cause) {}
+
+    /** [bound], with the value the commit set ([value], as JSON), by which an implementation pairs the report with the
+     * prop its view is given, which reaches it separately. */
+    open fun bound(session: String, id: String, prop: String, value: Any?, cause: Cause) = bound(session, id, prop, cause)
 
     /**
      * A text field whose `autocomplete` ends in `webauthn` was made ([present]) or went (LLP 1133.011 D10 item 4):
@@ -110,11 +136,11 @@ abstract class ExactExtension(val context: ExtensionContext) {
 
     /**
      * The canvases of [surface], which this extension's input feeds ([ExtensionSurfaces]), were displayed or hidden,
-     * by the origin of the commit that did it (LLP 1133.013 D6, D12 item 3). The lease: hidden, the input pauses;
-     * shown by an `app` commit, it resumes; shown by a `tool`'s or a `wake`'s, it stays paused. A start on a hidden
-     * canvas is told this before the start.
+     * by [cause], the commit that did it (LLP 1133.013 D6, D12 item 3). The lease: hidden, the input pauses; shown by
+     * the app's commit, it resumes; shown by any other's, it stays paused. A start on a hidden canvas is told this
+     * before the start.
      */
-    open fun displayed(surface: String, shown: Boolean, origin: String) {}
+    open fun displayed(surface: String, shown: Boolean, cause: Cause) {}
 
     /** The display's angle changed ([ExtensionContext.orientation]). */
     open fun orientation(angle: Int) {}
@@ -138,6 +164,16 @@ interface ExactAuthenticator {
     fun configure(builder: android.security.keystore.KeyGenParameterSpec.Builder) {}
 }
 
+/** A package reader returns null for a form or owner it does not serve.
+ * It runs on the calling thread. Use application services or thread-safe published state:
+ * main may be waiting for input, Back, or a lifecycle turn on the presenter. */
+class SynchronousExtension(
+    val read: (Context, JSONObject) -> JSONObject?,
+    private val make: (ExtensionContext) -> ExactExtension,
+) : (ExtensionContext) -> ExactExtension {
+    override fun invoke(context: ExtensionContext) = make(context)
+}
+
 /** The app's bound extensions by name, each with how to make it: what the build writes as `exact.app.ExactExtensions`. */
 interface ExtensionRoster {
     val extensions: Map<String, (ExtensionContext) -> ExactExtension>
@@ -146,12 +182,77 @@ interface ExtensionRoster {
     /** The extensions whose interface says `"start": "load"`: made after the reader's first frame rather than at their
      * first call (LLP 1133.015 D16 item 1). */
     val startAtLoad: List<String> get() = emptyList()
+    /** Each extension's configuration as JSON, by extension ([ExtensionContext.config]). */
+    val config: Map<String, String> get() = emptyMap()
+}
+
+/**
+ * Who made a call (LLP 1133.023 D7a), fixed when it arrives: [ExactExtension.later] is handed it, and what the call
+ * registers (a track's subscription, a permission's answer, a prompt) keeps it and acts under it however late it runs.
+ * Work no call made has [none], which no guarded capability admits; nothing reads as the app's by default.
+ */
+class Cause internal constructor(
+    /** `app`, `tool`, `wake`, `action` or `device` (LLP 1133.002 D12); `press`, a control's press the runner admitted
+     * to start an audio capture (LLP 1126.004 D4); `none`, no call's. */
+    val origin: String,
+    /** The calling source's grants; a retry keeps this ceiling. */
+    val authority: String = "",
+    /**
+     * Whether the call has a person's activation: the app made it within a few seconds of a press or a key the
+     * session heard, HTML's [transient activation](https://html.spec.whatwg.org/multipage/interaction.html#transient-activation).
+     * A timer's or an answer's code inside that window has it too, as on the web; a tool's or a wake's call never
+     * does. It says nothing of whether an activity shows ([ExtensionContext.visible]).
+     */
+    val userActivation: Boolean = false,
+    /** The control's press a `press` call is the capture of (LLP 1126.004 D4); null for any other. */
+    val press: Long? = null,
+    /** The number the runner gave the send, which a later [ExactExtension.cancel] names; null for a source (LLP
+     * 1133.016 D15 item 2). */
+    val request: Int? = null,
+) {
+    /** The person's act in the app, or its boot: what may ask, prompt or open a device in the foreground. */
+    val app: Boolean get() = origin == "app"
+
+    /** Whether [press] still runs, asked of the runner where a capture acquires the device: a call can wait on the
+     * main thread past the press's end. */
+    fun pressLive(): Boolean = press?.let { Exact.pressLive(it) } == true
+
+    override fun toString() = origin
+
+    /** The less privileged of this and [other], by [ORDER]: what two commits that both made something may do. */
+    fun lower(other: Cause): Cause = if (ORDER.indexOf(other.origin) < ORDER.indexOf(origin)) other else this
+
+    companion object {
+        /** Origins, least privileged first; an unknown one ranks as `none`. */
+        private val ORDER = listOf("none", "device", "wake", "tool", "action", "press", "app")
+
+        /** No call's: a callback the host makes on its own. */
+        @JvmField val none = Cause("none")
+
+        /** A request's cause, as the runner writes it (`modules/bound.rs`); one that names no origin is [none]. */
+        internal fun of(request: JSONObject): Cause {
+            val origin = request.optString("origin").ifEmpty { return none }
+            // Only an admitted capture call carries a press grant. A view hears the commit's ordinary origin.
+            if (origin == "press" && request.has("view")) return Cause("action")
+            return Cause(origin, request.optString("authority"), request.optBoolean("userActivation"),
+                if (request.has("press")) request.getLong("press") else null,
+                if (request.has("request")) request.getInt("request") else null)
+        }
+    }
 }
 
 /** What an extension may use of the host. */
-class ExtensionContext internal constructor(val application: Context, private val name: String) {
+class ExtensionContext internal constructor(
+    val application: Context,
+    private val name: String,
+    /** A test's configuration in place of the generated roster's. */
+    private val configured: JSONObject? = null,
+) {
     /** The activity that shows the app now, if one does: a permission's rationale is read from it. */
-    val activity: Activity? get() = Exact.reader?.get()
+    val activity: Activity? get() = Extensions.front()
+
+    /** The trust with which the APK was built. */
+    val development: Boolean get() = Setup.development
 
     /**
      * Under the agent, unless the drive bound this extension as in production (`--bind`): an implementation that is its
@@ -159,36 +260,124 @@ class ExtensionContext internal constructor(val application: Context, private va
      */
     val agent: Boolean = try { Native.underAgent(name) } catch (e: UnsatisfiedLinkError) { false }
 
+    /**
+     * The package's configuration (LLP 1133.021 §9 item 7): each key its interface's `exact.json` declares under
+     * `config.android` that the app's `app.json` gives under `packages.<interface>.android`, a key typed `env` as the
+     * variable's value when the APK was built. A key given no value is absent. Read at build: changing one is a new APK.
+     */
+    val config: JSONObject by lazy { configured ?: Extensions.config(name) }
+
     /** The session this instance belongs to. Android runs one session a process. */
     val session: String = "1"
 
-    /** Who made the call being answered now, `app`, `tool` or `wake`, read at [ExactExtension.later]'s entry: a
-     * capture's first lease is refused to a tool's read (LLP 1133.009 D6). */
-    var origin = "app"
-        internal set
+    /** The session's label, the same at every launch, which what a package keeps for one session is keyed by: `main`,
+     * the one session a process runs here, as an Apple app's window is. */
+    val label: String = "main"
 
-    /** The number the runner gave the send being answered now, which a later [ExactExtension.cancel] names; null for
-     * a source (LLP 1133.016 D15 item 2). */
-    var request: Int? = null
-        internal set
+    /** The session's directories behind `app:/data`, `app:/cache` and `app:/tmp`: the app's own, or under the agent its
+     * drive's store (a named one, `EXACT_AGENT_STORAGE`, kept across the drive's launches). */
+    val data: java.io.File get() = root(0)
+    val cache: java.io.File get() = root(1)
+    val temporary: java.io.File get() = root(2)
+    /**
+     * Whether those directories are a drive's store and not the app's own, which holds under the agent whether or not
+     * the drive bound this extension (`--bind`, [agent]). What an implementation keeps outside them (a job, a record
+     * in the app's private files) it keeps apart from the app's by this, never by [agent]. A library with no such
+     * entry point is not this build's, and the question throws: the app's storage is never assumed.
+     */
+    val scratch: Boolean get() = Native.scratchStorage()
+    private fun root(index: Int): java.io.File =
+        java.io.File(try { Native.appRoot(index) } catch (e: UnsatisfiedLinkError) { null } ?: application.cacheDir.path)
 
     /** The session's track table, which its implementations share (LLP 1133.009 D10 item 6). */
     val tracks: Tracks get() = Extensions.tracks
+
+    /** Credential sheets share one queue across the session's packages (LLP 1133.014 D5). */
+    val credentials: CredentialSheets = Extensions.credentials
 
     /** The process's audio focus owner, through which a module that plays or captures claims focus (LLP 1133.012
      * D12 item 2). */
     val audioFocus: AudioFocus get() = AudioFocus
 
-    /** The file an admitted `app:/` path names (LLP 1133.009 D10 item 4): the app's own directories, a drive's
-     * scratch tree under the agent. Admission checked the path against the calling source's grants. */
-    fun file(path: String): java.io.File? = try { Native.appFile(path)?.let { java.io.File(it) } } catch (e: UnsatisfiedLinkError) { null }
+    /** Where an admitted `app:/` path names (LLP 1133.009 D10 item 4): the app's own directories, a drive's scratch tree
+     * under the agent. Admission checked the path against the calling source's grants. Answers null where any part of
+     * the path is a symbolic link. Writers and directory removals must use the descriptor-relative helpers
+     * ([openWriteDescriptor], [openWrite], [write], [openParent], [replaceDirectory], [removeTree]) rather than opening
+     * the returned path. */
+    private fun place(path: String): java.io.File? = try { Native.appFile(path)?.let { java.io.File(it) } } catch (e: UnsatisfiedLinkError) { null }
+
+    /** A file for the module to write ([place]): a regular file, or nothing there yet; null for a directory. */
+    fun file(path: String): java.io.File? = place(path)?.takeUnless { it.isDirectory }
+
+    /** A file for the module to read ([place]): a regular file, else null. */
+    fun fileToRead(path: String): java.io.File? = place(path)?.takeIf { Files.regular(it) }
+
+    /** A directory for the module to fill or empty ([place]): a directory, or nothing there yet; null for a file. */
+    fun directory(path: String): java.io.File? = place(path)?.takeUnless { it.isFile }
+
+    /** Open an admitted `app:/` regular file for reading relative to its app root, through no symbolic link. */
+    fun openRead(path: String): android.os.ParcelFileDescriptor? =
+        try { Native.openApp(path) } catch (_: UnsatisfiedLinkError) { null }
+
+    /** Open an admitted `app:/` regular file for writing (creating missing directories via `mkdirat` + `openat`),
+     * refusing symbolic links at any component. */
+    fun openWriteDescriptor(path: String, append: Boolean = false, readWrite: Boolean = false): android.os.ParcelFileDescriptor? {
+        val mode = when {
+            readWrite -> AppFiles.READ_WRITE_TRUNCATE
+            append -> AppFiles.WRITE_APPEND
+            else -> AppFiles.WRITE_TRUNCATE
+        }
+        return try { Native.openAppWrite(path, mode) } catch (_: UnsatisfiedLinkError) { null }
+    }
+
+    /** Open an admitted `app:/` regular file as an [java.io.OutputStream], refusing symbolic links at any component. */
+    fun openWrite(path: String, append: Boolean = false): java.io.OutputStream =
+        openWriteDescriptor(path, append = append)?.let(android.os.ParcelFileDescriptor::AutoCloseOutputStream)
+            ?: throw java.io.IOException("cannot open $path for writing")
+
+    /** Write or append [bytes] to an admitted `app:/` regular file through [openWrite]. */
+    fun write(path: String, bytes: ByteArray, append: Boolean = false) =
+        openWrite(path, append).use { it.write(bytes) }
+
+    /** Open an admitted `app:/` directory descriptor (creating missing directories when [create] is true), refusing
+     * symbolic links at the root or any descendant. */
+    fun openDirectory(path: String, create: Boolean = true): AppDirectory? =
+        try { Native.openAppDir(path, create = create, replace = false) } catch (_: UnsatisfiedLinkError) { null }
+
+    /** Open the parent [AppDirectory] and leaf name of an admitted `app:/` file path. */
+    fun openParent(path: String, create: Boolean = true): Pair<AppDirectory, String>? =
+        AppFiles.openParent(path, create)
+
+    /** Empty and recreate an admitted `app:/` directory (never a root itself) without following symbolic links, and
+     * return its held descriptor for subsequent relative opens. */
+    fun replaceDirectory(path: String): AppDirectory? =
+        try { Native.openAppDir(path, create = true, replace = true) } catch (_: UnsatisfiedLinkError) { null }
+
+    /** Remove a file, symlink, or directory tree beneath an `app:/` root without following links. */
+    fun removeTree(path: String): Boolean =
+        try { Native.removeAppTree(path) } catch (_: UnsatisfiedLinkError) { false }
 
     /** A content URI for the file an admitted `app:/` path names, which an intent may carry with a read grant
      * (`FLAG_GRANT_READ_URI_PERMISSION`), or null when it names none ([Files], LLP 1133.024 D22 item 2). */
-    fun contentUri(path: String): android.net.Uri? = file(path)?.let { Files.uri(application, it) }
+    fun contentUri(path: String): android.net.Uri? = Files.uri(application, path)
 
-    /** Whether the activity is resumed: a prompt shows only over a resumed activity (LLP 1133.010 D8). */
+    /** Whether the activity is resumed. */
     val resumed: Boolean get() = Extensions.resumedNow
+
+    /** Whether the activity shows, resumed or paused under a dialog: Android lets an app with a visible activity start
+     * another (["Restrictions on starting activities from the background"](https://developer.android.com/guide/components/activities/background-starts)),
+     * as Credential Manager starts its sheet. */
+    val visible: Boolean get() = Extensions.visibleNow
+
+    /**
+     * [go] with the activity once it is resumed, on the main thread: at once when it is; asked while it shows but is
+     * paused, as it is when a permission dialog's answer arrives (`onRequestPermissionsResult` comes before
+     * `onResume`), at the resume. For a prompt the platform keeps only over the app's own top activity: SystemUI
+     * dismisses a `BiometricPrompt` whose app is not the top activity of a visible task (LLP 1133.010 D8). [failed]
+     * has `InvalidStateError` with no activity showing, `AbortError` when the app stopped before the resume. The
+     * function returned withdraws a wait, answering neither.
+     */
+    fun whenResumed(failed: (String) -> Unit, go: (Activity) -> Unit): () -> Unit = Extensions.whenResumed(failed, go)
 
     /** Whether the app is in the foreground, as the runner's admission reads it ([ExactExtension.foreground]). */
     var foreground = true
@@ -196,6 +385,13 @@ class ExtensionContext internal constructor(val application: Context, private va
 
     /** The session's clock, ms: the agent's under the agent (LLP 1133.009 D10 item 2). */
     fun now(): Double = Native.now()
+
+    /** Run once on the session clock, including a drive's virtual clock. The returned function cancels it. */
+    fun after(ms: Double, body: () -> Unit): () -> Unit {
+        val reader = (activity as? ExactActivity)?.hatches(required = true) ?: throw TrackError("InvalidStateError")
+        val ticket = reader.register(0, 6, ms.toString(), Call.Fired(body))
+        return { ticket.stop() }
+    }
 
     /** The page's canvases, whose input an extension may feed (LLP 1133.013 D6). */
     val surfaces = ExtensionSurfaces()
@@ -213,15 +409,17 @@ class ExtensionContext internal constructor(val application: Context, private va
     /** The readers of [topic] are asked again (LLP 1016.002). */
     fun changed(topic: String) = Exact.changed(topic)
 
+    /** Hold or release warm over-the-air replacements while this package owns a live session (LLP 1030.003 D5). */
+    fun holdReplacement(held: Boolean, key: String) {
+        try { Native.holdReplacement("$name:$key", held) } catch (_: UnsatisfiedLinkError) {}
+    }
+
     /**
      * Raise the interface's event [event] with [args] (LLP 1133.004 D6): delivered in order, once, with the device's
      * origin. Its one channel to the runner is [changed], as on Apple (`exact-event:`,
      * `runner/src/runner/modules/events.rs`); the sequence number keeps two alike from coalescing. Main thread.
      */
-    fun emit(event: String, args: JSONArray) {
-        Extensions.emitted += 1
-        changed("exact-event:" + JSONObject().put("extension", name).put("event", event).put("args", args).put("seq", Extensions.emitted))
-    }
+    fun emit(event: String, args: JSONArray) = Extensions.emit(name, event, args)
 
     /**
      * Under the agent, what the implementation discloses of its own objects for `state.extensions` (LLP 1133.008 D8
@@ -241,12 +439,18 @@ class ExtensionContext internal constructor(val application: Context, private va
     /**
      * Raise the interface's wake event [event] with [args] for the platform's own [id] (LLP 1133.017 D8): the events
      * of one id are one wake, run with the wake's origin, and [ended] hears its outcome once, on the main thread:
-     * `completed`, `expired`, `superseded`, `refused`, or `unheard` when no handler hears it. Its one channel to the
-     * runner is [changed], as on Apple (`exact-wake:`, `runner/src/runner/modules/wakes.rs`).
+     * `completed`, `expired`, `superseded`, `refused`, or `unheard` when no handler hears it. With no activity
+     * showing, `completed` says the store's writes are on disk too, and a wake whose writes are not is `expired`.
+     * Its one channel to the runner is [changed], as on Apple (`exact-wake:`, `runner/src/runner/wakes.rs`).
      */
     fun wake(event: String, args: JSONArray, id: String, ended: (String) -> Unit = {}) {
         this.ended[id] = ended
         changed("exact-wake:" + JSONObject().put("extension", name).put("event", event).put("args", args).put("id", id))
+    }
+
+    /** The platform ended custody of this wake, including one still queued for delivery. */
+    fun expireWake(id: String) {
+        changed("exact-wake-expired:" + JSONObject().put("extension", name).put("id", id))
     }
 
     /** Every `img` showing picture [source] is emptied and fires `error`, and no reply in flight draws (LLP 1133.019
@@ -258,13 +462,28 @@ class ExtensionContext internal constructor(val application: Context, private va
 
     fun log(line: String) { Log.i("exact", line) }
 
+    /** A line for the session's journal, which the agent's `logs` reads. Main thread. */
+    fun journal(line: String) = Exact.journal(line)
+
+    /**
+     * The intent a tap on what this extension posts starts (a notification's content intent or action, LLP 1133.004
+     * D6; LLP 1133.004.000 D4): the app's unexported alias, which comes forward and opens [navigate] as a link's
+     * location, or, without one, raises the interface's event [event] with [args] with a person's origin, once the
+     * session can hear it. A `PendingIntent` made from it is the app's alone to send.
+     */
+    fun activation(event: String, args: JSONArray, navigate: String? = null): android.content.Intent =
+        Activations.intent(application, name, event, args, navigate)
+
     /**
      * The platform's dialog for [permissions], in one request (`Activity.requestPermissions`), then [done], on the main
      * thread: when the result comes, or when the activity resumes without it (a result lost to recreation, LLP 1133.002
-     * D9). Requests made while one is up share its answer. With no activity in front nothing is asked and [done] runs
-     * at once, since the platform would present nothing.
+     * D9). Overlapping requests queue in order; identical permission sets share a result. [done] receives only the
+     * names the platform answered. An empty set means no result, so callers must not record a denial. With no
+     * activity in front and no request pending, nothing is asked and [done] runs at once, as it does for a [cause]
+     * that is not the app's own: only the person's act in the app asks (LLP 1133.002 D12).
      */
-    fun requestPermissions(permissions: Array<String>, done: () -> Unit) = Extensions.ask(permissions, done)
+    fun requestPermissions(cause: Cause, permissions: Array<String>, done: (Set<String>) -> Unit) =
+        if (!cause.app) done(emptySet()) else Extensions.ask(permissions, done)
 
     /**
      * Runtime permission [name]'s state, from the one history every module reads (LLP 1133.008 D8 item 7): `granted`;
@@ -283,13 +502,29 @@ class ExtensionContext internal constructor(val application: Context, private va
     /**
      * Start [intent] for its result (`Activity.startActivityForResult`), then [done] on the main thread with the
      * result code and the result's data (LLP 1133.018 D13 item 2): a picker's or an editor's answer. A result that
-     * reaches an activity made again meanwhile settles the call, since the call is the process's. With no activity in
-     * front, or no app that handles [intent], nothing starts and [done] has `Activity.RESULT_CANCELED`.
+     * reaches an activity made again meanwhile settles the call, since the call is the process's.
+     *
+     * The activity starts over the app's resumed activity. Asked while that one shows but is paused, as it is when a
+     * permission dialog's result arrives (`onRequestPermissionsResult` comes before `onResume`), the start waits for
+     * the resume; the app stopping first ends the wait. When nothing starts, [failed] has why, as a DOMException name:
+     * `InvalidStateError` with no activity showing, `AbortError` when the app stopped before the start,
+     * `NotFoundError` when no app handles [intent], `NotAllowedError` when the platform refused the start (a
+     * `SecurityException`: `ACTION_IMAGE_CAPTURE` from an app that declares CAMERA and does not hold it), and
+     * `UnknownError` for any other refusal.
+     *
+     * The function returned withdraws a start still waiting for the resume, answering neither [failed] nor [done], and
+     * says whether it did: a call let go ([ExactExtension.cancel]) withdraws its start so that no sheet opens for it.
      */
-    fun startActivityForResult(intent: android.content.Intent, done: (Int, android.content.Intent?) -> Unit) = Extensions.start(intent, done)
+    fun startActivityForResult(intent: android.content.Intent, failed: (String) -> Unit, done: (Int, android.content.Intent?) -> Unit) =
+        Extensions.start(intent, failed, done)
+
+    /** [startActivityForResult], where a start that did not happen is [done] with `Activity.RESULT_CANCELED`. */
+    fun startActivityForResult(intent: android.content.Intent, done: (Int, android.content.Intent?) -> Unit) =
+        Extensions.start(intent, { done(Activity.RESULT_CANCELED, null) }, done)
 
     /** [startActivityForResult] for a [android.content.IntentSender]: a Play services resolution's (Google Pay's sheet). */
-    fun startIntentSenderForResult(sender: android.content.IntentSender, done: (Int, android.content.Intent?) -> Unit) = Extensions.start(sender, done)
+    fun startIntentSenderForResult(sender: android.content.IntentSender, done: (Int, android.content.Intent?) -> Unit) =
+        Extensions.start(sender, { done(Activity.RESULT_CANCELED, null) }, done)
 
     /**
      * The app's handler [handler] run for the work [handle] names (LLP 1133.016 D15 item 1): one the call that made
@@ -298,7 +533,7 @@ class ExtensionContext internal constructor(val application: Context, private va
      */
     fun invoke(handle: String, handler: String, args: JSONObject, reply: (JSONObject) -> Unit) {
         val body = JSONObject().put("extension", name).put("handle", handle).put("handler", handler).put("args", args)
-        val id = try { Native.invoke(body.toString()) } catch (e: UnsatisfiedLinkError) { -1 }
+        val id = try { Exact.invoke(body.toString()) } catch (e: UnsatisfiedLinkError) { -1 }
         if (id < 0) return reply(JSONObject().put("error", "InvalidStateError").put("message", "no session runs"))
         // The answer lands on the host's turn; the main thread reads it a frame at a time.
         val main = android.os.Handler(android.os.Looper.getMainLooper())
@@ -320,12 +555,48 @@ class ExtensionContext internal constructor(val application: Context, private va
     companion object {
         /** The embedder's decision on leaving the app ([leave]); null lets every URL go. */
         @JvmStatic var leaving: ((String, String) -> Boolean)? = null
+
+        /** A receiver's presentation while the activity shows. The session hears it after first frame with device origin. Main thread. */
+        @JvmStatic fun emitWhileVisible(extension: String, event: String, args: JSONArray, hold: Int) {
+            if (Extensions.visibleNow) Activations.emit(extension, event, args, hold)
+        }
+
+        /** [ExtensionContext.activation] for extension [extension] with no session: a receiver's, which posts what an
+         * extension scheduled while the app was not running. */
+        @JvmStatic fun activation(context: Context, extension: String, event: String, args: JSONArray, navigate: String? = null): android.content.Intent =
+            Activations.intent(context, extension, event, args, navigate)
+
+        /**
+         * The intent a notification's action starts (LLP 1133.004 stage 2): [event] of [extension] with [args], the
+         * name of [action] (a declared action's record) and the reply written into `args[chosen]`, raised only while
+         * the plan declares [action]; the notification [tag], [id] is closed. Activities only: Android shows a
+         * background action in the foreground (LLP 1133.004.000 D5). An action with a text field reads its reply
+         * under [Activations.REPLY].
+         */
+        @JvmStatic fun action(context: Context, extension: String, event: String, args: JSONArray, chosen: Int, action: JSONObject, tag: String, id: Int): android.content.Intent =
+            Activations.action(context, extension, event, args, chosen, action, tag, id)
+
+        /** The `RemoteInput` key of an action's text field. */
+        const val REPLY = Activations.REPLY
+
+        /**
+         * The app's session for a platform callback that may run with no activity (a job, a worker, a receiver;
+         * LLP 1133.017 D7, D10): [ready] hears, on the main thread, whether the process's host has booted, its data
+         * module is active and its `"start": "load"` extensions are made. Where no activity has set the process up,
+         * the host boots here with no view, hidden as a stopped activity's is, and an activity made later adopts
+         * it; with no first pixel to wait for, its data module activates at once. A wake raised in it
+         * ([wake]) ends `completed` only once the store's writes are on disk, so the caller may give its job back at
+         * the wake's outcome. [active] is checked before boot and before extensions load: an expired
+         * platform callback may cancel its pending launch.
+         */
+        @JvmStatic fun session(context: Context, active: () -> Boolean = { true }, ready: (Boolean) -> Unit) =
+            Headless.session(context, active, ready)
     }
 
     /** [requestPermissions] for [name], keeping the history [permission] reads. */
-    fun askPermission(name: String, done: () -> Unit) = requestPermissions(arrayOf(name)) {
+    fun askPermission(cause: Cause, name: String, done: () -> Unit) = requestPermissions(cause, arrayOf(name)) { answered ->
         val a = activity
-        if (permission(name).state != "granted" && a != null && !a.shouldShowRequestPermissionRationale(name)) {
+        if (name in answered && permission(name).state != "granted" && a != null && !a.shouldShowRequestPermissionRationale(name)) {
             application.getSharedPreferences("exact.permissions", Context.MODE_PRIVATE).edit().putBoolean(name, true).apply()
         }
         done()
@@ -376,41 +647,185 @@ class SurfaceInput internal constructor(val surface: String) {
     fun end(sensor: String, at: Double) = write(sensor, DoubleArray(0), 0, at, true)
 
     private fun write(sensor: String, values: DoubleArray, dropped: Int, at: Double, ended: Boolean) {
-        if (Native.sensorInput(surface, sensor, values, dropped, at, ended)) Exact.wake()
+        if (Native.sensorInput(surface, sensor, values, dropped, at, ended)) Exact.sensorFrame()
     }
 }
 
 /** A runtime permission's state and the platform's words for it ([ExtensionContext.permission]). */
 class PermissionState(val state: String, val shouldShowRationale: Boolean, val permanentlyDenied: Boolean)
 
+/** Main-thread credential ceremonies, in session order. A newer call replaces passive sign-in and conditional get. */
+class CredentialSheets internal constructor() {
+    private class Entry(val activity: Activity, val replaceable: Boolean, var start: (() -> Unit)?, val abort: () -> Unit, var answered: Boolean = false)
+    private val entries = linkedMapOf<Any, Entry>()
+    private var changing = 0
+    private var uncovering: Activity? = null
+    private var leavingActivity: Activity? = null
+    var ended = false
+        private set
+
+    fun enqueue(key: Any, activity: Activity, replaceable: Boolean, abort: () -> Unit, start: () -> Unit) {
+        if (ended || activity === leavingActivity) return abort()
+        val old = entries.values.filter { it.replaceable || it.activity !== activity || it.activity.isFinishing || it.activity.isDestroyed }
+        entries[key] = Entry(activity, replaceable, start, abort)
+        cancelAll(old.map { it.abort })
+    }
+
+    fun finish(key: Any, reply: () -> Unit) {
+        try { reply() } finally {
+            entries.remove(key)
+            advance()
+        }
+    }
+
+    // The provider has returned. Its credential still belongs to the activity until delivery.
+    fun answered(key: Any) {
+        entries[key]?.answered = true
+        advance()
+    }
+
+    fun cancelingProvider(activity: Activity) {
+        if (!Extensions.resumedNow) uncovering = activity
+    }
+
+    internal fun resumed() {
+        uncovering = null
+        advance()
+    }
+
+    internal fun leaving(activity: Activity) {
+        val previous = leavingActivity
+        leavingActivity = activity
+        try { cancelAll(entries.values.filter { it.activity === activity }.map { it.abort }) }
+        finally {
+            leavingActivity = previous
+            if (uncovering === activity) uncovering = null
+        }
+    }
+
+    fun endSession(cancelOther: () -> Unit = {}) {
+        if (ended) return cancelOther()
+        // Abort replies can submit more requests through either package's existing context.
+        ended = true
+        try {
+            cancelAll(entries.values.map { it.abort })
+            cancelOther()
+        } finally {
+            uncovering = null
+            if (Extensions.credentials === this) Extensions.credentials = CredentialSheets()
+        }
+    }
+
+    fun cancelAll(selected: List<() -> Unit>) {
+        changing++
+        try {
+            for (abort in selected) {
+                try { abort() }
+                catch (e: Throwable) { Log.e("exact", "credential cancellation callback failed", e) }
+            }
+        } finally { changing--; advance() }
+    }
+
+    internal fun advance() {
+        // A provider may answer before onStart. Keep the next sheet until its activity shows.
+        if (ended || changing != 0 || !Extensions.visibleNow) return
+        val first = entries.values.firstOrNull { !it.answered } ?: return
+        if (uncovering === first.activity) return
+        val start = first.start ?: return
+        first.start = null
+        start()
+    }
+}
+
 /** The process's extensions: made at their first call, they outlive the activities that show the app. */
 internal object Extensions {
-    private const val CODE = 0x45584154 and 0xffff
     private const val RESULTS = 0x5000
     private val written: ExtensionRoster? by lazy {
         val type = try { Class.forName("exact.app.ExactExtensions") } catch (e: ClassNotFoundException) { return@lazy null }
         type.getDeclaredConstructor().newInstance() as ExtensionRoster
     }
     private val roster: Map<String, (ExtensionContext) -> ExactExtension> get() = written?.extensions ?: emptyMap()
+    fun config(name: String): JSONObject = written?.config?.get(name)?.let { JSONObject(it) } ?: JSONObject()
     private val made = HashMap<String, ExactExtension>()
+    /** Picture request ids retired by the owner thread before main-thread dispatch (LLP 1145 D5). */
+    private val retiredPictures = java.util.concurrent.ConcurrentHashMap<Int, Boolean>()
+    /** In-flight picture requests on main or provider executors, retired immediately and signalled off-thread. */
+    private val inFlightPictures = java.util.concurrent.ConcurrentHashMap<Int, PictureCancellation>()
+
+    /** Record picture cancellations on the owner thread as soon as [Native.requests] drains them,
+     * so queued work sees [PictureCancellation.isCanceled] immediately while platform signals and
+     * extension callbacks run on isolated off-thread executors without re-entering a borrowed host. */
+    fun notePictureCancellations(words: IntArray) {
+        var i = 0
+        while (i + 3 <= words.size) {
+            val kind = words[i]; val body = i + 3
+            i = body + words[i + 2]
+            if (i > words.size) return
+            if (kind != Requests.CANCEL_PICTURE || i <= body) continue
+            val target = words[body]
+            if (target == 0) continue
+            retiredPictures[target] = true
+            inFlightPictures.remove(target)?.let(PictureCancels::retire)
+        }
+    }
+
+    internal fun finishPictureCancel(target: Int) {
+        if (target == 0) return
+        retiredPictures.remove(target)
+        inFlightPictures.remove(target)?.let(PictureCancels::retire)
+        PictureCancels.pumpIfPending()
+    }
+
+    /** Unregister an answered or refused picture request once its reply reaches the host thread;
+     * returns true if the request was still registered (not already retired by the host). */
+    internal fun finishPictureDelivery(id: Int): Boolean = inFlightPictures.remove(id) != null
+
+    internal fun hasInFlightPictureForTests(id: Int): Boolean = inFlightPictures.containsKey(id)
+
+    internal fun flushPictureCancelsForTests(timeoutMs: Long = 5_000L) = PictureCancels.flushForTests(timeoutMs)
+
+    internal fun clearPictureStateForTests() {
+        retiredPictures.clear()
+        val active = inFlightPictures.values.toList()
+        inFlightPictures.clear()
+        for (cancel in active) PictureCancels.retire(cancel)
+    }
+
+    internal fun installForTests(name: String, extension: ExactExtension?) {
+        if (extension == null) made.remove(name) else made[name] = extension
+    }
     /** The one session's track table. */
     val tracks = Tracks()
+    var credentials = CredentialSheets()
     /** The events raised so far ([ExtensionContext.emit]). */
-    var emitted = 0
-    private var application: Context? = null
+    private var emitted = 0
+    fun emit(extension: String, event: String, args: JSONArray) {
+        Exact.changed("exact-event:" + JSONObject().put("extension", extension).put("event", event).put("args", args).put("seq", ++emitted))
+    }
+    @Volatile private var application: Context? = null
+    /** The activity is resumed ([resumed], [paused]). */
     private var foreground = false
-    private var asking = false
-    private val waiting = ArrayList<() -> Unit>()
+    /** The activity shows: started and not stopped ([started], [stopped]). */
+    private var visible = false
+    /** The activity that shows the app; a test sets its own. */
+    internal var front: () -> Activity? = { Exact.reader?.get() }
+    private val permissions = PermissionRequests { names, code ->
+        val activity = front()
+        if (activity == null) false else { activity.requestPermissions(names, code); true }
+    }
 
     /** The display's angle last told the extensions ([ExtensionContext.orientation]). */
     private var told = -1
 
     /** [activity]'s display's rotation in degrees, as the web's `screen.orientation.angle`. */
-    fun angle(activity: Activity?): Int = when (activity?.display?.rotation) {
-        android.view.Surface.ROTATION_90 -> 90
-        android.view.Surface.ROTATION_180 -> 180
-        android.view.Surface.ROTATION_270 -> 270
-        else -> 0
+    fun angle(activity: Activity?): Int {
+        val display = activity?.let { if (android.os.Build.VERSION.SDK_INT >= 30) it.display else Legacy.display(it) }
+        return when (display?.rotation) {
+            android.view.Surface.ROTATION_90 -> 90
+            android.view.Surface.ROTATION_180 -> 180
+            android.view.Surface.ROTATION_270 -> 270
+            else -> 0
+        }
     }
 
     /** A display changed: the extensions made are told a new angle. */
@@ -425,21 +840,24 @@ internal object Extensions {
         }
     }
 
-    /** The activity was made: the host binds the names of the extensions the APK carries. */
-    fun bind(activity: Activity) {
+    /** The process's host is set up, by the activity [context] or with none: the host binds the names of the
+     * extensions the APK carries. */
+    fun bind(context: Context) {
+        val app = context.applicationContext
         if (application == null) {
-            val dm = activity.applicationContext.getSystemService(android.hardware.display.DisplayManager::class.java)
+            val dm = app.getSystemService(android.hardware.display.DisplayManager::class.java)
             dm?.registerDisplayListener(displays, android.os.Handler(android.os.Looper.getMainLooper()))
-            told = angle(activity)
+            told = angle(context as? Activity)
+            application = app
         }
-        if (application == null) application = activity.applicationContext
-        Presence.application = activity.applicationContext
-        AudioFocus.application = activity.applicationContext
+        Presence.application = app
+        Activities.application = app
+        AudioFocus.application = app
         if (roster.isNotEmpty()) Exact.bindExtensions(roster.keys.joinToString("\n"))
     }
 
     /**
-     * Request [id]'s call, the runner's body: `{"extension", "source"|"send", "args", "preferred"?}`, `{"extension",
+     * Request [id]'s call, the runner's body: `{"extension", "source"|"send", "args", "preferred"?, "userActivation"?}`, `{"extension",
      * "release", "args"?}`, `{"extension", "preferred"}`, `{"extension", "dispose"}`, `{"extension", "foreground"}`, or
      * `{"extension", "view", "displayed"|"bound", "origin"}` (a package view's report, LLP 1133.008 D8 item 2),
      * `{"extension", "surface", "displayed", "origin"}` (a canvas its input feeds, LLP 1133.013 D6),
@@ -447,85 +865,178 @@ internal object Extensions {
      * pixels ([Exact.picture]), `{"extension", "cancel"}` (a send let go, LLP 1133.016 D15 item 2), or `{"extension",
      * "woke", "outcome"}` (a wake [ExtensionContext.wake] raised ended, LLP 1133.017 D8).
      */
-    fun call(id: Int, body: String) {
-        var answered = false
-        // A list answer comes as `{"exact:answer": [...]}`, since a reply is an object (as on Apple).
+    fun clock() { for (extension in made.values.toList()) extension.clock() }
+
+    fun call(id: Int, body: String, module: ModuleSession? = ModuleSession.current) {
+        val answered = java.util.concurrent.atomic.AtomicBoolean()
+        fun refuse(error: String = "NotSupportedError", message: String? = null) {
+            if (answered.compareAndSet(false, true)) Exact.refuseModule(id, error, message)
+        }
+        fun failed(e: Exception) {
+            Log.e("exact", "extension call $id: $e")
+            refuse("Error", e.message)
+        }
         val reply = { answer: JSONObject ->
-            if (!answered) {
-                answered = true
-                val listed = answer.length() == 1 && answer.has("exact:answer")
-                Exact.answer(id, if (listed) answer.get("exact:answer").toString() else answer.toString())
+            if (answered.compareAndSet(false, true)) {
+                try { Exact.answer(id, moduleReplyJson(answer)) }
+                catch (_: org.json.JSONException) { Exact.refuseModule(id, "Error", "the reply was not JSON") }
             }
         }
+        val request = try { JSONObject(body) } catch (e: org.json.JSONException) { return refuse(message = e.message) }
         try {
-            val request = JSONObject(body)
-            val name = request.getString("extension")
-            val extension = extension(name) ?: return reply(JSONObject().put("error", "NotSupportedError"))
-            val declared = request.optString("source").ifEmpty { request.optString("send") }
-            val released = request.optString("release")
+            if (!request.has("extension")) {
+                if (module == null) return refuse()
+                return module.later(id, request)
+            }
+            val name = request.opt("extension") as? String ?: return refuse()
+            clock()
+            val extension = extension(name) ?: return refuse()
+            val source = request.opt("source").takeUnless { it === JSONObject.NULL }
+            val send = request.opt("send").takeUnless { it === JSONObject.NULL }
+            if ((source != null && source !is String) || (send != null && send !is String)) return refuse()
+            val declared = (source as? String)?.ifEmpty { null } ?: send as? String
+            val released = request.opt("release") as? String
             when {
                 request.has("view") -> {
-                    val (view, origin) = request.getString("view") to request.optString("origin", "app")
-                    if (request.has("displayed")) extension.displayed(extension.context.session, view, request.getBoolean("displayed"), origin)
-                    if (request.has("bound")) extension.bound(extension.context.session, view, request.getString("bound"), origin)
+                    val view = request.opt("view") as? String ?: return refuse()
+                    val cause = Cause.of(request)
+                    if (request.has("displayed")) extension.displayed(extension.context.session, view, request.opt("displayed") as? Boolean ?: return refuse(), cause)
+                    if (request.has("bound")) extension.bound(extension.context.session, view, request.opt("bound") as? String ?: return refuse(), request.opt("value"), cause)
                     reply(JSONObject())
                 }
                 request.has("surface") && request.has("displayed") -> {
-                    extension.displayed(request.getString("surface"), request.getBoolean("displayed"), request.optString("origin", "app"))
+                    extension.displayed(request.opt("surface") as? String ?: return refuse(), request.opt("displayed") as? Boolean ?: return refuse(), Cause.of(request))
                     reply(JSONObject())
                 }
                 request.has("picture") -> {
-                    val source = request.getString("picture")
-                    val (width, height) = request.getInt("width") to request.getInt("height")
-                    extension.picture(source, width, height, request.optString("fit", "fill"), request.optBoolean("owned")) { bitmap, error ->
-                        if (!answered) {
-                            answered = true
-                            val pixels = bitmap?.let(::software)
-                            Exact.picture(id, pixels, if (pixels == null) error ?: "UnknownError" else null)
+                    val source = request.opt("picture") as? String ?: return refuse()
+                    fun pixels(key: String): Int? {
+                        val n = request.optDouble(key)
+                        return n.toInt().takeIf { it.toDouble() == n }
+                    }
+                    val width = pixels("width") ?: return refuse()
+                    val height = pixels("height") ?: return refuse()
+                    if (retiredPictures.remove(id) != null) return
+                    val cancel = PictureCancellation()
+                    // Single atomic claim for reply / retryable cancellation: losing peers never
+                    // unregister the winning delivery's `inFlightPictures[id]` handle.
+                    fun claimOutcome(): Boolean {
+                        cancel.settle()
+                        if (!answered.compareAndSet(false, true)) return false
+                        if (cancel.isCanceled) {
+                            inFlightPictures.remove(id, cancel)
+                            return false
+                        }
+                        return true
+                    }
+                    fun handlePictureFailure(e: Throwable) {
+                        if (e is android.os.OperationCanceledException) {
+                            if (claimOutcome()) Exact.answer(id, null)
+                            return
+                        }
+                        if (!answered.compareAndSet(false, true)) {
+                            if (e !is Exception) throw e
+                            return
+                        }
+                        val alreadyRetired = cancel.isCanceled
+                        PictureCancels.retire(cancel)
+                        inFlightPictures.remove(id, cancel)
+                        if (e !is Exception) throw e
+                        if (!alreadyRetired) {
+                            Log.e("exact", "extension call $id: $e")
+                            Exact.refuseModule(id, "Error", e.message)
                         }
                     }
+                    cancel.onDeferredFailure = ::handlePictureFailure
+                    inFlightPictures[id] = cancel
+                    if (retiredPictures.remove(id) != null) {
+                        inFlightPictures.remove(id, cancel)
+                        PictureCancels.retire(cancel)
+                        return
+                    }
+                    try {
+                        extension.picture(source, width, height, request.optString("fit", "fill"), request.optBoolean("owned"), cancel) { bitmap, error ->
+                            if (!claimOutcome()) return@picture
+                            if (bitmap == null && error == null) {
+                                Exact.answer(id, null)
+                            } else {
+                                val pixels = try {
+                                    bitmap?.let(::software)
+                                } catch (e: Throwable) {
+                                    inFlightPictures.remove(id, cancel)
+                                    throw e
+                                }
+                                Exact.picture(id, pixels, if (pixels == null) error ?: "UnknownError" else null)
+                            }
+                        }
+                    } catch (e: Throwable) {
+                        handlePictureFailure(e)
+                    }
                 }
-                released.isNotEmpty() -> {
+                !released.isNullOrEmpty() -> {
                     val args = request.optJSONObject("args")
                     if (args != null) extension.release(released, args) else extension.release(released)
                     reply(JSONObject())
                 }
-                declared.isNotEmpty() -> {
-                    extension.context.origin = request.optString("origin").ifEmpty { "app" }
-                    extension.context.request = if (request.has("request")) request.getInt("request") else null
-                    extension.later(declared, request.optJSONObject("args") ?: JSONObject(), request.opt("preferred"), reply)
+                !declared.isNullOrEmpty() -> {
+                    val cause = Cause.of(request)
+                    fun call() {
+                        try { extension.later(declared, request.optJSONObject("args") ?: JSONObject(), request.opt("preferred"), cause, reply) }
+                        catch (e: Exception) { failed(e) }
+                    }
+                    // A call that would ask and is no person's in-app act (LLP 1133.002 D12): refused while the
+                    // implementation's own status could lead to a dialog, as Apple's host refuses it. The status is
+                    // read under the call's cause.
+                    val admit = request.optJSONObject("admit")
+                    if (admit == null) call()
+                    else {
+                        val statusName = admit.opt("status") as? String ?: return refuse()
+                        val field = admit.opt("field") as? String ?: return refuse()
+                        extension.later(statusName, JSONObject(), null, cause) { status ->
+                            // A missing status, prompt, or Android's retryable denial may lead to a dialog.
+                            val state = status.opt(field) as? String
+                            if (!state.isNullOrEmpty() && state != "prompt" && state != "denied") call()
+                            else reply(JSONObject().put("error", admit.optString("denied").ifEmpty { "NotAllowedError" }).put("message", "person-required"))
+                        }
+                    }
                 }
                 request.has("preferred") -> {
+                    val preferred = request.optJSONObject("preferred") ?: return refuse()
                     request.optJSONObject("permissions")?.let { extension.permissions(it) }
-                    extension.preferred(request.optJSONObject("preferred") ?: JSONObject())
+                    extension.preferred(preferred)
                     reply(JSONObject())
                 }
                 request.has("cancel") -> {
-                    extension.cancel(request.getInt("cancel"))
+                    val number = request.opt("cancel")
+                    if (number !is Int && (number !is Long || number !in 0..0xffff_ffffL)) return refuse()
+                    extension.cancel((number as Number).toInt())
                     reply(JSONObject())
                 }
                 request.has("dispose") -> {
-                    val ids = request.optJSONArray("dispose") ?: JSONArray()
-                    extension.dispose((0 until ids.length()).map { ids.getString(it) })
+                    val ids = request.optJSONArray("dispose") ?: return refuse()
+                    extension.dispose((0 until ids.length()).map { ids.opt(it) as? String ?: return refuse() })
                     reply(JSONObject())
                 }
                 request.has("woke") -> {
-                    val (woke, outcome) = request.getString("woke") to request.optString("outcome", "completed")
+                    val woke = request.opt("woke") as? String ?: return refuse()
+                    // With no activity showing, Android may kill the process once the wake's job is given back: what
+                    // the handler committed is on disk first, or the wake did not complete.
+                    val outcome = request.optString("outcome", "completed")
+                        .let { if (it == "completed" && !visible && !Exact.drainStore()) "expired" else it }
                     extension.context.ended.remove(woke)?.invoke(outcome)
                     extension.woke(woke, outcome)
                     reply(JSONObject())
                 }
                 request.has("foreground") -> {
-                    val shown = request.getBoolean("foreground")
+                    val shown = request.opt("foreground") as? Boolean ?: return refuse()
                     extension.context.foreground = shown
                     extension.foreground(shown)
                     reply(JSONObject())
                 }
-                else -> reply(JSONObject().put("error", "NotSupportedError"))
+                else -> refuse()
             }
         } catch (e: Exception) {
-            Log.e("exact", "extension call $id: $e")
-            reply(JSONObject().put("error", "NotSupportedError"))
+            failed(e)
         }
     }
 
@@ -544,6 +1055,10 @@ internal object Extensions {
     /** Whether the activity is resumed ([resumed], [paused]). */
     val resumedNow: Boolean get() = foreground
 
+    /** Whether the activity shows, resumed or paused under a dialog ([started], [stopped]): what Android's own rule for
+     * a start from the foreground reads, an app with a visible activity. */
+    val visibleNow: Boolean get() = visible
+
     /** The extension that serves the authenticator entry (LLP 1133.010 D13), made if need be. */
     fun authenticator(): ExactAuthenticator? = roster.keys.firstNotNullOfOrNull { extension(it) as? ExactAuthenticator }
 
@@ -552,6 +1067,15 @@ internal object Extensions {
      * 1), once for the process, as an extension outlives the activities that show the app. */
     fun firstFrame() {
         written?.startAtLoad?.forEach { extension(it) }
+    }
+
+    fun sync(request: JSONObject): String {
+        val name = request.getString("extension")
+        val reader = roster[name] as? SynchronousExtension
+        val app = application
+        val value = if (app != null) reader?.read?.invoke(app, request) else null
+        val answer = value ?: JSONObject().put("error", "NotSupportedError")
+        return "=" + moduleReplyJson(answer)
     }
 
     private fun extension(name: String): ExactExtension? = made[name]
@@ -582,73 +1106,123 @@ internal object Extensions {
             return made
         }
         override fun update(view: android.view.View, props: JSONObject) { extension(name)?.update(view, props) }
+        override fun sizing(view: android.view.View, events: NativeViewSizing) { extension(name)?.sizing(view, events) }
         override fun events(view: android.view.View, emit: (String, String) -> Unit) { emits[view] = emit }
+        override fun lifecycle(view: android.view.View, event: ViewLifecycle, state: android.os.Bundle?) {
+            extension(name)?.viewLifecycle(view, event, state)
+        }
+        override fun dragAxes(view: android.view.View): Int = extension(name)?.dragAxes(view) ?: 0
         override fun destroy(view: android.view.View) { emits.remove(view); extension(name)?.destroyView(view) }
     }
 
-    fun ask(permissions: Array<String>, done: () -> Unit) {
-        val activity = Exact.reader?.get()
-        if (activity == null || !foreground) return done()
-        waiting += done
-        if (asking) return
-        asking = true
-        activity.requestPermissions(permissions, CODE)
-    }
+    fun ask(names: Array<String>, done: (Set<String>) -> Unit) = permissions.ask(names, done)
 
     /** The calls waiting on an activity's result ([ExtensionContext.startActivityForResult]), by request code. */
     private val results = HashMap<Int, (Int, android.content.Intent?) -> Unit>()
     private var started = 0
 
-    fun start(intent: android.content.Intent, done: (Int, android.content.Intent?) -> Unit) {
-        val activity = Exact.reader?.get()
-        if (activity == null || !foreground) return done(Activity.RESULT_CANCELED, null)
-        // Request codes of their own range, apart from the permission request's [CODE].
-        val code = RESULTS + (started++ % 0x1000)
-        results[code] = done
-        try {
-            activity.startActivityForResult(intent, code)
-        } catch (e: android.content.ActivityNotFoundException) {
-            results.remove(code)
-            done(Activity.RESULT_CANCELED, null)
-        }
+    /** A start for a result: [go] starts it from the activity with its request code. */
+    private class Start(val go: (Activity, Int) -> Unit, val failed: (String) -> Unit, val done: (Int, android.content.Intent?) -> Unit)
+
+    /** The starts asked while the activity showed paused, made at the next resume ([ExtensionContext.startActivityForResult]). */
+    private val waiting = ArrayList<Start>()
+
+    fun start(intent: android.content.Intent, failed: (String) -> Unit, done: (Int, android.content.Intent?) -> Unit) =
+        start(Start({ activity, code -> activity.startActivityForResult(intent, code) }, failed, done))
+
+    fun start(sender: android.content.IntentSender, failed: (String) -> Unit, done: (Int, android.content.Intent?) -> Unit) =
+        start(Start({ activity, code -> activity.startIntentSenderForResult(sender, code, null, 0, 0, 0) }, failed, done))
+
+    /** Made or refused now, or waiting for the resume; the function returned withdraws a waiting one. */
+    private fun start(start: Start): () -> Boolean {
+        if (front() == null || !visible) { start.failed("InvalidStateError"); return { false } }
+        if (!foreground) { waiting += start; return { waiting.remove(start) } }
+        launch(start)
+        return { false }
     }
 
-    fun start(sender: android.content.IntentSender, done: (Int, android.content.Intent?) -> Unit) {
-        val activity = Exact.reader?.get()
-        if (activity == null || !foreground) return done(Activity.RESULT_CANCELED, null)
+    private fun launch(start: Start) {
+        val activity = front() ?: return start.failed("InvalidStateError")
+        // Request codes of their own range, apart from permission requests (0x4000–0x4fff).
         val code = RESULTS + (started++ % 0x1000)
-        results[code] = done
-        try {
-            activity.startIntentSenderForResult(sender, code, null, 0, 0, 0)
+        results[code] = start.done
+        val refusal = try {
+            start.go(activity, code)
+            return
+        } catch (e: android.content.ActivityNotFoundException) {
+            "NotFoundError"
+        } catch (e: SecurityException) {
+            "NotAllowedError"
         } catch (e: android.content.IntentSender.SendIntentException) {
-            results.remove(code)
-            done(Activity.RESULT_CANCELED, null)
+            // The sender's PendingIntent was cancelled.
+            "InvalidStateError"
+        } catch (e: RuntimeException) {
+            Log.w("exact", "an extension's activity did not start", e)
+            "UnknownError"
         }
+        results.remove(code)
+        start.failed(refusal)
     }
 
     /** [Activity.onActivityResult]: the answer of the call that started it, if this process made one. */
     fun activityResult(code: Int, result: Int, data: android.content.Intent?) { results.remove(code)?.invoke(result, data) }
 
-    private fun settle() {
-        asking = false
-        val ready = waiting.toList()
-        waiting.clear()
-        ready.forEach { it() }
+    /** A call of [ExtensionContext.whenResumed] that waits. */
+    private class Resume(val failed: (String) -> Unit, val go: (Activity) -> Unit)
+
+    /** The calls waiting for the next resume ([ExtensionContext.whenResumed]). */
+    private val resumes = ArrayList<Resume>()
+
+    fun whenResumed(failed: (String) -> Unit, go: (Activity) -> Unit): () -> Unit {
+        val activity = front()
+        if (activity == null || !visible) { failed("InvalidStateError"); return {} }
+        if (foreground) { go(activity); return {} }
+        val wait = Resume(failed, go)
+        resumes += wait
+        return { resumes.remove(wait) }
     }
 
     /** [Activity.onRequestPermissionsResult]: the answer to the request up. */
-    fun permissionsResult(code: Int) { if (code == CODE) settle() }
+    fun permissionsResult(code: Int, names: Array<String>, grants: IntArray) = permissions.result(code, names, grants)
 
-    /** [Activity.onResume]: a result that never came (the activity was made again) is read as the state now. */
+    /** [Activity.onStart]. */
+    fun started() {
+        visible = true
+        credentials.advance()
+    }
+
+    /** [Activity.onResume]: the starts and calls that waited for it are made, then a permission result that never came
+     * (the activity was made again) is read as the state now. */
     fun resumed() {
         foreground = true
-        if (asking) settle()
+        credentials.resumed()
+        val starts = waiting.toList()
+        waiting.clear()
+        starts.forEach(::launch)
+        val calls = resumes.toList()
+        resumes.clear()
+        calls.forEach { call -> front()?.let(call.go) ?: call.failed("InvalidStateError") }
+        permissions.resumed()
         made.values.forEach { it.resumed() }
     }
 
     /** [Activity.onPause]. */
     fun paused() {
         foreground = false
+        permissions.paused()
         made.values.forEach { it.paused() }
+    }
+
+    /** [Activity.onStop] of the activity that shows the app: the starts and calls waiting for a resume end, unless it
+     * stops to be made again for a configuration change ([changing]), whose successor makes them. */
+    fun stopped(changing: Boolean) {
+        visible = false
+        if (changing) return
+        val starts = waiting.toList()
+        waiting.clear()
+        starts.forEach { it.failed("AbortError") }
+        val calls = resumes.toList()
+        resumes.clear()
+        calls.forEach { it.failed("AbortError") }
     }
 }

@@ -11,9 +11,8 @@ publish = false
 [lib]
 name = "contract_analyze"
 crate-type = ["rlib"]
-test = false
-bench = false
 
 [dependencies]
+contract-checking = { path = "../checking" }
 contract-syntax = { path = "../syntax" }
 contract-types = { path = "../types" }

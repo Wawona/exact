@@ -10,14 +10,25 @@ mod button_css;
 mod semantic;
 #[path = "sized_css.rs"]
 mod sized;
+#[path = "element_svg.rs"]
+mod svg;
 #[path = "element_symbol.rs"]
-mod symbol;
+pub(super) mod symbol;
+pub use button_css::{button_size_words, is_native_button};
 use exact_kernel::svg::Paint;
 use exact_kernel::SortedMap;
-use exact_kernel::{Kernel, NodeFacts, NodeRef, NodeType, ObjectFit, PropId, PropValue, StyleId};
+use exact_kernel::{Kernel, NodeFacts, NodeRef, NodeType, PropId, PropValue, StyleId};
+pub use semantic::{
+    as_popover_position, attr_value, attributes_by_data, image_decoding, omits_empty, tab_stop,
+    tags_by_data,
+};
+pub(super) use svg::svg_props;
+pub use svg::{attribute_rows, svg_props_of};
 
 /// How a projection finds the element an SVG reference names: the kernel's
-/// `resolve_id`, or a tree's own (LLP 1055.000 D3).
+/// `resolve_id`, or a tree's own (LLP 1055.000 D3). The answer is the view
+/// the page names that element's DOM id for, which a document for the
+/// JavaScript runtime takes from the element's plan node (`NodeTables::view`).
 pub type Resolve<'r> = &'r dyn Fn(exact_kernel::ViewId, &str) -> Option<exact_kernel::ViewId>;
 
 /// A canvas's element hosts its surface element under its children
@@ -34,10 +45,10 @@ pub(super) fn host_css(kernel: &Kernel, node: &NodeRef<'_>, css: String, tag: &s
 
 /// Whether a text is its box's text content on the web, not an element box of
 /// its own (LLP 1007.001): the only child of a box or a button, with no style
-/// row, no prop but its text and no handler — nothing a box of its own could
-/// show or hear. Its element stays (the runtime writes its text, the agent
-/// reads its node) as `display: contents`, so it makes no box (an inline
-/// box under a box that restricts touch, [`contents`]), and a flex
+/// row or state look, no prop but its text and no handler — nothing a box of
+/// its own could show or hear. Its element stays (the runtime writes its
+/// text, the agent reads its node) as `display: contents`, so it makes no
+/// box (an inline box under a box that restricts touch, [`contents`]), and a flex
 /// box holding it is a block ([`blocks`]): its text is the box's own line
 /// boxes, laid out and painted as a stretched style-less block child's are.
 /// Only where the two lay out alike — a block, or a flex column that
@@ -52,6 +63,7 @@ pub fn folds(
 ) -> bool {
     only_child
         && !handled
+        && !text.has_looks
         && text.node_type == NodeType::Text
         && !text.is_inline_run()
         && text.style.mask == exact_kernel::StyleMask::EMPTY
@@ -69,20 +81,20 @@ pub fn folds(
 /// flex button becomes one only where its height is its content's: none of
 /// its own, nothing to grow into, and not stretched across a row by `outer`.
 fn content_tall(b: &NodeFacts<'_>, outer: Option<&NodeFacts<'_>>) -> bool {
-    use exact_kernel::{AlignItems, AlignSelf, Dimension, Display, FlexDirection, PositionType};
+    use exact_kernel::{AlignItems, AlignSelf, Display, FlexDirection};
     let s = b.style;
     let Some(o) = outer.map(|o| o.style) else {
         return false;
     };
-    let sized = s.height != Dimension::Auto
-        || s.min_height != Dimension::Auto
+    let sized = !s.height.is_content_sized()
+        || !s.min_height.is_content_sized()
         || s.rare.aspect_ratio != Default::default()
-        || s.position_type == PositionType::Absolute;
+        || s.position_type.is_out_of_flow();
     !sized
         && match (o.display, o.flex_direction) {
             (Display::Block, _) => true,
             (Display::Flex, FlexDirection::Column | FlexDirection::ColumnReverse) => {
-                s.flex_grow == 0.0 && s.flex_basis == Dimension::Auto
+                s.flex_grow == 0.0 && s.flex_basis.is_content_sized()
             }
             (Display::Flex, _) => match s.align_self {
                 AlignSelf::Auto => {
@@ -115,14 +127,13 @@ fn lays_out_as_block(b: &NodeFacts<'_>) -> bool {
 /// [`folds`] for a node of `kernel`, as its tree stands.
 pub(super) fn folded(kernel: &Kernel, node: &NodeRef<'_>, handled: bool) -> bool {
     node.node_type == NodeType::Text
-        && node.looks().is_empty() // a look paints its own box (LLP 1121 D8)
         && node.parent.and_then(|p| kernel.node(p)).is_some_and(|p| {
             let outer = p.parent.and_then(|o| kernel.node(o)).map(|o| o.facts());
             folds(
                 &node.facts(),
                 &p.facts(),
                 outer.as_ref(),
-                p.children().len() == 1,
+                p.child_nodes().len() == 1,
                 handled,
             )
         })
@@ -134,12 +145,11 @@ pub(super) fn holds_folded(
     node: &NodeRef<'_>,
     handled: &dyn Fn(exact_kernel::ViewId) -> bool,
 ) -> bool {
-    let children = node.children();
+    let mut children = node.child_nodes();
     let outer = node.parent.and_then(|o| kernel.node(o)).map(|o| o.facts());
     children.len() == 1
-        && kernel.node(children[0]).is_some_and(|c| {
+        && children.next().is_some_and(|c| {
             c.node_type == NodeType::Text
-                && c.looks().is_empty()
                 && folds(
                     &c.facts(),
                     &node.facts(),
@@ -234,8 +244,18 @@ fn grouped_separator_color() -> Option<exact_kernel::ColorValue> {
 pub fn host_css_of(
     node: &NodeFacts<'_>,
     parent: Option<&NodeFacts<'_>>,
+    css: String,
+    tag: &str,
+) -> String {
+    host_css_with_assets(node, parent, css, tag, None)
+}
+
+pub(super) fn host_css_with_assets(
+    node: &NodeFacts<'_>,
+    parent: Option<&NodeFacts<'_>>,
     mut css: String,
     tag: &str,
+    assets: Option<&std::collections::HashMap<String, String>>,
 ) -> String {
     if tag == "span" && !node.is_inline_run() && !css.split(';').any(|d| d.starts_with("display:"))
     {
@@ -258,7 +278,7 @@ pub fn host_css_of(
         // percentage is of the containing block's width, which a background
         // cannot reach: the line then stands at the content box's foot.
         let mut bottom = String::new();
-        crate::css::dimension(&mut bottom, node.style.padding_bottom);
+        crate::css::dimension(&mut bottom, node.style.padding_bottom.clone());
         if bottom.contains('%') || bottom == "auto" {
             bottom = "0px".into();
         }
@@ -273,13 +293,14 @@ pub fn host_css_of(
             && probe.mask.has(StyleId::MarginLeft)
         {
             css.push_str("--exact-symbol-lead:");
-            crate::css::dimension(&mut css, probe.margin_left);
+            crate::css::dimension(&mut css, probe.margin_left.clone());
             css.push(';');
         }
     }
+    semantic::popover_position(node, &mut css);
     if node.node_type == NodeType::Canvas {
         if !(css.starts_with("position:") || css.contains(";position:")) {
-            css.push_str("position:relative;");
+            css.push_str(semantic::host_position(node));
         }
         if !node.style.mask.has(StyleId::Isolation) {
             css.push_str("isolation:isolate;");
@@ -308,32 +329,17 @@ pub fn host_css_of(
     if node.is_root && node.style.position_type == exact_kernel::PositionType::Static {
         css.push_str("position:relative;");
     }
-    // A raster image with a `-exact-tint-color` is a template (LLP 1011 §3): its
-    // alpha masks the tint, fitted and centered in the content box as
-    // `object-fit` fits the picture, which moves out of the box, where the
-    // replaced element's own clip hides it. `scale-down` needs the natural
-    // size, which only the page knows: the glue sets `--exact-tint-fit`.
-    // This masks the box paint too (declared in LLP 1001 §1). An img cannot
-    // paint a ::before/::after layer; keep its replaced-element sizing.
-    if node.node_type == NodeType::Image && node.style.mask.has(StyleId::TintColor) {
-        if let Some(source) = node
-            .props
-            .str(PropId::ImageSource)
-            .filter(|s| !s.starts_with("symbol:"))
-        {
-            let size = match node.style.object_fit {
-                ObjectFit::Fill => "100% 100%",
-                ObjectFit::Contain => "contain",
-                ObjectFit::Cover => "cover",
-                ObjectFit::None => "auto",
-                ObjectFit::ScaleDown => "var(--exact-tint-fit,contain)",
-            };
-            css.push_str("background-color:var(--exact-tint);mask-image:url(");
-            css.push_str(&crate::css::css_string(source));
-            css.push_str(");mask-size:");
-            css.push_str(size);
-            css.push_str(";mask-repeat:no-repeat;mask-position:center;mask-origin:content-box;mask-clip:content-box;object-position:-100000px 0;");
-        }
+    // A tinted raster's own file (`symbol::tinted_raster`). The mask covers the
+    // box's paint too (declared in LLP 1001 §1): an img cannot paint a
+    // ::before/::after layer, and keeps its replaced-element sizing.
+    if let Some(source) = symbol::tinted_raster(node) {
+        let source = match assets {
+            Some(assets) => super::document::rewrite_media_asset(assets, "img", "src", source),
+            None => std::borrow::Cow::Borrowed(source),
+        };
+        css.push_str("mask-image:url(");
+        css.push_str(&crate::css::css_string(&source));
+        css.push_str(");");
     }
     // @ref LLP 1053.000 D4 — linked when the plan names a material.
     if let (Some(name), Some(material)) = (
@@ -380,7 +386,7 @@ pub fn tag_of<'a>(node: &NodeFacts<'a>, in_button: bool) -> &'a str {
     }
     match element(node) {
         "div" | "main" | "header" | "nav" | "section" | "footer" | "article" | "aside" | "hr"
-        | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+        | "p" | "blockquote" | "ul" | "ol" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
             if in_button =>
         {
             "span"
@@ -422,6 +428,22 @@ pub(super) fn in_button(kernel: &Kernel, node: &NodeRef<'_>) -> bool {
     false
 }
 
+/// A link's `rel`: the author's tokens, then each of `need` it lacks,
+/// compared ASCII case-insensitively as HTML's link types are (links.js
+/// `written` writes the same as a bound `href`, `target` or `rel` changes).
+pub(super) fn link_rel(authored: Option<&str>, need: &[&str]) -> String {
+    let mut tokens: Vec<&str> = authored
+        .unwrap_or_default()
+        .split_ascii_whitespace()
+        .collect();
+    for want in need {
+        if !tokens.iter().any(|t| t.eq_ignore_ascii_case(want)) {
+            tokens.push(want);
+        }
+    }
+    tokens.join(" ")
+}
+
 /// The element for a node wherever it is: its type, refined by `semanticTag`.
 /// A URL that leaves the app: an absolute `http(s)` one, or scheme-relative.
 /// A path, or a relative URL, stays in it (the native hosts' rule).
@@ -436,16 +458,12 @@ fn element(node: &NodeFacts<'_>) -> &'static str {
     {
         return "textarea";
     }
-    if node.props.str(PropId::Href).is_some()
+    if node.props.has_link_destination()
         && (node.is_inline_run() || node.node_type == NodeType::Pressable)
     {
         return "a";
     }
-    if let Some(t) = node
-        .props
-        .str(PropId::SemanticTag)
-        .and_then(semantic::element)
-    {
+    if let Some(t) = node.props.semantic_element() {
         return t;
     }
     match node.node_type {
@@ -577,13 +595,25 @@ pub(super) fn css_style<'a>(
     node: &NodeRef<'a>,
 ) -> std::borrow::Cow<'a, exact_kernel::StyleProps> {
     let style = css_style_of(&|from, id| kernel.resolve_id(from, id), &node.facts());
-    with_style_rows(style, node)
+    with_style_rows(animation_style(kernel, node, style), kernel, node)
+}
+
+pub(super) fn animation_style<'a>(
+    kernel: &Kernel,
+    node: &NodeRef<'_>,
+    mut style: std::borrow::Cow<'a, exact_kernel::StyleProps>,
+) -> std::borrow::Cow<'a, exact_kernel::StyleProps> {
+    if !node.style.animation.0.is_empty() && kernel.awaits_view(node) {
+        style.to_mut().animation = kernel.animation_row(node).into();
+    }
+    style
 }
 
 /// `style` with the weight and leading a text style named on `node` gives it
-/// (LLP 1115.000 D12.2), for a writer that declares them where it is named.
+/// (LLP 1115.000 D12.2), and object-position's fallback for a tinted image.
 pub(super) fn with_style_rows<'a>(
     mut style: std::borrow::Cow<'a, exact_kernel::StyleProps>,
+    kernel: &Kernel,
     node: &NodeRef<'_>,
 ) -> std::borrow::Cow<'a, exact_kernel::StyleProps> {
     use exact_kernel::StyleId::{FontWeight, LineHeight};
@@ -597,6 +627,18 @@ pub(super) fn with_style_rows<'a>(
         style.line_height = rows.line_height;
         style.mask.set(LineHeight);
     }
+    // Invalid object-position resets to center; mask-position would reset to top left.
+    if node.node_type == NodeType::Image
+        && node.style.mask.has(StyleId::TintColor)
+        && node.style.mask.has(StyleId::ObjectPosition)
+        && node
+            .style
+            .object_position
+            .try_resolve(&kernel.env_of(node.id))
+            .is_none()
+    {
+        style.to_mut().object_position = Default::default();
+    }
     style
 }
 
@@ -607,16 +649,10 @@ pub fn css_style_of<'a>(
 ) -> std::borrow::Cow<'a, exact_kernel::StyleProps> {
     let as_attributes = attribute_rows(node.node_type);
     let url = |p: &Paint| matches!(p, Paint::Url(..));
-    // @ref LLP 1069.001 D2 — an option is `display: none` to layout, never
-    // to the browser's menu, which a hidden `<option>` leaves out.
-    if exact_kernel::control::is_option_node(node.node_type, node.props) {
-        let mut style = node.style.clone();
-        let mut mask = exact_kernel::StyleMask::EMPTY;
-        mask.set(exact_kernel::StyleId::Display);
-        style.clear(mask);
-        return std::borrow::Cow::Owned(style);
-    }
+    let browser_row = semantic::browser_row(node);
     if as_attributes.is_empty()
+        && browser_row.is_none()
+        && node.node_type != NodeType::Video
         && !url(&node.style.fill)
         && !url(&node.style.stroke)
         && node.style.rare.clip_path.url().is_none()
@@ -633,9 +669,19 @@ pub fn css_style_of<'a>(
         return std::borrow::Cow::Borrowed(node.style);
     }
     let mut style = node.style.clone();
+    if node.node_type == NodeType::Video {
+        style.object_fit = exact_kernel::object::video_fit(
+            style.object_fit,
+            style.written.has(StyleId::ObjectFit),
+        );
+        style.mask.set(StyleId::ObjectFit);
+    }
     let mut mask = exact_kernel::StyleMask::EMPTY;
     for row in as_attributes {
         mask.set(row.0);
+    }
+    if let Some(row) = browser_row {
+        mask.set(row);
     }
     style.clear(mask);
     // @ref LLP 1055.000 D10 — a clipPath by the id the page gives it.
@@ -667,17 +713,18 @@ pub fn css_style_of<'a>(
         style.rare.svg_mask = exact_kernel::svg::MarkerRef(Some(dom_id(target).into()));
     }
     // @ref LLP 1055.000 D9 — a marker by the id the page gives it.
+    let rows = &mut *style.ordinary;
     for marker in [
-        &mut style.marker_start,
-        &mut style.marker_mid,
-        &mut style.marker_end,
+        &mut rows.marker_start,
+        &mut rows.marker_mid,
+        &mut rows.marker_end,
     ] {
         if let Some(target) = marker.url().and_then(|id| resolve(node.id, id)) {
             *marker = exact_kernel::svg::MarkerRef(Some(dom_id(target).into()));
         }
     }
     // @ref LLP 1055.000 D3 — a paint server by the id the page gives it.
-    for paint in [&mut style.fill, &mut style.stroke] {
+    for paint in [&mut rows.fill, &mut rows.stroke] {
         if let Paint::Url(id, fallback) = paint {
             if let Some(target) = resolve(node.id, id) {
                 *paint = Paint::Url(dom_id(target).into(), *fallback);
@@ -687,87 +734,11 @@ pub fn css_style_of<'a>(
     std::borrow::Cow::Owned(style)
 }
 
-/// The DOM id of an SVG element: unique by construction, so forty
-/// instances of one component's `id="fade"` are forty ids (LLP 1055.000 D3).
+/// The DOM id of an SVG element named for `view`. Named for its own view it
+/// is unique by construction, so forty instances of one component's
+/// `id="fade"` are forty ids (LLP 1055.000 D3).
 fn dom_id(view: exact_kernel::ViewId) -> String {
     format!("x{view}")
-}
-
-/// Rows an element takes as attributes: Chrome 154 lays out a nested `svg`
-/// and places a `use` from their attributes and ignores those CSS
-/// properties; a `mask`'s and a `pattern`'s region is attributes only, as
-/// is a radial gradient's `cx`, `cy` and `r` are attributes
-/// only (LLP 1055.000 D4, D7).
-pub fn attribute_rows(t: NodeType) -> &'static [(exact_kernel::StyleId, &'static str)] {
-    use exact_kernel::StyleId::*;
-    match t {
-        NodeType::SvgViewport
-        | NodeType::SvgUse
-        | NodeType::SvgMask
-        | NodeType::SvgPattern
-        | NodeType::SvgForeignObject
-        | NodeType::SvgFilter
-        | NodeType::SvgFe => &[(X, "x"), (Y, "y"), (Width, "width"), (Height, "height")],
-        NodeType::SvgRadialGradient => &[(Cx, "cx"), (Cy, "cy"), (R, "r")],
-        _ => &[],
-    }
-}
-
-/// An SVG element's references and attribute rows as the page takes them:
-/// its `id` rewritten to its DOM id, `href` to its target's, and the rows
-/// of [`attribute_rows`] as attributes.
-pub(super) fn svg_props(kernel: &Kernel, node: &NodeRef<'_>, out: &mut SortedMap<String, String>) {
-    svg_props_of(&|from, id| kernel.resolve_id(from, id), &node.facts(), out)
-}
-
-/// [`svg_props`], from a node's facts and its tree's references.
-pub fn svg_props_of(
-    resolve: Resolve<'_>,
-    node: &NodeFacts<'_>,
-    out: &mut SortedMap<String, String>,
-) {
-    if !node.node_type.is_svg_element() {
-        return;
-    }
-    if node.props.str(PropId::Id).is_some() {
-        out.insert("id".into(), dom_id(node.id));
-    }
-    if let Some(target) = node
-        .props
-        .str(PropId::Href)
-        .and_then(|h| h.strip_prefix('#'))
-        .and_then(|h| resolve(node.id, h))
-    {
-        out.insert("href".into(), format!("#{}", dom_id(target)));
-    }
-    for (row, name) in attribute_rows(node.node_type) {
-        if !node.style.mask.has(*row) {
-            continue;
-        }
-        let text = match node.style.get(*row) {
-            exact_kernel::RowValue::Dimension(exact_kernel::Dimension::Points(v)) => {
-                exact_num::Shortest(v as f64).to_string()
-            }
-            exact_kernel::RowValue::Dimension(exact_kernel::Dimension::Percent(p)) => {
-                format!("{}%", exact_num::Shortest(p as f64))
-            }
-            exact_kernel::RowValue::Dimension(
-                d @ exact_kernel::Dimension::Viewport(
-                    exact_kernel::ViewportUnit::Vw
-                    | exact_kernel::ViewportUnit::Vh
-                    | exact_kernel::ViewportUnit::Vmin
-                    | exact_kernel::ViewportUnit::Vmax,
-                    _,
-                ),
-            ) => {
-                let mut text = String::new();
-                crate::css::dimension(&mut text, d);
-                text
-            }
-            _ => continue,
-        };
-        out.insert((*name).into(), text);
-    }
 }
 
 pub(super) fn props_for(node: &NodeRef<'_>) -> SortedMap<String, String> {
@@ -862,7 +833,7 @@ pub fn props_of(node: &NodeFacts<'_>) -> SortedMap<String, String> {
             continue;
         }
         if id == PropId::Datetime {
-            if let Some(text) = value.as_float().and_then(datetime_text) {
+            if let Some(text) = value.as_float().and_then(semantic::datetime_text) {
                 out.insert("datetime".into(), text);
             }
             continue;
@@ -904,6 +875,7 @@ pub fn props_of(node: &NodeFacts<'_>) -> SortedMap<String, String> {
             PropId::AccessibilityHint => "aria-description",
             PropId::AccessibilityOrientation => "aria-orientation",
             PropId::AccessibilityControls => "aria-controls",
+            PropId::AccessibilityActiveDescendant => "aria-activedescendant",
             PropId::AccessibilityHeadingLevel => "aria-level",
             PropId::AccessibilityPosInSet => "aria-posinset",
             PropId::AccessibilitySetSize => "aria-setsize",
@@ -920,9 +892,13 @@ pub fn props_of(node: &NodeFacts<'_>) -> SortedMap<String, String> {
             PropId::Autocapitalize => "autocapitalize",
             PropId::Autocorrect => "autocorrect",
             PropId::Spellcheck => "spellcheck",
+            PropId::WritingSuggestions => "writingsuggestions",
             PropId::Value => "value",
             PropId::ScrollTop => "scrollTop",
             PropId::ScrollLeft => "scrollLeft",
+            // This host draws a zoomable scroller at zoom 1 and drops a
+            // write; it says so once (`Host::open`, LLP 1057.001.000 §5).
+            PropId::ScrollZoom => continue,
             PropId::ScrollFollowEnd => "scrollFollowEnd",
             PropId::ViewportFit => "viewportFit",
             PropId::InteractiveWidget => "interactiveWidget",
@@ -931,6 +907,10 @@ pub fn props_of(node: &NodeFacts<'_>) -> SortedMap<String, String> {
             PropId::NavigationPresentation => "navigationPresentation",
             PropId::NavigationSource => "navigationSource",
             PropId::NavigationSplit => "navigationSplit",
+            // @ref LLP 1141.002 D1 — HTML's `rel` on a link or form; a tab's
+            // button has none (a search tab is the platform's to present).
+            PropId::Rel if node.props.str(PropId::AccessibilityRole) == Some("tab") => continue,
+            PropId::Rel => "rel",
             PropId::EstimatedItemWidth => "data-exact-estimated-item-width",
             // LLP 1013.000 D7: the shared-element name the JS target's view
             // transitions pair by.
@@ -946,20 +926,36 @@ pub fn props_of(node: &NodeFacts<'_>) -> SortedMap<String, String> {
             PropId::BackgroundMaterial => "backgroundMaterial",
             // LLP 1053.000.000 D1: written, read by no rule, drawn nowhere.
             PropId::GlassGroup => "glassGroup",
+            // Interactive glass, a menu's order and a menu kept open at a pick are UIKit's; a page has none.
+            PropId::GlassInteractive
+            | PropId::MenuOrder
+            | PropId::KeepsMenuPresented
+            | PropId::Arrangement => continue,
+            // A page has no tip system (LLP 1035.006.000 D4).
+            PropId::Tip | PropId::TipMessage | PropId::TipImage | PropId::TipDone => continue,
             PropId::RetainFocus => "retainFocus",
             // tvOS's focus guide; a browser's Tab order is sequential.
             PropId::FocusGuide => continue,
-            // The kernel's word from the grouped sheet; the page's sheet has the ink already.
-            PropId::GroupedAction => continue,
-            // A page cannot style the phone's status bar (LLP 1105 D7).
-            PropId::StatusBarStyle | PropId::StatusBarAnimation => continue,
+            // The page's sheet has the ink. A browser exposes the row's DOM directly.
+            PropId::GroupedAction | PropId::GroupedPlainLabel => continue,
+            // A page cannot style or hide the phone's system bars (LLP 1105 D7).
+            PropId::StatusBarStyle | PropId::StatusBarAnimation | PropId::SystemBarsHidden => {
+                continue
+            }
             // Read by wakelock-glue.js (LLP 1125 D11).
             PropId::Wakelock => "data-exact-wakelock",
             // Read by orientationlock-glue.js (LLP 1133.029 D7).
             PropId::Orientationlock => "data-exact-orientationlock",
+            // Native warm OTA replacement hold (LLP 1030.003 D5); the web reloads on navigation.
+            PropId::DeliveryHold => continue,
             // Read by the JS target's midi.js (LLP 1125 D8): the inputs, newline-joined.
             PropId::MidiInputs => "data-exact-midiinputs",
             PropId::SwipeIndicator => "swipeIndicator",
+            PropId::PanelHref => {
+                // The panel command owns activation. The anchor has no browser destination.
+                out.get_or_insert_with("tabindex".into(), || "0".into());
+                continue;
+            }
             PropId::Href if node.props.link().is_none() => continue,
             PropId::Href => "href",
             PropId::Target => "target",
@@ -975,6 +971,10 @@ pub fn props_of(node: &NodeFacts<'_>) -> SortedMap<String, String> {
             PropId::Inert => "inert",
             PropId::Lang => "lang",
             PropId::ImageSource => "src",
+            PropId::Decoding => {
+                out.insert("decoding".into(), image_decoding(value.as_str()).into());
+                continue;
+            }
             PropId::Src => "src",
             PropId::Poster => "poster",
             PropId::Autoplay => "autoplay",
@@ -1004,6 +1004,8 @@ pub fn props_of(node: &NodeFacts<'_>) -> SortedMap<String, String> {
             PropId::RequiresLinearPlayback => "requiresLinearPlayback",
             PropId::PreferredPeakBitRate => "preferredPeakBitRate",
             PropId::PreferredForwardBufferDuration => "preferredForwardBufferDuration",
+            PropId::PreferredMaximumResolution => "preferredMaximumResolution",
+            PropId::StartsOnFirstEligibleVariant => "startsOnFirstEligibleVariant",
             PropId::AutomaticallyWaitsToMinimizeStalling => "automaticallyWaitsToMinimizeStalling",
             PropId::PreventsDisplaySleepDuringVideoPlayback => {
                 "preventsDisplaySleepDuringVideoPlayback"
@@ -1017,11 +1019,11 @@ pub fn props_of(node: &NodeFacts<'_>) -> SortedMap<String, String> {
             PropId::SeekforwardOffset => "seekforwardOffset",
 
             PropId::Sandbox => "sandbox",
-            // @ref LLP 1020.002 D1, §9 — not honoured on the web. The glue
-            // keeps `partition` on the element for the agent's tree, never as a
-            // DOM attribute; the Apple words do not reach the page.
+            // The agent reads the partition from the element. Apple words stay off the DOM
+            // (@ref LLP 1020.002 D1, §9).
             PropId::Partition => "partition",
             PropId::AppleAllowsBackForwardNavigationGestures
+            | PropId::AppleMagnification
             | PropId::AppleAllowsMagnification
             | PropId::AppleInactiveSchedulingPolicy => continue,
             PropId::SemanticTag => continue,
@@ -1057,8 +1059,8 @@ pub fn props_of(node: &NodeFacts<'_>) -> SortedMap<String, String> {
             PropId::AccessibilityInvalid => "aria-invalid",
             PropId::AccessibilityDescribedBy => "aria-describedby",
             PropId::AccessibilityLabelledBy => "aria-labelledby",
-            // HTML's own attribute, so the browser makes the box focusable
-            // (LLP 1088 D7.3); `data-tabindex` would be ignored.
+            PropId::AccessibilityActions => "aria-actions",
+            // The browser owns focusability (LLP 1088 D7.3).
             PropId::TabIndex => "tabindex",
             PropId::AccessibilityRequired => "aria-required",
             PropId::AccessibilityHasPopup => "aria-haspopup",
@@ -1115,6 +1117,8 @@ pub fn props_of(node: &NodeFacts<'_>) -> SortedMap<String, String> {
             PropId::LightY => "y",
             PropId::LightZ => "z",
             PropId::ButtonStyle => "data-button-style",
+            // @ref LLP 1094.000 D6 — the browser's drag; `drag-out.js` fills it.
+            PropId::Draggable => "draggable",
             other if matches!(node.node_type, NodeType::SvgFe | NodeType::SvgFilter) => {
                 other.name()
             }
@@ -1126,7 +1130,9 @@ pub fn props_of(node: &NodeFacts<'_>) -> SortedMap<String, String> {
                 continue;
             }
         };
-        out.insert(name.to_string(), text);
+        if attr_value(id, name, &text).is_some() {
+            out.insert(name.to_string(), text);
+        }
     }
     if node.node_type.scrolls_by_default() {
         out.insert("data-scroll".into(), "true".into());
@@ -1265,20 +1271,8 @@ pub fn props_of(node: &NodeFacts<'_>) -> SortedMap<String, String> {
             }
         }
     }
-    // Mark authored size and padding so neutral.css can remove the platform
-    // minimum on that axis; CSS minimums otherwise outrank the author's size
-    if node.node_type == NodeType::Control && node.props.str(PropId::Type) == Some("button") {
-        use StyleId::{Height, PaddingBottom, PaddingLeft, PaddingRight, PaddingTop, Width};
-        let written = |ids: &[StyleId]| ids.iter().any(|id| node.style.written.has(*id));
-        let said: Vec<&str> = [
-            (written(&[Width]), "width"),
-            (written(&[Height]), "height"),
-            (written(&[PaddingLeft, PaddingRight]), "padding-inline"),
-            (written(&[PaddingTop, PaddingBottom]), "padding-block"),
-        ]
-        .into_iter()
-        .filter_map(|(on, word)| on.then_some(word))
-        .collect();
+    if is_native_button(node.node_type, node.props) {
+        let said: Vec<&str> = button_size_words(node.style.written).collect();
         if !said.is_empty() {
             out.insert("data-exact-said".into(), said.join(" "));
         }
@@ -1294,6 +1288,27 @@ pub fn props_of(node: &NodeFacts<'_>) -> SortedMap<String, String> {
             _ => "height".to_string(),
         };
         out.insert("data-exact-said".into(), words);
+    }
+    // A tablist says what of its own style keeps it from being its root's tab bar: a
+    // position its author wrote that takes it out of the flow, or a direction that is
+    // no row (tab-bar.js `place`). Before the runtime places that bar, the sheet finds
+    // it by the page's structure (neutral.css), which says neither. A JS build sees
+    // only a literal value here.
+    if node.props.str(PropId::AccessibilityRole) == Some("tablist") {
+        use exact_kernel::FlexDirection::{Column, ColumnReverse};
+        let positioned = node.style.written.has(StyleId::PositionType)
+            && node.style.position_type.is_out_of_flow();
+        let turned = matches!(node.style.flex_direction, Column | ColumnReverse);
+        for (_, word) in [(positioned, "position"), (turned, "flex-direction")]
+            .into_iter()
+            .filter(|(on, _)| *on)
+        {
+            let words = match out.get("data-exact-said") {
+                Some(said) if !said.is_empty() => format!("{said} {word}"),
+                _ => word.to_string(),
+            };
+            out.insert("data-exact-said".into(), words);
+        }
     }
     // @ref LLP 1075.003 §9.10 — what else its author wrote `appearance: none`
     // on says so too: in a route's header it is no bar item (navigation.js),
@@ -1314,58 +1329,33 @@ pub fn props_of(node: &NodeFacts<'_>) -> SortedMap<String, String> {
         out.get_or_insert_with("type".into(), || "button".into());
     }
     // A native button's look, its default named too (LLP 1069.011 D8).
-    if node.node_type == NodeType::Control && node.props.str(PropId::Type) == Some("button") {
+    if is_native_button(node.node_type, node.props) {
         out.get_or_insert_with("data-button-style".into(), || "bordered".into());
         out.insert("data-native".into(), String::new());
     }
     if node.node_type == NodeType::Image {
-        if let Some(role) = node
-            .props
-            .str(PropId::ImageSource)
-            .and_then(|s| s.strip_prefix("symbol:"))
-        {
-            // A role, an icon token's form, or `sf/` a role's Apple name (LLP 1121 D10).
-            let symbol = exact_kernel::symbol_path(role);
-            out.insert("data-symbol-source".into(), format!("symbol:{role}"));
-            match exact_kernel::Icon::parse(role).filter(|i| i.path.is_empty() && !i.svg.is_empty())
-            {
-                // An icon's SVG that is no template: the page draws the file.
-                Some(icon) => {
-                    out.insert("src".into(), format!("assets/{}", icon.svg));
-                    out.insert("data-symbol-file".into(), String::new());
-                }
-                None => {
-                    out.insert(
-                        "data-symbol-path".into(),
-                        symbol.map(|s| s.d).unwrap_or("").into(),
-                    );
-                }
-            }
-            // How it is filled, and by which rule (element_symbol.rs).
-            symbol::fill_marks(&mut out, role, symbol);
-            // Its author's `color` it draws in, untinted (LLP 1121 stage 9 B; glue.js).
-            if node.symbol_color {
-                out.insert("data-symbol-color".into(), String::new());
-            }
-            // Decorative unless the author named it (`alt`, `aria-label`).
-            if !out.contains_key("alt") {
-                out.insert("alt".into(), String::new());
-            }
-        }
+        symbol::image_marks(&mut out, node);
     }
+    semantic::popover_insets(&mut out, node);
     // A link to an absolute URL leaves the app, as natively (the system
     // browser): a new browsing context, unless the author named a `target`
     // (chat F11, hn-reader F3). `external` marks the default, which the JS
-    // target's runtime recomputes as a bound `href` changes (rt.js `P`).
+    // target's runtime recomputes as a bound `href` changes (links.js).
+    // The tokens a new browsing context needs join the author's `rel`
+    // (`noreferrer`, say), which keeps its own (LLP 1141.002 D1).
     if element(node) == "a" {
-        match out.get("target").map(String::as_str) {
-            Some("_blank") => _ = out.insert("rel".into(), "noopener".into()),
-            Some(_) => {}
+        let need: &[&str] = match out.get("target").map(String::as_str) {
+            Some(t) if t.eq_ignore_ascii_case("_blank") => &["noopener"],
+            Some(_) => &[],
             None if out.get("href").is_some_and(|h| leaves_app(h)) => {
                 out.insert("target".into(), "_blank".into());
-                out.insert("rel".into(), "external noopener".into());
+                &["external", "noopener"]
             }
-            None => {}
+            None => &[],
+        };
+        if !need.is_empty() {
+            let rel = link_rel(out.get("rel").map(String::as_str), need);
+            out.insert("rel".into(), rel);
         }
     }
     // A role the element already has natively is left off (ARIA in HTML:
@@ -1382,6 +1372,34 @@ pub fn props_of(node: &NodeFacts<'_>) -> SortedMap<String, String> {
 mod name_tests;
 
 impl<D: exact_runner::DataSource> super::Host<D> {
+    pub(super) fn reveal_animations(
+        &mut self,
+        receipt: &exact_kernel::CommitReceipt,
+        batch: &mut super::Batch,
+    ) {
+        let kernel = self.runner.kernel();
+        let mut pending: Vec<_> = receipt
+            .revealed
+            .iter()
+            .filter_map(|key| kernel.node_by_key(*key).map(|n| n.id))
+            .collect();
+        let mut changed = std::collections::BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            let Some(node) = kernel.node(id) else {
+                continue;
+            };
+            if !node.style.animation.0.is_empty()
+                && node.style.rare.animation_trigger == exact_kernel::AnimationTrigger::View
+            {
+                changed.insert(id);
+            }
+            pending.extend(node.children());
+        }
+        for id in changed {
+            self.update(id, batch);
+        }
+    }
+
     /// A view's CSS as the page has it: the rows, the host's additions, a
     /// folded text's (LLP 1007.001) and its paint isolation.
     pub(crate) fn view_css(&self, node: &exact_kernel::NodeRef<'_>) -> String {
@@ -1415,7 +1433,12 @@ impl<D: exact_runner::DataSource> super::Host<D> {
 
     /// Refresh child dependencies: text folds (LLP 1007.001), button metrics
     /// and a progress's or canvas's width in block flow.
-    pub(super) fn refold(&mut self, id: exact_kernel::ViewId, batch: &mut crate::batch::Batch) {
+    pub(super) fn refold(
+        &mut self,
+        id: exact_kernel::ViewId,
+        batch: &mut crate::batch::Batch,
+        visited: &mut exact_kernel::id::IdSet<exact_kernel::ViewId>,
+    ) {
         let kernel = self.runner.kernel();
         let children = kernel.node(id).map(|n| n.children()).unwrap_or_default();
         // A button's fold reads its parent's rows ([`content_tall`]): a
@@ -1439,6 +1462,11 @@ impl<D: exact_runner::DataSource> super::Host<D> {
             {
                 continue;
             }
+            // A changed text or button also occurs in its parent's visit.
+            // All visits read the final tree and the same handler metadata.
+            if !visited.insert(child) {
+                continue;
+            }
             let css = self.view_css(&node);
             if let Some(m) = self.mirror.get_mut(&child).filter(|m| m.css != css) {
                 batch.style(child, &css);
@@ -1450,19 +1478,3 @@ impl<D: exact_runner::DataSource> super::Host<D> {
 #[cfg(test)]
 #[path = "element_tests.rs"]
 mod dataset_tests;
-
-fn datetime_text(n: f64) -> Option<String> {
-    if !exact_kernel::time::instant(n) {
-        return None;
-    }
-    let n = n.trunc();
-    let (year, month, day) = exact_num::date::civil((n / 86_400_000.0).floor() as i64);
-    let ms = n.rem_euclid(86_400_000.0) as u64;
-    Some(format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
-        ms / 3_600_000,
-        ms / 60_000 % 60,
-        ms / 1000 % 60,
-        ms % 1000
-    ))
-}

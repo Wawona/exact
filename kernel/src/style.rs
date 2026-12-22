@@ -5,13 +5,12 @@
 use std::borrow::Cow;
 use taffy::prelude::{auto, length, percent};
 
-use crate::arena::NodeArena;
-use crate::error::StyleValueError;
 use crate::generated::{
     AlignContent, AlignItems, AlignSelf, BoxSizing, Direction, Display, FlexDirection, FlexWrap,
     GridAutoFlow, JustifyContent, JustifyItems, NodeType, Overflow, PositionType, StyleId,
     StyleMask, StyleProps,
 };
+use crate::{arena::NodeArena, error::StyleValueError};
 
 mod backdrop;
 pub use backdrop::{link as link_backdrop_filter, BackdropFilter, BackdropOp};
@@ -19,32 +18,52 @@ mod border;
 pub(crate) mod effects;
 mod engine;
 pub use crate::gradient::link as link_gradients;
-pub use effects::link as link_effects;
+pub use effects::{link as link_effects, link_clip_path, link_filter};
 mod grid;
+pub use crate::corner::link as link_corners;
 pub use grid::link as link_grid;
 pub use grid::{
     GridFitContent, GridLine, GridPlacement, GridRepeat, GridRepeatCount, GridTrack,
     GridTrackComponent, GridTrackMax, GridTrackMin, GridTracks,
 };
+pub use shadow::link as link_shadows;
+pub use space::link as link_rotate;
+pub use stroke::link as link_text_stroke;
+pub use symbols::link as link_symbol_palette;
 pub mod calc;
 mod floor;
+mod keyword;
+mod placement;
+pub use keyword::SizeKeyword;
+pub(crate) use placement::{placement_rows, Placing};
 mod handles;
+pub(crate) use handles::less;
+mod intern;
+pub mod safe_area_properties;
 pub use calc::Comparison;
 use handles::calc_handle;
-pub(crate) use handles::{calc_handle_in, resolve_calc, tree_handle, LayoutEnv};
+pub(crate) use handles::{calc_handle_in, calc_has_percent, resolve_calc, tree_handle, LayoutEnv};
 pub mod env;
+pub mod targets;
 pub use env::link as link_segments;
 pub use env::{uses_env, Edge, Env, EnvRefusal, Rect, Region, SegmentVar, TitleBarVar};
 /// Link the wide colour forms (`lab()`, `lch()`, `oklab()`, `oklch()`,
 /// `color()`) into every colour row's grammar: native hosts and the compiler
 /// at start, a web artifact by use (LLP 1047 D2, LLP 1056 §8.2).
 pub use exact_motion::color::css::link_wide as link_wide_colors;
+
+mod link;
+pub use link::link_all;
+mod row_value;
 mod viewport;
+pub use row_value::RowValue;
 pub use viewport::ViewportUnit;
 pub mod cells;
 mod color_parse;
+mod features;
 pub mod metrics;
 pub mod profiled;
+pub(crate) mod prose;
 pub mod relative;
 pub mod roles;
 pub mod scale;
@@ -57,6 +76,8 @@ pub(crate) mod table;
 pub mod theme;
 mod variations;
 pub mod wide;
+pub use decoration::TextDecorationThickness;
+pub use features::FontFeatures;
 pub use shadow::{BoxShadow, BoxShadows, GlyphShadow, TextShadow};
 pub use variations::FontVariations;
 
@@ -69,7 +90,7 @@ pub const MAX_GRID_TRACKS: usize = 10_000;
 /// viewport plus points — `env(safe-area-inset-<edge>)` and
 /// `calc(env(safe-area-inset-<edge>) + <n>px)`, resolved against the
 /// kernel's [`Env`] at layout.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, PartialEq, Default)]
 pub enum Dimension {
     /// Let the engine decide.
     #[default]
@@ -81,8 +102,7 @@ pub enum Dimension {
     /// Percent of the containing block (0–100) plus points: `calc(50% - 89px)`
     /// is `Calc(50.0, -89.0)`.
     Calc(f32, f32),
-    /// The viewport's safe-area inset at an edge, plus points (zero for a
-    /// bare `env()`).
+    /// The viewport's safe-area inset at an edge, plus points (zero for a bare `env()`).
     Env(Edge, f32),
     /// A layout region's inset at an edge plus points (LLP 1123 D10; [`env`]).
     Region(Region, Edge, f32),
@@ -97,13 +117,15 @@ pub enum Dimension {
     /// handle; resolved as `env()` is, or at layout against its basis when
     /// it holds a percentage ([`calc`]).
     Compare(Comparison),
+    /// A size keyword, on the rows that take it (`StyleId::admits_size_keyword`).
+    Keyword(SizeKeyword),
 }
 
 impl Dimension {
     /// Whether the value is a finite number (or `Auto`).
-    pub fn is_finite(self) -> bool {
+    pub fn is_finite(&self) -> bool {
         match self {
-            Dimension::Auto | Dimension::Compare(_) => true,
+            Dimension::Auto | Dimension::Compare(_) | Dimension::Keyword(_) => true,
             Dimension::Points(v)
             | Dimension::Percent(v)
             | Dimension::Viewport(_, v)
@@ -116,7 +138,7 @@ impl Dimension {
 
     /// Whether it resolves against a percentage basis: a percentage, alone
     /// or in a calculation.
-    pub fn has_percent(self) -> bool {
+    pub fn has_percent(&self) -> bool {
         match self {
             Dimension::Percent(_) | Dimension::Calc(..) => true,
             Dimension::Compare(c) => c.has_percent(),
@@ -146,19 +168,23 @@ impl Dimension {
     /// dimension unchanged. A segment length whose segment `env` does not
     /// define is `Auto` — the stand-in for the row's initial value, which
     /// [`StyleProps::to_taffy`] substitutes exactly before lowering.
-    pub fn resolve(self, env: &Env) -> Dimension {
-        match self {
-            Dimension::Env(..) | Dimension::Region(..) => env::resolve_inset(self, env),
+    pub fn resolve(&self, env: &Env) -> Dimension {
+        match self.clone() {
+            Dimension::Env(..) | Dimension::Region(..) => env::resolve_inset(self.clone(), env),
             Dimension::Viewport(unit, n) => Dimension::Points(calc::narrow(
                 f64::from(unit.basis(env)) * f64::from(n) / 100.0,
             )),
             Dimension::Segment(var, x, y, plus) => env::resolve(var, x, y, plus, env),
             Dimension::Compare(c) if c.undefined(env) => Dimension::Auto,
             Dimension::Compare(c) => match c.substituted(env) {
-                // A tree needs a basis only where it reads a percentage
-                Some(Dimension::Compare(t)) if t == c => {
-                    c.value(env, None).map_or(self, Dimension::Points)
-                }
+                // A tree needs a basis only where it reads a percentage,
+                // and goes to layout with its local insets in it
+                Some(Dimension::Compare(t)) if t == c => match c.value(env, None) {
+                    Some(v) => Dimension::Points(v),
+                    None => c
+                        .localized(env)
+                        .map_or(Dimension::Compare(c), |d| d.resolve(env)),
+                },
                 // A text substituted is the row's value it reads as
                 Some(d) => d.resolve(env),
                 None => Dimension::Auto,
@@ -171,12 +197,17 @@ impl Dimension {
     /// a fraction of, under `env`; zero for `auto` or an undefined segment.
     /// What a host that sizes a box itself (a radius, a native control's
     /// padding) reads.
-    pub fn at_basis(self, env: &Env, basis: f32) -> f32 {
+    pub fn at_basis(&self, env: &Env, basis: f32) -> f32 {
         let basis = f64::from(basis);
-        match self.resolve(env) {
-            Dimension::Points(v) => v,
-            Dimension::Percent(p) => calc::narrow(basis * f64::from(p) / 100.0),
-            Dimension::Calc(p, x) => calc::narrow(basis * f64::from(p) / 100.0 + f64::from(x)),
+        // A length that reads no environment is resolved already: a painted radius, each frame.
+        let resolved = match self {
+            Dimension::Points(_) | Dimension::Percent(_) | Dimension::Calc(..) => None,
+            _ => Some(self.resolve(env)),
+        };
+        match resolved.as_ref().unwrap_or(self) {
+            Dimension::Points(v) => *v,
+            Dimension::Percent(p) => calc::narrow(basis * f64::from(*p) / 100.0),
+            Dimension::Calc(p, x) => calc::narrow(basis * f64::from(*p) / 100.0 + f64::from(*x)),
             Dimension::Compare(c) => calc::narrow(c.wide(env, Some(basis)).unwrap_or(0.0)),
             _ => 0.0,
         }
@@ -184,15 +215,15 @@ impl Dimension {
 
     /// Whether this is a segment length `env` does not define (LLP 1078 D3),
     /// or a calculation that reads one or an undefined title-bar area.
-    fn undefined_segment(self, env: &Env) -> bool {
+    fn undefined_segment(&self, env: &Env) -> bool {
         match self {
-            Dimension::Segment(_, x, y, _) => env.segment(x, y).is_none(),
+            Dimension::Segment(_, x, y, _) => env.segment(*x, *y).is_none(),
             Dimension::Compare(c) => c.undefined(env),
             _ => false,
         }
     }
 
-    fn to_lpa(self, env: &Env) -> taffy::style::LengthPercentageAuto {
+    fn to_lpa(&self, env: &Env) -> taffy::style::LengthPercentageAuto {
         match self.resolve(env) {
             Dimension::Auto => auto(),
             Dimension::Points(v) => length(v),
@@ -207,7 +238,7 @@ impl Dimension {
 
     /// Whether a padding lowers to zero as the engine compares lengths, by
     /// bits: `auto`, or `+0` points or percent — never `-0`.
-    fn lp_is_zero(self, env: &Env) -> bool {
+    fn lp_is_zero(&self, env: &Env) -> bool {
         match self.resolve(env) {
             Dimension::Auto => true,
             Dimension::Points(v) => v.to_bits() == 0,
@@ -224,8 +255,10 @@ impl Dimension {
 pub enum LineHeight {
     /// The receiving font's natural metrics.
     Normal,
-    /// A unitless multiple of the receiving font size.
-    Number(f32),
+    /// A unitless multiple of the receiving font size. Authored ratios are
+    /// exactly representable as f32, the binary wire format. Computed
+    /// platform ratios can need f64 and are not encoded on that wire.
+    Number(f64),
     /// An absolute length in logical pixels.
     Length(f32),
 }
@@ -235,7 +268,7 @@ impl LineHeight {
     pub fn resolve(self, font_size: f32) -> Option<f32> {
         match self {
             Self::Normal => None,
-            Self::Number(n) => Some(n * font_size),
+            Self::Number(n) => Some((n * f64::from(font_size)) as f32),
             Self::Length(n) => Some(n),
         }
     }
@@ -243,22 +276,27 @@ impl LineHeight {
     pub fn is_finite(self) -> bool {
         match self {
             Self::Normal => true,
-            Self::Number(n) | Self::Length(n) => n.is_finite(),
+            Self::Number(n) => n.is_finite(),
+            Self::Length(n) => n.is_finite(),
         }
     }
-    /// CSS refuses negative line heights.
+    /// A stored line height is nonnegative and must fit its wire representation.
     pub fn is_valid(self) -> bool {
         self.is_finite()
             && match self {
                 Self::Normal => true,
-                Self::Number(n) | Self::Length(n) => n >= 0.0,
+                Self::Number(n) => n >= 0.0 && n == f64::from(n as f32),
+                Self::Length(n) => n >= 0.0,
             }
     }
     /// The CSS spelling. Percentages and font-relative lengths are unsupported.
     pub fn css(self) -> String {
         match self {
             Self::Normal => "normal".into(),
-            Self::Number(n) => exact_num::text!("{}", exact_num::Shortest32(n)),
+            Self::Number(n) if n == f64::from(n as f32) => {
+                exact_num::text!("{}", exact_num::Shortest32(n as f32))
+            }
+            Self::Number(n) => exact_num::text!("{}", exact_num::Shortest(n)),
             Self::Length(n) => exact_num::text!("{}px", exact_num::Shortest32(n)),
         }
     }
@@ -305,7 +343,7 @@ impl Color {
 /// The `transition` row's type: CSS `transition` declarations, owned by
 /// `exact-motion` so the evaluator and the kernel share one definition. The
 /// kernel owns the bytes (`wire::codec`); the engine owns the semantics.
-pub use exact_motion::{link_animations, Animations, Transitions};
+pub use exact_motion::{link_animations, link_transitions, Animations, Transitions};
 
 /// An untyped style value from a producer that resolves rows by id — a plan
 /// runner, a compiler lowering a literal, a TypeScript encoder. Exactly one
@@ -326,10 +364,11 @@ pub enum StyleValue<'a> {
 
 impl StyleValue<'_> {
     /// Whether this value leaves row `style` unset — inherited, else
-    /// initial — which is what clearing the row does: an empty string, which
-    /// declares nothing (CSSOM's `setProperty(p, "")`), `unset`, and `inherit`
+    /// initial — which is what clearing the row does: an empty string,
+    /// `unset`, and `inherit`
     /// on an inherited row (`color: currentcolor` is `inherit`). `inherit` on
     /// any other row needs its parent's value, which no row holds, so it stays refused (feed F1).
+    /// An authored clear keeps its written bit; an absent binding removes it.
     pub fn unsets(&self, style: StyleId) -> bool {
         let StyleValue::Text(t) = self else {
             return false;
@@ -343,6 +382,8 @@ impl StyleValue<'_> {
         let t = metrics::text(t).unwrap_or(t).trim();
         t.is_empty()
             || t.eq_ignore_ascii_case("unset")
+            || (t.eq_ignore_ascii_case("none")
+                && matches!(style, StyleId::PressTranslate | StyleId::PressTranslatePercent))
             || (t.eq_ignore_ascii_case("inherit") && StyleMask::INHERITED.has(style))
             || (t.eq_ignore_ascii_case("currentcolor") && style == StyleId::TextColor)
             // @ref LLP 1034 §8: a bound `normal` follows the surrounding
@@ -353,14 +394,17 @@ impl StyleValue<'_> {
 
     pub(crate) fn line_height(&self, style: StyleId) -> Result<LineHeight, StyleValueError> {
         let value = match self {
-            Self::Number(n) if *n >= 0.0 => Some(LineHeight::Number(*n as f32)),
+            Self::Number(n) if *n >= 0.0 => Some(LineHeight::Number(f64::from(*n as f32))),
             Self::Text(t) if t.trim().eq_ignore_ascii_case("normal") => Some(LineHeight::Normal),
-            Self::Text(t) => t
-                .trim()
-                .strip_suffix("px")
-                .and_then(|n| exact_num::parse_f64(n).ok())
+            // The CSS number grammar and case-insensitive unit every px row reads
+            Self::Text(t) => Some(t.trim())
+                .filter(|t| {
+                    let unit = t.get(t.len().saturating_sub(2)..);
+                    t.len() > 2 && unit.is_some_and(|u| u.eq_ignore_ascii_case("px"))
+                })
+                .and_then(parse_pixel_length)
                 .filter(|n| *n >= 0.0)
-                .map(|n| LineHeight::Length(n as f32)),
+                .map(LineHeight::Length),
             _ => None,
         };
         value
@@ -392,8 +436,8 @@ impl StyleValue<'_> {
                 style, expected: "nonnegative finite length in points/px (percentage shape-margin is not implemented in exact2 v1)",
             });
         }
-        // @ref LLP 1053 G3 — CSS refuses a negative flex factor, gap or
-        // border width.
+        // @ref LLP 1053 G3 — a row CSS gives no negative value refuses a
+        // negative number, as it refuses a negative length written as text.
         if calc::nonnegative_row(style) {
             return match self {
                 StyleValue::Number(n) if (*n as f32).is_finite() && *n >= 0.0 => Ok(*n as f32),
@@ -428,6 +472,25 @@ impl StyleValue<'_> {
         }
     }
 
+    pub(crate) fn auto_i32(&self, style: StyleId) -> Result<Option<i32>, StyleValueError> {
+        match self {
+            StyleValue::Auto => Ok(None),
+            StyleValue::Text(t) if t.trim().eq_ignore_ascii_case("auto") => Ok(None),
+            StyleValue::Text(t) => {
+                t.trim()
+                    .parse()
+                    .map(Some)
+                    .map_err(|_| StyleValueError::WrongKind {
+                        style,
+                        expected: "integer or auto",
+                    })
+            }
+            _ => self
+                .int(style, i32::MIN as f64, i32::MAX as f64)
+                .map(|n| Some(n as i32)),
+        }
+    }
+
     /// A CSS-valued row's text: text as given, a number (`aspect-ratio: 2`),
     /// a percentage (`transform-origin: 25%`) or `auto` as CSS spells it.
     pub(crate) fn css_text(&self, style: StyleId) -> Result<Cow<'_, str>, StyleValueError> {
@@ -454,11 +517,21 @@ impl StyleValue<'_> {
         style: StyleId,
         admits_auto: bool,
     ) -> Result<Dimension, StyleValueError> {
+        if matches!(self, StyleValue::Text(text) if crate::position_try::anchor::refuses_bound(style, text))
+        {
+            return Err(StyleValueError::BadAnchorInset { style });
+        }
         let value = match self {
             StyleValue::Number(n) if (*n as f32).is_finite() => Ok(Dimension::Points(*n as f32)),
             StyleValue::Percent(p) if (*p as f32).is_finite() => Ok(Dimension::Percent(*p as f32)),
             StyleValue::Auto if admits_auto => Ok(Dimension::Auto),
             StyleValue::Auto => Err(StyleValueError::AutoNotAdmitted { style }),
+            StyleValue::Text(t) if SizeKeyword::parse(t).is_some() => {
+                return match SizeKeyword::parse(t) {
+                    Some(k) if style.admits_size_keyword(k) => Ok(Dimension::Keyword(k)),
+                    _ => Err(StyleValueError::KeywordNotAdmitted { style }),
+                };
+            }
             // CSS's initial maximum, the unbounded one `auto` already names here (LLP 1102 §3.11).
             StyleValue::Text(t)
                 if matches!(style, StyleId::MaxWidth | StyleId::MaxHeight)
@@ -506,19 +579,34 @@ impl StyleValue<'_> {
                 .or_else(|| absolute_length(t.trim_matches(['\t', '\n', '\u{c}', '\r', ' '])))
                 .ok_or(StyleValueError::WrongKind {
                     style,
-                    expected: "number, px, rem or em length, viewport length (vw/vh/vmin/vmax/svw/svh/lvw/lvh/dvw/dvh), percent, auto, env(safe-area-inset-*), env(viewport-segment-* x y), a calc() of these (+ and - between lengths, * and / by a number), or min()/max()/clamp() of these",
+                    expected: "number, px, rem or em length, viewport length (vw/vh/vmin/vmax/svw/svh/lvw/lvh/dvw/dvh), container length (cqw/cqh/cqi/cqb/cqmin/cqmax), percent, auto, env(safe-area-inset-*), env(viewport-segment-* x y), a calc() of these (+ and - between lengths, * and / by a number), or min()/max()/clamp() of these",
                 }),
             _ => Err(StyleValueError::WrongKind {
                 style,
                 expected: "number, percent, auto, env(safe-area-inset-*), env(viewport-segment-* x y), a calc() of these (+ and - between lengths, * and / by a number), or min()/max()/clamp()",
             }),
         }?;
+        let value = match style {
+            StyleId::MarginTop
+            | StyleId::MarginRight
+            | StyleId::MarginBottom
+            | StyleId::MarginLeft => calc::point_margin(value),
+            _ => value,
+        };
         // A row CSS gives no percentage refuses one inside a math function
         // too: there is no basis to resolve it against (CSS Values 4 §10.9)
         if style.refuses_percent() && value.has_percent() {
             return Err(StyleValueError::WrongKind {
                 style,
-                expected: "a length or auto: CSS takes no percentage here, nor one inside calc(), min(), max() or clamp()",
+                expected: calc::without_percent(style),
+            });
+        }
+        // An inset override resolves where the subtree's insets are made, which
+        // knows no box's query containers (LLP 1123 D16)
+        if value.reads_container() && crate::kernel::owner::OVERRIDES.contains(&style) {
+            return Err(StyleValueError::WrongKind {
+                style,
+                expected: "a length here: a container unit (cqw, cqh, cqi, cqb, cqmin, cqmax) is not built in an inset override; write a viewport unit, px, rem or env()",
             });
         }
         // CSS clamps a math function to the row's range (CSS Values 4 §9.1)
@@ -573,42 +661,11 @@ impl StyleValue<'_> {
             }),
         }
     }
-
-    pub(crate) fn vec2(&self, style: StyleId) -> Result<Vec2, StyleValueError> {
-        match self {
-            StyleValue::Vec2(x, y) if x.is_finite() && y.is_finite() => Ok(Vec2 { x: *x, y: *y }),
-            // @ref LLP 1077 D8 — the one `translate` text sets its lengths,
-            // its percentages (chess diary #4) and its z, each row its part.
-            StyleValue::Text(t)
-                if style == StyleId::Translate || style == StyleId::TranslatePercent =>
-            {
-                space::translate(t)
-                    .map(|(px, pct)| if style == StyleId::Translate { px } else { pct })
-                    .ok_or(StyleValueError::WrongKind {
-                        style,
-                        expected: "one or two lengths in px or percentages of the box (unitless zero allowed)",
-                    })
-            }
-            // `translate: -50%`: one percentage, the x's, which the
-            // compiler and the runner pass as a percentage.
-            StyleValue::Percent(p)
-                if p.is_finite()
-                    && (style == StyleId::Translate || style == StyleId::TranslatePercent) =>
-            {
-                let x = if style == StyleId::Translate { 0.0 } else { *p as f32 };
-                Ok(Vec2 { x, y: 0.0 })
-            }
-            _ => Err(StyleValueError::WrongKind {
-                style,
-                expected: "vec2",
-            }),
-        }
-    }
 }
 
 /// Whether `set_dynamic` reads any text on row `style` besides the CSS-wide
 /// keywords [`StyleValue::unsets`] clears a row with. A number row with no
-/// text arm (`opacity`, `flex-grow`, `z-index`, `font-weight`) refuses every
+/// text arm (`opacity`, `flex-grow`, `font-weight`) refuses every
 /// computed string, where a browser applies one (`opacity: 0.5`), so the
 /// compiler refuses a string-typed binding of such a row as it refuses the
 /// literal (LLP 1017 P1a). The rows listed are those whose conversion has a
@@ -631,6 +688,8 @@ pub fn takes_text(style: StyleId) -> bool {
                         | TextStrokeWidth
                         | ShapeMargin
                         | FontStretch
+                        | MinZoom
+                        | MaxZoom
                 )
         }
         StyleCodec::U16 | StyleCodec::U32 | StyleCodec::I32 => false,
@@ -660,7 +719,49 @@ fn absolute_length(token: &str) -> Option<Dimension> {
     number(n).map(|v| Dimension::Points(v * scale))
 }
 
-fn parse_pixel_length(token: &str) -> Option<f32> {
+/// A fixed margin, in layout points or device pixels.
+#[derive(Clone, Copy, PartialEq)]
+pub enum WindowMargin {
+    /// An absolute length in layout points.
+    Points(f32),
+    /// The display's one-device-pixel hairline.
+    Hairline,
+}
+
+/// A fixed nonnegative margin that can be measured in every windowed row's
+/// wrapper. A device pixel has one size across the display.
+pub fn window_margin(value: &StyleValue) -> Result<WindowMargin, &'static str> {
+    let nonnegative = |points: f64| {
+        if points < 0.0 {
+            Err("is negative")
+        } else if !(points as f32).is_finite() {
+            Err("is outside the range of layout lengths")
+        } else {
+            Ok(WindowMargin::Points(points as f32))
+        }
+    };
+    if let StyleValue::Number(n) = value {
+        return nonnegative(*n);
+    }
+    let row = StyleId::MarginTop;
+    let mut style = StyleProps::default();
+    let (set, _) = theme::recorded(|| style.set_dynamic(row, value));
+    set.map_err(|_| "does not resolve to a length")?;
+    match (&style.margin_top, style.relative.get_spec(row)) {
+        (_, Some(relative::LengthSpec::Scaled(relative::Unit::Hairline, n))) => {
+            debug_assert!(*n == 1.0);
+            if *n < 0.0 {
+                Err("is negative")
+            } else {
+                Ok(WindowMargin::Hairline)
+            }
+        }
+        (Dimension::Points(n), None) => nonnegative(f64::from(*n)),
+        _ => Err("depends on layout"),
+    }
+}
+
+pub(crate) fn parse_pixel_length(token: &str) -> Option<f32> {
     let pixels = token
         .get(token.len().saturating_sub(2)..)
         .is_some_and(|unit| unit.eq_ignore_ascii_case("px"));
@@ -680,7 +781,7 @@ fn parse_pixel_length(token: &str) -> Option<f32> {
 }
 
 /// A finite CSS number token, before a property's unit conversion and range check.
-fn parse_css_number(number: &str) -> Option<f64> {
+pub(crate) fn parse_css_number(number: &str) -> Option<f64> {
     // Rust floats accept spellings outside CSS number tokens. Check the
     // decimal/exponent grammar before the range-preserving conversion.
     let unsigned = number.strip_prefix(['+', '-']).unwrap_or(number);
@@ -834,156 +935,17 @@ impl ColorValue {
     /// `light-dark()` of two legacy colours; a reference is not valid inside
     /// one (LLP 1095 D1).
     pub(crate) fn parse_pair(text: &str) -> Option<ColorValue> {
-        let inner = text.trim().strip_prefix("light-dark(")?.strip_suffix(')')?;
-        let comma = top_level_comma(inner)?;
+        let (light, dark) = exact_color::light_dark(text.trim())?;
         Some(ColorValue::LightDark(
-            Color::parse(&inner[..comma])?,
-            Color::parse(&inner[comma + 1..])?,
+            Color::parse(light)?,
+            Color::parse(dark)?,
         ))
     }
-}
-
-/// The comma between two colours, not one inside an `rgb()`.
-pub(crate) fn top_level_comma(inner: &str) -> Option<usize> {
-    let mut depth = 0;
-    inner.find(|c| {
-        match c {
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            ',' if depth == 0 => return true,
-            _ => {}
-        }
-        false
-    })
 }
 
 impl From<Color> for ColorValue {
     fn from(c: Color) -> ColorValue {
         ColorValue::Fixed(c)
-    }
-}
-
-/// One style row's value, read by id — the read-side twin of [`StyleValue`]
-/// for consumers that lower rows generically (a web host emitting CSS).
-#[derive(Debug, Clone, PartialEq)]
-pub enum RowValue<'a> {
-    /// CSS line-height, retaining its kind.
-    LineHeight(LineHeight),
-    /// A validated CSS clipping path.
-    ClipPath(&'a crate::clip::ClipPath),
-    /// CSS shape-outside, resolved after layout (LLP 1043.000 D1).
-    ShapeOutside(&'a exact_textflow::ShapeOutside),
-    /// CSS `aspect-ratio` as authored (LLP 1053 G1).
-    AspectRatio(&'a crate::ratio::AspectRatio),
-    /// Ordered invoker-popover flip attempts (LLP 1021 D2).
-    PositionTryFallbacks(&'a crate::position_try::PositionTryFallbacks),
-    /// `-exact-drag-timeline` (LLP 1057.003).
-    DragTimeline(&'a crate::timeline::DragTimeline),
-    /// CSS `animation-timeline` (LLP 1057.003).
-    AnimationTimeline(&'a crate::timeline::AnimationTimeline),
-    /// CSS `animation-range` (LLP 1057.003).
-    AnimationRange(&'a crate::timeline::AnimationRange),
-    /// CSS `timeline-scope` (LLP 1057.003 D4).
-    TimelineScope(&'a crate::timeline::TimelineScope),
-    /// SVG paint (LLP 1055 D2).
-    Paint(&'a crate::svg::Paint),
-    /// SVG `stroke-dasharray` (LLP 1055 D2).
-    DashArray(&'a crate::svg::DashArray),
-    /// CSS `transform` on an SVG element (LLP 1055.000 D5).
-    Transform(&'a crate::svg::TransformList),
-    /// CSS `transform-origin` (LLP 1055.000 D5).
-    TransformOrigin(&'a crate::svg::TransformOrigin),
-    /// SVG `paint-order` (LLP 1055.000 D7).
-    PaintOrder(&'a crate::svg::PaintOrder),
-    /// SVG `marker-start`, `marker-mid`, `marker-end` (LLP 1055.000 D9).
-    Marker(&'a crate::svg::MarkerRef),
-    /// CSS `filter` on SVG elements (LLP 1055.000 D14).
-    Filter(&'a crate::svg::filter::FilterList),
-    /// CSS `background-image`: `none` or one gradient (LLP 1066).
-    BackgroundImage(&'a crate::gradient::BackgroundImage),
-    /// CSS `box-shadow`: `none` or a list (LLP 1077 D4).
-    BoxShadow(&'a BoxShadows),
-    /// CSS `backdrop-filter`, in authored order (LLP 1053.000 D1).
-    BackdropFilter(&'a BackdropFilter),
-    /// CSS `text-shadow` (LLP 1077 D3).
-    TextShadow(&'a TextShadow),
-    /// CSS `font-variation-settings` (LLP 1019 D9).
-    FontVariations(&'a FontVariations),
-    /// CSS `mask-image`: `none` or one gradient (LLP 1077 D2).
-    MaskImage(&'a crate::gradient::BackgroundImage),
-    /// CSS `corner-shape` (LLP 1077 D1).
-    CornerShape(&'a crate::corner::CornerShape),
-    /// CSS `rotate`'s axis (LLP 1077 D8).
-    RotateAxis(&'a space::RotateAxis),
-    /// A symbol's palette (LLP 1077 D10).
-    SymbolPalette(&'a symbols::SymbolPalette),
-    /// A dimension.
-    Dimension(Dimension),
-    /// A number (`f32`, `u8`, `u16`, `u32`, `i32` rows).
-    Number(f64),
-    /// A color.
-    Color(Color),
-    /// A colour a row holds: fixed, or a `light-dark()` pair a host resolves
-    /// (LLP 1034 D1).
-    ColorValue(ColorValue),
-    /// Two numbers.
-    Vec2(Vec2),
-    /// Two colors.
-    Color2([Color; 2]),
-    /// An enum value, by its declared (CSS) name.
-    Enum(&'static str),
-    /// Grid tracks.
-    Tracks(&'a GridTracks),
-    /// A grid placement.
-    Placement(&'a GridPlacement),
-    /// The `transition` row.
-    Transitions(&'a Transitions),
-    /// The `animation` row (LLP 1055 D5).
-    Animations(&'a Animations),
-}
-
-impl RowValue<'_> {
-    /// Whether every number the row carries is finite. Rows without floats
-    /// (and the CSS values, which parse to finite numbers) are.
-    pub(crate) fn is_finite(&self) -> bool {
-        match self {
-            RowValue::LineHeight(v) => v.is_finite(),
-            RowValue::BackdropFilter(v) => v.is_finite(),
-            RowValue::Dimension(v) => v.is_finite(),
-            RowValue::Number(v) => v.is_finite(),
-            RowValue::Vec2(v) => v.x.is_finite() && v.y.is_finite(),
-            RowValue::Tracks(v) => v.is_finite(),
-            RowValue::Transitions(v) => v.is_finite(),
-            RowValue::Animations(v) => v.is_finite(),
-            RowValue::DashArray(v) => v.0.iter().all(|n| n.is_finite()),
-            RowValue::Transform(v) => v.is_finite(),
-            RowValue::TransformOrigin(v) => v.is_finite(),
-            RowValue::AnimationRange(v) => v.0.is_none_or(|[a, b]| a.is_finite() && b.is_finite()),
-            RowValue::Paint(_)
-            | RowValue::PaintOrder(_)
-            | RowValue::Marker(_)
-            | RowValue::Filter(_)
-            | RowValue::ClipPath(_)
-            | RowValue::ShapeOutside(_)
-            | RowValue::AspectRatio(_)
-            | RowValue::PositionTryFallbacks(_)
-            | RowValue::DragTimeline(_)
-            | RowValue::AnimationTimeline(_)
-            | RowValue::TimelineScope(_)
-            | RowValue::BackgroundImage(_)
-            | RowValue::TextShadow(_)
-            | RowValue::FontVariations(_)
-            | RowValue::BoxShadow(_)
-            | RowValue::MaskImage(_)
-            | RowValue::CornerShape(_)
-            | RowValue::RotateAxis(_)
-            | RowValue::SymbolPalette(_)
-            | RowValue::Color(_)
-            | RowValue::ColorValue(_)
-            | RowValue::Color2(_)
-            | RowValue::Enum(_)
-            | RowValue::Placement(_) => true,
-        }
     }
 }
 
@@ -1013,18 +975,18 @@ fn flex_wrap(v: FlexWrap) -> taffy::style::FlexWrap {
     }
 }
 
-// CSS `normal` (the initial value of all four rows below) lowers to `None`,
-// which is Taffy's `normal`: each algorithm resolves it for its display type
-// as CSS Box Alignment §5.1/§6.1 does. Flex: `justify-content` is
-// `flex-start`, `align-content` and `align-items` are `stretch`. Grid: auto
-// tracks stretch into the free space on both axes, and an item stretches
-// unless it has a definite size or an aspect ratio on that axis (then it
-// starts). Block: `align-content` is `start` without establishing an
-// independent formatting context, which every other value does.
+// CSS `normal` (the initial value of all four rows below) lowers to `NORMAL`:
+// each algorithm resolves it for its display type as CSS Box Alignment
+// §5.1/§6.1 does. Flex: `justify-content` is `flex-start`, `align-content`
+// and `align-items` are `stretch`. Grid: auto tracks stretch into the free
+// space on both axes, and an item stretches unless it has a definite size or
+// an aspect ratio on that axis (then it starts). Block: `align-content` is
+// `start` without establishing an independent formatting context, which every
+// other value does.
 
-fn justify_content(v: JustifyContent) -> Option<taffy::style::JustifyContent> {
-    Some(match v {
-        JustifyContent::Normal => return None,
+fn justify_content(v: JustifyContent) -> taffy::style::JustifyContent {
+    match v {
+        JustifyContent::Normal => taffy::style::JustifyContent::NORMAL,
         JustifyContent::Start => taffy::style::JustifyContent::START,
         JustifyContent::End => taffy::style::JustifyContent::END,
         JustifyContent::FlexStart => taffy::style::JustifyContent::FLEX_START,
@@ -1033,12 +995,12 @@ fn justify_content(v: JustifyContent) -> Option<taffy::style::JustifyContent> {
         JustifyContent::SpaceBetween => taffy::style::JustifyContent::SPACE_BETWEEN,
         JustifyContent::SpaceAround => taffy::style::JustifyContent::SPACE_AROUND,
         JustifyContent::SpaceEvenly => taffy::style::JustifyContent::SPACE_EVENLY,
-    })
+    }
 }
 
-fn align_items(v: AlignItems) -> Option<taffy::style::AlignItems> {
-    Some(match v {
-        AlignItems::Normal => return None,
+fn align_items(v: AlignItems) -> taffy::style::AlignItems {
+    match v {
+        AlignItems::Normal => taffy::style::AlignItems::NORMAL,
         AlignItems::Start => taffy::style::AlignItems::START,
         AlignItems::End => taffy::style::AlignItems::END,
         AlignItems::SelfStart => taffy::style::AlignItems::SELF_START,
@@ -1048,13 +1010,13 @@ fn align_items(v: AlignItems) -> Option<taffy::style::AlignItems> {
         AlignItems::Center => taffy::style::AlignItems::CENTER,
         AlignItems::Baseline => taffy::style::AlignItems::BASELINE,
         AlignItems::Stretch => taffy::style::AlignItems::STRETCH,
-    })
+    }
 }
 
-fn justify_items(v: JustifyItems, direction: Direction) -> Option<taffy::style::AlignItems> {
+fn justify_items(v: JustifyItems) -> taffy::style::AlignItems {
     use taffy::style::AlignItems as T;
-    Some(match v {
-        JustifyItems::Normal => return None,
+    match v {
+        JustifyItems::Normal => T::NORMAL,
         JustifyItems::Stretch => T::STRETCH,
         JustifyItems::Baseline => T::BASELINE,
         JustifyItems::Center | JustifyItems::UnsafeCenter => T::CENTER,
@@ -1064,14 +1026,8 @@ fn justify_items(v: JustifyItems, direction: Direction) -> Option<taffy::style::
         JustifyItems::SelfEnd | JustifyItems::UnsafeSelfEnd => T::SELF_END,
         JustifyItems::FlexStart | JustifyItems::UnsafeFlexStart => T::FLEX_START,
         JustifyItems::FlexEnd | JustifyItems::UnsafeFlexEnd => T::FLEX_END,
-        JustifyItems::Left | JustifyItems::UnsafeLeft => match direction {
-            Direction::Ltr => T::START,
-            Direction::Rtl => T::END,
-        },
-        JustifyItems::Right | JustifyItems::UnsafeRight => match direction {
-            Direction::Ltr => T::END,
-            Direction::Rtl => T::START,
-        },
+        JustifyItems::Left | JustifyItems::UnsafeLeft => T::LEFT,
+        JustifyItems::Right | JustifyItems::UnsafeRight => T::RIGHT,
         JustifyItems::SafeCenter => T::SAFE_CENTER,
         JustifyItems::SafeStart => T::SAFE_START,
         JustifyItems::SafeEnd => T::SAFE_END,
@@ -1079,15 +1035,9 @@ fn justify_items(v: JustifyItems, direction: Direction) -> Option<taffy::style::
         JustifyItems::SafeSelfEnd => T::SAFE_SELF_END,
         JustifyItems::SafeFlexStart => T::SAFE_FLEX_START,
         JustifyItems::SafeFlexEnd => T::SAFE_FLEX_END,
-        JustifyItems::SafeLeft => match direction {
-            Direction::Ltr => T::SAFE_START,
-            Direction::Rtl => T::SAFE_END,
-        },
-        JustifyItems::SafeRight => match direction {
-            Direction::Ltr => T::SAFE_END,
-            Direction::Rtl => T::SAFE_START,
-        },
-    })
+        JustifyItems::SafeLeft => T::SAFE_LEFT,
+        JustifyItems::SafeRight => T::SAFE_RIGHT,
+    }
 }
 
 fn align_self(v: AlignSelf) -> Option<taffy::style::AlignSelf> {
@@ -1105,9 +1055,9 @@ fn align_self(v: AlignSelf) -> Option<taffy::style::AlignSelf> {
     }
 }
 
-fn align_content(v: AlignContent) -> Option<taffy::style::AlignContent> {
-    Some(match v {
-        AlignContent::Normal => return None,
+fn align_content(v: AlignContent) -> taffy::style::AlignContent {
+    match v {
+        AlignContent::Normal => taffy::style::AlignContent::NORMAL,
         AlignContent::Start => taffy::style::AlignContent::START,
         AlignContent::End => taffy::style::AlignContent::END,
         AlignContent::FlexStart => taffy::style::AlignContent::FLEX_START,
@@ -1117,7 +1067,7 @@ fn align_content(v: AlignContent) -> Option<taffy::style::AlignContent> {
         AlignContent::SpaceBetween => taffy::style::AlignContent::SPACE_BETWEEN,
         AlignContent::SpaceAround => taffy::style::AlignContent::SPACE_AROUND,
         AlignContent::SpaceEvenly => taffy::style::AlignContent::SPACE_EVENLY,
-    })
+    }
 }
 
 impl Overflow {
@@ -1186,7 +1136,10 @@ impl StyleProps {
         // A segment length the environment does not define is invalid at
         // computed-value time (CSS-ENV-1 §2.3): the row takes its initial
         // value, which is the table's default (LLP 1078 D3).
-        self.env_resolved(env).lower(node_type, env)
+        let lowering = handles::Lowering::new();
+        let mut style = self.env_resolved(env).lower(node_type, env);
+        lowering.finish(&mut style);
+        style
     }
 
     /// This style with every segment length `env` does not define replaced
@@ -1246,21 +1199,21 @@ impl StyleProps {
             Display::None => taffy::style::Display::None,
             Display::Grid => taffy::style::Display::Grid,
         };
-        // Replaced pixels have ink overflow, never scrollable overflow (CSS
-        // Overflow §2.1). This also identifies images for grid intrinsic sizing.
         s.direction = match self.direction {
             Direction::Ltr => taffy::style::Direction::Ltr,
             Direction::Rtl => taffy::style::Direction::Rtl,
         };
+        // Replaced pixels and a form control's natural size are ink overflow, never scrollable
+        // overflow (CSS Overflow §2.1). The first also marks images for grid intrinsic sizing.
         s.item_is_replaced = node_type.is_replaced();
-        // A form control in a block container keeps its preferred width,
-        // where a `<div>` stretches: an `<input>`, `<textarea>` or `<select>`
-        // at `display: block`. Flex columns and grids still stretch it, and
-        // absolute insets still size it, as Chrome does. Taffy's block layout
-        // skips stretch for tables and replaced elements; a replaced element
-        // would also stop the insets, so these measured leaves take the
-        // table's exemption (nothing else follows from that marker).
-        s.item_is_table = matches!(node_type, NodeType::TextInput | NodeType::Control);
+        s.item_is_form_control = matches!(node_type, NodeType::TextInput | NodeType::Control);
+        // A form control in a block container keeps its preferred width, where a `<div>`
+        // stretches: an `<input>`, `<textarea>` or `<select>` at `display: block`. Flex columns
+        // and grids still stretch it, and absolute insets still size it, as Chrome does. Taffy's
+        // block layout skips stretch for tables and replaced elements; a replaced element would
+        // also stop the insets, so these measured leaves take the table's exemption (nothing
+        // else follows from that marker).
+        s.item_is_table = s.item_is_form_control;
         s.box_sizing = match self.box_sizing {
             BoxSizing::ContentBox => taffy::style::BoxSizing::ContentBox,
             BoxSizing::BorderBox => taffy::style::BoxSizing::BorderBox,
@@ -1269,10 +1222,9 @@ impl StyleProps {
             PositionType::Static => taffy::style::Position::Static,
             PositionType::Relative => taffy::style::Position::Relative,
             PositionType::Absolute => taffy::style::Position::Absolute,
-            // @ref LLP 1083 D1 — a sticky box lays out as a relative one
-            // whose insets are not offsets: the host moves it as its
-            // scroller scrolls (`sticky.rs`).
+            // @ref LLP 1083 D1 — sticky lays out relative; insets are thresholds.
             PositionType::Sticky => taffy::style::Position::Relative,
+            PositionType::Fixed => taffy::style::Position::Fixed,
         };
         let y = if !self.mask.has(StyleId::OverflowY) && node_type.scrolls_by_default() {
             Overflow::Auto
@@ -1291,12 +1243,12 @@ impl StyleProps {
             height: self.height.floor_taffy(env),
         };
         s.min_size = taffy::geometry::Size {
-            width: self.min_width.floor_lpa(env),
-            height: self.min_height.floor_lpa(env),
+            width: self.min_width.floor_taffy(env),
+            height: self.min_height.floor_taffy(env),
         };
         s.max_size = taffy::geometry::Size {
-            width: self.max_width.floor_lpa(env),
-            height: self.max_height.floor_lpa(env),
+            width: self.max_width.floor_taffy(env),
+            height: self.max_height.floor_taffy(env),
         };
         s.aspect_ratio = self.rare.aspect_ratio.preferred();
         s.aspect_ratio_content_box = self.rare.aspect_ratio.content_box();
@@ -1348,7 +1300,7 @@ impl StyleProps {
         s.align_items = align_items(self.align_items);
         s.align_self = align_self(self.align_self);
         s.align_content = align_content(self.align_content);
-        s.justify_items = justify_items(self.justify_items, self.direction);
+        s.justify_items = justify_items(self.justify_items);
         s.gap = taffy::geometry::Size {
             width: length(cells::gap(env, self.column_gap, across)),
             height: length(cells::gap(env, self.row_gap, down)),
@@ -1360,22 +1312,34 @@ impl StyleProps {
     }
 }
 
-/// The engine style for a live slot, its `env()` lengths resolved against
-/// the arena's environment.
-pub fn taffy_style(arena: &NodeArena, slot: u32) -> taffy::style::Style {
-    let mut s = arena
-        .effective_style(slot)
-        .to_taffy(arena.node_type(slot), arena.env());
+pub(crate) use engine::measured_by_width;
+pub use engine::taffy_style;
+
+pub(crate) fn style_in_block(
+    arena: &NodeArena,
+    slot: u32,
+    block: Option<crate::HostBlock>,
+) -> taffy::style::Style {
+    let lowering = handles::Lowering::new();
+    let style = arena.effective_style(slot);
+    let env = crate::kernel::owner::env_for(arena, slot, &style);
+    let mut s = style.to_taffy(arena.node_type(slot), &env);
     arena.alert_layout(slot, &mut s);
-    // HTML's button layout, which Exact's reset of a `<button>` keeps: its
-    // automatic inline size is shrink-to-fit, and a block button's content
-    // sits in an anonymous flow-root box centred safely in the block axis,
-    // whatever `align-content` says (Chrome 154; LLP 1001 §1). A flex or
-    // grid button lays out as any flex or grid container.
+    arena.bar_symbol_layout(slot, &mut s);
+    // Safe bottom alignment on a vertical virtualized list is realized by the
+    // collection engine's underflow slack spacer, never raw Taffy align-content
+    // (which is unsafe and shifts overflowing children into negative y).
+    if arena.node_type(slot) == crate::NodeType::List
+        && arena.props(slot).bool(crate::PropId::Virtualized) == Some(true)
+    {
+        s.align_content = taffy::style::AlignContent::NORMAL;
+    }
+    // HTML buttons shrink to fit. A block button safely centres its anonymous
+    // flow-root on the block axis regardless of align-content (LLP 1001 §1).
     if arena.is_button(slot) {
         s.item_is_table = true;
         if s.display == taffy::Display::Block {
-            s.align_content = Some(taffy::style::AlignContent::SAFE_CENTER);
+            s.align_content = taffy::style::AlignContent::SAFE_CENTER;
         }
     }
     if let Some(height) = arena.neutral_tab_min_height(slot) {
@@ -1422,13 +1386,12 @@ pub fn taffy_style(arena: &NodeArena, slot: u32) -> taffy::style::Style {
         Direction::Ltr => taffy::style::Direction::Ltr,
         Direction::Rtl => taffy::style::Direction::Rtl,
     };
-    s.justify_items = justify_items(arena.style(slot).justify_items, direction);
     if let Some(multicol) = crate::fragment::taffy_multicol(arena, slot) {
         s.rare.multicol = Some(multicol);
+        // The flow thread starts at the content top: `align-content` moves
+        // the columns, once they are cut (`fragment::cut`).
+        s.align_content = taffy::style::AlignContent::NORMAL;
     }
-    // A root with `width: auto` fills what it is offered, as a `<div>` fills
-    // the body: CSS's block rule, which Taffy does not apply to a root.
-    // Height stays auto — as tall as its content, the page a viewport scrolls.
     // A replaced element keeps its natural ratio under `aspect-ratio: auto`
     // (with or without a fallback ratio, or a degenerate one): CSS sizes an
     // `<img>` with one dimension given from the other by that ratio. Only a
@@ -1454,35 +1417,64 @@ pub fn taffy_style(arena: &NodeArena, slot: u32) -> taffy::style::Style {
     crate::kernel::apply_projection(arena, slot, &mut s);
     // @ref LLP 1075.003 §3.5 — what a native container covers of the box.
     crate::kernel::apply_cover(arena, slot, &mut s);
-    // A grouped list's card and cell margins, as the platform's list has them.
+    // A grouped list's cell margins, as the platform's list has them.
     crate::grouped::apply_margins(arena, slot, &mut s);
     crate::rows::apply_margins(arena, slot, &mut s);
+    arena.mac_menu_layout(slot, &style, &env, &mut s);
+    crate::segmented::apply(arena, slot, &mut s);
     crate::replaced::apply_zoom(arena, slot, &mut s);
     if direction == Direction::Rtl {
         sides::mirror_unsaid(arena.style(slot), &mut s);
     }
+    crate::grouped::apply_card_margins(arena, slot, &mut s);
     // After the mirror: a table's sides are what they cancel, physically.
+    prose::apply(arena, slot, &mut s);
     table::apply(arena, slot, &mut s);
-    // @ref LLP 1115.002 D8.2 — the containing block a host gave the subtree.
-    crate::kernel::apply_block(arena, slot, &mut s);
-    // @ref LLP 1074 T1 — a root is the containing block of every absolutely
-    // positioned box no positioned ancestor holds, on every host: a static
-    // root is `relative` (its insets apply, as on the web's root element).
+    // After the mirror and a table's padding: a reservation is physical
+    let reserved = crate::kernel::block::reservation::lay_out(arena, slot, &style, &env, &mut s);
+    crate::kernel::bar::lay_out(arena, slot, reserved, &mut s);
+    crate::kernel::ignore::lay_out(arena, slot, &mut s);
+    crate::kernel::apply_block(arena, slot, block, &mut s);
+    fixed::apply(arena, slot, block, &mut s);
+    // @ref LLP 1074 T1 — a static root is the fallback containing block.
     if arena.is_root(slot) && s.position == taffy::style::Position::Static {
         s.position = taffy::style::Position::Relative;
     }
+    // Last: the control's size in the box every pass above has set
+    crate::segmented::apply_size(arena, slot, &mut s);
+    lowering.finish(&mut s);
     s
 }
 
+/// `side` with `points` more.
+pub(crate) fn plus(
+    side: taffy::style::LengthPercentage,
+    points: f32,
+) -> taffy::style::LengthPercentage {
+    use taffy::style::{CompactLength, LengthPercentage};
+    let raw = side.into_raw();
+    match raw.tag() {
+        CompactLength::LENGTH_TAG => length(raw.value() + points),
+        CompactLength::PERCENT_TAG => LengthPercentage::calc(handles::calc_handle_in(
+            raw.value() * 100.0,
+            0.0,
+            false,
+            points,
+        )),
+        _ => LengthPercentage::calc(handles::plus(raw.calc_value(), points)),
+    }
+}
+
+mod decoration;
+mod finite;
 #[cfg(test)]
 mod finite_tests;
+pub(crate) mod fixed;
+pub mod snap;
 #[cfg(test)]
 mod tests;
 pub(crate) mod top_layer;
 // A `touch-action` value's pinch and pan parts.
-mod decoration;
-#[cfg(test)]
-mod decoration_tests;
 mod touch_action;
 #[cfg(test)]
 mod touch_action_tests;

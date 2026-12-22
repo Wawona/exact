@@ -2,6 +2,7 @@
   "kind": "interface",
   "name": "@exact/geofencing",
   "version": "1.0.0",
+  "start": "load",
   "grants": [
     "device.geolocation-background",
     "device.geolocation"
@@ -42,7 +43,7 @@
     },
     "GeofencingStatus": {
       "available": "bool",
-      "state": "enum<granted|prompt|denied|unknown>",
+      "state": "enum<unknown|granted|prompt|denied>",
       "apple": "option<AppleGeofencingStatus>",
       "android": "option<AndroidGeofencingStatus>"
     },

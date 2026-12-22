@@ -26,6 +26,7 @@ use exact_motion::Property;
 use std::fmt::Write as _;
 
 mod axes;
+pub(crate) use axes::{font_axes_json, font_features_json};
 #[cfg(test)]
 mod crossing_tests;
 #[cfg(test)]
@@ -59,41 +60,83 @@ pub fn style_json(style: &StyleProps, env: &Env) -> (String, Vec<Skipped>) {
 /// `box_sizing` crosses: a projected segmented control fills its tablist's
 /// content box, and a border-box minimum must also hold the padding and
 /// border around it (LLP 1059 D2a).
-fn presenter_ignores(name: &str) -> bool {
-    matches!(
-        name,
-        "min_width"
-            | "min_height"
-            | "max_width"
-            | "max_height"
-            | "margin_top"
-            | "margin_right"
-            | "margin_bottom"
-            | "margin_left"
-            | "flex_direction"
-            | "flex_wrap"
-            | "justify_content"
-            | "align_items"
-            | "align_self"
-            | "align_content"
-            | "flex_grow"
-            | "flex_shrink"
-            | "flex_basis"
-            | "top"
-            | "right"
-            | "bottom"
-            | "left"
-            | "row_gap"
-            | "column_gap"
-            | "grid_auto_flow"
-            | "grid_template_columns"
-            | "grid_template_rows"
-            | "grid_column"
-            | "grid_row"
-            | "justify_items"
-            | "field_sizing"
-            | "text_transform"
-    )
+/// `field_sizing` crosses: native selects measure their shown value or
+/// their widest option before reporting an intrinsic size to layout.
+fn presenter_ignored_mask() -> StyleMask {
+    static MASK: std::sync::LazyLock<StyleMask> = std::sync::LazyLock::new(|| {
+        [
+            StyleId::MinWidth,
+            StyleId::MinHeight,
+            StyleId::MaxWidth,
+            StyleId::MaxHeight,
+            StyleId::MarginTop,
+            StyleId::MarginRight,
+            StyleId::MarginBottom,
+            StyleId::MarginLeft,
+            StyleId::FlexDirection,
+            StyleId::FlexWrap,
+            StyleId::JustifyContent,
+            StyleId::AlignItems,
+            StyleId::AlignSelf,
+            StyleId::AlignContent,
+            StyleId::FlexGrow,
+            StyleId::FlexShrink,
+            StyleId::FlexBasis,
+            StyleId::Top,
+            StyleId::Right,
+            StyleId::Bottom,
+            StyleId::Left,
+            StyleId::RowGap,
+            StyleId::ColumnGap,
+            StyleId::GridAutoFlow,
+            StyleId::GridTemplateColumns,
+            StyleId::GridTemplateRows,
+            StyleId::GridColumn,
+            StyleId::GridRow,
+            StyleId::JustifyItems,
+            StyleId::TextTransform,
+        ]
+        .into_iter()
+        .fold(StyleMask::EMPTY, |m, id| m.union(StyleMask::of(id)))
+    });
+    *MASK
+}
+
+fn motion_or_size_skip_mask() -> StyleMask {
+    static MASK: std::sync::LazyLock<StyleMask> = std::sync::LazyLock::new(|| {
+        [
+            StyleId::Translate,
+            StyleId::TranslateVelocity,
+            StyleId::Scale,
+            StyleId::Rotate,
+            StyleId::Opacity,
+            StyleId::Animation,
+        ]
+        .into_iter()
+        .fold(StyleMask::EMPTY, |m, id| m.union(StyleMask::of(id)))
+    });
+    *MASK
+}
+
+fn size_mask() -> StyleMask {
+    static MASK: std::sync::LazyLock<StyleMask> = std::sync::LazyLock::new(|| {
+        StyleMask::of(StyleId::Width).union(StyleMask::of(StyleId::Height))
+    });
+    *MASK
+}
+
+fn written_even_if_skipped_mask() -> StyleMask {
+    static MASK: std::sync::LazyLock<StyleMask> = std::sync::LazyLock::new(|| {
+        [
+            StyleId::Width,
+            StyleId::Height,
+            StyleId::Animation,
+            StyleId::Opacity,
+        ]
+        .into_iter()
+        .fold(StyleMask::EMPTY, |m, id| m.union(StyleMask::of(id)))
+    });
+    *MASK
 }
 
 /// [`style_json`], with the rows in `keep` sent though the presenter
@@ -115,44 +158,52 @@ pub(crate) fn style_json_rows(
     env: Option<&Env>,
     keep: StyleMask,
 ) -> (String, Vec<Skipped>) {
-    // Written in place: a list row's mount builds one of these per node,
-    // and a `String` per value (`format!`) was most of its cost.
     let mut out = String::with_capacity(256);
     out.push('{');
-    let mut skipped = Vec::new();
     let mut first = true;
+    let skipped = style_json_rows_into(&mut out, &mut first, style, env, keep);
+    out.push('}');
+    (out, skipped)
+}
+
+fn style_json_rows_into(
+    out: &mut String,
+    first: &mut bool,
+    style: &StyleProps,
+    env: Option<&Env>,
+    keep: StyleMask,
+) -> Vec<Skipped> {
+    let mut skipped = Vec::new();
     // Colour rows that name a system colour (LLP 1077 D13), by row.
     let mut systems: Vec<(&str, &str)> = Vec::new();
     // @ref LLP 1115.000 D2 — the declarations the author wrote here.
-    let mut written = String::new();
+    let mut written_mask = StyleMask::EMPTY;
+    let ignored = presenter_ignored_mask();
+    let motion_skip = motion_or_size_skip_mask();
+    let sizes = size_mask();
+    let record_written = written_even_if_skipped_mask();
     for id in style.mask.union(style.written).iter() {
-        let name = id.name();
         // LLP 1043.000 M3: the presenter will use resolved shapes.
         if matches!(id, StyleId::WrapFlow | StyleId::ShapeMargin) {
             continue;
         }
-        let size = matches!(name, "width" | "height");
-        if matches!(
-            name,
-            "translate" | "scale" | "rotate" | "opacity" | "animation"
-        ) || !keep.has(id) && (presenter_ignores(name) || size)
-        {
-            // A size is layout's and an animation the engine's; that its
-            // author wrote one is still said (a glass the author animates
-            // in does not also materialize).
-            if (size || name == "animation") && style.written.has(id) {
-                let comma = if written.is_empty() { "" } else { "," };
-                let _ = write!(written, "{comma}\"{name}\"");
+        if motion_skip.has(id) || (!keep.has(id) && (ignored.has(id) || sizes.has(id))) {
+            // A size is layout's and an animation or opacity is the engine's;
+            // that its author wrote one is still said (a glass the author
+            // animates in does not also materialize, and a projected bar title
+            // mirrors authored opacity, LLP 1075.003 §9.10).
+            if record_written.has(id) && style.written.has(id) {
+                written_mask.set(id);
             }
             continue;
         }
         if !style.mask.has(id) {
-            let comma = if written.is_empty() { "" } else { "," };
-            let _ = write!(written, "{comma}\"{name}\"");
+            written_mask.set(id);
             continue;
         }
+        let name = id.name();
         let mark = out.len();
-        if !first {
+        if !*first {
             out.push(',');
         }
         out.push('"');
@@ -160,16 +211,41 @@ pub(crate) fn style_json_rows(
         out.push_str("\":");
         let wrote = match style.get(id) {
             RowValue::ShapeOutside(_) => false, // LLP 1043.000 M3
-            // Layout only (LLP 1053 G1): the kernel sizes the box.
+            // The kernel's own (LLP 1123 D5): the lengths that read them are sent resolved
+            RowValue::SafeAreaProperties(_) => false,
+            RowValue::AnchorInset(_) => {
+                skipped.push(Skipped {
+                    row: id,
+                    reason: "anchor insets are not wired on Apple hosts yet",
+                });
+                false
+            }
+            // Layout only (LLP 1053 G1): the kernel sizes the box, except
+            // projected bar badge boxes whose host reads their aspect ratio.
+            RowValue::AspectRatio(v) if keep.has(id) => v.preferred().is_some_and(|ratio| {
+                out.push('[');
+                push_num(out, ratio);
+                out.push_str(if v.content_box() { ",1]" } else { ",0]" });
+                true
+            }),
             RowValue::AspectRatio(_) => false,
+            // The host claims the window's guide at it (LLP 1123 D16)
+            RowValue::AspectFit(v) => {
+                out.push('"');
+                out.push_str(&v.css());
+                out.push('"');
+                true
+            }
             RowValue::PositionTryFallbacks(v) => {
-                let _ = write!(out, "\"{}\"", v.css());
+                out.push('"');
+                out.push_str(&v.css());
+                out.push('"');
                 true
             }
             // Sent as laid out: clamped at zero on a row with no negative
             // values.
             RowValue::Dimension(d) => {
-                let d = match env.map_or(d, |e| d.resolve(e)) {
+                let d = match env.map_or(d.clone(), |e| d.resolve(e)) {
                     Dimension::Points(v) | Dimension::Percent(v)
                         if v < 0.0 && exact_kernel::style::calc::nonnegative_row(id) =>
                     {
@@ -177,20 +253,25 @@ pub(crate) fn style_json_rows(
                     }
                     d => d,
                 };
-                push_length(&mut out, d, env);
+                push_length(out, d, env);
+                true
+            }
+            RowValue::ObjectPosition(o) => {
+                let o = env.map_or_else(|| o.clone(), |e| o.resolve(e));
+                out.push('[');
+                push_length(out, o.x, env);
+                out.push(',');
+                push_length(out, o.y, env);
+                out.push(']');
                 true
             }
             // @ref LLP 1061 D6 — `[x, y]`, each points or `{"pct": n}`.
             RowValue::TransformOrigin(o) => {
                 out.push('[');
-                push_dimension(&mut out, o.x);
+                push_dimension(out, o.x.clone());
                 out.push(',');
-                push_dimension(&mut out, o.y);
+                push_dimension(out, o.y.clone());
                 out.push(']');
-                true
-            }
-            RowValue::Color(c) => {
-                push_rgba(&mut out, [c.r(), c.g(), c.b(), c.a()]);
                 true
             }
             // A colour a row holds (LLP 1034 D1/D2). A fixed one crosses as
@@ -200,42 +281,28 @@ pub(crate) fn style_json_rows(
             // changes. Flattening here would be the kernel choosing, which
             // is exactly what D2 forbids.
             RowValue::ColorValue(ColorValue::Fixed(c)) => {
-                push_rgba(&mut out, [c.r(), c.g(), c.b(), c.a()]);
+                push_rgba(out, [c.r(), c.g(), c.b(), c.a()]);
                 true
             }
             // A role WebKit names is also in `system_colors`, for vibrancy (LLP 1077 D13).
             RowValue::ColorValue(c) => {
-                push_color_value(&mut out, c);
+                push_color_value(out, c);
                 systems.extend(c.system_name().map(|s| (name, s)));
                 true
             }
             RowValue::ClipPath(p) => {
-                let commands: Vec<_> = p
-                    .commands()
-                    .iter()
-                    .map(|(command, values)| {
-                        let values = values.iter().map(|n| num(*n)).collect::<Vec<_>>().join(",");
-                        format!("[\"{command}\",[{values}]]")
-                    })
-                    .collect();
-                let rule = match p.rule() {
-                    exact_kernel::FillRule::Evenodd => "evenodd",
-                    exact_kernel::FillRule::Nonzero => "nonzero",
-                };
-                let _ = write!(
-                    out,
-                    "{{\"rule\":\"{rule}\",\"commands\":[{}]}}",
-                    commands.join(",")
-                );
+                clip_json(p, out);
                 true
             }
+            // `auto` is the node's own outline, which needs no row (LLP 1077 D20)
+            RowValue::LiftShape(s) => s.shape().map(|p| clip_json(p, out)).is_some(),
             // @ref LLP 1077 D2 — a mask is a gradient, as the background's.
-            RowValue::MaskImage(g) => match g.gradient() {
-                Some(g) => {
-                    out.push_str(&gradient_json(g));
+            RowValue::MaskImage(g) => match g.gradient().map(gradient_json) {
+                Some(json) if !json.is_empty() => {
+                    out.push_str(&json);
                     true
                 }
-                None => false,
+                _ => false,
             },
             // `backdrop-filter`: ordered typed operations, never reparsed by Swift.
             RowValue::BackdropFilter(list) if list.is_none() => false,
@@ -249,15 +316,17 @@ pub(crate) fn style_json_rows(
                         exact_kernel::style::BackdropOp::Blur(n) => ("blur", *n),
                         exact_kernel::style::BackdropOp::Saturate(n) => ("saturate", *n),
                     };
-                    out.push_str(&format!("{{\"{name}\":"));
-                    push_num(&mut out, n);
+                    out.push_str("{\"");
+                    out.push_str(name);
+                    out.push_str("\":");
+                    push_num(out, n);
                     out.push('}');
                 }
                 out.push(']');
                 true
             }
             // @ref LLP 1077 D4 — `[{"o":[x,y],"b":blur,"s":spread,"i":1,"c":colour}]`,
-            // the first painted on top; `i` only on an inset one.
+            // the first painted on top; `i` only on an inset one; omitted `c` is `currentcolor`.
             RowValue::BoxShadow(list) if list.0.is_empty() => false,
             RowValue::BoxShadow(list) => {
                 out.push('[');
@@ -266,37 +335,55 @@ pub(crate) fn style_json_rows(
                         out.push(',');
                     }
                     out.push_str("{\"o\":[");
-                    push_num(&mut out, s.offset.x);
+                    push_num(out, s.offset.x);
                     out.push(',');
-                    push_num(&mut out, s.offset.y);
+                    push_num(out, s.offset.y);
                     out.push_str("],\"b\":");
-                    push_num(&mut out, s.blur);
+                    push_num(out, s.blur);
                     out.push_str(",\"s\":");
-                    push_num(&mut out, s.spread);
+                    push_num(out, s.spread);
                     if s.inset {
                         out.push_str(",\"i\":1");
                     }
-                    out.push_str(",\"c\":");
-                    push_color_value(&mut out, s.color);
+                    if let Some(color) = s.color {
+                        out.push_str(",\"c\":");
+                        push_color_value(out, color);
+                    }
                     out.push('}');
                 }
                 out.push(']');
                 true
             }
-            RowValue::FontVariations(v) => axes::font_axes_json(&mut out, v),
+            RowValue::FontVariations(v) => axes::font_axes_json(out, v),
+            RowValue::FontFeatures(f) => axes::font_features_json(out, f),
+            RowValue::TextDecorationThickness(t) => {
+                match t {
+                    exact_kernel::style::TextDecorationThickness::Auto => out.push_str("\"auto\""),
+                    exact_kernel::style::TextDecorationThickness::FromFont => {
+                        out.push_str("\"from-font\"")
+                    }
+                    exact_kernel::style::TextDecorationThickness::Length(px) => push_num(out, *px),
+                    exact_kernel::style::TextDecorationThickness::Percent(p) => {
+                        out.push_str("{\"pct\":");
+                        push_num(out, *p);
+                        out.push('}');
+                    }
+                }
+                true
+            }
             // @ref LLP 1077 D3 — `{"o":[x,y],"b":blur,"c":colour}`; no `c`
             // is currentcolor, the text's own.
             RowValue::TextShadow(t) => match t.shadow() {
                 Some(s) => {
                     out.push_str("{\"o\":[");
-                    push_num(&mut out, s.offset.x);
+                    push_num(out, s.offset.x);
                     out.push(',');
-                    push_num(&mut out, s.offset.y);
+                    push_num(out, s.offset.y);
                     out.push_str("],\"b\":");
-                    push_num(&mut out, s.blur);
+                    push_num(out, s.blur);
                     if let Some(c) = s.color {
                         out.push_str(",\"c\":");
-                        push_color_value(&mut out, c);
+                        push_color_value(out, c);
                     }
                     out.push('}');
                     true
@@ -312,7 +399,7 @@ pub(crate) fn style_json_rows(
                     if i > 0 {
                         out.push(',');
                     }
-                    push_color_value(&mut out, *c);
+                    push_color_value(out, *c);
                 }
                 out.push(']');
                 true
@@ -322,11 +409,11 @@ pub(crate) fn style_json_rows(
             RowValue::RotateAxis(a) if a.0 == [0.0, 0.0, 1.0] => false,
             RowValue::RotateAxis(a) => {
                 out.push('[');
-                push_num(&mut out, a.0[0]);
+                push_num(out, a.0[0]);
                 out.push(',');
-                push_num(&mut out, a.0[1]);
+                push_num(out, a.0[1]);
                 out.push(',');
-                push_num(&mut out, a.0[2]);
+                push_num(out, a.0[2]);
                 out.push(']');
                 true
             }
@@ -347,7 +434,7 @@ pub(crate) fn style_json_rows(
                         exact_kernel::corner::Corner::Superellipse(k) if k == f32::NEG_INFINITY => {
                             out.push_str("\"-inf\"")
                         }
-                        exact_kernel::corner::Corner::Superellipse(k) => push_num(&mut out, k),
+                        exact_kernel::corner::Corner::Superellipse(k) => push_num(out, k),
                     }
                 }
                 out.push(']');
@@ -358,17 +445,27 @@ pub(crate) fn style_json_rows(
             RowValue::BackgroundImage(g) => match g.layers() {
                 [] => false, // `none`: nothing to paint
                 [one] => {
-                    out.push_str(&gradient_json(one));
-                    true
+                    let json = gradient_json(one);
+                    out.push_str(&json);
+                    !json.is_empty()
                 }
                 layers => {
                     let parts: Vec<String> = layers.iter().map(gradient_json).collect();
-                    out.push('[');
-                    out.push_str(&parts.join(","));
-                    out.push(']');
-                    true
+                    let whole = !parts.iter().any(String::is_empty);
+                    if whole {
+                        out.push('[');
+                        out.push_str(&parts.join(","));
+                        out.push(']');
+                    }
+                    whole
                 }
             },
+            // The timelines' axes are the host's to place (timeline_scroll.rs).
+            RowValue::Enum(_)
+                if matches!(id, StyleId::ScrollTimelineAxis | StyleId::ViewTimelineAxis) =>
+            {
+                false
+            }
             RowValue::Enum(e) => {
                 out.push('"');
                 out.push_str(e);
@@ -377,42 +474,60 @@ pub(crate) fn style_json_rows(
             }
             RowValue::Vec2(v) => {
                 out.push('[');
-                push_num(&mut out, v.x);
+                push_num(out, v.x);
                 out.push(',');
-                push_num(&mut out, v.y);
+                push_num(out, v.y);
                 out.push(']');
                 true
             }
             RowValue::LineHeight(v) => {
                 match v {
-                    exact_kernel::LineHeight::Number(n) => push_num(&mut out, n),
+                    exact_kernel::LineHeight::Number(0.0) => {
+                        out.push('0');
+                    }
+                    exact_kernel::LineHeight::Number(n) => {
+                        let _ = write!(out, "{n}");
+                    }
                     _ => {
-                        let _ = write!(out, "\"{}\"", v.css());
+                        out.push('"');
+                        out.push_str(&v.css());
+                        out.push('"');
                     }
                 }
                 true
             }
             RowValue::Number(n) => {
                 if id == StyleId::ZIndex {
-                    push_int(&mut out, n as i64);
+                    push_int(out, n as i64);
                 } else {
-                    push_num(&mut out, n as f32);
+                    push_num(out, n as f32);
                 }
                 true
             }
             RowValue::Transitions(_) => false, // the engine's, not the presenter's
-            // @ref LLP 1057.003 D2 — drag timelines are the engine's too.
+            // @ref LLP 1057.003 D2, D5 — timelines are the engine's too,
+            // placed by the host (timeline_scroll.rs).
             RowValue::DragTimeline(_)
             | RowValue::AnimationTimeline(_)
             | RowValue::AnimationRange(_)
-            | RowValue::TimelineScope(_) => false,
+            | RowValue::TimelineScope(_)
+            | RowValue::TimelineName(_)
+            | RowValue::ViewTimelineInset(_) => false,
             // @ref LLP 1055 D4/D7 — the `svg` scene and CA specs carry these.
             RowValue::Paint(_)
             | RowValue::DashArray(_)
             | RowValue::Transform(_)
             | RowValue::PaintOrder(_)
-            | RowValue::Marker(_)
-            | RowValue::Animations(_) => false,
+            | RowValue::Marker(_) => false,
+            // A route's own entrance or exit (LLP 1013.001): only that it
+            // declares one, so the host asks the runner to pose it only then.
+            RowValue::Animations(_)
+                if matches!(id, StyleId::ViewTransitionNew | StyleId::ViewTransitionOld) =>
+            {
+                out.push_str("true");
+                true
+            }
+            RowValue::Animations(_) => false,
             // @ref LLP 1055.000 D14 — CSS `filter` on a box: its chain over a
             // box of no size (the region is how far past the box it reaches)
             // and how far it reads; the presenter adds the box's size.
@@ -420,10 +535,10 @@ pub(crate) fn style_json_rows(
             // and `pd` dark when that differs, the view picking by its own.
             RowValue::Filter(list) => {
                 let program = |dark| {
-                    exact_kernel::svg::scene::box_filter(list, style.text_color, dark)
+                    crate::link::families::box_filter(list, style.text_color, dark)
                         .map(|f| f.encode())
                 };
-                match exact_kernel::svg::scene::box_filter(list, style.text_color, false) {
+                match crate::link::families::box_filter(list, style.text_color, false) {
                     Some(f) => {
                         let light = f.encode();
                         let push = |out: &mut String, key: &str, p: &[f32]| {
@@ -437,15 +552,15 @@ pub(crate) fn style_json_rows(
                             }
                             out.push(']');
                         };
-                        push(&mut out, "{\"p\":", &light);
+                        push(out, "{\"p\":", &light);
                         if let Some(dark) = program(true).filter(|d| *d != light) {
-                            push(&mut out, ",\"pd\":", &dark);
+                            push(out, ",\"pd\":", &dark);
                         }
                         if let Some((units, pixels)) = f.reach() {
                             out.push_str(",\"rc\":[");
-                            push_num(&mut out, units);
+                            push_num(out, units);
                             out.push(',');
-                            push_num(&mut out, pixels);
+                            push_num(out, pixels);
                             out.push(']');
                         }
                         out.push('}');
@@ -454,7 +569,7 @@ pub(crate) fn style_json_rows(
                     None => false,
                 }
             }
-            RowValue::Color2(_) | RowValue::Tracks(_) | RowValue::Placement(_) => {
+            RowValue::Tracks(_) | RowValue::Placement(_) => {
                 skipped.push(Skipped {
                     row: id,
                     reason: "grid rows are not lowered in v1",
@@ -463,17 +578,16 @@ pub(crate) fn style_json_rows(
             }
         };
         if wrote {
-            first = false;
+            *first = false;
             if style.written.has(id) {
-                let comma = if written.is_empty() { "" } else { "," };
-                let _ = write!(written, "{comma}\"{name}\"");
+                written_mask.set(id);
             }
         } else {
             out.truncate(mark);
         }
     }
     if !systems.is_empty() {
-        if !first {
+        if !*first {
             out.push(',');
         }
         out.push_str("\"system_colors\":{");
@@ -481,22 +595,48 @@ pub(crate) fn style_json_rows(
             if i > 0 {
                 out.push(',');
             }
-            let _ = write!(out, "\"{row}\":\"{system}\"");
+            out.push('"');
+            out.push_str(row);
+            out.push_str("\":\"");
+            out.push_str(system);
+            out.push('"');
         }
         out.push('}');
-        first = false;
+        *first = false;
     }
-    if !written.is_empty() {
-        if !first {
+    if !written_mask.is_empty() {
+        if !*first {
             out.push(',');
         }
-        let _ = write!(out, "\"written\":[{written}]");
+        out.push_str("\"written\":[");
+        let mut first_written = true;
+        for id in written_mask.iter() {
+            if !first_written {
+                out.push(',');
+            }
+            first_written = false;
+            out.push('"');
+            out.push_str(id.name());
+            out.push('"');
+        }
+        out.push(']');
+        *first = false;
     }
-    out.push('}');
-    (out, skipped)
+    // @ref LLP 1123 D3 — the edges whose padding clears its own inset: what
+    // a route's scroller credits where UIKit's inset is its clearance.
+    let credit = env.map_or(0, |e| exact_kernel::credited_edges(style, e));
+    if credit != 0 {
+        if !*first {
+            out.push(',');
+        }
+        out.push_str("\"inset_credit\":");
+        push_int(out, i64::from(credit));
+        *first = false;
+    }
+    skipped
 }
 
-/// A length row: a calculation tree with its handle and environment, which
+/// A length row: calculation text with its environment, which
 /// Swift resolves against its basis by the kernel's evaluator
 /// (`exact_calc_resolve`, LLP 1116 D5); anything else as [`push_dimension`]
 /// writes it.
@@ -513,6 +653,12 @@ fn push_length(out: &mut String, d: Dimension, env: Option<&exact_kernel::Env>) 
 fn push_dimension(out: &mut String, d: Dimension) {
     match d {
         Dimension::Auto => out.push_str("\"auto\""),
+        // A size keyword crosses as its CSS, which Swift reads as no length.
+        Dimension::Keyword(k) => {
+            out.push('"');
+            out.push_str(k.css());
+            out.push('"');
+        }
         Dimension::Points(p) => push_num(out, p),
         Dimension::Percent(p) => {
             out.push_str("{\"pct\":");
@@ -605,7 +751,7 @@ pub(crate) fn push_color_value(out: &mut String, c: ColorValue) {
 
 /// The platform colour `c` names here (`{"sys": …}` on the wire): a role's, or
 /// a `-exact-platform-color()`'s where it has a name for this platform.
-fn native_name(c: ColorValue) -> Option<std::borrow::Cow<'static, str>> {
+pub(super) fn native_name(c: ColorValue) -> Option<std::borrow::Cow<'static, str>> {
     match c {
         // An id past the table names no role: its transparent fallback.
         ColorValue::Role(id) => exact_kernel::style::roles::role_of(id).map(|r| {
@@ -752,34 +898,46 @@ pub fn effective_overflow(node: &NodeRef<'_>) -> (Overflow, Overflow) {
 /// value — the font rows, alignment and colour it measures and paints with,
 /// as a `<span>` in a `<div>` would — and any other node its computed colour.
 /// A row resolved to its initial value stays out (the presenter carries
-/// CSS's defaults), except colour, which always crosses. The kernel touches
-/// the descendants an inherited change reaches (LLP 1035.000 D4), so this is
+/// CSS's defaults), except colour and a video's used `object-fit`. The kernel
+/// touches the descendants an inherited change reaches (LLP 1035.000 D4), so this is
 /// re-sent by the ordinary update path, never re-derived per frame.
 pub fn style_json_for(node: &NodeRef<'_>, env: &Env) -> (String, Vec<Skipped>) {
     style_json_presented(node, env, &Shown::default())
 }
 
 /// Presented paint over the rows while it moves (LLP 1055.000 D6, LLP
-/// 1062): one slot per [`Property::PAINT`]; `None` shows the row.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct Shown(pub [Option<exact_motion::Value>; Property::PAINT.len()]);
+/// 1062): one slot per [`Property::PAINT`], and the `filter` a transition
+/// moves (LLP 1003.002 D8); `None` shows the row.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Shown {
+    paint: [Option<exact_motion::Value>; Property::PAINT.len()],
+    /// The presented `filter`.
+    pub filter: Option<exact_kernel::svg::filter::FilterList>,
+    /// The presented `clip-path` the engine samples (LLP 1003.003 D7).
+    pub clip: Option<exact_kernel::clip::ClipPath>,
+}
 
 impl Shown {
     /// The presented value of one paint property.
     pub fn get(&self, property: Property) -> Option<exact_motion::Value> {
         let i = Property::PAINT.iter().position(|p| *p == property)?;
-        self.0[i]
+        self.paint[i]
+    }
+
+    /// Whether anything is presented over the rows.
+    pub fn moving(&self) -> bool {
+        self.paint.iter().any(Option::is_some) || self.filter.is_some() || self.clip.is_some()
     }
 
     /// Set one paint property's presented value.
     pub fn set(&mut self, property: Property, value: Option<exact_motion::Value>) {
         if let Some(i) = Property::PAINT.iter().position(|p| *p == property) {
-            self.0[i] = value;
+            self.paint[i] = value;
         }
     }
 }
 
-fn fixed(v: exact_motion::Value) -> ColorValue {
+pub(crate) fn fixed(v: exact_motion::Value) -> ColorValue {
     // LLP 1100 D2: Oklab motion keeps its gamut frame by frame.
     if v.oklab {
         let (linear, alpha) = v.linear_srgb();
@@ -789,8 +947,17 @@ fn fixed(v: exact_motion::Value) -> ColorValue {
     ColorValue::Fixed(exact_kernel::Color(u32::from_be_bytes([r, g, b, a])))
 }
 
-/// The presented colour, background, tint and shadow over `computed`'s rows.
+/// The presented colour, background, tint, shadow and filter over
+/// `computed`'s rows.
 fn paint_over(computed: &mut StyleProps, shown: &Shown) {
+    if let Some(f) = &shown.filter {
+        computed.filter = f.clone();
+        computed.mask.set(StyleId::Filter);
+    }
+    if let Some(c) = &shown.clip {
+        computed.rare.clip_path = c.clone();
+        computed.mask.set(StyleId::ClipPath);
+    }
     if let Some(c) = shown.get(Property::Color) {
         computed.text_color = fixed(c);
         computed.mask.set(StyleId::TextColor);
@@ -813,7 +980,7 @@ fn paint_over(computed: &mut StyleProps, shown: &Shown) {
         let mut list = computed.box_shadow.0.clone();
         if list.is_empty() {
             list.push(exact_kernel::BoxShadow {
-                color: ColorValue::Fixed(exact_kernel::Color::TRANSPARENT),
+                color: Some(ColorValue::Fixed(exact_kernel::Color::TRANSPARENT)),
                 offset: exact_kernel::Vec2 { x: 0.0, y: 0.0 },
                 blur: 0.0,
                 spread: 0.0,
@@ -828,7 +995,7 @@ fn paint_over(computed: &mut StyleProps, shown: &Shown) {
             list[0].blur = g.z as f32;
         }
         if let Some(c) = color {
-            list[0].color = fixed(c);
+            list[0].color = Some(fixed(c));
         }
         computed.box_shadow = exact_kernel::style::BoxShadows(list);
         computed.mask.set(StyleId::BoxShadow);
@@ -981,26 +1148,75 @@ fn style_json_shown(
         // not set it inherits `hidden`. The initial `visible` stays
         // unmarked and is not sent. So is `dynamic-range-limit`
         // (LLP 1100 D8).
-        StyleMask::of(StyleId::TextColor)
-            .union(StyleMask::of(StyleId::Direction))
-            .union(StyleMask::of(StyleId::Cursor))
-            .union(StyleMask::of(StyleId::PointerEvents))
-            .union(StyleMask::of(StyleId::Visibility))
-            .union(StyleMask::of(StyleId::DynamicRangeLimit))
-            // A subtree's scheme reaches every view below the node that
-            // sets it, so one lifted out of it (a popover, a dialog) keeps
-            // it (LLP 1034 §8).
-            .union(StyleMask::of(StyleId::ColorScheme))
+        static BOX_INHERITED: std::sync::LazyLock<StyleMask> = std::sync::LazyLock::new(|| {
+            StyleMask::of(StyleId::TextColor)
+                .union(StyleMask::of(StyleId::Direction))
+                .union(StyleMask::of(StyleId::Cursor))
+                .union(StyleMask::of(StyleId::PointerEvents))
+                .union(StyleMask::of(StyleId::Visibility))
+                .union(StyleMask::of(StyleId::DynamicRangeLimit))
+                // A subtree's scheme reaches every view below the node that
+                // sets it, so one lifted out of it (a popover, a dialog) keeps
+                // it (LLP 1034 §8).
+                .union(StyleMask::of(StyleId::ColorScheme))
+        });
+        *BOX_INHERITED
     };
-    let mut computed = node.computed_style(rows.union(node.style.written));
-    // PlaceholderColor's initial payload is an unread sentinel; absence
-    // selects the platform placeholder colour, including after a clear. So
-    // for the pressed paint: a cleared row is no pressed look (LLP 1061 D7).
-    computed.mask =
-        computed.mask.union(computed.written.minus(
-            StyleMask::of(StyleId::PlaceholderColor).union(crate::looks::press_paint_rows()),
-        ));
+    // AppKit draws the selected segment in the group's computed accent.
+    #[cfg(target_os = "macos")]
+    let rows = match node.props.str(PropId::AccessibilityRole) {
+        Some("tablist" | "radiogroup") => rows.union(StyleMask::of(StyleId::AccentColor)),
+        _ => rows,
+    };
+    // A platform text style the author wrote on this node owns the style's
+    // weight (LLP 1115.000 D12.2): include `font_weight` in `"written"` so
+    // hosts merging authored typography over a platform font apply it.
+    let authored_text_style_weight = node.style.written.has(StyleId::FontSize)
+        && node.style_source_of(StyleId::FontWeight) == Some(node.id);
+    let mut ask = rows.union(node.style.written);
+    if authored_text_style_weight {
+        ask.set(StyleId::FontWeight);
+    }
+    let mut computed = node.computed_style(ask);
+    // The text readers need the measured size even when it is the kernel's
+    // initial 16 and the cascade leaves the row unmarked.
+    if rows.has(StyleId::FontSize) {
+        computed.mask.set(StyleId::FontSize);
+    }
+    if authored_text_style_weight {
+        computed.written.set(StyleId::FontWeight);
+    }
+    if node.node_type == NodeType::Video {
+        computed.object_fit = exact_kernel::object::video_fit(
+            computed.object_fit,
+            computed.written.has(StyleId::ObjectFit),
+        );
+        computed.mask.set(StyleId::ObjectFit);
+    }
+    // PlaceholderColor's and BackdropColor's initial payloads are unread
+    // sentinels; absence selects the platform's placeholder colour or dim,
+    // including after a clear. So for the pressed paint: a cleared row is no
+    // pressed look (LLP 1061 D7). And for the edge effect's style and hidden
+    // edges: a form the author clears (`unset`) gives its aspect back to the
+    // retired `-exact-scroll-edge-effect` until activation, so each crosses
+    // only while the kernel holds it set (LLP 1123 D14, §"What it replaces").
+    static UNWRITTEN_SENTINELS: std::sync::LazyLock<StyleMask> = std::sync::LazyLock::new(|| {
+        StyleMask::of(StyleId::PlaceholderColor)
+            .union(StyleMask::of(StyleId::BackdropColor))
+            .union(StyleMask::of(StyleId::ScrollEdgeEffectSoft))
+            .union(StyleMask::of(StyleId::ScrollEdgeEffectHard))
+            .union(StyleMask::of(StyleId::ScrollEdgeEffectHidden))
+            .union(crate::looks::press_paint_rows())
+    });
+    computed.mask = computed
+        .mask
+        .union(computed.written.minus(*UNWRITTEN_SENTINELS));
     computed.mask.set(StyleId::TextColor);
+    // `normal` is the surrounding scheme, which a view has when it is sent
+    // none: a hosted readout's, the bar's (LLP 1141.004 D3).
+    if computed.color_scheme == exact_kernel::ColorScheme::Normal {
+        computed.mask.clear(StyleId::ColorScheme);
+    }
     paint_over(&mut computed, shown);
     if own && shown.get(Property::Color).is_some() && says_moving_color(node) {
         computed.written.set(StyleId::TextColor);
@@ -1043,29 +1259,78 @@ fn style_json_shown(
     let current = computed.text_color;
     computed.background_color = Some(computed.background_color.unwrap_or(current));
     computed.tint_color = Some(computed.tint_color.unwrap_or(current));
-    let (mut json, skipped) = style_json_sized(&computed, env, kept_geometry(node));
+    let mut json = String::with_capacity(256);
+    json.push('{');
+    let mut first = true;
+    // @ref LLP 1053.000.000.000 D2 — an auto glass group's spacing rides the
+    // string the host compares, so a gap, direction or display change sends it.
+    if let Some(points) = glass_auto_spacing(node) {
+        json.push_str("\"glass_group_spacing\":");
+        push_num(&mut json, points);
+        first = false;
+    }
+    // Natural text (LLP 1060.000 D3): Swift resolves each paragraph's base
+    // where `direction` is the layout direction alone.
+    if node.is_natural_text() {
+        if !first {
+            json.push(',');
+        }
+        json.push_str("\"direction_natural\":true");
+        first = false;
+    }
+    crate::looks::push_looks(&mut json, &mut first, node, env, current);
+    let (x, y) = effective_overflow(node);
+    if x != Overflow::Visible || y != Overflow::Visible {
+        let name = |o: Overflow| match o {
+            Overflow::Visible => "visible",
+            Overflow::Hidden => "hidden",
+            Overflow::Clip => "clip",
+            Overflow::Scroll => "scroll",
+            Overflow::Auto => "auto",
+        };
+        if !first {
+            json.push(',');
+        }
+        json.push_str("\"overflow_x\":\"");
+        json.push_str(name(x));
+        json.push_str("\",\"overflow_y\":\"");
+        json.push_str(name(y));
+        json.push('"');
+        first = false;
+    }
+    let resolved = computed.env_resolved(env);
+    let skipped = style_json_rows_into(
+        &mut json,
+        &mut first,
+        &resolved,
+        Some(env),
+        kept_geometry(node),
+    );
     // A modal dialog is placed in the viewport by AppKit: its insets cross. A popover (its area,
     // or the web's default: `PositionArea.painted`) is placed by the host against its invoker by
     // its margin box, or at its authored `left`/`top` (LLP 1021 D2): its margins and insets cross,
     // `auto` and % margins read as 0.
-    let placed = [
+    const INSETS: [StyleId; 4] = [StyleId::Top, StyleId::Right, StyleId::Bottom, StyleId::Left];
+    const BOTH: [StyleId; 8] = [
+        StyleId::Top,
+        StyleId::Right,
+        StyleId::Bottom,
+        StyleId::Left,
         StyleId::MarginTop,
         StyleId::MarginRight,
         StyleId::MarginBottom,
         StyleId::MarginLeft,
     ];
-    let insets = [StyleId::Top, StyleId::Right, StyleId::Bottom, StyleId::Left];
     // A sticky box's vertical insets say whether it sticks while its
     // scroller scrolls: an iOS header's search field stays in view.
-    let vertical = [StyleId::Top, StyleId::Bottom];
-    let both = [insets, placed].concat();
+    const VERTICAL: [StyleId; 2] = [StyleId::Top, StyleId::Bottom];
     let placed_box = computed.position_area != PositionArea::None
         || node.props.str(exact_kernel::PropId::Popover).is_some();
     let crossing: Option<&[StyleId]> =
         if node.props.str(exact_kernel::PropId::SemanticTag) == Some("dialog") || placed_box {
-            Some(if placed_box { &both } else { &insets })
+            Some(if placed_box { &BOTH } else { &INSETS })
         } else if node.layout_position() == exact_kernel::PositionType::Sticky {
-            Some(&vertical)
+            Some(&VERTICAL)
         } else {
             None
         };
@@ -1075,45 +1340,18 @@ fn style_json_shown(
                 continue;
             }
             if let RowValue::Dimension(d) = computed.get(id) {
-                let mut value = String::new();
-                push_length(&mut value, d.resolve(env), Some(env));
-                let comma = if json == "{}" { "" } else { "," };
-                json.pop();
-                let _ = write!(json, "{comma}\"{}\":{value}}}", id.name());
+                if !first {
+                    json.push(',');
+                }
+                first = false;
+                json.push('"');
+                json.push_str(id.name());
+                json.push_str("\":");
+                push_length(&mut json, d.resolve(env), Some(env));
             }
         }
     }
-    let (x, y) = effective_overflow(node);
-    let name = |o: Overflow| match o {
-        Overflow::Visible => "visible",
-        Overflow::Hidden => "hidden",
-        Overflow::Clip => "clip",
-        Overflow::Scroll => "scroll",
-        Overflow::Auto => "auto",
-    };
-    if x != Overflow::Visible || y != Overflow::Visible {
-        let head = format!(
-            "{{\"overflow_x\":\"{}\",\"overflow_y\":\"{}\"",
-            name(x),
-            name(y)
-        );
-        json = if json == "{}" {
-            head + "}"
-        } else {
-            head + "," + &json[1..]
-        };
-    }
-    json = crate::looks::with_looks(json, node, env, current);
-    // @ref LLP 1053.000.000.000 D2 — an auto glass group's spacing rides the
-    // string the host compares, so a gap, direction or display change sends it.
-    if let Some(points) = glass_auto_spacing(node) {
-        let head = format!("{{\"glass_group_spacing\":{}", num(points));
-        json = if json == "{}" {
-            head + "}"
-        } else {
-            head + "," + &json[1..]
-        };
-    }
+    json.push('}');
     (json, skipped)
 }
 
@@ -1155,4 +1393,35 @@ pub fn num(n: f32) -> String {
     let mut s = String::new();
     push_num(&mut s, n);
     s
+}
+
+/// A clip path as the host reads it (`ClipGeometry`): a basic shape's name and
+/// its length pairs [px, percent], which the host resolves at the box's size,
+/// or a path's absolute commands; with its fill rule.
+fn clip_json(p: &exact_kernel::clip::ClipPath, out: &mut String) {
+    let rule = match p.rule() {
+        exact_kernel::FillRule::Evenodd => "evenodd",
+        exact_kernel::FillRule::Nonzero => "nonzero",
+    };
+    if let Some((shape, values)) = p.shape_data() {
+        let values = values.iter().map(|n| num(*n)).collect::<Vec<_>>().join(",");
+        let _ = write!(
+            out,
+            "{{\"shape\":\"{shape}\",\"values\":[{values}],\"rule\":\"{rule}\"}}"
+        );
+        return;
+    }
+    let commands: Vec<_> = p
+        .commands()
+        .iter()
+        .map(|(command, values)| {
+            let values = values.iter().map(|n| num(*n)).collect::<Vec<_>>().join(",");
+            format!("[\"{command}\",[{values}]]")
+        })
+        .collect();
+    let _ = write!(
+        out,
+        "{{\"rule\":\"{rule}\",\"commands\":[{}]}}",
+        commands.join(",")
+    );
 }

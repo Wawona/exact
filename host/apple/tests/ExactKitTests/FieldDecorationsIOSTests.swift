@@ -31,6 +31,20 @@ final class FieldDecorationsIOSTests: XCTestCase {
         return (p, node, field)
     }
 
+    func testScrollMetricsFollowTheTextareaBeforeItScrolls() throws {
+        let value = Array(repeating: "many lines to scroll", count: 70).joined(separator: "\n")
+        let (p, node, _) = try presenter(value, spans: [])
+        let narrow = try XCTUnwrap(p.textareaScrollMetrics(2))
+        XCTAssertGreaterThan(narrow[3], narrow[5])
+        XCTAssertEqual(narrow[0], 0)
+        p.apply(wireBatch([["op": "frame", "id": 2, "x": 0, "y": 0, "w": 350, "h": 140]]))
+        let wide = try XCTUnwrap(p.textareaScrollMetrics(2))
+        XCTAssertGreaterThan(wide[4], narrow[4])
+        XCTAssertGreaterThan(wide[5], narrow[5])
+        node.isHidden = true
+        XCTAssertNil(p.textareaScrollMetrics(2))
+    }
+
     func testSpansAreRenderingAttributesAndTheStorageIsUntouched() throws {
         let value = "hi @alice end"
         let (p, node, field) = try presenter(value, spans: [("mention", 3, 9)])
@@ -80,7 +94,7 @@ final class FieldDecorationsIOSTests: XCTestCase {
             let line = try XCTUnwrap(fragment.textLineFragments.first { NSLocationInRange(local, $0.characterRange) || local == NSMaxRange($0.characterRange) } ?? fragment.textLineFragments.last)
             let baseline = fragment.layoutFragmentFrame.minY + line.typographicBounds.minY + line.glyphOrigin.y
             let origin = CGPoint(x: field.textContainerInset.left, y: field.textContainerInset.top)
-            return Agent.box(CGRect(x: 0, y: baseline - ascent + origin.y, width: 1, height: 1), of: field, viewport: p.viewport).minY
+            return InspectionGeometry.box(CGRect(x: 0, y: baseline - ascent + origin.y, width: 1, height: 1), of: field, viewport: p.viewport).minY
         }
         for tall in [false, true] {
             if tall {
@@ -116,6 +130,23 @@ final class FieldDecorationsIOSTests: XCTestCase {
         let all = try XCTUnwrap(p.rangeFrame(2, start: 0, end: UInt32(value.utf16.count)))
         XCTAssertGreaterThan(all.height, word.height * 1.5)
         XCTAssertNil(p.rangeFrame(2, start: 0, end: UInt32(value.utf16.count + 1)))
+    }
+
+    /// A new width rewraps the text, and the lines its decorations draw are
+    /// drawn again with it, not stretched from the old picture.
+    func testANewWidthDrawsTheLinesAgain() throws {
+        let value = "word word word word word word @alice end"
+        let (p, _, field) = try presenter(value, spans: [("mention", 30, 36)])
+        XCTAssertEqual(field.decorations?.drawsLines, true)
+        field.layoutIfNeeded()
+        field.layer.displayIfNeeded()
+        XCTAssertFalse(field.layer.needsDisplay())
+        let before = try XCTUnwrap(p.rangeFrame(2, start: 30, end: 36))
+        p.apply(wireBatch([["op": "frame", "id": 2, "x": 0, "y": 0, "w": 150, "h": 120]]))
+        field.layoutIfNeeded()
+        XCTAssertTrue(field.layer.needsDisplay(), "the lines are drawn again at the new width")
+        let after = try XCTUnwrap(p.rangeFrame(2, start: 30, end: 36))
+        XCTAssertGreaterThan(after.minY, before.minY + 1, "the decorated run moved to a later line")
     }
 }
 #endif

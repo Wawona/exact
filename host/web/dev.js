@@ -1,61 +1,30 @@
+import { whenRendered } from './engagement.js';
+import { digest } from './sha256.js';
 // The dev connection owns complete, verified generations (LLP 1023 D3).
 // A new epoch resets ordering; each commit replaces the entire asset roster.
 const es = typeof EventSource === "undefined" ? null : new EventSource("/__dev");
 const encoder = new TextEncoder();
 let overlay = null;
 const errors = new Map();
+// Whether a drive opened this page: `agent` alone or `agent=1`, as every web reader of the parameter asks
+const driven = () => ['', '1'].includes(new URL(globalThis.performance?.getEntriesByType?.('navigation')[0]?.name ?? location.href).searchParams.get('agent'));
 function show(message, source = "app") {
-  if (message) errors.set(source, message); else errors.delete(source);
+  if (message) errors.set(source, message); else if (!errors.delete(source)) return;
   const text = [...errors.values()].join("\n\n");
   if (!text) { overlay?.remove(); overlay = null; return; }
   overlay ??= document.body.appendChild(Object.assign(document.createElement("pre"), { style: "position:fixed;left:0;right:0;bottom:0;margin:0;padding:12px;background:#300;color:#fdd;font:12px/1.4 ui-monospace,monospace;white-space:pre-wrap;z-index:2147483647" }));
   overlay.textContent = text + "\n(click to dismiss)";
-  overlay.onclick = () => { errors.clear(); show(null); };
+  overlay.onclick = () => { errors.clear(); overlay.remove(); overlay = null; };
 }
 
-// SHA-256 also works on trusted-LAN HTTP pages where SubtleCrypto is absent.
-// The constants are the fractional square/cube roots of the first primes.
-// All integer additions below are reduced modulo 2^32.
-let hashConstants;
-async function digest(bytes) {
-  if (globalThis.crypto?.subtle) return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), (n) => n.toString(16).padStart(2, "0")).join("");
-  if (!hashConstants) {
-    const primes = [];
-    for (let n = 2; primes.length < 64; n++) if (primes.every((p) => n % p)) primes.push(n);
-    hashConstants = { initial: primes.slice(0, 8).map((n) => (Math.sqrt(n) % 1 * 0x100000000) | 0),
-      round: primes.map((n) => (Math.cbrt(n) % 1 * 0x100000000) | 0) };
-  }
-  const hash = hashConstants.initial.slice(), words = new Int32Array(64);
-  const padded = new Uint8Array(Math.ceil((bytes.length + 9) / 64) * 64);
-  padded.set(bytes); padded[bytes.length] = 128;
-  const view = new DataView(padded.buffer);
-  view.setUint32(padded.length - 8, Math.floor(bytes.length / 0x20000000));
-  view.setUint32(padded.length - 4, bytes.length * 8);
-  const rotate = (n, by) => n >>> by | n << (32 - by);
-  for (let start = 0; start < padded.length; start += 64) {
-    for (let i = 0; i < 16; i++) words[i] = view.getInt32(start + i * 4);
-    for (let i = 16; i < 64; i++) {
-      const a = words[i - 15], b = words[i - 2];
-      words[i] = words[i - 16] + (rotate(a, 7) ^ rotate(a, 18) ^ a >>> 3) + words[i - 7] + (rotate(b, 17) ^ rotate(b, 19) ^ b >>> 10);
-    }
-    let [a, b, c, d, e, f, g, h] = hash;
-    for (let i = 0; i < 64; i++) {
-      const t1 = (h + (rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25)) + (e & f ^ ~e & g) + hashConstants.round[i] + words[i]) | 0;
-      const t2 = ((rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22)) + (a & b ^ a & c ^ b & c)) | 0;
-      h = g; g = f; f = e; e = d + t1 | 0; d = c; c = b; b = a; a = t1 + t2 | 0;
-    }
-    [a, b, c, d, e, f, g, h].forEach((n, i) => { hash[i] = hash[i] + n | 0; });
-  }
-  return hash.map((n) => (n >>> 0).toString(16).padStart(8, "0")).join("");
-}
 const validIdentity = (m) => m && /^[0-9a-f]{32}$/.test(m.epoch) && Number.isSafeInteger(m.seq) && m.seq >= 0 && /^[0-9a-f]{64}$/.test(m.generation);
 const utf8Compare = (a, b) => {
   const aa = encoder.encode(a), bb = encoder.encode(b);
   for (let i = 0; i < Math.min(aa.length, bb.length); i++) if (aa[i] !== bb[i]) return aa[i] - bb[i];
   return aa.length - bb.length;
 };
-// The trees a generation carries (serve.mjs `listAssets`), entry plans (`plans/`) among them.
-const validName = (name) => typeof name === "string" && /^(assets|deck|shaders|plans)\//.test(name)
+// The trees a generation carries (serve.mjs `assetTrees`), entry plans (`plans/`) and activity schemas among them.
+const validName = (name) => typeof name === "string" && /^(assets|deck|shaders|plans|activities)\//.test(name)
   && !name.includes("\\") && !name.includes(":") && !name.includes("\0")
   && name.split("/").every((part) => part && part !== "." && part !== "..");
 const sameOrigin = (path, base) => {
@@ -92,23 +61,46 @@ async function readEnvelope(url, signal) {
   const response = await readBounded(sameOrigin(url, location.href), 64 * 1024, signal);
   return { envelope: JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(response.bytes)), url: response.url };
 }
-async function fetchGeneration(message, signal, first = false) {
+async function fetchGeneration(message, signal, first = false, held = () => null) {
   const started = performance.now();
   const { envelope, url } = await readEnvelope(message.envelope, signal);
   const identity = envelope.dev;
   if (envelope.exact !== 1 || !validIdentity(identity) || identity.epoch !== message.epoch
-      || identity.seq !== message.seq || identity.generation !== message.generation || identity.program !== message.program || !Array.isArray(envelope.assets)) throw new Error("the fetched envelope does not name the announced generation");
+      || identity.seq !== message.seq || identity.generation !== message.generation || identity.program !== message.program) throw new Error("the fetched envelope does not name the announced generation");
   // The page's first generation is fetched inside glue's boot, compat known.
   if (!first) await globalThis.exact.ready;
   if (envelope.app?.id !== globalThis.exact.compat?.inputs?.app) throw new Error("the dev generation names another app");
   const assets = new Map(), names = new Set();
-  const load = async (card, name) => {
+  const load = async (card, name, kept, readSignal = signal) => {
     if (!card || !Number.isSafeInteger(card.bytes) || card.bytes < 0 || card.bytes > 64 * 1024 * 1024 || !/^[0-9a-f]{64}$/.test(card.sha256)) throw new Error(`invalid payload card: ${name}`);
     const path = sameOrigin(card.url, url);
-    const { bytes } = await readBounded(path, card.bytes, signal);
+    // An unchanged asset keeps the bytes this page fetched and verified for its live generation.
+    if (kept?.sha256 === card.sha256 && kept.bytes?.length === card.bytes) return { bytes: kept.bytes, url: path, sha256: card.sha256 };
+    const { bytes } = await readBounded(path, card.bytes, readSignal);
     if (bytes.length !== card.bytes || await digest(bytes) !== card.sha256) throw new Error(`payload integrity failed: ${name}`);
     return { bytes, url: path, sha256: card.sha256 };
   };
+  // A file under assets/ or deck/ is read when the page asks for it (`read`), as the built site fetches it, and
+  // kept once read and verified, for this generation and the next that has it unchanged: a page holds the files
+  // it uses, not every texture family of the folder. Media loads from the file's generation URL. The plan, its
+  // tables, shaders and modules are read with the generation.
+  const deferred = name => /^(assets|deck)\//.test(name) && name !== "assets/exact-tables.json";
+  const later = (card, name, kept) => {
+    if (!card || !Number.isSafeInteger(card.bytes) || card.bytes < 0 || card.bytes > 64 * 1024 * 1024 || !/^[0-9a-f]{64}$/.test(card.sha256)) throw new Error(`invalid payload card: ${name}`);
+    const held = kept?.sha256 === card.sha256 && kept.size === card.bytes && kept.held || { bytes: null, reading: null };
+    return { url: sameOrigin(card.url, url), sha256: card.sha256, size: card.bytes, held, get bytes() { return held.bytes; },
+      read: (readSignal = AbortSignal.timeout(20000)) => held.bytes ? Promise.resolve(held.bytes)
+        : held.reading ??= load(card, name, null, readSignal).then(r => held.bytes = r.bytes).finally(() => { held.reading = null; }) };
+  };
+  // The asset cards are in the index the envelope names, at most 4 MiB
+  // (update/src/envelope.rs); a generation with no assets names none.
+  const index = envelope.assets;
+  if (index !== undefined && (!Number.isSafeInteger(index?.count) || index.bytes > 4 * 1024 * 1024)) throw new Error("invalid or oversized asset index card");
+  const listed = index ? await load(index, "assets.json") : null;
+  envelope.assets = listed ? JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(listed.bytes)).assets : [];
+  if (!Array.isArray(envelope.assets) || envelope.assets.length !== (index?.count ?? 0)) throw new Error("the asset index does not hold the cards its envelope counts");
+  // Its cards resolve against its own URL.
+  if (listed) envelope.assets = envelope.assets.map((card) => ({ ...card, url: new URL(card?.url, listed.url).href }));
   for (const card of envelope.assets) {
     if (!validName(card.name) || names.has(card.name)) throw new Error("invalid or duplicate asset name");
     names.add(card.name);
@@ -120,11 +112,14 @@ async function fetchGeneration(message, signal, first = false) {
   if (rust && (!rust.wasm || Object.keys(rust).some(k => !["wasm", "native", "tiered"].includes(k)))) throw new Error("invalid Rust manifest");
   const rustCards = rust ? Object.values(rust).flatMap(v => [v.receipt, v.module]) : [];
   const cards = [envelope.plan, ...envelope.assets, ...moduleCards, ...rustCards];
+  // Match the server and its retained dev cache quota (serve.mjs).
   if (cards.some((card) => !Number.isSafeInteger(card?.bytes) || card.bytes < 0 || card.bytes > 64 * 1024 * 1024)
-      || cards.reduce((sum, card) => sum + card.bytes, 0) > 256 * 1024 * 1024) throw new Error("generation exceeds the payload budget");
+      || cards.reduce((sum, card) => sum + card.bytes, 0) > 4 * 1024 * 1024 * 1024) throw new Error("generation exceeds the payload budget");
   // All admitted payloads are independent. One bounded queue avoids separate
   // network rounds for the plan, assets and module without raising concurrency.
-  const jobs = [[envelope.plan, "app.plan"], ...envelope.assets.map(card => [card, card.name]),
+  // Read now, after the page booted: an announcement of the generation it boots is fetched beside that boot.
+  const live = held();
+  const jobs = [[envelope.plan, "app.plan"], ...envelope.assets.filter(card => !deferred(card.name)).map(card => [card, card.name, live?.get(card.name)]),
     ...(envelope.module ? ['receipt', 'web'].map(key => [envelope.module[key], `module ${key}`]) : []),
     ...(rust ? [[rust.wasm.receipt, 'Rust receipt'], [rust.wasm.module, 'Rust Wasm']] : [])];
   const loaded = new Array(jobs.length);
@@ -135,9 +130,10 @@ async function fetchGeneration(message, signal, first = false) {
       loaded[index] = await load(...jobs[index]);
     }
   }));
-  const plan = loaded[0];
-  envelope.assets.forEach((card, index) => assets.set(card.name, loaded[index + 1]));
-  const moduleAt = 1 + envelope.assets.length;
+  const plan = loaded[0], read = envelope.assets.filter(card => !deferred(card.name));
+  read.forEach((card, index) => assets.set(card.name, loaded[index + 1]));
+  for (const card of envelope.assets) if (deferred(card.name)) assets.set(card.name, later(card, card.name, live?.get(card.name)));
+  const moduleAt = 1 + read.length;
   const module = envelope.module ? { receipt: loaded[moduleAt].bytes, script: loaded[moduleAt + 1].bytes } : null;
   const rustPayload = rust ? { receipt: loaded.at(-2).bytes, module: loaded.at(-1).bytes } : null;
   const canonical = { assets: [...envelope.assets].sort((a, b) => utf8Compare(a.name, b.name)).map((a) => ({ bytes: a.bytes, name: a.name, sha256: a.sha256 })),
@@ -150,14 +146,19 @@ async function fetchGeneration(message, signal, first = false) {
 
 // Fetches may finish in any order. Only the latest request can enter the
 // host's acceptance/commit operation; a failed candidate keeps the live one.
-function generationClient({ fetchGeneration, apply, applied = () => {}, failed = () => {}, programChanged = () => {} }) {
+function generationClient({ fetchGeneration, apply, applied = () => {}, retained = () => {}, failed = () => {}, programChanged = () => {} }) {
   let epoch = null, queued = -1, committed = null, attempt = 0, inFlight = null, controller = null;
   const retired = new Set();
+  const isCommitted = build => committed?.epoch === build.epoch && committed.generation === build.generation;
   let program = null, stopped = false;
   const stop = () => { stopped = true; attempt++; controller?.abort(); inFlight = null; programChanged(); };
   return {
     // The page booted this generation itself (its first boot): never again.
-    adopt(generation) { committed = generation; },
+    adopt(build) {
+      committed = build;
+      if (epoch === null) { epoch = build.epoch; queued = build.seq; }
+    },
+    current(build) { return !stopped && build?.epoch === epoch && build.seq === queued; },
     receive(message) {
       if (stopped) return Promise.resolve(false);
       if (message?.rebuilt) { stop(); return Promise.resolve(false); }
@@ -172,19 +173,20 @@ function generationClient({ fetchGeneration, apply, applied = () => {}, failed =
       controller = new AbortController();
       const signal = controller.signal;
       const request = ++attempt, current = () => request === attempt;
-      if (committed === message.generation) { inFlight = null; return Promise.resolve(false); }
+      if (isCommitted(message)) { inFlight = null; retained(message); return Promise.resolve(false); }
       const activeController = controller;
       const timeout = setTimeout(() => activeController.abort(), 15000);
       const pending = (async () => {
         try {
           const candidate = await fetchGeneration(message, signal);
-          if (!current() || committed === candidate.generation) return false;
+          if (!current()) return false;
+          if (isCommitted(candidate)) { retained(candidate); return false; }
           let accepted;
           try { accepted = await apply(candidate, current); }
           catch (error) { throw Object.assign(new Error(String(error)), { hostRefused: true }); }
           if (!current()) return false;
           if (!accepted) throw Object.assign(new Error("the host refused the current generation"), { hostRefused: true });
-          committed = candidate.generation;
+          committed = candidate;
           applied(candidate);
           return true;
         } catch (error) { if (current()) { failed(error, current); } return false; }
@@ -204,7 +206,7 @@ if (es) {
   // It covers whatever the app puts in that corner (a phone layout's tab bar),
   // so it can be put away; the choice is kept for this origin.
   const hidden = 'exact.dev.open.hidden';
-  if (!new URLSearchParams(location.search).has('agent') && localStorage.getItem(hidden) !== '1') {
+  if (!driven() && localStorage.getItem(hidden) !== '1') {
     const bar = document.body.appendChild(document.createElement('div'));
     bar.style = 'position:fixed;right:10px;bottom:10px;display:flex;align-items:center;background:#fff;border:1px solid #ccd3df;border-radius:8px;font:13px system-ui;z-index:2147483646';
     const opening = bar.appendChild(document.createElement('a'));
@@ -220,12 +222,19 @@ if (es) {
   }
   // The module loader uses this implementation on trusted LAN HTTP too.
   globalThis.exact.moduleDigest = digest;
-  let retry = null, activeGeneration = null;
+  let retry = null, activeGeneration = null, firstAssets = null;
+  // A trapped module runs nothing more (wasm/boot.js `stopModule`): the next generation reloads the page.
+  const trapped = () => globalThis.exact.trapped;
+  globalThis.exact.onTrap = (error) => {
+    show(`${error}\napp.wasm trapped, and the page stopped calling it. The next save reloads the page; reload now to start again.`, "trap");
+  };
+  if (trapped()) globalThis.exact.onTrap(trapped());
   // Inspect mode's outline, hidden on a new generation (set below).
   let outlineNone = () => {};
-  const client = generationClient({ fetchGeneration, programChanged: () => { clearTimeout(retry); location.reload(); },
+  const client = generationClient({ fetchGeneration: (message, signal) => fetchGeneration(message, signal, false, () => activeGeneration?.assets ?? firstAssets), programChanged: () => { clearTimeout(retry); location.reload(); },
     apply: async (candidate, current) => {
       if (!current()) return false;
+      if (trapped()) { if (!driven()) location.reload(); return false; }
       const t = performance.now();
       const names = candidate.surfaceAssets;
       const liveAssets = Array.isArray(names) && names.length && activeGeneration && sameModule(candidate.module, activeGeneration.module) && sameModule(candidate.rust, activeGeneration.rust)
@@ -251,10 +260,20 @@ if (es) {
     // and the design its runner runs (read from it: /__dev/design is 204 when the
     // plan's own is the one to run, so no live answer would say it).
     // An inspect outline drawn on the old generation's boxes goes.
-    applied: (candidate) => { clearTimeout(retry); if (stillUntil) stillEnds(); show(null); generations += 1; outlineNone(); delete globalThis.exact.designDigest; syncDesign(); channel.plan = candidate?.generation ?? channel.plan; knownPlan(candidate?.planSha256); if (channel.held) command(channel.held); else if (channel.nonce) status(); rehold(); },
+    applied: (candidate) => { clearTimeout(retry); if (stillUntil) stillEnds(); show(null); generations += 1; outlineNone(); delete globalThis.exact.designDigest; syncDesign(); channel.plan = candidate?.generation ?? channel.plan; knownPlan(candidate?.planSha256); watchBuild(candidate); if (channel.held) command(channel.held); else if (channel.nonce) status(); rehold(); },
+    // Bytes identical to the live generation need no restart. Its new sequence still
+    // waits for a rendering update with those bytes before it can be acknowledged.
+    retained(message) {
+      const live = activeGeneration;
+      if (live?.generation !== message.generation || (live.epoch === message.epoch && live.seq === message.seq)) return;
+      activeGeneration = { ...live, epoch: message.epoch, seq: message.seq };
+      watchBuild(activeGeneration);
+      if (channel.nonce) status();
+    },
     failed: (error, current) => {
-      show(String(error)); console.error("exact dev:", String(error));
       clearTimeout(retry);
+      if (trapped()) return; // said once, by `onTrap`; the next generation reloads
+      show(String(error)); console.error("exact dev:", String(error));
       // A deterministic host refusal needs a new edit, not repeated execution
       // of the same candidate every 250 ms. Network discovery still retries.
       if (error.hostRefused) return;
@@ -276,7 +295,14 @@ if (es) {
     slot.provide = async () => {
       try {
         const candidate = await fetchGeneration(JSON.parse(firstMeta.content), AbortSignal.timeout(15000), true);
-        if (!candidate.rust) { client.adopt(candidate.generation); activeGeneration = candidate; }
+        if (!candidate.rust) {
+          client.adopt(candidate);
+          activeGeneration = candidate;
+          channel.plan = candidate.generation;
+          watchBuild(candidate);
+        }
+        // A Rust module is applied as an update of this generation, which keeps these assets.
+        else firstAssets = candidate.assets;
         return candidate;
       } catch (error) { show(String(error)); console.error("exact dev:", String(error)); return null; }
     };
@@ -358,6 +384,26 @@ if (es) {
   // the design server's clients; the other commands are reserved, and
   // answered unsupported. Every report waits for the stream's registration.
   const channel = { nonce: null, registered: null, revision: null, before: null, held: null, hold: null, holdLatest: null, plan: null, told: null };
+  let stopWitness;
+  function watchBuild(build) {
+    stopWitness?.();
+    channel.rendered = null;
+    const begin = () => {
+      stopWitness = whenRendered(() => {
+        if (activeGeneration !== build) return;
+        channel.rendered = build;
+        if (channel.nonce) status();
+      });
+    };
+    // The numbered first plan is fetched before boot. Its successful DOM commit sets bootMs.
+    const root = document.getElementById('exact-root');
+    if (root.dataset.bootMs !== undefined) begin();
+    else {
+      const boot = new MutationObserver(() => { boot.disconnect(); begin(); });
+      boot.observe(root, { attributes: true, attributeFilter: ['data-boot-ms'] });
+      stopWitness = () => boot.disconnect();
+    }
+  }
   let applying = null;
   // The tab's own id, kept across its reloads (sessionStorage); a duplicated
   // tab, which copies that storage, takes another when this one answers.
@@ -392,13 +438,16 @@ if (es) {
   // to the frame's status). A new stream starts its own queue, and a post
   // gives up after 10 s, so one stuck request holds up nothing for long.
   let reports = { nonce: null, tail: Promise.resolve() };
-  const report = (body) => {
+  const earned = build => build && build === activeGeneration && build === channel.rendered && build.epoch === channel.streamEpoch && client.current(build);
+  const report = (body, generation) => {
     const { nonce, registered } = channel;
     if (!nonce) return Promise.resolve();
     if (reports.nonce !== nonce) reports = { nonce, tail: Promise.resolve() };
     const queue = reports;
     return (queue.tail = queue.tail.then(async () => {
       if (!(await registered) || channel.nonce !== nonce || channel.registered !== registered) return;
+      if (body.kind === 'status' && generation !== activeGeneration) return;
+      if (body.rendered !== undefined && !earned(generation)) delete body.rendered;
       await post(nonce, body, 10_000).catch(() => {});
     }));
   };
@@ -406,14 +455,14 @@ if (es) {
   const modes = async () => { const x = globalThis.exact; await x.ready; return x.wasm?.exact_set_mode ? JSON.parse(x.readOut(x.wasm.exact_set_mode(x.writeIn("?")))).modes ?? null : null; };
   // The design this build runs: the runner's, said beside any answer (a
   // batch for no structure changes nothing).
-  const designNow = async () => { const x = globalThis.exact; await x.ready; if (typeof x.wasm?.exact_design_rows !== "function") return null; const out = JSON.parse(x.readOut(x.wasm.exact_design_rows(x.writeIn(JSON.stringify({ kind: "tamber-batch", structure: "", base: "", design: "", tokens: [] })))));  return out.design ?? null; };
+  const designNow = async () => { const x = globalThis.exact; await x.ready; if (typeof x.wasm?.exact_design_rows !== "function") return null; const out = JSON.parse(x.readOut(x.wasm.exact_design_rows(x.writeIn(JSON.stringify({ kind: "forma-batch", structure: "", base: "", design: "", tokens: [] })))));  return out.design ?? null; };
   // The root's own size, the app's `setRootFontSize` rule set aside (navigation.js `beneathApp`).
   const hostSize = () => { const rule = document.getElementById("exact-root-font-size"); if (rule) rule.disabled = true; try { return parseFloat(getComputedStyle(document.documentElement).fontSize) || 16; } finally { if (rule) rule.disabled = false; } };
   // The facts as they paint: the root's `color-scheme` (the app's
   // `setScheme` over the pin's, over the browser's `light dark`), resolved by
   // the system's scheme, which is a pin's while one is held.
   // The digest of the plan this page runs, which its source map names
-  // (tamber/1.8): read from the runner once per generation.
+  // (forma/1.8): read from the runner once per generation.
   // (None said is kept too: asked again only with the next generation. A
   // generation this page verified says its plan's digest itself.)
   let planDigestOf, planDigestNow = null;
@@ -427,11 +476,15 @@ if (es) {
     }
     return planDigestNow;
   };
-  const facts = async () => {
+  const facts = async (generation) => {
+    const nonce = channel.nonce, epoch = channel.streamEpoch;
     const rootStyle = getComputedStyle(document.documentElement), cs = rootStyle.colorScheme;
     const scheme = /dark/.test(cs) && !/light/.test(cs) ? "dark" : /light/.test(cs) && !/dark/.test(cs) ? "light" : globalThis.exact.systemScheme ?? (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
     const contrast = matchMedia("(prefers-contrast: more)").matches ? "more" : matchMedia("(prefers-contrast: less)").matches ? "less" : "no-preference";
-    return { kind: "status", scheme, contrast, mode: await modes(), rootFontSize: parseFloat(rootStyle.fontSize), plan: channel.plan, planDigest: await planDigest(), design: globalThis.exact.designDigest ?? await designNow(), revision: channel.revision, location: here(), app: appAsked() ?? undefined };
+    const body = { kind: "status", scheme, contrast, mode: await modes(), rootFontSize: parseFloat(rootStyle.fontSize), plan: channel.plan, planDigest: await planDigest(), design: globalThis.exact.designDigest ?? await designNow(), revision: channel.revision, location: here(), app: appAsked() ?? undefined };
+    if (generation !== activeGeneration || nonce !== channel.nonce || epoch !== channel.streamEpoch) return null;
+    if (earned(generation) && generation.generation === body.plan) body.rendered = generation.seq;
+    return body;
   };
   // In a copy the design tool pins (LLP 1122 T7, theme2's F2 ruling), the
   // pin holds over the app's own setScheme, setMode and setRootFontSize for
@@ -463,7 +516,15 @@ if (es) {
     if (out?.asked) asked = out.asked;
     return out;
   };
-  const status = async () => { clearTimeout(statusLater); statusLater = null; const body = await facts(); channel.told = JSON.stringify(body); report(body); };
+  const sendStatus = async (onlyChanged) => {
+    const generation = activeGeneration, body = await facts(generation);
+    if (!body) return;
+    const told = JSON.stringify(body);
+    if (onlyChanged && told === channel.told) return;
+    channel.told = told;
+    report(body, generation);
+  };
+  const status = () => { clearTimeout(statusLater); statusLater = null; return sendStatus(false); };
   // The facts change under the page too, and by the app's own `setScheme`,
   // `setMode` and `setRootFontSize`: after its commits, once a turn, a status
   // when they moved.
@@ -478,8 +539,7 @@ if (es) {
         due = false;
         if (copy && channel.releasing) channel.releasing = !!(await holdFacts("-"))?.error;
         if (copy && channel.held) await holdFacts("?");
-        const body = await facts();
-        if (JSON.stringify(body) !== channel.told) { channel.told = JSON.stringify(body); report(body); }
+        await sendStatus(true);
       }).catch((error) => console.error("exact dev:", String(error)));
     }, 0);
   };
@@ -547,8 +607,11 @@ if (es) {
     // the runner's `prefers-color-scheme` reads (navigation.js
     // `preferences`), told as the browser's change is.
     const sheet = document.getElementById("exact-dev-pin") ?? document.head.appendChild(Object.assign(document.createElement("style"), { id: "exact-dev-pin" }));
-    sheet.textContent = p?.scheme ? `:root{color-scheme:${p.scheme}${copy ? "!important" : ""}}` : "";
-    if ((x.systemScheme ?? null) !== (p?.scheme ?? null)) { x.systemScheme = p?.scheme ?? null; dispatchEvent(new Event("resize")); }
+    // An app whose manifest fixes `userInterfaceStyle` ignores the system's, as on iOS; a copy still shows its pin.
+    const scheme = p?.scheme && (copy || !["light", "dark"].includes(document.querySelector('meta[name="color-scheme"]')?.content)) ? p.scheme : null;
+    sheet.textContent = scheme ? `:root{color-scheme:${scheme}${copy ? "!important" : ""}}` : "";
+    if (copy) x.asked?.scheme?.apply();
+    if ((x.systemScheme ?? null) !== scheme) { x.systemScheme = scheme; dispatchEvent(new Event("resize")); }
     // The root font size as `prefer` sets it (navigation.js): the size an
     // app's percentage is of, too.
     // (In a copy, over the app's own: its `!important` rule gives way to the root's own.)
@@ -648,7 +711,7 @@ if (es) {
   // generation finds the node by its site and instance path again, or says
   // it is gone.
   // A click's selection carries a token (`click`), and the outline that
-  // answers it names it (tamber/1.7): that one leaves the page where it is,
+  // answers it names it (forma/1.7): that one leaves the page where it is,
   // since the copy clicked is under the pointer. A refresh of it re-sends
   // its token, so an answer to either report stays put. A token is this
   // page's inspect session (a random prefix, new each time inspect mode
@@ -919,7 +982,7 @@ if (es) {
     if (r.reason) end(revision, at.epoch);
     report(r.reason ? { kind: "held", state: null, reason: r.reason, revision } : { kind: "held", state: h.state, revision });
   };
-  // `{select: {up, plan, from, instance}}` (tamber/1.16; 1.17 by this page's own tree), as host/web-js/inspect-dev.js's
+  // `{select: {up, plan, from, instance}}` (forma/1.16; 1.17 by this page's own tree), as host/web-js/inspect-dev.js's
   // `selectUp`: walking up from the selection, its own copy seen, each ancestor of a copy not yet seen is one step; at
   // step `up` it lands on that copy's outermost ancestor, with fewer on the root, reported with `moved: {up, stepped}`.
   // Each site's copy is the plan's `copies`, sent with inspect mode on, once per plan.
@@ -1016,10 +1079,10 @@ if (es) {
         globalThis.exact.gpu.reloadAssets(new Map([[name,{bytes:new TextEncoder().encode(text)}]]),[name]).catch(error=>console.error(String(error)));
       }
       show(message.error, message.source); console.error("exact dev:", message.error); return; }
-    if (message.fresh) { if (new URLSearchParams(location.search).get('agent') !== '1') location.reload(); return; }
+    if (message.fresh) { if (!driven()) location.reload(); return; }
     if (message.gpu !== undefined) {
       // A drive owns its clock and code. Do not change either behind the driver.
-      if (new URLSearchParams(location.search).get('agent') === '1') return;
+      if (driven()) return;
       // A declared module's rebuild names it (LLP 1009 D6); the primary's does not.
       const versions = message.module ? (globalThis.exact.gpuVersions ??= {}) : globalThis.exact, key = message.module ? `gpu/${message.module}` : 'gpuVersion';
       versions[key] = message.gpu;
@@ -1031,7 +1094,7 @@ if (es) {
       })().catch(error => { show(String(error), "gpu"); console.error('exact dev:', error); });
       return;
     }
-    if (message.kind === "tamber-batch" || message.kind === "tamber-snapshot") { design(message); return; }
+    if (message.kind === "forma-batch" || message.kind === "forma-snapshot") { design(message); return; }
     if (message.kind === "hold") {
       if (message.revision < lastRevision) { ended.clear(); epoch += 1; }
       lastRevision = message.revision;
@@ -1041,7 +1104,7 @@ if (es) {
     if (message.kind === "navigate") message.stream = channel.nonce;
     if (message.kind === "pin" || message.kind === "inspect" || message.kind === "outline" || message.kind === "hold" || message.kind === "navigate") { command(message); return; }
     if (message.hello && message.nonce && message.nonce !== channel.nonce) {
-      const nonce = channel.nonce = message.nonce;
+      const nonce = channel.nonce = message.nonce; channel.streamEpoch = message.epoch;
       // A new stream may be a new server's: a hold of the one before ends nothing, and says nothing, now.
       epoch += 1; ended.clear(); lastRevision = 0;
       channel.plan ??= message.generation ?? null;

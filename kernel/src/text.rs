@@ -22,6 +22,11 @@ use std::sync::Arc;
 pub(crate) mod case;
 pub mod decorations;
 pub mod inline_box;
+mod monospace;
+pub mod natural;
+
+pub use inline_box::InlineCloneEdges;
+pub use monospace::MonospaceMeasurer;
 
 /// A payload-free lifetime namespace. Allocation identity is valid only while
 /// retained: it is never a wire id, address handle, or serialized cache key.
@@ -109,8 +114,8 @@ pub struct TextStyle {
     pub font_optical_sizing: crate::FontOpticalSizing,
     /// Index into the host's font registry (0 = system default).
     pub font_family: u16,
-    /// Resolved logical length, or natural metrics. Zero remains explicit.
-    pub line_height: Option<f32>,
+    /// Line-height kind, resolved against the size the host draws the run at.
+    pub line_height: crate::LineHeight,
     /// Additional advance per glyph, in points.
     pub letter_spacing: f32,
     /// OpenType numeric-feature bitmask.
@@ -118,6 +123,9 @@ pub struct TextStyle {
     /// CSS `font-variant-ligatures` as [`crate::FontVariantLigatures`]'
     /// bits: which OpenType ligature features are turned on or off.
     pub font_variant_ligatures: u8,
+    /// CSS `font-feature-settings`, applied after `font_variant_numeric` and
+    /// `font_variant_ligatures` and winning for the same feature.
+    pub font_features: crate::style::FontFeatures,
     /// Bold Text weights this run's font (LLP 1115.000 D12.3): its weight is
     /// stepped already, and a weight a host gives a piece of it itself (a
     /// Markdown piece's bold) takes the same step ([`crate::bolder`]).
@@ -126,7 +134,7 @@ pub struct TextStyle {
 
 impl TextStyle {
     /// The rows [`TextStyle::from_style`] reads.
-    pub const ROWS: [StyleId; 11] = [
+    pub const ROWS: [StyleId; 12] = [
         StyleId::FontSize,
         StyleId::FontWeight,
         StyleId::FontStyle,
@@ -138,6 +146,7 @@ impl TextStyle {
         StyleId::LetterSpacing,
         StyleId::FontVariantNumeric,
         StyleId::FontVariantLigatures,
+        StyleId::FontFeatureSettings,
     ];
 
     /// [`TextStyle::from_style`] of a computed style read row by row: the
@@ -156,11 +165,18 @@ impl TextStyle {
         s.style()
     }
 
-    /// This style drawn at `scale` of its size: its font size, a resolved
-    /// line height and its letter spacing (LLP 1116.001 D1.4, a fitted text).
+    /// The used line height in points. `None` uses natural font metrics.
+    pub fn used_line_height(&self) -> Option<f32> {
+        self.line_height.resolve(self.font_size)
+    }
+
+    /// Fit the font size, explicit line-height lengths and letter spacing
+    /// (LLP 1116.001 D1.4).
     pub fn scaled(mut self, scale: f32) -> Self {
         self.font_size *= scale;
-        self.line_height = self.line_height.map(|h| h * scale);
+        if let crate::LineHeight::Length(height) = self.line_height {
+            self.line_height = crate::LineHeight::Length(height * scale);
+        }
         self.letter_spacing *= scale;
         self
     }
@@ -175,10 +191,11 @@ impl TextStyle {
             font_variations: s.font_variation_settings,
             font_optical_sizing: s.font_optical_sizing,
             font_family: s.font_family,
-            line_height: s.line_height.resolve(s.font_size),
+            line_height: s.line_height,
             letter_spacing: s.letter_spacing,
             font_variant_numeric: s.font_variant_numeric,
             font_variant_ligatures: s.font_variant_ligatures,
+            font_features: s.font_feature_settings,
             bold_text: false,
         }
     }
@@ -213,8 +230,14 @@ pub struct Paragraph {
     pub markup: Markup,
     /// The paragraph strut: minimum line box even when all inline runs are smaller.
     pub strut: TextStyle,
-    /// Base direction.
+    /// Base direction, and the direction `start` and `end` resolve against;
+    /// under `natural`, the layout direction alone.
     pub direction: Direction,
+    /// The direction is unsaid on a host whose text is natural, and the text
+    /// is not Markdown (LLP 1060.000 D3): each paragraph's base is its first
+    /// strong character's, `direction`'s where it has none
+    /// ([`natural::paragraph_bases`]).
+    pub natural: bool,
     /// Horizontal alignment, physical: `start` and `end` are resolved
     /// against `direction` ([`TextAlign::physical`]), so a host never sees them.
     pub text_align: TextAlign,
@@ -227,8 +250,8 @@ pub struct Paragraph {
     /// CSS whitespace preservation/collapsing.
     pub white_space: crate::WhiteSpace,
     /// CSS `text-wrap-style`: `balance` breaks the lines before the first
-    /// forced break at the narrowest width that keeps their count
-    /// ([`exact_textflow::balanced_width`]), up to six lines.
+    /// forced break, up to six, where Blink does
+    /// ([`exact_textflow::balanced_breaks`], [`exact_textflow::balanced_width`]).
     pub text_wrap_style: crate::TextWrapStyle,
     /// CSS `text-indent` in points: the first line starts this far in from
     /// the start edge (right under `rtl`) and has that much less room.
@@ -282,6 +305,7 @@ impl Paragraph {
             markup: Markup::None,
             strut: t.style(),
             direction: p.direction,
+            natural: false,
             text_align: p.text_align.physical(p.direction),
             line_clamp: p.line_clamp,
             text_overflow: p.text_overflow,
@@ -301,6 +325,7 @@ impl Paragraph {
             markup: Markup::None,
             strut: TextStyle::from_style(s),
             direction: s.direction,
+            natural: false,
             text_align: s.text_align.physical(s.direction),
             line_clamp: s.line_clamp,
             text_overflow: s.text_overflow,
@@ -339,6 +364,41 @@ pub struct TextRun<'a> {
     /// An image in the paragraph (LLP 1011.002): the box a measurer reserves
     /// in place of this run's text, which is [`inline_box::INLINE_BOX_TEXT`].
     pub inline: Option<inline_box::InlineBox>,
+    /// The room its inline boxes' padding, border and margin take along the
+    /// line before and after its text ([`InlineEdges`]).
+    pub edges: InlineEdges,
+    /// Cloned inline-box room on wrapped lines (`box-decoration-break: clone`).
+    pub clone_edges: InlineCloneEdges,
+}
+
+/// What a run's inline boxes (the `text` nodes it is in, within its
+/// paragraph) take along the line beside its text, in points: their
+/// inline-axis padding, border and margin (CSS 2 §8.3, §10.3.1), a box's
+/// start side before its first run and its end side after its last, as a
+/// box broken across lines takes them (`box-decoration-break: slice`).
+/// `start` and `end` follow the paragraph's direction. A measurer adds
+/// `start` before the run's first glyph and `end` after its last.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct InlineEdges {
+    /// Before the run's first glyph.
+    pub start: f32,
+    /// After its last.
+    pub end: f32,
+}
+
+impl InlineEdges {
+    /// Whether it takes no room.
+    pub fn is_empty(self) -> bool {
+        self.start == 0.0 && self.end == 0.0
+    }
+
+    /// At `scale` of its size: a fitted paragraph's (LLP 1116.001 D1.4).
+    pub fn scaled(self, scale: f32) -> Self {
+        Self {
+            start: self.start * scale,
+            end: self.end * scale,
+        }
+    }
 }
 
 impl<'a> TextRun<'a> {
@@ -347,6 +407,8 @@ impl<'a> TextRun<'a> {
         TextRun {
             text: text.into(),
             style,
+            edges: Default::default(),
+            clone_edges: Default::default(),
             inline: None,
         }
     }
@@ -397,6 +459,9 @@ pub struct TextMetrics {
     pub height: f32,
     /// Distance from the top to the first line's alphabetic baseline, if known.
     pub first_baseline: Option<f32>,
+    /// Geometry is estimated until the host accepts a measurement (LLP 1051.000 D5).
+    /// Pending metrics must not enter a scalar measurement cache.
+    pub pending: bool,
 }
 
 impl TextMetrics {
@@ -538,6 +603,30 @@ pub struct SymbolRequest<'a> {
     pub font_weight: u16,
 }
 
+/// What one segment of a host's segmented control shows, as the host builds
+/// the control from the group's tab or radio (`TextMeasurer::segmented_size`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum SegmentFace {
+    /// Words alone: the segment's title.
+    Title(String),
+    /// A native button's symbol alone, by its SF Symbol name (empty, on iOS
+    /// and tvOS only, for a custom icon).
+    Symbol(String),
+    /// A picture alone, on iOS and tvOS, whose control is one height
+    /// whatever its pictures.
+    Picture,
+}
+
+/// A tablist or radio group its host draws as its own segmented control: what
+/// the host measures for the layout that places it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SegmentedRequest {
+    /// Each segment, in order.
+    pub segments: Vec<SegmentFace>,
+    /// The group's `-exact-control-size`.
+    pub control_size: crate::generated::ControlSize,
+}
+
 /// A host's text engine, injected per kernel.
 pub trait TextMeasurer {
     /// The platform formats an instant on the runner clock (LLP 1126 D6).
@@ -571,8 +660,10 @@ pub trait TextMeasurer {
     }
 
     /// Native button border-box size, including its platform chrome and
-    /// authored content insets (LLP 1069.011.001 D11). None preserves the
-    /// default size / set_intrinsic_size path for existing hosts.
+    /// authored content insets (LLP 1069.011.001 D11). `None` preserves the
+    /// default size / `set_intrinsic_size` path for hosts that decline native
+    /// measurement; both `Some` (when non-provisional) and `None` answers are
+    /// cached as stable for an equal `(request, measure_revision)` (LLP 1208.000 D1.3).
     fn button_measure(
         &mut self,
         _request: &crate::ButtonMeasureRequest,
@@ -588,13 +679,25 @@ pub trait TextMeasurer {
         None
     }
 
+    /// The size of the segmented control the host draws for `request`, its
+    /// narrowest width and its height, before the layout that places it:
+    /// exactly the size of the host's own control for these segments, so
+    /// that layout has it and the host's report of it owes none. `None`
+    /// where this host cannot say: the group then has the size its host
+    /// reports.
+    fn segmented_size(&mut self, _request: &SegmentedRequest) -> Option<(f32, f32)> {
+        None
+    }
+
     /// The resolved document language; an empty language is unknown.
     fn set_language(&mut self, _language: &str) {}
 
     /// Size a paragraph under an offer.
     fn measure(&mut self, request: &TextMeasureRequest<'_>) -> TextMetrics;
 
-    /// Size presentation-only width candidates without retaining a paragraph artifact.
+    /// Size text the kernel lays out but never paints as a paragraph (width
+    /// candidates, a host-drawn alert title) without retaining a paragraph
+    /// artifact.
     fn measure_reservation(&mut self, request: &TextMeasureRequest<'_>) -> Option<TextMetrics> {
         Some(self.measure(request))
     }
@@ -631,6 +734,15 @@ pub trait TextMeasurer {
         None
     }
 
+    /// The max-content metrics of the paragraph `stamp` identifies, when this
+    /// measurer already holds them without measuring (a min-content layout
+    /// that broke no line is the max-content one): what a max-content
+    /// measure would answer, to the bit. The kernel asks after a min-content
+    /// measure. Measurers that hold none answer `None`.
+    fn max_content_held(&mut self, _stamp: &ParagraphStamp) -> Option<TextMetrics> {
+        None
+    }
+
     /// @ref LLP 1093 D6 — each line box's bottom, in content coordinates, of
     /// the paragraph the last measure of `request` built: where a column may
     /// end inside it. The kernel asks only for a paragraph that would cross a
@@ -659,49 +771,6 @@ pub trait TextMeasurer {
     }
 }
 
-/// Deterministic reference measurer: every glyph advances `advance_em` ems
-/// plus letter spacing; a line is `line_height_em` ems unless the style sets
-/// one. Wraps at whitespace; `overflow-wrap` can also split over-long words.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct MonospaceMeasurer {
-    /// Glyph advance as a fraction of font size.
-    pub advance_em: f32,
-    /// Natural line height as a fraction of font size.
-    pub line_height_em: f32,
-    /// Baseline position as a fraction of line height.
-    pub baseline_frac: f32,
-}
-
-impl Default for MonospaceMeasurer {
-    fn default() -> Self {
-        MonospaceMeasurer {
-            advance_em: 0.6,
-            line_height_em: 1.2,
-            baseline_frac: 0.8,
-        }
-    }
-}
-
-impl MonospaceMeasurer {
-    fn line_height(&self, style: &TextStyle) -> f32 {
-        style
-            .line_height
-            .unwrap_or(style.font_size * self.line_height_em)
-    }
-
-    fn advance(&self, style: &TextStyle) -> f32 {
-        style.font_size * self.advance_em + style.letter_spacing
-    }
-}
-
-#[derive(Debug, Clone)]
-enum Token {
-    Word { glyphs: Vec<f32> },
-    Space { width: f32 },
-    Break,
-    Box { width: f32, above: f32, below: f32 },
-}
-
 impl crate::WhiteSpace {
     /// The walker's and hosts' model of this row: collapse × wrap mode.
     /// @ref LLP 1053 §0 G5
@@ -712,403 +781,6 @@ impl crate::WhiteSpace {
             crate::WhiteSpace::Nowrap => exact_textflow::WhiteSpace::Nowrap,
             crate::WhiteSpace::PreLine => exact_textflow::WhiteSpace::PreLine,
             crate::WhiteSpace::Pre => exact_textflow::WhiteSpace::Pre,
-        }
-    }
-}
-
-impl MonospaceMeasurer {
-    /// @ref LLP 1043.000 §3 D5–D6 — flow around exclusions through the shared
-    /// walker over this measurer's advances, as the hosts do over theirs.
-    fn flow(&self, request: &TextMeasureRequest<'_>, width: f32) -> TextMetrics {
-        let strut = &request.paragraph.strut;
-        let mut line_height = self.line_height(strut);
-        let mut text = String::new();
-        let mut ends = Vec::with_capacity(request.runs.len());
-        for run in request.runs {
-            text.push_str(&run.text);
-            ends.push((text.len(), self.advance(&run.style)));
-            line_height = line_height.max(self.line_height(&run.style));
-        }
-        let mut measure = |range: std::ops::Range<usize>| {
-            text[range.clone()]
-                .char_indices()
-                .map(|(i, _)| {
-                    let at = range.start + i;
-                    ends.iter().find(|(end, _)| at < *end).map_or(0.0, |r| r.1)
-                })
-                .sum::<f32>()
-        };
-        let prepared = exact_textflow::Prepared::new(
-            &text,
-            exact_textflow::Options {
-                white_space: request.paragraph.white_space.model(),
-                overflow_wrap: match request.paragraph.overflow_wrap {
-                    OverflowWrap::Normal => exact_textflow::OverflowWrap::Normal,
-                    OverflowWrap::BreakWord => exact_textflow::OverflowWrap::BreakWord,
-                    OverflowWrap::Anywhere => exact_textflow::OverflowWrap::Anywhere,
-                },
-                hyphen_advance: self.advance(strut),
-            },
-            &mut measure,
-        );
-        let mut fragments = Vec::new();
-        let result = exact_textflow::flow(
-            &prepared,
-            request.exclusions,
-            &exact_textflow::FlowOptions {
-                direction: match request.paragraph.direction {
-                    Direction::Ltr => exact_textflow::Direction::Ltr,
-                    Direction::Rtl => exact_textflow::Direction::Rtl,
-                },
-                width,
-                line_height,
-                min_fragment: strut.font_size * exact_textflow::MIN_FRAGMENT_EM,
-                max_lines: request.paragraph.line_clamp,
-            },
-            &mut fragments,
-        );
-        TextMetrics {
-            width: fragments.iter().map(|f| f.x + f.width).fold(0.0, f32::max),
-            height: result.height,
-            // No line, no first baseline
-            first_baseline: (!fragments.is_empty()).then_some(line_height * self.baseline_frac),
-        }
-    }
-}
-
-impl TextMeasurer for MonospaceMeasurer {
-    /// Lines wrap at the width alone; the height offered is never read.
-    fn height_free(&self) -> bool {
-        true
-    }
-    fn measure(&mut self, request: &TextMeasureRequest<'_>) -> TextMetrics {
-        let metrics = self.measure_lines(request);
-        self.trim(request, metrics).1
-    }
-
-    fn lines(
-        &mut self,
-        stamp: &ParagraphStamp,
-        request: &TextMeasureRequest<'_>,
-        bottoms: &mut Vec<f32>,
-    ) {
-        self.line_bottoms(stamp, request, bottoms);
-        // A trimmed paragraph's lines move up by the top's cut, and the last
-        // ends at the trimmed height, as its measurement does.
-        if request.paragraph.text_box_trim != crate::TextBoxTrim::None {
-            let measured = self.measure_lines(request);
-            let (top, metrics) = self.trim(request, measured);
-            for b in bottoms.iter_mut() {
-                *b = (*b - top).min(metrics.height);
-            }
-            if let Some(last) = bottoms.last_mut() {
-                *last = metrics.height;
-            }
-        }
-    }
-
-    fn inline_boxes(
-        &mut self,
-        _stamp: &ParagraphStamp,
-        request: &TextMeasureRequest<'_>,
-        origins: &mut Vec<(f32, f32)>,
-    ) {
-        if request.exclusions.is_empty() {
-            self.box_origins(request, origins);
-        }
-    }
-}
-
-impl MonospaceMeasurer {
-    /// `text-box-trim` on a measurement: the cut off its top, and the
-    /// trimmed metrics.
-    fn trim(
-        &mut self,
-        request: &TextMeasureRequest<'_>,
-        metrics: TextMetrics,
-    ) -> (f32, TextMetrics) {
-        let p = &request.paragraph;
-        // Trim nothing without a line: CSS trims a formatted line's edges
-        let Some(baseline) = metrics.first_baseline else {
-            return (0.0, metrics);
-        };
-        if p.text_box_trim == crate::TextBoxTrim::None {
-            return (0.0, metrics);
-        }
-        // The reference face: cap height 0.7 em and x-height 0.5 em above the
-        // baseline, its ascent and descent the line box's.
-        // The edges are the root inline box's, the paragraph's own font
-        // (Inline Layout 3 §4.2); the line box is every run's.
-        let mut line = self.line_height(&p.strut);
-        let size = p.strut.font_size;
-        for run in request.runs {
-            line = line.max(self.line_height(&run.style));
-        }
-        let last = metrics.height - line + line * self.baseline_frac;
-        let edges = TextEdges {
-            text_over: 0.0,
-            cap_over: baseline - 0.7 * size,
-            ex_over: baseline - 0.5 * size,
-            alphabetic_under: last,
-            text_under: metrics.height,
-        };
-        p.trimmed(metrics, edges)
-    }
-}
-
-/// One line of the reference measurer's layout: its width, and how far its
-/// box reaches above and below its baseline.
-#[derive(Debug, Clone, Copy)]
-struct MonoLine {
-    width: f32,
-    above: f32,
-    below: f32,
-}
-
-/// The reference measurer's lines, and where each inline box went: its line
-/// and its x there, with its height above the baseline.
-struct MonoLayout {
-    lines: Vec<MonoLine>,
-    /// Each box's line (past the last when `line-clamp` cut it), x and
-    /// height above the baseline.
-    boxes: Vec<(usize, f32, f32)>,
-    /// Each line's bottom: whole line heights, so a paragraph without a box
-    /// measures as one line height times its lines, plus what each box
-    /// added to its line.
-    bottoms: Vec<f32>,
-}
-
-impl MonospaceMeasurer {
-    fn measure_lines(&mut self, request: &TextMeasureRequest<'_>) -> TextMetrics {
-        if let AxisOffer::Definite(width) = request.width {
-            if !request.exclusions.is_empty() {
-                return self.flow(request, width);
-            }
-        }
-        let Some(laid) = self.lay_out(request) else {
-            return TextMetrics::default();
-        };
-        // Lines never exceed the limit except for a single unbreakable word,
-        // which legitimately overflows — so the widest line is the width.
-        TextMetrics {
-            width: laid.lines.iter().map(|l| l.width).fold(0f32, f32::max),
-            height: laid.bottoms.last().copied().unwrap_or(0.0),
-            first_baseline: laid.lines.first().map(|l| l.above),
-        }
-    }
-
-    /// The reference face's edges at `style` (LLP 1011.002): its ascent and
-    /// descent split its line height at the baseline, its x-height half an em.
-    fn edges(&self, style: &TextStyle) -> inline_box::FontEdges {
-        let line = self.line_height(style);
-        inline_box::FontEdges {
-            ascent: line * self.baseline_frac,
-            descent: line * (1.0 - self.baseline_frac),
-            x_height: style.font_size * 0.5,
-        }
-    }
-
-    fn lay_out(&mut self, request: &TextMeasureRequest<'_>) -> Option<MonoLayout> {
-        let white_space = request.paragraph.white_space.model();
-        // CSS collapsing first, as every native engine now does (LLP 1053 G5).
-        let collapsed = exact_textflow::collapse(request.runs, white_space);
-        // Tokenize across runs. A word may span runs; its width accumulates.
-        let mut tokens: Vec<Token> = Vec::new();
-        let mut line_height = self.line_height(&request.paragraph.strut);
-        let mut pending_word: Vec<f32> = Vec::new();
-        let mut any_text = false;
-        let mut boxes = 0;
-        for (index, run) in request.runs.iter().enumerate() {
-            if let Some(b) = run.inline {
-                // An inline box is a word of its own: lines break around it.
-                any_text = true;
-                if !pending_word.is_empty() {
-                    tokens.push(Token::Word {
-                        glyphs: std::mem::take(&mut pending_word),
-                    });
-                }
-                let above = b.ascent(self.edges(&run.style));
-                tokens.push(Token::Box {
-                    width: b.width,
-                    above,
-                    below: b.height - above,
-                });
-                boxes += 1;
-                continue;
-            }
-            line_height = line_height.max(self.line_height(&run.style));
-            let advance = self.advance(&run.style);
-            let text = collapsed
-                .as_ref()
-                .map_or(&*run.text, |c| c.runs[index].as_str());
-            for ch in text.chars() {
-                any_text = true;
-                if ch == '\n' {
-                    if !pending_word.is_empty() {
-                        tokens.push(Token::Word {
-                            glyphs: std::mem::take(&mut pending_word),
-                        });
-                    }
-                    tokens.push(Token::Break);
-                } else if ch.is_whitespace() {
-                    if !pending_word.is_empty() {
-                        tokens.push(Token::Word {
-                            glyphs: std::mem::take(&mut pending_word),
-                        });
-                    }
-                    tokens.push(Token::Space { width: advance });
-                } else {
-                    pending_word.push(advance);
-                }
-            }
-        }
-        if !pending_word.is_empty() {
-            tokens.push(Token::Word {
-                glyphs: pending_word,
-            });
-        }
-        if !any_text {
-            return None;
-        }
-
-        // Lay lines out under the offer.
-        let limit = match request.width {
-            _ if !white_space.wraps() => None,
-            AxisOffer::Definite(w) => Some(w.max(0.0)),
-            AxisOffer::MaxContent => None,
-            AxisOffer::MinContent => Some(0.0),
-        };
-        let breaks_words = request.paragraph.overflow_wrap != OverflowWrap::Normal
-            && (!matches!(request.width, AxisOffer::MinContent)
-                || request.paragraph.overflow_wrap == OverflowWrap::Anywhere);
-        let empty = MonoLine {
-            width: 0.0,
-            above: line_height * self.baseline_frac,
-            below: line_height * (1.0 - self.baseline_frac),
-        };
-        let mut lines: Vec<MonoLine> = vec![empty];
-        let mut placed = Vec::with_capacity(boxes);
-        let mut trailing_space = 0f32;
-        for token in tokens {
-            match token {
-                Token::Break => {
-                    lines.push(empty);
-                    trailing_space = 0.0;
-                }
-                Token::Space { width } => {
-                    if let Some(current) = lines.last_mut() {
-                        if current.width > 0.0 {
-                            current.width += width;
-                            trailing_space += width;
-                        }
-                    }
-                }
-                Token::Box {
-                    width,
-                    above,
-                    below,
-                } => {
-                    let current = lines.last_mut().expect("one line exists");
-                    if limit.is_some_and(|max| current.width > 0.0 && current.width + width > max) {
-                        current.width -= trailing_space;
-                        lines.push(empty);
-                    }
-                    trailing_space = 0.0;
-                    let at = lines.len() - 1;
-                    let current = &mut lines[at];
-                    placed.push((at, current.width, above));
-                    current.width += width;
-                    current.above = current.above.max(above);
-                    current.below = current.below.max(below);
-                }
-                Token::Word { glyphs } => {
-                    let width: f32 = glyphs.iter().sum();
-                    let current = lines.last_mut().expect("one line exists");
-                    if limit.is_some_and(|max| current.width > 0.0 && current.width + width > max) {
-                        current.width -= trailing_space;
-                        lines.push(empty);
-                    }
-                    trailing_space = 0.0;
-                    if breaks_words && limit.is_some_and(|max| width > max) {
-                        for advance in glyphs {
-                            let current = lines.last_mut().expect("one line exists");
-                            if limit.is_some_and(|max| {
-                                current.width > 0.0 && current.width + advance > max
-                            }) {
-                                lines.push(MonoLine {
-                                    width: advance,
-                                    ..empty
-                                });
-                            } else {
-                                current.width += advance;
-                            }
-                        }
-                    } else {
-                        lines.last_mut().expect("one line exists").width += width;
-                    }
-                }
-            }
-        }
-        if let Some(last) = lines.last_mut() {
-            last.width -= trailing_space;
-        }
-        let max_lines = request.paragraph.line_clamp;
-        if max_lines > 0 && lines.len() > max_lines as usize {
-            lines.truncate(max_lines as usize);
-        }
-        let mut grown = 0.0;
-        let bottoms = (lines.iter().enumerate())
-            .map(|(i, l)| {
-                grown += (l.above - empty.above) + (l.below - empty.below);
-                line_height * (i + 1) as f32 + grown
-            })
-            .collect();
-        Some(MonoLayout {
-            lines,
-            boxes: placed,
-            bottoms,
-        })
-    }
-}
-
-impl MonospaceMeasurer {
-    /// Each line's bottom, from the lines the measure laid out.
-    fn line_bottoms(
-        &mut self,
-        _stamp: &ParagraphStamp,
-        request: &TextMeasureRequest<'_>,
-        bottoms: &mut Vec<f32>,
-    ) {
-        if !request.exclusions.is_empty() {
-            // Flowed lines are each one line height.
-            let height = self.measure_lines(request).height;
-            let line_height = request
-                .runs
-                .iter()
-                .map(|run| self.line_height(&run.style))
-                .fold(self.line_height(&request.paragraph.strut), f32::max);
-            if line_height > 0.0 {
-                let count = (height / line_height).round() as usize;
-                bottoms.extend((1..=count).map(|i| line_height * i as f32));
-            }
-        } else if let Some(laid) = self.lay_out(request) {
-            bottoms.extend(laid.bottoms);
-        }
-    }
-
-    /// Each inline box's top left, as [`TextMeasurer::inline_boxes`] asks.
-    fn box_origins(&mut self, request: &TextMeasureRequest<'_>, origins: &mut Vec<(f32, f32)>) {
-        let Some(laid) = self.lay_out(request) else {
-            return;
-        };
-        let measured = self.measure_lines(request);
-        let (top, _) = self.trim(request, measured);
-        for &(index, x, above) in &laid.boxes {
-            let Some(line) = laid.lines.get(index) else {
-                origins.push((f32::NAN, f32::NAN));
-                continue;
-            };
-            origins.push((x, laid.bottoms[index] - line.below - above - top));
         }
     }
 }
@@ -1127,6 +799,7 @@ struct TextRows {
     letter_spacing: f32,
     font_variant_numeric: u8,
     font_variant_ligatures: u8,
+    font_features: crate::style::FontFeatures,
 }
 
 impl TextRows {
@@ -1143,6 +816,7 @@ impl TextRows {
             letter_spacing: s.letter_spacing,
             font_variant_numeric: s.font_variant_numeric,
             font_variant_ligatures: s.font_variant_ligatures,
+            font_features: s.font_feature_settings,
         }
     }
     fn take(&mut self, s: &StyleProps, mask: StyleMask) {
@@ -1179,6 +853,9 @@ impl TextRows {
         if mask.has(StyleId::FontVariantLigatures) {
             self.font_variant_ligatures = s.font_variant_ligatures;
         }
+        if mask.has(StyleId::FontFeatureSettings) {
+            self.font_features = s.font_feature_settings;
+        }
     }
     fn style(&self) -> TextStyle {
         TextStyle {
@@ -1189,12 +866,22 @@ impl TextRows {
             font_variations: self.font_variations,
             font_optical_sizing: self.font_optical_sizing,
             font_family: self.font_family,
-            line_height: self.line_height.resolve(self.font_size),
+            line_height: self.line_height,
             letter_spacing: self.letter_spacing,
             font_variant_numeric: self.font_variant_numeric,
             font_variant_ligatures: self.font_variant_ligatures,
+            font_features: self.font_features,
             bold_text: false,
         }
+    }
+}
+
+/// The CSS Fonts 4 §2.2.1 `bolder` weight relative to the parent.
+pub(crate) fn css_bolder(weight: u16) -> u16 {
+    match weight {
+        0..350 => 400,
+        350..550 => 700,
+        _ => weight.max(900),
     }
 }
 
@@ -1230,6 +917,12 @@ impl RunRows {
             out.mask = out.mask.union(mask);
         });
         out
+    }
+
+    pub fn stronger(mut self) -> Self {
+        self.text.font_weight = css_bolder(self.text.font_weight);
+        self.mask.set(StyleId::FontWeight);
+        self
     }
 
     /// Only Text children participate in an inline traversal, so control

@@ -1,3 +1,4 @@
+import { hostFixtureFile as readFileSync, hostFixtureModule } from './glue-fixture.mjs';
 // LLP 1115.000 D4 part A in a real browser: a route is a page, so the focus
 // follows it. The shell's stylesheet, the navigation glue's projection
 // (navigation.js) and the input piece (input-glue.js), which both web targets
@@ -7,38 +8,41 @@
 // ones (CDP mouse and key events), since a pointer's press and a key's differ
 // in what the browser focuses and whether it draws the ring.
 import { test, expect } from 'bun:test';
-import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { cdpBrowser, chromium, suiteBrowser } from '../../../scripts/agent-launch.mjs';
 import { withLook } from '../look.mjs';
-import { need } from '../../../scripts/coverage.mjs';
+import { engineTests, need } from '../../../scripts/coverage.mjs';
 import { readyPage } from './page.mjs';
+import { fileURLToPath } from 'node:url';
 
-const WEB = resolve(new URL('..', import.meta.url).pathname);
+const engineTest = await engineTests();
+
+const WEB = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const { unavailable } = chromium();
 const check = need('chrome', unavailable);
 
-// A root with two tabs. The first tab's root route is a list in a scroller:
-// rows that push a detail (a button, a link, each drawing the disclosure, so
-// a wide window splits), a button that opens a sheet, and one that pushes a
-// route with no header. `window.then` is what the pressed control's action
-// does besides navigating, before the commit ends (a `focus()` command, an
-// `autofocus` field).
+// A root with two tabs. The first tab's root route asks for the split (so a
+// wide window splits) and is a list in a scroller: rows that push a detail (a
+// button, a link, each drawing the disclosure), a button that opens a sheet,
+// and one that pushes a route with no header. `window.then` is what the
+// pressed control's action does besides navigating, before the commit ends (a
+// `focus()` command, an `autofocus` field).
 const page = withLook(readFileSync(resolve(WEB, 'index.html'), 'utf8')).match(/<style>[\s\S]*?<\/style>/)[0] + `
 <div id="exact-root" style="height:100%">
   <main id="nav" navigationKey="list" navigationBack="back" style="display:flex;flex-direction:column;height:100%">
     <div role="tabpanel" id="p1" style="flex:1;position:relative">
-      <div navigationKey="list" id="list" style="position:absolute;inset:0;display:flex;flex-direction:column">
+      <div navigationKey="list" id="list" navigationSplit="split" style="position:absolute;inset:0;display:flex;flex-direction:column">
         <header><h1 id="list-title">Books</h1><button id="add">Add</button><input id="search" data-native></header>
         <div id="scroller" data-exact-list style="flex:1;min-height:0;overflow-y:auto">
-          <button id="row-1" data-exact-router-press="true" style="height:60px"><img data-symbol-source="symbol:forward-chevron" alt="">One</button>
-          <a id="row-2" data-view href="/item/2" style="height:60px"><div><img data-symbol-source="symbol:forward-chevron" alt="">Two</div></a>
+          <button id="row-1" data-exact-router-press="true" style="height:60px"><img data-symbol-source="symbol:forward-chevron" data-rowdisclosure="semantic" alt="">One</button>
+          <a id="row-2" data-view href="/item/2" style="height:60px"><div><img data-symbol-source="symbol:forward-chevron" data-rowdisclosure="semantic" alt="">Two</div></a>
           <button id="bare" data-exact-router-press="true" style="height:60px">Bare</button>
           <div style="height:2000px"></div>
           <button id="row-far" data-exact-router-press="true" style="height:60px">Far</button>
         </div>
         <div id="menu" role="menu" popover="auto"><button id="m-1">Open</button><button id="m-2" disabled>Share</button><a id="m-3" href="#x">Copy</a><button id="m-4">Remove</button></div>
+        <button id="menu-open" popovertarget="menu">Actions</button>
         <div id="chooser" role="alertdialog" aria-label="Open in" popover="auto"><button id="c-1" data-exact-on="press">Maps</button><button id="c-2" data-exact-on="press">Google Maps</button><button id="c-cancel">Cancel</button></div>
         <div id="bar-menu" role="menu" popover="auto"><button id="b-1">Bump</button><button id="b-open-in" popovertarget="chooser" popovertargetaction="show">Open in…</button></div>
         <button id="chooser-open" popovertarget="chooser">Open in</button>
@@ -98,9 +102,9 @@ const page = withLook(readFileSync(resolve(WEB, 'index.html'), 'utf8')).match(/<
 async function serve() {
   const server = createServer((req, res) => {
     if (req.url === '/') { res.writeHead(200, { 'content-type': 'text/html' }); res.end(page); return; }
-    const file = ['navigation.js', 'input-glue.js', 'agent-input.js', 'prompt-glue.js', 'alert-message.js'].find(name => req.url === '/' + name);
-    if (!file) { res.writeHead(404); res.end(); return; }
-    res.writeHead(200, { 'content-type': 'text/javascript' }); res.end(readFileSync(resolve(WEB, file)));
+    const module = hostFixtureModule(req.url.slice(1));
+    if (module === null) { res.writeHead(404); res.end(); return; }
+    res.writeHead(200, { 'content-type': 'text/javascript' }); res.end(module);
   });
   await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
   return server;
@@ -143,6 +147,20 @@ async function inChrome(test, width = 600, motion = false) {
 }
 const enter = (key) => key('Enter', 'Enter', 13, '\r');
 
+check('an ArrowDown handler can push a ringed route before any pointer input', () => inChrome(async (evaluate, press, key) => {
+  await evaluate(`document.addEventListener('keydown', e => { if (e.key === 'ArrowDown') push('key', '/key'); }, { once: true })`);
+  await key('ArrowDown', 'ArrowDown', 40);
+  expect(await evaluate('focus().slice(0, 2)')).toEqual(['title-key', true]);
+}));
+
+check('a pointer route arrival clears the unchanged openers keyboard ring', () => inChrome(async (evaluate, press, key) => {
+  await evaluate(`document.getElementById('row-1').focus()`);
+  await key('Shift', 'ShiftLeft', 16);
+  expect(await evaluate('focus().slice(0, 2)')).toEqual(['row-1', true]);
+  await press('row-1');
+  expect(await evaluate('focus().slice(0, 2)')).toEqual(['title-1', false]);
+}));
+
 check('a route the app pushes before any press takes the focus with no ring', () => inChrome(async (evaluate, press, key) => {
   // A channel an app reopens as it starts (Excord's resume): the heading has the focus, as after any push, and the
   // browser draws no ring, which a script's focus on a page no one has touched would otherwise get.
@@ -150,6 +168,113 @@ check('a route the app pushes before any press takes the focus with no ring', ()
   // Once a key has gone down, Tab alone included, a route that arrives with no press shows its ring.
   await key('Tab', 'Tab', 9);
   expect(await evaluate(`pop(); document.activeElement.blur(); push('t2', '/timer'); focus().slice(0, 2)`)).toEqual(['title-t2', true]);
+}));
+
+for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${engine}: closing a dialog or popover restores the route heading's focus`, async () => {
+  const server = await serve();
+  const browser = await suiteBrowser(engine);
+  try {
+    const page = await browser.newPage();
+    await page.goto(`http://127.0.0.1:${server.address().port}/`);
+    await page.waitForFunction(() => window.ready);
+    const focus = () => page.evaluate(() => document.activeElement.id);
+    await page.evaluate(() => push('detail', '/detail'));
+    expect(await focus()).toBe('title-detail');
+    for (const tag of ['dialog', 'div']) {
+      await page.evaluate(tag => {
+        const overlay = document.createElement(tag);
+        overlay.innerHTML = '<button id="inside-overlay" autofocus>Close</button>';
+        document.getElementById('route-detail').append(overlay);
+        if (tag === 'dialog') overlay.showModal();
+        else { overlay.popover = 'auto'; overlay.showPopover(); }
+      }, tag);
+      expect(await focus()).toBe('inside-overlay');
+      await page.keyboard.press('Escape');
+      await page.waitForFunction(() => !document.querySelector('dialog:modal, :popover-open'));
+      expect(await focus()).toBe('title-detail');
+    }
+    await page.locator('#in-detail').focus();
+    expect(await page.locator('#title-detail').getAttribute('tabindex')).toBeNull();
+  } finally {
+    await browser.close();
+    server.close();
+  }
+}, 60000);
+
+for (const inDialog of [false, true]) check(`a nested navigation root ${inDialog ? 'in a dialog ' : ''}focuses its heading on push and its opener on Back`, () => inChrome(async (evaluate) => {
+  await evaluate(`push('host', '/host');
+    const host = document.getElementById('route-host');
+    const parent = ${inDialog} ? host.appendChild(document.createElement('dialog')) : host;
+    parent.insertAdjacentHTML('beforeend',
+      '<div id="nested" navigationBack="nested-back" navigationKey="first"><section navigationKey="first"><button id="nested-open">Open</button></section></div>');
+    if (${inDialog}) parent.showModal();
+    const nested = document.getElementById('nested'), opener = document.getElementById('nested-open');
+    show();
+    opener.addEventListener('click', () => {
+      nested.insertAdjacentHTML('beforeend', '<section id="nested-next" navigationKey="next"><header><h2 id="nested-title">Nested</h2></header><button id="nested-control">Inside</button></section>');
+      nested.setAttribute('navigationKey', 'next');
+      show();
+    });
+    opener.focus();
+    opener.click();
+  `);
+  expect(await evaluate('focus()[0]')).toBe('nested-title');
+  expect(await evaluate(`document.getElementById('nested-control').focus();
+    document.getElementById('nested-title').getAttribute('tabindex')
+  `)).toBeNull();
+  expect(await evaluate(`document.getElementById('nested-next').remove();
+    document.getElementById('nested').setAttribute('navigationKey', 'first');
+    show(); focus()[0]
+  `)).toBe('nested-open');
+}));
+
+check('an earlier navigation root inside a wrapper cannot claim the outer route key', () => inChrome(async (evaluate, press) => {
+  await evaluate(`document.getElementById('list').insertAdjacentHTML('beforebegin',
+    '<div><div navigationBack="nested-back" navigationKey="1"><section navigationKey="1"><header><h2>Nested</h2></header></section></div></div>');
+    show();
+  `);
+  await press('row-1');
+  expect(await evaluate('focus()[0]')).toBe('title-1');
+}));
+
+check('a direct route can also be a navigation root', () => inChrome(async (evaluate, press) => {
+  await evaluate(`then = () => {
+    const route = document.getElementById('route-1');
+    route.setAttribute('navigationBack', 'nested-back');
+    route.insertAdjacentHTML('beforeend', '<section navigationKey="1"><p>Nested route</p></section>');
+  }`);
+  await press('row-1');
+  expect(await evaluate('focus()[0]')).toBe('title-1');
+}));
+
+check('focus reuses a projected tab stack without scanning its descendants', () => inChrome(async (evaluate) => {
+  expect(await evaluate(`(() => {
+    const root = document.getElementById('nav');
+    const collect = root.getElementsByTagName;
+    let scans = 0;
+    window.then = () => {
+      root.getElementsByTagName = function (...args) { scans++; return collect.apply(this, args); };
+    };
+    try {
+      push('detail', '/detail');
+      return [focus()[0], scans];
+    } finally {
+      delete root.getElementsByTagName;
+    }
+  })()`)).toEqual(['title-detail', 0]);
+}));
+
+check('a projection without declared routes clears the focus stack', () => inChrome(async (evaluate) => {
+  expect(await evaluate(`(async () => {
+    const { focusStack } = await import('./navigation.js');
+    const nav = document.getElementById('nav'), panel = document.getElementById('p1');
+    push('detail', '/detail');
+    const before = focusStack(nav).map(route => route.id);
+    const wrapper = document.createElement('div');
+    wrapper.append(...panel.children); panel.append(wrapper);
+    show();
+    return [before, focusStack(nav).map(route => route.id)];
+  })()`)).toEqual([['list', 'route-detail'], []]);
 }));
 
 check('on a push the focus moves to the new route\'s heading, and on Back to the row that was pressed', () => inChrome(async (evaluate, press, key) => {
@@ -171,8 +296,7 @@ check('on a push the focus moves to the new route\'s heading, and on Back to the
   await enter(key);
   expect(await evaluate('focus()')).toEqual(['title-2', true, 0, 0]);
   expect(await evaluate('pop(); focus()')).toEqual(['row-2', true, 0, 0]);
-  // And a pointer's press on it: no ring, and Back returns to the link. (Clicked while it still showed the key's
-  // ring, the heading would show one too: the browser hands a script's focus the ring its last focus had.)
+  // A pointer's press opens the route without a ring, and Back returns to the link.
   await evaluate('document.activeElement.blur()');
   await press('row-2');
   expect(await evaluate('focus()')).toEqual(['title-2', false, 0, 0]);
@@ -188,6 +312,34 @@ check('on a push the focus moves to the new route\'s heading, and on Back to the
   await press('row-far');
   expect(await evaluate(`document.getElementById('scroller').scrollTop = 0; pop(); focus()`)).toEqual(['row-far', false, 0, 0]);
 }), 60000);
+
+check('keyboard arrivals outline headings and route containers unless the author removes the outline', () => inChrome(async (evaluate, press, key) => {
+  const outlined = () => evaluate(`(() => {
+    const a = document.activeElement, s = getComputedStyle(a);
+    return [a.id, a.matches(':focus-visible') && s.outlineStyle !== 'none' && parseFloat(s.outlineWidth) > 0];
+  })()`);
+  for (const [opener, target] of [['row-1', 'title-1'], ['bare', 'route-bare']]) {
+    await evaluate(`document.getElementById('${opener}').focus()`);
+    await enter(key);
+    expect(await outlined()).toEqual([target, true]);
+    await evaluate('pop()');
+    expect(await outlined()).toEqual([opener, true]);
+    // Back falls back to the route's heading when its opener cannot take focus.
+    await enter(key);
+    await evaluate(`document.getElementById('${opener}').inert = true; pop()`);
+    expect(await outlined()).toEqual(['list-title', true]);
+    await evaluate(`document.getElementById('${opener}').inert = false; document.activeElement.blur()`);
+    await press(opener);
+    expect(await outlined()).toEqual([target, false]);
+    await evaluate('pop()');
+    expect(await outlined()).toEqual([opener, false]);
+    await evaluate(`then = () => document.getElementById('${target}').style.outline = 'none'; document.getElementById('${opener}').focus()`);
+    await enter(key);
+    expect(await evaluate('focus().slice(0, 2)')).toEqual([target, true]);
+    expect(await outlined()).toEqual([target, false]);
+    await evaluate('pop()');
+  }
+}));
 
 check('a focus the commit set is left alone, and another tab is no arrival', () => inChrome(async (evaluate, press) => {
   // The pressed control's action focuses a field in the new route (an `autofocus`, a `focus()` command): it stays.
@@ -249,6 +401,19 @@ check('a modal route is a dialog to assistive technology: the focus moves in, an
   // A route that is no longer modal is no longer a dialog, and a pushed route never was.
   expect(await evaluate(`document.getElementById('route-bare').removeAttribute('navigationPresentation'); show(); ${sheet('bare')}`)).toEqual([null, null, null, null]);
   expect(await evaluate(`pop(); push('1', '/item/1'); ${sheet('1')}`)).toEqual([null, null, null, null]);
+}), 60000);
+
+check('a keyboard-opened menu focuses its first usable item and Escape restores its opener', () => inChrome(async (evaluate, press, key) => {
+  await evaluate(`import('./menu-rows.js').then(() => exact.menuRows())`);
+  await evaluate(`document.getElementById('menu').prepend(Object.assign(document.createElement('button'), { disabled: true, textContent: 'Unavailable' })); document.getElementById('menu-open').focus()`);
+  await enter(key);
+  await evaluate(`new Promise(resolve => document.getElementById('menu').matches(':popover-open') && document.activeElement.id === 'm-1' ? resolve() : document.getElementById('menu').addEventListener('toggle', resolve, { once: true }))`);
+  expect(await evaluate('focus()[0]')).toBe('m-1');
+  await key('ArrowDown', 'ArrowDown', 40);
+  expect(await evaluate('focus()[0]')).toBe('m-3');
+  await key('Escape', 'Escape', 27);
+  await evaluate('new Promise(requestAnimationFrame)');
+  expect(await evaluate(`[focus()[0], document.getElementById('menu').matches(':popover-open')]`)).toEqual(['menu-open', false]);
 }), 60000);
 
 check('a tablist\'s tabs and a menu\'s items move by the arrow keys', () => inChrome(async (evaluate, press, key, move) => {
@@ -396,6 +561,79 @@ check('Back returns focus inside a modal beneath an inert ancestor', () => inChr
   expect(await evaluate(`document.getElementById('row-1').inert = true; pop(); focus()[0]`)).toBe('list-title');
 }), 60000);
 
+// A modal dialog at `place` in the root, with a navigation root of its own. A step's buttons push a step in the dialog
+// (`dialog`), that and a route on the page under the dialog in one commit (`both`), replace the page's route (`swap`)
+// and pop the step (`back`); the dialog's own button, which no step covers, pushes a route on the page (`page`).
+const underDialog = place => {
+  document.getElementById('exact-root').insertAdjacentHTML(place, '<dialog id="over"><div id="steps" navigationBack="steps-back"></div><button id="page" data-does="page">page</button></dialog>');
+  const over = document.getElementById('over'), steps = document.getElementById('steps');
+  let count = 0, under = 0;
+  const step = window.step = () => {
+    const n = count++;
+    steps.insertAdjacentHTML('beforeend', `<section navigationKey="step-${n}"><header><h2 id="step-title-${n}">Step ${n}</h2></header>${['both', 'dialog', 'swap', 'back'].map(does => `<button id="${does}-${n}" data-does="${does}">${does}</button>`).join('')}</section>`);
+    steps.setAttribute('navigationKey', `step-${n}`);
+  };
+  const page = () => push(`under-${++under}`, `/under/${under}`);
+  const does = {
+    page, both() { step(); page(); }, dialog() { step(); show(); }, swap() { replace(`under-${++under}`, `/under/${under}`); },
+    back() { steps.lastElementChild.remove(); steps.setAttribute('navigationKey', `step-${--count - 1}`); show(); },
+  };
+  over.addEventListener('click', e => does[e.target.dataset.does]?.());
+  step();
+  over.showModal();
+  show();
+};
+
+// A modal dialog makes the page outside it inert with no `inert` attribute (HTML, "blocked by a modal dialog"), so a
+// route pushed under one is no arrival: the focus follows the dialog's own stack, or stays where it is.
+for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${engine}: under a modal dialog the focus follows the dialog's stack and never the page's`, async () => {
+  const server = await serve(), browser = await suiteBrowser(engine);
+  try {
+    // The dialog's root after the page's in the document, then before it: the rule is neither the first stack to
+    // change nor the last.
+    for (const place of ['beforeend', 'afterbegin']) {
+      const page = await browser.newPage();
+      await page.goto(`http://127.0.0.1:${server.address().port}/`);
+      await page.waitForFunction(() => window.ready);
+      await page.evaluate(underDialog, place);
+      const focused = () => page.evaluate(() => document.activeElement.id);
+      const tabindex = id => page.locator(`#${id}`).getAttribute('tabindex');
+      // Enter presses each button: at a pointer's press WebKit moves the focus from a button to its dialog.
+      const press = async id => { await page.focus(`#${id}`); await page.keyboard.press('Enter'); };
+      await press('both-0');
+      expect([place, await focused(), await tabindex('title-under-1')]).toEqual([place, 'step-title-1', null]);
+      // The pressed button holds the focus, so only the page's being inert keeps the focus from its new route.
+      await press('page');
+      expect([place, await focused(), await tabindex('title-under-2')]).toEqual([place, 'page', null]);
+      await press('dialog-1');
+      expect([place, await focused()]).toEqual([place, 'step-title-2']);
+      await page.close();
+    }
+  } finally {
+    await browser.close();
+    server.close();
+  }
+}, 60000);
+
+check('a stack that changes under a modal dialog spends its press and keeps where its route came from', () => inChrome(async (evaluate, press) => {
+  await press('row-1');
+  await evaluate(`(${underDialog})('beforeend')`);
+  // The page's route is replaced and then covered, each by a press in the dialog; a step no press pushed then leaves
+  // the focus on the button pressed last.
+  await press('swap-0');
+  await press('page');
+  expect(await evaluate(`step(); show(); focus()[0]`)).toBe('page');
+  // A step whose opener is on the page: Back from it finds the opener behind the dialog, so the focus goes to the
+  // heading of the step shown.
+  await evaluate(`document.getElementById('over').close();
+    document.getElementById('in-under-2').addEventListener('click', () => { document.getElementById('over').showModal(); step(); show(); })`);
+  await press('in-under-2');
+  await press('back-2');
+  expect(await evaluate('focus()[0]')).toBe('step-title-1');
+  // With the dialog closed, Back from the replacement gives the focus to the row that pushed the route it replaced.
+  expect(await evaluate(`document.getElementById('over').close(); pop(); document.activeElement.blur(); pop(); focus()[0]`)).toBe('row-1');
+}), 60000);
+
 // A sheet sliding away (navigation.js `sheetLeaves`) is no route: one that opens from another button while it leaves,
 // and closes, gives the focus back to that button.
 check('a sheet sliding away is no route to the focus', () => inChrome(async (evaluate, press) => {
@@ -410,6 +648,21 @@ check('a sheet sliding away is no route to the focus', () => inChrome(async (eva
   await risen('add-2');
   await press('back');
   expect(await evaluate('focus()[0]')).toBe('add-2');
+}, 600, true), 60000);
+
+check('a route takes focus while an exiting sheet with the same key precedes it', () => inChrome(async (evaluate, press) => {
+  await press('add');
+  await evaluate(`document.getElementById('route-add').getAnimations().forEach(a => a.finish())`);
+  await press('back');
+  expect(await evaluate(`(() => {
+    const exiting = document.querySelector('[data-exiting]');
+    exiting.getAnimations().forEach(a => a.pause());
+    exiting.setAttribute('navigationKey', 'add');
+    document.activeElement.blur();
+    push('add', '/replacement', { heading: 'Replacement' });
+    const routes = [...document.querySelectorAll('[navigationKey="add"]')].filter(el => el.id === 'route-add');
+    return [routes.map(el => el.hasAttribute('data-exiting')), document.activeElement.textContent === 'Replacement'];
+  })()`)).toEqual([[true, false], true]);
 }, 600, true), 60000);
 
 // A sheet closed with the focus inside it and no press there (the browser's Back, the app's own close) gives the focus
@@ -433,7 +686,7 @@ check('a focus the opener moves on as a sheet closes stays where it moved', () =
 
 // The focus in a frame or a shadow root inside the sheet, which a blur does not take from a frame in Firefox, comes
 // back to the button too, in every engine.
-for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a sheet that slides away with the focus in a frame or a shadow root gives the focus back`, async () => {
+for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${engine}: a sheet that slides away with the focus in a frame or a shadow root gives the focus back`, async () => {
   const server = await serve(), browser = await suiteBrowser(engine);
   try {
     const seen = [];

@@ -1,7 +1,7 @@
-//! LLP 1055.001 on iOS: a box's `translate`, `scale`, `rotate` and
+//! LLP 1055.001: a box's `translate`, `scale`, `rotate` and
 //! `background-color` keyframes go to Core Animation where it plays them as
 //! CSS does, and the engine keeps no frames busy for them; the rest are
-//! sampled as before. The host here is flipped to iOS's lowering after boot.
+//! sampled as before. The iOS fixtures also enable live SVG filters.
 use super::*;
 use exact_kernel::MonospaceMeasurer;
 use exact_plan::Value;
@@ -15,6 +15,41 @@ impl DataSource for NoData {
     }
 }
 
+#[test]
+fn a_derive_bound_spring_moves_on_the_native_clock() {
+    let plan = contract::compile(
+        r#"component Repro
+  state open = false
+  derive spring = "translate -exact-spring(140, 10, 1)"
+  action toggle
+    open = not open
+  view
+    column
+      button "Toggle" press=toggle testId="toggle"
+      view width=40 height=40 testId="box" translate=(open ? "100px 0px" : "0px 0px") transition=spring
+"#,
+    ).unwrap().encode();
+    let (mut host, _) = Host::boot(
+        &plan,
+        NoData,
+        Box::new(MonospaceMeasurer::default()),
+        420.,
+        900.,
+    )
+    .unwrap();
+    let node = motion_node(host.runner().kernel().node(id(&host, "box")).unwrap().key);
+    host.dispatch_at(id(&host, "toggle"), Event::Press, 0.);
+    host.advance(50.);
+    let x = host.engine().value(node, Property::Translate).unwrap().x;
+    assert!(x > 0. && x < 100., "{x}");
+    host.advance(10_000.);
+    assert_eq!(
+        host.engine().value(node, Property::Translate).unwrap().x,
+        100.
+    );
+}
+
+const SCALE_KEYS: [&str; 2] = ["transform.scale.x", "transform.scale.y"];
 const APP: &str = r##"keyframes sweep
   from translate="-24px 0px"
   to translate="64px 8px"
@@ -92,6 +127,7 @@ fn keys(batch: &str, view: u32) -> Vec<String> {
 
 fn ios(host: &mut Host<NoData>) {
     host.svg.box_motion = true;
+    host.svg.live_filters = true;
     host.engine.set_lowered_properties(&svg::lowered(true));
 }
 
@@ -115,7 +151,7 @@ fn a_boxs_transform_and_colour_keyframes_play_in_core_animation() {
         "{on}"
     );
     assert_eq!(keys(&on, id(&host, "spin")), ["transform.rotation.z"]);
-    assert_eq!(keys(&on, id(&host, "pulse")), ["transform.scale"]);
+    assert_eq!(keys(&on, id(&host, "pulse")), SCALE_KEYS);
     assert_eq!(keys(&on, id(&host, "glow")), ["backgroundColor"]);
     // A turn in radians, over one linear interval; the y axis its own track.
     let spin = specs(&on, id(&host, "spin")).unwrap();
@@ -224,8 +260,39 @@ component A
     assert_eq!(specs(&off, id(&host, "sweep")), Some(Vec::new()), "{off}");
 }
 
+/// A modern colour keyframe moves in Oklab (CSS Color 4 §12.1); a lowered
+/// track interpolates in sRGB, so the engine samples it.
 #[test]
-fn hosts_without_box_lowering_sample_them() {
+fn a_modern_colour_keyframe_is_sampled() {
+    let app = r##"keyframes glow
+  from background-color="color(srgb 1 0 0)"
+  to background-color="color(srgb 0 0 1)"
+component A
+  state on = false
+  action go
+    on = not on
+  view
+    column
+      button press=go testId="go"
+        text "Go"
+      box testId="glow" width=64 height=64 animation=(on ? "glow 1s linear infinite" : "none")
+"##;
+    let plan = contract::compile(app).unwrap().encode();
+    let (mut host, _) = Host::boot(
+        &plan,
+        NoData,
+        Box::new(MonospaceMeasurer::default()),
+        390.0,
+        844.0,
+    )
+    .unwrap();
+    ios(&mut host);
+    let on = host.dispatch_at(id(&host, "go"), Event::Press, 100.0);
+    assert!(on.contains("\"motion\":true"), "{on}");
+}
+
+#[test]
+fn the_native_host_lowers_box_keyframes() {
     let plan = contract::compile(APP).unwrap().encode();
     let (mut host, _) = Host::boot(
         &plan,
@@ -236,9 +303,11 @@ fn hosts_without_box_lowering_sample_them() {
     )
     .unwrap();
     // LLP 1126 D10: watchOS samples box motion; it has no Core Animation presenter.
-    assert!(!host.svg.box_motion || cfg!(any(target_os = "ios", target_os = "tvos")));
+    assert_eq!(host.svg.box_motion, svg::render_server());
     let on = host.dispatch_at(id(&host, "go"), Event::Press, 100.0);
-    if !cfg!(any(target_os = "ios", target_os = "tvos")) {
+    if svg::render_server() {
+        assert_eq!(keys(&on, id(&host, "pulse")), SCALE_KEYS);
+    } else {
         assert!(keys(&on, id(&host, "sweep")).is_empty(), "{on}");
         assert!(on.contains("\"motion\":true"));
     }
@@ -331,11 +400,122 @@ component A
     let node = exact_kernel::motion::motion_node(host.runner.kernel().node(view).unwrap().key);
     host.engine.set_node_sampled(node, false);
     assert_eq!(
-        svg_lower::glass_sampling(host.runner.kernel(), &mut host.engine),
+        svg_lower::resample(host.runner.kernel(), &mut host.engine, false, &|_| false),
         [view]
     );
     assert!(host.engine.node_sampled(node));
-    assert!(svg_lower::glass_sampling(host.runner.kernel(), &mut host.engine).is_empty());
+    assert!(
+        svg_lower::resample(host.runner.kernel(), &mut host.engine, false, &|_| false).is_empty()
+    );
+}
+
+/// A filtered box is drawn as a picture that Core Animation's animations
+/// do not reach (`BoxFilter.swift`), as is an SVG group with a filter
+/// reference. An animation running when an ancestor gains such a filter is
+/// switched to sampling in that batch, its Core Animation specs withdrawn,
+/// though the commit did not touch the animated node.
+#[test]
+fn a_lowered_animation_is_sampled_when_an_ancestor_gains_a_filter() {
+    let app = r##"keyframes pulse
+  from opacity=1
+  to opacity=0.2
+keyframes spin
+  from rotate=0
+  to rotate=360
+component A
+  state on = false
+  state blurred = false
+  action go
+    on = not on
+  action blur
+    blurred = not blurred
+  view
+    column
+      button press=go testId="go"
+        text "Go"
+      button press=blur testId="blur"
+        text "Blur"
+      box filter=(blurred ? "blur(0.5px)" : "none")
+        box testId="square" width=40 height=40 background-color="#ff0000" animation=(on ? "pulse 1s linear infinite alternate" : "none")
+        box testId="turning" width=40 height=40 animation=(on ? "spin 1s linear infinite" : "none")
+      svg width=40 height=40 viewBox="0 0 40 40"
+        defs
+          filter id="soft"
+            feGaussianBlur stdDeviation=1
+        g filter=(blurred ? "url(#soft)" : "none")
+          rect testId="shape" x=10 y=10 width=8 height=8 animation=(on ? "pulse 1s linear infinite" : "none")
+"##;
+    for ios_motion in [false, true] {
+        let plan = contract::compile(app).unwrap().encode();
+        let (mut host, _) = Host::boot(
+            &plan,
+            NoData,
+            Box::new(MonospaceMeasurer::default()),
+            390.0,
+            844.0,
+        )
+        .unwrap();
+        if ios_motion {
+            ios(&mut host);
+        }
+        let names: &[&str] = if ios_motion {
+            &["square", "turning", "shape"]
+        } else {
+            &["square", "shape"]
+        };
+        let sampled = |host: &Host<NoData>, name: &str| {
+            host.engine.node_sampled(exact_kernel::motion::motion_node(
+                host.runner.kernel().node(id(host, name)).unwrap().key,
+            ))
+        };
+        // A box's specs come in its `animations` op, a shape's in its scene.
+        let shape = id(&host, "shape");
+        let lowered = |batch: &str, view: u32| {
+            fn find(v: &serde_json::Value, view: u32) -> Option<usize> {
+                if v["id"] == view && v["a"].is_array() {
+                    return v["a"].as_array().map(Vec::len);
+                }
+                let items = v.as_array().into_iter().flatten();
+                let fields = v.as_object().into_iter().flat_map(|o| o.values());
+                items.chain(fields).find_map(|c| find(c, view))
+            }
+            if view == shape {
+                find(&serde_json::from_str(batch).unwrap(), view)
+            } else {
+                specs(batch, view).map(|s| s.len())
+            }
+        };
+        let on = host.dispatch_at(id(&host, "go"), Event::Press, 100.0);
+        for name in names {
+            assert!(!sampled(&host, name), "{name}, ios: {ios_motion}");
+            assert!(
+                lowered(&on, id(&host, name)).is_some_and(|n| n > 0),
+                "{name}: {on}"
+            );
+        }
+        let blurred = host.dispatch_at(id(&host, "blur"), Event::Press, 300.0);
+        for name in names {
+            assert!(sampled(&host, name), "{name}, ios: {ios_motion}");
+            assert_eq!(
+                lowered(&blurred, id(&host, name)),
+                Some(0),
+                "{name}: {blurred}"
+            );
+        }
+        let later = host.tick(600.0);
+        let square = id(&host, "square");
+        let v: serde_json::Value = serde_json::from_str(&later).unwrap();
+        assert!(
+            v["ops"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|op| op["op"] == "present"
+                    && op["id"] == square
+                    && op["property"] == "opacity"),
+            "ios: {ios_motion}: {later}"
+        );
+    }
 }
 
 /// LLP 1115.003 D4: a box's `translate` given as a percentage of itself
@@ -428,6 +608,86 @@ component A
             "ios: {ios_motion}"
         );
         assert!(!sampled("plain"), "ios: {ios_motion}");
+    }
+}
+
+/// CSS Animations 1: an animation of zero duration, or of zero iterations,
+/// still occurs, and its fill shows its last (or first) frame. Core
+/// Animation plays neither, so the engine samples the node and presents the
+/// filled frame, on both platforms and for an SVG shape too.
+#[test]
+fn an_animation_of_no_time_is_sampled_and_presents_its_fill() {
+    let app = r##"keyframes dim
+  from opacity=1
+  to opacity=0.25
+keyframes rise
+  from opacity=0.25
+  to opacity=1
+keyframes spin
+  from rotate=0
+  to rotate=90
+component A
+  state on = false
+  action go
+    on = not on
+  view
+    column
+      button press=go testId="go"
+        text "Go"
+      box testId="instant" width=40 height=40 animation=(on ? "dim 0ms linear forwards" : "none")
+      box testId="none" width=40 height=40 animation=(on ? "rise 600ms linear 0 forwards" : "none")
+      box testId="timed" width=40 height=40 animation=(on ? "dim 300ms linear forwards" : "none")
+      box testId="turned" width=40 height=40 animation=(on ? "spin 0ms linear forwards" : "none")
+      svg width=40 height=40 viewBox="0 0 40 40"
+        circle testId="dot" cx=20 cy=20 r=4 fill="#f97316" animation=(on ? "dim 0ms linear forwards" : "none")
+"##;
+    for ios_motion in [false, true] {
+        let plan = contract::compile(app).unwrap().encode();
+        let (mut host, _) = Host::boot(
+            &plan,
+            NoData,
+            Box::new(MonospaceMeasurer::default()),
+            390.0,
+            844.0,
+        )
+        .unwrap();
+        if ios_motion {
+            ios(&mut host);
+        }
+        let on = host.dispatch_at(id(&host, "go"), Event::Press, 100.0);
+        let sampled = |name: &str| {
+            host.engine.node_sampled(exact_kernel::motion::motion_node(
+                host.runner.kernel().node(id(&host, name)).unwrap().key,
+            ))
+        };
+        for name in ["instant", "none", "dot"] {
+            assert!(sampled(name), "{name}, ios: {ios_motion}");
+            assert!(keys(&on, id(&host, name)).is_empty(), "{name}: {on}");
+        }
+        assert!(!sampled("timed"), "ios: {ios_motion}");
+        if ios_motion {
+            assert!(sampled("turned"));
+            assert!(keys(&on, id(&host, "turned")).is_empty(), "{on}");
+        }
+        let later = host.tick(200.0);
+        let presented = |name: &str| -> Option<f64> {
+            let view = id(&host, name);
+            [&on, &later].iter().rev().find_map(|batch| {
+                let v: serde_json::Value = serde_json::from_str(batch).unwrap();
+                v["ops"].as_array().unwrap().iter().rev().find_map(|op| {
+                    (op["op"] == "present" && op["id"] == view && op["property"] == "opacity")
+                        .then(|| op["x"].as_f64().unwrap())
+                })
+            })
+        };
+        // The last frame for a forwards fill; the first for zero iterations.
+        for name in ["instant", "none"] {
+            let x = presented(name);
+            assert!(
+                x.is_some_and(|x| (x - 0.25).abs() < 1e-6),
+                "{name} presented {x:?}, ios: {ios_motion}: {on} | {later}"
+            );
+        }
     }
 }
 
@@ -894,11 +1154,13 @@ fn random_lowered_colour_tracks_play_as_the_engine_samples() {
 }
 
 #[test]
-fn an_unsupported_filter_transition_is_named() {
-    let literal = "component App\n  view\n    box transition=\"opacity 200ms, filter 200ms\"\n";
+fn an_unsupported_transition_property_is_named() {
+    let literal = "component App\n  view\n    box transition=\"opacity 200ms, mask-image 200ms\"\n";
     let diagnostics = contract::compile(literal).unwrap_err();
-    assert!(format!("{diagnostics:?}").contains("`filter` is not a supported transition property"));
-    let source = "component App\n  state transitions = \"opacity 200ms, filter 200ms\"\n  view\n    box transition=transitions\n";
+    assert!(
+        format!("{diagnostics:?}").contains("`mask-image` is not a supported transition property")
+    );
+    let source = "component App\n  state transitions = \"opacity 200ms, mask-image 200ms\"\n  view\n    box transition=transitions\n";
     let plan = contract::compile(source).unwrap().encode();
     let (host, _) = Host::boot(
         &plan,
@@ -910,5 +1172,329 @@ fn an_unsupported_filter_transition_is_named() {
     .unwrap();
     let logs = host.agent("{\"op\":\"logs\"}");
     assert!(logs.contains("invalid transition value"), "{logs}");
-    assert!(logs.contains("filter 200ms"), "{logs}");
+    assert!(logs.contains("mask-image 200ms"), "{logs}");
+}
+
+#[test]
+fn hover_scale_transitions_without_layout_and_returns_to_the_changed_base() {
+    let source = r#"component App
+  state large = false
+  action grow
+    large = true
+  view
+    box testId="card" press=grow width=100 height=40 scale=(large ? 1.1 : 1) transition="scale 150ms linear"
+      :hover
+        scale=1.2
+      :focus-visible
+        scale=1.3
+      text "Hover"
+"#;
+    let plan = contract::compile(source).unwrap().encode();
+    let (mut host, _) = Host::boot(
+        &plan,
+        NoData,
+        Box::new(MonospaceMeasurer::default()),
+        400.,
+        400.,
+    )
+    .unwrap();
+    let view = id(&host, "card");
+    let key = host.runner.kernel().node(view).unwrap().key;
+    let motion = motion_node(key);
+    let frame = host.runner.kernel().node(view).unwrap().frame;
+    let scale = |host: &Host<NoData>| host.engine.value(motion, Property::Scale).unwrap().x;
+    host.look_motion(view, 1, 0.);
+    host.advance(75.);
+    assert!((scale(&host) - 1.1).abs() < 1e-6);
+    assert_eq!(host.runner.kernel().node(view).unwrap().frame, frame);
+    host.dispatch_at(view, Event::Press, 75.);
+    host.advance(150.);
+    assert!(
+        (scale(&host) - 1.2).abs() < 1e-6,
+        "base edits stay under hover"
+    );
+    host.look_motion(view, 3, 150.);
+    host.advance(300.);
+    assert!((scale(&host) - 1.3).abs() < 1e-6, "focus wins over hover");
+    host.look_motion(view, 0, 300.);
+    host.advance(450.);
+    assert!(
+        (scale(&host) - 1.1).abs() < 1e-6,
+        "leave returns to the new base"
+    );
+}
+
+#[test]
+fn hover_scale_clears_on_disable_and_destruction() {
+    let source = r#"component App
+  state blocked = false
+  state shown = true
+  action disable
+    blocked = true
+  action remove
+    shown = false
+  view
+    column
+      button testId="disable" press=disable
+        text "Disable"
+      button testId="remove" press=remove
+        text "Remove"
+      if shown
+        box testId="card" disabled=blocked width=100 height=40 transition="scale 150ms linear"
+          :hover
+            scale=1.1
+"#;
+    let plan = contract::compile(source).unwrap().encode();
+    let (mut host, _) = Host::boot(
+        &plan,
+        NoData,
+        Box::new(MonospaceMeasurer::default()),
+        400.,
+        400.,
+    )
+    .unwrap();
+    let view = id(&host, "card");
+    let motion = motion_node(host.runner.kernel().node(view).unwrap().key);
+    host.look_motion(view, 1, 0.);
+    host.advance(150.);
+    assert!((host.engine.value(motion, Property::Scale).unwrap().x - 1.1).abs() < 1e-6);
+    host.dispatch_at(id(&host, "disable"), Event::Press, 150.);
+    host.advance(300.);
+    assert_eq!(host.engine.value(motion, Property::Scale).unwrap().x, 1.);
+    host.dispatch_at(id(&host, "remove"), Event::Press, 300.);
+    assert_eq!(host.engine.value(motion, Property::Scale), None);
+}
+
+#[test]
+fn authored_translate_velocity_reaches_native_springs_from_panrelease() {
+    let source = r#"component App
+  state x = 0
+  state y = 0
+  state vx = 0
+  state vy = 0
+  state dragging = true
+  action release(sx: number, sy: number)
+    vx = sx
+    vy = sy
+    dragging = false
+    x = 100
+    y = 100
+  view
+    box testId="panel" panrelease=release width=100 height=100 translate=`${x}px ${y}px` -exact-translate-velocity=`${vx} ${vy}` transition=(dragging ? "none" : "translate -exact-spring(260, 24, 1)")
+"#;
+    for (target, vx, vy) in [
+        (100, 800., -600.),
+        (100, -800., 600.),
+        (100, 0., 0.),
+        (0, 800., -600.),
+        (0, -800., 600.),
+    ] {
+        let source = source
+            .replace("x = 100", &format!("x = {target}"))
+            .replace("y = 100", &format!("y = {target}"));
+        let plan = contract::compile(&source).unwrap().encode();
+        let (mut host, _) = Host::boot(
+            &plan,
+            NoData,
+            Box::new(MonospaceMeasurer::default()),
+            400.,
+            400.,
+        )
+        .unwrap();
+        let view = id(&host, "panel");
+        let key = motion_node(host.runner.kernel().node(view).unwrap().key);
+        host.dispatch_at(view, Event::PanRelease(vx, vy), 0.);
+        let spring = host
+            .engine
+            .spring_descriptor(key, Property::Translate)
+            .unwrap();
+        assert_eq!(spring.velocity, exact_motion::Value::new(vx, vy));
+        host.advance(1.);
+        let shown = host.engine.value(key, Property::Translate).unwrap();
+        if vx > 0. {
+            assert!(shown.x > 0. && shown.y < 0.);
+        }
+        if vx < 0. {
+            assert!(shown.x < 0. && shown.y > 0.);
+        }
+        if vx == 0. {
+            assert!(shown.x > 0. && (shown.x - shown.y).abs() < 1e-8);
+        }
+    }
+}
+
+#[test]
+fn clearing_or_refusing_authored_velocity_restores_interruption_inheritance() {
+    let source = r#"component App
+  state x = 0
+  state supplied = true
+  state speed = "800 -600"
+  action release
+    x = 100
+  action clear
+    supplied = false
+    x = -100
+  action refuse
+    supplied = true
+    speed = "bad"
+    x = -200
+  view
+    column
+      button testId="release" press=release
+        text "Release"
+      button testId="clear" press=clear
+        text "Clear"
+      button testId="refuse" press=refuse
+        text "Refuse"
+      box testId="panel" translate=`${x}px 0px` -exact-translate-velocity=(supplied ? speed : none) transition="translate -exact-spring(260, 24, 1)"
+"#;
+    let plan = contract::compile(source).unwrap().encode();
+    let (mut host, _) = Host::boot(
+        &plan,
+        NoData,
+        Box::new(MonospaceMeasurer::default()),
+        400.,
+        400.,
+    )
+    .unwrap();
+    let panel = id(&host, "panel");
+    let key = motion_node(host.runner.kernel().node(panel).unwrap().key);
+    host.dispatch_at(id(&host, "release"), Event::Press, 0.);
+    assert_eq!(
+        host.engine
+            .spring_descriptor(key, Property::Translate)
+            .unwrap()
+            .velocity,
+        exact_motion::Value::new(800., -600.)
+    );
+    for (action, time) in [("clear", 30.), ("refuse", 60.)] {
+        host.dispatch_at(id(&host, action), Event::Press, time);
+        assert!(
+            !host
+                .runner
+                .kernel()
+                .node(panel)
+                .unwrap()
+                .style
+                .mask
+                .has(exact_kernel::StyleId::TranslateVelocity),
+            "{action} clears the row"
+        );
+        let velocity = host
+            .engine
+            .spring_descriptor(key, Property::Translate)
+            .unwrap()
+            .velocity;
+        assert_ne!(
+            velocity,
+            exact_motion::Value::ZERO,
+            "{action} preserves current velocity"
+        );
+        assert_ne!(
+            velocity,
+            exact_motion::Value::new(800., -600.),
+            "{action} does not repeat old release"
+        );
+    }
+}
+
+#[test]
+fn ios_rotation_tracks_preserve_sign_and_sample_axis_changes() {
+    for (from, to, lowered) in [
+        ("0 0 -1 0deg", "0 0 -1 90deg", true),
+        ("0 0 -1 10deg", "z 350deg", false),
+    ] {
+        let source = format!("keyframes spin\n  from rotate=\"{from}\"\n  to rotate=\"{to}\"\ncomponent App\n  state on = false\n  action go\n    on = true\n  view\n    column\n      button \"Go\" testId=\"go\" press=go\n      view testId=\"box\" width=120 height=60 animation=(on ? \"spin 1s linear both\" : \"none\")\n");
+        let (mut host, _) = Host::boot(
+            &contract::compile(&source).unwrap().encode(),
+            NoData,
+            Box::new(MonospaceMeasurer::default()),
+            300.,
+            300.,
+        )
+        .unwrap();
+        ios(&mut host);
+        let batch = host.dispatch_at(id(&host, "go"), Event::Press, 0.);
+        let box_id = id(&host, "box");
+        let node = motion_node(host.runner.kernel().node(box_id).unwrap().key);
+        assert_eq!(!host.engine.node_sampled(node), lowered, "{batch}");
+        if lowered {
+            let spec = specs(&batch, box_id).unwrap();
+            let values = spec[0]["v"].as_array().unwrap();
+            assert!(
+                (values.last().unwrap().as_f64().unwrap() + std::f64::consts::FRAC_PI_2).abs()
+                    < 1e-4,
+                "{spec:?}"
+            );
+        } else {
+            host.advance(500.);
+            let v = host.engine.sampled_value(node, Property::Rotate).unwrap();
+            assert!((v.x + 10.0).abs() < 1e-5, "{v:?}");
+        }
+    }
+    let source = "component App\n  state on = false\n  action go\n    on = true\n  view\n    column\n      button \"Go\" testId=\"go\" press=go\n      view testId=\"box\" width=120 height=60 rotate=(on ? \"45deg z\" : \"90deg x\") transition=\"rotate 1s linear\"\n";
+    let (mut host, _) = Host::boot(
+        &contract::compile(source).unwrap().encode(),
+        NoData,
+        Box::new(MonospaceMeasurer::default()),
+        300.,
+        300.,
+    )
+    .unwrap();
+    ios(&mut host);
+    host.dispatch_at(id(&host, "go"), Event::Press, 0.);
+    let node = motion_node(host.runner.kernel().node(id(&host, "box")).unwrap().key);
+    host.advance(500.);
+    assert!(!host.engine.is_played(node, Property::Rotate));
+    let actual = host.engine.value(node, Property::Rotate).unwrap();
+    let expected = exact_motion::rotation::interpolate(
+        exact_motion::rotation::parse("x 90deg").unwrap(),
+        exact_motion::rotation::parse("z 45deg").unwrap(),
+        0.5,
+    );
+    assert!((actual.x - expected.x).abs() < 1e-8, "{actual:?}");
+}
+
+#[test]
+fn negative_z_rows_inherit_the_authored_axis() {
+    for row in ["\"0 0 -1 0deg\"", "rotation"] {
+        for lowered in [false, true] {
+            let source = format!("keyframes spin\n  to rotate=60\ncomponent App\n  state rotation = \"0 0 -1 0deg\"\n  state on = false\n  action go\n    on = true\n  view\n    column\n      button \"Go\" testId=\"go\" press=go\n      view testId=\"box\" width=100 height=100 rotate={row} animation=(on ? \"spin 1s linear both\" : \"none\")\n");
+            let (mut host, _) = Host::boot(
+                &contract::compile(&source).unwrap().encode(),
+                NoData,
+                Box::new(MonospaceMeasurer::default()),
+                300.,
+                300.,
+            )
+            .unwrap();
+            if lowered {
+                ios(&mut host);
+            } else {
+                host.svg.box_motion = false;
+                host.engine.set_lowered_properties(&svg::lowered(false));
+            }
+            let batch = host.dispatch_at(id(&host, "go"), Event::Press, 0.);
+            let node = motion_node(host.runner.kernel().node(id(&host, "box")).unwrap().key);
+            if lowered {
+                let spec = specs(&batch, id(&host, "box")).unwrap();
+                let values = spec[0]["v"].as_array().unwrap();
+                assert!(
+                    (values.last().unwrap().as_f64().unwrap() + std::f64::consts::PI / 3.).abs()
+                        < 1e-4
+                );
+            } else {
+                host.advance(500.);
+                assert_eq!(
+                    host.engine.sampled_value(node, Property::Rotate).unwrap().x,
+                    -30.
+                );
+                host.advance(1000.);
+                assert_eq!(
+                    host.engine.sampled_value(node, Property::Rotate).unwrap().x,
+                    -60.
+                );
+            }
+        }
+    }
 }

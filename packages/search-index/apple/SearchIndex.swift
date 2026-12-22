@@ -1,9 +1,10 @@
 // @exact/search-index on Apple (LLP 1133.023 D4, D14): a thin layer over the
 // host's mirror, `context.contentIndex`, which keeps the entries in the
 // app's container and tells Core Spotlight's named index the difference
-// (ExactKit's ContentIndex.swift). The host, not this module, answers the
-// reindex delegate, a search result's continuation and the generated entity
-// queries, since each can come with no package loaded.
+// (ExactIndexMirror's ContentIndex.swift, which a plan naming this package
+// links). The host, not this module, answers the reindex delegate, a search
+// result's continuation and the generated entity queries, since each can
+// come with no package loaded.
 import ExactPackage
 import Foundation
 
@@ -18,14 +19,14 @@ public final class SearchIndexModule: ExactPackage {
             let refused: String?
             switch name {
             case "setContentIndex":
-                refused = index.set(kind: args["kind"] as? String, entries: args["entries"] as? [[String: Any]] ?? [])
+                refused = index.set(kind: args["kind"] as? String, entries: args["entries"] as? [[String: Any]] ?? [], within: args["within"])
             case "addContentIndexEntry":
-                refused = index.add(args["description"] as? [String: Any] ?? [:])
+                refused = index.add(args["description"] as? [String: Any] ?? [:], within: args["within"])
             case "deleteContentIndexEntry":
-                index.delete(id: args["id"] as? String ?? "")
-                refused = nil
+                refused = index.delete(id: args["id"] as? String ?? "")
             case "contentIndexEntries":
-                return reply(["exact:answer": index.entries])
+                do { return reply(["exact:answer": try index.entries]) }
+                catch { return reply(["error": (error as NSError).domain]) }
             default:
                 return reply(["error": "NotSupportedError"])
             }

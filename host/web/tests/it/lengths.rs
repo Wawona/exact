@@ -14,6 +14,65 @@ impl DataSource for NoData {
 }
 
 #[test]
+fn a_bars_large_title_size_follows_the_effective_root() {
+    let plan = contract::compile(
+        r#"
+component App
+  action fixed
+    setRootFontSize(20)
+  action relative
+    setRootFontSize("125%")
+  action reset
+    setRootFontSize("medium")
+  view
+    column
+      text "Inbox" font="-exact-large-title"
+      button "Fixed" testId="fixed" press=fixed
+      button "Relative" testId="relative" press=relative
+      button "Reset" testId="reset" press=reset
+"#,
+    )
+    .unwrap();
+    let (mut host, first) = Host::boot(&plan.encode(), NoData, Default::default(), "/").unwrap();
+    let size = |batch: &str| {
+        let batch: serde_json::Value = serde_json::from_str(batch).unwrap();
+        assert!(batch["error"].is_null(), "{batch}");
+        let sizes: Vec<_> = batch["ops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|op| op["op"] == "large-title")
+            .map(|op| op["size"].as_f64().unwrap())
+            .collect();
+        assert!(sizes.len() <= 1, "{batch}");
+        sizes.first().copied()
+    };
+    assert_eq!(size(&first), Some(33.0));
+    for (root, large) in [
+        (14.0, 31.0),
+        (16.0, 33.0),
+        (20.0, 37.0),
+        (53.0, 60.0),
+        (18.0, 35.0),
+    ] {
+        assert_eq!(size(&host.set_root_font_size(root)), Some(large));
+        assert_eq!(size(&host.set_root_font_size(root)), None);
+    }
+    let press = |host: &mut Host<NoData>, name| {
+        let kernel = host.runner().kernel();
+        let key = kernel.find_by_test_id(name)[0];
+        let id = kernel.node_by_key(key).unwrap().id;
+        host.dispatch(id, exact_runner::Event::Press)
+    };
+    assert_eq!(size(&press(&mut host, "fixed")), Some(37.0));
+    assert_eq!(size(&host.set_root_font_size(53.0)), None);
+    assert_eq!(size(&press(&mut host, "relative")), Some(75.0));
+    assert_eq!(size(&host.set_root_font_size(14.0)), Some(34.5));
+    assert_eq!(size(&press(&mut host, "reset")), Some(31.0));
+    assert_eq!(size(&host.set_root_font_size(f64::from(f32::MAX))), None);
+}
+
+#[test]
 fn an_unbounded_maximum_is_none_and_a_px_text_is_pixels() {
     let src = "component App\n  view\n    column max-height=\"none\" max-width=\"auto\"\n      text \"a\" font-size=\"14px\" letter-spacing=\"-0.5px\"\n";
     let plan = contract::compile(src).unwrap();
@@ -30,6 +89,38 @@ fn an_unbounded_maximum_is_none_and_a_px_text_is_pixels() {
         !batch.contains("max-height:auto") && !batch.contains("max-width:auto"),
         "{batch}"
     );
+}
+
+#[test]
+fn the_document_declares_every_owner_env_property() {
+    use exact_kernel::style::env::{owner_name, Edge, Region, SegmentVar, ENV_NAMES};
+    use std::collections::BTreeSet;
+
+    let sheet = include_str!("../../index.html");
+    let declared: BTreeSet<_> = sheet
+        .split(":root")
+        .skip(1)
+        .filter_map(|rule| rule.trim_start().strip_prefix('{'))
+        .filter_map(|rule| rule.split_once('}'))
+        .flat_map(|(rows, _)| rows.split(';'))
+        .filter_map(|row| row.split_once(':'))
+        .map(|(name, _)| name.trim())
+        .collect();
+    let insets = Edge::ALL.map(|edge| format!("{}{}", ENV_NAMES[0].0, edge.name()));
+    let regions = Region::ALL
+        .into_iter()
+        .flat_map(|region| Edge::ALL.map(|edge| format!("{}{}", region.prefix(), edge.name())));
+    let segments = SegmentVar::ALL.map(|var| format!("{}{} 0 0", ENV_NAMES[1].0, var.name()));
+    let owners: Vec<_> = insets
+        .into_iter()
+        .chain(regions)
+        .chain(segments)
+        .filter_map(|name| owner_name(&name))
+        .collect();
+    assert!(!owners.is_empty());
+    for name in owners {
+        assert!(declared.contains(name.as_str()), "missing {name} on :root");
+    }
 }
 
 #[test]

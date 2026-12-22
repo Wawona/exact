@@ -4,34 +4,59 @@
 /// navigation stack, a popover, a tab list — and a reader's rows are none of
 /// those. A scrolling list applies a batch many times a second, so the passes
 /// were a fifth of its long frames (LLP 1044 F4). They visit what this names.
-struct ChromeIndex {
+package struct ChromeIndex {
     static let keys = ["navigationBack", "inert", "popover", "popovertarget",
-                       "contextTarget", "contextPopover", "toolbarPlacement", "accessibilityKeyShortcuts", "menuPlacement",
+                       "contextTarget", "contextPopover", "href", "toolbarPlacement", "accessibilityKeyShortcuts", "menuPlacement",
                        "commandfor", "swipeContent", "id", "accessibilityLive", "autofocus", "listStyle",
-                       "accessibilityModal", "accessibilityDescribedBy", "accessibilityLabelledBy", "focusGuide", "statusBarStyle"]
+                       "accessibilityModal", "accessibilityDescribedBy", "accessibilityActions", "accessibilityLabelledBy", "focusGuide", "statusBarStyle",
+                       "systemBarsHidden", "tip", "draggable", "arrangement"]
     /// Props a pass reads for one value. Every list row has a role and every
     /// `main` or `header` a tag, so these are indexed by that value, never by
     /// presence.
     static let values = [("role:tablist", "accessibilityRole", "tablist"), ("role:radiogroup", "accessibilityRole", "radiogroup"),
                          ("tag:dialog", "semanticTag", "dialog"), ("tag:header", "semanticTag", "header"),
-                         ("split:placeholder", "navigationSplit", "placeholder"),
                          ("role:status", "accessibilityRole", "status"), ("role:alert", "accessibilityRole", "alert"), ("role:menu", "accessibilityRole", "menu"),
                          ("type:checkbox", "type", "checkbox"), ("type:radio", "type", "radio"), ("type:select", "type", "select"),
                          ("type:range", "type", "range"), ("type:date", "type", "date"),
                          ("type:time", "type", "time"), ("type:datetime-local", "type", "datetime-local"),
                          ("type:button", "type", "button"), ("type:progress", "type", "progress")]
+    private enum Rule {
+        case presence(String)
+        case values([String: String])
+    }
+    private static let rules: [String: Rule] = {
+        var map: [String: Rule] = [:]
+        for key in keys { map[key] = .presence(key) }
+        for (name, key, value) in values {
+            if case .values(var existing) = map[key] {
+                existing[value] = name
+                map[key] = .values(existing)
+            } else {
+                map[key] = .values([value: name])
+            }
+        }
+        return map
+    }()
     private var byKey: [String: Set<UInt32>] = [:]
+    /// The buckets in `byKey` currently holding each indexed id. Plain views
+    /// carry no chrome prop and stay absent from this map.
+    private var keysOf: [UInt32: [String]] = [:]
     /// The views carrying each `id` value, and the values whose carriers
     /// changed since `takeChangedNames` — what resolves a name without
     /// reading every named view.
-    private(set) var named: [String: Set<UInt32>] = [:]
+    private(set) package var named: [String: Set<UInt32>] = [:]
+    var inlineNamed: [String: Set<UInt32>] = [:]
+    func accessibilityID(_ name: String) -> UInt32? {
+        named[name]?.min() ?? inlineNamed[name]?.min()
+    }
+    var inlineActionOwners = Set<UInt32>()
     private var nameOf: [UInt32: String] = [:]
     private var changedNames = Set<String>()
     mutating func takeChangedNames() -> Set<String> {
         defer { changedNames.removeAll(keepingCapacity: true) }
         return changedNames
     }
-    private mutating func rename(_ id: UInt32, _ name: String?) {
+    mutating func rename(_ id: UInt32, _ name: String?) {
         let old = nameOf[id]
         guard old != name else { return }
         if let old {
@@ -44,26 +69,56 @@ struct ChromeIndex {
     }
 
     mutating func note(_ id: UInt32, props: [String: String]) {
-        rename(id, props["id"])
-        for key in Self.keys {
-            if props[key] != nil { byKey[key, default: []].insert(id) }
-            else if let index = byKey.index(forKey: key), byKey.values[index].contains(id) {
-                byKey.values[index].remove(id)
+        if props.isEmpty {
+            if nameOf[id] != nil { rename(id, nil) }
+            if let prior = keysOf.removeValue(forKey: id) {
+                for bucket in prior { byKey[bucket]?.remove(id) }
+            }
+            return
+        }
+        var nextName: String?
+        var nextBuckets: [String] = []
+        for (key, value) in props {
+            if key == "id" { nextName = value }
+            guard let rule = Self.rules[key] else { continue }
+            switch rule {
+            case .presence(let bucket):
+                nextBuckets.append(bucket)
+            case .values(let table):
+                if let bucket = table[value] { nextBuckets.append(bucket) }
             }
         }
-        for (name, key, value) in Self.values {
-            if props[key] == value { byKey[name, default: []].insert(id) }
-            else if let index = byKey.index(forKey: name), byKey.values[index].contains(id) {
-                byKey.values[index].remove(id)
-            }
+        if nextName != nil || nameOf[id] != nil { rename(id, nextName) }
+        if let prior = keysOf[id] {
+            if prior == nextBuckets { return }
+            for bucket in prior where !nextBuckets.contains(bucket) { byKey[bucket]?.remove(id) }
+            for bucket in nextBuckets where !prior.contains(bucket) { byKey[bucket, default: []].insert(id) }
+            keysOf[id] = nextBuckets.isEmpty ? nil : nextBuckets
+        } else if !nextBuckets.isEmpty {
+            for bucket in nextBuckets { byKey[bucket, default: []].insert(id) }
+            keysOf[id] = nextBuckets
+        }
+    }
+    /// `forget` for many at once: each member set is read once, not once an id.
+    mutating func forget(all ids: Set<UInt32>) {
+        var touched = Set<String>()
+        for id in ids {
+            if nameOf[id] != nil { rename(id, nil) }
+            if let buckets = keysOf.removeValue(forKey: id) { touched.formUnion(buckets) }
+        }
+        for bucket in touched {
+            guard let index = byKey.index(forKey: bucket), !byKey.values[index].isDisjoint(with: ids) else { continue }
+            if byKey.values[index].count < ids.count { byKey.values[index] = byKey.values[index].filter { !ids.contains($0) } }
+            else { byKey.values[index].subtract(ids) }
         }
     }
     mutating func forget(_ id: UInt32) {
-        rename(id, nil)
-        // Only the member sets change; dictionary keys and indices stay fixed.
-        for index in byKey.indices where byKey.values[index].contains(id) { byKey.values[index].remove(id) }
+        if nameOf[id] != nil { rename(id, nil) }
+        if let buckets = keysOf.removeValue(forKey: id) {
+            for bucket in buckets { byKey[bucket]?.remove(id) }
+        }
     }
-    func ids(_ key: String) -> Set<UInt32> { byKey[key] ?? [] }
+    package func ids(_ key: String) -> Set<UInt32> { byKey[key] ?? [] }
     /// Whether anything that can hide a view or make it inert is mounted:
     /// only the passes over these ever set either.
     var hidesOrInerts: Bool {

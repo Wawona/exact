@@ -5,6 +5,7 @@
 //! lines; this build script consumes only the metadata those crates export.
 
 mod engine_os;
+mod engine_receipt;
 mod package_tool;
 
 use engine_os::ENGINE_OS;
@@ -16,26 +17,54 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(exact_js_engine)");
+    println!("cargo:rustc-check-cfg=cfg(exact_js_intl)");
+    println!("cargo:rustc-check-cfg=cfg(exact_js_oom)");
     for name in ["BUN", "EXACT_JS_ENGINE", "EXACT_ROLLDOWN"] {
         println!("cargo:rerun-if-env-changed={name}");
     }
     for source in [
         "package_tool.rs",
         "engine_os.rs",
+        "engine_receipt.rs",
         "src/shim.cc",
+        "src/console.js",
+        "src/launch.js",
         "src/pure.js",
         "src/standard.js",
+        "src/streams.js",
         "src/binary.js",
+        "src/time.js",
+        "src/crypto.js",
+        "src/blob.js",
+        "src/module-work.js",
+        "src/fetch.js",
+        "src/auth.js",
+        "src/store.js",
+        "src/storage.js",
+        "src/reply.js",
+        "src/errors.js",
         "src/prelude.js",
         "src/process.js",
         "src/intl.js",
         "tests/fixtures/harden-probe.js",
+        "tests/fixtures/feed-seam.ts",
+        "tests/fixtures/feed-reply-probe.js",
+        "tests/fixtures/feed-reply-values.js",
+        // (imported by `pure.ts`, which the loop below names)
+        "tests/fixtures/pure-streams.ts",
         "../packages/oauth/index.ts",
     ] {
         println!("cargo:rerun-if-changed={source}");
     }
 
-    if env::var("EXACT_JS_ENGINE").as_deref() == Ok("stub") {
+    // The scoped form stubs one target (hermes-lean-sys's `stub_engine`).
+    let target = env::var("TARGET").expect("Cargo supplies TARGET");
+    let scoped = format!("EXACT_JS_ENGINE_{}", target.replace(['-', '.'], "_"));
+    println!("cargo:rerun-if-env-changed={scoped}");
+    if ["EXACT_JS_ENGINE", scoped.as_str()]
+        .iter()
+        .any(|name| env::var(name).as_deref() == Ok("stub"))
+    {
         println!("cargo:warning=exact-js: EXACT_JS_ENGINE=stub; the executor refuses to load");
         return;
     }
@@ -80,12 +109,34 @@ fn main() {
     } else if target_os != "linux" {
         shim.flag("-stdlib=libc++");
     }
+    if matches!(target_os.as_str(), "linux" | "windows")
+        || (target_os == "android"
+            && env::var("DEP_HERMES_LEAN_ANDROID_INTL").as_deref() == Ok("1"))
+    {
+        shim.define("EXACT_JS_INTL", None);
+        println!("cargo:rustc-cfg=exact_js_intl");
+    }
+    let engine = required_path("DEP_HERMES_LEAN_ENGINE_DIR");
+    let receipt = engine.join("hermes-input-receipt.json");
+    println!("cargo:rerun-if-changed={}", receipt.display());
+    let bytes = std::fs::read(&receipt).ok();
+    let oom = engine_receipt::oom_enabled(bytes.as_deref(), &engine)
+        .unwrap_or_else(|error| panic!("exact-js: {}: {error}", receipt.display()));
+    if oom {
+        shim.define("EXACT_JS_OOM", None);
+        println!("cargo:rustc-cfg=exact_js_oom");
+    }
     shim.compile("exact_js_shim");
     println!("cargo:rustc-cfg=exact_js_engine");
 
-    // The bake's flags (`compile_bytecode`, js/bake/src/lib.rs).
+    // The bake's flags (`compile_bytecode`, js/bake/src/lib.rs). Pass the script
+    // relative to its directory so hermesc never embeds an absolute OUT_DIR path
+    // in the bytecode, keeping exact-js reproducible across app targets (#2694).
     let compile = |script: &Path, bytecode: &Path| {
+        let dir = script.parent().expect("hermesc script parent");
+        let name = script.file_name().expect("hermesc script name");
         let status = Command::new(&hermesc)
+            .current_dir(dir)
             .args([
                 "-O",
                 "-emit-async-break-check",
@@ -94,7 +145,7 @@ fn main() {
                 "-out",
             ])
             .arg(bytecode)
-            .arg(script)
+            .arg(name)
             .status()
             .unwrap_or_else(|error| panic!("exact-js: cannot run {}: {error}", hermesc.display()));
         assert!(
@@ -104,15 +155,34 @@ fn main() {
         );
     };
 
-    // Ibex installs PURE | CRYPTO | ABORT first. These are only Exact's
-    // trusted policy and data-seam layers; application bytecode follows after
-    // Adapter::capture_intrinsics() and Adapter::harden().
+    // Ibex's abort binding captures its exception reporter at installation:
+    // console.js's `reportError`, the runtime's line.
+    compile(&manifest.join("src/console.js"), &out.join("console.hbc"));
+
+    // Ibex installs PURE | CRYPTO | ABORT before Exact's trusted policy
+    // and data-seam layers; application bytecode follows after
+    // Adapter::capture_intrinsics() and Adapter::harden(). The web's module
+    // realm evaluates binary.js and then the prelude's scripts, time.js
+    // through prelude.js, in this order (host/web-js/glue.mjs `MODULE_PRELUDE`).
     let prelude = [
         "src/pure.js",
+        "src/launch.js",
         "src/standard.js",
+        "src/streams.js",
         "src/binary.js",
+        "src/time.js",
+        "src/crypto.js",
+        "src/blob.js",
+        "src/module-work.js",
+        "src/fetch.js",
+        "src/auth.js",
+        "src/store.js",
+        "src/storage.js",
+        "src/reply.js",
+        "src/errors.js",
         "src/prelude.js",
         "src/process.js",
+        // Last: it deletes console.js's hand-offs to the files above.
         "src/intl.js",
     ]
     .iter()
@@ -141,6 +211,63 @@ fn main() {
     let prelude_path = out.join("prelude.js");
     std::fs::write(&prelude_path, &prelude).expect("write combined prelude");
     compile(&prelude_path, &out.join("prelude.hbc"));
+    let feed_probe = [
+        (
+            "  delete global.__exact_host;",
+            "  delete global.__exact_host;\n  global.__feedMark = function (id) { host(254, id, ''); };",
+        ),
+        (
+            "global.__exact_fulfill = function (ticket, outcomeJson, bodyText) {",
+            "global.__exact_fulfill = function (ticket, outcomeJson, bodyText) {\n    global.__feedMark('enter');",
+        ),
+        (
+            "    var o = JSON.parse(outcomeJson);",
+            "    global.__feedMark('envelopeStart');\n    var o = JSON.parse(outcomeJson);\n    global.__feedMark('envelopeEnd');",
+        ),
+        (
+            "  function keptReply(reply, step) {",
+            concat!(
+                include_str!("tests/fixtures/feed-reply-probe.js"),
+                "  function keptReply(reply, step) {\n    global.__feedMark('replyStart');\n    var text = keptReplyMeasured(reply, step);\n    global.__feedMark('replyEnd');\n    return text;\n  }\n",
+                "  function keptReplyMeasured(reply, step) {\n    var mode = global.__feedMode;\n    var trial = mode === 'bounded' || mode === 'keys' || mode === 'bulk';\n    if (mode === 'plain' || (trial && flatReply(reply.value, mode))) {\n      global.__feedMark('candidatePlain');\n      return JSON.stringify(reply);\n    }",
+            ),
+        ),
+        (
+            "    if (keeps && plainReply(reply.value)) return JSON.stringify(reply);",
+            "    if (mode !== 'old' && keeps && plainReply(reply.value)) {\n      global.__feedMark('productionPlain');\n      return JSON.stringify(reply);\n    }\n    global.__feedMark('oldPath');",
+        ),
+        (
+            "  var ok = replies.ok,\n    fail = replies.fail;",
+            concat!(
+                "  var ok = replies.ok,\n    fail = replies.fail;\n",
+                include_str!("tests/fixtures/feed-reply-values.js"),
+            ),
+        ),
+        (
+            "    return call ? settle(call, final === \"final\") : fail(new Error(\"no such call\"));",
+            "    var result = call ? settle(call, final === \"final\") : fail(new Error(\"no such call\"));\n    global.__feedMark('leave');\n    return result;",
+        ),
+    ]
+    .into_iter()
+    .fold(prelude.clone(), |source, (from, to)| {
+        assert_eq!(source.matches(from).count(), 1, "feed probe at {from}");
+        source.replacen(from, to, 1)
+    });
+    let feed_probe_path = out.join("prelude-with-feed-probe.js");
+    std::fs::write(&feed_probe_path, feed_probe).expect("write feed probe prelude");
+    compile(&feed_probe_path, &out.join("prelude-with-feed-probe.hbc"));
+    let adoption_probe = prelude.replacen(
+        "p.module = true;",
+        "p.module = true; global.exact.adoptOom();",
+        1,
+    );
+    assert_ne!(
+        adoption_probe, prelude,
+        "the adoption probe must run at the adopt seam"
+    );
+    let adoption_path = out.join("prelude-with-adoption-probe.js");
+    std::fs::write(&adoption_path, adoption_probe).expect("write adoption probe prelude");
+    compile(&adoption_path, &out.join("prelude-with-adoption-probe.hbc"));
     let leaked_path = out.join("prelude-with-abort-hook.js");
     std::fs::write(&leaked_path, leaked_abort_hooks).expect("write abort-hook fixture prelude");
     compile(&leaked_path, &out.join("prelude-with-abort-hook.hbc"));
@@ -188,6 +315,7 @@ fn main() {
         "pure",
         "spin",
         "shared-load",
+        "liveness",
         "overlay",
         "overlay-none",
         "overlay-some",
@@ -196,15 +324,27 @@ fn main() {
         "overlay-getter",
         "socket",
         "listen",
+        "mapper",
         "process",
         "heap",
+        "oom",
         "snapshot",
         "context",
+        "canvas-capture",
+        "network",
         "walk",
         "presence",
         "timers",
         "outlive",
         "kept-json",
+        "nul-byte",
+        "runtime-lines",
+        "native-init",
+        "error-events",
+        "error-events-load",
+        "feed-seam",
+        "llp1195",
+        "share-ack",
     ] {
         let source = manifest.join(format!("tests/fixtures/{name}.ts"));
         println!("cargo:rerun-if-changed={}", source.display());
@@ -240,12 +380,19 @@ fn main() {
         } else {
             Command::new(&rolldown)
         };
+        let program = bundler.get_program().to_owned();
         let status = bundler
             .arg("--config")
             .arg(&config)
             .args(["--configLoader", "native"])
             .status()
-            .unwrap_or_else(|error| panic!("exact-js: cannot run {}: {error}", rolldown.display()));
+            .unwrap_or_else(|error| {
+                panic!(
+                    "exact-js: cannot run {} for {}: {error}",
+                    Path::new(&program).display(),
+                    rolldown.display()
+                )
+            });
         assert!(
             status.success(),
             "exact-js: rolldown failed on {}",

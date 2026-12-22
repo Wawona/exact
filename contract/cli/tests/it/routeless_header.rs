@@ -39,7 +39,11 @@ fn a_routeless_header_names_the_navigation_root_and_screen_it_needs() {
         assert!(note.message.contains(phrase), "{note}");
     }
     assert_eq!(contract_lower::warning_rank::rank(ID, &note.message), 0);
-    for view in [HEADER.to_string(), screen(&screen(HEADER))] {
+    for view in [
+        HEADER.to_string(),
+        screen(&screen(HEADER)),
+        screen(&HEADER.replacen("text", "p", 1)),
+    ] {
         assert_eq!(warnings(&app(&view)).len(), 1, "{view}");
     }
     let component = format!(
@@ -163,6 +167,9 @@ fn only_routes_in_the_expanded_view_suppress_the_warning() {
     let repaired = screen(&screen(HEADER).replacen("column", "column navigationKey=\"home\"", 1))
         .replacen("column", "column navigationKey=\"home\"", 1);
     assert!(warnings(&app(&repaired)).is_empty());
+    // A linked panel's `navigationSplit` that only lowering folds says nothing of where the routes are
+    let src = "component App\n  state fallback = \"x\"\n  view\n    column navigationKey=\"home\"\n      header display=\"flex\"\n        text \"Household\" role=\"heading\" aria-level=1\n      row role=\"tablist\"\n        button role=\"tab\" aria-controls=\"p\"\n          text \"Home\"\n      column role=\"tabpanel\" id=\"p\" navigationSplit=`${(1 + 1 == 2) ? \"none\" : fallback}`\n        column navigationKey=\"home\"\n          text \"Home\"\n";
+    assert!(warnings(src).is_empty(), "{src}");
 }
 
 #[test]
@@ -205,16 +212,14 @@ fn unknown_presentation_only_matters_where_a_heading_could_be() {
 }
 
 #[test]
-fn a_keyed_child_with_navigation_back_may_be_a_route() {
-    for back in ["", "back"] {
-        let route = screen(HEADER).replacen(
-            "column",
-            &format!("column navigationKey=\"home\" navigationBack=\"{back}\""),
-            1,
-        );
-        let root = screen(&route).replacen("column", "main navigationKey=\"home\"", 1);
-        let src = app(&root);
-        assert!(warnings(&src).is_empty(), "{src}");
+fn keyed_elements_outside_the_first_root_are_not_navigation_routes() {
+    let keys = "column navigationKey=\"root\"\n  column navigationKey=\"home\"";
+    for view in [
+        screen(&format!("{HEADER}\n{keys}")),
+        screen(&format!("{HEADER}\n{}", screen(keys))),
+    ] {
+        let src = app(&view);
+        assert_eq!(warnings(&src).len(), 1, "{src}");
     }
 }
 

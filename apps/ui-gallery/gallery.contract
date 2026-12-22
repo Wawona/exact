@@ -1,8 +1,11 @@
 use TextStyles from "./text-styles.contract"
+use DragDrop, DragNote, DropPreview from "./drag.contract"
+use SafeAreasIndex from "./safe-areas.contract"
 
 shape Display
   colorGamut: string
   dynamicRange: string
+  keyboardHeight: number
 
 shape NativeFeatures
   reference: bool
@@ -88,14 +91,16 @@ style Chip
   border-style="solid"
   border-color="light-dark(#d8d4cc, #3a3a3c)"
 style Page
-  padding-left="calc(env(safe-area-inset-left) + 16px)"
-  padding-right="calc(env(safe-area-inset-right) + 16px)"
+  padding-left=16
+  padding-right=16
   padding-bottom=12
   width="100%"
   box-sizing="border-box"
   max-width=720
   margin-left="auto"
   margin-right="auto"
+
+fn sectionTitle(s: string): string = s == "typography" ? "Typography" : s == "textcolors" ? "Text colors" : s == "css" ? "CSS color spaces" : s == "profiles" ? "Platform profiles" : s == "images" ? "Image profiles" : s == "hdr" ? "HDR" : s == "effects" ? "Effects & controls" : s == "media" ? "Canvas & video" : s == "menus" ? "Context menus" : s == "drag" ? "Drag and drop" : s == "safe-areas" ? "Safe areas" : ""
 
 component GalleryDemo
   props
@@ -115,6 +120,7 @@ component GalleryDemo
     host: string
     tallText: string
     nativeFeatures: NativeFeatures
+    sidebarBarHeight: number
     one: string
     four: string
     limit: string
@@ -123,6 +129,12 @@ component GalleryDemo
     videoSource: string
     videoPlaying: bool
     liftPicked: string
+    os: string
+    dragNote: DragNote
+    dragDevice: string
+    dropPreviews: DropPreview[]
+    dropFiles: action
+    openSafe: action
     active: bool
     chooseVideo: action
     toggleVideo: action
@@ -131,34 +143,32 @@ component GalleryDemo
     toggleText: action
     pickLift: action
   view
-    column navigationKey=navigationId navigationBar=(authoredHeader ? "none" : "auto") dynamic-range-limit=limit navigationScroll=`gallery-${section}` position="absolute" inset=0 display="flex" flex-direction="column"
-      header display="flex" align-items="center" column-gap=16 padding="12px 16px"
+    column navigationKey=navigationId -exact-safe-area="left right" navigationBar=(authoredHeader ? "none" : "auto") dynamic-range-limit=limit navigationScroll=`gallery-${section}` position="absolute" inset=0 display="flex" flex-direction="column"
+      // On the web the header is written as the list's "UI Gallery" header is, its padding and its title's type unsaid,
+      // so the split's two bars are one height (the web does not level them, LLP 1127 D17)
+      header display="flex" align-items="center" column-gap=16 padding=(host == "web" and not authoredHeader ? none : "12px 16px")
         if authoredHeader and compact
           button id="back" press=back aria-label="Back to UI Gallery" testId="gallery-back" appearance="none" padding=8
             image "symbol:back"
-        if section == "typography"
-          text "Typography" role="heading" aria-level=1 font-size=(authoredHeader ? 22 : 34) font-weight=600
-        if section == "textcolors"
-          text "Text colors" role="heading" aria-level=1 font-size=(authoredHeader ? 22 : 34) font-weight=600
-        if section == "css"
-          text "CSS color spaces" role="heading" aria-level=1 font-size=(authoredHeader ? 22 : 34) font-weight=600
-        if section == "profiles"
-          text "Platform profiles" role="heading" aria-level=1 font-size=(authoredHeader ? 22 : 34) font-weight=600
-        if section == "images"
-          text "Image profiles" role="heading" aria-level=1 font-size=(authoredHeader ? 22 : 34) font-weight=600
-        if section == "hdr"
-          text "HDR" role="heading" aria-level=1 font-size=(authoredHeader ? 22 : 34) font-weight=600
-        if section == "effects"
-          text "Effects & controls" role="heading" aria-level=1 font-size=(authoredHeader ? 22 : 34) font-weight=600
-        if section == "media"
-          text "Canvas & video" role="heading" aria-level=1 font-size=(authoredHeader ? 22 : 34) font-weight=600
-        if section == "menus"
-          text "Context menus" role="heading" aria-level=1 font-size=(authoredHeader ? 22 : 34) font-weight=600
-      if section != "hdr" and section != "menus" and (host != "web" or section == "images") and (section != "media" or nativeFeatures.video)
-        column id="range-bar" hatch="sticky-limit" position="relative" z-index=1 flex-shrink=0 padding-top=8 padding-bottom=12 padding-left="calc(env(safe-area-inset-left) + 16px)" padding-right="calc(env(safe-area-inset-right) + 16px)" testId=`range-bar-${section}`
+        // Under a bar (iOS, the Mac, the web) the heading is the platform's
+        // title, its type unsaid: iOS draws its bold large title, at the
+        // reader's Dynamic Type size. A header the page draws keeps its own.
+        if sectionTitle(section) != "" and authoredHeader
+          text sectionTitle(section) role="heading" aria-level=1 font-size=22 font-weight=600
+        if sectionTitle(section) != "" and not authoredHeader
+          text sectionTitle(section) role="heading" aria-level=1
+      if section != "hdr" and section != "menus" and section != "drag" and section != "safe-areas" and (host != "web" or section == "images" or section == "media") and (section != "media" or nativeFeatures.video)
+        // Keep it as tall as the list column's inline navigation bar at least, while the split is expanded, so
+        // both columns' headers end level once scrolled and the page's bar hides (the Duo, iOS 27.1); a wrapped
+        // label or a larger text size makes it taller.
+        column id="range-bar" hatch="sticky-limit" position="relative" z-index=1 flex-shrink=0 box-sizing="border-box" min-height=sidebarBarHeight justify-content="center" padding-top=8 padding-bottom=12 padding-left="calc(var(--exact-safe-area-inset-left) + 16px)" padding-right="calc(var(--exact-safe-area-inset-right) + 16px)" testId=`range-bar-${section}`
           column testId=`range-card-${section}`
             LimitControl(section=section, limit=limit, choose=choose)
-      scroll id=`gallery-${section}` testId="gallery" position="relative" z-index=0 flex=1 min-height=0 width="100%" overflow-x="hidden" overflow-y="scroll" -exact-scroll-edge-effect="soft"
+      // Name the hard scroll edge effect at the top, which UIKit's automatic style draws under the range bar
+      // and which, unlike that style, holds while the range control's selection slides (iOS 27). The other
+      // edges keep UIKit's automatic style: hard at the bottom, with no bar there, is an opaque band over the
+      // home indicator.
+      scroll id=`gallery-${section}` testId="gallery" position="relative" z-index=0 flex=1 min-height=0 width="100%" overflow-x="hidden" overflow-y="scroll" -exact-scroll-edge-effect-style="top hard" box-sizing="border-box" padding-left="var(--exact-safe-area-inset-left)" padding-right="var(--exact-safe-area-inset-right)"
         column class=Page padding-top=12 padding-bottom=(host == "web" ? "calc(env(safe-area-inset-bottom) + 12px)" : "12px") testId=`page-${section}`
           if section == "typography"
             text "Sizes, weights, scripts, decorations and changing text." font="-exact-subheadline" color="-exact-secondary-label" padding-bottom=8 testId=`intro-${section}`
@@ -209,6 +219,8 @@ component GalleryDemo
             text `Display: ${display.colorGamut} · ${display.dynamicRange}` class=Note padding-bottom=8
             text "HDR under each limit, side by side" class=Section
             text "On an HDR display the bright patches step down left to right; on SDR all three match." class=Legend
+            if host == "web" and display.dynamicRange != "high"
+              text "This display reports a standard range ((dynamic-range: high) does not match), so these pictures draw without HDR." class=Note padding-top=6 testId="hdr-sdr-browser"
             column class=Row column-gap=6 padding-top=4
               text "no-limit" class=ColumnTitle
               text "constrained" class=ColumnTitle
@@ -301,16 +313,16 @@ component GalleryDemo
             if host == "web"
               text "The HDR row is not on the web: no browser draws rec2100 colors yet." class=Note padding-top=6
             text "Accent" class=Section
-            text "The app's accent (on Apple, its catalog's AccentColor), a box's accent-color, one control's own, then auto: the app's again. Nested radii are concentric." class=Legend
+            text "The app's accent (the system's: the app sets no AccentColor), a box's accent-color, one control's own, then auto written inside the box. Nested radii are concentric." class=Legend
             button "App accent" buttonStyle="filled" press=choose(limit) testId="accent-app" align-self="flex-start"
-            column border-width=1 border-style="solid" border-color="-exact-separator" corner-shape="-exact-continuous" padding=12 row-gap=10 border-radius=32 accent-color="#0a84ff" testId="accent-blue"
-              button "Box: blue" buttonStyle="filled" press=choose(limit) align-self="flex-start"
+            column border-width=1 border-style="solid" border-color="-exact-separator" corner-shape="-exact-continuous" padding=12 row-gap=10 border-radius=32 accent-color="#af52de" testId="accent-box"
+              button "Box: purple" buttonStyle="filled" press=choose(limit) align-self="flex-start"
               column border-width=1 border-style="solid" border-color="-exact-separator" corner-shape="-exact-continuous" padding=12 row-gap=10 border-radius=20
                 row column-gap=8
                   button "Own: green" buttonStyle="filled" accent-color="#34c759" press=choose(limit) testId="accent-green"
                   button "Inherited" buttonStyle="filled" press=choose(limit)
                 column border-width=1 border-style="solid" border-color="-exact-separator" corner-shape="-exact-continuous" padding=12 row-gap=10 border-radius=8 accent-color="auto"
-                  button "auto: the app's" buttonStyle="filled" press=choose(limit) testId="accent-auto" align-self="flex-start"
+                  button "auto" buttonStyle="filled" press=choose(limit) testId="accent-auto" align-self="flex-start"
           if section == "media"
             text "Canvas color spaces and native video playback." font="-exact-subheadline" color="-exact-secondary-label" padding-bottom=8 testId=`intro-${section}`
             text "Canvas 2D color-space" class=Section
@@ -324,6 +336,8 @@ component GalleryDemo
             if nativeFeatures.video
               text "Video color profiles" class=Section
               text "The same three-second clip without controls and with native controls. A moving dark bar confirms playback. The page limit applies to both players." class=Legend
+              if host == "web"
+                text "PQ, HLG and P3 SDR are HEVC videos, which Safari plays and Chrome does not." class=Legend
               column row-gap=12 padding-top=8 padding-bottom=12
                 row role="tablist" aria-label="Video color profile" testId="video-formats"
                   button "SDR" role="tab" aria-selected=(videoSource == "assets/sdr.mp4") press=chooseVideo("assets/sdr.mp4") testId="video-sdr"
@@ -386,6 +400,11 @@ component GalleryDemo
                 text "Share"
               button press=pickLift("favorite") popovertarget="lift-menu" popovertargetaction="hide"
                 text "Favorite"
+          if section == "drag"
+            text "Try dragging a card into another app." font="-exact-subheadline" color="-exact-secondary-label" padding-bottom=8 testId=`intro-${section}`
+            DragDrop(host=os, device=dragDevice, note=dragNote, previews=dropPreviews, dropFiles=dropFiles)
+          if section == "safe-areas"
+            SafeAreasIndex(host=os, open=openSafe)
 
 component LimitControl
   props

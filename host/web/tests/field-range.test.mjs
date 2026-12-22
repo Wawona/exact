@@ -1,6 +1,7 @@
+import { hostFixtureFile as readFileSync } from './glue-fixture.mjs';
 import { test, expect } from 'bun:test';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
@@ -8,8 +9,9 @@ import { Cdp } from '../../../scripts/agent.mjs';
 import { chromium } from '../../../scripts/agent-launch.mjs';
 import { need } from '../../../scripts/coverage.mjs';
 import { readyPage } from './page.mjs';
+import { fileURLToPath } from 'node:url';
 
-const WEB = resolve(new URL('..', import.meta.url).pathname);
+const WEB = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const { executable: chrome, unavailable } = chromium();
 const check = need('chrome', unavailable);
 
@@ -19,6 +21,7 @@ const page = `<button id="outside">Outside</button><div id="exact-root"></div>
   import { runFocusCommands, controlEvent, onSelection } from './navigation.js';
   import { onValue, OnHooks, onSelectionChange } from './rt.js';
   import * as rt from './rt.js';
+  rt.useCommands({ preventDefault: commands.preventDefault, stopPropagation: commands.stopPropagation });
   window.rt = rt;
   window.bindSelection = field => onSelectionChange(field, 'selectionchange', record => window.seen.push(record), (name, f) => field.addEventListener(name, f));
   import './files.js';
@@ -65,7 +68,10 @@ async function inChrome(test) {
     await readyPage(cdp, sessionId, `http://127.0.0.1:${server.address().port}/`);
     await test(evaluate, call);
   } finally {
+    // Chrome writes its profile until it has exited.
+    const exited = child.exitCode === null && child.signalCode === null ? new Promise((ok) => child.once('exit', ok)) : null;
     child.kill();
+    await exited;
     server.close();
     rmSync(profile, { recursive: true, force: true });
   }
@@ -223,6 +229,33 @@ check('replacement select tasks read the final value and reset directional range
     }
   }
 }), 60000);
+
+check('the agent picker accepts image and PDF types and delivers their MIME types', () => inChrome(async evaluate => {
+  const cases = [
+    ['logo.svg', 'image/svg+xml'], ['scan.BMP', 'image/bmp'], ['icon.ico', 'image/vnd.microsoft.icon'],
+    ['photo.png', 'image/png'], ['report.PDF', 'application/pdf'],
+  ].flatMap(([name, mime]) => (mime.startsWith('image/') ? ['image/*', mime] : [mime]).map(accept => ({ name, mime, accept })));
+  const results = await evaluate(`(async () => {
+    const { holds, answer } = await import('./files.js');
+    rt.clock.agent = true;
+    const root = document.getElementById('exact-root'), results = [];
+    for (const { name, accept } of ${JSON.stringify(cases)}) {
+      const field = document.createElement('input');
+      field.type = 'file'; field.id = 'one'; field.accept = accept; root.append(field);
+      let picked = [];
+      fileHook(field, 'change', files => { picked = files; });
+      rt.Hosts.showPicker('one');
+      const { ticket } = holds().find(h => h.device.capability === 'pick');
+      const refused = await answer({ op: 'type', ticket, text: '/a/notes.txt' });
+      const kept = holds().some(h => h.ticket === ticket);
+      const result = await answer({ op: 'type', ticket, text: '/a/' + name, files: [{ name, bytes: btoa('fixture') }] });
+      results.push({ refused: !!refused.error, kept, error: result.error ?? null, files: picked.map(f => [f[1], f[2]]) });
+      field.remove(); holds();
+    }
+    return results;
+  })()`);
+  expect(results).toEqual(cases.map(({ name, mime }) => ({ refused: true, kept: true, error: null, files: [[name, mime]] })));
+}));
 
 check('file picker change supplies the complete InputEvent record', () => inChrome(async evaluate => {
   expect(await evaluate(`(() => {
@@ -388,3 +421,67 @@ check('Chrome paste cancellation and undo report their real input types', () => 
     ['before', 'historyUndo', null, true, false], ['input', 'historyUndo', null, false, false],
   ]);
 }), 60000);
+
+test('controls helpers tolerate missing DOM constructors and Symbol.hasInstance stand-ins', async () => {
+  const { valuedControl, settleValue, typedControl, textField, sourceField, editMenu } = await import('../navigation/controls.js');
+  const textInput = { localName: 'input', type: 'text', getAttribute: () => null, closest: () => null };
+  expect(valuedControl(textInput)).toBe(false);
+  expect(() => settleValue(textInput)).not.toThrow();
+  expect(typedControl(textInput)).toBe(false);
+  expect(textField(textInput)).toBe(false);
+  expect(sourceField(textInput)).toBe(false);
+  expect(sourceField({ ...textInput, exactMarkup: {} })).toBe(true);
+  expect(editMenu(textInput)).toBe(false);
+  expect(editMenu({ closest: () => textInput })).toBe(true);
+
+  const standIns = [
+    ['HTMLInputElement', 'input'],
+    ['HTMLTextAreaElement', 'textarea'],
+    ['HTMLSelectElement', 'select'],
+    ['HTMLOptionElement', 'option'],
+  ];
+  const saved = standIns.map(([name]) => [name, Object.getOwnPropertyDescriptor(globalThis, name)]);
+  for (const [name, tag] of standIns) {
+    globalThis[name] = { [Symbol.hasInstance]: el => el?.localName === tag };
+  }
+  try {
+    const range = { localName: 'input', type: 'range', value: '5', exactValue: '3', getAttribute: () => null };
+    const checkbox = { localName: 'input', type: 'checkbox', getAttribute: () => null };
+    const select = { localName: 'select', value: 'b', exactValue: 'a' };
+    const option = { localName: 'option', parentElement: select };
+    const textarea = { localName: 'textarea', getAttribute: () => null };
+    const markdown = { localName: 'textarea', getAttribute: k => (k === 'markup' ? 'markdown' : null) };
+
+    expect(valuedControl(textInput)).toBe(false);
+    expect(typedControl(textInput)).toBe(false);
+    expect(textField(textInput)).toBe(true);
+    expect(sourceField(textInput)).toBe(true);
+    expect(editMenu({ closest: () => textInput })).toBe(true);
+
+    expect(valuedControl(range)).toBe(true);
+    expect(typedControl(range)).toBe(true);
+    expect(textField(range)).toBe(false);
+    expect(sourceField(range)).toBe(false);
+    expect(editMenu({ closest: () => range })).toBe(false);
+
+    expect(valuedControl(checkbox)).toBe(false);
+    expect(typedControl(checkbox)).toBe(true);
+    expect(textField(checkbox)).toBe(false);
+    expect(editMenu({ closest: () => checkbox })).toBe(false);
+
+    expect(valuedControl(select)).toBe(true);
+    expect(typedControl(select)).toBe(true);
+    settleValue(option);
+    expect(select.value).toBe('a');
+
+    expect(textField(textarea)).toBe(true);
+    expect(sourceField(textarea)).toBe(true);
+    expect(textField(markdown)).toBe(false);
+    expect(sourceField(markdown)).toBe(true);
+  } finally {
+    for (const [name, desc] of saved) {
+      if (desc) Object.defineProperty(globalThis, name, desc);
+      else delete globalThis[name];
+    }
+  }
+});

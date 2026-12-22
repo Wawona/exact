@@ -6,7 +6,8 @@ license.workspace = true
 
 [dependencies]
 exact-game = { path = "../engine" }
-gltf = { version = "1.4.1", features = ["import", "KHR_materials_emissive_strength", "KHR_texture_transform", "extensions", "extras"] }
+exact-meshopt = { path = "../../packages/model-viewer/meshopt" }
+gltf = { version = "1.4.1", features = ["import", "KHR_materials_emissive_strength", "KHR_materials_unlit", "KHR_texture_transform", "extensions", "extras"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # Ogg Vorbis is decoded at bake time only; no game module links a decoder.
 lewton = "0.10.2"
@@ -18,5 +19,12 @@ ctt-intel-texture-compressor = "0.5"
 ctt-astcenc = "0.5"
 bcdec_rs = "0.2"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 flate2 = "1"
+
+[[test]]
+name = "decoder"
+path = "../../packages/model-viewer/meshopt/tests/decoder.rs"

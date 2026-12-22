@@ -7,17 +7,36 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync }
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { MalformedOperation } from './agent-keys.mjs';
+import { nextCommitTasks, settleBound } from './agent-inspect.mjs';
+import { open } from './agent-session.mjs';
 
-const source = readFileSync(new URL('./agent.mjs', import.meta.url), 'utf8');
+const source = readFileSync(new URL('./agent-session.mjs', import.meta.url), 'utf8');
 const start = source.indexOf("    async clock(spec = 'settle'"), end = source.indexOf('\n    /** The window', start);
+
+test('clock settle returns a busy reply before a next-commit task can open a device request', async () => {
+  const s = {
+    now: 0,
+    async state() { return { tasks: { prompt: 1 } }; },
+    async op(req) {
+      if (!req.settle) return { clock: req.to };
+      if (this.now === 0) return { clock: 0, settled: false, reason: 'busy', busy: ['17'] };
+      return { clock: this.now, settled: false, reason: 'device', tickets: [1] };
+    },
+  };
+  const session = new Function('s', 'carrier', 'env', 'CLOCK_STEP_MS', 'nextCommitTasks', 'settleBound', 'worldTells',
+    `return ({${source.slice(start, end)}});`)(s, { host: 'web' }, {}, 250, nextCommitTasks, settleBound, (_s, r) => r);
+  const reply = await session.clock('settle');
+  expect(reply).toMatchObject({ clock: 0, settled: false, reason: 'busy', busy: ['17'] });
+  expect(reply.diagnostic).toContain('aria-busy elements (17)');
+});
 
 /** The method on a web host at clock 1000, its wall clock moving 100 ms a look; `at(ms)` runs as the wall passes ms. */
 function harness(events = {}) {
   let wall = 0;
   const sent = [], s = { now: 1000, async op(req) { sent.push(req.to); return { clock: req.to }; } };
   const performance = { now: () => { const t = wall; wall += 100; for (const [ms, f] of Object.entries(events)) if (t >= Number(ms)) { f(); delete events[ms]; } return t; } };
-  const clock = new Function('s', 'carrier', 'performance', 'setTimeout', 'REAL_STEP_MS', 'statSync', 'resolve', 'dirname', 'MalformedOperation',
-    `return ({${source.slice(start, end)}}).clock;`)(s, { host: 'web' }, performance, (done) => done(), 50, statSync, resolve, dirname, MalformedOperation);
+  const clock = new Function('s', 'carrier', 'env', 'performance', 'setTimeout', 'REAL_STEP_MS', 'statSync', 'resolve', 'dirname', 'MalformedOperation',
+    `return ({${source.slice(start, end)}}).clock;`)(s, { host: 'web' }, {}, performance, (done) => done(), 50, statSync, resolve, dirname, MalformedOperation);
   return { clock, sent, s };
 }
 
@@ -80,4 +99,31 @@ test('refused: a directory that does not exist (or is a file), a directory for t
   const drive = await harness().clock('+200 real until C:\\signals\\go').then(r => r.until, e => e.message);
   expect(drive).not.toMatch(/not a URL or a glob/);
   expect(drive).toMatch(/^bound$|its directory .* does not exist/);
+});
+
+// A refused `clock` stops where the refusing timer was due, and a refused landing where an input left the clock; each
+// reply names that clock (LLP 1012 §2). The driver's own session, over a carrier whose timer due at 10 ms refuses
+// once and whose landings all refuse.
+test('a refused advance or landing: the next relative step counts from where the app stopped', async () => {
+  let at = 0;
+  const sent = [];
+  const carrier = {
+    host: 'linux', state: { session: null }, hostLines: [], close: async () => {},
+    async ask(req) {
+      if (req.op !== 'clock') return { clock: at };
+      if (req.land) return { error: 'clock: load: the source refused', clock: at };
+      sent.push(req.to);
+      if (req.to < at) return { error: `the clock cannot go backwards (${at} → ${req.to})` };
+      if (at < 10 && req.to >= 10) return { error: 'clock: tick: the source refused', clock: (at = 10) };
+      return { clock: (at = req.to) };
+    },
+  };
+  const s = await open({ host: 'ios', device: true }, { openDevice: async () => carrier });
+  await expect(s.clock('+20')).rejects.toThrow('clock: tick: the source refused');
+  await s.clock('+1');
+  // An input moved the app's clock (an Android scroller's drag), then its landing refused.
+  at = 60;
+  expect(await s.landed({ delivery: 'presenter' })).toEqual({ delivery: 'presenter', landError: 'clock: load: the source refused' });
+  await s.clock('+1');
+  expect(sent).toEqual([20, 11, 61]);
 });

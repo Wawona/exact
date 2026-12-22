@@ -2,6 +2,8 @@
 import UIKit
 import XCTest
 @testable import ExactKit
+@testable import ExactNavigation
+@testable import ExactControls
 
 /// LLP 1115 wave 1 on UIKit: what the author leaves unsaid is the
 /// platform's. A colour a control only inherits is not its own; an unset
@@ -10,10 +12,13 @@ import XCTest
 /// runs it: bun host/apple/build.mjs --test --ios
 final class PlatformDefaultsIOSTests: XCTestCase {
     private var window: UIWindow!
+    private var session: ExactSession?
 
     /// A test's window goes with it: a field left editing in one would
     /// still hold the keyboard under the next test's window.
     override func tearDown() {
+        session?.destroy()
+        session = nil
         window?.endEditing(true)
         window?.isHidden = true
         window = nil
@@ -314,6 +319,164 @@ final class PlatformDefaultsIOSTests: XCTestCase {
         XCTAssertFalse(editors[2].isFirstResponder)
     }
 
+    /// Next moves the focus only from where the field's `submit` left it.
+    /// An action that focused another field, or put the keyboard away, has
+    /// moved it already; Android and the web keep that move too.
+    func testNextDoesNotMovePastTheFieldTheSubmitFocused() throws {
+        let (p, fields, editors) = try threeFields()
+        fields[0].handlers = ["change", "blur", "submit"]
+        fields[0].applyProps(set: ["enterKeyHint": "next"], clear: [])
+        p.onSubmit = { _ in p.focusElement(["f2"]) }
+        XCTAssertTrue(editors[0].becomeFirstResponder())
+        _ = fields[0].textFieldShouldReturn(editors[0])
+        XCTAssertTrue(editors[1].isFirstResponder, "the field the action focused keeps the keyboard")
+        p.onSubmit = { _ in p.blurElement([]) }
+        XCTAssertTrue(editors[0].becomeFirstResponder())
+        _ = fields[0].textFieldShouldReturn(editors[0])
+        XCTAssertFalse(editors.contains { $0.isFirstResponder }, "an action that put the keyboard away keeps it away")
+        p.onSubmit = { _ in }
+        XCTAssertTrue(editors[0].becomeFirstResponder())
+        _ = fields[0].textFieldShouldReturn(editors[0])
+        XCTAssertTrue(editors[1].isFirstResponder, "an action that says nothing of the focus: Next moves it")
+    }
+
+    /// A `focus()` the host refused moved nothing, so Next still runs, as on
+    /// Android, where a refused focus leaves the focus where it was. One that
+    /// landed before a later refused one still stands.
+    func testNextStillMovesWhenTheSubmitsFocusIsRefused() throws {
+        let (p, fields, editors) = try threeFields()
+        fields[0].handlers = ["change", "blur", "submit"]
+        fields[0].applyProps(set: ["enterKeyHint": "next"], clear: [])
+        fields[1].applyProps(set: ["disabled": "true"], clear: [])
+        p.onSubmit = { _ in p.focusElement(["f2"]) }
+        XCTAssertTrue(editors[0].becomeFirstResponder())
+        _ = fields[0].textFieldShouldReturn(editors[0])
+        XCTAssertTrue(editors[2].isFirstResponder, "the disabled field refused the focus: Next takes the next enabled one")
+        fields[1].applyProps(set: [:], clear: ["disabled"])
+        fields[2].applyProps(set: ["disabled": "true"], clear: [])
+        p.onSubmit = { _ in p.focusElement(["f2"]); p.focusElement(["f3"]) }
+        XCTAssertTrue(editors[0].becomeFirstResponder())
+        _ = fields[0].textFieldShouldReturn(editors[0])
+        XCTAssertTrue(editors[1].isFirstResponder, "the focus that landed stands after a refused one")
+    }
+
+    /// A focus parked for a field that is not mounted yet is a move while
+    /// it waits, so Next keeps off and the keyboard waits for that field.
+    /// One the same `submit` cancels, by a later `focus()` (here refused)
+    /// or a `blur(id)`, moved nothing, so Next still runs; a focus that
+    /// landed before the cancelled park stands.
+    func testNextReadsWhetherTheSubmitsParkedFocusStillWaits() throws {
+        let (p, fields, editors) = try threeFields()
+        fields[0].handlers = ["change", "blur", "submit"]
+        fields[0].applyProps(set: ["enterKeyHint": "next"], clear: [])
+        fields[2].applyProps(set: ["disabled": "true"], clear: [])
+        // A live field that has not reached a window yet.
+        let later = NodeView(id: 4, kind: "input", presenter: p)
+        later.frame = CGRect(x: 0, y: 200, width: 200, height: 40)
+        p.views[later.id] = later
+        later.applyProps(set: ["id": "later"], clear: [])
+        p.onSubmit = { _ in p.focusElement(["later"]); p.focusElement(["f3"]) }
+        XCTAssertTrue(editors[0].becomeFirstResponder())
+        _ = fields[0].textFieldShouldReturn(editors[0])
+        XCTAssertNil(p.pendingFocusNode, "the refused focus replaced the park")
+        XCTAssertTrue(editors[1].isFirstResponder, "neither focus moved anything: Next takes the next field")
+        p.onSubmit = { _ in p.focusElement(["later"]); p.blurElement(["f2"]) }
+        XCTAssertTrue(editors[0].becomeFirstResponder())
+        _ = fields[0].textFieldShouldReturn(editors[0])
+        XCTAssertNil(p.pendingFocusNode)
+        XCTAssertTrue(editors[1].isFirstResponder, "a blur of another field cancelled the park: Next still runs")
+        fields[1].handlers = ["change", "blur", "submit"]
+        fields[1].applyProps(set: ["enterKeyHint": "next"], clear: [])
+        p.onSubmit = { _ in p.focusElement(["f1"]); p.focusElement(["later"]); p.focusElement(["f3"]) }
+        XCTAssertTrue(editors[1].becomeFirstResponder())
+        _ = fields[1].textFieldShouldReturn(editors[1])
+        XCTAssertNil(p.pendingFocusNode)
+        XCTAssertTrue(editors[0].isFirstResponder, "the focus that landed before the cancelled park stands")
+        p.onSubmit = { _ in p.focusElement(["later"]) }
+        XCTAssertTrue(editors[0].becomeFirstResponder())
+        _ = fields[0].textFieldShouldReturn(editors[0])
+        XCTAssertTrue(p.pendingFocusNode === later)
+        XCTAssertFalse(editors.contains { $0.isFirstResponder }, "a park still waiting: no Next, the keyboard waits for its field")
+        p.cancelPendingFocus()
+    }
+
+    /// Taking the focus runs the target's `focus` handler, and a `focus()`
+    /// there is the later request: a button that hands the focus straight
+    /// back leaves it on the field. Done keeps the keyboard there. For Next
+    /// the focus did not move, so Next runs, as on Android, which reads only
+    /// whether the field still has the focus.
+    func testAHandlerThatHandsTheFocusBackToTheFieldIsNoMoveSoNextStillRuns() throws {
+        let (p, fields, editors) = try threeFields()
+        let proxy = NodeView(id: 4, kind: "button", presenter: p)
+        proxy.handlers = ["focus"]
+        proxy.frame = CGRect(x: 0, y: 200, width: 200, height: 40)
+        p.root.addSubview(proxy); p.views[proxy.id] = proxy
+        proxy.applyProps(set: ["id": "proxy"], clear: [])
+        var proxyFocused = 0
+        p.onFocus = { id in if id == proxy.id { proxyFocused += 1; p.focusElement(["f1"]) } }
+        fields[0].handlers = ["change", "blur", "submit"]
+        fields[0].applyProps(set: ["enterKeyHint": "done"], clear: [])
+        p.onSubmit = { _ in p.focusElement(["proxy"]) }
+        XCTAssertTrue(editors[0].becomeFirstResponder())
+        _ = fields[0].textFieldShouldReturn(editors[0])
+        XCTAssertEqual(proxyFocused, 1)
+        XCTAssertTrue(editors[0].isFirstResponder, "Done keeps the keyboard on the field the handler focused")
+        fields[0].applyProps(set: ["enterKeyHint": "next"], clear: [])
+        _ = fields[0].textFieldShouldReturn(editors[0])
+        XCTAssertEqual(proxyFocused, 2)
+        XCTAssertTrue(editors[1].isFirstResponder, "the focus is back where it was: Next moves it")
+    }
+
+    /// Through the runner, a `submit`'s `focus()` runs before Return
+    /// decides: on a mounted field, even one the action's own batch made,
+    /// the field has the keyboard when the action returns; on a field in a
+    /// dialog sheet still presenting it is parked then. Either way Next
+    /// keeps off.
+    func testARunnersSubmitFocusIsInPlaceWhenReturnDecides() throws {
+        guard let scene = hostedWindowScene() else {
+            throw missing("scene", "a dialog sheet needs the hosted app's window scene")
+        }
+        let path = try XCTUnwrap(ProcessInfo.processInfo.environment["EXACT_RETURN_FOCUS_PLAN"], "build.mjs --test --ios compiles return-focus.contract")
+        let session = ExactApp.shared.makeSession(label: "return-focus")
+        self.session = session
+        let view = ExactView(session: session), host = UIViewController()
+        window = UIWindow(windowScene: scene)
+        window.frame = window.screen.bounds
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        view.frame = host.view.bounds
+        view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        host.view.addSubview(view)
+        XCTAssertNil(session.boot(plan: try Data(contentsOf: URL(fileURLWithPath: path)), size: view.bounds.size).error)
+        view.layoutIfNeeded()
+        let p = session.presenter
+        func node(_ id: String) -> NodeView? { p.views.values.first { $0.props["testId"] == id } }
+        func until(_ what: String, _ done: () -> Bool) {
+            let deadline = Date().addingTimeInterval(10)
+            while !done(), Date() < deadline { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.02)) }
+            XCTAssertTrue(done(), what)
+        }
+        func enter(_ id: String) throws {
+            let field = try XCTUnwrap(node(id), id)
+            _ = field.textFieldShouldReturn(try XCTUnwrap(field.field))
+        }
+        until("the home route is up") { node("rf-a")?.field?.window != nil }
+        until("no transition holds a focus back") { !p.navigation.inTransition && !p.modals.defersFocus }
+        func why() -> String { "\(p.pendingFocusObservation ?? [:]) navigation defers \(p.navigation.defersFocus) modals \(p.modals.defersFocus) applying \(p.applying)" }
+        XCTAssertTrue(try XCTUnwrap(node("rf-a")?.field).becomeFirstResponder())
+        try enter("rf-a")
+        XCTAssertNil(p.pendingFocusNode, "the focus landed inside the submit: \(why())")
+        XCTAssertTrue(node("rf-b")?.field?.isFirstResponder == true, "the submit's field keeps it; Next would have taken rf-d")
+        try enter("rf-b")
+        XCTAssertNil(p.pendingFocusNode, "the field the submit's own batch made took the focus inside it: \(why())")
+        XCTAssertTrue(node("rf-c")?.field?.isFirstResponder == true, "Next from rf-b would have taken rf-d")
+        try enter("rf-c")
+        let far = try XCTUnwrap(node("rf-far"))
+        XCTAssertTrue(p.pendingFocusNode === far, "the sheet's field waits for its presentation: \(why()) far first responder \(far.field?.isFirstResponder == true)")
+        XCTAssertFalse(node("rf-e")?.field?.isFirstResponder == true, "a parked focus is a move: no Next")
+        until("the parked focus lands") { far.field?.isFirstResponder == true }
+    }
+
     private final class PointTouch: UITouch {
         let point: CGPoint, target: UIView
         init(_ point: CGPoint, on target: UIView) { self.point = point; self.target = target; super.init() }
@@ -333,35 +496,51 @@ final class PlatformDefaultsIOSTests: XCTestCase {
         XCTAssertFalse(editors[0].isFirstResponder, "a tap on blank ground puts the keyboard away")
     }
 
-    /// LLP 1115.000 D9.1: with nothing written, a drag on a scroller that
-    /// scrolls vertically takes the keyboard down with it once it reaches
-    /// the keys, as a hand-built list or form has it; a sideways strip
-    /// leaves the keyboard alone. What the author wrote wins, `none`
-    /// included, and taking the word away gives the platform's answer back.
-    func testAVerticalScrollersDragTakesTheKeyboardUnlessItsAuthorSaysOtherwise() throws {
+    /// LLP 1115.000 D9.1: with nothing written, a drag on any scroller, the
+    /// page's own included, leaves the keyboard up, as UIKit's `.none` does on
+    /// a hand-built scroll view. What the author wrote wins, and taking the
+    /// word away gives UIKit's answer back.
+    func testAScrollersKeyboardDismissModeIsUIKitsUnlessItsAuthorSaysOtherwise() throws {
         let p = presenter([
             ["op": "create", "id": 1, "kind": "view"],
             ["op": "create", "id": 2, "kind": "view", "props": ["id": "n2"], "style": ["overflow_y": "scroll"]],
             ["op": "create", "id": 3, "kind": "view", "props": ["id": "n3"], "style": ["overflow_x": "scroll", "overflow_y": "hidden"]],
-            ["op": "create", "id": 4, "kind": "view", "props": ["keyboardDismissMode": "none"], "style": ["overflow_y": "auto"]],
             ["op": "create", "id": 5, "kind": "view", "props": ["keyboardDismissMode": "on-drag"], "style": ["overflow_y": "scroll"]],
-            ["op": "children", "id": 1, "ids": [2, 3, 4, 5]],
+            ["op": "children", "id": 1, "ids": [2, 3, 5]],
             ["op": "roots", "ids": [1]],
         ])
         func mode(_ id: UInt32) throws -> UIScrollView.KeyboardDismissMode { try XCTUnwrap(p.views[id]?.scroll).keyboardDismissMode }
-        XCTAssertEqual(try mode(2), .interactive, "unsaid, on a vertical scroller: the keyboard follows the drag")
-        XCTAssertEqual(try mode(3), UIScrollView.KeyboardDismissMode.none, "a sideways strip")
-        XCTAssertEqual(try mode(4), UIScrollView.KeyboardDismissMode.none, "an authored none wins")
+        XCTAssertEqual(try mode(2), UIScrollView.KeyboardDismissMode.none, "unsaid: UIKit's")
+        XCTAssertEqual(p.viewport.keyboardDismissMode, UIScrollView.KeyboardDismissMode.none, "the page's own scroller: UIKit's")
         XCTAssertEqual(try mode(5), .onDrag, "an authored on-drag wins")
-        XCTAssertEqual(NavigationHost.ownedChanges(try XCTUnwrap(p.views[2]?.scroll), of: try XCTUnwrap(p.views[2]), insetByUIKit: false), [],
-                       "the unsaid mode is what Exact wrote, so the ownership check does not report it")
+        XCTAssertEqual(RouteGeometry.ownedChanges(try XCTUnwrap(p.views[5]?.scroll), of: try XCTUnwrap(p.views[5]), insetByUIKit: false), [],
+                       "the authored mode is what Exact wrote, so the ownership check does not report it")
         p.apply(wireBatch([["op": "props", "id": 5, "set": [:], "clear": ["keyboardDismissMode"]],
-                           ["op": "props", "id": 2, "set": ["keyboardDismissMode": "none"], "clear": []]]))
-        XCTAssertEqual(try mode(5), .interactive, "the word taken away: the platform's again")
-        XCTAssertEqual(try mode(2), UIScrollView.KeyboardDismissMode.none)
-        // The axis it scrolls is part of the unsaid answer.
-        p.apply(wireBatch([["op": "style", "id": 3, "style": ["overflow_x": "scroll", "overflow_y": "scroll"]]]))
-        XCTAssertEqual(try mode(3), .interactive)
+                           ["op": "props", "id": 2, "set": ["keyboardDismissMode": "interactive"], "clear": []]]))
+        XCTAssertEqual(try mode(5), UIScrollView.KeyboardDismissMode.none, "the word taken away: UIKit's again")
+        XCTAssertEqual(try mode(2), .interactive, "a word written later")
+        p.apply(wireBatch([["op": "props", "id": 1, "set": ["keyboardDismissMode": "interactive"], "clear": []]]))
+        XCTAssertEqual(p.viewport.keyboardDismissMode, .interactive, "the page's own scroller takes the document root's")
+        p.apply(wireBatch([["op": "props", "id": 1, "set": [:], "clear": ["keyboardDismissMode"]]]))
+        XCTAssertEqual(p.viewport.keyboardDismissMode, UIScrollView.KeyboardDismissMode.none, "and UIKit's once it goes")
+        // Each of UIKit's five modes by its name (LLP 1123 D7), `none` last so that it changes the mode
+        let modes: [(String, UIScrollView.KeyboardDismissMode)] = [
+            ("on-drag", .onDrag), ("interactive", .interactive), ("on-drag-with-accessory", .onDragWithAccessory),
+            ("interactive-with-accessory", .interactiveWithAccessory), ("none", .none),
+        ]
+        for (said, expected) in modes {
+            p.apply(wireBatch([["op": "props", "id": 3, "set": ["keyboardDismissMode": said], "clear": []]]))
+            XCTAssertEqual(try mode(3), expected, said)
+        }
+        // The page's own scroller goes back to UIKit's with its document, destroyed by a batch or by a reset
+        p.apply(wireBatch([["op": "props", "id": 1, "set": ["keyboardDismissMode": "on-drag"], "clear": []]]))
+        XCTAssertEqual(p.viewport.keyboardDismissMode, .onDrag, "the document root's")
+        p.apply(wireBatch([["op": "roots", "ids": []], ["op": "destroy", "id": 1]]))
+        XCTAssertEqual(p.viewport.keyboardDismissMode, UIScrollView.KeyboardDismissMode.none, "once a batch destroys its document")
+        p.apply(wireBatch([["op": "create", "id": 9, "kind": "view", "props": ["keyboardDismissMode": "on-drag"]], ["op": "roots", "ids": [9]]]))
+        XCTAssertEqual(p.viewport.keyboardDismissMode, .onDrag, "a new document root's")
+        p.reset()
+        XCTAssertEqual(p.viewport.keyboardDismissMode, UIScrollView.KeyboardDismissMode.none, "once a reset takes its document")
     }
 
     /// LLP 1115.000 D11.6: a button's `aria-keyshortcuts` is a key command
@@ -371,7 +550,7 @@ final class PlatformDefaultsIOSTests: XCTestCase {
         let p = presenter([
             ["op": "create", "id": 1, "kind": "view"],
             ["op": "create", "id": 2, "kind": "button", "handlers": ["press"], "props": ["accessibilityKeyShortcuts": "Meta+n", "accessibilityLabel": "New Note"]],
-            ["op": "create", "id": 3, "kind": "button", "handlers": ["press"], "props": ["accessibilityKeyShortcuts": "Meta+Shift+f Escape"]],
+            ["op": "create", "id": 3, "kind": "button", "handlers": ["press"], "props": ["accessibilityKeyShortcuts": "Mod+Shift+O Escape"]],
             ["op": "children", "id": 1, "ids": [2, 3]],
             ["op": "roots", "ids": [1]],
             ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 400.0, "h": 400.0],
@@ -384,7 +563,7 @@ final class PlatformDefaultsIOSTests: XCTestCase {
         XCTAssertEqual(named.discoverabilityTitle, "New Note", "which is what the ⌘ overlay lists")
         XCTAssertTrue(named.wantsPriorityOverSystemBehavior)
         // A button with no name has nothing to be listed by.
-        let bare = try XCTUnwrap(commands.first { $0.input == "f" })
+        let bare = try XCTUnwrap(commands.first { $0.input == "o" && $0.modifierFlags == [.command, .shift] })
         XCTAssertEqual(bare.title, "")
         XCTAssertEqual(commands.count, 3)
     }

@@ -25,13 +25,17 @@ pub(crate) mod actions;
 mod cell;
 mod inputs;
 mod lines;
+mod list_style;
+use list_style::plain;
+pub(crate) use list_style::style;
 mod messages;
 pub(crate) use messages::folds;
 mod native;
+pub(crate) mod shadow;
 mod title;
 mod value;
 
-use cell::{lines as cell_lines, one_line, stacks, standard, text_stack};
+use cell::{one_line, stacks, standard_text_lines};
 use inputs::{column_row, field_beside_label, field_kind, hidden, switch, text_field, Field};
 use native::native_row;
 pub(crate) use native::{margins_said, native_rows};
@@ -39,10 +43,8 @@ use value::{grows, sized};
 
 use crate::{err, swipe_rows, tags, LowerError};
 use contract_syntax::{Attr, Expr, Node, Span, TemplatePart};
-use exact_kernel::StyleId;
-
-/// `listStyle`'s names (D2), UIKit's three list appearances.
-pub(crate) const STYLES: &[&str] = &["inset-grouped", "grouped", "plain"];
+use exact_kernel::{PropId, StyleId};
+use std::collections::HashSet;
 
 /// The colours the sheet writes that are one role on every platform (LLP
 /// 1095 D2, LLP 1115 §3, LLP 1115.000 D3.1): its labels. The ones a
@@ -67,67 +69,10 @@ const SUBHEADLINE: &str = "-exact-subheadline";
 
 use crate::metrics::grouped as metric;
 use actions::{action_cell, disclosure};
-use lines::{stack_lines, stack_of_lines, subtitle};
+use cell::over;
+pub(crate) use cell::row;
+use lines::{stack_lines, stack_of_lines};
 use title::{title_button, title_face};
-
-/// The style a grouped list's attributes ask for: `None` for any other
-/// element. `appearance` must be a literal (it decides what the node is),
-/// and `listStyle` is only a grouped list's.
-pub(crate) fn style(tag: &str, attrs: &[Attr]) -> Result<Option<&'static str>, LowerError> {
-    let grouped = match attrs.iter().rev().find(|a| a.name == "appearance") {
-        Some(a) if tag == "list" => match &a.value {
-            Expr::Str(v, _) => v == "auto",
-            _ => {
-                return err(
-                    "lower-grouped-list",
-                    "a `list`'s `appearance` is a literal: `\"auto\"` makes it a grouped list. To switch, write `if` with two lists",
-                    a.span,
-                )
-            }
-        },
-        _ => false,
-    };
-    let named = attrs.iter().rev().find(|a| a.name == "listStyle");
-    if !grouped {
-        return match named {
-            Some(a) => err(
-                "lower-grouped-list",
-                "`listStyle` styles a grouped list: `list appearance=\"auto\"`",
-                a.span,
-            ),
-            None => Ok(None),
-        };
-    }
-    if let Some(a) = attrs
-        .iter()
-        .find(|a| a.name == "virtualized" && !matches!(a.value, Expr::Bool(false, _)))
-    {
-        return err(
-            "lower-grouped-list",
-            "a grouped list builds every row (a settings screen, not a feed); it is never `virtualized`",
-            a.span,
-        );
-    }
-    match named.map(|a| (&a.value, a.span)) {
-        None => Ok(Some(STYLES[0])),
-        Some((Expr::Str(v, _), span)) => match STYLES.iter().find(|s| **s == v) {
-            Some(s) => Ok(Some(s)),
-            None => err(
-                "lower-grouped-list",
-                format!(
-                    "`listStyle=\"{v}\"` is not a list style; styles: {}",
-                    STYLES.join(", ")
-                ),
-                span,
-            ),
-        },
-        Some((_, span)) => err(
-            "lower-grouped-list",
-            "`listStyle` is a literal: the sheet Contract writes for the other hosts is chosen when the view compiles",
-            span,
-        ),
-    }
-}
 
 /// A sheet row's name mark: the lowering takes marked rows out before an
 /// element's classes and puts them under them (`split`), so a class, like an
@@ -135,11 +80,16 @@ pub(crate) fn style(tag: &str, attrs: &[Attr]) -> Result<Option<&'static str>, L
 pub(crate) const MARK: &str = "ua:";
 const BUTTON_CONTEXT: &str = "ua:button-context";
 const SEPARATED: &str = "ua:grouped-row-separator";
+const PLAIN_LABEL: &str = "ua:grouped-plain-label";
 
-/// Whether the sheet asks for the platform's separator under this row: the
-/// lowering sets `groupedRowSeparator`, which no author can write.
-pub(crate) fn row_separator(attrs: &[Attr]) -> bool {
-    attrs.iter().any(|a| a.name == SEPARATED)
+/// The sheet's flags for row presentation.
+pub(crate) fn row_flags(attrs: &[Attr]) -> impl Iterator<Item = PropId> + '_ {
+    [
+        (SEPARATED, PropId::GroupedRowSeparator),
+        (PLAIN_LABEL, PropId::GroupedPlainLabel),
+    ]
+    .into_iter()
+    .filter_map(|(mark, prop)| attrs.iter().any(|a| a.name == mark).then_some(prop))
 }
 
 /// Rows and their detail accessories belong to the grouped list's press
@@ -160,61 +110,24 @@ fn attr(name: &str, value: Expr, span: Span) -> Attr {
     }
 }
 
-/// A native button's children without the sheet a row's parts were given:
-/// they are its face, which carries no style (LLP 1069.011 D5).
+/// Remove the grouped-row sheet from a native button's face (LLP 1069.011 D5).
 pub(crate) fn unsheet(children: &[Node]) -> Option<Vec<Node>> {
-    fn strip(node: &Node) -> Node {
-        match node {
-            Node::Element {
-                tag,
-                positional,
-                attrs,
-                children,
-                span,
-                instance,
-            } => Node::Element {
-                tag: tag.clone(),
-                positional: positional.clone(),
-                attrs: attrs
-                    .iter()
-                    .filter(|a| !a.name.starts_with(MARK))
-                    .cloned()
-                    .collect(),
-                children: children.iter().map(strip).collect(),
-                span: *span,
-                instance: *instance,
-            },
-            Node::When {
-                tag,
-                cond,
-                then,
-                otherwise,
-                span,
-            } => Node::When {
-                tag: *tag,
-                cond: cond.clone(),
-                then: then.iter().map(strip).collect(),
-                otherwise: otherwise.iter().map(strip).collect(),
-                span: *span,
-            },
-            other => other.clone(),
+    fn strip(node: &mut Node) {
+        if let Node::Element { attrs, .. } = node {
+            attrs.retain(|a| !a.name.starts_with(MARK));
+        }
+        for list in node.child_lists_mut() {
+            list.iter_mut().for_each(strip);
         }
     }
-    fn marked(node: &Node) -> bool {
-        match node {
-            Node::Element {
-                attrs, children, ..
-            } => attrs.iter().any(|a| a.name.starts_with(MARK)) || children.iter().any(marked),
-            Node::When {
-                then, otherwise, ..
-            } => then.iter().chain(otherwise).any(marked),
-            _ => false,
-        }
-    }
-    children
-        .iter()
-        .any(marked)
-        .then(|| children.iter().map(strip).collect())
+    let marked = Node::walk(children).any(|node| {
+        matches!(node, Node::Element { attrs, .. } if attrs.iter().any(|a| a.name.starts_with(MARK)))
+    });
+    marked.then(|| {
+        let mut children = children.to_vec();
+        children.iter_mut().for_each(strip);
+        children
+    })
 }
 
 /// An element's sheet rows, unmarked, and its other attributes when it has
@@ -229,7 +142,10 @@ pub(crate) fn split(attrs: &[Attr]) -> (Vec<Attr>, Option<Vec<Attr>>) {
         .partition(|a| a.name.starts_with(MARK));
     let sheet = sheet
         .into_iter()
-        .filter(|a| ![BUTTON_CONTEXT, SEPARATED, actions::ACTION_MARK].contains(&a.name.as_str()))
+        .filter(|a| {
+            ![BUTTON_CONTEXT, SEPARATED, PLAIN_LABEL, actions::ACTION_MARK]
+                .contains(&a.name.as_str())
+        })
         .map(|a| Attr {
             name: a.name[MARK.len()..].to_owned(),
             ..a
@@ -255,7 +171,7 @@ fn mv(metric_name: &str, span: Span) -> Expr {
 /// The list's own sheet, before its author's rows; `listStyle` is always
 /// written, so a host finds a grouped list by its prop.
 pub(crate) fn list_rows(style: &'static str, span: Span) -> Vec<Attr> {
-    let ground = if style == "plain" {
+    let ground = if plain(style) {
         "ground-plain"
     } else {
         "ground"
@@ -279,6 +195,8 @@ pub(crate) fn sections(
     style: &'static str,
     children: &[Node],
     class: ClassRows<'_>,
+    constants: &crate::keyframes::Context<'_>,
+    declaration_arms: &HashSet<(u32, u8)>,
 ) -> Result<Vec<Node>, LowerError> {
     children
         .iter()
@@ -287,70 +205,11 @@ pub(crate) fn sections(
             // Only a section written first: one under control flow may
             // share its body with others, or come after nothing.
             let first = i == 0 && matches!(child, Node::Element { .. });
-            over(child, &mut |node| section(style, node, first, class))
+            over(child, constants, &mut |node, constants| {
+                section(style, node, first, class, constants, declaration_arms)
+            })
         })
         .collect()
-}
-
-/// `node` with `f` applied to each element it is or holds through `if`,
-/// `for` and `match`.
-fn over(
-    node: &Node,
-    f: &mut dyn FnMut(&Node) -> Result<Node, LowerError>,
-) -> Result<Node, LowerError> {
-    let all = |nodes: &[Node], f: &mut dyn FnMut(&Node) -> Result<Node, LowerError>| {
-        nodes
-            .iter()
-            .map(|n| over(n, f))
-            .collect::<Result<Vec<_>, _>>()
-    };
-    Ok(match node {
-        Node::Element { .. } => f(node)?,
-        Node::When {
-            tag,
-            cond,
-            then,
-            otherwise,
-            span,
-        } => Node::When {
-            tag: *tag,
-            cond: cond.clone(),
-            then: all(then, f)?,
-            otherwise: all(otherwise, f)?,
-            span: *span,
-        },
-        Node::Each {
-            tag,
-            var,
-            index,
-            list,
-            key,
-            body,
-            span,
-        } => Node::Each {
-            tag: *tag,
-            var: var.clone(),
-            index: index.clone(),
-            list: list.clone(),
-            key: key.clone(),
-            body: all(body, f)?,
-            span: *span,
-        },
-        Node::Match {
-            tag,
-            subject,
-            some,
-            none,
-            span,
-        } => Node::Match {
-            tag: *tag,
-            subject: subject.clone(),
-            some: (some.0.clone(), all(&some.1, f)?),
-            none: all(none, f)?,
-            span: *span,
-        },
-        Node::Use { .. } | Node::Children { .. } => node.clone(),
-    })
 }
 
 fn is(node: &Node, name: &str) -> bool {
@@ -365,6 +224,7 @@ fn shown_or_hidden(value: &Expr) -> bool {
         Expr::Str(v, _) => v == "block" || v == "none",
         Expr::None(_) => true,
         Expr::Ternary(_, yes, no, _) => shown_or_hidden(yes) && shown_or_hidden(no),
+        Expr::Let { body, .. } => shown_or_hidden(body),
         _ => false,
     }
 }
@@ -407,6 +267,8 @@ fn section(
     node: &Node,
     first: bool,
     class: ClassRows<'_>,
+    constants: &crate::keyframes::Context<'_>,
+    declaration_arms: &HashSet<(u32, u8)>,
 ) -> Result<Node, LowerError> {
     let Node::Element {
         tag,
@@ -415,6 +277,8 @@ fn section(
         children,
         span,
         instance,
+        place,
+        panel,
     } = node
     else {
         unreachable!("`over` passes elements")
@@ -427,12 +291,31 @@ fn section(
             span,
         );
     }
+    // @ref LLP 1094.000 D4 — nothing written in a grouped list's section drags out.
+    let dragged = Node::walk(std::slice::from_ref(node)).find_map(|n| match n {
+        Node::Element { attrs, .. } => attrs.iter().find(|a| crate::transfer::drags(a)),
+        _ => None,
+    });
+    if let Some(a) = dragged {
+        return Err(crate::transfer::grouped(a));
+    }
+    // @ref LLP 1094.000 D4 — the platform's cell lifts a grouped row, so nothing
+    // written in it shapes a lift: an attribute, or a class that sets one.
+    for n in Node::walk(std::slice::from_ref(node)) {
+        let Node::Element { attrs, .. } = n else {
+            continue;
+        };
+        if let Some(a) = attrs.iter().find(|a| crate::transfer::shapes_lift(&a.name)) {
+            return Err(crate::transfer::lift_grouped(a));
+        }
+        let classed = class(attrs)?
+            .is_some_and(|(_, rows)| rows.iter().any(|r| crate::transfer::shapes_lift(&r.name)));
+        if let Some(a) = attrs.iter().find(|a| a.name == "class").filter(|_| classed) {
+            return Err(crate::transfer::lift_grouped(a));
+        }
+    }
     // LLP 1116.017 D3, before the label's check: copied only when one folds.
-    let fold = |c: &Node| {
-        (is(c, "header") || is(c, "footer"))
-            .then(|| messages::fold_label(c))
-            .flatten()
-    };
+    let fold = |c: &Node| messages::fold_label(c, declaration_arms);
     let folded: Option<Vec<Node>> = children.iter().any(|c| fold(c).is_some()).then(|| {
         children
             .iter()
@@ -461,7 +344,6 @@ fn section(
             stray.span,
         );
     }
-    // UIKit draws a header or footer as one text.
     for label in children[..head]
         .iter()
         .chain(&children[children.len() - tail..])
@@ -473,8 +355,7 @@ fn section(
             ..
         } = label
         {
-            if !matches!(children.as_slice(), [only] if is(only, "text")) {
-                let message = messages::label(tag, children);
+            if let Some(message) = messages::label(tag, children) {
                 return err("lower-grouped-list", message, *span);
             }
         }
@@ -484,8 +365,7 @@ fn section(
     // leaves none beside a header or a footer, whose own padding is the
     // space; the Mac's form spaces a header and a footer by the section. A
     // plain list's sections meet.
-    let plain = style == "plain";
-    let mut sheet = if plain {
+    let mut sheet = if plain(style) {
         vec![n("margin-top", 0.0, span), n("margin-bottom", 0.0, span)]
     } else {
         let top = match (head == 1, first) {
@@ -519,10 +399,17 @@ fn section(
     for a in attrs.iter().filter(|a| a.name == "background-color") {
         match &a.value {
             Expr::Str(v, _) if v == "transparent" => cardless = true,
+            Expr::Str(_, _) => {
+                return err(
+                    "lower-grouped-list",
+                    "a section's `background-color` may only be the literal `\"transparent\"`, which drops its card: the system draws the card, so a colour is refused",
+                    a.span,
+                )
+            }
             _ => {
                 return err(
                     "lower-grouped-list",
-                    "a section's `background-color` is the literal `\"transparent\"`, which drops its card; the system draws the card otherwise",
+                    "a section's `background-color` may only be the literal `\"transparent\"`, written as is, which drops its card: a computed value is refused, even one that is `\"transparent\"`, because whether a section has a card is fixed when the app is built. To switch at run time, write two `section`s under an `if`, one with `background-color=\"transparent\"`",
                     a.span,
                 )
             }
@@ -543,6 +430,15 @@ fn section(
     // is the space above and below it and whether it shows; its text styles
     // reach the rows as they do in any box.
     let classed = class(attrs)?.map(|(_, rows)| rows).unwrap_or_default();
+    let authored: Vec<_> = classed.iter().chain(attrs).cloned().collect();
+    let shadows: Vec<_> = authored.iter().filter(|a| shadow::is_shadow(a)).collect();
+    if cardless && !shadows.is_empty() {
+        return err(
+            "lower-grouped-list",
+            "a section without its card takes no `box-shadow`: the shadow belongs to the card",
+            shadows[0].span,
+        );
+    }
     let drawn = |a: &Attr, row: &StyleId| match row {
         StyleId::MarginTop | StyleId::MarginBottom => true,
         StyleId::Display => shown_or_hidden(&a.value),
@@ -566,8 +462,16 @@ fn section(
         attrs
             .iter()
             .filter(|a| a.name != "background-color")
-            .cloned(),
+            .filter(|a| !shadow::moves_to_card(a))
+            .map(|a| {
+                if !shadows.is_empty() && a.name == "transition" {
+                    shadow::transition(a, false)
+                } else {
+                    a.clone()
+                }
+            }),
     );
+    sheet.push(shadow::mark(false, span));
     let label = |node: &Node, footer: bool| -> Node {
         let Node::Element {
             tag,
@@ -576,6 +480,8 @@ fn section(
             children,
             span,
             instance,
+            place,
+            panel,
         } = node
         else {
             unreachable!("a header or footer is an element")
@@ -609,6 +515,29 @@ fn section(
         if !footer {
             rows.push(m("font-weight", "header-weight", span));
         }
+        // UIKit's header view spans the card, and a hand-built header pins
+        // its content inside it: an inset a custom header's author writes is
+        // from the card's edge, so that side stands in by the card's inset.
+        let custom = !messages::text_label(children);
+        let card = match style {
+            "inset-grouped" => Some("card-inset"),
+            "grouped" => Some("edge-inset"),
+            _ => None,
+        };
+        if let (false, true, Some(card)) = (footer, custom, card) {
+            let says = |side: &str| {
+                attrs.iter().any(|a| {
+                    a.name == "padding"
+                        || a.name == "padding-inline"
+                        || a.name == format!("padding-{side}")
+                })
+            };
+            for side in ["left", "right"] {
+                if says(side) {
+                    rows.push(m(&format!("margin-{side}"), card, span));
+                }
+            }
+        }
         rows.extend(attrs.iter().cloned());
         Node::Element {
             tag: tag.clone(),
@@ -617,13 +546,14 @@ fn section(
             children: children.clone(),
             span,
             instance: *instance,
+            place: *place,
+            panel: *panel,
         }
     };
-    // A plain list has no card: its rows are the list's own ground, as
-    // UIKit's plain cells and an AppKit table's rows are, not a lighter fill.
+    // Plain rows use the list's ground, as UIKit's plain cells and AppKit's table rows do.
     let mut group = vec![if cardless {
         s("background-color", "transparent", span)
-    } else if style == "plain" {
+    } else if plain(style) {
         m("background-color", "ground-plain", span)
     } else {
         m("background-color", "card-fill", span)
@@ -672,14 +602,19 @@ fn section(
         group.push(m("row-gap", "separator-gap", span));
     }
     group.push(s("overflow", "hidden", span));
-    let mut styled = |n: &Node| {
+    // The card casts the shadow; the section also contains its header and footer.
+    if !shadows.is_empty() {
+        group.extend(shadow::card(attrs, &authored));
+        group.push(shadow::mark(true, span));
+    }
+    let mut styled = |n: &Node, constants: &crate::keyframes::Context<'_>| {
         Ok(swipe_rows::grouped(n, &|n, swiped| {
-            row(n, !cardless, swiped)
+            row(n, !cardless, swiped, class, constants)
         }))
     };
     let body = rows
         .iter()
-        .map(|r| over(r, &mut styled))
+        .map(|r| over(r, constants, &mut styled))
         .collect::<Result<Vec<_>, _>>()?;
     let mut out: Vec<Node> = children[..head].iter().map(|h| label(h, false)).collect();
     out.push(Node::Element {
@@ -689,6 +624,8 @@ fn section(
         children: body,
         span,
         instance: *instance,
+        place: None,
+        panel: None,
     });
     out.extend(
         children[children.len() - tail..]
@@ -702,6 +639,8 @@ fn section(
         children: out,
         span,
         instance: *instance,
+        place: *place,
+        panel: *panel,
     })
 }
 
@@ -750,27 +689,11 @@ pub(crate) fn accessory(apple: &str) -> Option<&'static str> {
 }
 
 fn with(node: &Node, sheet: Vec<Attr>) -> Node {
-    let Node::Element {
-        tag,
-        positional,
-        attrs,
-        children,
-        span,
-        instance,
-    } = node
-    else {
-        return node.clone();
-    };
-    let mut rows = sheet;
-    rows.extend(attrs.iter().cloned());
-    Node::Element {
-        tag: tag.clone(),
-        positional: positional.clone(),
-        attrs: rows,
-        children: children.clone(),
-        span: *span,
-        instance: *instance,
+    let mut styled = node.clone();
+    if let Node::Element { attrs, .. } = &mut styled {
+        attrs.splice(..0, sheet);
     }
+    styled
 }
 
 /// A field whose authored `flex` is a number alone (`flex=1`, CSS's `1 1
@@ -846,29 +769,19 @@ fn s_val(value: &str, span: Span) -> Expr {
     Expr::Str(value.into(), span)
 }
 
-/// A row and its direct parts: a cell's metrics (on iOS 52 high, 16 in, the
-/// text at 56 after an icon; on the Mac 36 high with 10 around its content),
-/// its separator, the icon, a value or subtitle in the secondary colour, an
-/// accessory's size and colour, and what a `destructive` row is: red text
-/// where the platform's list shows that, the platform's push button where
-/// its form shows one (the Mac's, LLP 1115.002 D6).
-/// `swiped`: the row is a swipe's content, which the platform's list
-/// carries as a custom row.
-/// A grouped list's row: the sheet's rows, without the look of an element
-/// that yields it to the row (`row_look`).
-fn row(node: &Node, separated: bool, swiped: bool) -> Node {
-    match crate::row_look::yielded(node) {
-        Some(own) => styled(&own, separated, swiped),
-        None => styled(node, separated, swiped),
-    }
-}
-
-fn styled(node: &Node, separated: bool, swiped: bool) -> Node {
+fn styled(
+    node: &Node,
+    authored_parts: Option<&[Node]>,
+    separated: bool,
+    swiped: bool,
+    class: ClassRows<'_>,
+) -> Node {
     let Node::Element {
         tag,
         attrs,
         children,
         span,
+        panel,
         ..
     } = node
     else {
@@ -944,8 +857,17 @@ fn styled(node: &Node, separated: bool, swiped: bool) -> Node {
     // a subtitle cell's space above and below (on iOS 15, 52 high for one
     // line). One or two texts are the subtitle cell's lines, which the kernel
     // reads as one; anything else is the author's own layout.
-    if column_row(tag, attrs) {
-        let stack = cell_lines(children);
+    let column = column_row(tag, attrs);
+    // A row that is a tab panel is no subtitle cell: its padding would be
+    // read from its child, which is in the panel's arm (`panels`).
+    let subtitle = panel.is_none() && cell::has_subtitle(attrs, children, column, class);
+    let row_minimum = if subtitle {
+        "stack-min-height"
+    } else {
+        "row-min-height"
+    };
+    if column {
+        let stack = standard_text_lines(children);
         let mut rows = context;
         rows.extend([
             s("display", "flex", span),
@@ -953,7 +875,7 @@ fn styled(node: &Node, separated: bool, swiped: bool) -> Node {
             s("justify-content", "center", span),
             m("gap", if stack { "stack-gap" } else { "row-gap" }, span),
             s("box-sizing", "border-box", span),
-            m("min-height", "stack-min-height", span),
+            m("min-height", row_minimum, span),
             m("padding-left", "row-inset", span),
             m("padding-right", "row-padding-end", span),
             m("padding-top", "stack-padding-block", span),
@@ -967,6 +889,8 @@ fn styled(node: &Node, separated: bool, swiped: bool) -> Node {
         let Node::Element {
             positional,
             instance,
+            place,
+            panel,
             ..
         } = node
         else {
@@ -983,18 +907,30 @@ fn styled(node: &Node, separated: bool, swiped: bool) -> Node {
             },
             span,
             instance: *instance,
+            place: *place,
+            panel: *panel,
         };
     }
-    let stack = text_stack(children);
-    // A stack of lines in the row (an author's `column` that is not the
-    // subtitle cell) keeps the cell's margins, as a hand-built cell pins its
-    // content to its content view's: the subtitle cell's space above and
-    // below (15 on iOS), as a `column` row has it. On the stack, not the row,
-    // so a taller part beside it (an avatar with its own margins) sets the
-    // height as before; a row whose author wrote its vertical padding has
-    // said the space. Without them its first line touched the card and its
-    // last the separator. Where the row itself is padded (the Mac's), the
-    // stack's share is nothing.
+    let content = cell::texts(
+        authored_parts
+            .unwrap_or(children)
+            .iter()
+            .filter(|c| !hidden(c))
+            .collect(),
+        false,
+    );
+    let subtitle_column = match content.as_slice() {
+        [Node::Element {
+            tag,
+            attrs,
+            children,
+            ..
+        }] if panel.is_none() && tag == "column" && standard_text_lines(children) => {
+            Some(attrs.as_slice())
+        }
+        _ => None,
+    };
+    let stack = subtitle_column.is_some();
     let lines = !stack
         && !attrs.iter().any(|a| {
             matches!(
@@ -1002,23 +938,30 @@ fn styled(node: &Node, separated: bool, swiped: bool) -> Node {
                 "padding" | "padding-top" | "padding-bottom"
             )
         });
-    let row_height = mv("row-min-height", span);
-    // A label beside a field: the row wraps, so where both do not fit (the
-    // accessibility text sizes) the field goes under the label, as in a
-    // SwiftUI `Form`, rather than squeezing the label to nothing.
+    // Wrap the field below its label at accessibility text sizes, as SwiftUI's `Form` does.
+    let row_padding = cell::row_padding(attrs, subtitle_column, class, span);
     let field = field_beside_label(children);
     let mut sheet = vec![
         s("display", "flex", span),
         s("flex-direction", "row", span),
         s("align-items", "center", span),
-        m("gap", "row-gap", span),
+        m("row-gap", "row-gap", span),
+        m("column-gap", "row-inline-gap", span),
         if destructive {
-            button("min-height", "button-min-height", row_height)
+            button(
+                "min-height",
+                if subtitle {
+                    "button-stack-min-height"
+                } else {
+                    "button-min-height"
+                },
+                mv(row_minimum, span),
+            )
         } else {
-            attr("min-height", row_height, span)
+            m("min-height", row_minimum, span)
         },
-        m("padding-top", "row-padding-block", span),
-        m("padding-bottom", "row-padding-block", span),
+        attr("padding-top", row_padding.clone(), span),
+        attr("padding-bottom", row_padding, span),
         s("font-size", BODY, span),
         attr("color", tint(ink), span),
         s("text-align", "start", span),
@@ -1026,11 +969,12 @@ fn styled(node: &Node, separated: bool, swiped: bool) -> Node {
         // value beside it, as a UILabel's does.
         s("overflow-wrap", "break-word", span),
     ];
+    sheet.retain(|a| !matches!(a.value, Expr::None(_)));
     // The standard cell's labels hyphenate (UIListContentConfiguration's
     // text has a hyphenationFactor of 1, iOS 27: "Alice Ander-son"). An
     // author's own content is a custom cell's, whose UILabel's factor is 0,
     // as SwiftUI's `Text` is: CSS's `manual`.
-    if standard(children) {
+    if stack || standard_text_lines(content) {
         sheet.push(s("hyphens", "auto", span));
     }
     if field.is_some() {
@@ -1112,6 +1056,8 @@ fn styled(node: &Node, separated: bool, swiped: bool) -> Node {
             i,
             last,
             stack,
+            row_attrs: attrs,
+            class,
             lines,
             field,
             titled: titled == Some(k),
@@ -1128,6 +1074,8 @@ fn styled(node: &Node, separated: bool, swiped: bool) -> Node {
         positional,
         span,
         instance,
+        place,
+        panel,
         ..
     } = node
     else {
@@ -1143,6 +1091,8 @@ fn styled(node: &Node, separated: bool, swiped: bool) -> Node {
         children: parts.iter().map(disclosure).collect(),
         span: *span,
         instance: *instance,
+        place: *place,
+        panel: *panel,
     }
 }
 
@@ -1153,8 +1103,10 @@ fn styled(node: &Node, separated: bool, swiped: bool) -> Node {
 struct Place<'a> {
     i: usize,
     last: usize,
-    /// Whether a `column` here is the row's text stack (`text_stack`).
+    /// Whether a `column` here is the row's text stack.
     stack: bool,
+    row_attrs: &'a [Attr],
+    class: ClassRows<'a>,
     /// Whether a stack of lines here takes the cell's margins (`stacks`).
     lines: bool,
     /// The field beside the row's label, if it is such a row.
@@ -1189,6 +1141,8 @@ fn part(child: &Node, at: Place<'_>, texts: &mut Count) -> Node {
         i,
         last,
         stack,
+        row_attrs,
+        class,
         lines,
         field,
         titled,
@@ -1315,7 +1269,7 @@ fn part(child: &Node, at: Place<'_>, texts: &mut Count) -> Node {
                 if title {
                     tint(Expr::Str(LABEL.into(), at))
                 } else {
-                    Expr::Str(SECONDARY.into(), at)
+                    value::ink(at)
                 }
             };
             let choose = |c: &Expr, a: Expr, b: Expr| {
@@ -1404,7 +1358,7 @@ fn part(child: &Node, at: Place<'_>, texts: &mut Count) -> Node {
                 vec![n("min-width", 0.0, at)],
             )
         }
-        ("column", _) if stack => subtitle(child),
+        ("column", _) if stack => cell::column(child, row_attrs, class),
         // A column around the title's one text is the title, as a stack of
         // lines is: a text after it is the value at the far edge, not a
         // second title sharing the row's room (grocery-list's quantity

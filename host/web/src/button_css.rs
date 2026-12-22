@@ -1,3 +1,27 @@
+/// Whether the node uses the platform button face.
+pub fn is_native_button(node_type: exact_kernel::NodeType, props: &exact_kernel::PropList) -> bool {
+    node_type == exact_kernel::NodeType::Control
+        && props.str(exact_kernel::PropId::Type) == Some("button")
+}
+
+/// The words for what a native button's author wrote of its size and padding, which the neutral
+/// look reads: `data-exact-said`'s, and the tokens of a breakpoint's rule (the JS build's
+/// `--exact-said-<word>`).
+pub fn button_size_words(written: exact_kernel::StyleMask) -> impl Iterator<Item = &'static str> {
+    use exact_kernel::StyleId::{
+        Height, MaxHeight, PaddingBottom, PaddingLeft, PaddingRight, PaddingTop, Width,
+    };
+    [
+        ("width", &[Width][..]),
+        ("height", &[Height][..]),
+        ("max-height", &[MaxHeight][..]),
+        ("padding-inline", &[PaddingLeft, PaddingRight][..]),
+        ("padding-block", &[PaddingTop, PaddingBottom][..]),
+    ]
+    .into_iter()
+    .filter_map(move |(word, ids)| ids.iter().any(|id| written.has(*id)).then_some(word))
+}
+
 /// Face layout metadata beside the authored CSS; reset on each native button so
 /// a parent's gap/direction/alignment never configures its semantic children.
 pub(super) fn rows(
@@ -71,8 +95,8 @@ pub(super) fn rows(
 
 /// Project a native button and its semantic face rows before browser layout.
 pub(super) fn face(node: &exact_kernel::NodeFacts<'_>, mut css: String) -> String {
-    use exact_kernel::{NodeType, PropId, StyleId};
-    if node.node_type == NodeType::Control && node.props.str(PropId::Type) == Some("button") {
+    use exact_kernel::{NodeType, StyleId};
+    if is_native_button(node.node_type, node.props) {
         let authored_css = css.clone();
         rows(node.style, &mut css, &|out, id| {
             let property = match id {
@@ -98,21 +122,42 @@ pub(super) fn face(node: &exact_kernel::NodeFacts<'_>, mut css: String) -> Strin
             css = css.replace("display:-webkit-box;", "");
             if node.style.line_clamp > 0 {
                 css.push_str(&format!(
-                    "--exact-button-clamp:{};--exact-button-title-display:-webkit-box;",
+                    "--exact-button-clamp:{};--exact-button-title-display:-webkit-box;--exact-button-title-overflow:hidden;",
                     node.style.line_clamp
                 ));
             }
         }
     }
+    // A bare button's inline padding, which the neutral sheet adds a checked menu's mark column to
+    // (neutral.css): the inline style outranks the sheet, which cannot read it.
+    if node.node_type == NodeType::Pressable {
+        let mut mirrors = String::new();
+        for row in css.split(';') {
+            for side in ["padding-left:", "padding-right:", "padding-inline-start:"] {
+                if let Some(value) = row.strip_prefix(side) {
+                    mirrors.push_str("--exact-");
+                    mirrors.push_str(side);
+                    mirrors.push_str(value);
+                    mirrors.push(';');
+                }
+            }
+        }
+        css.push_str(&mirrors);
+    }
     // A face text's own clamp overrides the button's inherited clamp.
     if node.node_type == NodeType::Text && node.style.mask.has(StyleId::LineClamp) {
         css.push_str(&format!(
-            "--exact-button-clamp:{};--exact-button-title-display:{};",
+            "--exact-button-clamp:{};--exact-button-title-display:{};--exact-button-title-overflow:{};",
             node.style.line_clamp,
             if node.style.line_clamp > 0 {
                 "-webkit-box"
             } else {
                 "block"
+            },
+            if node.style.line_clamp > 0 {
+                "hidden"
+            } else {
+                "clip"
             }
         ));
     }
@@ -149,5 +194,34 @@ mod tests {
         css.clear();
         super::rows(&style, &mut css, &|_, _| false);
         assert!(css.contains("--exact-button-row-gap:0px;"), "{css}");
+    }
+
+    #[test]
+    fn a_bare_button_copies_its_inline_padding_for_the_menu_mark() {
+        use exact_kernel::{NodeFacts, NodeType, PropList, StyleProps};
+        let style = StyleProps::default();
+        let props = PropList::new();
+        let node = |node_type| NodeFacts {
+            id: 1,
+            node_type,
+            style: &style,
+            props: &props,
+            is_root: false,
+            inline_run: false,
+            symbol_color: false,
+            has_looks: false,
+        };
+        let written = "padding-top:4px;padding-right:calc(2px + 1em);padding-left:4px;";
+        assert_eq!(
+            super::face(&node(NodeType::Pressable), written.into()),
+            format!("{written}--exact-padding-right:calc(2px + 1em);--exact-padding-left:4px;")
+        );
+        // The sheet's mirrored side, the end of an unsaid pair, is not the mark's.
+        let unsaid = "padding-inline-start:8px;padding-inline-end:8px;";
+        assert_eq!(
+            super::face(&node(NodeType::Pressable), unsaid.into()),
+            format!("{unsaid}--exact-padding-inline-start:8px;")
+        );
+        assert_eq!(super::face(&node(NodeType::View), written.into()), written);
     }
 }

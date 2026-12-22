@@ -5,13 +5,12 @@
   "id": "com.exact.live",
   "start_url": "/",
   "display": "standalone",
-  "theme_color": "#225b4c",
-  "background_color": "#f7f6f2",
   "app": {
     "id": "com.exact.live",
     "name": "Exact Live"
   },
   "rust": {
+    "data": { "crate": "exact-live-data", "type": "exact_live_data::Live" },
     "mode": "off"
   },
   "host": {

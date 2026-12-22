@@ -1,6 +1,6 @@
 // @exact/background-transfer on Apple (LLP 1133.017 D3, D4, D10, D17): Background
 // Fetch's names over the host's transfer carrier (`context.transfers`,
-// ExactKit's Transfers.swift), whose background `URLSession`s finish a
+// ExactWakeCarriers' Transfers.swift), whose background `URLSession`s finish a
 // transfer while the app is suspended or terminated and whose records
 // outlive the process.
 //
@@ -42,13 +42,13 @@ public final class BackgroundTransferModule: NSObject, ExactPackage {
         DispatchQueue.main.async { [self] in
             let id = args["id"] as? String ?? ""
             switch name {
-            case "backgroundFetch": reply(start(id, args))
+            case "backgroundFetch": start(id, args, reply: reply)
             case "backgroundFetchRegistration": reply(["exact:answer": registration(id) ?? NSNull()])
             case "backgroundFetchIds": reply(["exact:answer": context.transfers.ids])
             case "abortBackgroundFetch": reply(["exact:answer": context.transfers.abort(id: id)])
             case "retireBackgroundFetch":
                 context.transfers.retire(id: id)
-                if let folder = context.file(Self.kept(id)) { try? FileManager.default.removeItem(at: folder) }
+                if !id.isEmpty, let folder = context.directory(Self.kept(id)) { try? FileManager.default.removeItem(at: folder) }
                 context.log("background-transfer: \(id) retired")
                 changed()
                 reply([:])
@@ -63,12 +63,11 @@ public final class BackgroundTransferModule: NSObject, ExactPackage {
         context.changed("\(Self.name).backgroundFetchIds")
     }
 
-    /// The registration started, or the error's name.
-    private func start(_ id: String, _ args: [String: Any]) -> [String: Any] {
-        guard !id.isEmpty, let list = args["requests"] as? [[String: Any]], !list.isEmpty else { return ["error": "TypeError"] }
+    private func start(_ id: String, _ args: [String: Any], reply: @escaping ([String: Any]) -> Void) {
+        guard !id.isEmpty, let list = args["requests"] as? [[String: Any]], !list.isEmpty else { return reply(["error": "TypeError"]) }
         var requests: [[String: Any]] = []
         for r in list {
-            guard let url = r["url"] as? String else { return ["error": "TypeError"] }
+            guard let url = r["url"] as? String else { return reply(["error": "TypeError"]) }
             var out: [String: Any] = ["url": url]
             if let method = r["method"] as? String { out["method"] = method }
             var headers: [String: String] = [:]
@@ -77,20 +76,33 @@ public final class BackgroundTransferModule: NSObject, ExactPackage {
             }
             out["headers"] = headers
             if let from = r["bodyFrom"] as? String {
-                guard let file = context.file(from) else { return ["error": "NotAllowedError"] }
+                guard let file = context.file(from) else { return reply(["error": "NotAllowedError"]) }
                 out["bodyFrom"] = file.path
             }
+            if let form = r["form"], !(form is NSNull) {
+                guard let parts = form as? [[String: Any]] else { return reply(["error": "TypeError"]) }
+                out["form"] = parts
+            }
             if let to = r["saveTo"] as? String {
-                guard context.file(to) != nil else { return ["error": "NotAllowedError"] }
+                guard context.file(to) != nil else {
+                    let directory = context.directory(to).map(Self.isFolder) ?? false
+                    return reply(["error": directory ? "TypeError" : "NotAllowedError"])
+                }
                 out["saveTo"] = to
             }
             requests.append(out)
         }
         let ceiling = (args["downloadTotal"] as? NSNumber).map { $0.int64Value }
-        if let error = context.transfers.start(id: id, requests: requests, downloadTotal: ceiling) { return ["error": error] }
-        context.log("background-transfer: \(id) started, \(requests.count) request\(requests.count == 1 ? "" : "s")")
-        changed()
-        return registration(id) ?? [:]
+        let carrier = context.transfers, planned = requests
+        DispatchQueue.global(qos: .utility).async {
+            let error = carrier.start(id: id, requests: planned, downloadTotal: ceiling)
+            DispatchQueue.main.async { [self] in
+                if let error { return reply(["error": error]) }
+                context.log("background-transfer: \(id) started, \(planned.count) request\(planned.count == 1 ? "" : "s")")
+                changed()
+                reply(registration(id) ?? [:])
+            }
+        }
     }
 
     /// Where a registration's unsaid response bodies go.
@@ -116,20 +128,43 @@ public final class BackgroundTransferModule: NSObject, ExactPackage {
     }
 
     /// Move a record's body from the carrier to its app file: the request's
-    /// `saveTo`, else the registration's folder. Nil when it has none.
+    /// `saveTo`, else the registration's folder. Nil when it has none. A
+    /// folder there, which may have been made since `start`, is kept and the
+    /// body left with the carrier; a file there is replaced, and kept if
+    /// that fails. A move is remembered by a mark in the registration's
+    /// folder, so a later read names the file the body went to, and a
+    /// record that never had a body names none, though a file is there.
     private func place(_ id: String, _ x: [String: Any]) -> String? {
-        let target = x["saveTo"] as? String ?? "\(Self.kept(id))/\(x["index"] ?? 0)"
-        guard let dest = context.file(target) else { return nil }
+        let index = x["index"] ?? 0
+        let target = x["saveTo"] as? String ?? "\(Self.kept(id))/\(index)"
+        guard let dest = context.file(target), let mark = context.file("\(Self.kept(id))/\(index).placed") else { return nil }
         let fm = FileManager.default
         if let from = x["path"] as? String, fm.fileExists(atPath: from) {
-            try? fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? fm.removeItem(at: dest)
-            do { try fm.moveItem(at: URL(fileURLWithPath: from), to: dest) } catch {
+            guard !Self.isFolder(dest) else {
+                context.log("background-transfer: \(id): the body was not moved to \(target), a folder")
+                return nil
+            }
+            let body = URL(fileURLWithPath: from)
+            do {
+                if fm.fileExists(atPath: dest.path) {
+                    _ = try fm.replaceItemAt(dest, withItemAt: body)
+                } else {
+                    try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try fm.moveItem(at: body, to: dest)
+                }
+                try fm.createDirectory(at: mark.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data().write(to: mark)
+            } catch {
                 context.log("background-transfer: \(id): the body was not moved to \(target): \(error.localizedDescription)")
                 return nil
             }
         }
-        return fm.fileExists(atPath: dest.path) ? target : nil
+        return fm.fileExists(atPath: mark.path) && fm.fileExists(atPath: dest.path) && !Self.isFolder(dest) ? target : nil
+    }
+
+    private static func isFolder(_ url: URL) -> Bool {
+        var folder: ObjCBool = false
+        return FileManager.default.fileExists(atPath: url.path, isDirectory: &folder) && folder.boolValue
     }
 
     /// The host offers registrations that have ended: each raises its event.

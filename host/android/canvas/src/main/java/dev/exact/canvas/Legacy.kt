@@ -1,12 +1,15 @@
 package dev.exact.canvas
 
 import android.app.Activity
+import android.content.res.AssetFileDescriptor
 import android.graphics.Bitmap
+import android.graphics.ColorSpace
 import android.graphics.ImageDecoder
 import android.graphics.Point
 import android.graphics.Rect
 import android.graphics.RadialGradient
 import android.graphics.Shader
+import android.os.ParcelFileDescriptor
 import android.view.Display
 import android.view.HapticFeedbackConstants
 import android.view.View
@@ -25,16 +28,62 @@ import java.nio.ByteBuffer
  */
 @Suppress("DEPRECATION")
 object Legacy {
-    /** A JPEG, GIF or WebP (an animation's first frame) from exact2's Rust where `AImageDecoder` (API 30) is missing:
-     * the same platform decoder by its Java face, as the Rust asks that one, scaled to [width] by [height], cropped to
-     * [w] by [h] at ([x], [y]), into software ARGB_8888 pixels (`host/linux/src/canvas/legacy.rs`). [source] is the
-     * file, read in place during the call. Called on the Rust's decode threads. */
-    @JvmStatic fun decode(source: ByteBuffer, width: Int, height: Int, x: Int, y: Int, w: Int, h: Int): Bitmap =
-        ImageDecoder.decodeBitmap(ImageDecoder.createSource(source)) { d, _, _ ->
-            d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-            d.setTargetSize(width, height)
-            if (x != 0 || y != 0 || w != width || h != height) d.crop = Rect(x, y, x + w, y + h)
+    private class HeaderOnly : RuntimeException() {
+        override fun fillInStackTrace(): Throwable = this
+    }
+
+    /** A JPEG, GIF, WebP or HEIF/AVIF (first frame) from exact2's Rust where `AImageDecoder` (API 30) is missing:
+     * scaled to [width] by [height], cropped to [w] by [h] at ([x], [y]), into software ARGB_8888 pixels
+     * (`host/painted/src/canvas/legacy.rs`). When [header] is non-null, writes `[width, height, animated]` into it
+     * and returns null without decoding pixels. When [srgb] is true, converts wide-gamut sources into sRGB for the
+     * reader's sRGB bitmaps. Reads [source] in place when non-null, else duplicates [fd] without copying the file.
+     * Called on the Rust's decode threads. */
+    @JvmStatic fun decode(
+        source: ByteBuffer?,
+        fd: Int,
+        width: Int,
+        height: Int,
+        x: Int,
+        y: Int,
+        w: Int,
+        h: Int,
+        srgb: Boolean,
+        header: IntArray?,
+    ): Bitmap? {
+        var afd: AssetFileDescriptor? = null
+        val decoded = try {
+            val input = when {
+                source != null -> ImageDecoder.createSource(source)
+                fd >= 0 -> ImageDecoder.createSource {
+                    AssetFileDescriptor(
+                        ParcelFileDescriptor.fromFd(fd),
+                        0L,
+                        AssetFileDescriptor.UNKNOWN_LENGTH,
+                    ).also { afd = it }
+                }
+                else -> return null
+            }
+            ImageDecoder.decodeBitmap(input) { d, i, _ ->
+                if (header != null) {
+                    require(header.size >= 3) { "header buffer must hold 3 ints" }
+                    header[0] = i.size.width
+                    header[1] = i.size.height
+                    header[2] = if (i.isAnimated) 1 else 0
+                    throw HeaderOnly()
+                }
+                d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                if (srgb) d.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
+                d.setTargetSize(width, height)
+                if (x != 0 || y != 0 || w != width || h != height) d.crop = Rect(x, y, x + w, y + h)
+            }
+        } catch (_: HeaderOnly) {
+            return null
+        } finally {
+            runCatching { afd?.close() }
         }
+        if (decoded.config == Bitmap.Config.ARGB_8888) return decoded
+        return try { decoded.copy(Bitmap.Config.ARGB_8888, false) } finally { decoded.recycle() }
+    }
 
     /** The display the activity is on: `Context.getDisplay` is API 30. */
     fun display(activity: Activity): Display = activity.windowManager.defaultDisplay
@@ -59,10 +108,22 @@ object Legacy {
     }
 
     /** Dark icons in the bars over a light page, before `WindowInsetsController` (API 30). */
-    internal fun lightBars(window: Window, light: Boolean) {
+    internal fun lightBars(window: Window, statusLight: Boolean, navigationLight: Boolean) {
         val v = window.decorView
-        val bits = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
-        v.systemUiVisibility = if (light) v.systemUiVisibility or bits else v.systemUiVisibility and bits.inv()
+        val status = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+        val navigation = View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+        val mask = status or navigation
+        v.systemUiVisibility = (v.systemUiVisibility and mask.inv()) or
+            (if (statusLight) status else 0) or (if (navigationLight) navigation else 0)
+    }
+
+    /** The system bars hidden, or shown again, before `WindowInsetsController` (API 30): sticky immersive mode, where a
+     * swipe from an edge shows them over the page for a moment. */
+    internal fun hideBars(window: Window, hidden: Boolean) {
+        val v = window.decorView
+        val bits = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_FULLSCREEN or
+            View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+        v.systemUiVisibility = if (hidden) v.systemUiVisibility or bits else v.systemUiVisibility and bits.inv()
     }
 
     /** [ExactActivity]'s four insets from what API 29 has (`WindowInsets.Type` is API 30), read from the root's
@@ -87,8 +148,8 @@ object Legacy {
     internal fun node(host: View): AccessibilityNodeInfo = AccessibilityNodeInfo.obtain(host)
     internal fun node(host: View, id: Int): AccessibilityNodeInfo = AccessibilityNodeInfo.obtain(host, id)
     internal fun event(type: Int): AccessibilityEvent = AccessibilityEvent.obtain(type)
-    internal fun item(row: Int, column: Int, selected: Boolean): AccessibilityNodeInfo.CollectionItemInfo =
-        AccessibilityNodeInfo.CollectionItemInfo.obtain(row, 1, column, 1, false, selected)
+    internal fun item(row: Int, rows: Int, column: Int, columns: Int, heading: Boolean, selected: Boolean): AccessibilityNodeInfo.CollectionItemInfo =
+        AccessibilityNodeInfo.CollectionItemInfo.obtain(row, rows, column, columns, heading, selected)
     internal fun collection(rows: Int, columns: Int, selection: Int): AccessibilityNodeInfo.CollectionInfo =
         AccessibilityNodeInfo.CollectionInfo.obtain(rows, columns, false, selection)
     internal fun range(min: Float, max: Float, now: Float): AccessibilityNodeInfo.RangeInfo =

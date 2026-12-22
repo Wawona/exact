@@ -38,6 +38,35 @@ final class SpaceHitMacTests: XCTestCase {
         return (p, p.views[1]!, p.views[2]!)
     }
 
+    func testPerAxisScaleHitsAndMapsThroughNegativeAndCollapsedAxes() throws {
+        let (p, parent, child) = fixture(parent: [:], child: [:])
+        for (x, y) in [(1.0, 0.5), (-1.0, -0.5), (0.0, 0.5), (1.0, 0.0)] {
+            p.apply(wireBatch([["op": "present", "id": 2, "property": "scale", "x": x, "y": y]]))
+            let rect = child.drawnRect(child.bounds, in: parent)
+            XCTAssertEqual(rect.width, 100 * abs(x), accuracy: 1e-6)
+            XCTAssertEqual(rect.height, 100 * abs(y), accuracy: 1e-6)
+            for y: CGFloat in [60, 80, 100, 120, 140] {
+                XCTAssertEqual(hit(parent, 100, y) === child, x != 0 && y > 75 && y < 125 && child.scale.y != 0)
+            }
+            if x != 0 && y != 0 {
+                let point = CGPoint(x: 25, y: 80)
+                let local = child.local(child.drawnPoint(point))
+                XCTAssertEqual(local.x, point.x, accuracy: 1e-6)
+                XCTAssertEqual(local.y, point.y, accuracy: 1e-6)
+            }
+        }
+    }
+
+    func testAnAnimatedAxisUsesTheStaticSpatialTransform() {
+        let (p, _, child) = fixture(parent: [:], child: [:], frame: [50, 50, 120, 60],
+            present: [["op": "present", "id": 2, "property": "rotate", "x": -45.0, "y": 1.0, "w": 0.0, "h": 0.0]])
+        XCTAssertTrue(child.standsInSpace)
+        XCTAssertEqual(child.layer!.transform.m22, sqrt(0.5), accuracy: 1e-6)
+        XCTAssertEqual(child.layer!.transform.m11, 1, accuracy: 1e-6)
+        p.apply(wireBatch([["op": "present", "id": 2, "property": "rotate", "x": -90.0, "y": 1.0, "w": 0.0, "h": 0.0]]))
+        XCTAssertEqual(child.layer!.transform.m22, 0, accuracy: 1e-6)
+    }
+
     /// What the mouse finds at a point in the parent's coordinates.
     private func hit(_ parent: NodeView, _ x: CGFloat, _ y: CGFloat) -> NSView? {
         parent.hitTest(parent.superview!.convert(NSPoint(x: x, y: y), from: parent))
@@ -67,6 +96,28 @@ final class SpaceHitMacTests: XCTestCase {
         XCTAssertTrue(child.bounds.contains(child.local(inWindow)), "\(child.local(inWindow))")
         XCTAssertTrue(child.pressInside(inWindow))
         XCTAssertFalse(child.pressInside(parent.convert(NSPoint(x: 140, y: 100), to: nil)))
+    }
+
+    /// A layer playing a transform animation turns about its centre
+    /// (`NodeView.anchorLayer`); the perspective it holds for its children
+    /// is about its anchor, so it is placed again as the anchor moves, both
+    /// ways, and the turned child stays where it was drawn.
+    func testAnAnimatedHolderKeepsItsPerspective() {
+        let (p, parent, child) = fixture(child: ["rotate_axis": [0, 1, 0]], degrees: 60)
+        func width() -> CGFloat {
+            let xs = [CGPoint(x: 0, y: 0), CGPoint(x: 100, y: 0), CGPoint(x: 0, y: 100), CGPoint(x: 100, y: 100)].map { NodeView.map(child.plane!, $0).x }
+            return xs.max()! - xs.min()!
+        }
+        let drawn = width()
+        XCTAssertEqual(drawn, 52.46, accuracy: 0.01)
+        p.apply(wireBatch([["op": "animations", "id": 1, "specs": [["id": "grow#0#transform.scale.x", "k": "transform.scale.x", "s": 0.0, "dl": 0.0,
+            "d": 1.0, "n": -1.0, "t": [0.0, 1.0], "v": [1.0, 2.0], "c": [], "fill": 0.0]]]]))
+        XCTAssertEqual(parent.layer?.anchorPoint, CGPoint(x: 0.5, y: 0.5))
+        XCTAssertEqual(width(), drawn, accuracy: 0.01)
+        XCTAssertTrue(hit(parent, 75, 45) === child)
+        p.apply(wireBatch([["op": "animations", "id": 1, "specs": []]]))
+        XCTAssertEqual(parent.layer?.anchorPoint, .zero)
+        XCTAssertEqual(width(), drawn, accuracy: 0.01)
     }
 
     // Moved 100 px toward the viewer under a 300 px perspective from the
@@ -180,6 +231,26 @@ final class SpaceHitMacTests: XCTestCase {
         XCTAssertEqual(seen.minY, expected.y - clip.bounds.origin.y, accuracy: 1e-6)
         XCTAssertEqual(seen.width, 60, accuracy: 1e-6)
         XCTAssertEqual(seen.height, 60, accuracy: 1e-6)
+
+        button.placementHidden = true
+        button.placement = nil
+        button.alphaValue = 1
+        XCTAssertFalse(hit(box, 180, 80) === button, "A hidden placement has no hit")
+        XCTAssertEqual(button.accessibilityFrame(), .zero)
+
+        let child = NodeView(id: 4, kind: "view", presenter: p)
+        button.addSubview(child)
+        button.removeFromSuperview()
+        XCTAssertTrue(child.placedAncestor === button, "A detached hidden placement still covers its children")
+        let replacement = NodeView(id: button.id, kind: "view", presenter: p)
+        replacement.addSubview(child)
+        replacement.placement = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0]
+        button.placementHidden = false
+        XCTAssertTrue(child.placedAncestor === replacement, "Clearing the old view leaves its replacement placed")
+        replacement.placement = nil
+        XCTAssertNil(child.placedAncestor)
+        try XCTUnwrap(canvas.overlay).addSubview(button)
+        XCTAssertTrue(hit(box, 120, 20) === button, "Clearing placement restores the ordinary hit")
     }
 
     func testAnUnturnedBoxIsUnchanged() {
@@ -193,6 +264,81 @@ final class SpaceHitMacTests: XCTestCase {
         let (_, flat, plain) = fixture(child: [:])
         XCTAssertNil(plain.plane, "an untransformed box keeps AppKit's own geometry")
         XCTAssertTrue(hit(flat, 55, 55) === plain)
+    }
+
+    /// The document reaches each box where it is drawn: a plain box outside
+    /// the root's laid-out content, and a box under a translated one, moved
+    /// with it (`documentOverflow`).
+    func testTheDocumentReachesBoxesWhereTheyAreDrawn() {
+        _ = NSApplication.shared
+        let p = Presenter()
+        p.viewport.frame = NSRect(x: 0, y: 0, width: 400, height: 300)
+        let window = NSWindow(contentRect: p.viewport.frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = p.viewport
+        self.window = window
+        p.apply(wireBatch((1...5).map { ["op": "create", "id": $0, "kind": "view", "style": [String: Any]()] } + [
+            ["op": "children", "id": 1, "ids": [2, 4]],
+            ["op": "children", "id": 2, "ids": [3]],
+            ["op": "children", "id": 4, "ids": [5]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 400.0, "h": 300.0],
+            ["op": "content", "id": 1, "w": 400.0, "h": 300.0],
+            ["op": "frame", "id": 2, "x": 10.0, "y": 10.0, "w": 100.0, "h": 50.0],
+            ["op": "frame", "id": 3, "x": 590.0, "y": 20.0, "w": 10.0, "h": 10.0],
+            ["op": "frame", "id": 4, "x": 0.0, "y": 100.0, "w": 100.0, "h": 50.0],
+            ["op": "frame", "id": 5, "x": 0.0, "y": 0.0, "w": 40.0, "h": 400.0],
+            ["op": "present", "id": 4, "property": "translate", "x": 0.0, "y": 200.0, "w": 0.0, "h": 0.0],
+        ]))
+        p.viewport.layoutSubtreeIfNeeded()
+        p.fitDocument()
+        XCTAssertEqual(p.root.frame.width, 610, accuracy: 1e-6, "the plain box's right edge: 10 + 590 + 10")
+        XCTAssertEqual(p.root.frame.height, 700, accuracy: 1e-6, "the moved box's child: 100 + 200 + 400")
+    }
+
+    /// A one-axis overflow clip (`clip` beside `visible`) bounds descendants
+    /// on its clipped axis while still letting them extend `documentOverflow`
+    /// past its visible axis.
+    func testOneAxisClipExtendsDocumentOverflowOnItsVisibleAxisOnly() {
+        _ = NSApplication.shared
+        let p = Presenter()
+        p.viewport.frame = NSRect(x: 0, y: 0, width: 400, height: 300)
+        let window = NSWindow(contentRect: p.viewport.frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = p.viewport
+        self.window = window
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "style": [String: Any]()],
+            ["op": "create", "id": 2, "kind": "view", "style": ["overflow_x": "clip", "overflow_y": "visible"]],
+            ["op": "create", "id": 3, "kind": "view", "style": [String: Any]()],
+            ["op": "create", "id": 4, "kind": "view", "style": [String: Any]()],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "children", "id": 2, "ids": [3, 4]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 400.0, "h": 300.0],
+            ["op": "content", "id": 1, "w": 400.0, "h": 300.0],
+            ["op": "frame", "id": 2, "x": 10.0, "y": 10.0, "w": 100.0, "h": 50.0],
+            // Past the visible Y axis (bottom = 10 + 500 = 510), within clipped X.
+            ["op": "frame", "id": 3, "x": 10.0, "y": 400.0, "w": 40.0, "h": 100.0],
+            // Past the clipped X axis (right = 10 + 700 = 710): clipped to 110, must not widen root.
+            ["op": "frame", "id": 4, "x": 600.0, "y": 0.0, "w": 100.0, "h": 40.0],
+        ]))
+        p.viewport.layoutSubtreeIfNeeded()
+        p.fitDocument()
+        XCTAssertEqual(p.root.frame.width, 400, accuracy: 1e-6, "clipped X descendant must not widen document")
+        XCTAssertEqual(p.root.frame.height, 510, accuracy: 1e-6, "visible Y descendant extends document: 10 + 400 + 100")
+
+        let moveChild = wireBatch([["op": "present", "id": 3, "property": "translate", "x": 0, "y": 100]])
+        p.apply(moveChild)
+        XCTAssertEqual(p.root.frame.height, 610, accuracy: 1e-6)
+        p.apply(wireBatch([["op": "style", "id": 2, "style": ["overflow_x": "clip", "overflow_y": "clip"]]]))
+        XCTAssertEqual(p.root.frame.height, 300, accuracy: 1e-6)
+        XCTAssertTrue(p.preservesDocumentFit(moveChild))
+        p.apply(moveChild)
+        XCTAssertEqual(p.root.frame.height, 300, accuracy: 1e-6)
+
+        p.apply(wireBatch([["op": "present", "id": 2, "property": "translate", "x": 0, "y": 400]]))
+        XCTAssertEqual(p.root.frame.height, 460, accuracy: 1e-6, "the clipping box itself moved")
     }
 }
 #endif

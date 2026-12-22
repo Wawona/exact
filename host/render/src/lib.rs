@@ -19,7 +19,10 @@
 #![deny(missing_docs)]
 
 mod activation;
+mod best;
+mod cli;
 mod compare;
+mod delivery;
 mod direct;
 mod encode;
 mod executor;
@@ -35,10 +38,12 @@ mod source;
 mod stream;
 mod viewport;
 
+pub use cli::{main, main_with};
 pub use direct::boot_swap_js;
-pub use executor::Executor;
+pub use executor::{pump, Executor};
 pub use page::{capture, capture_js, page, page_with_rules, scroll_document_js};
-pub use pages::pages;
+pub use pages::{pages, Listed};
+pub use requests::{render_with_at, settle};
 pub use serve::{expire_renders, Serve, Server, Stopper};
 pub use source::Anonymous;
 
@@ -47,11 +52,9 @@ pub use source::Anonymous;
 pub(crate) use activation::{activation, inference};
 use exact_kernel::Kernel;
 use exact_plan::{Plan, RenderPolicy};
-use exact_runner::{
-    DataSource, Dispatch, FailureKind, Interrupt, Outcome, RequestOut, Runner, RunnerError,
-};
+use exact_runner::{DataSource, Dispatch, FailureKind, Interrupt, Outcome, RequestOut, Runner};
 use exact_web::document::{
-    build_locations, checkpoint, digest, project, read_checkpoint, route_at, Document, Site,
+    build_locations, checkpoint, digest, project_at, read_checkpoint, route_at, Document, Site,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -102,7 +105,7 @@ pub struct Rendered {
     pub document: Document,
     /// What `<head>` holds after the shell's charset and base.
     pub head: String,
-    /// The checkpoint, as the page carries it.
+    /// The encoded checkpoint, carried inline or named by the page.
     pub checkpoint: String,
     /// The document's digest (LLP 1048.000 D6), which the page carries
     /// beside the checkpoint for the runtime to match.
@@ -121,6 +124,11 @@ pub struct Rendered {
     /// (written so without a kernel, LLP 1048.004): the page doesn't
     /// rewrite it (`page::for_runtime`), and the digest is over this form.
     pub runtime_form: bool,
+    /// Whether the document restores the reader's saved appearance before paint.
+    pub chooses_scheme: bool,
+    /// The render drew secure randomness, which is the device's (LLP
+    /// 1069.005 D2): its page is its reader's alone.
+    pub drew: bool,
 }
 
 /// Render `plan` at `location` with a source from `data`, waiting at most
@@ -146,21 +154,10 @@ pub enum Ids {
     Runtime,
     /// None the reader keeps (the JavaScript runtime adopts by tag and drops
     /// them, `page::for_runtime`): the settled runner's tree is projected
-    /// when it is the checkpoint boot's, but for an open stream's `pending(x)`
-    /// ([`projects_as_booted`]),
-    /// saving the second tree (~1.4 ms of RealWorld's ~4.5 ms CPU a page).
+    /// when it is the checkpoint boot's, but for the differences
+    /// [`projects_as_booted`] names, saving the second tree (~1.4 ms of
+    /// RealWorld's ~4.5 ms CPU a page).
     Any,
-}
-
-/// The document writer for the runtime that adopts the page: JavaScript
-/// uses conditional CSS fills; wasm uses the kernel's resolved rows.
-fn project_for<D: DataSource>(
-    ids: Ids,
-) -> fn(&Runner<D>) -> Result<Document, exact_web::document::DocumentError> {
-    match ids {
-        Ids::Runtime => project,
-        Ids::Any => exact_web::document::project_for_js,
-    }
 }
 
 /// Whether the tree a runner settles to projects as the tree one booted from
@@ -171,28 +168,41 @@ fn project_for<D: DataSource>(
 /// in a boot from the checkpoint. An initializer reads props, injects and
 /// earlier slots, and a prop may carry a parent's resource (a row's state
 /// seeded from it, `host/web-js/conformance/budget.contract`); such a plan
-/// renders with a kernel. One difference is not looked for, since a plan
-/// does not say which source streams: a view that reads `pending(x)` of an
-/// open stream reads false here and true in a boot whose source can answer at
-/// once, which asks the stream again (LLP 1048.000 D6). A runtime whose first
-/// tree differs this way renders the page afresh.
+/// renders with a kernel. A plan says neither which source streams nor which
+/// elements of a list share their arguments, so what follows from either is
+/// not looked for (LLP 1048.000 D6). A view that reads `pending(x)` of an open
+/// stream reads false here and true in a boot that asks the stream again,
+/// as the runtime's does. An element that the render left
+/// pending, beside one with equal arguments that answered, shows as pending
+/// here and as answered in a boot, since the two make the same request. The
+/// JavaScript runtime adopts such a page by tag: its boot commit writes over a
+/// value that differs, and builds the page afresh where a node's tag differs.
 pub fn projects_as_booted(plan: &Plan) -> bool {
     use exact_plan::Opcode::*;
     plan.slots.iter().all(|slot| {
-        exact_runner::vm::instructions(plan.code(slot.init)).all(|i| {
+        exact_runner::vm::transitive_instructions(plan, plan.code(slot.init)).all(|i| {
             i.is_ok_and(|i| {
-                !matches!(
-                    i.op,
-                    LoadResource
-                        | LoadDerive
-                        | PendingResource
-                        | FailedResource
-                        | FailureResource
-                        | PendingMutation
-                )
+                !(i.op == LoadDerive && plan.unsettled_body(i.args[0] as u32).is_none())
+                    && !matches!(
+                        i.op,
+                        LoadResource
+                            | PendingResource
+                            | FailedResource
+                            | FailureResource
+                            | PendingMutation
+                    )
             })
         })
     })
+}
+
+/// Whether a page at `location` leaves its covered routes unbuilt (LLP 1038):
+/// a `render=build` page the JavaScript runtime adopts, which builds a route
+/// when a navigation reveals it. The wasm runtime defers no route as it
+/// boots, so its page holds each one, numbered where that boot numbers it,
+/// and its checkpoint carries their answers.
+fn defers_routes(plan: &Plan, location: &str, ids: Ids) -> bool {
+    ids == Ids::Any && route_at(plan, location).is_some_and(|r| r.render == RenderPolicy::Build)
 }
 
 /// [`render`], with the view ids the document must carry.
@@ -248,6 +258,11 @@ pub(crate) fn direct_for(plan: &Plan, ids: Ids, projection: Projection) -> Resul
         if !projects_as_booted(plan) {
             return Err("a slot's initializer reads a resource".into());
         }
+        if exact_runner::uses::portals(plan) {
+            // The fold declines it (runner/src/instance/document.rs); said
+            // here, the page goes to the kernel without settling twice.
+            return Err("a portal".into());
+        }
         Ok(())
     };
     match projection {
@@ -279,14 +294,13 @@ pub fn render_with<D: DataSource + 'static, F: Fn() -> D>(
         ids,
         projection,
         render_time(),
+        &Default::default(),
     )
 }
 
-/// [`render_with`], with a fixed render timestamp in milliseconds since the
-/// Unix epoch, including every initializer, resource argument and checkpoint.
 #[allow(clippy::too_many_arguments)]
-pub fn render_with_at<D: DataSource + 'static, F: Fn() -> D>(
-    plan: &Plan,
+pub(crate) fn render_with_faults_at<D: DataSource + 'static, F: Fn() -> D>(
+    plan: impl Into<exact_runner::Program>,
     data: &F,
     viewport: exact_runner::Viewport,
     location: &str,
@@ -295,35 +309,49 @@ pub fn render_with_at<D: DataSource + 'static, F: Fn() -> D>(
     ids: Ids,
     projection: Projection,
     now_ms: f64,
+    delivery: &exact_runner::delivery::Delivery,
+    faults: Option<&exact_runner::runner::faults::Faults>,
+    tables: Option<&exact_web::document::NodeTables>,
 ) -> Result<Rendered, String> {
+    let program = plan.into();
+    let plan = &program;
     let direct = direct_for(plan, ids, projection)?;
+    let tables = tables.filter(|_| ids == Ids::Any);
+    let defer_media = tables.is_some_and(|t| !t.media.is_empty());
     let mut page = settle_at(
-        plan, data, viewport, location, deadline, direct, now_ms, None,
+        plan,
+        data,
+        viewport,
+        location,
+        deadline,
+        direct,
+        now_ms,
+        delivery,
+        None,
+        faults,
+        defer_media,
+        ids,
     )?;
     let settled_tree = if direct {
         match page.runner.document_tree() {
             Ok(tree) => {
-                let (document, _) =
-                    exact_web::document::project_tree(&tree, &page.runner, Default::default())
-                        .map_err(|e| e.to_string())?;
+                let (document, _) = exact_web::document::project_tree(
+                    &tree,
+                    &page.runner,
+                    exact_web::document::Writing {
+                        js_target: ids == Ids::Any,
+                        prioritize_image: true,
+                        tables,
+                        ..exact_web::document::Writing::at(location)
+                    },
+                )
+                .map_err(|e| e.to_string())?;
                 Some((document, tree.handlers(plan)))
             }
-            // What the kernel-free fold doesn't cover, or a tree a kernel
-            // would have refused: the page renders again, with a kernel,
-            // which writes it or reports the refusal as ever.
             Err(why) if projection == Projection::Auto => {
-                crate::log(format_args!("render {location}: with a kernel ({why})"));
-                retire(page, data);
-                return render_with_at(
-                    plan,
-                    data,
-                    viewport,
-                    location,
-                    site,
-                    deadline,
-                    ids,
-                    Projection::Kernel,
-                    now_ms,
+                return with_kernel(
+                    plan, data, page, &why, viewport, location, site, deadline, delivery, faults,
+                    tables,
                 );
             }
             Err(why) => {
@@ -333,50 +361,153 @@ pub fn render_with_at<D: DataSource + 'static, F: Fn() -> D>(
         }
     } else if ids == Ids::Any && projects_as_booted(plan) {
         Some((
-            project_for(ids)(&page.runner).map_err(|e| e.to_string())?,
+            project_at(&page.runner, location, ids == Ids::Any, tables)
+                .map_err(|e| e.to_string())?,
             page.runner.handlers(),
         ))
     } else {
         None
     };
+    written(
+        plan,
+        data,
+        page,
+        settled_tree,
+        viewport,
+        location,
+        site,
+        ids,
+        delivery,
+        tables,
+    )
+}
+
+/// A settled page whose tree has no kernel-free document (`why`), written
+/// with a kernel. What the fold doesn't cover is projected from the page's
+/// checkpoint, so no source is asked a second time. A tree a kernel would
+/// refuse is rendered again with one, which reports the refusal.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn with_kernel<D: DataSource + 'static, F: Fn() -> D>(
+    plan: &exact_runner::Program,
+    data: &F,
+    page: Settling<D>,
+    why: &exact_runner::DocTreeError,
+    viewport: exact_runner::Viewport,
+    location: &str,
+    site: &Site,
+    deadline: Duration,
+    delivery: &exact_runner::delivery::Delivery,
+    faults: Option<&exact_runner::runner::faults::Faults>,
+    tables: Option<&exact_web::document::NodeTables>,
+) -> Result<Rendered, String> {
+    crate::log(format_args!("render {location}: with a kernel ({why})"));
+    if matches!(why, exact_runner::DocTreeError::Unsupported(_)) {
+        return written(
+            plan,
+            data,
+            page,
+            None,
+            viewport,
+            location,
+            site,
+            Ids::Any,
+            delivery,
+            tables,
+        );
+    }
+    let now_ms = page.runner.now_ms();
+    retire(page, data);
+    render_with_faults_at(
+        plan,
+        data,
+        viewport,
+        location,
+        site,
+        deadline,
+        Ids::Any,
+        Projection::Kernel,
+        now_ms,
+        delivery,
+        faults,
+        tables,
+    )
+}
+
+/// A settled page's [`Rendered`]: its document is `settled_tree` (with its
+/// handlers), the settled runner's own projection, or else the checkpoint's.
+#[allow(clippy::too_many_arguments)]
+fn written<D: DataSource + 'static, F: Fn() -> D>(
+    plan: &exact_runner::Program,
+    data: &F,
+    mut page: Settling<D>,
+    settled_tree: Option<(Document, Handlers)>,
+    viewport: exact_runner::Viewport,
+    location: &str,
+    site: &Site,
+    ids: Ids,
+    delivery: &exact_runner::delivery::Delivery,
+    tables: Option<&exact_web::document::NodeTables>,
+) -> Result<Rendered, String> {
     let (checkpoint, settled, clocked) = (page.checkpoint.clone(), page.settled, page.clocked);
+    let mut drew = ambient_tainted(&mut page.runner);
     retire(page, data);
     // @ref LLP 1048.000 D6 — the document is the checkpoint's projection,
     // from a runner booted from the page's checkpoint with a fresh source,
     // as the runtime boots: its first tree is built in one pass, so its view
     // ids are the runtime's, a pending answer's placeholder included. The
-    // runner that settled built its tree as answers arrived. What the boot
-    // asks is never run. A document whose ids nobody keeps is the settled
-    // tree's projection where that is the same ([`Ids::Any`]).
+    // runner that settled built its tree as answers arrived. The boot asks
+    // an open stream again (`ask_at_launch`), which a ready source answers,
+    // so a view that reads `pending` of it shows its placeholder. A document
+    // whose ids nobody keeps is the settled tree's projection where that is
+    // the same ([`Ids::Any`]); where it is booted, its boot asks no stream
+    // again, and it shows the answer the render waited for.
     let state = read_checkpoint(&checkpoint).map_err(|e| format!("the checkpoint: {e}"))?;
     let (document, handlers) = match settled_tree {
         Some(settled) => settled,
         None => {
-            let mut booted = Runner::boot_checkpoint(
-                plan.clone(),
-                Anonymous::new(data()),
-                Kernel::with_monospace_on_demand(),
-                &state,
-                Vec::new(),
-                Default::default(),
-                viewport,
-                location,
-            )
-            .map_err(|e| format!("boot from the checkpoint: {e:?}"))?;
+            let defer = defers_routes(plan, location, ids);
+            let defer_media = ids == Ids::Any && tables.is_some_and(|t| !t.media.is_empty());
+            let mut seed = state.clone();
+            if ids == Ids::Any {
+                seed.open.clear();
+            }
+            let mut booted = exact_runner::page::Platform::Web
+                .boot(|| {
+                    exact_runner::page::defer_media(defer_media, || {
+                        exact_runner::page::defer_covered_routes(defer, || {
+                            Runner::boot_checkpoint(
+                                plan.clone(),
+                                Anonymous::new(data()),
+                                Kernel::with_monospace_on_demand(),
+                                &seed,
+                                Vec::new(),
+                                delivery.clone(),
+                                viewport,
+                                location,
+                            )
+                        })
+                    })
+                })
+                .map_err(|e| format!("boot from the checkpoint: {e:?}"))?;
             booted
                 .build_every_tab()
                 .map_err(|e| format!("boot from the checkpoint: {e:?}"))?;
+            // An open stream asked again at boot may draw or read the ambient clock
+            drew |= ambient_tainted(&mut booted);
             (
-                project_for(ids)(&booted).map_err(|e| e.to_string())?,
+                project_at(&booted, location, ids == Ids::Any, tables)
+                    .map_err(|e| e.to_string())?,
                 booted.handlers(),
             )
         }
     };
     // Only the JavaScript runtime's pages, whose document carries no view
     // ids, infer an activation (LLP 1048.007 D1).
-    let clocked = clocked || ids != Ids::Any;
+    let js = ids == Ids::Any;
+    let clocked = clocked || !js;
     finish(
         plan, site, location, document, handlers, checkpoint, state, settled, clocked, viewport,
+        drew, js,
     )
 }
 
@@ -408,14 +539,18 @@ pub(crate) type OnBoot<'a, D> = &'a mut dyn FnMut(&mut Runner<Anonymous<D>>);
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn settle_at<D: DataSource + 'static, F: Fn() -> D>(
-    plan: &Plan,
+    plan: &exact_runner::Program,
     data: &F,
     viewport: exact_runner::Viewport,
     location: &str,
     deadline: Duration,
     detached: bool,
     now_ms: f64,
+    delivery: &exact_runner::delivery::Delivery,
     on_boot: Option<OnBoot<'_, D>>,
+    faults: Option<&exact_runner::runner::faults::Faults>,
+    defer_media: bool,
+    ids: Ids,
 ) -> Result<Settling<D>, String> {
     // Both complete documents and streamed JS pages settle through this entry.
     exact_kernel::style::roles::set_column(exact_kernel::style::roles::Column::Neutral);
@@ -427,7 +562,7 @@ pub(crate) fn settle_at<D: DataSource + 'static, F: Fn() -> D>(
     // with it, instead of building a realm per render (LLP 1048.000 D10's
     // fresh realm). For anonymous pages only: a realm's module state (its
     // caches, counters) carries from one render to the next.
-    let warm = warm_realms();
+    let warm = warm_realms() && faults.is_none();
     // The last render's runner, if its worker did not drop it after sending.
     retire_renders();
     let pooled = warm
@@ -450,14 +585,22 @@ pub(crate) fn settle_at<D: DataSource + 'static, F: Fn() -> D>(
     // transport's connections to an origin are reused (a fresh TLS
     // connection per render cost RealWorld most of its latency, measured
     // 2026-09-28); one that hit its deadline, with work in flight, is dropped.
-    let grants = exact_runner::DataSource::grants(&settling).to_string();
-    let executor = EXECUTORS
-        .with(|pool| {
-            let mut pool = pool.borrow_mut();
-            let at = pool.iter().position(|(g, _)| *g == grants)?;
-            Some(pool.swap_remove(at).1)
-        })
-        .unwrap_or_else(|| Executor::start(&grants));
+    // The origins its declared sources carry too (LLP 1162.001 D3).
+    // HTTP answers belong to the server, across workers and expired renders
+    // (LLP 1153.001 D7); no runner or module state enters that cache.
+    let grants =
+        exact_runner::grants::with_declared(exact_runner::DataSource::grants(&settling), plan);
+    let executor = if faults.is_some() {
+        Executor::start_with_cache(&grants, exact_executor::SharedHttpCache::new())
+    } else {
+        EXECUTORS
+            .with(|pool| {
+                let mut pool = pool.borrow_mut();
+                let at = pool.iter().position(|(g, _)| *g == grants)?;
+                Some(pool.swap_remove(at).1)
+            })
+            .unwrap_or_else(|| Executor::start(&grants))
+    };
     let until = Instant::now() + deadline;
     let watchdog = Watchdog::arm(settling.interrupt(), until);
     let kernel = || {
@@ -467,7 +610,24 @@ pub(crate) fn settle_at<D: DataSource + 'static, F: Fn() -> D>(
             Kernel::with_monospace_on_demand()
         }
     };
-    let boot = |source| Runner::boot_at(plan.clone(), source, kernel(), viewport, location, now_ms);
+    let defer = defers_routes(plan, location, ids);
+    let boot = |source| {
+        exact_runner::page::Platform::Web.boot(|| {
+            exact_runner::page::defer_media(defer_media, || {
+                exact_runner::page::defer_covered_routes(defer, || {
+                    Runner::boot_at(
+                        plan.clone(),
+                        source,
+                        kernel(),
+                        viewport,
+                        location,
+                        now_ms,
+                        delivery.clone(),
+                    )
+                })
+            })
+        })
+    };
     // A realm made ahead (or kept warm) is active, so boot asks its sources
     // itself: a call the deadline stops there is the deadline, as it is in
     // `activate` for a fresh realm. The page boots again on a realm not yet
@@ -481,6 +641,8 @@ pub(crate) fn settle_at<D: DataSource + 'static, F: Fn() -> D>(
         ),
         Err(e) => return Err(format!("boot: {e:?}")),
     };
+    // A render takes its table from this request, never the process environment.
+    runner.share_faults(&faults.cloned().unwrap_or_default());
     // The page is the web's: its packages answer as there, not as on this machine.
     runner.set_module_target("web");
     // A rendered page holds every tab panel, which the JS target adopts at
@@ -509,7 +671,7 @@ pub(crate) fn settle_at<D: DataSource + 'static, F: Fn() -> D>(
     // Whatever is still in flight is abandoned with the render; an executor
     // with nothing in flight goes back to this worker's pool, its open
     // streams let go.
-    if matches!(settled, Settled::Deadline) {
+    if matches!(settled, Settled::Deadline) || faults.is_some() {
         drop(executor);
     } else {
         executor.forget(|_| false);
@@ -526,22 +688,38 @@ pub(crate) fn settle_at<D: DataSource + 'static, F: Fn() -> D>(
     })
 }
 
+/// Whether a render drew randomness or read the ambient clock (including module-level taint,
+/// LLP 1195.000 D2.4): such a page is neither shared across readers nor emitted by `render=build`.
+pub(crate) fn ambient_tainted<D: DataSource>(runner: &mut Runner<D>) -> bool {
+    let (clock, entropy) = runner.data().ambient_taint("");
+    runner.store().entropy_draws() > 0 || runner.store().clock_reads() > 0 || clock || entropy
+}
+
 /// A settled render's runner, done with: its realm kept warm
-/// (`EXACT_RENDER_REALMS=warm`, a render that settled), and the runner
-/// dropped once the page is sent ([`retire_renders`]), off the response's
-/// path.
+/// (`EXACT_RENDER_REALMS=warm`, a render that settled and drew nothing,
+/// since its module may hold a draw, which is the device's: LLP 1069.005
+/// D2), and the runner dropped once the page is sent ([`retire_renders`]),
+/// off the response's path.
 pub(crate) fn retire<D: DataSource + 'static, F: Fn() -> D>(page: Settling<D>, data: &F) {
     let Settling {
         mut runner,
         settled,
         ..
     } = page;
-    if warm_realms() && !matches!(settled, Settled::Deadline) {
+    if warm_realms()
+        && runner.faults().is_empty()
+        && !matches!(settled, Settled::Deadline)
+        && !runner.data().abandoned_work_in_flight()
+        && !ambient_tainted(&mut runner)
+    {
         let used = std::mem::replace(runner.data(), Anonymous::new(data()));
         REALMS.with(|p| p.borrow_mut().push(Box::new(used)));
     }
     RETIRED.with(|r| r.borrow_mut().push(Box::new(runner)));
 }
+
+/// The events each view of a document hears.
+type Handlers = exact_kernel::SortedMap<exact_kernel::ViewId, Vec<exact_plan::EventKind>>;
 
 /// The rendered page's head, digest and activation around its document.
 #[allow(clippy::too_many_arguments)]
@@ -550,18 +728,20 @@ pub(crate) fn finish(
     site: &Site,
     location: &str,
     document: Document,
-    handlers: exact_kernel::SortedMap<exact_kernel::ViewId, Vec<exact_plan::EventKind>>,
+    handlers: Handlers,
     checkpoint: String,
     state: exact_runner::Checkpoint,
     settled: Settled,
     clocked: bool,
     viewport: exact_runner::Viewport,
+    drew: bool,
+    js: bool,
 ) -> Result<Rendered, String> {
     let head = document
         .page_head(plan, site, location)
         .map_err(|e| e.to_string())?;
     let digest = digest(&encoded(plan), location, &checkpoint, &document.root);
-    let (activation, wake) = activation(plan, location, &state, &handlers, clocked, &viewport);
+    let (activation, wake) = activation(plan, location, &state, &handlers, clocked, &viewport, js);
     Ok(Rendered {
         document,
         head,
@@ -572,6 +752,8 @@ pub(crate) fn finish(
         wake,
         activate: activation,
         runtime_form: false,
+        chooses_scheme: exact_runner::uses::chooses_scheme(plan),
+        drew,
     })
 }
 
@@ -635,12 +817,21 @@ pub(crate) fn shutdown_render_thread() {
 /// on the thread that will use it (an engine never crosses a thread), and
 /// every realm made is one a render would have made, so the CPU is moved
 /// off the request's path, not added. A source that cannot load now is
-/// left for the render to make, and to report.
-pub(crate) fn make_realm<D: DataSource + 'static>(data: fn() -> D) {
+/// left for the render to make, and to report. It is bound to `plan`, the
+/// server's, before it loads, as a render's own source is: what a module
+/// reads of the plan while it initializes (the page's language, for a
+/// formatter it builds then) is what its render will read. The identity
+/// gate comes first, as at boot: another app's source is neither bound nor
+/// loaded here, and its render's boot refuses it.
+pub(crate) fn make_realm<D: DataSource + 'static>(data: fn() -> D, plan: &Plan) {
     if warm_realms() || MADE.with(|m| m.borrow().is_some()) {
         return;
     }
     let mut source = Anonymous::new(data());
+    if !plan.is_app(source.app_id()) {
+        return;
+    }
+    source.bind(plan);
     if matches!(source.preload(), Ok(true)) && source.activate().is_ok() {
         MADE.with(|m| *m.borrow_mut() = Some(Box::new(source)));
     }
@@ -771,75 +962,6 @@ fn activate<D: DataSource>(runner: &mut Runner<D>, until: Instant) -> Result<(),
     Ok(())
 }
 
-/// Run `runner`'s requests through `executor` until none is in flight but
-/// the ones the environment refused, or until `deadline`. Each reply is a
-/// commit, as on a host; a failed request is the source's data to shape
-/// (LLP 1016 D4). A reply the source cannot shape is the render's failure.
-pub fn settle<D: DataSource>(
-    runner: &mut Runner<D>,
-    executor: &Executor,
-    deadline: Instant,
-) -> Result<Settled, RunnerError> {
-    let mut held = Held::default();
-    loop {
-        requests::hand_out(runner, executor, &mut held);
-        if requests::settle_aborts(runner, executor)? {
-            continue;
-        }
-        // Check before taking the next reply: an open stream may always have
-        // one waiting.
-        if runner
-            .pending()
-            .iter()
-            // A re-ask's wait is the runner's, never the executor's: no timer
-            // fires here, and the checkpoint lists it for the client to ask.
-            // A stream that has answered is open, not in flight: the page
-            // shows its message, and the checkpoint lists it for the client
-            // to subscribe again. A mutation's stream ends with the render.
-            .all(|(_, t)| {
-                held.refused.contains(t)
-                    || held.busy.contains(t)
-                    || runner.is_reask_wait(*t)
-                    || runner.is_open_stream(*t)
-            })
-        {
-            return Ok(if held.busy.is_empty() {
-                Settled::Complete
-            } else {
-                Settled::Busy
-            });
-        }
-        let outcomes = executor.drain();
-        if !outcomes.is_empty() {
-            for (ticket, outcome, elapsed_ms) in outcomes {
-                // Refused by the environment (a grant the host doesn't hold):
-                // the resource keeps its placeholder for the client.
-                if matches!(
-                    outcome,
-                    Outcome::Failed {
-                        kind: FailureKind::Refused,
-                        ..
-                    }
-                ) {
-                    held.refused.insert(ticket);
-                    continue;
-                }
-                runner.fulfill_measured(ticket, outcome, elapsed_ms)?;
-            }
-            // Replies that keep coming (an answer re-asked without end) still
-            // meet the deadline.
-            if Instant::now() >= deadline {
-                return Ok(Settled::Deadline);
-            }
-            continue;
-        }
-        if Instant::now() >= deadline {
-            return Ok(Settled::Deadline);
-        }
-        executor.wait(deadline);
-    }
-}
-
 /// What the last commit asked for goes to the executor (LLP 1016 D2); a
 /// continuation is dispatched on this thread, after that commit (LLP
 /// 1027.002 D3), and one its source holds waits for a later release.
@@ -885,285 +1007,6 @@ fn run(executor: &Executor, held: &mut Held, r: RequestOut, dispatch: Dispatch) 
     };
     if admitted.is_err() {
         held.busy.insert(ticket);
-    }
-}
-
-/// An app's pages as documents, for the web build and the parity check:
-///
-/// `<app>-render [--plan <app.plan>] [--viewport <w>x<h>] [--name <name>]
-/// [--origin <url>] [--deadline <ms>] [--shell <index.html>] (--build |
-/// <location>…)`
-///
-/// renders each location with a fresh runner and executor at the page
-/// viewport (the bake's 390 × 844 unless told) within the deadline (2 s
-/// unless told), and prints one JSON line each: `location`, `notfound`,
-/// `status` (503 when the deadline passed with requests in flight),
-/// `settled`, `robots`, `root` (what `#exact-root` holds), `head` (what
-/// `<head>` holds after the shell's charset and base), `checkpoint`,
-/// `digest`, and with `--shell` the whole `page` ([`page`]), or `error`.
-/// `--compare` renders each location with a kernel and without one (LLP
-/// 1048.004 D6) and prints `same`, or the first difference (`differs`), or
-/// why the page has no kernel-free render (`direct`) — with `--shell` the
-/// streamed page too; any difference fails the run.
-/// `--build` renders every location the plan declares `render=build`
-/// (`exact_web::document::build_locations`) and every page a build route's
-/// `pages=` source lists. `baked` is the app's own plan; the web build
-/// passes the one it extracted from the shipped wasm instead. `data` makes
-/// the app's source: a fresh one for each render (two per render, D6), for
-/// each enumeration, and for the server's grants — so an entry is one call,
-/// `exact_render::main(PLAN, || …)`, with no wrapper to forward the source's
-/// methods.
-///
-/// `--serve <dist> [--port <n>] [--renders <n>] [--queue <n>] [--lifetime
-/// <s>] [--generations <dir>]` is the server instead ([`Server`]): the built
-/// web app on loopback, its plan the dist's own `app.plan` unless `--plan`
-/// names one; `--generations` keeps the builds of `app.wasm` it serves, to
-/// send the next as a delta ([`Serve::generations`]).
-/// It prints `serving http://127.0.0.1:<port>/`, then a line per render.
-pub fn main<D: DataSource + 'static>(baked: &[u8], data: fn() -> D) -> std::process::ExitCode {
-    use std::process::ExitCode;
-    let mut args = std::env::args().skip(1);
-    let mut plan = baked.to_vec();
-    let mut viewport = exact_runner::Viewport::default();
-    let (mut name, mut origin) = (String::new(), None::<String>);
-    let mut locations: Vec<(String, bool)> = Vec::new();
-    let mut build = false;
-    let mut compare = false;
-    let mut deadline = DEADLINE;
-    let (mut shell, mut rules) = (None::<String>, None::<String>);
-    let (mut serve, mut planned) = (None::<std::path::PathBuf>, false);
-    let mut generations = None::<std::path::PathBuf>;
-    let (mut port, mut renders, mut queue, mut lifetime) = (0u16, 4usize, 32usize, 60u64);
-    let usage = || {
-        eprintln!("usage: render [--plan <app.plan>] [--viewport <w>x<h>] [--name <name>] [--origin <url>] [--deadline <ms>] ([--shell <index.html>] [--compare] (--build | <location>…) | --serve <dist> [--port <n>] [--renders <n>] [--queue <n>] [--lifetime <s>] [--generations <dir>])");
-        ExitCode::from(2)
-    };
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--plan" => match args.next().map(std::fs::read) {
-                Some(Ok(bytes)) => {
-                    plan = bytes;
-                    planned = true;
-                }
-                Some(Err(e)) => {
-                    eprintln!("render: --plan: {e}");
-                    return ExitCode::FAILURE;
-                }
-                None => return usage(),
-            },
-            "--viewport" => {
-                let size = args.next().and_then(|v| {
-                    let (w, h) = v.split_once('x')?;
-                    Some((w.parse().ok()?, h.parse().ok()?))
-                });
-                let Some((width, height)) = size else {
-                    return usage();
-                };
-                viewport = exact_runner::Viewport::sized(width, height);
-            }
-            "--name" => match args.next() {
-                Some(value) => name = value,
-                None => return usage(),
-            },
-            "--origin" => match args.next() {
-                Some(value) => origin = Some(value),
-                None => return usage(),
-            },
-            "--deadline" => match args.next().and_then(|ms| ms.parse().ok()) {
-                Some(ms) => deadline = Duration::from_millis(ms),
-                None => return usage(),
-            },
-            "--shell" => match args.next().map(|path| {
-                // The build's analyzed sheet beside it (LLP 1048.007 D4).
-                let beside = std::path::Path::new(&path).with_file_name(".gen/page-style.json");
-                rules = std::fs::read_to_string(beside).ok();
-                std::fs::read_to_string(path)
-            }) {
-                Some(Ok(text)) => shell = Some(text),
-                Some(Err(e)) => {
-                    eprintln!("render: --shell: {e}");
-                    return ExitCode::FAILURE;
-                }
-                None => return usage(),
-            },
-            "--build" => build = true,
-            "--compare" => compare = true,
-            "--serve" => match args.next() {
-                Some(dist) => serve = Some(dist.into()),
-                None => return usage(),
-            },
-            "--generations" => match args.next() {
-                Some(dir) => generations = Some(dir.into()),
-                None => return usage(),
-            },
-            "--port" | "--renders" | "--queue" | "--lifetime" => {
-                let Some(n) = args.next().and_then(|n| n.parse::<u64>().ok()) else {
-                    return usage();
-                };
-                match arg.as_str() {
-                    "--port" => port = n.try_into().unwrap_or(0),
-                    "--renders" => renders = n as usize,
-                    "--queue" => queue = n as usize,
-                    _ => lifetime = n,
-                }
-            }
-            _ if arg.starts_with('/') => locations.push((arg, false)),
-            _ => return usage(),
-        }
-    }
-    if let (Some(dist), false) = (&serve, planned) {
-        match std::fs::read(dist.join("app.plan")) {
-            Ok(bytes) => plan = bytes,
-            Err(e) => {
-                eprintln!("render: {}/app.plan: {e}", dist.display());
-                return ExitCode::FAILURE;
-            }
-        }
-    }
-    let decoded = match Plan::decode(&plan) {
-        Ok(decoded) => decoded,
-        Err(e) => {
-            eprintln!("render: the plan: {e:?}");
-            return ExitCode::FAILURE;
-        }
-    };
-    if let Some(dist) = serve {
-        let grants = data().grants().to_string();
-        let config = Serve {
-            dist,
-            port,
-            name,
-            origin,
-            deadline,
-            renders,
-            queue,
-            viewport,
-            lifetime: Duration::from_secs(lifetime),
-            generations,
-        };
-        let server = match Server::bind(config, decoded, &grants) {
-            Ok(server) => server,
-            Err(e) => {
-                eprintln!("render: serve: {e}");
-                return ExitCode::FAILURE;
-            }
-        };
-        return run_server(server, data);
-    }
-    if build {
-        match build_locations(&decoded) {
-            Ok(found) => locations.extend(found),
-            Err(e) => {
-                eprintln!("render: {e}");
-                return ExitCode::FAILURE;
-            }
-        }
-        // @ref LLP 1048.000 D2 — and every page a build route's source lists.
-        for row in decoded
-            .routes
-            .iter()
-            .filter(|r| r.render == RenderPolicy::Build)
-        {
-            match pages(&decoded, data(), row, deadline) {
-                Ok(found) => locations.extend(found.into_iter().map(|l| (l, false))),
-                Err(e) => {
-                    eprintln!("render: {e}");
-                    return ExitCode::FAILURE;
-                }
-            }
-        }
-    } else if locations.is_empty() {
-        return usage();
-    }
-    let site = Site {
-        name: &name,
-        origin: origin.as_deref(),
-    };
-    let mut failed = false;
-    for (location, listed) in &locations {
-        // The not-found document, or any location the router sends there.
-        let notfound = *listed || route_at(&decoded, location).is_some_and(|r| r.notfound);
-        let mut line = format!("{{\"location\":{}", json(location));
-        if compare {
-            let fields = compare::location(
-                &decoded,
-                &data,
-                viewport,
-                location,
-                &site,
-                deadline,
-                shell.as_deref(),
-            );
-            failed |= fields.starts_with(",\"same\":false");
-            line.push_str(&fields);
-            line.push('}');
-            println!("{line}");
-            continue;
-        }
-        let ids = if shell.as_deref().is_some_and(page::is_js) {
-            Ids::Any
-        } else {
-            Ids::Runtime
-        };
-        let rendered = render_with(
-            &decoded,
-            &data,
-            viewport,
-            location,
-            &site,
-            deadline,
-            ids,
-            Projection::Kernel,
-        )
-        .and_then(|rendered| {
-            let page = shell
-                .as_deref()
-                .map(|shell| match &rules {
-                    Some(rules) => page_with_rules(shell, rules, &rendered),
-                    None => page(shell, &rendered),
-                })
-                .transpose()?;
-            Ok((rendered, page))
-        });
-        match rendered {
-            Ok((rendered, page)) => {
-                let settled = rendered.settled == Settled::Complete;
-                let status = rendered.status(notfound);
-                let _ = write!(
-                    line,
-                    ",\"notfound\":{notfound},\"status\":{status},\"settled\":{settled},\"robots\":{}",
-                    rendered
-                        .document
-                        .head
-                        .robots
-                        .as_deref()
-                        .map_or_else(|| "null".into(), json)
-                );
-                for (field, value) in [
-                    ("root", &rendered.document.root),
-                    ("head", &rendered.head),
-                    ("checkpoint", &rendered.checkpoint),
-                    ("digest", &rendered.digest),
-                ] {
-                    let _ = write!(line, ",\"{field}\":{}", json(value));
-                }
-                if let Some(page) = &page {
-                    let _ = write!(line, ",\"page\":{}", json(page));
-                }
-            }
-            Err(error) => {
-                failed = true;
-                let _ = write!(line, ",\"error\":{}", json(&error));
-            }
-        }
-        line.push('}');
-        println!("{line}");
-    }
-    shutdown_render_thread();
-    if failed {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
     }
 }
 
@@ -1226,18 +1069,41 @@ fn json(text: &str) -> String {
 mod realm_tests {
     use super::*;
     use exact_runner::{Answer, DataError, Store};
-    use std::sync::atomic::AtomicUsize;
 
-    static MADE_SOURCES: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        /// The sources this thread made.
+        static MADE_SOURCES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// What this thread's sources were asked, in order, each by its number: `bind`, and `load` at its first
+        /// `activate`.
+        static ASKED: std::cell::RefCell<Vec<(usize, &'static str)>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// The app this thread's sources say they are.
+        static APP: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+    }
 
-    /// A source that names itself: its number, in the order made.
-    struct Counted(usize);
+    /// A source that names itself: its number, in the order made, and whether it has loaded.
+    struct Counted(usize, bool);
 
     fn counted() -> Counted {
-        Counted(MADE_SOURCES.fetch_add(1, Ordering::SeqCst))
+        Counted(MADE_SOURCES.replace(MADE_SOURCES.get() + 1), false)
+    }
+
+    fn asked() -> Vec<(usize, &'static str)> {
+        ASKED.with(|asked| std::mem::take(&mut *asked.borrow_mut()))
     }
 
     impl DataSource for Counted {
+        fn app_id(&self) -> &str {
+            APP.get()
+        }
+        fn bind(&mut self, _: &Plan) {
+            ASKED.with(|asked| asked.borrow_mut().push((self.0, "bind")));
+        }
+        fn activate(&mut self) -> Result<(), DataError> {
+            if !std::mem::replace(&mut self.1, true) {
+                ASKED.with(|asked| asked.borrow_mut().push((self.0, "load")));
+            }
+            Ok(())
+        }
         fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
             Err(DataError::UnknownSource(source.into()))
         }
@@ -1261,41 +1127,78 @@ mod realm_tests {
 
     use exact_plan::Value;
 
-    /// D10: a realm made ahead serves the next render, and only that one.
-    #[test]
-    fn a_realm_made_ahead_serves_one_render() {
+    fn placeholder() -> Plan {
         let src = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../contract/corpus/placeholder.contract"),
         )
         .unwrap();
-        let plan = contract::compile(&src).unwrap();
-        let site = Site {
-            name: "Blog",
-            origin: None,
-        };
+        contract::compile(&src).unwrap()
+    }
+
+    const SITE: Site = Site {
+        name: "Blog",
+        origin: None,
+    };
+
+    /// D10: a realm made ahead serves the next render, and only that one. It is bound to the plan before it
+    /// loads, as a render's own is, and its render's boot binds it to that plan again. Each render's second
+    /// source is the one its document boots from the checkpoint.
+    #[test]
+    fn a_realm_made_ahead_serves_one_render() {
+        let plan = placeholder();
         let render = || {
             render(
                 &plan,
                 counted,
                 Default::default(),
                 "/post/7",
-                &site,
+                &SITE,
                 DEADLINE,
             )
             .unwrap()
             .document
             .root
         };
-        make_realm(counted);
-        let made = MADE_SOURCES.load(Ordering::SeqCst) - 1;
+        make_realm(counted, &plan);
+        let made = MADE_SOURCES.get() - 1;
+        assert_eq!(asked(), [(made, "bind"), (made, "load")]);
         let first = render();
         assert!(first.contains(&format!(">source-{made}<")), "{first}");
+        assert_eq!(asked(), [(made, "bind"), (made + 1, "bind")]);
         let second = render();
         assert!(!second.contains(&format!(">source-{made}<")), "{second}");
+        assert_eq!(
+            asked(),
+            [(made + 2, "bind"), (made + 2, "load"), (made + 3, "bind")]
+        );
         assert!(MADE.with(|m| m.borrow().is_none()));
         retire_renders();
         assert!(RETIRED.with(|r| r.borrow().is_empty()));
+    }
+
+    /// The identity gate comes first (LLP 1023 D5): no realm is made ahead for a plan that names another
+    /// app, so its source is neither bound nor loaded, and the render refuses it at boot.
+    #[test]
+    fn no_realm_is_made_ahead_for_another_apps_plan() {
+        let mut plan = placeholder();
+        plan.app_id = "com.example.blog".into();
+        APP.set("com.example.shop");
+        make_realm(counted, &plan);
+        assert!(MADE.with(|m| m.borrow().is_none()));
+        let refused = render(
+            &plan,
+            counted,
+            Default::default(),
+            "/post/7",
+            &SITE,
+            DEADLINE,
+        )
+        .err()
+        .expect("boot refuses another app's plan");
+        assert!(refused.contains("AppMismatch"), "{refused}");
+        assert_eq!(asked(), []);
+        retire_renders();
     }
 }
 
@@ -1305,6 +1208,9 @@ mod fence_tests {
     use exact_plan::Value;
     use exact_runner::{Answer, DataError, Outcome, Request, Store};
     use std::sync::atomic::AtomicUsize;
+    /// The host work these tests hand out (LLP 1047.001 D12).
+    struct TestWork;
+    impl exact_runner::HostWork for TestWork {}
 
     static GOOD: AtomicUsize = AtomicUsize::new(0);
 
@@ -1322,8 +1228,8 @@ mod fence_tests {
             _: &[Value],
         ) -> Result<Answer, DataError> {
             Ok(Answer::Later(match source {
-                "bad" => Request::continuation(1).independent_http(4096),
-                _ => Request::continuation(2),
+                "bad" => Request::continuation::<TestWork>(1).independent_http(4096),
+                _ => Request::continuation::<TestWork>(2),
             }))
         }
         fn continuation(&mut self, _: u64) -> Option<Box<dyn FnOnce() -> Outcome + Send>> {
@@ -1356,7 +1262,7 @@ mod fence_tests {
             _: &[Value],
         ) -> Result<Answer, DataError> {
             let n: u64 = source[1..].parse().unwrap();
-            Ok(Answer::Later(Request::continuation(n + 1)))
+            Ok(Answer::Later(Request::continuation::<TestWork>(n + 1)))
         }
         fn continuation(&mut self, _: u64) -> Option<Box<dyn FnOnce() -> Outcome + Send>> {
             Some(Box::new(|| Outcome::Storage(vec![])))
@@ -1410,7 +1316,7 @@ mod fence_tests {
             _: &[Value],
         ) -> Result<Answer, DataError> {
             let n: u64 = source[1..].parse().unwrap_or(0);
-            Ok(Answer::Later(Request::continuation(n + 1)))
+            Ok(Answer::Later(Request::continuation::<TestWork>(n + 1)))
         }
         fn dispatch(&mut self, _: u64, _: &Store) -> Dispatch {
             Dispatch::Again
@@ -1423,7 +1329,7 @@ mod fence_tests {
             _: Outcome,
         ) -> Result<Answer, DataError> {
             if source == "forever" {
-                return Ok(Answer::Later(Request::continuation(9999)));
+                return Ok(Answer::Later(Request::continuation::<TestWork>(9999)));
             }
             AGAINS.fetch_add(1, Ordering::SeqCst);
             Ok(Answer::Now(Value::Number(1.)))

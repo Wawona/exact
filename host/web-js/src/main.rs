@@ -9,19 +9,27 @@
 //! reuses the host's element and CSS rules (`exact_web::host::template`),
 //! and `exact-web` already depends on `contract`.
 
+#[cfg(test)]
+mod aria_tests;
 mod base_scale;
 #[cfg(test)]
 mod base_scale_tests;
 #[cfg(test)]
 mod budget_tests;
 mod calls;
+mod canvas;
 mod code;
 mod emit;
 #[cfg(test)]
 mod emit_tests;
 mod events;
+#[cfg(test)]
+mod events_tests;
 mod faces;
 mod facts;
+mod hoist;
+#[cfg(test)]
+mod input_tests;
 mod inspect;
 #[cfg(test)]
 mod inspect_tests;
@@ -30,24 +38,64 @@ mod lower_tests;
 mod measures;
 #[cfg(test)]
 mod measures_tests;
+mod media;
 mod modes;
 #[cfg(test)]
 mod modes_tests;
+#[cfg(test)]
+mod module_tests;
+#[cfg(test)]
+mod navigation_tests;
+mod node_table;
+#[cfg(test)]
+mod owned_tests;
 mod paint;
 #[cfg(test)]
 mod paint_tests;
 mod presence;
 #[cfg(test)]
 mod presence_tests;
+#[cfg(test)]
+mod reader_tests;
 mod reads;
 mod sized;
 mod style;
+mod svg_lengths;
 mod symbols;
+mod timelines;
 
 use std::process::ExitCode;
 
-const USAGE: &str =
-    "usage: exact-web-js js <app.contract | app.plan> -o <dir> [--dump] [--sites] [--dev-reload] [--app <dir>]\n       exact-web-js normalize-grants <file>\n       exact-web-js design <app.contract> <design text file, or - for stdin>\n       exact-web-js design-serve <app.contract>\n       exact-web-js inspect-table <app.plan> <out.json>";
+/// An empty directory `<name>-<pid>` under the temp dir, removed when dropped.
+#[cfg(test)]
+struct TestDir(std::path::PathBuf);
+
+#[cfg(test)]
+impl TestDir {
+    fn new(name: &str) -> TestDir {
+        let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        TestDir(dir)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Deref for TestDir {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+const USAGE: &str = "usage: exact-web-js js <app.contract | app.plan> -o <dir> [--dump] [--sites] [--dev-reload] [--sizes] [--app <dir>] [--app-types] [--frame <file>]\n       exact-web-js normalize-grants <file>\n       exact-web-js design <app.contract> <design text file, or - for stdin>\n       exact-web-js design-serve <app.contract>\n       exact-web-js inspect-table <app.plan> <out.json>\n       exact-web-js declarations <app.plan> -o <dir> --app <dir> --rust-sources <JSON array> [--app-types]";
 
 /// `inspect-table <app.plan> <out.json>` (LLP 1122 T2b, the JS target): the
 /// plan's inspect table (inspect.rs), made when the dev loop is first asked
@@ -86,7 +134,9 @@ fn scrub_design(input: &std::path::Path, text: &str) -> ExitCode {
         eprintln!("{}: no design, or the text unreadable", input.display());
         return ExitCode::from(1);
     };
-    match contract::with_design_text(&path, text, || contract::compile_path_all(input, false)) {
+    match contract::with_design_text(&path, text, || {
+        contract::compile_web_js(input, None, None, false).0
+    }) {
         Ok((plan, _)) => {
             let _every = modes::every(true);
             println!("{}", modes::design(&plan));
@@ -99,6 +149,45 @@ fn scrub_design(input: &std::path::Path, text: &str) -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+/// Read each frame against its own entry and plan. A folded scrub reuses the published
+/// plan and starts from the last committed values, including edits applied in place.
+fn frame_designs(input: &std::path::Path, request: &serde_json::Value) -> serde_json::Value {
+    use serde_json::{json, Value};
+    let read = |frame: &Value| -> Option<Value> {
+        let text = request["text"].as_str();
+        if let Some(text) = text {
+            let path = contract::design_path(input)?;
+            let entry = std::path::Path::new(frame["entry"].as_str()?);
+            let (result, _) = contract::with_design_text(&path, text.into(), || {
+                contract::compile_web_js(input, None, Some(entry), false)
+            });
+            return result.ok().map(|(plan, _)| {
+                let _ = exact_runner::bridge::role_overrides(&plan);
+                modes::design(&plan)
+            });
+        }
+        let bytes = std::fs::read(frame["plan"].as_str()?).ok()?;
+        let plan = exact_plan::Plan::decode(&bytes).ok()?;
+        let mut values: Vec<(String, Vec<String>)> =
+            serde_json::from_value(frame["base"].clone()).ok()?;
+        values.extend(
+            serde_json::from_value::<Vec<(String, Vec<String>)>>(request["patch"].clone()).ok()?,
+        );
+        let next = patched(&plan, &values)?;
+        let _ = exact_runner::bridge::role_overrides(&next);
+        let mut design = modes::design(&next);
+        design["structure"] = json!(modes::structure_of(&plan, &next));
+        Some(design)
+    };
+    let designs: Vec<_> = request["frames"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(read)
+        .collect();
+    json!({"id": request["id"], "designs": designs})
 }
 
 /// `design-serve <app.contract>` (LLP 1121 D13): a scrub's frames, resident.
@@ -126,10 +215,16 @@ fn design_serve(input: &std::path::Path) -> ExitCode {
     for line in std::io::stdin().lock().lines().map_while(Result::ok) {
         let request: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
         let id = request["id"].clone();
+        if request["frames"].is_array() {
+            let _ = writeln!(out, "{}", frame_designs(input, &request));
+            let _ = out.flush();
+            holder.publish(exact_kernel::style::wide::WideMark::default());
+            continue;
+        }
         let key = request["key"].as_str().unwrap_or_default().to_string();
         if held.as_ref().is_none_or(|(k, ..)| *k != key) {
             held = None;
-            match contract::compile_path_all(input, false) {
+            match contract::compile_web_js(input, None, None, false).0 {
                 Ok((plan, _)) => {
                     let tokens = exact_runner::design::tokens(&plan);
                     let digest = format!(
@@ -216,11 +311,74 @@ fn patched(plan: &exact_plan::Plan, values: &[(String, Vec<String>)]) -> Option<
     Some(plan)
 }
 
+/// A selected entry calls the app's data module with its own source signatures.
+/// The module is authored against every source in the app, including widget refreshes.
+/// `rust_sources`: those a Rust module beside app.ts answers, which app.ts does not.
+fn write_declarations(
+    dir: &std::path::Path,
+    input: &str,
+    app: Option<&str>,
+    plan: &exact_plan::Plan,
+    app_types: bool,
+    rust_sources: &[String],
+) -> Result<(), String> {
+    use std::path::{Path, PathBuf};
+    let app = app.map(Path::new);
+    let contract_path = app
+        .map(|dir| dir.join("app.contract"))
+        .or_else(|| (!input.ends_with(".plan")).then(|| PathBuf::from(input)));
+    let exports = contract_path.as_deref().and_then(contract::design_exports);
+    let owner;
+    let data = if app_types {
+        let path = app
+            .ok_or("--app-types requires --app <dir>")?
+            .join("app.contract");
+        owner = contract::compile_path_all_unchecked(&path, false)
+            .map_err(|errors| {
+                errors
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })?
+            .0;
+        std::fs::write(
+            dir.join("entry-answer.ts"),
+            contract::typescript_entry_answer(plan)?,
+        )
+        .map_err(|e| e.to_string())?;
+        &owner
+    } else {
+        plan
+    };
+    let declared = match app {
+        Some(app) => contract::snapshot::source_plan(&contract::snapshot::entries(app)?, data)?,
+        None => data.clone(),
+    };
+    let declarations = contract::typescript_exporting(&declared, exports.as_deref(), rust_sources)?;
+    std::fs::write(dir.join("app.contract.d.ts"), declarations).map_err(|e| e.to_string())
+}
+
 fn main() -> ExitCode {
+    contract::output::blocking_output();
+    if let Err(e) = contract::root::find_for_executable() {
+        eprintln!("exact-web-js: {e}");
+        return ExitCode::from(2);
+    }
     // `--sites` (a development build): each element names its plan node, and
     // a Contract compiled here leaves its source map beside the plan.
     let all: Vec<String> = std::env::args().skip(1).collect();
     if let [cmd, file] = all.as_slice() {
+        if cmd == "frame-designs" {
+            exact_web::link(exact_web_capabilities::ALL);
+            exact_kernel::style::roles::set_column(exact_kernel::style::roles::Column::Neutral);
+            let _every = modes::every(true);
+            let Ok(request) = serde_json::from_reader(std::io::stdin().lock()) else {
+                return ExitCode::from(2);
+            };
+            println!("{}", frame_designs(std::path::Path::new(file), &request));
+            return ExitCode::SUCCESS;
+        }
         if cmd == "design-serve" {
             return design_serve(std::path::Path::new(file));
         }
@@ -251,6 +409,8 @@ fn main() -> ExitCode {
         }
     }
     let sites = all.iter().any(|a| a == "--sites");
+    let app_types = all.iter().any(|a| a == "--app-types");
+    let sizes = all.iter().any(|a| a == "--sizes");
     let dev_reload = all.iter().any(|a| a == "--dev-reload");
     // `--app <dir>`: the app a baked plan is of, whose design's `exports`
     // bound the declarations' token union (LLP 1121 D7).
@@ -258,15 +418,65 @@ fn main() -> ExitCode {
         .iter()
         .position(|a| a == "--app")
         .and_then(|i| all.get(i + 1).cloned());
+    let frame = match all.iter().position(|a| a == "--frame") {
+        Some(i) => match all.get(i + 1).filter(|name| !name.starts_with("--")) {
+            Some(name) => Some(std::path::PathBuf::from(name)),
+            None => {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+    let rust_sources = all
+        .iter()
+        .position(|a| a == "--rust-sources")
+        .and_then(|i| all.get(i + 1))
+        .map(|list| serde_json::from_str::<Vec<String>>(list));
     let mut skip = false;
     let args: Vec<String> = all
         .into_iter()
         .filter(|a| {
-            let dropped = skip || a == "--app";
-            skip = a == "--app";
-            !dropped && a != "--sites" && a != "--dev-reload"
+            let option = matches!(a.as_str(), "--app" | "--frame" | "--rust-sources");
+            let dropped = skip || option;
+            skip = option;
+            !dropped
+                && a != "--sites"
+                && a != "--dev-reload"
+                && a != "--sizes"
+                && a != "--app-types"
         })
         .collect();
+    // Beside a Rust module, the declarations app.ts is checked against, from the plan this compiler wrote and the
+    // sources the module says it answers (host/web-js/module.mjs `moduleSources`), which app.ts does not.
+    if let ([cmd, plan, o, out], Some(rust_sources)) = (args.as_slice(), &rust_sources) {
+        if cmd == "declarations" && o == "-o" {
+            let written = rust_sources
+                .as_ref()
+                .map_err(|e| format!("--rust-sources: {e}"))
+                .and_then(|rust_sources| {
+                    let bytes = std::fs::read(plan).map_err(|e| format!("{plan}: {e}"))?;
+                    let decoded =
+                        exact_plan::Plan::decode(&bytes).map_err(|e| format!("{plan}: {e:?}"))?;
+                    let app = app.as_deref().ok_or("declarations requires --app <dir>")?;
+                    write_declarations(
+                        std::path::Path::new(out),
+                        plan,
+                        Some(app),
+                        &decoded,
+                        app_types,
+                        rust_sources,
+                    )
+                });
+            return match written {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("app.contract.d.ts: {e}");
+                    ExitCode::from(1)
+                }
+            };
+        }
+    }
     let (input, out, dump) = match args.as_slice() {
         [cmd, input, o, out] if cmd == "js" && o == "-o" => (input, out, false),
         [cmd, input, o, out, d] if cmd == "js" && o == "-o" && d == "--dump" => (input, out, true),
@@ -282,10 +492,25 @@ fn main() -> ExitCode {
     // Direct compiler invocations use the same roles and metrics as web builds.
     exact_kernel::style::roles::set_column(exact_kernel::style::roles::Column::Neutral);
     let path = std::path::Path::new(input);
+    if frame.is_some() && path.file_name().is_none_or(|name| name != "app.contract") {
+        eprintln!("--frame requires the owning app.contract as input");
+        return ExitCode::from(2);
+    }
+    let compile = || {
+        contract::compile_web_js(
+            path,
+            app.as_deref().map(std::path::Path::new),
+            frame.as_deref(),
+            true,
+        )
+    };
     // The dev loop watches every package the Contract reads (LLP 1091 D10),
     // even when this compile fails: the fix may be in the library.
     if dev_reload && !input.ends_with(".plan") {
-        let graph = contract::source_graph(path);
+        let graph = match frame.as_deref() {
+            Some(frame) => contract::frame_source_graph(path, frame),
+            None => contract::source_graph(path),
+        };
         let mut roots: Vec<String> = graph
             .packages
             .iter()
@@ -400,7 +625,7 @@ fn main() -> ExitCode {
         }
     } else {
         // Every refusal, each naming its own file (LLP 1054 L9), as `contract build` prints them.
-        let (compiled, warnings) = contract::compile_path_all_with_warnings(path, sites);
+        let (compiled, warnings) = compile();
         warned = warnings;
         match compiled {
             Ok((p, m)) => {
@@ -441,6 +666,7 @@ fn main() -> ExitCode {
                 ("app.css", &out_files.css),
                 ("names.js", &out_files.names),
                 ("pages.json", &out_files.pages),
+                ("nodes.json", &out_files.nodes),
             ] {
                 if let Err(e) = std::fs::write(dir.join(name), text) {
                     eprintln!("{name}: {e}");
@@ -459,38 +685,15 @@ fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             }
-            // What a Rust data module binds with (rust-data.js): the plan
-            // without the bake's answers, which the page already has in
-            // `app.js` and which can be most of a baked plan's bytes.
-            if let Err(e) = std::fs::write(
-                dir.join("app.bind.plan"),
-                plan.without_compiled_values().encode(),
-            ) {
+            // What a Rust data module binds with (rust-data.js): only the
+            // app identity, source signatures, types, fields, and their names
+            // so UI tables and strings never push op 1 past the 16 MiB seam.
+            if let Err(e) = std::fs::write(dir.join("app.bind.plan"), plan.for_data_bind().encode())
+            {
                 eprintln!("app.bind.plan: {e}");
                 return ExitCode::from(1);
             }
-            // What `app.ts` is type-checked against, as the native bake
-            // checks it (host/web-js/build.mjs; calendar F9).
-            let contract_path = match (&app, input.ends_with(".plan")) {
-                (Some(app), _) => Some(std::path::Path::new(app).join("app.contract")),
-                (None, false) => Some(std::path::PathBuf::from(input)),
-                (None, true) => None,
-            };
-            let exports = contract_path.and_then(|p| contract::design_exports(&p));
-            // With the widget entries' refresh sources (LLP 1126 D2): the web
-            // draws no widget, but app.ts is one module for every host, and
-            // its `Sources` names each refresh.
-            let declared = match &app {
-                Some(app) => contract::snapshot::entries(std::path::Path::new(app))
-                    .and_then(|entries| contract::snapshot::source_plan(&entries, &plan)),
-                None => Ok(plan.clone()),
-            };
-            if let Err(e) = declared
-                .and_then(|declared| contract::typescript_exporting(&declared, exports.as_deref()))
-                .and_then(|d| {
-                    std::fs::write(dir.join("app.contract.d.ts"), d).map_err(|e| e.to_string())
-                })
-            {
+            if let Err(e) = write_declarations(dir, input, app.as_deref(), &plan, app_types, &[]) {
                 eprintln!("app.contract.d.ts: {e}");
                 return ExitCode::from(1);
             }
@@ -506,6 +709,16 @@ fn main() -> ExitCode {
                 let map_path = dir.join("app.plan.map.json");
                 let _ = std::fs::remove_file(&map_path);
                 if let Some(map) = &map {
+                    let lookups = dir.join("contract-lookups.json");
+                    let paths: Vec<_> = map
+                        .resolution_paths()
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect();
+                    if let Err(e) = std::fs::write(&lookups, serde_json::json!(paths).to_string()) {
+                        eprintln!("{}: {e}", lookups.display());
+                        return ExitCode::from(1);
+                    }
                     if let Err(e) = std::fs::write(&map_path, map.json(&bytes)) {
                         eprintln!("app.plan.map.json: {e}");
                         return ExitCode::from(1);
@@ -517,9 +730,14 @@ fn main() -> ExitCode {
             {
                 use exact_runner::uses::{uses, Capability};
                 let u = uses(&plan);
-                if [Capability::Picker, Capability::Documents, Capability::Share]
-                    .into_iter()
-                    .any(|c| u.has(c))
+                if [
+                    Capability::Picker,
+                    Capability::Documents,
+                    Capability::Share,
+                    Capability::DragIn,
+                ]
+                .into_iter()
+                .any(|c| u.has(c))
                 {
                     let _ = std::fs::write(dir.join("files.flag"), "");
                 }
@@ -542,12 +760,19 @@ fn main() -> ExitCode {
             // (modules.js): the build writes each extension's web
             // implementation beside the app.
             let _ = std::fs::remove_file(dir.join("modules.flag"));
-            if !plan.modules.is_empty() || !plan.views.is_empty() {
+            if !plan.package_extensions().is_empty() {
                 let sources: Vec<&str> = (plan.modules.iter())
                     .map(|m| plan.str(plan.sources[m.source.0 as usize].name))
                     .collect();
-                let flag = serde_json::json!({ "extensions": facts::extensions(&plan), "sources": sources });
+                let flag = serde_json::json!({ "extensions": plan.package_extensions(), "sources": sources });
                 let _ = std::fs::write(dir.join("modules.flag"), flag.to_string());
+            }
+            // A node with `draggable` (drag.js, LLP 1094.000 D2, D3), and the kernel's colour roles as the page
+            // writes each, which a drag's formatted text names and the drag resolves (D19)
+            let _ = std::fs::remove_file(dir.join("drag.flag"));
+            if exact_runner::uses(&plan).has(exact_runner::uses::Capability::DragOut) {
+                let flag = serde_json::json!({ "roles": drag_roles(&plan) });
+                let _ = std::fs::write(dir.join("drag.flag"), flag.to_string());
             }
             // `wakelock` (wakelock.js, LLP 1125 D11).
             let _ = std::fs::remove_file(dir.join("wakelock.flag"));
@@ -569,14 +794,35 @@ fn main() -> ExitCode {
             if out_files.markdown {
                 let _ = std::fs::write(dir.join("markdown.flag"), "");
             }
-            if out_files.canvas2d {
-                let _ = std::fs::write(dir.join("canvas2d.flag"), "");
+            if !out_files.canvas2d.is_empty() {
+                // Its surfaces, one a line: the build names them when nothing draws them.
+                let names: Vec<_> = out_files.canvas2d.iter().map(String::as_str).collect();
+                let _ = std::fs::write(dir.join("canvas2d.flag"), names.join("\n"));
             }
             if out_files.motion {
                 let _ = std::fs::write(dir.join("motion.flag"), "");
             }
+            let forget = dir.join("forget.flag");
+            if out_files.forget {
+                if let Err(e) = std::fs::write(&forget, "") {
+                    eprintln!("{}: {e}", forget.display());
+                    return ExitCode::from(1);
+                }
+            } else if let Err(e) = std::fs::remove_file(&forget) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("{}: {e}", forget.display());
+                    return ExitCode::from(1);
+                }
+            }
             if out_files.editor {
                 let _ = std::fs::write(dir.join("editor.flag"), "");
+            }
+            // A plan that sends (a mutation): its TypeScript seam stays in the
+            // entry, since a send is refused while its source is not ready
+            // (LLP 1047.003 D6).
+            let _ = std::fs::remove_file(dir.join("sends.flag"));
+            if !plan.mutations.is_empty() {
+                let _ = std::fs::write(dir.join("sends.flag"), "");
             }
             // A dialog, an alert or a popover (prompt-glue.js, alert-message.js,
             // menu-rows.js): glue the page adds for them (LLP 1047.002 D1).
@@ -587,13 +833,20 @@ fn main() -> ExitCode {
             if out_files.flow {
                 let _ = std::fs::write(dir.join("flow.flag"), "");
             }
+            // The navigation behaviours the page leaves out (navigation.rs).
+            let _ = std::fs::write(dir.join("navigation.flag"), out_files.navigation.join("\n"));
+            // The input piece's behaviours the page leaves out (input.rs).
+            let _ = std::fs::write(dir.join("input.flag"), out_files.input.join("\n"));
             if !out_files.preloads.is_empty() {
                 let _ = std::fs::write(dir.join("preloads.html"), &out_files.preloads);
             }
             if let Some(meta) = &out_files.viewport {
                 let _ = std::fs::write(dir.join("viewport.txt"), meta);
             }
-            let (web, rest): (Vec<_>, Vec<_>) = warned.iter().partition(|w| contract::web_only(w));
+            let warned = web_warnings(std::mem::take(&mut warned));
+            let whole = std::env::var_os("EXACT_WARNINGS_WHOLE").is_some();
+            let (web, rest): (Vec<_>, Vec<_>) =
+                warned.iter().partition(|w| !whole && contract::web_only(w));
             for w in rest {
                 eprintln!("{w}");
             }
@@ -616,6 +869,41 @@ fn main() -> ExitCode {
                 out_files.css.len(),
                 if count == 1 { "" } else { "s" }
             );
+            if let Some(map) = &map {
+                let costs = map.component_code_costs(&plan);
+                if sizes {
+                    let total: usize = costs.iter().map(|(_, _, bytes)| bytes).sum();
+                    println!(
+                        "Contract VM bytecode by component (shared bodies counted per use), {total} B across {} {}",
+                        costs.len(), if costs.len() == 1 { "component" } else { "components" }
+                    );
+                    for (name, instances, bytes) in costs {
+                        let unit = if instances == 1 {
+                            "instance"
+                        } else {
+                            "instances"
+                        };
+                        println!("  {bytes} B  {name} ({instances} {unit})");
+                    }
+                } else {
+                    let top: Vec<_> = costs
+                        .iter()
+                        .take(5)
+                        .map(|(name, instances, bytes)| {
+                            format!(
+                                "{name}: {bytes} B ({instances} instance{})",
+                                if *instances == 1 { "" } else { "s" }
+                            )
+                        })
+                        .collect();
+                    println!(
+                        "  own plan code by component (shared bodies counted per use): {}",
+                        top.join(", ")
+                    );
+                }
+            } else if sizes {
+                println!("Build from Contract source to include bytecode by component.");
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -623,10 +911,7 @@ fn main() -> ExitCode {
             // says an error (LLP 1143 D3). A production build compiled no map,
             // so it compiles one now, on this failing path only.
             if map.is_none() && !input.ends_with(".plan") {
-                map = contract::compile_path_all_with_warnings(path, true)
-                    .0
-                    .ok()
-                    .and_then(|(_, m)| m);
+                map = compile().0.ok().and_then(|(_, m)| m);
             }
             match map.as_ref().and_then(|m| at_source(&e, m)) {
                 Some(located) => eprintln!("{located}{}", contract::excerpt(&located)),
@@ -709,5 +994,84 @@ fn dump_plan(plan: &exact_plan::Plan) {
             n.bindings.len,
             n.handlers.len
         );
+    }
+}
+
+#[test]
+fn data_bind_plan_keeps_signatures_within_logic_message_limit() {
+    let huge_ui_enum = "x".repeat(exact_runner::MAX_HOST_WORK_BYTES);
+    let source = format!(
+        r#"shape Greeting
+  text: string
+
+component App
+  state label: enum<"Ready", "{huge_ui_enum}"> = "Ready"
+  resource greeting = greeting("A") as shape Greeting
+  view
+    column
+      text label
+      text greeting.text
+"#
+    );
+    let mut plan = contract::compile(&source).unwrap();
+    plan.app_id = "example.bind".into();
+    let bytes = plan.for_data_bind().encode();
+    assert!(bytes.len() + 9 <= exact_runner::MAX_HOST_WORK_BYTES);
+    let bound = exact_plan::Plan::decode(&bytes).unwrap();
+    assert_eq!(bound.app_id, "example.bind");
+    assert_eq!(bound.sources.len(), 1);
+    assert_eq!(bound.str(bound.sources[0].name), "greeting");
+    let param_ty = bound.type_(bound.source_params[bound.sources[0].params.start as usize].ty);
+    assert_eq!(param_ty.kind, exact_plan::TypeKind::String);
+    let ty = bound.type_(bound.sources[0].ty);
+    assert_eq!(bound.str(ty.name), "Greeting");
+    let field = &bound.fields[ty.fields.start as usize];
+    assert_eq!(bound.str(field.name), "text");
+    assert!(bound.strings.iter().all(|s| s.len() < 1024));
+}
+
+/// Each of the kernel's colour roles but CSS's system colours, by its name as
+/// `-exact-<name>` writes it, as the page's CSS writes the role under the
+/// app's theme (LLP 1094.000 D19, LLP 1095).
+fn drag_roles(plan: &exact_plan::Plan) -> serde_json::Map<String, serde_json::Value> {
+    let _theme = exact_kernel::style::theme::bind(&exact_runner::bridge::theme_table(plan));
+    let mut roles = serde_json::Map::new();
+    for (id, role) in exact_kernel::COLOR_ROLES.iter().enumerate() {
+        let Ok(id) = u8::try_from(id) else { break };
+        if exact_kernel::style::roles::is_css_system(role) {
+            continue;
+        }
+        let mut css = String::new();
+        exact_kernel::gradient::color_css(&mut css, exact_kernel::ColorValue::Role(id));
+        roles.insert(role.name.to_ascii_lowercase(), css.into());
+    }
+    roles
+}
+
+/// The compiler's warnings a web build prints: all but `lower-env-in-owner`, as on the web `env()` is the browser's own
+/// form, read where a box meets the edge (LLP 1123 D17).
+fn web_warnings(mut warned: Vec<contract::CompileError>) -> Vec<contract::CompileError> {
+    warned.retain(|w| w.id != "lower-env-in-owner");
+    warned
+}
+
+#[cfg(test)]
+mod web_warnings_tests {
+    /// A route that reads the window's `env()` is warned for by the compiler, and not by a web build.
+    #[test]
+    fn a_web_build_leaves_env_in_a_route_unwarned() {
+        let dir = std::env::temp_dir().join(format!("exact-web-warnings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("app.contract");
+        std::fs::write(&path, "routes nav\n  home \"/\"\n\ncomponent App\n  view\n    main navigationKey=`${top(nav).id}` navigationBack=\"back\"\n      for e in stack(nav) key=e.id\n        column navigationKey=`${e.id}`\n          header\n            text \"Home\" role=\"heading\" aria-level=1\n          column padding-top=\"env(safe-area-inset-top)\"\n").unwrap();
+        let (_, warned) = contract::compile_path_all_with_warnings(&path, false);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            warned.iter().any(|w| w.id == "lower-env-in-owner"),
+            "{warned:?}"
+        );
+        assert!(!super::web_warnings(warned)
+            .iter()
+            .any(|w| w.id == "lower-env-in-owner"));
     }
 }

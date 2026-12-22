@@ -35,8 +35,9 @@ final class TimerAdmissions {
     }
     weak var session: ExactSession?
     private(set) var enabled = false
-    private var waits: [Double] = []
+    private(set) var waits: [Double] = []
     private var wake: Timer?
+    private var recentWake: Timer?
     private var observer: CFRunLoopObserver?
     private var generation = 0
     private var epoch: Int?
@@ -50,16 +51,19 @@ final class TimerAdmissions {
 
     init(session: ExactSession) { self.session = session }
     deinit {
-        wake?.invalidate()
+        wake?.invalidate(); recentWake?.invalidate()
         if let observer { CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, .defaultMode) }
     }
     #if DEBUG
     var hasPendingForTests: Bool { pending != nil }
+    var wakeForTests: Timer? { wake }
+    var recentWakeForTests: Timer? { recentWake }
+    func setLastUpdateForTests(_ time: Double) { lastUpdate = time }
     #endif
     var wantsFrame: Bool { waits.first == -2 && !PageFacts.hidden }
     func takeover() {
         pending = nil
-        generation += 1; wake?.invalidate(); wake = nil; lastUpdate = -Double.infinity
+        generation += 1; wake?.invalidate(); wake = nil; recentWake?.invalidate(); recentWake = nil; lastUpdate = -Double.infinity
         if let observer { CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, .defaultMode) }; observer = nil
         #if canImport(UIKit)
         if #available(iOS 18, tvOS 18, *) { (updateLink as? UIUpdateLink)?.isEnabled = false }
@@ -107,12 +111,23 @@ final class TimerAdmissions {
             scroll.addGestureRecognizer(TimerScrollTouch { [weak self] in self?.check() })
         }
         #endif
+        if waits.count != 4 || (waits[1] != -2 && waits[3] != -2) {
+            recentWake?.invalidate(); recentWake = nil
+        }
+        armWake()
+    }
+    private func armWake() {
         wake?.invalidate(); wake = nil
-        guard s.clock == nil, !ExactEnv.agentFreezes, let due = waits.filter({ $0 >= 0 }).min() else { return }
+        guard enabled, let s = session, s.state != .destroyed, s.clock == nil, !ExactEnv.agentFreezes,
+              let due = waits.filter({ $0 >= 0 }).min() else { return }
         let token = generation
-        wake = SessionClockTimer.schedule(after: max(0, due - s.now()) / 1000) { [weak self] _ in
+        wake = SessionClockTimer.schedule(after: max(0, due - s.now()) / 1000) { [weak self] timer in
             guard let self, self.generation == token else { return }
+            if self.wake === timer { self.wake = nil }
             self.check()
+            if self.wake == nil, let s = self.session, let next = self.waits.filter({ $0 >= 0 }).min(), next > s.now() {
+                self.armWake()
+            }
         }
     }
     private func scrolling(_ s: ExactSession) -> Bool {
@@ -121,7 +136,7 @@ final class TimerAdmissions {
             #if canImport(UIKit)
             let scroll = node.scrollView
             let held = scroll?.gestureRecognizers?.contains { ($0 as? TimerScrollTouch)?.held == true } == true
-            return held || scroll?.isTracking == true || scroll?.isDragging == true || scroll?.isDecelerating == true || node.scrollEnd?.owed == true
+            return held || scroll?.isTracking == true || scroll?.isDragging == true || scroll?.isDecelerating == true || node.scrollEnd?.live == true || node.scrollEnd?.owed == true
             #else
             return node.scrollEnd?.live == true || node.scrollEnd?.owed == true
             #endif
@@ -141,22 +156,23 @@ final class TimerAdmissions {
         }
         if pending != nil || observe().eligible || s.timerDue.map({ $0 <= cutoff }) == true {
             // Post native UI admission without waiting on layout; Exact's own frame work keeps its ordering barrier
-            if ExactSession.asyncFills, !frame, !idle, s.frames.link == nil {
+            if s.postsTimerAdvances, !frame, !idle, s.frames.link == nil {
                 pending = (cutoff, update)
                 s.advanceInFlight = true
-                let token = generation, epoch = s.generation
+                let token = generation, lease = s.runtime.completionLease
                 let kinds = observe().kinds
                 DispatchQueue.main.async { [weak self, weak s] in
                     guard let s else { return }
-                    guard let self, self.generation == token, s.generation == epoch, s.state != .destroyed else {
+                    guard let self, self.generation == token, s.runtime.accepts(lease) else {
                         s.advanceInFlight = false
                         if let self, self.generation == token { self.pending = nil }
                         return
                     }
-                    s.runtime.timerWaitsAsync(kinds: kinds, cutoff: cutoff) { [weak self, weak s] batch in
-                        s?.publish(.advance, batch, epoch)
+                    s.runtime.timerWaitsAsync(kinds: kinds, cutoff: cutoff) { [weak self, weak s] completion in
+                        s?.publish(.advance, completion)
                         DispatchQueue.main.async { [weak self, weak s] in
-                            guard let self, let s, self.generation == token, s.generation == epoch, s.state != .destroyed else { return }
+                            guard let self, let s, self.generation == token, s.runtime.accepts(completion.lease) else { return }
+                            let batch = completion.batch
                             if batch.waitContinue, !batch.busy, !batch.held { self.check() }
                             else { self.pending = nil; self.scheduleRecentWake() }
                         }
@@ -185,13 +201,14 @@ final class TimerAdmissions {
         scheduleRecentWake()
     }
     private func scheduleRecentWake() {
-        guard let s = session else { return }
+        guard enabled, let s = session, s.state != .destroyed, s.clock == nil, !ExactEnv.agentFreezes else { return }
         if waits.count == 4, (waits[1] == -2 || waits[3] == -2), lastUpdate.isFinite,
-           s.now() <= lastUpdate + 1000 / 60, wake == nil {
+           s.now() <= lastUpdate + 1000 / 60, recentWake?.isValid != true {
             let token = generation
-            wake = SessionClockTimer.schedule(after: max(0.000001, (lastUpdate + 1000 / 60 - s.now()) / 1000)) { [weak self] _ in
+            recentWake = SessionClockTimer.schedule(after: max(0.000001, (lastUpdate + 1000 / 60 - s.now()) / 1000)) { [weak self] timer in
                 guard let self, self.generation == token else { return }
-                self.wake = nil; self.check()
+                if self.recentWake === timer { self.recentWake = nil }
+                self.check()
             }
         }
     }
@@ -199,7 +216,7 @@ final class TimerAdmissions {
 
 #if canImport(UIKit)
 // Observe touches without recognizing, delaying, cancelling or preventing gestures
-private final class TimerScrollTouch: UIGestureRecognizer, UIGestureRecognizerDelegate {
+class TimerScrollTouch: UIGestureRecognizer, UIGestureRecognizerDelegate {
     private var touches: Set<ObjectIdentifier> = []
     private let changed: () -> Void
     var held: Bool { !touches.isEmpty }
@@ -217,7 +234,11 @@ private final class TimerScrollTouch: UIGestureRecognizer, UIGestureRecognizerDe
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { finish(touches) }
     private func finish(_ touches: Set<UITouch>) {
         for touch in touches { self.touches.remove(ObjectIdentifier(touch)) }
-        if self.touches.isEmpty { DispatchQueue.main.async { [weak self] in self?.changed() } }
+        if self.touches.isEmpty {
+            // finish the sequence so uikit can reset recognizers after a system gesture cancels it.
+            state = .failed
+            DispatchQueue.main.async { [weak self] in self?.changed() }
+        }
     }
     override func reset() { super.reset(); touches.removeAll(); DispatchQueue.main.async { [weak self] in self?.changed() } }
 }

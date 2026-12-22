@@ -54,8 +54,8 @@ pub(crate) fn apply_zoom(arena: &NodeArena, slot: u32, s: &mut taffy::Style) {
     dim(&mut s.size.width);
     dim(&mut s.size.height);
     for size in [&mut s.min_size, &mut s.max_size] {
-        lpa(&mut size.width);
-        lpa(&mut size.height);
+        dim(&mut size.width);
+        dim(&mut size.height);
     }
     for rect in [&mut s.padding, &mut s.border] {
         for side in [
@@ -187,6 +187,15 @@ pub(crate) fn symbol_role(arena: &NodeArena, slot: u32) -> Option<&str> {
         .strip_prefix("symbol:")
 }
 
+/// A template path supplies its own intrinsic aspect at the computed font size.
+pub(crate) fn template_size(arena: &NodeArena, slot: u32) -> Option<(f32, f32)> {
+    let icon = symbol_role(arena, slot).and_then(Icon::parse)?;
+    let em = arena
+        .computed_source(slot, crate::StyleId::FontSize)
+        .font_size;
+    icon.template_size(em)
+}
+
 /// The Apple system symbol a `symbol:` role draws: an `sf/<name>`'s own
 /// name, an icon token's SF Symbol (LLP 1121 D10), or a portable role's
 /// Apple name; "" for a role with none, which draws no glyph. A role is read
@@ -225,7 +234,7 @@ pub struct Icon<'a> {
     /// The SVG's viewBox, `min-x min-y width height`.
     pub view_box: &'a str,
     /// Its paths' `d`, drawn as a template (filled), its rule's marker
-    /// stripped; empty for an SVG the web draws as the file.
+    /// stripped; empty for an SVG drawn from a file or an Apple raster asset.
     pub path: &'a str,
     /// The SVG's path under `assets/`.
     pub svg: &'a str,
@@ -267,6 +276,18 @@ impl<'a> Icon<'a> {
         })
     }
 
+    /// A path-only template's intrinsic box; an SF Symbol keeps its host's metrics.
+    pub fn template_size(&self, em: f32) -> Option<(f32, f32)> {
+        (self.sf.is_empty() && !self.path.is_empty())
+            .then(|| crate::object::symbol_size(self.view_box, em))
+    }
+
+    /// The file the Apple build rasterizes, when neither an SF Symbol nor
+    /// a template path supplies the icon.
+    pub fn apple_asset(&self) -> Option<&'a str> {
+        (self.sf.is_empty() && self.path.is_empty() && !self.svg.is_empty()).then_some(self.svg)
+    }
+
     /// The source form a host reads, after `symbol:` (as the build writes a
     /// literal, and the runner a computed source from a row).
     pub fn form(&self) -> String {
@@ -287,11 +308,14 @@ pub struct SymbolPath<'a> {
     pub d: &'a str,
     /// Filled, else stroked (a role's outline).
     pub filled: bool,
-    /// Filled even-odd (a `-fill` role's silhouette, or an icon whose SVG
-    /// says so, stage 14 C2), else nonzero.
+    /// Filled even-odd (a `-fill` role's silhouette in the table's own
+    /// paths, or an icon whose SVG says so, stage 14 C2), else nonzero.
     pub even_odd: bool,
-    /// Its viewBox, `min-x min-y width height`: a role's is `0 0 24 24`.
+    /// Its viewBox, `min-x min-y width height`: a role's is `0 0 24 24`,
+    /// Material's `0 -960 960 960`.
     pub view_box: &'a str,
+    /// Whether this glyph reflects horizontally in an RTL layout direction.
+    pub mirror: bool,
 }
 
 /// Whose shapes a host that draws paths gives the roles (LLP 1115.001 D14):
@@ -321,11 +345,13 @@ pub fn symbol_path(name: &str) -> Option<SymbolPath<'_>> {
 /// token is the author's own image and draws as written.
 pub fn symbol_path_in(name: &str, set: SymbolSet) -> Option<SymbolPath<'_>> {
     if let Some(icon) = Icon::parse(name) {
+        // An author's custom SVG icon token is never mirrored automatically (LLP 1121 D10).
         return (!icon.path.is_empty()).then_some(SymbolPath {
             d: icon.path,
             filled: true,
             even_odd: icon.even_odd,
             view_box: icon.view_box,
+            mirror: false,
         });
     }
     let role = match name.strip_prefix("sf/") {
@@ -340,15 +366,24 @@ pub fn symbol_path_in(name: &str, set: SymbolSet) -> Option<SymbolPath<'_>> {
         SymbolSet::Fluent => Some("fluent"),
         SymbolSet::Material => Some("material"),
     };
-    let (d, filled) = match platform.and_then(|p| crate::generated::symbol_glyph(role, p)) {
+    let glyph = platform.and_then(|p| crate::generated::symbol_glyph(role, p));
+    let (d, filled, mirror) = match glyph {
         Some(glyph) => glyph,
-        None => crate::generated::symbol(role).map(|(_, d, filled)| (d, filled))?,
+        None => crate::generated::symbol(role).map(|(_, d, filled, mirror)| (d, filled, mirror))?,
     };
+    // Material's glyphs are its published paths: in its box, filled nonzero
+    // as SVG fills them.
+    let material = glyph.is_some() && set == SymbolSet::Material;
     Some(SymbolPath {
         d,
         filled,
-        even_odd: filled,
-        view_box: "0 0 24 24",
+        even_odd: filled && !material,
+        view_box: if material {
+            "0 -960 960 960"
+        } else {
+            "0 0 24 24"
+        },
+        mirror,
     })
 }
 
@@ -375,8 +410,8 @@ mod tests {
             (back.1, back.2, "0 0 24 24")
         );
         assert_eq!(symbol_path(&format!("sf/{}", back.0)), Some(role));
-        assert_eq!(symbol_path("sf/flag.checkered"), None);
-        assert_eq!(apple_symbol_name("sf/flag.checkered"), "flag.checkered");
+        assert_eq!(symbol_path("sf/flag.2.crossed"), None);
+        assert_eq!(apple_symbol_name("sf/flag.2.crossed"), "flag.2.crossed");
     }
 
     /// Stage 14 C2: an even-odd icon's path starts `evenodd:`, which
@@ -454,7 +489,7 @@ mod tests {
         assert!(!fluent("back").filled && fluent("back").d != web("back").d);
         assert!(material("back").filled && material("back").d != web("back").d);
         for more in [fluent("more"), material("more")] {
-            assert!(more.filled && more.even_odd && more.d != web("more").d);
+            assert!(more.filled && more.d != web("more").d);
         }
         assert_ne!(fluent("more"), material("more"), "a row, and a column");
         assert_ne!(material("share"), web("share"));
@@ -469,6 +504,22 @@ mod tests {
         assert_eq!(symbol_path_in(&sf, SymbolSet::Fluent), Some(fluent("back")));
         let icon = "icon|chevron.backward|0 0 24 24|M0 0h1Z|icons/back.svg";
         assert_eq!(symbol_path_in(icon, SymbolSet::Material), symbol_path(icon));
+    }
+
+    /// LLP 1115.001 D14: Android draws every role in Material Symbols'
+    /// shape, its published path in its own box, filled nonzero.
+    #[test]
+    fn android_draws_every_role_in_material_symbols_shape() {
+        use super::{symbol_path_in, SymbolSet};
+        for &role in crate::generated::SYMBOL_ROLES {
+            let material = symbol_path_in(role, SymbolSet::Material).unwrap();
+            assert_ne!(material.d, symbol_path(role).unwrap().d, "{role}");
+            assert_eq!(
+                (material.filled, material.even_odd, material.view_box),
+                (true, false, "0 -960 960 960"),
+                "{role}"
+            );
+        }
     }
 
     /// A computed source spells a role as a literal may: by Apple's name or
@@ -487,5 +538,73 @@ mod tests {
         assert_eq!(apple_symbol_name(settings.0), settings.0);
         assert_eq!(apple_symbol_name("no-such-role"), "");
         assert_eq!(symbol_path("no-such-role"), None);
+    }
+
+    #[test]
+    fn directional_symbols_carry_per_set_rtl_mirror_policy() {
+        use super::{symbol_path_in, SymbolSet};
+        let mirrors = |name, set| symbol_path_in(name, set).unwrap().mirror;
+        for role in [
+            "back",
+            "forward-chevron",
+            "forward",
+            "sign-out",
+            "open-app",
+            "list",
+            "reply",
+            "article",
+            "running",
+            "walking",
+            "speaker",
+        ] {
+            for set in [SymbolSet::Web, SymbolSet::Fluent, SymbolSet::Material] {
+                assert!(mirrors(role, set), "{role} should mirror on {set:?}");
+            }
+        }
+        for role in ["send", "share", "sort"] {
+            assert!(!mirrors(role, SymbolSet::Web), "{role} web");
+            assert!(!mirrors(role, SymbolSet::Fluent), "{role} fluent");
+            assert!(mirrors(role, SymbolSet::Material), "{role} material");
+        }
+        for role in ["document", "quote", "select-text"] {
+            assert!(mirrors(role, SymbolSet::Web), "{role} web");
+            assert!(mirrors(role, SymbolSet::Fluent), "{role} fluent");
+            assert!(!mirrors(role, SymbolSet::Material), "{role} material");
+        }
+        for role in [
+            "play",
+            "play-fill",
+            "skip-next",
+            "skip-next-fill",
+            "skip-back-15",
+            "skip-forward-15",
+            "skip-back-30",
+            "skip-forward-30",
+            "search",
+            "checkmark",
+            "refresh",
+            "history",
+            "translate",
+            "speaker-mute",
+            "location",
+            "more",
+            "star",
+        ] {
+            for set in [SymbolSet::Web, SymbolSet::Fluent, SymbolSet::Material] {
+                assert!(!mirrors(role, set), "{role} must stay fixed on {set:?}");
+            }
+        }
+        for set in [SymbolSet::Web, SymbolSet::Fluent, SymbolSet::Material] {
+            assert!(mirrors("chevron-left", set));
+            assert!(mirrors("logout", set));
+            assert!(mirrors("sf/chevron.backward", set));
+            assert!(mirrors("sf/chevron.forward", set));
+        }
+        assert!(!mirrors("sf/arrow.up", SymbolSet::Web));
+        assert!(mirrors("sf/arrow.up", SymbolSet::Material));
+        let icon = "icon|chevron.backward|0 0 24 24|M15 5 8 12l7 7|icons/back.svg";
+        for set in [SymbolSet::Web, SymbolSet::Fluent, SymbolSet::Material] {
+            assert!(!mirrors(icon, set), "icon must not mirror on {set:?}");
+        }
     }
 }

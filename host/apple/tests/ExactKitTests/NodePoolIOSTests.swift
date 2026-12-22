@@ -2,6 +2,10 @@
 import UIKit
 import XCTest
 @testable import ExactKit
+@testable import ExactHeavyLeaves
+@testable import ExactImages
+@testable import ExactCollections
+@testable import ExactNativeViews
 @testable import ExactSurfaces
 
 /// A virtualized list's retired row lends its views to the next row of its
@@ -11,9 +15,9 @@ import XCTest
 ///   bun host/apple/build.mjs --test --ios
 final class NodePoolIOSTests: XCTestCase {
     override class func setUp() { super.setUp(); ExactSurfaces.install() } // LLP 1047.001 D4
-    private var window: UIWindow!
+    var window: UIWindow!
 
-    private func collections(_ rows: [(view: Int, root: Int)]) -> [String: Any] {
+    func collections(_ rows: [(view: Int, root: Int)]) -> [String: Any] {
         ["op": "collections", "items": [["view": 1, "revision": 1, "scrollSequence": 0, "count": 50, "totalExtent": 2000,
             "rows": rows.map { ["view": $0.view, "root": $0.root, "epoch": 1] }, "correction": NSNull()]]]
     }
@@ -32,7 +36,7 @@ final class NodePoolIOSTests: XCTestCase {
             ["op": "frame", "id": base + 2, "x": 200.0, "y": 0.0, "w": 44.0, "h": 44.0],
         ]
     }
-    private func destroy(_ ids: [Int]) -> [[String: Any]] { ids.map { ["op": "destroy", "id": $0] } }
+    func destroy(_ ids: [Int]) -> [[String: Any]] { ids.map { ["op": "destroy", "id": $0] } }
     private func fixture() -> Presenter {
         let p = Presenter()
         window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 400))
@@ -106,6 +110,7 @@ final class NodePoolIOSTests: XCTestCase {
         let row = try XCTUnwrap(p.views[10]), glyph = try XCTUnwrap(p.views[11]), button = try XCTUnwrap(p.views[12])
         let symbolView = try XCTUnwrap(glyph.symbolView)
         button.alpha = 0.5
+        row.fitContentHeight = 180
         XCTAssertEqual(p.chrome.named["row-10"], [10])
 
         // The runner retires row 10 and builds row 20 of the same shape.
@@ -114,16 +119,59 @@ final class NodePoolIOSTests: XCTestCase {
         XCTAssertNil(p.views[10]); XCTAssertNil(p.views[11]); XCTAssertNil(p.views[12])
         XCTAssertTrue(p.views[20] === row && p.views[21] === glyph && p.views[22] === button, "the same views")
         XCTAssertEqual([row.id, glyph.id, button.id], [20, 21, 22])
-        XCTAssertTrue(row.superview === p.views[1]?.scroll, "never left the list")
+        XCTAssertTrue(row.superview === p.views[1]?.scroll?.content, "never left the list")
         XCTAssertFalse(row.isHidden)
         XCTAssertEqual(row.frame, CGRect(x: 0, y: 44, width: 300, height: 44))
         XCTAssertEqual(row.props["testId"], "row-20"); XCTAssertEqual(row.accessibilityIdentifier, "row-20")
         XCTAssertNil(p.chrome.named["row-10"]); XCTAssertEqual(p.chrome.named["row-20"], [20])
         XCTAssertEqual(button.accessibilityLabel, "Save 20")
         XCTAssertEqual(button.alpha, 1, "presentation is a fresh view's")
+        XCTAssertNil(row.fitContentHeight)
         XCTAssertTrue(glyph.symbolView === symbolView, "the same symbol keeps its glyph view")
         XCTAssertFalse(p.pool.isParked(row))
         XCTAssertEqual(p.pool.count, 0)
+    }
+
+    /// A row whose box extends (LLP 1123 D13) is parked like any other, and its views come back with no extension.
+    func testAnExtendedRowIsParkedAndComesBackWithNoExtension() throws {
+        let p = fixture()
+        let row = try XCTUnwrap(p.views[10])
+        row.setExtension(UIEdgeInsets(top: 10, left: 0, bottom: 0, right: 0))
+        let e = try XCTUnwrap(row.boxExtension)
+        p.apply(wireBatch([collections([(20, 20)])] + destroy([10, 11, 12]) + rowOps(20, y: 44, label: "Save 20")
+            + [["op": "children", "id": 1, "ids": [20]]]))
+        XCTAssertTrue(p.views[20] === row, "the same view")
+        XCTAssertNil(row.boxExtension)
+        XCTAssertNil(e.view.superview)
+    }
+
+    func testClipboardHandlersAreCountedAcrossPoolingWithTheSameHandlers() throws {
+        let p = fixture(), row = try XCTUnwrap(p.views[10])
+        let actions = [#selector(NodeView.copy(_:)), #selector(NodeView.cut(_:)), #selector(NodeView.paste(_:))]
+        row.handlers = ["copy", "cut", "paste"]
+        for base in stride(from: 10, to: 40, by: 10) {
+            XCTAssertEqual(p.clipboardHandlerCount, 1)
+            p.apply(wireBatch([collections([])] + destroy([base, base + 1, base + 2])
+                + [["op": "children", "id": 1, "ids": []]]))
+            XCTAssertTrue(p.pool.isParked(row))
+            XCTAssertEqual(p.clipboardHandlerCount, 0)
+            let walks = p.clipboardAncestryWalks
+            for action in actions { XCTAssertFalse(p.views[1]!.canPerformAction(action, withSender: nil)) }
+            XCTAssertEqual(p.clipboardAncestryWalks, walks)
+            let next = base + 10
+            var ops = rowOps(next, y: 0, label: "Reused")
+            ops[0]["handlers"] = ["copy", "cut", "paste"]
+            p.apply(wireBatch([collections([(next, next)])] + ops
+                + [["op": "children", "id": 1, "ids": [next]]]))
+            XCTAssertTrue(p.views[UInt32(next)] === row)
+            XCTAssertEqual(p.clipboardHandlerCount, 1)
+            for action in actions {
+                XCTAssertTrue(row.canPerformAction(action, withSender: nil))
+                XCTAssertTrue(row.clipboardHearer(action)?.node === row)
+            }
+        }
+        p.reset()
+        XCTAssertEqual(p.clipboardHandlerCount, 0)
     }
 
     func testARetiredForwardingRowCancelsItsAncestorInsteadOfBeingReused() throws {
@@ -163,6 +211,56 @@ final class NodePoolIOSTests: XCTestCase {
         }
     }
 
+    /// A recycled row's material is the next row's: the views of a plain row gain the blur of a row with a
+    /// `backdrop-filter`, and lose it when that row is parked.
+    func testARecycledRowTakesTheNextRowsBackdropFilterAndParksWithout() throws {
+        let p = fixture()
+        let row = try XCTUnwrap(p.views[10])
+        XCTAssertNil(row.materialView)
+        var blurred = rowOps(20, y: 0, label: "Save 20")
+        blurred[0]["style"] = ["backdrop_filter": [["blur": 12.0]]]
+        p.apply(wireBatch([collections([(20, 20)])] + destroy([10, 11, 12]) + blurred + [["op": "children", "id": 1, "ids": [20]]]))
+        XCTAssertTrue(p.views[20] === row, "the same view")
+        XCTAssertTrue(row.materialView is BackdropEffectView, "the blurred row's blur")
+        // The next row has another shape, so the blurred one stays parked
+        p.apply(wireBatch([collections([(30, 30)])] + destroy([20, 21, 22])
+            + [["op": "create", "id": 30, "kind": "view"], ["op": "children", "id": 1, "ids": [30]],
+               ["op": "frame", "id": 30, "x": 0.0, "y": 0.0, "w": 300.0, "h": 44.0]]))
+        XCTAssertTrue(p.pool.isParked(row))
+        XCTAssertNil(row.materialView, "a parked row keeps no blur")
+    }
+
+    /// A rebind for the next row clears the accessibility UIKit holds for the view, whatever wrote it and whatever the
+    /// getters computed: a hint assigned outside the props, the summary of its actions, and the element flag and
+    /// expanded state of a button hidden by its style
+    func testARebindClearsTheAccessibilityTheLastNodeLeft() throws {
+        let p = Presenter()
+        let paint: [String: Any] = ["background_color": [255, 255, 255, 255]]
+        p.apply(wireBatch([
+            ["op": "create", "id": 10, "kind": "view", "style": paint],
+            ["op": "create", "id": 11, "kind": "view", "props": ["accessibilityRole": "button", "accessibilityExpanded": "true"], "handlers": ["press"],
+             "style": paint.merging(["visibility": "hidden"]) { a, _ in a }],
+            ["op": "create", "id": 12, "kind": "text", "props": ["text": "Row"]],
+            ["op": "children", "id": 10, "ids": [11]], ["op": "children", "id": 11, "ids": [12]], ["op": "roots", "ids": [10]],
+        ]))
+        let plain = try XCTUnwrap(p.views[10]), button = try XCTUnwrap(p.views[11])
+        plain.accessibilityHint = "Opens row 10"
+        // The summary on a view whose accessibility nothing else touched
+        let untouched = NodeView(id: 30, kind: "view", presenter: p)
+        XCTAssertFalse(untouched.a11yTouched)
+        untouched.actionSummary = UIAccessibilityElement(accessibilityContainer: untouched)
+        XCTAssertFalse(button.isAccessibilityElement, "hidden, the button shows no element")
+        if #available(iOS 18, *) { XCTAssertEqual(button.accessibilityExpandedStatus, .expanded) }
+        plain.rebind(20)
+        button.rebind(21)
+        XCTAssertNil(plain.accessibilityHint, "the hint goes")
+        untouched.rebind(31)
+        XCTAssertNil(untouched.actionSummary, "the summary of its actions goes")
+        button.applyStyle(["background_color": [255, 255, 255, 255]])
+        XCTAssertFalse(button.isAccessibilityElement, "shown as a plain box, it is no element")
+        if #available(iOS 18, *) { XCTAssertEqual(button.accessibilityExpandedStatus, .unsupported, "and is not expanded") }
+    }
+
     func testAPropTheNewRowLacksIsGoneAndAnotherSymbolIsSet() throws {
         let p = fixture()
         let glyph = try XCTUnwrap(p.views[11])
@@ -184,14 +282,70 @@ final class NodePoolIOSTests: XCTestCase {
                ["op": "frame", "id": 30, "x": 0.0, "y": 0.0, "w": 300.0, "h": 44.0]]))
         XCTAssertFalse(p.views[30] === old)
         XCTAssertTrue(p.pool.isParked(old)); XCTAssertTrue(old.isHidden)
-        XCTAssertTrue(old.superview === p.views[1]?.scroll, "parked where it was")
+        XCTAssertTrue(old.superview === p.views[1]?.scroll?.content, "parked where it was")
         XCTAssertEqual(p.pool.count, 1)
         // The list's next children op leaves it parked.
         p.apply(wireBatch([["op": "children", "id": 1, "ids": [30]]]))
-        XCTAssertTrue(old.superview === p.views[1]?.scroll)
+        XCTAssertTrue(old.superview === p.views[1]?.scroll?.content)
         p.reset()
         XCTAssertNil(old.superview, "a reset takes the parked views too")
         XCTAssertEqual(p.pool.count, 0)
+    }
+
+    func testARecycledParagraphDropsItsColumnFragments() throws {
+        let p = Presenter()
+        window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 400))
+        p.viewport.frame = window.bounds; window.addSubview(p.viewport); window.makeKeyAndVisible()
+        func row(_ base: Int, fragmented: Bool) -> [[String: Any]] {
+            [["op": "create", "id": base, "kind": "view", "style": ["column_rule_style": "solid"]],
+             ["op": "create", "id": base + 1, "kind": "text", "props": ["text": "A paragraph for this row"],
+              "style": ["font_size": 16.0]],
+             ["op": "children", "id": base, "ids": [base + 1]],
+             ["op": "frame", "id": base, "x": 0.0, "y": 0.0, "w": 320.0, "h": 300.0],
+             ["op": "frame", "id": base + 1, "x": 0.0, "y": 0.0,
+              "w": fragmented ? 288.0 : 134.0, "h": fragmented ? 154.0 : 269.0]]
+        }
+        p.apply(wireBatch([collections([(10, 10)]),
+            ["op": "create", "id": 1, "kind": "list", "style": ["overflow_y": "scroll"]]]
+            + row(10, fragmented: true)
+            + [["op": "children", "id": 1, "ids": [10]], ["op": "roots", "ids": [1]],
+               ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 320.0, "h": 400.0],
+               ["op": "content", "id": 1, "w": 320.0, "h": 2000.0],
+               ["op": "fragments", "id": 10, "columns": [[0, 0, 134, 154, 1], [154, 0, 134, 154, 1]]],
+               ["op": "fragments", "id": 11,
+                "fragments": [[0, 0, 134, 154, 0, 8, 0, 0], [154, 0, 134, 115, 8, 14, 154, -154]]]]))
+        let oldRow = try XCTUnwrap(p.views[10]), text = try XCTUnwrap(p.views[11])
+        let lastLine = CGPoint(x: 50, y: 250)
+        func rules() -> CALayer? { oldRow.layer.sublayers?.first { $0.name == "exact-column-rules" } }
+        XCTAssertNotNil(rules())
+        XCTAssertEqual(text.columnRecord?.fragments.count, 2)
+        XCTAssertFalse(text.fragmentHit(lastLine))
+
+        // Destroyed nodes receive no clearing fragments op; a whole new text receives none either.
+        p.apply(wireBatch([collections([])] + destroy([10, 11]) + [["op": "children", "id": 1, "ids": []]]))
+        XCTAssertTrue(p.pool.isParked(oldRow))
+        XCTAssertNil(oldRow.columnRecord)
+        XCTAssertNil(rules())
+        XCTAssertNil(text.columnRecord)
+        p.apply(wireBatch([collections([(20, 20)])] + row(20, fragmented: false)
+            + [["op": "children", "id": 1, "ids": [20]]]))
+        XCTAssertTrue(p.views[20] === oldRow && p.views[21] === text)
+        XCTAssertNil(rules())
+        XCTAssertNil(text.columnRecord)
+        XCTAssertEqual(text.paragraphBox(), text.contentBox())
+        XCTAssertTrue(text.fragmentHit(lastLine))
+        XCTAssertEqual(text.paragraphPoint(lastLine), lastLine)
+        var paints = 0
+        _ = UIGraphicsImageRenderer(size: text.bounds.size).image { context in
+            text.eachFragment(context.cgContext) { box, offset, lines in
+                paints += 1
+                XCTAssertEqual(box, text.contentBox())
+                XCTAssertNil(lines)
+                XCTAssertEqual(offset, .zero)
+                XCTAssertTrue(context.cgContext.boundingBoxOfClipPath.contains(lastLine))
+            }
+        }
+        XCTAssertEqual(paints, 1, "a whole paragraph paints once without the old row's clips")
     }
 
     /// A paragraph of inline runs parks with its row: the next row's
@@ -251,11 +405,18 @@ final class NodePoolIOSTests: XCTestCase {
         text.textRasterKey = key; text.textRasterReady = false
         text.showTextRaster(ink, for: key)
         let view = try XCTUnwrap(text.textRasterLayer?.delegate as? CoverageImageView)
+        XCTAssertTrue(view.superview === text && text.specs?.rasterView == nil, "single-colour words in the paragraph's own view")
+        // A resize UIKit animates puts them in a box, which parks with them
+        text.promoteTextToBox()
         let holder = try XCTUnwrap(text.specs?.rasterView)
+        XCTAssertTrue(view.superview === holder.lines)
         let resize = CABasicAnimation(keyPath: "bounds.size")
         resize.duration = 1
+        resize.isAdditive = true
+        resize.fromValue = NSValue(cgSize: CGSize(width: 20, height: 0))
+        resize.toValue = NSValue(cgSize: .zero)
         holder.box.add(resize, forKey: "bounds.size")
-        holder.box.show(from: key.spec, to: key.spec)
+        XCTAssertTrue(holder.lines.layer.masksToBounds)
         view.layer.add(CATransition(), forKey: "exact.numeric")
         TextShadowLayer.apply([1, 1, 2, 255, 0, 0, 255], to: view.layer)
         view.layer.applyTextCast(view.coverage?.mask, headroom: 2, limit: nil)
@@ -275,8 +436,7 @@ final class NodePoolIOSTests: XCTestCase {
         XCTAssertTrue(holder.box.animationKeys()?.isEmpty ?? true)
         XCTAssertTrue(holder.lines.layer.animationKeys()?.isEmpty ?? true)
         XCTAssertTrue(view.layer.animationKeys()?.isEmpty ?? true)
-        XCTAssertEqual(holder.lines.layer.speed, 1)
-        XCTAssertEqual(holder.lines.layer.timeOffset, 0)
+        XCTAssertFalse(holder.lines.layer.masksToBounds)
         XCTAssertEqual(text.textRasterFrame, .zero)
         let next = TextRasterKey(spec: text.paragraphSpec(), size: text.bounds.size, box: text.paragraphBox(), scale: 1)
         text.textRasterKey = next
@@ -303,7 +463,7 @@ final class NodePoolIOSTests: XCTestCase {
         XCTAssertNil(old.superview)
         XCTAssertFalse(p.pool.isParked(old))
         XCTAssertTrue(p.views[12] === button)
-        XCTAssertTrue(button.superview === p.views[1]?.scroll)
+        XCTAssertTrue(button.superview === p.views[1]?.scroll?.content)
     }
 
     // LLP 1068 §4.2.1: a row that holds an inner virtualized list pools with
@@ -368,7 +528,7 @@ final class NodePoolIOSTests: XCTestCase {
         XCTAssertEqual(scroll.contentOffset, .zero, "at a new list's offset")
         XCTAssertEqual(scroll.contentSize.width, 3600, "sized by the new content op")
         XCTAssertTrue(p.views[210] === card && p.views[220] === other, "the cards came back under the same list")
-        XCTAssertTrue(card.superview === scroll)
+        XCTAssertTrue(card.superview === scroll.content)
         XCTAssertNotEqual(list.incarnation, before)
         XCTAssertFalse(row.isHidden || card.isHidden || other.isHidden)
         XCTAssertEqual(p.pool.count, 0); XCTAssertEqual(p.pool.innerCount, 0)
@@ -402,7 +562,7 @@ final class NodePoolIOSTests: XCTestCase {
         let row = try XCTUnwrap(p.views[100]), list = try XCTUnwrap(p.views[102])
         let scroll = try XCTUnwrap(list.scroll)
         let card = try XCTUnwrap(p.views[110]), other = try XCTUnwrap(p.views[120])
-        XCTAssertFalse(p.collections.owns(102), "the inner list is not a collection")
+        XCTAssertFalse(p.listHost.owns(102), "the inner list is not a collection")
         scroll.contentOffset = CGPoint(x: 240, y: 0)
 
         p.apply(wireBatch([outer(200)] + destroy(carouselIDs(100)) + carouselOps(200, y: 140, kind: kind)
@@ -411,7 +571,7 @@ final class NodePoolIOSTests: XCTestCase {
         XCTAssertTrue(p.views[202] === list && list.scroll === scroll, "its inner list's, with its scroll view")
         XCTAssertEqual(scroll.contentOffset, .zero, "at a new list's offset")
         XCTAssertTrue(p.views[210] === card && p.views[220] === other, "the cards came back under the same list")
-        XCTAssertTrue(card.superview === scroll)
+        XCTAssertTrue(card.superview === scroll.content)
         XCTAssertFalse(row.isHidden || card.isHidden || other.isHidden)
         XCTAssertEqual(p.pool.count, 0); XCTAssertEqual(p.pool.innerCount, 0)
     }
@@ -454,7 +614,7 @@ final class NodePoolIOSTests: XCTestCase {
             ["op": "frame", "id": base + 3, "x": 200.0, "y": 0.0, "w": 44.0, "h": 44.0],
         ]
     }
-    private func listFixture(_ rows: [[String: Any]], root: Int) -> Presenter {
+    func listFixture(_ rows: [[String: Any]], root: Int) -> Presenter {
         let p = Presenter()
         window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 400))
         p.viewport.frame = window.bounds; window.addSubview(p.viewport); window.makeKeyAndVisible()
@@ -1025,6 +1185,143 @@ final class NodePoolIOSTests: XCTestCase {
         for s in [0.001, 0.02, 0.003, 0.004, 0.030, 0.002] { HeavyLeaves.record(kind, s) }
         XCTAssertEqual(HeavyLeaves.cost(kind), 0.004, "the median of the last five")
     }
+
+    func testARecycledStickyRowDropsItsStickyOffset() throws {
+        let p = fixture()
+        let list = try XCTUnwrap(p.views[1])
+        let row = try XCTUnwrap(p.views[10])
+        let scroll = try XCTUnwrap(list.scroll)
+        p.apply(wireBatch([[
+            "op": "sticky", "id": 10, "scroller": 1,
+            "natural": [0, 0, 300, 44], "limit": [0, 0, 300, 500], "port": [0, 0, 300, 300],
+            "insets": [0, NSNull(), NSNull(), NSNull()],
+        ]]))
+        scroll.contentOffset = CGPoint(x: 0, y: 60)
+        p.stickies.scrolled(1)
+        XCTAssertEqual(row.stickyOffset.y, 60, accuracy: 0.5)
+        XCTAssertFalse(row.transform.isIdentity)
+
+        p.apply(wireBatch([collections([(20, 20)])] + destroy([10, 11, 12]) + rowOps(20, y: 88, label: "Save 20")
+            + [["op": "children", "id": 1, "ids": [20]]]))
+        XCTAssertTrue(p.views[20] === row, "the parked row is reused")
+        XCTAssertEqual(row.stickyOffset, .zero)
+        XCTAssertEqual(row.transform, .identity)
+    }
+
+    func testARecycledRowDropsProseMarkerAndGroupedSeparatorLayers() throws {
+        let session = ExactApp.shared.makeSession(label: "pool-decorations")
+        defer { session.destroy() }
+        let p = session.presenter
+        window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 400))
+        p.viewport.frame = window.bounds
+        window.addSubview(p.viewport)
+        window.makeKeyAndVisible()
+        var first = rowOps(10, y: 0, label: "Save 10")
+        first[0]["props"] = [
+            "testId": "row-10", "id": "row-10",
+            "listMarker": "•",
+            "groupedSeparator": #"{"rect":[16,43,284,1],"color":[200,200,200,255]}"#,
+        ]
+        p.apply(wireBatch([collections([(10, 10)]),
+            ["op": "create", "id": 1, "kind": "list", "style": ["overflow_y": "scroll"]]]
+            + first
+            + [["op": "children", "id": 1, "ids": [10]], ["op": "roots", "ids": [1]],
+               ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 300.0, "h": 300.0],
+               ["op": "content", "id": 1, "w": 300.0, "h": 2000.0]]))
+        let row = try XCTUnwrap(p.views[10])
+        XCTAssertNotNil(row.proseMarker)
+        XCTAssertTrue(row.proseMarker?.superlayer === row.layer)
+        XCTAssertTrue(row.layer.sublayers?.contains(where: { $0 is GroupedSeparatorLayer }) == true)
+
+        p.apply(wireBatch([collections([(20, 20)])] + destroy([10, 11, 12]) + rowOps(20, y: 44, label: "Save 20")
+            + [["op": "children", "id": 1, "ids": [20]]]))
+        XCTAssertTrue(p.views[20] === row, "the parked row is reused")
+        XCTAssertNil(row.proseMarker)
+        XCTAssertFalse(row.layer.sublayers?.contains(where: { $0 is CATextLayer }) == true)
+        XCTAssertFalse(row.layer.sublayers?.contains(where: { $0 is GroupedSeparatorLayer }) == true)
+    }
+
+    func testRecycledFixedHiddenRowDoesNotStayHiddenAndDirectA11yHiddenClears() throws {
+        let p = fixture()
+        let row = try XCTUnwrap(p.views[10])
+        p.apply(wireBatch([["op": "props", "id": 10, "set": ["fixedHidden": "true"]]]))
+        XCTAssertTrue(row.isHidden)
+        row.accessibilityElementsHidden = true
+        XCTAssertTrue(row.storedAccessibilityElementsHidden)
+        p.apply(wireBatch([collections([(20, 20)])] + destroy([10, 11, 12]) + rowOps(20, y: 0, label: "Save 20")
+            + [["op": "children", "id": 1, "ids": [20]]]))
+        XCTAssertTrue(p.views[20] === row, "the parked row is reused")
+        XCTAssertFalse(row.isHidden, "clearing fixedHidden before unhiding leaves the recycled row visible")
+        XCTAssertFalse(row.storedAccessibilityElementsHidden, "direct accessibilityElementsHidden clears on reuse")
+    }
+
+    func testDeferredParkClearsUntakenCoverageAndHidesParkedRoot() throws {
+        let session = ExactApp.shared.makeSession(label: "pool-deferred-clear")
+        defer { session.destroy() }
+        let p = session.presenter
+        window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 400))
+        p.viewport.frame = window.bounds; window.addSubview(p.viewport); window.makeKeyAndVisible()
+        p.apply(wireBatch([collections([(10, 10)]),
+            ["op": "create", "id": 1, "kind": "list", "style": ["overflow_y": "scroll"]],
+            ["op": "create", "id": 10, "kind": "view"],
+            ["op": "create", "id": 11, "kind": "text", "props": ["text": "Deferred clear"], "style": ["font_size": 16.0]],
+            ["op": "children", "id": 10, "ids": [11]], ["op": "children", "id": 1, "ids": [10]], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 300.0, "h": 300.0],
+            ["op": "frame", "id": 10, "x": 0.0, "y": 0.0, "w": 300.0, "h": 44.0],
+            ["op": "frame", "id": 11, "x": 0.0, "y": 0.0, "w": 200.0, "h": 24.0],
+            ["op": "content", "id": 1, "w": 300.0, "h": 2000.0]]))
+        let row = try XCTUnwrap(p.views[10]), label = try XCTUnwrap(p.views[11])
+        p.textRasters.ensureUrgent([label])
+        let coverageView = try XCTUnwrap(label.textRasterLayer?.delegate as? CoverageImageView)
+        XCTAssertNotNil(coverageView.image)
+        p.apply(wireBatch([collections([(30, 30)])] + destroy([10, 11])
+            + [["op": "create", "id": 30, "kind": "view"], ["op": "children", "id": 1, "ids": [30]],
+               ["op": "frame", "id": 30, "x": 0.0, "y": 0.0, "w": 300.0, "h": 44.0]]))
+        XCTAssertTrue(row.isHidden, "unclaimed parked root is hidden by batch end")
+        XCTAssertNil(coverageView.image, "unclaimed parked coverage image is cleared by batch end")
+        XCTAssertNil(coverageView.coverage)
+    }
+
+    func testSvgRowRecyclesShapeLayerAndStaysInListRowsFastPath() throws {
+        let session = ExactApp.shared.makeSession(label: "pool-svg")
+        defer { session.destroy() }
+        let p = session.presenter
+        window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 400))
+        p.viewport.frame = window.bounds; window.addSubview(p.viewport); window.makeKeyAndVisible()
+        func svgOp(_ id: Int, uid: Int) -> [String: Any] {
+            ["op": "svg", "id": id, "scene": ["box": [0, 0, 16, 16], "t": [1, 0, 0, 1, 0, 0],
+             "els": [["id": uid, "o": 1, "n": id, "p": [0, 0, 0, 1, 16, 0, 1, 16, 16, 3],
+                      "f": [0, 128, 255, 255], "w": 0, "cap": 0, "join": 0, "ml": 4, "rule": 0, "dash": [Any](), "ph": 0]]]]
+        }
+        func firstShape(in layer: CALayer) -> CAShapeLayer? {
+            if let s = layer as? CAShapeLayer { return s }
+            for sub in layer.sublayers ?? [] { if let hit = firstShape(in: sub) { return hit } }
+            return nil
+        }
+        p.apply(wireBatch([collections([(10, 10)]),
+            ["op": "create", "id": 1, "kind": "list", "style": ["overflow_y": "scroll"]],
+            ["op": "create", "id": 10, "kind": "view"],
+            ["op": "create", "id": 11, "kind": "svg"],
+            ["op": "children", "id": 10, "ids": [11]], ["op": "children", "id": 1, "ids": [10]], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 300.0, "h": 300.0],
+            ["op": "frame", "id": 10, "x": 0.0, "y": 0.0, "w": 300.0, "h": 44.0],
+            ["op": "frame", "id": 11, "x": 0.0, "y": 0.0, "w": 16.0, "h": 16.0],
+            svgOp(11, uid: 101),
+            ["op": "content", "id": 1, "w": 300.0, "h": 2000.0]]))
+        let svgView = try XCTUnwrap(p.views[11])
+        let first = try XCTUnwrap(firstShape(in: svgView.layer))
+        let swap = wireBatch([collections([(20, 20)])] + destroy([10, 11])
+            + [["op": "create", "id": 20, "kind": "view"], ["op": "create", "id": 21, "kind": "svg"],
+               ["op": "children", "id": 20, "ids": [21]], ["op": "children", "id": 1, "ids": [20]],
+               ["op": "frame", "id": 20, "x": 0.0, "y": 44.0, "w": 300.0, "h": 44.0],
+               ["op": "frame", "id": 21, "x": 0.0, "y": 0.0, "w": 16.0, "h": 16.0],
+               svgOp(21, uid: 202)])
+        XCTAssertTrue(p.onlyListRows(swap), "row-local svg ops stay on the list-rows fast path")
+        p.apply(swap)
+        XCTAssertTrue(p.views[21] === svgView)
+        let second = try XCTUnwrap(firstShape(in: svgView.layer))
+        XCTAssertTrue(second === first, "identical recycled svg shape reuses its CAShapeLayer across fresh ids")
+    }
 }
 
 /// A module table in memory for the reuse and activation tests: three tags,
@@ -1076,7 +1373,7 @@ private enum FakeModule {
         }
         let none: @convention(c) (UnsafeMutableRawPointer?) -> Void = { _ in }
         let reuse: @convention(c) (UnsafeMutableRawPointer?) -> Int32 = { FakeModule.instance($0).resets += 1; return 0 }
-        put(UInt32(3), 0); put(UInt32(112), 4); put(UnsafeRawPointer(roster), 8)
+        put(NativeViews.tableMajor, 0); put(UInt32(112), 4); put(UnsafeRawPointer(roster), 8)
         put(unsafeBitCast(create, to: UnsafeRawPointer.self), 16); put(unsafeBitCast(view, to: UnsafeRawPointer.self), 24)
         put(unsafeBitCast(set, to: UnsafeRawPointer.self), 32); put(unsafeBitCast(destroy, to: UnsafeRawPointer.self), 48)
         // The module entries are never called here (the test installs an instance).

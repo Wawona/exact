@@ -1,7 +1,7 @@
 //! The Rust host builder (LLP 1133.001 D5's `rust-static`, built by LLP
 //! 1133.022 D10 item 5): the Linux or Windows implementation bound to each
 //! interface the plan's modules name, compiled as a module of the app's own
-//! host crate, and the table the host binds (`exact_linux::package`).
+//! host crate, and the table the host binds (`exact_painted::package`).
 //!
 //! Each implementation is chosen as the other builders choose (LLP 1133.001
 //! D4, `implementationFor` in `js/bake/src/typescript.mjs`): the one
@@ -13,12 +13,13 @@
 //! The root joins the app's crate by a `#[path]` module, as an app's own
 //! hatches join it by `include!` (LLP 1075.003.000.001 §5): its submodules
 //! resolve beside it, and it names exact2's crates the app's crate already
-//! depends on (`exact_linux::package`). No Cargo manifest is generated, so
+//! depends on (`exact_painted::package`). No Cargo manifest is generated, so
 //! a package's Rust takes no crate of its own yet.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use crate::package_views::{dependencies, export, located, read};
+use crate::package_views::{dependencies, export, is_exact_json, located, package_dir, read};
 use serde_json::Value;
 
 /// One bound implementation: its extension, the root file, the class.
@@ -28,7 +29,9 @@ pub struct Bound {
     pub extension: String,
     /// The implementation's root Rust file.
     pub root: PathBuf,
-    /// The type in it that implements `exact_linux::package::Package`.
+    /// The declaration that selects the root and class.
+    pub manifest: PathBuf,
+    /// The type in it that implements `exact_painted::package::Package`.
     pub class: String,
 }
 
@@ -46,7 +49,7 @@ pub fn bound(app_root: &Path, extensions: &[&str], target: &str) -> Result<Vec<B
         {
             continue;
         }
-        let Some((dir, json)) = implementation_for(app_root, &name, &root, target)? else {
+        let Some((_, dir, json)) = implementation_for(app_root, &name, &root, target)? else {
             continue;
         };
         if !matches!(json["platform"].as_str(), Some("linux" | "windows")) {
@@ -71,6 +74,7 @@ pub fn bound(app_root: &Path, extensions: &[&str], target: &str) -> Result<Vec<B
         out.push(Bound {
             extension,
             root,
+            manifest: dir.join("exact.json"),
             class: class.to_owned(),
         });
     }
@@ -78,7 +82,7 @@ pub fn bound(app_root: &Path, extensions: &[&str], target: &str) -> Result<Vec<B
 }
 
 /// The text an app's host crate includes for `target`: each bound root as a
-/// `#[path]` module and `exact_packages()`, the table `exact_linux::Composed`
+/// `#[path]` module and `exact_packages()`, the table `exact_painted::Composed`
 /// takes. With nothing bound the table is empty.
 pub fn rust_packages(app_root: &Path, extensions: &[&str], target: &str) -> Result<String, String> {
     let bound = match target {
@@ -96,22 +100,17 @@ pub fn rust_packages(app_root: &Path, extensions: &[&str], target: &str) -> Resu
             b.extension
                 .replace(|c: char| !c.is_ascii_alphanumeric(), "_")
         );
-        if let Some(dir) = b.root.parent() {
-            println!(
-                "cargo:rerun-if-changed={}",
-                dir.join("exact.json").display()
-            );
-        }
+        println!("cargo:rerun-if-changed={}", b.manifest.display());
         text += &format!(
             "#[path = {:?}]\n#[allow(dead_code, missing_docs, unused_imports, clippy::all)]\nmod {module};\n",
             b.root.display().to_string()
         );
         entries += &format!(
-            "        exact_linux::package::Entry::of::<{module}::{}>({:?}),\n",
+            "        exact_painted::package::Entry::of::<{module}::{}>({:?}),\n",
             b.class, b.extension
         );
     }
-    text += "/// The packages this build composes, for `exact_linux::Composed`.\n#[allow(dead_code)]\nfn exact_packages() -> Vec<exact_linux::package::Entry> {\n    vec![\n";
+    text += "/// The packages this build composes, for `exact_painted::Composed`.\n#[allow(dead_code)]\nfn exact_packages() -> Vec<exact_painted::package::Entry> {\n    vec![\n";
     text += &entries;
     text += "    ]\n}\n";
     Ok(text)
@@ -197,28 +196,43 @@ fn implementation_for(
     name: &str,
     root: &Path,
     target: &str,
-) -> Result<Option<(PathBuf, Value)>, String> {
+) -> Result<Option<(String, PathBuf, Value)>, String> {
+    fn implements_name(raw: &str) -> &str {
+        match raw.rsplit_once('@') {
+            Some((i, _)) if !i.is_empty() => i,
+            _ => raw,
+        }
+    }
     let covers = |json: &Value| {
         json["kind"] == "implementation"
             && json["implements"]
                 .as_str()
-                .and_then(|i| i.rsplit_once('@'))
-                .map_or(json["implements"].as_str() == Some(name), |(i, _)| {
-                    i == name
-                })
+                .is_some_and(|i| implements_name(i) == name)
             && (json["targets"].as_array().into_iter().flatten()).any(|t| t == target)
     };
     let at = |package: &str| {
-        let (dir, _) = located(app_root, package)?;
+        let parts: Vec<_> = package.split('/').collect();
+        let take = if package.starts_with('@') { 2 } else { 1 };
+        let name = parts.get(..take)?.join("/");
+        let subpath = parts.get(take..)?.join("/");
+        let dir = package_dir(app_root, &name)?;
         let manifest = read(&dir.join("package.json"))?;
-        let main = export(&manifest["exports"], ".")?;
-        let file = dir.join(main);
+        let key = if subpath.is_empty() {
+            ".".into()
+        } else {
+            format!("./{subpath}")
+        };
+        let entry = export(&manifest["exports"], &key)?;
+        if !is_exact_json(entry) {
+            return None;
+        }
+        let file = dir.join(entry);
         Some((file.parent()?.to_path_buf(), read(&file)?))
     };
-    let manifest = read(&app_root.join("app.json")).unwrap_or_default();
+    let manifest = read_app_manifest(app_root)?;
     if let Some(named) = manifest["implementations"][name][target].as_str() {
         return match at(named) {
-            Some((dir, json)) if covers(&json) => Ok(Some((dir, json))),
+            Some((dir, json)) if covers(&json) => Ok(Some((named.to_owned(), dir, json))),
             found => Err(format!(
                 "bake-implementation-missing: app.json names {named} for {name} on {target}, and {}",
                 if found.is_some() {
@@ -240,25 +254,130 @@ fn implementation_for(
             direct[0].0, direct[1].0, direct[0].0
         ));
     }
-    if let Some((_, dir, json)) = direct.into_iter().next() {
-        return Ok(Some((dir, json)));
+    if let Some(selected) = direct.into_iter().next() {
+        return Ok(Some(selected));
     }
     let Some(manifest) = read(&root.join("package.json")) else {
         return Ok(None);
     };
     let exports = manifest["exports"].as_object().cloned().unwrap_or_default();
-    for key in exports.keys().filter(|k| k.as_str() != ".") {
+    for key in exports.keys().filter(|k| k.starts_with("./")) {
         let Some(file) = export(&manifest["exports"], key) else {
             continue;
         };
         let path = root.join(file);
         if let (Some(json), Some(dir)) = (read(&path), path.parent()) {
-            if file.ends_with("exact.json") && covers(&json) {
-                return Ok(Some((dir.to_path_buf(), json)));
+            if is_exact_json(file) && covers(&json) {
+                return Ok(Some((
+                    format!("{name}{}", key.strip_prefix('.').unwrap_or(key)),
+                    dir.to_path_buf(),
+                    json,
+                )));
             }
         }
     }
     Ok(None)
+}
+
+/// Install-time Android permissions declared by bound packages and `app.json`,
+/// with the bound implementation `exact.json` files read.
+#[derive(Debug, Default)]
+pub(crate) struct AndroidManifestPermissions {
+    pub permissions: Vec<String>,
+    pub files: Vec<PathBuf>,
+}
+
+fn read_app_manifest(app_root: &Path) -> Result<Value, String> {
+    let resolved = app_root.join(".shells/app.json");
+    let path = if resolved.is_file() {
+        resolved
+    } else {
+        app_root.join("app.json")
+    };
+    if !path.exists() {
+        return Ok(Value::Null);
+    }
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Permissions declared in bound Android packages' `manifest.permissions` and
+/// in `app.json` `host.android.permissions` (LLP 1133.030 D9, LLP 1030.006 D4a).
+pub(crate) fn android_manifest_permissions(
+    app_root: &Path,
+    plan: &exact_plan::Plan,
+) -> Result<AndroidManifestPermissions, String> {
+    if app_root.as_os_str().is_empty() {
+        return Ok(AndroidManifestPermissions::default());
+    }
+    // Canonicalize so relative roots (such as `..` from an app's android crate)
+    // walk up to ancestor `node_modules`.
+    let root = std::fs::canonicalize(app_root).unwrap_or_else(|_| app_root.to_path_buf());
+    let mut permissions = BTreeSet::new();
+    let mut files = Vec::new();
+    let collect = |value: &Value, owner: &str, out: &mut BTreeSet<String>| -> Result<(), String> {
+        if value.is_null() {
+            return Ok(());
+        }
+        let Some(items) = value.as_array() else {
+            return Err(format!("{owner}: permissions must be a list of strings"));
+        };
+        for item in items {
+            let Some(name) = item.as_str().filter(|s| !s.is_empty()) else {
+                return Err(format!(
+                    "{owner}: each permission must be a non-empty string"
+                ));
+            };
+            out.insert(name.to_owned());
+        }
+        Ok(())
+    };
+    let manifest = read_app_manifest(&root)?;
+    collect(
+        &manifest["host"]["android"]["permissions"],
+        "app.json host.android.permissions",
+        &mut permissions,
+    )?;
+    for (extension, interface) in plan.package_extensions() {
+        let Some((iface_root, iface_json)) = located(&root, interface) else {
+            continue;
+        };
+        if iface_json["kind"] != "interface" {
+            continue;
+        }
+        let Some((_, impl_dir, json)) =
+            implementation_for(&root, interface, &iface_root, "android")?
+        else {
+            continue;
+        };
+        let has_kotlin = json["platform"].as_str() == Some("android")
+            && json["sources"]["kotlin"]
+                .as_array()
+                .is_some_and(|dirs| !dirs.is_empty())
+            && json["class"].as_str().is_some_and(|c| !c.is_empty());
+        if !has_kotlin {
+            continue;
+        }
+        files.push(impl_dir.join("exact.json"));
+        let fragment = &json["manifest"];
+        if fragment.is_null() {
+            continue;
+        }
+        if !fragment.is_object() {
+            return Err(format!(
+                "{extension}'s Android implementation: its manifest fragment is not an object"
+            ));
+        }
+        collect(
+            &fragment["permissions"],
+            &format!("{extension}'s Android implementation: its manifest fragment"),
+            &mut permissions,
+        )?;
+    }
+    Ok(AndroidManifestPermissions {
+        permissions: permissions.into_iter().collect(),
+        files,
+    })
 }
 
 /// Writes `packages.rs`, the Rust implementations a desktop host composes
@@ -286,4 +405,202 @@ pub fn write_desktop_packages(
         return Ok(());
     }
     std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// LLP 1133.001 D2: an implicit swap refuses the bake; an explicit swap
+/// makes the imported name answer its own substitute on that target.
+pub(crate) fn implementation_imports(
+    path: &Path,
+    app_root: &Path,
+    plan: &mut exact_plan::Plan,
+) -> Result<(), Vec<crate::CompileError>> {
+    let refuse = |message: String| {
+        vec![crate::CompileError {
+            pass: "bake",
+            id: message
+                .split(':')
+                .next()
+                .unwrap_or("bake-implementation-unbound")
+                .into(),
+            message,
+            span: contract_syntax::Span::default(),
+            file: Some(path.into()),
+            related: Box::new([]),
+        }]
+    };
+    let manifest = read_app_manifest(app_root).map_err(refuse)?;
+    for index in 0..plan.modules.len() {
+        let row = &plan.modules[index];
+        let mut sub: Value = serde_json::from_str(plan.str(row.substitute)).unwrap_or_default();
+        let Some(owner) = sub["owner"].as_str() else {
+            continue;
+        };
+        let interface = plan.str(row.package);
+        let Some((root, _)) = located(app_root, interface) else {
+            continue;
+        };
+        let mut overrides = Vec::new();
+        for target in sub["implementationTargets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let Some(target) = target.as_str() else {
+                continue;
+            };
+            let selected =
+                implementation_for(app_root, interface, &root, target).map_err(refuse)?;
+            if selected.as_ref().is_some_and(|(name, _, _)| name == owner) {
+                continue;
+            }
+            if manifest["implementations"][interface][target].is_string() {
+                overrides.push(target.to_owned());
+            } else {
+                let bound = selected
+                    .as_ref()
+                    .map_or("none", |(name, _, _)| name.as_str());
+                return Err(refuse(format!(
+                    "bake-implementation-unbound: import `{}` from `{owner}` covers {target}, but `{interface}` binds `{bound}`; bind `{owner}` in app.json or remove the import",
+                    plan.str(row.declared)
+                )));
+            }
+        }
+        if !overrides.is_empty() {
+            sub["implementationOverrides"] = serde_json::json!(overrides);
+            plan.set_module_substitute(index, &sub.to_string());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_binding_stops_at_the_nearest_provider() {
+        let tree =
+            std::env::temp_dir().join(format!("exact-nearest-provider-{}", std::process::id()));
+        let app = tree.join("app");
+        let package = Path::new("node_modules/@fixture/provider");
+        for root in [&tree, &app] {
+            let dir = root.join(package);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("package.json"),
+                r#"{"exports":{".":"./exact.json"}}"#,
+            )
+            .unwrap();
+            std::fs::write(dir.join("exact.json"), "{}").unwrap();
+        }
+        let outer = tree.join(package);
+        std::fs::write(
+            outer.join("package.json"),
+            r#"{"exports":{".":"./exact.json","./linux":"./linux/exact.json"}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(outer.join("linux")).unwrap();
+        std::fs::write(
+            outer.join("linux/exact.json"),
+            r#"{"kind":"implementation","implements":"sensor","targets":["linux"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            app.join("app.json"),
+            r#"{"implementations":{"sensor":{"linux":"@fixture/provider/linux"}}}"#,
+        )
+        .unwrap();
+        let result = implementation_for(&app, "sensor", &app, "linux");
+        std::fs::remove_dir_all(tree).unwrap();
+        assert!(result.unwrap_err().contains("not installed"));
+    }
+
+    #[test]
+    fn android_manifest_permissions_cover_direct_dependencies_and_views() {
+        let tree =
+            std::env::temp_dir().join(format!("exact-android-pkg-perms-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tree);
+        let iface = tree.join("node_modules/@fixture/swatch");
+        let direct = tree.join("node_modules/@fixture/swatch-android");
+        std::fs::create_dir_all(&iface).unwrap();
+        std::fs::create_dir_all(&direct).unwrap();
+        std::fs::write(
+            iface.join("package.json"),
+            r#"{"name":"@fixture/swatch","exports":{"contract":"./exact.json"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            iface.join("exact.json"),
+            r#"{"kind":"interface","name":"@fixture/swatch","views":["swatch-box"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            direct.join("package.json"),
+            r#"{"name":"@fixture/swatch-android","exports":"./exact.json"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            direct.join("exact.json"),
+            serde_json::json!({
+                "kind": "implementation",
+                "implements": "@fixture/swatch",
+                "platform": "android",
+                "targets": ["android"],
+                "sources": { "kotlin": ["."] },
+                "class": "fixture.SwatchModule",
+                "manifest": { "permissions": ["android.permission.ACCESS_NETWORK_STATE"] }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            tree.join("package.json"),
+            r#"{"dependencies":{"@fixture/swatch":"1.0.0","@fixture/swatch-android":"1.0.0"}}"#,
+        )
+        .unwrap();
+        let mut plan = exact_plan::Plan::default();
+        plan.add_view("swatch-box", ("swatch", "@fixture/swatch"), false, &[], "");
+        let found = android_manifest_permissions(&tree, &plan).unwrap();
+        assert_eq!(
+            found.permissions,
+            vec!["android.permission.ACCESS_NETWORK_STATE".to_string()]
+        );
+        assert_eq!(found.files.len(), 1);
+
+        // Non-object manifest fragment fails loudly.
+        std::fs::write(
+            direct.join("exact.json"),
+            serde_json::json!({
+                "kind": "implementation",
+                "implements": "@fixture/swatch",
+                "platform": "android",
+                "targets": ["android"],
+                "sources": { "kotlin": ["."] },
+                "class": "fixture.SwatchModule",
+                "manifest": "bad"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(android_manifest_permissions(&tree, &plan).is_err());
+
+        // Empty permission name fails loudly.
+        std::fs::write(
+            direct.join("exact.json"),
+            serde_json::json!({
+                "kind": "implementation",
+                "implements": "@fixture/swatch",
+                "platform": "android",
+                "targets": ["android"],
+                "sources": { "kotlin": ["."] },
+                "class": "fixture.SwatchModule",
+                "manifest": { "permissions": [""] }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(android_manifest_permissions(&tree, &plan).is_err());
+
+        std::fs::remove_dir_all(&tree).unwrap();
+    }
 }

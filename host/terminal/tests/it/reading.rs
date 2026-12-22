@@ -11,6 +11,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// The host work these tests hand out (LLP 1047.001 D12).
+struct TestWork;
+impl exact_runner::HostWork for TestWork {}
+
 /// Forty numbered lines in a scroller under a one-row header, a status
 /// line with two shortcuts, and actions that bring a line into view.
 const PAGE: &str = r#"component App
@@ -128,7 +132,7 @@ impl DataSource for Slow {
         Ok(if self.done.load(Ordering::SeqCst) {
             Answer::Now(Value::record(vec![Value::str("read")]))
         } else {
-            Answer::Later(Request::continuation(7))
+            Answer::Later(Request::continuation::<TestWork>(7))
         })
     }
 
@@ -265,6 +269,49 @@ fn a_click_on_an_inline_run_presses_it_or_follows_its_link() {
     assert!(host.outbound.is_empty() && vt.text(false).contains("n 1"));
 }
 
+/// A link run with no `press` of its own takes its click: it is followed and
+/// the `press` above its paragraph hears none, where a click beside it
+/// presses that box.
+#[test]
+fn a_click_on_a_link_run_in_a_pressed_box_follows_it_and_presses_nothing() {
+    let src = RUNS.replace("    column\n", "    column press=hit\n");
+    let plan = contract::compile(&src).expect("compiles");
+    let mut host = Host::boot(plan, (), Mode::Fullscreen, 40, 4).expect("boots");
+    let mut vt = Vt::new(&mut host);
+    vt.render(&mut host);
+    let (x, y) = at(&vt, "the web");
+    host.click(x + 4, y);
+    vt.render(&mut host);
+    assert_eq!(host.outbound, vec!["https://example.com/a".to_string()]);
+    assert!(vt.text(false).contains("n 0"), "{}", vt.text(false));
+    let (x, y) = at(&vt, " or ");
+    host.click(x + 1, y);
+    vt.render(&mut host);
+    assert!(vt.text(false).contains("n 1"), "{}", vt.text(false));
+}
+
+/// A `display: none` run makes no run: the run after it paints as itself
+/// and follows its own link.
+#[test]
+fn a_hidden_run_lends_the_next_run_nothing() {
+    let src = r#"component App
+  view
+    column
+      text
+        text "go "
+        text "gone " href="https://example.com/hidden" display="none"
+        text "out" href="https://example.com/b"
+"#;
+    let plan = contract::compile(src).expect("compiles");
+    let mut host = Host::boot(plan, (), Mode::Fullscreen, 40, 4).expect("boots");
+    let mut vt = Vt::new(&mut host);
+    vt.render(&mut host);
+    assert!(vt.text(false).contains("go out"), "{}", vt.text(false));
+    let (x, y) = at(&vt, "out");
+    host.click(x + 1, y);
+    assert_eq!(host.outbound, vec!["https://example.com/b".to_string()]);
+}
+
 #[test]
 fn a_link_to_a_route_navigates() {
     let src = r##"routes nav
@@ -323,7 +370,7 @@ impl DataSource for PollsOtherWork {
 
     fn answer(&mut self, _: &mut Store, _: &str, _: &[Value]) -> Result<Answer, DataError> {
         Ok(Answer::Later(
-            Request::continuation(7).long_poll("since", "seq"),
+            Request::continuation::<TestWork>(7).long_poll("since", "seq"),
         ))
     }
 
@@ -376,4 +423,51 @@ fn a_long_poll_on_other_work_is_refused_before_its_work_runs() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(!ran.load(Ordering::SeqCst), "its work never ran");
+}
+
+/// The screen a terminal makes of the frames, row by row, and the grid's
+/// own rows: a cell the terminal does not advance for shifts the first.
+fn rows(source: &str, cols: usize) -> (Vec<String>, Vec<String>) {
+    let plan = contract::compile_terminal(source).expect("compiles");
+    let mut host = Host::boot(plan, (), Mode::Fullscreen, cols, 8).expect("boots");
+    let mut vt = Vt::new(&mut host);
+    vt.render(&mut host);
+    let lines = |s: String| s.lines().map(str::to_string).collect();
+    (lines(vt.text(false)), lines(host.frame().grid.text()))
+}
+
+/// A format character (Unicode category Cf) takes no column, in text and
+/// in a field, so a row after one is where the terminal draws it.
+#[test]
+fn a_zero_width_format_character_takes_no_column() {
+    for mark in ['\u{feff}', '\u{200e}', '\u{2060}', '\u{202e}'] {
+        let (screen, grid) = rows(
+            &format!(
+                "component App\n  view\n    column width=\"8ch\" border=\"thin solid\"\n      text \"a{mark}b\"\n      input value=\"c{mark}d\" appearance=\"none\"\n"
+            ),
+            20,
+        );
+        assert_eq!(screen[1..3], ["│ab      │", "│cd      │"], "{mark:?}");
+        assert_eq!(grid[1..3], screen[1..3], "{mark:?}");
+    }
+}
+
+/// A preserved tab stops every eight columns (`tab-size`'s initial value).
+#[test]
+fn a_preserved_tab_stops_every_eight_columns() {
+    for space in ["pre", "pre-wrap"] {
+        let (screen, _) = rows(
+            &format!(
+                "component App\n  view\n    column\n      text \"a\\tb\\n\\tc\" white-space=\"{space}\"\n"
+            ),
+            20,
+        );
+        assert_eq!(screen[..2], ["a       b", "        c"], "{space}");
+    }
+    // Under `pre-wrap` the tab hangs at the end of a line it does not fit.
+    let (screen, _) = rows(
+        "component App\n  view\n    column width=\"10ch\"\n      text \"abc\\tdefgh\" white-space=\"pre-wrap\"\n",
+        20,
+    );
+    assert_eq!(screen[..2], ["abc", "defgh"]);
 }

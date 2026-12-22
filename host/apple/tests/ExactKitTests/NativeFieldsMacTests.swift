@@ -6,6 +6,90 @@ import XCTest
 @testable import ExactKit
 
 final class NativeFieldsMacTests: XCTestCase {
+    func testFieldsKeepTheirGeometryAndEditingInsideAResizingBorder() throws {
+        _ = NSApplication.shared
+        let session = ExactApp.shared.makeSession(label: "resizing-fields")
+        defer { session.destroy() }
+        let p = session.presenter
+        let node = NodeView(id: 1, kind: "input", presenter: p)
+        p.views[node.id] = node
+        node.frame = NSRect(x: 0, y: 0, width: 240, height: 80)
+        let window = NSWindow(contentRect: node.bounds, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = node
+        defer { window.close() }
+        for (type, appearance) in [("text", "auto"), ("password", "auto"), ("search", "auto"),
+                                   ("text", "none"), ("password", "none")] {
+            node.applyProps(set: ["type": type, "value": "Content", "accessibilityInvalid": "true"], clear: [])
+            node.applyStyle(["appearance": .string(appearance), "font_size": 13, "border_width": 6,
+                             "border_radius": 20, "overflow_x": "hidden", "overflow_y": "hidden"])
+            node.applyFieldContent(["rect": [20.0, 15.0, 200.0, 50.0]])
+            let field = try XCTUnwrap(node.field), cell = try XCTUnwrap(field.cell)
+            let frame = field.frame
+            let drawing = cell.drawingRect(forBounds: field.bounds), title = cell.titleRect(forBounds: field.bounds)
+            let search = (cell as? NSSearchFieldCell)?.searchTextRect(forBounds: field.bounds)
+            XCTAssertTrue(window.makeFirstResponder(field))
+            let editor = try XCTUnwrap(node.editingEditor)
+            editor.setSelectedRange(NSRange(location: 2, length: 2))
+            for height in [40.0, 60.0, 100.0] {
+                p.apply(wireBatch([["op": "present", "id": 1, "property": "layout", "h": height - 80]]))
+                let box = try XCTUnwrap(node.clipBox), surface = try XCTUnwrap(node.surface)
+                XCTAssertTrue(field.superview === box, "\(type), \(appearance): clipped inside the border")
+                XCTAssertTrue(box.layer?.mask === surface.clip)
+                let path = try XCTUnwrap(surface.clip.path)
+                XCTAssertEqual(path.boundingBoxOfPath, CGRect(x: 6, y: 6, width: 228, height: height - 12))
+                XCTAssertFalse(path.contains(CGPoint(x: 120, y: height - 3)))
+                XCTAssertEqual(field.frame, frame, "content keeps its laid-out size")
+                XCTAssertEqual(cell.drawingRect(forBounds: field.bounds), drawing)
+                XCTAssertEqual(cell.titleRect(forBounds: field.bounds), title)
+                XCTAssertEqual((cell as? NSSearchFieldCell)?.searchTextRect(forBounds: field.bounds), search)
+                XCTAssertEqual(cell.accessibilityAttributeValue(.init(rawValue: "AXInvalid")) as? String, "true")
+                XCTAssertTrue(window.firstResponder === editor)
+                XCTAssertTrue(node.editingEditor === editor)
+                XCTAssertEqual(editor.selectedRange(), NSRange(location: 2, length: 2))
+            }
+            editor.insertText("X", replacementRange: editor.selectedRange())
+            XCTAssertEqual(node.fieldText, "CoXent")
+            node.applyProps(set: ["type": type == "password" ? "text" : "password", "value": "CoXent"], clear: [])
+            let replacement = try XCTUnwrap(node.field)
+            XCTAssertFalse(replacement === field)
+            XCTAssertTrue(replacement.superview === node.clipBox, "a replacement field enters the active clip")
+            XCTAssertEqual(node.fieldText, "CoXent")
+            XCTAssertEqual(node.editingEditor?.selectedRange(), NSRange(location: 3, length: 0))
+            p.apply(wireBatch([["op": "present", "id": 1, "property": "layout", "h": 0.0]]))
+            XCTAssertNil(node.clipBox)
+            XCTAssertNil(node.surface)
+            XCTAssertTrue(replacement.superview === node)
+            XCTAssertNotNil(node.editingEditor)
+            XCTAssertTrue(window.firstResponder === node.editingEditor)
+            XCTAssertTrue(window.makeFirstResponder(nil))
+        }
+    }
+
+    func testLentFieldsKeepAppKitGeometry() throws {
+        _ = NSApplication.shared
+        let session = ExactApp.shared.makeSession(label: "lent-field-geometry")
+        defer { session.destroy() }
+        for type in ["text", "password", "search"] {
+            let node = NodeView(id: 1, kind: "input", presenter: session.presenter)
+            node.frame = NSRect(x: 0, y: 0, width: 240, height: 80)
+            node.applyProps(set: ["type": type, "value": "Content"], clear: [])
+            node.applyStyle(["font_size": 26, "line_height": "80px"])
+            node.applyFieldContent(["rect": [20.0, 15.0, 200.0, 50.0]])
+            let lent = try XCTUnwrap(type == "search" ? node.lendFieldToBar() : node.lendFieldToAlert())
+            let standard: NSTextField = type == "search" ? NSSearchField() : type == "password" ? NSSecureTextField() : NSTextField()
+            lent.frame = NSRect(x: 0, y: 0, width: 160, height: 28)
+            standard.frame = lent.frame
+            standard.font = lent.font
+            standard.stringValue = lent.stringValue
+            let cell = try XCTUnwrap(lent.cell), appKit = try XCTUnwrap(standard.cell)
+            XCTAssertEqual(cell.drawingRect(forBounds: lent.bounds), appKit.drawingRect(forBounds: standard.bounds), type)
+            XCTAssertEqual(cell.titleRect(forBounds: lent.bounds), appKit.titleRect(forBounds: standard.bounds), type)
+            XCTAssertEqual((cell as? NSSearchFieldCell)?.searchTextRect(forBounds: lent.bounds),
+                           (appKit as? NSSearchFieldCell)?.searchTextRect(forBounds: standard.bounds), type)
+        }
+    }
+
     func testSearchAndPlainComboboxesServeTheirAuthoredExpandedState() throws {
         _ = NSApplication.shared
         let p = Presenter()
@@ -18,10 +102,8 @@ final class NativeFieldsMacTests: XCTestCase {
             XCTAssertEqual(cell.accessibilityAttributeValue(.role) as? String, "AXComboBox")
             XCTAssertEqual(cell.accessibilityAttributeValue(.roleDescription) as? String, NSAccessibility.Role.comboBox.description(with: nil))
             XCTAssertTrue(cell.accessibilityAttributeNames().contains(.expanded))
-            XCTAssertFalse(field.isAccessibilityExpanded())
             XCTAssertEqual(cell.accessibilityAttributeValue(.expanded) as? Bool, false)
             p.apply(wireBatch([["op": "props", "id": id, "set": ["accessibilityExpanded": "true"]]]))
-            XCTAssertTrue(field.isAccessibilityExpanded())
             XCTAssertEqual(cell.accessibilityAttributeValue(.expanded) as? Bool, true)
             p.apply(wireBatch([["op": "props", "id": id, "clear": ["accessibilityRole", "accessibilityExpanded"]]]))
             XCTAssertEqual(cell.accessibilityAttributeValue(.role) as? String, "AXTextField")
@@ -41,7 +123,7 @@ final class NativeFieldsMacTests: XCTestCase {
         let standard = NSTextField()
         XCTAssertEqual(field.isBezeled, standard.isBezeled)
         node.appearance = NSAppearance(named: .aqua)
-        ThemeRoles.apply(wireBatch([["op": "roles", "roles": ["Field": [[12, 200, 40, 255], [200, 12, 40, 255]]]]]), root: p.root)
+        ThemeRoles.apply(wireBatch([["op": "roles", "roles": ["Field": [[12, 200, 40, 255], [200, 12, 40, 255]]]]]).ops[0], root: p.root)
         p.applyThemeTint()
         XCTAssertFalse(field.isBezeled)
         XCTAssertFalse(field.drawsBackground)
@@ -54,7 +136,7 @@ final class NativeFieldsMacTests: XCTestCase {
         node.viewDidChangeEffectiveAppearance()
         XCTAssertEqual(node.layer?.backgroundColor, node.fieldGround, "Field chrome follows appearance without an authored scheme color")
         XCTAssertEqual(field.stringValue, "Keep this text")
-        ThemeRoles.apply(wireBatch([["op": "roles", "roles": [String: Any]()]]), root: p.root)
+        ThemeRoles.apply(wireBatch([["op": "roles", "roles": [String: Any]()]]).ops[0], root: p.root)
         p.applyThemeTint()
         XCTAssertNil(node.fieldGround)
         XCTAssertEqual(field.isBezeled, standard.isBezeled)
@@ -82,7 +164,8 @@ final class NativeFieldsMacTests: XCTestCase {
         let cache = FieldChromeCache()
         cache.configure(NSAppearance(named: .aqua)!, scale: 2)
         let engine = TextEngine(resolve: { _ in nil })
-        let id = engine.registerControlFont(cache.body)
+        let id: UInt16 = 9
+        engine.registerControlFont(cache.body, family: id)
         cache.prefill(family: id, font: cache.body, weight: UInt16(TextEngine.controlWeight(cache.body)), italic: false)
         for size in [11, 13, 26, 34] {
             for family in [Int(id), 4] {
@@ -132,17 +215,22 @@ final class NativeFieldsMacTests: XCTestCase {
         cache.presented(true)
         XCTAssertEqual(cache.presentedProvisional, 1)
     }
-    func testRegisteredFontMatchesTheSystemControlFont() {
+    func testRegisteredFontMatchesTheSystemControlFont() throws {
         let engine = TextEngine.pair(resolve: { _ in nil })
         let cache = FieldChromeCache()
         engine.fieldChrome = cache
         Owner.shared.sync { engine.measuring.fieldChrome = cache }
-        let answer = Owner.shared.sync { TextEngine.controlText(engine.measuring.opaque, 0) }
+        let controlID: UInt16 = 9
+        let answer = Owner.shared.sync { TextEngine.controlText(engine.measuring.opaque, 0, controlID) }
         let standard = NSFont.systemFont(ofSize: NSFont.systemFontSize(for: .regular))
         XCTAssertEqual(answer.size, Float(standard.pointSize))
-        XCTAssertEqual(engine.font(size: CGFloat(answer.size), weight: Int(answer.weight), family: Int(answer.family_id), italic: answer.italic != 0), standard)
-        XCTAssertEqual(engine.measuring.platformControlID, engine.platformControlID)
-        let request = ExactFieldChromeRequest(kind: 0, family_id: answer.family_id, size: answer.size, weight: answer.weight, italic: answer.italic)
+        let id = try XCTUnwrap(Owner.shared.sync { engine.measuring.platformControlID })
+        XCTAssertEqual(id, controlID)
+        XCTAssertEqual(engine.platformControlID, id)
+        XCTAssertEqual(engine.font(size: CGFloat(answer.size), weight: Int(answer.weight), family: Int(id), italic: answer.italic != 0), standard)
+        XCTAssertEqual(engine.platformControlFont, standard)
+        XCTAssertEqual(Owner.shared.sync { engine.measuring.platformControlFont }, standard)
+        let request = ExactFieldChromeRequest(kind: 0, family_id: id, size: answer.size, weight: answer.weight, italic: answer.italic)
         XCTAssertEqual(cache.answer(request, font: standard).provisional, 0, "default kinds prefilled before layout")
     }
     func testD3MappingsAndEditingUseThePublishedContentRect() throws {
@@ -286,6 +374,105 @@ final class NativeFieldsMacTests: XCTestCase {
         node.applyProps(set: ["type": "text"], clear: [])
         XCTAssertFalse(node.field is NSSearchField)
     }
+
+    /// A style that remakes the field (`appearance`) changes no prop: the new
+    /// field keeps its autocomplete type, its disabled state and its
+    /// placeholder.
+    func testAFieldRemadeByAStyleKeepsWhatItsPropsSay() throws {
+        _ = NSApplication.shared
+        let session = ExactApp.shared.makeSession(label: "remade-search-field")
+        defer { session.destroy() }
+        let node = NodeView(id: 1, kind: "input", presenter: session.presenter)
+        node.frame = NSRect(x: 0, y: 0, width: 240, height: 40)
+        node.applyProps(set: ["type": "search", "disabled": "true", "autocomplete": "email", "placeholder": "Email"], clear: [])
+        node.applyStyle([:])
+        XCTAssertTrue(node.field is NSSearchField)
+        for appearance in ["none", "auto"] {
+            node.applyStyle(["appearance": .string(appearance)])
+            let field = try XCTUnwrap(node.field)
+            XCTAssertEqual(field is NSSearchField, appearance == "auto")
+            XCTAssertEqual(field.contentType, .emailAddress, appearance)
+            XCTAssertFalse(field.isEnabled, appearance)
+            XCTAssertFalse(field.isEditable, appearance)
+            XCTAssertEqual(field.placeholderAttributedString?.string, "Email", appearance)
+        }
+    }
+    func testChangingAFocusedFieldsClassKeepsItsEditing() throws {
+        _ = NSApplication.shared
+        let session = ExactApp.shared.makeSession(label: "field-class-change")
+        defer { session.destroy() }
+        let p = session.presenter
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 100), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = p.viewport
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "input", "props": ["id": "secret", "type": "password"],
+             "handlers": ["input", "change", "focus", "blur", "focusin", "focusout", "select"]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 240.0, "h": 30.0],
+        ]))
+        let node = try XCTUnwrap(p.views[1])
+        var events: [String] = []
+        p.onInput = { _, _ in events.append("input") }
+        p.onChange = { _, _ in events.append("change") }
+        p.onFocus = { _ in events.append("focus") }
+        p.onBlur = { _ in events.append("blur") }
+        p.onFocusEvent = { _, kind, _, _ in events.append(kind) }
+        p.fieldSelections.onSelect = { _, _, _ in events.append("select") }
+        XCTAssertTrue(window.makeFirstResponder(try XCTUnwrap(node.field)))
+        let editor = try XCTUnwrap(node.editingEditor)
+        editor.insertText("hunter2", replacementRange: editor.selectedRange())
+        XCTAssertEqual(events, ["focus", "focusin", "input"])
+
+        let changes: [(String, [String: Any], FieldClass, NSRange)] = [
+            ("props", ["type": "text"], .plain, NSRange(location: 3, length: 0)),
+            ("props", ["type": "password"], .secure, NSRange(location: 2, length: 3)),
+            ("props", ["type": "search"], .search, NSRange(location: 3, length: 0)),
+            ("style", ["appearance": "none"], .plain, NSRange(location: 2, length: 3)),
+            ("style", ["appearance": "auto"], .search, NSRange(location: 3, length: 0)),
+        ]
+        for (op, set, kind, range) in changes {
+            let selection = FieldSelection(start: range.location, end: NSMaxRange(range), direction: range.length == 0 ? "none" : "backward")
+            let scripted = !selection.collapsed
+            if scripted {
+                p.fieldSelections.set(node, selection, notify: false)
+            } else {
+                let editor = try XCTUnwrap(node.editingEditor)
+                editor.moveToBeginningOfDocument(nil)
+                for _ in 0..<range.location { editor.moveRight(nil) }
+                XCTAssertEqual(p.fieldSelections.current(node), selection)
+            }
+            events.removeAll()
+            let old = try XCTUnwrap(node.field)
+            p.apply(wireBatch([["op": op, "id": 1, op == "style" ? "style" : "set": set]]))
+            let field = try XCTUnwrap(node.field), current = try XCTUnwrap(node.editingEditor)
+            XCTAssertFalse(field === old)
+            XCTAssertEqual(FieldClass(field), kind)
+            XCTAssertTrue(window.firstResponder === current)
+            XCTAssertEqual(current.selectedRange(), range)
+            XCTAssertEqual(p.fieldSelections.current(node), selection)
+            XCTAssertEqual(current.string, "hunter2")
+            XCTAssertEqual(p.edited, node.id, "a type or appearance change does not commit the pending edit")
+            XCTAssertEqual(events, [], "a replacement field continues the same editing")
+            p.fieldSelections.setSelectionRange(["secret", selection.start, selection.end, selection.direction])
+            XCTAssertEqual(events, scripted ? [] : ["select"], "restoring a user's caret is not a script command")
+            p.fieldSelections.setSelectionRange(["secret", selection.start, selection.end, selection.direction])
+            XCTAssertEqual(events, scripted ? [] : ["select"], "an identical script command stays suppressed")
+        }
+        let current = try XCTUnwrap(node.editingEditor)
+        current.insertText("X", replacementRange: current.selectedRange())
+        XCTAssertEqual(node.fieldText, "hunXter2", "typing continues at the saved caret")
+        events.removeAll()
+        XCTAssertTrue(window.makeFirstResponder(nil))
+        waitForMainQueue()
+        XCTAssertEqual(events, ["change", "blur", "focusout"], "leaving the input still commits and blurs once")
+        events.removeAll()
+        p.apply(wireBatch([["op": "props", "id": 1, "set": ["type": "password"]]]))
+        XCTAssertNil(node.editingEditor, "an unfocused input stays unfocused")
+        XCTAssertEqual(events, [])
+    }
+
     func testTextareaBorderContentRectAndFocusMask() throws {
         _ = NSApplication.shared
         let session = ExactApp.shared.makeSession(label: "native-textarea-mappings")
@@ -327,8 +514,8 @@ final class NativeFieldsMacTests: XCTestCase {
     /// author-drawn and Markdown editors keep their transparent native views.
     func testTextareaThemeBackgroundAndRemoval() throws {
         _ = NSApplication.shared
-        defer { ThemeRoles.apply(wireBatch([["op": "roles", "roles": [String: Any]()]])) }
-        ThemeRoles.apply(wireBatch([["op": "roles", "roles": ["Field": [[204, 255, 204, 255], [0, 51, 0, 255]]]]]))
+        defer { ThemeRoles.apply(wireBatch([["op": "roles", "roles": [String: Any]()]]).ops[0]) }
+        ThemeRoles.apply(wireBatch([["op": "roles", "roles": ["Field": [[204, 255, 204, 255], [0, 51, 0, 255]]]]]).ops[0])
         let session = ExactApp.shared.makeSession(label: "textarea-theme")
         defer { session.destroy() }
         let node = NodeView(id: 1, kind: "textarea", presenter: session.presenter)
@@ -353,14 +540,14 @@ final class NativeFieldsMacTests: XCTestCase {
         XCTAssertTrue(editor.drawsBackground)
         XCTAssertTrue(scroll.drawsBackground)
         XCTAssertEqual(scroll.borderType, .bezelBorder)
-        ThemeRoles.apply(wireBatch([["op": "roles", "roles": [String: Any]()]]))
+        ThemeRoles.apply(wireBatch([["op": "roles", "roles": [String: Any]()]]).ops[0])
         node.applyStyle([:])
         XCTAssertEqual(editor.backgroundColor, NSTextView().backgroundColor)
         XCTAssertEqual(scroll.backgroundColor, NSScrollView().backgroundColor)
         XCTAssertEqual(editor.string, "Keep this text")
         XCTAssertEqual(editor.selectedRange(), NSRange(location: 5, length: 4))
         XCTAssertEqual(editor.textContainerInset, inset)
-        ThemeRoles.apply(wireBatch([["op": "roles", "roles": ["Field": [255, 0, 0, 255]]]]))
+        ThemeRoles.apply(wireBatch([["op": "roles", "roles": ["Field": [255, 0, 0, 255]]]]).ops[0])
         node.applyStyle(["appearance": .string("none"), "background_color": .array([.number(0), .number(0), .number(255), .number(255)])])
         XCTAssertFalse(editor.drawsBackground)
         XCTAssertFalse(scroll.drawsBackground)
@@ -575,7 +762,7 @@ final class NativeFieldsMacTests: XCTestCase {
         func border(_ node: NodeView) throws -> NSColor {
             let rep = try XCTUnwrap(Capture.picture(of: node))
             let scale = CGFloat(rep.pixelsWide) / rep.size.width
-            return try XCTUnwrap(rep.paintedColorAt(x: Int(1 * scale), y: Int(node.bounds.midY * scale))?.usingColorSpace(.sRGB))
+            return try XCTUnwrap(rep.paintedColorAt(x: Int(1 * scale), y: Int(node.bounds.midY * scale)))
         }
         func isRed(_ c: NSColor) -> Bool { c.redComponent > 0.6 && c.greenComponent < 0.25 && c.blueComponent < 0.25 }
         for (style, authored) in [(written, true), (bordered, false)] {
@@ -738,6 +925,54 @@ final class NativeFieldsMacTests: XCTestCase {
         try isGreen(text.placeholderColor, "a textarea")
         area.applyStyle([:])
         XCTAssertNil(text.placeholderColor, "no row: AppKit's again")
+    }
+}
+/// A field offers a combobox's expanded state and a stepper's bounds and
+/// steps only when it is one, as AppKit's `NSTextField`, `NSSearchField`,
+/// `NSComboBox` and `NSStepper` do. Another process (VoiceOver) is served the
+/// names the field's cell lists and, besides, an attribute or action for each
+/// typed method the field's class implements. This pins both halves; their
+/// merge is AppKit's accessibility server's, which only another process sees.
+final class FieldAccessibilityOfferMacTests: XCTestCase {
+    func testEachFieldOffersOnlyItsRolesAttributesAndActions() throws {
+        _ = NSApplication.shared
+        let p = Presenter()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = p.viewport
+        defer { window.close() }
+        let fields: [(id: Int, props: [String: String])] = [
+            (11, ["accessibilityLabel": "Plain"]),
+            (12, ["type": "search", "accessibilityLabel": "Search"]),
+            (13, ["accessibilityRole": "combobox", "accessibilityExpanded": "false", "accessibilityLabel": "Combo"]),
+            (14, ["type": "number", "min": "0", "max": "10", "value": "3", "accessibilityLabel": "Number"]),
+        ]
+        var ops: [[String: Any]] = [["op": "create", "id": 1, "kind": "view"], ["op": "roots", "ids": [1]],
+                                    ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 400.0, "h": 300.0]]
+        for (i, f) in fields.enumerated() {
+            ops.append(["op": "create", "id": f.id, "kind": "input", "handlers": ["input"], "props": f.props])
+            ops.append(["op": "frame", "id": f.id, "x": 10.0, "y": 10.0 + Double(i) * 40, "w": 280.0, "h": 24.0])
+        }
+        ops.append(["op": "children", "id": 1, "ids": fields.map(\.id)])
+        p.apply(wireBatch(ops))
+        p.syncAccessibility()
+        let contested: Set<String> = ["AXExpanded", "AXMinValue", "AXMaxValue", "AXIncrement", "AXDecrement"]
+        var offered: [String: [String]] = [:]
+        for f in fields {
+            let field = try XCTUnwrap(p.views[UInt32(f.id)]?.field)
+            let element = try XCTUnwrap(NSAccessibility.unignoredDescendant(of: field) as? NSObject)
+            let names = element.accessibilityAttributeNames().map(\.rawValue) + element.accessibilityActionNames().map(\.rawValue)
+                + field.accessibilityAttributeNames().map(\.rawValue) + field.accessibilityActionNames().map(\.rawValue)
+            offered[f.props["accessibilityLabel"]!] = Set(names).intersection(contested).sorted()
+        }
+        XCTAssertEqual(offered, ["Plain": [], "Search": [], "Combo": ["AXExpanded"],
+                                 "Number": ["AXDecrement", "AXIncrement", "AXMaxValue", "AXMinValue"]])
+        let typed = [#selector(NSView.isAccessibilityExpanded), #selector(NSView.accessibilityMinValue), #selector(NSView.accessibilityMaxValue),
+                     #selector(NSView.accessibilityPerformIncrement), #selector(NSView.accessibilityPerformDecrement)]
+        for (field, appKit) in [(Field.self, NSTextField.self), (SearchField.self, NSSearchField.self)] as [(AnyClass, AnyClass)] {
+            let overridden = typed.filter { class_getMethodImplementation(field, $0) != class_getMethodImplementation(appKit, $0) }
+            XCTAssertEqual(overridden.map(NSStringFromSelector), [], "\(field) implements them for every field")
+        }
     }
 }
 #endif

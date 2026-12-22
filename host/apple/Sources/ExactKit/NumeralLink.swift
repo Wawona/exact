@@ -11,10 +11,15 @@ import AppKit
 
 /// What the core asks of the Numerals capability.
 package protocol NumeralCapability: AnyObject {
-    /// Show `node`'s paragraph, `attributed` in its content box aligned as
-    /// `align` says (0 left, 1 centre, 2 right), rolling its numerals as they
-    /// change; `mode` is `numeric` or `numeric-countdown`.
-    func show(_ node: NodeView, attributed: NSAttributedString, box: CGRect, align: Int, mode: String)
+    /// Show `node`'s paragraph, `attributed`, rolling its numerals as they
+    /// change; `mode` is `numeric` or `numeric-countdown`. With a `baseline`,
+    /// `box` is the line's own, on the display's pixel grid: its baseline is
+    /// that far below the box's top, and the line starts `lead` right of the
+    /// box's left, less than a device pixel, or at it with no `lead` (a line
+    /// whose left is not its text's start). With no baseline the paragraph
+    /// has no line: `box` is its whole box, and the text is aligned across
+    /// it as `align` says (0 left, 1 centre, 2 right) and centred down it.
+    func show(_ node: NodeView, attributed: NSAttributedString, box: CGRect, baseline: CGFloat?, lead: CGFloat?, align: Int, mode: String)
     /// `node` no longer rolls: its paragraph draws as any other.
     func hide(_ node: NodeView)
 }

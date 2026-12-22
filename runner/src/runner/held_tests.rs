@@ -46,6 +46,9 @@ impl DataSource for Polls {
                 "https://example.test/changes/detail",
             ))),
             Outcome::Response(r) => Ok(Answer::Now(Value::Number(r.body.len() as f64))),
+            Outcome::FetchBody(crate::response_body::BodyDelivery::Head(head, _)) => {
+                Ok(Answer::Now(Value::Number(head.status.into())))
+            }
             _ => Ok(Answer::Now(Value::Number(-2.))),
         }
     }
@@ -125,6 +128,35 @@ fn a_held_request_is_pending_but_no_clock_waits_on_it() {
 }
 
 #[test]
+fn a_queued_send_behind_a_held_request_does_not_hold_replacement() {
+    let plan = contract::compile(
+        r#"component App
+  mutation changes as shape number queue
+  action poll
+    send changes = changes(1)
+  view
+    text "Changes"
+"#,
+    )
+    .unwrap();
+    let mut r = Runner::boot(
+        plan,
+        Polls,
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    r.act("poll", vec![]).unwrap();
+    let (_, request) = one_request(&mut r);
+    assert!(request.is_held());
+    r.act("poll", vec![]).unwrap();
+    assert_eq!(r.queued(), [(String::from("changes"), 1)]);
+    assert!(!r.has_pending());
+    assert!(!r.holds_replacement());
+}
+
+#[test]
 fn the_work_a_held_reply_starts_is_waited_on() {
     let mut r = boot();
     let (ticket, _) = one_request(&mut r);
@@ -194,13 +226,171 @@ fn state_pending_lists_a_held_request_as_held() {
 fn the_held_op_answers_held_requests_and_their_replies_cheaply() {
     let mut r = boot();
     let (ticket, _) = one_request(&mut r);
-    assert_eq!(
-        crate::agent::handle(&r, r#"{"op":"held"}"#),
-        format!("{{\"held\":[{{\"name\":\"changes\",\"ticket\":{ticket}}}],\"heldReplies\":{{}}}}")
+    assert!(
+        crate::agent::handle(&r, r#"{"op":"held"}"#).starts_with(&format!(
+            "{{\"held\":[{{\"name\":\"changes\",\"ticket\":{ticket}}}],\"heldReplies\":{{}},"
+        ))
     );
     r.fulfill(ticket, reply("x")).unwrap();
-    assert_eq!(
-        crate::agent::handle(&r, r#"{"op":"held"}"#),
-        "{\"held\":[],\"heldReplies\":{\"changes\":1}}"
+    assert!(crate::agent::handle(&r, r#"{"op":"held"}"#)
+        .starts_with("{\"held\":[],\"heldReplies\":{\"changes\":1},"));
+}
+
+#[test]
+fn a_delayed_http_fixture_keeps_its_original_reply_until_the_test_clock_is_due() {
+    let mut r = boot();
+    let (first, _) = one_request(&mut r);
+    r.fulfill(first, reply("first")).unwrap();
+    r.act("wave", vec![Value::Number(2.)]).unwrap();
+    let (ticket, _) = one_request(&mut r);
+    r.delay_fetch_fixture(ticket, 0., 200, None);
+    assert!(r.has_pending(), "the executor still has to read the body");
+    assert!(r.fulfill(ticket, reply("old")).unwrap().is_none());
+    assert!(!r.has_pending());
+    assert_eq!(r.data_timer_waits(), [("changes".into(), ticket, 200.)]);
+    r.advance(199.).unwrap();
+    assert_eq!(r.resource("changes"), Some(&Value::Number(5.)));
+    r.advance(200.).unwrap();
+    assert_eq!(r.resource("changes"), Some(&Value::Number(3.)));
+    assert!(!r.holds(ticket));
+    assert!(r.data_timer_waits().is_empty());
+}
+
+#[test]
+fn a_streamed_fixture_head_waits_for_its_authored_time_or_earlier_timeout() {
+    use crate::response_body::{BodyDelivery, BodyReader, PullMode};
+    struct Unread;
+    impl BodyReader for Unread {
+        fn read(&self, _: PullMode) -> Outcome {
+            panic!("delivering a head must not read its body")
+        }
+        fn pull(&self, _: PullMode, _: crate::Reply) {
+            panic!("delivering a head must not read its body")
+        }
+        fn cancel(&self) {}
+    }
+    for timeout in [None, Some(30)] {
+        let mut r = boot();
+        let (ticket, _) = one_request(&mut r);
+        r.delay_fetch_fixture(ticket, 0., 200, timeout);
+        let Outcome::Response(head) = reply("") else {
+            unreachable!()
+        };
+        r.fulfill(
+            ticket,
+            Outcome::FetchBody(BodyDelivery::Head(head, std::sync::Arc::new(Unread))),
+        )
+        .unwrap();
+        let due = f64::from(timeout.unwrap_or(200));
+        r.advance(due - 1.).unwrap();
+        assert!(r.holds(ticket));
+        r.advance(due).unwrap();
+        assert!(!r.holds(ticket));
+        assert_eq!(
+            r.resource("changes"),
+            Some(&Value::Number(if timeout.is_some() { -2. } else { 200. }))
+        );
+    }
+}
+
+#[test]
+fn a_delayed_http_fixture_honours_an_earlier_timeout_and_drops_a_superseded_reply() {
+    let mut r = boot();
+    let (first, _) = one_request(&mut r);
+    r.delay_fetch_fixture(first, 0., 200, Some(30));
+    r.fulfill(first, reply("late")).unwrap();
+    r.advance(29.).unwrap();
+    assert!(r.holds(first));
+    r.advance(30.).unwrap();
+    assert_eq!(r.resource("changes"), Some(&Value::Number(-2.)));
+    r.act("wave", vec![Value::Number(2.)]).unwrap();
+    let (second, _) = one_request(&mut r);
+    r.delay_fetch_fixture(second, 30., 100, None);
+    r.fulfill(second, reply("forgotten")).unwrap();
+    r.act("wave", vec![Value::Number(0.)]).unwrap();
+    r.take_requests();
+    assert!(r.data_timer_waits().is_empty());
+    r.advance(130.).unwrap();
+    assert_eq!(r.resource("changes"), Some(&Value::Number(-1.)));
+}
+
+#[test]
+fn a_held_continuation_is_pending_without_blocking_clocks_and_supersedes_cleanly() {
+    struct HeldContinuation;
+    impl DataSource for HeldContinuation {
+        fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
+            unreachable!()
+        }
+        fn answer(
+            &mut self,
+            _: &mut Store,
+            source: &str,
+            args: &[Value],
+        ) -> Result<Answer, DataError> {
+            Ok(match (source, args.first()) {
+                ("busy", Some(v)) => Answer::Now(v.clone()),
+                (_, Some(Value::Number(n))) if *n == 1. || *n == 3. => {
+                    Answer::Later(Request::continuation::<crate::host_work::TestWork>(77).held())
+                }
+                (_, Some(Value::Number(n))) if *n == 2. => {
+                    Answer::Later(Request::continuation::<crate::host_work::TestWork>(78))
+                }
+                _ => Answer::Now(Value::Number(-1.)),
+            })
+        }
+        fn parse(
+            &mut self,
+            _: &mut Store,
+            _: &str,
+            _: &[Value],
+            outcome: Outcome,
+        ) -> Result<Answer, DataError> {
+            match outcome {
+                Outcome::Response(r) if r.body == b"more" => {
+                    Ok(Answer::Later(Request::get("https://example.test/follow")))
+                }
+                Outcome::Response(r) => Ok(Answer::Now(Value::Number(r.body.len() as f64))),
+                _ => Ok(Answer::Now(Value::Number(-2.))),
+            }
+        }
+    }
+
+    let mut r = Runner::boot(
+        plan(),
+        HeldContinuation,
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let req = r.take_requests().remove(0);
+    assert!(req.request.continuation == Some(77) && req.request.is_held());
+    assert_eq!(r.resource("busy"), Some(&Value::Bool(true)));
+    assert!(
+        !r.has_pending(),
+        "a held continuation does not block clocks"
     );
+    assert!(r.in_flight().is_empty());
+    assert_eq!(r.held_requests(), vec![("changes".to_string(), req.ticket)]);
+    assert!(crate::agent::state(&r).contains("\"held\":true"));
+
+    // Replying increments held_replies and follow-up unheld work blocks clocks again.
+    r.fulfill(req.ticket, reply("more")).unwrap();
+    assert_eq!(r.held_replies(), [("changes".to_string(), 1)]);
+    let follow = r.take_requests().remove(0);
+    assert!(r.has_pending());
+    r.fulfill(follow.ticket, reply("ok")).unwrap();
+    assert!(!r.has_pending());
+    assert_eq!(r.resource("changes"), Some(&Value::Number(2.)));
+
+    // Unmarked continuation still blocks clocks, and re-asking supersedes a held continuation.
+    r.act("wave", vec![Value::Number(3.)]).unwrap();
+    let parked = r.take_requests().remove(0);
+    assert!(!r.has_pending());
+    r.act("wave", vec![Value::Number(2.)]).unwrap();
+    let unheld = r.take_requests().remove(0);
+    assert!(!unheld.request.is_held());
+    assert!(r.has_pending());
+    assert!(!r.holds(parked.ticket));
+    assert_eq!(r.fulfill(parked.ticket, reply("late")).unwrap(), None);
 }

@@ -30,6 +30,12 @@ impl NodeInst {
     ) -> Result<Evaluated, InstanceError> {
         let binding = u.env.plan.binding(b);
         match u.eval_binding(b, binding.expr, frames) {
+            Ok(value) if binding.kind == BindingKind::Prop
+                && binding.id == exact_kernel::PropId::ToolbarPlacement as u16
+                && value.as_str() == Some("bottom")
+                && crate::uses::constant_str(u.env.plan, u.env.plan.code(binding.expr)) != Some("bottom") => {
+                Ok(self.invalid_row(u, b, || "toolbarPlacement computed bottom; write a literal bottom toolbar row inside the route's column and choose it with `if`".into()))
+            }
             Ok(value) => {
                 if let Some(rare) = self.rare.as_mut() {
                     rare.trapped.retain(|t| *t != b.0);
@@ -37,21 +43,28 @@ impl NodeInst {
                 Ok(Evaluated::Value(value))
             }
             Err(trap @ Trap::Pending { .. }) => Err(InstanceError::Trap(trap)),
-            Err(trap) => {
-                let trapped = &mut self.rare().trapped;
-                let first = !trapped.contains(&b.0);
-                if first {
-                    trapped.push(b.0);
-                    u.notes.push(format!(
-                        "view {} (site {}): {} trapped Trap({trap:?}); unset",
-                        self.view,
-                        self.node.0,
-                        row_name(&binding)
-                    ));
-                }
-                Ok(Evaluated::Trapped { first })
-            }
+            Err(trap) => Ok(self.invalid_row(u, b, || format!("{} trapped Trap({trap:?}){}", row_name(&binding), trap.bound()))),
         }
+    }
+
+    fn invalid_row(
+        &mut self,
+        u: &mut Update<'_>,
+        b: BindingsId,
+        why: impl FnOnce() -> String,
+    ) -> Evaluated {
+        let trapped = &mut self.rare().trapped;
+        let first = !trapped.contains(&b.0);
+        if first {
+            trapped.push(b.0);
+            u.notes.push(format!(
+                "view {} (site {}): {}; unset",
+                self.view,
+                self.node.0,
+                why()
+            ));
+        }
+        Evaluated::Trapped { first }
     }
 
     /// Unset binding `i`'s row, which trapped.
@@ -81,7 +94,7 @@ impl NodeInst {
 
 /// A binding's row as the journal names it: a prop's name, a style's CSS
 /// property.
-fn row_name(binding: &BindingsRow) -> String {
+pub(super) fn row_name(binding: &BindingsRow) -> String {
     match binding.kind {
         BindingKind::Prop => exact_kernel::PropId::from_wire(binding.id)
             .map_or_else(|| format!("prop {}", binding.id), |p| p.name().to_string()),
@@ -89,5 +102,38 @@ fn row_name(binding: &BindingsRow) -> String {
             || format!("style {}", binding.id),
             |s| s.name().replace('_', "-"),
         ),
+    }
+}
+
+impl Update<'_> {
+    pub(super) fn eval_named(
+        &mut self,
+        code: exact_plan::Code,
+        frames: &[Frame],
+        label: impl FnOnce() -> String,
+    ) -> Result<Value, InstanceError> {
+        self.eval(code, frames).map_err(|trap| match trap {
+            trap @ Trap::Pending { .. } => InstanceError::Trap(trap),
+            trap => InstanceError::Evaluation {
+                trap,
+                evaluation: label(),
+                view: None,
+            },
+        })
+    }
+}
+
+impl Update<'_> {
+    pub(super) fn eval_list(
+        &mut self,
+        binding: &BindingsRow,
+        frames: &[Frame],
+        view: ViewId,
+        site: NodesId,
+    ) -> Result<Value, InstanceError> {
+        self.eval_named(binding.expr, frames, || {
+            format!("list option {}", row_name(binding))
+        })
+        .map_err(|e| e.at_view(view, site))
     }
 }

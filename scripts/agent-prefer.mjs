@@ -1,17 +1,50 @@
-// `prefer`, the ninth operation's facts (LLP 1061 D5; LLP 1069.000 D6; LLP
-// 1069.007 D2; LLP 1078 D7): the device facts by their web names, grouped
-// on the wire as `media`, `page` and `fold`; and the web carrier's own path
-// for them — the browser's emulation through CDP where it has one, the
-// glue's substitute where it does not. agent.mjs re-exports the tables.
+// `prefer`, the ninth operation's facts (LLP 1039 D7; LLP 1061 D5; LLP
+// 1069.000 D6; LLP 1069.007 D2; LLP 1078 D7): the device facts by their web
+// names, grouped on the wire as `media`, `page` and `fold`; and the web
+// carrier's own path for them — the browser's emulation through CDP where it
+// has one, the glue's substitute where it does not. agent.mjs re-exports the
+// tables.
 import { MalformedOperation } from './agent-keys.mjs';
+/** A root font size as its help writes it (`53px`) or as a number; px is its only unit. */
+const px = (name, value) => name === 'root-font-size' ? String(value).replace(/px$/, '') : value;
 
 /** Every host's display preferences at launch under the agent (LLP 1069.007 D2). */
 export const LAUNCH_MEDIA = { 'prefers-reduced-motion': 'no-preference', 'prefers-reduced-transparency': 'no-preference', 'prefers-color-scheme': 'light', 'prefers-contrast': 'no-preference', 'color-gamut': 'srgb', 'dynamic-range': 'standard' };
+// `visibility-state hidden` and `frozen` substitute page facts and their defined transitions; neither suspends the drive (LLP 1012 §1).
 export const PREFERENCES = { 'display-mode': ['standalone', 'browser', 'fullscreen', 'minimal-ui', 'window-controls-overlay', 'picture-in-picture', 'tabbed'], 'prefers-reduced-motion': ['reduce', 'no-preference'], 'prefers-reduced-transparency': ['reduce', 'no-preference'], 'prefers-contrast': ['more', 'less', 'custom', 'no-preference'], 'prefers-color-scheme': ['dark', 'light'], 'color-gamut': ['srgb', 'p3', 'rec2020'], 'dynamic-range': ['standard', 'high'], pointer: ['coarse', 'fine', 'none'], hover: ['none', 'hover'] }; // `prefer`'s CSS media features and values (the display's two: LLP 1100 D9; the primary input's two, `exactViewport().pointer` and `.hover`: LLP 1132 D10)
-export const PAGE_FACTS = { 'visibility-state': ['visible', 'hidden'], online: ['true', 'false'], 'can-share': ['true', 'false'], 'can-share-files': ['true', 'false'], 'can-share-pictures': ['true', 'false'], 'can-open-files': ['true', 'false'], 'iframe-partition': ['true', 'false'], 'has-focus': ['true', 'false'], 'keyboard-navigation': ['true', 'false'], 'bold-text': ['true', 'false'], 'root-font-size': ['<px>'], 'display-scale': ['<device pixels a px>'], 'gpu-tier': ['low', 'mid', 'high'] }; // `prefer`'s page group (LLP 1069.000 D2, D3, D6; LLP 1069.007 D2; `has-focus`: #114; `keyboard-navigation`: the Mac's setting, whether Tab reaches every control, LLP 1115.000 D7.2, refused by name on the other hosts; `bold-text`: Apple's Bold Text, which the kernel weights the system font by, LLP 1115.000 D12.3, refused by name elsewhere; `display-scale`: what a hairline is one device pixel of, LLP 1115.000 D10.3; `gpu-tier`: `exactViewport().gpuTier`, `high` from launch, and the rung a world's renderer is made at, LLP 1139.003 D2; `iframe-partition`: `exactPage().iframePartition`, LLP 1020.002 D1)
+export const PAGE_FACTS = { 'screen-reader': ['on', 'off', 'unknown'], frozen: ['true', 'false'], 'visibility-state': ['visible', 'hidden'], online: ['true', 'false'], 'can-share': ['true', 'false'], 'can-share-files': ['true', 'false'], 'can-share-pictures': ['true', 'false'], 'can-open-files': ['true', 'false'], 'iframe-partition': ['true', 'false'], 'has-focus': ['true', 'false'], 'keyboard-navigation': ['true', 'false'], 'bold-text': ['true', 'false'], 'safe-area': ['<top right bottom left in CSS px>'], 'root-font-size': ['<px>'], 'display-scale': ['<device pixels a px>'], 'gpu-tier': ['low', 'mid', 'high'], presented: ['true', 'false'], 'ask-siri': ['available', 'unavailable'] }; // `prefer`'s page group (LLP 1069.000 D2, D3, D6; LLP 1069.007 D2; `has-focus`: #114; `keyboard-navigation`: the Mac's setting, whether Tab reaches every control, LLP 1115.000 D7.2, refused by name on the other hosts; `bold-text`: Apple's Bold Text, which the kernel weights the system font by, LLP 1115.000 D12.3, refused by name elsewhere; `display-scale`: what a hairline is one device pixel of, LLP 1115.000 D10.3; `gpu-tier`: `exactViewport().gpuTier`, `high` from launch, and the rung a world's renderer is made at, LLP 1139.003 D2; `iframe-partition`: `exactPage().iframePartition`, LLP 1020.002 D1; `presented`: `exactPage().presented`, held at the value named, which moves no animation, LLP 1069.000 D6; `ask-siri`: whether UIKit adds Ask Siri to a context menu, set only on the iOS simulator, which never offers it, LLP 1094.000 D10, refused by name elsewhere)
 export const FOLD_FACTS = { posture: ['folded', 'continuous'], segments: ['<cols>x<rows>'], gap: ['<points>'] }; // `prefer`'s fold group (LLP 1078 D7): a host without a fold splits its viewport evenly; one with a fold refuses
 export const MIDI_FACTS = { 'midi.state': ['prompt', 'granted', 'denied', 'unavailable'], 'midi.inputs': ['<name,…>'], 'midi.outputs': ['<name,…>'] }; // `prefer`'s midi group (LLP 1125 §4): what a request finds under the agent — its state (granted unless named) and the ports, by name; a port named no longer is disconnected
 export const MODE_FACT = { mode: ['<axis>=<value>'] }; // `prefer`'s mode group (LLP 1121 D5, D13): the app's own modes, `setMode` for each pin; `prefers-color-scheme` stays as it is
+
+/** Parse a CLI `prefer` line into `{ [name]: value }`, honoring quoted strings such as `prefer safe-area "47 0 34 0"` (LLP 1156.008.000 D9.1). */
+export function parsePreferArgs(line) {
+  const tail = String(line).trim().replace(/^prefer(?:\s+|$)/, '');
+  if (!tail) return {};
+  if (/^extension\s+/.test(tail)) return { extension: tail.replace(/^extension\s+/, '') };
+  const tokens = [];
+  for (let i = 0; i < tail.length;) {
+    while (i < tail.length && /\s/.test(tail[i])) i++;
+    if (i >= tail.length) break;
+    const ch = tail[i];
+    if (ch === '"' || ch === "'") {
+      let word = '';
+      i++;
+      while (i < tail.length && tail[i] !== ch) {
+        if (tail[i] === '\\' && i + 1 < tail.length) word += tail[++i];
+        else word += tail[i];
+        i++;
+      }
+      if (tail[i] === ch) i++;
+      tokens.push(word);
+    } else {
+      let start = i;
+      while (i < tail.length && !/\s/.test(tail[i])) i++;
+      tokens.push(tail.slice(start, i));
+    }
+  }
+  return Object.fromEntries(tokens.flatMap((a, i) => (i % 2 ? [] : [[a, tokens[i + 1]]])));
+}
 
 /** The CLI's facts (`prefer <name> <value> …`) as the wire's three groups; an unknown fact or value is refused naming what is expected.
  * A fact answers to its near spellings (`color-scheme`, `colorScheme`, `reduced-motion` for the `prefers-` names): round 9, three builds. */
@@ -22,22 +55,30 @@ export function preferGroups(facts) {
   const norm = n => String(n).toLowerCase().replace(/[^a-z]/g, '').replace(/^prefers?/, '');
   for (const [given, value] of Object.entries(facts ?? {})) {
     const name = Object.keys(all).find(k => k === given || norm(k) === norm(given)) ?? given;
+    if (norm(name) === 'platform') throw new MalformedOperation('prefer platform: platform is launch-only (platform and shortcut notation are fixed at boot); set `prefer platform <name>` before a test\'s first step or at the top of a test file');
     // A module's permission (LLP 1133.002 §6): `permission.geolocation granted|denied|prompt`; one of a
     // family (`permission.health.steps`), or a fact of one whose answer the platform hides (`shared=false`,
     // `since=2026-10-01`, LLP 1133.026 D19 item 1).
     if (/^permission\.[\w-]+(\.[\w-]+)*$/.test(name) && (['granted', 'denied', 'prompt'].includes(String(value)) || /^(shared=(true|false)|since=\d{4}-\d{2}-\d{2})$/.test(String(value)))) { (extension.permission ??= {})[name.slice(11)] = String(value); continue; }
-    // A native module's source (LLP 1124 D7): `extension geolocation.watchPosition={…}`, `{"error":"CODE"}` or `clear`.
+    // A native module's source (LLP 1124 D7): `extension geolocation.watchPosition={…}`, `{"error":"CODE"}` or `clear`;
+    // an implementation's own source by its import path (`…#@exact/tracking-consent/apple`).
     if (name === 'extension') {
-      const m = /^([\w-]+\.\w+)=(.+)$/s.exec(String(value));
-      if (!m) throw new MalformedOperation(`prefer extension ${value}: expected <extension>.<source>=<JSON>|clear`);
+      const m = /^([\w-]+\.\w+(?:#@?[\w.-]+(?:\/[\w.-]+)*)?)=(.+)$/s.exec(String(value));
+      if (!m) throw new MalformedOperation(`prefer extension ${value}: expected <extension>.<source>[#<import path>]=<JSON>|clear`);
       try { (extension.extension ??= {})[m[1]] = m[2] === 'clear' ? 'clear' : JSON.parse(m[2]); } catch (e) { throw new MalformedOperation(`prefer extension ${m[1]}: ${e.message}`); }
+      if (m[2] !== 'clear' && extension.extension[m[1]] === 'clear') extension.literal = true;
       continue;
     }
     if (name === 'midi.state' && MIDI_FACTS['midi.state'].includes(value)) { midi.state = value; continue; }
     if (name === 'midi.inputs' || name === 'midi.outputs') { midi[name.slice(5)] = (Array.isArray(value) ? value : String(value).split(',')).map(n => String(n).trim()).filter(Boolean); continue; }
     if ((Object.hasOwn(PREFERENCES, name) ? PREFERENCES[name] : []).includes(value)) media[name] = value;
+    else if (name === 'safe-area') {
+      const edges = String(value).trim().split(/\s+/);
+      if (edges.length !== 4 || edges.some(v => !/^\d+$/.test(v) || Number(v) > 10_000)) throw new MalformedOperation(`prefer safe-area: expected four integers from 0 to 10000 (top right bottom left in CSS px), got ${value}`);
+      page[name] = edges.map(Number).join(' ');
+    }
     else if ((Object.hasOwn(PAGE_FACTS, name) ? PAGE_FACTS[name] : []).includes(String(value))) page[name] = PAGE_FACTS[name][0] === 'true' ? String(value) === 'true' : String(value);
-    else if ((name === 'root-font-size' || name === 'display-scale') && Number(value) > 0 && Number(value) <= 3.4028234663852886e38) page[name] = Number(value); // a size the kernel stores, as an f32
+    else if ((name === 'root-font-size' || name === 'display-scale') && Number(px(name, value)) > 0 && Number(px(name, value)) <= 3.4028234663852886e38) page[name] = Number(px(name, value)); // a size the kernel stores, as an f32
     else if (name === 'posture' && FOLD_FACTS.posture.includes(value)) fold.posture = value;
     else if (name === 'segments' && /^\d+x\d+$/.test(String(value))) {
       const [c, r] = String(value).split('x').map(Number);
@@ -54,6 +95,60 @@ export function preferGroups(facts) {
   }
   if (fold.gap != null && fold.cols == null) throw new MalformedOperation('prefer: gap needs segments <cols>x<rows>');
   return { media, page, fold, mode, midi, extension };
+}
+
+/** Apply the preference once. If the package opened a document during its callback,
+ * that document receives the driver's launch table before the next step. */
+export async function preferExtension(session, request) {
+  const web = session.carrier;
+  if (!web.installSubstitutes) return session.op(request);
+  const before = await web.evaluate(() => {
+    // The navigate event fires during location.reload(), before the old document can reply.
+    if (!Object.hasOwn(globalThis, '__exactPackageNavigation')) {
+      globalThis.__exactPackageNavigation = null;
+      globalThis.navigation?.addEventListener('navigate', event => {
+        globalThis.__exactPackageNavigation = event.destination.sameDocument ? null : event;
+      });
+    }
+    return performance.timeOrigin;
+  });
+  let interrupted;
+  try { await session.op(request); }
+  catch (error) {
+    if (error.reply) throw error;
+    interrupted = error;
+  }
+  session.preferenceDocument = await preferenceDocument(web, before, interrupted);
+}
+
+/** A package can navigate after its preference reply, while the driver settles the old document. */
+export async function packageClock(session, spec) {
+  try { return await session.clock(spec); }
+  catch (error) {
+    if (!session.preferenceDocument || !['settle', 'data'].includes(spec) || error.reply) throw error;
+    session.preferenceDocument = await preferenceDocument(session.carrier, session.preferenceDocument, error);
+    return session.clock(spec);
+  }
+}
+
+async function preferenceDocument(web, before, interrupted) {
+  const deadline = Date.now() + 10000;
+  do {
+    const page = await web.evaluate(() => {
+      const event = globalThis.__exactPackageNavigation;
+      return [performance.timeOrigin, !!globalThis.exact?.agentSettled, !!event && !event.defaultPrevented && !event.signal.aborted];
+    }).catch(() => null);
+    if (page) {
+      const [origin, ready, leaving] = page;
+      if (origin === before && !leaving) {
+        if (interrupted) throw interrupted;
+        return origin;
+      }
+      if (origin !== before && ready && !leaving) return origin;
+    }
+    await new Promise(done => setTimeout(done, 20));
+  } while (Date.now() < deadline);
+  throw interrupted ?? new Error('the document opened by the package did not boot');
 }
 
 /** The request a native host answers: `media` rides along when nothing else does (an empty request is refused there by name). */
@@ -97,12 +192,12 @@ export function mediaHeard(features, preferences, token) {
 }
 
 export async function preferWeb({ media, page, fold = {}, mode = {}, emulated, call, evaluate, frame, ask, scale = 0 }) {
-  if (media['display-mode'] != null) throw new Error(`Chrome prefer cannot emulate display-mode ${media['display-mode']}: use the browser's fullscreen controls`);
   // LLP 1115.000 D10.3: a browser's scale is fixed when it launches (`EXACT_SCALE=2 bun scripts/agent.mjs web …`: Chrome's own device scale factor). CDP's emulated one moves `devicePixelRatio` and the resolution queries but not the device pixel a border snaps to (Chrome 154: a 0.5px border stays 1px under it), so it is not offered as the scale.
   if (page['display-scale'] != null) { const now = await evaluate('devicePixelRatio'); if (Math.abs(now - page['display-scale']) > 0.01) throw new Error(`prefer: display-scale ${page['display-scale']}: a browser's scale is fixed when it launches, and this one's is ${now}; launch it at another with EXACT_SCALE=${page['display-scale']}`); }
   // Chrome's media emulation ignores `pointer` and `hover`; its touch emulation answers them, together: a touch screen is `coarse` with
   // `none`, the mouse it replaces `fine` with `hover` (Chrome 155), and nothing emulates `pointer: none`.
-  const { pointer, hover, ...rest } = media;
+  // Chrome takes CDP's `display-mode` emulation and changes nothing, so the glue substitutes that fact (LLP 1039 D7).
+  const { pointer, hover, 'display-mode': display, ...rest } = media;
   if (pointer != null || hover != null) {
     const touch = pointer != null ? pointer === 'coarse' : hover === 'none';
     if (pointer === 'none' || (pointer != null && hover != null && touch !== (hover === 'none')))
@@ -142,14 +237,43 @@ export async function preferWeb({ media, page, fold = {}, mode = {}, emulated, c
     await frame();
   }
   const hasMode = Object.keys(mode).length > 0;
-  const pageReply = Object.keys(page).length || foldRequest || hasMode ? await ask({ op: 'prefer', ...(Object.keys(page).length ? { page } : {}), ...(foldRequest ? { fold: foldRequest } : {}), ...(hasMode ? { mode } : {}) }) : null;
+  const pageReply = Object.keys(page).length || foldRequest || hasMode || display != null ? await ask({ op: 'prefer', ...(Object.keys(page).length ? { page } : {}), ...(foldRequest ? { fold: foldRequest } : {}), ...(hasMode ? { mode } : {}), ...(display != null ? { media: { 'display-mode': display } } : {}) }) : null;
   if (pageReply?.error) throw new Error(pageReply.error);
   if (pageReply) await frame();
-  return { media: await evaluate(`Object.fromEntries(${JSON.stringify(Object.entries(PREFERENCES))}.map(([name, values]) => [name, values.find(v => matchMedia('(' + name + ': ' + v + ')').matches) ?? values.at(-1)]))`), ...(pageReply ? { page: pageReply.page, fold: pageReply.fold, ...(hasMode ? { mode: pageReply.mode } : {}) } : {}) };
+  return { media: await evaluate(`({ ...Object.fromEntries(${JSON.stringify(Object.entries(PREFERENCES))}.map(([name, values]) => [name, values.find(v => matchMedia('(' + name + ': ' + v + ')').matches) ?? values.at(-1)])), ...(globalThis.__exactDisplayMode ? { 'display-mode': globalThis.__exactDisplayMode } : {}) })`), ...(pageReply ? { page: pageReply.page, fold: pageReply.fold, ...(hasMode ? { mode: pageReply.mode } : {}) } : {}) };
 }
 
 export function faultRequest(op, args) {
-  if (args[0] !== 'fetch' || !args[1]) throw new MalformedOperation(`${op} fetch <url-prefix>${op === 'fail' ? ' [times <n>]' : ''}: what a matching fetch's URL starts with`);
+  if (op === 'hold' || op === 'release') {
+    if (args[0] !== 'fetch' || !args[1] || /[\t\r\n]/.test(args[1])) {
+      throw new MalformedOperation(`${op} fetch <url-prefix> [method <METHOD>]`);
+    }
+    if (args.length === 2) return { op: 'prefer', faults: { [op]: args[1] } };
+    if (args.length === 4 && args[2] === 'method' && /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(args[3])) {
+      return { op: 'prefer', faults: { [op]: args[1], method: args[3].toUpperCase() } };
+    }
+    throw new MalformedOperation(`${op} fetch <url-prefix> [method <METHOD>]`);
+  }
+  if (args[0] === 'source' && args[1]) {
+    if (op === 'pass') {
+      if (args.length > 2) throw new MalformedOperation('pass source <name> takes nothing after the source name');
+      return { op: 'prefer', faults: { passSource: args[1] } };
+    }
+    if (args.length === 2) return { op: 'prefer', faults: { failSource: args[1] } };
+    if (args.length === 3) return { op: 'prefer', faults: { failSource: args[1], message: args[2] } };
+    if (args.length === 4 && args[2] === 'times') {
+      const times = Number(args[3]);
+      if (!Number.isInteger(times) || times < 1) throw new MalformedOperation('fail source <name> times <n>: n a positive integer');
+      return { op: 'prefer', faults: { failSource: args[1], times } };
+    }
+    if (args.length === 5 && args[3] === 'times') {
+      const times = Number(args[4]);
+      if (!Number.isInteger(times) || times < 1) throw new MalformedOperation('fail source <name> "<message>" times <n>: n a positive integer');
+      return { op: 'prefer', faults: { failSource: args[1], message: args[2], times } };
+    }
+    throw new MalformedOperation('fail source <name> ["<message>"] [times <n>]');
+  }
+  if (args[0] !== 'fetch' || !args[1]) throw new MalformedOperation(`${op} fetch <url-prefix>${op === 'fail' ? ' [times <n>]' : ''} or ${op} source <name>${op === 'fail' ? ' ["<message>"] [times <n>]' : ''}`);
   if (op === 'pass') { if (args.length > 2) throw new MalformedOperation('pass fetch <url-prefix> takes nothing after the prefix'); return { op: 'prefer', faults: { pass: args[1] } }; }
   if (args.length === 2) return { op: 'prefer', faults: { fail: args[1] } };
   const times = Number(args[3]);

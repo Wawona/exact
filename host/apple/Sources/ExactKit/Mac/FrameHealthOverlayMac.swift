@@ -11,6 +11,9 @@ final class FrameHealthOverlayMac: NSView {
     private var position = FrameHealthCardFace.Position(y: 1)
     /// Paused, the card shows what it read at the pause, and goes on measuring
     private var paused = false
+    private var sharing = false
+    /// Where the share picker's Copy writes
+    var pasteboard = NSPasteboard.general
     /// While paused, the request and display the reader was read under; the reader takes no samples while the
     /// collector goes on measuring, so the first read after it covers the paused span
     private var frozen: (rates: FrameHealthCardText.Rates, display: FrameHealthCardText.Display)?
@@ -29,7 +32,7 @@ final class FrameHealthOverlayMac: NSView {
         card.moved = { [weak self] origin in
             guard let self else { return }
             self.health?.hudDragging = true
-            place(at: FrameHealthCardFace.resisted(origin, size: card.frame.size, in: bounds.insetBy(dx: 8, dy: 8)))
+            place(at: FrameHealthCardFace.resisted(origin, size: card.frame.size, in: restingArea))
         }
         card.released = { [weak self] velocity in
             guard let self else { return }
@@ -72,7 +75,7 @@ final class FrameHealthOverlayMac: NSView {
     /// Shown, fitting, and in a window that is on screen and not covered, with no hidden ancestor.
     private var canBeSeen: Bool {
         guard desiredVisible, !card.isHidden, !card.isHiddenOrHasHiddenAncestor, let window else { return false }
-        return window.isVisible && window.occlusionState.contains(.visible)
+        return window.isVisible && window.screenOcclusionState.contains(.visible)
     }
     private var occlusion: NSObjectProtocol?
 
@@ -148,52 +151,53 @@ final class FrameHealthOverlayMac: NSView {
             NSAccessibility.post(element: card, notification: .announcementRequested,
                 userInfo: [.announcement: paused ? "Paused" : "Resumed"])
             if paused { render() } else { refresh() }
+        case .clear:
+            health?.clear()
+            reader.reset()
+            card.chart.reset()
+            if let health { reader.sample(health, force: true) }
+            render()
+            NSAccessibility.post(element: card, notification: .announcementRequested,
+                userInfo: [.announcement: "Frame health cleared"])
         case .close: setVisible(false)
         case .title: card.showDefinitions()
         case .details:
             card.showDetails(!card.state.showsDetails)
             render()
-        case .share: chooseShare()
+        case .share: share()
         case .charts, .table:
             card.state.table = control == .table
             render()
         }
     }
 
-    /// What to share, as a menu under the Share button.
-    private func chooseShare() {
-        let menu = NSMenu()
-        for kind in FrameHealthShare.allCases {
-            let item = menu.addItem(withTitle: kind.title, action: #selector(shareItem(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = kind
+    /// The system's share picker with `shareText`. A click while the text is being made opens no second picker.
+    private func share() {
+        guard !sharing, health != nil else { return }
+        sharing = true
+        shareText { [weak self] text in
+            guard let self else { return }
+            sharing = false
+            guard card.window != nil else { return }
+            let picker = NSSharingServicePicker(items: [text])
+            picker.delegate = self
+            picker.show(relativeTo: card.shareFrame, of: card, preferredEdge: .minY)
         }
-        _ = menu.popUp(positioning: nil, at: CGPoint(x: card.shareFrame.minX, y: card.shareFrame.maxY + 4), in: card)
     }
 
-    @objc private func shareItem(_ item: NSMenuItem) { (item.representedObject as? FrameHealthShare).map(share) }
-
-    /// The system's share picker with one item: the report an agent reads, the summary, or the image.
-    func share(_ kind: FrameHealthShare) {
+    /// The text Share gives: the summary of what the card shows, held while it is paused, then the current report.
+    func shareText(completion: @escaping (String) -> Void) {
         guard let health else { return }
-        let present = { [weak self] (item: Any) in
-            guard let self, card.window != nil else { return }
-            NSSharingServicePicker(items: [item]).show(relativeTo: card.shareFrame, of: card, preferredEdge: .minY)
-        }
-        switch kind {
-        case .report: FrameHealthReport.prepare(health: health.reportSource, session: session) { present(String(decoding: $0, as: UTF8.self)) }
-        case .summary: present(FrameHealthCardText.summary(reader: reader, rates: rates, display: display, paused: paused,
-            health: health).text)
-        case .image:
-            let picture = FrameHealthCardText.picture(reader: reader, chart: card.chart, rates: rates, display: display, paused: paused,
-                health: health, palette: card.palette)
-            if let image = picture.flatMap(NSImage.init(data:)) { present(image) }
+        let summary = FrameHealthCardText.summary(reader: reader, rates: rates, display: display, health: health)
+        let status = card.state.status
+        FrameHealthReport.prepare([(health.reportSource, nil)], session: session) {
+            completion(FrameHealthCardText.shared(summary: summary, status: status, reports: $0))
         }
     }
 
     override func layout() {
         super.layout()
-        let available = bounds.insetBy(dx: 8, dy: 8)
+        let available = restingArea
         let compact = available.height < FrameHealthCardFace.height
         let height = compact ? FrameHealthCardFace.compactHeight : FrameHealthCardFace.height
         card.compact = compact
@@ -225,16 +229,17 @@ final class FrameHealthOverlayMac: NSView {
     }
 
     private var snapping: Bool { card.layer?.animation(forKey: "snap.position.x") != nil || card.layer?.animation(forKey: "snap.position.y") != nil }
+    private var restingArea: CGRect { FrameHealthCardFace.restingArea(in: bounds) }
 
     private func settle(velocity: CGVector) {
-        position = FrameHealthCardFace.Position(nearest: card.frame.origin, velocity: velocity, size: card.frame.size, in: bounds.insetBy(dx: 8, dy: 8))
+        position = FrameHealthCardFace.Position(nearest: card.frame.origin, velocity: velocity, size: card.frame.size, in: restingArea)
         spring(velocity: velocity)
     }
 
     private func spring(velocity: CGVector) {
         guard let layer = card.layer else { return }
         let from = layer.position
-        place(at: position.origin(of: card.frame.size, in: bounds.insetBy(dx: 8, dy: 8)))
+        place(at: position.origin(of: card.frame.size, in: restingArea))
         let to = layer.position
         for (key, start, end, speed) in [("position.x", from.x, to.x, velocity.dx), ("position.y", from.y, to.y, velocity.dy)] where start != end {
             let spring = CASpringAnimation(keyPath: key)
@@ -249,7 +254,7 @@ final class FrameHealthOverlayMac: NSView {
 
     /// Return to the resting position after a click interrupts the spring.
     private func rest() {
-        guard !snapping, card.frame.origin != position.origin(of: card.frame.size, in: bounds.insetBy(dx: 8, dy: 8)) else { return }
+        guard !snapping, card.frame.origin != position.origin(of: card.frame.size, in: restingArea) else { return }
         spring(velocity: .zero)
     }
 
@@ -291,7 +296,7 @@ final class FrameHealthCardViewMac: NSView {
     var released: ((CGVector?) -> Void)?
     var activate: ((FrameHealthCardFace.Control) -> Void)?
     var expandedChanged: (() -> Void)?
-    /// Details in place of everything below the header, its rows drawn on one opaque view that scrolls
+    /// Details in place of the figures and charts, its rows drawn on one opaque view that scrolls
     /// where they outgrow the area; it shows no scroller, which would blend
     let detailsScroll = NSScrollView()
     private let detailsView = DetailsView()
@@ -315,7 +320,7 @@ final class FrameHealthCardViewMac: NSView {
         setAccessibilityRole(.group)
         setAccessibilityLabel("Frame health")
         elements = [Element(.close, card: self), Element(.title, card: self), Element(.status, card: self),
-            Element(.details, card: self), Element(.share, card: self), Element(.charts, card: self), Element(.table, card: self), Element(.rateChart, card: self),
+            Element(.clear, card: self), Element(.details, card: self), Element(.share, card: self), Element(.charts, card: self), Element(.table, card: self), Element(.rateChart, card: self),
             Element(.timeChart, card: self), Element(.tableView, card: self), Element(.detailsView, card: self)]
         resolveColors()
     }
@@ -336,7 +341,7 @@ final class FrameHealthCardViewMac: NSView {
         updatePlots()
     }
 
-    /// Show Details in place of everything below the header, from its first row, or the charts or table again.
+    /// Show Details in place of the figures and charts, from its first row, or the charts or table again.
     func showDetails(_ shown: Bool) {
         state.showsDetails = shown
         detailsScroll.isHidden = !shown
@@ -390,8 +395,8 @@ final class FrameHealthCardViewMac: NSView {
         updateAccessibility()
         // The table changes with each sample; the charts' labels only with their scales
         let labels = [next.input?.rateTop, next.input?.timeTop, state.table ? 1 : 0]
-        // Under Details only the header shows, and Details draws its own rows
-        if header { needsDisplay = true } else if !state.showsDetails {
+        // Under Details only the header and the line under it show, and Details draws its own rows
+        if header { needsDisplay = true } else if state.showsDetails { setNeedsDisplay(regions.context) } else {
             setNeedsDisplay(regions.figures)
             if !compact, state.table || labels != chartLabels { setNeedsDisplay(regions.chartArea) }
         }
@@ -450,7 +455,7 @@ final class FrameHealthCardViewMac: NSView {
         guard let ctx = NSGraphicsContext.current?.cgContext, let palette else { return }
         ctx.setFillColor(palette.background)
         ctx.fill(bounds)
-        FrameHealthCardFace.draw(ctx, .init(width: bounds.width, compact: compact), state: state, palette: palette)
+        FrameHealthCardFace.draw(ctx, regions, state: state, palette: palette)
         guard !compact, !state.showsDetails else { return }
         let area = regions.chartArea, p = presentation
         if state.table {
@@ -532,7 +537,7 @@ final class FrameHealthCardViewMac: NSView {
 
     /// An accessibility element over a region the card draws: its buttons, charts and table.
     private final class Element: NSAccessibilityElement {
-        enum Role { case close, title, status, details, share, charts, table, rateChart, timeChart, tableView, detailsView }
+        enum Role { case close, title, status, clear, details, share, charts, table, rateChart, timeChart, tableView, detailsView }
         let role: Role
         weak var card: FrameHealthCardViewMac?
         init(_ role: Role, card: FrameHealthCardViewMac) {
@@ -547,6 +552,7 @@ final class FrameHealthCardViewMac: NSView {
             case .close: card.activate?(.close)
             case .title: card.activate?(.title)
             case .status: card.activate?(.status)
+            case .clear: card.activate?(.clear)
             case .details: card.activate?(.details)
             case .share: card.activate?(.share)
             case .charts: card.activate?(.charts)
@@ -568,7 +574,8 @@ final class FrameHealthCardViewMac: NSView {
             case .status: frame = l.status; label = state.status == .paused ? "Resume frame health" : "Pause frame health"
             case .close: frame = l.close; label = "Close frame health"
             case .title: frame = l.title; label = "Frame health"; element.setAccessibilityHelp("Shows what these numbers mean.")
-            case .details: frame = l.details; label = "Frame health details"; element.setAccessibilitySelected(state.showsDetails)
+            case .clear: frame = l.clear; label = "Clear frame health"
+            case .details: frame = l.details; label = state.showsDetails ? "Done" : "Frame health details"
             case .share: frame = l.share; label = "Share frame health"
             case .charts, .table:
                 frame = element.role == .charts ? l.segments.0 : l.segments.1
@@ -593,8 +600,8 @@ final class FrameHealthCardViewMac: NSView {
                 label = p.details.map { "\($0.name): \($0.value)" + ($0.reason.map { ", " + $0 } ?? "") }.joined(separator: ". ") + ". " + p.detailsCaption
                 role = .staticText
             }
-            // Details takes the place of everything below the header
-            if state.showsDetails, ![.close, .title, .status, .details, .share, .detailsView].contains(element.role) { hidden = true }
+            // Details takes the place of the figures and charts
+            if state.showsDetails, ![.close, .title, .status, .clear, .details, .share, .detailsView].contains(element.role) { hidden = true }
             if element.role == .detailsView, !state.showsDetails { hidden = true }
             // In the card's own coordinates, which are flipped, as the parent space is
             element.setAccessibilityFrameInParentSpace(frame)
@@ -656,6 +663,21 @@ extension ExactView {
         item.title = session.frameHealth.unavailableExplanation == nil ? "Frame Health" : "Frame Health Disabled"
         item.state = session.frameHealth.hudVisible ? .on : .off
         return session.frameHealth.macContainer != nil
+    }
+}
+
+extension FrameHealthOverlayMac: NSSharingServicePickerDelegate {
+    /// Copy first: for text the picker offers mail, messages and notes but no Copy, and an agent's session takes the text
+    /// by pasting.
+    func sharingServicePicker(_: NSSharingServicePicker, sharingServicesForItems items: [Any],
+                              proposedSharingServices proposed: [NSSharingService]) -> [NSSharingService] {
+        guard let text = items.first as? String else { return proposed }
+        let symbol = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: nil) ?? NSImage()
+        let copy = NSSharingService(title: "Copy", image: symbol, alternateImage: nil) { [pasteboard] in
+            pasteboard.clearContents()
+            pasteboard.setString(text, forType: .string)
+        }
+        return [copy] + proposed
     }
 }
 #endif

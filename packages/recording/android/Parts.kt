@@ -11,29 +11,91 @@ import android.content.Context
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.media.MediaMuxer
-import java.io.File
-import java.io.FileOutputStream
+import android.os.ParcelFileDescriptor
+import dev.exact.canvas.AppDirectory
+import dev.exact.canvas.AppFiles
+import java.io.IOException
 import java.nio.ByteBuffer
 
 /** The sampling frequencies an ADTS header indexes. */
 private val RATES = intArrayOf(96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350)
 
-/** The parts begun and not yet made MP4s, by absolute path: what [recoverParts] finds after a process died. */
+/** The parts begun and not yet made MP4s, by logical `app:/` path, each with the [PROCESS] that writes it: what
+ * [recoverParts] finds after a process died. */
 private fun ledger(app: Context) = app.getSharedPreferences("exact.recording.parts", Context.MODE_PRIVATE)
 
-/** The ADTS stream of one take ([Encoder]'s writer under the line). On the recorder's thread. */
-internal class PartWriter(app: Context, val file: File) {
-    val part = File(file.path + ".part")
+/** This process, among those that wrote the ledger: a part it owns may still be written, and is never recovered. */
+private val PROCESS = java.util.UUID.randomUUID().toString()
+
+/** Held while a writer claims a path and while recovery reads and converts one, so neither sees the other half done. */
+private val LEDGER = Any()
+
+/**
+ * Open [leaf] inside the held directory [dir] under [mode], refusing symbolic links. A press can expire while the
+ * codec or muxer starts, so when [admit] is given the file is created under a unique temporary name inside [dir]
+ * and renamed to [leaf] only if [admit] still passes.
+ */
+internal fun <T> openRecordingFile(
+    dir: AppDirectory,
+    leaf: String,
+    mode: Int,
+    admit: (() -> Unit)?,
+    open: (ParcelFileDescriptor) -> T,
+    close: (T) -> Unit,
+): T {
+    if (admit == null) {
+        val pfd = dir.open(leaf, mode) ?: throw IOException("cannot open $leaf")
+        return try {
+            open(pfd)
+        } catch (e: Exception) {
+            runCatching { pfd.close() }
+            throw e
+        }
+    }
+    val pending = ".recording-${java.util.UUID.randomUUID()}.tmp"
+    val createMode = if (mode == AppFiles.READ_WRITE_TRUNCATE) AppFiles.READ_WRITE_CREATE_NEW else AppFiles.WRITE_CREATE_NEW
+    val pfd = dir.open(pending, createMode) ?: throw IOException("cannot create $pending")
+    try {
+        val output = try {
+            open(pfd)
+        } catch (e: Exception) {
+            runCatching { pfd.close() }
+            throw e
+        }
+        try {
+            admit()
+            if (!dir.rename(pending, leaf)) throw IOException("cannot publish $leaf")
+            return output
+        } catch (e: Exception) {
+            runCatching { close(output) }
+            throw e
+        }
+    } finally {
+        dir.unlink(pending)
+    }
+}
+
+/** The ADTS stream of one take ([Encoder]'s writer under the line), anchored to its open parent [dir]. On the
+ * recorder's thread. */
+internal class PartWriter(
+    app: Context,
+    private val dir: AppDirectory,
+    val leaf: String,
+    val ledgerKey: String,
+    admit: (() -> Unit)? = null,
+) {
+    val partName = "$leaf.part"
     private val ledger = ledger(app)
-    private val out: FileOutputStream
+    private val out: ParcelFileDescriptor.AutoCloseOutputStream
     /** AudioSpecificConfig's object type, frequency index and channel configuration. */
     private var config: IntArray? = null
 
     init {
-        file.parentFile?.mkdirs()
-        part.delete()
-        ledger.edit().putBoolean(file.path, true).commit()
-        out = FileOutputStream(part)
+        synchronized(LEDGER) {
+            out = openRecordingFile(dir, partName, AppFiles.WRITE_TRUNCATE, admit,
+                ParcelFileDescriptor::AutoCloseOutputStream, ParcelFileDescriptor.AutoCloseOutputStream::close)
+            ledger.edit().putString(ledgerKey, PROCESS).commit()
+        }
     }
 
     /** The encoder's `csd-0`, from its output format. */
@@ -61,17 +123,52 @@ internal class PartWriter(app: Context, val file: File) {
         out.write(header + body)
     }
 
-    /** The take ended: its frames made an MP4 at `<path>`, the part deleted. */
-    fun finish() {
+    /** The take ended: its frames made an MP4 at [leaf] inside [dir], the part deleted; returns the MP4 byte size. */
+    fun finish(): Long {
         out.close()
-        mux(part, file)
-        ledger.edit().remove(file.path).commit()
+        val size = mux(dir, leaf)
+        val partGone = dir.open(partName, AppFiles.READ)?.use { false } ?: true
+        if (size != null || partGone) ledger.edit().remove(ledgerKey).commit()
+        if (size == null) throw IOException("the take could not be muxed to $ledgerKey")
+        return size
+    }
+
+    /** The take failed before [finish]: the part stays in the ledger for a later process to recover. */
+    fun close() = out.close()
+}
+
+/** Muxer operations [mux] drives, so tests can inject write, stop and release failures. */
+internal interface SampleMuxer {
+    fun addTrack(format: MediaFormat): Int
+    fun start()
+    fun writeSampleData(trackIndex: Int, byteBuf: ByteBuffer, bufferInfo: MediaCodec.BufferInfo)
+    fun stop()
+    fun release()
+}
+
+private fun mp4Muxer(pfd: ParcelFileDescriptor): SampleMuxer {
+    val muxer = MediaMuxer(pfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+    return object : SampleMuxer {
+        override fun addTrack(format: MediaFormat) = muxer.addTrack(format)
+        override fun start() = muxer.start()
+        override fun writeSampleData(trackIndex: Int, byteBuf: ByteBuffer, bufferInfo: MediaCodec.BufferInfo) =
+            muxer.writeSampleData(trackIndex, byteBuf, bufferInfo)
+        override fun stop() = muxer.stop()
+        override fun release() = muxer.release()
     }
 }
 
-/** Make [part]'s ADTS frames the MP4 [file], through `<file>.mp4.tmp`; a part with no whole frame makes none. */
-internal fun mux(part: File, file: File): Boolean {
-    val bytes = part.readBytes()
+/** Make `<leaf>.part`'s ADTS frames the MP4 `<leaf>` inside [dir], through `<leaf>.mp4.tmp`; returns the final byte
+ * size, or null when the part is missing, has no whole frame, or a symbolic link blocks the write or rename. */
+internal fun mux(
+    dir: AppDirectory,
+    leaf: String,
+    openMuxer: (ParcelFileDescriptor) -> SampleMuxer = ::mp4Muxer,
+): Long? {
+    val partName = "$leaf.part"
+    val bytes = dir.open(partName, AppFiles.READ)?.use { pfd ->
+        ParcelFileDescriptor.AutoCloseInputStream(pfd).use { it.readBytes() }
+    } ?: return null
     val frames = ArrayList<IntArray>()
     var at = 0
     while (at + 7 <= bytes.size && (bytes[at].toInt() and 0xff) == 0xff && (bytes[at + 1].toInt() and 0xf0) == 0xf0) {
@@ -81,8 +178,8 @@ internal fun mux(part: File, file: File): Boolean {
         at += length
     }
     if (frames.isEmpty()) {
-        part.delete()
-        return false
+        dir.unlink(partName)
+        return null
     }
     val b2 = bytes[2].toInt() and 0xff
     val b3 = bytes[3].toInt() and 0xff
@@ -93,35 +190,59 @@ internal fun mux(part: File, file: File): Boolean {
     val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, rate, channels)
     val csd = ByteBuffer.wrap(byteArrayOf(((type shl 3) or (index shr 1)).toByte(), (((index and 1) shl 7) or (channels shl 3)).toByte()))
     format.setByteBuffer("csd-0", csd)
-    val tmp = File(file.path + ".mp4.tmp")
-    tmp.delete()
-    val muxer = MediaMuxer(tmp.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+    val tmpName = "$leaf.mp4.tmp"
+    val tmpPfd = dir.open(tmpName, AppFiles.READ_WRITE_TRUNCATE) ?: return null
+    var muxer: SampleMuxer? = null
+    var muxed = false
     try {
+        muxer = openMuxer(tmpPfd)
         val track = muxer.addTrack(format)
         muxer.start()
         val info = MediaCodec.BufferInfo()
+        // The whole array, each frame at its offset: the muxer reads a heap buffer from its array's start plus the
+        // info's offset, and not from a slice's own offset.
+        val all = ByteBuffer.wrap(bytes)
         frames.forEachIndexed { i, (start, size) ->
             // 1,024 samples a frame (AAC-LC): the times are rebuilt from the count.
-            info.set(0, size, i * 1024L * 1_000_000L / rate, MediaCodec.BUFFER_FLAG_KEY_FRAME)
-            muxer.writeSampleData(track, ByteBuffer.wrap(bytes, start, size).slice(), info)
+            info.set(start, size, i * 1024L * 1_000_000L / rate, MediaCodec.BUFFER_FLAG_KEY_FRAME)
+            muxer.writeSampleData(track, all, info)
         }
         muxer.stop()
+        muxed = true
     } finally {
-        muxer.release()
+        try {
+            // A muxer that was not stopped stops as it is released, which can fail too: the first failure is the answer.
+            try { muxer?.release() } catch (_: IllegalStateException) {}
+        } finally {
+            runCatching { tmpPfd.close() }
+            if (!muxed) dir.unlink(tmpName)
+        }
     }
-    if (!tmp.renameTo(file)) return false
-    part.delete()
-    return true
+    if (!dir.rename(tmpName, leaf)) {
+        dir.unlink(tmpName)
+        return null
+    }
+    dir.unlink(partName)
+    return dir.open(leaf, AppFiles.READ)?.use { AppFiles.size(it) } ?: 0L
 }
 
-/** Each part a process that died left, made an MP4 (D5), [log] naming each: `recovered <path>`. */
-internal fun recoverParts(app: Context, log: (String) -> Unit) {
+/** Each part a process that died left, made an MP4 (D5), [log] naming each: `recovered <path>`. A part this process
+ * writes is a take under way, perhaps begun before recovery ran, and is left alone. */
+internal fun recoverParts(
+    app: Context,
+    openParent: (String) -> Pair<AppDirectory, String>? = AppFiles::openParentExisting,
+    log: (String) -> Unit,
+) {
     val ledger = ledger(app)
-    for (path in ledger.all.keys.toList()) {
-        val file = File(path)
-        val part = File("$path.part")
+    for (path in ledger.all.keys.toList()) synchronized(LEDGER) {
+        val owners = ledger.all
+        if (path !in owners || owners[path] == PROCESS) return@synchronized
         try {
-            if (part.isFile && mux(part, file)) log("recording: recovered $path")
+            val opened = openParent(path)
+            if (opened != null) {
+                val (dir, leaf) = opened
+                dir.use { if (mux(it, leaf) != null) log("recording: recovered $path") }
+            }
         } catch (e: Exception) {
             log("recording: $path did not recover: $e")
         }

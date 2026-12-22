@@ -34,24 +34,27 @@ fn view(host: &Host<NoData>, test_id: &str) -> u32 {
 /// The one `animate` op in a batch: (id, property, delay, duration, values).
 fn animate(batch: &str) -> (u32, String, f64, f64, Vec<f64>) {
     assert_eq!(batch.matches("\"op\":\"animate\"").count(), 1, "{batch}");
-    let at = batch.find("\"op\":\"animate\"").unwrap();
-    let op = &batch[at..];
-    let op = &op[..op.find("]}").unwrap() + 2];
-    let field = |name: &str| {
-        let s = &op[op.find(&format!("\"{name}\":")).unwrap() + name.len() + 3..];
-        s[..s.find([',', '}']).unwrap()].to_string()
-    };
-    let values = &op[op.find("\"values\":[").unwrap() + 10..op.len() - 2];
-    let values: Vec<f64> = if values.is_empty() {
-        Vec::new()
-    } else {
-        values.split(',').map(|v| v.parse().unwrap()).collect()
-    };
+    let batch: serde_json::Value = serde_json::from_str(batch).unwrap();
+    let op = batch["ops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|op| op["op"] == "animate")
+        .unwrap();
+    let values = op["values"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| {
+            assert_eq!(v[0], v[1], "uniform scale keeps both axes equal");
+            v[0].as_f64().unwrap()
+        })
+        .collect();
     (
-        field("id").parse().unwrap(),
-        field("property").trim_matches('"').to_string(),
-        field("delay").parse().unwrap(),
-        field("duration").parse().unwrap(),
+        op["id"].as_u64().unwrap() as u32,
+        op["property"].as_str().unwrap().to_owned(),
+        op["delay"].as_f64().unwrap(),
+        op["duration"].as_f64().unwrap(),
         values,
     )
 }
@@ -61,7 +64,7 @@ fn a_spring_reaches_the_page_as_frames_and_the_easing_beside_it_as_css() {
     let (mut host, first) = boot();
     assert!(!first.contains("animate"), "nothing moves at boot: {first}");
     assert!(
-        first.contains("transition:opacity 0.2s linear 0s;"),
+        first.contains("transition:scale 0s ease 0s,opacity 0.2s linear 0s;"),
         "the easing is CSS, the spring is not: {first}"
     );
     assert!(first.contains("scale:1;"));
@@ -152,6 +155,42 @@ fn the_clock_alone_says_nothing_and_a_finished_spring_is_silent() {
     let (_, _, _, _, values) = animate(&batch);
     assert_eq!(values[0], 1.5);
     assert_eq!(*values.last().unwrap(), 1.0);
+}
+
+#[test]
+fn a_declaration_only_commit_cancels_a_spring_even_at_an_unchanged_target() {
+    for next in ["none", "opacity 1s", "unset", "all 0s"] {
+        let source = format!(
+            r#"component App
+  state big = false
+  state curve = "scale -exact-spring()"
+  action toggle
+    big = true
+  action declare
+    curve = "{next}"
+  view
+    column
+      button "Toggle" press=toggle testId="toggle"
+      button "Declare" press=declare testId="declare"
+      box testId="moving" scale=(big ? 2 : 1) transition=curve
+"#
+        );
+        let plan = contract::compile(&source).unwrap().encode();
+        exact_web::link(exact_web_capabilities::ALL);
+        let (mut host, _) = Host::boot(&plan, NoData, Default::default(), "/").unwrap();
+        let toggle = view(&host, "toggle");
+        let declare = view(&host, "declare");
+        host.dispatch_at(toggle, Event::Press, 0.0);
+        assert_eq!(host.springs().playing_count(), 1);
+        let batch = host.dispatch_at(declare, Event::Press, 100.0);
+        if matches!(next, "none" | "opacity 1s") {
+            assert!(batch.contains("\"values\":[]"), "{next}: {batch}");
+            assert_eq!(host.springs().playing_count(), 0);
+        } else {
+            assert!(!batch.contains("\"op\":\"animate\""), "{next}: {batch}");
+            assert_eq!(host.springs().playing_count(), 1);
+        }
+    }
 }
 
 #[test]

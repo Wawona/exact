@@ -106,6 +106,24 @@ struct CompiledScript {
 /// TypeError, and "response" makes them ignore `Set-Cookie` and `Set-Cookie2`.
 /// It throws a TypeError for any other kind or a value that is not a Headers.
 ///
+/// `events_hooks`, when set, names a global with the same name rules and
+/// collisions. It requires GROUP_EVENTS and publishes a frozen object with
+/// exactly `{ reportException, onUnhandled, onHandled, configure }`, and the
+/// events binding then installs with no clock: every event's `timeStamp` is 0.
+/// `reportException(error)` dispatches an `error` event on the global as HTML's
+/// "report an exception" does and returns whether a listener cancelled it;
+/// `onUnhandled(id, reason, promise)` and `onHandled(id, reason, promise)`
+/// dispatch `unhandledrejection` (returning whether it was cancelled) and
+/// `rejectionhandled`. `configure({ report, result, during })`, called once
+/// before any application code, takes three functions: `report(type, value,
+/// text, cancelled)` is told of every exception and unhandled rejection
+/// reported, cancelled or not, in place of the native console; `result(value)`
+/// receives each listener's return value, an `on…` handler's included; and
+/// `during(run)` must call `run` and return its result, around each of the
+/// binding's own dispatches of `error`, `unhandledrejection` and
+/// `rejectionhandled`, but not around `dispatchEvent`. Without `configure`, an
+/// uncancelled report goes to the native console as before.
+///
 /// `defer_intrinsic_snapshot`, when true, makes installation discard the
 /// constructor-time SQLite integrity baseline after all selected binding
 /// scripts have installed. The trusted embedder must run its prelude and then
@@ -221,6 +239,8 @@ struct InstallOptions {
   const char* abort_hooks = nullptr;
   // @ref LLP 0068#opt-in-headers-hooks-protocol — a Headers guard is a trusted-bootstrap handoff, never an application global
   const char* headers_hooks = nullptr;
+  // Exact's local patch 44: a data module's error events are its embedder's to journal
+  const char* events_hooks = nullptr;
   // @ref LLP 0068#deferred-intrinsic-integrity-baseline — trusted preludes may establish the whole SQLite integrity baseline once
   bool defer_intrinsic_snapshot = false;
 };
@@ -268,6 +288,9 @@ void set_binding(jsi::Runtime&, jsi::Object&, const char*, uint32_t, const void*
 // replaced intrinsics, including methods changed before a later freeze.
 // Retained JavaScript bindings fail closed after detach; they never dereference
 // a destroyed adapter. Detach clears all JSI roots before the runtime is destroyed.
+// Native engine exceptions propagate unchanged. Hermes heap OOM requires
+// detaching/destroying this adapter and destroying its runtime immediately:
+// never report it to JS, drain jobs, collect or reuse the runtime.
 class Adapter {
 public:
   // `bytecode_version` is the owning engine's supported HBC version when it
@@ -328,18 +351,18 @@ public:
   // and abort hooks, when requested. Prefer this over the compatibility-named
   // entry point above when checking explicitly; both run the complete guard.
   void verify_trusted_bootstrap_unreachable();
-  // Every fail-closed check that must precede the freeze: a deferred intrinsic
-  // snapshot has been captured, and trusted-bootstrap outputs are unreachable.
+  // Every fail-closed check that must precede the freeze: an intrinsic snapshot
+  // exists and still matches, and trusted-bootstrap outputs are unreachable.
   void verify_harden_preconditions();
   // The post-install hardening step through the adapter: validates `script`
   // as this runtime's Hermes bytecode (the header checks install() applies),
-  // runs verify_harden_preconditions(), and only then evaluates it.
+  // runs verify_harden_preconditions(), evaluates it, and pins the resulting
+  // frozen descriptors, including the prototype shadowing accessors.
   // `script` is HARDEN_SOURCE compiled by this engine's hermesc -- in Rust,
-  // ibex2::bindings::HARDEN_BYTECODE (path: HARDEN_BYTECODE_PATH). A caller
-  // that requested a trusted-bootstrap output through install_with MUST harden with
-  // this method rather than evaluating HARDEN_SOURCE itself; evaluating it
-  // directly skips the guard. For a plain install() it is equivalent to
-  // evaluating the bytecode. Throws, and freezes nothing, on refusal.
+  // ibex2::bindings::HARDEN_BYTECODE (path: HARDEN_BYTECODE_PATH). Every caller
+  // must use this method: evaluating HARDEN_SOURCE directly skips the guard
+  // and leaves SQLite's captured descriptors out of date. A precondition
+  // refusal throws without freezing anything.
   // @ref LLP 0068#opt-in-fetch-primitives-protocol — the bindings door gets the same harden guard as the owning runtime
   void harden(const CompiledScript& script);
   jsi::Function async_binding(const char* name, uint32_t op, const void* grants);

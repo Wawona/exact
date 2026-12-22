@@ -32,17 +32,21 @@ const AGENT_STATUS = { available: true, state: 'granted', inputs: ['track', 'mic
 const NO_INFO = { id: '', leavesDevice: false, finalCount: 0, transcript: null, files: 0, error: null };
 const NO_RECOGNITION = { id: '', state: 'ended', audio: false, sound: false, speech: false, results: [], finalCount: 0, interim: null, leavesDevice: false, error: null, message: null };
 
-/** A final result's text in pieces of at most 16 KB, split at a word boundary (D7). */
+/** A final result's text in pieces of at most 16 KB of UTF-8, preferring a word boundary (D7). */
 export function pieces(text) {
-  const out = [];
+  const out = [], encoder = new TextEncoder(), buffer = new Uint8Array(SPLIT);
   let rest = text;
-  while (new TextEncoder().encode(rest).length > SPLIT) {
-    let cut = rest.lastIndexOf(' ', SPLIT);
-    if (cut <= 0) cut = SPLIT;
+  while (true) {
+    // encodeInto reads only whole code points that fit in the byte buffer.
+    const { read } = encoder.encodeInto(rest, buffer);
+    if (read === rest.length) break;
+    let cut = rest.lastIndexOf(' ', read);
+    if (cut <= 0) cut = read;
     out.push(rest.slice(0, cut));
     rest = rest.slice(cut).trimStart();
   }
-  out.push(rest);
+  // An empty input still represents a result: nomatch has no alternatives (D7).
+  if (rest || !out.length) out.push(rest);
   return out;
 }
 
@@ -71,6 +75,10 @@ export function implementation({ changed, agent, now, log, tracks, files, foregr
     return { available: true, state: track ? 'granted' : 'unknown', inputs: track ? ['track', 'microphone'] : ['microphone'], local: 'processLocally' in Recognition.prototype, apple: null, android: null };
   }
   const status = () => agent ? { ...AGENT_STATUS, ...overlay } : browserStatus();
+  /** Whether this recognition's audio may leave the device (D9). Only `processLocally=true` makes the browser keep it
+   * there: with it false or omitted the browser may choose its remote service, though `status.local` says it could
+   * run on the device (Web Speech API, `processLocally`). The agent's recognizer is local where its status says so. */
+  const leaves = (args, s) => !args.processLocally && (!agent || !s.local);
 
   // ------------------------------------------------------------ results and the transcript (D7)
   const info = r => ({ id: r.id, leavesDevice: r.leavesDevice, finalCount: r.finalCount, transcript: r.transcript, files: r.files, error: r.state === 'ended' ? r.error : null });
@@ -83,8 +91,8 @@ export function implementation({ changed, agent, now, log, tracks, files, foregr
   function final(r, alternatives, start = null, end = null) {
     const best = alternatives[0]?.transcript ?? '';
     const parts = pieces(best);
-    parts.forEach((text, i) => {
-      const result = { index: r.finalCount++, alternatives: i === 0 && parts.length === 1 ? alternatives : [{ transcript: text, confidence: alternatives[0]?.confidence ?? 0 }], start, end, apple: null };
+    parts.forEach(text => {
+      const result = { index: r.finalCount++, alternatives: parts.length === 1 && text === best ? alternatives : [{ transcript: text, confidence: alternatives[0]?.confidence ?? 0 }], start, end, apple: null };
       r.results.push(result);
       if (r.results.length > MAX_HISTORY) r.results.shift();
       write(r, JSON.stringify(result) + '\n');
@@ -111,6 +119,7 @@ export function implementation({ changed, agent, now, log, tracks, files, foregr
     r.release?.(); r.release = null;
     say(`${r.id}: ended${r.error ? ` (${r.error})` : ''}, ${r.finalCount} final results`);
     r.done = r.writing.then(() => info(r));
+    r.stopped?.(); r.stopped = null;
     announce();
     return r.done;
   }
@@ -153,7 +162,10 @@ export function implementation({ changed, agent, now, log, tracks, files, foregr
     for (const [event, field, on] of [['audiostart', 'audio', true], ['audioend', 'audio', false], ['soundstart', 'sound', true], ['soundend', 'sound', false], ['speechstart', 'speech', true], ['speechend', 'speech', false]]) {
       s.addEventListener(event, () => { r[field] = on; announce(); });
     }
+    // An ended recognition is sticky (D7): what the browser says after it, such as the `aborted` error that
+    // answers our own abort(), changes nothing, as on Apple.
     s.onresult = e => {
+      if (r.state === 'ended') return;
       let interim = [];
       for (let i = r.seen; i < e.results.length; i++) {
         const res = e.results[i], alternatives = [...res].map(a => ({ transcript: a.transcript, confidence: a.confidence }));
@@ -162,9 +174,9 @@ export function implementation({ changed, agent, now, log, tracks, files, foregr
       r.interim = interim.length && r.interimResults ? { index: r.finalCount, alternatives: [{ transcript: interim.join(''), confidence: 0 }], start: null, end: null, apple: null } : null;
       announce();
     };
-    s.onnomatch = () => { final(r, []); announce(); };
-    s.onerror = e => { r.error = e.error ?? 'aborted'; r.message = e.message || null; announce(); };
-    s.onend = () => { finish(r); r.stopped?.(); };
+    s.onnomatch = () => { if (r.state === 'ended') return; final(r, []); announce(); };
+    s.onerror = e => { if (r.state === 'ended') return; r.error = e.error ?? 'aborted'; r.message = e.message || null; announce(); };
+    s.onend = () => { finish(r); };
     return s;
   }
 
@@ -177,8 +189,8 @@ export function implementation({ changed, agent, now, log, tracks, files, foregr
     const r = {
       id: `recognition-${++next}`, input, state: 'starting', audio: false, sound: false, speech: false, results: [], finalCount: 0, interim: null,
       error: null, message: null, continuous: !!args.continuous, interimResults: !!args.interimResults,
-      history: Math.max(1, Math.min(MAX_HISTORY, args.history ?? HISTORY)), leavesDevice: args.processLocally ? false : !s.local,
-      transcript: args.transcript ?? null, files: 0, fileSize: 0, writing: Promise.resolve(), began: now(), cursor: now(), heard: 0, seen: 0, file: input === 'file',
+      history: Math.max(1, Math.min(MAX_HISTORY, args.history ?? HISTORY)), leavesDevice: leaves(args, s),
+      transcript: args.transcript ?? null, files: 0, fileSize: 0, writing: Promise.resolve(), began: now(), cursor: now(), heard: 0, seen: 0, file: input === 'file', started: false,
     };
     if (input === 'track') {
       const entry = tracks.lookup(args.track);
@@ -207,9 +219,10 @@ export function implementation({ changed, agent, now, log, tracks, files, foregr
     const recognizer = r.recognizer = browser(r, args);
     r.state = 'listening';
     try {
-      if (input === 'track') r.live(source => recognizer.start(source));
-      else recognizer.start();
+      if (input === 'track') r.live(source => { r.started = true; recognizer.start(source); });
+      else { r.started = true; recognizer.start(); }
     } catch (e) {
+      r.started = false;
       finish(r, 'audio-capture', e.message);
     }
     announce();
@@ -222,13 +235,13 @@ export function implementation({ changed, agent, now, log, tracks, files, foregr
     r.live = f => { begin = f; if (source) f(source); };
     r.unsubscribe = tracks.subscribe(track, {
       live(s) {
-        if (source || r.state === 'ended') return;
+        if (source || r.state !== 'listening') return;
         source = s;
-        try { begin?.(s); } catch (e) { finish(r, 'audio-capture', e.message); }
+        try { begin?.(s); } catch (e) { r.started = false; finish(r, 'audio-capture', e.message); }
       },
       muted() {},
       unmuted() {},
-      ended() { ended = true; if (r.state === 'listening') { r.recognizer?.abort(); finish(r); } },
+      ended() { ended = true; if (r.state === 'listening' || r.state === 'stopping') { if (r.started) r.recognizer?.abort(); finish(r); } },
     }, { start: true, origin: 'app' });
     if (ended) r.unsubscribe?.();
     return !ended;
@@ -242,14 +255,18 @@ export function implementation({ changed, agent, now, log, tracks, files, foregr
       if (!r) return { error: 'NotFoundError' };
       advance(r);
       if (r.state === 'ended') return r.done;
+      if (r.state === 'stopping') { await r.stopping; return r.done; }
       if (agent) {
         // What was heard of a phrase so far is its final result.
         if (r.interim) final(r, r.interim.alternatives, r.interim.start, r.interim.end);
         return finish(r);
       }
+      if (!r.started) return finish(r);
       r.state = 'stopping';
+      r.stopping = new Promise(stopped => { r.stopped = stopped; });
       announce();
-      await new Promise(stopped => { r.stopped = stopped; r.recognizer.stop(); });
+      r.recognizer.stop();
+      await r.stopping;
       return r.done;
     },
     async abortSpeechRecognition({ recognition }) {
@@ -258,7 +275,7 @@ export function implementation({ changed, agent, now, log, tracks, files, foregr
       const r = recognitions.get(recognition);
       if (!r) return { error: 'NotFoundError' };
       advance(r);
-      if (r.state !== 'ended') { r.interim = null; r.recognizer?.abort(); await finish(r, 'aborted'); }
+      if (r.state !== 'ended') { r.interim = null; if (r.started) r.recognizer?.abort(); await finish(r, 'aborted'); }
       return info(r);
     },
     async speechRecognitionState({ recognition }) {
@@ -297,7 +314,7 @@ export function implementation({ changed, agent, now, log, tracks, files, foregr
     dispose(ids) {
       for (const id of ids) {
         const r = recognitions.get(id);
-        if (r && r.state !== 'ended') { say(`${id}: its reply was dropped; aborted`); r.interim = null; r.recognizer?.abort(); finish(r, 'aborted'); }
+        if (r && r.state !== 'ended') { say(`${id}: its reply was dropped; aborted`); r.interim = null; if (r.started) r.recognizer?.abort(); finish(r, 'aborted'); }
       }
     },
     /** Recognition is a foreground activity: leaving the foreground aborts every one (D10). */
@@ -305,7 +322,7 @@ export function implementation({ changed, agent, now, log, tracks, files, foregr
       if (visible || shown()) return;
       for (const r of recognitions.values()) {
         advance(r);
-        if (r.state !== 'ended') { say(`${r.id}: left the foreground; aborted`); r.interim = null; r.recognizer?.abort(); finish(r, 'aborted'); }
+        if (r.state !== 'ended') { say(`${r.id}: left the foreground; aborted`); r.interim = null; if (r.started) r.recognizer?.abort(); finish(r, 'aborted'); }
       }
     },
   };

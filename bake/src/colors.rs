@@ -10,6 +10,7 @@ use std::path::Path;
 pub fn unavailable(wide: &Wide, platform: &str) -> Option<&'static str> {
     match platform {
         "linux" if !wide.in_srgb() => Some("is outside sRGB, and Linux draws sRGB only"),
+        "android" if !wide.in_srgb() => Some("is outside sRGB, and Android draws sRGB only"),
         "web" if wide.space.is_hdr() => {
             Some("is in a CSS Color HDR space, which no browser draws yet")
         }
@@ -124,9 +125,7 @@ pub(crate) fn literal<'p>(
     plan: &'p exact_plan::Plan,
     b: &exact_plan::BindingsRow,
 ) -> Option<&'p str> {
-    let code = plan
-        .code
-        .get(b.expr.offset as usize..(b.expr.offset + b.expr.len) as usize)?;
+    let code = plan.code(b.expr);
     (code.len() == 6 && code[0] == 2)
         .then(|| u32::from_le_bytes([code[1], code[2], code[3], code[4]]) as usize)
         .and_then(|i| plan.strings.get(i))
@@ -179,7 +178,7 @@ pub(crate) fn check_plan(
     }
     for text in &literals {
         for (written, name, count) in profiled_colors(text) {
-            if platform == "linux" || platform == "web" {
+            if matches!(platform, "linux" | "android" | "web") {
                 return Err(format!(
                     "app.contract: `{written}` is in a color profile's space, which only the platform converts and {platform} does not \
                      (LLP 1100 D3): write a CSS color, or choose this one where the platform has it"
@@ -207,9 +206,14 @@ pub(crate) fn check_plan(
             }
         }
     }
-    // @ref LLP 1100 D12a, D10 — Linux's canvases are 8-bit sRGB; a setting
-    // computed at run time is sRGB there (`Runner::canvas_settings`).
-    if platform == "linux" {
+    // @ref LLP 1100 D12a, D10 — Linux and Android canvases are 8-bit sRGB; a
+    // setting computed at run time is sRGB there (`Runner::canvas_settings`).
+    if matches!(platform, "linux" | "android") {
+        let host = if platform == "android" {
+            "Android"
+        } else {
+            "Linux"
+        };
         for b in plan
             .bindings
             .iter()
@@ -224,7 +228,7 @@ pub(crate) fn check_plan(
             };
             if literal(plan, &b) == Some(refused) {
                 return Err(format!(
-                    "app.contract: a canvas's `{attr}=\"{refused}\"`: Linux's canvases are 8-bit sRGB (LLP 1100 D12a)"
+                    "app.contract: a canvas's `{attr}=\"{refused}\"`: {host}'s canvases are 8-bit sRGB (LLP 1100 D12a)"
                 ));
             }
         }
@@ -236,7 +240,7 @@ pub(crate) fn check_plan(
 mod tests {
     use super::*;
 
-    fn app(rows: &str) -> std::path::PathBuf {
+    fn app(rows: &str) -> crate::TempDir {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "exact-colors-{}-{}",
@@ -248,7 +252,7 @@ mod tests {
             "shape D\n  colorGamut: string\nstyle Brand\n  color=\"color(display-p3 0 0.5 1)\"\ncomponent A\n  resource d = exactViewport() as shape D\n  view\n    column\n      {rows}\n"
         );
         std::fs::write(dir.join("app.contract"), src).unwrap();
-        dir
+        crate::TempDir(dir)
     }
 
     #[test]
@@ -323,6 +327,40 @@ mod tests {
         assert!(check(&declared, "ios")
             .unwrap_err()
             .contains("takes 3 components, not 4"));
+    }
+
+    /// A profile's name is a dashed ident, so its case is its own: `--Brand`
+    /// and `--brand` are two profiles, and each colour binds the one it names.
+    #[test]
+    fn a_profiles_name_keeps_its_case() {
+        let with = |row: &str| {
+            let dir = app(row);
+            let src = std::fs::read_to_string(dir.join("app.contract")).unwrap();
+            std::fs::write(
+                dir.join("app.contract"),
+                format!("color-profile --Brand src=\"assets/cmyk.icc\"\ncolor-profile --brand src=\"assets/rgb.icc\"\n{src}"),
+            )
+            .unwrap();
+            std::fs::create_dir_all(dir.join("assets")).unwrap();
+            for (file, space) in [("cmyk.icc", b"CMYK"), ("rgb.icc", b"RGB ")] {
+                let mut icc = vec![0u8; 132];
+                icc[16..20].copy_from_slice(space);
+                icc[36..40].copy_from_slice(b"acsp");
+                std::fs::write(dir.join("assets").join(file), &icc).unwrap();
+            }
+            check(&dir, "ios")
+        };
+        let box_ = |color: &str| format!("box width=4 height=4 background-color=\"{color}\"");
+        assert_eq!(with(&box_("color(--Brand 0.1 0.8 0.2 0.05)")), Ok(()));
+        assert_eq!(with(&box_("color(--brand 1 0 0)")), Ok(()));
+        let e = with(&box_("color(--Brand 1 0 0)")).unwrap_err();
+        assert!(e.contains("`--Brand` takes 4 components, not 3"), "{e}");
+        // Neither profile is `--BRAND`: the compiler refuses the colour.
+        let e = with(&box_("color(--BRAND 1 0 0)")).unwrap_err();
+        assert!(
+            e.contains("`background-color=\"color(--BRAND 1 0 0)\"` is not a valid"),
+            "{e}"
+        );
     }
 
     #[test]

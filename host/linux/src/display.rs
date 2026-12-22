@@ -1,39 +1,36 @@
-//! The display: DRM/KMS with two dumb buffers and a page flip per frame,
-//! and the frame loop that owns the process when there is a screen.
-//!
-//! @ref LLP 1015 §6; LLP 1009 D5 as LLP 1015 §7 amends it (the GPU painter
-//! compiles its shaders on the first launch on a machine and reads them
-//! from the cache after; the display itself is dumb buffers and a readback
-//! until the KMS surface lands)
-//!
-//! The card's first connected connector at its preferred mode; two
-//! XRGB8888 dumb buffers; the first frame by `set_crtc`, every later one by
-//! one pending page flip whose FD is polled alongside input and worker wakes.
-//! Its completion releases the back buffer, pacing paint to the display refresh. Frames are painted only when something changed:
-//! input, a timer, a motion frame, an image, a reload. Needs DRM master —
-//! a VT, or a card nobody else holds — and the `video` group.
+//! The Linux display uses the connected panel at its preferred mode. Ink
+//! presents directly when Vulkan supports the connector and presentation
+//! feedback. Other painters and failed Vulkan surfaces use KMS dumb buffers.
+//! Direct Vulkan can submit one frame ahead of its pending presentation;
+//! KMS dumb buffers keep one pending flip while the host services other wakes.
+//! @ref LLP 1015 §6; expo/exact#145.
 
 #![allow(unsafe_code)]
 
-use crate::app::Config;
+use crate::event_loop::{self, Output as _};
 use crate::input::Input;
-use crate::presenter::{Presenter, SubmittedFrame};
 use crate::vnc::Vnc;
 use drm::buffer::{Buffer as _, DrmFourcc};
 use drm::control::{
-    connector, crtc, dumbbuffer::DumbBuffer, framebuffer, Device as ControlDevice, Event, Mode,
+    connector, crtc, dumbbuffer::DumbBuffer, framebuffer, Device as ControlDevice, Mode,
     ModeTypeFlags, PageFlipFlags,
 };
 use drm::Device;
+use event_loop::{Completion, PanelFrame};
+use exact_painted::app::Config;
+use exact_painted::presenter::{PainterChoice, Presenter};
 use exact_runner::DataSource;
 use std::fs::{File, OpenOptions};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::Instant;
 use tiny_skia::Pixmap;
 
+mod clock_set;
+mod flip;
 mod pointer;
+mod scanout;
+use flip::FlipState;
 #[cfg(test)]
 mod tests;
 
@@ -47,16 +44,22 @@ impl AsFd for Card {
 impl Device for Card {}
 impl ControlDevice for Card {}
 
-/// A KMS output with two dumb buffers.
+/// One DRM connector and the resources its selected output uses.
 pub struct Display {
     card: Card,
     crtc: crtc::Handle,
     connector: connector::Handle,
     mode: Mode,
     buffers: Vec<(DumbBuffer, framebuffer::Handle)>,
-    flips: FlipState,
+    flips: FlipState<PanelFrame>,
+    direct: Option<scanout::Direct>,
     width: u32,
     height: u32,
+    /// The connector's name (`eDP-1`), the one display's `label` (LLP 1178 D6).
+    label: String,
+    /// Whether the connector is a built-in panel: `isInternal`.
+    internal: bool,
+    rotation: crate::rotation::Rotation,
 }
 
 impl Display {
@@ -96,42 +99,101 @@ impl Display {
             .ok_or_else(|| "no crtc".to_string())?;
         let (w, h) = mode.size();
         let (width, height) = (w as u32, h as u32);
-        let mut buffers = Vec::new();
-        for _ in 0..2 {
-            let db = card
-                .create_dumb_buffer((width, height), DrmFourcc::Xrgb8888, 32)
-                .map_err(|e| format!("dumb buffer: {e}"))?;
-            let fb = card
-                .add_framebuffer(&db, 24, 32)
-                .map_err(|e| format!("framebuffer: {e}"))?;
-            buffers.push((db, fb));
-        }
+        let internal = matches!(
+            con.interface(),
+            connector::Interface::EmbeddedDisplayPort
+                | connector::Interface::LVDS
+                | connector::Interface::DSI
+        );
+        let rotation = crate::rotation::requested()?
+            .map_or_else(|| crate::rotation::panel(&card, con.handle()), Ok)?;
+        let label = con.to_string();
         Ok(Display {
             card,
             crtc,
             connector: con.handle(),
             mode,
-            buffers,
+            buffers: Vec::new(),
+            direct: None,
             flips: FlipState::default(),
             width,
             height,
+            label,
+            internal,
+            rotation,
         })
+    }
+
+    fn open_dumb_buffers(&mut self) -> Result<(), String> {
+        if self.buffers.is_empty() {
+            // Releasing a Vulkan display can drop master on this open file description.
+            let _ = self.card.acquire_master_lock();
+        }
+        while self.buffers.len() < 2 {
+            let db = self
+                .card
+                .create_dumb_buffer((self.width, self.height), DrmFourcc::Xrgb8888, 32)
+                .map_err(|e| format!("dumb buffer: {e}"))?;
+            match self.card.add_framebuffer(&db, 24, 32) {
+                Ok(fb) => self.buffers.push((db, fb)),
+                Err(error) => {
+                    let _ = self.card.destroy_dumb_buffer(db);
+                    return Err(format!("framebuffer: {error}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_direct(&mut self, result: Completion) -> Completion {
+        if matches!(result, Completion::Retry(_)) {
+            self.direct = None;
+        }
+        result
     }
 
     /// The mode's size, pixels.
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
     }
+}
 
+impl event_loop::Output for Display {
+    fn direct(&self) -> bool {
+        self.direct.is_some()
+    }
     /// The mode's refresh rate, Hz.
-    pub fn refresh(&self) -> u32 {
+    fn refresh(&self) -> u32 {
         self.mode.vrefresh()
     }
 
-    fn pending(&self) -> bool {
-        self.flips.pending()
+    /// The mode's frame period, milliseconds: its total pixels a frame over
+    /// its pixel clock (kHz), which `vrefresh`'s whole hertz round.
+    fn period_ms(&self) -> f64 {
+        let (h, v) = (self.mode.hsync().2, self.mode.vsync().2);
+        let clock = self.mode.clock();
+        if clock == 0 || h == 0 || v == 0 {
+            1000.0 / f64::from(self.refresh().max(1))
+        } else {
+            f64::from(h) * f64::from(v) / f64::from(clock)
+        }
     }
-    /// The vblank sequence of the last completed flip (LLP 1079 D3).
+
+    fn pending(&self) -> bool {
+        self.direct
+            .as_ref()
+            .map_or_else(|| self.flips.pending(), |d| d.pending())
+    }
+    fn can_submit(&self) -> bool {
+        self.direct
+            .as_ref()
+            .map_or_else(|| !self.flips.pending(), |d| d.can_submit())
+    }
+    /// When the Vulkan waiter observed the last completed presentation.
+    fn observed(&self) -> Option<Instant> {
+        self.direct.as_ref().and_then(|d| d.observed())
+    }
+    /// The vblank sequence of the last completed KMS flip (LLP 1079 D3).
     fn sequence(&self) -> Option<u32> {
         self.flips.sequence
     }
@@ -140,145 +202,67 @@ impl Display {
         self.flips.at
     }
     fn fd(&self) -> i32 {
-        self.card.0.as_raw_fd()
+        self.direct
+            .as_ref()
+            .map_or_else(|| self.card.0.as_raw_fd(), |d| d.fd())
     }
 
-    // Copy/submit only when neither scanout nor an outstanding flip owns back.
-    // The first set_crtc is synchronous; later calls never wait for a vblank.
-    fn submit(&mut self, frame: SubmittedFrame) -> Result<Option<SubmittedFrame>, String> {
+    // The Vulkan swapchain owns its submitted images. KMS copies only into
+    // the back buffer unowned by scanout or a pending flip.
+    fn submit(&mut self, frame: PanelFrame) -> Result<Completion, String> {
+        if let Some(direct) = &mut self.direct {
+            let result = direct.submit(frame)?;
+            return Ok(self.finish_direct(result));
+        }
+        self.open_dumb_buffers()?;
         let Self {
             card,
             buffers,
             flips,
             ..
         } = self;
-        flips.submit(frame, |back, first, pixels| {
-            let (db, fb) = &mut buffers[back];
-            let pitch = db.pitch() as usize;
-            {
-                let mut map = card.map_dumb_buffer(db).map_err(|e| format!("map: {e}"))?;
-                copy_xrgb(pixels, map.as_mut(), pitch, self.width, self.height);
-            }
-            if first {
-                card.set_crtc(
-                    self.crtc,
-                    Some(*fb),
-                    (0, 0),
-                    &[self.connector],
-                    Some(self.mode),
-                )
-                .map_err(|e| format!("set_crtc: {e}"))
-            } else {
-                card.page_flip(self.crtc, *fb, PageFlipFlags::EVENT, None)
-                    .map_err(|e| format!("page flip: {e}"))
-            }
-        })
+        flips
+            .submit(frame, |back, first, frame| {
+                let pixels = frame
+                    .picture
+                    .mirror()
+                    .ok_or("KMS dumb buffer requires panel pixels")?;
+                let (db, fb) = &mut buffers[back];
+                let pitch = db.pitch() as usize;
+                {
+                    let mut map = card.map_dumb_buffer(db).map_err(|e| format!("map: {e}"))?;
+                    copy_xrgb(pixels, map.as_mut(), pitch, self.width, self.height);
+                }
+                if first {
+                    card.set_crtc(
+                        self.crtc,
+                        Some(*fb),
+                        (0, 0),
+                        &[self.connector],
+                        Some(self.mode),
+                    )
+                    .map_err(|e| format!("set_crtc: {e}"))
+                } else {
+                    card.page_flip(self.crtc, *fb, PageFlipFlags::EVENT, None)
+                        .map_err(|e| format!("page flip: {e}"))
+                }
+            })
+            .map(|f| f.map_or(Completion::Pending, Completion::Shown))
     }
 
-    fn ready(&mut self) -> Result<Option<SubmittedFrame>, String> {
+    fn ready(&mut self) -> Result<Completion, String> {
+        if let Some(direct) = &mut self.direct {
+            let result = direct.ready()?;
+            return Ok(self.finish_direct(result));
+        }
+
         self.flips
             .ready(self.crtc, || {
                 self.card.receive_events().map(|events| events.collect())
             })
+            .map(|f| f.map_or(Completion::Pending, Completion::Shown))
             .map_err(|e| format!("events: {e}"))
     }
-}
-
-// The two buffers and the one submitted owner transition together, only after
-// successful syscalls. A failed copy/ioctl cannot change front or claim a flip.
-struct FlipState {
-    front: usize,
-    first: bool,
-    pending: Option<(usize, SubmittedFrame)>,
-    sequence: Option<u32>,
-    at: Option<std::time::Duration>,
-}
-impl Default for FlipState {
-    fn default() -> Self {
-        Self {
-            front: 0,
-            first: true,
-            pending: None,
-            sequence: None,
-            at: None,
-        }
-    }
-}
-impl FlipState {
-    fn pending(&self) -> bool {
-        self.pending.is_some()
-    }
-    fn submit(
-        &mut self,
-        frame: SubmittedFrame,
-        send: impl FnOnce(usize, bool, &Pixmap) -> Result<(), String>,
-    ) -> Result<Option<SubmittedFrame>, String> {
-        if self.pending() {
-            return Err("display already has a pending flip".into());
-        }
-        let back = 1 - self.front;
-        send(back, self.first, &frame.pixels)?;
-        if self.first {
-            self.first = false;
-            self.front = back;
-            Ok(Some(frame))
-        } else {
-            self.pending = Some((back, frame));
-            Ok(None)
-        }
-    }
-    fn ready(
-        &mut self,
-        crtc: crtc::Handle,
-        read: impl FnOnce() -> std::io::Result<Vec<Event>>,
-    ) -> std::io::Result<Option<SubmittedFrame>> {
-        let Some((sequence, at)) = receive_flip(crtc, self.sequence, read)? else {
-            return Ok(None);
-        };
-        let Some((back, frame)) = self.pending.take() else {
-            return Ok(None);
-        };
-        self.front = back;
-        self.sequence = Some(sequence);
-        self.at = Some(at);
-        Ok(Some(frame))
-    }
-}
-
-// drm::receive_events reads at most 1024 bytes. One bounded read per ready turn
-// lets other FDs/timers run. The locked DRM API exposes CRTC and sequence, not a
-// per-request cookie: this FD has one pending request, with duplicate/old event
-// sequences refused (including the ambiguous half of the wrapping u32 range).
-fn receive_flip(
-    crtc: crtc::Handle,
-    last_sequence: Option<u32>,
-    read: impl FnOnce() -> std::io::Result<Vec<Event>>,
-) -> std::io::Result<Option<(u32, std::time::Duration)>> {
-    let events = match read() {
-        Ok(events) => events,
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-            ) =>
-        {
-            return Ok(None)
-        }
-        Err(e) => return Err(e),
-    };
-    Ok(events.into_iter().find_map(|event| match event {
-        Event::PageFlip(e)
-            if e.crtc == crtc
-                && last_sequence.is_none_or(|last| {
-                    let distance = e.frame.wrapping_sub(last);
-                    distance != 0 && distance < 1 << 31
-                }) =>
-        {
-            // `duration` is the kernel's flip timestamp (tv_sec/tv_usec).
-            Some((e.frame, e.duration))
-        }
-        _ => None,
-    }))
 }
 
 impl Drop for Display {
@@ -299,37 +283,17 @@ pub fn copy_xrgb(frame: &Pixmap, dst: &mut [u8], pitch: usize, width: u32, heigh
     for y in 0..h {
         let row = &src[y * frame.width() as usize * 4..][..w * 4];
         let out = &mut dst[y * pitch..][..w * 4];
-        for (s, d) in row.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+        for (s, d) in row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(out.as_chunks_mut::<4>().0)
+        {
             d.copy_from_slice(
-                &((u32::from_le_bytes(s.try_into().unwrap()).swap_bytes() >> 8) | 0xff00_0000)
-                    .to_le_bytes(),
+                &((u32::from_le_bytes(*s).swap_bytes() >> 8) | 0xff00_0000).to_le_bytes(),
             );
         }
     }
-}
-
-type ReloadStamp = Vec<(std::path::PathBuf, SystemTime, u64)>;
-
-fn mtime(path: &Path) -> Option<ReloadStamp> {
-    fn collect(path: &Path, rows: &mut ReloadStamp) {
-        let Ok(metadata) = std::fs::metadata(path) else {
-            return;
-        };
-        if metadata.is_dir() {
-            if let Ok(entries) = std::fs::read_dir(path) {
-                for entry in entries.flatten() {
-                    collect(&entry.path(), rows);
-                }
-            }
-        } else if let Ok(modified) = metadata.modified() {
-            rows.push((path.to_path_buf(), modified, metadata.len()));
-        }
-    }
-    let mut rows = Vec::new();
-    collect(path, &mut rows);
-    collect(&path.parent()?.join("rust"), &mut rows);
-    rows.sort();
-    Some(rows)
 }
 
 /// The display loop: paint when something changed, present, wait for input
@@ -345,14 +309,72 @@ pub fn run<D: DataSource + Default>(config: &mut Config, started: Instant) -> i3
         }
     };
     let (pw, ph) = display.size();
-    let viewport = (pw as f32 / config.scale, ph as f32 / config.scale);
+    config.output_rotation = display.rotation;
+    config
+        .preferences
+        .get_or_insert_with(Default::default)
+        .orientation = Some(exact_runner::ScreenOrientation::rotated(
+        ph >= pw,
+        (display.rotation.degrees() / 90) as u8,
+    ));
+    let [lw, lh] = display.rotation.size([pw, ph]);
+    let viewport = (lw as f32 / config.scale, lh as f32 / config.scale);
+    exact_painted::desktop::install_displays(std::rc::Rc::new(
+        exact_painted::desktop::FullScreen {
+            label: display.label.clone(),
+            internal: display.internal,
+        },
+    ));
     let wall = || started.elapsed().as_secs_f64() * 1000.0;
     config.clock_started = Some(started);
     // Startup timestamps for Observe's launch metrics.
-    let mut marks = crate::launch_marks::LaunchMarks::new();
-    let observe_log = std::env::var("EXACT_OBSERVE_LOG").as_deref() == Ok("1");
+    let mut marks = exact_painted::launch_marks::LaunchMarks::new();
     marks.launch_end();
-    let (mut p, error) = match crate::app::boot_presenter::<D>(config, viewport) {
+    // The page is presented at its first picture's present, not its first commit (LLP 1069.000 D2).
+    exact_runner::page::set_awaits_present(true);
+    let mut ink = None;
+    if config.painter() == PainterChoice::Ink {
+        let refresh = (1_000_000.0 / display.period_ms() / f64::from(display.mode.vscan().max(1)))
+            .round() as u32;
+        let opened = display
+            .card
+            .0
+            .try_clone()
+            .map_err(|e| e.to_string())
+            .and_then(|card| {
+                // SAFETY: this is the selected connector and mode of our master
+                // descriptor. Only Vulkan reads its events until Direct is dropped.
+                unsafe {
+                    exact_painted::ink::scanout::Scanout::open(
+                        card.into(),
+                        display.connector.into(),
+                        [pw, ph],
+                        refresh,
+                    )
+                }
+                .map_err(|e| e.to_string())
+            })
+            .and_then(|(device, surface)| {
+                scanout::Direct::new(surface)
+                    .map(|direct| (device, direct))
+                    .map_err(|e| e.to_string())
+            });
+        match opened {
+            Ok((device, direct)) => {
+                display.direct = Some(direct);
+                ink = Some(device);
+            }
+            Err(e) => {
+                eprintln!("exact: direct Vulkan display unavailable: {e}; using KMS dumb buffers")
+            }
+        }
+    }
+    config.mark_the_persons_acts();
+    let boot = match ink {
+        Some(device) => exact_painted::app::boot_scanout_presenter::<D>(config, viewport, device),
+        None => exact_painted::app::boot_presenter::<D>(config, viewport),
+    };
+    let (mut p, error) = match boot {
         Ok(v) => v,
         Err(e) => {
             eprintln!("exact: boot: {e}");
@@ -362,9 +384,12 @@ pub fn run<D: DataSource + Default>(config: &mut Config, started: Instant) -> i3
     if let Some(e) = error {
         eprintln!("exact: {e}");
     }
-    // The display's clock owns time (the timers RFC, D1)
-    p.set_live_clock(Some(crate::presenter::wall_since(started)));
-    let mut input = Input::open();
+    // The display's clock owns time (the timers RFC, D1), and a commit's
+    // motion starts at the flip that shows it (LLP 1003.001 D9).
+    p.presents_pictures(true);
+    p.set_live_clock(Some(exact_painted::presenter::wall_since(started)));
+    let input = Input::open();
+    let clock_set = clock_set::ClockSet::open();
     // @ref LLP 1132 D10 — a touch screen alone is `pointer: coarse`, `hover: none`.
     if input.touch_only() {
         let mut preferences = p.host().runner().viewport().preferences;
@@ -374,7 +399,7 @@ pub fn run<D: DataSource + Default>(config: &mut Config, started: Instant) -> i3
             eprintln!("exact: {e}");
         }
     }
-    let mut vnc = match config.vnc.as_deref() {
+    let vnc = match config.vnc.as_deref() {
         Some(addr) => match Vnc::start(addr, pw, ph) {
             Ok(v) => Some(v),
             Err(e) => {
@@ -384,26 +409,20 @@ pub fn run<D: DataSource + Default>(config: &mut Config, started: Instant) -> i3
         },
         None => None,
     };
-    let mut pointer = (viewport.0 / 2.0, viewport.1 / 2.0);
+    let pointer = (viewport.0 / 2.0, viewport.1 / 2.0);
     p.set_pointer(Some(pointer));
-    // A development display samples its flips, and writes a trace on
-    // SIGUSR1 (LLP 1079 D3, D5); a production binary does neither.
-    let measured = !exact_runner::delivery::production(&p.compat);
-    let mut frames = crate::frames::Frames::new(display.refresh());
-    if measured {
+    if !exact_runner::delivery::production(p.compat()) {
         trace_on_signal();
     }
-    let mut plan_seen = config.dev_plan.as_deref().and_then(mtime);
-    // The dev plan's modification time and since when it has waited on requests in flight.
-    let mut held: Option<(Option<ReloadStamp>, Instant)> = None;
-    // First pixel is the first frame presented (LLP 1026 D11); the update
-    // check follows two seconds after it, off the boot path.
-    let mut first_pixel: Option<Instant> = None;
-    let mut check_due: Option<Instant> = None;
     println!(
-        "exact: {pw}x{ph} @{}Hz on {}, scale {}, {} input device(s){}, boot {:.1} ms",
+        "exact: {pw}x{ph} @{}Hz on {} ({}), scale {}, {} input device(s){}, boot {:.1} ms",
         display.refresh(),
         config.card,
+        if display.direct() {
+            "direct Vulkan"
+        } else {
+            "KMS dumb buffers"
+        },
         config.scale,
         input.len(),
         match (&vnc, config.vnc.as_deref()) {
@@ -413,244 +432,24 @@ pub fn run<D: DataSource + Default>(config: &mut Config, started: Instant) -> i3
         },
         wall()
     );
-    loop {
-        if measured {
-            // A replaced host's flip and samples are the old runner's.
-            frames.host(p.hosts);
-            if p.dirty() {
-                frames.dirty(wall());
-            }
-        }
-        if p.dirty() && !display.pending() {
-            let Some(frame) = p.display_frame() else {
-                eprintln!("exact: display/presenter submission ownership mismatch");
-                return 1;
-            };
-            if measured {
-                frames.submitted(wall(), p.host().runner().seq(), p.hosts);
-            }
-            let submitted = display.submit(frame);
-            if !marks.done() {
-                marks.submitted(first_pixel.is_none());
-            }
-            match submitted {
-                Ok(Some(frame)) => presented(
-                    &mut p,
-                    frame,
-                    vnc.as_ref(),
-                    &mut first_pixel,
-                    &mut check_due,
-                ),
-                Ok(None) => {}
-                Err(e) => {
-                    eprintln!("exact: {e}");
-                    return 1;
-                }
-            }
-            // What the frame moved under the resting pointer is hovered (#139).
-            p.follow_pointer();
-        }
-        if p.module_pending() {
-            p.first_pixel();
-        }
-        if first_pixel.is_some() && !marks.done() {
-            if !p.module_pending() {
-                marks.activated();
-            }
-            marks.turn(&crate::launch_marks::items(
-                &p.host().runner().outstanding(),
-            ));
-        }
-        if marks.take_done() {
-            crate::journal::record("startup", marks.report());
-            if observe_log {
-                eprintln!("observe: startup {}", marks.line());
-            }
-        }
-        let now = wall();
-        let mut timeout = work_timeout(
-            display.pending(),
-            p.needs_animation_frame(),
-            p.wake_due_ms(),
-            now,
-        );
-        if let Some(wait) = marks.timeout_ms() {
-            timeout = if timeout < 0 { wait } else { timeout.min(wait) };
-        }
-        // An activation after this turn's paint left a commit to show: don't sleep.
-        if p.dirty() && !display.pending() {
-            timeout = 0;
-        }
-        if config.dev_plan.is_some() || config.dev_url.is_some() {
-            timeout = if timeout < 0 { 100 } else { timeout.min(100) };
-        }
-        if p.delivery_pending() {
-            timeout = if timeout < 0 { 50 } else { timeout.min(50) };
-        }
-        if let Some(due) = check_due {
-            let wait = due.saturating_duration_since(Instant::now()).as_millis() as i32;
-            timeout = if timeout < 0 { wait } else { timeout.min(wait) };
-        }
-        if input.is_empty() && vnc.is_none() && timeout < 0 {
-            timeout = 1000;
-        }
-        let mut fds = input.fds();
-        if let Some(v) = &vnc {
-            fds.push(v.fd());
-        }
-        // A reply from the executor wakes the loop like a key would; a
-        // finished update check the same.
-        fds.push(p.executor_fd());
-        fds.push(p.image_fd());
-        if let Some(fd) = p.content_region_fd() {
-            fds.push(fd);
-        }
-        if let Some(fd) = p.update_fd() {
-            fds.push(fd);
-        }
-        fds.push(display.fd());
-        match poll(&fds, display.fd(), timeout) {
-            Ok(true) => match display.ready() {
-                Ok(Some(frame)) => {
-                    if !marks.done() {
-                        if let Some(at) = display.last_flip() {
-                            marks.flipped(
-                                at,
-                                &crate::launch_marks::items(&p.host().runner().outstanding()),
-                            );
-                        }
-                    }
-                    presented(
-                        &mut p,
-                        frame,
-                        vnc.as_ref(),
-                        &mut first_pixel,
-                        &mut check_due,
-                    );
-                    let paint = p.last_frame_ms().map(|(ms, _)| ms);
-                    if let Some(line) = display
-                        .sequence()
-                        .filter(|_| measured)
-                        .and_then(|s| frames.flipped(s, wall(), paint))
-                    {
-                        p.host_mut().log(line);
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    eprintln!("exact: {e}");
-                    return 1;
-                }
-            },
-            Ok(false) => {}
-            Err(e) => {
-                eprintln!("exact: {e}");
-                return 1;
-            }
-        }
-        // Work this turn does (input, completions, timers, frame tasks) is
-        // wanted from when the loop woke, however long it takes.
-        let woke = measured.then(wall);
-        // SIGUSR1's, or a hatch's `diagnostics().save_trace()`.
-        let asked = TRACE.swap(false, std::sync::atomic::Ordering::Relaxed);
-        if measured && (asked || p.hatch_trace_asked()) {
-            match crate::frames::save_trace(&mut p, &frames, &crate::frames::app_name()) {
-                Ok(path) => println!("exact: trace saved to {}", path.display()),
-                Err(e) => eprintln!("exact: {e}"),
-            }
-        }
-        if let Some(e) = p.pump(wall()) {
-            eprintln!("exact: {e}");
-        }
-        p.poll_update();
-        p.run_commands(D::default);
-        if check_due.is_some_and(|due| Instant::now() >= due) {
-            check_due = None;
-            p.check_update();
-        }
-        let mut events = input.read(wall());
-        if let Some(v) = vnc.as_mut() {
-            events.extend(v.take_events());
-        }
-        for ev in events {
-            if let Err(e) =
-                pointer::dispatch(&mut p, &mut pointer, viewport, config.scale, ev, wall())
-            {
-                eprintln!("exact: {e}");
-            }
-        }
-
-        if let Some(e) = p.admit_idle_timer(wall()) {
-            eprintln!("exact: {e}");
-        }
-        // The hatches' turn (LLP 1075.003.000.001 §4.1): what they asked of
-        // elements runs, and the moments this turn's commits caused.
-        p.hatch_turn();
-        let now = wall();
-        let due = p.wake_due_ms().is_some_and(|due| due <= now);
-        if due || p.wants_frames() {
-            if let Some(e) = p.follow_local_offset() {
-                eprintln!("exact: {e}");
-            }
-        }
-        // A frame task (LLP 1073 D5): each frame the display can take is
-        // `frame` (timers, then frame tasks), never caught up.
-        if !display.pending() && p.wants_frames() {
-            if let Some(e) = p.animation_frame(now) {
-                eprintln!("exact: {e}");
-            }
-        } else if due {
-            if let Some(e) = p.advance(now) {
-                eprintln!("exact: {e}");
-            }
-        }
-        if !display.pending() && p.needs_animation_frame() {
-            p.tick(now);
-        }
-        p.poll_images();
-        p.poll_development(D::default);
-        if let Some(woke) = woke.filter(|_| p.dirty()) {
-            frames.dirty(woke);
-        }
-        if let Some(path) = &config.dev_plan {
-            let m = mtime(path);
-            if m.is_some() && m != plan_seen {
-                plan_seen = m.clone();
-                if let Ok(bytes) = std::fs::read(path) {
-                    let t = Instant::now();
-                    let module = crate::delivery::Module::local(path, &config.compat);
-                    let let_go = held.as_ref().is_some_and(|(at, t)| {
-                        *at == m && t.elapsed() >= crate::host::LET_GO_AFTER
-                    });
-                    match module
-                        .map_err(crate::host::HostError::Asset)
-                        .and_then(|module| p.reload_module(&bytes, D::default(), module, let_go))
-                    {
-                        Ok(e) => println!(
-                            "reloaded {} in {:.1} ms{}",
-                            path.file_name()
-                                .map(|f| f.to_string_lossy().into_owned())
-                                .unwrap_or_default(),
-                            t.elapsed().as_secs_f64() * 1000.0,
-                            e.map(|e| format!(" — {e}")).unwrap_or_default()
-                        ),
-                        Err(crate::host::HostError::PreparingModule) => plan_seen = None,
-                        // Asked again each turn; after a second it lets the requests go (LLP 1007 §6).
-                        Err(crate::host::HostError::RequestsPending) => {
-                            plan_seen = None;
-                            if held.as_ref().is_none_or(|(at, _)| *at != m) {
-                                held = Some((m.clone(), Instant::now()));
-                            }
-                        }
-                        Err(e) => eprintln!("exact: reload: {e}"),
-                    }
-                    if plan_seen.is_some() {
-                        held = None;
-                    }
-                }
-            }
-        }
-    }
+    let mut events = Events {
+        input,
+        vnc,
+        clock_set,
+        pointer: pointer::Pointer::new(pointer),
+        viewport,
+        scale: config.scale,
+        rotation: display.rotation,
+    };
+    event_loop::run(
+        config,
+        started,
+        p,
+        &mut display,
+        &mut events,
+        marks,
+        D::default,
+    )
 }
 
 static TRACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -666,89 +465,61 @@ fn trace_on_signal() {
     unsafe { libc::signal(libc::SIGUSR1, on_usr1 as *const () as libc::sighandler_t) };
 }
 
-/// Wait for any of the descriptors to be readable, or `timeout` ms (-1
-/// forever).
-fn poll(fds: &[i32], display_fd: i32, timeout: i32) -> Result<bool, String> {
-    let mut pfds: Vec<libc::pollfd> = fds
-        .iter()
-        .map(|fd| libc::pollfd {
-            fd: *fd,
-            events: libc::POLLIN,
-            revents: 0,
-        })
-        .collect();
-    // SAFETY: the array is ours and sized by its length; poll reads and
-    // writes only inside it.
-    let result = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout) };
-    if result < 0 {
-        let e = std::io::Error::last_os_error();
-        return if e.kind() == std::io::ErrorKind::Interrupted {
-            Ok(false)
-        } else {
-            Err(format!("poll: {e}"))
-        };
-    }
-    if let Some(fd) = pfds.iter().find(|fd| {
-        fd.fd == display_fd && fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
-    }) {
-        return Err(format!("poll fd {} flags {}", fd.fd, fd.revents));
-    }
-    Ok(pfds
-        .iter()
-        .any(|fd| fd.fd == display_fd && fd.revents & libc::POLLIN != 0))
+struct Events {
+    input: Input,
+    vnc: Option<Vnc>,
+    clock_set: Option<clock_set::ClockSet>,
+    pointer: pointer::Pointer,
+    viewport: (f32, f32),
+    scale: f32,
+    rotation: crate::rotation::Rotation,
 }
 
-fn work_timeout(pending: bool, animation: bool, due: Option<f64>, now: f64) -> i32 {
-    if animation && !pending {
-        0
-    } else if let Some(due) = due {
-        (due - now).max(0.0).ceil().min(f64::from(i32::MAX)) as i32
-    } else {
-        -1
+impl<D: DataSource> event_loop::Events<D> for Events {
+    fn fds(&self) -> Vec<i32> {
+        let mut fds = self.input.fds();
+        if let Some(vnc) = &self.vnc {
+            fds.push(vnc.fd());
+        }
+        if let Some(set) = &self.clock_set {
+            fds.push(set.fd());
+        }
+        fds
     }
-}
-
-fn presented<D: DataSource>(
-    p: &mut Presenter<D>,
-    frame: SubmittedFrame,
-    vnc: Option<&Vnc>,
-    first: &mut Option<Instant>,
-    check_due: &mut Option<Instant>,
-) {
-    // Pixels belong to this receipt, even if input/reload changed the live Host.
-    if let Some(v) = vnc {
-        v.publish(frame.pixels.clone());
+    fn idle(&self) -> bool {
+        self.input.is_empty() && self.vnc.is_none()
     }
-    p.display_complete(&frame);
-    // Its boxes are the ones the pointer rests on now: their hover, and
-    // their `:hover` looks (LLP 1121 D8), follow (#139).
-    p.follow_pointer();
-    if first.is_none() {
-        *first = Some(Instant::now());
-        *check_due = Some(Instant::now() + Duration::from_secs(2));
+    fn mirror(&self) -> bool {
+        self.vnc.as_ref().is_some_and(Vnc::has_viewers)
+    }
+    fn publish(&mut self, pixels: std::sync::Arc<Pixmap>) {
+        if let Some(vnc) = self.vnc.as_ref().filter(|vnc| vnc.has_viewers()) {
+            vnc.publish(pixels);
+        }
+    }
+    fn turn(&mut self, p: &mut Presenter<D>, wall: impl Fn() -> f64) {
+        let mut events = self.input.read(wall());
+        if let Some(vnc) = &mut self.vnc {
+            events.extend(vnc.take_events());
+            if vnc.take_refresh() {
+                p.repaint();
+            }
+        }
+        for event in events {
+            let event = crate::rotation::input(self.rotation, event);
+            let at = (self.viewport, self.scale);
+            if let Err(error) = pointer::dispatch(p, &mut self.pointer, at, event, wall()) {
+                eprintln!("exact: {error}");
+            }
+        }
+    }
+    fn date_jumped(&self) -> bool {
+        self.clock_set.as_ref().is_some_and(|set| set.take())
+    }
+    fn trace_requested(&self) -> bool {
+        TRACE.swap(false, std::sync::atomic::Ordering::Relaxed)
     }
 }
 
 #[cfg(test)]
-mod timer_tests {
-    use super::work_timeout;
-
-    #[test]
-    fn timer_deadlines_do_not_request_intermediate_frame_wakes() {
-        for (due, now, expected) in [
-            (Some(16.0), 0.0, 16),
-            (Some(2.0), 0.0, 2),
-            (Some(1000.0), 0.0, 1000),
-            (None, 0.0, -1),
-            (Some(16.0), 500.0, 0),
-            (Some(1000.0), 1000.0, 0),
-            (Some(501.1), 501.0, 1),
-            (Some(f64::from(u32::MAX)), 0.0, i32::MAX),
-        ] {
-            assert_eq!(work_timeout(false, false, due, now), expected);
-            assert_eq!(work_timeout(true, false, due, now), expected);
-            assert_eq!(work_timeout(true, true, due, now), expected);
-            assert_eq!(work_timeout(false, true, due, now), 0);
-        }
-    }
-}
+use event_loop::{poll, work_timeout};

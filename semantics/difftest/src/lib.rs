@@ -14,6 +14,7 @@
 
 #[cfg(test)]
 mod a2_tests;
+pub mod accounting;
 pub mod arith;
 mod census;
 pub mod expansion;
@@ -37,6 +38,7 @@ pub mod rng;
 pub mod script;
 mod settle;
 mod shrink;
+mod state_path;
 mod suggest;
 pub mod types;
 pub mod verify;
@@ -102,19 +104,43 @@ pub struct Prepared {
 }
 
 /// Compile a case's program: by its file when it has one (its `use`s
-/// resolve), else as a text.
+/// resolve), else as a text. A file's error is every independent refusal,
+/// one per line, as `contract build` prints them: the first alone can be
+/// a consequence of a later one.
 pub fn compile(case: &Case) -> Result<exact_plan::Plan, String> {
     match &case.path {
-        Some(p) => contract::compile_path_source(p, &case.source),
-        None => contract::compile(&case.source),
+        Some(p) => contract::compile_path_source_all(p, &case.source, false)
+            .map(|(plan, _)| plan)
+            .map_err(|refusals| {
+                let lines: Vec<String> = refusals.iter().map(ToString::to_string).collect();
+                lines.join("\n")
+            }),
+        None => contract::compile(&case.source).map_err(|e| e.to_string()),
     }
-    .map_err(|e| e.to_string())
 }
 
 /// Compile a case, run it on the runner, and emit its Lean half as the
 /// `def` named `p<index>`.
 pub fn prepare(case: &Case, index: usize) -> Result<Prepared, Verdict> {
-    let plan = compile(case).map_err(Verdict::Refused)?;
+    prepare_with(case, index, None)
+}
+
+/// A case's plan: `plan`, which a caller compiled from the case's own
+/// source and path, else that compile.
+pub(crate) fn plan_of(
+    case: &Case,
+    plan: Option<&exact_plan::Plan>,
+) -> Result<exact_plan::Plan, String> {
+    plan.map_or_else(|| compile(case), |plan| Ok(plan.clone()))
+}
+
+/// [`prepare`] over `plan` ([`plan_of`]).
+pub fn prepare_with(
+    case: &Case,
+    index: usize,
+    plan: Option<&exact_plan::Plan>,
+) -> Result<Prepared, Verdict> {
+    let plan = plan_of(case, plan).map_err(Verdict::Refused)?;
     let name = format!("p{index}");
     let program = match &case.path {
         Some(p) => contract::lean::lean_path(p, &name),
@@ -122,15 +148,16 @@ pub fn prepare(case: &Case, index: usize) -> Result<Prepared, Verdict> {
     }
     .map_err(|e| Verdict::Emit(e.to_string()))?;
     let oracle = oracle::Oracle::for_case(&plan, case);
-    let (rust, data) = observe::run(plan, oracle, &case.events);
-    let oracle = data.map_or_else(String::new, |o| o.text());
+    let events = &case.events;
+    let (rust, data) = observe::run(plan, oracle, events);
+    let oracle = data.as_ref().map_or_else(String::new, |o| o.text());
     Ok(Prepared {
         rust,
         lean: leanrun::LeanCase {
             name,
             program,
             oracle,
-            events: case.events.iter().map(script::Event::lean).collect(),
+            events: script::lean_events(events, data.as_ref()),
         },
     })
 }
@@ -143,9 +170,60 @@ pub fn work_dir() -> PathBuf {
     target.join("difftest")
 }
 
+/// How many threads or processes a phase runs side by side: `DIFFTEST_JOBS`,
+/// default half the cores.
+pub(crate) fn jobs() -> usize {
+    std::env::var("DIFFTEST_JOBS")
+        .ok()
+        .and_then(|j| j.parse::<usize>().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).max(1)))
+}
+
+/// `f` of each index below `count`, on at most `jobs` threads; the results
+/// in index order, whichever thread made each.
+pub(crate) fn side_by_side<R: Send>(
+    count: usize,
+    jobs: usize,
+    f: impl Fn(usize) -> R + Sync,
+) -> Vec<R> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<std::sync::Mutex<Option<R>>> =
+        (0..count).map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..jobs.clamp(1, count.max(1)) {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if i >= count {
+                    break;
+                }
+                *results[i].lock().expect("result slot") = Some(f(i));
+            });
+        }
+    });
+    results
+        .into_iter()
+        .map(|r| {
+            r.into_inner()
+                .expect("result slot")
+                .expect("every index ran")
+        })
+        .collect()
+}
+
 /// Run `cases` on both sides, `batch` cases per Lean process, the Lean
 /// processes side by side (`DIFFTEST_JOBS`, default half the cores).
 pub fn check(cases: Vec<Case>, batch: usize, tag: &str) -> Result<Vec<Outcome>, String> {
+    check_with(cases, batch, tag, None)
+}
+
+/// [`check`] over `plan`, where every case is the one program it compiles
+/// to ([`plan_of`]).
+pub fn check_with(
+    cases: Vec<Case>,
+    batch: usize,
+    tag: &str,
+    plan: Option<&exact_plan::Plan>,
+) -> Result<Vec<Outcome>, String> {
     struct Batch {
         done: Vec<Option<Verdict>>,
         ready: Vec<Prepared>,
@@ -172,7 +250,7 @@ pub fn check(cases: Vec<Case>, batch: usize, tag: &str) -> Result<Vec<Outcome>, 
                     ready: Vec::new(),
                 };
                 for (i, case) in chunk.iter().enumerate() {
-                    match prepare(case, i) {
+                    match prepare_with(case, i, plan) {
                         Ok(p) => {
                             b.ready.push(p);
                             b.done.push(None);
@@ -253,36 +331,49 @@ pub fn clone_case(c: &leanrun::LeanCase) -> leanrun::LeanCase {
     }
 }
 
-/// The runner's refusals for passing an evaluation bound: its list steps,
+/// The runner's refusals for passing an evaluation bound: its list steps and derive calls,
 /// a string's or a value's size, a value's depth (`runner/src/vm.rs`), and
 /// an action argument's or a write's string length.
-const BOUNDS: [&str; 4] = [
+const BOUNDS: [&str; 6] = [
     "IterationLimit",
+    "CallLimit",
+    "CallDepth",
     "StringTooLong",
     "ValueTooLarge",
     "ValueTooDeep",
 ];
 
+/// The plan node site and trailing label from a runner refusal's
+/// `in view V (site S)` suffix (`runner/src/instance/errors.rs`).
+pub(crate) fn view_site(reason: &str) -> Option<(usize, &str)> {
+    let (before, after) = reason.rsplit_once(" in view ")?;
+    let (view, tail) = after.split_once(" (site ")?;
+    if !before.ends_with(')') || view.parse::<u32>().is_err() {
+        return None;
+    }
+    let (site, trailing) = tail.split_once(')')?;
+    Some((site.parse().ok()?, trailing))
+}
+
+fn is_list_option(reason: &str) -> bool {
+    reason
+        .trim_start_matches("# ")
+        .starts_with("Instance(Trap(")
+        && view_site(reason).is_some_and(|(_, tail)| tail.starts_with(" list option "))
+}
+
 /// Classify the runner's Debug reason, never the semantics' prose. The
 /// names are RunnerError and Trap variants; an unknown variant stays visible.
+/// Evaluation and bound suffixes after the trap token do not change its class,
+/// except a non-type, non-bound trap in a `list option`, which is class `list`
+/// beside `Collection` (LLP 1151 D5).
 pub fn refusal_class(reason: &str) -> &'static str {
-    fn variant(s: &str) -> &str {
-        s.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .next()
-            .unwrap_or("")
-    }
-    let reason = reason.strip_prefix("# ").unwrap_or(reason);
-    let tag = variant(reason);
+    let list_option = is_list_option(reason);
+    let (tag, reason) = refusal_parts(reason);
     if BOUNDS.contains(&tag) {
         return "limit";
     }
     match tag {
-        "HandlerArguments" => refusal_class(
-            reason
-                .split_once(", error: ")
-                .map_or("", |(_, error)| error),
-        ),
-        "Trap" | "Instance" => refusal_class(reason.split_once('(').map_or("", |(_, inner)| inner)),
         "Data"
         | "Shape"
         | "UnknownView"
@@ -299,13 +390,15 @@ pub fn refusal_class(reason: &str) -> &'static str {
         | "StackUnderflow" | "BadField" | "BadScope" | "BadParam" | "WriteNotDeclared"
         | "BadJump" | "Malformed" | "NoResult" | "SubjectKind" | "UnknownNodeType" => "type",
         "TimerFireLimit" | "QueueFull" => "limit",
+        "Collection" => "list",
+        _ if list_option => "list",
         "Poisoned" => "poisoned",
         "Cycle" => "cycle",
         "NonFiniteValue" | "NonFiniteClock" | "ClockOutOfRange" | "ClockDidNotAdvance"
         | "TaskKey" | "ResourceKey" | "PathParameter" | "KeyKind" | "Router" => "value",
         "RangeCount" if reason.contains("non_finite: true") => "value",
         "RangeCount" if reason.contains("non_finite: false") => "app",
-        "UnwrapNone" | "DuplicateKey" | "List" | "Collection" => "app",
+        "UnwrapNone" | "List" => "app",
         "router" if reason.contains(" refused: ") => "app",
         "KernelSchemaMismatch"
         | "AppMismatch"
@@ -319,17 +412,37 @@ pub fn refusal_class(reason: &str) -> &'static str {
     }
 }
 
-fn compare(rust: Vec<String>, lean: Vec<String>) -> Verdict {
+/// The unwrapped variant and its Debug text, including any diagnostic suffix.
+fn refusal_parts(reason: &str) -> (&str, &str) {
+    fn variant(s: &str) -> &str {
+        s.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()
+            .unwrap_or("")
+    }
+    let reason = reason.strip_prefix("# ").unwrap_or(reason);
+    let tag = variant(reason);
+    match tag {
+        "HandlerArguments" => refusal_parts(
+            reason
+                .split_once(", error: ")
+                .map_or("", |(_, error)| error),
+        ),
+        "Trap" | "Instance" => refusal_parts(reason.split_once('(').map_or("", |(_, inner)| inner)),
+        _ => (tag, reason),
+    }
+}
+
+fn compare(mut rust_raw: Vec<String>, mut lean_raw: Vec<String>) -> Verdict {
+    let list = truncate_at_list_refusal(&mut rust_raw, &mut lean_raw);
     // `#` lines are commentary (a refusal's reason), never compared.
-    let keep = |v: Vec<String>| -> Vec<String> {
-        v.into_iter()
-            .flat_map(|l| l.lines().map(str::to_string).collect::<Vec<_>>())
+    let keep = |v: &[String]| -> Vec<String> {
+        v.iter()
+            .flat_map(|l| l.lines())
             .filter(|l| !l.starts_with('#'))
+            .map(str::to_string)
             .collect()
     };
-    let lean_raw = lean.clone();
-    let rust_raw = rust.clone();
-    let (rust, lean) = (keep(rust), keep(lean));
+    let (rust, lean) = (keep(&rust_raw), keep(&lean_raw));
     if let Some(at) = lean.iter().position(|l| l == "trace disagrees") {
         return Verdict::Diverge {
             at,
@@ -373,7 +486,7 @@ fn compare(rust: Vec<String>, lean: Vec<String>) -> Verdict {
         lines.by_ref().filter(|l| !l.starts_with('#')).nth(at)?;
         lines
             .take_while(|l| l.starts_with('#'))
-            .find(|l| BOUNDS.iter().any(|b| l.contains(b)))
+            .find(|l| BOUNDS.contains(&refusal_parts(l).0))
             .map(|l| format!("{l} (the runner's evaluation bound, LLP 1090 D8)"))
     };
     // A binding past a bound was unset and the runner went on (LLP
@@ -387,14 +500,29 @@ fn compare(rust: Vec<String>, lean: Vec<String>) -> Verdict {
                 if seen > at + 1 {
                     return None;
                 }
-            } else if l.contains(" trapped Trap(") && BOUNDS.iter().any(|b| l.contains(b)) {
+            } else if l
+                .split_once(" trapped ")
+                .is_some_and(|(_, reason)| BOUNDS.contains(&refusal_parts(reason).0))
+            {
                 return Some(format!("{l} (the runner's evaluation bound, LLP 1090 D8)"));
             }
         }
         None
     };
-    let first = rust.iter().zip(&lean).position(|(a, b)| a != b);
-    if let Some(at) = first.or((rust.len() != lean.len()).then(|| rust.len().min(lean.len()))) {
+    let first = first_difference(&rust, &lean);
+    if let Some(why) = list.filter(|_| first.is_none() && missing.is_none()) {
+        return Verdict::Unsupported(why);
+    }
+    if let Some(at) = first {
+        // A module's answer that moved is the runner's state, however it
+        // moved: a poll's or a re-ask's commit is one the trace leaves out
+        // too, so this comes before the omitted-commit guard. A missing reply
+        // before the step it moved in still diverges.
+        if let Some((from, why)) = module_moved_by(&rust_raw, at) {
+            if missing.is_none_or(|missing| from <= missing) {
+                return Verdict::Unsupported(why);
+            }
+        }
         if missing.is_none_or(|missing| at < missing) && !omitted_at(&rust_raw, at) {
             if let Some(why) = unsupported(at).or_else(|| bound(at)).or_else(|| unset(at)) {
                 return Verdict::Unsupported(why);
@@ -412,15 +540,8 @@ fn compare(rust: Vec<String>, lean: Vec<String>) -> Verdict {
             lean_raw,
         };
     }
-    let at = rust.iter().zip(&lean).position(|(a, b)| a != b);
-    match at {
-        None if rust.len() == lean.len() => Verdict::Agree,
-        None => Verdict::Diverge {
-            at: rust.len().min(lean.len()),
-            rust: rust_raw,
-            lean,
-            lean_raw,
-        },
+    match first {
+        None => Verdict::Agree,
         Some(at) => Verdict::Diverge {
             at,
             rust: rust_raw,
@@ -428,6 +549,65 @@ fn compare(rust: Vec<String>, lean: Vec<String>) -> Verdict {
             lean_raw,
         },
     }
+}
+
+fn first_difference(a: &[String], b: &[String]) -> Option<usize> {
+    a.iter()
+        .zip(b)
+        .position(|(a, b)| a != b)
+        .or_else(|| (a.len() != b.len()).then(|| a.len().min(b.len())))
+}
+
+/// The prefix before the first list refusal and the runner's reason (LLP 1151 D5).
+pub(crate) fn list_boundary(lines: &[String]) -> Option<(&[String], &str)> {
+    let mut start = lines.iter().position(|line| line.starts_with("== "))?;
+    for step in chunks(lines) {
+        for pair in step.windows(2) {
+            let line = &pair[0];
+            if !(line.starts_with("outcome ") || line.starts_with("ran "))
+                || !(line.ends_with(" refused") || line.ends_with(" poisoned"))
+            {
+                continue;
+            }
+            if let Some(reason) = pair[1]
+                .strip_prefix("# ")
+                .filter(|r| refusal_class(r) == "list")
+            {
+                return Some((&lines[..start], reason));
+            }
+        }
+        start += step.len();
+    }
+    None
+}
+
+/// Keep as many complete steps as the reference prefix, including any lines
+/// the other observation prints at the end of its last included step.
+pub(crate) fn step_prefix<'a>(lines: &'a [String], reference: &[String]) -> &'a [String] {
+    let steps = reference
+        .iter()
+        .filter(|line| line.starts_with("== "))
+        .count();
+    let end = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.starts_with("== "))
+        .nth(steps)
+        .map_or(lines.len(), |(i, _)| i);
+    &lines[..end]
+}
+
+/// Compare only complete steps preceding a runner list refusal.
+fn truncate_at_list_refusal(rust: &mut Vec<String>, other: &mut Vec<String>) -> Option<String> {
+    let (prefix, reason) = list_boundary(rust)?;
+    let why = list_refusal_reason(reason);
+    other.truncate(step_prefix(other, prefix).len());
+    rust.truncate(prefix.len());
+    Some(why)
+}
+
+fn list_refusal_reason(reason: &str) -> String {
+    format!("# {reason} (the runner's list rule, LLP 1151 D5)")
 }
 
 /// Whether the step at a compared line committed work absent from the modeled trace.
@@ -442,8 +622,26 @@ pub fn omitted_at(lines: &[String], at: usize) -> bool {
     false
 }
 
-/// The runner's observation split into steps: entry 0 is boot, entry `k`
-/// follows the `k`-th event.
+/// The first [`observe::MODULE_MOVED`] note in the steps up to and including
+/// the one holding compared line `at`, with the compared line its step starts
+/// at: from there on, a module's answer is the runner's state, which the
+/// semantics, holding the boot answer, leaves out.
+fn module_moved_by(lines: &[String], at: usize) -> Option<(usize, String)> {
+    let mut end = 0;
+    for step in chunks(lines) {
+        if let Some(note) = step.iter().find(|l| l.starts_with(observe::MODULE_MOVED)) {
+            return Some((end, note.clone()));
+        }
+        end += step.iter().filter(|l| !l.starts_with('#')).count();
+        if at < end {
+            return None;
+        }
+    }
+    None
+}
+
+/// An observation split into steps: entry 0 is boot, and each event adds
+/// one, or two for an input whose arrival ran due work (`due`, then the input).
 fn chunks(lines: &[String]) -> Vec<&[String]> {
     let mut starts: Vec<usize> = lines
         .iter()
@@ -455,50 +653,205 @@ fn chunks(lines: &[String]) -> Vec<&[String]> {
     starts.windows(2).map(|w| &lines[w[0]..w[1]]).collect()
 }
 
-/// Check a corpus case's `expect` lines against the runner's observation.
+/// Whether a step is the work due at an input's arrival, printed before it.
+pub(crate) fn is_due(step: &[String]) -> bool {
+    step.first().is_some_and(|l| l == "== due")
+}
+
+/// The steps one per event: entry 0 is boot and entry `k` the `k`-th event's
+/// own step, leaving out the `due` step before an input.
+fn event_steps(lines: &[String]) -> Vec<&[String]> {
+    chunks(lines).into_iter().filter(|s| !is_due(s)).collect()
+}
+
+/// The event (counted from 1; 0 is boot) whose delivery printed step `step`:
+/// a `due` step is its input's.
+pub(crate) fn event_of(lines: &[String], step: usize) -> usize {
+    let steps = chunks(lines);
+    let own = steps
+        .iter()
+        .take(step + 1)
+        .skip(1)
+        .filter(|s| !is_due(s))
+        .count();
+    own + usize::from(steps.get(step).is_some_and(|s| is_due(s)))
+}
+
+/// The observation with each `due` step folded into its input's, as an
+/// evaluator without a commit trace prints it (the web JS target, the
+/// component semantics): its configuration and outcome are the input's, and
+/// the due work's commands come before the handlers' (after the states,
+/// where a step lists its commands). Commit lines are not carried.
+pub(crate) fn fold_due(lines: &[String]) -> Vec<String> {
+    let first = lines
+        .iter()
+        .position(|l| l.starts_with("== "))
+        .unwrap_or(lines.len());
+    let mut out = lines[..first].to_vec();
+    let mut commands = Vec::new();
+    for step in chunks(lines) {
+        if is_due(step) {
+            commands = step
+                .iter()
+                .filter(|l| l.starts_with("command "))
+                .cloned()
+                .collect();
+            continue;
+        }
+        let at = step
+            .iter()
+            .position(|l| l.starts_with("command ") || l.starts_with("view "))
+            .unwrap_or(step.len());
+        out.extend_from_slice(&step[..at]);
+        out.append(&mut commands);
+        out.extend_from_slice(&step[at..]);
+    }
+    out
+}
+
+/// What ended a runner that is not live, as a failed expectation's detail:
+/// the first refused boot or poisoned commit its observation printed (LLP
+/// 1151 D2).
+fn ended(observation: &[String]) -> String {
+    let end = verify::authored_failure(observation)
+        .expect("a runner that is not live printed what ended it");
+    match end.event {
+        0 => format!(" (the runner never booted: {})", end.reason),
+        at => format!(" (the runner was poisoned at step {at}: {})", end.reason),
+    }
+}
+
+/// An expectation that does not hold.
+pub(crate) struct Unmet {
+    /// The event it follows; 0 is boot.
+    pub(crate) step: usize,
+    /// Where it is, what it asks and what it met instead.
+    pub(crate) summary: String,
+    /// What the runner printed for that event.
+    shows: Vec<String>,
+}
+
+impl std::fmt::Display for Unmet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.summary)?;
+        if self.shows.is_empty() {
+            return Ok(());
+        }
+        write!(f, "; the runner shows:\n  {}", self.shows.join("\n  "))
+    }
+}
+
+/// Check a corpus case's `expect` lines against the runner's live tree and observation.
 pub fn expectations(s: &Scripted) -> Result<(), String> {
     let plan = compile(&s.case)?;
     let oracle = oracle::Oracle::for_case(&plan, &s.case);
-    let (rust, _) = observe::run(plan, oracle, &s.case.events);
-    expectations_on(s, &rust)?;
+    let (rust, _, result) = run_with_expectations(s, &plan, oracle);
+    result?;
     property_corpus::check(&s.case, &rust, true)
 }
 
-/// Check expectations against an observation already produced by the runner.
-pub fn expectations_on(s: &Scripted, rust: &[String]) -> Result<(), String> {
-    let steps = chunks(rust);
-    let mut k = 0;
+/// Run `s` on one [`observe::Driver`], returning its canonical observation lines,
+/// its oracle transcript, and the result of checking `s.items`'s `expect` lines
+/// against the live runner tree (for `expect text` / `expect tree`, matching
+/// `scripts/agent-test.mjs` `textOf` / `targetNode`; #3019) and canonical
+/// state lines (for `expect state`). None holds once a refused boot or a
+/// poisoned commit has ended the run.
+pub fn run_with_expectations(
+    s: &Scripted,
+    plan: &exact_plan::Plan,
+    oracle: oracle::Oracle,
+) -> (Vec<String>, oracle::Oracle, Result<(), String>) {
+    let (out, data, res) = run_expectations(s, plan, oracle);
+    (out, data, res.map_err(|unmet| unmet.to_string()))
+}
+
+/// [`run_with_expectations`], returning the first failed expectation in its
+/// parts.
+pub(crate) fn run_expectations(
+    s: &Scripted,
+    plan: &exact_plan::Plan,
+    oracle: oracle::Oracle,
+) -> (Vec<String>, oracle::Oracle, Result<(), Unmet>) {
+    let (mut driver, mut out) = observe::Driver::new(plan.clone(), oracle);
+    if s.items.is_empty() && !s.case.events.is_empty() {
+        for e in &s.case.events {
+            out.extend(driver.step(e));
+        }
+        return (out, driver.into_oracle(), Ok(()));
+    }
+    let mut step_range = 0..out.len();
+    let mut k = 0usize;
+    let mut first_err: Option<Unmet> = None;
     for item in &s.items {
         match item {
-            Item::Event(_) => k += 1,
+            Item::Event(e) => {
+                let start = out.len();
+                out.extend(driver.step(e));
+                k += 1;
+                step_range = if out.len() > start {
+                    // When a step emits `== due` followed by the event's own block,
+                    // expectations read the event's own block (as `event_steps` does).
+                    let rel = out[start..]
+                        .iter()
+                        .rposition(|l| l.starts_with("== "))
+                        .unwrap_or(0);
+                    (start + rel)..out.len()
+                } else {
+                    out.len()..out.len()
+                };
+            }
             Item::Observe(_) => {}
             Item::Settle { .. } | Item::Until { .. } => {
-                return Err("clock step was not expanded".into());
+                if first_err.is_none() {
+                    first_err = Some(Unmet {
+                        step: k,
+                        summary: "clock step was not expanded".into(),
+                        shows: Vec::new(),
+                    });
+                }
             }
-            Item::Expect(e, _) => {
-                let step = steps.get(k).copied().unwrap_or(&[]);
-                let ok = match e {
-                    Expect::State(name, v) => script::state_value(step, name) == Some(v.as_str()),
-                    Expect::Text(id, v) => step.contains(&format!(
-                        "view {} {}",
-                        observe::quote(id),
-                        observe::quote(v)
-                    )),
-                    Expect::Tree(id, present) => {
-                        let prefix = format!("view {} ", observe::quote(id));
-                        step.iter().any(|l| l.starts_with(&prefix)) == *present
-                    }
+            Item::Expect(e, span) => {
+                if first_err.is_some() {
+                    continue;
+                }
+                let step = &out[step_range.clone()];
+                // What a failure adds to its message. Only a live runner
+                // answers: one that is not has no tree and printed no state.
+                let failed = match driver.tree() {
+                    None => Some(ended(&out)),
+                    Some(tree) => match e {
+                        Expect::State(name, comparison, values) => (!script::state_holds(
+                            crate::state_path::value(plan, step, name),
+                            *comparison,
+                            values,
+                        ))
+                        .then(String::new),
+                        Expect::Text(id, v) => {
+                            let got = tree.text_of(id);
+                            (got.as_deref() != Some(v.as_str())).then(|| match got {
+                                Some(got) => format!(" (got {})", observe::quote(&got)),
+                                None => " (absent)".into(),
+                            })
+                        }
+                        Expect::Tree(id, present) => {
+                            (tree.has_target(id) != *present).then(String::new)
+                        }
+                    },
                 };
-                if !ok {
-                    return Err(format!(
-                        "after step {k}: {e:?} does not hold; the runner shows:\n  {}",
-                        step.join("\n  ")
-                    ));
+                if let Some(detail) = failed {
+                    first_err = Some(Unmet {
+                        step: k,
+                        summary: format!(
+                            "line {}:{} after step {k}: {e:?} does not hold{detail}",
+                            span.line, span.col
+                        ),
+                        shows: step.to_vec(),
+                    });
                 }
             }
         }
     }
-    Ok(())
+    (out, driver.into_oracle(), first_err.map_or(Ok(()), Err))
 }
 
 /// Every scripted case in the corpus files under `dirs`, and the files
@@ -512,9 +865,6 @@ pub fn corpus(dirs: &[PathBuf]) -> Result<(Vec<Scripted>, Vec<String>), String> 
     let mut out = Vec::new();
     let mut errors = Vec::new();
     for f in files {
-        if f.to_string_lossy().ends_with(".test.contract") {
-            continue;
-        }
         // Named from the project, however the path was spelled: the name
         // seeds the case's data.
         let f = f.canonicalize().unwrap_or(f);
@@ -561,7 +911,7 @@ pub fn corpus(dirs: &[PathBuf]) -> Result<(Vec<Scripted>, Vec<String>), String> 
 pub fn stored_variants(cases: Vec<Scripted>) -> Vec<Scripted> {
     let mut out = Vec::new();
     for s in cases {
-        let persists = compile(&s.case).is_ok_and(|p| p.slots.iter().any(|r| r.persist));
+        let persists = compile(&s.case).is_ok_and(|p| p.slots.iter().any(|r| r.is_persisted()));
         let variant = persists.then(|| stored_variant(&s));
         out.push(s);
         out.extend(variant);
@@ -609,6 +959,16 @@ pub fn prerendered_variants(cases: Vec<Scripted>) -> Vec<Scripted> {
 /// A script for a program that has none: tap each `testId` the runner
 /// shows at boot, twice, in preorder, then advance the clock.
 pub fn explore(name: &str, source: &str, path: Option<&Path>) -> Scripted {
+    explore_with(name, source, path, None)
+}
+
+/// [`explore`] over `plan` ([`plan_of`]).
+pub fn explore_with(
+    name: &str,
+    source: &str,
+    path: Option<&Path>,
+    plan: Option<&exact_plan::Plan>,
+) -> Scripted {
     let mut events = Vec::new();
     let probe = Case {
         seed: None,
@@ -619,10 +979,12 @@ pub fn explore(name: &str, source: &str, path: Option<&Path>) -> Scripted {
         stored: false,
         prerendered: false,
         launch: Default::default(),
+        answers: Vec::new(),
     };
-    if let Ok(plan) = compile(&probe) {
-        let oracle = oracle::Oracle::new(&plan, seed_of(name));
-        let (lines, _) = observe::run(plan, oracle, &[]);
+    let plan = plan_of(&probe, plan).ok();
+    if let Some(plan) = &plan {
+        let oracle = oracle::Oracle::new(plan, seed_of(name));
+        let (lines, _) = observe::run(plan.clone(), oracle, &[]);
         let ids: Vec<String> = lines
             .iter()
             .filter_map(|l| l.strip_prefix("view \""))
@@ -648,26 +1010,26 @@ pub fn explore(name: &str, source: &str, path: Option<&Path>) -> Scripted {
         items: events.into_iter().map(Item::Event).collect(),
         delivery: Default::default(),
     };
-    if let Err(error) = crate::settle::expand(&mut script, None) {
+    if let Err(error) = crate::settle::expand(&mut script, plan.as_ref()) {
         eprintln!("explore delivery: {error}");
     }
     script
 }
 
-/// Every `.contract` file at `path` (a file, or a directory searched
-/// recursively).
+/// Every `.contract` program at `path` (a file, or a directory searched
+/// recursively), excluding `.test.contract` sidecars.
 pub fn collect(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     if path.is_file() {
-        out.push(path.to_path_buf());
+        if !path.to_string_lossy().ends_with(".test.contract") {
+            out.push(path.to_path_buf());
+        }
         return Ok(());
     }
     let entries = std::fs::read_dir(path).map_err(|e| format!("{}: {e}", path.display()))?;
     for entry in entries {
         let p = entry.map_err(|e| e.to_string())?.path();
-        if p.is_dir() {
+        if p.is_dir() || p.extension().is_some_and(|x| x == "contract") {
             collect(&p, out)?;
-        } else if p.extension().is_some_and(|x| x == "contract") {
-            out.push(p);
         }
     }
     Ok(())
@@ -675,12 +1037,34 @@ pub fn collect(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 /// Drop chunks of delivery groups, then individual groups, while both engines still diverge.
 pub fn shrink(case: &Case, tag: &str) -> Result<Case, String> {
-    crate::shrink::divergence(case, tag, |_| {}).map(|(case, _)| case)
+    crate::shrink::divergence(case, tag, None, |_| {}).map(|(case, _)| case)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collect_programs_excludes_property_sidecars() {
+        let corpus = leanrun::project().join("corpus");
+        let program = corpus.join("properties/holds.contract");
+        let sidecar = program.with_extension("test.contract");
+        let mut files = Vec::new();
+        collect(&corpus, &mut files).unwrap();
+        assert!(files.contains(&program));
+        for file in &files {
+            assert!(
+                !file.to_string_lossy().ends_with(".test.contract"),
+                "property sidecar collected as a program: {}",
+                file.display()
+            );
+        }
+
+        files.clear();
+        collect(&program, &mut files).unwrap();
+        collect(&sidecar, &mut files).unwrap();
+        assert_eq!(files, vec![program]);
+    }
 
     fn lines(v: &[&str]) -> Vec<String> {
         v.iter().map(|l| l.to_string()).collect()
@@ -692,10 +1076,15 @@ mod tests {
     fn a_bound_refusal_is_outside_and_another_refusal_diverges() {
         let lean = lines(&["== boot", "outcome ok", "== tap \"go\"", "outcome ok"]);
         for (reason, outside) in [
-            ("# Trap(IterationLimit { pc: 17 })", true),
+            ("# Trap(IterationLimit { pc: 17 }) in derive \"visible\": past the 65,536 list steps one evaluation may take", true),
+            ("# Trap(CallLimit { pc: 19 }): past the 65,536 derive calls one evaluation may take", true),
+            ("# Trap(CallDepth { pc: 0 }): past 64 derive call levels", true),
             ("# StringTooLong { name: \"text\" }", true),
-            ("# Instance(Trap(ValueTooLarge { pc: 3 }))", true),
+            ("# Instance(Trap(ValueTooLarge { pc: 3 })) in view 3 (site 1) each subject: past the 16,777,216 nodes or 64 MiB a value may hold", true),
+            ("# HandlerArguments { action: \"go\", error: Instance(Trap(ValueTooDeep { pc: 4 })) in view 3 (site 1) press argument 1: past the 32 levels a value may nest }", true),
             ("# Trap(UnwrapNone { pc: 4 })", false),
+            ("# Trap(UnwrapNone { pc: 4 }) in derive \"IterationLimit\"", false),
+            ("# HandlerArguments { action: \"ValueTooLarge\", error: Trap(PathParameter { pc: 4 }) in view 3 (site 1) press argument 1 }", false),
         ] {
             let rust = lines(&[
                 "== boot",
@@ -717,6 +1106,21 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn a_queue_full_refusal_diverges() {
+        let rust = lines(&["outcome refused", "# QueueFull { mutation: \"save\" }"]);
+        let lean = lines(&["outcome ok"]);
+        assert!(matches!(compare(rust, lean), Verdict::Diverge { .. }));
+    }
+
+    #[test]
+    fn a_timer_fire_limit_refusal_diverges() {
+        let rust = lines(&["outcome refused", "# TimerFireLimit { limit: 10000 }"]);
+        let lean = lines(&["outcome ok"]);
+        assert!(matches!(compare(rust, lean), Verdict::Diverge { .. }));
+    }
+
     #[test]
     fn a_trace_disagreement_or_an_omitted_commit_cannot_be_hidden_as_outside() {
         let rust = lines(&[
@@ -771,7 +1175,7 @@ mod tests {
         ]);
         for (note, outside) in [
             (
-                "# view 3 (site 1): text trapped Trap(IterationLimit { pc: 5 }); unset",
+                "# view 3 (site 1): text trapped Trap(IterationLimit { pc: 5 }): past the 65,536 list steps one evaluation may take; unset",
                 true,
             ),
             (
@@ -837,6 +1241,137 @@ mod tests {
         assert!(matches!(
             compare(rust, lean),
             Verdict::Diverge { at: 4, .. }
+        ));
+    }
+
+    /// A module's answer that moved off its boot fact by the step where the
+    /// two first differ is the runner's state, outside the semantics; one
+    /// that moves only after a difference does not hide it.
+    #[test]
+    fn a_moved_module_answer_is_outside_only_from_its_step() {
+        let moved = format!(
+            "{}: resource status no longer holds its boot answer",
+            observe::MODULE_MOVED
+        );
+        let rust = |note_at: usize| {
+            let mut v = lines(&[
+                "== boot",
+                "outcome ok",
+                "resource status \"prompt\"",
+                "== tap \"allow\"",
+                "outcome ok",
+                "resource status \"granted\"",
+                "== tap \"go\"",
+                "outcome ok",
+                "resource status \"granted\"",
+            ]);
+            v.insert(note_at, moved.clone());
+            v
+        };
+        let lean = lines(&[
+            "== boot",
+            "outcome ok",
+            "resource status \"prompt\"",
+            "== tap \"allow\"",
+            "outcome ok",
+            "resource status \"prompt\"",
+            "== tap \"go\"",
+            "outcome ok",
+            "resource status \"prompt\"",
+        ]);
+        assert!(
+            matches!(compare(rust(5), lean.clone()), Verdict::Unsupported(why) if why == moved)
+        );
+        assert!(matches!(
+            compare(rust(8), lean),
+            Verdict::Diverge { at: 5, .. }
+        ));
+    }
+
+    #[test]
+    fn a_list_refusal_is_outside_and_a_list_option_type_trap_still_diverges() {
+        let lean = lines(&["== boot", "outcome ok", "== tap \"go\"", "outcome ok"]);
+        for (reason, outside) in [
+            (
+                "# Instance(Collection(\"estimated item height must be positive and finite\")) in view 2 (site 1)",
+                true,
+            ),
+            (
+                "# Instance(Trap(RangeCount { pc: 5, non_finite: false })) in view 4 (site 3) list option estimatedItemHeight",
+                true,
+            ),
+            (
+                "# Instance(Trap(IterationLimit { pc: 5 })) in view 4 (site 3) list option estimatedItemHeight: past the 65,536 list steps",
+                true,
+            ),
+            (
+                "# Instance(Trap(TypeMismatch { pc: 5, op: Add })) in view 4 (site 3) list option estimatedItemHeight",
+                false,
+            ),
+            (
+                "# Instance(Trap(UnwrapNone { pc: 5 })) in view 4 (site 3) each subject",
+                false,
+            ),
+        ] {
+            let rust = lines(&[
+                "== boot",
+                "outcome ok",
+                "== tap \"go\"",
+                "outcome poisoned",
+                reason,
+            ]);
+            let verdict = compare(rust, lean.clone());
+            assert_eq!(
+                matches!(verdict, Verdict::Unsupported(_)),
+                outside,
+                "{reason}: {verdict:?}"
+            );
+            assert_eq!(
+                matches!(verdict, Verdict::Diverge { .. }),
+                !outside,
+                "{reason}: {verdict:?}"
+            );
+        }
+
+        // A `due` task poisoning on a list refusal is folded into `== tap` on the
+        // runner while Lean emits `== due`; the header mismatch is still outside.
+        let rust_due = lines(&[
+            "== boot",
+            "outcome ok",
+            "== tap \"go\"",
+            "outcome poisoned",
+            "# Poisoned",
+            "ran task openBad poisoned",
+            "# Instance(Collection(\"estimated item height must be positive and finite\")) in view 5 (site 4)",
+        ]);
+        let lean_due = lines(&[
+            "== boot",
+            "outcome ok",
+            "== due",
+            "outcome ok",
+            "ran task openBad ok",
+            "== tap \"go\"",
+            "outcome ok",
+        ]);
+        assert!(matches!(
+            compare(rust_due.clone(), lean_due.clone()),
+            Verdict::Unsupported(_)
+        ));
+        assert!(matches!(
+            compare(rust_due.clone(), rust_due.clone()),
+            Verdict::Unsupported(_)
+        ));
+        let mut earlier_difference = lean_due.clone();
+        earlier_difference[1] = "outcome refused".into();
+        assert!(matches!(
+            compare(rust_due.clone(), earlier_difference),
+            Verdict::Diverge { at: 1, .. }
+        ));
+        let mut extra_before_boundary = lean_due;
+        extra_before_boundary.insert(2, "view \"extra\" -".into());
+        assert!(matches!(
+            compare(rust_due, extra_before_boundary),
+            Verdict::Diverge { at: 2, .. }
         ));
     }
 }

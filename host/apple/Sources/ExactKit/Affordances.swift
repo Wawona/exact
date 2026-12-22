@@ -4,13 +4,13 @@
 // `haptic()` plays (D14). The iOS-only ones (scroll edge, pointer hover,
 // Smart Invert, numerals that roll) are `IOS/AffordancesIOS.swift`.
 import ObjectiveC
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
-typealias SymbolImage = UIImage
+package typealias SymbolImage = UIImage
 typealias SymbolConfig = UIImage.SymbolConfiguration
 #else
 import AppKit
-typealias SymbolImage = NSImage
+package typealias SymbolImage = NSImage
 typealias SymbolConfig = NSImage.SymbolConfiguration
 #endif
 
@@ -35,7 +35,7 @@ extension NodeView {
     package func followsTint(_ key: String) -> Bool { style[key].map { $0.tintAlpha != nil } ?? (key == "tint_color") }
     /// The platform tint used by a native control’s symbol.
     var inheritedTint: PlatformColor {
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         return tintColor
         #else
         return viewTint ?? .controlAccentColor
@@ -43,16 +43,29 @@ extension NodeView {
     }
 
     #if os(iOS) || os(tvOS)
-    /// Inks the symbol view. Where its ink is the tint, or its palette names the tint (which UIKit
-    /// resolves by the view's tint), the view has no tint of its own: it inherits the node's, and
-    /// UIKit dims it. Else its tint is its ink, which UIKit leaves as it is (`.normal`); a share of
-    /// the tint is resolved again as the tint changes (`tintColorDidChange`), since UIKit follows no
-    /// view's own tint made from the one above it.
-    func inkSymbolView() {
+    /// Explicit ink belongs to the image, leaving the view's tint and adjustment inherited.
+    /// SF Symbol ink stays dynamic; a path's bitmap is painted again when its tint changes.
+    func inkSymbolView(_ image: UIImage?) {
         guard let view = symbolView else { return }
+        if faceSymbol.map(FaceSymbol.isOriginal) == true { view.image = image; return }
         let follows = inkTintShare == 1 || style["symbol_rendering"]?.string == "palette" && style["symbol_palette"]?.namesTint == true
-        view.tintColor = follows ? nil : drawnSymbolInk
-        view.tintAdjustmentMode = follows ? .automatic : .normal
+        var ink = follows ? nil : inkTintShare.map(SystemColor.tint) ?? drawnSymbolInk
+        // Draw no ink over an image its configuration colours, which the ink would flatten to one colour: the ink is
+        // its view's tint instead, which a multicolour symbol's tinted layers take
+        if configurationColours { view.tintColor = ink; ink = nil } else if view.tintColor != nil { view.tintColor = nil }
+        let path = props["symbolPath"] != nil
+        if path, ink != nil {
+            if let share = inkTintShare { ink = tintColor.withAlphaComponent(share) }
+            ink = ink?.resolvedColor(with: traitCollection)
+        }
+        let state = SymbolEffectState.of(view)
+        if state.inkSource !== image || state.inkColor != ink {
+            state.inkSource = image; state.inkColor = ink
+            state.inkImage = ink.flatMap { color in
+                image.flatMap { path ? inkedPathImage($0, color: color) : $0.withTintColor(color, renderingMode: .alwaysOriginal) }
+            } ?? image
+        }
+        if view.image !== state.inkImage { view.image = state.inkImage }
     }
 
     /// The share of the tint the symbol's ink is, nil where it is a colour of its own: a list cell's
@@ -64,18 +77,18 @@ extension NodeView {
 
     /// Whether it is drawn as a list cell's image (iOS's custom grouped row).
     var drawsListSymbol: Bool {
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         listSymbol
         #else
         false
         #endif
     }
-    /// Only shape changes replace a symbol; paint is a view configuration.
+    /// The template's shape, independent of ink.
     var symbolLookKey: String {
         [style["symbol_rendering"]?.string ?? "", "\(number("symbol_value", -1))", "\(drawsListSymbol)"].joined(separator: "|")
     }
 
-    #if os(iOS) || os(tvOS)
+    #if os(iOS) || os(visionOS) || os(tvOS)
     /// The point size whose large scale UIKit's list cell draws its image at
     /// at each accessibility text size: a star measured on iOS 27.0 under the
     /// system's text size (ink 30.33, 35, 34.33, 40.33 and 45.33 points wide,
@@ -88,7 +101,7 @@ extension NodeView {
     #endif
     /// Shape belongs to the cached image; paint can change without replacing it.
     func symbolShape(_ base: SymbolConfig) -> SymbolConfig {
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         // At an accessibility size UIKit draws a list cell's image smaller
         // than the text's large scale (`listSymbolPoints`).
         guard drawsListSymbol else { return base }
@@ -99,11 +112,24 @@ extension NodeView {
         #endif
     }
 
+    /// Whether the symbol's configuration colours its image (`symbolConfiguration`): an SF Symbol drawn
+    /// hierarchical, multicolour or in a palette with colours. A path or an asset, or an empty palette, takes
+    /// none of those colours. Ink drawn over such an image (`withTintColor`) flattens its layers to one colour
+    /// (iOS 27.1).
+    var configurationColours: Bool {
+        guard props["symbolPath"] == nil, props["symbolName"]?.isEmpty == false else { return false }
+        switch style["symbol_rendering"]?.string {
+        case "hierarchical", "multicolor": return true
+        case "palette": return style["symbol_palette"]?.array?.isEmpty == false
+        default: return false
+        }
+    }
+
     /// The symbol's configuration: its size and weight, then its rendering
     /// mode (D10) — hierarchical in the tint, a palette, or multicolor.
     /// `face`: as a native control's face draws it, without the page's ink.
     func symbolConfiguration(_ base: SymbolConfig, face: Bool = false) -> SymbolConfig {
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         // A face is baked into a bitmap, in the tint as a value (`carriedTint`); else the tint as UIKit
         // draws it (`SystemColor.tint`), which follows the view the symbol is drawn in
         let tint = face ? carriedTint : inkTintShare.map(SystemColor.tint) ?? drawnSymbolInk ?? SystemColor.tint(1)
@@ -116,7 +142,7 @@ extension NodeView {
         case "multicolor": return base.applying(SymbolConfig.preferringMulticolor())
         case "palette":
             let colors = (style["symbol_palette"]?.array ?? []).compactMap { c -> PlatformColor? in
-                #if os(iOS) || os(tvOS)
+                #if os(iOS) || os(visionOS) || os(tvOS)
                 if face { return c.channels(dark: drawsDark, contrast: drawsHighContrast, elevated: drawsElevated, tint: c.namesTint ? carriedTint : nil).map(TextEngine.color) }
                 if let alpha = c.tintAlpha { return SystemColor.tint(alpha) }
                 return c.channels(dark: drawsDark, contrast: drawsHighContrast, elevated: drawsElevated).map(TextEngine.color)
@@ -130,7 +156,7 @@ extension NodeView {
     }
 
     /// A native control configures its own image in the control tint.
-    var faceImage: SymbolImage? {
+    package var faceImage: SymbolImage? {
         guard props["symbolPath"] == nil, let name = props["symbolName"], !name.isEmpty else { return image }
         let points = number("font_size", PageFacts.defaultRootFontSize), weight = number("font_weight", 400)
         return points > 0 ? symbolImage(name, symbolConfiguration(SymbolMeasure.configuration(points: points, weight: weight), face: true)) : nil
@@ -140,7 +166,7 @@ extension NodeView {
     /// when it has one.
     func symbolImage(_ name: String, _ config: SymbolConfig) -> SymbolImage? {
         let value = number("symbol_value", -1)
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         if value >= 0 { return UIImage(systemName: name, variableValue: Double(value), configuration: config) }
         return UIImage(systemName: name, withConfiguration: config)
         #else
@@ -161,32 +187,46 @@ extension NodeView {
         }
     }
 
-    /// A continuing effect plays while set; a discrete one plays each time
-    /// `symbolEffectValue` changes (D12).
+    /// `symbolEffectValue`'s presence picks the effect's form, as SwiftUI's `value:` and `isActive:` do (D12): with
+    /// it, an effect with a discrete form plays once each time the value changes; without it, or with no discrete
+    /// form (scale), an effect with an indefinite form runs while set. The forms are the Symbols framework's
+    /// `DiscreteSymbolEffect` and `IndefiniteSymbolEffect` conformances.
     func applySymbolEffect(_ leaf: SymbolLeaf) {
         let effect = style["symbol_effect"]?.string ?? "none"
+        let value = props["symbolEffectValue"]
         let state = SymbolEffectState.of(leaf)
-        if state.effect != effect {
-            leaf.removeAllSymbolEffects(options: .default, animated: false)
-            state.effect = effect
-            switch effect {
+        let running = value != nil && Self.hasDiscreteForm(effect) ? "none" : effect
+        // A new effect ends the old one's play, a once-per-change play still in flight included. With default options
+        // UIKit plays bounce, wiggle, rotate and breathe once; their indefinite form is asked for as a repeat.
+        if state.effect != effect || state.running != running {
+            state.endEffect(on: leaf)
+            (state.effect, state.running) = (effect, running)
+            switch running {
             case "pulse": leaf.addSymbolEffect(.pulse)
             case "variable-color": leaf.addSymbolEffect(.variableColor.iterative)
             case "scale": leaf.addSymbolEffect(.scale.up)
-            case "breathe": if #available(iOS 18.0, macOS 15.0, tvOS 18.0, *) { leaf.addSymbolEffect(.breathe) }
-            case "rotate": if #available(iOS 18.0, macOS 15.0, tvOS 18.0, *) { leaf.addSymbolEffect(.rotate) }
+            case "bounce": if #available(iOS 18.0, macOS 15.0, tvOS 18.0, *) { leaf.addSymbolEffect(.bounce, options: .repeat(.periodic)) }
+            case "wiggle": if #available(iOS 18.0, macOS 15.0, tvOS 18.0, *) { leaf.addSymbolEffect(.wiggle, options: .repeat(.periodic)) }
+            case "breathe": if #available(iOS 18.0, macOS 15.0, tvOS 18.0, *) { leaf.addSymbolEffect(.breathe, options: .repeat(.continuous)) }
+            case "rotate": if #available(iOS 18.0, macOS 15.0, tvOS 18.0, *) { leaf.addSymbolEffect(.rotate, options: .repeat(.continuous)) }
             default: break
             }
         }
-        let value = props["symbolEffectValue"]
         defer { state.value = value }
-        guard state.value != nil, value != state.value else { return }
+        guard running == "none", state.value != nil, value != state.value else { return }
         switch effect {
         case "bounce": leaf.addSymbolEffect(.bounce, options: .nonRepeating)
+        case "pulse": leaf.addSymbolEffect(.pulse, options: .nonRepeating)
+        case "variable-color": leaf.addSymbolEffect(.variableColor.iterative, options: .nonRepeating)
         case "wiggle": if #available(iOS 18.0, macOS 15.0, tvOS 18.0, *) { leaf.addSymbolEffect(.wiggle, options: .nonRepeating) }
+        case "breathe": if #available(iOS 18.0, macOS 15.0, tvOS 18.0, *) { leaf.addSymbolEffect(.breathe, options: .nonRepeating) }
+        case "rotate": if #available(iOS 18.0, macOS 15.0, tvOS 18.0, *) { leaf.addSymbolEffect(.rotate, options: .nonRepeating) }
         default: break
         }
     }
+
+    /// Whether the effect has a discrete form: every one but scale and replace.
+    static func hasDiscreteForm(_ effect: String) -> Bool { !["none", "scale", "replace"].contains(effect) }
 
     /// `-exact-press-haptic` (D14): host-owned, at the press, as `-exact-press-scale`.
     func pressHaptic() {
@@ -195,17 +235,29 @@ extension NodeView {
     }
 }
 
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 typealias SymbolLeaf = UIImageView
 #else
 typealias SymbolLeaf = NSImageView
 #endif
 
-/// Which effect a symbol view runs and the value its discrete one last
-/// played on, kept on the view.
+/// A symbol view's effect, the one it runs while set, and the last
+/// `symbolEffectValue` it saw, kept on the view.
 final class SymbolEffectState {
-    var effect = "none"
+    var effect = "none", running = "none"
     var value: String?
+    func endEffect(on leaf: SymbolLeaf) {
+        leaf.removeAllSymbolEffects(options: .default, animated: false)
+        (effect, running, value) = ("none", "none", nil)
+    }
+    var pathTemplate: SymbolImage?
+    var pathTemplateGeometry: (size: CGSize, crop: CGRect)?
+    func clearPathTemplate() {
+        pathTemplate = nil
+        pathTemplateGeometry = nil
+    }
+    var inkSource: SymbolImage?, inkImage: SymbolImage?
+    var inkColor: PlatformColor?
     private static var key = 0
     static func of(_ leaf: SymbolLeaf) -> SymbolEffectState {
         if let s = objc_getAssociatedObject(leaf, &key) as? SymbolEffectState { return s }
@@ -218,8 +270,8 @@ final class SymbolEffectState {
 /// The platform's haptics (LLP 1077 D14): `-exact-press-haptic`'s kinds and
 /// `haptic()`'s, which adds success, warning and error. macOS plays on a
 /// Force Touch trackpad.
-enum Haptics {
-    static func play(_ kind: String) {
+package enum Haptics {
+    package static func play(_ kind: String) {
         #if os(tvOS)
         // tvOS has no haptics.
         #elseif os(iOS)

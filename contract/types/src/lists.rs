@@ -12,19 +12,60 @@ use contract_syntax::{Expr, Span, UnOp};
 use exact_plan::Stdlib;
 use std::collections::BTreeSet;
 
+/// Infer and unify a list literal's items in source order.
+pub(super) fn literal(
+    items: &[Expr],
+    shapes: &Shapes,
+    mut infer_item: impl FnMut(usize, &Expr) -> Result<Ty, TypeError>,
+) -> Result<Ty, TypeError> {
+    let mut item = Ty::Unknown;
+    for (i, x) in items.iter().enumerate() {
+        let t = infer_item(i, x)?;
+        crate::held::value(&t, x, "a list")?;
+        item = match item.unify(&t) {
+            Some(u) => u,
+            None => {
+                return err(
+                    "type-list-item",
+                    format!(
+                        "a list's items have one type: item {} is `{t}`, the items before it `{item}`{}",
+                        i + 1,
+                        crate::records::nominal_note(&t, &item, shapes)
+                    ),
+                    x.span(),
+                )
+            }
+        };
+    }
+    Ok(Ty::List(Box::new(item)))
+}
+
 /// How each `x.length` resolved, by its span (@ref LLP 1116.015 D2, as
 /// amended 2026-10-17): the parser writes `length(x)` for it, and the checker
 /// reads a record's `length` field instead when the receiver is a record whose
 /// shape has one. What writes the expression out again without types (the
 /// Lean embedding, `contract lean`) asks [`Shapes::reads_length_field`];
 /// lowering decides by the type it compiles.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct LengthReads {
     fields: BTreeSet<Span>,
     counts: BTreeSet<Span>,
 }
 
 impl Shapes {
+    /// The `.length` reads recorded so far, for a check that is run again
+    /// to put back ([`Shapes::set_length_reads`]).
+    pub(crate) fn length_reads(&self) -> LengthReads {
+        self.lengths.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    /// Put back what [`Shapes::length_reads`] gave.
+    pub(crate) fn set_length_reads(&self, reads: LengthReads) {
+        if let Ok(mut guard) = self.lengths.lock() {
+            *guard = reads;
+        }
+    }
+
     /// Whether the `x.length` written at `span` reads a record's field.
     pub fn reads_length_field(&self, span: Span) -> bool {
         self.lengths
@@ -204,7 +245,16 @@ fn infer_built(
             span,
         );
     }
-    let first = infer(&args[0], scope, shapes)?;
+    let first = match (args, f) {
+        ([Expr::List(items, at), needle @ Expr::Str(..)], Stdlib::Includes | Stdlib::IndexOf) => {
+            let ty = literal(items, shapes, |_, item| {
+                crate::enums::operand(item, needle, scope, shapes)
+            })?;
+            shapes.bounded(&ty, *at)?;
+            ty
+        }
+        _ => infer(&args[0], scope, shapes)?,
+    };
     let argument = |i: usize, want: &str, given: &Ty| {
         err(
             "type-argument",
@@ -223,7 +273,8 @@ fn infer_built(
                 (Ty::List(_), Ty::List(_)) => first.unify(&second).ok_or_else(|| TypeError {
                     id: "type-argument",
                     message: format!(
-                        "`concat` joins two lists of one item type, given `{first}` and `{second}`"
+                        "`concat` joins two lists of one item type, given `{first}` and `{second}`{}",
+                        crate::records::nominal_note(&first, &second, shapes)
                     ),
                     span: args[1].span(),
                 }),
@@ -260,7 +311,16 @@ fn infer_built(
                 Ty::String | Ty::Enum(_) if second.is_string() => Ok(found),
                 Ty::String | Ty::Enum(_) => argument(1, "string", &second),
                 Ty::List(item) => match item.unify(&second) {
-                    Some(Ty::String | Ty::Enum(_) | Ty::Number | Ty::Bool) => Ok(found),
+                    Some(Ty::String | Ty::Enum(_) | Ty::Number | Ty::Bool) => {
+                        crate::enums::compare_literal(item, &args[1], shapes)?;
+                        if let Expr::List(values, _) = &args[0] {
+                            for value in values {
+                                crate::enums::compare_literal(&second, value, shapes)?;
+
+                            }
+                        }
+                        Ok(found)
+                    }
                     Some(other) => err(
                         "type-argument",
                         format!(
@@ -268,7 +328,15 @@ fn infer_built(
                         ),
                         args[1].span(),
                     ),
-                    None => argument(1, &item.to_string(), &second),
+                    None => err(
+                        "type-argument",
+                        format!(
+                            "{} expects `{item}`, given `{second}`{}",
+                            contract_syntax::idioms::argument(name, 1),
+                            crate::records::nominal_note(item, &second, shapes)
+                        ),
+                        args[1].span(),
+                    ),
                 },
                 other => argument(0, "string | list", other),
             }
@@ -400,7 +468,7 @@ pub(crate) fn infer_call(
 
 /// A callback's body and the scope it reads: the item (of type `item`) and
 /// its index bound to its parameters, which are at most two and distinct.
-fn callback<'a>(
+pub(crate) fn callback<'a>(
     name: &str,
     arrow: &'a Expr,
     item: Ty,

@@ -1,12 +1,22 @@
-import { viewChildren } from "./navigation.js";
+import { fieldText, viewChildren, keyboardInset, preferKeyboardHeight } from "./navigation.js";
 // The agent's door into a JS-target page (LLP 1012's operations, as far as
 // the JS target carries them): `exact.agentSettled(request)` answers what
 // `scripts/agent.mjs web` asks. Input and screenshots stay the carrier's own
 // (CDP). Loaded only under `?agent`; never part of an app's boot bytes.
-import names, { types } from './names.js';
-import { pieces, pageHistory, Head, navigateRoot, Tasks, journal, unopened, busy as busyIds } from './rt.js';
+import names, { types, sourceTypes } from './names.js';
+import { replacement } from './checkpoint.js';
+import { pieces, pageHistory, Head, navigateRoot, Tasks, journal, unopened, busy as busyIds, sourceChanged, notifyKeyboardGeometry } from './rt.js';
 import * as perf from './perf.js';
+import { resourceKey } from './resource-inspection.js';
+import { deliveryFacts } from './facts.js';
 import { cap } from './timer-observations.js';
+import { revealRefusals } from './rt-link.js';
+// `state.replacement`: the last replacement's report (checkpoint.js), and what a waiting one waits for (LLP
+// 1029.000.002 D9, the dev page's boundary in dev.mjs). Null before any replacement while none waits.
+const replacementState = () => {
+  const report = replacement(), pending = globalThis.__exactDevReplacement?.pending ?? null;
+  return report || pending ? { ...report, pending } : null;
+};
 // LLP 1133.003 §9's gate, under the agent only (ts-stream.js calls in):
 // `perf streams` reads, per stream, each message from its receipt to the
 // mapper's entry, to each decode and to the commit standing, in ms, from
@@ -48,8 +58,6 @@ const gate = { on: false, started: 0, streams: {}, current: null, decoders: new 
     if (d?.decoder.state === 'configured') d.decoder.decode(new EncodedVideoChunk({ type, timestamp, data }));
   },
 };
-(globalThis.exact ??= {}).streamGate = gate;
-globalThis.__exact_gate_decode = (...args) => gate.decode(...args);
 function streamTiming(start) {
   if (start) Object.assign(gate, { on: true, started: performance.now(), streams: {} });
   if (!gate.on) return { measuring: false };
@@ -59,32 +67,83 @@ function streamTiming(start) {
     messageRate: +(r.messages / seconds).toFixed(2), commitRate: +(r.commits / seconds).toFixed(2), decodeRate: +(r.decodes / seconds).toFixed(2), busy: +(r.busy / 1000 / seconds).toFixed(4), toEntry: pct(r.toEntry), toDecode: pct(r.toDecode), toCommit: pct(r.toCommit) })) };
 }
 import { observe } from './check.js';
-import { faultOp, faultsJson, setFaultLog } from '../web/faults.js';
-import { inertAncestor, displayMode, environment, navigation, routeFlags, foldEnv, preferFold, typedControl, settleValue, animationClocks, pageReporter } from './navigation.js';
+import { faultOp, faultOperationError, faultsJson, fetchesJson, setFaultLog } from '../web/faults.js';
+import { Open } from './held.js';
+
+function dropStreams(prefix) {
+  if (typeof prefix !== 'string' || !prefix) return { error: 'drop stream needs a URL prefix' };
+  const matches = [...Open].filter(t => !t.ctl.signal.aborted && t.ctl.active() && t.ctl.streamUrl?.startsWith(prefix));
+  if (!matches.length) return { error: `drop stream ${JSON.stringify(prefix)} matched no open stream` };
+  for (const { ctl } of matches) {
+    ctl.dropped = true;
+    ctl.abort();
+  }
+  return { dropped: true };
+}
+import { inertAncestor, displayMode, environment, navigation, routeFlags, foldEnv, preferFold, FOLD_EVENT, preferDisplayMode, typedControl, settleValue, animationClock, pageReporter } from './navigation.js';
 import { backButton } from './input-glue.js';
-import { guestOutline, guestTap, guestType, viewBox, reveal, selectAll, scrollRange, typeControl, watchGlides, glidesSettled, scrollsSeen } from './agent-input.js';
-watchGlides();
+import { guestOutline, guestTap, guestType, viewBox, textBaseline, reveal, selectAll, scrollRange, typeControl, typeRefusal, watchGlides, glidesSettled, scrollsSeen } from './agent-input.js';
+import { loadOnce } from '../web/load-once.js';
+
+// A zoomable scroller's zoom and range (zoom.js, LLP 1057.001.000 §6).
+const zoomOf = e => (e.$zoomRange ? { scrollZoom: e.$zoom, minZoom: e.$zoomRange[0], maxZoom: e.$zoomRange[1] } : {});
 // How long `clock settle` waits for a scroller gliding on its own, as a native host waits (agent.mjs reason `scroll`).
 const GLIDE_BOUND_MS = 4000;
 // A runtime value as the runner's typed JSON: records by field name.
 const typed = (v, t) => v == null || typeof t === 'string' ? v : Array.isArray(t) ? (t[0] === '?' ? typed(v, t[1]) : v.map(x => typed(x, t[1]))) : Object.fromEntries(Object.keys(t).map((k, i) => [k, typed(v[i], t[k])]));
-const PROPS = [['aria-live', 'accessibilityLive'], ['role', 'accessibilityRole'], ['data-alertpart', 'alertPart'], ['aria-controls', 'accessibilityControls'], ['id', 'id'], ['aria-description', 'accessibilityHint'], ['aria-keyshortcuts', 'accessibilityKeyShortcuts'], ['aria-orientation', 'accessibilityOrientation'], ['aria-pressed', 'accessibilityPressed'], ['aria-current', 'accessibilityCurrent'], ['aria-sort', 'accessibilitySort'], ['colspan', 'colSpan', 1], ['rowspan', 'rowSpan', 1], ['scope', 'scope'], ['aria-level', 'accessibilityHeadingLevel', 1], ['aria-posinset', 'accessibilityPosInSet', 1], ['aria-setsize', 'accessibilitySetSize', 1], ['aria-valuenow', 'accessibilityValueNow'], ['aria-valuemin', 'accessibilityValueMin'], ['aria-valuemax', 'accessibilityValueMax'], ['aria-valuetext', 'accessibilityValueText'], ['placeholder', 'placeholder'], ['autocomplete', 'autocomplete'], ['viewportFit', 'viewportFit'], ['interactiveWidget', 'interactiveWidget'], ['data-hatch', 'hatch'], ['data-nativeviewmodulename', 'nativeViewModuleName'], ['data-nativeviewprops', 'nativeViewProps']];
-const TABLE_TAGS = /^(table|caption|thead|tbody|tfoot|tr|th|td|dl|dt|dd)$/;
-const TYPES = { TEMPLATE: 'Head', BUTTON: 'Pressable', INPUT: 'TextInput', TEXTAREA: 'TextInput', VIDEO: 'Video', AUDIO: 'Video', IMG: 'Image', IFRAME: 'WebView', A: 'Pressable' };
+// `state`'s reply with every string a live password field holds as the tree shows the field, `•••`: the slot it writes and
+// a value that copies it are the same secret (LLP 1156.001 D6). A field holds its DOM value, its bound value and that value
+// as a field shows it (the browser drops an input's line breaks). `expect state` asks `reveal` to compare.
+const masked = (req, reply) => {
+  if (req.reveal === true) return reply;
+  const inputs = document.querySelectorAll(':is(#exact-root, body > [data-exact-portals]) input[type=password]');
+  const secrets = new Set([...inputs].flatMap(e => {
+    if (e.closest('[data-exiting]')) return [];
+    const bound = e.$value ?? e.getAttribute('value') ?? '';
+    return [e.value, bound, fieldText(e, bound)];
+  }).filter(Boolean));
+  const hide = v => typeof v === 'string' ? secrets.has(v) ? '•••' : v : Array.isArray(v) ? v.map(hide) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, hide(x)])) : v;
+  return secrets.size ? hide(reply) : reply;
+};
+const PROPS = [['aria-live', 'accessibilityLive'], ['role', 'accessibilityRole'], ['data-alertpart', 'alertPart'], ['aria-controls', 'accessibilityControls'], ['aria-activedescendant', 'accessibilityActiveDescendant'], ['id', 'id'], ['aria-description', 'accessibilityHint'], ['aria-keyshortcuts', 'accessibilityKeyShortcuts'], ['aria-orientation', 'accessibilityOrientation'], ['aria-pressed', 'accessibilityPressed'], ['aria-current', 'accessibilityCurrent'], ['aria-sort', 'accessibilitySort'], ['colspan', 'colSpan', 1], ['rowspan', 'rowSpan', 1], ['scope', 'scope'], ['aria-level', 'accessibilityHeadingLevel', 1], ['aria-posinset', 'accessibilityPosInSet', 1], ['aria-setsize', 'accessibilitySetSize', 1], ['aria-valuenow', 'accessibilityValueNow'], ['aria-valuemin', 'accessibilityValueMin'], ['aria-valuemax', 'accessibilityValueMax'], ['aria-valuetext', 'accessibilityValueText'], ['placeholder', 'placeholder'], ['autocomplete', 'autocomplete'], ['viewportFit', 'viewportFit'], ['interactiveWidget', 'interactiveWidget'], ['data-hatch', 'hatch'], ['data-nativeviewmodulename', 'nativeViewModuleName'], ['data-nativeviewprops', 'nativeViewProps'],
+  ['aria-invalid', 'accessibilityInvalid'],
+  ['data-datatransfertext', 'dataTransferText'], ['data-datatransferurl', 'dataTransferUrl'], ['data-datatransferfiles', 'dataTransferFiles'], ['data-datatransferhtml', 'dataTransferHtml'], ['data-datatransfernames', 'dataTransferNames'],
+  ['data-datatransfertype', 'dataTransferType'], ['data-datatransferdata', 'dataTransferData'],
+  ['data-dropaccept', 'dropAccept'], ['data-dropreject', 'dropReject'], ['data-springload', 'springload'],
+  ['navigationKey', 'navigationKey'], ['navigationBack', 'navigationBack'], ['data-navigationbar', 'navigationBar'],
+  ['navigationPresentation', 'navigationPresentation'], ['type', 'type'], ['popover', 'popover'],
+  ['popovertarget', 'popovertarget'], ['popovertargetaction', 'popovertargetaction'], ['commandfor', 'commandfor'], ['command', 'command'],
+];
+const SEMANTIC_TAGS = /^(main|header|footer|section|article|aside|nav|dialog|table|caption|thead|tbody|tfoot|tr|th|td|dl|dt|dd|p|blockquote|ul|ol|li|strong|em)$/;
+const TYPES = { BUTTON: 'Pressable', INPUT: 'TextInput', TEXTAREA: 'TextInput', VIDEO: 'Video', AUDIO: 'Video', IMG: 'Image', IFRAME: 'WebView', A: 'Pressable' };
 /** The view an operation names: its id, else the first node with that testId on an active screen, a covered
  * screen's or an unselected tab's copy only when no active one carries it, as the runner's `target`. */
 const targetOf = (nodes, t) => { const named = nodes.filter(n => n.props.testId === t); return nodes.find(n => n.id === t) ?? named.find(n => !n.inactive) ?? named[0]; };
-export function install(exact) {
+/** The reads an attached session makes of a page a person has open (LLP 1012.000 D3). */
+const PASSIVE = new Set(['tree', 'layout', 'logs', 'perf', 'state', 'tags']);
+/** The agent's door into this page: `exact.agentSettled`, which takes the page's clock and animations. `passive`
+ * instead returns a reader for an attached session (LLP 1012.000 D2, D3): the page keeps its own clock, animations,
+ * storage and journal; it answers only the reads in PASSIVE, waits for no work and presents nothing. */
+export function install(exact, { passive = false } = {}) {
   const views = exact.views, id = exact.viewId;
   let page;
-  const ownPage = () => page ??= (f => ({ prefer: p => { f.prefer(p); return f.read(); }, read: () => f.read() }))(pageReporter(true));
-  setFaultLog(line => journal.push(`t=${exact.clock.now} ${line}`)); // the runner's journal line for an injected failure (LLP 1103 D2)
+  const ownPage = () => page ??= (f => ({ prefer: p => { f.prefer(p); return f.read(); }, read: () => f.read() }))(pageReporter(!passive));
+  if (!passive) {
+    setFaultLog(line => journal.push(`t=${exact.clock.now} ${line}`)); // the runner's journal line for an injected failure (LLP 1103 D2)
+    exact.streamGate = gate;
+    globalThis.__exact_gate_decode = (...args) => gate.decode(...args);
+    watchGlides();
+  }
   // A Markdown text's pieces are its content, not views.
   // A view leaving with its exit animation (presence-glue.js) is no view: the runner destroyed it.
   // A paragraph text flows around shapes is its fragments on the page; the
   // tree is its own text and runs (flow.js keeps them).
   const flowed = el => el.$flow && el.querySelector(':scope > [data-flow-fragment]');
   const kids = el => el.getAttribute('markup') === 'markdown' ? [] : flowed(el) ? el.$flow.kids : viewChildren(el).filter(c => !c.hasAttribute('data-surface') && !c.hasAttribute('data-exiting') && (el.getAttribute('data-hatch') == null || c.$exactTree));
+  // A head is no element: its node is the comment mount.js `hd` keeps at its place, a `Head` among the views where
+  // it stands, as the runner's tree has it. It takes an id of the views' and is no view: `views` holds elements.
+  const under = el => { const heads = [...el.childNodes].filter(c => c.nodeType === 8 && c.$exactTree); return heads.length ? [...kids(el), ...heads].sort((a, b) => a.compareDocumentPosition(b) & 2 ? 1 : -1) : kids(el); };
+  const head = (c, depth) => { const i = id(c); views.delete(i); return { id: i, type: 'Head', depth, props: {} }; };
   // A text's inline runs are text nodes too (the runner's tree; element.rs
   // marks only the paragraph `data-exact-text`).
   // (A flowed paragraph's runs are held off the page: runs too.)
@@ -96,28 +155,42 @@ export function install(exact) {
   const type = el => el.exactNative ? 'NativeView' : el.namespaceURI === 'http://www.w3.org/2000/svg' ? svg(el) : el.exactMarkup ? 'TextInput' : el.localName === 'select' || el.localName === 'button' && el.hasAttribute('data-button-style') || el.localName === 'input' && /^(file|checkbox|radio|range|date|time|datetime-local)$/.test(el.type) || el.hasAttribute('data-exact-progress') || el.localName === 'progress' ? 'Control' : el.localName === 'option' || el.hasAttribute('data-exact-text') || run(el) && el.tagName !== 'IMG' ? 'Text' : el.querySelector(':scope > canvas[data-surface]') ? 'Canvas' : el.dataset.scroll ? (el.hasAttribute('data-exact-list') ? 'List' : 'ScrollView') : TYPES[el.tagName] ?? 'View';
   const record = (el, depth) => {
     const props = {};
+    if (el.hasAttribute('data-decorations')) props.decorations = el.getAttribute('data-decorations');
     if (el.dataset.testid) props.testId = el.dataset.testid;
-    // HTML's table and description list are their elements (LLP 1153 D7): the runner's tree names each by its `semanticTag`.
-    if (TABLE_TAGS.test(el.localName) && el.namespaceURI === 'http://www.w3.org/1999/xhtml') props.semanticTag = el.localName;
-    if (el.tagName === 'IMG') props.imageSource = el.dataset.symbolSource ?? el.dataset.appSrc ?? el.getAttribute('src') ?? '';
+    // Keep the semantic element as the runner's tree does, including the header a platform bar projects.
+    if (SEMANTIC_TAGS.test(el.localName) && el.namespaceURI === 'http://www.w3.org/1999/xhtml') props.semanticTag = el.localName;
+    if (el.tagName === 'IMG') props.imageSource = el.dataset.symbolSource ?? el.dataset.appSrc ?? el.$unhashedSrc ?? el.getAttribute('src') ?? '';
+    // A role the host gives is no prop: a sheet's `dialog` (below) and a menu row's `menuitem` (menu-rows.js).
+    const hostRole = el.hasAttribute('data-exact-dialog') || el.hasAttribute('data-exact-menuitem');
+    if (el.tagName === 'BUTTON' && (!el.hasAttribute('role') || hostRole)) props.accessibilityRole = 'button';
     if (el.hasAttribute('aria-label')) props.accessibilityLabel = el.getAttribute('aria-label');
     else if (el.tagName === 'IMG' && el.getAttribute('alt')) props.accessibilityLabel = el.getAttribute('alt');
-    // A paragraph of runs has no text of its own: its runs carry it.
-    if (/^(Text|SvgText|SvgTSpan)$/.test(type(el)) && (el.$source != null || !kids(el).length)) props.text = el.$source ?? (flowed(el) ? el.$flow.text : el.textContent);
+    // A text's `text` is what it draws.
+    const texts = /^(Text|SvgText|SvgTSpan)$/.test(type(el));
+    // The words under `n` that are drawn: none of a run that is leaving (the tree leaves it out too), nor, with
+    // `shown`, of one that is not displayed.
+    const words = (n, shown) => n.nodeType === Node.TEXT_NODE ? n.data : n.nodeType !== 1 || n.hasAttribute('data-exiting') || shown && getComputedStyle(n).display === 'none' ? '' : [...n.childNodes].map(c => words(c, shown)).join('');
+    if (texts && (el.$source != null || !kids(el).length)) props.text = el.$source ?? (flowed(el) ? el.$flow.text : el.querySelector('[data-exiting]') ? words(el) : el.textContent);
     // A formatted live time's text is the node before its hidden fallback children (live-time.js), as the runner's tree has it.
     else if (el.localName === 'time' && el.hasAttribute('data-time-shown')) props.text = el.firstChild?.nodeType === Node.TEXT_NODE ? el.firstChild.data : '';
+    // A paragraph of runs with no value has no text of its own: its runs carry its words. One with a value (a bound
+    // `""` is one) draws the value and then its shown runs here, where the kernel's hosts draw the value alone, so
+    // `expect text` reads each host's own (agent-test.mjs `textOf`).
+    else if (texts && !flowed(el) && (el.$unset === false || [...el.childNodes].some(c => c.nodeType === Node.TEXT_NODE && c.data))) props.text = [...el.childNodes].map(c => words(c, true)).join('');
     // An option's, a checkbox's and a radio's value is its authored `value` (the DOM's falls back to its label, or `on`), as the runner's tree gives it.
     // A determinate progress's `value` and `max` as written (LLP 1116 D8): the DOM's `value` is a number.
     if (el.tagName === 'PROGRESS') { for (const k of ['value', 'max']) if (el.hasAttribute(k)) props[k] = el.getAttribute(k); }
     else if ('value' in el && el.tagName !== 'BUTTON' && (!(el.tagName === 'OPTION' || el.type === 'checkbox' || el.type === 'radio') || el.hasAttribute('value'))) props.value = el.value;
-    // A password field's value is never agent output (#134): a fixed mark, whatever its length, and its `type` as the runner's tree gives it.
+    // A password field's value is never agent output: a fixed mark, whatever its length, and its `type` as the runner's tree gives it.
     if (el.tagName === 'INPUT' && el.type === 'password') { props.type = 'password'; if (props.value) props.value = '•••'; }
     // A checkbox's or radio's model value, as the runner's tree gives its `checked` row.
     if (el.$checked !== undefined) props.checked = el.$checked;
     // The runner's props that element.rs writes as attributes, by its names. A sheet's `role="dialog"` and `aria-modal`
-    // are the host's presentation of a modal route, not props (input-glue.js marks them; LLP 1115.000 D4.5).
+    // are the host's presentation of a modal route, not props (input-glue.js marks them; LLP 1115.000 D4.5), as is the
+    // `popover` of a popover route the browser presents (route-popovers.js).
     const sheet = el.hasAttribute('data-exact-dialog');
-    for (const [attr, prop, num] of PROPS) if (el.hasAttribute(attr) && !(sheet && attr === 'role')) props[prop] = num ? Number(el.getAttribute(attr)) : el.getAttribute(attr);
+    for (const [attr, prop, num] of PROPS) if (el.hasAttribute(attr) && !(hostRole && attr === 'role') && !(attr === 'popover' && el.hasAttribute('data-exact-route-popover'))) props[prop] = num ? Number(el.getAttribute(attr)) : el.getAttribute(attr);
+    if (el.exactDraggable != null) props.draggable = el.exactDraggable;
     // The intent `tree --ax` reads (LLP 1080.002 D7), as the runner names it.
     if (el.hasAttribute('inert')) props.inert = true;
     // A disabled control, as the runner's tree gives its `disabled` prop (LLP 1116.010 D3: `expect disabled`, and a press refused the same on every host).
@@ -127,8 +200,9 @@ export function install(exact) {
     if (el.getAttribute('aria-hidden') === 'true') props.accessibilityElementsHidden = true;
     if (el.getAttribute('aria-modal') === 'true' && !sheet) props.accessibilityModal = true;
     if (el.getAttribute('aria-busy') === 'true') props.accessibilityBusy = true;
-    if (el.hasAttribute('autofocus')) props.autofocus = true; else if (el.dataset.autofocus === 'false') props.autofocus = false;
+    if (el.hasAttribute('autofocus') || el.dataset.autofocus === 'true') props.autofocus = true; else if (el.dataset.autofocus === 'false') props.autofocus = false;
     const n = { id: id(el), type: type(el), depth, props };
+    if (el.dataset.exactSaid?.split(' ').includes('appearance')) n.style = { appearance: { value: getComputedStyle(el).appearance, source: 'authored' } };
     if (el.dataset.exactOn) n.handlers = el.dataset.exactOn.split(' ');
     if (document.activeElement === el) n.focused = true;
     // As glue.js's `tree` adds them: an iframe's url, load state and
@@ -156,18 +230,17 @@ export function install(exact) {
     // A node's flags are at least its parent's: a flowed paragraph's runs are held off the page, where the projection
     // reaches none of them.
     const walk = (el, d, up) => {
-      const n = record(el, d), f = Math.max(up, flag(el)); out.push(n);
+      const view = el.nodeType === 1, n = view ? record(el, d) : head(el, d), f = view ? Math.max(up, flag(el)) : up; out.push(n);
       if (f) n.inactive = true;
       if (f > 1) n.hidden = true;
-      if (unopened(el)) n.unopened = true;
-      n.children = kids(el).map(c => walk(c, d + 1, f).id); return n;
+      if (view && unopened(el)) n.unopened = true;
+      n.children = view ? under(el).map(c => walk(c, d + 1, f).id) : []; return n;
     };
-    kids(root).forEach(el => walk(el, 0, 0));
+    under(root).forEach(el => walk(el, 0, 0));
     return out;
   };
-  // The runner's tags (LLP 1035.002 D3): a commit is an epoch; a JS page
-  // has one incarnation (a plan swap is a new page).
-  const tags = () => ({ clock: exact.clock.now, epoch: exact.clock.epoch, incarnation: 1 });
+  // Generations and epochs cross the dev checkpoint; incarnation belongs to one page (LLP 1029.000.002 D10).
+  const tags = () => ({ generation: exact.clock.generation, clock: exact.clock.now, epoch: exact.clock.epoch, incarnation: 1 });
   // `tap <node>/<part>` (LLP 1075.003.000.001 §3.5): the aim (which changes nothing) and the landing; the driver delivers
   // a real pointer event at the aimed point between them. The token binds the part's element: one replaced since is stale.
   let PartAim = null, PartAims = 0;
@@ -191,7 +264,8 @@ export function install(exact) {
   // load event of the src it has now.
   const loaded = new WeakMap();
   // (A load event does not reach the window: the document hears it.)
-  document.addEventListener('load', e => { if (e.target instanceof HTMLIFrameElement) loaded.set(e.target, e.target.getAttribute('src')); }, true);
+  // (A passive reader adds no listener to the person's page; a frame then reads as loading from its own marks alone.)
+  if (!passive) document.addEventListener('load', e => { if (e.target instanceof HTMLIFrameElement) loaded.set(e.target, e.target.getAttribute('src')); }, true);
   for (const f of document.querySelectorAll('#exact-root iframe')) { try { if (f.contentDocument?.readyState === 'complete' && f.contentWindow.location.href !== 'about:blank') loaded.set(f, f.getAttribute('src')); } catch {} }
   // `layout <node>` (LLP 1035.002 D1), as glue.js `nodeDetail` gives the
   // host's half. The JS target keeps no kernel, so the rows are the page's:
@@ -246,7 +320,7 @@ export function install(exact) {
       if (aid == null) continue;
       parent ??= aid;
       const ac = getComputedStyle(a);
-      if (a.dataset.scroll === 'true') scroll.unshift({ id: aid, sx: r2(a.scrollLeft), sy: r2(a.scrollTop), ...scrollRange(a) });
+      if (a.dataset.scroll === 'true') scroll.unshift({ id: aid, sx: r2(a.scrollLeft), sy: r2(a.scrollTop), ...scrollRange(a), ...zoomOf(a) });
       for (const kind of (ac.overflowX !== 'visible' || ac.overflowY !== 'visible' ? ['overflow'] : []).concat(ac.clipPath !== 'none' ? ['clip-path'] : [])) {
         clip.unshift({ id: aid, kind });
         const c = a.getBoundingClientRect();
@@ -262,7 +336,7 @@ export function install(exact) {
       ...(globalThis.exact?.pressShown?.(el) ? { press_shown: exact.pressShown(el) } : {}),
       // A development build names the element's plan node (emit.rs `data-site`).
       ...(el.dataset?.site != null ? { site: Number(el.dataset.site) } : {}),
-      space: { viewport: rect(r), local: { w: r2(el.clientWidth), h: r2(el.clientHeight) }, capture: { scale: devicePixelRatio } },
+      space: { viewport: rect(r), ...(n.type === 'Text' ? { baseline: textBaseline(el) } : {}), local: { w: r2(el.clientWidth), h: r2(el.clientHeight) }, capture: { scale: devicePixelRatio } },
       // A box a multi-column flow fragments: one rect per column (LLP 1093 D12).
       ...(el.getClientRects().length > 1 ? { column_fragments: [...el.getClientRects()].map(rect) } : {}),
       scroll, clip,
@@ -274,72 +348,48 @@ export function install(exact) {
       browser: Object.fromEntries(Object.entries(INHERITED).map(([row, prop]) => [row, cs.getPropertyValue(prop)])),
       observed: { clock: exact.clock.now, wall: Date.now() },
       // What is held on it (LLP 1122 D8): its state and the rows it shows.
-      ...((h) => { if (h?.held && h.held.node == null && h.held.el) h.held.node = id(h.held.el); return h ?? {}; })(exact.heldOf?.(el)),
+      ...((h) => { if (h?.held && h.held.node == null && h.held.el) { if (passive) return { ...h, held: { ...h.held, node: id(h.held.el) } }; h.held.node = id(h.held.el); } return h ?? {}; })(exact.heldOf?.(el)),
     };
   };
-  // presence-glue.js `observation`, by this runtime's view ids (its elements carry no `data-view`).
-  const presence = () => [...document.querySelectorAll('#exact-root [style*="--exact-layout-transition"], #exact-root [style*="--exact-exit-animation"], #exact-root [data-exiting]')].map(el => {
+  // presence-glue.js `observation`, by this runtime's view ids (its elements carry no `data-view`), once it has loaded;
+  // until then no move or stand-in has started, and each view with a presence row is where it is laid out.
+  const presence = () => exact.presenceLive?.observation(id) ?? [...document.querySelectorAll('#exact-root [style*="--exact-layout-transition"], #exact-root [style*="--exact-exit-animation"], #exact-root [data-exiting]')].map(el => {
     const r = el.getBoundingClientRect();
     return { id: id(el), x: r.x, y: r.y, w: r.width, h: r.height, opacity: Number(getComputedStyle(el).opacity), exiting: el.hasAttribute('data-exiting') };
   });
-  // The browser runs CSS animations; under the agent they follow its clock,
-  // each from the clock time it began, author-paused ones keeping their own
-  // (the web host's own `animationClock`), and `clock settle` runs the clock
-  // to where the last one ends, as the wasm host's does.
-  // (navigation.js's `animationClock`, restated; the build gives this module
-  // its own copy of navigation.js, so it could now be imported.)
-  // A synced animation starts on its clock's boundary (LLP 1055.002).
-  const starts = new WeakMap(), held = new WeakSet(), clocks = animationClocks(document);
-  // A scroll-driven animation follows its scroll, not a clock.
-  const timed = () => document.getAnimations().filter(a => !a.timeline || a.timeline instanceof DocumentTimeline);
-  const anim = {
-    // One the page held before this module came (`exact.early`, the build's main.js: a spinner of the first render)
-    // began at the clock it was held at, and is the clock's, not paused by its author.
-    register(t) { clocks.commit(); for (const a of timed()) if (!starts.has(a)) { const early = exact.early?.get(a); starts.set(a, clocks.start(a, early ?? t) ?? early ?? t); if (a.playState === 'paused' && early === undefined) held.add(a); } },
-    seek(to, sync = true) {
-      for (const a of timed()) {
-        const timing = a.effect?.getComputedTiming();
-        if (!timing || held.has(a)) continue;
-        const t = to - (starts.get(a) ?? exact.clock.now);
-        if (t >= timing.endTime && timing.endTime !== Infinity) a.finish(); else { a.pause(); a.currentTime = t; }
-      }
-      if (sync) exact.synced?.();
-    },
-    // A picture shows a transition where it ends (LLP 1116.003 D8): each one under way is held a hair before its end
-    // (still running, so no event fires) for a screenshot or a check; the next request's seek puts it back on the clock.
-    hold() {
-      let n = 0;
-      for (const a of timed()) {
-        const t = a.effect?.getComputedTiming();
-        if (!t || held.has(a) || !(t.activeDuration > 0) || t.activeDuration === Infinity) continue;
-        const at = a.currentTime ?? 0, end = t.delay + t.activeDuration;
-        if (at >= t.delay && at < end - 0.5) { a.currentTime = end - 0.5; n++; }
-      }
-      return n;
-    },
-    settle() {
-      let to = Math.max(exact.clock.now, exact.settleAt?.() ?? 0, exact.extensions?.spanDue?.() ?? 0);
-      for (const a of timed()) {
-        const timing = a.effect?.getComputedTiming();
-        if (timing && timing.endTime !== Infinity && !held.has(a)) to = Math.max(to, (starts.get(a) ?? exact.clock.now) + timing.endTime);
-      }
-      return to;
-    },
-  };
+  const anim = animationClock(
+    () => exact.clock.now,
+    () => Math.max(exact.settleAt?.() ?? 0, exact.extensions?.spanDue?.() ?? 0),
+    () => exact.synced?.(),
+    a => exact.early?.get(a)
+  );
   // Animated images held to the agent's clock (LLP 1011.000): the web host's
   // own `image-glue.js`, fetched at the first seek of a page with a GIF or
   // WebP (the only images it holds; a page without one does no work).
-  let images = null;
+  const loads = {};
   const holdImages = () => {
-    if (!images && document.querySelector('#exact-root img[src*=".gif" i], #exact-root img[src*=".webp" i]')) images = import('./image-glue.js').then(() => exact.holdImages({ root: document.getElementById('exact-root'), now: () => exact.clock.now }));
-    images?.then(h => h.seek());
+    if (!loads.images && document.querySelector('#exact-root img[src*=".gif" i], #exact-root img[src*=".webp" i]')) loadOnce(loads, 'images', () => import('./image-glue.js').then(() => exact.holdImages({ root: document.getElementById('exact-root'), now: () => exact.clock.now })), error => journal.push(`images: ${error.message}`));
+    loads.images?.then(h => h?.seek());
   };
   const seek = (sync = true) => { anim.register(exact.clock.now); anim.seek(exact.clock.now, sync); holdImages(); };
-  // motion.js owns post-commit reconciliation. The agent registers a
-  // commit's new animations here, and reconciles only when its clock moves.
-  exact.After.push(() => seek(false));
-  // What the page held before this module came (main.js's `holdEarly`) is this clock's from here.
-  { const i = exact.After.indexOf(exact.holdEarly); if (i >= 0) { exact.After.splice(i, 1); seek(false); } }
+  // Deliver world records before later timers (LLP 1012, LLP 1046.003).
+  const worldStep = to => {
+    const worlds = exact.gpu?.clock?.(false), now = exact.clock.now, next = worlds?.nextTickAt;
+    if (!worlds?.reply?.world?.length && !(next > now)) return to;
+    const due = [...(exact.clock.stopped ? [] : exact.clock.timers.map(t => t.due)),
+      ...(exact.mutations ?? []).flatMap(m => [m.due, m.next])].filter(t => t > now);
+    return Math.min(to, next > now ? next : to, ...due);
+  };
+  // Whether this clock runs `a` (a refused tap's advice, scripts/agent-aim.mjs `pageOutside`): on the document's timeline,
+  // and not held by its author, then or, not yet registered, at its registration.
+  if (!passive) {
+    exact.clockRuns = anim.runs;
+    // motion.js owns post-commit reconciliation. The agent registers a
+    // commit's new animations here, and reconciles only when its clock moves.
+    exact.After.push(() => seek(false));
+    // What the page held before this module came (main.js's `holdEarly`) is this clock's from here.
+    const i = exact.After.indexOf(exact.holdEarly); if (i >= 0) { exact.After.splice(i, 1); seek(false); }
+  }
   // Held device requests (LLP 1069.007 D3): `openAuthSession`'s (auth.js).
   const holds = () => [...exact.auth?.holds() ?? [], ...exact.files?.holds() ?? [], ...exact.extensions?.holds?.() ?? []];
   // What in flight no settle waits on: a held request, which the agent answers, and a send answered after a span,
@@ -347,18 +397,25 @@ export function install(exact) {
   const unwaited = () => holds().length + (exact.extensions?.spans?.() ?? 0);
   // Asks the server holds (`exactHeld`, LLP 1016.000 D9): no clock waited on them; the reply says which.
   const heldNamed = r => { const h = exact.heldAsks?.() ?? []; return h.length && r && !r.error ? { ...r, held: h.length, heldTargets: h.map(x => x.name) } : r; };
-  const settleGpu = async () => await exact.gpu?.settled?.() ?? [];
+  const settleGpu = async (wakes = false) => exact.gpu
+    ? await exact.gpu.settled?.(wakes) ?? []
+    : exact.gpuFailedPermanent ? []
+      : (exact.pendingSurfaces ?? []).filter(s => s.generation === (exact.generation ?? 0)).map(s => ({ name: `GPU module ${s.name}`, canvas: s.id }));
   const gpuPendingReply = (req, pending) => {
     const names = pending.map(item => item.name ?? 'GPU work');
     return req.op === 'clock' ? heldNamed({ ...tags(), settled: false, reason: 'gpu', pending: names })
       : { error: `GPU is not settled: ${names.join(', ')}`, pending: names };
   };
-  exact.agentSettled = async (req) => {
-    await pieces();
-    const beforeGpu = await settleGpu();
-    if (beforeGpu.length) return gpuPendingReply(req, beforeGpu);
-    // A read presents this clock without standing in for a commit hook.
-    seek(false);
+  const answer = async (req) => {
+    if (passive) {
+      if (!PASSIVE.has(req.op) || req.reveal || req.picture || req.frames || req.streams || req.hatches) return { error: `unsupported: ${req.op} is not a read of a page a person has open` };
+    } else {
+      await pieces();
+      const beforeGpu = await settleGpu();
+      if (beforeGpu.length) return gpuPendingReply(req, beforeGpu);
+      // A read presents this clock without standing in for a commit hook.
+      seek(false);
+    }
     // `tap @t <choice>` / `type @t <value>` answer a held request (D4).
     if ((req.op === 'tap' || req.op === 'type') && req.ticket != null) return (await exact.files?.answer(req)) ?? exact.extensions?.answer?.(req) ?? (exact.auth ? exact.auth.answer(req) : { error: `not pending: @${req.ticket}` });
     switch (req.op) {
@@ -367,12 +424,18 @@ export function install(exact) {
         if (req.target != null) {
           const hit = targetOf(nodes, req.target);
           if (!hit) return { error: `no view matches ${req.target}` };
-          nodes = req.shallow ? [hit] : nodes.filter(n => n === hit || views.get(hit.id).contains(views.get(n.id)));
+          const start = nodes.indexOf(hit);
+          let end = start + 1;
+          // Logical descendants include runs held off the page by text flow.
+          while (end < nodes.length && nodes[end].depth > hit.depth) end++;
+          nodes = nodes.slice(start, req.shallow ? start + 1 : end);
           roots = [hit.id];
         }
         // A hatch's regions and parts, under their node (LLP 1075.003.000.001 §3.4, §3.5; hatches.js).
         if (exact.hatchRegions) nodes = nodes.map(n => { const o = exact.hatchRegions.of(views.get(n.id)); return o ? { ...n, ...o } : n; });
         nodes = nodes.map(n => { const ids = packaged(views.get(n.id))?.partIds?.(); return ids?.length ? { ...n, parts: ids.map(id => ({ id, live: true })) } : n; });
+        const floating = document.pictureInPictureElement;
+        if (floating) for (const n of nodes) if (views.get(n.id) === floating) n.pictureInPicture = { presentation: "system" };
         if (req.plan) for (const n of nodes) { const site = views.get(n.id)?.dataset?.site; if (site != null) n.site = Number(site); }
         return { nodes, roots, ...tags(), ...(req.plan && exact.plan ? { planDigest: exact.plan } : {}) };
       }
@@ -384,17 +447,19 @@ export function install(exact) {
         // The viewport, its safe-area environment and a port's scroll offsets, as glue.js's reply.
         const r2 = x => Math.round(x * 100) / 100;
         const nodes = all().map(n => {
-          const el = views.get(n.id), b = viewBox(el);
+          const el = views.get(n.id);
+          if (!el) return { id: n.id, x: 0, y: 0, w: 0, h: 0 }; // a head
+          const b = viewBox(el);
           // An iframe says whether its centre hits it (glue.js).
           const hit = el instanceof HTMLIFrameElement ? { hit: document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2) === el } : {};
-          return { id: n.id, x: b.x, y: b.y, w: b.width, h: b.height, ...hit, ...(el.dataset.scroll === 'true' ? { sx: r2(el.scrollLeft), sy: r2(el.scrollTop), ...scrollRange(el) } : {}) };
+          return { id: n.id, x: b.x, y: b.y, w: b.width, h: b.height, ...hit, ...(el.dataset.scroll === 'true' ? { sx: r2(el.scrollLeft), sy: r2(el.scrollTop), ...scrollRange(el), ...zoomOf(el) } : {}) };
         });
         const reply = { viewport: { w: innerWidth, h: innerHeight }, env: environment(), nodes, ...tags() };
         if (req.id != null) { const node = nodeDetail(req.id); if (node.error) return node; if (req.plan && exact.plan) node.planDigest = exact.plan; reply.node = node; }
         if (req.agree) return { viewport: reply.viewport, agreement: { unavailable: 'no independent model: the page is the tree' }, ...tags() }; else if (req.native && reply.node) { delete reply.nodes; reply.node.native = { ...reply.node.native, subviews: { unavailable: 'the DOM is the tree; layout <target> names the element' } }; } // @ref LLP 1080.001 D1, D2
         return reply;
       }
-      case 'focus': { const el = views.get(req.id); if (!el) return { error: `no view ${req.id}` }; el.focus(); if (req.select !== false) await selectAll(el); return {}; }
+      case 'focus': { const el = views.get(req.id); if (!el) return { error: `no view ${req.id}` }; el.focus(); if (req.select !== false) await selectAll(el); return { ok: document.activeElement === el }; }
       case 'tap':
         if (req.part != null) return partTap(req);
         // A held state (LLP 1122 D8, `holdState`): the input glue's, as the real one (it loads after paint).
@@ -415,7 +480,13 @@ export function install(exact) {
         // The agent's `back` from a route (LLP 1116.006 D4; the driver took an open dialog's first): the browser's Back.
         if (req.back) return (pageHistory() ?? navigation).back(document.getElementById('exact-root'));
         // The browser's own traversal (LLP 1038 D11); popstate reaches the app.
-        if (req.history) { history.go(req.history); await new Promise(r => setTimeout(r, 300)); return { history: req.history, delivery: 'platform' }; }
+        if (req.history) {
+          const routes = pageHistory();
+          if (routes) return routes.travel(document.getElementById('exact-root')?.querySelector('[navigationBack]'), req.history);
+          history.go(req.history);
+          await new Promise(r => setTimeout(r, 300));
+          return { history: req.history, delivery: 'platform' };
+        }
         {
           const el = views.get(req.id);
           if (el && (inertAncestor(el) || ['hidden', 'collapse'].includes(getComputedStyle(backButton(el) ?? el).visibility))) return { handled: true, error: `view ${req.id} is hidden or inert` };
@@ -424,9 +495,9 @@ export function install(exact) {
         }
       // A control's value is set, not typed (LLP 1069.001 D9; navigation.js), as the web host's glue.js sets it.
       // A location typed into the navigation root is its `navigate` (LLP 1038 D11), as glue.js delivers it.
-      case 'type': { const el = views.get(req.id); if (el?.hasAttribute('navigationBack') && req.key == null) return navigateRoot(req.text ?? '') ? { typed: req.id, delivery: 'recognized', handled: true } : { handled: true, error: 'the navigation root has no `navigate` handler' }; return typedControl(el) && req.key == null ? typeControl(el, req, inertAncestor, settleValue) : el instanceof HTMLIFrameElement ? guestType(el, req) : {}; }
+      case 'type': { const el = views.get(req.id); if (el?.hasAttribute('navigationBack') && req.key == null) return navigateRoot(req.text ?? '') ? { typed: req.id, delivery: 'recognized', handled: true } : { handled: true, error: 'the navigation root has no `navigate` handler' }; return typedControl(el) && req.key == null ? typeControl(el, req, inertAncestor, settleValue) : typeRefusal(el, req, inertAncestor) ?? (el instanceof HTMLIFrameElement ? guestType(el, req) : {}); }
       case 'reveal': return { ...reveal(views.get(req.id), req.id, inertAncestor), ...tags() }; // before a tap or a type
-      case 'logs': { const j = exact.journal, from = Math.max(req.since ?? 0, j.start); return { lines: j.slice(from - j.start), from, next: j.start + j.length }; }
+      case 'logs': { const j = exact.journal, from = Math.max(req.since ?? 0, j.start); return { lines: j.slice(from - j.start), from, next: j.start + j.length, ...tags() }; }
       // `perf <target>` (LLP 1079 D2): the plan sites under a view, with their work (perf.js).
       case 'perf': {
         if (req.frames) return { virtual: true }; // the agent's clock presents no frame (LLP 1079 D4)
@@ -435,7 +506,7 @@ export function install(exact) {
         if (req.hatches) return exact.hatchPerf ? exact.hatchPerf.reply(tags()) : { ...tags(), seq: exact.clock.epoch, plan: exact.plan ?? null, measuring: exact.plan != null, hatches: {}, calls: [], tickets: 0, counters: {}, timings: {}, rejected: 0, abandoned: 0, limited: 0 };
         let el = document.getElementById('exact-root');
         // The view `tree` names (review b5-c 1).
-        if (req.target != null) { const hit = targetOf(all(), req.target); if (!hit) return { error: `no view matches ${req.target}` }; el = views.get(hit.id); }
+        if (req.target != null) { const hit = targetOf(all(), req.target); if (!views.has(hit?.id)) return { error: `no view matches ${req.target}` }; el = views.get(hit.id); } // a head has no view
         return perf.reply(el, tags());
       }
       // Each clock reply names what it left out because the server holds it (LLP 1016.000 D9).
@@ -454,7 +525,7 @@ export function install(exact) {
         // request in flight, each answer's `then` landed — at the clock as it stands, no timer fired. A test's
         // first step waits for it (habits, pomodoro, kanban: storage opened after the first step).
         if (req.data) {
-          const end = performance.now() + 20000, busy = () => exact.inflight.n > unwaited(), activating = () => exact.resources.some(r => r.waiting);
+          const end = performance.now() + 20000, busy = () => exact.inflight.n > unwaited(), activating = () => exact.resources.some(r => r.waiting) || (exact.mutations ?? []).some(m => m.waiting);
           for (let round = 0; round < 16; round++) {
             while ((busy() || activating()) && performance.now() < end) await new Promise(r => setTimeout(r, 5));
             if (activating() || busy()) return { clock: exact.clock.now, settled: false, reason: activating() ? 'data' : 'requests' };
@@ -478,7 +549,7 @@ export function install(exact) {
           // (fired in its scroll wait or its frame) found no quiet round.
           let quiet = false, lastRound = exact.lists?.scrollsFired?.() ?? 0;
           const glide = { ms: GLIDE_BOUND_MS };
-          let moved = false;
+          let moved = false, world = {};
           for (let round = 0; round < 16; round++) {
             // A scroller still gliding from the last input moves on its own: it ends first (agent-input.js).
             if (!(await glidesSettled(glide))) return { clock: exact.clock.now, settled: false, reason: 'scroll' };
@@ -506,26 +577,32 @@ export function install(exact) {
             // round, so a run of sends never spends the rounds. Past the deadline,
             // or 4096 stops, the rest is one advance.
             // An answer's own timer (ts-fetch.js) is due as a task is: the settle goes to it, while its answer is live.
-            const at = exact.clock.now, epoch = exact.clock.epoch, to = Math.max(anim.settle(), ...exact.clock.timers.filter(t => t.data && t.live()).map(t => t.due));
+            const gpuPending = await settleGpu(true);
+            if (gpuPending.length) return gpuPendingReply(req, gpuPending);
+            world = exact.gpu?.clock?.(true) ?? {};
+            const at = exact.clock.now, epoch = exact.clock.epoch, to = Math.max(anim.settle(), world.settleAt ?? 0, ...exact.clock.timers.filter(t => t.data && t.live()).map(t => t.due));
             for (let stops = 0; ; stops++) {
               const before = exact.inflight.n, held = stops < 4096 && performance.now() < end;
-              const stopped = exact.advance(to, false, held ? () => exact.inflight.n > before : undefined);
+              const step = worldStep(to), stopped = exact.advance(step, false, held ? () => exact.inflight.n > before : undefined);
               if (typeof stopped === 'string') { seek(); return { error: `clock: ${stopped}`, clock: exact.clock.now }; }
-              if (!stopped) break;
+              if (!stopped && step >= to) break;
               while (exact.inflight.n > unwaited() && performance.now() < end) await new Promise(r => setTimeout(r, 1));
             }
             // Quiet, unless this round's work set a scroller moving: two frames tell (its first event comes at the
             // next frame's rendering step); then the next round waits for it and runs what it fired.
             if (!(to > at) && exact.clock.epoch === epoch) {
               if (!(await glidesSettled(glide))) return { clock: exact.clock.now, settled: false, reason: 'scroll' };
-              if (scrollsSeen() === scrolled) { quiet = true; break; }
+              if (scrollsSeen() === scrolled) {
+                if (!world.pending) { quiet = true; break; }
+                continue;
+              }
               moved = true;
               continue;
             }
             seek();
             await new Promise(r => requestAnimationFrame(() => r()));
           }
-          const gpuPending = await settleGpu();
+          const gpuPending = await settleGpu(true);
           if (gpuPending.length) return gpuPendingReply(req, gpuPending);
           const waiting = holds();
           if (waiting.length) return { clock: exact.clock.now, settled: false, reason: 'device', tickets: waiting.map(h => h.ticket) };
@@ -536,7 +613,7 @@ export function install(exact) {
           if (!quiet && moved) return { clock: exact.clock.now, settled: false, reason: 'scroll' };
           const busy = busyIds();
           if (busy.length && !exact.inflight.n) return { clock: exact.clock.now, settled: false, reason: 'busy', busy };
-          return { clock: exact.clock.now, settled: !exact.inflight.n };
+          return { clock: exact.clock.now, settled: !exact.inflight.n && !world.pending, ...world.reply };
         }
         // A jump that crosses timers stops after each timer whose commit
         // sends, and its reply lands before the next fires, as the wasm
@@ -554,10 +631,10 @@ export function install(exact) {
         await exact.viewTransition?.();
         for (const end = performance.now() + 20000; ;) {
           while (due() && exact.inflight.n > unwaited() && performance.now() < end) await new Promise(r => setTimeout(r, 1));
-          const before = exact.inflight.n, stopped = exact.advance(req.to, false, () => exact.inflight.n > before);
+          const before = exact.inflight.n, step = worldStep(req.to), stopped = exact.advance(step, false, () => exact.inflight.n > before);
           // A refusal stops the jump at its time: the runner's error (a timer's, a `then`'s).
           if (typeof stopped === 'string') { seek(); return { error: `clock: ${stopped}`, clock: exact.clock.now }; }
-          if (!stopped) break;
+          if (!stopped && step >= req.to) break;
           // A reply is usually a task or two away: poll at the browser's
           // shortest timer, not a frame's worth (a 300 ms timer's minute
           // is 200 of these).
@@ -567,7 +644,7 @@ export function install(exact) {
         for (const end = performance.now() + 20000; exact.extensions?.polling?.() && performance.now() < end;) await new Promise(r => setTimeout(r, 1));
         seek();
         await new Promise(r => requestAnimationFrame(() => r()));
-        const gpuPending = await settleGpu();
+        const gpuPending = await settleGpu(true);
         if (gpuPending.length) return gpuPendingReply(req, gpuPending);
         // Requests still in flight on real time, which a jump does not wait for (`clock settle` does): the driver says so.
         const inflight = exact.inflight.n - unwaited(), b = exact.data?.background?.(), background = b ? b.queued + b.inFlight : 0;
@@ -589,10 +666,10 @@ export function install(exact) {
       }
       // @ref LLP 1080.002 D4 — the ids `tree` gives, where CDP's DOM snapshot reads them, and the document's nonce.
       case 'axStamp': {
-        all(); for (const [i, el] of views) if (el.isConnected && el.getAttribute('data-agent-view') !== String(i)) el.setAttribute('data-agent-view', i);
+        all(); for (const [i, el] of views) if (el.nodeType === 1 && el.isConnected && el.getAttribute('data-agent-view') !== String(i)) el.setAttribute('data-agent-view', i);
         // A hatch's parts, stamped on their bound elements: `tree --ax` joins a part by ownership (LLP 1075.003.000.001 §3.5).
         const parts = [], bound = new Set();
-        if (exact.hatchRegions) for (const [i, el] of views) for (const p of exact.hatchRegions.of(el)?.parts ?? []) {
+        if (exact.hatchRegions) for (const [i, el] of views) if (el.nodeType === 1) for (const p of exact.hatchRegions.of(el)?.parts ?? []) {
           const at = exact.hatchRegions.part(el, p.id), name = `${i}/${p.id}`;
           if (!at) continue;
           if (at.getAttribute('data-agent-part') !== name) at.setAttribute('data-agent-part', name);
@@ -602,7 +679,15 @@ export function install(exact) {
         return { ...tags(), nonce: performance.timeOrigin, ...(parts.length ? { parts } : {}) };
       }
       case 'state': {
-        const [slots, derives, resources] = names.map((list, k) => Object.fromEntries(list.map((n, i) => [n, typed(exact.state[k][i](), types[k][i])])));
+        // A child's resource is each instance's, listed under its path with the name its component declares, and `owned`
+        // names them (LLP 1035.005.004 D8; runner/src/agent.rs).
+        const instanced = (k, i) => k === 2 && exact.state[k][i].r?.instances;
+        const [slots, derives, resources] = names.map((list, k) => Object.fromEntries(list.flatMap((n, i) => instanced(k, i) ? [] : [[n, typed(exact.state[k][i](), types[k][i])]])));
+        const ownedRows = names[2].flatMap((_, i) => instanced(2, i) ? [[exact.state[2][i].r, types[2][i]]] : []);
+        const owned = [...new Set(ownedRows.map(([r]) => r.declared))].sort();
+        const instances = {};
+        for (const [row, t] of ownedRows) for (const r of row.live) (instances[r.path] ??= {})[row.declared] = typed(r.value, t);
+        const ownedState = owned.length ? { owned, ...(Object.keys(instances).length ? { instances: Object.fromEntries(Object.entries(instances).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) } : {}) } : {};
         // What is in flight: the network's by resource, then held device requests.
         // A stream is pending until its first message, then listed in `streams` (LLP 1016.000 D5).
         // One whose answer awaits a fetch the server holds is marked `held` (LLP 1016.000 D9).
@@ -612,23 +697,25 @@ export function install(exact) {
         // One whose answer has only its own timers out (ts-fetch.js) is marked `timer`, with when the earliest is due.
         const timerOf = t => { const c = t?.call; if (!(c?.timers > 0) || c.plain) return undefined; const due = Math.min(...exact.clock.timers.filter(e => e.data && e.call === c).map(e => e.due)); return Number.isFinite(due) ? due : undefined; };
         const marked = t => held.has(t.id) ? { held: true } : timerOf(t) !== undefined ? { timer: timerOf(t) } : {};
-        const pending = [...exact.resources.filter(r => r.ticket && (!r.ticket.messages || r.ticket.upload || held.has(r.ticket.id)) && !r.gone).map(r => ({ name: r.name, ticket: r.ticket.id, ...marked(r.ticket) })),
-          ...(exact.mutations ?? []).filter(m => m.ticket && (held.has(m.ticket.id) || timerOf(m.ticket) !== undefined)).map(m => ({ name: m.name, ticket: m.ticket.id, ...marked(m.ticket) })), ...holds()];
-        const streams = exact.resources.filter(r => r.ticket?.ctl).map(r => ({ name: r.name, ticket: r.ticket.id, messages: r.ticket.messages, coalesced: r.ticket.coalesced, ...(r.ticket.ctl.grant ? { grant: r.ticket.ctl.grant } : {}), ...(r.ticket.ctl.socket ? { readyState: r.ticket.ctl.socket.readyState, bufferedAmount: r.ticket.ctl.socket.bufferedAmount, sent: r.ticket.ctl.socket.sent } : {}), ...(r.ticket.ctl.retrying ? { retrying: { attempt: r.ticket.ctl.retrying.attempt, inMs: Math.max(0, Math.round(r.ticket.ctl.retrying.at - performance.now())), error: r.ticket.ctl.retrying.error } } : {}) }));
+        const pending = [...exact.resources.filter(r => r.ticket && (!r.ticket.messages || r.ticket.upload || held.has(r.ticket.id)) && !r.gone).map(r => ({ name: r.declared ?? r.name, ticket: r.ticket.id, ...marked(r.ticket) })),
+          ...(exact.mutations ?? []).flatMap(m => (m.ticket ? [m.ticket] : m.tickets ?? []).filter(t => held.has(t.id) || timerOf(t) !== undefined).map(t => ({ name: m.name, ticket: t.id, ...marked(t) }))), ...holds()]; // a parallel mutation's every send (LLP 1161.000 D6)
+        const streams = exact.resources.filter(r => !r.gone && r.ticket?.ctl && (r.ticket.stream || r.ticket.req?.stream)).map(r => ({ name: r.name, ticket: r.ticket.id, messages: r.ticket.messages, coalesced: r.ticket.coalesced, ...(r.ticket.ctl.grant ? { grant: r.ticket.ctl.grant } : {}), ...(r.ticket.ctl.socket ? { readyState: r.ticket.ctl.socket.readyState, bufferedAmount: r.ticket.ctl.socket.bufferedAmount, sent: r.ticket.ctl.socket.sent } : {}), ...(r.ticket.ctl.retrying ? { retrying: { attempt: r.ticket.ctl.retrying.attempt, inMs: Math.max(0, Math.round(r.ticket.ctl.retrying.at - performance.now())), error: r.ticket.ctl.retrying.error } } : {}) }));
         // The painted surface of views with presence rows, exit ghosts included (glue.js `st.presence`).
         // Focus, the keyboard's overlap and the document's language, as glue.js's `state` adds them.
         const active = document.activeElement && document.activeElement !== document.body ? document.activeElement : null, activeId = active ? id(active) : null;
-        const overlap = Math.max(0, innerHeight - (globalThis.visualViewport?.height ?? innerHeight));
+        const overlap = keyboardInset();
         const focus = { logical: activeId, editor: active && (active.localName === 'input' || active.localName === 'textarea' || active.exactMarkup) ? activeId : null, responder: active?.localName ?? null, pending: null };
         const language = { lang: document.documentElement.lang || 'en', dir: document.documentElement.dir || 'ltr' };
         const atoms = globalThis.exact?.atoms?.state(id) ?? []; // LLP 1045.000 D9 (atoms.js)
+        for (const el of document.querySelectorAll('#exact-root textarea')) if (el.exactDecorations) id(el);
+        const decorations = exact.decorations?.state(views) ?? [];
         const keyboard = { visible: overlap > 0, overlap: Math.round(overlap * 100) / 100, policy: document.querySelector('[interactiveWidget]')?.getAttribute('interactiveWidget') ?? 'resizes-visual', interactive: false };
         const media = [...document.querySelectorAll('#exact-root video, #exact-root audio')].map(el => ({ id: id(el), state: { currentTime: el.currentTime, duration: Number.isFinite(el.duration) ? el.duration : null, paused: el.paused, muted: el.muted, volume: el.volume, playbackRate: el.playbackRate, readyState: el.readyState, videoWidth: el.videoWidth, videoHeight: el.videoHeight, src: el.currentSrc, error: el.error ? { code: el.error.code, message: el.error.message } : null, renderer: el.constructor.name } }));
         // The active head's fields, `null` where none is set, as the runner's `state.head` (agent.rs).
-        const head = { ...Object.fromEntries(['title', 'description', 'image', 'canonical', 'robots', 'status'].map(k => [k, Head['head' + k[0].toUpperCase() + k.slice(1)] ?? null])), edited: Head.headEdited === 'true' };
+        const head = { ...Object.fromEntries(['title', 'description', 'image', 'canonical', 'robots', 'themeColor', 'status'].map(k => [k, Head['head' + k[0].toUpperCase() + k.slice(1)] ?? null])), edited: Head.headEdited === 'true' };
         // The drive's app storage (trivia F7): none unless it names a scratch store, as storage-environment.js's `storageKey`.
         const store = new URL(performance.getEntriesByType?.('navigation')[0]?.name ?? location.href).searchParams.get('storage');
-        const storage = store == null ? { available: false, code: 'agent', message: 'storage is unavailable in agent mode unless the drive names a scratch store (--storage <name>)' } : { available: true, store };
+        const storage = passive ? { available: true, store: 'page', message: "the page's own storage, which an attached session neither reads nor writes" } : store == null ? { available: false, code: 'agent', message: 'storage is unavailable in agent mode unless the drive names a scratch store (--storage <name>)' } : { available: true, store };
         // Each queue's waiting sends (LLP 1092 D10), as the runner's `state.queued`.
         const queued = Object.fromEntries((exact.mutations ?? []).filter(m => m.wait?.length).map(m => [m.name, m.wait.length]));
         // Each task's next due time, `null` while idle or spent (LLP 1092 D10), as the runner's `state.tasks`.
@@ -640,29 +727,68 @@ export function install(exact) {
         // The module's storage (LLP 1097 D8), as the runner's `state.background`.
         const background = exact.data?.background?.();
         const faults = faultsJson();
+        const fetches = fetchesJson(req.reveal === true);
         // Why each failed resource failed, as the runner's `state.failed` (app farm round 1).
-        const observed = exact.resources.map((r, i) => [r.name, r.observation?.(i)]).filter(([, v]) => v), resourceStatus = Object.fromEntries(observed), failures = Object.fromEntries(exact.resources.filter(r => r.failures).map(r => [r.name, { ...r.failures }]));
-        const failed = Object.fromEntries(exact.resources.filter(r => r.failed).map(r => [r.name, r.error ?? 'it failed']));
+        const observed = exact.resources.map(r => [resourceKey(r), r.observation?.(names[2].indexOf(r.name))]).filter(([, v]) => v), resourceStatus = Object.fromEntries(observed), failures = Object.fromEntries(exact.resources.filter(r => r.failures).map(r => [resourceKey(r), { ...r.failures }]));
+        const failed = Object.fromEntries(exact.resources.filter(r => r.failed).map(r => [resourceKey(r), r.error ?? 'it failed']));
         const mutationFailures = Object.fromEntries(exact.mutations.flatMap(m => { const failure = m.e(); return failure ? [[m.name, {code: failure[0], message: failure[1]}]] : []; }));
         // The writes shown over resources until they end or are answered (overlay.js), as the runner's `state.writes`.
         const writes = exact.writes?.() ?? [];
-        return { slots, derives, resources, ...(observed.length ? { planDigest: exact.plan ?? null, resourceStatus, resourcesMeasuredFrom: exact.resources.find(r => r.observation).resourcesMeasuredFrom, failures } : {}), ...(Object.keys(mutationFailures).length ? {mutationFailures} : {}), mutationRequests: exact.mutations.reduce((n,m)=>n+m.requests,0), device: { displayMode: displayMode(), navigationType: ownPage().read()['navigation-type'], gpuTier: (exact.page ?? ownPage()).read()['gpu-tier'] }, ...(writes.length ? { writes } : {}), ...(Object.keys(failed).length ? { failed } : {}), pending, ...(Object.keys(exact.heldReplies?.() ?? {}).length ? { heldReplies: exact.heldReplies() } : {}), streams, watches: exact.watchState?.() ?? [], ...(faults.length ? { faults } : {}), ...(background ? { background } : {}), tasks, taskTiming, queued, ...(exact.extensions?.declared?.() ?? {}), ...(exact.extensions?.wake?.() ? { wake: exact.extensions.wake() } : {}), ...(exact.sounds ? { sounds: exact.sounds.state(req.sounds === 'all') } : {}), ...(exact.transport?.declared() ? { transport: exact.transport.state() } : {}), ...(exact.midi ? { midi: exact.midi.state(req.midi === 'all') } : {}), ...(exact.extensions ? { extensions: exact.extensions.state() } : {}), ...(exact.calls ? { intents: exact.calls.state() } : {}), wakelock: exact.wakelock?.() ?? { held: false, by: [] }, orientationlock: exact.orientationlock?.() ?? { held: false, by: [], words: [], lock: null, conflict: null, applied: 'unavailable' }, head, focus, language, storage, keyboard, atoms, navigation: (pageHistory() ?? navigation).observation(document.getElementById('exact-root')), media, mediaSession: exact.mediaSession?.state(id) ?? { owner: null, claimants: [], actions: [], playbackState: 'none', published: 'none' }, window: { title: document.title }, ...(exact.canvas2dState ? { canvas: exact.canvas2dState() } : {}), ...(exact.surfaceRefusals ? { surfaceRefusals: exact.surfaceRefusals() } : {}), reorder: exact.reorderState?.() ?? null, ...(exact.lists ? { scrollIntoView: exact.lists.intoView() } : {}), ...(exact.presenceLive ? { presence: presence() } : {}), ...(exact.hatchState ? { hatches: exact.hatchState() } : {}), ...tags() };
+        const sentEntries = Object.entries(exact.mutations?.sent ?? {});
+        const sent = Object.fromEntries(sentEntries.map(([source, entry]) => {
+          const params = sourceTypes[source]?.[0] ?? [];
+          return [source, { times: entry.times, last: entry.last.map((v, i) => params[i] !== undefined ? typed(v, params[i]) : v) }];
+        }));
+        return masked(req, { replacement: replacementState(), delivery: deliveryFacts, slots, derives, resources, ...ownedState, ...(observed.length ? { planDigest: exact.plan ?? null, resourceStatus, resourcesMeasuredFrom: exact.resources.find(r => r.observation).resourcesMeasuredFrom, failures } : {}), ...(Object.keys(mutationFailures).length ? {mutationFailures} : {}), mutationRequests: exact.mutations.reduce((n,m)=>n+m.requests,exact.mutations.retired ?? 0), ...(sentEntries.length ? { sent } : {}), device: { screenReader: (exact.page ?? ownPage()).read()["screen-reader"], frozen: (exact.page ?? ownPage()).read().frozen, displayMode: displayMode(), navigationType: ownPage().read()['navigation-type'], gpuTier: (exact.page ?? ownPage()).read()['gpu-tier'], presented: (exact.page ?? ownPage()).read().presented }, ...(writes.length ? { writes } : {}), ...(Object.keys(failed).length ? { failed } : {}), pending, ...(Object.keys(exact.heldReplies?.() ?? {}).length ? { heldReplies: exact.heldReplies() } : {}), streams, watches: exact.watchState?.() ?? [], ...(faults.length ? { faults } : {}), ...(fetches.length ? { fetches } : {}), ...(background ? { background } : {}), tasks, taskTiming, queued, ...(exact.extensions?.declared?.() ?? {}), ...(exact.extensions?.wake?.() ? { wake: exact.extensions.wake() } : {}), ...(exact.sounds ? { sounds: exact.sounds.state(req.sounds === 'all') } : {}), ...(exact.transport?.declared() ? { transport: exact.transport.state() } : {}), ...(exact.midi ? { midi: exact.midi.state(req.midi === 'all') } : {}), ...(exact.extensions ? { extensions: exact.extensions.state() } : {}), ...(exact.calls ? { intents: exact.calls.state() } : {}), ...(exact.controls ? { controls: exact.controls } : {}), wakelock: exact.wakelock?.() ?? { held: false, by: [] }, orientationlock: exact.orientationlock?.() ?? { held: false, by: [], words: [], lock: null, conflict: null, applied: 'unavailable' }, head, focus, language, storage, keyboard, atoms, decorations, navigation: (pageHistory() ?? navigation).observation(document.getElementById('exact-root')), media, mediaSession: exact.mediaSession?.state(id) ?? { owner: null, claimants: [], actions: [], playbackState: 'none', published: 'none' }, window: { title: document.title }, ...(exact.canvas2dState ? { canvas: exact.canvas2dState() } : {}), ...(exact.surfaceRefusals ? { surfaceRefusals: exact.surfaceRefusals() } : {}), reorder: exact.reorderState?.() ?? null, ...(exact.lists || revealRefusals.length ? { scrollIntoView: exact.lists?.intoView() ?? revealRefusals } : {}), ...(exact.presenceLive ? { presence: presence() } : {}), ...(exact.hatchState ? { hatches: exact.hatchState() } : {}), ...tags() });
       }
       // The page group (LLP 1069.000 D6), where the plan reads `exactPage` (facts.js); else the drive's facts
       // held here, so `root-font-size` still sets the root element's size `rem` follows (D3), as glue.js does.
       // The fold group (LLP 1078 D7) likewise: through facts.js where the plan reads the fold's fields (it re-answers them), else the
       // substitute lands here for `layout.env`; without a fold group the fold stays as it is.
       // The driver's fetch faults (LLP 1103 D3), a form of `prefer`: the page's table, as glue.js answers it.
-      // A new root font size is a resize to the page's fitted texts (navigation.js `refitTexts`, the entry's copy, not this one's).
+      // A new root font size is a resize to the page's fitted texts (navigation.js `refitTexts`, the entry's copy, not this one's),
+      // and a fold group is announced (`FOLD_EVENT`) once the whole `prefer` is applied, which every copy's `onFold` hears.
       case 'midi': return exact.midi ? exact.midi.tap(req) : { error: 'tap midi: this plan hears no MIDI (no midimessage handler)' }; // @ref LLP 1125 §4
       // A system's call of a tool (LLP 1133.023 §10, calls.js): queued, then polled by its id; `--call` the same at launch.
       case 'call': return exact.calls ? exact.calls.call(req) : { error: 'call: this app declares no tool' };
       case 'called': return exact.calls ? exact.calls.called(req.id) : { error: 'called: this app declares no tool' };
+      case 'cancel': return exact.calls ? exact.calls.cancel(req.id) : { error: 'cancel: this app declares no tool' };
       case 'launchEntry': if (req.launch === 'call' && exact.calls) { const [, tool, args] = String(req.entry ?? '').trim().match(/^(\S+)\s*(.*)$/s) ?? []; return { ...exact.calls.call({ tool, args: args || '{}', door: req.door ?? 'agent', cold: true }), cold: true }; }
         return exact.extensions?.launch ? exact.extensions.launch(req) : { error: `--${req.launch}: this app reads no module` }; // LLP 1133.004 §7
-      case 'prefer': { if (req.faults) return faultOp(req.faults); if (req.extension || req.permission) return exact.extensions ? exact.extensions.prefer(req) : { error: 'prefer: this app reads no module' }; if (req.midi) return exact.midi ? exact.midi.prefer(req.midi) : { error: 'prefer midi: this plan keeps no MIDI queue' }; const pins = Object.entries(req.mode ?? {}), why = req.mode && (exact.modes ? exact.modes.check(pins) : pins.length > 0 && `${pins.map(([a, v]) => `\`${a}=${v}\``).join(" ")} names an axis or value the app's design lacks, or an axis twice`); if (why) return { error: `prefer mode: ${why}` }; try { const facts = (exact.page ?? ownPage()).prefer(req.page ?? {}); if (req.page?.['root-font-size'] !== undefined) dispatchEvent(new Event('resize')); if (req.page?.['visibility-state'] !== undefined) exact.foreground?.(facts['visibility-state'] !== 'hidden'); const fold = !req.fold ? foldEnv() : exact.fold ? exact.fold.prefer(req.fold) : preferFold(Object.keys(req.fold).length ? req.fold : null); if (req.mode) exact.modes?.set(pins); return { page: facts, fold, ...(req.mode ? { mode: exact.modes?.read() ?? {} } : {}) }; } catch (e) { return { error: e.message, ...(e.malformed === true ? { malformed: true } : {}) }; } } // @ref LLP 1121 D13 — the mode group: checked before any fact is set, set after the rest
+      case 'keyboard': {
+        if (req.await != null) return { error: 'await keyboard: web has no keyboard resting samples; use `keyboard height <points>` to drive keyboard geometry changes' };
+        if (req.clear !== true && typeof req.height !== 'number') return { malformed: true, error: 'keyboard: expected height <points>, clear, or await' };
+        try {
+          const height = preferKeyboardHeight(req.clear === true ? null : req.height);
+          if (exact.keyboardChanged) exact.keyboardChanged();
+          else notifyKeyboardGeometry();
+          return { keyboard: { height, synthetic: req.clear !== true } };
+        } catch (e) {
+          return { error: e.message, ...(e.malformed === true ? { malformed: true } : {}) };
+        }
+      }
+      case 'prefer': {
+        const faults = req.faults;
+        if (faults) {
+          const refused = faultOperationError(faults, true);
+          if (refused) return refused;
+          if ('dropStream' in faults) return dropStreams(faults.dropStream);
+          globalThis.__exactSourceTypes = sourceTypes;
+          const out = faultOp(faults);
+          if (faults.answerSource !== undefined && !out.error) exact.commit(() => {
+            for (const r of exact.resources) if (r.source === faults.answerSource) sourceChanged(r, 'answer source');
+          }, 'answer source');
+          if (!('release' in faults) || out.error) return out;
+          await Promise.resolve();
+          await Promise.resolve();
+          return { faults: faultsJson() };
+        }
+        if (req.extension || req.permission) return exact.extensions ? exact.extensions.prefer(req, "drive") : { error: 'prefer: this app reads no module' }; if (req.midi) return exact.midi ? exact.midi.prefer(req.midi) : { error: 'prefer midi: this plan keeps no MIDI queue' }; const pins = Object.entries(req.mode ?? {}), why = req.mode && (exact.modes ? exact.modes.check(pins) : pins.length > 0 && `${pins.map(([a, v]) => `\`${a}=${v}\``).join(" ")} names an axis or value the app's design lacks, or an axis twice`); if (why) return { error: `prefer mode: ${why}` }; try { const facts = (exact.page ?? ownPage()).prefer(req.page ?? {}); if (req.page?.['root-font-size'] !== undefined) dispatchEvent(new Event('resize')); if (req.page?.['visibility-state'] !== undefined) exact.foreground?.(facts['visibility-state'] !== 'hidden'); const fold = !req.fold ? foldEnv() : exact.fold ? exact.fold.prefer(req.fold) : preferFold(Object.keys(req.fold).length ? req.fold : null); const display = req.media?.['display-mode']; if (display != null) (exact.displayMode?.prefer ?? preferDisplayMode)(display); if (req.mode) exact.modes?.set(pins); if (req.fold) dispatchEvent(new Event(FOLD_EVENT)); return { page: facts, fold, ...(req.mode ? { mode: exact.modes?.read() ?? {} } : {}) }; } catch (e) { return { error: e.message, ...(e.malformed === true ? { malformed: true } : {}) }; } } // @ref LLP 1121 D13 — the mode group: checked before any fact is set, set after the rest
       default: return { error: `${req.op} is not carried by the JS target` };
     }
   };
+  const settled = async req => { const reply = await answer(req); return { ...tags(), ...reply }; };
+  if (passive) return settled;
+  exact.agentSettled = settled;
   return true;
 }

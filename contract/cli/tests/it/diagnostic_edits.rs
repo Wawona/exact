@@ -204,16 +204,13 @@ const CASES: &[Case] = &[
         fixed: &[("", "row gap=4\n  text \"Fire\" padding=\"0 8px\"")],
     },
     Case {
-        wrote: ("", "view role=\"list\"\n  text role=\"listitem\" display=\"list-item\" \"a\""),
+        wrote: ("", "view role=\"list\"\n  text role=\"listitem\" display=\"list-item\" list-style-type=\"circle\" \"a\""),
         id: "lower-attr-value",
-        leads: "`display=\"list-item\"` is not a `display` here",
-        fixed: &[("", "view role=\"list\"\n  row role=\"listitem\" gap=4\n    text \"•\"\n    text \"a\"")],
-    },
-    Case {
-        wrote: ("", "view role=\"list\" list-style-type=\"disc\"\n  text role=\"listitem\" \"a\""),
-        id: "lower-unknown-attr",
-        leads: "`view` has no attribute `list-style-type`; a list here draws no marker",
-        fixed: &[("", "view role=\"list\"\n  text role=\"listitem\" \"a\"")],
+        leads: "`display=\"list-item\"` is not a `display` here (block, flex, grid or none): a list item is an `li` in a `ul` (bullets) or an `ol` (numbers), which draws its marker: write those tags and leave `display` off; `list-style-type` on the list or an item chooses the marker",
+        fixed: &[
+            ("", "ul list-style-type=\"circle\"\n  li \"a\""),
+            ("", "ol\n  li \"a\" list-style-type=\"circle\""),
+        ],
     },
 ];
 
@@ -242,40 +239,48 @@ fn what_builders_wrote_is_refused_with_the_edit_leading_and_the_edit_builds() {
     }
 }
 
-/// A list draws no marker, so the reset a stylesheet writes on a `ul`, `list-style: none`, is taken on a node and
-/// in a style, and compiles to what writing nothing does.
 #[test]
-fn a_list_style_of_none_is_taken_and_writes_nothing() {
-    let plan = |style: &str, list: &str| {
+fn list_style_resets_reach_list_items_through_a_class_or_a_longhand() {
+    let compile = |style: &str, list: &str| {
         let source = format!(
             "style Bare\n  margin=0{style}\n\n{}",
-            app(
-                "",
-                &format!("view role=\"list\" class=Bare{list}\n  text role=\"listitem\" \"a\"")
-            )
+            app("", &format!("ul class=Bare{list}\n  li \"a\""))
         );
-        contract::compile(&source).unwrap_or_else(|e| panic!("{} ({})\n{source}", e.message, e.id))
+        contract::compile(&source).unwrap()
     };
-    let bare = plan("", "");
-    assert_eq!(plan("\n  list-style=\"none\"", ""), bare);
-    assert_eq!(plan("", " list-style-type=\"none\""), bare);
-    // Any other marker is refused with the same words in a `style` as on an element.
-    let source = |style: &str, list: &str| {
-        format!(
-            "style Bare\n  margin=0{style}\n\n{}",
-            app(
-                "",
-                &format!("view role=\"list\" class=Bare{list}\n  text \"a\"")
-            )
-        )
-    };
-    let refused = |s: String| contract::compile(&s).unwrap_err().message;
-    let (styled, inline) = (
-        refused(source("\n  list-style-type=\"disc\"", "")),
-        refused(source("", " list-style-type=\"disc\"")),
-    );
-    assert!(styled.contains("a bullet is a `text \"•\"`"), "{styled}");
-    assert_eq!(styled.split("; ").nth(1), inline.split("; ").nth(1));
+    let reset = compile("", " list-style-type=\"none\"");
+    assert_eq!(compile("\n  list-style=\"none\"", ""), reset);
+    assert_ne!(compile("", ""), reset);
+}
+
+/// CSS Lists 3 §3.3: a marker's position is refused with where a marker is drawn, as its
+/// longhand and in the shorthand, on an element and in a `style`, a state part or `@media`.
+#[test]
+fn a_marker_position_is_refused_with_where_a_marker_is_drawn() {
+    const INSIDE: &str = "list-style-position=\"inside\"";
+    let media = format!("@media (min-width: 600px)\n    {INSIDE}");
+    let hover = format!(":hover\n    {INSIDE}");
+    for (style, list) in [
+        ("", format!("ul {INSIDE}")),
+        ("", format!("ul\n  {media}")),
+        (INSIDE, "ul class=Dots".into()),
+        (&*media, "ul class=Dots".into()),
+        (&*hover, "ul class=Dots".into()),
+        ("", "ul list-style=\"square Inside\"".into()),
+        ("", "ul list-style=(on ? \"outside\" : \"none\")".into()),
+    ] {
+        let style = match style {
+            "" => String::new(),
+            rows => format!("style Dots\n  {rows}\n\n"),
+        };
+        let source = style + &app("", &format!("{list}\n  li \"a\""));
+        let message = contract::compile(&source).unwrap_err().message;
+        assert!(
+            message.contains("a marker is drawn outside its item"),
+            "{message}\n{source}"
+        );
+    }
+    contract::compile(&app("", "ul list-style=\"square\"\n  li \"a\"")).unwrap();
 }
 
 /// A message that names an edit never edits what is not wrong: a role that is
@@ -321,4 +326,120 @@ fn a_view_of_two_nodes_is_told_to_wrap_both() {
     );
     let wrapped = "component App\n  view\n    column\n      text \"Notes\" role=\"heading\" aria-level=1\n      text \"Nothing yet\"\n";
     contract::compile(wrapped).unwrap();
+}
+
+#[test]
+fn computed_timer_refusals_recommend_a_gated_backoff_ladder() {
+    for word in ["after", "every"] {
+        let source = app(
+            &format!("  state delay = 250\n  task retry mount\n    {word}(delay, go)\n"),
+            "text \"waiting\"",
+        );
+        let error = contract::compile(&source).unwrap_err();
+        assert_eq!(error.id, "lower-timer-literal");
+        assert_eq!(error.message, format!("`{word}` needs a literal number of milliseconds (`{word}(1000, …)`). For bounded retry backoff, use one gated task per step: `task retry1 when waiting and attempt == 1` with `after(250, again)`, then steps with `after(500, again)` and `after(1000, again)` (docs/contract-for-agents.md, \"Retry backoff\"). For a wait that follows a continuous value, gate an `every(frame, check)` task and compare `performanceNow()` with the wait; a tempo follows the transport (\"Following the transport\")"));
+    }
+    contract::compile(&app(
+        "  state waiting = true\n  state attempt = 1\n  action again\n    attempt = attempt + 1\n  task retry1 when waiting and attempt == 1\n    after(250, again)\n  task retry2 when waiting and attempt == 2\n    after(500, again)\n  task retry3 when waiting and attempt >= 3\n    after(1000, again)\n",
+        "text attempt.toString()",
+    ))
+    .expect("the suggested ladder compiles");
+}
+
+#[test]
+fn constant_attribute_templates_get_the_literal_diagnostic() {
+    let compile = |attr| contract::compile(&app("", &format!("text \"a\" {attr}")));
+    for (literal, template) in [
+        ("width=\"30\"", "width=`30`"),
+        ("width=\"30\"", "width=`${\"30\"}`"),
+        ("width=\"30\"", "width=`${3}${0}`"),
+        ("width=\"30\"", "width=(`${\"3\"}` + `${\"0\"}`)"),
+        (
+            "line-height=\"1.6470588235294117\"",
+            "line-height=`${28 / 17}`",
+        ),
+        ("color-scheme=\"normal\"", "color-scheme=`normal`"),
+        ("opacity=\"0.5\"", "opacity=`${1 / 2}`"),
+        ("aria-live=\"7\"", "aria-live=`${7}`"),
+        ("width=\"30\"", "width=(on ? \"unset\" : `${30}`)"),
+    ] {
+        let literal = compile(literal).unwrap_err();
+        let template = compile(template).unwrap_err();
+        assert_eq!(
+            (template.id, template.message),
+            (literal.id, literal.message)
+        );
+    }
+    let unused = "component App\n  view\n    text \"ready\"\ncomponent Unused\n  view\n    box width=`${15 * 2}`\n";
+    let error = contract::compile(unused).unwrap_err();
+    assert_eq!(error.id, "lower-attr-value");
+    assert!(error.message.contains("write `width=30`"));
+    for attr in [
+        "flex=`${2}`",
+        "width=`${0}`",
+        "max-width=`${900 / 17}rem`",
+        "width=(on ? `30px` : `unset`)",
+    ] {
+        compile(attr).unwrap_or_else(|e| panic!("{attr}: {e}"));
+    }
+}
+
+#[test]
+fn number_holes_follow_the_rows_quoted_number_grammar() {
+    let compile =
+        |attr: &str| contract::compile(&app("  state n = 1\n", &format!("text \"a\" {attr}")));
+    for (row, px) in [
+        ("width", true),
+        ("line-height", true),
+        ("opacity", false),
+        ("aria-level", false),
+    ] {
+        let error = compile(&format!("{row}=`${{n}}`")).unwrap_err();
+        assert_eq!(error.id, "lower-attr-value", "{error}");
+        assert!(
+            error.message.starts_with(&format!("write `{row}=(n)`")),
+            "{error}"
+        );
+        assert_eq!(error.message.contains("${n}px"), px, "{error}");
+        compile(&format!("{row}=(n)")).unwrap();
+        if px {
+            compile(&format!("{row}=`${{n}}px`")).unwrap();
+        }
+    }
+    for attr in [
+        "width=`${n}${n}`",
+        "width=` ${n} `",
+        "width=`${n}${\"\"}`",
+        "width=`${`${n}`}`",
+        "width=(on ? \"unset\" : `${n}`)",
+    ] {
+        assert_eq!(compile(attr).unwrap_err().id, "lower-attr-value", "{attr}");
+    }
+    for attr in [
+        "z-index=`${n}`",
+        "aria-valuenow=`${n}`",
+        "aria-label=`${n}`",
+        "width=`${on ? \"30px\" : \"unset\"}`",
+    ] {
+        compile(attr).unwrap_or_else(|e| panic!("{attr}: {e}"));
+    }
+    assert_eq!(compile("flex=`${n}`").unwrap_err().id, "lower-attr-type");
+}
+
+#[test]
+fn a_numeric_template_respects_its_element_and_the_scope_of_its_repair() {
+    for view in [
+        "button \"OK\" type=`button` buttonStyle=\"bordered\"",
+        "svg\n      rect width=`${n}` height=` ${n} ` x=(n > 1 ? `${n}` : 0)\n      circle r=`${n}${n}`",
+    ] {
+        contract::compile(&format!(
+            "component App\n  state n = 3\n  view\n    {view}\n"
+        ))
+        .unwrap();
+    }
+    let source = "component App\n  state amount = 30\n  view\n    Chip(size=amount)\ncomponent Chip\n  props\n    size: number\n  view\n    box width=`${size}`\n";
+    let error = contract::compile(source).unwrap_err();
+    assert_eq!(error.id, "lower-attr-value");
+    assert!(error.message.contains("write `width=(size)`"), "{error}");
+    contract::compile(&source.replace("`${size}`", "(size)")).unwrap();
 }

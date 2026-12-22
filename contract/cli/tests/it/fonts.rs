@@ -1,6 +1,7 @@
 //! LLP 1019 D1–D3/§5: declared fonts lower to plan identity, and every
 //! portable refusal happens before a host can substitute a font.
 
+use crate::source::{boxed, NoData, Source};
 use exact_kernel::{FontStyle, Kernel};
 use exact_plan::Value;
 use exact_runner::{DataError, DataSource, Runner};
@@ -8,14 +9,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Default)]
-struct NoData;
-
-impl DataSource for NoData {
-    fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
-        Err(DataError::UnknownSource(source.into()))
-    }
-}
-
 struct SelectedFont;
 impl DataSource for SelectedFont {
     fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
@@ -81,7 +74,7 @@ fn declared_faces_and_stack_identity_reach_the_kernel_row() {
 
     let runner = Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -133,7 +126,7 @@ fn a_variable_face_declares_its_file_range_or_the_written_one() {
 
     let runner = Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -189,7 +182,7 @@ fn font_optical_sizing_reaches_the_run_style() {
     );
     let runner = Runner::boot(
         app.compile().unwrap(),
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -222,7 +215,7 @@ fn font_variation_settings_reach_the_row_and_bad_ones_are_refused() {
     let plan = app.compile().unwrap();
     let runner = Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -240,6 +233,64 @@ fn font_variation_settings_reach_the_row_and_bad_ones_are_refused() {
     );
 }
 
+/// CSS Fonts 4 §6.12: `font-feature-settings` reaches the kernel's row as CSS
+/// writes it, and a value CSS refuses is refused at compile,
+/// naming the rule it breaks.
+#[test]
+fn font_feature_settings_reach_the_row_and_bad_ones_are_refused() {
+    let app = AppDir::new(
+        "font \"Inter\" = \"assets/InterVariable.ttf\"\ncomponent App\n  view\n    text \"Il1 0123\" font-family=\"Inter\" font-feature-settings=`'cv05' 1, \"cv11\", \"tnum\" on, \"liga\" off` testId=\"label\"\n",
+    );
+    let plan = app.compile().unwrap();
+    let runner = Runner::boot(
+        plan,
+        boxed(NoData),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let kernel = runner.kernel();
+    let node = kernel
+        .node_by_key(kernel.find_by_test_id("label")[0])
+        .unwrap();
+    let f = node.style.font_feature_settings;
+    assert_eq!(
+        [
+            f.get(b"cv05"),
+            f.get(b"cv11"),
+            f.get(b"tnum"),
+            f.get(b"liga")
+        ],
+        [Some(1), Some(1), Some(1), Some(0)]
+    );
+    for (value, why) in [
+        ("cv05 1", "each feature is a quoted tag"),
+        ("'cv5' 1", "exactly four printable ASCII characters"),
+        ("'cv05' -1", "a non-negative integer, `on` or `off`"),
+        ("'cv05' 1.5", "a non-negative integer, `on` or `off`"),
+    ] {
+        let app = AppDir::new(&format!(
+            "component App\n  view\n    text \"x\" font-feature-settings=\"{value}\"\n"
+        ));
+        let error = app.compile().unwrap_err();
+        assert_eq!(error.id, "lower-attr-value", "{error}");
+        assert!(error.message.contains(why), "{value}: {error}");
+    }
+    let seventeen = (0..17)
+        .map(|i| format!("'ss{i:02}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let app = AppDir::new(&format!(
+        "component App\n  view\n    text \"x\" font-feature-settings=\"{seventeen}\"\n"
+    ));
+    let error = app.compile().unwrap_err();
+    assert!(
+        error.message.contains("at most 16 distinct features"),
+        "{error}"
+    );
+}
+
 fn refusal(source: &str, id: &str) {
     let app = AppDir::new(source);
     let error = app.compile().unwrap_err();
@@ -248,7 +299,7 @@ fn refusal(source: &str, id: &str) {
 
 #[test]
 fn family_identity_and_sources_fail_closed() {
-    // An empty family declares nothing (borders.rs); an empty member is refused.
+    // An empty family clears the row (borders.rs); an empty member is refused.
     refusal(
         "component App\n  view\n    text \"x\" font-family=\"serif,, sans-serif\"\n",
         "lower-font-family-list",
@@ -292,6 +343,11 @@ fn family_identity_and_sources_fail_closed() {
     );
     refusal(
         "font \"Fixture Sans\" = \"assets/DejaVuSans.ttf\"\nfont \"fixture sans\" = \"assets/DejaVuSans.ttf\"\ncomponent App\n  view\n    text \"x\"\n",
+        "lower-font-duplicate",
+    );
+    // Unquoted, `-apple-system` is the system face, so no font takes the name.
+    refusal(
+        "font \"-Apple-System\" = \"assets/DejaVuSans.ttf\"\ncomponent App\n  view\n    text \"x\"\n",
         "lower-font-duplicate",
     );
 }
@@ -355,7 +411,7 @@ fn a_choice_of_literal_families_resolves_each_arm_to_its_stack() {
     let plan = app.compile().unwrap();
     let runner = Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -374,6 +430,82 @@ fn a_choice_of_literal_families_resolves_each_arm_to_its_stack() {
     assert_eq!(family("ternary"), 5);
     assert_eq!(family("generic"), 4);
     assert_eq!(family("match"), 8);
+}
+
+#[test]
+fn shared_font_choices_preserve_baseline_plan_bytes() {
+    // Both spellings of the font choice encode these plan rows exactly (LLP
+    // 1172.013 step 4). The fixture is this test's own output: recapture it
+    // when the plan's format changes.
+    let baseline = include_bytes!("../fixtures/shared-font-choice.plan");
+    for face in ["\"serif\"", "`serif`"] {
+        let plan = contract::compile(&format!(
+            "component App\n  view\n    Child()\ncomponent Child\n  state on = false\n  derive face = {face}\n  derive choice = on ? face : face\n  view\n    text \"hi\" font-family=choice\n",
+        ))
+        .unwrap();
+        // Bytes 8..24 are the format and kernel schema digests. Neither describes
+        // this program; its rows must still match the baseline.
+        let encoded = plan.encode();
+        assert_eq!(encoded.len(), baseline.len(), "{face}");
+        assert_eq!(encoded[..8], baseline[..8], "{face}");
+        assert_eq!(encoded[24..], baseline[24..], "{face}");
+        assert_eq!(plan.derives.len(), 2, "{face}");
+    }
+}
+
+#[test]
+fn an_ascribed_generic_family_uses_its_plan_stack() {
+    let app = AppDir::new(
+        r#"font "Fixture Sans" = "assets/DejaVuSans.ttf"
+component App
+  view
+    Child(face="serif")
+component Child
+  props
+    face: enum<"Fixture Sans", "serif">
+  view
+    text "hi" font-family=face
+"#,
+    );
+    let runner = Runner::boot(
+        app.compile().unwrap(),
+        boxed(NoData),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let kernel = runner.kernel();
+    assert_eq!(kernel.node(kernel.roots()[0]).unwrap().style.font_family, 4);
+    assert!(runner.runtime_font_stacks().is_empty());
+}
+
+#[test]
+fn shared_and_ascribed_literal_families_use_declared_stacks() {
+    let app = AppDir::new(&format!(
+        "{DECLARATION}component App\n  view\n    Child(face=\"Fixture Sans\")\ncomponent Child\n  props\n    face: enum<\"Fixture Sans\", \"serif\">\n  state on = false\n  state picked = some(0)\n  derive shared = \"Fixture Sans\"\n  derive ternary = on ? shared : shared\n  derive matched = match picked {{ case some(p) => shared, case none => shared }}\n  derive checked = shared == \"Fixture Sans\" ? \"serif\" : shared\n  derive nested = on ? ternary : ternary\n  derive template = `Fixture Sans`\n  derive templated = on ? template : template\n  view\n    column\n      text \"a\" font-family=ternary testId=\"ternary\"\n      text \"b\" font-family=matched testId=\"match\"\n      text \"c\" font-family=face testId=\"ascribed\"\n      text \"d\" font-family=checked testId=\"condition\"\n      text \"e\" font-family=nested testId=\"nested\"\n      text \"f\" font-family=templated testId=\"template\"\n"
+    ));
+    let runner = Runner::boot(
+        app.compile().unwrap(),
+        boxed(NoData),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let kernel = runner.kernel();
+    for (id, expected) in [
+        ("ternary", 8),
+        ("match", 8),
+        ("ascribed", 8),
+        ("condition", 4),
+        ("nested", 8),
+        ("template", 8),
+    ] {
+        let node = kernel.node_by_key(kernel.find_by_test_id(id)[0]).unwrap();
+        assert_eq!(node.style.font_family, expected, "{id}");
+    }
+    assert!(runner.runtime_font_stacks().is_empty());
 }
 
 #[test]
@@ -403,13 +535,13 @@ fn runner_interns_a_runtime_family_above_plan_stacks() {
     let count = plan.stacks.len();
     let mut runner = Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
     )
     .unwrap();
-    let family = |runner: &Runner<NoData>| {
+    let family = |runner: &Runner<Source>| {
         let kernel = runner.kernel();
         kernel
             .node_by_key(kernel.find_by_test_id("sample")[0])
@@ -432,6 +564,42 @@ fn runner_interns_a_runtime_family_above_plan_stacks() {
     assert_eq!(family(&runner) as usize, count);
 }
 
+/// An enum family is a string at run time, so it is interned as a string
+/// state's is, and an option of one is admitted as an option of a string.
+#[test]
+fn runner_interns_an_enum_family_as_a_string_one() {
+    let plan = contract::compile(
+        "component App\n  state family: enum<\"Arial\", \"Menlo\"> = \"Arial\"\n  action pick(name: enum<\"Arial\", \"Menlo\">)\n    family = name\n  view\n    text \"Mmmm\" font-family=family testId=\"sample\"\n",
+    )
+    .unwrap();
+    let count = plan.stacks.len();
+    let mut runner = Runner::boot(
+        plan,
+        boxed(NoData),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let family = |runner: &Runner<Source>| {
+        let kernel = runner.kernel();
+        kernel
+            .node_by_key(kernel.find_by_test_id("sample")[0])
+            .unwrap()
+            .style
+            .font_family
+    };
+    assert_eq!(family(&runner) as usize, count);
+    assert_eq!(runner.runtime_font_stacks(), ["Arial"]);
+    runner.act("pick", vec![Value::str("Menlo")]).unwrap();
+    assert_eq!(family(&runner) as usize, count + 1);
+    assert_eq!(runner.runtime_font_stacks(), ["Arial", "Menlo"]);
+    contract::compile(
+        "component App\n  state f: option<enum<\"serif\", \"monospace\">> = none\n  view\n    text \"x\" font-family=f\n",
+    )
+    .unwrap();
+}
+
 #[test]
 fn invalid_runtime_family_values_leave_the_inherited_family() {
     let plan = contract::compile(
@@ -439,13 +607,13 @@ fn invalid_runtime_family_values_leave_the_inherited_family() {
     ).unwrap();
     let mut runner = Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
     )
     .unwrap();
-    let family = |runner: &Runner<NoData>| {
+    let family = |runner: &Runner<Source>| {
         let kernel = runner.kernel();
         let node = kernel
             .node_by_key(kernel.find_by_test_id("sample")[0])
@@ -486,7 +654,7 @@ fn an_optional_runtime_family_uses_its_inner_string() {
     let count = plan.stacks.len();
     let runner = Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -508,7 +676,7 @@ fn a_data_source_family_is_interned_even_when_its_name_is_absent_from_source() {
     let count = plan.stacks.len();
     let runner = Runner::boot(
         plan,
-        SelectedFont,
+        boxed(SelectedFont),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -576,6 +744,19 @@ fn a_runtime_number_is_not_a_family_list() {
 }
 
 #[test]
+fn an_enum_family_that_names_a_bundled_font_is_refused() {
+    for (ty, init) in [
+        ("enum<\"Arial\", \"Fixture Sans\">", "\"Arial\""),
+        ("option<enum<\"Arial\", \"fixture sans, serif\">>", "none"),
+    ] {
+        refusal(
+            &format!("{DECLARATION}component App\n  state family: {ty} = {init}\n  view\n    text \"x\" font-family=family\n"),
+            "lower-font-runtime-bundled",
+        );
+    }
+}
+
+#[test]
 fn a_runtime_string_does_not_substitute_an_installed_face_for_a_bundled_literal() {
     refusal(
         &format!("{DECLARATION}component App\n  state family = \"Arial\"\n  state on = false\n  view\n    text \"x\" font-family=(on ? \"Fixture Sans\" : family)\n"),
@@ -629,6 +810,107 @@ fn unsupported_css_generics_are_diagnosed_and_quoted_names_stay_local() {
 }
 
 #[test]
+fn literal_family_quotes_preserve_the_name_and_fallback() {
+    for (family, name) in [
+        (r#""O'Brien", serif"#, "O'Brien"),
+        (r#""'Missing'", serif"#, "'Missing'"),
+        (r#"'Say "hi" again', serif"#, r#"Say "hi" again"#),
+    ] {
+        let literal = serde_json::to_string(family).unwrap();
+        let plan = contract::compile(&format!(
+            "component App\n  view\n    text \"x\" testId=\"text\" font-family={literal}\n"
+        ))
+        .unwrap();
+        let stack = exact_runner::bridge::plan_stack(&plan, family).unwrap();
+        let members: Vec<_> = plan
+            .stack(exact_plan::StacksId(stack.into()))
+            .members
+            .iter()
+            .map(|id| {
+                let member = plan.stack_member(id);
+                (
+                    member.kind,
+                    member.family.map(|f| plan.str(plan.familie(f).name)),
+                )
+            })
+            .collect();
+        assert_eq!(
+            members,
+            [
+                (exact_plan::StackMemberKind::Family, Some(name)),
+                (exact_plan::StackMemberKind::Serif, None),
+            ],
+            "{family}"
+        );
+        let r = Runner::boot(
+            plan,
+            boxed(NoData),
+            Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        let k = r.kernel();
+        let node = k.node_by_key(k.find_by_test_id("text")[0]).unwrap();
+        assert_eq!(node.style.font_family, stack, "{family}");
+    }
+
+    for family in [
+        r#"'"Missing"', monospace"#,
+        r#"'"Missing', monospace"#,
+        r#"'Missing"', monospace"#,
+        r#"'Say "hi"', serif"#,
+    ] {
+        let literal = serde_json::to_string(family).unwrap();
+        let error = contract::compile(&format!(
+            "component App\n  view\n    text \"x\" font-family={literal}\n"
+        ))
+        .unwrap_err();
+        assert_eq!(error.id, "lower-font-family-list", "{error}");
+        assert!(error.message.contains("quote"), "{error}");
+    }
+}
+
+/// Unquoted, `-apple-system` in any case is a member kind of its own, where
+/// it was written: the web writes it and a native host draws `system-ui`.
+/// Quoted, it is a family's name.
+#[test]
+fn apple_system_is_its_own_stack_member_kind() {
+    use exact_plan::StackMemberKind::{AppleSystem, Family, SansSerif, SystemUi};
+    let members = |family: &str| {
+        let plan = contract::compile(&format!(
+            "component App\n  view\n    text \"x\" font-family=`{family}`\n"
+        ))
+        .unwrap();
+        let stack = exact_runner::bridge::plan_stack(&plan, family).expect(family);
+        plan.stack(exact_plan::StacksId(stack.into()))
+            .members
+            .iter()
+            .map(|id| {
+                let member = plan.stack_member(id);
+                let family = member
+                    .family
+                    .map(|f| plan.str(plan.familie(f).name).to_string());
+                (member.kind, family)
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        members("-Apple-System, Arial, sans-serif"),
+        [
+            (AppleSystem, None),
+            (Family, Some("Arial".into())),
+            (SansSerif, None)
+        ]
+    );
+    assert_eq!(members("-apple-system"), [(AppleSystem, None)]);
+    assert_eq!(
+        members("'-apple-system', system-ui"),
+        [(Family, Some("-apple-system".into())), (SystemUi, None)]
+    );
+}
+
+#[test]
 fn css_quoted_commas_do_not_alias_lists_and_family_matching_ignores_case() {
     let plan = contract::compile("component App\n  view\n    column\n      text \"a\" font-family=\"'Comma, Family'\"\n      text \"b\" font-family=\"Comma, Family\"\n      text \"c\" font-family=\"Inter\"\n      text \"d\" font-family=\"inter\"\n").unwrap();
     assert_eq!(
@@ -654,7 +936,7 @@ fn font_variant_ligatures_reaches_text_and_fields_and_refuses_a_pair() {
     let plan = contract::compile(source).unwrap();
     let r = Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",

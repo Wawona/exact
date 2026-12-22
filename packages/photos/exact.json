@@ -51,7 +51,8 @@
     }
   ],
   "agent": {
-    "selection": "string[]"
+    "selection": "string[]",
+    "deleted": "string[]"
   },
   "shapes": {
     "PhotoAsset": {
@@ -62,17 +63,19 @@
       "creationDate": "option<number>",
       "favorite": "bool",
       "picture": "string",
+      "contentVersion": "option<string>",
       "apple": "option<ApplePhotoAsset>",
       "android": "option<AndroidPhotoAsset>"
     },
     "PhotoAssetList": {
-      "assets": "PhotoAsset[]"
+      "assets": "PhotoAsset[]",
+      "cursor": "option<string>"
     },
     "PhotoLibraryStatus": {
       "available": "bool",
-      "state": "enum<granted|prompt|denied|unknown>",
-      "access": "enum<full|limited|none>",
-      "addState": "enum<granted|prompt|denied|unknown>",
+      "state": "enum<unknown|granted|prompt|denied>",
+      "access": "enum<none|full|limited>",
+      "addState": "enum<unknown|granted|prompt|denied>",
       "apple": "option<ApplePhotoLibraryStatus>",
       "android": "option<AndroidPhotoLibraryStatus>"
     },
@@ -88,6 +91,14 @@
     },
     "PhotoAdded": {
       "asset": "option<string>"
+    },
+    "PhotoChanges": {
+      "added": "PhotoAsset[]",
+      "updated": "PhotoAsset[]",
+      "deleted": "string[]",
+      "token": "string",
+      "more": "bool",
+      "expired": "bool"
     }
   },
   "names": [
@@ -127,9 +138,35 @@
           "min": 1,
           "max": 500,
           "default": 60
-        }
+        },
+        "cursor": "option<string>",
+        "subtypes": "option<enum<screenshot>[]>"
       },
       "answers": "PhotoAssetList",
+      "substitute": {
+        "unsupported": [
+          "web"
+        ]
+      }
+    },
+    {
+      "source": "photoChanges",
+      "live": true,
+      "request": "when-prompt",
+      "grants": [
+        "device.photos"
+      ],
+      "options": {
+        "since": "option<string>",
+        "limit": {
+          "type": "option<number>",
+          "min": 1,
+          "max": 500,
+          "default": 500
+        },
+        "subtypes": "option<enum<screenshot>[]>"
+      },
+      "answers": "PhotoChanges",
       "substitute": {
         "unsupported": [
           "web"

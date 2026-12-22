@@ -2,7 +2,7 @@
 //
 // This target exists for one class of defect: a host routing decision that
 // no other check in this repository can see. The six checks compile and run
-// Rust; the agent drives the app through the eight operations and its wheel
+// Rust; the agent's wheel
 // carries a delta and no gesture phase; a screenshot shows a stretched rubber
 // band and a scrolled pane as the same picture. So a lift dropped before
 // AppKit could see it — the zero-delta `.ended` that ends every trackpad
@@ -10,17 +10,178 @@
 // perfectly under the agent, and was found by a person scrolling.
 //
 // `ChainingScrollView.routing` is a pure function of the event and the
-// geometry, so these are assertions about a decision: no window, no run
-// loop, no animation, no clock. Nothing here can flake on timing.
+// geometry. Its assertions need no window or clock. Presenter fixtures
+// also check hit testing, wheel delivery and overflow changes in a window;
+// their wheels use the agent's synchronous delivery seam.
 //
 // @ref LLP 1033 D4a, LLP 1010 (nested chaining), `rules/RULES.md` §Loop shape
 #if os(macOS)
 import AppKit
 import XCTest
 @testable import ExactKit
+@testable import ExactCollections
 
 final class ScrollRoutingTests: XCTestCase {
-    func testEmptyScrollPortDeliversTheHeldPointerAndPressThroughTheWindow() throws {
+    func testAScrollNodeStartingHiddenChangesOverflowWithoutLosingChildren() throws {
+        try overflowLifecycle(starting: "hidden", other: "visible")
+    }
+
+    func testAScrollNodeStartingVisibleChangesOverflowWithoutLosingChildren() throws {
+        try overflowLifecycle(starting: "visible", other: "hidden")
+    }
+
+    /// A gesture a scroller passes on has somewhere to go on an axis where a
+    /// scroll view around it has a range: another `scroll` node, the viewport
+    /// once its document overflows, or an embedder's scroll view, whose
+    /// content insets count. A pane that contains the axis with nothing to
+    /// scroll, and a dialog's backdrop, end the search: nothing beyond them
+    /// would get the gesture.
+    func testChainDestinationsFollowTheEnclosingScrollRanges() throws {
+        _ = NSApplication.shared
+        let session = ExactApp.shared.makeSession(label: "scroll-chain")
+        defer { session.destroy() }
+        let p = session.presenter
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let embedder = NSScrollView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        embedder.automaticallyAdjustsContentInsets = false
+        window.contentView = embedder
+        p.viewport.frame = embedder.contentView.bounds
+        embedder.documentView = p.viewport
+        defer { window.close() }
+        let paneStyle = ["overflow_x": "scroll", "overflow_y": "scroll", "scrollbar_width": "none"]
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "scroll", "style": ["overflow_x": "scroll", "overflow_y": "scroll"]],
+            ["op": "create", "id": 3, "kind": "scroll", "style": paneStyle],
+            ["op": "create", "id": 4, "kind": "scroll", "style": ["overflow_x": "scroll", "overflow_y": "scroll"]],
+            ["op": "children", "id": 1, "ids": [2, 3]], ["op": "children", "id": 3, "ids": [4]], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 400, "h": 300],
+            ["op": "frame", "id": 2, "x": 0, "y": 0, "w": 160, "h": 120],
+            ["op": "frame", "id": 3, "x": 170, "y": 0, "w": 200, "h": 220],
+            ["op": "frame", "id": 4, "x": 0, "y": 0, "w": 160, "h": 120],
+            ["op": "content", "id": 2, "w": 320, "h": 360],
+            ["op": "content", "id": 3, "w": 200, "h": 460],
+            ["op": "content", "id": 4, "w": 320, "h": 360]]))
+        let standalone = try XCTUnwrap(p.views[2]?.scroll)
+        let nested = try XCTUnwrap(p.views[4]?.scroll)
+        XCTAssertFalse(standalone.extent.chains(.horizontal, 1))
+        XCTAssertFalse(standalone.extent.chains(.vertical, 1))
+        XCTAssertFalse(nested.extent.chains(.horizontal, 1))
+        XCTAssertTrue(nested.extent.chains(.vertical, 1))
+
+        embedder.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: 20, right: 0)
+        XCTAssertLessThanOrEqual(p.viewport.frame.height, embedder.contentView.bounds.height)
+        XCTAssertFalse(standalone.extent.chains(.horizontal, 1))
+        XCTAssertTrue(standalone.extent.chains(.vertical, 1))
+        embedder.contentInsets = NSEdgeInsetsZero
+
+        p.apply(wireBatch([["op": "frame", "id": 1, "x": 0, "y": 0, "w": 600, "h": 600]]))
+        XCTAssertTrue(standalone.extent.chains(.horizontal, 1))
+        XCTAssertTrue(standalone.extent.chains(.vertical, 1))
+        XCTAssertTrue(nested.extent.chains(.horizontal, 1))
+        var containedStyle = paneStyle
+        containedStyle["overscroll_behavior_x"] = "contain"
+        p.apply(wireBatch([["op": "style", "id": 3, "style": containedStyle]]))
+        let pane = try XCTUnwrap(p.views[3]?.scroll)
+        XCTAssertTrue(pane.containX)
+        XCTAssertEqual(pane.extent.maxX, 0)
+        XCTAssertFalse(nested.extent.chains(.horizontal, 1))
+        XCTAssertTrue(nested.extent.chains(.vertical, 1))
+
+        p.dialogs.painted = true
+        p.apply(wireBatch([
+            ["op": "create", "id": 5, "kind": "view", "props": ["semanticTag": "dialog"]],
+            ["op": "children", "id": 3, "ids": []], ["op": "children", "id": 5, "ids": [4]],
+            ["op": "children", "id": 1, "ids": [2, 3, 5]],
+            ["op": "frame", "id": 5, "x": 0, "y": 0, "w": 240, "h": 180]]))
+        let dialog = try XCTUnwrap(p.views[5])
+        XCTAssertTrue(nested.extent.chains(.horizontal, 1))
+        XCTAssertTrue(nested.extent.chains(.vertical, 1))
+        p.dialogs.show(dialog)
+        XCTAssertTrue(p.dialogs.active === dialog)
+        XCTAssertTrue(dialog.superview is DialogBackdrop)
+        XCTAssertFalse(nested.extent.chains(.horizontal, 1))
+        XCTAssertFalse(nested.extent.chains(.vertical, 1))
+    }
+
+    private func overflowLifecycle(starting initial: String, other: String) throws {
+        _ = NSApplication.shared
+        let session = ExactApp.shared.makeSession(label: "scroll-overflow")
+        defer { session.destroy() }
+        let p = session.presenter
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = p.viewport
+        defer { window.close() }
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "style": ["overflow_y": "scroll", "overflow_x": "hidden"]],
+            ["op": "create", "id": 2, "kind": "scroll", "style": ["overflow_x": initial, "overflow_y": initial]],
+            ["op": "create", "id": 3, "kind": "view"],
+            ["op": "create", "id": 4, "kind": "view"],
+            ["op": "children", "id": 2, "ids": [3, 4]],
+            ["op": "children", "id": 1, "ids": [2]], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 400, "h": 300],
+            ["op": "frame", "id": 2, "x": 40, "y": 40, "w": 200, "h": 160],
+            ["op": "frame", "id": 3, "x": 10, "y": 10, "w": 100, "h": 30],
+            ["op": "frame", "id": 4, "x": 10, "y": 180, "w": 100, "h": 40],
+            ["op": "content", "id": 1, "w": 400, "h": 1000],
+            ["op": "content", "id": 2, "w": 200, "h": 600]]))
+        let root = try XCTUnwrap(p.views[1]), port = try XCTUnwrap(p.views[2])
+        let outer = try XCTUnwrap(root.scroll)
+        let inside = try XCTUnwrap(p.views[3]), outside = try XCTUnwrap(p.views[4])
+        let frames = [inside.frame, outside.frame]
+        let wheel = try XCTUnwrap(NSEvent(cgEvent: try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: -1, wheel2: 0, wheel3: 0))))
+        func hit(_ point: NSPoint) throws -> NSView {
+            try XCTUnwrap(root.hitTest(try XCTUnwrap(root.superview).convert(point, from: port)))
+        }
+        var previous: ChainingScrollView?
+        // Every directed transition, including recreation after each non-scrolling mode.
+        for (index, overflow) in [initial, other, "scroll", initial, "scroll", other, initial, "auto", other, "auto", initial].enumerated() {
+            let context = "starting \(initial), step \(index): \(overflow)"
+            if index > 0 {
+                // Geometry is unchanged: the host must reuse the content extent it already received.
+                p.apply(wireBatch([["op": "style", "id": 2, "style": ["overflow_x": overflow, "overflow_y": overflow]]]))
+            }
+            p.viewport.layoutSubtreeIfNeeded()
+            outer.contentView.scroll(to: .zero)
+            XCTAssertTrue(p.views[3] === inside && p.views[4] === outside, context)
+            XCTAssertEqual([inside.frame, outside.frame], frames, context)
+            XCTAssertTrue(inside.superview === port.container && outside.superview === port.container, context)
+            XCTAssertEqual(port.container.subviews.compactMap { ($0 as? NodeView)?.id }, [3, 4], context)
+            XCTAssertEqual(port.clipsToBounds, overflow == "hidden", context)
+            XCTAssertEqual(port.layer?.masksToBounds, overflow == "hidden", context)
+            XCTAssertTrue(try hit(NSPoint(x: 20, y: 20)) === inside, context)
+            XCTAssertTrue(try hit(NSPoint(x: 20, y: 190)) === (overflow == "visible" ? outside as NSView : outer), context)
+            let wheelTarget = try hit(NSPoint(x: 20, y: 20))
+            if overflow == "scroll" || overflow == "auto" {
+                let scroll = try XCTUnwrap(port.scroll, context)
+                XCTAssertFalse(scroll === previous, "a removed scroller is recreated: \(context)")
+                XCTAssertTrue(scroll.superview === port, context)
+                XCTAssertTrue(scroll.documentView === port.container, context)
+                XCTAssertTrue(scroll.contentView.clipsToBounds, context)
+                XCTAssertTrue(scroll.scrollsX && scroll.scrollsY, context)
+                XCTAssertTrue(scroll.hasHorizontalScroller && scroll.hasVerticalScroller, context)
+                XCTAssertEqual(scroll.documentView?.frame.height, 600, context)
+                XCTAssertEqual(scroll.contentView.bounds.origin, .zero, context)
+                XCTAssertTrue(p.scrollers.contains(port.id), context)
+                atOnce { wheelTarget.scrollWheel(with: wheel) }
+                XCTAssertEqual(scroll.contentView.bounds.minY, scroll.verticalLineScroll, context)
+                XCTAssertEqual(outer.contentView.bounds.minY, 0, context)
+                previous = scroll
+            } else {
+                XCTAssertNil(port.scroll, context)
+                XCTAssertFalse(p.scrollers.contains(port.id), context)
+                XCTAssertNil(previous?.superview, context)
+                XCTAssertTrue(previous?.documentView?.subviews.isEmpty ?? true, context)
+                XCTAssertFalse(port.subviews.contains { $0 is NSScrollView }, context)
+                atOnce { wheelTarget.scrollWheel(with: wheel) }
+                XCTAssertEqual(outer.contentView.bounds.minY, outer.verticalLineScroll, context)
+            }
+        }
+    }
+
+    func testEmptyScrollPortDeliversPointerPressAndCancellableWheel() throws {
         _ = NSApplication.shared
         clicksArriveAsInTheKeyWindow()
         for (kind, axis, width, height) in [("view", "y", 300, 60), ("view", "x", 60, 240), ("view", "y", 300, 240), ("view", "y", 300, 480), ("list", "y", 0, 0)] {
@@ -40,7 +201,7 @@ final class ScrollRoutingTests: XCTestCase {
                 ["op": "frame", "id": 2, "x": 0, "y": 0, "w": 300, "h": 240],
                 ["op": "content", "id": 2, "w": width, "h": height]]))
             let outer = try XCTUnwrap(p.views[1]), port = try XCTUnwrap(p.views[2])
-            if kind == "list" { XCTAssertTrue(p.collections.owns(2)) }
+            if kind == "list" { XCTAssertTrue(p.listHost.owns(2)) }
             window.orderFrontRegardless()
             var heard: [String] = []
             p.onPointer = { id, kind, _ in heard.append("\(kind == .down ? "down" : kind == .up ? "up" : "move") \(id)") }
@@ -58,10 +219,31 @@ final class ScrollRoutingTests: XCTestCase {
                 XCTAssertNil(p.pointerHeld)
             }
             if height > 240 {
-                let hit = try XCTUnwrap(port.hitTest(port.superview!.convert(NSPoint(x: 100, y: 150), from: port)))
-                let wheel = try XCTUnwrap(NSEvent(cgEvent: try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: -1, wheel2: 0, wheel3: 0))))
-                atOnce { hit.scrollWheel(with: wheel) }
-                XCTAssertEqual(port.scroll?.contentView.bounds.minY, 10, "the same empty area still routes the wheel through its scroller")
+                // The empty area is the scroll view's own hit: the wheel scrolls it there, and the node's
+                // `wheel` listener hears it first and can prevent it.
+                let scroll = try XCTUnwrap(port.scroll)
+                let point = port.convert(NSPoint(x: 100, y: 150), to: nil)
+                XCTAssertTrue(window.contentView?.hitTest(point) === scroll)
+                port.handlers = ["wheel"]
+                var wheels: [UInt32] = [], prevent = false
+                p.onClipboard = { [unowned p] id, kind, _ in
+                    guard kind == 37 else { return }
+                    wheels.append(id)
+                    if prevent { p.defaultPrevented = true }
+                }
+                XCTAssertTrue(atOnce { Agent.wheel([(0, 0, 10)], gesture: false, at: point, in: window, flags: []) })
+                XCTAssertEqual(wheels, [port.id])
+                XCTAssertEqual(scroll.contentView.bounds.minY, 10)
+
+                prevent = true
+                XCTAssertTrue(atOnce { Agent.wheel([(0, 0, 10)], gesture: false, at: point, in: window, flags: []) })
+                XCTAssertEqual(wheels, [port.id, port.id])
+                XCTAssertEqual(scroll.contentView.bounds.minY, 10)
+                // A lift (CGScrollPhase 4) has no move to prevent: it goes on to the scroll view, which a gesture's end needs.
+                let handled = scroll.wheelAt
+                XCTAssertTrue(atOnce { Agent.wheel([(4, 0, 0)], gesture: true, at: point, in: window, flags: []) })
+                XCTAssertEqual(wheels, [port.id, port.id, port.id])
+                XCTAssertGreaterThan(scroll.wheelAt, handled)
             }
         }
     }
@@ -167,7 +349,7 @@ final class ScrollRoutingTests: XCTestCase {
             XCTAssertEqual(scroll == nil, !hears)
             // No up for that press: AppKit sends it to no view, the one
             // pressed having left the window. The next click is on the new
-            // panel, and its up ends a hold (#519).
+            // panel, and its up ends a hold.
             try autoreleasepool {
                 let button = try hit()
                 XCTAssertTrue(button === p.views[5])
@@ -201,9 +383,12 @@ final class ScrollRoutingTests: XCTestCase {
         return sv
     }
 
-    /// 400 points of travel on each axis, sitting at `origin`.
-    private func extent(at origin: NSPoint = .zero) -> ChainingScrollView.Extent {
-        ChainingScrollView.Extent(maxX: 400, maxY: 400, origin: origin)
+    /// 400 points of travel on each axis, sitting at `origin`; `chainsX` and
+    /// `chainsY` put something around it that takes a gesture on that axis.
+    private func extent(at origin: NSPoint = .zero, chainsX: Bool = false, chainsY: Bool = false) -> ChainingScrollView.Extent {
+        ChainingScrollView.Extent(maxX: 400, maxY: 400, origin: origin) { axis, _ in
+            axis == .vertical ? chainsY : chainsX
+        }
     }
 
     /// The regression this file exists for: the lift that ends a trackpad
@@ -263,14 +448,65 @@ final class ScrollRoutingTests: XCTestCase {
     /// Caltrain's fixture depends on. Under the agent it is applied at once.
     func testAnAutoAxisIsScrolledByAppKitAndChainsOnlyFromItsEnd() {
         let sv = scroller()
+        let top = extent(chainsY: true), bottom = extent(at: NSPoint(x: 0, y: 400), chainsY: true)
         for phased in [false, true] {
-            XCTAssertEqual(sv.routing(dx: 0, dy: -50, phased: phased, in: extent()), .appKit, "phased \(phased)")
-            XCTAssertEqual(atOnce { sv.routing(dx: 0, dy: -50, phased: phased, in: extent()) }, .here, "the agent's, phased \(phased)")
+            XCTAssertEqual(sv.routing(dx: 0, dy: -50, phased: phased, in: top), .appKit, "phased \(phased)")
+            XCTAssertEqual(atOnce { sv.routing(dx: 0, dy: -50, phased: phased, in: top) }, .here, "the agent's, phased \(phased)")
             // Scrolled to the bottom, a further downward delta belongs to the page.
-            XCTAssertEqual(sv.routing(dx: 0, dy: -50, phased: phased, in: extent(at: NSPoint(x: 0, y: 400))), .chain)
+            XCTAssertEqual(sv.routing(dx: 0, dy: -50, phased: phased, in: bottom), .chain)
             // And at the top, an upward one does.
-            XCTAssertEqual(sv.routing(dx: 0, dy: 50, phased: phased, in: extent()), .chain)
+            XCTAssertEqual(sv.routing(dx: 0, dy: 50, phased: phased, in: top), .chain)
         }
+    }
+
+    /// A trackpad's pull that begins at the end of a scroller with nothing
+    /// around it is AppKit's, which bands it as it does any Mac scroll
+    /// view's. The agent's own wheel chains there, and only the driver's,
+    /// which comes through the window server, bands. A mouse wheel does not
+    /// band, and an axis with nothing to scroll has no band to draw.
+    func testOnlyAppKitKeepsAnEndPullWithNowhereToChain() {
+        let sv = scroller()
+        let ends: [(CGFloat, CGFloat)] = [(0, 50), (400, -50)]
+        for (offset, delta) in ends {
+            for vertical in [false, true] {
+                let origin = vertical ? NSPoint(x: 0, y: offset) : NSPoint(x: offset, y: 0)
+                let dx = vertical ? 0 : delta, dy = vertical ? delta : 0
+                let alone = extent(at: origin)
+                let nested = extent(at: origin, chainsX: !vertical, chainsY: vertical)
+                XCTAssertEqual(sv.routing(dx: dx, dy: dy, phased: true, in: alone), .appKit)
+                XCTAssertEqual(atOnce { sv.routing(dx: dx, dy: dy, phased: true, in: alone) }, .chain)
+                XCTAssertEqual(atOnce { sv.routing(dx: dx, dy: dy, phased: true, in: alone, driver: true) }, .appKit)
+                XCTAssertEqual(sv.routing(dx: dx, dy: dy, phased: true, in: nested), .chain)
+                XCTAssertEqual(sv.routing(dx: dx, dy: dy, phased: false, in: alone), .chain)
+            }
+        }
+        let noVerticalRange = ChainingScrollView.Extent(maxX: 400, maxY: 0, origin: .zero)
+        XCTAssertEqual(sv.routing(dx: -10, dy: -50, phased: true, in: noVerticalRange), .chain)
+    }
+
+    /// The search for a destination can ask the runtime where Forward goes,
+    /// so only the routing it decides runs it: a person's pull from an end,
+    /// on that pull's dominant axis.
+    func testOnlyAnAppKitEndPullSearchesForADestinationOnItsDominantAxis() {
+        var axes: [NSEvent.GestureAxis] = []
+        var edge = extent()
+        edge.chains = { axis, _ in
+            axes.append(axis)
+            return false
+        }
+        var middle = edge, fitting = edge
+        middle.origin.y = 200
+        fitting.maxY = 0
+        let sv = scroller()
+        XCTAssertEqual(sv.routing(dx: 0, dy: 50, phased: false, in: edge), .chain)
+        XCTAssertEqual(sv.routing(dx: 0, dy: 50, phased: true, in: middle), .appKit)
+        XCTAssertEqual(scroller(containY: true).routing(dx: 0, dy: 50, phased: true, in: edge), .appKit)
+        XCTAssertEqual(sv.routing(dx: 0, dy: 50, phased: true, in: fitting), .chain)
+        XCTAssertEqual(atOnce { sv.routing(dx: 0, dy: 50, phased: true, in: edge) }, .chain)
+        XCTAssertTrue(axes.isEmpty)
+
+        XCTAssertEqual(sv.routing(dx: 20, dy: 50, phased: true, in: edge), .appKit)
+        XCTAssertEqual(axes, [.vertical])
     }
 
     /// LLP 1142 D3: the driver's trackpad comes through the window server,
@@ -280,7 +516,8 @@ final class ScrollRoutingTests: XCTestCase {
         let sv = scroller()
         sv.documentView = NSView(frame: NSRect(x: 0, y: 0, width: 700, height: 700))
         XCTAssertEqual(atOnce { sv.routing(dx: 0, dy: -50, phased: true, in: extent(), driver: true) }, .appKit)
-        XCTAssertEqual(atOnce { sv.routing(dx: 0, dy: -50, phased: true, in: extent(at: NSPoint(x: 0, y: 400)), driver: true) }, .chain)
+        let bottom = extent(at: NSPoint(x: 0, y: 400), chainsY: true)
+        XCTAssertEqual(atOnce { sv.routing(dx: 0, dy: -50, phased: true, in: bottom, driver: true) }, .chain)
         func began(mark: Int64) throws -> NSEvent {
             let cg = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: -50, wheel2: 0, wheel3: 0))
             cg.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
@@ -303,6 +540,7 @@ final class ScrollRoutingTests: XCTestCase {
         let sv = scroller()
         sv.scrollsY = false
         XCTAssertEqual(sv.routing(dx: 0, dy: -50, phased: false, in: extent()), .chain)
+        XCTAssertEqual(sv.routing(dx: 0, dy: -50, phased: true, in: extent()), .chain)
     }
 
     /// A gesture is one thing: the larger delta decides which axis's rules
@@ -310,7 +548,7 @@ final class ScrollRoutingTests: XCTestCase {
     /// chains.
     func testTheDominantAxisDecides() {
         let vertical = scroller(containY: true)
-        let end = extent(at: NSPoint(x: 400, y: 400))
+        let end = extent(at: NSPoint(x: 400, y: 400), chainsX: true, chainsY: true)
         XCTAssertEqual(vertical.routing(dx: -80, dy: -10, phased: true, in: end), .chain, "sideways, at that axis's end: the page's")
         XCTAssertEqual(vertical.routing(dx: -10, dy: -80, phased: true, in: end), .appKit, "downward, contained: kept, and AppKit's band")
 
@@ -322,7 +560,7 @@ final class ScrollRoutingTests: XCTestCase {
     /// An equal-magnitude gesture is vertical, so a pane contained only on y
     /// keeps it. Stated because "dominant" needs a tie-break and this is it.
     func testATieIsVertical() {
-        let end = extent(at: NSPoint(x: 400, y: 400))
+        let end = extent(at: NSPoint(x: 400, y: 400), chainsY: true)
         XCTAssertEqual(scroller(containY: true).routing(dx: -50, dy: -50, phased: true, in: end), .appKit)
         XCTAssertEqual(scroller(containX: true).routing(dx: -50, dy: -50, phased: true, in: end), .chain)
     }
@@ -370,6 +608,22 @@ final class ScrollRoutingTests: XCTestCase {
         XCTAssertEqual(ChainingScrollView.latched(&latch, view: outer, began: false, over: false, moving: false, routing: .drop), .appKit, "and the page gets the lift")
     }
 
+    /// A gesture the latch already gives to AppKit, or to another view, is
+    /// routed without asking where it would go.
+    func testALatchSkipsRoutingForItsAppKitOwnerAndOtherViews() {
+        let outer = scroller(), inner = scroller()
+        outer.addSubview(inner)
+        var latch = ChainingScrollView.Latch()
+        XCTAssertEqual(ChainingScrollView.latched(&latch, view: outer, began: true, over: false, moving: true, routing: .appKit), .appKit)
+        func unexpectedRoute() -> ChainingScrollView.Routing {
+            XCTFail("The latch already owns the gesture")
+            return .drop
+        }
+        XCTAssertEqual(ChainingScrollView.latched(&latch, view: outer, began: false, over: false, moving: true, routing: unexpectedRoute()), .appKit)
+        XCTAssertEqual(ChainingScrollView.latched(&latch, view: outer, began: true, over: false, moving: true, routing: .here), .here)
+        XCTAssertEqual(ChainingScrollView.latched(&latch, view: inner, began: false, over: false, moving: true, routing: unexpectedRoute()), .chain)
+    }
+
     /// A trackpad gesture latches (LLP 1070 G1, Chrome's rule): the first
     /// scroller that takes a moving event owns the rest of the gesture, its
     /// zero-delta lift and momentum included; an inner list that reaches
@@ -384,7 +638,12 @@ final class ScrollRoutingTests: XCTestCase {
         // The inner list takes the first moving event: it owns the gesture.
         XCTAssertEqual(ChainingScrollView.latched(&latch, view: inner, began: false, over: false, moving: true, routing: .here), .here)
         // At its end it would chain; latched, the rest is dropped.
-        XCTAssertEqual(ChainingScrollView.latched(&latch, view: inner, began: false, over: false, moving: true, routing: .chain), .drop)
+        atOnce {
+            let end = extent(at: NSPoint(x: 0, y: 400))
+            let route = inner.routing(dx: 0, dy: -50, phased: true, in: end)
+            XCTAssertEqual(route, .chain)
+            XCTAssertEqual(ChainingScrollView.latched(&latch, view: inner, began: false, over: false, moving: true, routing: route), .drop)
+        }
         // The lift and the momentum still reach it; the momentum's end frees it.
         XCTAssertEqual(ChainingScrollView.latched(&latch, view: inner, began: false, over: false, moving: false, routing: .appKit), .appKit)
         XCTAssertEqual(ChainingScrollView.latched(&latch, view: inner, began: false, over: true, moving: true, routing: .here), .here)
@@ -450,6 +709,40 @@ final class ScrollRoutingTests: XCTestCase {
         XCTAssertEqual(sv.routing(dx: 0, dy: notched.deltaY * sv.verticalLineScroll, phased: false, in: sv.extent), .appKit, "a person's notch is AppKit's to apply")
         atOnce { sv.scrollWheel(with: notched) }
         XCTAssertEqual(sv.contentView.bounds.minY, 10, "the agent's is applied at once, by AppKit's line")
+    }
+
+    /// A `list` scrolls a line as AppKit's table does: `NSTableView` sets its
+    /// scroll view's line to its row height (`tile()`), and a SwiftUI `List`
+    /// keeps an untouched table's, whatever its rows' heights (24 points on
+    /// macOS 27, measured with a line-unit wheel event). A `scroll` keeps
+    /// `NSScrollView`'s 10, as a SwiftUI `ScrollView` and an `NSTextView` do.
+    func testAListsNotchIsAppKitsTableLine() throws {
+        _ = NSApplication.shared
+        let session = ExactApp.shared.makeSession(label: "wheel-line")
+        defer { session.destroy() }
+        let p = session.presenter
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 240), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = p.viewport
+        defer { window.close() }
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "list", "style": ["overflow_y": "scroll"]],
+            ["op": "create", "id": 3, "kind": "scroll", "style": ["overflow_y": "scroll"]],
+            ["op": "children", "id": 1, "ids": [2, 3]], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 300, "h": 240],
+            ["op": "frame", "id": 2, "x": 0, "y": 0, "w": 150, "h": 240],
+            ["op": "frame", "id": 3, "x": 150, "y": 0, "w": 150, "h": 240],
+            ["op": "content", "id": 2, "w": 150, "h": 3000],
+            ["op": "content", "id": 3, "w": 150, "h": 3000]]))
+        let list = try XCTUnwrap(p.views[2]?.scroll), scroll = try XCTUnwrap(p.views[3]?.scroll)
+        let table = NSTableView(), line = table.rowHeight + table.intercellSpacing.height
+        XCTAssertEqual([list.verticalLineScroll, list.horizontalLineScroll], [line, line], "the table's line")
+        XCTAssertEqual([scroll.verticalLineScroll, scroll.horizontalLineScroll], [10, 10], "the scroll view's own")
+        let notch = try XCTUnwrap(NSEvent(cgEvent: try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: -1, wheel2: 0, wheel3: 0))))
+        atOnce { list.scrollWheel(with: notch); scroll.scrollWheel(with: notch) }
+        XCTAssertEqual(list.contentView.bounds.minY, line)
+        XCTAssertEqual(scroll.contentView.bounds.minY, 10)
     }
 }
 #endif

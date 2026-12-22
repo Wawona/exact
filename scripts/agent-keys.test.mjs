@@ -1,10 +1,20 @@
 // The driver's held key (agent-keys.mjs `typeFor`): it repeats while held, as
-// a keyboard does (#140), each repeat a keydown whose `repeat` is true.
+// a keyboard does, each repeat a keydown whose `repeat` is true.
 import { test, expect } from 'bun:test';
+import { resolve } from 'node:path';
 import { chordKeys } from './agent-playwright.mjs';
-import { KEY_REPEAT, validateKey, typeFor, cdpKey, withHeldModifiers, browserKey, nativeKey, typeArguments, typeCommand, tapWords, intoArguments, MalformedOperation, clockSlices, padOp, postCommand, postInto, resizeArguments } from './agent-keys.mjs';
+import { KEY_REPEAT, validateKey, typeFor, cdpKey, withHeldModifiers, browserKey, nativeKey, typeArguments, typeCommand, tapWords, tapArguments, swipeDrag, pointerGap, intoArguments, MalformedOperation, clockSlices, padOp, postCommand, postInto, resizeArguments, mouseContact } from './agent-keys.mjs';
 import { open } from './agent.mjs';
+import { helpText } from './help.mjs';
 import { launchFacts } from './agent-launch.mjs';
+import { dragInWords } from './agent-drag.mjs';
+
+test('a hover wheel accepts its point and modifiers; a plain hover refuses them', () => {
+  for (const extra of [{ at: [30, 40] }, { modifiers: 'Control' }]) {
+    expect(() => tapArguments({ hover: true, wheel: [3, 12], ...extra })).not.toThrow();
+    expect(() => tapArguments({ hover: true, ...extra })).toThrow(MalformedOperation);
+  }
+});
 
 test('tap midi is a MIDI input\'s message, its bytes two hex digits each; a testId `midi` keeps the other forms (LLP 1125 §4)', () => {
   expect(tapWords(['midi', 'keys', '90', '3c', '64'])).toEqual([null, { midi: { input: 'keys', data: [0x90, 0x3c, 0x64] } }]);
@@ -15,6 +25,79 @@ test('tap midi is a MIDI input\'s message, its bytes two hex digits each; a test
   expect(tapWords(['midi', '"clk"', 'fa'])).toEqual([null, { midi: { input: 'clk', data: [0xfa] } }]);
   expect(() => tapWords(['midi', 'clk', 'clock', '0', '100'])).toThrow('a tempo above 0');
   expect(clockSlices({ bpm: 125, ms: 110 })).toEqual([{ to: 50, ticks: [20, 40] }, { to: 100, ticks: [60, 80, 100] }, { to: 110, ticks: [] }]);
+});
+
+test('a drag in carries its paths, quoted text and link whole, and refuses an empty drag and a file URL as a link', () => {
+  const words = dragInWords(`--text "Mount Fuji" --url https://example.com/fuji '/tmp/a b.txt' notes.txt`);
+  expect(tapWords(['zone', 'drop', ...words])).toEqual(['zone', { drop: ['/tmp/a b.txt', resolve('notes.txt')], text: 'Mount Fuji', url: 'https://example.com/fuji' }]);
+  expect(tapWords(['zone', 'dragenter', ...dragInWords(`--text 'it\\'s here'`)])).toEqual(['zone', { dragenter: [], text: "it's here" }]);
+  expect(() => tapWords(['zone', 'drop'])).toThrow('drop takes one or more paths, --item <type>=<value>, --text "…" or --url "…"');
+  // LLP 1094.002 D6: custom items, each its own, a path by --file, and no unknown flag read as a path
+  expect(tapWords(['zone', 'drop', ...dragInWords('--file a.png --item x-exact/landmark=7 --item "x-exact/landmark=two words"')]))
+    .toEqual(['zone', { drop: [resolve('a.png')], items: [{ type: 'x-exact/landmark', data: '7' }, { type: 'x-exact/landmark', data: 'two words' }] }]);
+  expect(tapWords(['zone', 'dragenter', '--item', 'x-exact/a='])).toEqual(['zone', { dragenter: [], items: [{ type: 'x-exact/a', data: '' }] }]);
+  expect(() => tapWords(['zone', 'drop', '--item', 'x-exact/a'])).toThrow('--item takes <type>=<value>');
+  expect(() => tapWords(['zone', 'drop', '--items', 'x'])).toThrow('no flag --items');
+  expect(() => tapWords(['zone', 'drop', '--file', '--item', 'x-exact/landmark=7'])).toThrow('--file takes a path, not --item; write a path that starts with -- as ./--item');
+  for (const words of [['zone', 'drop', ''], ['zone', 'drop', '--file', '']]) expect(() => tapWords(words)).toThrow('drop takes a path, not an empty word: write . for the working folder');
+  expect(() => tapArguments({ drop: [], items: [{ type: 'x-exact/a' }] })).toThrow('items is a list of {type, data} strings');
+  expect(() => tapArguments({ drop: [], items: [{ type: 'x-exact/a', data: '1' }] })).not.toThrow();
+  expect(() => tapArguments({ drop: [], items: [{ type: 'text/plain', data: 'Fuji' }] })).toThrow('the item type text/plain is no custom type');
+  expect(() => tapArguments({ dragenter: [], items: [{ type: 'x-exact/Landmark', data: '1' }] })).toThrow('no custom type');
+  expect(() => tapWords(['zone', 'drop', '--text'])).toThrow('drop --text takes a value');
+  expect(() => tapArguments({ drop: [], url: 'file:///tmp/a' })).toThrow('names a file: drop it by its path instead');
+  expect(() => tapArguments({ drop: [], text: '' })).toThrow('drop: a drag carries a path, text, a link or a custom item');
+  expect(() => tapArguments({ dragenter: [], url: 'https://example.com/' })).not.toThrow();
+  // LLP 1094.000 D18: a drag in's dragenter and drop take the point in the target's box; its dragleave has none
+  expect(tapWords(['list', 'dragenter', ...dragInWords('--text Fuji at 10 60')])).toEqual(['list', { dragenter: [], text: 'Fuji', at: [10, 60] }]);
+  expect(() => tapArguments({ drop: [], text: 'Fuji', at: [10, 60] })).not.toThrow();
+  expect(() => tapArguments({ dragleave: true, at: [10, 60] })).toThrow('at is a point on');
+  expect(() => tapWords(['list', 'drop', ...dragInWords('--text Fuji at 10 typo')])).toThrow('at takes a number, not "typo"');
+  expect(() => tapWords(['list', 'drop', ...dragInWords('--text Fuji at 10 60 at 1 2')])).toThrow('at twice');
+});
+
+test('tap <target> swipe names one of four directions and may start at a point (LLP 1057.001 §8.3)', () => {
+  expect(tapWords(['composer-bar', 'swipe', 'down'])).toEqual(['composer-bar', { swipe: 'down' }]);
+  expect(tapWords(['composer-bar', 'swipe', 'left', 'at', '4', '20'])).toEqual(['composer-bar', { swipe: 'left', at: [4, 20] }]);
+  expect(() => tapWords(['composer-bar', 'swipe'])).toThrow(MalformedOperation);
+  expect(() => tapWords(['composer-bar', 'swipe', 'Down'])).toThrow(MalformedOperation);
+  expect(() => tapArguments({ swipe: 'sideways' })).toThrow(MalformedOperation);
+  expect(() => tapArguments({ swipe: 'up', modifiers: 'Shift' })).toThrow(MalformedOperation);
+  expect(() => tapArguments({ swipe: 'up', mouse: true })).toThrow(MalformedOperation);
+  expect(() => tapArguments({ swipe: 'down', mediaSession: 'pause' })).toThrow('swipe cannot be combined with mediaSession');
+  expect(() => tapArguments({ swipe: 'down', drag: { by: [0, 40] } })).toThrow(MalformedOperation);
+  expect(() => tapArguments({ swipe: 'down', holdState: 'active' })).toThrow('swipe cannot be combined with holdState');
+  expect(() => tapArguments({ swipe: 'down', x: -1, y: -1 })).toThrow('swipe cannot be combined with x');
+  // A real flick: a fast straight drag the platform's recognizer reads
+  expect(swipeDrag({ swipe: 'down' })).toEqual({ dx: 0, dy: 120, over: 100 });
+  expect(swipeDrag({ swipe: 'left', at: [4, 20] })).toEqual({ dx: -120, dy: 0, over: 100, from: [4, 20] });
+});
+
+test('a press point before drag is refused with the drag from a point and the held contact\'s phases (#1332)', () => {
+  expect(() => tapWords(['stage', 'at', '50', '400', 'drag', '300', '0'])).toThrow('`tap stage drag 300 0 from 50 400`');
+  expect(() => tapWords(['stage', 'down', 'at', '55', '430', 'drag', '300', '0'])).toThrow('`tap stage down at 55 430`, then `tap hold <ms>`, `tap move [by] <x> <y> [over <ms>]`, `tap up`');
+  expect(() => tapWords(['stage', 'down', 'drag'])).toThrow('`tap stage drag <dx> <dy> from <x> <y>`');
+  expect(() => tapWords(['stage', 'at', '5', '6', 'drag', '7', '8', 'hold', '500', 'during', "'screenshot", "mid.png'"])).toThrow("`tap stage drag 7 8 from 5 6 hold 500 during 'screenshot mid.png'`");
+  expect(() => tapWords(['stage', 'down', 'at', '5', '6', 'modifiers', 'Shift', 'drag', '7', '8'])).toThrow('`tap stage drag 7 8 from 5 6 modifiers Shift`; a held contact is `tap stage down at 5 6 modifiers Shift`');
+  expect(() => tapWords(['Sky off', 'at', '5', '6', 'drag', '7', '8'])).toThrow('`tap "Sky off" drag 7 8 from 5 6`');
+  expect(() => tapWords(['drag', 'at', '5', '6', 'drag', '7', '8'])).toThrow('`tap drag drag 7 8 from 5 6`');
+  expect(() => tapWords(['at', 'down', 'at', '5', '6', 'drag', '7', '8'])).toThrow('`tap at down at 5 6`');
+  expect(() => tapWords(['stage', 'down', 'drag', '7', '8', 'from', '5', '6'])).toThrow('`tap stage drag 7 8 from 5 6`; a held contact is `tap stage down at 5 6`');
+  expect(() => tapWords(['stage', 'at', '5', '6', 'drag', '7', '8', 'hold', '500', 'during', "'state", 'list', 'from', "2'"])).toThrow("`tap stage drag 7 8 from 5 6 hold 500 during 'state list from 2'`");
+  expect(() => tapWords(['stage', 'at', '5', '6', 'drag', 'to', '"Sky', 'off"'])).toThrow('`tap stage drag to "Sky off" from 5 6`');
+  expect(() => tapWords(['', 'at', '5', '6', 'drag', '7', '8'])).toThrow('`tap "" drag 7 8 from 5 6`');
+  expect(() => tapWords(['stage', 'down', 'drag', 'to', 'row', 'during', '"state"', 'from', '5', '6'])).toThrow('`tap stage drag to row during "state" from 5 6`; a held contact is `tap stage down at 5 6`');
+  expect(() => tapWords(['stage', 'at', '5', '6', 'drag', 'to', 'from'])).toThrow('`tap stage drag to from from 5 6`');
+  expect(() => tapWords(['stage', 'at', '5', '6', 'drag', '7'])).toThrow('`tap stage drag 7 <dy> from 5 6`');
+  // Escaped quotes stay inside their quoted word, as parseDrag reads them.
+  expect(() => tapWords(['stage', 'at', '5', '6', 'drag', '7', '8', 'hold', '500', 'during', '"state', '\\"items\\"', 'from', '2"'])).toThrow('`tap stage drag 7 8 from 5 6 hold 500 during "state \\"items\\" from 2"`');
+  expect(() => tapWords(['stage', 'at', '5', '6', 'drag', 'to', '"say', '\\"', 'hello"', 'over', '300'])).toThrow('`tap stage drag to "say \\" hello" from 5 6 over 300`');
+  expect(() => tapWords(['stage', 'at', '5', '6', 'modifiers', 'Shift', 'drag', 'to', 'row', 'modifiers'])).toThrow('`tap stage drag to row from 5 6 modifiers Shift`');
+  expect(() => tapWords(['stage', 'at', '5', '6', 'drag', 'to'])).toThrow('`tap stage drag to <target> from 5 6`');
+  expect(tapWords(['stage', 'at', '50', '400'])).toEqual(['stage', { at: [50, 400] }]);
+  expect(tapWords(['stage', 'down', 'at', '55', '430'])).toEqual(['stage', { down: true, at: [55, 430] }]);
+  expect(tapWords(['move', '220', '430', 'over', '200'], true)).toEqual([null, { phase: 'move', x: 220, y: 430, ms: 200 }]);
+  expect(helpText('agent', { all: true })).toContain('"tap <t> down [at <x> <y>]" "tap hold <ms>" "tap move [by] <x> <y> [over <ms>]" "tap up"');
 });
 
 test('a pad on a world canvas: tap stick and type key Gamepad… reach the world as its pad 0, held across requests (LLP 1127.003 D3)', async () => {
@@ -96,6 +179,13 @@ test('a wheel takes one of gesture, fling, hold and release, and release is 0 0 
   expect(tapWords(['list', 'wheel', '0', '0', 'release'])).toEqual(['list', { wheel: [0, 0], release: true }]);
   for (const words of [['fling', 'hold'], ['gesture', 'fling'], ['fling', 'modifiers', 'Control']]) expect(() => tapWords(['list', 'wheel', '0', '10', ...words])).toThrow(MalformedOperation);
   expect(() => tapWords(['list', 'wheel', '0', '10', 'release'])).toThrow(MalformedOperation);
+});
+
+test('a paced wheel takes a plan of flings, each with the time until the next', () => {
+  expect(tapWords(['list', 'wheel', '0', '600', 'paced'])).toEqual(['list', { wheel: [0, 600], paced: true }]);
+  expect(tapWords(['list', 'wheel', '0', '0', 'paced', 'plan', '0,300,1300;0,-250,700'])).toEqual(['list', { wheel: [0, 0], paced: true, plan: [[0, 300, 1300], [0, -250, 700]] }]);
+  for (const words of [['plan', '0,300,1300'], ['paced', 'plan', '0,300'], ['paced', 'plan', '0,x,10'], ['paced', 'fling'], ['paced', 'modifiers', 'Control']])
+    expect(() => tapWords(['list', 'wheel', '0', '10', ...words])).toThrow(MalformedOperation);
 });
 
 test('ContextMenu is a named physical key with no typed text', () => {
@@ -185,4 +275,33 @@ test('tap <image> pictureinpicture <control> names one control of Exact\'s pictu
   expect(tapWords(['page', 'pictureinpicture', 'hover'])).toEqual(['page', { pictureInPicture: 'hover' }]);
   expect(() => tapWords(['page', 'pictureinpicture'])).toThrow('pictureinpicture <control>');
   expect(() => tapWords(['page', 'pictureinpicture', 'back', 'close'])).toThrow('pictureinpicture <control>');
+});
+
+test('fingers taps two to five fingers together, on iOS alone', () => {
+  expect(tapWords(['root', 'fingers', '4'])).toEqual(['root', { fingers: 4 }]);
+  expect(tapWords(['root', 'fingers', '4', 'at', '10', '20'])).toEqual(['root', { fingers: 4, at: [10, 20] }]);
+  for (const n of [1, 6, 2.5]) expect(() => tapArguments({ fingers: n })).toThrow('2 to 5 fingers');
+  expect(() => tapArguments({ fingers: 4, mouse: true })).toThrow(MalformedOperation);
+  expect(() => tapArguments({ fingers: 4, modifiers: 'Shift' })).toThrow(MalformedOperation);
+  for (const host of ['ios', 'host-ios']) expect(pointerGap(host, undefined, { fingers: 4 })).toBeNull();
+  for (const host of ['macos', 'linux', 'android', 'windows', 'web']) expect(pointerGap(host, undefined, { fingers: 4 })).toContain('tap of 4 fingers');
+});
+
+test('dblclick touch is a finger\'s double tap, carried on iOS, Chrome, Android and Windows (LLP 1057.001.000 §6)', () => {
+  expect(tapWords(['port', 'dblclick', 'touch'])).toEqual(['port', { dblclick: true, touch: true }]);
+  expect(tapWords(['port', 'dblclick', 'touch', 'at', '4', '5'])).toEqual(['port', { dblclick: true, touch: true, at: [4, 5] }]);
+  expect(() => tapWords(['port', 'contextmenu', 'touch'])).toThrow(MalformedOperation);
+  expect(pointerGap('ios', undefined, { dblclick: true, touch: true })).toBeNull();
+  expect(pointerGap('web', undefined, { dblclick: true, touch: true })).toBeNull();
+  expect(pointerGap('web', 'firefox', { dblclick: true, touch: true })).toContain('touch double tap');
+  for (const host of ['android', 'windows']) expect(pointerGap(host, undefined, { dblclick: true, touch: true, at: [4, 5] })).toBeNull();
+  for (const host of ['macos', 'linux']) expect(pointerGap(host, undefined, { dblclick: true, touch: true })).toContain('touch double tap');
+});
+
+test('mouseContact clears its held button when a phase reply retires the contact', async () => {
+  const held = mouseContact();
+  await held.ask('down', { mouse: true }, async button => { expect(button).toEqual({ mouse: true }); return { contact: true }; });
+  expect(held.held).toBe(true);
+  await held.ask('move', {}, async button => { expect(button).toEqual({ mouse: true }); return { contact: false }; });
+  expect(held.held).toBe(false);
 });

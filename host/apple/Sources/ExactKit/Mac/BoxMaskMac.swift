@@ -14,22 +14,24 @@ extension NodeView {
         // A layout transition's surface clips with a mask of its own
         // (`Surface.swift`) until it ends.
         guard surface == nil, let layer else { return }
-        let outline = shapedOutline(), effect = materialView as? NSVisualEffectView
-        let key = BoxMaskState.Key(image: style["mask_image"], clip: style["clip_path"], outline: outline, size: bounds.size, dark: drawsDark,
+        let outline = shapedOutline(), effect = materialView as? NSVisualEffectView, image = style["mask_image"]
+        let key = BoxMaskState.Key(image: image, clip: style["clip_path"], outline: outline, size: bounds.size, dark: drawsDark,
+                                   scale: pixelScale ?? 2, tint: gradientTintKey(for: image),
                                    clipBox: clipBox != nil, filter: hasBoxFilter, material: effect != nil, materialOutline: nil)
         let state = BoxMaskState.of(self)
         if state.key == key, clipBox?.layer?.mask === state.boxMask, hasBoxFilter || layer.mask === state.layerMask,
            effect?.maskImage === state.effectMask as? NSImage { return }
         state.key = key
+        clipPath = ClipPath.path(style["clip_path"], size: bounds.size)
         let shaped = ClipPath.mask(outline)
         if let box = clipBox?.layer { box.mask = shaped }
         state.boxMask = clipBox?.layer?.mask
-        guard !hasBoxFilter else { return }
+        guard !hasBoxFilter else { return noteClipLayer(nil) }
         CATransaction.begin(); CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
         defer { state.layerMask = layer.mask; state.effectMask = effect?.maskImage }
         if let effect {
-            if let gradient = Gradient(style["mask_image"]) {
+            if let gradient = GradientLink.gradient(style["mask_image"], tint: gradientTint) {
                 let size = effect.bounds.size, dark = drawsDark
                 effect.maskImage = NSImage(size: size, flipped: true) { rect in
                     if let ctx = NSGraphicsContext.current?.cgContext {
@@ -41,15 +43,16 @@ extension NodeView {
                 effect.maskImage = nil
             }
             layer.mask = clipMask(shaped: clipBox == nil ? shaped : nil)
-            return
+            return noteClipLayer(clipBox == nil && shaped != nil ? nil : layer.mask)
         }
         layer.mask = composedMask(shaped: clipBox == nil ? shaped : nil)
+        noteClipLayer(style["mask_image"] != nil || clipBox == nil && shaped != nil ? nil : layer.mask)
     }
 
     /// `mask-image` over `clip-path` over the shaped corners, as one mask.
     func composedMask(shaped: CALayer?) -> CALayer? {
         let clip = clipMask(shaped: shaped)
-        guard let layer, let gradient = Gradient(style["mask_image"]) else { return clip }
+        guard let layer, let gradient = GradientLink.gradient(style["mask_image"], tint: gradientTint) else { return clip }
         if gradient.needsDrawing {
             // Conic and repeating masks use the drawn pixels (LLP 1077 D5, LLP 1066).
             let m = GradientImageMaskLayer()
@@ -78,6 +81,8 @@ extension NodeView {
     /// ones (`ClipPath.swift`).
     func shapedClip() -> CALayer? { ClipPath.mask(shapedOutline()) }
     func shapedOutline() -> CGPath? {
+        // A one-axis clip is square (CSS Overflow 3 §3.1).
+        if clipsOneAxis { return nil }
         if clipsToBounds || clipBox != nil, let shape = CornerShape(style["corner_shape"]),
            !(shape.isAppleContinuous && ((clipBox?.layer ?? layer)?.cornerRadius ?? 0) > 0) {
             return roundedPath(in: bounds).cgPath

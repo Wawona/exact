@@ -19,14 +19,12 @@ pub fn oversize(bytes: usize) -> String {
 }
 const MAX_DEPTH: usize = 32;
 
-/// Resource `i`'s value from its surface's published record: what the runner
-/// answers for [`SOURCE`] when its host links surfaces (LLP 1047 D3).
+/// Decode the named surface's record using this reader's declared shape (LLP 1047 D3).
 pub fn answer(
     plan: &Plan,
     records: &exact_kernel::SortedMap<String, String>,
-    i: usize,
+    row: &ResourcesRow,
 ) -> Result<Value, crate::runner::DataError> {
-    let row = &plan.resources[i];
     let name = surface_name(plan, row).ok_or_else(|| {
         crate::runner::DataError::BadArguments(format!(
             "{SOURCE} takes exactly one string-literal surface name"
@@ -41,7 +39,9 @@ pub fn surface_name<'a>(plan: &'a Plan, row: &ResourcesRow) -> Option<&'a str> {
     if row.args.len != 1 {
         return None;
     }
-    let code = plan.code(plan.arg(row.args.iter().next()?).expr);
+    let code = plan
+        .read_code(plan.code(plan.arg(row.args.iter().next()?).expr))
+        .0;
     if code.len() != 6 || code[0] != Opcode::Str as u8 || code[5] != Opcode::Return as u8 {
         return None;
     }
@@ -56,9 +56,29 @@ enum Json {
     Object(BTreeMap<String, Json>),
 }
 
+/// The members a host adds to a surface's record, never the module's: a GPU
+/// canvas's `presented` (LLP 1009 D9). A kept record never holds them.
+pub const HOST_FIELDS: &[&str] = &["presented"];
+
 /// Decode one JSON object, filling absent fields and ignoring extra keys.
 /// Errors name the field path; the runner adds the resource's name.
 pub fn decode(plan: &Plan, ty: TypesId, text: Option<&str>) -> Result<Value, String> {
+    decode_with(plan, ty, text, false)
+}
+
+/// [`decode`] what the surface's module published, [`HOST_FIELDS`] read as
+/// absent: the record kept for the next launch (LLP 1156.005 D5), where a
+/// host fact of this launch would be stale.
+pub fn decode_published(plan: &Plan, ty: TypesId, text: &str) -> Result<Value, String> {
+    decode_with(plan, ty, Some(text), true)
+}
+
+fn decode_with(
+    plan: &Plan,
+    ty: TypesId,
+    text: Option<&str>,
+    published: bool,
+) -> Result<Value, String> {
     if plan.type_(ty).kind != TypeKind::Record {
         return Err("expected a record shape".into());
     }
@@ -74,10 +94,15 @@ pub fn decode(plan: &Plan, ty: TypesId, text: Option<&str>) -> Result<Value, Str
             if reader.at != text.len() {
                 return Err(reader.error("trailing input"));
             }
-            if !matches!(value, Json::Object(_)) {
+            let Json::Object(mut fields) = value else {
                 return Err("record: expected JSON object".into());
+            };
+            if published {
+                for field in HOST_FIELDS {
+                    fields.remove(*field);
+                }
             }
-            Some(value)
+            Some(Json::Object(fields))
         }
     };
     shaped(plan, ty, json.as_ref(), "record", 0)
@@ -335,4 +360,130 @@ impl Reader<'_> {
             }
         }
     }
+}
+
+/// Structural identity of a kept public record, shared with the web target.
+/// Enum members sort lexicographically so reordering them keeps the signature
+/// stable while record field order stays significant.
+pub fn keep_signature(plan: &Plan, ty: TypesId) -> Option<Value> {
+    fn walk(plan: &Plan, ty: TypesId, depth: usize, fields: &mut Vec<Value>) -> Option<()> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        let row = plan.type_(ty);
+        fields.push(Value::Number(row.kind as u8 as f64));
+        fields.push(Value::str(plan.str(row.name)));
+        fields.push(Value::Bool(row.elem.is_some()));
+        if let Some(elem) = row.elem {
+            walk(plan, elem, depth + 1, fields)?;
+        }
+        fields.push(Value::Number(row.fields.len as f64));
+        let mut entries: Vec<_> = row
+            .fields
+            .iter()
+            .map(|f| {
+                let f = plan.field(f);
+                (plan.str(f.name), f.ty)
+            })
+            .collect();
+        if row.kind == TypeKind::String {
+            entries.sort_unstable_by_key(|(name, _)| *name);
+        }
+        for (name, ty) in entries {
+            fields.push(Value::str(name));
+            walk(plan, ty, depth + 1, fields)?;
+        }
+        Some(())
+    }
+    // Flatten the type tree so metadata does not consume the value decoder's depth budget.
+    let mut fields = Vec::new();
+    walk(plan, ty, 0, &mut fields)?;
+    Some(Value::list(fields))
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct SignatureNode<'a> {
+    kind: u8,
+    name: &'a str,
+    elem: Option<Box<SignatureNode<'a>>>,
+    fields: Vec<(&'a str, SignatureNode<'a>)>,
+}
+
+fn parse_signature(value: &Value) -> Option<SignatureNode<'_>> {
+    fn walk<'a>(items: &'a [Value], at: &mut usize, depth: usize) -> Option<SignatureNode<'a>> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        let kind = match items.get(*at)? {
+            Value::Number(n)
+                if n.is_finite()
+                    && !n.is_sign_negative()
+                    && n.fract() == 0.0
+                    && *n <= u8::MAX as f64 =>
+            {
+                let k = *n as u8;
+                TypeKind::from_wire(k)?;
+                k
+            }
+            _ => return None,
+        };
+        *at += 1;
+        let name = items.get(*at)?.as_str()?;
+        *at += 1;
+        let Value::Bool(has_elem) = *items.get(*at)? else {
+            return None;
+        };
+        *at += 1;
+        let elem = if has_elem {
+            Some(Box::new(walk(items, at, depth + 1)?))
+        } else {
+            None
+        };
+        let count = match items.get(*at)? {
+            Value::Number(n)
+                if n.is_finite()
+                    && !n.is_sign_negative()
+                    && n.fract() == 0.0
+                    && *n <= ((items.len() - *at - 1) / 5) as f64 =>
+            {
+                *n as usize
+            }
+            _ => return None,
+        };
+        *at += 1;
+        let mut fields = Vec::with_capacity(count);
+        for _ in 0..count {
+            let field_name = items.get(*at)?.as_str()?;
+            *at += 1;
+            let field_ty = walk(items, at, depth + 1)?;
+            fields.push((field_name, field_ty));
+        }
+        if kind == TypeKind::String as u8 {
+            fields.sort_unstable();
+            fields.dedup();
+        }
+        Some(SignatureNode {
+            kind,
+            name,
+            elem,
+            fields,
+        })
+    }
+    let Value::List(items) = value else {
+        return None;
+    };
+    let mut at = 0;
+    let node = walk(items, &mut at, 0)?;
+    (at == items.len()).then_some(node)
+}
+
+/// Whether a saved kept-surface signature matches the current shape's signature,
+/// comparing enum members as sets while keeping record field order significant.
+pub fn keep_signature_matches(saved: &Value, current: &Value) -> bool {
+    debug_assert!(parse_signature(current).is_some());
+    saved == current
+        || matches!(
+            (parse_signature(saved), parse_signature(current)),
+            (Some(a), Some(b)) if a == b
+        )
 }

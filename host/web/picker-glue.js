@@ -6,6 +6,7 @@
 // metadata), and delivered as `change` (host kind 26). Under the agent the
 // driver's bytes arrive as Files and take the same path (D9). Also loaded
 // by the first `app:/` source an `image` or `video` shows (D7): `appURL`,
+// or a GPU surface reads (LLP 1133.039 D11): `appFile`,
 // and by a `share` with `files=` (LLP 1125 D12): `share`.
 const picked = new Map(); // app:/tmp/picked/… → File
 const urls = new Map(); // app:/… → [its object URL, the version it was made from], for `image`/`video` (D7)
@@ -16,44 +17,79 @@ let emptied; // the store once `app:/tmp/picked/` is emptied, at this page's fir
 // the page's launch URL's), so what a pick puts there the data module reads.
 function fileStore(appId) {
   return opened ??= (async () => {
+    let store;
     try {
       const { storageKey } = await import('./storage-environment.js');
       const key = storageKey(appId);
       if (key == null) return null;
       const { createFileStore } = await import('./storage-fs.js');
-      return createFileStore(key);
+      store = createFileStore(key);
+      await store.stat('app:/tmp');
+      return store;
     } catch (error) {
+      store?.close();
       console.warn('exact: the app\'s files are not available', String(error));
       return null;
     }
   })();
 }
 
-/** An `app:/` source for an `image` or `video` (D7): an object URL for the
- * app's own file — one this page picked, or one in its store (a pick the
- * data module kept in `app:/data`, after a reload too) — or '' when there is
- * none. A file that changed gets a new URL; the last one is revoked. */
-async function appURL(path, appId) {
+export async function appFile(path, appId) {
   const file = picked.get(path);
-  if (file) return made(path, file, file);
-  try {
-    const s = await fileStore(appId);
-    if (!s) return '';
-    const { blob, modifiedMs } = await s.blob(path, typeFor(path));
-    return made(path, blob, `${modifiedMs}:${blob.size}`);
-  } catch {
-    return ''; // no such file, or not an app:/data|cache|tmp path: nothing to show
-  }
+  // Opening the app's store can succeed while preparing the picked directory fails.
+  const store = await (file ? emptied : fileStore(appId));
+  if (store) return store.blob(path, typeFor(path));
+  if (file) return { blob: file, version: file };
+  throw new Error('this page has no app files');
+}
+
+const urlPending = new Map();
+/** An `app:/` source for an `image` or `video` (D7): an object URL for the
+ * app's current file in its store, or this page's unstored pick — or '' when
+ * there is none. A file that changed gets a new URL; the last one is revoked,
+ * as a deleted file's is (`retire`). Concurrent readers of the same path share
+ * the newest in-flight lookup instead of observing an empty cache while the
+ * later read is still pending, and completed misses retain no map entries. */
+async function appURL(path, appId) {
+  let promise;
+  promise = (async () => {
+    try {
+      const { blob, version } = await appFile(path, appId);
+      if (urlPending.get(path) !== promise) return urlPending.get(path) ?? urls.get(path)?.[0] ?? '';
+      return made(path, blob, version);
+    } catch {
+      if (urlPending.get(path) !== promise) return urlPending.get(path) ?? urls.get(path)?.[0] ?? '';
+      const was = urls.get(path);
+      urls.delete(path);
+      if (was) retire(was[0]);
+      return ''; // no such file, or not an app:/data|cache|tmp path: nothing to show
+    } finally {
+      if (urlPending.get(path) === promise) urlPending.delete(path);
+    }
+  })();
+  urlPending.set(path, promise);
+  return promise;
 }
 function made(path, blob, version) {
   const was = urls.get(path);
-  if (was?.[1] === version) return was[0];
-  if (was) URL.revokeObjectURL(was[0]);
+  if (was && was[1] === version) return was[0];
   const url = URL.createObjectURL(blob);
   urls.set(path, [url, version]);
+  if (was) retire(was[0]);
   return url;
 }
+// A URL the cache has stopped answering is revoked in the next task, not at
+// once. An element shown the cached URL earlier in this task (symbols.js
+// `appSource`, at its mount) resolves it in a microtask (HTML, "update the
+// image data"), and in Chromium a URL revoked before that microtask fails to
+// load. By the next task that fetch holds its blob, which a revoke does not
+// take from it (URL Standard, "blob URL entry"), and the reader this lookup
+// answers has taken the new URL.
+function retire(url) {
+  setTimeout(() => URL.revokeObjectURL(url), 0);
+}
 globalThis.exact.appURL = appURL;
+globalThis.exact.appURLCached = path => urls.get(path)?.[0] ?? null;
 
 // A bundled page's given files (LLP 1020.001 D7): for a page of the app's origin
 // under its `assets/` or `deck/` (an .html or .htm file), read as the URL parser
@@ -94,7 +130,7 @@ async function framePage(el, state, appId, given, committed, admit) {
   const notGiven = (path, why) => console.warn(`exact: iframe ${state.path}: ${path} is not given (${why})`);
   for (const path of given.paths) {
     if (!GIVEN.test(path)) { notGiven(path, 'a page is given app:/cache and app:/tmp files only'); continue; }
-    try { blobs.set(path, picked.get(path) ?? (await store.blob(path, typeFor(path))).blob); } catch { notGiven(path, store ? 'no such file' : 'this page has no app files'); }
+    try { blobs.set(path, (await appFile(path, appId)).blob); } catch { notGiven(path, store ? 'no such file' : 'this page has no app files'); }
   }
   if (!state.live) return;
   const urls = new Map([...blobs].map(([path, blob]) => [path, URL.createObjectURL(shown(blob))])), dispose = state.dispose;
@@ -119,8 +155,7 @@ export async function appFrame(el, state, appId, committed = () => {}, admit = (
   }
   try {
     const path = state.path.split(/[?#]/, 1)[0];
-    const store = await fileStore(appId);
-    const blob = picked.get(path) ?? (await store.blob(path, typeFor(path))).blob;
+    const { blob } = await appFile(path, appId);
     if (!state.live) return;
     // Chrome refuses PDF viewers in every sandbox, including allow-same-origin.
     if (blob.type.split(';', 1)[0].toLowerCase() === 'application/pdf' && el.hasAttribute('sandbox'))
@@ -161,11 +196,15 @@ globalThis.exact.picker = function install(host) {
         size.width = bitmap.width; size.height = bitmap.height; bitmap.close();
       } else if (file.type.startsWith('video/')) {
         const video = document.createElement('video'), url = URL.createObjectURL(file);
-        video.preload = 'metadata'; video.muted = true;
-        await new Promise((resolve, reject) => { video.onloadedmetadata = resolve; video.onerror = reject; video.src = url; });
-        size.width = video.videoWidth; size.height = video.videoHeight;
-        if (Number.isFinite(video.duration)) size.duration = video.duration;
-        URL.revokeObjectURL(url);
+        try {
+          video.preload = 'metadata'; video.muted = true;
+          await new Promise((resolve, reject) => { video.onloadedmetadata = resolve; video.onerror = reject; video.src = url; });
+          size.width = video.videoWidth; size.height = video.videoHeight;
+          if (Number.isFinite(video.duration)) size.duration = video.duration;
+        } finally {
+          video.removeAttribute?.('src');
+          URL.revokeObjectURL(url);
+        }
       }
     } catch { /* delivered without the size fields (D3) */ }
     return size;
@@ -209,7 +248,12 @@ globalThis.exact.picker = function install(host) {
       }
       try {
         const handle = await chosen, w = await handle.createWritable();
-        await w.write(bytes); await w.close();
+        try {
+          await w.write(bytes); await w.close();
+        } catch (e) {
+          try { await w.abort?.(); } catch {}
+          throw e;
+        }
         saved(dispatch, r.view, handle.name);
       } catch (e) { unsaved(dispatch, r.view, e?.name === 'AbortError' ? 'saveFile: cancelled' : `saveFile: refused: ${e?.name ?? e}`); }
     },
@@ -235,16 +279,50 @@ globalThis.exact.picker = function install(host) {
       let made;
       try {
         made = await Promise.all(files.map(async ({ path }) => {
-          const name = path.split('/').pop(), type = typeFor(name), file = picked.get(path);
-          if (file) return new File([file], name, { type });
-          const s = await fileStore(host.appId);
-          if (!s) throw new Error('this page has no app files');
-          return new File([(await s.blob(path, type)).blob], name, { type });
+          const name = path.split('/').pop(), type = typeFor(name);
+          return new File([(await appFile(path, host.appId)).blob], name, { type });
         }));
       } catch (e) { return `share: refused: ${e?.message ?? e}`; }
       const members = { ...Object.fromEntries(Object.entries(data).filter(([, v]) => v != null)), files: made };
       if (typeof navigator.canShare !== 'function' || !navigator.canShare(members)) return 'share: refused: this browser cannot share these files';
       return navigator.share(members).then(() => 'share: shared', e => e?.name === 'AbortError' ? 'share: dismissed' : `share: refused: ${e?.name ?? e}`);
+    },
+    /** `showFile(path, title=)` (LLP 1069.012 D3): read `app:/` bytes and either
+     * navigate the synchronously opened, opener-severed `tab` to a strictly
+     * allowlisted passive inline MIME Blob URL (PDF, plain text, raster image,
+     * audio, video) or force an `application/octet-stream` `<a download>` for
+     * active/scriptable/unknown types (.html, .htm, .xhtml, .svg, .xml, etc.). */
+    async showFile(path, title, tab) {
+      let blob;
+      try {
+        blob = (await appFile(path, host.appId)).blob;
+      } catch (e) {
+        try { tab?.close?.(); } catch {}
+        return `showFile: refused: ${e?.message ?? e}`;
+      }
+      const base = path.split('/').pop() || 'file';
+      const safeMime = passiveInlineMime(base);
+      if (safeMime && tab) {
+        const url = URL.createObjectURL(new Blob([blob], { type: safeMime }));
+        try {
+          if (typeof tab.location?.replace === 'function') tab.location.replace(url);
+          else tab.location.href = url;
+        } catch {
+          try { tab.location = url; } catch {}
+        }
+        setTimeout(() => URL.revokeObjectURL(url), 60_000);
+        return 'showFile: opened';
+      }
+      try { tab?.close?.(); } catch {}
+      const cleanName = (typeof title === 'string' && title.trim() ? title.trim() : base)
+        .replace(/[/\\\x00-\x1f\x7f]/g, '_');
+      const url = URL.createObjectURL(new Blob([blob], { type: 'application/octet-stream' }));
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = cleanName && cleanName !== '.' && cleanName !== '..' ? cleanName : base;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      return 'showFile: opened';
     },
     /** The element's own `change`: what the person chose. */
     change: (el, id) => el.files?.length ? deliver(id, [...el.files], since()).finally(() => { el.value = ''; }) : Promise.resolve(),
@@ -272,7 +350,47 @@ function pinnedTo(api, g, pin) {
 
 // A browser's guess from the name, for the agent's files.
 function typeFor(name) {
-  const ext = name.toLowerCase().split('.').pop();
-  return { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp', heic: 'image/heic', heif: 'image/heif', avif: 'image/avif',
-    svg: 'image/svg+xml', mp3: 'audio/mpeg', wav: 'audio/wav', m4a: 'audio/mp4', ogg: 'audio/ogg', mp4: 'video/mp4', mov: 'video/quicktime', m4v: 'video/x-m4v', webm: 'video/webm', pdf: 'application/pdf', html: 'text/html', htm: 'text/html', xhtml: 'application/xhtml+xml', xml: 'application/xml', json: 'application/json', md: 'text/markdown', txt: 'text/plain', log: 'text/plain', csv: 'text/csv', tsv: 'text/tab-separated-values', css: 'text/css', yaml: 'application/yaml', yml: 'application/yaml' }[ext] ?? 'application/octet-stream';
+  const ext = name.includes('.') ? name.toLowerCase().split('.').pop() : '';
+  const types = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp', heic: 'image/heic', heif: 'image/heif', avif: 'image/avif', tif: 'image/tiff', tiff: 'image/tiff',
+    bmp: 'image/bmp', ico: 'image/vnd.microsoft.icon',
+    svg: 'image/svg+xml', mp3: 'audio/mpeg', wav: 'audio/wav', m4a: 'audio/mp4', ogg: 'audio/ogg', mp4: 'video/mp4', mov: 'video/quicktime', m4v: 'video/x-m4v', webm: 'video/webm', pdf: 'application/pdf', html: 'text/html', htm: 'text/html', xhtml: 'application/xhtml+xml', xml: 'application/xml', json: 'application/json', md: 'text/markdown', markdown: 'text/markdown', txt: 'text/plain', log: 'text/plain', csv: 'text/csv', tsv: 'text/tab-separated-values', css: 'text/css', yaml: 'application/yaml', yml: 'application/yaml' };
+  return Object.hasOwn(types, ext) ? types[ext] : 'application/octet-stream';
+}
+
+// Strictly passive inline MIME allowlist for `showFile` (LLP 1069.012 D3).
+// Excludes .html, .htm, .xhtml, .svg, .xml, scripts, and unknown types to prevent
+// same-origin Blob XSS.
+const PASSIVE_INLINE_MIME = {
+  pdf: 'application/pdf',
+  txt: 'text/plain;charset=utf-8',
+  log: 'text/plain;charset=utf-8',
+  md: 'text/plain;charset=utf-8',
+  markdown: 'text/plain;charset=utf-8',
+  csv: 'text/plain;charset=utf-8',
+  tsv: 'text/plain;charset=utf-8',
+  json: 'text/plain;charset=utf-8',
+  yaml: 'text/plain;charset=utf-8',
+  yml: 'text/plain;charset=utf-8',
+  css: 'text/plain;charset=utf-8',
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  avif: 'image/avif',
+  bmp: 'image/bmp',
+  ico: 'image/x-icon',
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  m4a: 'audio/mp4',
+  ogg: 'audio/ogg',
+  flac: 'audio/flac',
+  mp4: 'video/mp4',
+  webm: 'video/webm',
+  mov: 'video/quicktime',
+  m4v: 'video/x-m4v',
+};
+function passiveInlineMime(name) {
+  const ext = name.includes('.') ? name.toLowerCase().split('.').pop() : '';
+  return Object.hasOwn(PASSIVE_INLINE_MIME, ext) ? PASSIVE_INLINE_MIME[ext] : null;
 }

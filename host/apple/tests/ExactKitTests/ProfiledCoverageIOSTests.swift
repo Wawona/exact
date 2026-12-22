@@ -3,6 +3,7 @@ import UIKit
 import XCTest
 import CoreText
 @testable import ExactKit
+@testable import ExactImages
 
 final class ProfiledCoverageIOSTests: XCTestCase {
     private let space = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
@@ -125,7 +126,7 @@ final class ProfiledCoverageIOSTests: XCTestCase {
         let key = TextRasterKey(spec: node.paragraphSpec(), size: node.bounds.size, box: node.paragraphBox(), scale: 1)
         node.textRasterKey = key; node.textRasterReady = false
         node.showTextRaster(TextRasterImage(TextDrawing("HH", color: UIColor.red.cgColor, baseline: 15, frame: node.bounds), covered: node.bounds), for: key)
-        let box = try XCTUnwrap(node.specs?.rasterView)
+        let box = try XCTUnwrap(node.textView)
         presenter.apply(wireBatch([
             ["op": "create", "id": 2, "kind": "view"], ["op": "create", "id": 3, "kind": "view"],
             ["op": "children", "id": 1, "ids": [2, 3]]
@@ -166,11 +167,10 @@ final class ProfiledCoverageIOSTests: XCTestCase {
         presenter.textRasters.settleVisible(nodes)
         for node in nodes {
             let view = try XCTUnwrap(node.textRasterLayer?.delegate as? CoverageImageView)
-            let holder = try XCTUnwrap(node.specs?.rasterView)
-            XCTAssertTrue(holder.superview === node)
-            XCTAssertTrue(view.superview === holder.lines)
-            XCTAssertTrue(view.layer.superlayer === holder.lines.layer)
-            XCTAssertTrue(holder.layer === node.textBoxLayer)
+            // In the paragraph's own view, with no text box (LLP 1171 D7)
+            XCTAssertTrue(view.superview === node && view.layer.superlayer === node.layer)
+            XCTAssertTrue(node.textView === view)
+            XCTAssertNil(node.specs?.rasterView)
             let coverage = try XCTUnwrap(view.coverage)
             XCTAssertEqual(coverage.mask.bitsPerPixel, 8)
             XCTAssertEqual(coverage.color.alpha, 1)
@@ -213,7 +213,10 @@ final class ProfiledCoverageIOSTests: XCTestCase {
             if warmed {
                 TextRenderMetrics.shared.start()
                 defer { TextRenderMetrics.shared.stop() }
-                presenter.apply(wireBatch(operations(0..<1) + [["op": "children", "id": 1, "ids": [2]]]))
+                // Below the port, so a worker paints it: a batch paints the new
+                // words that show in its own frame, on the main thread.
+                let below: [String: Any] = ["op": "frame", "id": 2, "x": 0.0, "y": 900.0, "w": 340.0, "h": 24.0]
+                presenter.apply(wireBatch(operations(0..<1) + [below, ["op": "children", "id": 1, "ids": [2]]]))
                 presenter.textRasters.settleVisible([try XCTUnwrap(presenter.views[2])])
                 TextRenderMetrics.shared.stop()
                 let spans = try XCTUnwrap(TextRenderMetrics.shared.snapshot(origin: 0)["rows"] as? [[Any]])
@@ -221,7 +224,10 @@ final class ProfiledCoverageIOSTests: XCTestCase {
                 XCTAssertEqual(paints.count, 1)
                 XCTAssertEqual(paints.first?[4] as? Bool, false, "the worker carries its painted mask through settlement; publication does not repaint it")
             }
-            presenter.apply(wireBatch(operations((warmed ? 1 : 0)..<20) + [["op": "children", "id": 1, "ids": Array(2..<22)]]))
+            // The warmed paragraph moves into the port, above the rest.
+            let warmedInPlace: [String: Any] = ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 340.0, "h": 24.0]
+            let rest = warmed ? [warmedInPlace] + operations(1..<20) : operations(0..<20)
+            presenter.apply(wireBatch(rest + [["op": "children", "id": 1, "ids": Array(2..<22)]]))
             let nodes = (2..<22).compactMap { presenter.views[UInt32($0)] }
             presenter.textRasters.ensureUrgent(nodes)
             presenter.textRasters.settleVisible(nodes)

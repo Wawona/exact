@@ -1,4 +1,5 @@
 #if os(iOS)
+import ObjectiveC
 import UIKit
 import UIKit.UIGestureRecognizerSubclass
 import XCTest
@@ -60,12 +61,12 @@ final class GesturePrecedenceIOSTests: XCTestCase {
 
     func testAPointerNodeObservesItsTouchWithoutPreventingAnything() throws {
         let p = host([
-            ["op": "create", "id": 1, "kind": "button", "handlers": ["press", "pointerdown", "pointerup"]],
+            ["op": "create", "id": 1, "kind": "button", "handlers": ["press", "pointerdown", "pointerup", "pointercancel"]],
             ["op": "roots", "ids": [1]],
             ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 200.0, "h": 100.0]
         ])
         var log: [String] = []
-        p.onPointer = { id, kind, _ in log.append("\(kind == .down ? "down" : kind == .up ? "up" : "move") \(id)") }
+        p.onPointer = { id, kind, _ in log.append("\(kind == .down ? "down" : kind == .up ? "up" : kind == .cancel ? "cancel" : "move") \(id)") }
         let node = try XCTUnwrap(p.views[1])
         let g = try XCTUnwrap(node.gestureRecognizers?.compactMap { $0 as? PointerRecognizer }.first)
         XCTAssertFalse(g.cancelsTouchesInView)
@@ -76,11 +77,65 @@ final class GesturePrecedenceIOSTests: XCTestCase {
         XCTAssertEqual(log, ["down 1"])
         g.touchesMoved([touch], with: UIEvent())
         g.touchesCancelled([touch], with: UIEvent())
-        XCTAssertEqual(log, ["down 1", "up 1"], "a cancel is an up")
+        XCTAssertEqual(log, ["down 1", "cancel 1"])
         // Without the handlers the observer goes.
         node.handlers = ["press"]
         node.updateContextGestures()
         XCTAssertNil(node.gestureRecognizers?.first { $0 is PointerRecognizer })
+    }
+
+    /// The touch an observer holds can end without its end reaching it (a
+    /// pull-down's menu takes the tap that opened it). The next touch is
+    /// observed anyway: the ended one is lifted first, as its end would have
+    /// lifted it, and the observer fails at the next lift. Left possible,
+    /// it kept UIKit from resetting the touch's other recognizers, and a
+    /// sheet's scroll view never began another pan.
+    func testAnObserverWhoseHeldTouchEndedUnseenObservesTheNextTouch() throws {
+        let p = host([
+            ["op": "create", "id": 1, "kind": "button", "handlers": ["press", "pointerdown", "pointerup", "pointercancel"]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 200.0, "h": 100.0]
+        ])
+        var log: [String] = []
+        p.onPointer = { id, kind, _ in log.append("\(kind == .down ? "down" : kind == .up ? "up" : kind == .cancel ? "cancel" : "move") \(id)") }
+        let node = try XCTUnwrap(p.views[1])
+        let g = try XCTUnwrap(node.gestureRecognizers?.compactMap { $0 as? PointerRecognizer }.first)
+        let opened = LiftedTouch()
+        g.touchesBegan([opened], with: UIEvent())
+        XCTAssertEqual(log, ["down 1"])
+        opened.lifted = true
+        let next = UITouch()
+        g.touchesBegan([next], with: UIEvent())
+        XCTAssertEqual(log, ["down 1", "up 1", "down 1"], "the ended touch lifted, the next one observed")
+        g.touchesEnded([next], with: UIEvent())
+        XCTAssertEqual(log, ["down 1", "up 1", "down 1", "up 1"])
+    }
+
+    /// A touch the observer never takes (its node is disabled) fails it when
+    /// it ends: holding none, it is done, so UIKit resets the touch's other
+    /// recognizers. UIKit resets a failed recognizer inside the setter outside
+    /// its own dispatch, so the states it is given are recorded as they are set.
+    func testAnObserverFailsWhenATouchItNeverTookEnds() throws {
+        let p = host([
+            ["op": "create", "id": 1, "kind": "button", "handlers": ["press", "pointerdown", "pointerup", "pointercancel"]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 200.0, "h": 100.0]
+        ])
+        var log: [String] = []
+        p.onPointer = { id, kind, _ in log.append("\(kind == .down ? "down" : "up") \(id)") }
+        let node = try XCTUnwrap(p.views[1])
+        let g = try XCTUnwrap(node.gestureRecognizers?.compactMap { $0 as? PointerRecognizer }.first)
+        let uikit = try XCTUnwrap(class_getInstanceMethod(UIGestureRecognizer.self, #selector(setter: UIGestureRecognizer.state)))
+        let recorded = try XCTUnwrap(class_getInstanceMethod(UIGestureRecognizer.self, #selector(UIGestureRecognizer.recordedState(_:))))
+        method_exchangeImplementations(uikit, recorded)
+        statesSet = []
+        defer { method_exchangeImplementations(uikit, recorded); statesSet = [] }
+        node.props["disabled"] = "true"
+        let touch = UITouch()
+        g.touchesBegan([touch], with: UIEvent())
+        XCTAssertEqual(log, [], "a disabled node's observer takes no touch")
+        g.touchesEnded([touch], with: UIEvent())
+        XCTAssertTrue(statesSet.contains { $0.recognizer === g && $0.state == .failed }, "its lift ends it")
     }
 
     /// A touch's offsets are from the content box layout sent: a padding the
@@ -126,7 +181,7 @@ final class GesturePrecedenceIOSTests: XCTestCase {
         XCTAssertFalse(inner.nearer(touched))
         XCTAssertFalse(outer.nearer(p.views[1]), "a touch on the outer node itself is its own")
         var log: [String] = []
-        p.onPointer = { id, kind, _ in log.append("\(kind == .down ? "down" : kind == .up ? "up" : "move") \(id)") }
+        p.onPointer = { id, kind, _ in log.append("\(kind == .down ? "down" : kind == .up ? "up" : kind == .cancel ? "cancel" : "move") \(id)") }
         let touch = UITouch()
         inner.touchesBegan([touch], with: UIEvent())
         inner.touchesEnded([touch], with: UIEvent())
@@ -150,7 +205,7 @@ final class GesturePrecedenceIOSTests: XCTestCase {
         var log: [String] = []
         // The inner node's handler calls `stopPropagation()`: the batch it commits sets the flag.
         p.onPointer = { id, kind, _ in
-            log.append("\(kind == .down ? "down" : kind == .up ? "up" : "move") \(id)")
+            log.append("\(kind == .down ? "down" : kind == .up ? "up" : kind == .cancel ? "cancel" : "move") \(id)")
             if id == 2, kind == .down { p.propagationStopped = true }
         }
         let inner = try XCTUnwrap(p.views[2]?.gestureRecognizers?.compactMap { $0 as? PointerRecognizer }.first)
@@ -187,7 +242,9 @@ final class GesturePrecedenceIOSTests: XCTestCase {
     }
 
     /// A clip (1) holding the photo (2) and its handle (3), with `touchAction`
-    /// on the handle and the clip above it.
+    /// on the handle and the clip above it. The handle has no press, so its
+    /// pan and pinch are on the window and take only a touch that begins in
+    /// the handle (PassingHandleIOS.swift).
     private func photo(handle: String, clip: String = "auto") -> (Presenter, NodeView) {
         let p = host([
             ["op": "create", "id": 1, "kind": "view", "style": ["touch_action": clip]],
@@ -203,17 +260,40 @@ final class GesturePrecedenceIOSTests: XCTestCase {
         return (p, p.views[3]!)
     }
 
+    /// UIKit's translation for a touch starts where it recognized the pan, so
+    /// the handle keeps where the pan's finger touched down while no other
+    /// finger has joined it, whether the two landed together or not (LLP
+    /// 1002, 2026-11-23).
+    func testThePhotoKeepsWhereItsPansOnlyFingerTouchedDown() throws {
+        let (p, handle) = photo(handle: "none")
+        let pan = try XCTUnwrap(handle.transformRecognizer), contact = try XCTUnwrap(handle.contact)
+        let first = LiftedTouch(), second = LiftedTouch(), next = LiftedTouch()
+        XCTAssertNil(contact.panDown, "no touch received")
+        first.at = CGPoint(x: 201, y: 100)
+        XCTAssertTrue(handle.gestureRecognizer(pan, shouldReceive: first), "the pan takes a finger in the handle")
+        XCTAssertEqual(contact.panDown, CGPoint(x: 201, y: 100), "one finger")
+        second.at = CGPoint(x: 201, y: 180)
+        XCTAssertTrue(handle.gestureRecognizer(pan, shouldReceive: second), "the pan takes a second finger in the handle")
+        XCTAssertNil(contact.panDown, "a second finger while the first is down")
+        (first.lifted, second.lifted) = (true, true)
+        next.at = CGPoint(x: 180, y: 120)
+        XCTAssertTrue(handle.gestureRecognizer(pan, shouldReceive: next), "the pan takes the next finger in the handle")
+        XCTAssertEqual(contact.panDown, CGPoint(x: 180, y: 120), "the next contact")
+        withExtendedLifetime(p) {}
+    }
+
     /// LLP 1057.001 §4: the binding's pan takes two fingers and a pinch rides
     /// with it — the one simultaneity, and only that pair's.
     func testThePhotoHandleHasATwoFingerPanAndASimultaneousPinch() throws {
         let (p, handle) = photo(handle: "none")
         let pan = try XCTUnwrap(handle.transformRecognizer)
-        let pinch = try XCTUnwrap(handle.transformContact?.pinch)
+        let pinch = try XCTUnwrap(handle.contact?.pinch)
         XCTAssertEqual(pan.maximumNumberOfTouches, 2)
-        XCTAssertTrue(handle.gestureRecognizers?.contains(pinch) == true)
-        XCTAssertTrue(handle.gestureRecognizer(pan, shouldRecognizeSimultaneouslyWith: pinch))
-        XCTAssertTrue(handle.gestureRecognizer(pinch, shouldRecognizeSimultaneouslyWith: pan))
-        XCTAssertFalse(handle.gestureRecognizer(pinch, shouldRecognizeSimultaneouslyWith: UIPanGestureRecognizer()))
+        XCTAssertTrue(pan.view === window && pinch.view === window,
+                      "both are on the handle's window: the pan on \(String(describing: pan.view)), the pinch on \(String(describing: pinch.view))")
+        XCTAssertTrue(handle.gestureRecognizer(pan, shouldRecognizeSimultaneouslyWith: pinch), "the pan with the pinch")
+        XCTAssertTrue(handle.gestureRecognizer(pinch, shouldRecognizeSimultaneouslyWith: pan), "the pinch with the pan")
+        XCTAssertFalse(handle.gestureRecognizer(pinch, shouldRecognizeSimultaneouslyWith: UIPanGestureRecognizer()), "the pinch with another pan")
         XCTAssertEqual(handle.transformShouldBegin(pinch), true, "touch-action none: the app pinches")
         XCTAssertNil(handle.transformShouldBegin(UIPinchGestureRecognizer()), "not the binding's")
         withExtendedLifetime(p) {
@@ -221,8 +301,9 @@ final class GesturePrecedenceIOSTests: XCTestCase {
                 "target": NSNull(), "targetKey": NSNull(), "clip": NSNull(), "clipKey": NSNull()]]))
         }
         XCTAssertNil(handle.transformRecognizer)
-        XCTAssertNil(handle.transformContact)
-        XCTAssertFalse(handle.gestureRecognizers?.contains(pinch) == true)
+        XCTAssertNil(handle.contact)
+        XCTAssertTrue(pan.view == nil && pinch.view == nil,
+                      "neither is on a view once unbound: the pan on \(String(describing: pan.view)), the pinch on \(String(describing: pinch.view))")
     }
 
     /// `pinch-zoom` is the platform's zoom (§2): where every node up allows it,
@@ -232,7 +313,7 @@ final class GesturePrecedenceIOSTests: XCTestCase {
                                                 ("auto", "auto", false), ("pinch-zoom", "manipulation", false),
                                                 ("pan-y pinch-zoom", "auto", false), ("auto", "pan-y", true)] {
             let (p, handle) = photo(handle: handleAction, clip: clipAction)
-            let pinch = try XCTUnwrap(handle.transformContact?.pinch)
+            let pinch = try XCTUnwrap(handle.contact?.pinch)
             XCTAssertEqual(handle.transformShouldBegin(pinch), app, "\(handleAction) under \(clipAction)")
             XCTAssertEqual(handle.transformShouldBegin(try XCTUnwrap(handle.transformRecognizer)), true, "the pan is unaffected")
             withExtendedLifetime(p) {}
@@ -359,6 +440,38 @@ final class GesturePrecedenceIOSTests: XCTestCase {
         withExtendedLifetime((p, q)) {}
     }
 
+    /// UIKit recognizes a touch's pan about ten points past where the finger
+    /// landed, and the scroller under that point need not be one the touch
+    /// reached. One finger's drag is asked about where it landed: beside a
+    /// sideways strip in the handle and moving onto it, the photo keeps the
+    /// drag, which the strip never received.
+    func testThePhotoPanAsksWhichScrollerWhereItsFingerLanded() throws {
+        let (p, handle) = photo(handle: "pan-x")
+        // The photo 40 points into the window, and a strip (5) over the
+        // handle's right half, four times its width inside.
+        p.apply(wireBatch([
+            ["op": "create", "id": 5, "kind": "view", "style": ["overflow_x": "scroll", "overflow_y": "hidden"]],
+            ["op": "create", "id": 6, "kind": "view"],
+            ["op": "children", "id": 5, "ids": [6]],
+            ["op": "children", "id": 3, "ids": [5]],
+            ["op": "frame", "id": 1, "x": 40.0, "y": 0.0, "w": 300.0, "h": 200.0],
+            ["op": "frame", "id": 5, "x": 150.0, "y": 0.0, "w": 150.0, "h": 200.0],
+            ["op": "content", "id": 5, "w": 600.0, "h": 200.0],
+            ["op": "frame", "id": 6, "x": 0.0, "y": 0.0, "w": 600.0, "h": 200.0]
+        ]))
+        // A finger that landed at the handle's x 147 and moved right: UIKit
+        // recognizes the pan at 157 and first reports it at 159, two points on.
+        let pan = Pan()
+        (pan.at, pan.moved, pan.speed) = (CGPoint(x: 159, y: 100), CGPoint(x: 2, y: 0), CGPoint(x: 200, y: 0))
+        handle.transformRecognizer = pan
+        XCTAssertEqual(handle.transformShouldBegin(pan), false, "no landing kept: the strip's, where UIKit recognized it")
+        let finger = LiftedTouch()
+        finger.at = CGPoint(x: 187, y: 100)
+        XCTAssertTrue(handle.gestureRecognizer(pan, shouldReceive: finger), "the pan takes a finger beside the strip, at the window's x 187")
+        XCTAssertEqual(handle.transformShouldBegin(pan), true, "landed beside the strip: the photo's")
+        withExtendedLifetime(p) {}
+    }
+
     /// Scroll chaining: a pager at its trailing edge hands a drag on to an
     /// outer pager that can take it, so the intersection runs on to that
     /// one's owner — the photo yields when it allows the axis and keeps the
@@ -420,7 +533,7 @@ final class GesturePrecedenceIOSTests: XCTestCase {
         pan.speed = CGPoint(x: -300, y: 0)
         handle.transformRecognizer = pan
         let pinch = Pinch()
-        handle.transformContact = TransformContact(pinch)
+        handle.contact = TransformContact(pinch)
         XCTAssertEqual(handle.transformShouldBegin(pan), false, "alone, the pager takes it")
         pinch.phase = .began
         XCTAssertEqual(handle.transformShouldBegin(pan), true, "with the pinch begun")
@@ -469,6 +582,21 @@ final class GesturePrecedenceIOSTests: XCTestCase {
         let stray = UIScreenEdgePanGestureRecognizer()
         UIView().addGestureRecognizer(stray)
         XCTAssertFalse(row.gestureRecognizer(swipe, shouldRequireFailureOf: stray), "nor another edge pan")
+    }
+}
+/// A touch whose phase a test ends: UIKit's end of it never reached the recognizer.
+private final class LiftedTouch: UITouch {
+    var lifted = false, at = CGPoint.zero
+    override var phase: UITouch.Phase { lifted ? .ended : .began }
+    override func location(in view: UIView?) -> CGPoint { at }
+}
+/// The states `setState:` was given, in order, while a test swaps it in.
+private var statesSet: [(recognizer: UIGestureRecognizer, state: UIGestureRecognizer.State)] = []
+extension UIGestureRecognizer {
+    /// Swapped with `setState:`, so this name calls UIKit's.
+    @objc fileprivate func recordedState(_ state: UIGestureRecognizer.State) {
+        statesSet.append((self, state))
+        recordedState(state)
     }
 }
 #endif

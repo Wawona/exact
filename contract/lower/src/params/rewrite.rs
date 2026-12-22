@@ -18,6 +18,7 @@
 use super::{full_name, token_name, ParamToken, PREFIX};
 use crate::LowerError;
 use contract_syntax::{BinOp, Component, Expr, File, Node, Span, TemplatePart};
+use std::sync::Arc;
 
 /// Whether attribute `name` of an element tagged `tag` is a row a param may
 /// stand in.
@@ -25,7 +26,7 @@ fn row(tag: &str, name: &str) -> bool {
     use crate::tags::AttrTarget;
     // A state part's row is a row (LLP 1121 D8, stage 8 F: a param read only
     // by `:active` is reached).
-    let name = contract_syntax::state::state_of(name).map_or(name, |(_, row)| row);
+    let name = contract_syntax::media::base_attr(name);
     matches!(
         crate::tags::attr(name),
         Some(AttrTarget::Styles(_) | AttrTarget::Shorthand | AttrTarget::Flex)
@@ -115,13 +116,15 @@ fn source(tag: &str, name: &str) -> bool {
 /// Each `param.<name>` whole word of `text` outside quotes, not after `#`,
 /// and (`glued`) not touching a template hole at its start or end, with its
 /// byte range and name; and the quote `text` leaves open, starting in
-/// `quote` (a template's earlier text's).
+/// `quote` (a template's earlier text's). Only dotted names matching the
+/// internal token form are included, so authored internal tokens are refused
+/// without treating ordinary dotted text as a param reference.
 fn found(
     text: &str,
     glued: (bool, bool),
     mut quote: Option<char>,
 ) -> (Vec<(usize, usize, String)>, Option<char>) {
-    let ident = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+    let ident = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
     let bytes: Vec<(usize, char)> = text.char_indices().collect();
     let mut out = Vec::new();
     let mut k = 0;
@@ -148,13 +151,22 @@ fn found(
             let tail = &text[i + PREFIX.len()..];
             let len = tail.find(|c: char| !ident(c)).unwrap_or(tail.len());
             let end = i + PREFIX.len() + len;
-            let whole = before.is_none_or(|c| !ident(c) && c != '.' && c != '#')
+            let name = &tail[..len];
+            let internal = name.split_once('.').is_some_and(|(file, rest)| {
+                file.len() == 9
+                    && file.starts_with('f')
+                    && file[1..].bytes().all(|b| b.is_ascii_hexdigit())
+                    && rest.split_once('.').is_some_and(|(component, param)| {
+                        !component.is_empty() && !param.is_empty() && !param.contains('.')
+                    })
+            });
+            let whole = before.is_none_or(|c| !ident(c) && c != '#')
                 && len > 0
-                && !tail[len..].starts_with('.')
+                && (!name.contains('.') || internal)
                 && !(glued.0 && i == 0)
                 && !(glued.1 && end == text.len());
             if whole {
-                out.push((i, end, tail[..len].to_string()));
+                out.push((i, end, name.to_string()));
             }
             while k < bytes.len() && bytes[k].0 < end {
                 k += 1;
@@ -294,13 +306,13 @@ fn walk(e: &mut Expr, value: bool, quoted: bool, f: &mut Visit<'_>) {
         }
         Expr::Binary(op, a, b, _) => {
             let joined = value && matches!(op, BinOp::Add);
-            walk(a, joined, quoted, f);
-            walk(b, joined, quoted, f);
+            walk(Arc::make_mut(a), joined, quoted, f);
+            walk(Arc::make_mut(b), joined, quoted, f);
         }
         Expr::List(items, _) => items.iter_mut().for_each(|a| walk(a, false, quoted, f)),
         Expr::Call(_, args, _) => args.iter_mut().for_each(|a| walk(a, false, quoted, f)),
+        Expr::Member(x, _, _) => walk(Arc::make_mut(x), false, quoted, f),
         Expr::Some(x, _)
-        | Expr::Member(x, _, _)
         | Expr::NamedArg(_, x, _)
         | Expr::Typed(x, _, _)
         | Expr::Unary(_, x, _) => walk(x, false, quoted, f),
@@ -343,24 +355,17 @@ fn view(list: &mut [Node], visit: &mut dyn FnMut(&mut Expr, bool)) {
                 }
                 view(children, visit);
             }
-            Node::When {
-                then, otherwise, ..
-            } => {
-                view(then, visit);
-                view(otherwise, visit);
-            }
-            Node::Each { body, .. } => view(body, visit),
-            Node::Match { some, none, .. } => {
-                view(&mut some.1, visit);
-                view(none, visit);
-            }
             Node::Use { args, children, .. } => {
                 for a in args.iter_mut() {
                     visit(&mut a.value, true);
                 }
                 view(children, visit);
             }
-            Node::Children { .. } => {}
+            node => {
+                for list in node.child_lists_mut() {
+                    view(list, visit);
+                }
+            }
         }
     }
 }
@@ -436,7 +441,7 @@ fn everything(list: &mut [Node], visit: &mut dyn FnMut(&mut Expr, bool)) {
 /// reached something other than a row's value: a text's content, an
 /// attribute that is no row, a computation in a row (a function's
 /// argument, a condition), a state, a derive or an action. Refused
-/// (`tamber-param-scope`), naming the param in full.
+/// (`forma-param-scope`), naming the param in full.
 pub fn reached(root: &Component, params: &[ParamToken]) -> Vec<LowerError> {
     // A refusal, which the design server's build, stopped at the design's
     // retention, never says (`retention_only`).
@@ -453,10 +458,12 @@ pub fn reached(root: &Component, params: &[ParamToken]) -> Vec<LowerError> {
         })
     });
     let mut out = Vec::new();
+    // A whole token, not a prefix: `…Button.color` is not `…Button.colorActive`.
+    let names = |text: &str, p: &ParamToken| param_words(text).any(|w| w == p.token);
     for (text, span) in found {
-        if let Some(p) = params.iter().find(|p| text.contains(&p.token)) {
+        for p in params.iter().filter(|p| names(&text, p)) {
             out.push(LowerError {
-                id: "tamber-param-scope",
+                id: "forma-param-scope",
                 message: format!("param `{}` reaches a place no row takes its value from (a text's content, an attribute that is no row, a function's argument or a condition), through an argument that passed it: pass it only to a prop the component writes a row's value with", p.full),
                 span,
             });
@@ -467,9 +474,9 @@ pub fn reached(root: &Component, params: &[ParamToken]) -> Vec<LowerError> {
     rest.view.clear();
     rest.params = Default::default();
     let rest = format!("{rest:?}");
-    for p in params.iter().filter(|p| rest.contains(&p.token)) {
+    for p in params.iter().filter(|p| names(&rest, p)) {
         out.push(LowerError {
-            id: "tamber-param-scope",
+            id: "forma-param-scope",
             message: format!("param `{}` reaches a state, a derive or an action, through an argument that passed it: pass it only to a prop the component writes a row's value with", p.full),
             span: p.param.span,
         });
@@ -477,10 +484,16 @@ pub fn reached(root: &Component, params: &[ParamToken]) -> Vec<LowerError> {
     out
 }
 
+/// The param tokens `text` writes, each a whole word.
+fn param_words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+        .filter(|w| w.starts_with(PREFIX))
+}
+
 /// A refusal of a param named where no component owns it.
 fn scoped(span: Span, name: &str, place: String, fix: &str) -> LowerError {
     LowerError {
-        id: "tamber-param-scope",
+        id: "forma-param-scope",
         message: format!(
             "`param.{name}` in {place}: a param is named in its own component's rows (D15); {fix}"
         ),
@@ -507,8 +520,8 @@ fn named_in(e: &mut Expr) -> Vec<(String, Span)> {
 
 /// Rewrite `param.<name>` where each component of `file` names its params
 /// (module docs) to the param's token name; refuse a name the component does
-/// not declare (`tamber-param-unknown`), and one where no component owns it
-/// (`tamber-param-scope`).
+/// not declare (`forma-param-unknown`), and one where no component owns it
+/// (`forma-param-scope`).
 pub fn rewrite(file: &mut File) -> Vec<LowerError> {
     let mut errors = Vec::new();
     // A `style` one component alone applies is that component's (LLP 1139
@@ -542,7 +555,7 @@ pub fn rewrite(file: &mut File) -> Vec<LowerError> {
             }
             for (name, span) in bad {
                 errors.push(LowerError {
-                    id: "tamber-param-unknown",
+                    id: "forma-param-unknown",
                     message: format!("`param.{name}` in the style `{}`, which `{}` alone applies: `{}` declares no param `{name}`", s.name, c.name, c.name),
                     span,
                 });
@@ -605,7 +618,7 @@ pub fn owned(file: &File) -> Vec<Owned> {
 }
 
 /// Each [`Owned`] style a component of another source applies too, in the
-/// sources made one (`tamber-param-scope`): its `param.` names were its
+/// sources made one (`forma-param-scope`): its `param.` names were its
 /// owner's, and a second applier would read them.
 pub fn escaped(file: &File, owned: &[Owned]) -> Vec<LowerError> {
     let owners = owners(file);
@@ -620,7 +633,7 @@ pub fn escaped(file: &File, owned: &[Owned]) -> Vec<LowerError> {
         for c in list.iter().map(|&i| &file.components[i]) {
             if c.span != o.owner {
                 errors.push(LowerError {
-                    id: "tamber-param-scope",
+                    id: "forma-param-scope",
                     message: format!("the style `{}` names `{}`'s params, the one component in its file that applies it, but `{}` applies it too: a style is shared by every component that applies it; write the rows on `{}`'s element, or apply the style from it alone (LLP 1139 D3)", o.name, o.owner_name, c.name, o.owner_name),
                     span: o.style,
                 });
@@ -657,17 +670,11 @@ fn owners(file: &File) -> Vec<(String, Vec<usize>)> {
                 Node::Use { children, .. } | Node::Each { body: children, .. } => {
                     classes(children, out)
                 }
-                Node::When {
-                    then, otherwise, ..
-                } => {
-                    classes(then, out);
-                    classes(otherwise, out);
+                node => {
+                    for list in node.child_lists() {
+                        classes(list, out);
+                    }
                 }
-                Node::Match { some, none, .. } => {
-                    classes(&some.1, out);
-                    classes(none, out);
-                }
-                Node::Children { .. } => {}
             }
         }
     }
@@ -732,7 +739,7 @@ fn rewrite_component(c: &mut Component, errors: &mut Vec<LowerError>) {
     }
     for (name, span) in bad {
         errors.push(LowerError {
-            id: "tamber-param-unknown",
+            id: "forma-param-unknown",
             message: format!(
                 "`param.{name}`: `{}` declares no param `{name}`{}",
                 c.name,
@@ -766,7 +773,7 @@ fn read(c: &mut Component) -> Vec<String> {
 }
 
 /// Each param of `file` no row of its component reaches, directly or
-/// through another of its params (`tamber-param-unused`); a state part's
+/// through another of its params (`forma-param-unused`); a state part's
 /// row is a row (D8, D15's `pressed`).
 pub fn unused(file: &File) -> Vec<LowerError> {
     let mut errors = Vec::new();
@@ -797,12 +804,7 @@ pub fn unused(file: &File) -> Vec<LowerError> {
                 });
             }
         }
-        let words = |text: &str| -> Vec<String> {
-            text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
-                .filter(|w| w.starts_with(PREFIX))
-                .map(str::to_string)
-                .collect()
-        };
+        let words = |text: &str| -> Vec<String> { param_words(text).map(str::to_string).collect() };
         loop {
             let more: Vec<String> = c
                 .params
@@ -820,7 +822,7 @@ pub fn unused(file: &File) -> Vec<LowerError> {
         for p in &c.params.list {
             if !reached.contains(&token_name(&identity, &p.name)) {
                 errors.push(LowerError {
-                    id: "tamber-param-unused",
+                    id: "forma-param-unused",
                     message: format!(
                         "param `{}` is read by no row of `{}`, directly or through another of its params: read it in a row or a state part's row (`param.{}`), or remove it",
                         full_name(&identity, &p.name),
@@ -855,6 +857,20 @@ mod tests {
             ),
             ["fill"]
         );
+        assert_eq!(
+            names("param.f123abcde.App.ink", (false, false)),
+            ["f123abcde.App.ink"]
+        );
+        for dotted in [
+            "https://param.example.com/icon.png",
+            "param.f123abcd.App.ink",
+            "param.f123abcdg.App.ink",
+            "param.f123abcde.App",
+            "param.f123abcde..ink",
+            "param.f123abcde.App.ink.extra",
+        ] {
+            assert!(names(dotted, (false, false)).is_empty(), "{dotted}");
+        }
         assert!(names("\"param.fill\", system-ui", (false, false)).is_empty());
         assert!(names("url(#param.fill)", (false, false)).is_empty());
         assert!(names("param.fill", (true, false)).is_empty());

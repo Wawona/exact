@@ -2,6 +2,8 @@
 import UIKit
 import XCTest
 @testable import ExactKit
+@testable import ExactNavigation
+@testable import ExactNotifications
 import ExactGroupedLists
 
 /// LLP 1075.003 §9.10 over the native fixture's Chat and Photo routes: a
@@ -47,9 +49,9 @@ final class NavigationBasicsIOSTests: XCTestCase {
         super.tearDown()
     }
 
-    private func spin(_ seconds: Double) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
+    func spin(_ seconds: Double) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
 
-    private func until(_ what: String, _ seconds: Double = 5, _ done: () -> Bool) {
+    func until(_ what: String, _ seconds: Double = 5, _ done: () -> Bool) {
         let deadline = Date().addingTimeInterval(seconds)
         while !done(), Date() < deadline { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.02)) }
         XCTAssertTrue(done(), what)
@@ -57,7 +59,7 @@ final class NavigationBasicsIOSTests: XCTestCase {
 
     /// A session over the native fixture's plan, or over the one `plan`
     /// names: `EXACT_NAVIGATION_BARS_PLAN` is `scripts/fixtures/navigation-bars.contract`.
-    private func fixture(_ label: String, plan: String = "EXACT_FIXTURE_PLAN", launch: String? = nil) throws -> ExactSession {
+    func fixture(_ label: String, plan: String = "EXACT_FIXTURE_PLAN", launch: String? = nil) throws -> ExactSession {
         let env = ProcessInfo.processInfo.environment
         let plan = try Data(contentsOf: URL(fileURLWithPath: try XCTUnwrap(env[plan], "build.mjs --test --ios compiles the fixtures' plans")))
         ExactGroupedLists.install() // navigation-bars.contract's `rows` route is a grouped list
@@ -83,18 +85,14 @@ final class NavigationBasicsIOSTests: XCTestCase {
         return session
     }
 
-    private func node(_ session: ExactSession, _ testId: String) throws -> NodeView {
+    func node(_ session: ExactSession, _ testId: String) throws -> NodeView {
         try XCTUnwrap(session.presenter.views.values.first { $0.props["testId"] == testId }, "no \(testId)")
-    }
-
-    private func tapNode(_ session: ExactSession, _ testId: String) throws {
-        _ = Agent(session: session).tap(["id": Int(try node(session, testId).id)])
     }
 
     private func journal(_ session: ExactSession) -> String { session.agent(#"{"op":"logs","since":0}"#) }
 
-    private func text(_ session: ExactSession, _ testId: String) -> String? {
-        (try? node(session, testId))?.accessibleText
+    func text(_ session: ExactSession, _ testId: String) -> String? {
+        (try? node(session, testId))?.drawnContent
     }
 
     func testNativeNavigationKeepsItsViewportWhileThePageScrolls() throws {
@@ -102,16 +100,16 @@ final class NavigationBasicsIOSTests: XCTestCase {
             throw missing("scene", "UIKit publishes pinned placements through its natural layout pass")
         }
         let session = try fixture("native-allocation", plan: "EXACT_PUSHED_TITLE_PLAN"), p = session.presenter
-        let owner = try XCTUnwrap(p.navigation.primaryOwner?.view), window = try XCTUnwrap(window)
+        let owner = try XCTUnwrap(p.navigationHost.primaryOwner?.view), window = try XCTUnwrap(window)
         let allocation = owner.convert(owner.bounds, to: window)
         try tapNode(session, "home-open-edit-overflow")
         let field = try XCTUnwrap(try node(session, "edit-draft").field)
-        until("the editor and its native screen settle") { field.isFirstResponder && !p.navigation.inTransition }
+        until("the editor and its native screen settle") { field.isFirstResponder && !p.navigationHost.inTransition }
         let agent = Agent(session: session)
         _ = agent.clock(["settle": true])
         XCTAssertEqual(owner.convert(owner.bounds, to: window), allocation, "page extent does not size the native screen")
         XCTAssertGreaterThan(p.viewport.contentSize.height, p.viewport.bounds.height)
-        let route = try XCTUnwrap(p.navigation.primaryNavigation?.topViewController as? RouteController)
+        let route = try XCTUnwrap(p.navigationHost.primaryNavigation?.topViewController as? RouteController)
         XCTAssertEqual(p.owners.told[route.node.id]?.block, .size(p.owners.block(in: route.view).size), "the editing route receives its keyboard allocation")
         XCTAssertLessThan(route.node.bounds.height, p.viewportSize.height, "the native container stays full size around the editing route")
         let before = try XCTUnwrap(p.owners.told[route.node.id]?.placement).rect
@@ -128,7 +126,7 @@ final class NavigationBasicsIOSTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(p.owners.told[route.node.id]?.placement).rect.minY,
                        before.minY + p.viewport.contentOffset.y, accuracy: 0.5, "public geometry follows the fixed allocation")
         _ = agent.back()
-        until("Home returns") { !p.navigation.inTransition }
+        until("Home returns") { !p.navigationHost.inTransition }
         try tapNode(session, "home-open-edit")
         _ = agent.clock(["settle": true])
         XCTAssertEqual(p.viewport.contentOffset, .zero, "shrinking the page restores its rest offset")
@@ -154,7 +152,7 @@ final class NavigationBasicsIOSTests: XCTestCase {
         // Every route leaves the root, which retires the container
         p.apply(wireBatch([["op": "children", "id": Int(app.id), "ids": []]]))
         view.layoutIfNeeded()
-        XCTAssertNil(p.navigation.primaryOwner)
+        XCTAssertNil(p.navigationHost.primaryOwner)
         XCTAssertEqual(p.viewport.frame, frame, "under cover the session's area is the same without the container")
         XCTAssertFalse(p.documentFixed, "the document leaves its mount with the container")
         XCTAssertTrue(p.viewport.isScrollEnabled)
@@ -170,20 +168,40 @@ final class NavigationBasicsIOSTests: XCTestCase {
         p.apply(wireBatch([["op": "props", "id": Int(try node(session, "app").id), "set": ["interactiveWidget": "resizes-visual"]]]))
         try tapNode(session, "home-open-viewport")
         XCTAssertEqual(Agent(session: session).clock(["settle": true])["settled"] as? Bool, true)
-        let nav = try XCTUnwrap(p.navigation.primaryNavigation)
+        let nav = try XCTUnwrap(p.navigationHost.primaryNavigation)
         let route = try XCTUnwrap(nav.topViewController as? RouteController)
         let page = try XCTUnwrap(route.contentViewport)
         bottomToolbar(nav, route, shown: true)
         p.apply(wireBatch([["op": "content", "id": route.node.id, "w": route.node.bounds.width, "h": page.bounds.height + 200]]))
         route.fitContentViewport()
-        let cover = try XCTUnwrap(p.navigation.covers[route.node.id]), clearance = route.bottomClearance
+        let cover = try XCTUnwrap(p.navigationHost.covers[route.node.id]), clearance = route.bottomClearance
         XCTAssertGreaterThan(clearance, 0)
         XCTAssertGreaterThan(page.contentSize.height, page.bounds.height + 40)
         page.setContentOffset(CGPoint(x: 0, y: 40), animated: false)
         XCTAssertEqual(page.contentOffset.y, 40, accuracy: 0.5)
-        p.navigation.reportCovers()
-        XCTAssertEqual(p.navigation.covers[route.node.id], cover)
+        p.navigationHost.reportCovers()
+        XCTAssertEqual(p.navigationHost.covers[route.node.id], cover)
         XCTAssertEqual(route.bottomClearance, clearance)
+    }
+
+    /// A route's page viewport takes the route's `keyboardDismissMode` as the route's props commit, and gives it up as
+    /// they clear it, while the owners' reports wait behind a slice and with no layout of the route in between
+    /// (LLP 1115.000 D9.1).
+    func testARoutesPageTakesAndClearsItsDismissModeWithTheCommitWhileOwnerReportsWait() throws {
+        guard hostedWindowScene() != nil else { throw missing("scene", "a native route mounts its page in the hosted window") }
+        let session = try fixture("route-page-dismiss-mode", plan: "EXACT_PUSHED_TITLE_PLAN"), p = session.presenter
+        p.apply(wireBatch([["op": "props", "id": Int(try node(session, "app").id), "set": ["interactiveWidget": "resizes-visual"]]]))
+        try tapNode(session, "home-open-viewport")
+        XCTAssertEqual(Agent(session: session).clock(["settle": true])["settled"] as? Bool, true)
+        let route = try XCTUnwrap(p.navigationHost.primaryNavigation?.topViewController as? RouteController)
+        let page = try XCTUnwrap(route.contentViewport), id = Int(route.node.id)
+        XCTAssertEqual(page.keyboardDismissMode, UIScrollView.KeyboardDismissMode.none, "unsaid: UIKit's")
+        session.holdFillForTests()
+        p.apply(wireBatch([["op": "props", "id": id, "set": ["keyboardDismissMode": "interactive"], "clear": []]]))
+        XCTAssertEqual(page.keyboardDismissMode, .interactive, "the route's mode reaches its page with the commit")
+        p.apply(wireBatch([["op": "props", "id": id, "set": [:], "clear": ["keyboardDismissMode"]]]))
+        XCTAssertEqual(page.keyboardDismissMode, UIScrollView.KeyboardDismissMode.none, "and leaves it with the commit that clears it")
+        XCTAssertFalse(p.interactiveKeyboardDrag)
     }
 
     func testVisualKeyboardInsetsRevealALowNativeRouteFieldWithoutAnInnerScroller() throws {
@@ -193,12 +211,12 @@ final class NavigationBasicsIOSTests: XCTestCase {
         let session = try fixture("native-visual-keyboard", plan: "EXACT_PUSHED_TITLE_PLAN"), p = session.presenter
         try tapNode(session, "home-open-edit-visual")
         let field = try node(session, "edit-draft")
-        until("the pushed editor settles") { field.field?.isFirstResponder == true && !p.navigation.inTransition }
+        until("the pushed editor settles") { field.field?.isFirstResponder == true && !p.navigationHost.inTransition }
         XCTAssertEqual(p.keyboardPolicy, "resizes-visual")
         setKeyboard(p, top: nil)
-        let route = try XCTUnwrap(p.navigation.primaryNavigation?.topViewController as? RouteController)
+        let route = try XCTUnwrap(p.navigationHost.primaryNavigation?.topViewController as? RouteController)
         let layoutAllocation = route.node.bounds.size
-        let owner = try XCTUnwrap(p.navigation.primaryOwner?.view)
+        let owner = try XCTUnwrap(p.navigationHost.primaryOwner?.view)
         let ownerFrame = owner.convert(owner.bounds, to: window)
         let keys = try XCTUnwrap(window).bounds.maxY - 250
         XCTAssertGreaterThan(field.convert(field.bounds, to: window).maxY, keys, "the authored field starts below the keyboard")
@@ -216,7 +234,7 @@ final class NavigationBasicsIOSTests: XCTestCase {
         let observation = try XCTUnwrap(Agent(session: session).layout(["id": Int(field.id)])["node"] as? [String: Any])
         let scrolls = try XCTUnwrap(observation["scroll"] as? [[String: Any]])
         let routeScroll = try XCTUnwrap(scrolls.first { $0["route"] as? Int == Int(route.node.id) })
-        XCTAssertEqual(routeScroll["sy"] as? Double, Agent.r2(content.contentOffset.y))
+        XCTAssertEqual(routeScroll["sy"] as? Double, InspectionValue.r2(content.contentOffset.y))
         let clips = try XCTUnwrap(observation["clip"] as? [[String: Any]])
         XCTAssertTrue(clips.contains { $0["id"] as? Int == Int(route.node.id) && $0["kind"] as? String == "viewport" })
         XCTAssertTrue(FocusSearch.items(p.documentMount, in: p.documentMount.bounds).contains { ($0 as? UIView) === field.field },
@@ -234,7 +252,7 @@ final class NavigationBasicsIOSTests: XCTestCase {
         p.viewport.contentInset = room
         p.hostDocument(fixed: false)
         XCTAssertEqual(p.viewport.contentInset, room, "unchanged ownership preserves room another inset writer added")
-        p.navigation.fitOwner()
+        p.navigationHost.fitOwner()
         XCTAssertEqual(p.viewport.contentInset.bottom, 40, "repinning removes only the keyboard's contribution")
         setKeyboard(p, top: nil)
         XCTAssertEqual(p.viewport.contentInset.bottom, 40, "dismissal preserves the other writer's contribution")
@@ -254,10 +272,10 @@ final class NavigationBasicsIOSTests: XCTestCase {
         session.view?.frame = host.view.bounds
         session.view?.layoutIfNeeded()
         try tapNode(session, "start-open-detail")
-        until("the route settles inside the host's tabs") { !session.presenter.navigation.inTransition }
-        let navigation = try XCTUnwrap(session.presenter.navigation.primaryNavigation)
+        until("the route settles inside the host's tabs") { !session.presenter.navigationHost.inTransition }
+        let navigation = try XCTUnwrap(session.presenter.navigationHost.primaryNavigation)
         XCTAssertTrue(navigation.tabBarController === tabs, "UIKit also sees the host's enclosing controller")
-        let container = try XCTUnwrap(session.presenter.navigation.observation()["nativeBack"] as? String)
+        let container = try XCTUnwrap(session.presenter.navigationHost.observation()["nativeBack"] as? String)
         XCTAssertEqual(container, navigation.view.accessibilityIdentifier)
         XCTAssertNotEqual(container, tabs.view.accessibilityIdentifier, "the host's tabs can contain other sessions")
     }
@@ -276,29 +294,29 @@ final class NavigationBasicsIOSTests: XCTestCase {
         XCTAssertNil(second.boot(plan: plan, size: secondView.bounds.size).error)
         firstView.layoutIfNeeded()
         secondView.layoutIfNeeded()
-        XCTAssertNil(first.presenter.navigation.observation()["nativeBack"] as? String, "a root has no native Back")
+        XCTAssertNil(first.presenter.navigationHost.observation()["nativeBack"] as? String, "a root has no native Back")
         try tapNode(first, "open-plain")
         try tapNode(second, "open-plain")
-        until("the first route settles") { !first.presenter.navigation.inTransition }
-        until("the second route settles") { !second.presenter.navigation.inTransition }
-        let firstContainer = try XCTUnwrap(first.presenter.navigation.observation()["nativeBack"] as? String)
-        let secondContainer = try XCTUnwrap(second.presenter.navigation.observation()["nativeBack"] as? String)
+        until("the first route settles") { !first.presenter.navigationHost.inTransition }
+        until("the second route settles") { !second.presenter.navigationHost.inTransition }
+        let firstContainer = try XCTUnwrap(first.presenter.navigationHost.observation()["nativeBack"] as? String)
+        let secondContainer = try XCTUnwrap(second.presenter.navigationHost.observation()["nativeBack"] as? String)
         XCTAssertNotEqual(firstContainer, secondContainer, "overlapping node ids and session labels cannot share Back's scope")
-        XCTAssertEqual(firstContainer, first.presenter.navigation.primaryOwner?.view.accessibilityIdentifier)
-        XCTAssertEqual(secondContainer, second.presenter.navigation.primaryOwner?.view.accessibilityIdentifier)
+        XCTAssertEqual(firstContainer, first.presenter.navigationHost.primaryOwner?.view.accessibilityIdentifier)
+        XCTAssertEqual(secondContainer, second.presenter.navigationHost.primaryOwner?.view.accessibilityIdentifier)
         secondView.removeFromSuperview()
-        XCTAssertNil(second.presenter.navigation.observation()["nativeBack"] as? String, "an unmounted session cannot tap Back")
-        XCTAssertEqual(first.presenter.navigation.observation()["nativeBack"] as? String, firstContainer)
+        XCTAssertNil(second.presenter.navigationHost.observation()["nativeBack"] as? String, "an unmounted session cannot tap Back")
+        XCTAssertEqual(first.presenter.navigationHost.observation()["nativeBack"] as? String, firstContainer)
         host.view.addSubview(secondView)
         secondView.layoutIfNeeded()
-        let remountedContainer = try XCTUnwrap(second.presenter.navigation.observation()["nativeBack"] as? String)
+        let remountedContainer = try XCTUnwrap(second.presenter.navigationHost.observation()["nativeBack"] as? String)
         XCTAssertNotEqual(remountedContainer, firstContainer)
-        XCTAssertEqual(remountedContainer, second.presenter.navigation.primaryOwner?.view.accessibilityIdentifier,
+        XCTAssertEqual(remountedContainer, second.presenter.navigationHost.primaryOwner?.view.accessibilityIdentifier,
                        "the driver reads the current native container after remounting")
         _ = Agent(session: first).back()
-        until("the first route returns") { !first.presenter.navigation.inTransition }
-        XCTAssertNil(first.presenter.navigation.observation()["nativeBack"] as? String)
-        XCTAssertEqual(second.presenter.navigation.observation()["nativeBack"] as? String, remountedContainer,
+        until("the first route returns") { !first.presenter.navigationHost.inTransition }
+        XCTAssertNil(first.presenter.navigationHost.observation()["nativeBack"] as? String)
+        XCTAssertEqual(second.presenter.navigationHost.observation()["nativeBack"] as? String, remountedContainer,
                        "popping one session leaves the other's Back available")
     }
 
@@ -308,9 +326,9 @@ final class NavigationBasicsIOSTests: XCTestCase {
         }
         let session = try fixture("native-viewport-interop", plan: "EXACT_PUSHED_TITLE_PLAN"), p = session.presenter
         try tapNode(session, "home-open-viewport")
-        until("the route settles") { !p.navigation.inTransition }
+        until("the route settles") { !p.navigationHost.inTransition }
         _ = Agent(session: session).clock(["settle": true])
-        let route = try XCTUnwrap(p.navigation.primaryNavigation?.topViewController as? RouteController)
+        let route = try XCTUnwrap(p.navigationHost.primaryNavigation?.topViewController as? RouteController)
         let document = try node(session, "viewport-scroll")
         let content = try XCTUnwrap(document.scroll)
         let opener = try node(session, "viewport-info-open"), info = try node(session, "viewport-info")
@@ -343,7 +361,7 @@ final class NavigationBasicsIOSTests: XCTestCase {
         session.publishFillForTests(route.node.id, wireBatch([
             ["op": "content", "id": document.id, "w": content.bounds.width, "h": extent],
             ["op": "frame", "id": target.id, "x": moved.minX, "y": moved.minY, "w": moved.width, "h": moved.height],
-        ]), generation: session.generation)
+        ]), lease: session.runtime.completionLease)
         session.landFill()
         until("the fill lands and the target is revealed") { !session.fillInFlight && p.elementScrolls.names.isEmpty && content.contentOffset.y > 0 }
         XCTAssertTrue(content.bounds.contains(target.convert(target.bounds, to: content)), "the reveal uses the target's new frame")
@@ -382,8 +400,8 @@ final class NavigationBasicsIOSTests: XCTestCase {
     }
 
     /// Home's stack with Chat pushed on it.
-    private func chat(_ session: ExactSession) throws -> (UITabBarController, UINavigationController, RouteController) {
-        let tabs = try XCTUnwrap(session.presenter.navigation.tabController)
+    func chat(_ session: ExactSession) throws -> (UITabBarController, UINavigationController, RouteController) {
+        let tabs = try XCTUnwrap(session.presenter.navigationHost.tabController)
         let nav = try XCTUnwrap(tabs.selectedViewController as? UINavigationController)
         try tapNode(session, "chat")
         until("Chat pushed") { nav.viewControllers.count == 2 && nav.transitionCoordinator == nil }
@@ -422,6 +440,20 @@ final class NavigationBasicsIOSTests: XCTestCase {
             }
         }
         until("the title pressed its group") { self.text(session, "title-presses") == "title presses 1" }
+        let heading = Int(try node(session, "title-chat").id)
+        let subtitle = Int(try node(session, "subtitle-chat").id)
+        let p = session.presenter
+        p.apply(wireBatch([
+            ["op": "props", "id": heading, "clear": ["text"]],
+            ["op": "props", "id": subtitle, "clear": ["text"]],
+            paragraphWithHiddenRun(heading, before: "Chat", hidden: " (local)", after: "", ariaHidden: false),
+            paragraphWithHiddenRun(subtitle, before: "Online", hidden: " (local)", after: "", ariaHidden: false),
+        ]))
+        p.apply(wireBatch([
+            paragraphWithHiddenRun(heading, before: "Chat", hidden: " (local)", after: ""),
+            paragraphWithHiddenRun(subtitle, before: "Online", hidden: " (local)", after: ""),
+        ]))
+        XCTAssertEqual([view.accessibilityLabel, view.accessibilityValue], ["Chat", "Online"])
         // The subtitle follows the Contract, in the same view.
         try tapNode(session, "toggle-subtitle")
         until("the subtitle left") { view.subtitle.isHidden }
@@ -469,12 +501,10 @@ final class NavigationBasicsIOSTests: XCTestCase {
 
     /// LLP 1116 D2 (amending LLP 1075.003 §9.10): a heading the header holds
     /// directly takes the first text after it as its subtitle, UIKit's own
-    /// on iOS 26 (a drawn title view before). A second text is not the
-    /// bar's: the agent marks it in its tree and screenshot and refuses a
-    /// tap on it, by the rule the bar follows (`HeaderShape.presents`).
+    /// on iOS 26 (a drawn title view before).
     func testAHeadingTheHeaderHoldsDirectlyTakesTheFirstTextAfterItAsItsSubtitle() throws {
         let session = try fixture("basics-direct-subtitle")
-        let tabs = try XCTUnwrap(session.presenter.navigation.tabController)
+        let tabs = try XCTUnwrap(session.presenter.navigationHost.tabController)
         let nav = try XCTUnwrap(tabs.selectedViewController as? UINavigationController)
         try tapNode(session, "open-plain")
         until("Plain pushed") { nav.viewControllers.count == 2 && nav.transitionCoordinator == nil }
@@ -490,19 +520,11 @@ final class NavigationBasicsIOSTests: XCTestCase {
             XCTAssertEqual(view.subtitle.text, "No Back control")
         }
         XCTAssertTrue(try node(session, "header-plain").isHidden, "the bar shows the header; iOS does not paint it")
-        // What the bar leaves out, as the agent reports it.
-        let unshown = session.presenter.navigation.unshownByBar()
-        let aside = try node(session, "aside-plain")
-        XCTAssertEqual(unshown[aside.id], NavigationHost.unshownReason)
+        // Nothing the bar leaves out, as the agent reports it.
+        let unshown = session.presenter.navigationHost.unshownByBar()
         for shown in ["header-plain", "title-plain", "subtitle-plain", "compose-plain"] {
             XCTAssertNil(unshown[try node(session, shown).id], "\(shown) is the bar's")
         }
-        let agent = Agent(session: session)
-        let tap = agent.tap(["id": Int(aside.id)])
-        XCTAssertTrue((tap["error"] as? String)?.contains("the iOS navigation bar does not show this node") == true, "\(tap)")
-        let rows = agent.decorateTree(["nodes": [["id": Int(aside.id)], ["id": Int(try node(session, "subtitle-plain").id)]]])["nodes"] as? [[String: Any]]
-        XCTAssertEqual(rows?.first?["unshown"] as? String, NavigationHost.unshownReason)
-        XCTAssertNil(rows?.last?["unshown"])
         // A heading in a wrapper with a bar item (Chat's press group aside)
         // and a box before a direct heading are not avatars: Home's badge
         // button is an item, and its title stays UIKit's.
@@ -513,14 +535,15 @@ final class NavigationBasicsIOSTests: XCTestCase {
         if #available(iOS 26.0, *) { XCTAssertNil(home.navigationItem.subtitle, "Home has no text after its heading; the stack: \(nav.viewControllers.map { "\($0.navigationItem.title ?? "?") / \($0.navigationItem.subtitle ?? "none")" })") }
     }
 
-    /// LLP 1075.003 §9.15: a readout (`role="status"`) after the header's
-    /// buttons is a trailing item with a custom view, as a hand-built bar's
-    /// "● Clock" is: its dot and monospaced text drawn as written, read by
-    /// VoiceOver as static text, the bar's and not the page's; it follows
-    /// the Contract in place, the same item and view.
-    func testAReadoutIsATrailingItemWhoseViewFollowsItInPlace() throws {
+    /// LLP 1141.004 D3: a readout (`role="status"`) after the header's buttons
+    /// is a hosted item, the rightmost: a custom view that holds the element's
+    /// own view, laid out in its block, with no glass since nothing in it
+    /// presses. It follows the Contract in place, the same item and view;
+    /// VoiceOver reads the element's own nodes, which a logical ancestor's
+    /// `aria-hidden` takes out; the agent's tap lands and presses nothing.
+    func testAReadoutIsAHostedItemThatHoldsTheElementsOwnView() throws {
         let session = try fixture("basics-readout")
-        let tabs = try XCTUnwrap(session.presenter.navigation.tabController)
+        let tabs = try XCTUnwrap(session.presenter.navigationHost.tabController)
         let nav = try XCTUnwrap(tabs.selectedViewController as? UINavigationController)
         try tapNode(session, "open-plain")
         until("Plain pushed") { nav.viewControllers.count == 2 && nav.transitionCoordinator == nil }
@@ -530,49 +553,55 @@ final class NavigationBasicsIOSTests: XCTestCase {
         let item = try XCTUnwrap(right.first, "the readout is after Compose: the rightmost item")
         XCTAssertEqual(item.accessibilityIdentifier, "readout-plain")
         XCTAssertTrue(right.contains { $0.accessibilityLabel == "Compose" }, "Compose is still an item")
-        let view = try XCTUnwrap(item.customView as? ReadoutView, "a custom view, not a title or an image")
+        let view = try XCTUnwrap(item.customView as? HostedItemView, "a custom view, not a title or an image")
+        let readout = try node(session, "readout-plain"), words = try node(session, "readout-text")
+        XCTAssertTrue(view.node === readout && readout.superview === view.stand, "the element's own view")
         XCTAssertNil(item.action, "nothing presses a readout")
-        func labels() -> [UILabel] { view.subviews.flatMap(\.subviews).compactMap { $0 as? UILabel } }
-        let label = try XCTUnwrap(labels().first)
-        XCTAssertEqual(label.text, "0 sent")
-        XCTAssertEqual(label.font.pointSize, 12)
-        XCTAssertTrue(label.font.fontName.lowercased().contains("menlo"), "the author's font: \(label.font.fontName)")
-        let dot = try XCTUnwrap(view.subviews.flatMap(\.subviews).first { !($0 is UILabel) })
-        view.layoutIfNeeded()
-        XCTAssertEqual(dot.bounds.size, CGSize(width: 7, height: 7), "the dot at its authored size")
-        XCTAssertGreaterThan(view.intrinsicContentSize.width, 7 + 6)
-        XCTAssertTrue(view.isAccessibilityElement)
-        XCTAssertTrue(view.accessibilityTraits.contains(.staticText))
-        XCTAssertEqual(view.accessibilityLabel, "0 composed", "its `aria-label`")
+        if #available(iOS 26.0, *) { XCTAssertTrue(item.hidesSharedBackground, "nothing in it presses: no glass") }
+        until("laid out in its block") { readout.frame.width > 7 + 6 && words.frame.width > 0 }
+        until("the item is the element's size") { abs(view.bounds.width - readout.frame.maxX) < 0.5 }
+        XCTAssertEqual(readout.accessibilityLabel, "0 composed", "its `aria-label`")
+        // What it leaves unsaid is the bar's: a plain bar item title's size and weight (D3); what it writes wins.
+        let unsaid = try node(session, "readout-unsaid"), bar = FieldChromeCache.barItemFont(plain.traitCollection)
+        XCTAssertEqual(unsaid.style["font_size"]?.number ?? 0, Double(bar.pointSize), accuracy: 0.01, "the bar item's size")
+        XCTAssertEqual(unsaid.style["font_weight"]?.number, 500, "and weight")
+        XCTAssertEqual(words.style["font_size"]?.number, 12, "a size it writes")
         // The bar's, not the page's: the agent does not call it unshown.
-        let unshown = session.presenter.navigation.unshownByBar()
+        let unshown = session.presenter.navigationHost.unshownByBar()
         for shown in ["readout-plain", "readout-text"] { XCTAssertNil(unshown[try node(session, shown).id], "\(shown) is the bar's") }
         // Nor the subtitle's: the first text after the heading still is.
         if #available(iOS 26.0, *) { XCTAssertEqual(plain.navigationItem.subtitle, "No Back control") }
         // The agent's tap on it is a person's: it lands, and nothing is pressed.
-        let tap = Agent(session: session).tap(["id": Int(try node(session, "readout-text").id)])
+        let tap = Agent(session: session).tap(["id": Int(words.id)])
         XCTAssertNil(tap["error"], "\(tap)")
-        XCTAssertEqual(tap["native"] as? String, "bar-readout")
+        XCTAssertNil(tap["pressed"] as? Int, "\(tap)")
         try tapNode(session, "compose-plain")
-        until("the readout follows the count") { labels().first?.text == "1 sent" }
+        until("the readout follows the count") { words.drawnContent == "1 sent" }
         XCTAssertTrue(plain.navigationItem.rightBarButtonItems?.first === item, "the same item")
-        XCTAssertTrue(item.customView === view, "the same view")
-        XCTAssertEqual(view.accessibilityLabel, "1 composed")
+        XCTAssertTrue(item.customView === view && view.node === readout, "the same view")
+        XCTAssertEqual(readout.accessibilityLabel, "1 composed")
+        // In UIKit's overflow menu the item is there by its name, dimmed.
+        let entry = try XCTUnwrap(item.menuRepresentation as? UIAction)
+        XCTAssertEqual(entry.title, "1 composed")
+        XCTAssertTrue(entry.attributes.contains(.disabled), "nothing presses a readout")
         // `aria-hidden` on the tabpanel, which UIKit holds the route apart
-        // from, takes the readout off the accessibility tree.
+        // from, takes the readout off the accessibility tree, and it speaks
+        // no change while hidden.
+        XCTAssertTrue(readout.liveSpeaks("2 sent", launching: false))
         let panel = try node(session, "panel-home")
         session.presenter.apply(wireBatch([["op": "props", "id": Int(panel.id), "set": ["accessibilityElementsHidden": "true"], "clear": []]]))
-        until("hidden by its logical ancestor") { !view.isAccessibilityElement }
+        until("hidden by its logical ancestor") { view.accessibilityElementsHidden }
+        XCTAssertFalse(readout.liveSpeaks("2 sent", launching: false), "a hidden status says nothing")
         session.presenter.apply(wireBatch([["op": "props", "id": Int(panel.id), "set": [:], "clear": ["accessibilityElementsHidden"]]]))
-        until("shown again") { view.isAccessibilityElement }
+        until("shown again") { !view.accessibilityElementsHidden }
         // A sibling button kept authored lifts the header only in part; the
-        // agent's tap on the readout still lands on the bar's.
+        // readout is still the bar's.
         let compose = try node(session, "compose-plain")
         session.presenter.apply(wireBatch([["op": "style", "id": Int(compose.id), "style": ["appearance": "none", "written": ["appearance"]]]]))
         spin(0.2)
         XCTAssertTrue(plain.navigationItem.rightBarButtonItems?.contains { $0.customView === view } == true, "still the bar's")
-        let partial = Agent(session: session).tap(["id": Int(try node(session, "readout-text").id)])
-        XCTAssertEqual(partial["native"] as? String, "bar-readout", "\(partial)")
+        XCTAssertTrue(readout.superview === view.stand)
+        XCTAssertEqual(unsaid.style["font_size"]?.number ?? 0, Double(bar.pointSize), accuracy: 0.01, "and in the bar's type")
     }
 
     /// Whether the tab bar insets a tab's content from below: a phone's (and
@@ -581,7 +610,7 @@ final class NavigationBasicsIOSTests: XCTestCase {
     private func barInsets(_ tabs: UITabBarController) -> Bool { tabs.tabBar.window != nil }
     private func barShows(_ tabs: UITabBarController) -> Bool {
         let bar: UIView? = barInsets(tabs) ? tabs.tabBar : tabs.floatingTabList
-        return NavigationHost.shownBar(bar) != nil
+        return RouteGeometry.shownBar(bar) != nil
     }
 
     private func assertTabBar(_ session: ExactSession, visible: Bool, file: StaticString = #filePath, line: UInt = #line) throws {
@@ -598,7 +627,7 @@ final class NavigationBasicsIOSTests: XCTestCase {
             throw missing("scene", "native tab accessibility uses the scene's platform projection")
         }
         let session = try fixture("basics-tabbar-ax"), p = session.presenter
-        let tabs = try XCTUnwrap(p.navigation.tabController)
+        let tabs = try XCTUnwrap(p.navigationHost.tabController)
         let agent = Agent(session: session)
         guard Presenter.axRuntimeLoaded else { throw missing("accessibility", "UIKit's accessibility runtime is not loaded") }
         func read(visible: Bool) throws {
@@ -668,7 +697,7 @@ final class NavigationBasicsIOSTests: XCTestCase {
                 XCTAssertEqual(coverage["complete"] as? Bool, true, "modal siblings intentionally exclude the native bar")
                 XCTAssertFalse((coverage["excluded"] as? [[String: Any]] ?? []).contains { $0["root"] as? String == "tab-bar" })
             }
-            let route = try XCTUnwrap(p.navigation.primaryNavigation?.topViewController?.view)
+            let route = try XCTUnwrap(p.navigationHost.primaryNavigation?.topViewController?.view)
             route.addSubview(modal)
             modal.frame = route.bounds
             nested.frame = modal.bounds
@@ -694,7 +723,7 @@ final class NavigationBasicsIOSTests: XCTestCase {
 
     func testARoutePushedWhileTheTablistIsHiddenHidesTheTabBar() throws {
         let session = try fixture("basics-tabbar")
-        let tabs = try XCTUnwrap(session.presenter.navigation.tabController)
+        let tabs = try XCTUnwrap(session.presenter.navigationHost.tabController)
         let home = try XCTUnwrap((tabs.selectedViewController as? UINavigationController)?.topViewController)
         let insets = barInsets(tabs)
         if !insets { XCTAssertNotNil(tabs.floatingTabList, "no UITabBar in the window: an iPad's floating bar") }
@@ -736,16 +765,11 @@ final class NavigationBasicsIOSTests: XCTestCase {
     /// root still hidden (UIKit brings the bar back for its root; Exact
     /// hides it again once the pop settles), another tab's root with its
     /// tablist shown, and a hatch's own value standing between those moments.
-    /// A tap on the bar's item for a tab, as UIKit asks before selecting.
-    private func tapTab(_ tabs: UITabBarController, _ index: Int) {
-        let target = tabs.viewControllers![index]
-        if tabs.delegate?.tabBarController?(tabs, shouldSelect: target) ?? true { tabs.selectedIndex = index }
-    }
-
     func testTheRootsTablistHiddenHidesTheTabBarAndShownBringsItBack() throws {
         guard #available(iOS 18.0, *) else { throw XCTSkip("setTabBarHidden is iOS 18") }
+        guard hostedWindowScene() != nil else { throw missing("scene", "on iOS 26.5 UIKit finishes an animated tab selection only in a connected scene's window") }
         let session = try fixture("basics-roottabbar")
-        let tabs = try XCTUnwrap(session.presenter.navigation.tabController)
+        let tabs = try XCTUnwrap(session.presenter.navigationHost.tabController)
         let nav = try XCTUnwrap(tabs.selectedViewController as? UINavigationController)
         let home = try XCTUnwrap(nav.topViewController as? RouteController)
         let insets = barInsets(tabs)
@@ -792,10 +816,11 @@ final class NavigationBasicsIOSTests: XCTestCase {
         XCTAssertFalse(tabs.isTabBarHidden, "an unchanged tablist writes nothing")
         tabs.setTabBarHidden(true, animated: false)
         // Another tab's root, its tablist shown: the bar Exact hid comes back.
+        let selected = { !session.presenter.navigationHost.tabSelectionInFlight }
         tapTab(tabs, 1)
-        until("the second tab's root shows the bar") { !tabs.isTabBarHidden }
+        until("the second tab's root shows the bar") { !tabs.isTabBarHidden && selected() }
         tapTab(tabs, 0)
-        until("Home, still hidden, hides it") { tabs.isTabBarHidden }
+        until("Home, still hidden, hides it") { tabs.isTabBarHidden && selected() }
         try tapNode(session, "toggle-choosing")
         until("shown") { !tabs.isTabBarHidden }
         // A pushed route's tablist hidden in place hides the bar
@@ -806,7 +831,7 @@ final class NavigationBasicsIOSTests: XCTestCase {
         try tapNode(session, "detail")
         until("Detail pushed") { nav.viewControllers.count == 2 && settled() }
         list.style["display"] = .string("none")
-        session.presenter.navigation.followTablist(nav.viewControllers.compactMap { $0 as? RouteController }, in: nav)
+        session.presenter.navigationHost.followTablist(nav.viewControllers.compactMap { $0 as? RouteController }, in: nav)
         until("hidden over Detail") { tabs.isTabBarHidden }
         list.style["display"] = .string("flex")
         // Reselecting the tab pops it to its root: Exact's own pop.
@@ -857,7 +882,7 @@ final class NavigationBasicsIOSTests: XCTestCase {
     /// no inset of UIKit's.
     func testAFooterUnderTheScrollerKeepsTheBottomCover() throws {
         let session = try fixture("basics-footer")
-        let tabs = try XCTUnwrap(session.presenter.navigation.tabController)
+        let tabs = try XCTUnwrap(session.presenter.navigationHost.tabController)
         let nav = try XCTUnwrap(tabs.selectedViewController as? UINavigationController)
         try tapNode(session, "detail")
         until("Detail pushed") { nav.viewControllers.count == 2 && nav.transitionCoordinator == nil }
@@ -871,78 +896,6 @@ final class NavigationBasicsIOSTests: XCTestCase {
         XCTAssertEqual(footer.convert(footer.bounds, to: detail.view).maxY, detail.view.bounds.maxY - detail.view.safeAreaInsets.bottom,
                        accuracy: 0.5, "the footer stays above the tab bar")
         XCTAssertNil(detail.contentScrollView(for: .bottom))
-    }
-
-    /// The bottom edge's scroller may sit deeper than the route's last child
-    /// (LLP 1116 D2, amended): a sheet whose component's root column holds
-    /// its header and then its scroller reaches the edge, as a hand-built
-    /// sheet's scroll view pinned to its view's bottom does. A footer, a
-    /// padding under it, or a sideways scroller does not.
-    func testANestedLastScrollerReachesTheBottomEdge() {
-        let p = Presenter()
-        var next: UInt32 = 0
-        func box(_ parent: NodeView?, y: CGFloat, height: CGFloat, overflow: String? = nil) -> NodeView {
-            next += 1
-            let n = NodeView(id: next, kind: "view", presenter: p)
-            n.frame = CGRect(x: 0, y: y, width: 400, height: height)
-            if let overflow { n.style[overflow == "x" ? "overflow_x" : "overflow_y"] = .string("scroll"); n.syncScroll() }
-            parent?.container.addSubview(n)
-            return n
-        }
-        // The route's cover pads 34 under its child, which stands at the foot
-        // of the route's content box less that cover: the box the kernel
-        // sends is the authored one, the cover said apart (`cover:`).
-        let route = box(nil, y: 0, height: 600)
-        let sheet = box(route, y: 0, height: 566)
-        _ = box(sheet, y: 0, height: 60)
-        let scroller = box(sheet, y: 60, height: 506, overflow: "y")
-        XCTAssertTrue(NavigationHost.bottomScroller(in: route, cover: 34) === scroller, "the component's scroller reaches the edge")
-        XCTAssertNil(NavigationHost.bottomScroller(in: route), "not with the cover unsaid: it ends 34 above the content box")
-        sheet.applyKernelContentBox(CGRect(x: 0, y: 0, width: 400, height: 546), padding: [0, 0, 20, 0])
-        XCTAssertNil(NavigationHost.bottomScroller(in: route, cover: 34), "a padding under it keeps the cover")
-        sheet.applyKernelContentBox(nil, padding: nil)
-        scroller.frame.size.height = 446
-        let footer = box(sheet, y: 506, height: 60)
-        XCTAssertNil(NavigationHost.bottomScroller(in: route, cover: 34), "a footer under it keeps the cover")
-        footer.removeFromSuperview()
-        XCTAssertNil(NavigationHost.bottomScroller(in: route, cover: 34), "nor does a scroller that ends short of its parent")
-        scroller.frame.size.height = 506
-        scroller.style["overflow_y"] = nil
-        scroller.style["overflow_x"] = .string("scroll")
-        XCTAssertNil(NavigationHost.bottomScroller(in: route, cover: 34), "a sideways scroller takes no bottom inset")
-        scroller.style["overflow_x"] = nil
-        scroller.style["overflow_y"] = .string("scroll")
-        // The route's child sized to its content, 200 points of a 600-point
-        // route: its scroller ends far above the home indicator.
-        sheet.frame.size.height = 200
-        scroller.frame.size.height = 140
-        XCTAssertNil(NavigationHost.bottomScroller(in: route, cover: 34), "a route's child short of its content box keeps the cover")
-        sheet.frame.size.height = 566
-        scroller.frame.size.height = 506
-        XCTAssertTrue(NavigationHost.bottomScroller(in: route, cover: 34) === scroller)
-        // The component's column ends in a row filling it: a side column
-        // beside the scroller reaches the edge too.
-        scroller.removeFromSuperview()
-        let split = box(sheet, y: 60, height: 506)
-        _ = box(split, y: 0, height: 506)
-        let right = box(split, y: 0, height: 506, overflow: "y")
-        right.frame.origin.x = 200
-        XCTAssertNil(NavigationHost.bottomScroller(in: route, cover: 34), "a row's scroller beside a column keeps the cover")
-        // A full-height row: a column with Save at its foot, and a scroller
-        // beside it. The Save button reaches the edge too: the cover stays.
-        sheet.removeFromSuperview()
-        let row = box(route, y: 0, height: 566)
-        let side = box(row, y: 0, height: 566)
-        _ = box(side, y: 522, height: 44)
-        let beside = box(row, y: 0, height: 566, overflow: "y")
-        beside.frame.origin.x = 200
-        XCTAssertNil(NavigationHost.bottomScroller(in: route, cover: 34), "a scroller with a sibling beside it in a row keeps the cover")
-        side.removeFromSuperview()
-        XCTAssertTrue(NavigationHost.bottomScroller(in: route, cover: 34) === beside, "the row's only child spans its bottom edge")
-        // A reversed column: its last child is at its top, above the scroller.
-        _ = box(row, y: 0, height: 60)
-        beside.frame.origin = CGPoint(x: 0, y: 60); beside.frame.size.height = 506
-        XCTAssertNil(NavigationHost.bottomScroller(in: route, cover: 34), "a last child above its sibling is not at the edge")
     }
 
     /// A route's closed menus and confirmations take no place in its flow, as
@@ -968,11 +921,11 @@ final class NavigationBasicsIOSTests: XCTestCase {
         let scroller = box(route, y: 100, height: 500, scrolls: true)
         let menu = box(route, y: 0, height: 0, props: ["popover": "auto"])
         let dialog = box(route, y: 0, height: 0, props: ["semanticTag": "dialog"])
-        XCTAssertTrue(NavigationHost.bottomScroller(in: route) === scroller)
-        XCTAssertFalse(NavigationHost.inFlow(menu))
-        XCTAssertFalse(NavigationHost.inFlow(dialog))
+        XCTAssertTrue(NavigationHost.bottomScroller(in: route, scale: 3) === scroller)
+        XCTAssertFalse(RouteGeometry.inFlow(menu))
+        XCTAssertFalse(RouteGeometry.inFlow(dialog))
         _ = box(route, y: 0, height: 0)
-        XCTAssertNil(NavigationHost.bottomScroller(in: route), "a box in the flow after it still keeps the cover")
+        XCTAssertNil(NavigationHost.bottomScroller(in: route, scale: 3), "a box in the flow after it still keeps the cover")
     }
 
     /// A route that paints no background shows what the web shows through
@@ -1022,7 +975,7 @@ final class NavigationBasicsIOSTests: XCTestCase {
         XCTAssertFalse(journal(session).contains("navigation bar visibility changed outside Exact"))
         // With no bar the edge swipe still pops it.
         let swipe = try XCTUnwrap(nav.interactivePopGestureRecognizer)
-        XCTAssertTrue(session.presenter.navigation.popMayBegin(swipe, from: CGPoint(x: 4, y: 400), in: nav.view, velocity: CGPoint(x: 600, y: 20)))
+        XCTAssertTrue(session.presenter.navigationHost.popMayBegin(swipe, from: CGPoint(x: 4, y: 400), in: nav.view, velocity: CGPoint(x: 600, y: 20)))
         // An interactive pop's start, and its cancel: UIKit asks for the
         // destination, then for the source again.
         let proxy = try XCTUnwrap(nav.delegate)
@@ -1046,7 +999,7 @@ final class NavigationBasicsIOSTests: XCTestCase {
     /// route is popped.
     func testAStackWhoseFirstRouteHasNoHeaderShowsTheBarForALaterRouteThatHasOne() throws {
         let session = try fixture("bars-per-route", plan: "EXACT_NAVIGATION_BARS_PLAN")
-        let nav = try XCTUnwrap(session.presenter.navigation.primaryNavigation)
+        let nav = try XCTUnwrap(session.presenter.navigationHost.primaryNavigation)
         let start = try XCTUnwrap(nav.topViewController as? RouteController)
         XCTAssertTrue(nav.isNavigationBarHidden, "the stack's first route has no header: no bar")
         let bare = start.view.safeAreaInsets.top
@@ -1070,7 +1023,7 @@ final class NavigationBasicsIOSTests: XCTestCase {
     /// The navigation-bars fixture's one stack, at its first route.
     private func bars(_ label: String) throws -> (ExactSession, UINavigationController, RouteController) {
         let session = try fixture(label, plan: "EXACT_NAVIGATION_BARS_PLAN")
-        let nav = try XCTUnwrap(session.presenter.navigation.primaryNavigation)
+        let nav = try XCTUnwrap(session.presenter.navigationHost.primaryNavigation)
         return (session, nav, try XCTUnwrap(nav.topViewController as? RouteController))
     }
 
@@ -1150,7 +1103,7 @@ final class NavigationBasicsIOSTests: XCTestCase {
         XCTAssertEqual(viewer.node.props["navigationBar"], "none")
         XCTAssertTrue(nav.isNavigationBarHidden, "the route asked for no bar")
         let swipe = try XCTUnwrap(nav.interactivePopGestureRecognizer)
-        XCTAssertTrue(session.presenter.navigation.popMayBegin(swipe, from: CGPoint(x: 4, y: 400), in: nav.view, velocity: CGPoint(x: 600, y: 20)),
+        XCTAssertTrue(session.presenter.navigationHost.popMayBegin(swipe, from: CGPoint(x: 4, y: 400), in: nav.view, velocity: CGPoint(x: 600, y: 20)),
                       "the edge swipe still pops it")
         try tapNode(session, "viewer-back")
         until("its own control pops it") { nav.viewControllers.count == 1 && nav.transitionCoordinator == nil }
@@ -1170,7 +1123,7 @@ final class NavigationBasicsIOSTests: XCTestCase {
     /// route pushed inside the sheet is not driven here.)
     func testASheetsFirstRouteWithNoHeaderHasNoBar() throws {
         let (session, nav, start) = try bars("bars-sheet")
-        let navigation = session.presenter.navigation
+        let navigation = session.presenter.navigationHost
         try tapNode(session, "start-open-sheet")
         until("the sheet has its own stack") { navigation.modalNavigation?.viewControllers.count == 1 }
         let sheet = try XCTUnwrap(navigation.modalNavigation)
@@ -1187,7 +1140,7 @@ final class NavigationBasicsIOSTests: XCTestCase {
     /// as its author asked (a Settings sheet's).
     func testASheetsLevelOneTitleIsLarge() throws {
         let (session, _, _) = try bars("bars-titled-sheet")
-        let navigation = session.presenter.navigation
+        let navigation = session.presenter.navigationHost
         try tapNode(session, "start-open-titled")
         until("the sheet has its own stack") { navigation.modalNavigation?.viewControllers.count == 1 }
         let route = try XCTUnwrap(navigation.modalNavigation?.topViewController as? RouteController)
@@ -1199,7 +1152,7 @@ final class NavigationBasicsIOSTests: XCTestCase {
     /// UIKit's sheets and Apple's are.
     func testASheetsHeadingOfNoLevelIsInline() throws {
         let (session, _, _) = try bars("bars-glass-title")
-        let navigation = session.presenter.navigation
+        let navigation = session.presenter.navigationHost
         try tapNode(session, "start-open-glass")
         until("the sheet has its own stack") { navigation.modalNavigation?.viewControllers.count == 1 }
         let route = try XCTUnwrap(navigation.modalNavigation?.topViewController as? RouteController)
@@ -1210,7 +1163,7 @@ final class NavigationBasicsIOSTests: XCTestCase {
     /// The presented sheet holding `name`'s route, opened from `start`, at
     /// its first detent: its controller and the route's.
     private func openSheet(_ session: ExactSession, _ name: String) throws -> (UIViewController, RouteController, UISheetPresentationController) {
-        let navigation = session.presenter.navigation
+        let navigation = session.presenter.navigationHost
         try tapNode(session, "start-open-\(name)")
         until("the sheet has its own stack") { navigation.modalNavigation?.viewControllers.count == 1 }
         let sheet = try XCTUnwrap(navigation.modalNavigation?.parent)
@@ -1256,7 +1209,6 @@ final class NavigationBasicsIOSTests: XCTestCase {
         XCTAssertEqual(alpha(route.view), 0)
     }
 
-
     /// A scroller UIKit insets lays its content out between those insets
     /// (LLP 1116.000 D1.2): Chat's column, its tall box gone, fills the port
     /// and its last line rests above the home indicator, with no scroll by
@@ -1271,7 +1223,7 @@ final class NavigationBasicsIOSTests: XCTestCase {
         XCTAssertGreaterThan(inset.top, 0, "under the bar")
         XCTAssertGreaterThan(inset.bottom, 0, "over the home indicator")
         until("the kernel has the scroller's insets") {
-            session.presenter.navigation.covers[list.id] == .inset(top: inset.top, bottom: inset.bottom)
+            session.presenter.navigationHost.covers[list.id] == .inset(top: inset.top, bottom: inset.bottom)
         }
         let bottom = chat.view.bounds.maxY - chat.view.safeAreaInsets.bottom
         let tall = { session.presenter.views.values.contains { $0.props["testId"] == "tall-chat" } }
@@ -1307,7 +1259,7 @@ final class NavigationBasicsIOSTests: XCTestCase {
         UIView.setAnimationsEnabled(false)
         defer { UIView.setAnimationsEnabled(animations) }
         let session = try fixture("bottom-plain-end")
-        let tabs = try XCTUnwrap(session.presenter.navigation.tabController)
+        let tabs = try XCTUnwrap(session.presenter.navigationHost.tabController)
         try tapNode(session, "tab-second")
         until("Second selected") { tabs.selectedIndex == 1 }
         let nav = try XCTUnwrap(tabs.selectedViewController as? UINavigationController)
@@ -1377,9 +1329,13 @@ final class NavigationBasicsIOSTests: XCTestCase {
     /// shows it there, and Chat hides it again on return.
     func testTheTabBarFollowsTheStackThroughCancelledPopsAndTabSwitches() throws {
         let session = try fixture("basics-follow")
-        let tabs = try XCTUnwrap(session.presenter.navigation.tabController)
+        let tabs = try XCTUnwrap(session.presenter.navigationHost.tabController)
         let nav = try XCTUnwrap(tabs.selectedViewController as? UINavigationController)
         let settled = { nav.transitionCoordinator == nil }
+        // The bar's hidden state, which Exact keeps with UIKit's flag (iOS 18)
+        let kept = { (hidden: Bool, what: String) in
+            if #available(iOS 18.0, *) { XCTAssertEqual(tabs.isTabBarHidden, hidden, "the kept state: \(what)") }
+        }
         try tapNode(session, "detail")
         until("Detail pushed") { nav.viewControllers.count == 2 && settled() && barShows(tabs) }
         spin(0.3)
@@ -1389,16 +1345,17 @@ final class NavigationBasicsIOSTests: XCTestCase {
         until("Chat's push started") { nav.viewControllers.count == 3 }
         XCTAssertNotNil(nav.transitionCoordinator, "the tab is switched while Chat's push runs")
         tapTab(tabs, 1)
-        until("Second selected") { tabs.selectedIndex == 1 }
+        XCTAssertEqual(tabs.selectedIndex, 1, "Second selected")
         // (Home's push ends here, or, its stack off screen, when it shows again.)
         spin(0.6)
         XCTAssertTrue(barShows(tabs), "Second's root shows the bar, Home's late push notwithstanding")
         tapTab(tabs, 0)
         until("back on Chat over Detail, hidden") { tabs.selectedIndex == 0 && settled() && nav.viewControllers.count == 3 && !barShows(tabs) }
+        kept(true, "Chat")
         spin(0.3)
         // A cancelled interactive pop back to Detail keeps it hidden; a completed one shows it.
         let pop = InteractivePop()
-        session.presenter.navigation.setAppDelegate(nav, pop)
+        session.presenter.navigationHost.setAppDelegate(nav, pop)
         pop.interactive = true
         nav.popViewController(animated: true)
         spin(0.05)
@@ -1408,10 +1365,12 @@ final class NavigationBasicsIOSTests: XCTestCase {
         until("the cancelled pop leaves Chat, the bar hidden") { settled() && nav.viewControllers.count == 3 && !barShows(tabs) }
         spin(0.3)
         XCTAssertFalse(barShows(tabs), "still hidden over Chat")
+        kept(true, "Chat, the pop cancelled")
         pop.interactive = false
         nav.popViewController(animated: true)
         until("back on Detail, the bar shows") { settled() && nav.viewControllers.count == 2 && barShows(tabs) }
-        session.presenter.navigation.setAppDelegate(nav, nil)
+        kept(false, "Detail")
+        session.presenter.navigationHost.setAppDelegate(nav, nil)
         // A route that shows the tablist pushed over Chat, which hides it: hidden still, as Chat is under it.
         nav.popToRootViewController(animated: true)
         until("back at Home") { settled() && nav.viewControllers.count == 1 && barShows(tabs) }
@@ -1423,6 +1382,7 @@ final class NavigationBasicsIOSTests: XCTestCase {
         until("Detail over Chat") { settled() && nav.viewControllers.count == 3 }
         spin(0.4)
         XCTAssertFalse(barShows(tabs), "Chat under Detail keeps the bar hidden")
+        kept(true, "Detail over Chat")
         try tapNode(session, "compose-detail") // a batch: the stack at rest is followed again
         spin(0.4)
         XCTAssertFalse(barShows(tabs), "and after an ordinary update")
@@ -1446,17 +1406,21 @@ final class NavigationBasicsIOSTests: XCTestCase {
         until("Photo pushed") { nav.viewControllers.count == 3 && nav.transitionCoordinator == nil }
         spin(0.3)
         let pop = InteractivePop()
-        session.presenter.navigation.setAppDelegate(nav, pop)
+        session.presenter.navigationHost.setAppDelegate(nav, pop)
         pop.interactive = true
         nav.popViewController(animated: true)
         spin(0.05)
         pop.interaction.update(0.4)
         spin(0.1)
         XCTAssertFalse(nav.isNavigationBarHidden, "the bar comes in with Chat, mid-pop")
+        try setCoveredBackHistoryTitle(session, route: chat)
         pop.interaction.cancel()
         until("the cancelled pop returns") { nav.transitionCoordinator == nil && nav.viewControllers.count == 3 }
         spin(0.2)
         XCTAssertTrue(nav.isNavigationBarHidden, "and leaves with the cancel")
+        XCTAssertEqual(chat.navigationItem.title, "")
+        XCTAssertEqual(chat.navigationItem.backButtonTitle, "Conversation")
+        XCTAssertEqual(chat.navigationItem.backButtonDisplayMode, .generic)
         pop.interactive = false
         nav.popViewController(animated: true)
         until("the pop lands") { nav.transitionCoordinator == nil && nav.viewControllers.count == 2 }
@@ -1464,7 +1428,7 @@ final class NavigationBasicsIOSTests: XCTestCase {
         XCTAssertFalse(nav.isNavigationBarHidden)
         XCTAssertEqual(chat.view.safeAreaInsets.top, top, accuracy: 0.5)
         XCTAssertEqual(sv.adjustedContentInset.top, inset, accuracy: 0.5)
-        XCTAssertEqual(list.scrollOrigin, list.scrollCollapsed, "an inline title has no collapse slack")
+        XCTAssertEqual(list.scrollOrigin, inset, accuracy: 0.5, "an inline title's inset is the one it has")
         list.pendingScrollTop = 100_000
         list.applyPendingScroll()
         spin(0.3)
@@ -1475,7 +1439,7 @@ final class NavigationBasicsIOSTests: XCTestCase {
 
 /// A pop the test drives: a cross-fade animator under a percent-driven
 /// interaction, as NavigationBarIOSTests' forwarded delegate does.
-final class InteractivePop: NSObject, UINavigationControllerDelegate, UIViewControllerAnimatedTransitioning {
+class InteractivePop: NSObject, UINavigationControllerDelegate, UIViewControllerAnimatedTransitioning {
     var interactive = false
     let interaction = UIPercentDrivenInteractiveTransition()
     func navigationController(_ nav: UINavigationController, animationControllerFor operation: UINavigationController.Operation,

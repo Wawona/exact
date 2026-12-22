@@ -48,7 +48,7 @@ final class DevPillTests: XCTestCase {
         view.frame = NSRect(x: 0, y: 0, width: 100, height: 100)
         try XCTUnwrap(f.window.contentView).addSubview(view)
         defer { ExactApp.shared.showDevStatus(nil); other.destroy() }
-        ExactApp.shared.showDevStatus(.preparing("building the module producer"))
+        ExactApp.shared.showDevStatus(.loop(.preparing("building the module producer")))
         let pills = { f.window.contentView?.subviews.filter { $0 === f.presenter.devPill || $0 === other.presenter.devPill } ?? [] }
         XCTAssertEqual(pills().count, 1, "one pill a window")
         let owner: ExactSession = f.presenter.devPill != nil ? f.session : other
@@ -56,6 +56,24 @@ final class DevPillTests: XCTestCase {
         owner.destroy()
         XCTAssertNotNil(heir.presenter.devPill, "the other session takes it")
         XCTAssertEqual((heir.presenter.devPill as? NSTextField)?.stringValue, "Dev loop: building the module producer…")
+    }
+
+    /// What the connection says with the last good plan on screen (LLP
+    /// 1159.001 D2): a save that did not apply, and a host to rebuild.
+    func testARefusedSaveAndAStaleHostAreSaidInThePill() throws {
+        if ExactEnv.agentMode || ExactEnv.releaseBuild { throw XCTSkip("no pill under the agent or in a release build") }
+        let f = try SheetFixture()
+        fixture = f
+        f.window.orderFrontRegardless()
+        f.settle()
+        defer { ExactApp.shared.showDevStatus(nil) }
+        let said = { (f.presenter.devPill as? NSTextField)?.stringValue }
+        ExactApp.shared.showDevStatus(.refused("app.contract:41:7 unknown attribute `colour`"))
+        XCTAssertEqual(said(), "Edit not applied: app.contract:41:7 unknown attribute `colour`")
+        ExactApp.shared.showDevStatus(.stale)
+        XCTAssertEqual(said(), "Rebuild this app: its native code changed")
+        ExactApp.shared.showDevStatus(nil)
+        XCTAssertNil(f.presenter.devPill)
     }
 
     /// Through the app's own connection: a loop still starting puts its
@@ -88,8 +106,7 @@ final class DevPillTests: XCTestCase {
     private var session: ExactSession?
     override func tearDown() { session?.destroy(); session = nil; window?.isHidden = true; window = nil; super.tearDown() }
 
-    func testThePillSaysTheLoopsStatusAndGoesWhenThePlanComes() throws {
-        guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene else { throw missing("scene", "the pill is in a scene's window") }
+    private func makeWindow(_ scene: UIWindowScene) -> (ExactSession, UIWindow) {
         let session = ExactApp.shared.makeSession(label: "dev-pill")
         self.session = session
         let window = UIWindow(windowScene: scene), host = UIViewController()
@@ -100,6 +117,12 @@ final class DevPillTests: XCTestCase {
         let view = ExactView(session: session)
         host.view.addSubview(view)
         view.frame = host.view.bounds
+        return (session, window)
+    }
+
+    func testThePillSaysTheLoopsStatusAndGoesWhenThePlanComes() throws {
+        guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene else { throw missing("scene", "the pill is in a scene's window") }
+        let (session, window) = makeWindow(scene)
         session.presenter.showDevStatus("Dev loop: building the module producer…")
         let pill = session.presenter.devPill as? UILabel
         if ExactEnv.agentMode { XCTAssertNil(pill, "never under the agent"); return }
@@ -111,4 +134,70 @@ final class DevPillTests: XCTestCase {
         XCTAssertNil(pill?.superview, "gone when the plan comes")
     }
     #endif
+
+    func testOverrunStaysInItsWindowUntilTheNextInput() throws {
+        if ExactEnv.agentMode || ExactEnv.releaseBuild { throw XCTSkip("development window required") }
+        #if os(macOS)
+        let f = try SheetFixture()
+        fixture = f
+        f.window.orderFrontRegardless()
+        f.settle()
+        let session = f.session
+        let said = { (session.presenter.devPill as? NSTextField)?.stringValue }
+        #else
+        guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene else { throw missing("scene", "the pill is in a scene's window") }
+        let (session, _) = makeWindow(scene)
+        let said = { (session.presenter.devPill as? UILabel)?.text?.trimmingCharacters(in: .whitespaces) }
+        #endif
+        let warning = "mutation order failed: signOrder took 150 ms of CPU time over its 100 ms turn budget"
+        let data = try JSONSerialization.data(withJSONObject: ["ops": [], "budgetWarning": warning] as [String: Any])
+        session.apply(Batch.decode(data))
+        XCTAssertEqual(said(), warning)
+        #if os(macOS)
+        XCTAssertEqual((session.presenter.devPill as? NSTextField)?.maximumNumberOfLines, 0)
+        #else
+        XCTAssertEqual((session.presenter.devPill as? UILabel)?.numberOfLines, 0)
+        #endif
+        defer { ExactApp.shared.showDevStatus(nil) }
+        ExactApp.shared.showDevStatus(.stale)
+        XCTAssertEqual(said(), "Rebuild this app: its native code changed")
+        ExactApp.shared.showDevStatus(nil)
+        XCTAssertEqual(said(), warning)
+        session.applyInput(wireBatch([]))
+        XCTAssertNil(session.presenter.devPill)
+    }
+
+    /// `EXACT_DEV_PILL=0` (ExactEnv.devPill): no pill is drawn, but the session keeps the budget warning and the app its
+    /// status, so turning the pill back on shows both as they would have been.
+    func testWithoutThePillTheWarningAndStatusAreKept() throws {
+        if ExactEnv.agentMode || ExactEnv.releaseBuild { throw XCTSkip("development window required") }
+        #if os(macOS)
+        let f = try SheetFixture()
+        fixture = f
+        f.window.orderFrontRegardless()
+        f.settle()
+        let session = f.session
+        let said = { (session.presenter.devPill as? NSTextField)?.stringValue }
+        #else
+        guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene else { throw missing("scene", "the pill is in a scene's window") }
+        let (session, _) = makeWindow(scene)
+        let said = { (session.presenter.devPill as? UILabel)?.text?.trimmingCharacters(in: .whitespaces) }
+        #endif
+        let was = ExactEnv.devPill
+        ExactEnv.devPill = false
+        defer { ExactEnv.devPill = was; ExactApp.shared.showDevStatus(nil) }
+        let warning = "mutation order failed: signOrder took 150 ms of CPU time over its 100 ms turn budget"
+        let data = try JSONSerialization.data(withJSONObject: ["ops": [], "budgetWarning": warning] as [String: Any])
+        session.apply(Batch.decode(data))
+        XCTAssertNil(session.presenter.devPill, "no pill for the warning")
+        XCTAssertEqual(session.budgetWarning, warning, "the warning is still the session's")
+        ExactApp.shared.showDevStatus(.stale)
+        XCTAssertNil(session.presenter.devPill, "no pill for the status")
+        XCTAssertEqual(ExactApp.devStatusText, "Rebuild this app: its native code changed")
+        ExactEnv.devPill = true
+        ExactApp.shared.refreshDevPills()
+        XCTAssertEqual(said(), "Rebuild this app: its native code changed")
+        ExactApp.shared.showDevStatus(nil)
+        XCTAssertEqual(said(), warning)
+    }
 }

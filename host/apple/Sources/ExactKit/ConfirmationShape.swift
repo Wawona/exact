@@ -13,9 +13,9 @@ import CExact
 import Foundation
 
 enum ConfirmationShape {
-    /// The alert shape: explanatory text, one cancel, and at most three
-    /// buttons with it. Anything else is a chooser (a menu or action sheet)
-    /// or stays as authored.
+    /// The alert shape: explanatory text, and one cancel with at most three
+    /// buttons in all, or two actions and no cancel. Anything else is a
+    /// chooser (a menu or action sheet) or stays as authored.
     static func isAlert(texts: Int, actions: Int, cancels: Int) -> Bool {
         exact_confirmation_is_alert(UInt32(max(0, texts)), UInt32(max(0, actions)), UInt32(max(0, cancels))) != 0
     }
@@ -36,8 +36,8 @@ extension NodeView {
     /// that draws it can scroll its message. A box holding anything else
     /// stays a row of its own, which no confirmation's shape admits.
     var confirmationRows: [NodeView] {
-        container.subviews.compactMap { $0 as? NodeView }.flatMap { row -> [NodeView] in
-            let rows = row.container.subviews.compactMap { $0 as? NodeView }
+        childNodes.flatMap { row -> [NodeView] in
+            let rows = row.childNodes
             switch (row.kind, row.props["alertPart"]) {
             case ("view", "message") where rows.allSatisfy({ $0.kind == "text" }): return rows
             case ("view", "actions") where rows.allSatisfy(\.isButton): return rows
@@ -54,12 +54,41 @@ extension NodeView {
         kind == "input" && ["text", "password", "email", "url", "search", "tel", "number"].contains(props["type"] ?? "text")
     }
 
-    /// HTML queues `close` after restoring focus; app code may open it again.
-    func queueDialogClose() {
-        guard props["semanticTag"] == "dialog", handlers.contains("close") else { return }
+    /// HTML's close request (Escape, Back, a light dismissal) fires `cancel`
+    /// at a modal dialog, then the `close` that follows, queued after it. A
+    /// page's `close()` and its buttons' `command="close"` fire `close` alone.
+    /// A native alert has gone by the time this fires: it cannot keep the
+    /// dialog open.
+    func queueDialogCancel() {
+        guard props["semanticTag"] == "dialog", handlers.contains("cancel") else { return }
+        let id = self.id
+        #if os(iOS) || os(tvOS)
+        let incarnation = self.incarnation
+        guard incarnation != 0 else { return }
+        #endif
         DispatchQueue.main.async { [weak self, weak presenter] in
-            guard let self, let presenter, presenter.views[self.id] === self, self.superview != nil else { return }
-            presenter.onClose?(self.id)
+            guard let self, let presenter, self.id == id, presenter.views[id] === self, self.superview != nil else { return }
+            #if os(iOS) || os(tvOS)
+            guard self.incarnation == incarnation else { return }
+            #endif
+            presenter.onCancel?(id)
+        }
+    }
+
+    /// HTML queues `close` after restoring focus; app code may open it again.
+    package func queueDialogClose() {
+        guard props["semanticTag"] == "dialog", handlers.contains("close") else { return }
+        let id = self.id
+        #if os(iOS) || os(tvOS)
+        let incarnation = self.incarnation
+        guard incarnation != 0 else { return }
+        #endif
+        DispatchQueue.main.async { [weak self, weak presenter] in
+            guard let self, let presenter, self.id == id, presenter.views[id] === self, self.superview != nil else { return }
+            #if os(iOS) || os(tvOS)
+            guard self.incarnation == incarnation else { return }
+            #endif
+            presenter.onClose?(id)
         }
     }
 }

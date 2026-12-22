@@ -8,7 +8,7 @@
 //! kernel's own generated `StyleProps::set_dynamic`. Nothing is redeclared.
 
 use exact_kernel::{PropId, PropValue, StyleId, StyleProps, StyleValue, StyleValueError};
-use exact_plan::Value;
+use exact_plan::{Value, HOST_FONT_STACK};
 use std::collections::HashMap;
 
 /// Session-scoped CSS family lists, indexed after the plan's compiled stacks.
@@ -28,6 +28,9 @@ impl RuntimeFonts {
             return None;
         }
         let id = u16::try_from(compiled.checked_add(self.names.len())?).ok()?;
+        if id == HOST_FONT_STACK {
+            return None;
+        }
         self.names.push(name.to_string());
         self.ids.insert(name.to_string(), id);
         Some(id)
@@ -80,9 +83,21 @@ pub fn runtime_family_members(list: &str) -> Vec<RuntimeFamilyMember> {
     out.into_iter()
         .map(|part| {
             let part = part.trim();
+            // Quoted, a member is one whole string: its quote inside only escaped.
+            let whole = |inner: &str, quote: char| {
+                let mut escaped = false;
+                inner.chars().all(|c| {
+                    let closes = !escaped && c == quote;
+                    escaped = !escaped && c == '\\';
+                    !closes
+                })
+            };
             let quoted = part.len() >= 2
-                && ((part.starts_with('"') && part.ends_with('"'))
-                    || (part.starts_with('\'') && part.ends_with('\'')));
+                && ['"', '\''].iter().any(|&quote| {
+                    part.starts_with(quote)
+                        && part.ends_with(quote)
+                        && whole(&part[1..part.len() - 1], quote)
+                });
             let name = if quoted {
                 &part[1..part.len() - 1]
             } else if part.contains(['"', '\'']) {
@@ -96,7 +111,11 @@ pub fn runtime_family_members(list: &str) -> Vec<RuntimeFamilyMember> {
                 return None;
             }
             Some(RuntimeFamilyMember {
-                name: name.to_string(),
+                name: if quoted {
+                    name.to_string()
+                } else {
+                    exact_plan::css_family_name(name)
+                },
                 quoted,
             })
         })
@@ -251,9 +270,9 @@ pub fn prop_value(id: u16, value: &Value) -> Result<(PropId, PropValue), BridgeE
         )
     } else if prop == PropId::KeepMounted {
         // The runner reads the list's value; the row holds its keys.
-        crate::instance::collection::keep_mounted(value).ok_or_else(mismatch)?;
+        crate::list_api::idents(value).ok_or_else(mismatch)?;
         let mut json = String::new();
-        crate::agent::untyped_json(value, &mut json);
+        crate::json::untyped_json(value, &mut json);
         PropValue::Str(json.into())
     } else if prop == PropId::AtomFaces {
         PropValue::Str(
@@ -282,6 +301,11 @@ pub fn prop_value(id: u16, value: &Value) -> Result<(PropId, PropValue), BridgeE
             _ => return Err(mismatch()),
         }
     };
+    if let Some(grammar) = exact_kernel::svg::length::AttributeLength::of(prop) {
+        if !out.as_str().is_some_and(|text| grammar.accepts(text)) {
+            return Err(mismatch());
+        }
+    }
     // `none` is no material, as CSS's `backdrop-filter: none` is no backdrop.
     if prop == PropId::BackgroundMaterial
         && matches!(&out, PropValue::Str(s) if s.as_str() == "none")
@@ -405,6 +429,10 @@ pub fn pinned(plan: &exact_plan::Plan, text: &str, base: u32) -> Option<u32> {
     let mut pinned = 0u64;
     for pin in text.split([' ', ',']).filter(|p| !p.is_empty()) {
         let (axis, value) = pin.split_once('=')?;
+        // `contrast` is the host's trait, never pinned by `-exact-mode` (LLP 1121 D5).
+        if axis == "contrast" {
+            return None;
+        }
         let i = axes.iter().position(|(name, _)| *name == axis)?;
         if i >= 64 || pinned & (1 << i) != 0 {
             return None;
@@ -509,6 +537,13 @@ pub fn tuples(plan: &exact_plan::Plan) -> u32 {
         .iter()
         .map(|a| plan.str(a.values).split('|').count() as u32)
         .product()
+}
+
+/// Whether `plan` carries the built-in read-only `contrast` host axis (LLP 1121 D5).
+pub(crate) fn has_contrast(plan: &exact_plan::Plan) -> bool {
+    plan.axes
+        .last()
+        .is_some_and(|a| plan.str(a.name) == "contrast")
 }
 
 /// `plan`'s theme as a parse binds it, in the current app tuple
@@ -644,35 +679,24 @@ pub fn family_binding<'v>(
     (value, id)
 }
 
-/// A refusal when binding `b`'s `value` on site `node` names a type or
-/// family token that varies by an app axis on a node whose children
-/// inherit its rows (stage 6 C, theme2's ruling): the compiler refuses a
+/// A refusal when binding `b`'s `value` names a type or family token that
+/// varies by an app axis (`varying`) on a node whose children inherit its
+/// rows (`inherits`; stage 6 C, theme2's ruling): the compiler refuses a
 /// literal so; a value computed at run time is refused here, as invalid.
 pub fn inherited_varying(
-    plan: &exact_plan::Plan,
     b: &exact_plan::BindingsRow,
     value: &Value,
-    node: exact_plan::NodesId,
+    varying: impl FnOnce(&str) -> bool,
+    inherits: impl FnOnce() -> bool,
 ) -> Result<(), BridgeError> {
-    use exact_kernel::style::theme::{typeface, Kind};
+    use exact_kernel::style::theme::typeface;
     let Some(row) = StyleId::from_bit(u32::from(b.id)).filter(|r| typeface::admits_type(*r)) else {
         return Ok(());
     };
     let Some(text) = value.as_str().map(str::trim) else {
         return Ok(());
     };
-    let varying = plan.theme.iter().any(|r| {
-        matches!(Kind::of(r.kind), Some(Kind::Type | Kind::Family))
-            && r.slices.len > 0
-            && plan.str(r.name) == text
-    });
-    // Its children: its own nodes, and a choice's or a list's under it. A
-    // scan of the plan, so only for a row that varies.
-    let children = || {
-        plan.nodes.iter().any(|n| n.parent == Some(node))
-            || plan.regions.iter().any(|r| r.parent == Some(node))
-    };
-    if b.kind == exact_plan::BindingKind::Style && varying && children() {
+    if b.kind == exact_plan::BindingKind::Style && varying(text) && inherits() {
         return Err(BridgeError::StyleKind {
             style: row,
             value: value.clone(),
@@ -1071,6 +1095,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn runtime_lists_stop_before_the_host_font_stack() {
+        let mut fonts = RuntimeFonts::default();
+        let last = HOST_FONT_STACK - 1;
+        let compiled = usize::from(last);
+        assert_eq!(fonts.intern("Arial", compiled), Some(last));
+        assert_eq!(fonts.intern("Courier New", compiled), None);
+        assert_eq!(fonts.intern("Arial", compiled), Some(last));
+        assert_eq!(fonts.names(), ["Arial"]);
+    }
+
     /// CSS-wide keywords: `initial` is the row's initial value, the
     /// kernel's family 0, not the parent's; `revert` on an author style,
     /// with no user-agent rule for the row, is `unset`, as `inherit` is.
@@ -1111,6 +1146,208 @@ mod tests {
             );
         }
         assert!(set_plan_style(&mut style, color, &Value::str("#fff"), &plan).is_ok());
+    }
+
+    #[test]
+    fn uncalled_declared_fn_matches_base_across_bridge_uses_and_structure() {
+        const COLOR: &str = "-exact-platform-color(ios bridgeTestColor, #010203)";
+        const SEGMENT: &str = "env(viewport-segment-width 0 0)";
+        const DEAD_COLOR: &str = "-exact-platform-color(ios bridgeDeadOnlyColor, #0a0b0c)";
+        const LIVE_COLOR: &str = "-exact-platform-color(ios bridgeKeptColor, #040506)";
+        let color_id = StyleId::TextColor as u16;
+        let faces_json = format!(r#"[{{"color":"{COLOR}"}}]"#);
+
+        let declare_uncalled = |b: &mut exact_plan::builder::PlanBuilder| {
+            let _u42 = b.declare_fn(0, true, |_| {
+                let mut a = exact_plan::asm::Asm::new();
+                a.number(42.0);
+                a.finish()
+            });
+            let _u2 = b.declare_fn(0, true, |_| {
+                let mut a = exact_plan::asm::Asm::new();
+                a.number(2.0);
+                a.finish()
+            });
+            let _u_strings = b.declare_fn(0, true, |b| {
+                let c = b.str(COLOR);
+                let s = b.str(SEGMENT);
+                let d = b.str(DEAD_COLOR);
+                let mut a = exact_plan::asm::Asm::new();
+                a.str(c)
+                    .simple(exact_plan::Opcode::Pop)
+                    .str(s)
+                    .simple(exact_plan::Opcode::Pop)
+                    .str(d);
+                a.finish()
+            });
+        };
+
+        let assert_identical = |label: &str,
+                                base: &exact_plan::Plan,
+                                with_uncalled: &exact_plan::Plan,
+                                expect_color: bool,
+                                expect_segments: bool| {
+            assert_eq!(with_uncalled, base, "{label}: Plan");
+            assert_eq!(with_uncalled.encode(), base.encode(), "{label}: encode()");
+            assert_eq!(
+                with_uncalled.structure(),
+                base.structure(),
+                "{label}: structure()"
+            );
+            assert_eq!(
+                with_uncalled.fn_count(),
+                base.fn_count(),
+                "{label}: fn_count"
+            );
+            for plan in [base, with_uncalled] {
+                let mut style = StyleProps::default();
+                assert_eq!(
+                    set_plan_style(&mut style, color_id, &Value::str(COLOR), plan).is_ok(),
+                    expect_color,
+                    "{label}: set_plan_style(COLOR)"
+                );
+                assert!(
+                    matches!(
+                        set_plan_style(&mut style, color_id, &Value::str(DEAD_COLOR), plan),
+                        Err(BridgeError::StyleKind { .. })
+                    ),
+                    "{label}: DEAD_COLOR must stay refused"
+                );
+                let mut refused = Vec::new();
+                let _ = atom_face_paint(
+                    plan,
+                    PropId::AtomFaces,
+                    PropValue::Str(faces_json.clone().into()),
+                    &mut refused,
+                );
+                assert_eq!(
+                    refused.is_empty(),
+                    expect_color,
+                    "{label}: atom_face_paint(COLOR)"
+                );
+                assert_eq!(
+                    crate::uses::uses(plan).has(crate::uses::Capability::Segments),
+                    expect_segments,
+                    "{label}: uses(Segments)"
+                );
+            }
+        };
+
+        // 1. Plain plan + live platform color & icon (Round 9 #1): uncalled
+        //    function never leaks COLOR/SEGMENT into bridge or uses().
+        let build_plain = |with_uncalled: bool| -> exact_plan::Plan {
+            let mut b = exact_plan::builder::PlanBuilder::new(0, 0);
+            let num = b.primitive(exact_plan::TypeKind::Number);
+            let str_ty = b.primitive(exact_plan::TypeKind::String);
+            if with_uncalled {
+                declare_uncalled(&mut b);
+            }
+            let kept = b.constant(&Value::str(LIVE_COLOR));
+            b.derive("kept_color", str_ty, kept);
+            b.icon("icon.ok", "checkmark", "0 0 24 24", "M0 0h1Z", "");
+            let one = b.constant(&Value::Number(1.0));
+            b.derive("one", num, one);
+            b.finish().unwrap()
+        };
+        let plain_base = build_plain(false);
+        let plain_dead = build_plain(true);
+        assert_identical("plain", &plain_base, &plain_dead, false, false);
+        let mut style = StyleProps::default();
+        assert!(set_plan_style(&mut style, color_id, &Value::str(LIVE_COLOR), &plain_dead).is_ok());
+        assert_eq!(
+            icon_of(&plain_dead, &plain_dead.icons[0]).unwrap().path,
+            "M0 0h1Z"
+        );
+
+        // 2. Round 11 Finding 1: COLOR & SEGMENT only in baked resource values
+        //    (NOT in plan.strings), both fresh and reopened.
+        let build_baked_only = |with_uncalled: bool| -> exact_plan::Plan {
+            let mut b = exact_plan::builder::PlanBuilder::new(0, 0);
+            let str_ty = b.primitive(exact_plan::TypeKind::String);
+            if with_uncalled {
+                declare_uncalled(&mut b);
+            }
+            let _ = b.resource("r_c", "src", &[], str_ty, Some(&Value::str(COLOR)));
+            let _ = b.resource("r_s", "src", &[], str_ty, Some(&Value::str(SEGMENT)));
+            b.finish().unwrap()
+        };
+        let baked_base = build_baked_only(false);
+        let baked_fresh = build_baked_only(true);
+        assert_identical("baked-only fresh", &baked_base, &baked_fresh, false, false);
+        let mut baked_r = exact_plan::builder::PlanBuilder::from_plan(baked_base.clone());
+        declare_uncalled(&mut baked_r);
+        let baked_reopened = baked_r.finish().unwrap();
+        assert_identical(
+            "baked-only reopened",
+            &baked_base,
+            &baked_reopened,
+            false,
+            false,
+        );
+
+        // 3. Round 11 Finding 2: fresh builder standalone b.str(COLOR/SEGMENT),
+        //    both fresh and reopened.
+        let build_standalone = |with_uncalled: bool| -> exact_plan::Plan {
+            let mut b = exact_plan::builder::PlanBuilder::new(0, 0);
+            let _ = b.str(COLOR);
+            let _ = b.str(SEGMENT);
+            if with_uncalled {
+                declare_uncalled(&mut b);
+            }
+            b.finish().unwrap()
+        };
+        let stand_base = build_standalone(false);
+        let stand_fresh = build_standalone(true);
+        assert_identical("standalone fresh", &stand_base, &stand_fresh, true, true);
+        let mut stand_r = exact_plan::builder::PlanBuilder::from_plan(stand_base.clone());
+        declare_uncalled(&mut stand_r);
+        let stand_reopened = stand_r.finish().unwrap();
+        assert_identical(
+            "standalone reopened",
+            &stand_base,
+            &stand_reopened,
+            true,
+            true,
+        );
+
+        // 4. Round 10 #1: interned COLOR/SEGMENT + baked resource values, reopened.
+        let mut both_b = exact_plan::builder::PlanBuilder::new(0, 0);
+        let str_ty = both_b.primitive(exact_plan::TypeKind::String);
+        let _ = both_b.str(COLOR);
+        let _ = both_b.str(SEGMENT);
+        let _ = both_b.resource("theme_color", "src", &[], str_ty, Some(&Value::str(COLOR)));
+        let _ = both_b.resource("pane_width", "src", &[], str_ty, Some(&Value::str(SEGMENT)));
+        let both_base = both_b.finish().unwrap();
+        let mut both_r = exact_plan::builder::PlanBuilder::from_plan(both_base.clone());
+        declare_uncalled(&mut both_r);
+        let both_reopened = both_r.finish().unwrap();
+        assert_identical(
+            "interned+baked reopened",
+            &both_base,
+            &both_reopened,
+            true,
+            true,
+        );
+
+        // 5. Round 11 Finding 3: derives `a = 1`, `b = 2` with uncalled fn
+        //    returning `2` declared before them keep identical code offsets.
+        let build_d12 = |with_uncalled: bool| -> exact_plan::Plan {
+            let mut b = exact_plan::builder::PlanBuilder::new(0, 0);
+            let num = b.primitive(exact_plan::TypeKind::Number);
+            if with_uncalled {
+                declare_uncalled(&mut b);
+            }
+            let c1 = b.constant(&Value::Number(1.0));
+            let c2 = b.constant(&Value::Number(2.0));
+            b.derive("a", num, c1);
+            b.derive("b", num, c2);
+            b.finish().unwrap()
+        };
+        let d12_base = build_d12(false);
+        let d12_dead = build_d12(true);
+        assert_identical("derives 1 & 2", &d12_base, &d12_dead, false, false);
+        assert_eq!(d12_dead.derives[0].body, d12_base.derives[0].body);
+        assert_eq!(d12_dead.derives[1].body, d12_base.derives[1].body);
     }
 
     /// LLP 1115.002 D6: a metric's name is the compiler's. A row its author
@@ -1165,6 +1402,7 @@ mod tests {
 
     #[test]
     fn css_percentages_accept_browser_exponents() {
+        exact_kernel::style::link_grid();
         let mut style = StyleProps::default();
         set_style(
             &mut style,

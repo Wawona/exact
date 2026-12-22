@@ -9,8 +9,8 @@ use alloc::{
 use accesskit::{Node, NodeId, Role, TextAlign, TextDirection, TreeUpdate};
 use hashbrown::{HashMap, HashSet};
 use skrifa::{
+    raw::{types::NameId, TableProvider},
     FontRef,
-    raw::{TableProvider, types::NameId},
 };
 
 use crate::style::Brush;
@@ -208,7 +208,7 @@ impl LayoutAccessibility {
                 let mut word_starts = Vec::new();
 
                 for cluster in run.clusters() {
-                    let style_index = cluster.data.style_index;
+                    let style_index = cluster.data.info.style_index;
                     if let Some(prev_index) = prev_style_index {
                         // Limit spans to 256 characters because `word_starts`
                         // consists of `u8`s.

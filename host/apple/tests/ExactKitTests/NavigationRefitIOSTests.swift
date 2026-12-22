@@ -2,6 +2,7 @@
 import UIKit
 import XCTest
 @testable import ExactKit
+@testable import ExactNavigation
 
 /// While the scene is in the background UIKit can size the main navigation
 /// container for the iPhone Duo's other display, and nothing lays it out
@@ -41,8 +42,8 @@ final class NavigationRefitIOSTests: XCTestCase {
         XCTAssertNil(session.boot(plan: try Data(contentsOf: URL(fileURLWithPath: path)), size: window.bounds.size).error)
         view.frame = host.view.bounds
         view.layoutIfNeeded()
-        until("the fixture's first route settles") { session.presenter.navigation.activeRoute != nil && !Agent(session: session).nativeInFlight() }
-        return (session, try XCTUnwrap(session.presenter.navigation.primaryOwner))
+        until("the fixture's first route settles") { session.presenter.navigationHost.activeRoute != nil && !Agent(session: session).nativeInFlight() }
+        return (session, try XCTUnwrap(session.presenter.navigationHost.primaryOwner))
     }
 
     /// A return to the foreground of the view's scene refits the container,
@@ -51,13 +52,16 @@ final class NavigationRefitIOSTests: XCTestCase {
     func testTheContainerIsRefitWhenItsSceneReturnsToTheForeground() throws {
         guard let scene = hostedWindowScene() else { throw missing("scene", "the container is refit for the scene its view is in") }
         let (session, owner) = try fixture(scene)
-        let fitted = session.presenter.navigation.ownerFrame(owner, in: try XCTUnwrap(owner.view.superview))
+        let fitted = session.presenter.navigationHost.ownerFrame(owner, in: try XCTUnwrap(owner.view.superview))
         let off = fitted.insetBy(dx: 0, dy: 80)
-        owner.view.frame = off
+        // The frame is moved through the view's layer, as UIKit leaves a container sized for the other display while the
+        // scene is in the background: through the view's own frame, an iPhone Duo's tab bar controller (its adaptive
+        // style for the vertical bar) lays its view out at once, and the route's block fits it again before any return
+        owner.view.layer.frame = off
         NotificationCenter.default.post(name: UIScene.willEnterForegroundNotification, object: nil)
         XCTAssertEqual(owner.view.frame, off, "a return to the foreground of no scene of the view's")
         for name in [UIScene.willEnterForegroundNotification, UIScene.didActivateNotification] {
-            owner.view.frame = off
+            owner.view.layer.frame = off
             NotificationCenter.default.post(name: name, object: scene)
             XCTAssertEqual(owner.view.frame, fitted, "\(name.rawValue) for the view's scene")
         }

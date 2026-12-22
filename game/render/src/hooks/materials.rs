@@ -36,11 +36,45 @@ pub struct MaterialGpu<'a> {
     pub(crate) models: &'a crate::models::Models,
     pub(crate) pipelines: &'a crate::pipeline::Pipelines,
     pub(crate) instance: &'a wgpu::BindGroupLayout,
+    pub(crate) created: &'a std::sync::atomic::AtomicU64,
 }
-impl MaterialGpu<'_> {
+/// A resident texture borrowed from the renderer for one hook callback.
+///
+/// Hooks may bind the view for their own passes, while the renderer retains
+/// ownership and may replace it after the callback returns.
+#[derive(Clone, Copy, Debug)]
+pub struct TextureGpu<'a> {
+    /// The renderer-owned texture view.
+    pub view: &'a wgpu::TextureView,
+    /// The renderer-owned sampler matching the baked texture's filter and wrap modes.
+    pub sampler: &'a wgpu::Sampler,
+    /// Logical dimensions of mip level zero.
+    pub size: [u32; 2],
+    /// Stable content digest used to rebuild a hook bind group after redelivery.
+    ///
+    /// Hooks must still clear cached bind groups and digests in
+    /// [`crate::Hooks::device_lost`]: a replacement device produces the same
+    /// content digest for unchanged texture bytes.
+    pub digest: u64,
+}
+
+impl<'a> MaterialGpu<'a> {
     /// Resolve a loaded model's stable material handle.
     pub fn material(&self, model: &str, index: usize) -> Option<MaterialId> {
         self.models.loaded.get(model)?.materials.get(index).copied()
+    }
+    /// Resolve an active resident texture by its declared asset name.
+    pub fn texture(&self, name: &str) -> Option<TextureGpu<'a>> {
+        if name.starts_with('\0') {
+            return None;
+        }
+        let texture = self.models.textures.get(name).filter(|t| t.active)?;
+        Some(TextureGpu {
+            view: &texture.view,
+            sampler: &texture.sampler,
+            size: texture.size,
+            digest: texture.digest,
+        })
     }
     /// Build a double-sided opaque pipeline over engine vertices and unskinned
     /// instances. Shadow entry points use group 1 binding 0, a light-view matrix.
@@ -84,40 +118,45 @@ impl MaterialGpu<'_> {
             blend: None,
             write_mask: wgpu::ColorWrites::ALL,
         })];
-        self.device
-            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("game custom material"),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: shader,
-                    entry_point: Some(vertex),
-                    buffers: &[Some(vertices)],
-                    compilation_options: Default::default(),
-                },
-                fragment: fragment.map(|entry| wgpu::FragmentState {
-                    module: shader,
-                    entry_point: Some(entry),
-                    targets: if shadow { &[] } else { &color },
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::Less),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: wgpu::MultisampleState {
-                    count: if shadow { 1 } else { self.pipelines.samples },
-                    ..Default::default()
-                },
-                multiview_mask: None,
-                cache: None,
-            })
+        let pipeline = crate::perf::pipeline(|| {
+            self.device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("game custom material"),
+                    layout: Some(&layout),
+                    vertex: wgpu::VertexState {
+                        module: shader,
+                        entry_point: Some(vertex),
+                        buffers: &[Some(vertices)],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: fragment.map(|entry| wgpu::FragmentState {
+                        module: shader,
+                        entry_point: Some(entry),
+                        targets: if shadow { &[] } else { &color },
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        cull_mode: None,
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: wgpu::TextureFormat::Depth32Float,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(wgpu::CompareFunction::Less),
+                        stencil: Default::default(),
+                        bias: Default::default(),
+                    }),
+                    multisample: wgpu::MultisampleState {
+                        count: if shadow { 1 } else { self.pipelines.samples },
+                        ..Default::default()
+                    },
+                    multiview_mask: None,
+                    cache: self.pipelines.cache.handle.as_ref(),
+                })
+        });
+        self.created
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        pipeline
     }
 }
 /// A custom opaque material replaces the shading of an existing model material.

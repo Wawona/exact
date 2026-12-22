@@ -1,6 +1,9 @@
 // Shelf's flows, the same on the web and on iOS (`bun scripts/agent.mjs <host>
 // --test apps/shelf/app.test.contract`). Each test starts from the seed library.
 
+// Open Library answers Discover from this fixture, so no test waits on the service.
+answer fetch "https://openlibrary.org/subjects" with 200 {"works": [{"key": "/works/OL1W", "title": "The Fixture", "authors": [{"name": "A. Writer"}]}]}
+
 test "the library opens with the seed books, newest first"
   expect text "library-count" == "3 of 3 books"
   expect text "book-status-seed-3" == "Want to Read"
@@ -20,19 +23,23 @@ test "search and the segmented filter narrow the list"
   type "search" "zzz"
   expect text "library-empty-message" == "Try another search or filter."
 
-test "the add sheet validates, saves and persists"
+test "the add sheet keeps Save disabled until it is valid, says why, saves and persists"
   tap "add-book"
+  clock settle
   expect tree has "route-add"
-  tap "add-save"
-  expect text "error-title" == "Enter a title."
+  expect disabled "add-save"
+  expect text "title-hint" == "Enter a title to save."
   type "add-title" "Middlemarch"
+  expect enabled "add-save"
   type "add-pages" "12.5"
-  tap "add-save"
+  expect disabled "add-save"
   expect text "error-pages" == "Pages must be a whole number from 1 to 10,000."
   type "add-pages" "880"
+  expect enabled "add-save"
   tap "add-status-done"
   tap "add-save"
   clock data
+  expect state current.name == "library"
   expect text "library-count" == "4 of 4 books"
   expect state visible.0 .title == "Middlemarch"
   reload
@@ -40,6 +47,7 @@ test "the add sheet validates, saves and persists"
 
 test "the add sheet's Cancel discards the draft"
   tap "add-book"
+  clock settle
   type "add-title" "Draft"
   tap "add-cancel"
   expect state current.name == "library"
@@ -149,30 +157,89 @@ test "stats count the library and keep the goal"
   tap "tab-stats"
   expect text "goal" == "11 books"
 
+// One preferred value answers both kinds, and each resource reads it in its own shape (LLP 1126.005 D4).
+test "Stats lists the placed widgets of both kinds"
+  prefer extension widgets.placedWidgets={"readAt": 5, "placements": [{"book": "seed-2"}]}
+  tap "tab-stats"
+  expect tree has "placed-0"
+  expect text "placed-library-0" == "Piranesi"
+
+test "Discover asks for its works only while its tab shows"
+  // `works` is Discover's own (LLP 1035.005.004), gated on its tab.
+  perf
+    clock data
+  expect perf query works == 0
+  perf
+    tap "tab-discover"
+    clock data
+  expect perf query works == 1
+  perf
+    tap "tab-library"
+    clock data
+  expect perf query works == 0
+  perf
+    tap "tab-discover"
+    clock data
+  expect perf query works == 1
+
 test "discover shows an error, then tries again"
   fail fetch "https://openlibrary.org/subjects"
   tap "tab-discover"
   clock data
   expect tree has "discover-error"
-  pass fetch "https://openlibrary.org/subjects"
+  // The service answers again (the file's fixture, in place of the failure)
+  answer fetch "https://openlibrary.org/subjects" with 200 {"works": [{"key": "/works/OL1W", "title": "The Fixture", "authors": [{"name": "A. Writer"}]}]}
   tap "retry"
   clock data
   expect tree missing "discover-error"
 
-test "Scan Barcode opens the scan screen inside the add sheet, and Cancel goes back"
+// Scanning needs the platform's barcode detector. A browser has one or not by
+// its OS (Chrome's on macOS, none on Linux), so the web runs neither test.
+test "Scan Barcode opens the scan screen inside the add sheet, and Cancel goes back" on macos, ios
   tap "add-book"
   clock settle
-  tap "scan-barcode"
+  perf
+    tap "scan-barcode"
+    clock +400
+  expect perf query lookup == 1
   expect state current.name == "scan"
   expect text "scan-hint" == "Point the camera at the barcode on the back of the book"
-  clock +400
-  tap "scan-cancel"
+  // The scan's requests go with its screen.
+  perf
+    tap "scan-cancel"
+    clock +400
+  expect perf query lookup == 0
   expect state current.name == "add"
   expect state scanTrack == ""
 
-test "the web reads no text from a photo, so a book offers no Add Quote from Photo"
+test "with no barcode detector, the add sheet offers no Scan Barcode" on linux, windows
+  tap "add-book"
+  clock settle
+  expect tree has "add-title"
+  expect tree missing "scan-barcode"
+
+test "the web reads no text from a photo, so a book offers no Add Quote from Photo" on web, linux, windows
   tap "book-seed-2"
   expect tree missing "add-quote"
+
+// The first read in a new build waits while the platform compiles its recognizer, a minute or more. Leaving the book
+// before the lines come is tested on Shelf's plan, where the test holds the read's answer
+// (contract/cli/tests/it/shelf_quote.rs).
+test "a photo's lines open the quote sheet, and the picker opens again on the same book" on macos, ios
+  tap "book-seed-2"
+  clock settle
+  tap "add-quote"
+  pick "quote-photo" "../../packages/text-detection/fixture/quote.png"
+  clock until state current.name == "quote" within 120000
+  expect text "quote-line-0" == "It is a truth universally acknowledged,"
+  // A cancelled pick reads nothing
+  back
+  clock settle
+  tap "add-quote"
+  pick "quote-photo" cancel
+  clock settle
+  expect state current.name == "book"
+  expect tree missing "route-quote"
 
 after "askRemoveAimed" "askRemoveAimed writes only none"
   writes none
@@ -183,5 +250,32 @@ always "draftStatus is one of 3 values"
 always "filter is one of 4 values"
   expect state filter in "all" "done" "reading" "want"
 
-always "subject is one of 3 values"
-  expect state subject in "fantasy" "mystery_and_detective_stories" "science_fiction"
+test "beside the list, a book opened takes the shown one's place, the book shown keeps its visit opened again or at a share link's address, and removing a book closes only its own page" on web
+  size 1100x800
+  tap "book-seed-1"
+  clock settle
+  tap "book-seed-2"
+  clock settle
+  expect state current.params.id == "seed-2"
+  expect state current.id == state nav.tabs.0.stack.1.id
+  expect state current.id == 4
+  tap "book-seed-2"
+  clock settle
+  expect state current.id == 4
+  type "shelf" "/book/seed-2?ref=share"
+  clock settle
+  expect state current.id == 4
+  expect state current.url == "/book/seed-2?ref=share"
+  tap "book-seed-1" contextmenu
+  tap "menu-remove"
+  clock settle
+  tap "remove-confirm"
+  clock settle
+  clock data
+  expect text "library-count" == "2 of 2 books"
+  expect state current.name == "book"
+  expect state current.params.id == "seed-2"
+  tap "book-seed-2-delete"
+  clock data
+  clock settle
+  expect state current.name == "library"

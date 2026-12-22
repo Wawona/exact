@@ -22,14 +22,14 @@ here pass.
    advances. Fallback goes on to the next face. Parity spike: the DejaVu
    fixtures register no face and fall back to the good one, also when the
    damaged copy keeps the family name. Tests:
-   `host/linux/src/text/transfer_tests/font_admission.rs`.
+   `host/painted/src/text/transfer_tests/font_admission.rs`.
 2. **Faces described ahead of time.** `FontInfo::from_parts(source, index,
    width, style, weight, axes, charmap_index)`, `CharmapIndex::{to_parts,
    from_parts}` and `Collection::register_described(family, faces)`: a host
    that cached a font directory's listing registers its faces without
    opening a file (the storage-and-fonts spike: 1.05 ms against fontdb's
    0.82 for 269 files on Linux, opening no font file; 6 files opened by the
-   first shape). The host's cache (`host/linux/src/text/font_cache.rs`)
+   first shape). The host's cache (`host/painted/src/text/font_cache.rs`)
    stores each face's family, width, style, weight, every axis and its
    charmap subtable. Tests: every host text test registers faces this way.
 3. **`load_fonts_from_paths` registers each file once.** 0.11.1 shared one
@@ -45,7 +45,7 @@ here pass.
    the ~125 scripts with none of their own now share that list instead of
    each holding a copy (`fallback::configure` 0.42 to 0.25 ms of a Pixel 10
    Pro XL's boot, LLP 1085.000 stage 3). Tests:
-   `host/linux/src/text/fallback.rs`
+   `host/painted/src/text/fallback.rs`
    (`a_script_without_families_of_its_own_takes_the_last_resort`: every
    script's list is what a copy per script gave).
 
@@ -61,7 +61,25 @@ here pass.
    settings agree. An axis the file lacks, or reversed or NaN bounds, leave
    that axis undeclared. Static faces and installed variable fonts retain
    their behavior.
-   Tests: `host/linux/src/text/variable_face_tests.rs`.
+   Tests: `host/painted/src/text/variable_face_tests.rs`.
+6. **A scan says whether it read every path.** `scan_paths` and
+   `Collection::load_fonts_from_paths` return whether every directory within
+   their depth limit was listed and every file opened and mapped; 0.11.1
+   skipped what it could not read without saying so. The host's font cache
+   keys a directory by each file's path, length and modification time,
+   which a failed open leaves as they were, so it caches no directory that a
+   scan could not read whole. Tests: `host/painted/src/text/font_cache.rs`.
+
+7. **Presentation and subset coverage.** A query exposes a face’s colour-table
+   support and visits each subset of the matching style. Android supplies its
+   Noto symbol subsets under the same family name. A platform can supply a
+   file-specific fallback for bare symbols after the requested families miss.
+8. **Lazy fallback family population.** `Query::set_fallbacks` records the
+   requested `FallbackKey` without eagerly populating `QueryState::fallback_families`,
+   materializing that list inside `matches_for_symbol` only when both requested
+   families and symbol fallback miss. Avoids building and dropping dozens of
+   unused `CachedFamily` entries on every query satisfied by the primary face.
+   No behaviour changes.
 
 `Cargo.toml` also carries the empty `[workspace]` boundary described below;
 retain it when updating. All remaining archive files are byte-for-byte upstream.

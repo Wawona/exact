@@ -1,15 +1,59 @@
-const CODEC_PATHS: [&str; 8] = [
+const CODEC_PATHS: [&str; 12] = [
     "../vendor/taffy/src/style/grid.rs",
     "build.rs",
     "build/codec.rs",
     "src/style/calc/wire.rs",
     "src/style/calc/parse.rs",
+    "src/style/relative.rs",
+    "src/style/relative/wire.rs",
+    "src/style/viewport.rs",
     "src/style/grid.rs",
     "src/style/grid/parse.rs",
     "src/wire/codec.rs",
+    "src/wire/ops.rs",
 ];
 const SCHEMA_PATH: &str = "tables/schema.json";
 const DIGEST_DOMAIN: &[u8] = b"exact-kernel-schema-v1\0";
+
+/// The codecs whose text an artifact parses only through a grammar it links
+/// by use (`style::effects`, `style::grid`, `gradient`, and `exact_motion`'s
+/// animations and transitions), and the capability that links each: a row
+/// with one of them names it, so a plan that writes the row, constant, bound
+/// or computed, selects the grammar, and an artifact that links it by use
+/// and lacks it refuses the plan by that name. (Apple links `clip-path`'s
+/// always.)
+const LINKED_CODECS: &[(&str, &str)] = &[
+    ("animations", "animations"),
+    ("filter", "effects"),
+    ("clip-path", "effects"),
+    ("lift-shape", "effects"),
+    ("tracks", "grid"),
+    ("placement", "grid"),
+    ("transitions", "transitions"),
+    ("background-image", "gradients"),
+    ("mask-image", "gradients"),
+];
+
+fn emit_style_capabilities(w: &mut String, schema: &Schema) {
+    for row in &schema.styles {
+        for (codec, capability) in LINKED_CODECS {
+            assert!(
+                row.codec != *codec || row.capability.as_deref() == Some(*capability),
+                "style `{}` parses by the `{codec}` grammar, which is linked by use: \
+                 give it `\"capability\": \"{capability}\"` in kernel/tables/schema.json",
+                row.field
+            );
+        }
+    }
+    w.push_str("    /// The parser family a bound row links, if any (LLP 1047 D2).\n");
+    w.push_str("    pub fn capability(self) -> Option<&'static str> {\n        match self {\n");
+    for row in &schema.styles {
+        if let Some(name) = &row.capability {
+            writeln!(w, "            StyleId::{} => Some({name:?}),", pascal(&row.field)).unwrap();
+        }
+    }
+    w.push_str("            _ => None,\n        }\n    }\n");
+}
 
 enum GridSeam {
     Decode,
@@ -39,6 +83,17 @@ fn emit_grid_seam(w: &mut String, id: &str, seam: GridSeam) -> bool {
 }
 
 fn emit_style_encoding(w: &mut String, schema: &Schema) {
+    let is_grid = |id: &str| {
+        matches!(
+            id,
+            "GridAutoFlow"
+                | "GridTemplateColumns"
+                | "GridTemplateRows"
+                | "GridColumn"
+                | "GridRow"
+                | "JustifyItems"
+        )
+    };
     w.push_str(
         "    /// Encode value rows and the resulting declaration mask, taking patched values from `patch`.\n\
          pub(crate) fn encode_overlaid(&self, mask: StyleMask, written: StyleMask, patch: &StyleProps, w: &mut Writer) {\n\
@@ -48,21 +103,36 @@ fn emit_style_encoding(w: &mut String, schema: &Schema) {
                  let source = if patch.mask.has(id) { patch } else { self };\n\
                  match id {\n",
     );
-    for row in &schema.styles {
+    for row in schema.styles.iter().filter(|r| !r.rare && !r.cold) {
         let id = pascal(&row.field);
         // Keep grid's optional wasm codec behind its existing linked seam.
-        let encode = if matches!(
-            id.as_str(),
-            "GridAutoFlow" | "GridTemplateColumns" | "GridTemplateRows"
-                | "GridColumn" | "GridRow" | "JustifyItems"
-        ) {
+        let encode = if is_grid(&id) {
             "crate::style::encode_grid_rows(source, StyleMask::of(id), w);".into()
         } else {
             parse_codec(&row.codec).encode_stmt(&format!("source.{}", at(row)))
         };
         writeln!(w, "                    StyleId::{id} => {{ {encode} }}").unwrap();
     }
-    w.push_str("                }\n            }\n        }\n");
+    w.push_str(
+        "                    _ => source.encode_rare_cold_row(id, w),\n\
+                 }\n\
+             }\n\
+         }\n\
+         #[cold]\n\
+         #[inline(never)]\n\
+         fn encode_rare_cold_row(&self, id: StyleId, w: &mut Writer) {\n\
+             match id {\n",
+    );
+    for row in schema.styles.iter().filter(|r| r.rare || r.cold) {
+        let id = pascal(&row.field);
+        let encode = if is_grid(&id) {
+            "crate::style::encode_grid_rows(self, StyleMask::of(id), w);".into()
+        } else {
+            parse_codec(&row.codec).encode_stmt(&format!("self.{}", at(row)))
+        };
+        writeln!(w, "                StyleId::{id} => {{ {encode} }}").unwrap();
+    }
+    w.push_str("                _ => unreachable!(),\n            }\n        }\n");
 }
 
 enum Codec {
@@ -73,11 +143,10 @@ enum Codec {
     U16,
     U32,
     I32,
-    Rgba8,
+    AutoI32,
     ColorValue,
     KeywordColor(&'static str),
     Vec2,
-    Color2,
     Tracks,
     Placement,
     Transitions,
@@ -98,12 +167,11 @@ fn parse_codec(s: &str) -> Codec {
         "u16" => Codec::U16,
         "u32" => Codec::U32,
         "i32" => Codec::I32,
-        "rgba8" => Codec::Rgba8,
+        "auto-i32" => Codec::AutoI32,
         "color" => Codec::ColorValue,
         "auto-color" => Codec::KeywordColor("auto"),
         "current-color" => Codec::KeywordColor("currentcolor"),
         "vec2" => Codec::Vec2,
-        "color2" => Codec::Color2,
         "tracks" => Codec::Tracks,
         "placement" => Codec::Placement,
         "transitions" => Codec::Transitions,
@@ -124,6 +192,11 @@ fn parse_codec(s: &str) -> Codec {
             path: "crate::svg::TransformList",
             variant: "Transform",
             error: "BadTransform",
+        },
+        "object-position" => Codec::CssValue {
+            path: "crate::object::Position",
+            variant: "ObjectPosition",
+            error: "BadObjectPosition",
         },
         "transform-origin" => Codec::CssValue {
             path: "crate::svg::TransformOrigin",
@@ -151,10 +224,22 @@ fn parse_codec(s: &str) -> Codec {
             variant: "ClipPath",
             error: "BadClipPath",
         },
+        // @ref LLP 1077 D20 — `auto` or one of `clip-path`'s shapes.
+        "lift-shape" => Codec::CssValue {
+            path: "crate::clip::LiftShape",
+            variant: "LiftShape",
+            error: "BadLiftShape",
+        },
         "aspect-ratio" => Codec::CssValue {
             path: "crate::ratio::AspectRatio",
             variant: "AspectRatio",
             error: "BadAspectRatio",
+        },
+        // @ref LLP 1123 D16
+        "aspect-fit" => Codec::CssValue {
+            path: "crate::ratio::AspectFit",
+            variant: "AspectFit",
+            error: "BadAspectFit",
         },
         "shape-outside" => Codec::CssValue {
             path: "exact_textflow::ShapeOutside",
@@ -193,10 +278,20 @@ fn parse_codec(s: &str) -> Codec {
             variant: "FontVariations",
             error: "BadFontVariations",
         },
+        "font-features" => Codec::CssValue {
+            path: "crate::style::FontFeatures",
+            variant: "FontFeatures",
+            error: "BadFontFeatures",
+        },
         "text-shadow" => Codec::CssValue {
             path: "crate::style::TextShadow",
             variant: "TextShadow",
             error: "BadTextShadow",
+        },
+        "text-decoration-thickness" => Codec::CssValue {
+            path: "crate::style::TextDecorationThickness",
+            variant: "TextDecorationThickness",
+            error: "BadTextDecorationThickness",
         },
         "mask-image" => Codec::CssValue {
             path: "crate::gradient::BackgroundImage",
@@ -224,15 +319,37 @@ fn parse_codec(s: &str) -> Codec {
             variant: "AnimationRange",
             error: "BadAnimationRange",
         },
+        // @ref LLP 1057.003 D5 — scroll and view timelines, CSS's own rows.
+        "timeline-name" => Codec::CssValue {
+            path: "crate::timeline::TimelineName",
+            variant: "TimelineName",
+            error: "BadTimelineName",
+        },
+        "view-timeline-inset" => Codec::CssValue {
+            path: "crate::timeline::ViewTimelineInset",
+            variant: "ViewTimelineInset",
+            error: "BadViewTimelineInset",
+        },
         "position-try-fallbacks" => Codec::CssValue {
             path: "crate::position_try::PositionTryFallbacks",
             variant: "PositionTryFallbacks",
             error: "BadPositionTryFallbacks",
         },
+        "anchor-inset" => Codec::CssValue {
+            path: "crate::position_try::anchor::AnchorInset",
+            variant: "AnchorInset",
+            error: "BadAnchorInset",
+        },
         "timeline-scope" => Codec::CssValue {
             path: "crate::timeline::TimelineScope",
             variant: "TimelineScope",
             error: "BadTimelineScope",
+        },
+        // @ref LLP 1123 D5 — runtime custom properties, CSS Variables 1.
+        "safe-area-properties" => Codec::CssValue {
+            path: "crate::style::safe_area_properties::SafeAreaProperties",
+            variant: "SafeAreaProperties",
+            error: "BadSafeAreaProperties",
         },
         other => match other.strip_prefix("enum:") {
             Some(name) => Codec::Enum(name.to_string()),
@@ -250,11 +367,10 @@ impl Codec {
             Codec::U16 => "u16".into(),
             Codec::U32 => "u32".into(),
             Codec::I32 => "i32".into(),
-            Codec::Rgba8 => "Color".into(),
+            Codec::AutoI32 => "Option<i32>".into(),
             Codec::ColorValue => "ColorValue".into(),
             Codec::KeywordColor(_) => "Option<ColorValue>".into(),
             Codec::Vec2 => "Vec2".into(),
-            Codec::Color2 => "[Color; 2]".into(),
             Codec::Tracks => "GridTracks".into(),
             Codec::Placement => "GridPlacement".into(),
             Codec::Transitions => "Transitions".into(),
@@ -272,11 +388,10 @@ impl Codec {
             Codec::U16 => "U16",
             Codec::U32 => "U32",
             Codec::I32 => "I32",
-            Codec::Rgba8 => "Rgba8",
+            Codec::AutoI32 => "AutoI32",
             Codec::ColorValue => "ColorValue",
             Codec::KeywordColor(_) => "KeywordColor",
             Codec::Vec2 => "Vec2",
-            Codec::Color2 => "Color2",
             Codec::Tracks => "Tracks",
             Codec::Placement => "Placement",
             Codec::Transitions => "Transitions",
@@ -317,7 +432,10 @@ impl Codec {
             Codec::U16 => format!("{}u16", int(value, 0.0, u16::MAX as f64)),
             Codec::U32 => format!("{}u32", int(value, 0.0, u32::MAX as f64)),
             Codec::I32 => format!("{}i32", int(value, i32::MIN as f64, i32::MAX as f64)),
-            Codec::Rgba8 => format!("Color({}u32)", int(value, 0.0, u32::MAX as f64)),
+            Codec::AutoI32 => {
+                assert_eq!(value.as_str(), Some("auto"));
+                "None".into()
+            }
             Codec::ColorValue => format!(
                 "ColorValue::Fixed(Color({}u32))",
                 int(value, 0.0, u32::MAX as f64)
@@ -337,16 +455,6 @@ impl Codec {
                     .as_array()
                     .unwrap_or_else(|| panic!("schema: vec2 default on `{field}` must be [x, y]"));
                 format!("Vec2 {{ x: {}f32, y: {}f32 }}", num(&arr[0]), num(&arr[1]))
-            }
-            Codec::Color2 => {
-                let arr = value.as_array().unwrap_or_else(|| {
-                    panic!("schema: color2 default on `{field}` must be [a, b]")
-                });
-                format!(
-                    "[Color({}u32), Color({}u32)]",
-                    num(&arr[0]) as u32,
-                    num(&arr[1]) as u32
-                )
             }
             Codec::Tracks => {
                 assert!(
@@ -407,11 +515,10 @@ impl Codec {
             Codec::U16 => "r.u16()?".into(),
             Codec::U32 => "r.u32()?".into(),
             Codec::I32 => "r.i32()?".into(),
-            Codec::Rgba8 => "r.color()?".into(),
+            Codec::AutoI32 => "r.auto_i32()?".into(),
             Codec::ColorValue => "r.color_value()?".into(),
             Codec::KeywordColor(_) => "r.optional_color()?".into(),
             Codec::Vec2 => "r.vec2()?".into(),
-            Codec::Color2 => "r.color2()?".into(),
             Codec::Tracks => "r.tracks_for_style()?".into(),
             Codec::Placement => "r.placement_for_style()?".into(),
             Codec::Transitions => "r.transitions()?".into(),
@@ -424,18 +531,17 @@ impl Codec {
     }
     fn encode_stmt(&self, access: &str) -> String {
         match self {
-            Codec::Dimension => format!("w.dimension({access});"),
+            Codec::Dimension => format!("w.dimension_ref(&{access});"),
             Codec::LineHeight => format!("w.line_height({access});"),
             Codec::F32 => format!("w.f32({access});"),
             Codec::U8 => format!("w.u8({access});"),
             Codec::U16 => format!("w.u16({access});"),
             Codec::U32 => format!("w.u32({access});"),
             Codec::I32 => format!("w.i32({access});"),
-            Codec::Rgba8 => format!("w.color({access});"),
+            Codec::AutoI32 => format!("w.auto_i32({access});"),
             Codec::ColorValue => format!("w.color_value({access});"),
             Codec::KeywordColor(_) => format!("w.optional_color({access});"),
             Codec::Vec2 => format!("w.vec2({access});"),
-            Codec::Color2 => format!("w.color2({access});"),
             Codec::Tracks => format!("w.tracks(&{access});"),
             Codec::Placement => format!("w.placement(&{access});"),
             Codec::Transitions => format!("w.transitions(&{access});"),
@@ -455,7 +561,8 @@ impl Codec {
     fn is_copy(&self) -> bool {
         !matches!(
             self,
-            Codec::Tracks
+            Codec::Dimension
+                | Codec::Tracks
                 | Codec::Placement
                 | Codec::Transitions
                 | Codec::Animations
@@ -466,23 +573,25 @@ impl Codec {
 
 /// A keyword row's vocabulary as bits (`schema.json` `keywords`), emitted into
 /// its enum's `impl`: the first value alone is the empty set, a `none` alone is
-/// every `no-` value (CSS `font-variant-ligatures`), and each other value is
+/// every `no-` value (CSS `font-variant-ligatures`), or every value where the
+/// vocabulary has no `no-` one (`-exact-safe-area`), and each other value is
 /// one bit in vocabulary order; repeats, a value with its `no-` form, unknown
 /// words and the empty list are `None`.
-const KEYWORD_BITS: &str = r#"    /// This value's bits: 0 for the first, every `no-` value's for `none`,
-    /// else its own bit. Bits are numbered in vocabulary order, skipping the
+const KEYWORD_BITS: &str = r#"    /// This value's bits: 0 for the first, every `no-` value's for `none`
+    /// (every value's where none is a `no-` one), else its own bit. Bits are numbered in vocabulary order, skipping the
     /// first value and `none`.
     pub fn keyword_bits(self) -> u8 {
         if self as u8 == 0 { return 0; }
-        let (mut bit, mut no) = (0u32, 0u8);
+        let (mut bit, mut no, mut all) = (0u32, 0u8, 0u8);
         for v in &Self::ALL[1..] {
             if v.name() == "none" { continue; }
             let own = 1u8 << bit;
             bit += 1;
             if *v == self { return own; }
             if v.name().starts_with("no-") { no |= own; }
+            all |= own;
         }
-        no
+        if no == 0 { all } else { no }
     }
     /// A space-separated keyword list as a row's bits: the first value and
     /// `none` stand alone; a repeat, a value with its `no-` form and an
@@ -573,7 +682,10 @@ pub fn write_color_roles(w: &mut String, colors: &[[String; 8]], rgba: impl Fn(&
 }
 /// A `textStyles` row: name, WebKit alias, UIFont's and NSFont's text
 /// style, the weight in each metric column, the size at each of
-/// `textStyleBodies`, and the leading in each column (`None`: `normal`).
+/// `textStyleBodies`, the leading in each column (an iOS pitch ramp,
+/// ratios or `None` for the other columns), and
+/// Material's: its `TypeScaleTokens` key, size and line height in sp, and
+/// weight.
 type TextStyleRow = (
     String,
     String,
@@ -581,7 +693,8 @@ type TextStyleRow = (
     String,
     [u16; 4],
     Vec<f32>,
-    [Option<f32>; 4],
+    (Option<f32>, Vec<f32>, Option<f32>, Option<f32>),
+    (String, f32, f32, u16),
 );
 /// `textStyles` (LLP 1115 D3): the platform's type ramp.
 pub fn write_text_styles(w: &mut String, bodies: &[f32], styles: &[TextStyleRow]) {
@@ -600,20 +713,26 @@ pub fn write_text_styles(w: &mut String, bodies: &[f32], styles: &[TextStyleRow]
         "    /// `UIFont.TextStyle`'s.\n    pub ios: &'static str,\n",
         "    /// `NSFont.TextStyle`'s.\n    pub macos: &'static str,\n",
         "    /// Its weight, CSS's number, in each column of the metric table: the\n",
-        "    /// web, iOS, the Mac, neutral (LLP 1115.000 D12.2).\n    pub weights: [u16; 4],\n",
+        "    /// web, iOS, the Mac, neutral (LLP 1115.000 D12.2) and Material (LLP 1115.001 D4).\n    pub weights: [u16; 5],\n",
         "    /// Its size at each of [`TEXT_STYLE_BODIES`].\n    pub sizes: &'static [f32],\n",
-        "    /// Its leading in each column, a line height over its size; `None` is\n",
-        "    /// `normal`, the face's own (LLP 1115.000 D12.2).\n    pub leadings: [Option<f32>; 4],\n",
+        "    /// Its iOS line pitch at each of [`TEXT_STYLE_BODIES`], in points.\n    pub ios_pitches: &'static [f32],\n",
+        "    /// Its leading as a ratio by metric column. iOS uses `ios_pitches`\n",
+        "    /// instead; elsewhere `None` means `normal` (LLP 1115.000 D12.2).\n    pub leadings: [Option<f32>; 5],\n",
+        "    /// Material's size at a root of 16, in sp (LLP 1115.001 D4).\n    pub material_size: f32,\n",
         "}\n",
     ));
     w.push_str(&format!(
         "/// The body sizes (root font sizes) the ramp is given at.\npub const TEXT_STYLE_BODIES: &[f32] = &{bodies:?};\n"
     ));
     w.push_str("/// Every text style, by id.\npub const TEXT_STYLES: &[TextStyle] = &[\n");
-    for (name, alias, ios, macos, weights, sizes, leadings) in styles {
+    for (name, alias, ios, macos, weights, sizes, (web, pitches, mac, neutral), (_, size, line, weight)) in styles {
         assert_eq!(sizes.len(), bodies.len(), "schema: text style {name} has a size per body");
+        assert_eq!(pitches.len(), bodies.len(), "schema: text style {name} has an iOS pitch per body");
+        assert!(*size > 0.0 && *line >= 0.0, "schema: text style {name} has a positive Material size and a nonnegative line height");
+        let weights = [weights[0], weights[1], weights[2], weights[3], *weight];
+        let leadings = [*web, None, *mac, *neutral, Some(line / size)];
         w.push_str(&format!(
-            "TextStyle {{ name: {name:?}, alias: {alias:?}, ios: {ios:?}, macos: {macos:?}, weights: {weights:?}, sizes: &{sizes:?}, leadings: {leadings:?} }},\n"
+            "TextStyle {{ name: {name:?}, alias: {alias:?}, ios: {ios:?}, macos: {macos:?}, weights: {weights:?}, sizes: &{sizes:?}, ios_pitches: &{pitches:?}, leadings: {leadings:?}, material_size: {size:?} }},\n"
         ));
     }
     w.push_str("];\n");
@@ -720,15 +839,21 @@ fn write_metrics(w: &mut String, metrics: &[MetricRow], taken: &[&str]) {
         "    /// The metric's name, without `-exact-`.\n    pub name: &'static str,\n",
         "    /// What its values are.\n    pub kind: MetricKind,\n",
         "    /// Its values are lengths: a `length` row, or a `style` row written on a length property (`style length` in the schema, theme2's unit flag), whose number is px.\n    pub length: bool,\n",
-        "    /// On iOS.\n    pub ios: MetricValue,\n",
-        "    /// On the Mac.\n    pub macos: MetricValue,\n",
-        "    /// In the web's first look, which a process reads until its host says otherwise.\n    pub web: MetricValue,\n",
-        "    /// In the neutral look: the web's, and a host's that paints its own controls.\n    pub neutral: MetricValue,\n",
-        "    /// In Android's Material look: the web's first look unless the row says otherwise.\n    pub material: MetricValue,\n",
-        "    /// In the terminal (LLP 1121 stage 11 B): the web's first look, which it read before it had a column.\n    pub terminal: MetricValue,\n",
+        "    /// iOS's, the Mac's, the web's, the neutral look's and Material's value, each its place in\n",
+        "    /// [`METRIC_VALUES`], which holds each distinct value once.\n",
+        "    cells: [u8; 5],\n",
+        "}\n",
+        "impl Metric {\n",
+        "    /// On iOS.\n    pub fn ios(&self) -> MetricValue { METRIC_VALUES[self.cells[0] as usize] }\n",
+        "    /// On the Mac.\n    pub fn macos(&self) -> MetricValue { METRIC_VALUES[self.cells[1] as usize] }\n",
+        "    /// In the web's first look, which a process reads until its host says otherwise.\n    pub fn web(&self) -> MetricValue { METRIC_VALUES[self.cells[2] as usize] }\n",
+        "    /// In the neutral look: the web's, and a host's that paints its own controls.\n    pub fn neutral(&self) -> MetricValue { METRIC_VALUES[self.cells[3] as usize] }\n",
+        "    /// In Android's Material look: the web's first look unless the row says otherwise.\n    pub fn material(&self) -> MetricValue { METRIC_VALUES[self.cells[4] as usize] }\n",
+        "    /// In the terminal (LLP 1121 stage 11 B): the web's first look's.\n    pub fn terminal(&self) -> MetricValue { self.web() }\n",
         "}\n",
     ));
     let mut names = BTreeSet::new();
+    let mut values: Vec<String> = Vec::new();
     let mut rows = String::new();
     let mut ids = String::new();
     for (index, row) in metrics.iter().enumerate() {
@@ -759,10 +884,16 @@ fn write_metrics(w: &mut String, metrics: &[MetricRow], taken: &[&str]) {
             [ios, macos, web, neutral, material] => [ios, macos, web, neutral, material],
             _ => panic!("schema: metric {name}: a row is its name, its kind and a value for iOS, the Mac, the web and the neutral look (and Android's Material look where it is not the web's), or for the neutral look alone"),
         }
-        .map(|cell| metric_cell(name, kind, cell));
-        // The terminal reads the web's first look's value (it did before it had a column).
+        .map(|cell| {
+            let value = metric_cell(name, kind, cell);
+            let place = values.iter().position(|v| *v == value).unwrap_or_else(|| {
+                values.push(value);
+                values.len() - 1
+            });
+            u8::try_from(place).expect("schema: the metrics hold at most 256 distinct values")
+        });
         rows.push_str(&format!(
-            "Metric {{ name: {name:?}, kind: MetricKind::{variant}, length: {length}, ios: {ios}, macos: {macos}, web: {web}, neutral: {neutral}, material: {material}, terminal: {web} }},\n"
+            "Metric {{ name: {name:?}, kind: MetricKind::{variant}, length: {length}, cells: [{ios}, {macos}, {web}, {neutral}, {material}] }},\n"
         ));
         if variant != "Style" {
             ids.push_str(&format!(
@@ -771,6 +902,11 @@ fn write_metrics(w: &mut String, metrics: &[MetricRow], taken: &[&str]) {
             ));
         }
     }
+    w.push_str("/// Every value a metric has in some column, once.\npub const METRIC_VALUES: &[MetricValue] = &[\n");
+    for value in &values {
+        w.push_str(&format!("{value},\n"));
+    }
+    w.push_str("];\n");
     w.push_str("/// Every metric, in the schema's order.\npub const METRICS: &[Metric] = &[\n");
     w.push_str(&rows);
     w.push_str("];\n");

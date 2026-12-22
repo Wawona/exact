@@ -1,7 +1,8 @@
 //! @ref LLP 1121 D10 (stage 6 F) — icon tokens at build. Each icon's SVG is
 //! read ([`crate::icon_svg`]) and each target the app ships is checked to
-//! have a source (`tamber-icon-missing`); a literal `symbol:icon.reply` is
-//! written as the source form every host reads,
+//! have a source (`forma-icon-missing`). Independent declarations with
+//! identical sources are refused (`forma-icon-duplicate`). A literal
+//! `symbol:icon.reply` is written as the source form every host reads,
 //! `symbol:icon|<sf>|<view_box>|<path>|<svg>`, and the plan's `icons` table
 //! keeps what a computed source may name. `symbol:sf/<name>` names the role
 //! whose Apple name it is, else the icon whose `sf` it is.
@@ -11,7 +12,7 @@ pub use confined::{read as read_confined, Unread};
 
 use crate::LowerError;
 use contract_syntax::{DesignSource, Span};
-use exact_tamber as tamber;
+use exact_forma as forma;
 use std::cell::RefCell;
 use std::path::Path;
 
@@ -21,7 +22,7 @@ pub(crate) struct Resolved {
     pub name: String,
     pub sf: String,
     pub view_box: String,
-    /// Empty when the SVG is no template, which the web draws as the file.
+    /// Empty for a non-template SVG, drawn from a file or an Apple raster asset.
     /// An even-odd icon's starts `evenodd:` (stage 14 C2), in the plan's row
     /// and the source form alike; a nonzero one's is the `d`s alone, as
     /// before. Every reader strips it through `exact_kernel::Icon`.
@@ -49,6 +50,13 @@ thread_local! {
     /// The icons the design declares that were refused (their own error
     /// said why), so a use of one is not refused again as no role.
     static REFUSED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// Non-blocking warnings collected while reading declared icons (e.g. `forma-icon-not-template`).
+    static WARNINGS: RefCell<Vec<LowerError>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Warnings recorded by [`declare`] for the active build.
+pub(crate) fn warnings() -> Vec<LowerError> {
+    WARNINGS.with(|w| w.borrow().clone())
 }
 
 /// Mark icons refused: a use of one says nothing more.
@@ -62,7 +70,7 @@ pub(crate) fn is_refused(name: &str) -> bool {
     REFUSED.with(|r| r.borrow().iter().any(|n| n == name))
 }
 
-/// The SVG every host but the web draws ([`crate::icon_svg`]'s template).
+/// The SVG subset drawn as a tinted path ([`crate::icon_svg`]'s template).
 pub(crate) const TEMPLATE: &str = "filled `<path>`s in one opaque colour under the `<svg>`'s viewBox, all by one `fill-rule` (nonzero or evenodd), with no stroke, transform, opacity or other element";
 
 /// An icon's SVG's most bytes.
@@ -74,20 +82,22 @@ fn apple(target: &str) -> bool {
 }
 
 /// The source `target` draws for `icon`, by D10's rule (the one
-/// `tamber-icon-missing` checks): Apple the SF Symbol, else a template
-/// SVG's path (stage 9 A; not yet a watch's), every other host a
-/// template's path, and the web an SVG as written; `None` where it draws
-/// none.
+/// `forma-icon-missing` checks): Apple draws the SF Symbol, falling back
+/// to an SVG except on watchOS. Non-template SVGs become raster assets
+/// in the Apple build. Other hosts draw template paths; the web and Linux
+/// also draw non-template SVG files.
 fn drawn(
     target: &str,
-    icon: &tamber::Icon,
+    icon: &forma::Icon,
     svg: Option<&crate::icon_svg::Svg>,
 ) -> Option<&'static str> {
     let template = svg.is_some_and(|s| s.not_template.is_none());
     match apple(target) {
         true if icon.sf.is_some() => Some("sf"),
-        true => (template && target != "watchos").then_some("svg"),
-        false => (template || (target == "web" && svg.is_some())).then_some("svg"),
+        true => (svg.is_some() && target != "watchos").then_some("svg"),
+        false => {
+            (template || (matches!(target, "web" | "linux") && svg.is_some())).then_some("svg")
+        }
     }
 }
 
@@ -99,7 +109,7 @@ fn drawn(
 /// theme's, and its `params` lines). Its SVG is read under that package's
 /// `assets/`, the app's under the app's.
 pub fn written_in<'a>(
-    icon: &tamber::Icon,
+    icon: &forma::Icon,
     packages: &'a [DesignSource],
     params: &'a [crate::params::ParamToken],
 ) -> Option<(&'a str, Option<&'a str>)> {
@@ -126,7 +136,7 @@ pub struct Home<'a> {
 impl<'a> Home<'a> {
     /// `icon`'s: its package's root ([`written_in`]), else `app`.
     pub fn of(
-        icon: &tamber::Icon,
+        icon: &forma::Icon,
         app: Option<&'a Path>,
         packages: &'a [DesignSource],
         params: &'a [crate::params::ParamToken],
@@ -163,6 +173,22 @@ impl<'a> Home<'a> {
         matches!(confined::read(path, root), Err(Unread::Leaves))
     }
 
+    /// Read the asset by the same ownership rule as an icon's SVG.
+    pub(crate) fn read(&self, file: &str) -> Result<Vec<u8>, String> {
+        let root = self.root.ok_or("the asset has no app directory")?;
+        let path = root.join("assets").join(file);
+        match self.package {
+            Some(_) => confined::read(&path, root).map_err(|why| match why {
+                Unread::Leaves => format!(
+                    "{} leaves the package (a link to a file outside its `assets/`): a package's SVG is its own file",
+                    self.shown(file)
+                ),
+                Unread::Missing(e) | Unread::Failed(e) => format!("{}: {e}", self.shown(file)),
+            }),
+            None => std::fs::read(&path).map_err(|e| format!("{}: {e}", self.shown(file))),
+        }
+    }
+
     /// `assets/<file>` as a refusal names it: a package's by its package.
     fn shown(&self, file: &str) -> String {
         match self.package {
@@ -177,31 +203,19 @@ impl<'a> Home<'a> {
 /// its design file's `assets/` (the app's, or its package's), it doesn't
 /// read as one, a template is over its size (its path travels in the plan
 /// and in every literal source), or a package's is no template (stage 13,
-/// Q2: the web, which alone draws an SVG as written, stages the app's
-/// `assets/` only).
-fn svg_of(icon: &tamber::Icon, home: Home) -> Result<Option<crate::icon_svg::Svg>, String> {
-    let (file, root) = match (&icon.svg, home.root) {
+/// Q2: non-template files are loaded from the app's `assets/` only).
+fn svg_of(icon: &forma::Icon, home: Home) -> Result<Option<crate::icon_svg::Svg>, String> {
+    let file = match (&icon.svg, home.root) {
         (None, _) => return Ok(None),
         (Some(_), None) => return Err(format!("`{}`: an icon's SVG is under the app's `assets/`; compile this source with `compile_path`", icon.name)),
         (Some(file), _) if file.contains('|') => {
             return Err(format!("`{}`: an SVG's path has no `|`", icon.name))
         }
-        (Some(file), Some(root)) => (file, root),
+        (Some(file), Some(_)) => file,
     };
-    let path = root.join("assets").join(file);
-    // A package's read only as its own file, from the file checked (round 3,
-    // R3-4: [`confined::read`]); the app's as it is.
-    let bytes = match home.package {
-        Some(_) => confined::read(&path, root).map_err(|why| match why {
-            Unread::Leaves => format!(
-                "`{}`: {} leaves the package (a link to a file outside its `assets/`): a package's SVG is its own file",
-                icon.name,
-                home.shown(file)
-            ),
-            Unread::Missing(e) | Unread::Failed(e) => format!("`{}`: {}: {e}", icon.name, home.shown(file)),
-        })?,
-        None => std::fs::read(&path).map_err(|e| format!("`{}`: {}: {e}", icon.name, home.shown(file)))?,
-    };
+    let bytes = home
+        .read(file)
+        .map_err(|why| format!("`{}`: {why}", icon.name))?;
     String::from_utf8(bytes)
         .map_err(|e| e.to_string())
         .and_then(|t| Ok((t.len(), crate::icon_svg::read(&t)?)))
@@ -219,7 +233,7 @@ fn svg_of(icon: &tamber::Icon, home: Home) -> Result<Option<crate::icon_svg::Svg
 /// Which source each target the app at `root` ships draws for `icon`
 /// (`describe`'s icon entry, LLP 1121 stage 9 C), its SVG read as the build
 /// reads it ([`svg_of`], under `home`); one the build refuses draws as none.
-pub fn draws(icon: &tamber::Icon, root: &Path, home: Home) -> Vec<(String, Option<&'static str>)> {
+pub fn draws(icon: &forma::Icon, root: &Path, home: Home) -> Vec<(String, Option<&'static str>)> {
     let svg = svg_of(icon, home).ok().flatten();
     targets(Some(root))
         .into_iter()
@@ -241,6 +255,7 @@ pub fn shipped_targets(root: &Path) -> Vec<String> {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Target {
     pub name: String,
+    pub includes_iphone: bool,
     /// "the `linux/` crate", "app.json `deploy.store.linux`".
     pub from: Vec<String>,
 }
@@ -254,7 +269,7 @@ impl Target {
 
 /// The targets an app ships: its manifest's `host`, `deploy.store` and
 /// `deploy.binaries` keys, and its target crates (`android/`, `linux/`,
-/// `web/`). An app with no manifest is checked for none.
+/// `web/`, `windows/`). An app with no manifest is checked for none.
 fn targets(root: Option<&Path>) -> Vec<Target> {
     // A game's resolved manifest first, as the build reads it (`Manifest::read`).
     let read = |file: &str| {
@@ -269,11 +284,15 @@ fn targets(root: Option<&Path>) -> Vec<Target> {
         Some(t) => t.from.push(from),
         None => out.push(Target {
             name: name.to_string(),
+            includes_iphone: name == "ios"
+                && app["host"]["ios"]["deviceFamily"]
+                    .as_array()
+                    .is_none_or(|family| family.iter().any(|f| f == "iphone")),
             from: vec![from],
         }),
     };
     // An app's target crate is a target it builds (theme2's ruling).
-    for dir in ["android", "linux", "web"] {
+    for dir in ["android", "linux", "web", "windows"] {
         if root.is_some_and(|r| r.join(dir).join("Cargo.toml").is_file()) {
             add(dir, format!("the `{dir}/` crate"));
         }
@@ -293,16 +312,17 @@ fn targets(root: Option<&Path>) -> Vec<Target> {
 
 /// Read each icon's SVG (under its `home`) and check each target the app
 /// ships (read by [`clear`]) has a source; `span` places a refusal at the
-/// icon's line. `exported`: whether an icon is kept for code outside the
-/// views (D7).
+/// icon's line. Independent declarations must have distinct sources.
+/// `exported`: whether an icon is kept for code outside the views (D7).
 pub(crate) fn declare<'a>(
-    icons: &[tamber::Icon],
-    home: &dyn Fn(&tamber::Icon) -> Home<'a>,
+    icons: &[forma::Icon],
+    home: &dyn Fn(&forma::Icon) -> Home<'a>,
     span: &dyn Fn(u32, u32) -> Span,
     exported: &dyn Fn(&str) -> bool,
 ) -> Vec<LowerError> {
     let targets = ICONS.with(|i| i.borrow().1.clone());
-    let (mut out, mut errors) = (Vec::new(), Vec::new());
+    let (mut out, mut errors, mut icon_warnings) = (Vec::new(), Vec::new(), Vec::new());
+    let mut sources = std::collections::HashMap::new();
     for icon in icons {
         let at = span(icon.line, icon.col);
         let refuse = |id: &'static str, message: String| LowerError {
@@ -314,24 +334,54 @@ pub(crate) fn declare<'a>(
         let svg = match svg_of(icon, home) {
             Ok(svg) => svg,
             Err(why) => {
-                errors.push(refuse("tamber-icon-svg", why));
+                errors.push(refuse("forma-icon-svg", why));
                 continue;
             }
         };
+        let template = svg.as_ref().filter(|s| s.not_template.is_none());
+        let resolved = Resolved {
+            name: icon.name.clone(),
+            sf: icon.sf.clone().unwrap_or_default(),
+            view_box: svg.as_ref().map(|s| s.view_box.clone()).unwrap_or_default(),
+            path: template
+                .map(|s| match s.even_odd {
+                    true => format!("{}{}", exact_kernel::Icon::EVEN_ODD, s.path),
+                    false => s.path.clone(),
+                })
+                .unwrap_or_default(),
+            svg: icon.svg.clone().unwrap_or_default(),
+        };
+        // Aliases share their source declaration's line. Material names are annotations.
+        if icon.line == icon.written {
+            let first = sources.entry(resolved.form()).or_insert(icon);
+            if first.written != icon.written {
+                errors.push(refuse(
+                    "forma-icon-duplicate",
+                    format!(
+                        "`{}` and `{}` have identical icon sources: alias one to the other (`{} = {}`)",
+                        first.name, icon.name, icon.name, first.name
+                    ),
+                ));
+            }
+        }
+        let mut refused_svg = false;
         for target in targets.iter().map(|t| t.name.as_str()) {
             if drawn(target, icon, svg.as_ref()).is_some() {
                 continue;
             }
+            if matches!((&svg, &icon.svg), (Some(_), Some(_))) && target != "watchos" {
+                refused_svg = true;
+            }
             errors.push(match (&svg, &icon.svg) {
-                // A one-colour SVG a watch doesn't draw yet: it needs the SF Symbol.
-                (Some(s), Some(_)) if s.not_template.is_none() => refuse(
-                    "tamber-icon-missing",
+                // A watch draws neither template paths nor raster icon assets.
+                (Some(_), Some(_)) if target == "watchos" => refuse(
+                    "forma-icon-missing",
                     format!("{} has no source for {target}: a watch draws an icon only as an SF Symbol (an `sf` source)", icon.name),
                 ),
                 (Some(s), Some(file)) => refuse(
-                    "tamber-icon-svg",
+                    "forma-icon-svg",
                     format!(
-                        "`{}`: {} is no one-colour shape ({}), and the app ships {target}, which draws an icon only as {TEMPLATE}{} (the web alone draws any SVG as written). To fix it, {}; or start from an SVG already in that form (Material Symbols' are){}",
+                        "`{}`: {} is no one-colour shape ({}), and the app ships {target}, which draws an icon only as {TEMPLATE}{} (the web, Linux, iOS, macOS and tvOS also draw non-template SVG files). To fix it, {}; or start from an SVG already in that form (Material Symbols' are){}",
                         icon.name,
                         home.shown(file),
                         s.not_template.as_deref().unwrap_or(""),
@@ -358,7 +408,7 @@ pub(crate) fn declare<'a>(
                         ),
                     }).unwrap_or_default();
                     refuse(
-                        "tamber-icon-missing",
+                        "forma-icon-missing",
                         format!(
                             "{} has no source for {target}, which draws an icon only from an `svg` source: add `svg \"icons/{file}.svg\"`, with `assets/icons/{file}.svg` drawn as {TEMPLATE} (a Material Symbols SVG is){sf}{}",
                             icon.name,
@@ -369,24 +419,28 @@ pub(crate) fn declare<'a>(
                     )
                 }
                 _ => refuse(
-                    "tamber-icon-missing",
+                    "forma-icon-missing",
                     format!("{} has no source for {target}", icon.name),
                 ),
             });
         }
-        let template = svg.as_ref().filter(|s| s.not_template.is_none());
-        out.push(Resolved {
-            name: icon.name.clone(),
-            sf: icon.sf.clone().unwrap_or_default(),
-            view_box: svg.as_ref().map(|s| s.view_box.clone()).unwrap_or_default(),
-            path: template
-                .map(|s| match s.even_odd {
-                    true => format!("{}{}", exact_kernel::Icon::EVEN_ODD, s.path),
-                    false => s.path.clone(),
-                })
-                .unwrap_or_default(),
-            svg: icon.svg.clone().unwrap_or_default(),
-        });
+        if !refused_svg {
+            if let (Some(s), Some(file)) = (&svg, &icon.svg) {
+                if let Some(why) = s.not_template.as_deref().filter(|_| s.has_outline_issue) {
+                    icon_warnings.push(LowerError {
+                        id: "forma-icon-not-template",
+                        message: format!(
+                            "`{}`: {} is drawn as an outline/stroke SVG ({why}), so hosts render it as a raw image without tinting (and Apple rasterizes it). To make it a tinted template icon, {}",
+                            icon.name,
+                            home.shown(file),
+                            s.fix
+                        ),
+                        span: at,
+                    });
+                }
+            }
+        }
+        out.push(resolved);
     }
     // One whose SVG was refused is out of the table; its uses say no more.
     mark_refused(
@@ -402,6 +456,7 @@ pub(crate) fn declare<'a>(
         .collect();
     ICONS.with(|i| *i.borrow_mut() = (out, targets));
     USED.with(|u| *u.borrow_mut() = (kept, false));
+    WARNINGS.with(|w| *w.borrow_mut() = icon_warnings);
     errors
 }
 
@@ -411,6 +466,7 @@ pub(crate) fn clear(root: Option<&Path>) {
     ICONS.with(|i| *i.borrow_mut() = (Vec::new(), targets(root)));
     REFUSED.with(|r| r.borrow_mut().clear());
     USED.with(|u| *u.borrow_mut() = (Vec::new(), false));
+    WARNINGS.with(|w| w.borrow_mut().clear());
 }
 
 /// The icon a name after `symbol:` means: `icon.reply` by its name, or
@@ -489,4 +545,69 @@ pub(crate) fn kept() -> Vec<Resolved> {
             .cloned()
             .collect()
     })
+}
+
+#[cfg(test)]
+mod icon_warning_tests {
+    use super::*;
+
+    #[test]
+    fn outline_svg_warns_forma_icon_not_template_while_multicolor_brand_does_not() {
+        let dir = std::env::temp_dir().join(format!("exact-icon-warn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("assets/icons")).unwrap();
+        std::fs::write(dir.join("app.json"), r#"{"name":"T","host":{"web":{}}}"#).unwrap();
+        std::fs::write(
+            dir.join("assets/icons/outline.svg"),
+            r#"<svg viewBox="0 0 24 24"><path d="M4 12h16" fill="none" stroke="currentColor"/></svg>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("assets/icons/brand.svg"),
+            r##"<svg viewBox="0 0 24 24"><path d="M0 0h12v24H0Z" fill="#e11d48"/><path d="M12 0h12v24H12Z" fill="#2563eb"/></svg>"##,
+        )
+        .unwrap();
+        clear(Some(&dir));
+        let icons = [
+            forma::Icon {
+                name: "icon.outline".into(),
+                sf: None,
+                material: None,
+                svg: Some("icons/outline.svg".into()),
+                line: 2,
+                written: 2,
+                col: 1,
+            },
+            forma::Icon {
+                name: "icon.brand".into(),
+                sf: None,
+                material: None,
+                svg: Some("icons/brand.svg".into()),
+                line: 3,
+                written: 3,
+                col: 1,
+            },
+        ];
+        let home = |_: &forma::Icon| Home {
+            root: Some(dir.as_path()),
+            package: None,
+        };
+        let refused = declare(
+            &icons,
+            &home,
+            &|line, col| Span {
+                source_id: 0,
+                line,
+                col,
+                end_col: col,
+            },
+            &|_| true,
+        );
+        assert!(refused.is_empty(), "{refused:?}");
+        let warned = warnings();
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert_eq!(warned[0].id, "forma-icon-not-template");
+        assert!(warned[0].message.contains("icon.outline"), "{warned:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

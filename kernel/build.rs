@@ -16,15 +16,17 @@ struct Schema {
     schema_version: u32,
     #[serde(rename = "nodeTypes")]
     node_types: Vec<NodeTypeRow>,
+    #[serde(rename = "ariaRoles")]
+    aria_roles: Vec<String>,
     props: Vec<PropRow>,
     enums: std::collections::BTreeMap<String, EnumDef>,
     styles: Vec<StyleRow>,
     opcodes: Vec<OpcodeRow>,
-    symbols: Vec<[String; 3]>,
+    symbols: Vec<SymbolRow>,
     #[serde(rename = "symbolAliases")]
     symbol_aliases: Vec<[String; 2]>,
     #[serde(rename = "symbolGlyphs")]
-    symbol_glyphs: Vec<(String, String, String, bool)>,
+    symbol_glyphs: Vec<SymbolGlyphRow>,
     materials: Vec<[String; 7]>,
     #[serde(rename = "buttonStyles")]
     button_styles: Vec<[String; 5]>,
@@ -39,6 +41,7 @@ struct Schema {
     metrics: Vec<MetricRow>,
     scale: Vec<Vec<serde_json::Value>>,
     controls: Vec<[String; 9]>,
+    roles: Vec<RoleRow>,
 }
 #[derive(Deserialize)]
 struct NodeTypeRow {
@@ -59,6 +62,8 @@ struct PropRow {
 struct EnumDef {
     values: Vec<String>,
     default: String,
+    #[serde(default)]
+    refused: Vec<String>,
 }
 #[derive(Deserialize)]
 struct StyleRow {
@@ -67,6 +72,11 @@ struct StyleRow {
     codec: String,
     #[serde(rename = "admitsAuto", default)]
     admits_auto: bool,
+    /// Which size keywords a dimension row takes: `"size"` (`min-content`,
+    /// `max-content`, `fit-content`; CSS Box Sizing 3 §3.2) or `"basis"`
+    /// (those and `content`; CSS Flexbox 1 §7.2.3).
+    #[serde(rename = "sizeKeywords", default)]
+    size_keywords: Option<String>,
     /// A dimension row CSS gives no percentage (`column-width`).
     #[serde(rename = "refusesPercent", default)]
     refuses_percent: bool,
@@ -92,6 +102,15 @@ struct StyleRow {
     rare: bool,
     #[serde(default)]
     cold: bool,
+    /// Kept outside the ordinary rows so a per-node value does not duplicate them.
+    #[serde(default)]
+    separate: bool,
+    /// A parser family linked when a plan binds this row (LLP 1047 D2).
+    #[serde(default)]
+    capability: Option<String>,
+    /// What a native host does with the row other than draw it (LLP 1159.000 D2).
+    #[serde(default)]
+    hosts: Vec<StyleHostRow>,
 }
 #[derive(Deserialize)]
 struct OpcodeRow {
@@ -131,6 +150,7 @@ include!("build/validate.rs");
 include!("build/rare.rs");
 include!("build/cold.rs");
 include!("build/scale.rs");
+include!("build/roles.rs");
 fn digest(canonical: &str, codecs: &[(&str, String)]) -> u64 {
     let mut hasher = Sha256::new();
     hasher.update(DIGEST_DOMAIN);
@@ -142,7 +162,7 @@ fn digest(canonical: &str, codecs: &[(&str, String)]) -> u64 {
         // Tests do not define wire bytes, so exclude them and the snapshot itself.
         hasher.update(
             source
-                .split_once("\n#[cfg(test)]\n")
+                .split_once("\n#[cfg(test)]")
                 .map_or(source.as_str(), |(production, _)| production)
                 .as_bytes(),
         );
@@ -155,27 +175,42 @@ fn digest(canonical: &str, codecs: &[(&str, String)]) -> u64 {
 fn generate(schema: &Schema, digest: u64) -> String {
     let mut o = String::new();
     let w = &mut o;
+    writeln!(w, "/// Concrete WAI-ARIA, DPUB-ARIA and Graphics-ARIA roles (LLP 1166.002 D3).\npub const ARIA_ROLES: &[&str] = &{:?};", schema.aria_roles).unwrap();
     let mask_words = schema.styles.len().div_ceil(64).max(1);
     writeln!(w, "/// Portable symbol roles declared by the schema.").unwrap();
     writeln!(
         w,
         "pub const SYMBOL_ROLES: &[&str] = &{:?};",
-        schema.symbols.iter().map(|row| &row[0]).collect::<Vec<_>>()
+        schema
+            .symbols
+            .iter()
+            .map(|row| &row.role)
+            .collect::<Vec<_>>()
     )
     .unwrap();
     writeln!(
         w,
-        "/// Resolve a role to its Apple name, browser path, and whether that path is\n/// filled (even-odd) rather than stroked; never accepts a platform name."
+        "/// Resolve a role to its Apple name, browser path, whether that path is\n/// filled (even-odd) rather than stroked, and whether it mirrors in RTL;\n/// never accepts a platform name."
     )
     .unwrap();
     writeln!(
         w,
-        "pub fn symbol(role: &str) -> Option<(&'static str, &'static str, bool)> {{ match role {{"
+        "pub fn symbol(role: &str) -> Option<(&'static str, &'static str, bool, bool)> {{ match role {{"
     )
     .unwrap();
-    for [role, apple, path] in &schema.symbols {
+    for SymbolRow {
+        role,
+        apple,
+        path,
+        mirror,
+    } in &schema.symbols
+    {
         let filled = role.ends_with("-fill");
-        writeln!(w, "{role:?} => Some(({apple:?}, {path:?}, {filled})),").unwrap();
+        writeln!(
+            w,
+            "{role:?} => Some(({apple:?}, {path:?}, {filled}, {mirror})),"
+        )
+        .unwrap();
     }
     writeln!(w, "_ => None, }} }}").unwrap();
     write_symbol_role(w, schema);
@@ -250,6 +285,7 @@ fn generate(schema: &Schema, digest: u64) -> String {
     write_metrics(w, &schema.metrics, &exact_names(schema));
     write_scale(w, &schema.scale, &schema.metrics);
     write_controls(w, &schema.controls);
+    write_roles(w, &schema.roles);
     writeln!(
         w,
         "// Generated by build.rs from {SCHEMA_PATH}. Do not edit."
@@ -353,25 +389,22 @@ fn generate(schema: &Schema, digest: u64) -> String {
         .iter()
         .map(|r| (u64::from(r.id), r.name.as_str()))
         .collect();
+    let (names, ends) = packed_table("NodeType", &rows);
+    writeln!(w, "    const NAMES: &'static str = {names:?};").unwrap();
+    writeln!(w, "    const ENDS: &'static [u16] = &{ends:?};").unwrap();
     writeln!(
         w,
-        "    pub fn name(self) -> &'static str {{ {} }}",
-        packed_name("NodeType", &rows)
+        "    pub fn name(self) -> &'static str {{ packed_name(Self::NAMES, Self::ENDS, self as usize) }}"
     )
     .unwrap();
     writeln!(w, "    /// Look a tag name up; unknown names are `None`.").unwrap();
     writeln!(w, "    pub fn from_name(name: &str) -> Option<Self> {{").unwrap();
-    writeln!(w, "        match name {{").unwrap();
-    for row in &schema.node_types {
-        writeln!(
-            w,
-            "            \"{}\" => Some(NodeType::{}),",
-            row.name, row.name
-        )
-        .unwrap();
-    }
-    writeln!(w, "            _ => None,").unwrap();
-    writeln!(w, "        }}").unwrap();
+    writeln!(w, "        if name.is_empty() {{ return None; }}").unwrap();
+    writeln!(
+        w,
+        "        packed_find(Self::NAMES, Self::ENDS, name).and_then(|i| Self::from_wire(i as u8))"
+    )
+    .unwrap();
     writeln!(w, "    }}").unwrap();
     writeln!(w, "}}").unwrap();
     let rows: Vec<(&str, &str)> = schema
@@ -446,26 +479,18 @@ fn generate(schema: &Schema, digest: u64) -> String {
         .iter()
         .map(|r| (u64::from(r.id), r.name.as_str()))
         .collect();
+    let (names, ends) = packed_table("PropId", &rows);
+    writeln!(w, "    const NAMES: &'static str = {names:?};").unwrap();
+    writeln!(w, "    const ENDS: &'static [u16] = &{ends:?};").unwrap();
     writeln!(
         w,
-        "    pub fn name(self) -> &'static str {{ {} }}",
-        packed_name("PropId", &rows)
+        "    pub fn name(self) -> &'static str {{ packed_name(Self::NAMES, Self::ENDS, self as usize) }}"
     )
     .unwrap();
     writeln!(w, "    /// Look a prop name up; unknown names are `None`.").unwrap();
     writeln!(w, "    pub fn from_name(name: &str) -> Option<Self> {{").unwrap();
-    writeln!(w, "        match name {{").unwrap();
-    for row in &schema.props {
-        writeln!(
-            w,
-            "            \"{}\" => Some(PropId::{}),",
-            row.name,
-            pascal(&row.name)
-        )
-        .unwrap();
-    }
-    writeln!(w, "            _ => None,").unwrap();
-    writeln!(w, "        }}").unwrap();
+    writeln!(w, "        if name.is_empty() {{ return None; }}").unwrap();
+    writeln!(w, "        packed_find(Self::NAMES, Self::ENDS, name).and_then(|i| Self::from_wire(i as u16))").unwrap();
     writeln!(w, "    }}").unwrap();
     writeln!(w, "    /// The declared value kind.").unwrap();
     writeln!(
@@ -616,9 +641,9 @@ fn generate(schema: &Schema, digest: u64) -> String {
     // ---- StyleId / StyleCodec --------------------------------------------
     writeln!(w, "/// Wire codec of a style row.").unwrap();
     writeln!(w, "#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]").unwrap();
-    writeln!(w, "pub enum StyleCodec {{ Dimension, LineHeight, F32, U8, U16, U32, I32, Rgba8, ColorValue, KeywordColor, Vec2, Color2, Tracks, Placement, Transitions, Animations, ClipPath, ShapeOutside, AspectRatio, Paint, DashArray, Transform, TransformOrigin, PaintOrder, Marker, Filter, BackgroundImage, BackdropFilter, BoxShadow, TextShadow, FontVariations, MaskImage, CornerShape, RotateAxis, SymbolPalette, DragTimeline, AnimationTimeline, AnimationRange, TimelineScope, PositionTryFallbacks, Enum }}").unwrap();
+    writeln!(w, "pub enum StyleCodec {{ Dimension, LineHeight, F32, U8, U16, U32, I32, AutoI32, ColorValue, KeywordColor, Vec2, Tracks, Placement, Transitions, Animations, ClipPath, LiftShape, ShapeOutside, AspectRatio, AspectFit, Paint, DashArray, Transform, TransformOrigin, ObjectPosition, PaintOrder, Marker, Filter, BackgroundImage, BackdropFilter, BoxShadow, TextShadow, TextDecorationThickness, FontVariations, FontFeatures, MaskImage, CornerShape, RotateAxis, SymbolPalette, DragTimeline, AnimationTimeline, AnimationRange, TimelineScope, SafeAreaProperties, TimelineName, ViewTimelineInset, PositionTryFallbacks, AnchorInset, Enum }}").unwrap();
     writeln!(w, "/// One style row; the discriminant is the mask bit.").unwrap();
-    writeln!(w, "#[repr(u8)]").unwrap();
+    writeln!(w, "#[repr(u16)]").unwrap();
     writeln!(
         w,
         "#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]"
@@ -678,6 +703,7 @@ fn generate(schema: &Schema, digest: u64) -> String {
     )
     .unwrap();
     writeln!(w, "    }}").unwrap();
+    emit_style_capabilities(w, schema);
     writeln!(w, "    /// The wire codec.").unwrap();
     writeln!(w, "    pub fn codec(self) -> StyleCodec {{").unwrap();
     writeln!(w, "        match self {{").unwrap();
@@ -741,6 +767,7 @@ fn generate(schema: &Schema, digest: u64) -> String {
     writeln!(w, "            _ => &[],").unwrap();
     writeln!(w, "        }}").unwrap();
     writeln!(w, "    }}").unwrap();
+    write_refused_enum_names(w, schema);
     for (method, doc, pred) in [
         (
             "admits_auto",
@@ -781,6 +808,7 @@ fn generate(schema: &Schema, digest: u64) -> String {
         }
         writeln!(w, "    }}").unwrap();
     }
+    write_admits_size_keyword(w, schema);
     writeln!(w, "}}").unwrap();
     let idents: Vec<String> = schema.styles.iter().map(|r| pascal(&r.field)).collect();
     let rows: Vec<(&str, &str)> = idents
@@ -1000,65 +1028,7 @@ fn generate(schema: &Schema, digest: u64) -> String {
         .unwrap();
     }
     writeln!(w, "        changed\n    }}\n}}").unwrap();
-    // ---- StyleProps ------------------------------------------------------
-    writeln!(
-        w,
-        "/// Every style row plus the mask of rows explicitly set. Doubles as a masked patch:"
-    )
-    .unwrap();
-    writeln!(
-        w,
-        "/// only rows whose mask bit is set are meaningful when applied."
-    )
-    .unwrap();
-    writeln!(w, "#[derive(Debug, Clone, PartialEq)]").unwrap();
-    writeln!(w, "pub struct StyleProps {{").unwrap();
-    for row in schema.styles.iter().filter(|r| !r.rare && !r.cold) {
-        writeln!(
-            w,
-            "    pub {}: {},",
-            row.field,
-            parse_codec(&row.codec).rust_type()
-        )
-        .unwrap();
-    }
-    writeln!(w, "    /// Rows explicitly set.").unwrap();
-    writeln!(w, "    pub mask: StyleMask,").unwrap();
-    w.push_str("    /// The declarations the author wrote on this node (@ref LLP 1115.000 D2): an attribute or a class's row,\n    /// never one the compiler implied or one only inherited. Bits outside `mask` request CSS unset.\n    pub written: StyleMask,\n");
-    writeln!(
-        w,
-        "    /// The rows authored in `rem`/`em`, which the kernel keeps resolved (LLP 1069.000 D3)."
-    )
-    .unwrap();
-    writeln!(w, "    pub relative: crate::style::relative::Relative,").unwrap();
-    writeln!(
-        w,
-        "    /// The rows few nodes set ([`RareRows`]).\n    pub rare: Rare,"
-    )
-    .unwrap();
-    writeln!(
-        w,
-        "    /// Effect rows, shared until written.\n    pub cold: Cold,"
-    )
-    .unwrap();
-    writeln!(w, "}}").unwrap();
-    emit_rare(w, schema);
-    emit_cold(w, schema);
-    writeln!(w, "impl Default for StyleProps {{").unwrap();
-    writeln!(w, "    fn default() -> Self {{").unwrap();
-    writeln!(w, "        StyleProps {{").unwrap();
-    for row in schema.styles.iter().filter(|r| !r.rare && !r.cold) {
-        let codec = parse_codec(&row.codec);
-        let default = default_of(&codec, &row.default, &row.field, &schema.colors);
-        writeln!(w, "            {}: {},", row.field, default).unwrap();
-    }
-    w.push_str("            mask: StyleMask::EMPTY,\n            written: StyleMask::EMPTY,\n");
-    writeln!(w, "            relative: Default::default(),").unwrap();
-    writeln!(w, "            rare: Rare::default(),").unwrap();
-    writeln!(w, "            cold: Cold::default(),").unwrap();
-    writeln!(w, "        }}").unwrap();
-    writeln!(w, "    }}").unwrap();
-    writeln!(w, "}}").unwrap();
+    emit_style_storage(w, schema);
     writeln!(w, "impl StyleProps {{").unwrap();
     writeln!(
         w,
@@ -1079,9 +1049,7 @@ fn generate(schema: &Schema, digest: u64) -> String {
     )
     .unwrap();
     writeln!(w, "    pub fn clear(&mut self, mask: StyleMask) {{").unwrap();
-    writeln!(w, "        let before = self.mask;").unwrap();
-    writeln!(w, "        self.copy_rows(&StyleProps::default(), mask);").unwrap();
-    w.push_str("        self.mask = before.minus(mask);\n        self.written = self.written.minus(mask);\n");
+    w.push_str("        if mask.is_empty() { return; }\n        let before = self.mask;\n        self.copy_rows(&StyleProps::default(), mask);\n        self.mask = before.minus(mask);\n        self.written = self.written.minus(mask);\n");
     writeln!(w, "    }}").unwrap();
     writeln!(
         w,
@@ -1090,24 +1058,30 @@ fn generate(schema: &Schema, digest: u64) -> String {
     .unwrap();
     writeln!(
         w,
-        "    pub fn copy_rows(&mut self, from: &StyleProps, mask: StyleMask) {{"
+        "    pub fn copy_rows(&mut self, from: &StyleProps, mask: StyleMask) {{\n        if mask.is_empty() {{ return; }}"
     )
     .unwrap();
     emit_rare_copy(w, schema);
     emit_cold_copy(w, schema);
     for row in schema.styles.iter().filter(|r| !r.rare && !r.cold) {
         let id = pascal(&row.field);
-        let clone = if parse_codec(&row.codec).is_copy() {
-            ""
+        let codec = parse_codec(&row.codec);
+        if matches!(codec, Codec::Dimension) {
+            writeln!(
+                w,
+                "        if mask.has(StyleId::{id}) {{ self.{f}.copy_from(&from.{f}); }}",
+                f = row.field
+            )
+            .unwrap();
         } else {
-            ".clone()"
-        };
-        writeln!(
-            w,
-            "        if mask.has(StyleId::{id}) {{ self.{f} = from.{f}{clone}; }}",
-            f = row.field
-        )
-        .unwrap();
+            let clone = if codec.is_copy() { "" } else { ".clone()" };
+            writeln!(
+                w,
+                "        if mask.has(StyleId::{id}) {{ self.{f} = from.{f}{clone}; }}",
+                f = row.field
+            )
+            .unwrap();
+        }
     }
     writeln!(w, "        self.relative.copy(&from.relative, mask);").unwrap();
     writeln!(w, "        self.mask = self.mask.union(mask);").unwrap();
@@ -1130,7 +1104,7 @@ fn generate(schema: &Schema, digest: u64) -> String {
     .unwrap();
     writeln!(
         w,
-        "            let relative = (self.relative.get(id), patch.relative.get(id));"
+        "            let relative = (self.relative.get_spec(id), patch.relative.get_spec(id));"
     )
     .unwrap();
     // A row written the same relative way is unchanged, whatever pixels
@@ -1178,10 +1152,16 @@ fn generate(schema: &Schema, digest: u64) -> String {
             continue;
         }
         let codec = parse_codec(&row.codec);
+        let decoded = codec.decode_expr(&id, row.admits_auto);
+        let decoded = if row.separate {
+            format!("({decoded}).into()")
+        } else {
+            decoded
+        };
         writeln!(
             w,
             "        if mask.has(StyleId::{id}) {{ out.{f} = {}; }}",
-            codec.decode_expr(&id, row.admits_auto),
+            decoded,
             f = at(row)
         )
         .unwrap();
@@ -1262,6 +1242,9 @@ fn generate(schema: &Schema, digest: u64) -> String {
     // A length or number token's name is its value in the node's slice (LLP 1121 D7).
     w.push_str("        let measured = crate::style::theme::measured(id, value);\n        let value = measured.as_ref().unwrap_or(value);\n");
     w.push_str("        let metric = crate::style::metrics::of(id, value);\n        let Some(value) = metric.as_ref().map_or(Some(value), Option::as_ref) else { return Ok(()) };\n");
+    w.push_str(
+        "        if crate::style::space::set_translation(self, id, value)? { return Ok(()) }\n",
+    );
     w.push_str("        let (relative, converted) = crate::style::relative::prepare(id, value)?;\n        let value = converted.as_ref().unwrap_or(value);\n");
     writeln!(w, "        match id {{").unwrap();
     // Rows that convert alike share one conversion, then store by row: the
@@ -1273,22 +1256,21 @@ fn generate(schema: &Schema, digest: u64) -> String {
             continue;
         }
         let conv = match parse_codec(&row.codec) {
-            Codec::U8 if row.keywords.is_some() => format!(
+            Codec::U8 => format!(
                 "{}::bits(value.text(id)?).ok_or(StyleValueError::UnknownEnumValue {{ style: id }})?",
-                row.keywords.as_deref().unwrap()
+                row.keywords.as_deref().expect("schema: u8 rows need keywords")
             ),
             Codec::Dimension => format!("value.dimension(id, {})?", row.admits_auto),
             Codec::LineHeight => "value.line_height(id)?".to_string(),
             Codec::F32 => "value.f32(id)?".to_string(),
-            Codec::U8 => "value.int(id, 0.0, u8::MAX as f64)? as u8".to_string(),
             Codec::U16 => "value.int(id, 0.0, u16::MAX as f64)? as u16".to_string(),
             Codec::U32 => "value.int(id, 0.0, u32::MAX as f64)? as u32".to_string(),
             Codec::I32 => "value.int(id, i32::MIN as f64, i32::MAX as f64)? as i32".to_string(),
-            Codec::Rgba8 => "value.color(id)?".to_string(),
+            Codec::AutoI32 => "value.auto_i32(id)?".to_string(),
             Codec::ColorValue => "value.color_value(id)?".to_string(),
             Codec::KeywordColor(keyword) => format!("value.keyword_color(id, {keyword:?})?"),
             Codec::Vec2 => "value.vec2(id)?".to_string(),
-            Codec::Enum(name) if matches!(name.as_str(), "GridAutoFlow" | "JustifyItems" | "TextDecorationLine") => format!(
+            Codec::Enum(name) if matches!(name.as_str(), "GridAutoFlow" | "JustifyItems" | "TextDecorationLine" | "ScrollSnapType" | "ScrollSnapAlign") => format!(
                 "{name}::from_css(value.text(id)?).ok_or(StyleValueError::UnknownEnumValue {{ style: id }})?"
             ),
             Codec::Enum(name) => format!(
@@ -1297,13 +1279,17 @@ fn generate(schema: &Schema, digest: u64) -> String {
             Codec::Transitions => "Transitions::parse(value.text(id)?).map_err(|_| StyleValueError::BadTransition { style: id })?".to_string(),
             // Names resolve against the plan's `@keyframes` after this (LLP 1055 D5).
             // An exit must end (LLP 1063 D2), refused here as on the wire.
-            Codec::Animations if row.ends => "Animations::parse(value.text(id)?).ok().filter(|a| a.validate_ending().is_ok()).ok_or(StyleValueError::BadAnimation { style: id })?".to_string(),
+            Codec::Animations if row.ends => "Animations::parse(value.text(id)?).ok().filter(|a| a.validate_ending_linked().is_ok()).ok_or(StyleValueError::BadAnimation { style: id })?".to_string(),
             Codec::Animations => "Animations::parse(value.text(id)?).map_err(|_| StyleValueError::BadAnimation { style: id })?".to_string(),
             Codec::CssValue { variant: "BackdropFilter", path, .. } => format!("{path}::check(&value.css_text(id)?).map_err(|reason| StyleValueError::BadBackdropFilter {{ style: id, reason }})?"),
             Codec::CssValue { path, error, .. } => format!("{path}::parse(&value.css_text(id)?).ok_or(StyleValueError::{error} {{ style: id }})?"),
             Codec::Tracks => "GridTracks::parse(&value.css_text(id)?).ok_or(StyleValueError::BadGridTracks { style: id })?".to_string(),
             Codec::Placement => "GridPlacement::parse(&value.css_text(id)?).ok_or(StyleValueError::BadGridPlacement { style: id })?".to_string(),
-            Codec::Color2 => String::new(),
+        };
+        let conv = if row.separate {
+            format!("({conv}).into()")
+        } else {
+            conv
         };
         match groups.iter_mut().find(|(c, _)| *c == conv) {
             Some((_, rows)) => rows.push((id, at(row))),
@@ -1316,9 +1302,7 @@ fn generate(schema: &Schema, digest: u64) -> String {
             .map(|(id, _)| format!("StyleId::{id}"))
             .collect::<Vec<_>>()
             .join(" | ");
-        if conv.is_empty() {
-            writeln!(w, "            {pattern} => return Err(StyleValueError::Unsupported {{ style: id }}),").unwrap();
-        } else if let [(_, f)] = rows.as_slice() {
+        if let [(_, f)] = rows.as_slice() {
             writeln!(w, "            {pattern} => {{ self.{f} = {conv}; }}").unwrap();
         } else {
             writeln!(w, "            {pattern} => {{").unwrap();
@@ -1349,17 +1333,16 @@ fn generate(schema: &Schema, digest: u64) -> String {
         let f = &at(row);
         let expr = match parse_codec(&row.codec) {
             Codec::LineHeight => format!("RowValue::LineHeight(self.{f})"),
-            Codec::Dimension => format!("RowValue::Dimension(self.{f})"),
+            Codec::Dimension => format!("RowValue::Dimension(self.{f}.clone())"),
             Codec::F32 | Codec::U8 | Codec::U16 | Codec::U32 | Codec::I32 => {
                 format!("RowValue::Number(self.{f} as f64)")
             }
-            Codec::Rgba8 => format!("RowValue::Color(self.{f})"),
             Codec::ColorValue => format!("RowValue::ColorValue(self.{f})"),
+            Codec::AutoI32 => format!("self.{f}.map(|n| RowValue::Number(f64::from(n))).unwrap_or(RowValue::Enum(\"auto\"))"),
             Codec::KeywordColor(keyword) => {
                 format!("self.{f}.map(RowValue::ColorValue).unwrap_or(RowValue::Enum({keyword:?}))")
             }
             Codec::Vec2 => format!("RowValue::Vec2(self.{f})"),
-            Codec::Color2 => format!("RowValue::Color2(self.{f})"),
             Codec::Enum(_) => format!("RowValue::Enum(self.{f}.name())"),
             Codec::Tracks => format!("RowValue::Tracks(&self.{f})"),
             Codec::Placement => format!("RowValue::Placement(&self.{f})"),
@@ -1444,7 +1427,9 @@ fn strip_prose(value: serde_json::Value) -> serde_json::Value {
     match value {
         serde_json::Value::Object(map) => serde_json::Value::Object(
             map.into_iter()
-                .filter(|(k, _)| !k.starts_with('_'))
+                // A style row's `hosts` says what a host draws and an enum's `refused` what
+                // an author may not write, which no wire carries.
+                .filter(|(k, _)| !k.starts_with('_') && k != "hosts" && k != "refused")
                 .map(|(k, v)| (k, strip_prose(v)))
                 .collect(),
         ),
@@ -1455,10 +1440,8 @@ fn strip_prose(value: serde_json::Value) -> serde_json::Value {
     }
 }
 fn main() {
-    println!("cargo:rerun-if-changed=build/codec.rs");
-    println!("cargo:rerun-if-changed=build/names.rs");
-    println!("cargo:rerun-if-changed=build/validate.rs");
-    println!("cargo:rerun-if-changed=build/scale.rs");
+    // A directory reruns on a change to any file in it: every `include!` above.
+    println!("cargo:rerun-if-changed=build");
     println!("cargo:rerun-if-changed={SCHEMA_PATH}");
     println!("cargo:rerun-if-changed=build.rs");
     for path in CODEC_PATHS {
@@ -1486,4 +1469,22 @@ fn main() {
     let code = generate(&schema, digest);
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR")).join("schema.rs");
     fs::write(&out, code).expect("write generated schema.rs");
+    let label_data = "tables/back-history.h";
+    println!("cargo:rerun-if-changed={label_data}");
+    let labels = fs::read_to_string(label_data).expect("read Back history label data");
+    let ranges: Vec<_> = labels
+        .lines()
+        .filter_map(|line| {
+            let range = line.trim().strip_prefix("X(")?.split_once(')')?.0;
+            let (first, last) = range.split_once(", ").expect("a scalar range");
+            Some(format!("{first}..={last}"))
+        })
+        .collect();
+    assert!(!ranges.is_empty(), "Back history scalar ranges");
+    let predicate = format!(
+        "fn blank_history_scalar(scalar: u32) -> bool {{ matches!(scalar, {}) }}",
+        ranges.join(" | ")
+    );
+    fs::write(out.with_file_name("blank_history.rs"), predicate)
+        .expect("write Back history predicate");
 }

@@ -2,6 +2,7 @@
 import UIKit
 import XCTest
 @testable import ExactKit
+@testable import ExactAnimations
 
 /// A CSS animation that has ended affects its property only with a forwards
 /// fill, as CSS has it. Held on the agent's clock, an ended entrance with no
@@ -13,6 +14,17 @@ final class CssAnimationFillIOSTests: XCTestCase {
          "t": [0.0, 1.0], "v": [0.0, 1.0], "c": [], "fill": fill, "h": held]
     }
     private func spec(fill: Double, held: Double) -> CssAnimation { CssAnimation(dictionary(fill: fill, held: held))! }
+
+    func testScaleAxesHaveTheSameFillLifetime() throws {
+        for axis in ["x", "y"] {
+            for fill in [0.0, 3.0] {
+                var value = dictionary(fill: fill, held: 0.5)
+                value["id"] = axis; value["k"] = "transform.scale.\(axis)"
+                let spec = try XCTUnwrap(CssAnimation(value))
+                XCTAssertEqual(CssAnimations.make(spec, layer: CALayer(), clock: nil) != nil, fill == 3)
+            }
+        }
+    }
 
     func testAnEndedAnimationWithoutAForwardsFillHasNoEffect() {
         let layer = CALayer()

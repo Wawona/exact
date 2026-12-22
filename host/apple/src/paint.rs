@@ -16,10 +16,13 @@ use std::collections::BTreeMap;
 /// The host's paint-motion state.
 #[derive(Debug, Default)]
 pub(super) struct Paint {
-    motion: PaintMotion,
+    pub(super) motion: PaintMotion,
     /// Inline runs painting an inherited `color` that moves, by run: their
     /// paragraph paints them (LLP 1062 D5).
     pub(super) runs: BTreeMap<ViewId, exact_motion::Value>,
+    /// Inline runs' own `opacity` other than 1, as their paragraph last
+    /// painted it: a frame that moves it paints the paragraph again.
+    pub(super) opacities: BTreeMap<ViewId, f64>,
 }
 
 impl<D: DataSource> Host<D> {
@@ -65,6 +68,25 @@ impl<D: DataSource> Host<D> {
                 self.paint.motion.shown(&self.engine, node, property),
             );
         }
+        // A moving filter's share of `currentcolor` follows the colour the
+        // node shows now (LLP 1003.002 D7).
+        if let Some(f) = self.engine.presented_filter(node) {
+            let text = match shown.get(Property::Color) {
+                Some(c) => crate::style::fixed(c),
+                None => self
+                    .runner
+                    .kernel()
+                    .node_by_key(node_key(node))
+                    .map_or_else(Default::default, |n| n.text_color()),
+            };
+            shown.filter = Some(exact_kernel::motion::filter_list(&f, text));
+        }
+        // @ref LLP 1003.003 D7 — the clip the engine samples, drawn and
+        // hit-tested as the box's own
+        shown.clip = self
+            .engine
+            .presented_clip(node)
+            .and_then(|c| exact_kernel::clip::ClipPath::from_motion(&c));
         shown
     }
 
@@ -80,6 +102,19 @@ impl<D: DataSource> Host<D> {
             self.now_ms / 1000.0,
         ) {
             self.retire_paint(retired, &mut batch);
+            self.svg.all_dirty();
+            self.present(&mut batch, false);
+        }
+        self.finish(batch, None)
+    }
+
+    /// Hold every running transition at its settled target without moving the
+    /// clock or retiring curves (LLP 1116.003 D8), then present the resulting
+    /// styles and layers. Releasing restores the clock's presentation.
+    pub fn set_picture_hold(&mut self, held: bool) -> String {
+        let mut batch = Batch::new();
+        if self.engine.set_picture_hold(held) {
+            self.svg.all_dirty();
             self.present(&mut batch, false);
         }
         self.finish(batch, None)
@@ -116,6 +151,7 @@ impl<D: DataSource> Host<D> {
                 self.now_ms / 1000.0,
             ) {
                 self.retire_paint(retired, &mut batch);
+                self.svg.dirty_in_subtree(self.runner.kernel(), view);
                 self.present(&mut batch, false);
             }
         }
@@ -165,5 +201,200 @@ mod tests {
         assert!(host.paint.runs.contains_key(&run));
         host.dispatch_at(view(&host, "hide"), Event::Press, 500.0);
         assert!(!host.paint.runs.contains_key(&run));
+    }
+
+    /// The `opacity` the last `paragraph` op in `batch` gives run `id`:
+    /// `None` when no op in it names the run.
+    fn run_opacity(batch: &str, id: u32) -> Option<f64> {
+        let ops: serde_json::Value = serde_json::from_str(batch).unwrap();
+        let ops = ops.get("ops").unwrap_or(&ops).as_array().unwrap();
+        ops.iter()
+            .filter(|op| op["op"] == "paragraph")
+            .flat_map(|op| op["runs"].as_array().unwrap())
+            .filter(|run| run["id"] == id)
+            .map(|run| run["opacity"].as_f64().unwrap_or(1.0))
+            .next_back()
+    }
+
+    fn opacity_host(source: &str) -> (Host<NoData>, String) {
+        let plan = contract::compile(source).unwrap();
+        Host::boot(
+            &plan.encode(),
+            NoData,
+            Box::new(exact_kernel::MonospaceMeasurer::default()),
+            390.0,
+            844.0,
+        )
+        .unwrap()
+    }
+
+    fn test_view(host: &Host<NoData>, name: &str) -> ViewId {
+        let kernel = host.runner().kernel();
+        kernel
+            .node_by_key(kernel.find_by_test_id(name)[0])
+            .unwrap()
+            .id
+    }
+
+    /// CSS Color 3 §3.2: `opacity` applies to every element, a span in a
+    /// paragraph included, and a nested one's composes with its own.
+    #[test]
+    fn an_inline_runs_opacity_reaches_its_paragraph() {
+        let (host, boot) = opacity_host(
+            "component App\n  view\n    column\n      text\n        text \"Posted \" testId=\"plain\"\n        text \"yesterday\" opacity=0.3 testId=\"faded\"\n        text opacity=0.5\n          text \"at noon\" opacity=0.5 testId=\"nested\"\n",
+        );
+        assert_eq!(run_opacity(&boot, test_view(&host, "plain")), Some(1.0));
+        assert_eq!(run_opacity(&boot, test_view(&host, "faded")), Some(0.3));
+        assert_eq!(run_opacity(&boot, test_view(&host, "nested")), Some(0.25));
+        assert_eq!(boot.matches("\"op\":\"paragraph\"").count(), 1, "{boot}");
+    }
+
+    #[test]
+    fn a_button_title_with_opacity_keeps_its_paint_node() {
+        let (host, boot) = opacity_host(
+            "component App\n  view\n    button testId=\"button\" opacity=0.5\n      text \"Title\" opacity=0.25 testId=\"title\"\n",
+        );
+        let title = test_view(&host, "title");
+        let ops: serde_json::Value = serde_json::from_str(&boot).unwrap();
+        assert!(
+            ops["ops"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|op| op["op"] == "create" && op["id"] == title),
+            "a faded title needs its own paint node: {boot}"
+        );
+    }
+
+    #[test]
+    fn native_button_titles_refuse_opacity_instead_of_dropping_it() {
+        for opacity in [0., 0.25, 1.] {
+            let error = contract::compile(&format!(
+                "component App\n  view\n    button appearance=\"auto\" opacity=0.5\n      text \"Title\" opacity={opacity}\n"
+            )).unwrap_err();
+            assert_eq!(error.id, "lower-button-style-attr");
+            assert!(error.message.contains("takes no `opacity`"), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_inline_runs_opacity_transition_repaints_its_paragraph() {
+        let (mut host, _) = opacity_host(
+            "component App\n  state on = false\n  action go\n    on = true\n  view\n    column\n      button \"Go\" testId=\"go\" press=go\n      text\n        text \"Posted \"\n        text \"yesterday\" testId=\"run\" opacity=(on ? 0.2 : 1) transition=\"opacity 1s linear\"\n",
+        );
+        let run = test_view(&host, "run");
+        host.dispatch_at(test_view(&host, "go"), Event::Press, 0.0);
+        let shown = run_opacity(&host.tick(500.0), run).expect("a frame repaints the run");
+        assert!((shown - 0.6).abs() < 0.01, "half way: {shown}");
+        let shown = run_opacity(&host.tick(1500.0), run).expect("the end repaints the run");
+        assert!((shown - 0.2).abs() < 1e-9, "at rest: {shown}");
+    }
+
+    #[test]
+    fn an_inline_runs_opacity_animation_is_sampled_into_its_paragraph() {
+        let (mut host, boot) = opacity_host(
+            "keyframes pulse\n  from opacity=1\n  to opacity=0.2\ncomponent App\n  view\n    column\n      text\n        text \"Posted \"\n        text \"yesterday\" testId=\"run\" animation=\"pulse 1000ms linear infinite alternate\"\n",
+        );
+        let run = test_view(&host, "run");
+        assert!(
+            !boot.contains(&format!("\"op\":\"animations\",\"id\":{run}")),
+            "a run has no view to play a spec on: {boot}"
+        );
+        host.tick(0.0);
+        let shown = run_opacity(&host.tick(500.0), run).expect("a frame repaints the run");
+        assert!((shown - 0.6).abs() < 0.01, "half way: {shown}");
+    }
+
+    fn last_style(batch: &str, id: u32) -> Option<serde_json::Value> {
+        let ops: serde_json::Value = serde_json::from_str(batch).unwrap();
+        let ops = ops.get("ops").unwrap_or(&ops).as_array().unwrap();
+        ops.iter()
+            .filter(|op| op["op"] == "style" && op["id"] == id)
+            .map(|op| op["style"].clone())
+            .next_back()
+    }
+
+    #[test]
+    fn parent_only_layout_uses_the_raster_size_already_reported_to_apple() {
+        let (mut host, _) = opacity_host(
+            "component App\n  state row = false\n  action flip\n    row = !row\n  view\n    box display=\"block\"\n      button \"Flip\" testId=\"flip\" press=flip\n      box display=\"flex\" flex-direction=(row ? \"row\" : \"column\") width=(row ? 30 : 100)\n        image \"photo.png\" width=80 height=40 testId=\"image\"\n",
+        );
+        let image = test_view(&host, "image");
+        let flip = test_view(&host, "flip");
+        host.set_intrinsics(&[(image, Some((80.0, 80.0)))]);
+        assert_eq!(
+            host.runner().kernel().node(image).unwrap().frame.width,
+            80.0
+        );
+        let row = host.dispatch_at(flip, Event::Press, 0.0);
+        assert_eq!(
+            host.runner().kernel().node(image).unwrap().frame.width,
+            40.0
+        );
+        assert!(last_style(&row, image).is_none());
+        let column = host.dispatch_at(flip, Event::Press, 0.0);
+        assert_eq!(
+            host.runner().kernel().node(image).unwrap().frame.width,
+            80.0
+        );
+        assert!(last_style(&column, image).is_none());
+    }
+
+    #[test]
+    fn picture_hold_restores_dynamic_text_colors_during_a_scheme_transition() {
+        let (mut host, _) = opacity_host(
+            "component App\n  view\n    column color=\"light-dark(#1c1c1e, #f2f2f7)\" transition=\"color 0.2s\"\n      text \"Inherited\" testId=\"inherited\"\n      text \"Role\" testId=\"role\" color=\"-exact-secondary-label\" transition=\"color 0.2s\"\n",
+        );
+        let inherited = test_view(&host, "inherited");
+        let role = test_view(&host, "role");
+        // First scheme report corrects boot without motion; switching to dark
+        // starts transitions held at t = 0 on the frozen agent clock.
+        host.set_scheme(false);
+        let to_dark = host.set_scheme(true);
+        let dark_role = last_style(&to_dark, role).expect("role transitions on dark");
+        assert!(
+            dark_role["text_color"][0].is_number(),
+            "at t = 0 a running color transition sends its fixed light color: {dark_role}"
+        );
+        assert!(dark_role["system_colors"].is_null());
+
+        let held = host.set_picture_hold(true);
+        let held_inherited = last_style(&held, inherited).expect("inherited text restyles");
+        assert!(
+            held_inherited["text_color"][0].is_array(),
+            "picture hold restores the light-dark pair on inherited text: {held_inherited}"
+        );
+        let held_role = last_style(&held, role).expect("role text restyles");
+        assert!(
+            held_role["text_color"].is_object() && held_role["text_color"]["sys"].is_string(),
+            "picture hold restores the system color role: {held_role}"
+        );
+        assert_eq!(host.now_ms, 0.0);
+
+        let released = host.set_picture_hold(false);
+        let back_role = last_style(&released, role).expect("release restores t = 0 color");
+        assert!(back_role["text_color"][0].is_number(), "{back_role}");
+        assert_eq!(host.now_ms, 0.0);
+
+        // Restoring light cancels the frame-0 transition cleanly.
+        host.set_scheme(false);
+        assert!(host.engine.quiescent());
+    }
+
+    /// A `display: none` run makes no run, so its paragraph paints none for
+    /// it and the run after it keeps its own inline edges.
+    #[test]
+    fn a_paragraph_paints_no_hidden_run() {
+        let (host, boot) = opacity_host(
+            "component App\n  view\n    column\n      text\n        text \"ab\"\n        text \"cd\" display=\"none\" testId=\"hidden\"\n        text \"ef\" padding-left=4 testId=\"after\"\n",
+        );
+        let ops: serde_json::Value = serde_json::from_str(&boot).unwrap();
+        let ops = ops.get("ops").unwrap_or(&ops).as_array().unwrap();
+        let runs: Vec<_> = (ops.iter().filter(|op| op["op"] == "paragraph"))
+            .flat_map(|op| op["runs"].as_array().unwrap())
+            .collect();
+        let run = |name| runs.iter().find(|r| r["id"] == test_view(&host, name));
+        assert_eq!(run("hidden"), None);
+        assert_eq!(run("after").unwrap()["props"]["inlineEdges"], "4 0");
     }
 }

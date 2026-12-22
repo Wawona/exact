@@ -2,6 +2,7 @@
 //! lives and dies with the row (N1), keeps its position across the row's
 //! retirement by default (Q1), pins its outer row (N5), and builds only what
 //! it owes while the outer list moves (F2).
+use crate::source::{boxed, Source};
 use exact_kernel::Kernel;
 use exact_plan::Value;
 use exact_runner::{
@@ -64,28 +65,28 @@ impl DataSource for Data {
         })
     }
 }
-fn boot(inner: &str, posts: usize) -> Runner<Data> {
+fn boot(inner: &str, posts: usize) -> Runner<Source> {
     let plan = contract::compile(&feed(inner)).unwrap();
     Runner::boot(
         plan,
-        Data { posts },
+        boxed(Data { posts }),
         Kernel::with_monospace(),
         Default::default(),
         "/",
     )
     .unwrap()
 }
-fn view(r: &Runner<Data>, test_id: &str) -> Option<u32> {
+fn view(r: &Runner<Source>, test_id: &str) -> Option<u32> {
     let k = r.kernel();
     Some(k.node_by_key(*k.find_by_test_id(test_id).first()?)?.id)
 }
-fn snapshot(r: &Runner<Data>, list: u32) -> Option<CollectionSnapshot> {
+fn snapshot(r: &Runner<Source>, list: u32) -> Option<CollectionSnapshot> {
     r.collections().into_iter().find(|c| c.view == list)
 }
 /// A report for `list` at `offset`, measuring every mounted row at `size`,
 /// with a port of `port` on its main axis.
 fn report(
-    r: &mut Runner<Data>,
+    r: &mut Runner<Source>,
     list: u32,
     offset: f64,
     port: f64,
@@ -120,7 +121,7 @@ fn report(
     )
     .unwrap();
 }
-fn feed_at(r: &mut Runner<Data>, offset: f64) {
+fn feed_at(r: &mut Runner<Source>, offset: f64) {
     let feed = view(r, "feed").unwrap();
     report(
         r,
@@ -167,6 +168,53 @@ fn an_inner_list_lives_with_its_row_and_names_its_parent() {
         lists.len()
     );
     assert!(lists.iter().filter(|c| c.parent == Some(feed)).count() >= 3);
+}
+
+#[test]
+fn a_replacement_finds_the_horizontal_list_inside_the_restored_outer_row() {
+    let mut old = boot(STRIP, 100);
+    feed_at(&mut old, 10_013.0);
+    let strip = view(&old, "strip-50").unwrap();
+    report(
+        &mut old,
+        strip,
+        1234.0,
+        400.0,
+        100.0,
+        CollectionFill::default(),
+        None,
+    );
+    let changed = feed(STRIP)
+        .replace(
+            "for p in posts ",
+            "for p in posts.filter(x => x.id % 2 == 0) ",
+        )
+        .replace(
+            "for t in p.cards ",
+            "for t in p.cards.filter(n => n % 2 == 1) ",
+        );
+    let new = Runner::boot_carrying(
+        contract::compile(&changed).unwrap(),
+        boxed(Data { posts: 100 }),
+        Kernel::with_monospace(),
+        &old.carry(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let offset = |id| {
+        snapshot(&new, view(&new, id).unwrap())
+            .unwrap()
+            .correction
+            .map(|c| c.offset)
+    };
+    assert_eq!(offset("feed"), Some(5013.0));
+    assert_eq!(offset("strip-50"), Some(634.0));
+    assert!(view(&new, "card-50-13").is_some());
+    assert!(
+        view(&new, "card-52-1").is_some(),
+        "the neighboring strip is still at its start"
+    );
 }
 
 #[test]

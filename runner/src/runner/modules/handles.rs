@@ -19,7 +19,7 @@
 //! (`destroy`) still ends what any call made.
 
 use super::super::{DataSource, Runner};
-use super::{Json, Release, TOKENS};
+use super::{Cause, Json, Release, TOKENS};
 use crate::request::{Dispatch, Outcome, Reply, Response, Work};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
@@ -38,14 +38,14 @@ pub(super) struct Provisional {
 /// The requests let go and not yet run whose replies are still watched for.
 const UNRUN: usize = 64;
 
-/// Replies that carried handles, as they left the implementation: each
-/// request's ticket, the extension and the ids.
+/// Completed replies, as they left the implementation: each request's
+/// ticket, the extension and any handle ids.
 pub(super) type Arrived = Arc<Mutex<Vec<(u64, String, Vec<String>)>>>;
 
 impl<D: DataSource> Runner<D> {
     /// Request `ticket` of `source` went out with `body`: a reply to a name
     /// that declares handles is provisional until it lands.
-    pub(in crate::runner) fn note_handles(&mut self, ticket: u64, source: &str, body: &[u8]) {
+    pub(super) fn note_handles_linked(&mut self, ticket: u64, source: &str, body: &[u8]) {
         let (row, data) = match self.plan.module_named(source) {
             Some(row) => (row.clone(), false),
             // Data code's call of a module's name: the body names it.
@@ -102,12 +102,12 @@ impl<D: DataSource> Runner<D> {
     /// oldest such request with this body not yet run: its implementation's
     /// reply is watched, whether or not the request is still in flight (a
     /// host may run one the runner has let go). `None` for any other body.
-    pub(in crate::runner) fn handled_work(&mut self, body: &[u8]) -> Option<Dispatch> {
+    pub(super) fn handled_work_linked(&mut self, body: &[u8]) -> Option<Dispatch> {
         let (&ticket, p) = (self.extensions.provisional.iter_mut())
             .find(|(_, p)| !p.data && !p.dispatched && p.body == body)?;
         p.dispatched = true;
         let body = p.body.clone();
-        Some(self.watched(body, ticket))
+        Some(self.watched(body, ticket, self.ticket_cause(ticket)))
     }
 
     /// A held module request the agent's ticket allowed, for the host to
@@ -120,41 +120,43 @@ impl<D: DataSource> Runner<D> {
         match ticket.and_then(|t| self.extensions.provisional.get_mut(&t).map(|p| (t, p))) {
             Some((ticket, p)) => {
                 p.dispatched = true;
-                self.watched(body, ticket)
+                self.watched(body, ticket, self.ticket_cause(ticket))
             }
             None => self.to_implementation(body),
         }
     }
 
-    /// `body` for the implementation, its reply's handles noted as it
-    /// leaves, and the host woken to look at them.
-    pub(super) fn watched(&self, body: Vec<u8>, ticket: u64) -> Dispatch {
+    /// `body`, a call under `cause`, for the implementation, its reply's
+    /// handles noted as it leaves, and the host woken to look at them.
+    pub(super) fn watched(&self, body: Vec<u8>, ticket: u64, cause: Cause) -> Dispatch {
         let source = &self.extensions.provisional[&ticket].source;
         let row = self.module_row(source);
-        let extension = self.plan.str(row.extension).to_owned();
-        let paths: Vec<String> = (self.substitute(&row)["handles"].as_object())
+        let sent: Json = serde_json::from_slice(&body).unwrap_or_default();
+        let implementation = self
+            .member_forward(&row, &sent["args"])
+            .map(|(_, member)| member)
+            .unwrap_or_else(|| row.clone());
+        let extension = self.plan.str(implementation.extension).to_owned();
+        let paths: Vec<String> = (self.substitute(&implementation)["handles"].as_object())
             .map(|h| h.keys().cloned().collect())
             .unwrap_or_default();
         let (handler, arrived, native) = (
-            self.native_slot().handler(),
+            self.native_slot().extension_handler(),
             self.extensions.arrived.clone(),
             self.native_slot(),
         );
         // The handlers its call listed, for the handles it carries (`invoke.rs`).
-        let sent: Json = serde_json::from_slice(&body).unwrap_or_default();
-        let (grant, granted) = (self.handler_grant(&row, &sent), self.granted());
+        let (grant, granted) = (self.handler_grant(&row, &sent, cause), self.granted());
         Dispatch::Run(Work::Later(Box::new(move |reply| {
             let watched = Reply::new(move |outcome: Outcome| {
                 let ids = ids_in(&outcome, &paths);
                 if let Some(grant) = &grant {
                     super::invoke::grant_handles(&granted, &ids, grant);
                 }
-                if !ids.is_empty() {
-                    let mut arrived = arrived.lock().unwrap_or_else(|e| e.into_inner());
-                    arrived.push((ticket, extension, ids));
-                    drop(arrived);
-                    native.changed("");
-                }
+                let mut arrived = arrived.lock().unwrap_or_else(|e| e.into_inner());
+                arrived.push((ticket, extension, ids));
+                drop(arrived);
+                native.changed("");
                 reply.send(outcome);
             });
             match handler {
@@ -166,10 +168,7 @@ impl<D: DataSource> Runner<D> {
 
     /// The handles request `ticket`'s reply carried, as it lands: no longer
     /// provisional, the commit's to deliver.
-    pub(in crate::runner) fn landed_handles(
-        &mut self,
-        ticket: u64,
-    ) -> Option<(String, Vec<String>)> {
+    pub(super) fn landed_handles_linked(&mut self, ticket: u64) -> Option<(String, Vec<String>)> {
         self.extensions.provisional.remove(&ticket);
         let mut arrived = (self.extensions.arrived.lock()).unwrap_or_else(|e| e.into_inner());
         let at = arrived.iter().position(|(t, _, _)| *t == ticket)?;
@@ -180,7 +179,7 @@ impl<D: DataSource> Runner<D> {
     /// Replies with handles whose request is no longer in flight: dropped,
     /// their handles disposed of. Requests let go before they were sent are
     /// forgotten.
-    pub(in crate::runner) fn dispose_dropped(&mut self) {
+    pub(super) fn dispose_dropped_linked(&mut self) {
         let pending: Vec<u64> = self.pending.iter().map(|p| p.ticket).collect();
         let dropped: Vec<(u64, String, Vec<String>)> = {
             let mut arrived = (self.extensions.arrived.lock()).unwrap_or_else(|e| e.into_inner());
@@ -207,10 +206,13 @@ impl<D: DataSource> Runner<D> {
 
     /// A reply carrying `handles` was not delivered (`why`): its
     /// implementation disposes of them.
-    pub(in crate::runner) fn dispose(&mut self, handles: (String, Vec<String>), why: &str) {
+    pub(super) fn dispose_linked(&mut self, handles: (String, Vec<String>), why: &str) {
         let (extension, ids) = handles;
+        if ids.is_empty() {
+            return;
+        }
         self.log(format!("dispose {extension} {}: {why}", ids.join(", ")));
-        if let Some(handler) = self.native_slot().handler() {
+        if let Some(handler) = self.native_slot().extension_handler() {
             let body = json!({ "extension": extension, "dispose": ids });
             handler(body.to_string().into_bytes(), Reply::new(|_| {}));
         }

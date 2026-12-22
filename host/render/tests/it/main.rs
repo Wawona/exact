@@ -10,11 +10,20 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+/// The host work these tests hand out (LLP 1047.001 D12).
+struct TestWork;
+impl exact_runner::HostWork for TestWork {}
+
 mod boot;
+mod build;
+mod checkpoints;
 mod direct;
+mod each;
+mod http_cache;
 mod longpoll;
 mod overload;
 mod serve;
+mod sheet;
 mod stream;
 mod viewport;
 
@@ -80,7 +89,9 @@ impl DataSource for Blog {
                 let private = (held || kept).then(|| Value::str("private"));
                 Answer::Now(Value::list(private.into_iter().collect()))
             }
-            ("post", Post::Soon | Post::Never) => Answer::Later(Request::continuation(1)),
+            ("post", Post::Soon | Post::Never) => {
+                Answer::Later(Request::continuation::<TestWork>(1))
+            }
             ("post", Post::Overrun) => {
                 return Err(DataError::Overrun(
                     "took 180.0 ms, over the 100 ms budget for one turn".into(),
@@ -143,6 +154,20 @@ const SITE: Site<'static> = Site {
     name: "Blog",
     origin: None,
 };
+
+/// A JavaScript build's site of `plan` in `dir`: its shell and, beside it,
+/// the analyzed sheet and the node tables a render server composes its
+/// pages with.
+pub fn js_site(dir: &Path, plan: &Plan) {
+    std::fs::create_dir_all(dir.join(".gen")).unwrap();
+    std::fs::write(dir.join("shell.html"), serve::JS_SHELL).unwrap();
+    let sheet = r#"[["","p{margin:0}",[["t:p"]]]]"#;
+    std::fs::write(dir.join(".gen/page-style.json"), sheet).unwrap();
+    let nodes = serde_json::json!({
+        "plan": exact_web::document::plan_digest(plan), "sites": false, "media": {}, "nodes": {},
+    });
+    std::fs::write(dir.join(".gen/nodes.json"), nodes.to_string()).unwrap();
+}
 
 pub fn warm_transport() {
     // Server::bind prepares the platform transport before accepting requests.
@@ -210,6 +235,85 @@ fn an_async_branch_is_adopted_from_the_same_checkpoint() {
     )
     .unwrap();
     assert!(batch.contains("\"adopted\":true"), "{batch}");
+}
+
+#[test]
+fn a_built_page_over_a_covered_route_is_the_wasm_runtimes_first_tree() {
+    // `/detail` covers `home` (LLP 1038). The wasm runtime defers no route as
+    // it boots, so its page holds the covered one with the answer it asks
+    // for, and each route's views are numbered before what follows the
+    // routes. A JavaScript page leaves a covered route unbuilt and unasked.
+    warm_transport();
+    let plan = contract::compile(
+        r#"
+routes nav
+  home "/" render=build
+    detail "/detail" render=build
+shape Post
+  id: string
+  title: string
+component Pages
+  action follow(url: string)
+    nav = go(nav, url)
+  view
+    main navigationKey=`${top(nav).id}` navigationBack="back" navigate=follow
+      for e in stack(nav) key=e.id
+        column navigationKey=`${e.id}` position="absolute" inset=0
+          if e.name == "home"
+            Home()
+          if e.name == "detail"
+            text "Detail"
+      text "Below"
+component Home
+  resource post = post("7") as shape Post
+  view
+    text post.title
+"#,
+    )
+    .unwrap();
+    for location in ["/", "/detail"] {
+        let rendered = render(
+            &plan,
+            || Blog::new(Post::Soon),
+            Default::default(),
+            location,
+            &SITE,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let root = &rendered.document.root;
+        assert!(root.contains(">Hello<"), "{location}: {root}");
+        assert!(!root.contains("data-exact-unbuilt"), "{location}: {root}");
+        let (_, batch) = exact_web::Host::boot_checkpoint(
+            &plan.encode(),
+            Blog::new(Post::Soon),
+            &rendered.checkpoint,
+            &rendered.digest,
+            Vec::new(),
+            None,
+            Default::default(),
+            location,
+        )
+        .unwrap();
+        assert!(batch.contains("\"adopted\":true"), "{location}: {batch}");
+    }
+    let js = exact_render::render_with_at(
+        &plan,
+        &|| Blog::new(Post::Soon),
+        Default::default(),
+        "/detail",
+        &SITE,
+        Duration::from_secs(5),
+        exact_render::Ids::Any,
+        exact_render::Projection::Auto,
+        1_700_000_000_000.0,
+        &Default::default(),
+    )
+    .unwrap();
+    let root = &js.document.root;
+    assert!(root.contains("data-exact-unbuilt"), "{root}");
+    assert!(root.contains(">Detail<"), "{root}");
+    assert!(js.state.answers.is_empty(), "{:?}", js.state.answers);
 }
 
 #[test]
@@ -335,6 +439,16 @@ fn a_fetch_runs_through_the_native_executor() {
         Ok(line)
     });
     let r = at(Post::Local(port), bound);
+    let checkpoint = exact_web::document::read_checkpoint(&r.checkpoint).unwrap();
+    let post = checkpoint
+        .answers
+        .iter()
+        .position(|a| a.0 == "post")
+        .unwrap();
+    assert_eq!(
+        checkpoint.urls[post],
+        [format!("http://127.0.0.1:{port}/post/7")]
+    );
     let request = server.join().expect("the test server panicked");
     assert_eq!(request.as_deref(), Ok("GET /post/7 HTTP/1.1"));
     assert_eq!(r.settled, Settled::Complete);
@@ -348,6 +462,16 @@ fn a_fetch_runs_through_the_native_executor() {
     let port = closed.local_addr().unwrap().port();
     drop(closed);
     let r = at(Post::Local(port), bound);
+    let checkpoint = exact_web::document::read_checkpoint(&r.checkpoint).unwrap();
+    let post = checkpoint
+        .answers
+        .iter()
+        .position(|a| a.0 == "post")
+        .unwrap();
+    assert_eq!(
+        checkpoint.urls[post],
+        [format!("http://127.0.0.1:{port}/post/7")]
+    );
     assert_eq!(r.settled, Settled::Complete);
     assert!(r.document.root.contains(">failed: "), "{}", r.document.root);
 }
@@ -392,6 +516,16 @@ fn a_keep_alive_answer_ends_at_its_framing_not_at_the_close() {
             let _ = hold.recv_timeout(Duration::from_secs(30));
         });
         let r = at(Post::Local(port), bound);
+        let checkpoint = exact_web::document::read_checkpoint(&r.checkpoint).unwrap();
+        let post = checkpoint
+            .answers
+            .iter()
+            .position(|a| a.0 == "post")
+            .unwrap();
+        assert_eq!(
+            checkpoint.urls[post],
+            [format!("http://127.0.0.1:{port}/post/7")]
+        );
         let done = Instant::now();
         let sent = when.recv_timeout(bound).expect("the server never answered");
         release.send(()).unwrap();
@@ -429,7 +563,7 @@ fn a_document_whose_ids_nobody_keeps_is_the_settled_tree_projected() {
     for (post, deadline) in [(Post::Soon, 5_000), (Post::Never, 100)] {
         let [runtime, any] = [exact_render::Ids::Runtime, exact_render::Ids::Any].map(|ids| {
             exact_render::render_with_at(
-                &plan(),
+                plan(),
                 &|| Blog::new(post),
                 Default::default(),
                 "/post/7",
@@ -438,6 +572,7 @@ fn a_document_whose_ids_nobody_keeps_is_the_settled_tree_projected() {
                 ids,
                 exact_render::Projection::Auto,
                 1_700_000_000_000.0,
+                &Default::default(),
             )
             .unwrap()
         });
@@ -465,7 +600,7 @@ fn a_document_whose_ids_nobody_keeps_is_the_settled_tree_projected() {
 
 #[test]
 fn a_page_is_the_shell_around_the_document() {
-    let r = at(Post::Soon, Duration::from_secs(5));
+    let mut r = at(Post::Soon, Duration::from_secs(5));
     let shell =
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/index.html"))
             .unwrap();
@@ -488,7 +623,13 @@ fn a_page_is_the_shell_around_the_document() {
     assert!(html.find(&capture) < html.find("<body").or(html.find("<div id=\"exact-root\"")));
     assert!(scripts[1].starts_with("<script type=\"application/vnd.exact.checkpoint\""));
     assert!(scripts[2].starts_with("<script type=\"module\" src=\"./glue.js\">"));
-    assert!(exact_render::capture().len() <= 1024);
+    assert!(exact_render::capture().len() <= 1536);
+    assert!(!html.contains("<meta name=\"exact-scheme\""));
+    r.chooses_scheme = true;
+    let chosen = exact_render::page(&shell, &r).unwrap();
+    let meta = "<meta name=\"exact-scheme\" content=\"exact.state.#scheme\">";
+    assert!(chosen.contains(meta));
+    assert!(chosen.find(meta) < chosen.find(&capture));
     assert_eq!(html.matches("<meta name=\"viewport\"").count(), 1);
     // An idle page's runtime downloads with the document (LLP 1048.000 D3).
     assert!(html.contains("<link rel=\"preload\" href=\"./app.wasm\" as=\"fetch\" crossorigin>"));
@@ -520,7 +661,25 @@ fn a_page_is_the_shell_around_the_document() {
         !rest.contains("navigation.js"),
         "an interaction page names navigation.js outside a comment, so something fetches it before intent"
     );
+    audio_policy_precedes_runtime(&shell, &interaction);
     a_javascript_page_preloads_its_runtime_and_runs_it_after_first_paint(interaction);
+}
+
+fn audio_policy_precedes_runtime(shell: &str, rendered: &Rendered) {
+    let entry = "<script src=\"./audio-session.js\"></script>\n";
+    let shell = shell.replace(
+        "<div id=\"exact-root\"></div>",
+        &format!("<div id=\"exact-root\" data-audio-session=\"ambient\"></div>{entry}"),
+    );
+    let html = exact_render::page(&shell, rendered).unwrap();
+    assert_eq!(html.matches(entry).count(), 1);
+    assert!(html.contains("data-audio-session=\"ambient\""));
+    assert!(
+        html.find(entry).unwrap()
+            < html
+                .find("<script type=\"application/vnd.exact.checkpoint\"")
+                .unwrap()
+    );
 }
 
 /// The shell with its CSS (`/* … */`) and HTML (`<!-- … -->`) comments cut:
@@ -553,7 +712,7 @@ fn a_javascript_page_preloads_its_runtime_and_runs_it_after_first_paint(mut r: R
     // @ref LLP 1071 D6
     r.activate = exact_plan::ActivatePolicy::Inferred;
     // The shell as host/web-js/build.mjs writes it.
-    let shell = "<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<base href=\"/\">\n<title>Blog</title>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<link rel=\"modulepreload\" href=\"./app.js\">\n<link rel=\"modulepreload\" href=\"./shared-1.js\">\n<style>p{margin:0}</style>\n<div id=\"exact-root\"></div>\n<script type=\"module\" src=\"./app.js\"></script>\n";
+    let shell = "<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<base href=\"/\">\n<title>Blog</title>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<link rel=\"modulepreload\" href=\"./app.js\">\n<link rel=\"modulepreload\" href=\"./shared-1.js\">\n<style>p{margin:0}</style>\n<div id=\"exact-root\"></div>\n<script type=\"module\" data-entry src=\"./app.js\"></script>\n";
     let html = exact_render::page(shell, &r).unwrap();
     // Undeclared is eager: the runtime downloads from the head, before the
     // stylesheet and the document, while the page streams, at low priority:
@@ -581,7 +740,7 @@ fn a_javascript_page_preloads_its_runtime_and_runs_it_after_first_paint(mut r: R
     let root = strip_view_ids(&r.document.root);
     assert!(r.document.root.contains(" data-view=\""));
     assert!(html.ends_with(&format!(
-        "<div id=\"exact-root\">{root}</div>\n<script type=\"application/vnd.exact.checkpoint\" data-digest=\"{}\" data-activate=\"eager\">{}</script>\n",
+        "<div id=\"exact-root\">{root}</div>\n<script type=\"application/vnd.exact.checkpoint\" data-digest=\"{}\" data-activate=\"eager\" data-path=\"/post/7\" data-entry=\"./app.js\">{}</script>\n",
         r.digest, r.checkpoint
     )), "{html}");
     // The head goes first, as a server flushes it before the render: the
@@ -590,8 +749,8 @@ fn a_javascript_page_preloads_its_runtime_and_runs_it_after_first_paint(mut r: R
     assert!(html.find(capture) < html.find("<link rel=\"modulepreload\""));
     assert!(html.find("<style>") < html.find(&r.head));
     assert!(html.find(&r.head) < html.find("<div id=\"exact-root\""));
-    // An inline style the stylesheet has as a static class goes as that
-    // class (the runtime gives it that class at adoption).
+    // Which class an element has is the build's node table's to say: with none, a style the sheet has as a class
+    // stays inline.
     let style = &r.document.root[r.document.root.find(" style=\"").unwrap() + 8..];
     let style = &style[..style.find('"').unwrap()];
     let classed = shell.replace(
@@ -599,33 +758,14 @@ fn a_javascript_page_preloads_its_runtime_and_runs_it_after_first_paint(mut r: R
         &format!("<style>#exact-root#exact-root{{.c7{{{style}}}}}</style>"),
     );
     let html = exact_render::page(&classed, &r).unwrap();
-    assert!(html.contains(" class=\"c7\""), "{html}");
-    assert!(!html.contains(&format!(" style=\"{style}\"")));
-    // A dynamic style row's element: the plain class that carries the rest
-    // of its style goes as that class, and only the live row stays inline,
-    // as the runtime writes it after adoption; a class another rule names
-    // (a hover, a media variant) is only ever taken whole.
-    let (live, fixed) = style.split_once(';').unwrap();
-    assert!(fixed.contains(';'), "{style}");
-    let split = shell.replace(
-        "<style>p{margin:0}</style>",
-        &format!("<style>#exact-root#exact-root{{.c9{{{fixed}}}}}</style>"),
-    );
-    let html = exact_render::page(&split, &r).unwrap();
-    assert!(
-        html.contains(&format!(" class=\"c9\" style=\"{live};\"")),
-        "{html}"
-    );
-    let hovered = split.replace("}}</style>", "}.c9:hover{opacity:0.5}}</style>");
-    let html = exact_render::page(&hovered, &r).unwrap();
     assert!(html.contains(&format!(" style=\"{style}\"")), "{html}");
+    assert!(!html.contains(" class=\"c7\""), "{html}");
     assert!(!html.contains(" data-view=\""));
     for link in html.match_indices("<a ") {
         let tag = &html[link.0..link.0 + html[link.0..].find('>').unwrap()];
         assert!(tag.contains(" data-view"), "{tag}");
     }
     for part in [
-        "import(\"./app.js\")",
         "observe({type:\"paint\",buffered:!0})",
         "DOMContentLoaded",
         "requestIdleCallback",
@@ -642,7 +782,12 @@ fn a_javascript_page_preloads_its_runtime_and_runs_it_after_first_paint(mut r: R
     r.activate = exact_plan::ActivatePolicy::Interaction;
     let html = exact_render::page(shell, &r).unwrap();
     assert!(html.contains("data-activate=\"interaction\""));
-    assert!(!html.replace(capture, "").contains(".js"), "{html}");
+    // The checkpoint names the entry, which nothing fetches yet.
+    let fetched = html
+        .replace(capture, "")
+        .replace(" data-entry=\"./app.js\"", "");
+    assert!(!fetched.contains(".js"), "{html}");
+    audio_policy_precedes_runtime(shell, &r);
     // A shell that declares the plan's fonts (their faces with
     // `font-display`, their preloads early in the head) keeps its own: the
     // render's copies would replace the shell's rules.
@@ -695,7 +840,7 @@ fn a_route_lists_its_pages_with_its_source() {
         ) -> Result<Answer, DataError> {
             assert_eq!((source, args), ("posts", &[Value::str("public")][..]));
             Ok(if self.later {
-                Answer::Later(Request::continuation(9))
+                Answer::Later(Request::continuation::<TestWork>(9))
             } else {
                 Answer::Now(Value::list(vec![Value::str("1"), Value::str("two words")]))
             })
@@ -734,13 +879,95 @@ fn a_route_lists_its_pages_with_its_source() {
         .find(|r| plan.str(r.name) == "post")
         .unwrap();
     let listed = exact_render::pages(&plan, Listed::default(), row, Duration::from_secs(5));
-    assert_eq!(listed.unwrap(), ["/post/1", "/post/two%20words"]);
+    assert_eq!(listed.unwrap().locations, ["/post/1", "/post/two%20words"]);
     let later = exact_render::pages(&plan, Listed { later: true }, row, Duration::from_secs(5));
-    assert_eq!(later.unwrap(), ["/post/3"]);
+    assert_eq!(later.unwrap().locations, ["/post/3"]);
     // The build's own list leaves the listed route to its source.
     assert_eq!(
-        exact_web::document::build_locations(&plan).unwrap(),
-        vec![("/".to_string(), false)]
+        exact_web::document::build_locations(&plan),
+        (vec![("/".to_string(), false)], None)
+    );
+}
+
+/// A worker-placed source (a lone `Placed`, one ordered set, LLP 1027.002
+/// Change 2) lists its pages too: the enumerator parses each turn's reply
+/// before it dispatches the next, so it never meets `Dispatch::Held`.
+#[test]
+fn a_worker_placed_pages_source_is_never_held() {
+    struct Listed;
+    impl DataSource for Listed {
+        fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
+            Err(DataError::UnknownSource(source.into()))
+        }
+        fn answer(&mut self, _: &mut Store, _: &str, _: &[Value]) -> Result<Answer, DataError> {
+            Ok(Answer::Now(Value::list(vec![Value::str("1")])))
+        }
+    }
+    let plan = contract::compile(
+        "routes nav\n  tab home \"/\" render=build\n    post \"/post/:post\" render=build pages=posts(\"public\")\ncomponent A\n  view\n    text \"a\"\n",
+    )
+    .unwrap();
+    let row = plan
+        .routes
+        .iter()
+        .find(|r| plan.str(r.name) == "post")
+        .unwrap();
+    let worker = exact_data::Placed::new(Listed, exact_runner::Placement::Worker);
+    let listed = exact_render::pages(&plan, worker, row, Duration::from_secs(5));
+    assert_eq!(listed.unwrap().locations, ["/post/1"]);
+}
+
+/// A listed value is its route's page only where the router gives the
+/// location back to that route (LLP 1048.000 D2): a route declared earlier
+/// whose pattern matches it takes it, a literal by its escaped spelling or a
+/// pattern with a parameter of its own. Each such value is refused with its
+/// location, naming both routes, as is a value the pattern can't hold, and
+/// the route keeps the rest.
+#[test]
+fn a_listed_value_at_an_earlier_routes_location_is_refused() {
+    struct Values;
+    impl DataSource for Values {
+        fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
+            Err(DataError::UnknownSource(source.into()))
+        }
+        fn answer(&mut self, _: &mut Store, _: &str, _: &[Value]) -> Result<Answer, DataError> {
+            Ok(Answer::Now(Value::list(
+                ["7", "special", "café", "new", "a&b", ""]
+                    .map(Value::str)
+                    .to_vec(),
+            )))
+        }
+    }
+    let plan = contract::compile(
+        "routes nav\n  tab home \"/\" render=build\n    special \"/product/special\" render=request\n    cafe \"/product/café\" render=request\n    fresh \"/:section/new\" render=request\n    amp \"/product/a&b\" render=request\n    product \"/product/:id\" render=build pages=products(\"all\")\ncomponent A\n  view\n    text \"a\"\n",
+    )
+    .unwrap();
+    let row = plan
+        .routes
+        .iter()
+        .find(|r| plan.str(r.name) == "product")
+        .unwrap();
+    let listed = exact_render::pages(&plan, Values, row, Duration::from_secs(5)).unwrap();
+    // `a&b` is at `/product/a%26b`, which the router gives back to `product`, though `amp`'s literal spells it raw
+    assert_eq!(listed.locations, ["/product/7", "/product/a%26b"]);
+    let refusal = |value: &str, location: &str, other: &str| {
+        (
+            Some(location.to_owned()),
+            format!("route `product`'s pages (products): the value \"{value}\" is at {location}, which route `{other}`, declared before `product`, answers, so the page there is `{other}`'s, not `product`'s. Leave the value out of the list, or give one of the two routes another path"),
+        )
+    };
+    assert_eq!(
+        listed.refused[..3],
+        [
+            refusal("special", "/product/special", "special"),
+            refusal("café", "/product/caf%C3%A9", "cafe"),
+            refusal("new", "/product/new", "fresh"),
+        ]
+    );
+    // A value the pattern can't hold has no location
+    assert_eq!(
+        listed.refused[3..],
+        [(None, "route `product`'s pages (products): the value \"\" can't be a path segment: a path parameter cannot be empty, `.` or `..`. Leave the value out of the list".to_owned())]
     );
 }
 
@@ -756,7 +983,7 @@ fn a_pages_source_re_asked_without_end_meets_the_deadline() {
             Err(DataError::UnknownSource(source.into()))
         }
         fn answer(&mut self, _: &mut Store, _: &str, _: &[Value]) -> Result<Answer, DataError> {
-            Ok(Answer::Later(Request::continuation(1)))
+            Ok(Answer::Later(Request::continuation::<TestWork>(1)))
         }
         fn dispatch(&mut self, _: u64, _: &Store) -> exact_runner::Dispatch {
             exact_runner::Dispatch::Again
@@ -768,7 +995,7 @@ fn a_pages_source_re_asked_without_end_meets_the_deadline() {
             _: &[Value],
             _: Outcome,
         ) -> Result<Answer, DataError> {
-            Ok(Answer::Later(Request::continuation(1)))
+            Ok(Answer::Later(Request::continuation::<TestWork>(1)))
         }
     }
     let plan = contract::compile(
@@ -791,6 +1018,40 @@ fn a_pages_source_re_asked_without_end_meets_the_deadline() {
     assert!(listed.unwrap_err().contains("deadline"));
 }
 
+/// LLP 1048.000 D3: the wasm shell with `host.web.head` written before its
+/// root, as `host/web/build.mjs` writes it. A script's text that spells the
+/// root, a viewport meta or one of the build's preloads is the app's: an
+/// idle page and an interaction page are composed around it, keeping it once.
+#[test]
+fn a_wasm_page_keeps_head_script_text_that_spells_the_shells_places() {
+    let shell =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/index.html"))
+            .unwrap();
+    let entries = concat!(
+        "<script>const t = '<div id=\"exact-root\"></div><meta name=\"viewport\" content=\"x\">';</script>\n",
+        "<script>const p = '<link rel=\"modulepreload\" href=\"./navigation.js\"><link rel=\"preload\" href=\"./app.wasm\">",
+        "<link rel=\"preload\" href=\"./glue.js\">';</script>\n",
+    );
+    // And one after the root, which spells only its opening tag.
+    let after = "<script>const a = '<div id=\"exact-root\"';</script>\n";
+    let root = "<div id=\"exact-root\"></div>\n";
+    let shell = shell.replacen(root, &format!("{entries}{root}{after}"), 1);
+    for activate in [
+        exact_plan::ActivatePolicy::Inferred,
+        exact_plan::ActivatePolicy::Interaction,
+    ] {
+        let mut r = at(Post::Soon, Duration::from_secs(5));
+        r.activate = activate;
+        // A head with a sheet of its own, as a font or an animation gives it.
+        r.head.push_str("<style>@keyframes spin{}</style>");
+        let html = exact_render::page(&shell, &r).unwrap();
+        assert_eq!(html.matches(entries).count(), 1, "{html}");
+        assert_eq!(html.matches(after).count(), 1, "{html}");
+        let document = format!("<div id=\"exact-root\">{}</div>", r.document.root);
+        assert!(html.find(entries) < html.find(&document), "{html}");
+    }
+}
+
 #[test]
 fn rendered_document_sets_html_language_and_direction() {
     let mut rendered = at(Post::Soon, Duration::from_secs(5));
@@ -810,7 +1071,7 @@ fn rendered_document_sets_html_language_and_direction() {
     // rule (LLP 1048.003 D4), on either runtime's shell; a JavaScript page
     // sent whole needs no script for it.
     rendered.document.scroll_document = true;
-    let js = "<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<base href=\"/\">\n<title>Blog</title>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<link rel=\"modulepreload\" href=\"./app.js\">\n<style>p{margin:0}</style>\n<div id=\"exact-root\"></div>\n<script type=\"module\" src=\"./app.js\"></script>\n";
+    let js = "<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<base href=\"/\">\n<title>Blog</title>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<link rel=\"modulepreload\" href=\"./app.js\">\n<style>p{margin:0}</style>\n<div id=\"exact-root\"></div>\n<script type=\"module\" data-entry src=\"./app.js\"></script>\n";
     for shell in [shell.as_str(), js] {
         let html = exact_render::page(shell, &rendered).unwrap();
         assert!(
@@ -860,6 +1121,7 @@ component Clock
             exact_render::Ids::Any,
             projection,
             now,
+            &Default::default(),
         )
         .unwrap();
         for label in ["First", "Clock", "Resource"] {
@@ -884,4 +1146,296 @@ component Clock
     )
     .unwrap();
     assert!(fresh.state.now_ms > now);
+}
+
+#[test]
+fn rendered_pages_report_the_web_platform_and_its_build_version() {
+    warm_transport();
+    let plan = contract::compile(
+        r#"
+routes nav
+  home "/" render=build activate=never
+shape Build
+  version: string
+  buildNumber: string
+shape Page
+  platform: string
+component App
+  resource page = exactPage() as shape Page
+  resource build = exactDelivery() as shape Build
+  view
+    text `${page.platform} ${build.version} (${build.buildNumber})`
+"#,
+    )
+    .unwrap();
+    for (version, build_number) in [("2.3.4", "56"), ("", "")] {
+        let delivery = exact_runner::delivery::Delivery {
+            version: version.into(),
+            build_number: build_number.into(),
+            ..Default::default()
+        };
+        let expected = format!(">web {version} ({build_number})<");
+        for (ids, projection) in [
+            (exact_render::Ids::Any, exact_render::Projection::Direct),
+            (exact_render::Ids::Any, exact_render::Projection::Kernel),
+            (exact_render::Ids::Runtime, exact_render::Projection::Kernel),
+        ] {
+            let rendered = exact_render::render_with_at(
+                &plan,
+                &|| Blog::default(),
+                Default::default(),
+                "/",
+                &SITE,
+                Duration::from_secs(5),
+                ids,
+                projection,
+                1700000123456.,
+                &delivery,
+            )
+            .unwrap();
+            assert!(
+                rendered.document.root.contains(&expected),
+                "{ids:?} {projection:?}: {}",
+                rendered.document.root
+            );
+            assert_eq!(rendered.activate, exact_plan::ActivatePolicy::Never);
+        }
+    }
+}
+
+#[test]
+fn served_delivery_uses_the_web_builds_version() {
+    const CHILD: &str = "EXACT_SERVE_VERSION_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "served_delivery_uses_the_web_builds_version",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env_remove("EXACT_VERSION")
+            .env_remove("EXACT_BUILD_NUMBER")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = root.join(format!("target/render-version-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("app.json"), r#"{"name":"Version","app":{"id":"test.render-version","name":"Version"},"host":{"web":{}}}"#).unwrap();
+    std::fs::write(
+        dir.join("app.contract"),
+        r#"
+routes nav
+  home "/" render=request activate=never
+shape Build
+  version: string
+  buildNumber: string
+component App
+  resource build = exactDelivery() as shape Build
+  view
+    text `${build.version} (${build.buildNumber})` testId="version"
+"#,
+    )
+    .unwrap();
+    let dist = dir.join("dist");
+    let built = std::process::Command::new("bun")
+        .args(["host/web-js/build.mjs", "render-version", "--out"])
+        .arg(&dist)
+        .args(["--render", "none"])
+        .current_dir(&root)
+        .env("EXACT_APP_DIR", &dir)
+        .env("EXACT_VERSION", "2.3.4")
+        .env("EXACT_BUILD_NUMBER", "56")
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&built.stdout),
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let plan = Plan::decode(&std::fs::read(dist.join("app.plan")).unwrap()).unwrap();
+    let server = exact_render::Server::bind(
+        exact_render::Serve {
+            dist: dist.clone(),
+            port: 0,
+            name: "Version".into(),
+            origin: None,
+            deadline: Duration::from_secs(5),
+            renders: 1,
+            queue: 1,
+            viewport: Default::default(),
+            lifetime: Duration::from_secs(60),
+            generations: None,
+        },
+        plan,
+        "",
+    )
+    .unwrap();
+    let server = serve::serving(server, Blog::default);
+    let (status, _, body) = serve::get(server.addr, "/");
+    drop(server);
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(">2.3.4 (56)<"), "{body}");
+    assert!(!body.contains("type=\"module\""), "activate=never: {body}");
+}
+
+/// A let-go worker turn that drew randomness and stashed it in module state
+/// must still mark the render as having drawn, even when the executor drops
+/// the turn's reply before `Runner::fulfill` sees it (LLP 1069.005 D2).
+#[test]
+fn a_let_go_worker_turn_draw_marks_the_render_as_having_drawn() {
+    use std::net::TcpListener;
+    use std::sync::mpsc::{channel, Receiver, Sender};
+
+    struct Gate {
+        url: String,
+        grants: String,
+        release: Option<Sender<()>>,
+    }
+    impl DataSource for Gate {
+        fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
+            Err(DataError::UnknownSource(source.into()))
+        }
+        fn grants(&self) -> &str {
+            &self.grants
+        }
+        fn answer(
+            &mut self,
+            _: &mut Store,
+            source: &str,
+            _: &[Value],
+        ) -> Result<Answer, DataError> {
+            assert_eq!(source, "gate");
+            Ok(Answer::Later(
+                Request::get(&self.url).independent_http(4096),
+            ))
+        }
+        fn parse(
+            &mut self,
+            _: &mut Store,
+            _: &str,
+            _: &[Value],
+            _: Outcome,
+        ) -> Result<Answer, DataError> {
+            Ok(Answer::Now(Value::str("second")))
+        }
+        fn forgotten(&mut self, _: &Store, _: &[exact_runner::InFlight<'_>]) {
+            if let Some(release) = self.release.take() {
+                let _ = release.send(());
+            }
+        }
+    }
+
+    struct WorkerLeak {
+        started: Option<Sender<()>>,
+        release: Option<Receiver<()>>,
+        kept: String,
+    }
+    impl DataSource for WorkerLeak {
+        fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
+            Err(DataError::UnknownSource(source.into()))
+        }
+        fn answer(
+            &mut self,
+            store: &mut Store,
+            source: &str,
+            args: &[Value],
+        ) -> Result<Answer, DataError> {
+            assert_eq!(source, "leak");
+            if args.first() == Some(&Value::str("")) {
+                if let Some(started) = self.started.take() {
+                    let _ = started.send(());
+                }
+                if let Some(release) = self.release.take() {
+                    let _ = release.recv_timeout(Duration::from_secs(5));
+                }
+                store.observe_entropy();
+                self.kept = "secret-draw".into();
+                return Ok(Answer::Now(Value::str("first-answer")));
+            }
+            Ok(Answer::Now(Value::str(&self.kept)))
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (started_tx, started_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 512];
+        let _ = stream.read(&mut buf);
+        let _ = started_rx.recv_timeout(Duration::from_secs(5));
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecond");
+    });
+
+    let plan = contract::compile(
+        "component App\n  resource phase = gate() as shape string else empty()\n  resource value = leak(phase) as shape string else empty()\n  view\n    text value\n",
+    )
+    .unwrap();
+    let started_tx = std::sync::Mutex::new(Some(started_tx));
+    let release_tx = std::sync::Mutex::new(Some(release_tx));
+    let release_rx = std::sync::Mutex::new(Some(release_rx));
+    let rendered = render(
+        &plan,
+        || {
+            let gate = Gate {
+                url: format!("http://127.0.0.1:{port}/gate"),
+                grants: format!("net.fetch http://127.0.0.1:{port}\n"),
+                release: release_tx.lock().unwrap().take(),
+            };
+            let worker = exact_data::Placed::new(
+                WorkerLeak {
+                    started: started_tx.lock().unwrap().take(),
+                    release: release_rx.lock().unwrap().take(),
+                    kept: String::new(),
+                },
+                exact_runner::Placement::Worker,
+            );
+            exact_data::Mixed::new(gate, worker, &["gate"], &["leak"]).unwrap()
+        },
+        Default::default(),
+        "/",
+        &Site::default(),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    server.join().unwrap();
+    assert_eq!(rendered.settled, Settled::Complete);
+    assert!(
+        rendered.document.root.contains("secret-draw"),
+        "expected leaked draw in rendered page: {}",
+        rendered.document.root
+    );
+    assert!(
+        rendered.drew,
+        "let-go worker draw leaked into the rendered page and must taint the render"
+    );
+}
+
+/// A dist directory, removed when dropped.
+struct Dist(std::path::PathBuf);
+
+impl Drop for Dist {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl std::ops::Deref for Dist {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
 }

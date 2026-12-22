@@ -16,7 +16,11 @@
 mod card;
 mod concepts;
 mod frames;
+mod notes;
 mod recipes;
+mod records;
+mod scroll;
+mod window;
 
 use concepts::Concept;
 use contract::functions::{self, Function};
@@ -223,7 +227,7 @@ fn event(name: &str) -> Option<Event> {
     }
     let shapes = contract_syntax::parse("component G\n  view\n    column\n")
         .ok()
-        .and_then(|f| contract_types::check_declarations(&f).ok());
+        .and_then(|f| contract_types::check_declarations(&f, None).ok());
     let fields = shapes
         .and_then(|s| s.map.get(name).cloned())
         .unwrap_or_default()
@@ -234,15 +238,24 @@ fn event(name: &str) -> Option<Event> {
 }
 
 fn entry(name: &str) -> Option<Entry> {
-    let tag = tags::tag(name).map(|t| tag_json(name, &t));
+    // A retired swipe name has only its refusal (LLP 1057.001 §8)
+    vocab::swipe_retired(name).is_none().then_some(())?;
+    let tag = tags::tag(name)
+        .map(|t| tag_json(name, &t))
+        .or_else(|| heading_json(name));
     // Lowering's own row for `:active`'s opacity is no attribute (LLP 1121 D8).
     let attr = (name != contract_lower::PRESS_OPACITY_TO)
         .then(|| tags::attr(name))
         .flatten()
-        .map(|a| attr_json(name, &a));
+        .map(|a| attr_json(name, &a))
+        .or_else(|| vocab::compile_attr(name).map(compile_attr_json));
     let value_of: Vec<&'static str> = vocab::attrs()
         .into_iter()
-        .filter(|(n, a)| rows_of(n, a).iter().any(|r| r.enum_names().contains(&name)))
+        .filter(|(n, a)| {
+            rows_of(n, a)
+                .iter()
+                .any(|r| vocab::authored_names(*r).contains(&name))
+        })
         .map(|(n, _)| n)
         .collect();
     let concept = concepts::concept(name);
@@ -337,6 +350,9 @@ fn one_json(name: &str) -> (Value, bool) {
     let mut doc = json!({ "name": name });
     if let Some(tag) = tag {
         doc["tag"] = tag;
+        for (label, words) in card::tag_words(name) {
+            doc[label] = words.into();
+        }
     }
     if name == "symbol" {
         doc["roles"] = exact_kernel::generated::SYMBOL_ROLES.to_vec().into();
@@ -382,15 +398,6 @@ fn one_json(name: &str) -> (Value, bool) {
 /// One name as text, printed (a refusal on stderr), and whether it was
 /// known; a concept or recipe already in `shown` is named, not printed again.
 fn one_text(name: &str, shown: &mut Shown) -> bool {
-    // LLP 1116.017 D1: the parser reads `h1`-`h6` as headings, so no table has them.
-    if let Some(level) = name
-        .strip_prefix('h')
-        .and_then(|n| n.parse::<u8>().ok())
-        .filter(|n| (1..=6).contains(n))
-    {
-        println!("{name}: a heading of level {level}: `{name} \"Title\"` is `text \"Title\" role=\"heading\" aria-level={level}`; a level the app computes is written that way");
-        return true;
-    }
     if let Some(e) = event(name) {
         let fields: Vec<String> = e.fields.iter().map(|(f, t)| format!("{f}: {t}")).collect();
         println!("{name}: an event record, its fields {}", fields.join(", "));
@@ -441,6 +448,17 @@ fn one_text(name: &str, shown: &mut Shown) -> bool {
         if let Some(note) = vocab::tag_note(name) {
             println!("  {note}");
         }
+        for (label, words) in card::tag_words(name) {
+            if !words.is_empty() {
+                println!("  {label} {}", words.join(" "));
+            }
+        }
+    } else if let Some(tag) = &tag {
+        println!("{name}: {}", tag["note"].as_str().unwrap());
+    }
+    if let Some(a) = vocab::compile_attr(name) {
+        println!("{name}: compile-time attribute");
+        println!("  {}\n  {}\n  only on {}", a.accepts, a.note, a.only);
     }
     // A symbol refused at compile time points here for the roles (LLP 1116.021 D3).
     if name == "symbol" {
@@ -457,14 +475,8 @@ fn one_text(name: &str, shown: &mut Shown) -> bool {
         if let Some(only) = only_on(name) {
             println!("  only on {only}");
         }
-        if name == "src" {
-            println!("  an `image`'s source is its argument: `image url` (HTML's `img src`)");
-        }
-        if matches!(name, "min" | "max" | "step") {
-            println!("  on an `input` a number of either sign is written as its text: `min=-40`, `step=0.5`, `max=1e6` (LLP 1116.010 D3); a decimal pad (`inputmode=\"decimal\"`) with a negative `min` has the ± key");
-        }
-        if name == "markup" {
-            println!("  \"markdown\" or \"none\" (the default): a `text` reads its string as Markdown, a `textarea` edits it (LLP 1045)");
+        if let Some(note) = notes::note(name) {
+            println!("  {note}");
         }
         if matches!(name, "intersect" | "intersect-margin") {
             println!("  IntersectionObserver: nearest scroller or viewport, threshold 0; mount and enter/leave. Optional final IntersectionObserverEntry: isIntersecting (bool), intersectionRatio (number). intersect-margin is a literal 1–4 px/% rootMargin, default 0px. Browser executors and shared AppKit/UIKit/Linux layout/scroll delivery; native geometry qualification remains open, see LLP 1001 for geometry deviations (LLP 1005).");
@@ -475,11 +487,8 @@ fn one_text(name: &str, shown: &mut Shown) -> bool {
         if matches!(name, "reachstart" | "reachend") {
             println!("  {REACH_MARGIN}");
         }
-        if name == "resize" {
-            println!("  given an action, the element resize event: ResizeObserver's, after layout, with the content box's width and height and its `DOMRectReadOnly`");
-        }
-        if matches!(name, "focusin" | "focusout") {
-            println!("  bubbles from the focused child without making this node a Tab stop; an action may take `FocusEvent(target: string, relatedTarget: option<string>)` on every host (`focusout` also fires on a move between descendants and on the focused node's removal)");
+        if matches!(name, "scrolldragstart" | "scrolldragend") {
+            println!("  on a scroller: a finger (or a trackpad's two fingers) began dragging it, and let go; UIKit's `scrollViewWillBeginDragging` and `scrollViewWillEndDragging`. `scrolldragend`'s action may take `ScrollDragEvent(velocityX: number, velocityY: number, targetLeft: option<number>, targetTop: option<number>)`: UIKit's velocity, CSS pixels per millisecond, positive as `scrollLeft`/`scrollTop` grow, and where the momentum will stop where the host knows (iOS), else `none`. A wheel, a keyboard or a programmatic scroll sends neither");
         }
         if name == "type" {
             println!("  {SEARCH_TYPE}");
@@ -502,6 +511,15 @@ fn one_text(name: &str, shown: &mut Shown) -> bool {
         if name == "-exact-return-presses" {
             println!("  on a container (LLP 1115.000 D7.3). On the Mac, Return presses no focused button: it is a dialog's default button's, as in AppKit, and Space presses the focused one. \"descendants\" asks for Chromium's keys under this node: Return presses the focused button or pressable as Space does, before a dialog's default button, as a focused `<button>` takes Enter on the web. For an app that copies a web app's keys (a port of an Electron app); \"none\", the default, keeps AppKit's rule. The web already presses a focused button on Enter, and other hosts ignore it");
         }
+        if name == "menuOrder" {
+            println!("  on a menu's trigger: a `popovertarget` button, a `header` button that opens a menu, or a node with `contextPopover`. \"fixed\" shows the menu's rows as written wherever it opens (a list of presets near the bottom of the screen); \"priority\" always puts the first row nearest the finger; \"automatic\", the default, is the platform's: iOS puts the first row nearest the finger only in a menu that opens upward, so a menu that opens from near the bottom shows its rows last first. UIKit's `preferredMenuElementOrder`; the web, the Mac and the other hosts show the rows as written and ignore it");
+        }
+        if name == "-exact-glass-tint" {
+            println!("  on a box with `backgroundMaterial=\"glass\"` or `\"glass-clear\"`: the colour its glass is tinted with, resolved in its colour scheme (`-exact-glass-tint=\"rgba(232,192,99,0.9)\"`, a gold button). Unset, Apple hosts leave the glass untinted. `UIGlassEffect.tintColor` on iOS and tvOS 26 and `NSGlassEffectView.tintColor` on macOS 26: the glass takes the colour, where a `background-color` is painted behind it. The painted hosts (Android, Windows and Linux) draw the material's tint plus a backdrop blur, without Liquid Glass refraction or specular highlights. This colour replaces the table's tint unless a nontransparent `background-color` replaces it; the blur remains. Android before 12 draws the tint without the blur. The web also draws it as the material's background colour unless a `background-color` overrides it. Not on a native button: tint its glass with `accent-color` and `buttonStyle=\"prominent-glass\"`");
+        }
+        if name == "glassInteractive" {
+            println!("  on a box with `backgroundMaterial=\"glass\"` or `\"glass-clear\"`: whether its glass swells and lights under a finger (`UIGlassEffect.isInteractive`). Unset, it does when the box has a `press` and is not disabled; `false` keeps a pressable box's glass still, `true` makes a box without a press react. Only iOS and tvOS 26 have interactive glass; other hosts ignore it");
+        }
         if name == "navigationGrabber" {
             println!("  on a sheet route (`navigationPresentation=\"modal\"`). \"visible\" shows the sheet's grabber, the short bar at its top edge, \"hidden\" hides it; \"auto\", the default, is the platform's: iOS shows one on a sheet with several detents (`navigationDetent=\"medium large\"`), which the grabber resizes, and none on a sheet of one height. UIKit's `prefersGrabberVisible`. Draw no grabber of your own: say this. Hosts whose sheets have none ignore it");
         }
@@ -511,14 +529,24 @@ fn one_text(name: &str, shown: &mut Shown) -> bool {
         if name == "orientationlock" {
             println!("  on any element (LLP 1133.029). While the element is mounted and displayed (by `wakelock`'s rule) and outside every `dialog` and popover, the window keeps to the orientations it names: a Screen Orientation API lock type (\"portrait\", \"landscape\", \"portrait-primary\", \"portrait-secondary\", \"landscape-primary\", \"landscape-secondary\", \"natural\", \"any\"), or \"current\", the orientation the window has when the lock begins (a game steered by tilt); \"none\", the default, holds nothing. Bind it to state: `orientationlock=(tilt ? \"current\" : \"none\")`. The topmost sheet that holds wins over what it covers, a descendant's lock replaces its ancestor's (\"any\" there frees a subtree), and unrelated locks intersect; locks that share no orientation hold none and are journaled. A type only narrows the manifest's `orientation`: a literal outside it, or one inside a `dialog` or popover, is refused. iOS and Android (on a tablet only \"current\" holds), the web in fullscreen where the browser locks, Windows' auto-rotation preference; macOS, tvOS and Linux have no screen orientation and journal it once. The agent's `state.orientationlock` is `{{held, by, words, lock, conflict, applied}}`, `applied` the host's readback.");
         }
-        if name == "navigationSplit" {
-            println!("  on a stack's root route (LLP 1116.004 D1.2). A wide window (900 px and up on the web) shows a stack whose root route is a list whose rows push beside its top, as a split view does, with nothing to write: a row pushes when it draws the disclosure, an `image \"symbol:forward-chevron\"` (the chevron an iOS list draws) in a `link`, or in a `button` or pressable whose action writes the router (`push`, `open`, `go`); a chevron on a row that only selects is decoration, and its route is left unsplit, `navigationSplit=\"none\"` said for you. The list is a 320-wide column, its chevrons hidden and the row whose press pushed the detail marked; the top route is the detail beside it (a detail a row pushed has no Back), a `navigationPresentation=\"modal\"` route stays a sheet, and a phone pushes. The router is unchanged: a push from a row while a detail shows stacks it, so `replace` there to swap the detail. \"none\" keeps the stack pushed; a number is the column's width and splits a list the rule does not find. While nothing is selected the detail pane shows the platform's placeholder (\"No Selection\" on a Mac or an iPad, \"Select an item\" on the web, centred, in the secondary label's colour); \"placeholder\" on a box in the root route (an `EmptyState`) is your own instead, shown only there and then and laid out nowhere else. A root `tablist` left as the tabs recipe places it is a sidebar on the same window. docs/recipes/navigation-stack.md");
+        if name == "navigationTabAccessory" {
+            println!("  on the navigation root's tablist (LLP 1075.003 §9.17): the `id` of the element iOS 26 and later show as the tab bar's accessory, a media app's mini player (UIKit's `bottomAccessory`). Write the element after every tab panel the tablist links, usually just before the tablist, where the web shows it above the tab strip; it lies outside the tablist, every route, every tab panel, a popover and a `dialog`. UIKit places and sizes the accessory and backs it with its glass (on an iPhone 18 Pro with iOS 27, 48 points high above the bar, and inline where the bar was while the bar hides); the element's box is UIKit's whatever `height` it says, and the routes clear it. Show and remove it with `if` or `display`; `\"\"` names none. The web, the Mac and Android lay the element out where CSS puts it; iOS 17 to 25, which have no accessory, leave it there, hidden under the shown tab bar. Where the compiler can prove it, a literal id that no element carries, or one the rule refuses, is an error (`lower-tab-accessory`); otherwise a development build on iOS 26 and later journals the reason (`logs`) while Exact's own tab container shows the tabs. docs/recipes/mini-player.md");
+        }
+        if name == "arrangement" {
+            println!("  on a `row`, `column` or box with two children, the primary and the secondary (LLP 1188 D3). On iOS 27.1 and later they are the panes of UIKit's arrangement: \"split\" puts them side by side in a wide box, stacked in a tall one, and either side of the hinge while an iPhone Duo is open; on its outer display, while it is closed, a split shows only the primary, so where both must show there, split only while the phone is open: `arrangement=(viewport.horizontalViewportSegments == 2 ? \"split\" : \"none\")`, with `viewport` read as docs/recipes/foldables.md reads it. \"overlay\" puts the primary over the secondary, and where the hinge divides them, the primary at the trailing side or the bottom. \"horizontal\" or \"vertical\" after either is the one axis it may use; \"none\", the default, is CSS. Each pane is laid out on its own in the room UIKit gives it, so a pane that fills it says `height=\"100%\"`. Elsewhere the box is CSS's. Not in a `scroll`, a `list` or another arrangement, and it holds no stack; a list beside its detail is `navigationSplit`");
+        } else if name == "navigationSplit" {
+            println!("  on a stack's root route (LLP 1127 D1). `navigationSplit=\"split\"` there asks for the split: a wide window (840 px and up on the web) shows the root route beside the route pushed from it, as a split view does. The web and an iPhone split only where the route asks; the Mac, the painted hosts and an iPad outside a tab also split, unasked, a root route that is a list whose rows push. An iPad leaves the stack pushed, unless its route asks, where that list is written as a grid of columns, whatever the window's width: `display=\"grid\"` with two or more `grid-template-columns` tracks, an `auto-fill` or `auto-fit` repeat, or `grid-auto-flow=\"column\"`; a grouped list is never one. A row pushes when its press does: a `link` to one of the app's routes, or a `button` or pressable whose action writes the router (`push`, `open`, `go`). A row's `image \"symbol:forward-chevron\"` (the disclosure an iOS list draws) is paint, which neither splits a list nor keeps one from splitting, and a list whose rows only select stays pushed. On hosts that infer from the router write alone, an action that goes back or opens a sheet can also qualify. Say `navigationSplit=\"none\"` for such a list. The list is a 320-wide column, its chevrons hidden and the row whose press pushed the detail marked; the top route is the detail beside it (a detail a row pushed has no Back), a `navigationPresentation=\"modal\"` route stays a sheet, and a narrow window pushes. Across a foldable browser's hinge, two viewport segments side by side, a stack that covers both splits there: the list fills the segment at its start and the detail the other, whatever the window's width or a number says. On the web only a root route positioned `absolute` or `fixed`, as the patterns place it, splits; one in flow pushes. On iOS the split is UIKit's split view (LLP 1127), in an untabbed stack. On iPad a tab keeps its stack unless its first route says `navigationSplit=\"split\"`: its tab then holds the split, including across a tab switch. On a tab route write the literal \"split\" or \"none\", or leave it out. For both presentations use two tabs or two routes. An untabbed route also accepts a binding or a column width, a whole number of px from 1 to 999999 in digits with no leading zero (a bare number is written as its text first). An untabbed root can ask the same way for a custom primary at the platform width, whether or not it is a list. On iOS a compact width (an iPhone, the iPhone Duo closed) collapses it to one stack, the detail over the list with Back, and a wide one (an iPad, the iPhone Duo open) shows the columns as UIKit decides: the list beside the detail at UIKit's width (a grouped list, `appearance=\"auto\"`, as UIKit's sidebar list, the row of the detail's first route selected), the detail alone, or the list over it; under the agent's own chrome (`--chrome agent`) and on tvOS the stack pushes. The router is unchanged: a push from a row while a detail shows stacks it, so `replace` there to swap the detail. \"none\" keeps the stack pushed; a whole number of px from 1 to 999999, in digits with no leading zero, is the column's width where no hinge divides the window and asks as \"split\" does. While nothing is selected the detail pane shows the platform's placeholder (\"No Selection\" on a Mac or an iPad, \"Select an item\" on the web, centred, in the secondary label's colour); \"placeholder\" on a plain box (`box`, `view`, `column` or `row`) that is the root route's own child, not repeated by a `for` inside the route, not a popover and with no `portal` but the literal `portal=\"\"` (an `EmptyState`), is your own instead, shown only there and then and laid out nowhere else, and asks as \"split\" does (on iOS it asks outside a tab, an iPad tab asking only by \"split\" on its first route, and UIKit's empty detail shows for now, LLP 1127 D17, D19). A root `tablist` left as the tabs recipe places it is a sidebar on the same window. After a Back to the list at a compact width, iOS shows the detail that Back left when the split widens again, as UIKit's split does, and `navigationSplitRestore=\"none\"` on the same route shows the empty detail (contract vocab navigationSplitRestore). docs/recipes/navigation-stack.md");
+        } else if name == "navigationSplitRestore" {
+            println!("  on the root route of a stack that splits (LLP 1127 D12): what the split shows when it widens again after a Back to the list at a compact width, such as an iPhone Duo folded, Back to the list, then unfolded. \"auto\", or unsaid, is the platform's: on iOS the detail that Back left, as UIKit's split keeps it, which the router still selects while the list shows and whose route stays mounted, out of sight, with its state; the web and the painted hosts, whose Back leaves the detail, show the empty detail. \"none\" makes that Back the detail's own, so once the router returns to the list the split widens with the empty detail: choose it where a Back means \"done with it\", as after a form. iOS reads the value as that Back is decided, so a change while a detail is kept takes effect at the next Back. A Back within the detail's own stack, and a chosen search result's Back to its results, go where they go either way. Test each choice on the iPhone Duo: open a row, `fold 0`, `back`, `fold 180`, then read the detail column (docs/recipes/foldables.md)");
         }
         if matches!(
             name,
             "transition" | "animation" | "-exact-exit-animation" | "-exact-layout-transition"
         ) {
             println!("  how motion is written, and what animates: `contract vocab motion` (docs/recipes/motion.md)");
+        }
+        if name == "direction" {
+            println!("  one box's direction; an app in a right-to-left language takes the page's from its strings table: `contract vocab rtl`");
         }
         if name == "-exact-fit" {
             println!("  on a `text`: \"shrink\" draws a line too wide for its box smaller until it fits, down to half its size, as UIKit's adjustsFontSizeToFitWidth (a timer's readout at the largest text size); with `white-space=\"nowrap\"` the whole line fits, else its longest word (LLP 1116.001 D1.4)");
@@ -602,13 +630,13 @@ fn concept_json(c: &Concept) -> Value {
     })
 }
 
-/// Why the compiler refuses a name the web has (`sort`, `now`, `padStart`),
-/// with what to write instead; `None` for any other.
+/// Why the compiler refuses a name the web has (`sort`, `now`, `padStart`) or
+/// one it retired (`swiperight`), with what to write instead; `None` for any other.
 fn idiom(name: &str) -> Option<String> {
     if name == "now" {
         return Some(contract_syntax::idioms::NOW_REFUSED.into());
     }
-    contract_syntax::idioms::refusal(name)
+    contract_syntax::idioms::refusal(name).or_else(|| vocab::swipe_retired(name).map(String::from))
 }
 
 /// A name nothing admits: the lookups' hints, a function one edit away, what
@@ -818,7 +846,7 @@ const MIDI_SOURCE: &str = "reserved source, `resource midi = exactMIDI() as shap
 
 /// `@exact/notifications`' names (LLP 1133.004), which a package declares and
 /// no table of the compiler's holds.
-const NOTIFICATIONS: &str = "a name of the standard module `@exact/notifications` (LLP 1133.004): `exact add notifications`, then `use showNotification, notificationclick, NotificationEvent from \"@exact/notifications\"` and the grant `device.notifications purpose.notifications`. A post is a statement in an action, `showNotification(title=\"Build finished\", tag=t, silent=true, data=\"/thread/3\")`; `closeNotification(tag=t)` takes it away. Its click is `notificationclick=opened` on the root component's outermost node (`action opened(tag: string, e: NotificationEvent)`, `e.data`); with `navigate=\"/thread/3\"` the click opens that route. `setAppBadge(contents=3)`, `setAppBadge()` (a flag) and `clearAppBadge()` set the app icon's badge; `notificationStatus()` reads the permission and `requestNotificationPermission()` asks. Data code calls the same names through the package's binding. Under the agent `state.notifications` lists each post, `tap @ref` clicks one, and `state.badge` is the badge (docs/reference.md#notifications)";
+const NOTIFICATIONS: &str = "a name of the standard module `@exact/notifications` (LLP 1133.004): `bun exact.mjs add notifications`, then `use showNotification, notificationclick, NotificationEvent from \"@exact/notifications\"` and the grant `device.notifications purpose.notifications`. A post is a statement in an action, `showNotification(title=\"Build finished\", tag=t, silent=true, data=\"/thread/3\")`; `closeNotification(tag=t)` takes it away. Its click is `notificationclick=opened` on the root component's outermost node (`action opened(tag: string, e: NotificationEvent)`, `e.data`); with `navigate=\"/thread/3\"` the click opens that route. `actions=[NotificationAction(action=\"approve\", title=\"Approve\", foreground=false, destructive=false, authenticationRequired=true, placeholder=none)]`, written out, gives a post its buttons (a push names the list by `aps.category`, \"approve\"); a choice is the click with `e.action` and `e.reply`, and one with `foreground=false` runs its handler in the background, its work held to completion. `setAppBadge(contents=3)`, `setAppBadge()` (a flag) and `clearAppBadge()` set the app icon's badge; `notificationStatus()` reads the permission and `requestNotificationPermission()` asks. Data code calls the same names through the package's binding. Under the agent `state.notifications` lists each post, `tap @ref` clicks one (`tap @ref approve` chooses an action), and `state.badge` is the badge (docs/reference.md#notifications)";
 
 /// A host command: an action statement, never a value.
 fn command_text(name: &str) -> String {
@@ -826,12 +854,13 @@ fn command_text(name: &str) -> String {
         "requestMIDIAccess" | "sendMIDI" => "; `sendMIDI` to an output that is not connected drops the message; to `\"\"`, no output, it reaches no device and `exactMIDI().sent` lists it, with no access needed (`contract vocab exactMIDI`); MIDI answers only under the grant `device.midi purpose.midi` (a line of app.ts's `export const grants`), whose second word is a strings key: `\"purpose.midi\": \"…\"` in strings/en.json, the text the person is shown when asked (apps/metronome)",
         "setRangeText" =>"; `setRangeText(id, text[, start, end[, selectionMode]])`: web/macOS/iOS/Linux plain text field replacement, and on web/macOS/iOS the Markdown editor's, over its source; UTF-16 offsets, selectionMode preserve (default), select, start or end; one input (InputEvent.inputType insertReplacementText); no undo step on a plain field, one undo step each on the Markdown editor (LLP 1045 D1). Markdown on Linux, Windows, Android and terminal are not supported yet (LLP 1069.001)",
         "startTrace_EXPERIMENTAL" | "stopTrace_EXPERIMENTAL" => "; experimental: `startTrace_EXPERIMENTAL()` records each display-link callback from now, in any build; `stopTrace_EXPERIMENTAL()` ends the recording and puts its trace on the clipboard as JSON: on iOS each drag and glide of an element's scroller, a route's page or the document with an estimate of its hitch time ratio, and each late frame with what the main thread did in it; `stopTrace_EXPERIMENTAL(maxBytes)` copies it cut to that many bytes, the frames late the longest first, for a conversation that limits a message (a budget too small for its totals copies a note naming the size that fits them). Apple hosts (tvOS, with no clipboard, only saves the file); the web and Linux refuse it in the journal",
-        "setMode" => "; `setMode(\"dark-style\", \"dim\")` sets one of the window's app modes, an axis of the app's design (`app.tamber`) and one of its values; a subtree pins its own with `-exact-mode` (LLP 1121 D5)",
+        "setMode" => "; `setMode(\"dark-style\", \"dim\")` sets one of the window's app modes, an axis of the app's design (`app.forma`) and one of its values; a subtree pins its own with `-exact-mode` (LLP 1121 D5)",
         "setPageZoom" => "; `setPageZoom(factor)` sets the window's page zoom, as View ▸ Zoom In does and Electron's `webContents.setZoomFactor`: CSS px per point, so the viewport, media queries, `px` and `rem` all follow (`setPageZoom(1)` is Actual Size). The Mac's own; iOS, Linux, Windows and the web refuse it in the journal (LLP 1021 §5.3.1)",
-        "exitFullscreen" => "; `exitFullscreen()`: the document leaves full screen, as the web's `document.exitFullscreen()`; on the Mac the session's window leaves its full-screen space (a video's own full screen is `requestFullscreen(id)`'s). iOS, Linux and Windows refuse it in the journal (LLP 1069.010)",
-        "setWindowOpacity" => "; `setWindowOpacity(opacity)` draws the session's window at that opacity, 0 (unseen, still key and still hearing keys) to 1, as Electron's `BrowserWindow.setOpacity`: what an app's own quit hold does before it quits. The Mac's; iOS, Linux, Windows and the web refuse it in the journal (LLP 1069.010)",
+        "requestFullscreen" => "; `requestFullscreen()` asks the session's window to fill its current monitor without a frame on Windows. Other hosts refuse bare entry in the journal. `requestFullscreen(id)` asks the video with that string id to take the screen where supported (LLP 1069.010, LLP 1042 §3)",
+        "exitFullscreen" => "; `exitFullscreen()` leaves the session's full-screen window on Windows and macOS, or the document's full screen on the web. Windows restores the window's previous frame and state. Read the confirmed mode from `exactViewport().displayMode` (LLP 1069.010, LLP 1039 D7)",
+        "setLocale" => "; `setLocale(\"de\")` makes the app's `t(…)` texts read the strings table that tag resolves to (the same lookup as the host's locale: `de-AT`, then `de`, then the base), with `lang`, `exactPage().lang` and `exactTime().resolvedLocale`; `dir` and `exactPage().dir` follow that table's script direction except where the host fixes its process direction at launch (such as macOS); `exactTime().locale` and `formatLocale` stay the device's. The choice is kept across launches and read before the first frame; `setLocale(\"\")` forgets it and follows the host's locale again. An app with strings tables only",
         "setRootFontSize" => "; `setRootFontSize(px)` sets CSS's `:root { font-size }`, the size every `rem` follows (px above 0), over the host's own; `setRootFontSize(\"125%\")` sets a percentage of the host's size that keeps following it (Dynamic Type, the browser's setting); `setRootFontSize(\"medium\")` hands it back (LLP 1069.000 D3, LLP 1121 D6)",
-        _ => frames::command(name).unwrap_or(""),
+        _ => frames::command(name).or_else(|| window::command(name)).unwrap_or(""),
     };
     format!("host command, an action statement (docs/contract-grammar.md#host-commands){what}")
 }
@@ -853,7 +882,7 @@ fn kind(a: &AttrTarget) -> &'static str {
         AttrTarget::Flex => "flex",
         AttrTarget::Shorthand => "shorthand",
         AttrTarget::Surface => "surface",
-        AttrTarget::MediaMetadata => "record",
+        AttrTarget::MediaMetadata | AttrTarget::DataTransfer => "record",
     }
 }
 
@@ -879,20 +908,25 @@ const AUTOCAPITALIZE: &str = "`words` for a person's name, `none` for a username
 /// LLP 1116.021 D6: five round-19 builders looked `overflow-wrap` up when a large text spilled, and
 /// `anywhere` broke their words.
 const OVERFLOW_WRAP: &str = "text wraps between words by default; at a large text size give the row room (flex-wrap=\"wrap\" with a flex-basis in rem) rather than breaking words. `break-word` breaks only a word wider than its line (a pasted link); `anywhere` breaks inside any word (\"Octo/ber\"), which verify names on prose: it is for a URL or a token on a `link` or in a monospace face. `word-break` is not admitted";
+const LINE_HEIGHT: &str = "on iOS a text style's line height is the pitch UIKit sets it at for the current Dynamic Type size, and text in a system font that says no size and no line height takes body's (22 at 17). A written size that is no text style, a declared family and a control's or a bar's font keep `normal`, the face's own metrics. A written line height wins";
 
-/// Round 23's chat drew its transcript as a grouped list, open at the oldest message.
+const SCALE: &str = "one or two factors, x then y, as CSS scale: `scale=\"1 0.5\"` keeps width and halves height; one value applies to both axes. Numbers and percentages work on rows and in keyframes, transitions and springs. `none` is `1 1`.";
+
+const TRANSLATE: &str = "one or two lengths, x then y, and an optional z in px, as CSS's `translate`: each of x and y px, a percentage of the box's own border box, or a `calc()` of the two (`translate=\"calc(50% - 12px) 0\"`); transitions and keyframes interpolate the px and the percentage separately, as CSS does a `calc()`. A `rem`, viewport or `env()` length is refused";
+/// Charlie, 2026-11-10 (issues/20261021-scroll-drag-events-and-hit-slop.md).
+const HIT_SLOP: &str = "not CSS: how far past its box a pointer still reaches the node, one to four nonnegative lengths as `padding` takes them (React Native's `hitSlop`): `-exact-hit-slop=\"8px\"` on a 28px icon button takes a tap 8px outside it. Layout, paint and accessibility never see it, and `tap <target>` still aims at the box's middle. Where boxes overlap the front one takes the pointer, slop and all; an `overflow` other than `visible` on the node or an ancestor clips it. On the web a positioned pseudo-element is the slop: it reaches from the padding edge, so a border's width comes off it, and a node that says no `position` becomes `position: relative`. An `image`, `input` or other replaced element refuses it (`lower-hit-slop`): give the slop to the box or button that holds it";
+/// LLP 1057.001.000 D1–D4.
+const ZOOM: &str = "not CSS (`@viewport`'s `min-zoom` and `max-zoom`, on an element): on a scroll container that scrolls both ways and holds one element, the range a pinch zooms that child through, a number or percentage above 0, each 1 by default; `-exact-max-zoom=4` alone zooms from the laid-out size to four times it. The child keeps its layout and is drawn scaled, the extent grows with it, and it is centred while smaller than the port, so rows that align it are refused (`lower-zoom-align`). The pinch, the bounce and the double tap are the platform's (`touch-action=\"manipulation\"` turns the double tap off). `scrollZoom` on the scroll is the zoom, written as `scrollTop` is and read as `ScrollEvent.scrollZoom`";
 const REACH_MARGIN: &str = "reach-margin on a `list virtualized=true`: how far ahead of an edge `reachstart` and `reachend` fire, a literal one or two nonnegative px or % lengths (before, after; a % is of the list's port along its axis), default one port, \"100%\". \"200%\" fires `reachend` when the last row is two ports away (LLP 1145 D4). While the list scrolls toward an end, that end's margin grows by the lead the list's window takes for the scroll, a quarter second of travel up to two ports, so a fling's edge fires as the window loads ahead for it";
 /// What VoiceOver needs to move from a transcript's first message to its last.
 const KEEP_MOUNTED: &str = "keep-mounted on a `list virtualized=true`: the keys of rows it keeps mounted wherever its window is, a list of up to 64 keys as the `for`'s `key=` gives them (an `option` of one too, `none` naming no row): `keep-mounted=[first(ids), ids.at(-1)]` keeps a transcript's first and last message in the accessibility tree, so VoiceOver moves from one to the other; a playing row keeps its player. A key the list does not hold is passed over; another value keeps none and says so in the journal (LLP 1010 §6.11)";
-const TRANSCRIPT_END: &str = "on a `list virtualized=true` (a grouped list never is): `scroll-start=\"end\"` opens it at its last row, `scrollFollowEnd=true` keeps it at the end as rows arrive and the port resizes, while the reader is there. A chat's transcript: `contract vocab chat-thread`. Any other scroller, a horizontal strip too, opens at the offset its `scrollLeft=` and `scrollTop=` give, and moves when the value changes";
 
 /// What reaches `navigate=`, and which tab a location lands in (LLP 1038 D8):
 /// the euxy port's warm deep link to another tab's route opened over the
 /// tab it was on.
 const NAVIGATE: &str = "on the navigation root: a location from outside the running app (a link, a protocol handler's or a notification's URL, the web's Back and Forward), whose action chooses the verb (LLP 1038 D8). `go` pops to the location when the selected stack holds it, selects the tab whose top it is, and otherwise pushes it on the selected tab, whatever tab declares its route. `open(nav, url)` lands in the route's declared tab, that tab's stack its declared chain. A cold launch's location is no event: it opens there, as `open` does";
 
-/// What `metadata=` takes (LLP 1098 D1): the Media Session's record.
-const METADATA: &str = "MediaMetadata(title=, artist=, album=, artwork=), each a string";
+const PLAYING: &str = "on video or audio, with no payload: playback is ready to start after a pause or delay for media data (WHATWG: https://html.spec.whatwg.org/multipage/media.html#event-media-playing). The web forwards the browser's event. Apple waits until the item's timebase advances, then reports once per start or resumption; calling play alone does not fire it. Use playing to hand over a feed's volume; timeupdate remains a periodic position report (250 ms on Apple). This is not a guarantee that a speaker has produced sound. Android and the painted hosts do not currently deliver this event (LLP 1042).";
 
 /// `border-radius` on a sheet route (ModalIOS.swift `cornerRadius(of:)`).
 const SHEET_RADIUS: &str = "on iOS a sheet route's (`navigationPresentation=\"modal\"`) top-left radius is also its sheet's corner radius (`preferredCornerRadius`), which seats a large sheet flat on the bottom edge. Unsaid, the sheet is UIKit's: on iOS 26 and later rounded like the display and inset from the bottom edge, as Apple's own sheets are";
@@ -903,7 +937,7 @@ const SEARCH_TYPE: &str = "on an `input`, HTML's (`number`, `date`, `checkbox`, 
 /// `contract vocab color-scheme` (LLP 1034 §8): what it fixes, and the
 /// app's own scheme, which is `setScheme`'s (the euxy port's Theme row
 /// guessed at `prefersColorScheme`).
-const COLOR_SCHEME: &str = "`light` or `dark` fixes the node and its subtree in that scheme (`light-dark()`, platform colours, glass); left off, it follows the surrounding scheme. `normal`, `light dark` and `only` are refused, written or as a branch of a computed value. A Theme setting of Auto, Light and Dark is the app's own scheme: `setScheme(\"system\" | \"light\" | \"dark\")` in the action that chooses it (and a `mount` task, for a kept choice), which the bars, sheets and windows follow. `exactViewport().prefersColorScheme` is the system's scheme beneath `setScheme` and any subtree's, a fact to read, not one to paint by (`lower-scheme-color`)";
+const COLOR_SCHEME: &str = "`light` or `dark` fixes the node and its subtree in that scheme (`light-dark()`, platform colours, glass); left off, it follows the surrounding scheme. `normal`, `light dark` and `only` are refused, written or as a branch of a computed value. A Theme setting of Auto, Light and Dark is the app's own scheme: `setScheme(\"system\" | \"light\" | \"dark\")` in the action that chooses it, which the bars, sheets and windows follow; the choice is kept across launches and shown from the first frame. `exactViewport().prefersColorScheme` is the system's scheme beneath `setScheme` and any subtree's, a fact to read, not one to paint by (`lower-scheme-color`)";
 const APPEARANCE: &str = "Explicit none on a header or root tablist keeps the authored bar; on a header button it keeps only that button authored in place while the rest of the header projects. A title button keeps its contents; an authored Back replaces UIKit Back. Search or a header tablist can opt out on that element; a tab button alone keeps its parent segmented. Tabs retain their panels and navigation stacks. Auto restores platform projection.";
 
 /// Where an attribute is admitted, if not on every tag.
@@ -915,7 +949,7 @@ fn only_on(name: &str) -> Option<&'static str> {
         return Some("a `textarea` with `markup=\"markdown\"`: one HTML `dir` word per source line (a Markdown paragraph broken over three source lines takes three), in order, which the web, macOS and iOS draw as that line's base direction; a line past the last word takes the last, so one word sets every line. A list is bound to what the app derives from the value: a literal says one word (`lower-paragraph-dirs-literal`). Words stay with their lines through edits until the app's next words, and a line an edit adds takes the word above it. A line without a word takes the field's `direction`; `auto` is the line's first strong letter outside its syntax and atoms. Linux, Windows and Android show the source as a plain field and ignore it (LLP 1045 D11)");
     }
     if name == "decorations" {
-        return Some("plain `textarea`: paint only, each span's name a `decoration` declaration (color, background-color, text-decoration, text-shadow); the web paints it where `createValueRange` exists, Apple, Linux and Windows all but its text-shadow, Android and the terminal not yet (LLP 1114.007)");
+        return Some("plain `textarea`: paint only, each span's name a `decoration` declaration (color, background-color, text-decoration, text-shadow); the web paints it where `createValueRange` exists, Linux and Windows paint it, Apple paints all but text-shadow, Android and the terminal not yet (LLP 1114.007)");
     }
     // `title` is every element's, HTML's tooltip; `head`'s is the document's.
     if tags::HEAD_FIELDS.contains(&name) && name != "title" {
@@ -927,25 +961,30 @@ fn only_on(name: &str) -> Option<&'static str> {
         .map(|(_, on)| *on)
 }
 
-/// The rows `flex: <n>` sets.
-const FLEX_ROWS: [StyleId; 3] = [StyleId::FlexGrow, StyleId::FlexShrink, StyleId::FlexBasis];
-
 fn rows_of(name: &str, a: &AttrTarget) -> &'static [StyleId] {
-    match a {
-        AttrTarget::Styles(rows) => rows,
-        AttrTarget::Flex => &FLEX_ROWS,
-        AttrTarget::Shorthand => vocab::shorthand_rows(name),
-        _ => &[],
-    }
+    vocab::attr_rows(name, a)
 }
 
 fn row_json(row: StyleId) -> Value {
-    json!({
+    let mut doc = json!({
         "row": row.name(),
         "codec": vocab::codec(row),
-        "values": row.enum_names(),
+        "values": vocab::authored_names(row),
         "default": vocab::default(row),
-    })
+    });
+    // LLP 1043.000 §3 D1: keywords the wire keeps and the compiler refuses.
+    if !row.refused_enum_names().is_empty() {
+        doc["refused"] = row.refused_enum_names().into();
+    }
+    // Only a row with entries has the key: none recorded is not "every host draws it".
+    let hosts = vocab::style_hosts(row);
+    if !hosts.is_empty() {
+        doc["hosts"] = hosts
+            .iter()
+            .map(|e| json!({ "host": e.host, "on": e.on, "fidelity": if e.none { "none" } else { "best-effort" }, "why": e.why }))
+            .collect();
+    }
+    doc
 }
 
 fn tag_json(name: &str, t: &Tag) -> Value {
@@ -961,6 +1000,30 @@ fn tag_json(name: &str, t: &Tag) -> Value {
         doc["note"] = note.into();
     }
     doc
+}
+
+// LLP 1116.017 D1: the parser consumes these before the tag lookup.
+const HEADINGS: &[&str] = &["h1", "h2", "h3", "h4", "h5", "h6"];
+
+fn heading_json(name: &str) -> Option<Value> {
+    let level = HEADINGS.iter().position(|n| *n == name)? + 1;
+    let mut doc = tag_json(name, &tags::tag("text").unwrap());
+    doc["fixedProps"] = json!([
+        { "prop": PropId::AccessibilityRole.name(), "value": "heading" },
+        { "prop": PropId::AccessibilityHeadingLevel.name(), "value": level.to_string() },
+    ]);
+    doc["note"] = format!("a heading of level {level}: `{name} \"Title\"` is `text \"Title\" role=\"heading\" aria-level={level}`; a level the app computes is written that way").into();
+    Some(doc)
+}
+
+fn compile_attr_json(a: &vocab::CompileAttr) -> Value {
+    json!({
+        "name": a.name,
+        "kind": "compile-time",
+        "accepts": a.accepts,
+        "only": a.only,
+        "note": a.note,
+    })
 }
 
 const GRID_TRACKS: &str = "CSS track lists: none, px, rem, %, fr, auto, min-content, max-content, named lines, fit-content(px or %), minmax(), and repeat() with a count, auto-fill or auto-fit. Lengths accept calc(), min(), max() and clamp() over px, rem and %, including in minmax() and valid repetitions. Percentages use the grid's content box in that axis; negative calculated results clamp to zero. Example: repeat(auto-fill, minmax(min(100%, 12rem), 1fr)). Calculated fit-content(), other length units (em among them), a design token (`var(--name)`) and env() are unsupported; grid-auto-columns/rows are not yet attributes.";
@@ -988,6 +1051,14 @@ fn attr_json(name: &str, a: &AttrTarget) -> Value {
             doc["event"] = (*event).into();
             if let Some(calls) = contract_types::handler_signature(name) {
                 doc["calls"] = calls.into();
+                // The same signature as data: what its action declares, then optionally its record.
+                doc["params"] = contract_types::handler_parameters(name, None)
+                    .iter()
+                    .map(|(name, ty)| json!({ "name": name, "type": ty }))
+                    .collect();
+                if let Some(record) = contract_types::event_record(name) {
+                    doc["record"] = record.into();
+                }
             }
             if name == "contextmenu" {
                 doc["note"] = CONTEXTMENU.into();
@@ -995,11 +1066,14 @@ fn attr_json(name: &str, a: &AttrTarget) -> Value {
             if name == "navigate" {
                 doc["note"] = NAVIGATE.into();
             }
+            if name == "playing" {
+                doc["note"] = PLAYING.into();
+            }
         }
         AttrTarget::Surface => {}
-        AttrTarget::MediaMetadata => {
-            doc["type"] = METADATA.into();
-            doc["props"] = json!(["mediaTitle", "mediaArtist", "mediaAlbum", "mediaArtwork"]);
+        AttrTarget::MediaMetadata | AttrTarget::DataTransfer => {
+            let h = records::of(a).expect("a hoisted record");
+            (doc["type"], doc["props"]) = (h.construct.into(), json!(h.props));
         }
     }
     if let Some(only) = only_on(name) {
@@ -1019,8 +1093,8 @@ fn attr_json(name: &str, a: &AttrTarget) -> Value {
     if name == "autocapitalize" {
         doc["note"] = AUTOCAPITALIZE.into();
     }
-    if matches!(name, "scroll-start" | "scrollFollowEnd") {
-        doc["note"] = TRANSCRIPT_END.into();
+    if let Some(note) = scroll::note(name) {
+        doc["note"] = note.into();
     }
     if name == "reach-margin" {
         doc["note"] = REACH_MARGIN.into();
@@ -1038,6 +1112,7 @@ fn attr_json(name: &str, a: &AttrTarget) -> Value {
         doc["note"] = GRID_TRACKS.into();
     }
     if name == "buttonStyle" {
+        doc["values"] = exact_kernel::generated::BUTTON_STYLES.into();
         doc["note"] = vocab::BUTTON_DEFAULT_NOTE.into();
     }
     if name == "appearance" {
@@ -1052,11 +1127,13 @@ fn attr_json(name: &str, a: &AttrTarget) -> Value {
     if name == "border-radius" {
         doc["note"] = SHEET_RADIUS.into();
     }
-    if name == "overflow-wrap" {
-        doc["note"] = OVERFLOW_WRAP.into();
-    }
-    if name == "transform" {
-        doc["note"] = vocab::BOX_TRANSFORM_REFUSAL.into();
+    match name {
+        "overflow-wrap" => doc["note"] = OVERFLOW_WRAP.into(),
+        "line-height" => doc["note"] = LINE_HEIGHT.into(),
+        "transform" => doc["note"] = vocab::BOX_TRANSFORM_REFUSAL.into(),
+        "scale" => doc["note"] = SCALE.into(),
+        "translate" => doc["note"] = TRANSLATE.into(),
+        _ => {}
     }
     if matches!(name, "reachstart" | "reachend") {
         doc["note"] = vocab::collection_edge_refusal(name).into();
@@ -1066,8 +1143,10 @@ fn attr_json(name: &str, a: &AttrTarget) -> Value {
 
 fn everything() -> Value {
     json!({
-        "tags": vocab::tags().iter().map(|(n, t)| tag_json(n, t)).collect::<Vec<_>>(),
-        "attributes": vocab::attrs().iter().map(|(n, a)| attr_json(n, a)).collect::<Vec<_>>(),
+        "tags": vocab::tags().iter().map(|(n, t)| tag_json(n, t))
+            .chain(HEADINGS.iter().filter_map(|n| heading_json(n))).collect::<Vec<_>>(),
+        "attributes": vocab::attrs().iter().map(|(n, a)| attr_json(n, a))
+            .chain(vocab::COMPILE_ATTRS.iter().map(compile_attr_json)).collect::<Vec<_>>(),
         "renamed": vocab::renamed().iter().map(|(n, r)| json!({"name": n, "use": r})).collect::<Vec<_>>(),
         "html": vocab::html_tags().iter().map(|(n, h)| json!({"name": n, "hint": h})).collect::<Vec<_>>(),
         "head": tags::HEAD_FIELDS,
@@ -1103,14 +1182,54 @@ fn tag_text(t: &Tag) -> String {
 /// One row's codec, values and default, as one phrase.
 fn row_text(row: StyleId) -> String {
     let mut text = vocab::codec(row);
-    let values = row.enum_names();
+    let values = vocab::authored_names(row);
     if !values.is_empty() {
         text += &format!(" {}", values.join("|"));
     }
     if let Some(default) = vocab::default(row) {
         text += &format!(", default {default}");
     }
+    if !row.refused_enum_names().is_empty() {
+        text += &format!("; refused: {}", row.refused_enum_names().join("|"));
+    }
     text
+}
+
+/// What the schema's `hosts` column records for the rows (LLP 1159.000 D3):
+/// a line an entry, hosts that share a scope and a reason together, and what
+/// the absence of the others means. Nothing for rows with no entry, which is
+/// no claim that every host draws them.
+fn host_lines(rows: &[StyleId]) -> Vec<String> {
+    let mut lines: Vec<(Vec<&str>, vocab::StyleHost)> = Vec::new();
+    for entry in rows.iter().flat_map(|row| vocab::style_hosts(*row)) {
+        match lines
+            .iter_mut()
+            .find(|(_, e)| (e.on, e.none, e.why) == (entry.on, entry.none, entry.why))
+        {
+            Some((hosts, _)) => {
+                if !hosts.contains(&entry.host) {
+                    hosts.push(entry.host);
+                }
+            }
+            None => lines.push((vec![entry.host], entry)),
+        }
+    }
+    let mut out: Vec<String> = lines
+        .iter()
+        .map(|(hosts, e)| {
+            let scope = match e.on {
+                Some("box") => ", on a box",
+                Some(_) => ", inside an `svg`",
+                None => "",
+            };
+            let what = if e.none { "not drawn" } else { "differs" };
+            format!("{}{scope}: {what}: {}", hosts.join(", "), e.why)
+        })
+        .collect();
+    if !out.is_empty() {
+        out.push("no gap is recorded for the other hosts".into());
+    }
+    out
 }
 
 /// An attribute's detail lines: a style's rows (shared description once),
@@ -1127,9 +1246,9 @@ fn attr_detail(name: &str, a: &AttrTarget) -> Vec<String> {
             } else {
                 lines.extend(names.iter().zip(&texts).map(|(n, t)| format!("{n}: {t}")));
             }
-            if matches!(a, AttrTarget::Flex) {
-                lines.push("`flex: <n>` is CSS's `<n> 1 0%`".into());
-            }
+            // A grammar the rows do not show: flex's, and LLP 1123 D13's and D14's forms'
+            let note = matches!(a, AttrTarget::Flex).then_some("`flex: <n>` is CSS's `<n> 1 0%`");
+            lines.extend(note.or_else(|| scroll::note(name)).map(Into::into));
             // The roles a colour takes, by name: a builder guessed one (`contract vocab background-color`, tip-splitter).
             if rows.iter().any(|r| vocab::takes_roles(*r)) {
                 let (exact, css) = vocab::color_roles();
@@ -1145,14 +1264,15 @@ fn attr_detail(name: &str, a: &AttrTarget) -> Vec<String> {
                     vocab::transition_properties().join(", ")
                 ));
             }
-            if name == "backdrop-filter" {
-                lines.push("macOS samples only the parent's subtree; make the glass a sibling of what it covers (LLP 1053.000 §3)".into());
-            }
+            lines.extend(host_lines(rows));
             if matches!(name, "width" | "font-size") {
                 lines.push(TEXT_PX_WIDTH.into());
             }
             if matches!(name, "grid-template-columns" | "grid-template-rows") {
                 lines.push(GRID_TRACKS.into());
+            }
+            if name == "mix-blend-mode" {
+                lines.push("SVG elements blend with the backdrop inside the same svg on iOS/tvOS (Core Graphics) and Android (tiny-skia before the reader). Include the background shapes in that svg. macOS uses its public Core Animation layer blend, including the backdrop outside the SVG. Canvas 2D globalCompositeOperation, including multiply, also draws on iOS and Android; draw both inks into one canvas. On iOS and Android neither route blends with boxes or another surface outside it".into());
             }
             if name == "font-family" {
                 lines.push("CSS family list: literal lists and literal choices work on every host; a string from state or data names installed or generic families on web, macOS, iOS and Linux. Invalid lists leave the row unset. Bundled faces use a `font` declaration".into());
@@ -1166,11 +1286,19 @@ fn attr_detail(name: &str, a: &AttrTarget) -> Vec<String> {
             if name == "border-radius" {
                 lines.push(SHEET_RADIUS.into());
             }
-            if name == "overflow-wrap" {
-                lines.push(OVERFLOW_WRAP.into());
+            if name.starts_with("-exact-hit-slop") {
+                lines.push(HIT_SLOP.into());
             }
-            if name == "transform" {
-                lines.push(vocab::BOX_TRANSFORM_REFUSAL.into());
+            if matches!(name, "-exact-min-zoom" | "-exact-max-zoom") {
+                lines.push(ZOOM.into());
+            }
+            match name {
+                "overflow-wrap" => lines.push(OVERFLOW_WRAP.into()),
+                "line-height" => lines.push(LINE_HEIGHT.into()),
+                "transform" => lines.push(vocab::BOX_TRANSFORM_REFUSAL.into()),
+                "scale" => lines.push(SCALE.into()),
+                "translate" => lines.push(TRANSLATE.into()),
+                _ => {}
             }
             lines
         }
@@ -1191,8 +1319,8 @@ fn attr_detail(name: &str, a: &AttrTarget) -> Vec<String> {
             if name == "autocapitalize" {
                 return vec![line, AUTOCAPITALIZE.into()];
             }
-            if matches!(name, "scroll-start" | "scrollFollowEnd") {
-                return vec![line, TRANSCRIPT_END.into()];
+            if let Some(note) = scroll::note(name) {
+                return vec![line, note.into()];
             }
             if name == "reach-margin" {
                 return vec![line, REACH_MARGIN.into()];
@@ -1214,6 +1342,9 @@ fn attr_detail(name: &str, a: &AttrTarget) -> Vec<String> {
         AttrTarget::Handler(event) if name == "navigate" => {
             vec![format!("event {event}"), NAVIGATE.into()]
         }
+        AttrTarget::Handler(event) if name == "playing" => {
+            vec![format!("event {event}"), PLAYING.into()]
+        }
         // The action's signature first: the scroll port guessed one
         // `ScrollEvent` parameter, and `moved(x, y)` was a later bullet.
         AttrTarget::Handler(event) => contract_types::handler_signature(name)
@@ -1221,11 +1352,7 @@ fn attr_detail(name: &str, a: &AttrTarget) -> Vec<String> {
             .chain([format!("event {event}")])
             .collect(),
         AttrTarget::Surface => vec!["a canvas's surface binding: surface=name(args)".into()],
-        AttrTarget::MediaMetadata => vec![
-            format!("record {METADATA}"),
-            "props mediaTitle, mediaArtist, mediaAlbum, mediaArtwork, its fields".into(),
-            "claims the media session (LLP 1098 D1)".into(),
-        ],
+        AttrTarget::MediaMetadata | AttrTarget::DataTransfer => records::detail(a),
     }
 }
 
@@ -1249,10 +1376,14 @@ fn listing() -> String {
     let tags = vocab::tags();
     out += &format!(
         "tags ({}): name  node (family); fixed rows and props\n",
-        tags.len()
+        tags.len() + HEADINGS.len()
     );
     for (name, t) in &tags {
         out += &format!("  {name:<20} {}\n", tag_text(t));
+    }
+    for name in HEADINGS {
+        let doc = heading_json(name).unwrap();
+        out += &format!("  {name:<20} {}\n", doc["note"].as_str().unwrap());
     }
     let attrs = vocab::attrs();
     let of = |k: &'static str| attrs.iter().filter(move |(_, a)| kind(a) == k);
@@ -1291,7 +1422,9 @@ fn listing() -> String {
         let mut text = match a {
             AttrTarget::Prop(p) => prop_type(*p),
             AttrTarget::InvertedBoolProp(p) => format!("bool (inverse of {})", p.name()),
-            AttrTarget::MediaMetadata => METADATA.into(),
+            AttrTarget::MediaMetadata | AttrTarget::DataTransfer => {
+                records::of(a).map_or_else(String::new, |h| h.construct.into())
+            }
             _ => "surface=name(args), on `canvas`".into(),
         };
         if let Some(only) = only_on(name) {
@@ -1301,6 +1434,13 @@ fn listing() -> String {
     }
     out += &format!("\nhandlers ({}):\n", of("handler").count());
     wrapped(&mut out, of("handler").map(|(n, _)| n.to_string()));
+    out += "\ncompile-time attributes: name  accepted value; rule\n";
+    for a in vocab::COMPILE_ATTRS {
+        out += &format!(
+            "  {:<28} {}; {}; only on {}\n",
+            a.name, a.accepts, a.note, a.only
+        );
+    }
     out += "\nrenamed (refused, with the name to write):\n";
     wrapped(
         &mut out,

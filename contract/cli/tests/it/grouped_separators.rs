@@ -2,18 +2,12 @@
 //! the platform's insets as its padding, and the separator under it is
 //! decoration the kernel places (`Kernel::grouped_separator`).
 
+use crate::source::{boxed, NoData, Source};
 use exact_kernel::{Kernel, Offer};
-use exact_runner::{DataError, DataSource, Runner, Value};
-
-struct NoData;
-impl DataSource for NoData {
-    fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
-        Err(DataError::UnknownSource(source.into()))
-    }
-}
+use exact_runner::Runner;
 
 /// `body` under a 402 × 874 column.
-fn boot(body: &str) -> Runner<NoData> {
+fn boot(body: &str) -> Runner<Source> {
     let body = body
         .lines()
         .map(|l| format!("      {l}\n"))
@@ -22,12 +16,12 @@ fn boot(body: &str) -> Runner<NoData> {
         format!("style Native\n  appearance=\"auto\"\ncomponent App\n  action go\n  view\n    column testId=\"root\" width=402 height=874\n{body}");
     let plan = contract::bake(
         contract::compile(&source).unwrap_or_else(|e| panic!("{e}")),
-        NoData,
+        boxed(NoData),
     )
     .unwrap();
     let mut r = Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -40,7 +34,7 @@ fn boot(body: &str) -> Runner<NoData> {
     r
 }
 
-fn id(r: &Runner<NoData>, test_id: &str) -> u32 {
+fn id(r: &Runner<Source>, test_id: &str) -> u32 {
     let k = r.kernel();
     k.node_by_key(k.find_by_test_id(test_id)[0]).unwrap().id
 }
@@ -233,4 +227,47 @@ fn a_full_width_native_button_row_stays_in_its_card() {
     // inset with the symbol, and spans to the card's trailing inset.
     let symbol = frame("class-symbol");
     assert_eq!((symbol.x, symbol.x + symbol.width), (32.0, 386.0));
+}
+
+/// LLP 1127 D17: `listStyle="sidebar"` names UIKit's sidebar list, and a
+/// host with no sidebar list draws it as the plain list: its rows, sections,
+/// ground and separators.
+#[test]
+fn a_sidebar_list_is_the_plain_list_where_the_host_has_no_sidebar() {
+    let list = |style: &str| {
+        boot(&format!(
+            "list appearance=\"auto\" listStyle=\"{style}\" testId=\"list\" flex=1
+  section testId=\"a\"
+    row testId=\"first\"
+      text \"First\"
+    row testId=\"second\"
+      text \"Second\"
+  section testId=\"b\"
+    row testId=\"third\"
+      text \"Third\""
+        ))
+    };
+    let (sidebar, plain) = (list("sidebar"), list("plain"));
+    let (k, kp) = (sidebar.kernel(), plain.kernel());
+    assert_eq!(
+        k.grouped_list(id(&sidebar, "list")).unwrap().style,
+        "sidebar"
+    );
+    for t in ["list", "a", "first", "second", "b", "third"] {
+        let (s, p) = (
+            k.node(id(&sidebar, t)).unwrap(),
+            kp.node(id(&plain, t)).unwrap(),
+        );
+        assert_eq!(s.frame, p.frame, "{t}: the plain list's layout");
+        assert_eq!(
+            s.style.background_color, p.style.background_color,
+            "{t}: the plain list's ground"
+        );
+        assert_eq!(
+            k.grouped_separator(s.id),
+            kp.grouped_separator(p.id),
+            "{t}: the plain list's separator"
+        );
+    }
+    assert!(k.grouped_separator(id(&sidebar, "first")).is_some());
 }

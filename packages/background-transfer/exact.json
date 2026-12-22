@@ -3,16 +3,25 @@
   "name": "@exact/background-transfer",
   "version": "1.0.0",
   "substitute": "implementation",
+  "start": "load",
   "shapes": {
     "BackgroundFetchHeader": {
       "name": "string",
       "value": "string"
+    },
+    "BackgroundFetchFormPart": {
+      "name": "string",
+      "value": "option<string>",
+      "from": "option<string>",
+      "filename": "option<string>",
+      "contentType": "option<string>"
     },
     "BackgroundFetchRequest": {
       "url": "string",
       "method": "option<string>",
       "headers": "option<BackgroundFetchHeader[]>",
       "bodyFrom": "option<string>",
+      "form": "option<BackgroundFetchFormPart[]>",
       "saveTo": "option<string>"
     },
     "BackgroundFetchRecord": {
@@ -40,7 +49,7 @@
     },
     "BackgroundFetchStatus": {
       "available": "bool",
-      "state": "enum<granted|denied|unknown>"
+      "state": "enum<unknown|granted|denied>"
     }
   },
   "names": [
@@ -52,7 +61,7 @@
         "id": "string",
         "requests": {
           "type": "BackgroundFetchRequest[]",
-          "admit": { "url": "net.fetch", "bodyFrom": "fs.read", "saveTo": "fs.write" }
+          "admit": { "url": "net.fetch", "bodyFrom": "fs.read", "form[].from": "fs.read", "saveTo": "fs.write" }
         },
         "title": "option<string>",
         "downloadTotal": "option<number>"
@@ -95,12 +104,14 @@
         "default": { "available": false, "state": "unknown" },
         "targets": {
           "ios": { "available": true, "state": "granted" },
-          "macos": { "available": true, "state": "granted" }
+          "macos": { "available": true, "state": "granted" },
+          "android": { "available": true, "state": "granted" }
         }
       }
     },
     { "event": "backgroundfetchsuccess", "on": "root", "raised": "wake", "args": ["BackgroundFetchRegistration"], "hold": 16, "budget": 30000 },
     { "event": "backgroundfetchfail", "on": "root", "raised": "wake", "args": ["BackgroundFetchRegistration"], "hold": 16, "budget": 30000 },
-    { "event": "backgroundfetchabort", "on": "root", "raised": "wake", "args": ["BackgroundFetchRegistration"], "hold": 16, "budget": 30000 }
+    { "event": "backgroundfetchabort", "on": "root", "raised": "wake", "args": ["BackgroundFetchRegistration"], "hold": 16, "budget": 30000 },
+    { "event": "backgroundfetchclick", "on": "root", "raised": "activation", "args": ["BackgroundFetchRegistration"], "hold": 16 }
   ]
 }

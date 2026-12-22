@@ -5,7 +5,7 @@
 // documented ones (`SystemColorNames`), resolved against the appearance the
 // view draws in and the system's Increased Contrast; any other name is the
 // fallback pair, logged once.
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 #else
 import AppKit
@@ -15,7 +15,7 @@ package enum SystemColor {
     /// CSS's `CanvasText`, the initial `color` (LLP 1095
     /// stage 2): the platform's own dynamic text colour, so a row the
     /// presenter has no value for still follows appearance and contrast.
-    #if os(iOS) || os(tvOS)
+    #if os(iOS) || os(visionOS) || os(tvOS)
     package static let canvasText: UIColor = .label
     #else
     package static let canvasText: NSColor = .textColor
@@ -23,7 +23,7 @@ package enum SystemColor {
     /// `canvasText`'s channels under an appearance, for a painter that takes
     /// channels; the role's pair where the platform has no answer.
     static func canvasTextChannels(dark: Bool, contrast: Bool? = nil) -> [Double] {
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         let name = "labelColor"
         #else
         let name = "textColor"
@@ -56,6 +56,24 @@ package enum SystemColor {
     ]
     #endif
 
+    /// Each kernel role's platform colour by the role's name (`label` is
+    /// `labelColor`), as the bridge's colour references give them.
+    nonisolated(unsafe) private static var roleNames: [String: String] = [:]
+
+    static func noteRoles(_ roles: [String: String]) {
+        lock.lock(); roleNames = roles; lock.unlock()
+    }
+
+    /// The channels (0–255) the kernel's role `name` (`label`, `CanvasText`)
+    /// shows in the app now, under its tint and the system's contrast, for
+    /// a drag's formatted text (LLP 1094.000 D19); nil for a role this
+    /// platform has no colour for. On main, which reads the tint.
+    package static func role(_ name: String, dark: Bool) -> [Double]? {
+        lock.lock(); let native = roleNames[name]; lock.unlock()
+        guard let native else { return nil }
+        return channels(native, dark: dark, tint: tintPair(appTint)?[dark ? 1 : 0], fallback: nil)
+    }
+
     /// Whether Increased Contrast is on, as `prefers-contrast` reads it (an
     /// agent's `prefer contrast more` pins it, LLP 1095 D7).
     static var highContrast: Bool { DisplayPreferences.contrast == "more" }
@@ -83,8 +101,10 @@ package enum SystemColor {
                          tint resolvedTint: [Double]? = nil, tintColor: PlatformColor? = nil, fallback: [Double]?) -> [Double]? {
         let contrast = contrast ?? highContrast
         #if os(macOS)
-        // The grouped-card metric carries its identity until its window is known.
-        if name == "exactGroupedCardColor" { return dark && elevated ? [255, 255, 255, 8] : fallback }
+        // The grouped-card metric carries its identity until its window is known. On the page it
+        // is an overlay, as SwiftUI's grouped Form's card is: #272727 / #f9f9f9 over an untinted
+        // window (#1e1e1e / #ffffff), and the window's wallpaper tint showing through it.
+        if name == "exactGroupedCardColor" { return dark ? [255, 255, 255, elevated ? 8 : 10] : [0, 0, 0, 6] }
         if selectedItem, Thread.isMainThread, let share = selectedInk[name],
            var c = rgba(.alternateSelectedControlTextColor, dark: dark, contrast: contrast) { c[3] *= share; return c }
         #endif
@@ -114,7 +134,7 @@ package enum SystemColor {
         return rgba
     }
 
-    #if os(iOS) || os(tvOS)
+    #if os(iOS) || os(visionOS) || os(tvOS)
     private typealias Native = UIColor
     #else
     private typealias Native = NSColor
@@ -122,7 +142,7 @@ package enum SystemColor {
 
     /// The platform's own colour a row names (`{"sys": "systemTealColor"}`),
     /// which the platform resolves for each trait itself; nil for any other row.
-    static func native(_ row: BatchValue?) -> PlatformColor? {
+    package static func native(_ row: BatchValue?) -> PlatformColor? {
         guard case .object(let o)? = row, let name = o["sys"]?.string, !name.hasPrefix("@"), name != "exactGroupedCardColor" else { return nil }
         return lookup(name)
     }
@@ -132,7 +152,7 @@ package enum SystemColor {
     private static func lookup(_ name: String) -> Native? {
         if name.hasPrefix("named:") {
             let asset = String(name.dropFirst(6))
-            #if os(iOS) || os(tvOS)
+            #if os(iOS) || os(visionOS) || os(tvOS)
             return UIColor(named: asset)
             #else
             return NSColor(named: asset)
@@ -142,14 +162,19 @@ package enum SystemColor {
     }
 
     /// The colour's sRGB channels under an appearance and contrast.
-    private static func rgba(_ color: Native, dark: Bool, contrast: Bool, elevated: Bool = false) -> [Double]? {
+    private static func rgba(_ color: Native, dark: Bool, contrast: Bool, elevated: Bool = false, extended: Bool = false) -> [Double]? {
         #if os(iOS) || os(tvOS)
         var traits = [UITraitCollection(userInterfaceStyle: dark ? .dark : .light),
                       UITraitCollection(accessibilityContrast: contrast ? .high : .normal)]
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         traits.append(UITraitCollection(userInterfaceLevel: elevated ? .elevated : .base))
         #endif
         let c = color.resolvedColor(with: UITraitCollection(traitsFrom: traits))
+        if extended {
+            guard let space = CGColorSpace(name: CGColorSpace.extendedSRGB),
+                  let e = c.cgColor.converted(to: space, intent: .defaultIntent, options: nil)?.components, e.count == 4 else { return nil }
+            return e.map { Double($0) * 255 }
+        }
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
         guard c.getRed(&r, green: &g, blue: &b, alpha: &a) else { return nil }
         return [r, g, b, a].map { Double(min(max($0, 0), 1)) * 255 }
@@ -159,8 +184,8 @@ package enum SystemColor {
             : (contrast ? .accessibilityHighContrastAqua : .aqua)
         var out: [Double]?
         NSAppearance(named: name)?.performAsCurrentDrawingAppearance {
-            guard let c = color.usingColorSpace(.sRGB) else { return }
-            out = [c.redComponent, c.greenComponent, c.blueComponent, c.alphaComponent].map { Double(min(max($0, 0), 1)) * 255 }
+            guard let c = color.usingColorSpace(extended ? .extendedSRGB : .sRGB) else { return }
+            out = [c.redComponent, c.greenComponent, c.blueComponent, c.alphaComponent].map { Double(extended ? $0 : min(max($0, 0), 1)) * 255 }
         }
         return out
         #endif
@@ -171,7 +196,7 @@ package enum SystemColor {
     private static func tint(alpha: Double, dark: Bool, contrast: Bool, fallback: [Double]?) -> [Double]? {
         var color: Native?
         if Thread.isMainThread {
-            #if os(iOS) || os(tvOS)
+            #if os(iOS) || os(visionOS) || os(tvOS)
             color = appTint ?? defaultTint
             #else
             color = NSColor.controlAccentColor
@@ -186,7 +211,7 @@ package enum SystemColor {
         return c
     }
 
-    #if os(iOS) || os(tvOS)
+    #if os(iOS) || os(visionOS) || os(tvOS)
     /// The tint of a window that sets none: the app's `AccentColor` asset
     /// (`NSAccentColorName`) as UIKit applies it, else system blue. A window
     /// reads nil until one is set; any view resolves it. On main.
@@ -199,7 +224,7 @@ package enum SystemColor {
     /// scene's first; nil with no window. What the
     /// kernel resolves `AccentColor` by, never a view's own, so sessions
     /// under different tints never overwrite each other's report. On main.
-    static var appTint: PlatformColor? {
+    package static var appTint: PlatformColor? {
         #if os(iOS) || os(tvOS)
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         let ordered = scenes.filter { $0.activationState == .foregroundActive } + scenes.filter { $0.activationState != .foregroundActive }
@@ -214,26 +239,27 @@ package enum SystemColor {
     /// A tint's opaque channels, light then dark under the system's
     /// contrast, for `channels(tint:)` (LLP 1095 D9): read here, on main
     /// (`appTint` for the report), since the owner thread that reports
-    /// colours can read no window.
-    static func tintPair(_ color: PlatformColor?) -> [[Double]]? {
+    /// colours can read no window. `extended`: in extended sRGB, unclipped,
+    /// so a Display P3 tint keeps its colour.
+    package static func tintPair(_ color: PlatformColor?, extended: Bool = false) -> [[Double]]? {
         let color = color ?? {
-            #if os(iOS) || os(tvOS)
+            #if os(iOS) || os(visionOS) || os(tvOS)
             return defaultTint
             #else
             return .controlAccentColor
             #endif
         }()
-        let pair = [false, true].compactMap { rgba(color, dark: $0, contrast: highContrast) }
+        let pair = [false, true].compactMap { rgba(color, dark: $0, contrast: highContrast, extended: extended) }
         return pair.count == 2 ? pair : nil
     }
 }
 
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 extension SystemColor {
     /// Whether a platform colour resolves differently under `b` than under
     /// `a`: by style, contrast and, on iOS, the level (tvOS has none).
     static func resolvesDifferently(_ a: UITraitCollection, _ b: UITraitCollection) -> Bool {
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         if a.userInterfaceLevel != b.userInterfaceLevel { return true }
         #endif
         return a.userInterfaceStyle != b.userInterfaceStyle || a.accessibilityContrast != b.accessibilityContrast
@@ -244,7 +270,7 @@ extension SystemColor {
 extension BatchValue {
     /// Whether the value names the view's tint (`AccentColor`, `Highlight`)
     /// anywhere: a colour, a palette's, a shadow's.
-    var namesTint: Bool {
+    package var namesTint: Bool {
         switch self {
         case .object(let o): return o["sys"]?.string?.hasPrefix("@tint") == true || o.values.contains { $0.namesTint }
         case .array(let a): return a.contains { $0.namesTint }
@@ -254,13 +280,13 @@ extension BatchValue {
 
     /// The share of the tint a colour is when it is the tint (`AccentColor` 1, `Highlight` 0.2);
     /// nil for any other value
-    var tintAlpha: Double? {
+    package var tintAlpha: Double? {
         guard case .object(let o) = self, let name = o["sys"]?.string, name.hasPrefix("@tint") else { return nil }
         return SystemColor.tintShare(name)
     }
 }
 
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 extension BatchValue {
     /// The colour as a dynamic colour resolves it in `traits`, which carry the tint of the view UIKit
     /// draws it in
@@ -288,7 +314,7 @@ extension SystemColor {
     /// The tint at `alpha` as UIKit draws it (`UIColor.tintColor`): resolved by the tint of the view
     /// it is drawn in, so it follows that tint and dims with it. One object per alpha, so writing it
     /// again changes nothing.
-    static func tint(_ alpha: Double) -> UIColor {
+    package static func tint(_ alpha: Double) -> UIColor {
         if alpha >= 1 { return .tintColor }
         lock.lock(); defer { lock.unlock() }
         if let made = tints[alpha] { return made }
@@ -303,33 +329,34 @@ extension NodeView {
     /// The tint `row` resolves `@tint` by: this view's inherited
     /// `tintColor` on iOS, so a second window's is its own (LLP 1095 D8);
     /// on macOS the nearest authored `accent-color` at or above it (LLP
-    /// 1115.000 D3.4), nil where there is none: the system's accent.
+    /// 1115.000 D3.4), nil where there is none or a written `auto` is
+    /// nearer: the app's accent.
     func ownTint(for row: BatchValue?) -> PlatformColor? {
         row?.namesTint == true ? viewTint : nil
     }
     var viewTint: PlatformColor? {
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         return tintColor
         #else
         return nearestAccent
         #endif
     }
-    #if os(iOS) || os(tvOS)
+    #if os(iOS) || os(visionOS) || os(tvOS)
     /// A window or ancestor tint changed, or UIKit dimmed it or brought it back: the rows naming it
     /// apply again, as UIKit asks of a view that draws in its tint.
     package override func tintColorDidChange() {
         super.tintColorDidChange()
         tintPadBar()
+        presenter?.controls.tintChanged(self)
         // An `svg`'s paints are resolved into its scene's layers.
-        if kind == "svg" { presenter?.svg.reappear(id, dark: drawsDark, clock: presenter?.session?.clock, tint: viewTint) }
+        if kind == "svg" { presenter?.svg?.reappear(id, dark: drawsDark, clock: presenter?.session?.clock, tint: viewTint) }
         guard style.values.contains(where: \.namesTint) || inlineText.contains(where: \.namesTint) else { return }
         paragraphOwner.invalidateText(); paragraphOwner.setNeedsDisplay()
         applyStyle(style)
         // The picture of a filtered box above it shows its colours
-        presenter?.boxFilters.changed(self)
+        presenter?.boxFilters?.changed(self)
         // The canvas, which shows the first root's background
         if superview === presenter?.root { presenter?.paintCanvas() }
-        presenter?.controls.tintChanged(self)
     }
 
     /// The node's tint rows, applied where they changed from `old`: its accent (`applyAccentTint`) and
@@ -362,9 +389,14 @@ extension NodeView {
     /// The nearest node at or above this one in the authored tree (`Presenter.authoredParent`: a
     /// route under its tabpanel, a sheet under its invoker) whose authored `accent-color` is its
     /// subtree's tint
-    private var accentAuthor: NodeView? {
-        sequence(first: self as UIView, next: { [weak presenter] in presenter?.authoredParent(of: $0) ?? $0.superview })
-            .lazy.compactMap { $0 as? NodeView }.first { $0.authoredAccentTint != nil }
+    private var accentAuthor: NodeView? { authoredLine.first { $0.authoredAccentTint != nil } }
+
+    /// The nearest `-exact-tint-adjustment` other than `auto` at or above the node in the authored tree (LLP 1077
+    /// D19), `.automatic` where none is set: for a view outside the node's superviews, which UIKit carries the mode
+    /// down from, to take as its own. It reads the rows, since `tintAdjustmentMode` reads `.dimmed` wherever UIKit
+    /// dims the views behind an alert.
+    package var authoredTintAdjustment: UIView.TintAdjustmentMode {
+        authoredLine.lazy.map { UIView.TintAdjustmentMode($0.style["tint_adjustment"]) }.first { $0 != .automatic } ?? .automatic
     }
 
     /// The tint a view UIKit draws for this node outside the node's views takes as its own (a bar, a
@@ -373,6 +405,17 @@ extension NodeView {
     /// above it in the authored tree, unless that is the roots', which their window takes
     /// (`AppAccent`); nil where the node's tint is theirs, which such a view inherits.
     package var ownAccent: UIColor? { ownAccentAuthor?.authoredAccentTint }
+    /// The tint of what a bar draws for this node: the nearest `accent-color` written at or above
+    /// it below `owner` (a button's header; the route of a title's heading or avatar part). Nil
+    /// where there is none, and it takes the bar's tint, its route's or dialog's accent. A control
+    /// carries its inherited rows, so the row counts only where it was written.
+    package func accent(below owner: NodeView) -> UIColor? {
+        for node in authoredLine {
+            if node === owner { break }
+            if node.wrote("accent_color"), let tint = node.authoredAccentTint { return tint }
+        }
+        return nil
+    }
     /// The node whose accent `ownAccent` is
     private var ownAccentAuthor: NodeView? {
         accentAuthor.flatMap { $0.style["accent_color"]?.key == presenter?.accent.said ? nil : $0 }
@@ -384,7 +427,7 @@ extension NodeView {
     /// above it, else the theme's `AccentColor`, else the session's viewport's as UIKit last gave it
     /// undimmed, else its window's, which UIKit never dims), and out of a window with only UIKit's
     /// default, the roots' accent, which the window will take (`AppAccent`), else the app's.
-    var carriedTint: UIColor {
+    package var carriedTint: UIColor {
         if tintAdjustmentMode == .dimmed {
             return accentAuthor?.authoredAccentTint ?? ThemeRoles.color("AccentColor", in: self) ?? (presenter?.viewport as? Viewport)?.restingTint
                 ?? window?.tintColor ?? tintColor
@@ -394,18 +437,18 @@ extension NodeView {
     }
 
     /// The colour of row `key` by `carriedTint`
-    func carriedChannels(_ key: String, dark: Bool) -> [Double]? {
+    package func carriedChannels(_ key: String, dark: Bool) -> [Double]? {
         style[key].flatMap { $0.channels(dark: dark, contrast: drawsHighContrast, elevated: drawsElevated, tint: $0.namesTint ? carriedTint : nil) }
     }
 
     /// The colour of row `key` by `carriedTint`, in its own space
-    func carriedColor(_ key: String) -> UIColor? {
+    package func carriedColor(_ key: String) -> UIColor? {
         style[key].flatMap { $0.cgColor(dark: drawsDark, contrast: drawsHighContrast, elevated: drawsElevated, tint: $0.namesTint ? carriedTint : nil) }.map { UIColor(cgColor: $0) }
     }
 
     /// The node's `accent-color` by `carriedTint`, for a native button's configuration, which draws
     /// colours made from its value (`ButtonConfigurationIOS`)
-    var carriedAccent: UIColor? { carriedChannels("accent_color", dark: drawsDark).map { TextEngine.color($0) } }
+    package var carriedAccent: UIColor? { carriedChannels("accent_color", dark: drawsDark).map { TextEngine.color($0) } }
 
     /// The colour of row `key` for UIKit to draw, nil where it is unset: where it names the tint
     /// (`AccentColor`, `Highlight`), the tint as UIKit draws it (`SystemColor.tint`), which follows
@@ -417,7 +460,7 @@ extension NodeView {
     }
 
     /// `uiColor` of the colour this node's author wrote for row `key`; nil where the author wrote none
-    func ownUIColor(_ key: String) -> UIColor? { ownColor(key) == nil ? nil : uiColor(key) }
+    package func ownUIColor(_ key: String) -> UIColor? { ownColor(key) == nil ? nil : uiColor(key) }
 
     /// The node's `accent-color` for UIKit to draw, nil where it has none (or `auto`): the tint as
     /// UIKit draws it at the accent's share, since an authored accent is the node's tint
@@ -431,20 +474,20 @@ extension NodeView {
     /// checkbox): nil, so the view draws in the tint, which the accent is (`applyAccentTint`), but a
     /// share of the tint (`Highlight`) as UIKit's tint at that share, since UIKit follows no view's
     /// own tint made from the one above it
-    var accentShare: UIColor? {
+    package var accentShare: UIColor? {
         style["accent_color"]?.tintAlpha.flatMap { $0 < 1 ? SystemColor.tint($0) : nil }
     }
 
     /// The colour of row `key` as a UIKit view's own tint, nil where it is unset or the tint itself,
     /// which the view inherits; else as written, the tint in it by `carriedTint`, since UIKit follows
     /// no view's own tint made from the one above it
-    func ownTintColor(_ key: String) -> UIColor? {
+    package func ownTintColor(_ key: String) -> UIColor? {
         guard let row = style[key], row.tintAlpha != 1 else { return nil }
         return row.cgColor(dark: drawsDark, contrast: drawsHighContrast, elevated: drawsElevated, tint: row.namesTint ? carriedTint : nil).map { UIColor(cgColor: $0) }
     }
 
     /// The colour of row `key` as a dynamic colour resolves it in `traits`, the tint they carry included
-    func channels(_ key: String, in traits: UITraitCollection) -> [Double]? {
+    package func channels(_ key: String, in traits: UITraitCollection) -> [Double]? {
         style[key]?.channels(in: traits, contrast: drawsHighContrast, elevated: drawsElevated)
     }
     #endif
@@ -453,7 +496,7 @@ extension NodeView {
     /// trait, so a subtree's override counts; nil before it has one, and
     /// on macOS, where contrast is the system's alone (AppKit's named
     /// high-contrast appearances resolve as plain Aqua).
-    var drawsHighContrast: Bool? {
+    package var drawsHighContrast: Bool? {
         #if os(iOS) || os(tvOS)
         switch traitCollection.accessibilityContrast {
         case .high: return true
@@ -465,7 +508,7 @@ extension NodeView {
         #endif
     }
     /// Whether this view draws at iOS's elevated level (a sheet, a popover).
-    var drawsElevated: Bool {
+    package var drawsElevated: Bool {
         #if os(iOS)
         return traitCollection.userInterfaceLevel == .elevated
         #else

@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// Deploys the auth fixture's public origin, https://exact-auth-fixture.expo.app, on EAS Hosting (LLP 1133.011
+// Deploys the auth fixture's public origin, https://exact-auth-fixture.expo.app, on Expo Hosting (LLP 1133.011
 // §13 question 4; the domain named and approved by Charlie, 2026-10-26), and checks it. It serves:
 //
 //   /.well-known/apple-app-site-association  `webcredentials` for <host.ios.team>.<app id>, and for
@@ -7,7 +7,7 @@
 //   /.well-known/assetlinks.json             `get_login_creds` for the package and `host.android.certificates` (D6)
 //   POST /passkey/…                          the relying party: relying-party.mjs through origin-routes.mjs
 //
-// `scripts/origin.mjs` has no EAS Hosting adapter (LLP 1030.003 D7), so this drives `eas` itself, on an export it
+// `scripts/origin.mjs` has no Expo Hosting adapter (LLP 1030.003 D7), so this drives `eas` itself, on an export it
 // writes by hand in the layout `expo export` makes for a server output: `client/` static files, and `server/`
 // with `_expo/routes.json` and the API route bundles.
 //
@@ -26,6 +26,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { respond } from '../../packages/passkeys/test/authenticator.mjs';
 import { androidOrigin } from './relying-party.mjs';
+import { androidAssociation } from '../../host/web/association.mjs';
 
 export const DOMAIN = 'exact-auth-fixture.expo.app';
 const SLUG = 'exact-auth-fixture';
@@ -39,12 +40,15 @@ const app = JSON.parse(readFileSync(new URL('./app.json', import.meta.url), 'utf
 const team = app.host?.ios?.team, certificates = app.host?.android?.certificates ?? [];
 if (!team || !certificates.length) throw new Error('app.json needs host.ios.team and host.android.certificates');
 
-/** The two association files' contents, and the origins the relying party accepts for the domain (D6). */
-export const files = {
-  'apple-app-site-association': { webcredentials: { apps: [`${team}.${app.id}`, `${SIMULATOR_PREFIX}.${app.id}`] } },
-  'assetlinks.json': [{ relation: ['delegate_permission/common.get_login_creds'],
-    target: { namespace: 'android_app', package_name: app.id, sha256_cert_fingerprints: certificates } }],
-};
+/** The domain's Apple and Android passkey association files (D6). */
+export function associationFiles(manifest) {
+  const team = manifest.host?.ios?.team;
+  return {
+    'apple-app-site-association': { webcredentials: { apps: [`${team}.${manifest.app.id}`, `${SIMULATOR_PREFIX}.${manifest.app.id}`] } },
+    'assetlinks.json': [androidAssociation(manifest)],
+  };
+}
+export const files = associationFiles(app);
 const rps = { [DOMAIN]: [`https://${DOMAIN}`, ...certificates.map(androidOrigin)] };
 
 async function stage(dir) {

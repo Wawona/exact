@@ -3,16 +3,243 @@
 //! resized handlers' commits in the batch whose layout raised them.
 use super::*;
 
+#[cfg(test)]
+#[path = "geometry_facts_tests.rs"]
+mod geometry_facts_tests;
+
+#[cfg(test)]
+#[path = "collection_settle_tests.rs"]
+mod collection_settle_tests;
+
 impl<D: DataSource> Host<D> {
+    /// Commit a collection feedback turn and, when post-layout measurement
+    /// (`measure_laid_out`) exposed newly visible unmounted rows in a
+    /// synchronous build, continue realizing them into the same batch.
+    pub(super) fn commit_collection_feedback(&mut self, bytes: &[u8], now_ms: f64) -> String {
+        let decoded = exact_runner::CollectionFeedback::decode_with_fill(bytes).ok();
+        match self.runner.collection_feedback_bytes(bytes) {
+            Ok(mut result) => {
+                let initial_built = self.runner.last_collection_built();
+                if result.receipts.is_empty() && result.error.is_none() {
+                    return self.finish_collection();
+                }
+                self.now_ms = self.now_ms.max(now_ms);
+                for timed in &mut result.receipts {
+                    timed.at_ms = self.now_ms;
+                }
+                let error = result.error.map(|e| format!("{e:?}"));
+                let can_continue = error.is_none();
+                self.in_inert_entry(|host| {
+                    let (mut batch, mut error) =
+                        host.commit_tree(&result.receipts, error, Batch::new());
+                    if can_continue
+                        && error.is_none()
+                        && !host.native_mode()
+                        && !host.layout_owed
+                        && !host.layout_withheld
+                    {
+                        if let Some((fb, fill)) = decoded {
+                            if !fill.create_only && !fill.no_build {
+                                let mut built_total = initial_built.min(u32::MAX as usize) as u32;
+                                let continuation = exact_runner::CollectionFeedback {
+                                    measurements: Vec::new(),
+                                    ..fb
+                                };
+                                for _ in 0..3 {
+                                    let next_fill = if fill.glimpse {
+                                        let Some(limit) = fill.limit else { break };
+                                        let remaining = limit.saturating_sub(built_total);
+                                        if remaining == 0 {
+                                            break;
+                                        }
+                                        exact_runner::CollectionFill {
+                                            limit: Some(remaining),
+                                            continue_visible: true,
+                                            ..fill
+                                        }
+                                    } else {
+                                        exact_runner::CollectionFill {
+                                            limit: fill.limit.map(|_| 0),
+                                            continue_visible: true,
+                                            ..fill
+                                        }
+                                    };
+                                    match host
+                                        .runner
+                                        .collection_feedback_filled(continuation.clone(), next_fill)
+                                    {
+                                        Ok(mut next) => {
+                                            if next.receipts.is_empty() {
+                                                break;
+                                            }
+                                            let added = host
+                                                .runner
+                                                .last_collection_built()
+                                                .min(u32::MAX as usize)
+                                                as u32;
+                                            built_total = built_total.saturating_add(added);
+                                            for timed in &mut next.receipts {
+                                                timed.at_ms = host.now_ms;
+                                            }
+                                            let (next_batch, next_err) =
+                                                host.commit_tree(&next.receipts, None, batch);
+                                            batch = next_batch;
+                                            error = error.or(next_err);
+                                            if added == 0
+                                                || error.is_some()
+                                                || host.layout_owed
+                                                || host.layout_withheld
+                                            {
+                                                break;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            error.get_or_insert(format!("{e:?}"));
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let arrange = host.arrange_after_commit(&mut batch);
+                    host.group_after_commit(&mut batch);
+                    host.commit_finish(batch, error.or(arrange))
+                })
+            }
+            Err(error) => self.finish(Batch::new(), Some(format!("{error:?}"))),
+        }
+    }
+
+    pub(super) fn finish_collection(&mut self) -> String {
+        // Rearming an edge changes its window even without a view receipt.
+        let mut batch = Batch::new();
+        let error = self.emit_collections(&mut batch).err();
+        let deadline = self.runner.collection_timer_due_ms();
+        if error.is_none()
+            && self.finished_deadline == Some(self.route_overflow_due(deadline))
+            && !self.presence.unauthored
+            && !self.layout_owed
+            && !self.layout_withheld
+            && self
+                .doc_watch
+                .as_ref()
+                .is_none_or(|watch| !watch.needs_retry())
+            && self.canvas_captures.is_empty()
+            && self.canvas_capture_waiting.is_empty()
+        {
+            // A preload may journal from another thread between reports.
+            if let Some(preloads) = &self.preloads {
+                for fact in preloads.journal() {
+                    self.runner.log(format!(
+                        "preload {} {} {:?}",
+                        fact.name, fact.origin, fact.outcome
+                    ));
+                }
+            }
+            self.request_route_overflow();
+            if batch.repeatable()
+                && self.finished_deadline == Some(self.route_overflow_due(deadline))
+            {
+                if let Some(key) = self.quiet_collection_key() {
+                    if let Some((previous, reply, bin)) = &self.quiet_collection {
+                        if *previous == key && bin.is_some() == crate::batch::is_binary_wire() {
+                            if let Some(bytes) = bin {
+                                crate::batch::put_binary_wire(bytes.clone());
+                            }
+                            return reply.clone();
+                        }
+                    }
+                }
+            }
+            self.state_onto(&mut batch);
+            return self.write_batch(batch, None, true);
+        }
+        self.finish(batch, error)
+    }
+
+    pub(super) fn quiet_collection_key(&self) -> Option<[u64; 8]> {
+        if self.stored
+            || self.window_state_changed
+            || !self.preload_content.is_empty()
+            || !self.engine.quiescent()
+            || self.engine.spatial()
+        {
+            return None;
+        }
+        self.runner.collection_reply_key()
+    }
+
+    pub(super) fn finish(&mut self, batch: Batch, error: Option<String>) -> String {
+        self.finish_checked(batch, error, None, false).0
+    }
+
+    /// Runs final presentation, resize settlement, and batch encoding, returning
+    /// `(batch_json, ok)` where `ok` reflects the exact final error (including any
+    /// late resize-round error or, when `require_persisted`, failed store write)
+    /// encoded into the batch.
+    pub(super) fn finish_checked(
+        &mut self,
+        mut batch: Batch,
+        error: Option<String>,
+        error_prefix: Option<&str>,
+        require_persisted: bool,
+    ) -> (String, bool) {
+        #[cfg(test)]
+        {
+            self.finish_passes += 1;
+        }
+        // A host's fact laid out again (a native control's measured size, an
+        // inset, the text size): a box already moving was retargeted from where
+        // it shows, and its new frame and offset go in one batch. Without the
+        // offset the presenter showed the new frame with the old offset until
+        // the next tick, which then put the box back where it started (#134).
+        if self.presence.unauthored {
+            self.present(&mut batch, false);
+        }
+        // Clear the mark first: the resize handlers below commit the app's own moves
+        self.presence.unauthored = false;
+        let _roles = self.runner.bind_roles(); // Its own, crossing (LLP 1121 stage 5).
+        if let Some(documents) = self.turn.documents {
+            documents(self);
+        }
+        let (mut batch, error) = self.resize_rounds(batch, error);
+        let error = error.or_else(|| {
+            (require_persisted && !self.pending_store_writes.is_empty())
+                .then(|| "store persistence failed; retry required".to_string())
+        });
+        let error = error.map(|e| match error_prefix {
+            Some(prefix) if !e.starts_with(prefix) => format!("{prefix}{e}"),
+            _ => e,
+        });
+        let ok = error.is_none();
+        self.emit_prose_markers(&mut batch);
+        self.route_overflow.settled =
+            error.is_none() && !batch.layout_provisional && !self.layout_owed;
+        if let Some(canvas) = self.turn.canvas {
+            (canvas.captures)(self, &mut batch);
+        }
+        self.state_onto(&mut batch);
+        (self.write_batch(batch, error.as_deref(), true), ok)
+    }
+
     /// Observe the viewport at the host's time, laying out due timer commits
     /// before resize notifications choose their depth threshold.
     pub fn resize_at(&mut self, width: f32, height: f32, now_ms: f64) -> String {
+        let candidate = exact_runner::Viewport {
+            width: f64::from(width),
+            height: f64::from(height),
+            ..self.runner.viewport()
+        };
+        if let Err(e) = candidate.validate() {
+            return self.finish(Batch::new(), Some(format!("viewport: {e:?}")));
+        }
         self.now_ms = now_ms.max(self.now_ms);
         let (batch, error) = self.settle_resize_clock(Batch::new(), None);
-        self.resize_inner(width, height, batch, error)
+        self.resize_inner(width, height, None, batch, error, None)
     }
 
-    fn settle_resize_clock(
+    pub(super) fn settle_resize_clock(
         &mut self,
         batch: Batch,
         error: Option<String>,
@@ -27,7 +254,9 @@ impl<D: DataSource> Host<D> {
         self.group_after_commit(&mut batch);
         self.persist();
         self.emit_language(&mut batch);
-        self.emit_transform_drags(&mut batch);
+        if let Some(drag) = self.turn.drag {
+            (drag.emit_transforms)(self, &mut batch);
+        }
         self.present(&mut batch, false);
         (batch, error.or(arrange))
     }
@@ -56,7 +285,9 @@ impl<D: DataSource> Host<D> {
             depth = shallowest + 1;
             let mut receipts = Vec::new();
             for (view, rect, _) in due {
-                self.runner.resize_delivered(view, rect);
+                if !self.runner.resize_delivered(view, rect) {
+                    continue;
+                }
                 match self.runner.dispatch(view, Event::Resize(rect)) {
                     Ok(receipt) => receipts.push(Timed {
                         at_ms: self.now_ms,
@@ -76,14 +307,73 @@ impl<D: DataSource> Host<D> {
             error = error.or(e).or(arrange);
             self.persist();
             self.emit_language(&mut batch);
-            self.emit_transform_drags(&mut batch);
+            if let Some(drag) = self.turn.drag {
+                (drag.emit_transforms)(self, &mut batch);
+            }
             self.present(&mut batch, false);
         }
-        self.runner.resize_settled();
+        // Answer the geometry facts this layout changed, in a commit of their own laid out in
+        // turn (LLP 1123 D6); the runner stops a chain of them at its bound
+        match self.runner.refresh_geometry() {
+            Ok(Some(receipt)) => {
+                let timed = Timed {
+                    at_ms: self.now_ms,
+                    receipt,
+                };
+                let (next, e) = self.commit_tree(&[timed], None, batch);
+                batch = next;
+                let arrange = self.arrange_after_commit(&mut batch);
+                self.persist();
+                self.emit_language(&mut batch);
+                if let Some(drag) = self.turn.drag {
+                    (drag.emit_transforms)(self, &mut batch);
+                }
+                self.present(&mut batch, false);
+                return self.resize_rounds(batch, error.or(e).or(arrange));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                error.get_or_insert(format!("{e:?}"));
+            }
+        }
+        self.resize_pending = self.runner.resize_settled();
         // Layout-only batches also owe SVG scenes, even without motion or a commit.
-        self.svg
-            .emit(self.runner.kernel(), &self.engine, &mut batch);
+        self.emit_svg(&mut batch);
         (batch, error)
+    }
+
+    /// The SVG scenes, when the composition links SVG, and then the box
+    /// animations this batch owes, when anything can move.
+    pub(super) fn emit_svg(&mut self, batch: &mut Batch) {
+        if let Some(scenes) = self.turn.svg {
+            scenes(self, batch);
+        }
+        if let Some(motion) = self.turn.motion {
+            (motion.turn)(self, batch);
+        }
+    }
+
+    /// [`crate::link::TurnMotion`]'s turn: the boxes' lowered animations.
+    pub(crate) fn emit_box_motion(&mut self, batch: &mut Batch) {
+        self.svg
+            .emit_boxes(self.runner.kernel(), &self.engine, batch);
+    }
+
+    /// [`crate::link::TurnLinks`]'s SVG scenes.
+    pub(crate) fn emit_svg_scenes(&mut self, batch: &mut Batch) {
+        for note in self.svg.emit_scenes(
+            self.runner.kernel(),
+            &self.engine,
+            &self.paint.motion,
+            batch,
+        ) {
+            self.runner.log(note);
+        }
+    }
+
+    /// [`crate::link::TurnLinks`]'s documents.
+    pub(crate) fn sync_documents(&mut self) {
+        crate::doc_watch::sync(&mut self.doc_watch, &mut self.runner);
     }
 }
 
@@ -125,7 +415,9 @@ impl<D: DataSource> Host<D> {
         let arrange = self.arrange_after_commit(&mut batch);
         self.persist();
         self.emit_language(&mut batch);
-        self.emit_transform_drags(&mut batch);
+        if let Some(drag) = self.turn.drag {
+            (drag.emit_transforms)(self, &mut batch);
+        }
         self.present(&mut batch, false);
         self.resize_rounds(batch, error.or(arrange))
     }

@@ -2,24 +2,17 @@
 //! hover and focus tracking with the host. Active targets may compute;
 //! hover and focus targets are literals. List rows admit active parts.
 
+use crate::scratch::Scratch;
+use crate::source::{boxed, NoData, Source};
 use exact_kernel::{Color, ColorValue, Kernel, RowValue, StyleId};
-use exact_plan::Value;
-use exact_runner::{DataError, DataSource, Runner};
+use exact_runner::Runner;
 
-struct NoData;
-
-impl DataSource for NoData {
-    fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
-        Err(DataError::UnknownSource(source.into()))
-    }
-}
-
-fn booted(src: &str) -> Runner<NoData> {
+fn booted(src: &str) -> Runner<Source> {
     let plan = contract::compile(src).unwrap_or_else(|e| panic!("{e:?}"));
-    let plan = contract::bake(plan, NoData).unwrap();
+    let plan = contract::bake(plan, boxed(NoData)).unwrap();
     Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -34,11 +27,10 @@ fn refused(src: &str) -> String {
         .unwrap_or_else(|| "compiled".into())
 }
 
-fn colour(r: &Runner<NoData>, id: &str, style: StyleId) -> String {
+fn colour(r: &Runner<Source>, id: &str, style: StyleId) -> String {
     let key = r.kernel().find_by_test_id(id)[0];
     match r.kernel().node_by_key(key).unwrap().computed(style) {
-        RowValue::ColorValue(ColorValue::Fixed(c)) | RowValue::Color(c) => hex(c),
-        RowValue::Color2(c) => hex(c[0]),
+        RowValue::ColorValue(ColorValue::Fixed(c)) => hex(c),
         other => format!("{other:?}"),
     }
 }
@@ -47,7 +39,7 @@ fn hex(c: Color) -> String {
     format!("#{:06x}", c.0 >> 8)
 }
 
-fn press(r: &mut Runner<NoData>, id: &str) {
+fn press(r: &mut Runner<Source>, id: &str) {
     let view = {
         let k = r.kernel();
         k.node_by_key(k.find_by_test_id(id)[0]).unwrap().id
@@ -71,6 +63,61 @@ fn checked_folds_under_disabled() {
     assert_eq!(colour(&r, "t", StyleId::BackgroundColor), "#0000ff");
     press(&mut r, "hold");
     assert_eq!(colour(&r, "t", StyleId::BackgroundColor), "#ff0000");
+}
+
+fn checked_aria_tokens(part_on_node: bool) {
+    let mut src = String::from(
+        "style Toggle\n  background-color = \"#ff0000\"\n  :checked\n    background-color = \"#00ff00\"\n\ncomponent App\n  view\n    column\n",
+    );
+    let mut expected = Vec::new();
+    for (attr, role) in [
+        ("aria-checked", "checkbox"),
+        ("aria-selected", "tab"),
+        ("aria-pressed", "button"),
+    ] {
+        for value in ["\"true\"", "\"false\"", "true", "false", "\"mixed\""] {
+            if value == "\"mixed\"" && attr != "aria-pressed" {
+                continue;
+            }
+            let id = format!("case-{}", expected.len());
+            let base = if part_on_node {
+                "background-color=\"#ff0000\""
+            } else {
+                "class=Toggle"
+            };
+            src.push_str(&format!(
+                "      button role=\"{role}\" {attr}={value} {base} testId=\"{id}\"\n"
+            ));
+            if part_on_node {
+                src.push_str("        :checked\n          background-color = \"#00ff00\"\n");
+            }
+            src.push_str("        text \"toggle\"\n");
+            let colour = if matches!(value, "true" | "\"true\"") {
+                "#00ff00"
+            } else {
+                "#ff0000"
+            };
+            expected.push((id, attr, value, colour));
+        }
+    }
+    let r = booted(&src);
+    for (id, attr, value, expected) in expected {
+        assert_eq!(
+            colour(&r, &id, StyleId::BackgroundColor),
+            expected,
+            "{attr}={value}"
+        );
+    }
+}
+
+#[test]
+fn checked_parts_in_a_style_take_aria_boolean_tokens() {
+    checked_aria_tokens(false);
+}
+
+#[test]
+fn checked_parts_on_a_node_take_aria_boolean_tokens() {
+    checked_aria_tokens(true);
 }
 
 /// A state's `border-color` overrides each side the base wrote, through
@@ -135,7 +182,7 @@ fn a_state_part_is_refused_where_it_cannot_be() {
         "lower-state-row"
     );
     assert_eq!(
-        refused(&node(":hover\n          color = \"#000000\"")),
+        refused(&node(":hover\n          -exact-tint-color = \"#000000\"")),
         "lower-state-row"
     );
     assert_eq!(
@@ -303,8 +350,9 @@ fn a_state_its_node_never_meets_is_linted() {
 }
 
 /// A node's own `:active` where it has no `press` never holds: the host's
-/// press needs one (theme2's 07:06 question); a lint. A link with no `press`
-/// is linted as unreliable: only Apple presses it (theme2's 11:48).
+/// press needs one (theme2's 07:06 question); a lint. A pressable link with
+/// no `press` is pressed on every host, as CSS's `:active` holds on a link
+/// (LLP 1121 D8), and is not linted; a `text` link is.
 #[test]
 fn an_active_part_without_a_press_is_linted() {
     let src = "component App\n  state n = 0\n  state url = \"https://example.com\"\n  action go\n    n = n + 1\n  view\n    column\n      column testId=\"dead\"\n        :active\n          opacity = 0.5\n        text \"d\"\n      column press=go testId=\"live\"\n        :active\n          opacity = 0.5\n        text \"l\"\n      text \"link\" href=\"https://example.com\"\n        :active\n          opacity = 0.5\n      link href=\"https://example.com\"\n        :active\n          opacity = 0.5\n        text \"l\"\n      link href=url\n        :active\n          opacity = 0.5\n        text \"b\"\n";
@@ -314,23 +362,42 @@ fn an_active_part_without_a_press_is_linted() {
         .iter()
         .filter(|w| w.id == "lower-state-dead")
         .collect();
-    // The column and the `text` link never hold; the pressable links are unreliable.
-    assert_eq!(dead.len(), 4, "{warnings:?}");
-    let at = |line| {
-        dead.iter()
-            .find(|w| w.span.line == line)
-            .unwrap_or_else(|| panic!("{dead:?}"))
-    };
-    assert!(at(10).message.contains("never holds"), "{dead:?}");
-    assert!(
-        at(18).message.contains("never holds"),
-        "a text link: {dead:?}"
-    );
-    assert!(at(21).message.contains("only on Apple"), "{dead:?}");
-    assert!(
-        at(25).message.contains("only on Apple"),
-        "a bound href: {dead:?}"
-    );
+    // The column and the `text` link never hold; the pressable links do.
+    assert_eq!(dead.len(), 2, "{warnings:?}");
+    let mut lines: Vec<_> = dead.iter().map(|w| w.span.line).collect();
+    lines.sort();
+    assert_eq!(lines, [10, 18], "{dead:?}");
+    assert!(dead.iter().all(|w| w.message.contains("never holds")));
+}
+
+#[test]
+fn a_component_state_is_dead_only_if_no_use_can_enter_it() {
+    for (first, second, count) in [("", "/read", 0), ("/read", "", 0), ("", "", 1)] {
+        let src = format!(
+            r#"component App
+  view
+    column
+      Link(url="{first}")
+      Link(url="{second}")
+component Link
+  props
+    url: string
+  view
+    link href=url
+      :active
+        opacity = 0.5
+      text "Read"
+"#
+        );
+        let (plan, warnings) = contract::compile_warned(&src);
+        plan.unwrap();
+        let sites: Vec<_> = warnings
+            .iter()
+            .filter(|w| w.id == "lower-state-dead")
+            .map(|w| w.span.line)
+            .collect();
+        assert_eq!(sites, vec![12; count], "{src}");
+    }
 }
 
 /// Review round 1: a state that leaves a row unwritten in some arm keeps
@@ -409,12 +476,10 @@ fn round_one_refusals_and_typing() {
 /// every colour token, as the node's own computed row does (D7).
 #[test]
 fn a_computed_state_row_keeps_the_tokens_it_may_name() {
-    let dir = std::env::temp_dir().join(format!("exact2-state-retained-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = Scratch::new(format!("exact2-state-retained-{}", std::process::id()));
     std::fs::write(
-        dir.join("app.tamber"),
-        "tamber t\n\ntheme\n  brand-on = #0a7aff\n  brand-off = #888888\n",
+        dir.join("app.forma"),
+        "forma t\n\ntheme\n  brand-on = #0a7aff\n  brand-off = #888888\n",
     )
     .unwrap();
     std::fs::write(dir.join("app.contract"), "component App\n  state suffix = \"on\"\n  state busy = false\n  view\n    column disabled=busy\n      :disabled\n        background-color=`brand-${suffix}`\n      text \"b\"\n").unwrap();
@@ -452,9 +517,7 @@ fn round_two_edges() {
     );
     // A refused look in a mapped build: the compile says why, and panics not.
     let src = "component App\n  view\n    column\n      column press=go\n        :hover\n          opacity=true\n        text \"a\"\n      column\n        text \"b\"\n  state n = 0\n  action go\n    n = n + 1\n";
-    let dir = std::env::temp_dir().join(format!("exact2-state-mapped-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = Scratch::new(format!("exact2-state-mapped-{}", std::process::id()));
     std::fs::write(dir.join("app.contract"), src).unwrap();
     assert!(contract::compile_path_mapped(&dir.join("app.contract")).is_err());
     let _ = std::fs::remove_dir_all(&dir);
@@ -496,12 +559,10 @@ fn round_three_edges() {
 /// `:disabled` folds into the node's row.
 #[test]
 fn a_param_read_only_by_a_state_part_is_reached() {
-    let dir = std::env::temp_dir().join(format!("exact2-state-params-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = Scratch::new(format!("exact2-state-params-{}", std::process::id()));
     std::fs::write(
-        dir.join("app.tamber"),
-        "tamber t\n\ntheme\n  accent.fill = #0a7aff\n  ink = #111111\n",
+        dir.join("app.forma"),
+        "forma t\n\ntheme\n  accent.fill = #0a7aff\n  ink = #111111\n",
     )
     .unwrap();
     std::fs::write(
@@ -526,10 +587,10 @@ fn a_param_read_only_by_a_state_part_is_reached() {
         "the :active row, the press's background"
     );
     // The :disabled row folded over the param: 0.4 once disabled.
-    let plan = contract::bake(plan, NoData).unwrap();
+    let plan = contract::bake(plan, boxed(NoData)).unwrap();
     let mut r = Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -564,7 +625,7 @@ fn a_param_read_only_by_a_state_part_is_reached() {
     // applying it reads its params (LLP 1139 D3).
     std::fs::write(dir.join("app.contract"), "component App\n  view\n    PostButton()\n    column class=Look\n      text \"x\"\n\nstyle Look\n  :active\n    background-color = \"param.fill\"\n\ncomponent PostButton\n  params\n    fill: color = \"accent.fill\"\n  view\n    column class=Look background-color=\"param.fill\"\n      text \"Post\"\n").unwrap();
     let e = contract::compile_path(&dir.join("app.contract")).unwrap_err();
-    assert_eq!(e.id, "tamber-param-scope", "{e:?}");
+    assert_eq!(e.id, "forma-param-scope", "{e:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -619,7 +680,7 @@ fn active_targets_follow_regular_commits_and_clear() {
       text "Paint"
 "##,
     );
-    let style = |r: &Runner<NoData>| {
+    let style = |r: &Runner<Source>| {
         let k = r.kernel();
         let s = k.node_by_key(k.find_by_test_id("paint")[0]).unwrap().style;
         (
@@ -695,7 +756,7 @@ fn active_targets_can_belong_to_list_rows() {
           text row
 "##,
     );
-    let fills = |r: &Runner<NoData>| {
+    let fills = |r: &Runner<Source>| {
         let k = r.kernel();
         k.find_by_test_id("paint")
             .into_iter()
@@ -732,4 +793,295 @@ fn active_targets_keep_default_buttons_native() {
     let node = k.node_by_key(k.find_by_test_id("paint")[0]).unwrap();
     assert_eq!(node.node_type, exact_kernel::NodeType::Control);
     assert!(node.style.mask.has(StyleId::PressBackgroundColor));
+}
+
+#[test]
+fn active_translate_compiles_without_changing_the_base_transform() {
+    let r = booted(
+        r#"component App
+  view
+    view translate="10px 20px" testId="slab"
+      :active
+        translate = "4px 4px"
+"#,
+    );
+    let k = r.kernel();
+    let node = k.node_by_key(k.find_by_test_id("slab")[0]).unwrap();
+    assert_eq!(node.style.translate.x, 10.);
+    assert_eq!(node.style.translate.y, 20.);
+    assert_eq!(node.style.press_translate.x, 4.);
+    assert_eq!(node.style.press_translate.y, 4.);
+}
+
+#[test]
+fn active_translate_refuses_a_third_axis() {
+    for value in [
+        r#""4px 4px 8px""#,
+        r#""0 0 0""#,
+        r#"(on ? "4px 4px" : "0 0 8px")"#,
+        r#"(match some(on) { case some(n) => "0 0 8px", case none => "4px 4px" })"#,
+        r#"(match some("0 0 8px") { case some(offset) => offset, case none => "4px 4px" })"#,
+        "offset",
+        r#"(on ? "4px 4px" : offset)"#,
+    ] {
+        let source = format!("component App\n  state on = false\n  derive offset = (on ? \"4px 4px\" : \"0 0 8px\")\n  view\n    view\n      :active\n        translate = {value}\n");
+        let error = contract::compile(&source).expect_err("a press is two-dimensional");
+        assert!(
+            error.to_string().contains("a press is a 2D offset"),
+            "{error}"
+        );
+    }
+    let error = contract::compile(
+        "component App\n  view\n    view\n      :active\n        translate = \"50vh\"\n",
+    )
+    .expect_err("viewport translate is not yet admitted");
+    let message = error.to_string();
+    assert!(
+        message.contains("x and optional y") && !message.contains("optional z"),
+        "{message}"
+    );
+}
+
+#[test]
+fn state_folds_preserve_per_arm_written_provenance() {
+    use exact_kernel::style::roles::role;
+    use exact_kernel::{Color, ColorValue, StyleMask};
+    let mut r = booted(
+        r##"style Muted
+  color = "#888888"
+style Plain
+  opacity = 0.8
+component App
+  state off = false
+  state muted = false
+  action flip_off
+    off = !off
+  action flip_muted
+    muted = !muted
+  view
+    column
+      list appearance="auto" disabled=off testId="list"
+        :disabled
+          background-color = "#ff0000"
+        section
+          row
+            text "Item"
+      link href="/next" disabled=off testId="link"
+        :disabled
+          color = "#888888"
+        image "symbol:star" testId="sym"
+        text "Next"
+      link href="/next" class=(muted ? Muted : Plain) disabled=off testId="combo"
+        :disabled
+          color = "#000000"
+        text "Combo"
+"##,
+    );
+    let red = ColorValue::Fixed(Color::rgba(255, 0, 0, 255));
+    let link_color = ColorValue::Role(role("LinkText").unwrap());
+    let muted_color = ColorValue::Fixed(Color::rgba(0x88, 0x88, 0x88, 255));
+    let black = ColorValue::Fixed(Color::rgba(0, 0, 0, 255));
+
+    // Grouped list ground (`-exact-grouped-ground`) stays unwritten when
+    // enabled, while `:disabled background-color="#ff0000"` arrives written.
+    // Link `LinkText` stays unwritten when enabled, while `:disabled color`
+    // arrives written and sets `symbol_color_said()`.
+    for off in [false, true, false] {
+        let k = r.kernel();
+        let list = k.node_by_key(k.find_by_test_id("list")[0]).unwrap();
+        assert!(list.style.mask.has(StyleId::BackgroundColor));
+        assert_eq!(list.style.written.has(StyleId::BackgroundColor), off);
+        if off {
+            assert_eq!(list.style.background_color, Some(red));
+        } else {
+            assert_ne!(list.style.background_color, Some(red));
+        }
+        let link = k.node_by_key(k.find_by_test_id("link")[0]).unwrap();
+        let sym = k.node_by_key(k.find_by_test_id("sym")[0]).unwrap();
+        assert_eq!(
+            link.computed_style(StyleMask::of(StyleId::TextColor))
+                .text_color,
+            if off { muted_color } else { link_color }
+        );
+        assert_eq!(link.style.written.has(StyleId::TextColor), off);
+        assert_eq!(sym.symbol_color_said(), off);
+        r.act("flip_off", vec![]).unwrap();
+    }
+    // Restore `off = false` after 3 flips.
+    r.act("flip_off", vec![]).unwrap();
+
+    // Combined `class=(muted ? Muted : Plain)` + `:disabled` over implied `LinkText`.
+    let combo = |r: &Runner<Source>| {
+        let k = r.kernel();
+        let node = k.node_by_key(k.find_by_test_id("combo")[0]).unwrap();
+        (
+            node.computed_style(StyleMask::of(StyleId::TextColor))
+                .text_color,
+            node.style.written.has(StyleId::TextColor),
+        )
+    };
+    assert_eq!(combo(&r), (link_color, false));
+    r.act("flip_muted", vec![]).unwrap();
+    assert_eq!(combo(&r), (muted_color, true));
+    r.act("flip_off", vec![]).unwrap();
+    assert_eq!(combo(&r), (black, true));
+    r.act("flip_muted", vec![]).unwrap();
+    assert_eq!(combo(&r), (black, true));
+    r.act("flip_off", vec![]).unwrap();
+    assert_eq!(combo(&r), (link_color, false));
+}
+
+#[test]
+fn active_transition_lowers_beside_node_transition_and_refuses_longhands_and_other_states() {
+    // Issue #3306 reproduction: two press speeds in one style.
+    let mut r = booted(
+        r#"style Press
+  transition = "translate 280ms cubic-bezier(0.34, 1.56, 0.64, 1)"
+  :active
+    translate = "0px 5px"
+    transition = "translate 60ms ease-out"
+
+component Repro
+  state n = 0
+  state fast = true
+  action hit
+    n = n + 1
+  action toggle
+    fast = !fast
+  view
+    main testId="root" padding="80px 24px"
+      button class=Press testId="press" press=hit
+        text "Press me"
+      column press=toggle testId="dyn"
+        :active
+          translate = "0px 5px"
+          transition = (fast ? "translate 60ms ease-out" : none)
+        text "Dyn"
+"#,
+    );
+    {
+        let k = r.kernel();
+        let press_node = k.node_by_key(k.find_by_test_id("press")[0]).unwrap();
+        assert_eq!(press_node.node_type, exact_kernel::NodeType::Control);
+        assert!(press_node.style.mask.has(StyleId::Transition));
+        assert!(press_node.style.mask.has(StyleId::PressTransition));
+        assert_eq!(press_node.style.transition.0.len(), 1);
+        assert!((press_node.style.transition.0[0].duration - 0.28).abs() < 1e-6);
+        assert_eq!(press_node.style.press_transition.0.len(), 1);
+        assert!((press_node.style.press_transition.0[0].duration - 0.06).abs() < 1e-6);
+
+        let dyn_node = k.node_by_key(k.find_by_test_id("dyn")[0]).unwrap();
+        assert!(dyn_node.style.mask.has(StyleId::PressTransition));
+        assert!(dyn_node.style.written.has(StyleId::PressTransition));
+    }
+    press(&mut r, "dyn");
+    {
+        let k = r.kernel();
+        let dyn_node = k.node_by_key(k.find_by_test_id("dyn")[0]).unwrap();
+        assert!(!dyn_node.style.mask.has(StyleId::PressTransition));
+        assert!(!dyn_node.style.written.has(StyleId::PressTransition));
+    }
+
+    // Transition longhands are still refused everywhere; in `:active` the message names the shorthand.
+    for longhand in [
+        "transition-duration = \"60ms\"",
+        "transition-timing-function = \"ease-out\"",
+        "transition-delay = \"10ms\"",
+        "transition-property = \"translate\"",
+        "transition-behavior = \"normal\"",
+    ] {
+        let on_node = format!(
+            "component App\n  state n = 0\n  action go\n    n = n + 1\n  view\n    column press=go\n      :active\n        translate = \"0px 5px\"\n        {longhand}\n"
+        );
+        let err = contract::compile(&on_node).expect_err(longhand);
+        assert_eq!(err.id, "lower-state-row", "{longhand}: {err}");
+        assert!(
+            err.message.contains("write the `transition` shorthand"),
+            "{longhand}: {}",
+            err.message
+        );
+        for in_style in [
+            format!("style Press\n  :active\n    {longhand}\n\ncomponent App\n  view\n    column class=Press\n"),
+            format!("style Unused\n  :active\n    {longhand}\n\ncomponent App\n  view\n    column\n"),
+        ] {
+            let err = contract::compile(&in_style).expect_err(longhand);
+            assert_eq!(err.id, "lower-unknown-attr", "{longhand}: {err}");
+            assert!(
+                err.message.contains("write the `transition` shorthand"),
+                "{longhand}: {}",
+                err.message
+            );
+        }
+    }
+
+    // Other state parts still refuse `transition`.
+    for state in ["hover", "focus-visible", "disabled", "checked"] {
+        let src = format!(
+            "component App\n  state on = false\n  view\n    column disabled=on aria-pressed=on\n      :{state}\n        transition = \"opacity 60ms\"\n"
+        );
+        assert_eq!(refused(&src), "lower-state-row", ":{state}");
+    }
+
+    // Lowering's press transition row is never an author's name.
+    for src in [
+        "component App\n  view\n    column -exact-press-transition=\"translate 60ms\"\n",
+        "style Press\n  -exact-press-transition = \"translate 60ms\"\n\ncomponent App\n  view\n    column class=Press\n",
+    ] {
+        assert_eq!(refused(src), "lower-unknown-attr", "{src}");
+    }
+
+    // Native button limits apply to `:active transition` too (opacity and transforms only, literal).
+    for ok in [
+        "\"translate 60ms ease-out\"",
+        "(on ? \"translate 60ms\" : \"none\")",
+    ] {
+        let src = format!(
+            "component App\n  state on = false\n  action go\n    on = !on\n  view\n    button appearance=\"auto\" press=go\n      :active\n        translate = \"0px 4px\"\n        transition = {ok}\n      text \"OK\"\n"
+        );
+        assert_eq!(refused(&src), "compiled", "{ok}");
+    }
+    for bad in ["\"background-color 60ms\"", "\"all 60ms\"", "timing"] {
+        let src = format!(
+            "component App\n  state timing = \"translate 60ms\"\n  action go\n    timing = timing\n  view\n    button appearance=\"auto\" press=go\n      :active\n        transition = {bad}\n      text \"OK\"\n"
+        );
+        assert_eq!(refused(&src), "lower-button-style-attr", "{bad}");
+    }
+    // Invalid transition property in `:active` is still refused by the transition grammar.
+    assert_eq!(
+        refused(
+            "component App\n  state n = 0\n  action go\n    n = n + 1\n  view\n    column press=go\n      :active\n        transition = \"width 60ms\"\n"
+        ),
+        "lower-attr-value"
+    );
+}
+
+#[test]
+fn a_native_button_checks_transitions_in_present_class_branches() {
+    let src = r#"style Timing
+  :active
+    translate = "0px 5px"
+    transition = "translate 60ms"
+
+component App
+  state enabled = true
+  action toggle
+    enabled = !enabled
+  view
+    button class=(enabled ? Timing : none) transition="translate 280ms" appearance="auto" press=toggle testId="press"
+      text "Press"
+"#;
+    let mut r = booted(src);
+    let transitions = |r: &Runner<Source>| {
+        let k = r.kernel();
+        let node = k.node_by_key(k.find_by_test_id("press")[0]).unwrap();
+        assert_eq!(node.node_type, exact_kernel::NodeType::Control);
+        [StyleId::Transition, StyleId::PressTransition].map(|id| node.style.written.has(id))
+    };
+    assert_eq!(transitions(&r), [true; 2]);
+    press(&mut r, "press");
+    assert_eq!(transitions(&r), [true, false]);
+    assert_eq!(
+        refused(&src.replace("translate 60ms", "color 60ms")),
+        "lower-button-style-attr"
+    );
 }

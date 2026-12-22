@@ -76,7 +76,9 @@ final class InvocationTests: XCTestCase {
             }
             XCTAssertEqual(got?.opensPopover ?? false, row[4] == "menu", "\(why): a menu")
             let source = try XCTUnwrap(p.views[UInt32(100 + index)])
-            XCTAssertEqual(HeaderRule.facts(source, back: nil) & 16 != 0, row[4] == "menu", "\(why): a header's menu button")
+            // Bit 16 is COMMANDS: a popover or a dialog shown modally, or a dialog closed (its Cancel), not only a menu.
+            let commands = row[3] != "-" && String(row[3].split(separator: " ")[1]) != "hide"
+            XCTAssertEqual(HeaderRule.facts(source, back: nil) & 16 != 0, commands, "\(why): a header's commanding button")
         }
     }
 

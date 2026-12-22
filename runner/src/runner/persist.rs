@@ -6,32 +6,40 @@
 //! string, a bool, an option as `null` or its value, a list as an array.
 //! At boot a stored value that decodes to the slot's type replaces the
 //! initializer's; anything else keeps it and is journaled. After every
-//! commit that stands — the boot's too — the store holds each persisted
-//! slot's value, so a host persists exactly the writes the store makes.
+//! commit that stands — the boot's too — changed values within the limit
+//! are kept. An oversized value leaves the store intact and is journaled
+//! only when it changes.
 
 use super::*;
-use exact_plan::{TypeKind, TypesId};
+use exact_plan::{PersistScope, TypeKind, TypesId};
 
 /// The most a persisted value's text may hold.
 pub const PERSIST_LIMIT: usize = 16 * 1024;
 
-/// The store's name for persisted state `name`.
-pub(crate) fn state_name(name: &str) -> String {
-    let mut key = String::from(Store::STATE);
-    key.push_str(name);
-    key
+fn state_prefix(scope: PersistScope) -> Option<&'static str> {
+    match scope {
+        PersistScope::None => None,
+        PersistScope::App => Some(Store::STATE),
+        PersistScope::Window => Some(Store::WINDOW_STATE),
+    }
 }
 
 impl<D: DataSource> Runner<D> {
+    /// Refuse writes to phone-owned watch values before deferred data runs.
+    pub fn read_only_store(&mut self, names: Vec<String>) {
+        self.store.read_only(names);
+    }
+
     /// Slot `i`'s boot value: the store's, when slot `i` is persisted and the
     /// stored text decodes to its type; else `v`, the initializer's.
     pub(super) fn restore_persisted(&mut self, i: usize, v: Value) -> Value {
         let row = &self.plan.slots[i];
-        if !row.persist {
+        let Some(prefix) = state_prefix(row.persist) else {
             return v;
-        }
+        };
         let name = self.plan.str(row.name);
-        let Some(text) = self.store.kept(&state_name(name)) else {
+        let key = format!("{prefix}{name}");
+        let Some(text) = self.store.kept(&key) else {
             return v;
         };
         let stored = (text.len() <= PERSIST_LIMIT)
@@ -51,27 +59,33 @@ impl<D: DataSource> Runner<D> {
         }
     }
 
-    /// Keep each persisted slot's value in the store, where it differs from
-    /// what the store holds: after a commit stands.
+    /// After a commit stands, keep changed persisted values and report
+    /// oversized ones once until they change.
     pub(super) fn persist_slots(&mut self) {
         for i in 0..self.plan.slots.len() {
-            if !self.plan.slots[i].persist {
+            let row = &self.plan.slots[i];
+            let Some(prefix) = state_prefix(row.persist) else {
                 continue;
-            }
+            };
+            let name = self.plan.str(row.name);
             let mut text = String::new();
             encode(&self.slots[i], &mut text);
-            let name = self.plan.str(self.plan.slots[i].name);
-            let key = state_name(name);
-            if self.store.kept(&key) == Some(text.as_bytes()) {
-                continue;
-            }
             if text.len() > PERSIST_LIMIT {
+                if self.persist_oversized.get(&i) == Some(&text) {
+                    continue;
+                }
                 let line = format!(
                     "persisted state {name}: {} bytes is over the {PERSIST_LIMIT} a persisted \
                      value may hold: not kept (the store keeps its last value)",
                     text.len()
                 );
+                self.persist_oversized.insert(i, text);
                 self.log(line);
+                continue;
+            }
+            self.persist_oversized.remove(&i);
+            let key = format!("{prefix}{name}");
+            if self.store.kept(&key) == Some(text.as_bytes()) {
                 continue;
             }
             self.store.keep(&key, text.into_bytes());
@@ -85,6 +99,22 @@ impl<D: DataSource> Runner<D> {
         self.log_store_writes(since);
     }
 
+    /// The archive a host may give the window system. A removed declaration
+    /// may still have a store entry, but no longer belongs in the archive.
+    pub fn window_state(&self) -> std::collections::BTreeMap<&str, &str> {
+        self.plan
+            .slots
+            .iter()
+            .filter(|row| row.persist == PersistScope::Window)
+            .filter_map(|row| {
+                let name = self.plan.str(row.name);
+                let key = format!("{}{name}", Store::WINDOW_STATE);
+                let text = std::str::from_utf8(self.store.kept(&key)?).ok()?;
+                Some((name, text))
+            })
+            .collect()
+    }
+
     /// What the store keeps for persisted state `name`, decoded: `None` when
     /// `name` is not a persisted root slot, or nothing decodable is kept.
     pub fn persisted(&self, name: &str) -> Option<Value> {
@@ -92,8 +122,13 @@ impl<D: DataSource> Runner<D> {
             .plan
             .slots
             .iter()
-            .find(|s| s.persist && self.plan.str(s.name) == name)?;
-        decode(&self.plan, row.ty, self.store.kept(&state_name(name))?)
+            .find(|s| s.is_persisted() && self.plan.str(s.name) == name)?;
+        let prefix = state_prefix(row.persist)?;
+        decode(
+            &self.plan,
+            row.ty,
+            self.store.kept(&format!("{prefix}{name}"))?,
+        )
     }
 }
 
@@ -108,7 +143,7 @@ pub fn encode(v: &Value, out: &mut String) {
         }),
         Value::Number(n) => exact_num::push_text!(out, "{}", exact_num::Shortest(*n)),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        v @ exact_plan::str_value!() => crate::agent::quote(v.text(), out),
+        v @ exact_plan::str_value!() => crate::json::quote(v.text(), out),
         Value::Option(None) | Value::Unit => out.push_str("null"),
         Value::Option(Some(v)) => encode(v, out),
         Value::List(items) | Value::Record(items) => {
@@ -132,13 +167,28 @@ pub fn decode(plan: &Plan, ty: TypesId, text: &[u8]) -> Option<Value> {
     (r.at == r.b.len()).then_some(v)
 }
 
+/// `text` as a JSON string, its escapes decoded: `None` when it is not one.
+pub(crate) fn decode_string(text: &[u8]) -> Option<String> {
+    let mut r = Reader { b: text, at: 0 };
+    let s = r.string()?;
+    r.space();
+    (r.at == r.b.len()).then_some(s)
+}
+
 /// A type as the journal names it.
 fn type_name(plan: &Plan, ty: TypesId) -> String {
     let t = plan.type_(ty);
     let elem = || t.elem.map(|e| type_name(plan, e)).unwrap_or_default();
     match t.kind {
         TypeKind::Number => "number".into(),
-        TypeKind::String => "string".into(),
+        TypeKind::String if t.fields.is_empty() => "string".into(),
+        // An enum's members are its string type's fields.
+        TypeKind::String => {
+            let members: Vec<String> = (t.fields.iter())
+                .map(|f| format!("{:?}", plan.str(plan.field(f).name)))
+                .collect();
+            format!("enum<{}>", members.join(", "))
+        }
         TypeKind::Bool => "bool".into(),
         TypeKind::Option => format!("option<{}>", elem()),
         TypeKind::List => format!("{}[]", elem()),

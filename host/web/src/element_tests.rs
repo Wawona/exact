@@ -27,6 +27,7 @@ fn written_props(
         is_root: false,
         inline_run: false,
         symbol_color: false,
+        has_looks: false,
     })
 }
 
@@ -101,6 +102,7 @@ fn a_progress_with_a_value_is_htmls_progress_element() {
         is_root: false,
         inline_run: false,
         symbol_color: false,
+        has_looks: false,
     };
     assert_eq!(super::tag_of(&facts, false), "progress");
     assert_eq!(
@@ -147,6 +149,7 @@ fn a_progress_is_a_busy_progressbar_box_the_page_draws_a_ring_in() {
         is_root: false,
         inline_run: false,
         symbol_color: false,
+        has_looks: false,
     };
     assert_eq!(super::tag_of(&facts, false), "div");
     assert_eq!(super::tag_of(&facts, true), "span", "in a button");
@@ -163,10 +166,9 @@ fn a_progress_is_a_busy_progressbar_box_the_page_draws_a_ring_in() {
     );
     assert!(css.contains("justify-self:start;"), "a block's: {css}");
     // A hidden one stays hidden: its grid is not written over `none`.
-    let hidden_style = StyleProps {
-        display: exact_kernel::Display::None,
-        ..StyleProps::default()
-    };
+    let hidden_style = StyleProps::default().with_rows(|rows| {
+        rows.display = exact_kernel::Display::None;
+    });
     let hidden = NodeFacts {
         style: &hidden_style,
         ..facts
@@ -175,10 +177,9 @@ fn a_progress_is_a_busy_progressbar_box_the_page_draws_a_ring_in() {
     assert!(!css.contains("display:grid"), "{css}");
     // In a grid or a flex container it stretches as the kernel's does.
     for display in [exact_kernel::Display::Grid, exact_kernel::Display::Flex] {
-        let grid = StyleProps {
-            display,
-            ..StyleProps::default()
-        };
+        let grid = StyleProps::default().with_rows(|rows| {
+            rows.display = display;
+        });
         let parent = NodeFacts {
             id: 2,
             node_type: NodeType::View,
@@ -187,6 +188,7 @@ fn a_progress_is_a_busy_progressbar_box_the_page_draws_a_ring_in() {
             is_root: false,
             inline_run: false,
             symbol_color: false,
+            has_looks: false,
         };
         let css = super::host_css_of(&facts, Some(&parent), String::new(), "div");
         assert!(!css.contains("justify-self"), "{display:?}: {css}");
@@ -194,26 +196,14 @@ fn a_progress_is_a_busy_progressbar_box_the_page_draws_a_ring_in() {
     assert!(include_str!("../index.html").contains("[data-exact-progress]::before"));
 }
 
-/// A progress (and a canvas) keeps its width in block flow with `justify-self: start` only where a
-/// `div` would stretch: under a block parent whose `justify-items` is `normal` or `stretch`. Under
-/// one that says `start`, `center` or `end`, the parent's own justification aligns it, as the
-/// kernel's block layout does (Chrome's too), so nothing is written over it.
+/// An aligning block parent's `justify-items` applies to progress in flow and
+/// to canvases both in flow and absolutely positioned with automatic insets.
 #[test]
-fn a_progress_or_canvas_in_block_flow_follows_the_parents_justify_items() {
-    use exact_kernel::{StyleId, StyleValue};
+fn a_progress_or_canvas_follows_the_parents_justify_items() {
+    use exact_kernel::{PositionType, StyleId, StyleValue};
     let mut props = PropList::default();
     props.set(PropId::Type, PropValue::Str("progress".into()));
     let (parent_props, empty) = (PropList::default(), PropList::default());
-    let style = StyleProps::default();
-    let node = |node_type, props| NodeFacts {
-        id: 1,
-        node_type,
-        style: &style,
-        props,
-        is_root: false,
-        inline_run: false,
-        symbol_color: false,
-    };
     for (items, forced) in [
         ("normal", true),
         ("stretch", true),
@@ -236,16 +226,31 @@ fn a_progress_or_canvas_in_block_flow_follows_the_parents_justify_items() {
             is_root: false,
             inline_run: false,
             symbol_color: false,
+            has_looks: false,
         };
-        for (kind, props, tag) in [
-            (NodeType::Control, &props, "div"),
-            (NodeType::Canvas, &empty, "canvas"),
+        for (kind, props, tag, position_type) in [
+            (NodeType::Control, &props, "div", PositionType::Static),
+            (NodeType::Canvas, &empty, "canvas", PositionType::Static),
+            (NodeType::Canvas, &empty, "canvas", PositionType::Absolute),
         ] {
-            let css = super::host_css_of(&node(kind, props), Some(&parent), String::new(), tag);
+            let style = StyleProps::default().with_rows(|rows| {
+                rows.position_type = position_type;
+            });
+            let node = NodeFacts {
+                id: 1,
+                node_type: kind,
+                style: &style,
+                props,
+                is_root: false,
+                inline_run: false,
+                symbol_color: false,
+                has_looks: false,
+            };
+            let css = super::host_css_of(&node, Some(&parent), String::new(), tag);
             assert_eq!(
                 css.contains("justify-self:start;"),
                 forced,
-                "{tag} under justify-items {items}: {css}"
+                "{tag} {position_type:?} under justify-items {items}: {css}"
             );
         }
     }
@@ -257,10 +262,9 @@ fn a_progress_or_canvas_in_block_flow_follows_the_parents_justify_items() {
 #[test]
 fn a_date_or_time_control_takes_the_field_look_unless_the_author_has_it() {
     let marked = |ty: &str, appearance| {
-        let style = StyleProps {
-            appearance,
-            ..StyleProps::default()
-        };
+        let style = StyleProps::default().with_rows(|rows| {
+            rows.appearance = appearance;
+        });
         let mut props = PropList::default();
         props.set(PropId::Type, PropValue::Str(ty.into()));
         super::props_of(&NodeFacts {
@@ -271,6 +275,7 @@ fn a_date_or_time_control_takes_the_field_look_unless_the_author_has_it() {
             is_root: false,
             inline_run: false,
             symbol_color: false,
+            has_looks: false,
         })
         .contains_key("data-exact-field")
     };
@@ -291,10 +296,9 @@ fn a_date_or_time_control_takes_the_field_look_unless_the_author_has_it() {
 #[test]
 fn a_textfield_appearance_is_native_and_marked_for_the_page() {
     let marks = |appearance| {
-        let style = StyleProps {
-            appearance,
-            ..StyleProps::default()
-        };
+        let style = StyleProps::default().with_rows(|rows| {
+            rows.appearance = appearance;
+        });
         let mut props = PropList::default();
         props.set(PropId::Type, PropValue::Str("number".into()));
         let out = super::props_of(&NodeFacts {
@@ -305,6 +309,7 @@ fn a_textfield_appearance_is_native_and_marked_for_the_page() {
             is_root: false,
             inline_run: false,
             symbol_color: false,
+            has_looks: false,
         });
         (
             out.contains_key("data-native"),
@@ -319,16 +324,32 @@ fn a_textfield_appearance_is_native_and_marked_for_the_page() {
         .contains("input[data-exact-textfield]::-webkit-inner-spin-button"));
 }
 
-/// A link to an absolute URL opens outside the app, as natively, unless
-/// its `target` is authored; a path stays (chat F11, hn-reader F3).
+/// Every case of link_cases.tsv, which links.js reads too: the two write one
+/// `target` and `rel` for the same authored props.
 #[test]
-fn a_link_out_of_the_app_opens_a_new_browsing_context() {
-    let link = |href: &str, target: Option<&str>| {
+fn a_link_writes_the_shared_cases() {
+    let field = |f: &str| match f {
+        "-" => None,
+        "\"\"" => Some(String::new()),
+        f => Some(f.to_owned()),
+    };
+    let mut wrong = Vec::new();
+    for line in include_str!("link_cases.tsv").lines() {
+        if line.starts_with('#') {
+            continue;
+        }
+        let f: Vec<&str> = line.split('\t').collect();
         let style = StyleProps::default();
         let mut props = PropList::new();
-        props.set(PropId::Href, PropValue::Str(href.into()));
-        if let Some(t) = target {
+        props.set(PropId::Href, PropValue::Str(f[0].into()));
+        if let Some(t) = field(f[1]) {
             props.set(PropId::Target, PropValue::Str(t.into()));
+        }
+        if let Some(r) = field(f[2]) {
+            props.set(PropId::Rel, PropValue::Str(r.into()));
+        }
+        if let Some(role) = f.get(5) {
+            props.set(PropId::AccessibilityRole, PropValue::Str((*role).into()));
         }
         let out = super::props_of(&NodeFacts {
             id: 1,
@@ -338,10 +359,44 @@ fn a_link_out_of_the_app_opens_a_new_browsing_context() {
             is_root: false,
             inline_run: false,
             symbol_color: false,
+            has_looks: false,
+        });
+        let wrote = (out.get("target").cloned(), out.get("rel").cloned());
+        if wrote != (field(f[3]), field(f[4])) {
+            wrong.push(format!("{line}: wrote {wrote:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A link to an absolute URL opens outside the app, as natively, unless
+/// its `target` is authored; a path stays (chat F11, hn-reader F3).
+#[test]
+fn a_link_out_of_the_app_opens_a_new_browsing_context() {
+    let link_rel = |href: &str, target: Option<&str>, rel: Option<&str>| {
+        let style = StyleProps::default();
+        let mut props = PropList::new();
+        props.set(PropId::Href, PropValue::Str(href.into()));
+        if let Some(t) = target {
+            props.set(PropId::Target, PropValue::Str(t.into()));
+        }
+        if let Some(r) = rel {
+            props.set(PropId::Rel, PropValue::Str(r.into()));
+        }
+        let out = super::props_of(&NodeFacts {
+            id: 1,
+            node_type: NodeType::Pressable,
+            style: &style,
+            props: &props,
+            is_root: false,
+            inline_run: false,
+            symbol_color: false,
+            has_looks: false,
         });
         let get = |k: &str| out.get(k).cloned();
         (get("target"), get("rel"))
     };
+    let link = |href: &str, target: Option<&str>| link_rel(href, target, None);
     let out = (Some("_blank".into()), Some("external noopener".into()));
     assert_eq!(link("https://example.com/a", None), out);
     assert_eq!(link("//example.com/a", None), out);
@@ -352,12 +407,27 @@ fn a_link_out_of_the_app_opens_a_new_browsing_context() {
     );
     let blank = (Some("_blank".into()), Some("noopener".into()));
     assert_eq!(link("/c/42", Some("_blank")), blank);
-    let app = |t: &str| {
-        format!("component A\n  view\n    link href=\"/x\" target=\"{t}\"\n      text \"x\"\n")
-    };
-    assert!(contract::compile(&app("_blank")).is_ok());
-    let e = contract::compile(&app("_top")).unwrap_err().to_string();
-    assert!(e.contains("`target` takes"), "{e}");
+    // An authored `rel` keeps its tokens; the ones a new context needs join
+    // it once, whatever their case (LLP 1141.002 D1).
+    let kept = |rel: &str| (Some("_blank".into()), Some(rel.into()));
+    assert_eq!(
+        link_rel("https://example.com/", None, Some("noreferrer")),
+        kept("noreferrer external noopener")
+    );
+    assert_eq!(
+        link_rel("/c/42", Some("_blank"), Some("NoOpener help")),
+        kept("NoOpener help")
+    );
+    assert_eq!(link_rel("/c/42", None, Some("help")).1, Some("help".into()));
+    // A window's name is no new browsing context; HTML's keywords match in any case.
+    assert_eq!(
+        link("/compose", Some("compose")),
+        (Some("compose".into()), None)
+    );
+    assert_eq!(
+        link("/c/42", Some("_BLANK")),
+        (Some("_BLANK".into()), Some("noopener".into()))
+    );
 }
 
 /// @ref LLP 1075.003 §3.3 — every `data-` name this host writes on an
@@ -460,7 +530,10 @@ fn a_dataset_is_one_attribute_per_word() {
     let out = written(
         NodeType::View,
         PropId::Dataset,
-        PropValue::Str(r#"{"large-title":"Inbox","trailing":"compose"}"#.into()),
+        PropValue::Str(
+            r#"{"large-title":"Inbox","datatransferurl":"https://:443/","datatransfer-label":"Card","trailing":"compose"}"#
+                .into(),
+        ),
     );
     assert_eq!(
         out.get("data-large-title").map(String::as_str),
@@ -471,6 +544,12 @@ fn a_dataset_is_one_attribute_per_word() {
         Some("compose")
     );
     assert!(out.get("data-dataset").is_none());
+    // A drag's carrier is the host's, from the admitted prop, even where a baked plan gives the app the word
+    assert!(out.get("data-datatransferurl").is_none());
+    assert_eq!(
+        out.get("data-datatransfer-label").map(String::as_str),
+        Some("Card")
+    );
     assert_eq!(
         crate::document::dataset(r#"{"a":"q\"\\\t\u0001","b":""}"#),
         vec![
@@ -488,6 +567,8 @@ fn svg_geometry_attributes_preserve_css_lengths() {
         ("0", "0"),
         ("12px", "12"),
         ("25%", "25%"),
+        ("2em", "2em"),
+        ("0.5rem", "0.5rem"),
         ("50vh", "50vh"),
         ("10vw", "10vw"),
         ("5vmin", "5vmin"),
@@ -505,9 +586,10 @@ fn svg_geometry_attributes_preserve_css_lengths() {
             is_root: false,
             inline_run: false,
             symbol_color: false,
+            has_looks: false,
         };
         let mut out = super::SortedMap::new();
-        super::svg_props_of(&|_, _| None, &facts, &mut out);
+        super::svg_props_of(&|_, _| None, &facts, &mut out, Some(facts.id));
         assert_eq!(
             out.get("height").map(String::as_str),
             Some(expected),
@@ -554,9 +636,10 @@ fn complex_svg_geometry_attributes_take_the_initial_value() {
                 is_root: false,
                 inline_run: false,
                 symbol_color: false,
+                has_looks: false,
             };
             let mut out = super::SortedMap::new();
-            super::svg_props_of(&|_, _| None, &facts, &mut out);
+            super::svg_props_of(&|_, _| None, &facts, &mut out, Some(facts.id));
             assert!(out.get(name).is_none(), "{kind:?}: {length}");
         }
     }
@@ -603,6 +686,169 @@ fn a_layout_region_is_the_browsers_safe_area() {
     }
 }
 
+/// A node's custom properties (LLP 1123 D5) are the browser's own: each
+/// declaration's length, and a length reads one through `var()`, which the
+/// browser substitutes.
+#[test]
+fn custom_properties_reach_the_browser_as_declarations() {
+    use exact_kernel::{StyleId, StyleValue};
+    let mut style = StyleProps::default();
+    let declared = "--gap: 8px; --pad: calc(var(--gap) * 2)";
+    style
+        .set_dynamic(
+            StyleId::SafeAreaProperties,
+            &StyleValue::Text(declared.into()),
+        )
+        .unwrap();
+    style
+        .set_dynamic(
+            StyleId::PaddingLeft,
+            &StyleValue::Text("var(--pad, 4px)".into()),
+        )
+        .unwrap();
+    // A fallback stands alone where the row's value does, so a sum keeps its `calc()`
+    style
+        .set_dynamic(
+            StyleId::MarginTop,
+            &StyleValue::Text("var(--missing, calc(10% + 2px))".into()),
+        )
+        .unwrap();
+    let (out, _) = crate::css::css_text(&style, &[]);
+    assert!(
+        out.contains("--gap:8px;--pad:calc(2 * var(--gap));"),
+        "{out}"
+    );
+    assert!(out.contains("padding-left:var(--pad, 4px)"), "{out}");
+    // As host/web/tests/local-insets.test.mjs has the browser read it
+    assert!(
+        out.contains("margin-top:var(--missing, calc(10% + 2px))"),
+        "{out}"
+    );
+}
+
+/// An owner's inset (LLP 1123 D9, D17) reaches the browser as the custom
+/// property it reads, alone or in a calculation.
+#[test]
+fn a_local_inset_is_the_browsers_custom_property() {
+    use exact_kernel::{StyleId, StyleValue};
+    for (text, css) in [
+        (
+            "var(--exact-safe-area-inset-top)",
+            "padding-left:var(--exact-safe-area-inset-top)",
+        ),
+        (
+            "max(16px, var(--exact-safe-area-inset-bottom))",
+            "padding-left:max(16px, var(--exact-safe-area-inset-bottom))",
+        ),
+        (
+            "calc(env(-exact-layout-margins-inset-left) + var(--exact-safe-area-inset-left))",
+            "padding-left:calc(env(safe-area-inset-left) + var(--exact-safe-area-inset-left))",
+        ),
+    ] {
+        let mut style = StyleProps::default();
+        style
+            .set_dynamic(StyleId::PaddingLeft, &StyleValue::Text(text.into()))
+            .unwrap();
+        let (out, _) = crate::css::css_text(&style, &[]);
+        assert!(out.contains(css), "{text}: {out}");
+    }
+    // An author's own value is the custom property on the element, which
+    // its subtree inherits (D17); main's opt-out of a route clearance the web
+    // never makes writes nothing and is no row skipped, and D4's ignore, which
+    // the browser has no counterpart for, writes nothing and is skipped.
+    let mut style = StyleProps::default();
+    let own = StyleValue::Text("calc(var(--exact-safe-area-inset-top) + 8px)".into());
+    style.set_dynamic(StyleId::LocalInsetBottom, &own).unwrap();
+    let off = StyleValue::Text("top bottom".into());
+    style.set_dynamic(StyleId::SafeArea, &off).unwrap();
+    let ignore = StyleValue::Text("container top".into());
+    style.set_dynamic(StyleId::SafeAreaIgnore, &ignore).unwrap();
+    let align = StyleValue::Text("bottom".into());
+    style
+        .set_dynamic(StyleId::SafeAreaIgnoreAlign, &align)
+        .unwrap();
+    // Nor does a reservation (D11)
+    let reserved = [
+        StyleId::AdditionalSafeAreaTop,
+        StyleId::AdditionalSafeAreaRight,
+        StyleId::AdditionalSafeAreaBottom,
+        StyleId::AdditionalSafeAreaLeft,
+        StyleId::SafeAreaPaddingTop,
+        StyleId::SafeAreaPaddingRight,
+        StyleId::SafeAreaPaddingBottom,
+        StyleId::SafeAreaPaddingLeft,
+    ];
+    for row in reserved {
+        style.set_dynamic(row, &StyleValue::Number(20.0)).unwrap();
+    }
+    // Nor do reach, extension and a scroller's insets and edge effects (D13, D14)
+    let scroll_lengths = [
+        StyleId::ScrollContentInsetTop,
+        StyleId::ScrollContentInsetRight,
+        StyleId::ScrollContentInsetBottom,
+        StyleId::ScrollContentInsetLeft,
+        StyleId::ScrollVerticalIndicatorInsetsTop,
+        StyleId::ScrollVerticalIndicatorInsetsRight,
+        StyleId::ScrollVerticalIndicatorInsetsBottom,
+        StyleId::ScrollVerticalIndicatorInsetsLeft,
+        StyleId::ScrollHorizontalIndicatorInsetsTop,
+        StyleId::ScrollHorizontalIndicatorInsetsRight,
+        StyleId::ScrollHorizontalIndicatorInsetsBottom,
+        StyleId::ScrollHorizontalIndicatorInsetsLeft,
+        StyleId::SafeAreaExtendBoundsTop,
+        StyleId::SafeAreaExtendBoundsRight,
+        StyleId::SafeAreaExtendBoundsBottom,
+        StyleId::SafeAreaExtendBoundsLeft,
+    ];
+    for row in scroll_lengths {
+        style.set_dynamic(row, &StyleValue::Number(20.0)).unwrap();
+    }
+    let scroll_words = [
+        (StyleId::SafeAreaReach, "edges"),
+        (StyleId::SafeAreaReachEdges, "top"),
+        (StyleId::SafeAreaExtend, "top"),
+        (StyleId::ScrollInsetAdjustment, "never"),
+        (StyleId::ScrollIndicatorAdjustment, "none"),
+        (StyleId::SafeAreaTrack, "observed-max"),
+        (StyleId::SafeAreaAspectFit, "16 / 9"),
+        (StyleId::ScrollEdgeEffectSoft, "top"),
+        (StyleId::ScrollEdgeEffectHard, "bottom"),
+        (StyleId::ScrollEdgeEffectHidden, "left"),
+    ];
+    for (row, words) in scroll_words {
+        style
+            .set_dynamic(row, &StyleValue::Text(words.into()))
+            .unwrap();
+    }
+    let (out, skipped) = crate::css::css_text(&style, &[]);
+    let own = "--exact-safe-area-inset-bottom:calc(8px + var(--exact-safe-area-inset-top));";
+    assert_eq!(out, own);
+    let browserless = [StyleId::SafeAreaIgnore, StyleId::SafeAreaIgnoreAlign]
+        .into_iter()
+        .chain(reserved)
+        .chain(scroll_lengths)
+        .chain(scroll_words.map(|(row, _)| row));
+    let mut expected: Vec<_> = browserless.collect();
+    let mut rows: Vec<_> = skipped.iter().map(|s| s.row).collect();
+    expected.sort_by_key(|row| *row as u16);
+    rows.sort_by_key(|row| *row as u16);
+    assert_eq!(rows, expected);
+    assert!(skipped
+        .iter()
+        .all(|s| s.reason == crate::css::NO_BROWSER_FORM));
+    // A clear of the ignore, row 256, past a `u8` style id, writes nothing
+    // too, nor does a reservation's
+    let ignore = [StyleId::SafeAreaIgnore, StyleId::SafeAreaIgnoreAlign];
+    let scroll = scroll_lengths
+        .into_iter()
+        .chain(scroll_words.map(|(row, _)| row));
+    for row in ignore.into_iter().chain(reserved).chain(scroll) {
+        style.mask.clear(row);
+        style.written.set(row);
+    }
+    assert_eq!(crate::css::css_text(&style, &[]).0, own);
+}
+
 /// LLP 1116.018 D3: a live region's `aria-atomic` reaches the page.
 #[test]
 fn a_live_region_says_whether_it_is_announced_whole() {
@@ -618,6 +864,7 @@ fn a_live_region_says_whether_it_is_announced_whole() {
         is_root: false,
         inline_run: false,
         symbol_color: false,
+        has_looks: false,
     };
     let out = super::props_of(&facts);
     assert_eq!(out.get("aria-live").map(String::as_str), Some("polite"));
@@ -641,4 +888,184 @@ fn a_frame_grants_its_guest_fullscreen() {
         written(NodeType::Video, PropId::Src, PropValue::Str("a.mp4".into())).get("allow"),
         None
     );
+}
+
+#[test]
+fn an_active_descendant_is_written_as_the_aria_attribute() {
+    let set = written(
+        NodeType::TextInput,
+        PropId::AccessibilityActiveDescendant,
+        PropValue::Str("option-apple".into()),
+    );
+    assert_eq!(
+        set.get("aria-activedescendant").map(String::as_str),
+        Some("option-apple")
+    );
+    let empty = written(
+        NodeType::TextInput,
+        PropId::AccessibilityActiveDescendant,
+        PropValue::Str("".into()),
+    );
+    assert_eq!(empty.get("aria-activedescendant"), None);
+}
+
+#[test]
+fn empty_aria_and_field_hints_are_omitted_by_schema_kind() {
+    use exact_kernel::PropKind;
+    let hints = [
+        PropId::Spellcheck,
+        PropId::Autocapitalize,
+        PropId::Autocorrect,
+        PropId::EnterKeyHint,
+        PropId::InputMode,
+    ];
+    let kept = [
+        PropId::AccessibilityInvalid,
+        PropId::AccessibilityControls,
+        PropId::AccessibilityLabelledBy,
+        PropId::AccessibilityLabel,
+        PropId::AccessibilityOrientation,
+        PropId::WritingSuggestions,
+    ];
+    let (mut str_aria, mut bool_aria) = (0, 0);
+    for prop in PropId::ALL {
+        if prop.kind() == PropKind::Str {
+            let sample = written(NodeType::TextInput, prop, PropValue::Str("x".into()));
+            let Some((name, _)) = sample.iter().find(|(_, v)| v.as_str() == "x") else {
+                continue;
+            };
+            if kept.contains(&prop) {
+                assert!(!super::omits_empty(prop, name), "{prop:?} ({name})");
+                assert_eq!(super::attr_value(prop, name, ""), Some(""));
+                let empty = written(NodeType::TextInput, prop, PropValue::Str("".into()));
+                assert_eq!(
+                    empty.get(name.as_str()).map(String::as_str),
+                    Some(""),
+                    "{prop:?} ({name})"
+                );
+            } else if name.starts_with("aria-") || hints.contains(&prop) {
+                str_aria += usize::from(name.starts_with("aria-"));
+                assert!(super::omits_empty(prop, name), "{prop:?} ({name})");
+                assert_eq!(super::attr_value(prop, name, ""), None);
+                assert_eq!(super::attr_value(prop, name, "0"), Some("0"));
+                let empty = written(NodeType::TextInput, prop, PropValue::Str("".into()));
+                assert_eq!(empty.get(name.as_str()), None, "{prop:?} ({name})");
+            }
+        } else if prop.kind() == PropKind::Bool {
+            let sample = written(NodeType::TextInput, prop, PropValue::Bool(false));
+            if let Some((name, _)) = sample.iter().find(|(k, _)| k.starts_with("aria-")) {
+                bool_aria += 1;
+                assert!(!super::omits_empty(prop, name), "{prop:?} ({name})");
+                assert_eq!(sample.get(name.as_str()).map(String::as_str), Some("false"));
+            };
+        }
+    }
+    assert!(str_aria >= 13 && bool_aria >= 6, "{str_aria}/{bool_aria}");
+    let img = written(
+        NodeType::Image,
+        PropId::AccessibilityLabel,
+        PropValue::Str("".into()),
+    );
+    assert_eq!(img.get("alt").map(String::as_str), Some(""));
+    for prop in [PropId::Value, PropId::Placeholder, PropId::Title] {
+        let out = written(NodeType::TextInput, prop, PropValue::Str("".into()));
+        assert!(out.values().any(|v| v.is_empty()), "{prop:?}: {out:?}");
+    }
+}
+
+/// LLP 1047.003 D1: every attribute `props_of` writes by name (an `insert` or
+/// `get_or_insert_with` of a literal, in element.rs and the symbol marks) is in
+/// `attributes_by_data`, which the JS target's build counts where data sets a
+/// node's props or styles; one missing there could lose its rules.
+#[test]
+fn every_attribute_props_of_derives_is_one_data_can_give() {
+    let source = [
+        include_str!("element.rs"),
+        include_str!("element_symbol.rs"),
+    ]
+    .concat();
+    let body = &source[source.find("pub fn props_of").unwrap()..];
+    let listed: std::collections::BTreeSet<&str> = [
+        NodeType::View,
+        NodeType::Pressable,
+        NodeType::Control,
+        NodeType::TextInput,
+        NodeType::Image,
+    ]
+    .into_iter()
+    .flat_map(super::attributes_by_data)
+    .collect();
+    let mut missing = Vec::new();
+    for call in ["insert(", "get_or_insert_with("] {
+        for at in body.match_indices(call).map(|(at, _)| at + call.len()) {
+            let rest = body[at..].trim_start();
+            if let Some(name) = rest.strip_prefix('"').and_then(|r| r.split('"').next()) {
+                if name != "data-" && !listed.contains(name) {
+                    missing.push(name.to_owned());
+                }
+            }
+        }
+    }
+    assert_eq!(missing, Vec::<String>::new());
+}
+
+#[test]
+fn decoding_prop_projects_valid_words_and_defaults_others_to_async() {
+    for (input, expected) in [
+        ("sync", "sync"),
+        ("auto", "auto"),
+        ("async", "async"),
+        ("bogus", "async"),
+    ] {
+        let out = written(
+            NodeType::Image,
+            PropId::Decoding,
+            PropValue::Str(input.into()),
+        );
+        assert_eq!(out.get("decoding").map(String::as_str), Some(expected));
+    }
+}
+
+#[test]
+fn anchor_inset_marks_popover_even_before_bound_popover_prop_is_set() {
+    use exact_kernel::{StyleId, StyleValue};
+    let mut style = StyleProps::default();
+    style
+        .set_dynamic(
+            StyleId::AnchorTop,
+            &StyleValue::Text("anchor(bottom)".into()),
+        )
+        .unwrap();
+    style
+        .set_dynamic(StyleId::Left, &StyleValue::Number(14.0))
+        .unwrap();
+    let mut props = PropList::new();
+    let bound = super::props_of(&NodeFacts {
+        id: 1,
+        node_type: NodeType::View,
+        style: &style,
+        props: &props,
+        is_root: false,
+        inline_run: false,
+        symbol_color: false,
+        has_looks: false,
+    });
+    assert!(bound.contains_key("data-exact-anchor-inset"), "{bound:?}");
+    assert!(!bound.contains_key("data-exact-inset"), "{bound:?}");
+    props.set(PropId::Popover, PropValue::Str("auto".into()));
+    let literal = super::props_of(&NodeFacts {
+        id: 1,
+        node_type: NodeType::View,
+        style: &style,
+        props: &props,
+        is_root: false,
+        inline_run: false,
+        symbol_color: false,
+        has_looks: false,
+    });
+    assert!(
+        literal.contains_key("data-exact-anchor-inset"),
+        "{literal:?}"
+    );
+    assert!(!literal.contains_key("data-exact-inset"), "{literal:?}");
 }

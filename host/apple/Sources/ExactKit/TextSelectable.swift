@@ -20,7 +20,7 @@ extension NodeView {
     /// What is left is `auto` with nothing above it, and the platform's.
     /// On iOS and tvOS it is not selectable: a hand-built screen's text is
     /// a `UILabel`, which selects nothing, and only text its author made
-    /// selectable is (LLP 1115.000 D11.6; `TextSelectionIOS.swift`). On the
+    /// selectable is (LLP 1115.000 D11.6; `ExactTextSelection`). On the
     /// Mac it is AppKit's (LLP 1115 D8), where a control's or the window
     /// chrome's label is not selectable (an `NSTextField` label, an
     /// `NSButton` title, a toolbar, a tab, a table row's cell) and a
@@ -31,8 +31,10 @@ extension NodeView {
     ///    or `tree` role;
     /// 5. else it is content and selectable, as a plain list's rows are (a
     ///    transcript): a row that is pressable is a control by 2.
-    /// ⌘A selects what this admits. The web host keeps the browser's own.
-    var textSelectable: Bool {
+    /// On the Mac, ⌘A selects what this admits in the current virtualized
+    /// list, including unmounted rows, or the window's mounted paragraphs
+    /// when the reader is outside a list. The web keeps the browser's own.
+    package var textSelectable: Bool {
         var document = false, chrome = false
         var current: AncestorView? = self
         while let view = current {
@@ -59,15 +61,24 @@ extension NodeView {
     /// The outermost view from here up that says `user-select: all`: CSS UI
     /// 4 §6.1 selects its content atomically, so a selection that takes part
     /// of it takes all of it. An element inside another is part of the outer.
-    var selectAllElement: NodeView? {
-        var found: NodeView?, current: AncestorView? = self
+    /// The walk is `textSelectable`'s, through authored parents. When the
+    /// element is above a subtree shown in a view of its own (a dialog, a
+    /// popover, a presented route), this is that subtree's root: the part of
+    /// the element's content this text's selection can reach.
+    package var selectAllElement: NodeView? {
+        var found: NodeView?, root: NodeView?, crossed = false
+        var current: AncestorView? = self
         while let view = current {
-            if let node = view as? NodeView, node.style["user_select"]?.string == "all" { found = node }
-            current = view.superview
+            if let node = view as? NodeView {
+                if !crossed { root = node }
+                if node.style["user_select"]?.string == "all" { found = crossed ? root : node }
+            }
+            current = presenter?.eventParent(of: view) ?? view.superview
+            if current !== view.superview { crossed = true }
         }
         return found
     }
-    private static let controlRoles: Set<String> = ["button", "link", "tab", "menuitem", "menuitemcheckbox", "menuitemradio",
+    static let controlRoles: Set<String> = ["button", "link", "tab", "menuitem", "menuitemcheckbox", "menuitemradio",
                                                     "option", "checkbox", "radio", "switch", "treeitem", "slider", "spinbutton"]
     private static let chromeRoles: Set<String> = ["toolbar", "tablist", "menubar", "menu", "listbox", "tree"]
     /// A control: a node a press acts on, a button, or one in a control's role
@@ -77,10 +88,14 @@ extension NodeView {
     #if !os(macOS)
     /// Whether a press here does something: its own action, its link, or
     /// the popover or command a button names (the Mac's `pressable`).
-    var pressable: Bool { handlers.contains("press") || defaultLink != nil || presenter?.invocation(of: self) != nil }
+    package var pressable: Bool { handlers.contains("press") || defaultLink != nil || presenter?.invocation(of: self) != nil }
     #endif
-    #if os(tvOS)
-    // tvOS has no text selection (`TextSelectionIOS.swift` is iOS's).
+    #if os(iOS)
+    /// A touch hit-tested here (`hitTest`): selectable text is made ready
+    /// for it.
+    func touchedText() { presenter?.textSelection.touched(self) }
+    #elseif os(tvOS)
+    // tvOS has no text selection (`ExactTextSelection` is iOS's).
     func touchedText() {}
     #endif
 }

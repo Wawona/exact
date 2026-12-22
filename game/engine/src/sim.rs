@@ -6,6 +6,8 @@ mod assets;
 mod diagnostics;
 mod origin;
 mod pads;
+mod pointer;
+pub use pointer::PointerSample;
 mod paranoid;
 mod queue;
 mod snapshot;
@@ -26,7 +28,7 @@ impl Now {
 }
 /// A stateless game; components and resources hold every bit of simulation state.
 pub trait Game: 'static {
-    /// Scene sampling, fixed for the GPU renderer's lifetime.
+    /// Scene sampling, unless [`samples`](Self::samples) says otherwise.
     const SAMPLES: crate::SceneSamples = crate::SceneSamples::Four;
     /// Camera depth before colour, for opaque overdraw. Requires one scene sample.
     const DEPTH_PREPASS: bool = false;
@@ -38,13 +40,23 @@ pub trait Game: 'static {
     const NAME: &'static str = "world";
     /// Stable save identity, independent of the shared surface name.
     const ID: &'static str;
-    /// Models and textures required before setup. Later mesh references load on sight.
+    /// Models, textures and sounds required before setup. Later mesh references load on sight.
     const ASSETS: &'static [&'static str] = &[];
-    /// Models and textures fetched from the start but not awaited: setup and the
-    /// first frames run without them and they draw as they land. Like any
-    /// undeclared asset, simulation cannot read them (`World::model` is None), so
-    /// load order never reaches the hash; once loaded they stay resident.
+    /// Models and textures draw as they arrive. Streamed sounds supply their
+    /// duration and format before setup and become audible as their PCM arrives.
+    /// Simulation cannot observe delivery order. Loaded payloads stay resident.
     const STREAMED: &'static [&'static str] = &[];
+    /// Models the renderer prepares for after its first frame, each with how
+    /// many instances of it may draw at once: the dice of a throw, an
+    /// inventory's items. Once a listed model is resident, the model instance
+    /// and skin buffers grow to hold all of them drawing together (each
+    /// instance unmerged and with a look), and the frames after the first
+    /// build, a few a frame, the pipelines their materials draw with under the
+    /// current settings: the first spawn grows and compiles nothing.
+    /// Readiness waits for none of it, and nothing listed is fetched: declare
+    /// each in `ASSETS` or `STREAMED`, or supply it as a cosmetic model.
+    /// Renderer-only: never saved or hashed.
+    const PREPARE: &'static [(&'static str, u32)] = &[];
     /// One typed JSON value required before setup; declares its own asset name.
     const LEVEL: Option<crate::asset::Level> = None;
     /// Complete tuning records, delivered before setup and mutable at tick boundaries.
@@ -93,9 +105,44 @@ pub trait Game: 'static {
     fn register(_world: &mut World, _args: &std::collections::BTreeMap<&str, Value>) {}
     /// Construct the world after argument decoding succeeds.
     fn setup(world: &mut World, args: &Self::Args);
+    /// Finish a new world with the canvas's size, as a launch camera framed
+    /// for the screen and its HUD needs: once for each world `setup` made,
+    /// when the canvas first reports its size (`input.viewport()`), before
+    /// the world's first tick and before its first frame is drawn. A restored
+    /// world never runs it, since its save holds what it wrote; a world given
+    /// no size before its first tick (a hostless `Sim` never sent
+    /// `Sim::viewport`) never runs it either. It writes the simulation as
+    /// `setup` does, and presentation as `setup` may not.
+    fn first_frame(_world: &mut World, _input: &Input, _args: &Self::Args) {}
     /// Stop world time while continuing to serve reads.
     fn paused(_args: &Self::Args) -> bool {
         false
+    }
+    /// Nothing the world shows is changing: on the display's clock the canvas
+    /// draws until the last two ticks it interpolates between are both idle,
+    /// then draws nothing until input, a bind, an asset, a resize or a hook's
+    /// `Needs::ANIMATE` wakes it. Queued input and a pending hold or tap keep
+    /// it drawing. The idle time never runs as ticks: the first frame after a
+    /// wake advances one display period. The agent's clock ignores it.
+    /// Painted hosts also read this after ticking input at rest, before drawing.
+    /// The result is never saved or hashed.
+    fn render_idle(_world: &World, _args: &Self::Args) -> bool {
+        false
+    }
+    /// The canvas's drawn frames per second at most, 0 for the display's rate:
+    /// a cap on drawing alone, the tick rate (`HZ`) unchanged; a cap below 5
+    /// draws 5, since a longer gap would slow the ticks too. A render hook's
+    /// `Hooks::max_fps` may cap it lower. Read after each drawn frame; never
+    /// saved or hashed.
+    fn max_fps(_world: &World, _args: &Self::Args) -> u32 {
+        0
+    }
+    /// Scene sampling for the arguments, [`SAMPLES`](Self::SAMPLES) by default:
+    /// a change, such as a `#[live]` "smooth edges" setting, makes the GPU
+    /// renderer again (targets, pipelines and hooks) under the same world.
+    /// The quality ladder's `Low` rung still draws one sample.
+    fn samples(_args: &Self::Args) -> crate::SceneSamples {
+        Self::SAMPLES
     }
     /// One fixed step, called after inputs and before transform propagation.
     fn tick(world: &mut World, input: &Input, args: &Self::Args);
@@ -123,8 +170,24 @@ pub enum Clock {
     /// Look ahead by the display period, aligning the tick origin to its lattice.
     Live,
 }
+/// Observe the accepted tick loop without predicting its advance.
+#[doc(hidden)]
+pub trait TickObserver {
+    /// Ticks still to run, including this one.
+    fn before_tick(&mut self, _left: u64) {}
+    /// Ticks still to run after this tick and its propagation.
+    fn after_tick(&mut self, world: &World, left: u32);
+}
+impl<F: FnMut(&World, u32)> TickObserver for F {
+    fn after_tick(&mut self, world: &World, left: u32) {
+        self(world, left);
+    }
+}
+
 #[derive(Clone, Default, Data)]
 struct Queued {
+    #[data(skip)]
+    host_sample: bool,
     host_us: i64,
     world_us: Option<i64>,
     event: InputEvent,
@@ -141,7 +204,7 @@ struct Saved {
     journal_next: u64,
     overflow_logged: bool,
     published: std::collections::BTreeMap<String, crate::values::Stored>,
-    // The least privileged origin posted into the world, 0 for the app's (`origin.rs`).
+    // The set of origins posted into the world, 0 for the app's (`origin.rs`).
     origin: u8,
 }
 // Host-only phase: one tick is 1_000_000 units. Only the bounded remainder is
@@ -182,14 +245,43 @@ impl Paranoid {
         }
     }
 }
+/// A consumed live host gap beyond the 250 ms limit (LLP 1182.000 D5).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LiveGap {
+    /// An advance consumed the host stamp.
+    Advance {
+        /// Milliseconds beyond the live gap limit.
+        excess_ms: f64,
+        /// Ticks the full gap would have asked a running clock to run.
+        ticks_owed: u64,
+        /// The clock was paused, including the first advance after unpausing.
+        paused: bool,
+    },
+    /// A wake shortened the next live advance's gap.
+    Wake {
+        /// Milliseconds beyond the limit that the wake discarded.
+        excess_ms: f64,
+    },
+}
+
 /// The clock, bounded device queue, and a game's world, without a host or GPU.
 pub struct Sim<G: Game> {
     pub(crate) world: World,
     setup_pending: bool,
+    // A world `setup` made that has not run `Game::first_frame` (`frame_first`).
+    unframed: bool,
     // The first required asset last seen not ready (`required_ready`).
     ready_hint: Option<String>,
     asset_mesh_revision: u64,
     asset_sprite_names: Vec<(crate::Entity, String)>,
+    // What the renderer draws (`hold_assets`): presentation residency only.
+    held: std::collections::BTreeSet<String>,
+    // What the world presents (`refresh_presented`), and the world and the
+    // Mesh, Sprite and MaterialOverrides revisions it was read at.
+    presented: std::collections::BTreeSet<String>,
+    presented_at: Option<(crate::WorldId, [u64; 3])>,
+    // The textures `MaterialOverrides` named at the last asset pass.
+    asset_override_names: Vec<String>,
     defer_assets: bool,
     textures: std::collections::BTreeMap<String, crate::asset::TextureData>,
     pub(crate) args: G::Args,
@@ -199,6 +291,7 @@ pub struct Sim<G: Game> {
     last_epoch: std::cell::Cell<u64>,
     pub(crate) args_json: String,
     pub(crate) input: Input,
+    consumed_sensor_samples: Option<u64>,
     queue: VecDeque<Queued>,
     overflow_logged: bool,
     // Posts a full input queue refused; reported in agent state, never saved.
@@ -215,10 +308,12 @@ pub struct Sim<G: Game> {
     last_ms: Option<f64>,
     period_ms: f64,
     paused_clock: bool,
+    live_gap: Option<LiveGap>,
     // Last scheduled lookahead, in microseconds × HZ (one tick = 1_000_000).
     lookahead_us_hz: i128,
     // The last tick's pointer motion, for presentation between ticks only.
     last_motion: crate::Vec2,
+    pointer_samples: Vec<PointerSample>,
     paranoid: Option<fn(&mut Self)>,
     pub(crate) paranoid_mode: Paranoid,
     pub(crate) paranoid_checked: u64,
@@ -226,16 +321,20 @@ pub struct Sim<G: Game> {
     // tick takes it. Skipped samples are counted for the proof's report.
     paranoid_owed: bool,
     paranoid_skipped: u64,
+    // Presentation generations a paranoid rebuild advanced: its restore is not
+    // a new picture (`picture_generation`).
+    paranoid_rebuilds: u64,
     // An edit through world_mut since the last present: the next advance presents.
     present_owed: bool,
     pub(crate) development_edits: bool,
     pub(crate) edits_admitted: bool,
-    // The least privileged origin posted since the fresh start (`origin.rs`).
+    // The set of origins posted since the fresh start (`origin.rs`).
     origin: u8,
     game: PhantomData<G>,
 }
 const QUEUE_LIMIT: usize = 1024;
 const PARANOID_EVERY: u64 = 16;
+const LIVE_GAP_LIMIT_MS: f64 = 250.0;
 pub(crate) fn micros(ms: f64) -> i64 {
     (ms * 1000.0).round() as i64
 }
@@ -284,21 +383,33 @@ impl<G: Game> Sim<G> {
         let mut world = World::new(G::HZ, 0);
         world.assets = assets;
         world.assets.restart_generated();
-        if !G::ASSETS.is_empty() || G::LEVEL.is_some() || !G::TABLES.is_empty() {
-            for name in crate::asset::level::names::<G>() {
-                if !world.assets.declared.contains(name) {
-                    world.assets.declared.insert(name.into());
-                }
-                if !world.assets.required.contains(name) {
-                    world.assets.required.insert(name.into());
-                }
-                if !world.assets.models.contains_key(name) {
-                    world.assets.request(name);
-                }
+        for name in G::STREAMED
+            .iter()
+            .copied()
+            .filter(|name| !name.ends_with(".sound"))
+        {
+            world.assets.request(name);
+        }
+        for name in crate::asset::level::names::<G>() {
+            if !world.assets.declared.contains(name) {
+                world.assets.declared.insert(name.into());
+            }
+            if !world.assets.required.contains(name) {
+                world.assets.required.insert(name.into());
+            }
+            if !world.assets.models.contains_key(name) {
+                world.assets.request(name);
             }
         }
         if !world.assets.ready() {
             return world;
+        }
+        for name in G::STREAMED
+            .iter()
+            .copied()
+            .filter(|name| name.ends_with(".sound"))
+        {
+            world.assets.request(name);
         }
         Self::register(&mut world, args);
         world.setup_tables();
@@ -318,26 +429,35 @@ impl<G: Game> Sim<G> {
     }
     // Presentation runs at a tick boundary and must leave the entity table alone.
     pub(crate) fn present(world: &mut World, args: &G::Args) {
-        // A rebuild by construction: nothing a previous present wrote survives,
-        // so a restored world and a continuous one present the same state.
-        world.clear_presentation();
+        struct Finish<'a>(&'a mut World);
+        impl Drop for Finish<'_> {
+            fn drop(&mut self) {
+                self.0.finish_presentation();
+            }
+        }
+        // A rebuild by construction: nothing a previous present wrote is visible
+        // to `G::present`, while rows re-inserted with equal values leave
+        // presentation revisions untouched so resting worlds stay idle.
+        world.begin_presentation();
+        let guard = Finish(world);
         // Every simulation write panics while presenting (World::sim_writes);
         // these are the records a present could still append to unnoticed.
         let before = (
-            world.entities_revision(),
-            world.journal_next(),
-            world.messages.borrow().len(),
-            world.published_pending.get(),
+            guard.0.entities_revision(),
+            guard.0.journal_next(),
+            guard.0.messages.borrow().len(),
+            guard.0.published_pending.get(),
         );
-        world.presenting.set(true);
-        G::present(&mut crate::Present::new(world), args);
-        world.presenting.set(false);
+        guard.0.presenting.set(true);
+        G::present(&mut crate::Present::new(guard.0), args);
+        guard.0.presenting.set(false);
         let after = (
-            world.entities_revision(),
-            world.journal_next(),
-            world.messages.borrow().len(),
-            world.published_pending.get(),
+            guard.0.entities_revision(),
+            guard.0.journal_next(),
+            guard.0.messages.borrow().len(),
+            guard.0.published_pending.get(),
         );
+        drop(guard);
         assert_eq!(
             before, after,
             "Game::present changed simulation records (entities, journal, messages, publications)"
@@ -387,9 +507,14 @@ impl<G: Game> Sim<G> {
     ) -> Result<Self, String> {
         Ok(Self {
             setup_pending: !world.assets.ready(),
+            unframed: true,
             world,
             asset_mesh_revision: u64::MAX,
             asset_sprite_names: Vec::new(),
+            held: Default::default(),
+            presented: Default::default(),
+            presented_at: None,
+            asset_override_names: Vec::new(),
             defer_assets: false,
             textures: Default::default(),
             args_json: crate::json::to_string(&args).map_err(|e| e.to_string())?,
@@ -399,6 +524,7 @@ impl<G: Game> Sim<G> {
             restored_from: None,
             settle_delay: std::cell::Cell::new(100),
             input,
+            consumed_sensor_samples: None,
             queue,
             overflow_logged: false,
             refused_posts: 0,
@@ -412,14 +538,17 @@ impl<G: Game> Sim<G> {
             last_ms: None,
             period_ms: 0.0,
             paused_clock: false,
+            live_gap: None,
             lookahead_us_hz: 0,
             last_motion: crate::Vec2::ZERO,
+            pointer_samples: Vec::new(),
             ready_hint: None,
             paranoid: Self::reconstruction(Paranoid::environment()),
             paranoid_mode: Paranoid::environment(),
             paranoid_checked: 0,
             paranoid_owed: false,
             paranoid_skipped: 0,
+            paranoid_rebuilds: 0,
             present_owed: false,
             development_edits: true,
             edits_admitted: false,
@@ -427,17 +556,30 @@ impl<G: Game> Sim<G> {
             game: PhantomData,
         })
     }
-    /// Validate first, then seek under the old arguments to the host's stamp.
+    /// Validate first, then advance under the old arguments to the host's stamp.
+    /// Keep the live clock when active; otherwise use seekable time.
     /// Setup changes restart at tick zero; live changes affect subsequent ticks.
     pub fn bind(&mut self, values: &[Value], at_ms: Option<f64>) -> Result<(), String> {
-        self.bind_with(values, at_ms, |_, _| {})
+        self.bind_with(values, at_ms, Clock::Live, |_, _| {})
     }
-    /// Timed bind with the same post-tick observer as advance_with.
+    /// Timed bind using the host's clock and the post-tick observer of advance_with.
+    /// Only a live advance starts live timing; binds may precede the first display period.
     pub fn bind_with(
         &mut self,
         values: &[Value],
         at_ms: Option<f64>,
+        clock: Clock,
         after: impl FnMut(&World, u32),
+    ) -> Result<(), String> {
+        self.bind_observed(values, at_ms, clock, after)
+    }
+    #[doc(hidden)]
+    pub fn bind_observed(
+        &mut self,
+        values: &[Value],
+        at_ms: Option<f64>,
+        clock: Clock,
+        observer: impl TickObserver,
     ) -> Result<(), String> {
         if at_ms.is_some_and(|at| !at.is_finite()) {
             return Err("bind clock must be finite".into());
@@ -447,10 +589,14 @@ impl<G: Game> Sim<G> {
         G::validate(&args)?;
         let args_json = crate::json::to_string(&args).map_err(|e| e.to_string())?;
         let changed = self.args_json != args_json;
-        // Decoding is complete before seeking under the old arguments.
         let restart = self.args.setup_changed(&args);
         if let Some(at) = at_ms {
-            self.advance_with(at, Clock::Seekable, after);
+            let clock = if self.live_time.is_some() {
+                clock
+            } else {
+                Clock::Seekable
+            };
+            self.advance_observed(at, clock, observer);
         }
         if restart {
             let mut world = Self::build(&args, self.world.assets.clone());
@@ -489,6 +635,7 @@ impl<G: Game> Sim<G> {
                 .checked_add(1)
                 .expect("presentation generation exhausted");
             self.setup_pending = !world.assets.ready();
+            self.unframed = true;
             self.ready_hint = None;
             self.asset_mesh_revision = u64::MAX;
             self.edits_admitted |= self.world.set_seen.get();
@@ -496,8 +643,10 @@ impl<G: Game> Sim<G> {
             self.world = world;
             self.world_us = 0;
             self.live_time = None;
+            self.live_gap = None;
             self.lookahead_us_hz = 0;
             self.queue.clear();
+            self.pointer_samples.clear();
             let viewport = self.input.viewport;
             self.input = Input::new(G::actions());
             self.input.viewport = viewport;
@@ -510,7 +659,9 @@ impl<G: Game> Sim<G> {
         }
         self.args_json = args_json;
         self.args = args;
-        if changed {
+        // A restarted world on a canvas that has its size is framed at once,
+        // which presents it.
+        if !self.frame_first() && changed {
             self.invalidate();
             // Drawn state follows the arguments it reads at once, paused or not.
             if !self.setup_pending {
@@ -519,20 +670,43 @@ impl<G: Game> Sim<G> {
         }
         if G::paused(&self.args) {
             self.flush_paused(self.last_us.unwrap_or(0));
-            self.world_us = self.exact_world_us();
-            self.live_time = None;
-            self.lookahead_us_hz = 0;
             self.paused_clock = true;
         }
         Ok(())
     }
     /// Set canvas dimensions in points, for touch regions and agent projection.
-    pub fn viewport(&mut self, width: f32, height: f32) {
+    /// The first size a new world hears runs `Game::first_frame`: true when
+    /// this call did, and the world changed.
+    pub fn viewport(&mut self, width: f32, height: f32) -> bool {
         assert!(
             width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0,
             "viewport dimensions must be positive finite points"
         );
         self.input.viewport = Vec2::new(width, height);
+        self.frame_first()
+    }
+    /// Run `Game::first_frame` on a world `setup` made, once it has run and
+    /// has a canvas size, while it is still at tick 0. True when it ran.
+    // @ref LLP 1046.003 — launch framing: setup never reads the size.
+    pub(crate) fn frame_first(&mut self) -> bool {
+        if !self.unframed
+            || self.setup_pending
+            || self.world.tick() != 0
+            || self.input.viewport.min_element() <= 0.0
+        {
+            return false;
+        }
+        self.unframed = false;
+        self.world.clear_presentation();
+        G::first_frame(&mut self.world, &self.input, &self.args);
+        if let Some(name) = self.world.presentation_written() {
+            panic!("Game::first_frame wrote presentation component `{name}`; write presentation state in Game::present, which runs right after it");
+        }
+        crate::scene::place_followers(&self.world);
+        self.world.propagate();
+        Self::present(&mut self.world, &self.args);
+        self.invalidate();
+        true
     }
     fn projected(&self, e: &Queued) -> i64 {
         e.world_us.unwrap_or_else(|| {
@@ -559,10 +733,22 @@ impl<G: Game> Sim<G> {
             self.period_ms = period;
         }
     }
+    /// The display period in use by the live scheduler, in milliseconds.
+    pub fn display_period_ms(&self) -> f64 {
+        self.period_ms
+    }
     fn phase_us(ms: f64) -> i128 {
         (ms * G::HZ as f64 * 1000.0).round() as i128
     }
     fn live_time(&self, now_ms: f64) -> LiveTime {
+        let delta = if self.paused_clock {
+            0.0
+        } else {
+            (now_ms - self.last_ms.unwrap_or(now_ms)).clamp(0.0, LIVE_GAP_LIMIT_MS)
+        };
+        self.live_time_after(delta)
+    }
+    fn live_time_after(&self, delta: f64) -> LiveTime {
         let mut live = self.live_time.unwrap_or(LiveTime {
             phase: self.world_us as i128 * G::HZ as i128,
             remainder: 0.0,
@@ -571,11 +757,6 @@ impl<G: Game> Sim<G> {
             // A known period at the first epoch has no preceding pose to jump.
             lookahead: Self::phase_us(self.period_ms.min(1000.0 / G::HZ as f64)) as f64,
         });
-        let delta = if self.paused_clock {
-            0.0
-        } else {
-            (now_ms - self.last_ms.unwrap_or(now_ms)).clamp(0.0, 250.0)
-        };
         if live.period_ms != self.period_ms {
             live.period_ms = self.period_ms;
             live.slew_left = None;
@@ -620,8 +801,30 @@ impl<G: Game> Sim<G> {
         live.lookahead.round() as i128
     }
     fn target(phase: i128, lookahead: i128) -> u64 {
+        Self::tick_boundary(phase, lookahead) as u64
+    }
+    fn tick_boundary(phase: i128, lookahead: i128) -> i128 {
         // ceil(horizon / step) - 1 with L; equality waits for the next frame.
-        ((phase + lookahead - i128::from(lookahead > 0)).max(0) / 1_000_000) as u64
+        (phase + lookahead - i128::from(lookahead > 0)).max(0) / 1_000_000
+    }
+    fn live_gap_ms(&self, now_ms: f64) -> Option<f64> {
+        let gap = (now_ms - self.last_ms?).min(i64::MAX as f64 / 1000.0);
+        (gap > LIVE_GAP_LIMIT_MS).then_some(gap)
+    }
+    fn live_advance_gap(&self, now_ms: f64, paused: bool) -> Option<LiveGap> {
+        let gap = self.live_gap_ms(now_ms)?;
+        let live = self.live_time_after(gap);
+        let target = Self::tick_boundary(live.phase, Self::lookahead(live));
+        let owed = (target - i128::from(self.world.tick())).max(0);
+        Some(LiveGap::Advance {
+            excess_ms: gap - LIVE_GAP_LIMIT_MS,
+            ticks_owed: u64::try_from(owed).unwrap_or(u64::MAX),
+            paused,
+        })
+    }
+    /// Take the last long gap consumed by a live advance or wake.
+    pub fn take_live_gap(&mut self) -> Option<LiveGap> {
+        self.live_gap.take()
     }
     fn exact_world_us(&self) -> i64 {
         let deadline = (self.world.tick() as u128 * 1_000_000).div_ceil(G::HZ as u128);
@@ -670,7 +873,16 @@ impl<G: Game> Sim<G> {
         &mut self,
         now_ms: f64,
         clock: Clock,
-        mut after: impl FnMut(&World, u32),
+        after: impl FnMut(&World, u32),
+    ) -> u32 {
+        self.advance_observed(now_ms, clock, after)
+    }
+    #[doc(hidden)]
+    pub fn advance_observed(
+        &mut self,
+        now_ms: f64,
+        clock: Clock,
+        mut observer: impl TickObserver,
     ) -> u32 {
         assert!(now_ms.is_finite(), "host clock must be finite");
         if self.setup_pending {
@@ -706,14 +918,19 @@ impl<G: Game> Sim<G> {
                 e.host_us = e.host_us.min(now);
             }
         }
-        if G::paused(&self.args) {
+        let paused = G::paused(&self.args);
+        let live_gap = if clock == Clock::Live {
+            self.live_advance_gap(now_ms, paused || self.paused_clock)
+                .or(self.live_gap)
+        } else {
+            self.live_gap
+        };
+        if paused {
             self.flush_paused(now);
-            self.world_us = self.exact_world_us();
-            self.live_time = None;
-            self.lookahead_us_hz = 0;
             self.paused_clock = true;
             self.last_us = Some(now);
             self.last_ms = Some(now_ms);
+            self.live_gap = live_gap;
             return 0;
         }
         let gap = now.saturating_sub(last);
@@ -759,9 +976,12 @@ impl<G: Game> Sim<G> {
             self.world.observe(&mut self.observations[0]);
         }
         while self.world.tick() < target {
+            let left = target - self.world.tick();
+            observer.before_tick(left);
             self.world.spans.borrow_mut().begin(self.world.tick() + 1);
             self.world.begin_tick();
             self.input.clear_edges();
+            self.retain_pointer_samples();
             self.sync_input();
             self.world.deliver_events(&mut self.input);
             let end = (self.world.tick() as u128 + 1) * 1_000_000;
@@ -773,6 +993,7 @@ impl<G: Game> Sim<G> {
                 })
             }) {
                 let e = self.queue.pop_front().unwrap();
+                self.sample_delivered_pointer(&e.event, e.host_sample);
                 let edit = matches!(&e.event, InputEvent::Message { text, .. }
                     if crate::world::edit::command(text).is_some()
                         && self.world.apply_set(text, self.development_edits));
@@ -829,11 +1050,14 @@ impl<G: Game> Sim<G> {
                     self.last_epoch.set(self.world.mutation_epoch());
                 }
             }
-            after(
+            // A tick may load a world at another tick: count what is left now.
+            observer.after_tick(
                 &self.world,
                 u32::try_from(target - self.world.tick()).unwrap_or(u32::MAX),
             );
         }
+        // Keep the note across paranoid restores within the tick loop.
+        self.live_gap = live_gap;
         u32::try_from(self.world.tick() - start).unwrap_or(u32::MAX)
     }
     fn alpha_numerator(&self) -> i128 {
@@ -876,6 +1100,12 @@ impl<G: Game> Sim<G> {
     /// Replacement generation for presentation caches; not saved or hashed.
     pub fn generation(&self) -> u64 {
         self.world.presentation_generation()
+    }
+    /// Advances when the picture is replaced: restart, restore and
+    /// [`World::invalidate_presentation`]. A paranoid rebuild advances
+    /// [`Self::generation`] (its restore makes a new world) but not this.
+    pub fn picture_generation(&self) -> u64 {
+        self.generation().wrapping_sub(self.paranoid_rebuilds)
     }
     /// Read simulation state.
     pub fn world(&self) -> &World {
@@ -1078,6 +1308,70 @@ impl<G: Game> Sim<G> {
             self.settle_delay.set(100);
         }
     }
+    /// Whether the canvas may stop drawing ([`Game::render_idle`]): the game
+    /// says so, and no input waits for a tick, no hold or tap matures on world
+    /// time and no table edit is pending.
+    pub fn render_idle(&self) -> bool {
+        !self.input_pending() && self.world_render_idle()
+    }
+
+    /// Device events or posts still waiting for a simulation tick.
+    pub fn input_pending(&self) -> bool {
+        !self.queue.is_empty()
+    }
+
+    /// Whether the game and its timers are idle after the last tick. A painted
+    /// host checks queued input separately so it can tick without drawing.
+    pub fn world_render_idle(&self) -> bool {
+        self.render_demand().is_none()
+    }
+
+    /// The first outstanding reason the simulation asks for another live frame.
+    pub fn render_demand(&self) -> Option<&'static str> {
+        if self.setup_pending {
+            Some("setup")
+        } else if self.input.next_deadline().is_some() {
+            Some("input-timer")
+        } else if self.world.table_pending_tick().is_some() {
+            Some("table-timer")
+        } else {
+            (!G::render_idle(&self.world, &self.args)).then_some("game-active")
+        }
+    }
+
+    /// Start counting applied sensor samples for a development-trust Android canvas.
+    pub fn count_draw_samples(&mut self) {
+        self.consumed_sensor_samples.get_or_insert(0);
+    }
+    /// Sensor samples applied since the preceding draw, when counting is enabled.
+    pub fn take_consumed_sensor_samples(&mut self) -> Option<u64> {
+        self.consumed_sensor_samples.as_mut().map(std::mem::take)
+    }
+    /// The display drew nothing since [`Sim::render_idle`] and draws again at
+    /// `now_ms`: the next live advance resumes as if the last frame were one
+    /// display period earlier, so the idle time runs no ticks. Input that
+    /// arrived meanwhile lands on the first tick. Seekable time never wakes.
+    pub fn wake(&mut self, now_ms: f64) {
+        let Some(last) = self.last_ms.filter(|_| now_ms.is_finite()) else {
+            return;
+        };
+        let period = if self.period_ms > 0.0 {
+            self.period_ms
+        } else {
+            1000.0 / G::HZ as f64
+        };
+        let from = now_ms - period;
+        if from > last {
+            if let Some(gap) = self.live_gap_ms(now_ms) {
+                let excess_ms = gap - period.max(LIVE_GAP_LIMIT_MS);
+                if excess_ms > 0.0 {
+                    self.live_gap = Some(LiveGap::Wake { excess_ms });
+                }
+            }
+            self.last_ms = Some(from);
+            self.last_us = Some(micros(from));
+        }
+    }
     /// Pending input and unobserved mutations prevent rest unless time is paused.
     pub fn quiescent(&self) -> bool {
         self.check_epoch();
@@ -1126,6 +1420,22 @@ impl<G: Game> Sim<G> {
             reasons.push(format!("input trigger {action}"));
         }
         reasons
+    }
+    /// The next tick in the host's clock, for interleaving surface delivery
+    /// with Contract timers during a seek (LLP 1012, LLP 1046.003).
+    pub(crate) fn next_tick_at(&self) -> f64 {
+        self.check_epoch();
+        let tick = ((self.world.tick() as u128 + 1) * 1_000_000).div_ceil(G::HZ as u128);
+        let next = i64::try_from(tick).unwrap_or(i64::MAX);
+        let base = if self.live_time.is_some() {
+            self.exact_world_us()
+        } else {
+            self.world_us
+        };
+        self.last_us
+            .unwrap_or(0)
+            .saturating_add(next.saturating_sub(base)) as f64
+            / 1000.0
     }
     pub(crate) fn settle_at(&self, settle: bool) -> f64 {
         self.check_epoch();

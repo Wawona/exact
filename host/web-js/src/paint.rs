@@ -3,9 +3,17 @@
 use exact_kernel::{paint_order, NodeFacts, NodeType, PropId, SortedMap, StyleId, StyleProps};
 use exact_plan::{BindingKind, BindingsRow, Plan};
 
-/// The authored integer, shared by the CSS write and the paint fact.
-pub const Z_INDEX: &str =
-    "v=>v!=null&&v!==\"auto\"?Math.max(-2147483645,Math.min(2147483645,Math.trunc(Number(v)))):null";
+/// The CSS value, with NaN for a value outside the row's grammar.
+pub const Z_INDEX: &str = r#"v=>{
+  if(v==null)return null;
+  if(typeof v==='string'){
+    const t=v.trim();
+    if(!t)return null;
+    if(/^(auto|unset)$/i.test(t))return t.toLowerCase();
+  }
+  const n=typeof v==='number'?v:typeof v==='string'&&/^[+-]?\d+$/.test(v.trim())?Number(v):NaN;
+  return Number.isInteger(n)&&n>=-2147483648&&n<=2147483647?Math.max(-2147483645,Math.min(2147483645,n)):NaN;
+}"#;
 
 const MOTION: [StyleId; 4] = [
     StyleId::Transition,
@@ -13,6 +21,143 @@ const MOTION: [StyleId; 4] = [
     StyleId::LayoutTransition,
     StyleId::ExitAnimation,
 ];
+
+/// `motion-words.js`, its one placeholder filled.
+pub(super) fn motion_words() -> String {
+    include_str!("../motion-words.js").replace(
+        "MAX_LINEAR_STOPS",
+        &exact_motion::easing::MAX_LINEAR_STOPS.to_string(),
+    )
+}
+
+/// The transition grammar, its paint policy and the last curve covering layout.
+#[allow(clippy::field_reassign_with_default)]
+pub(super) fn transitions(words: &str, sampler: &str) -> String {
+    exact_motion::link_transitions();
+    let properties: std::collections::BTreeMap<_, _> = exact_motion::Property::ALL
+        .iter()
+        .flat_map(|p| [p.name(), p.css_name()])
+        .chain(["all", "border-color"])
+        .chain(exact_motion::Property::TRANSITION_ONLY.map(|p| p.name()))
+        .filter_map(|name| {
+            let transition = exact_motion::Transitions::parse(name).ok()?;
+            let mut style = StyleProps::default();
+            style.transition = transition;
+            style.mask.set(StyleId::Transition);
+            Some((name, own(&style).policy))
+        })
+        .collect();
+    include_str!("../transition-paint.js")
+        .replace(
+            "MAX_TRANSITIONS",
+            &exact_motion::MAX_TRANSITIONS.to_string(),
+        )
+        .replace("WORDS", words)
+        .replace("SAMPLER", sampler)
+        .replace("LAYOUT_EXTENT", &exact_motion::LAYOUT_EXTENT.to_string())
+        .replace("PROPERTIES", &serde_json::to_string(&properties).unwrap())
+}
+
+/// Lower the bound row before CSS rewrites the composed properties and springs.
+pub(super) fn press_timing_map(
+    parser: &str,
+    sampler: &str,
+    written: bool,
+    diagnostic: Option<(&str, &str)>,
+) -> String {
+    let properties: std::collections::BTreeSet<_> = exact_web::css::PRESS_ROWS
+        .into_iter()
+        .map(|(_, p)| p.css_name())
+        .collect();
+    let (args, invalid) = match diagnostic {
+        Some((say, view)) => (
+            "(v,el)",
+            format!("{{{say}(`view ${{{view}(el)}}: invalid press-transition value ${{JSON.stringify(v)}}; unset`);return {written}?'{{}}':null;}}"),
+        ),
+        None => ("v", format!("return {written}?'{{}}':null;")),
+    };
+    format!(
+        r#"{args}=>{{
+            const items={{}}, names={};
+            const parsed=({parser})(v,false,(property,duration,delay,curve,spring,easing)=>{{
+                const covered=property==null||property==='all'?names:names.filter(p=>p===property);
+                if(!covered.length)return;
+                let item;
+                if(spring){{
+                    const {{sample,coefficients}}={sampler};
+                    const values=coefficients(spring), timing=values&&sample(values);
+                    if(timing){{
+                        const [seconds,curve]=timing;
+                        item=[seconds*1000,delay*1000,curve];
+                    }}
+                }}else if(duration+delay>0){{
+                    item=[duration*1000,delay*1000,easing(curve,true)];
+                }}
+                for(const name of covered)items[name]=item;
+            }});
+            if(!parsed){invalid}
+            return parsed.held||({written}&&v!=null)?JSON.stringify(items):null;
+        }}"#,
+        serde_json::json!(properties)
+    )
+}
+
+fn animations(plan: &Plan, words: &str) -> String {
+    let names: Vec<_> = plan
+        .keyframes
+        .iter()
+        .filter(|k| {
+            exact_motion::Keyframes::parse(plan.str(k.css)).is_ok_and(|f| {
+                f.0.iter().any(|k| {
+                    k.values.iter().any(|(p, _)| {
+                        matches!(
+                            p,
+                            exact_motion::Property::Opacity
+                                | exact_motion::Property::Translate
+                                | exact_motion::Property::Scale
+                                | exact_motion::Property::Rotate
+                                | exact_motion::Property::Layout
+                        )
+                    })
+                })
+            })
+        })
+        .map(|k| plan.str(k.name))
+        .collect();
+    // Insert authored names last. A keyframes named MAX_ANIMATIONS must keep its name.
+    include_str!("../animation-paint.js")
+        .replace("MAX_ANIMATIONS", &exact_motion::MAX_ANIMATIONS.to_string())
+        .replace("WORDS", words)
+        .replace("NAMES", &serde_json::to_string(&names).unwrap())
+}
+
+#[derive(Clone, Copy)]
+pub enum Parser {
+    Transition,
+    Animation,
+}
+
+impl Parser {
+    pub(super) fn source(self, plan: &Plan, words: &str, sampler: &str) -> String {
+        match self {
+            Self::Transition => transitions(words, sampler),
+            Self::Animation => animations(plan, words),
+        }
+    }
+
+    pub fn emit(self, plan: &Plan, uses: &mut crate::code::Uses) -> String {
+        let words = uses.constant("$motionWords", motion_words);
+        // (Only a transition's parser lowers a spring, for a layout row's text)
+        let (name, sampler) = match self {
+            Self::Transition => (
+                "$parseTransition",
+                uses.constant("$transitionSpring", crate::style::transition_spring),
+            ),
+            Self::Animation => ("$animationStacks", String::new()),
+        };
+        uses.constant(name, || self.source(plan, &words, &sampler))
+    }
+}
 
 fn own(style: &StyleProps) -> paint_order::Own {
     paint_order::own_from(paint_order::Facts {
@@ -49,11 +194,17 @@ const DIM: u32 = 131072;
 pub fn attributes(node: &NodeFacts<'_>, attrs: &mut SortedMap<String, String>) {
     let s = node.style;
     let mut authored = s.clone();
-    for row in MOTION.into_iter().chain([StyleId::ZIndex]) {
+    for row in MOTION
+        .into_iter()
+        .chain([StyleId::ZIndex, StyleId::PressTranslate])
+    {
         authored.mask.clear(row);
     }
     let mut policy = StyleProps::default();
-    for row in MOTION.into_iter().chain([StyleId::TintColor]) {
+    for row in MOTION
+        .into_iter()
+        .chain([StyleId::TintColor, StyleId::PressTranslate])
+    {
         if s.mask.has(row) {
             policy.mask.set(row);
         }
@@ -87,10 +238,7 @@ pub fn attributes(node: &NodeFacts<'_>, attrs: &mut SortedMap<String, String>) {
         (ISOLATION, s.isolation == exact_kernel::Isolation::Isolate),
         (ROOT, node.is_root),
         (LAYOUT, s.mask.has(StyleId::LayoutTransition)),
-        (
-            ABSOLUTE,
-            s.position_type == exact_kernel::PositionType::Absolute,
-        ),
+        (ABSOLUTE, s.position_type.is_out_of_flow()),
         (WRAP, s.wrap_flow == exact_kernel::WrapFlow::Both),
         (TEXT, node.node_type == NodeType::Text),
         (
@@ -126,12 +274,10 @@ pub fn attributes(node: &NodeFacts<'_>, attrs: &mut SortedMap<String, String>) {
     if bits & ISOLATION != 0 {
         attrs.insert("data-exact-own-isolation".into(), String::new());
     }
-    if s.mask.has(StyleId::ZIndex) {
+    if let Some(z) = s.z_index.filter(|_| s.mask.has(StyleId::ZIndex)) {
         attrs.insert(
             "data-exact-zi".into(),
-            s.z_index
-                .clamp(-paint_order::Z_MAX, paint_order::Z_MAX)
-                .to_string(),
+            z.clamp(-paint_order::Z_MAX, paint_order::Z_MAX).to_string(),
         );
     }
 }
@@ -157,20 +303,53 @@ pub fn needed(plan: &Plan, parts: &[Option<exact_web::host::template::Parts>]) -
                 .map(|b| plan.binding(b))
                 .any(|b| {
                     crate::style::literal(plan, plan.code(b.expr)).is_none()
-                        && binding(
+                        && binding_with_props(
                             plan,
                             NodeType::from_wire(plan.nodes.get(i).unwrap().node_type).unwrap(),
                             &b,
+                            Some(&[]),
+                            |_| String::new(),
                         )
                         .is_some()
+                })
+            || plan
+                .media_for(exact_plan::NodesId(i as u32))
+                .iter()
+                .any(|m| {
+                    m.bindings.iter().map(|b| plan.binding(b)).any(|b| {
+                        binding_with_props(
+                            plan,
+                            NodeType::from_wire(plan.nodes.get(i).unwrap().node_type).unwrap(),
+                            &b,
+                            Some(&[]),
+                            |_| String::new(),
+                        )
+                        .is_some()
+                    })
                 })
     })
 }
 
 /// The attribute and its value expression, with `v` the binding's value.
 /// The tests are own_from's value tests, in the row's authored vocabulary.
+#[cfg(test)]
+pub fn binding(
+    plan: &Plan,
+    kind: NodeType,
+    b: &BindingsRow,
+    parser: impl FnOnce(Parser) -> String,
+) -> Option<(String, String)> {
+    binding_with_props(plan, kind, b, None, parser)
+}
+
 #[allow(clippy::field_reassign_with_default)]
-pub fn binding(plan: &Plan, kind: NodeType, b: &BindingsRow) -> Option<(String, String)> {
+pub fn binding_with_props(
+    plan: &Plan,
+    kind: NodeType,
+    b: &BindingsRow,
+    props: Option<&[(String, String)]>,
+    parser: impl FnOnce(Parser) -> String,
+) -> Option<(String, String)> {
     let bits = |value: String| Some((format!("data-exact-f-{}-{}", b.kind as u8, b.id), value));
     let flag = |bit: u32, test: &str| bits(format!("({test})?{bit}:0"));
     if b.kind == BindingKind::Prop {
@@ -181,7 +360,7 @@ pub fn binding(plan: &Plan, kind: NodeType, b: &BindingsRow) -> Option<(String, 
             PropId::Disabled if kind == NodeType::Control => flag(DISABLED, "v===true"),
             PropId::ImageSource if kind == NodeType::Image => flag(POLICY, "v!=null&&String(v).startsWith(\"symbol:\")"),
             PropId::BackgroundMaterial => flag(POLICY, "v!=null&&v!==\"none\""),
-            PropId::NavigationPresentation => flag(POLICY, "v===\"modal\""),
+            PropId::NavigationPresentation => flag(POLICY, "v===\"modal\"||v===\"popover\""),
             PropId::SemanticTag => flag(OUTSIDE, "v===\"dialog\""),
             PropId::Popover => flag(OUTSIDE, "v!=null"),
             _ => None,
@@ -190,85 +369,57 @@ pub fn binding(plan: &Plan, kind: NodeType, b: &BindingsRow) -> Option<(String, 
     let id = StyleId::from_bit(b.id as u32)?;
     let test = match id {
         StyleId::PositionType => return bits(format!(
-            "v==null||v===\"static\"?0:{POSITION}|(v===\"sticky\"?{STACK}:0)|(v===\"absolute\"?{ABSOLUTE}:0)")),
+            "v==null||v===\"static\"?0:{POSITION}|(v===\"sticky\"||v===\"fixed\"?{STACK}:0)|(v===\"absolute\"||v===\"fixed\"?{ABSOLUTE}:0)")),
         StyleId::Display => return flag(FLEX, "v===\"flex\"||v===\"grid\""),
-        StyleId::ZIndex => return Some(("data-exact-zi".into(), format!("({Z_INDEX})(v)"))),
+        StyleId::ZIndex => return Some(("data-exact-zi".into(), format!("(z=>Number.isInteger(z)?z:null)(({Z_INDEX})(v))"))),
         StyleId::WrapFlow => return flag(WRAP, "v===\"both\""),
         StyleId::TintColor if kind == NodeType::Image => return flag(POLICY, "v!=null"),
         StyleId::Isolation => return flag(ISOLATION | STACK, "v===\"isolate\""),
-        // Set where the kernel accepts a value named by the binding.
-        StyleId::LayoutTransition | StyleId::ExitAnimation => {
-            let (bits, values) = if id == StyleId::LayoutTransition {
-                (LAYOUT | POLICY, crate::presence::layout_transitions(plan, plan.code(b.expr)))
-            } else {
-                (POLICY, crate::presence::exit_animations(plan, plan.code(b.expr), false))
-            };
+        StyleId::LayoutTransition => return flag(LAYOUT | POLICY, &format!("({})(v,false)?.held", parser(Parser::Transition))),
+        // Exits still resolve names and keyframes at build time.
+        StyleId::ExitAnimation => {
+            let values = crate::presence::exit_animations(plan, plan.code(b.expr), false);
             let table = serde_json::to_string(&values.held.keys().collect::<Vec<_>>()).unwrap();
-            return flag(bits, &format!("typeof v===\"string\"&&{table}.includes(v)"));
+            return flag(POLICY, &format!("typeof v===\"string\"&&{table}.includes(v)"));
         }
         StyleId::Transition => {
-            let properties: std::collections::BTreeMap<_, _> = exact_motion::Property::ALL
-                .iter()
-                .flat_map(|p| [p.name(), p.css_name()])
-                .chain(["all", "border-color"])
-                .filter_map(|name| {
-                    let transition = exact_motion::Transitions::parse(name).ok()?;
-                    // This row is behind DerefMut; it cannot be a StyleProps initializer.
-                    let mut style = StyleProps::default();
-                    style.transition = transition;
-                    style.mask.set(StyleId::Transition);
-                    Some((name, own(&style).policy))
-                })
-                .collect();
-            let predicate = include_str!("../transition-paint.js")
-                .replace("PROPERTIES", &serde_json::to_string(&properties).unwrap())
-                .replace("MAX_TRANSITIONS", &exact_motion::MAX_TRANSITIONS.to_string())
-                .replace("MAX_LINEAR_STOPS", &exact_motion::easing::MAX_LINEAR_STOPS.to_string());
-            return flag(POLICY, &format!("({predicate})(v)"));
+            return flag(POLICY, &format!("({})(v,false)?.stacks", parser(Parser::Transition)));
         }
         StyleId::Animation => {
-            let names: Vec<_> = plan
-                .keyframes
-                .iter()
-                .filter(|k| {
-                    exact_motion::Keyframes::parse(plan.str(k.css)).is_ok_and(|f| {
-                        f.0.iter().any(|k| {
-                            k.values.iter().any(|(p, _)| {
-                                matches!(
-                                    p,
-                                    exact_motion::Property::Opacity
-                                        | exact_motion::Property::Translate
-                                        | exact_motion::Property::Scale
-                                        | exact_motion::Property::Rotate
-                                        | exact_motion::Property::Layout
-                                )
-                            })
-                        })
-                    })
-                })
-                .map(|k| plan.str(k.name))
-                .collect();
-            return flag(
-                POLICY,
-                &format!(
-                    "v!=null&&String(v).split(/[\\s,]+/).some(n=>{}.includes(n))",
-                    serde_json::to_string(&names).unwrap()
-                ),
-            );
+            return flag(POLICY, &format!("({})(v)", parser(Parser::Animation)));
         }
         // A number token's name (LLP 1121 D7) stands for its value: one that
         // varies may be below 1; a name no token has is unset, 1.
-        StyleId::Opacity => {
+        StyleId::Opacity | StyleId::PressScale => {
+            let owned_props = (id == StyleId::PressScale
+                && props.is_none()
+                && plan.theme.iter().any(|r| r.kind == 2))
+            .then(|| crate::modes::properties(plan));
+            let active_props = (id == StyleId::PressScale)
+                .then(|| props.or(owned_props.as_deref()))
+                .flatten();
             let tokens: Vec<String> = plan
                 .theme
                 .iter()
                 .filter(|r| r.kind == 2)
                 .map(|r| {
-                    let value = if r.slices.len > 0 { "0" } else { plan.str(r.value).trim() };
+                    let is_var = active_props.map_or(r.slices.len > 0, |p| {
+                        p.iter().any(|(n, _)| n == plan.str(r.name))
+                    });
+                    let value = if is_var { "0" } else { plan.str(r.value).trim() };
                     format!("{}:{value}", serde_json::to_string(plan.str(r.name)).unwrap())
                 })
                 .collect();
-            let test = if tokens.is_empty() {
+            let test = if id == StyleId::PressScale {
+                let tok = if tokens.is_empty() {
+                    String::new()
+                } else {
+                    format!("const k={{{}}}[t];if(k!==undefined)return k!==1;", tokens.join(","))
+                };
+                format!(
+                    "(()=>{{if(v==null)return false;const t=String(v).trim();if(!t||/^(?:unset|initial|inherit|revert|revert-layer)$/i.test(t))return false;{tok}const n=Number(t);return Number.isFinite(n)?n!==1:/^(?:var|calc)\\(/i.test(t)}})()"
+                )
+            } else if tokens.is_empty() {
                 "v!=null&&Number(v)<1".to_string()
             } else {
                 format!(
@@ -278,11 +429,13 @@ pub fn binding(plan: &Plan, kind: NodeType, b: &BindingsRow) -> Option<(String, 
             };
             return flag(STACK, &test);
         }
-        StyleId::PressScale => "v!=null&&Number(v)!==1",
         StyleId::Perspective => "v!=null&&parseFloat(v)>0",
+        StyleId::PressTranslate => return flag(POLICY, "v!=null&&String(v).trim()!==\"\"&&!/^(none|unset|initial|inherit|revert|revert-layer)$/i.test(String(v).trim())"),
+        // A `rotate` row stacks at any angle, as the kernel counts it (paint_order.rs `own_from`): `none` is the
+        // zero angle, which rows.rs writes as `0deg`.
+        StyleId::Rotate => "v!=null",
         StyleId::Translate
         | StyleId::Scale
-        | StyleId::Rotate
         | StyleId::Transform
         | StyleId::Filter
         | StyleId::BackdropFilter
@@ -301,6 +454,7 @@ pub fn runtime(plan: &Plan) -> String {
         plan.nodes
             .iter()
             .flat_map(|n| n.bindings.iter())
+            .chain(plan.media.iter().flat_map(|m| m.bindings.iter()))
             .map(|b| plan.binding(b))
             .any(|b| b.kind == BindingKind::Style && b.id == id as u16)
     };
@@ -317,4 +471,32 @@ pub fn runtime(plan: &Plan) -> String {
             style(StyleId::LayoutTransition)
         ),
     )
+}
+
+#[cfg(test)]
+mod position_fixed_tests {
+    #[test]
+    fn position_fixed_emits_css_and_stacking_context_bits() {
+        let plan = contract::compile(
+            r#"component App
+  state pinned = true
+  view
+    column
+      row testId="hdr" position="fixed" top=0 left=0 right=0 height=56 z-index=10
+        text "Pinned"
+      box testId="dyn" position=(pinned ? "fixed" : "relative")
+"#,
+        )
+        .unwrap();
+        let emitted = crate::emit::emit(&plan, false, false).unwrap();
+        assert!(
+            emitted.css.contains("position:fixed") || emitted.js.contains("position:fixed"),
+            "static position=fixed emits CSS declaration"
+        );
+        assert!(
+            emitted.js.contains("\"fixed\""),
+            "dynamic position=fixed binding emitted in JS: {}",
+            emitted.js
+        );
+    }
 }

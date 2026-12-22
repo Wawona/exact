@@ -9,6 +9,10 @@ use exact_runner::{
 };
 use std::sync::{Arc, Mutex};
 
+/// The host work these tests hand out (LLP 1047.001 D12).
+struct TestWork;
+impl exact_runner::HostWork for TestWork {}
+
 const SOURCE: &str = r##"shape Row
   n: number
 component App
@@ -56,6 +60,7 @@ struct Seen {
 struct Source {
     keeps: bool,
     seen: Arc<Mutex<Seen>>,
+    row_request: Request,
 }
 
 fn row(n: f64) -> Value {
@@ -75,10 +80,11 @@ impl DataSource for Source {
     ) -> Result<Answer, DataError> {
         match source {
             // Each argument its own request, so newer ones replace it.
-            "row" => Ok(Answer::Later(Request::post_json(
-                &format!("https://example.test/row/{:?}", args[0]),
-                "{}",
-            ))),
+            "row" => {
+                let mut request = self.row_request.clone();
+                request.url = format!("https://example.test/row/{:?}", args[0]);
+                Ok(Answer::Later(request))
+            }
             "bad" if args[1] == Value::Bool(true) => Err(DataError::UnknownSource("bad".into())),
             "bad" | "now" => Ok(Answer::Now(row(0.0))),
             "post" => Ok(Answer::Later(Request::post_json(
@@ -149,10 +155,15 @@ impl DataSource for Source {
 }
 
 fn boot(keeps: bool) -> (Runner<Source>, Arc<Mutex<Seen>>) {
+    boot_request(keeps, Request::post_json("https://example.test/row", "{}"))
+}
+
+fn boot_request(keeps: bool, row_request: Request) -> (Runner<Source>, Arc<Mutex<Seen>>) {
     let seen = Arc::new(Mutex::new(Seen::default()));
     let source = Source {
         keeps,
         seen: seen.clone(),
+        row_request,
     };
     let plan = contract::compile(SOURCE).unwrap();
     let mut r = Runner::boot(
@@ -221,11 +232,15 @@ fn a_let_go_post_the_source_keeps_runs_to_its_end() {
 #[test]
 fn a_request_with_effects_is_in_flight_until_it_lands_kept_or_not() {
     let (mut r, _) = boot(true);
-    let background =
-        |r: &exact_runner::Runner<_>| exact_runner::agent::handle(r, r#"{"op":"background"}"#);
+    let background = |r: &exact_runner::Runner<_>| -> bool {
+        let reply: serde_json::Value =
+            serde_json::from_str(&exact_runner::agent::handle(r, r#"{"op":"background"}"#))
+                .unwrap();
+        reply["mustFinish"].as_bool().unwrap()
+    };
     let (kept, reader) = first(&mut r);
     assert!(r.effects_in_flight(), "the POST is out");
-    assert_eq!(background(&r), r#"{"mustFinish":true}"#);
+    assert!(background(&r));
     r.act("bump", vec![]).unwrap();
     let newer = (r.take_requests().into_iter())
         .find(|o| o.request.url.contains("/row/"))
@@ -236,7 +251,50 @@ fn a_request_with_effects_is_in_flight_until_it_lands_kept_or_not() {
     r.fulfill(kept, ok()).unwrap();
     assert!(r.holds(reader), "the GET is still out");
     assert!(!r.effects_in_flight(), "a GET has no effects");
-    assert_eq!(background(&r), r#"{"mustFinish":false}"#);
+    assert!(!background(&r));
+}
+
+#[test]
+fn a_held_mark_does_not_change_an_uploads_lifetime() {
+    for held in [false, true] {
+        let mut request =
+            Request::post_json("https://example.test/row", "").body_from("app:/data/a");
+        request.held = held;
+        let (mut r, seen) = boot_request(true, request);
+        let (upload, _) = first(&mut r);
+        let background = |r: &Runner<_>| -> bool {
+            let reply: serde_json::Value =
+                serde_json::from_str(&exact_runner::agent::handle(r, r#"{"op":"background"}"#))
+                    .unwrap();
+            reply["mustFinish"].as_bool().unwrap()
+        };
+        assert!(r.in_flight().contains(&("row".to_string(), upload)));
+        assert!(!r
+            .held_requests()
+            .iter()
+            .any(|(_, ticket)| *ticket == upload));
+        assert!(r.effects_in_flight(), "held mark: {held}");
+        assert!(background(&r));
+
+        r.act("bump", vec![]).unwrap();
+        assert!(seen.lock().unwrap().offered.contains(&(1, false)));
+        assert!(r.holds(upload));
+        assert!(r.pending().contains(&("module work".to_string(), upload)));
+        let newer = r
+            .take_requests()
+            .into_iter()
+            .find(|o| o.request.url.contains("/row/"))
+            .unwrap()
+            .ticket;
+        r.fulfill(newer, ok()).unwrap();
+        assert!(r.effects_in_flight(), "the kept upload is still out");
+        assert!(background(&r));
+        assert!(r.fulfill(upload, ok()).unwrap().is_some());
+        assert_eq!(seen.lock().unwrap().landed, [77]);
+        assert!(!r.holds(upload));
+        assert!(!r.effects_in_flight());
+        assert!(!background(&r));
+    }
 }
 
 /// A source that keeps nothing (a Rust data source's default): the host
@@ -610,7 +668,9 @@ mod tool_authority {
         ) -> Result<Option<Request>, DataError> {
             if self.remaining > 0 {
                 self.remaining -= 1;
-                return Ok(Some(Request::continuation(900 + self.remaining as u64)));
+                return Ok(Some(Request::continuation::<super::TestWork>(
+                    900 + self.remaining as u64,
+                )));
             }
             self.module_landed(s, token, outcome)?;
             Ok(None)
@@ -702,4 +762,62 @@ mod tool_authority {
             );
         }
     }
+}
+
+fn retirement_before_reply(during_commit: bool) {
+    #[derive(Default)]
+    struct Retires(exact_runner::ModuleIdentity, bool);
+    impl DataSource for Retires {
+        fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
+            Err(DataError::UnknownSource(source.into()))
+        }
+        fn answer(&mut self, _: &mut Store, _: &str, args: &[Value]) -> Result<Answer, DataError> {
+            if args[0] == Value::Number(1.) {
+                return Ok(Answer::Now(Value::str("new")));
+            }
+            let mut request = Request::post_json("https://example.test/write", "{}");
+            request.fetch = Some(7);
+            Ok(Answer::Later(request))
+        }
+        fn keep_sent(&mut self, _: &Store, calls: &[InFlight<'_>], _: bool) -> Vec<Option<u64>> {
+            if self.1 && !calls.is_empty() {
+                self.0.retire("heap exhausted".into());
+            }
+            calls.iter().map(|call| call.fetch).collect()
+        }
+        fn module_identity(&self, _: &str) -> Option<exact_runner::ModuleIdentity> {
+            Some(self.0.clone())
+        }
+        fn module_landed(&mut self, _: &mut Store, _: u64, _: Outcome) -> Result<(), DataError> {
+            panic!("a retired executor must never receive the reply");
+        }
+    }
+    let plan = contract::compile("component App\n  state n = 0\n  resource row = row(n) as shape string\n  action replace\n    n = 1\n  view\n    text row\n").unwrap();
+    let identity = exact_runner::ModuleIdentity::default();
+    let mut r = Runner::boot(
+        plan,
+        Retires(identity.clone(), during_commit),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let old = r.take_requests().remove(0);
+    r.act("replace", vec![]).unwrap();
+    if !during_commit {
+        identity.retire("heap exhausted".into());
+    }
+    r.fulfill(old.ticket, ok()).unwrap();
+    assert!(exact_runner::agent::logs(&r, 0).contains("executor retired: heap exhausted"));
+    assert!(r.pending().is_empty());
+}
+
+#[test]
+fn retirement_during_keep_sent_is_heard_before_an_immediate_reply() {
+    retirement_before_reply(true);
+}
+
+#[test]
+fn retirement_after_keep_sent_is_heard_before_an_immediate_reply() {
+    retirement_before_reply(false);
 }

@@ -60,6 +60,8 @@ struct SnapshotStyle {
     init(_ node: HeadlessSession.Node) { rows = node.style }
 
     func has(_ key: String) -> Bool { rows[key] != nil }
+    /// Whether the author wrote row `key` on this node, not only inherited it (LLP 1115.000 D2).
+    func wrote(_ key: String) -> Bool { rows["written"]?.array?.contains(.string(key)) ?? false }
     func number(_ key: String) -> CGFloat? { rows[key]?.number.map { CGFloat($0) } }
     func string(_ key: String) -> String? { rows[key]?.string }
     /// Points, or a percentage against a basis; a calculation is refused by
@@ -84,6 +86,57 @@ struct SnapshotStyle {
         let style = string("border_style_top") ?? "none"
         guard style != "none", style != "hidden" else { return 0 }
         return number("border_width_top") ?? 0
+    }
+}
+
+/// The tint an authored `accent-color` set around a view (`Accent`); nil
+/// is the platform's accent, which a widget's tint is.
+/// SwiftUI resolves its own tint for no one (`TintShapeStyle` resolves to
+/// `Never`, and a tint made from `.tint` recurses), so the snapshot keeps it.
+private struct SnapshotTintKey: EnvironmentKey { static let defaultValue: Color? = nil }
+extension EnvironmentValues {
+    var snapshotTint: Color? {
+        get { self[SnapshotTintKey.self] }
+        set { self[SnapshotTintKey.self] = newValue }
+    }
+}
+
+/// A colour row where a tint is in effect (LLP 1116.001 D2), as the iOS
+/// host draws it: a tint role (`AccentColor`; `Highlight`, `@tint/0.2` on
+/// iOS) is the tint in effect at its share, never the wire's fallback.
+@available(iOS 17.0, macOS 14.0, watchOS 10.0, visionOS 26.0, *)
+enum SnapshotTint {
+    /// The tint `row` gives a view in place of the tint in effect, `around`
+    /// (nil: the platform's): nil where it leaves that tint (none, `auto`,
+    /// the tint itself); a role's share of it; any other colour as written.
+    static func given(_ row: ColorRow?, around: Color?, dark: Bool) -> Color? {
+        if let share = share(row) { return share < 1 ? (around ?? platform(dark: dark)).opacity(share) : nil }
+        return SnapshotColor.color(row, dark: dark)
+    }
+    /// The colour `row` draws where no view's tint reaches (the system's
+    /// tint of a Live Activity) and `around` is the tint (nil: the platform's).
+    static func color(_ row: ColorRow?, around: Color?, dark: Bool) -> Color? {
+        if let share = share(row) { return (around ?? platform(dark: dark)).opacity(share) }
+        return SnapshotColor.color(row, dark: dark)
+    }
+    /// The colour an `accent-color` row makes its subtree's tint: one of its
+    /// own, not `auto` and not a tint role, which leave the tint in effect,
+    /// as UIKit's `tintColor` nil does (`NodeView.applyAccentTint`).
+    static func accent(_ row: ColorRow?, dark: Bool) -> Color? {
+        share(row) == nil ? SnapshotColor.color(row, dark: dark) : nil
+    }
+    /// The platform's accent as a fixed colour in the appearance drawn:
+    /// `Color.accentColor` given as a tint resolves by the tint, itself, and
+    /// never returns.
+    private static func platform(dark: Bool) -> Color {
+        var environment = EnvironmentValues()
+        environment.colorScheme = dark ? .dark : .light
+        return Color(Color.accentColor.resolve(in: environment))
+    }
+    /// A tint role's share of the tint.
+    private static func share(_ row: ColorRow?) -> Double? {
+        guard case .platform(let name, _)? = row, name.hasPrefix("@tint") else { return nil }
+        return name.contains("/") ? Double(name.split(separator: "/").last ?? "") ?? 1 : 1
     }
 }
 
@@ -133,7 +186,8 @@ enum SnapshotColor {
     private static func named(_ name: String, context: Context) -> AnyShapeStyle? {
         if name.hasPrefix("@tint") {
             let alpha = name.contains("/") ? Double(name.split(separator: "/").last ?? "") ?? 1 : 1
-            return AnyShapeStyle(Color.accentColor.opacity(alpha))
+            // The environment's tint, which an `accent-color` around the node sets.
+            return AnyShapeStyle(TintShapeStyle.tint.opacity(alpha))
         }
         switch (context, name) {
         case (.ink, "labelColor"), (.ink, "textColor"): return AnyShapeStyle(.primary)
@@ -201,15 +255,10 @@ enum SnapshotColor {
 /// Bundle and loose-file lookup share the containing app, including a Mac appex's extra Contents level.
 public enum SnapshotBundles {
     public static func containingApp(of bundle: Bundle) -> Bundle? {
-        var url = bundle.bundleURL
-        guard url.pathExtension == "appex" else { return nil }
-        #if os(macOS)
-        url.deleteLastPathComponent()
-        #endif
-        return Bundle(url: url.deletingLastPathComponent().deletingLastPathComponent())
+        IconAsset.containingApp(of: bundle)
     }
     public static func all(for bundle: Bundle) -> [Bundle] {
-        [bundle] + (containingApp(of: bundle).map { [$0] } ?? [])
+        IconAsset.bundles(for: bundle)
     }
     public static func imageRoots(for bundle: Bundle) -> [URL] {
         all(for: bundle).compactMap(\.resourceURL)
@@ -252,31 +301,18 @@ struct RoundedOutline: Shape {
 @available(iOS 17.0, macOS 14.0, watchOS 10.0, visionOS 26.0, *)
 struct ClipPathRow: Shape {
     let evenOdd: Bool
-    let commands: [(String, [CGFloat])]
+    let value: BatchValue
 
     init?(_ value: BatchValue?) {
-        guard case .object(let object)? = value, let list = object["commands"]?.array, !list.isEmpty else { return nil }
+        guard let value, case .object(let object) = value,
+              object["shape"] != nil || object["commands"]?.array?.isEmpty == false else { return nil }
         evenOdd = object["rule"]?.string == "evenodd"
-        commands = list.compactMap { command in
-            guard let pair = command.array, let kind = pair.first?.string else { return nil }
-            return (kind, (pair.last?.numbers ?? []).map { CGFloat($0) })
-        }
+        self.value = value
     }
 
     func path(in rect: CGRect) -> Path {
-        var p = Path()
-        for (kind, v) in commands {
-            func point(_ i: Int) -> CGPoint { CGPoint(x: rect.minX + v[i], y: rect.minY + v[i + 1]) }
-            switch kind {
-            case "M" where v.count == 2: p.move(to: point(0))
-            case "L" where v.count == 2: p.addLine(to: point(0))
-            case "Q" where v.count == 4: p.addQuadCurve(to: point(2), control: point(0))
-            case "C" where v.count == 6: p.addCurve(to: point(4), control1: point(0), control2: point(2))
-            case "Z": p.closeSubpath()
-            default: break
-            }
-        }
-        return p
+        guard let path = ClipGeometry.path(value, size: rect.size) else { return Path() }
+        return Path(path).offsetBy(dx: rect.minX, dy: rect.minY)
     }
 
     /// A rule is the shape's fill style, which `clipShape` takes.

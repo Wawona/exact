@@ -135,6 +135,8 @@ impl Lowerer<'_> {
             children,
             span,
             instance,
+            place: None,
+            panel: None,
         };
         let mut out = Vec::new();
         if let Some(title) = title {
@@ -188,12 +190,8 @@ impl Lowerer<'_> {
                     _ => None,
                 }
             }
-            Node::When {
-                then, otherwise, ..
-            } => all(&[then, otherwise]),
-            Node::Each { body, .. } => all(&[body]),
-            Node::Match { some, none, .. } => all(&[&some.1, none]),
             Node::Use { .. } | Node::Children { .. } => None,
+            node => all(&node.child_lists()),
         }
     }
 

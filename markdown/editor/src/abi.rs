@@ -97,8 +97,8 @@ pub extern "C" fn mde_load(h: u32, len: u32) {
 
 /// The app wrote the input as its value.
 #[no_mangle]
-pub extern "C" fn mde_set_value(h: u32, len: u32) -> u32 {
-    with(h, len, |e, text| bits(e.set_value(text)))
+pub extern "C" fn mde_set_value(h: u32, len: u32, filtered: bool) -> u32 {
+    with(h, len, |e, text| bits(e.rewrite_value(text, filtered)))
 }
 
 /// The platform selection is `from..to`; `placed_*` is the selection the host
@@ -175,6 +175,12 @@ pub extern "C" fn mde_before_input(
             Outcome::Handled(change) => bits(change),
         }
     })
+}
+
+/// A drag within the editor, in source coordinates from before its deletion.
+#[no_mangle]
+pub extern "C" fn mde_move(h: u32, from: u32, to: u32, at: u32, len: u32, now: f64) -> u32 {
+    with(h, len, |e, text| bits(e.move_text(from, to, at, text, now)))
 }
 
 /// The platform changed the text to the input itself.

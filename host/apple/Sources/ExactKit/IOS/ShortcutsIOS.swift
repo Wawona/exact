@@ -6,7 +6,7 @@
 // chord, or Escape, is a shortcut there, as on the web), and the scope rule
 // is every host's (`Shortcuts.swift`). The agent's `type <id> key …` reaches
 // the same buttons (AgentIOS).
-#if os(iOS)
+#if os(iOS) || os(visionOS)
 import UIKit
 
 private struct ChordIOS {
@@ -36,10 +36,11 @@ private struct ChordIOS {
         else if let part = parts.popLast() { last = part } else { return nil }
         let function = Int(last.dropFirst()).map { (13...24).contains($0) && last == "F\($0)" } == true
         guard last.count == 1 || Self.named[String(last)] != nil || function else { return nil }
+        if parts.contains("Mod"), parts.contains("Control") || parts.contains("Meta") { return nil }
         var flags: UIKeyModifierFlags = []
         for part in parts {
             switch part {
-            case "Meta": flags.insert(.command)
+            case "Mod", "Meta": flags.insert(.command)
             case "Control": flags.insert(.control)
             case "Alt": flags.insert(.alternate)
             case "Shift": flags.insert(.shift)
@@ -52,8 +53,21 @@ private struct ChordIOS {
         held = KeyCodes.held(flags)
     }
 
-    func matches(key name: String, held: String) -> Bool {
-        held == self.held && (name.count == 1 ? name.lowercased() == key : name == key)
+    func matches(key name: String, code: String = "", held: String, editing: Bool = false) -> Bool {
+        guard held == self.held else { return false }
+        if name.count == 1 ? name.lowercased() == key : name == key { return true }
+        if held.contains("Shift+"), key.count == 1, let digit = key.first, digit >= "0", digit <= "9",
+           code == "Digit\(digit)" {
+            return true
+        }
+        if held.contains("Alt+"), (!editing || held.contains("Meta+")) {
+            let deadOrNonAscii = name == "Dead" || (name.count == 1 && name.unicodeScalars.contains { $0.value > 0x7f })
+            if deadOrNonAscii {
+                if code.hasPrefix("Key"), code.count == 4, code.dropFirst(3).lowercased() == key { return true }
+                if code.hasPrefix("Digit"), code.count == 6, String(code.dropFirst(5)) == key { return true }
+            }
+        }
+        return false
     }
 }
 
@@ -62,26 +76,43 @@ extension Presenter {
         (view.props["accessibilityKeyShortcuts"] ?? "").split(whereSeparator: \.isWhitespace).compactMap(ChordIOS.init)
     }
     /// The shown buttons that declare a chord: a disabled one takes its key
-    /// and presses nothing (`pressShortcut`), as on the web.
+    /// and presses nothing (`pressShortcut`), as on the web. A header control
+    /// a shown navigation bar draws as its item is hidden in the page, and
+    /// shown all the same while nothing is presented over its route.
     private var shortcutButtons: [NodeView] {
         chrome.ids("accessibilityKeyShortcuts").sorted().compactMap { views[$0] }
             .filter { $0.isButton && ($0.handlers.contains("press") || $0.isSurfaceControl || $0.isNativeButton && invocation(of: $0) != nil)
-                && $0.accessibilityVisible }
+                && ($0.accessibilityVisible || $0.accessibilityExposed && !$0.authoredInert && navigation.tipItem($0) != nil) }
     }
     var needsKeyboardFocus: Bool {
         shortcutButtons.contains { !chords($0).isEmpty }
             || keyRoot.map { !$0.handlers.isDisjoint(with: ["key", "keyup", "keycapture", "cut", "copy", "paste"]) } == true
     }
     /// Whether the focus is a text field or area, whose typing a plain key is.
-    private var editingText: Bool { focusedNode.map { $0.field != nil || $0.textArea != nil } ?? false }
+    private var editingText: Bool { focusedNode.map { $0.selectionField != nil || $0.textArea != nil } ?? false }
+    /// Whether an active IME composition holds marked text in the focused field.
+    private var composingText: Bool {
+        (focusedNode?.selectionField?.markedTextRange ?? focusedNode?.textArea?.markedTextRange) != nil
+    }
 
-    /// The button a key (the web's name, modifiers as `KeyCodes.held`)
-    /// presses as its shortcut, the focus being `focus`; nil when none takes it.
-    func shortcut(key: String, held: String, focus: NodeView?) -> NodeView? {
-        if editingText && key != "Escape" && !held.contains("Meta+") && !held.contains("Control+") { return nil }
-        return shortcutButtons.first { node in
-            chords(node).contains { $0.matches(key: key, held: held) } && shortcutAdmits(node, key: key, held: held, focus: focus)
+    /// The button a key (the web's name, optional physical `code`, modifiers as
+    /// `KeyCodes.held`) presses as its shortcut, ranked by topmost open layer
+    /// then tree order; nil when none takes it.
+    func shortcut(key: String, code: String = "", held: String, focus: NodeView?) -> NodeView? {
+        if composingText { return nil }
+        let editing = editingText
+        if editing && key != "Escape" && !held.contains("Meta+") && !held.contains("Control+") { return nil }
+        let autoFloor = (held.isEmpty && key == "Escape") ? shortcutAutoEscapeFloor() : 0
+        var best: NodeView?
+        var bestRank = -1
+        for node in shortcutButtons {
+            guard chords(node).contains(where: { $0.matches(key: key, code: code, held: held, editing: editing) })
+                && shortcutAdmits(node, key: key, held: held, focus: focus) else { continue }
+            let rank = shortcutLayerRank(of: node)
+            if autoFloor > 0 && rank < autoFloor { continue }
+            if rank > bestRank { best = node; bestRank = rank }
         }
+        return best
     }
 
     /// One command per chord the buttons declare, those a text field's
@@ -91,9 +122,18 @@ extension Presenter {
     /// with no name has no title and is not listed.
     func shortcutCommands(_ action: Selector) -> [UIKeyCommand] {
         var seen = Set<String>(), commands: [UIKeyCommand] = []
-        for node in shortcutButtons {
-            let name = node.accessibleName
+        let modal = shortcutModal
+        let autoFloor = shortcutAutoEscapeFloor()
+        let ranked = shortcutButtons
+            .filter { modal == nil || shortcutWithin($0, modal!) }
+            .enumerated()
+            .map { (order: $0.offset, rank: shortcutLayerRank(of: $0.element), node: $0.element) }
+            .sorted { a, b in a.rank != b.rank ? a.rank > b.rank : a.order < b.order }
+        for item in ranked {
+            let node = item.node
+            let name = node.drawnName
             for chord in chords(node) {
+                if autoFloor > 0 && chord.key == "Escape" && chord.held.isEmpty && item.rank < autoFloor { continue }
                 guard let input = chord.input, seen.insert(chord.held + input).inserted else { continue }
                 if editingText && chord.key != "Escape" && chord.flags.isDisjoint(with: [.command, .control]) { continue }
                 let command = name.isEmpty ? UIKeyCommand(input: input, modifierFlags: chord.flags, action: action)
@@ -108,6 +148,7 @@ extension Presenter {
 
     /// A key command's chord, pressing its button (once; a repeat is not a press).
     func performShortcut(_ command: UIKeyCommand) {
+        if composingText { return }
         guard let input = command.input else { return }
         supersedePress() // a key ends a live press's handoff, as `keyDown` does
         heldKey() // and a hold on the focused node (HeldState.swift)

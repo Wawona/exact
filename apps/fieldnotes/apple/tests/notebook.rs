@@ -14,6 +14,7 @@ use std::{
 /// `Now` on an I/O thread, `Later` by handing the reply to its owner.
 fn run_work(work: Work) -> Outcome {
     match work {
+        Work::HttpResponse(_) => panic!("HTTP fixtures require the HTTP executor"),
         Work::Now(work) => std::thread::spawn(work).join().unwrap(),
         Work::Later(hand) => {
             let (tx, rx) = std::sync::mpsc::channel();
@@ -79,6 +80,7 @@ const BYTECODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.hbc"));
 /// The app's module without the production per-call deadline, which is not a
 /// stable gate on a shared test machine; these fixtures test behavior.
 fn module() -> Module {
+    ibex2_sqlite::link();
     let mut module = Module::new(BYTECODE.to_vec(), APP, GRANTS);
     module.set_budget_ms(f64::INFINITY);
     module
@@ -110,7 +112,7 @@ impl DataSource for AbiBackup {
         source: &str,
         args: &[Value],
     ) -> Result<Answer, exact_runner::DataError> {
-        let request = exact_logic_abi::call_request(store, source, args, None).unwrap();
+        let request = exact_logic_abi::call_request(None, store, source, args, None).unwrap();
         self.0.dispatch(&request).unwrap();
         exact_logic_abi::call_reply(self.0.output(), store)
     }
@@ -121,7 +123,8 @@ impl DataSource for AbiBackup {
         args: &[Value],
         outcome: exact_runner::Outcome,
     ) -> Result<Answer, exact_runner::DataError> {
-        let request = exact_logic_abi::call_request(store, source, args, Some(&outcome)).unwrap();
+        let request =
+            exact_logic_abi::call_request(None, store, source, args, Some(&outcome)).unwrap();
         self.0.dispatch(&request).unwrap();
         exact_logic_abi::call_reply(self.0.output(), store)
     }

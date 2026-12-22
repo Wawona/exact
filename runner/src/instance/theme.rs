@@ -7,6 +7,7 @@
 
 use exact_kernel::{StyleId, ViewId};
 use exact_plan::{BindingKind, NodesRow, Plan, Value};
+use std::{collections::HashMap, rc::Rc};
 
 /// The inherited rows that hold a colour, which a mode boundary writes
 /// again (D7): every one the schema marks inherited, in this order.
@@ -52,6 +53,16 @@ pub struct ThemedRow {
     pub tokens: u64,
 }
 
+impl ThemedRow {
+    /// Its text parsed in `tuple`; `None` when the row refuses it there.
+    pub fn resolve_in(&self, plan: &Plan, tuple: u32) -> Option<exact_kernel::StyleProps> {
+        let mut patch = exact_kernel::StyleProps::default();
+        let _tuple = Bound::new(tuple);
+        let set = crate::bridge::set_plan_style(&mut patch, self.style as u16, &self.text, plan);
+        set.is_ok().then_some(patch)
+    }
+}
+
 /// A Markdown node's `atomFaces` whose colours read a token (LLP 1045.000
 /// D2): the faces as the bridge named them, read again in their tuple when
 /// a token changes, as a row's text is.
@@ -69,6 +80,14 @@ pub struct ThemedFaces {
     pub refused: Vec<String>,
 }
 
+/// A field's declaration table and its last resolved paint.
+#[derive(Debug, Clone)]
+pub(crate) struct ThemedDecorations {
+    pub(crate) text: exact_kernel::PropValue,
+    pub(crate) tuple: u32,
+    pub(crate) resolved: crate::decorations::ResolvedStyles,
+}
+
 /// The end of a refused colour's journal line. A first read sets the faces
 /// with the colour empty, so its kind's paint stands; a read again that
 /// refuses a colour the faces as set took keeps those faces.
@@ -83,15 +102,18 @@ pub(crate) fn newly_refused(now: &[String], set: &[String]) -> Vec<String> {
 
 /// Every row that read a token, by view and row (D7's index): what a
 /// token's new value sets again, with no tree visited and no binding
-/// evaluated. One map, so a themed list's rows allocate only its growth.
-#[derive(Debug, Default)]
+/// evaluated. The row and look maps allocate on first insertion. Checkpoints
+/// share them until they change.
+#[derive(Debug, Default, Clone)]
 pub struct ThemeIndex {
-    rows: std::collections::HashMap<(ViewId, u16), ThemedRow>,
+    rows: Option<Rc<HashMap<(ViewId, u16), ThemedRow>>>,
     /// Each node's state looks that read a token (LLP 1121 D8): what a
     /// token's new value resolves again, as `rows` are.
-    pub(super) looks: std::collections::HashMap<ViewId, super::looks::Looks>,
+    looks: Option<Rc<HashMap<ViewId, super::looks::Looks>>>,
     /// Each Markdown node's faces that read a token, likewise.
     faces: std::collections::HashMap<ViewId, ThemedFaces>,
+    /// Each field's decoration declarations that read a token, likewise.
+    pub(crate) decorations: std::collections::HashMap<ViewId, ThemedDecorations>,
     /// The window's app tuple (`setMode`), which a visit starts in.
     pub window: u32,
     /// The window's tuple moved since a visit last started: the next one
@@ -102,12 +124,24 @@ pub struct ThemeIndex {
 impl ThemeIndex {
     /// `view`'s `row`, which read a token.
     pub(super) fn put(&mut self, view: ViewId, row: ThemedRow) {
-        self.rows.insert((view, row.style as u16), row);
+        Rc::make_mut(self.rows.get_or_insert_default()).insert((view, row.style as u16), row);
+    }
+
+    pub(super) fn set_look(&mut self, view: ViewId, looks: super::looks::Looks) {
+        if looks.tokens != 0 {
+            Rc::make_mut(self.looks.get_or_insert_default()).insert(view, looks);
+        } else if let Some(looks) = self
+            .looks
+            .as_mut()
+            .filter(|looks| Rc::strong_count(looks) == 1 || looks.contains_key(&view))
+        {
+            Rc::make_mut(looks).remove(&view);
+        }
     }
 
     /// `view`'s `style`, when it read a token.
     pub fn row(&self, view: ViewId, style: StyleId) -> Option<&ThemedRow> {
-        self.rows.get(&(view, style as u16))
+        self.rows.as_ref()?.get(&(view, style as u16))
     }
 
     /// `view`'s `style`, set again, read `tokens` too: a token's new value
@@ -118,16 +152,25 @@ impl ThemeIndex {
     /// that changes nothing (bits are already shared by names, `name_bit`),
     /// where replacing them could drop a read the parse didn't repeat.
     pub(crate) fn also_read(&mut self, view: ViewId, style: StyleId, tokens: u64) {
-        if let Some(row) = self.rows.get_mut(&(view, style as u16)) {
-            row.tokens |= tokens;
+        let key = (view, style as u16);
+        if let Some(rows) = self
+            .rows
+            .as_mut()
+            .filter(|rows| rows.get(&key).is_some_and(|row| tokens & !row.tokens != 0))
+        {
+            Rc::make_mut(rows).get_mut(&key).unwrap().tokens |= tokens;
         }
     }
 
     /// `view`'s state looks, resolved again, read `tokens` too, added as
     /// [`ThemeIndex::also_read`] adds a row's.
     pub(crate) fn looks_read(&mut self, view: ViewId, tokens: u64) {
-        if let Some(l) = self.looks.get_mut(&view) {
-            l.tokens |= tokens;
+        if let Some(looks) = self.looks.as_mut().filter(|looks| {
+            looks
+                .get(&view)
+                .is_some_and(|look| tokens & !look.tokens != 0)
+        }) {
+            Rc::make_mut(looks).get_mut(&view).unwrap().tokens |= tokens;
         }
     }
 
@@ -151,38 +194,78 @@ impl ThemeIndex {
         self.faces.iter().map(|(view, f)| (*view, f))
     }
 
+    pub(super) fn decoration_styles(
+        &self,
+        view: ViewId,
+        text: &exact_kernel::PropValue,
+    ) -> Option<&crate::decorations::ResolvedStyles> {
+        self.decorations
+            .get(&view)
+            .filter(|table| table.text == *text)
+            .map(|table| &table.resolved)
+    }
+
     /// `view`'s `style` reads no token now.
     pub(super) fn drop_row(&mut self, view: ViewId, style: StyleId) {
-        if !self.rows.is_empty() {
-            self.rows.remove(&(view, style as u16));
+        let key = (view, style as u16);
+        if let Some(rows) = self
+            .rows
+            .as_mut()
+            .filter(|rows| Rc::strong_count(rows) == 1 || rows.contains_key(&key))
+        {
+            Rc::make_mut(rows).remove(&key);
         }
     }
 
     /// Forget the views `live` says are gone.
     pub(super) fn retain(&mut self, live: &impl Fn(ViewId) -> bool) {
-        self.rows.retain(|(view, _), _| live(*view));
-        self.looks.retain(|view, _| live(*view));
+        if let Some(rows) = self
+            .rows
+            .as_mut()
+            .filter(|rows| Rc::strong_count(rows) == 1 || rows.keys().any(|(view, _)| !live(*view)))
+        {
+            Rc::make_mut(rows).retain(|(view, _), _| live(*view));
+        }
+        if let Some(looks) = self
+            .looks
+            .as_mut()
+            .filter(|looks| Rc::strong_count(looks) == 1 || looks.keys().any(|view| !live(*view)))
+        {
+            Rc::make_mut(looks).retain(|view, _| live(*view));
+        }
         self.faces.retain(|view, _| live(*view));
+        self.decorations.retain(|view, _| live(*view));
     }
 
     /// Each node's state looks that read a token, by view.
     pub fn looks(&self) -> impl Iterator<Item = (ViewId, &super::looks::Looks)> + '_ {
-        self.looks.iter().map(|(view, l)| (*view, l))
+        self.looks
+            .iter()
+            .flat_map(|looks| looks.iter())
+            .map(|(view, l)| (*view, l))
+    }
+
+    /// `view`'s state looks, when they read a token.
+    pub fn look(&self, view: ViewId) -> Option<&super::looks::Looks> {
+        self.looks.as_ref()?.get(&view)
     }
 
     /// Every themed row, in no order.
     pub fn rows(&self) -> impl Iterator<Item = (ViewId, &ThemedRow)> + '_ {
-        self.rows.iter().map(|((view, _), r)| (*view, r))
+        self.rows
+            .iter()
+            .flat_map(|rows| rows.iter())
+            .map(|((view, _), r)| (*view, r))
     }
 
     /// How many rows read a token.
     pub fn len(&self) -> usize {
-        self.rows.len()
+        self.rows.as_deref().map_or(0, HashMap::len)
     }
 
     /// Whether no row reads a token.
     pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
+        self.rows.as_deref().is_none_or(HashMap::is_empty)
     }
 }
 
@@ -194,8 +277,21 @@ pub(super) fn binding_of(plan: &Plan, row: &NodesRow, style: StyleId) -> Option<
     })
 }
 
+/// The active binding of `style` on `row`, when any binding sets it.
+fn active_binding_of(
+    plan: &Plan,
+    row: &NodesRow,
+    themed: &Themed,
+    style: StyleId,
+) -> Option<usize> {
+    (0..row.bindings.len as usize).rev().find(|&i| {
+        let b = plan.binding(exact_plan::BindingsId(row.bindings.start + i as u32));
+        b.kind == BindingKind::Style && b.id == style as u16 && themed.sets(i)
+    })
+}
+
 /// Whether `row` is a mode boundary: it pins modes or sets a scheme (D7).
-pub(super) fn boundary(plan: &Plan, row: &NodesRow) -> bool {
+pub(crate) fn boundary(plan: &Plan, row: &NodesRow) -> bool {
     binding_of(plan, row, StyleId::Mode).is_some()
         || binding_of(plan, row, StyleId::ColorScheme).is_some()
 }
@@ -212,7 +308,7 @@ pub(super) fn tuple_of(plan: &Plan, pin: Option<&Value>, around: u32) -> u32 {
 /// it set its row (a row it unset, or whose value the row refused, is the
 /// inherited one's). A bit a binding, the first 64 inline and the rest, for
 /// the rare node with more bindings, beside.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(super) struct Themed {
     named: u64,
     set: u64,
@@ -276,6 +372,33 @@ impl Drop for Bound {
 }
 
 impl super::NodeInst {
+    pub(super) fn decoration_styles(
+        &mut self,
+        u: &mut super::Update<'_>,
+        i: usize,
+        text: exact_kernel::PropValue,
+    ) -> exact_kernel::PropValue {
+        let _roles = u.roles.map(exact_kernel::style::roles::bind);
+        let tuple = self.tuple;
+        let previous = u.ids.theme.decoration_styles(self.view, &text);
+        let resolved = crate::decorations::resolve_styles(u.env.plan, tuple, &text, previous);
+        let value = resolved.value.clone();
+        self.themed.set(i, resolved.tokens != 0, false);
+        if resolved.tokens != 0 {
+            u.ids.theme.decorations.insert(
+                self.view,
+                ThemedDecorations {
+                    text,
+                    tuple,
+                    resolved,
+                },
+            );
+        } else {
+            u.ids.theme.decorations.remove(&self.view);
+        }
+        value
+    }
+
     /// Enter this node's children: their tuple is its own, their inherited
     /// colours what it sets or passes on, and a tuple that moved since
     /// `before` sets every themed row below again. The modes it was in.
@@ -287,20 +410,22 @@ impl super::NodeInst {
         let row = plan.node(self.node);
         // A row it sets passes its text on when that read a token, else
         // nothing; a row it does not set, its implied row's or the one around.
-        let inherited = std::array::from_fn(|k| match binding_of(plan, &row, INHERITED[k]) {
-            Some(b) if self.themed.sets(b) => self
-                .themed
-                .get(b)
-                .then(|| self.emitted(plan, u.sites, b))
-                .flatten(),
-            _ => match self
-                .rare
-                .as_ref()
-                .and_then(|r| r.implied.as_ref()?[k].clone())
-            {
-                Some(text) => Some(text),
-                None => u.theme.inherited[k].clone(),
-            },
+        let inherited = std::array::from_fn(|k| {
+            match active_binding_of(plan, &row, &self.themed, INHERITED[k]) {
+                Some(b) => self
+                    .themed
+                    .get(b)
+                    .then(|| self.emitted(plan, u.sites, b))
+                    .flatten(),
+                None => match self
+                    .rare
+                    .as_ref()
+                    .and_then(|r| r.implied.as_ref()?[k].clone())
+                {
+                    Some(text) => Some(text),
+                    None => u.theme.inherited[k].clone(),
+                },
+            }
         });
         let saved = u.theme.clone();
         // A pin that moved, or a colour its descendants inherit, which a
@@ -453,50 +578,104 @@ impl super::NodeInst {
         let (view, tuple) = (self.view, self.tuple);
         for (k, style) in INHERITED.into_iter().enumerate() {
             // Its own row stands: an implied one is set again when it goes.
-            if binding_of(plan, &row, style).is_some_and(|b| self.themed.sets(b)) {
+            if active_binding_of(plan, &row, &self.themed, style).is_some() {
                 if let Some(implied) = self.rare.as_mut().and_then(|r| r.implied.as_mut()) {
                     implied[k] = None;
                 }
                 continue;
             }
-            let want = u.theme.inherited[k].clone();
+            let mut want = u.theme.inherited[k].clone();
             let implied = self.rare().implied.get_or_insert_with(Default::default);
             if want == implied[k] && !force {
                 continue;
             }
-            match &want {
-                Some(text) => {
-                    let p = patch.get_or_insert_with(Box::default);
-                    exact_kernel::style::theme::take_named();
-                    let set = crate::bridge::set_plan_style(p, style as u16, text, plan);
-                    let tokens = exact_kernel::style::theme::take_named();
-                    if set.is_ok() {
-                        u.ids.theme.put(
-                            view,
-                            ThemedRow {
-                                style,
-                                text: text.clone(),
-                                tuple,
-                                written: false,
-                                implied: true,
-                                tokens,
-                            },
-                        );
-                    }
+            if let Some(text) = &want {
+                let p = patch.get_or_insert_with(Box::default);
+                exact_kernel::style::theme::take_named();
+                let set = crate::bridge::set_plan_style(p, style as u16, text, plan);
+                let tokens = exact_kernel::style::theme::take_named();
+                if set.is_ok() {
+                    u.ids.theme.put(
+                        view,
+                        ThemedRow {
+                            style,
+                            text: text.clone(),
+                            tuple,
+                            written: false,
+                            implied: true,
+                            tokens,
+                        },
+                    );
+                    implied[k] = want;
+                    continue;
                 }
-                None if implied[k].is_some() => {
-                    let mut mask = exact_kernel::StyleMask::default();
-                    mask.set(style);
-                    u.ops.push(exact_kernel::Op::ClearStyle {
-                        id: view,
-                        mask,
-                        written: false,
-                    });
-                    u.ids.theme.drop_row(view, style);
-                }
-                None => {}
+                // Refused in this tuple: the text is left unset, so the next
+                // visit parses it again, and a row it implied before goes.
+                want = None;
+            }
+            if implied[k].is_some() {
+                let mut mask = exact_kernel::StyleMask::default();
+                mask.set(style);
+                u.ops.push(exact_kernel::Op::ClearStyle {
+                    id: view,
+                    mask,
+                    written: false,
+                });
+                u.ids.theme.drop_row(view, style);
             }
             implied[k] = want;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::instance::looks::Looks;
+
+    #[test]
+    fn retain_keeps_unchanged_theme_maps_shared() {
+        let mut theme = ThemeIndex::default();
+        theme.put(
+            1,
+            ThemedRow {
+                style: StyleId::TextColor,
+                text: Value::str("var(--ink)"),
+                tuple: 0,
+                written: true,
+                implied: false,
+                tokens: 1,
+            },
+        );
+        theme.set_look(
+            2,
+            Looks {
+                tuple: 0,
+                tokens: 1,
+                states: vec![],
+            },
+        );
+        let checkpoint = theme.clone();
+        let rows = checkpoint.rows.as_ref().unwrap();
+        let looks = checkpoint.looks.as_ref().unwrap();
+
+        theme.retain(&|_| true);
+        assert!(
+            Rc::ptr_eq(theme.rows.as_ref().unwrap(), rows),
+            "themed rows"
+        );
+        assert!(
+            Rc::ptr_eq(theme.looks.as_ref().unwrap(), looks),
+            "themed looks"
+        );
+
+        theme.retain(&|view| view != 1);
+        assert!(theme.row(1, StyleId::TextColor).is_none());
+        assert!(checkpoint.row(1, StyleId::TextColor).is_some());
+        assert!(Rc::ptr_eq(theme.looks.as_ref().unwrap(), looks));
+
+        theme.retain(&|view| view != 2);
+        assert!(theme.look(2).is_none());
+        assert!(checkpoint.look(2).is_some());
     }
 }

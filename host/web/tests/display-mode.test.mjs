@@ -6,8 +6,9 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const ROOT = resolve(new URL('../../..', import.meta.url).pathname);
+const ROOT = resolve(fileURLToPath(new URL('../../..', import.meta.url)));
 test('viewport media changes update resources, rendered text and packed facts', async () => {
   const dir = mkdtempSync(resolve(tmpdir(), 'exact-display-mode-'));
   let server, browser;
@@ -21,6 +22,7 @@ test('viewport media changes update resources, rendered text and packed facts', 
       '  devicePosture: string',
       '  horizontalViewportSegments: number',
       '  verticalViewportSegments: number',
+      '  update: string',
       'component App',
       '  resource viewport = exactViewport() as shape Viewport',
       '  view',
@@ -37,7 +39,7 @@ test('viewport media changes update resources, rendered text and packed facts', 
     expect(build.status, build.stderr + build.stdout).toBe(0);
     server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: req => {
       const path = new URL(req.url).pathname;
-      if (path === '/navigation.js') return new Response(Bun.file(resolve(ROOT, 'host/web/navigation.js')));
+      if (['/navigation.js', '/grant-admission.js'].includes(path)) return new Response(Bun.file(resolve(dist, '.gen', path.slice(1))));
       return new Response(Bun.file(resolve(dist, path === '/' ? 'index.html' : path.slice(1))));
     } });
     browser = await suiteBrowser();
@@ -46,6 +48,12 @@ test('viewport media changes update resources, rendered text and packed facts', 
       const real = matchMedia.bind(window), lists = [];
       window.matchMedia = query => {
         const list = real(query), mode = /^\(display-mode: (.+)\)$/.exec(query)?.[1];
+        const update = /^\(update: (.+)\)$/.exec(query)?.[1];
+        if (update) {
+          Object.defineProperty(list, 'matches', { get: () => window.testUpdate === update });
+          lists.push(list);
+          return list;
+        }
         if (mode || query.startsWith("(color-gamut:") || query === "(dynamic-range: high)") {
           const live = real(query);
           Object.defineProperty(list, 'matches', { get: () => {
@@ -57,6 +65,10 @@ test('viewport media changes update resources, rendered text and packed facts', 
           lists.push(list);
         }
         return list;
+      };
+      window.changeUpdate = update => {
+        window.testUpdate = update;
+        for (const list of lists) list.dispatchEvent(new Event('change'));
       };
       window.changeDisplayMode = mode => {
         window.testDisplayMode = mode;
@@ -123,6 +135,14 @@ test('viewport media changes update resources, rendered text and packed facts', 
       }, { i, mode });
       await agrees(mode);
     }
+    // LLP 1101.003 D6: `update` follows its media query, `fast` when neither `slow` nor `none` matches.
+    for (const update of ['none', 'slow', 'fast']) {
+      await page.evaluate(update => changeUpdate(update), update);
+      await page.waitForFunction(async expected => {
+        const state = await exact.agentSettled({ op: 'state' });
+        return state.resources.viewport.update === expected;
+      }, update);
+    }
 
     // Keep the browser's CSS fold signals while removing both JavaScript interfaces
     await page.close();
@@ -163,9 +183,63 @@ test('viewport media changes update resources, rendered text and packed facts', 
     // A posture-only change must notify the app even when the viewport never resizes
     await cdp.send('Emulation.setDevicePostureOverride', { posture: { type: 'folded' } });
     await foldPage.waitForFunction(() => document.querySelector('[data-testid="posture"]')?.textContent === 'folded');
+    // The agent's substitute reaches the app once the agent announces it (LLP 1078 D6): its copy of the navigation
+    // module is not the page's, and the facts re-answer on the announcement alone
+    const preferred = await foldPage.evaluate(() => exact.agentSettled({ op: 'prefer', fold: { cols: 3, rows: 1, gap: 0 } }));
+    expect(preferred.fold?.['horizontal-viewport-segments']).toBe(3);
+    await foldPage.waitForFunction(() => document.querySelector('[data-testid="segments"]')?.textContent === '3/1', null, { timeout: 10000 });
   } finally {
     await browser?.close();
     server?.stop(true);
     rmSync(dir, { recursive: true, force: true });
   }
 }, 180000);
+
+// LLP 1078 D6, D7: the wasm target's agent applies a `prefer` fold group and announces it once to the page's fold
+// listeners, and an empty group drops the substitute, so the browser's own fold returns
+test("the wasm agent announces each fold preference once and an empty one restores the browser's fold", async () => {
+  // Any app's wasm build has the agent: Interaction Gallery's
+  const dist = mkdtempSync(resolve(tmpdir(), 'exact-fold-agent-'));
+  let server, browser;
+  try {
+    const build = spawnSync(process.execPath, ['host/web/build.mjs', 'interaction-gallery', '--wasm'], {
+      cwd: ROOT, encoding: 'utf8', maxBuffer: 64 << 20, env: { ...process.env, EXACT_WEB_DIST: dist },
+    });
+    expect(build.status, build.stderr + build.stdout).toBe(0);
+    server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: req => {
+      const path = new URL(req.url).pathname;
+      return new Response(Bun.file(resolve(dist, path === '/' ? 'index.html' : path.slice(1))));
+    } });
+    browser = await suiteBrowser();
+    const page = await browser.newPage();
+    await page.goto(`http://127.0.0.1:${server.port}/?agent`);
+    await page.waitForFunction(() => typeof globalThis.exact?.agentSettled === 'function');
+    await page.evaluate(() => exact.ready);
+    // The browser's own fold: two segments either side of a 20 px hinge
+    const cdp = await page.context().newCDPSession(page);
+    const { width, height } = page.viewportSize(), offset = Math.floor(width / 2) - 10;
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width, height, deviceScaleFactor: 1, mobile: false, displayFeature: { orientation: 'vertical', offset, maskLength: 20 },
+    });
+    await cdp.send('Emulation.setDevicePostureOverride', { posture: { type: 'folded' } });
+    await page.waitForFunction(() => matchMedia('(horizontal-viewport-segments: 2)').matches);
+    // Each announcement, with the substitute's columns the page holds as it is heard (0 for none)
+    await page.evaluate(() => { globalThis.folds = []; addEventListener('exact-fold', () => globalThis.folds.push(exact.foldSubstitute?.cols ?? 0)); });
+    const prefer = request => page.evaluate(r => exact.agentSettled({ op: 'prefer', ...r }), request);
+    const folds = () => page.evaluate(() => globalThis.folds);
+    expect((await prefer({ fold: { cols: 3, rows: 1, gap: 0 } })).fold['horizontal-viewport-segments']).toBe(3);
+    expect(await folds()).toEqual([3]);
+    expect((await prefer({ fold: {} })).fold).toEqual({
+      'device-posture': 'folded', 'horizontal-viewport-segments': 2, 'vertical-viewport-segments': 1,
+      'viewport-segments': [[0, 0, offset, height], [offset + 20, 0, width - offset - 20, height]],
+    });
+    expect(await folds()).toEqual([3, 0]);
+    // A preference without a fold group, applied, announces none
+    expect((await prefer({ page: { online: 'false' } })).page.online).toBe(false);
+    expect(await folds()).toEqual([3, 0]);
+  } finally {
+    await browser?.close();
+    server?.stop(true);
+    rmSync(dist, { recursive: true, force: true });
+  }
+}, 600000);

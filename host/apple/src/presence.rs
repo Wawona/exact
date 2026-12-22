@@ -47,6 +47,7 @@ struct Leaving {
 /// What the host keeps for exits and layout transitions.
 #[derive(Debug, Default)]
 pub(crate) struct Presence {
+    pub(super) looks: exact_kernel::motion::LookMotion,
     leaving: Vec<Leaving>,
     /// Views whose destroy waits for a leaving view's end.
     held: IdSet<ViewId>,
@@ -54,6 +55,10 @@ pub(crate) struct Presence {
     layout: LayoutMotion,
     /// A resize lays out next: positions are taken, not animated.
     pub(super) snap: bool,
+    /// The layout under way follows a runner commit (`Host::commit_tree`),
+    /// not a motion tick or the host's geometry: the lists whose rows it
+    /// moves ride that move (`Batch::rides`).
+    pub(super) committed: bool,
     /// This operation lays out for a host's fact, not an app's commit (an
     /// inset, the text size, a native size): a box it moves takes its place
     /// unless it is moving already, as on the web, where a layout transition
@@ -67,14 +72,43 @@ pub(crate) struct Presence {
     pub(super) generations: Vec<(ViewId, u64, bool)>,
     /// The lists whose data this layout's commit did not change: their rows'
     /// moves are the list's own (`LayoutMotion::observe_unauthored`).
-    settled: IdSet<ViewId>,
+    pub(super) settled: IdSet<ViewId>,
 }
 
 impl<D: DataSource> Host<D> {
+    /// [`crate::link::TurnMotion`]'s presentation: the transitions handed
+    /// over to Core Animation present their targets before sampling.
+    pub(crate) fn hand_over_transitions(&mut self) {
+        let new = self.engine.starts_on_frame() && !self.native_mode();
+        let runs = &self.inline_runs;
+        for view in super::svg_lower::hand_over_transitions(
+            self.runner.kernel(),
+            &mut self.engine,
+            &|v| runs.contains_key(&v),
+            &|v| !self.runner.handlers_of(v).is_empty(),
+            new,
+        ) {
+            self.svg.played(view);
+        }
+    }
+
+    /// A host-known look changes scale through the same motion engine as authored targets.
+    pub fn look_motion(&mut self, view: ViewId, states: u8, now_ms: f64) -> String {
+        self.now_ms = self.now_ms.max(now_ms);
+        let mut batch = Batch::new();
+        let _ = self.engine.advance(self.engine_time(self.now_ms));
+        if let Some(node) = self.runner.kernel().node(view) {
+            let result = self.presence.looks.observe(&node, states, &mut self.engine);
+            debug_assert!(result.is_ok());
+        }
+        self.present(&mut batch, false);
+        self.finish(batch, None)
+    }
+
     /// A receipt's exits, before its destroys reach the batch: each leaving
     /// view and everything under it stay with the presenter. A view this
     /// batch created was never presented, so it simply goes.
-    pub(super) fn begin_exits(&mut self, receipt: &CommitReceipt, batch: &mut Batch) {
+    pub(crate) fn begin_exits(&mut self, receipt: &CommitReceipt, batch: &mut Batch) {
         for exit in &receipt.exits {
             let (Some(&view), Some(&parent)) =
                 (self.keys.get(&exit.key), self.keys.get(&exit.parent))
@@ -118,7 +152,7 @@ impl<D: DataSource> Host<D> {
     /// Whether a destroyed view's `destroy` waits for an exit. A destroyed
     /// view that a leaving view left from ends that exit now: nested exits
     /// play only on the outermost.
-    pub(super) fn exit_holds(&mut self, id: ViewId, batch: &mut Batch) -> bool {
+    pub(crate) fn exit_holds(&mut self, id: ViewId, batch: &mut Batch) -> bool {
         let (ended, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.presence.leaving)
             .into_iter()
             .partition(|l| l.parent == id);
@@ -146,7 +180,7 @@ impl<D: DataSource> Host<D> {
     /// A leaving node's animations are the engine's to sample from here on:
     /// the presenter has no mirror for it, so no Core Animation spec (LLP
     /// 1055 D7) follows it, and the ones it had come off.
-    pub(super) fn play_exits(&mut self, batch: &mut Batch) {
+    pub(crate) fn play_exits(&mut self, batch: &mut Batch) {
         for leaving in &mut self.presence.leaving {
             if !leaving.played {
                 let node = motion_node(leaving.key);
@@ -164,9 +198,31 @@ impl<D: DataSource> Host<D> {
     pub(super) fn restyle_leaving(&self, view: ViewId, batch: &mut Batch) {
         if let Some(l) = self.presence.leaving.iter().find(|l| l.view == view) {
             let shown = self.shown_paint(motion_node(l.key));
-            let env = self.runner.kernel().env();
+            let env = self.runner.kernel().env_of(view);
             let own = l.animations.properties().contains(&Property::Color);
             batch.style(view, &style::restyle_presented(&l.style, &env, &shown, own));
+        }
+    }
+
+    /// At a present: the exits whose animations the engine has passed.
+    pub(crate) fn end_exits(&mut self, batch: &mut Batch) {
+        let now = self.engine.sample_time();
+        for l in self
+            .presence
+            .leaving
+            .iter_mut()
+            .filter(|l| l.played && l.end.is_none())
+        {
+            l.end = self
+                .engine
+                .exit_end(motion_node(l.key), l.animations.0.len());
+        }
+        let (ended, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.presence.leaving)
+            .into_iter()
+            .partition(|l| l.end.is_some_and(|end| end <= now));
+        self.presence.leaving = kept;
+        for leaving in ended {
+            self.end_exit(leaving, batch);
         }
     }
 
@@ -197,10 +253,12 @@ impl<D: DataSource> Host<D> {
             let step = layout_step(&self.runner, to);
             let a = self.runner.advance_until_request(step);
             self.now_ms = a.now_ms.max(self.now_ms);
-            self.runner.canvas_frame();
+            if let Some(canvas) = self.turn.canvas {
+                (canvas.frame)(self);
+            }
             // A commit that sent stops the jump: the next send would drop
             // its reply (LLP 1016 D5).
-            let stopped = a.error.is_some() || a.stopped_on_request || step >= to;
+            let stopped = a.error.is_some() || a.stopped_on_request || a.needs_apply || step >= to;
             let failed = error.or(a.error.map(|e| format!("{e:?}")));
             (batch, error) = self.commit_tree(&a.receipts, failed, batch);
             if let Some(e) = self.arrange_after_commit(&mut batch) {
@@ -217,7 +275,7 @@ impl<D: DataSource> Host<D> {
     /// Before a commit's layout: each node the commit gave the row starts
     /// from the box it had, which layout has not replaced yet. A node the
     /// commit created has none; its first layout is first seen.
-    pub(super) fn seed_layout(&mut self, receipt: &CommitReceipt, batch: &mut Batch) {
+    pub(crate) fn seed_layout(&mut self, receipt: &CommitReceipt, batch: &mut Batch) {
         let retired = self
             .presence
             .layout
@@ -229,10 +287,10 @@ impl<D: DataSource> Host<D> {
     /// were at the last layout and none of whose rows changed size. Their
     /// rows moved for their window, a measurement or a scroll, whichever
     /// commit carried it (a report, a scroll event, a fill, a timer).
-    pub(super) fn judge_list_moves(&mut self) {
+    pub(crate) fn judge_list_moves(&mut self) {
         self.presence.settled.clear();
         let now = self.runner.collection_data();
-        if self.presence.layout.is_empty() {
+        if now.is_empty() {
             self.presence.generations = now;
             return;
         }
@@ -304,7 +362,7 @@ impl<D: DataSource> Host<D> {
 
     /// Observe changed boxes after layout; shared policy also observes the
     /// row placed through a moving virtualized row wrapper.
-    pub(super) fn observe_layout(&mut self, key: NodeKey, batch: &mut Batch) {
+    pub(crate) fn observe_layout(&mut self, key: NodeKey, batch: &mut Batch) {
         let kernel = self.runner.kernel();
         // A settled list's row: its wrapper, or the row's box in it.
         let settled = |id: Option<ViewId>| id.is_some_and(|id| self.presence.settled.contains(&id));
@@ -332,7 +390,7 @@ impl<D: DataSource> Host<D> {
 
     /// A resize retires every move, even when its target box did not change.
     /// Send the resets in the resize's batch without waiting for a tick.
-    pub(super) fn snap_layout(&mut self, batch: &mut Batch) {
+    pub(crate) fn snap_layout(&mut self, batch: &mut Batch) {
         if std::mem::take(&mut self.presence.snap) {
             let retired =
                 self.presence
@@ -358,41 +416,16 @@ impl<D: DataSource> Host<D> {
     /// four identity ops each, about half of what a fill batch carried.
     pub(super) fn present(&mut self, batch: &mut Batch, boot: bool) {
         self.start_frame();
-        let now = self.engine.sample_time();
-        for l in self
-            .presence
-            .leaving
-            .iter_mut()
-            .filter(|l| l.played && l.end.is_none())
-        {
-            l.end = self
-                .engine
-                .exit_end(motion_node(l.key), l.animations.0.len());
-        }
-        let (ended, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.presence.leaving)
-            .into_iter()
-            .partition(|l| l.end.is_some_and(|end| end <= now));
-        self.presence.leaving = kept;
-        for leaving in ended {
-            self.end_exit(leaving, batch);
+        if let Some(motion) = self.turn.motion {
+            (motion.end_exits)(self, batch);
         }
         self.holds.retain(|_, token| self.engine.has_hold(*token));
         let mut colored: Vec<(ViewId, bool)> = Vec::new();
         // Before sampling: a transition handed over presents its target.
         // Under the agent's clock (no first-frame rule) motion is sampled:
         // nothing new is handed over, and what was comes back.
-        if self.svg.play_transitions {
-            let new = self.engine.starts_on_frame() && !self.native_mode();
-            let runs = &self.inline_runs;
-            for view in super::svg_lower::hand_over_transitions(
-                self.runner.kernel(),
-                &mut self.engine,
-                &|v| runs.contains_key(&v),
-                &|v| !self.runner.handlers_of(v).is_empty(),
-                new,
-            ) {
-                self.svg.played(view);
-            }
+        if let Some(motion) = self.turn.motion.filter(|_| self.svg.play_transitions) {
+            (motion.present)(self);
         }
         let frame = self.engine.frame();
 
@@ -410,9 +443,13 @@ impl<D: DataSource> Host<D> {
             }) else {
                 continue;
             };
-            if Property::PAINT.contains(&p.property) {
+            if Property::PAINT.contains(&p.property)
+                || matches!(p.property, Property::Filter | Property::ClipPath)
+            {
                 // @ref LLP 1055.000 D6 — an `svg`'s scene shows its colours;
-                // a box's are its style, re-sent with the presented values.
+                // a box's are its style, re-sent with the presented values,
+                // and so are its filter and its clip (LLP 1003.002 D8, LLP
+                // 1003.003 D7).
                 if !self.svg.touch(self.runner.kernel(), view) {
                     let inherits = p.property == Property::Color;
                     if let Some((_, changed)) = colored.iter_mut().find(|(id, _)| *id == view) {
@@ -423,10 +460,23 @@ impl<D: DataSource> Host<D> {
                 }
                 continue;
             }
+            if p.property == Property::Opacity {
+                // A run has no layer: its paragraph paints the value.
+                if let Some((owner, _)) = self.inline_runs.get(&view) {
+                    let painted = self.paint.opacities.get(&view).copied().unwrap_or(1.0);
+                    if p.value.x != painted {
+                        self.dirty_paragraphs.insert(*owner);
+                    }
+                    continue;
+                }
+            }
             self.present_value(view, p.property, p.node, p.value, boot, batch);
         }
         for (view, inherits) in colored {
             self.present_colors(view, batch, inherits);
+        }
+        if !self.dirty_paragraphs.is_empty() {
+            self.emit_paragraphs(batch);
         }
         self.land_flights(batch);
     }
@@ -446,10 +496,12 @@ impl<D: DataSource> Host<D> {
     ) {
         // A layout box is presented as its offset from the laid-out
         // origin and its size's difference from the laid-out size;
-        // identity is `0 0 0 0`. The other three are one or two numbers.
+        // identity is `0 0 0 0`. Rotation carries its angle and axis.
         let values = match property {
             Property::Layout => layout_presented(&self.engine, node, value),
-            Property::Translate => [value.x, value.y, value.z, value.w],
+            Property::Translate | Property::Rotate | Property::Scale => {
+                [value.x, value.y, value.z, value.w]
+            }
             _ => [value.x, 0.0, 0.0, 0.0],
         };
         let identity = match property.identity() {
@@ -459,14 +511,19 @@ impl<D: DataSource> Host<D> {
         if identity && (boot || batch.at_identity(view, property.name())) {
             return;
         }
-        if self.inline_runs.contains_key(&view) || self.svg.presented(view) {
+        // A layout-only box has no layer. A run has no box of its own to
+        // move: transforms do not apply to non-replaced inline boxes (CSS Transforms 1 §3).
+        if self.flat.nodes.contains(&view)
+            || self.inline_runs.contains_key(&view)
+            || self.svg.presented(self.runner.kernel(), view)
+        {
             return;
         }
         if self.native_protected_id(view) && !self.native_current() {
             return;
         }
-        if property == Property::Layout {
-            batch.present4(view, "layout", values);
+        if matches!(property, Property::Layout | Property::Rotate) {
+            batch.present4(view, property.name(), values);
         } else if property == Property::Translate && (values[2] != 0.0 || values[3] != 0.0) {
             // Its percentages ride as `w` and `h`; the presenter
             // resolves them against the box (chess diary #4).

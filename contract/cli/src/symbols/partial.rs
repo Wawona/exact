@@ -5,8 +5,8 @@
 use super::{Definition, Graph, Resolver};
 use crate::sources::Sources;
 use contract_syntax::*;
-use contract_types::{Scope, Shapes, Types};
-use std::{borrow::Cow, collections::BTreeSet};
+use contract_types::{strings::Strings, Scope, Shapes, Types};
+use std::{borrow::Cow, collections::BTreeSet, sync::Arc};
 
 /// A name the syntax refused, in the scope it would have been declared in:
 /// a component's members, or a file's declarations.
@@ -89,16 +89,19 @@ pub(super) fn shadows(file: &File, hidden: &[(u32, Hidden)]) -> Vec<Shadow> {
 /// The shapes and functions that check: one a refusal is in is left out and
 /// the check run again, so a reference to it has no edge and the rest keep
 /// theirs. A refusal in none of them is the route table's, and the rest are
-/// checked without it.
-pub(super) fn declared(file: &File) -> Shapes {
+/// checked without it. A `t(…)` is checked against `strings`, the app's tables.
+/// With them, where each one left out is declared: a declaration of its name
+/// that checks is another's, so it has no type of its own.
+pub(super) fn declared(file: &File, strings: &Option<Arc<Strings>>) -> (Shapes, Vec<Span>) {
     enum Out {
         Shape(usize, ShapeDecl),
         Fn(usize, FnDecl),
     }
     let mut file = Cow::Borrowed(file);
+    let mut left_out = Vec::new();
     loop {
-        let error = match contract_types::check_declarations(&file) {
-            Ok(shapes) => return shapes,
+        let error = match contract_types::check_declarations(&file, strings.clone()) {
+            Ok(shapes) => return (shapes, left_out),
             Err(error) => error,
         };
         // The last shape or function declared before the refusal.
@@ -120,11 +123,15 @@ pub(super) fn declared(file: &File) -> Shapes {
             (None, None) => None,
         };
         if let Some(out) = out {
-            let again = contract_types::check_declarations(&file).err();
+            let again = contract_types::check_declarations(&file, strings.clone()).err();
             let same = again.is_some_and(|e| {
                 (e.id, e.span, &e.message) == (error.id, error.span, &error.message)
             });
             if !same {
+                left_out.push(match &out {
+                    Out::Shape(_, shape) => shape.span,
+                    Out::Fn(_, function) => function.span,
+                });
                 continue;
             }
             // Not where the refusal is: put back.
@@ -134,7 +141,7 @@ pub(super) fn declared(file: &File) -> Shapes {
             }
         }
         if file.routes.is_none() {
-            return Shapes::default();
+            return (Shapes::default(), left_out);
         }
         file.to_mut().routes = None;
     }
@@ -142,43 +149,40 @@ pub(super) fn declared(file: &File) -> Shapes {
 
 /// Each source that parses, resolved on its own and unchecked: what a program
 /// that does not load still declares, with no edge from one file to another.
-pub(super) fn file_by_file(sources: &Sources) -> Graph {
-    let mut graph = Graph::default();
-    let mut read = BTreeSet::new();
-    for (id, (path, text)) in sources.paths().iter().zip(&sources.texts).enumerate() {
-        // A file two lines named, each read anew; a package's module
-        // declaration is JSON.
-        if !read.insert(path) || path.file_name().is_some_and(|f| f == "exact.json") {
-            continue;
-        }
-        let (mut file, hidden) = match parse_source_partial(text, id as u32) {
-            Ok(file) => (file, Vec::new()),
-            Err(Partial {
-                file: Some(file),
-                hidden,
-                ..
-            }) => (*file, hidden),
-            Err(_) => continue,
-        };
+pub(super) fn file_by_file(
+    sources: &Sources,
+    strings: &Option<Arc<Strings>>,
+    editor: bool,
+) -> Graph {
+    let mut graph = Graph {
+        editor,
+        ..Graph::default()
+    };
+    for (id, mut file, hidden) in parsed_files(sources, parse_source_partial) {
         // A members file's block holds members of a component declared in
         // another file.
         let members = file.members.take().map(|block| {
             file.components.push(block);
             file.components.len() - 1
         });
+        let (shapes, left_out) = declared(&file, strings);
         let types = Types {
-            shapes: declared(&file),
+            shapes,
             components: Vec::new(),
         };
-        let hidden: Vec<_> = hidden.into_iter().map(|h| (id as u32, h)).collect();
+        let hidden: Vec<_> = hidden.into_iter().map(|h| (id, h)).collect();
         graph.index.clear();
+        graph.alone = Some(id);
         graph.ids.clear();
         graph.ambiguous.clear();
         graph.hidden = shadows(&file, &hidden);
+        let aliases = super::types::aliases(&types.shapes, editor);
         let mut r = Resolver {
             file: &file,
             types: &types,
+            aliases: &aliases,
             typed: false,
+            left_out,
             whole: false,
             members,
             graph,
@@ -192,4 +196,26 @@ pub(super) fn file_by_file(sources: &Sources) -> Graph {
         graph = r.graph;
     }
     graph
+}
+
+pub(super) fn parsed_files(
+    sources: &Sources,
+    parse: fn(&str, u32) -> Result<File, Partial>,
+) -> impl Iterator<Item = (u32, File, Vec<Hidden>)> + '_ {
+    let mut read = BTreeSet::new();
+    sources
+        .paths()
+        .iter()
+        .zip(&sources.texts)
+        .enumerate()
+        .filter_map(move |(id, (path, text))| {
+            if !read.insert(path) || path.file_name().is_some_and(|f| f == "exact.json") {
+                return None;
+            }
+            let id = id as u32;
+            match parse(text, id) {
+                Ok(file) => Some((id, file, Vec::new())),
+                Err(partial) => partial.file.map(|file| (id, *file, partial.hidden)),
+            }
+        })
 }

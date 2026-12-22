@@ -3,6 +3,7 @@
 import UIKit
 import XCTest
 @testable import ExactKit
+@testable import ExactControls
 
 final class SymbolColorIOSTests: XCTestCase {
     private var window: UIWindow!
@@ -17,6 +18,7 @@ final class SymbolColorIOSTests: XCTestCase {
     private func presenter(_ images: [(Int, Bool, [String: Any])]) -> Presenter {
         let p = Presenter()
         window = UIWindow(frame: CGRect(x: 0, y: 0, width: 300, height: 300))
+        window.overrideUserInterfaceStyle = .light
         p.viewport.frame = window.bounds
         window.addSubview(p.viewport)
         window.makeKeyAndVisible()
@@ -32,11 +34,23 @@ final class SymbolColorIOSTests: XCTestCase {
         p.apply(wireBatch(ops))
         return p
     }
-    private func ink(_ p: Presenter, _ id: UInt32) throws -> [Double] {
-        let color = try XCTUnwrap(p.views[id]?.symbolView?.tintColor)
-        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-        _ = color.resolvedColor(with: UITraitCollection(userInterfaceStyle: .light)).getRed(&r, green: &g, blue: &b, alpha: &a)
-        return [r, g, b, a].map { (Double($0) * 255).rounded() }
+    private func assertInk(_ p: Presenter, _ id: UInt32, _ expected: [Double], _ message: String = "",
+                           file: StaticString = #filePath, line: UInt = #line) throws {
+        let node = try XCTUnwrap(p.views[id]), view = try XCTUnwrap(node.symbolView)
+        node.layoutSymbol()
+        // An SF Symbol keeps ink outside its CGImage; compare its rendering with a native twin.
+        let color = UIColor(red: expected[0] / 255, green: expected[1] / 255, blue: expected[2] / 255, alpha: expected[3] / 255)
+        let reference = UIImageView(image: try XCTUnwrap(node.image).withTintColor(color, renderingMode: .alwaysOriginal))
+        reference.frame = view.frame
+        reference.contentMode = view.contentMode
+        let base = SymbolMeasure.configuration(points: node.number("font_size", 17), weight: node.number("font_weight", 400))
+        reference.preferredSymbolConfiguration = node.style["symbol_rendering"]?.string == "hierarchical"
+            ? base.applying(UIImage.SymbolConfiguration(hierarchicalColor: color)) : base
+        view.superview?.addSubview(reference)
+        defer { reference.removeFromSuperview() }
+        for (got, want) in zip(try symbolInkChannels(view), try symbolInkChannels(reference)) {
+            XCTAssertEqual(got, want, accuracy: 2, message, file: file, line: line)
+        }
     }
 
     private func picture(_ image: UIImage?) throws -> Data {
@@ -50,14 +64,42 @@ final class SymbolColorIOSTests: XCTestCase {
         let p = presenter([(2, true, ["text_color": tint]), (3, true, ["text_color": pink]), (4, false, ["text_color": pink]),
                            (5, true, ["text_color": pink, "tint_color": teal])])
         XCTAssertNotNil(try XCTUnwrap(p.views[2]).symbolInk)
-        XCTAssertEqual(try ink(p, 2), red, "`color=\"AccentColor\"`: the accent")
-        XCTAssertEqual(try ink(p, 3), [173, 20, 87, 255], "a token's colour")
-        XCTAssertEqual(try ink(p, 4), [173, 20, 87, 255], "computed colour is inherited")
-        XCTAssertEqual(try ink(p, 5), [173, 20, 87, 255], "raster tint is ignored on a symbol")
+        try assertInk(p, 2, red, "`color=\"AccentColor\"`: the accent")
+        try assertInk(p, 3, [173, 20, 87, 255], "a token's colour")
+        try assertInk(p, 4, [173, 20, 87, 255], "computed colour is inherited")
+        try assertInk(p, 5, [173, 20, 87, 255], "raster tint is ignored on a symbol")
         p.apply(wireBatch([["op": "props", "id": 4, "set": ["symbolColorWritten": "1"], "clear": []]]))
-        XCTAssertEqual(try ink(p, 4), [173, 20, 87, 255], "written later")
+        try assertInk(p, 4, [173, 20, 87, 255], "written later")
         p.apply(wireBatch([["op": "props", "id": 4, "set": [:], "clear": ["symbolColorWritten"]]]))
-        XCTAssertEqual(try ink(p, 4), [173, 20, 87, 255], "provenance does not change computed colour")
+        try assertInk(p, 4, [173, 20, 87, 255], "provenance does not change computed colour")
+        p.apply(wireBatch([["op": "style", "id": 4, "style": ["font_size": 17, "text_color": teal]]]))
+        try assertInk(p, 4, [48, 176, 199, 255], "a live colour change repaints the installed image")
+    }
+
+    /// An SF Symbol its configuration colours (a palette with colours, hierarchical, multicolour) is drawn as
+    /// configured, with no ink over its image, which would flatten its layers to one colour; the written `color`
+    /// is its view's tint, which a multicolour symbol's tinted layers take. An empty palette colours nothing, so
+    /// the `color` is the ink.
+    func testASymbolItsConfigurationColoursHasNoInkOverIt() throws {
+        let palette: [Any] = [[255, 255, 255, 255], [88, 86, 214, 255]]
+        let p = presenter([(2, true, ["text_color": pink, "symbol_rendering": "palette", "symbol_palette": palette]),
+                           (3, true, ["text_color": pink, "symbol_rendering": "multicolor"]),
+                           (4, true, ["text_color": pink, "symbol_rendering": "hierarchical"]),
+                           (5, true, ["text_color": pink, "symbol_rendering": "palette", "symbol_palette": [Any]()])])
+        for id: UInt32 in [2, 3, 4] {
+            let view = try XCTUnwrap(p.views[id]?.symbolView), state = SymbolEffectState.of(view)
+            XCTAssertNotNil(state.inkSource, "symbol \(id) was inked")
+            XCTAssertTrue(view.image === state.inkSource, "symbol \(id) is drawn as configured")
+            let tint = try XCTUnwrap(view.tintColor?.resolvedColor(with: view.traitCollection))
+            var (r, g, b, a) = (CGFloat(0), CGFloat(0), CGFloat(0), CGFloat(0))
+            XCTAssertTrue(tint.getRed(&r, green: &g, blue: &b, alpha: &a))
+            for (got, want) in zip([r, g, b, a].map { Double($0 * 255) }, [173.0, 20, 87, 255]) {
+                XCTAssertEqual(got, want, accuracy: 1, "symbol \(id)'s view is tinted the written colour")
+            }
+        }
+        XCTAssertFalse(try XCTUnwrap(p.views[5]?.symbolView).image === SymbolEffectState.of(try XCTUnwrap(p.views[5]?.symbolView)).inkSource,
+                       "an empty palette's symbol is inked")
+        try assertInk(p, 5, [173, 20, 87, 255], "in the written colour")
     }
 
     func testComputedSymbolColorsInASnapshot() throws {
@@ -75,7 +117,7 @@ final class SymbolColorIOSTests: XCTestCase {
         attachment.name = "Computed symbol color"
         attachment.lifetime = .keepAlways
         add(attachment)
-        XCTAssertEqual(try ink(p, 3), [173, 20, 87, 255])
+        try assertInk(p, 3, [173, 20, 87, 255])
     }
 
     func testChangingHierarchicalInkKeepsTheImageAndItsReplacementIdentity() throws {
@@ -83,7 +125,7 @@ final class SymbolColorIOSTests: XCTestCase {
         let node = try XCTUnwrap(p.views[2]), leaf = try XCTUnwrap(node.symbolView)
         let key = node.symbolKey, generation = node.loadGeneration, original = node.image
         p.apply(wireBatch([["op": "style", "id": 2, "style": ["font_size": 17, "text_color": teal, "symbol_rendering": "hierarchical", "symbol_effect": "replace"]]]))
-        XCTAssertEqual(try ink(p, 2), [48, 176, 199, 255])
+        try assertInk(p, 2, [48, 176, 199, 255])
         XCTAssertEqual(node.symbolKey, key)
         XCTAssertEqual(node.loadGeneration, generation)
         XCTAssertTrue(node.image === original, "paint changes do not replace the glyph")
@@ -107,7 +149,7 @@ final class SymbolColorIOSTests: XCTestCase {
                 ["op": "children", "id": id, "ids": [id + 1]]]
         }
         ops += [["op": "children", "id": 100, "ids": [102, 104]], ["op": "children", "id": 1, "ids": [100]]]
-        p.apply(wireBatch(ops))
+        p.apply(wireBatch(ops, segments: [segmented(100, [102, 104])]))
         let control = try XCTUnwrap(p.segments.control(of: 100)), icon = try XCTUnwrap(p.views[103])
         let glyph = icon.image, before = try picture(control.imageForSegment(at: 0))
         p.apply(wireBatch([["op": "style", "id": 103, "style": ["font_size": 24, "symbol_rendering": "palette",
@@ -142,7 +184,7 @@ final class SymbolColorIOSTests: XCTestCase {
                 ["op": "children", "id": id, "ids": [id + 1]]]
         }
         ops += [["op": "children", "id": 100, "ids": [102, 104]], ["op": "children", "id": 1, "ids": [100]]]
-        p.apply(wireBatch(ops))
+        p.apply(wireBatch(ops, segments: [segmented(100, [102, 104])]))
         let control = try XCTUnwrap(p.segments.control(of: 100))
         let before = try picture(control.imageForSegment(at: 0))
         p.viewport.tintAdjustmentMode = .dimmed
@@ -181,9 +223,9 @@ final class SymbolColorIOSTests: XCTestCase {
         ops.append(["op": "create", "id": 400, "kind": "image", "props": symbol, "handlers": [], "style": style])
         ops.append(["op": "frame", "id": 400, "x": 0.0, "y": 0.0, "w": 24.0, "h": 24.0])
         ops.append(["op": "children", "id": 1, "ids": [100, 200, 300, 400]])
-        p.apply(wireBatch(ops))
+        p.apply(wireBatch(ops, segments: [segmented(100, [102, 104]), segmented(200, [202, 204])]))
         let green = [0.0, 200.0, 0.0, 255.0]
-        for id: UInt32 in [400, 303] { XCTAssertEqual(try ink(p, id), green, "\(id): a page symbol takes its written green") }
+        for id: UInt32 in [400, 303] { try assertInk(p, id, green, "\(id): a page symbol takes its written green") }
         let written = UIImage.SymbolConfiguration(hierarchicalColor: try XCTUnwrap(p.views[400]?.symbolInk))
         XCTAssertTrue(try XCTUnwrap(p.views[400]?.symbolView?.preferredSymbolConfiguration).isEqual(try XCTUnwrap(p.views[400]?.symbolView?.preferredSymbolConfiguration).applying(written)), "the image view configures hierarchical ink")
         for owner: UInt32 in [100, 200] {
@@ -192,12 +234,35 @@ final class SymbolColorIOSTests: XCTestCase {
             XCTAssertNotNil(control.imageForSegment(at: 0))
             // What the installed segment was drawn from: not the page's image,
             // and made without the written green.
-            let icon = try XCTUnwrap(p.views[owner + 3]), drawn = try XCTUnwrap(p.segments.drawn(of: owner, segment: 0))
+            let icon = try XCTUnwrap(p.views[owner + 3]), drawn = try XCTUnwrap(p.segmentHost.drawn(of: owner, segment: 0))
             XCTAssertFalse(drawn === icon.image, "\(owner): the segment is drawn from its own image")
             let face = try XCTUnwrap(drawn.symbolConfiguration)
             XCTAssertFalse(face.isEqual(face.applying(written)), "\(owner): the segment's image is made without the written green")
             XCTAssertTrue(try XCTUnwrap(icon.faceImage?.symbolConfiguration).isEqual(face), "\(owner): it is the face's")
         }
     }
+}
+
+func symbolInkChannels(_ view: UIImageView, original: Bool = false) throws -> [Double] {
+    view.layoutIfNeeded()
+    let source = original ? try XCTUnwrap(view.image?.cgImage) : nil
+    let scale = max(1, view.traitCollection.displayScale)
+    let w = source?.width ?? Int(ceil(view.bounds.width * scale))
+    let h = source?.height ?? Int(ceil(view.bounds.height * scale))
+    var bytes = [UInt8](repeating: 0, count: w * h * 4)
+    let context = try XCTUnwrap(CGContext(data: &bytes, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+        space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    if let source {
+        // Downsampling a path can overshoot both colour and alpha at its edges.
+        context.interpolationQuality = .none
+        context.draw(source, in: CGRect(x: 0, y: 0, width: w, height: h))
+    } else {
+        context.scaleBy(x: scale, y: scale)
+        view.layer.render(in: context)
+    }
+    let at = try XCTUnwrap(stride(from: 0, to: bytes.count, by: 4).max { bytes[$0 + 3] < bytes[$1 + 3] })
+    let alpha = Double(bytes[at + 3])
+    XCTAssertGreaterThan(alpha, 0, "the symbol draws ink")
+    return (0..<3).map { Double(bytes[at + $0]) * 255 / max(1, alpha) } + [alpha]
 }
 #endif

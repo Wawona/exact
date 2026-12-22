@@ -40,7 +40,7 @@ collects syntax, operator precedence, built-in functions, tags, and events.
 
 ## Run an app
 
-From an exact2 checkout with its pinned Rust toolchain and Bun installed:
+From an Exact checkout with its pinned Rust toolchain and Bun installed:
 
 ```sh
 bun install --frozen-lockfile
@@ -53,16 +53,17 @@ reports unsupported features rather than silently selecting a different result.
 Native builds require their platform tools. See the root
 [quick start](../README.md#quick-start) for toolchain installation.
 
-To scaffold a separate application, run from exact2:
+To scaffold a separate application, run from the Exact checkout:
 
 ```sh
 bun scripts/exact.mjs new ../hello
 ```
 
 The new app has `app.contract` (its interface), `app.ts` (its data module),
-`app.json` (its manifest), `app.test.contract`, `web/` and `apple/` crates, and its
-own Cargo workspace; it consumes this checkout by path. Its generated `exact.mjs`
-runs the web and native commands (`bun exact.mjs test`, for example; `bun exact.mjs
+`app.json` (its manifest) and `app.test.contract`; a native verb generates its host
+crates under `.exact/`. It consumes this checkout by path; `EXACT=<path>` names another
+checkout, and the app's verbs run with `EXACT` set to the checkout they use. Its generated
+`exact.mjs` runs the web and native commands (`bun exact.mjs test`, for example; `bun exact.mjs
 test web tests/*.test.contract` runs the files named, from the current directory,
 in turn); run it with no verb to list them, and see the [tooling reference](reference.md).
 Stopping or killing `bun exact.mjs web` stops its dev server too.
@@ -118,8 +119,9 @@ Top-level declarations start in column 1. Use spaces for indentation; two spaces
 per level is the formatter's style. Blank lines and `//` comments are ignored.
 There are no semicolons or braces around declaration bodies.
 
-The top-level forms are `component`, `shape`, `fn`, `style`, `keyframes`, `font`,
-`routes`, `use`, and `test`. A file can contain multiple declarations. Used files
+The top-level forms are `component`, `shape`, `fn`, `style`, `decoration`, `atom`,
+`keyframes`, `timeline`, `font`, `sound`, `theme`, `color-profile`, `routes`,
+`members`, `use`, and `test`. A file can contain multiple declarations. Used files
 may supply reusable declarations; the importing file's first component remains
 its root.
 
@@ -146,7 +148,9 @@ app-wide, like CSS's `@font-face`.
 A `use` names one of three things:
 
 - a file of the app: `./parts.contract`, or `../lib/row.contract`, as long as
-  it stays inside the app's directory;
+  it stays inside the app's directory (or, when the entry is a symlink whose
+  real path lies outside it, inside either that directory or the directory the
+  entry's real file is in);
 - a built-in: `use Activity from "exact:motion"` is the one app-wide timeline
   for loading indicators, so every spinner keeps one rhythm;
 - a package: `use Card from "@acme/ui"` reads an installed package's
@@ -154,11 +158,18 @@ A `use` names one of three things:
   `package.json` `exports` maps `.` (and any subpaths) to `.contract` files;
   without `exports`, `index.contract`. A local library is a dependency too:
   `"@me/ui": "file:../ui"` in the app's `package.json`, or a Bun workspace.
-  A package's own relative uses stay inside the package.
+  A build installs a `file:` package again (`bun install --frozen-lockfile`)
+  when its directory no longer matches what `node_modules` holds, so an edit
+  to it reaches the next build. A package's own relative uses stay inside the
+  package.
 
-A library is Contract only: components, shapes, functions, styles, keyframes and
-timelines. It cannot own resources or carry TypeScript; its components take data
-through props, `inject` and slots. Fonts it names are the app's to supply.
+A library can supply components, shapes, functions, styles, keyframes and
+timelines. Its components may own resources and mutations using sources declared
+by its own package's module, and may `send` through a send that module
+declares once its file `use`s that send, with the app supplying
+the required grants. They may
+also own tasks at bounded uses, or take data through props, `inject` and slots.
+Fonts it names are the app's to supply.
 Contract never imports JavaScript or TypeScript. Import cycles and unknown names
 are refused. Keep external work behind the data interface.
 
@@ -178,9 +189,9 @@ subtraction. `x-1` is still subtraction, but spaces make the intention clearer.
 | Empty list | `[]`, with its element type determined by context |
 
 Use ordinary decimal numbers, double-quoted strings, and backtick templates.
-Single-quoted strings, exponent notation, digit separators, `null`, and
-`undefined` are not the language's literal forms. Strings and template text
-accept the escapes `\n`, `\t`, `\"`, `\\`, ``\` `` and `\$`, and a Unicode code
+Exponent notation is a number (`1e3` is 1000). Single-quoted strings, digit
+separators, `null`, and `undefined` are not the language's literal forms.
+Strings and template text accept the escapes `\n`, `\t`, `\"`, `\\`, ``\` `` and `\$`, and a Unicode code
 point as JavaScript writes it, `\u{2011}` or `\u2011`. Templates can contain
 expressions, quoted strings, and nested templates. Keep an individual string or template on one
 source line.
@@ -250,9 +261,8 @@ derive caption = match selected {
 The `some` branch's binding exists only in that branch. Both arms are required.
 A state initialized to `none` needs enough information elsewhere, usually an
 action's assignment of `some(...)`, to infer the element type, or a declared
-type (`state picked: option<Item> = none`). Actions and the
-view see that type, but derives are typed first: match such a state in the view,
-not in a derive. Similarly, `[]` needs an inferable list element type. A list
+type (`state picked: option<Item> = none`). Actions, derives and the view all see
+that type. Similarly, `[]` needs an inferable list element type. A list
 literal such as `[1, 2]` holds its items, which share one type; a list the screen
 keeps for the session (a selection, open ids) is built in Contract, and a list the
 app keeps across launches comes from the data module.
@@ -270,9 +280,9 @@ action search(value: string)
   query = value
 ```
 
-Root components may own states, derives, actions, resources, mutations, and
-tasks. Child components may own states, derives, and actions; root-only work
-must be passed down as values or actions. State initializers read props,
+Components may own states, derives and actions. A root or a child at a bounded
+use may also own resources, mutations and tasks, each for its instance's lifetime.
+Data-sized list rows receive shared data and actions through props. State initializers read props,
 injects and earlier states only: they run before any resource answers or
 derive is computed. Derives can be declared in dependency order
 or another order, but their dependency graph must be acyclic.
@@ -315,9 +325,9 @@ blocks. They have no loops, `return`, or `await`. An action calls another action
 of its component, an `action` prop or an injected action as a statement:
 `arrive(path)` runs `arrive`'s statements right there, in the same commit, and
 they too read the state the action started with. So a helper does not see what
-its caller assigned before the call; the compiler refuses such a read and asks
-for the value to be passed (`arrive(next)`). A name that is a host command, such
-as `focus`, stays the command, and calling an action, prop or inject that
+its caller assigned before the call; the compiler warns of such a read
+(`analyze-read-after-assign`) and asks for the value to be passed
+(`arrive(next)`). A name that is a host command, such as `focus`, stays the command, and calling an action, prop or inject that
 shares a host command's name is refused: rename it. A call returns nothing: share calculations through
 `fn`. The compiler infers the state an action writes, through its calls. Do not
 write a `writes` clause.
@@ -350,8 +360,9 @@ component CountLabel
 ```
 
 Functions have no effects, cannot recursively call themselves or form cycles, and
-do not capture component state (they can read `performanceNow()`). Pass values as parameters. Standard-function names
-are reserved against redefinition. See the grammar reference for the complete
+do not capture component state (they can read `performanceNow()`). Pass values as
+parameters. A `fn` with a standard function's name shadows it in free calls
+(`round(1.5)` calls the app's `fn round`). See the grammar reference for the complete
 [standard-function list](contract-grammar.md#standard-functions-and-intrinsics).
 
 The web's string and array methods are written as methods, with their web names
@@ -449,12 +460,24 @@ empty state), and `appearance="none"` on the list keeps rows that are yours, a
 transcript or a feed of cards. A list laid out sideways is a carousel and gets
 none of it.
 
-A virtualized list has exactly one direct `for`, whose body has one flow root.
+A virtualized list has one direct keyed `for`, whose body has one flow root.
+A vertical list with `appearance="none"` can hold fixed content before and after
+it. Put a second `for` inside an element (all its rows mount); fixed content
+cannot hold a virtualized list. Fixed roots require nonnegative margin lengths, including percentages and
+font-relative units, and static or relative positioning without vertical offsets
+(`lower-collection-fixed-flow`).
+Fixed children keep their authored sibling layout and stay mounted, including
+when the `for` is empty. They have no data-row key or cell styling; give one an
+`id` to reach it with element `scrollIntoView(id)`. The list's end, including
+`scroll-start="end"`, `scrollFollowEnd` and `reachend`, includes the trail.
+An eager `for` inside a fixed element still receives the development long-list
+notice at 200 rows.
 A vertical list needs a real height bound (`height`, `max-height`, or growing
 `flex` in a bounded parent). A horizontal one needs a literal `display="flex"` and
-a literal positive `height`, takes `estimated-item-width`, and refuses a nonzero
-`gap` and `justify-content` other than `flex-start`. Padding along the list's
-axis is room before the first row and after the last, as in CSS: a length or an
+a positive `height` in points, literal or computed, takes `estimated-item-width`
+(literal or computed) and CSS's `gap` between its cards, and refuses
+`justify-content` other than `flex-start`. Padding along the list's
+axis is room before the first child and after the last, as in CSS: a length or an
 `env()` inset, not a percentage. On iOS a list's pull-to-refresh spinner draws
 below its `padding-top`, so a header laid over that padding does not hide it. A
 virtualized list's `scroll-padding` insets where `scrollIntoView` aligns a row,
@@ -462,7 +485,7 @@ as in CSS: `scroll-padding-top` the height of that header brings a row to just
 below it, and the first row to the very top. On iOS the row also lands clear of
 the bars UIKit draws the list under (a header, or a composer it lifts into a
 bar), as `scrollToItem(at:at:animated:)` does: `block="end"` puts the newest
-message just above the composer. Other elements refuse it.
+message just above the composer. Any other scroll container takes it too.
 Virtualized lists nest one level deep (an inner vertical list needs a literal
 `height` or `max-height`); deeper nesting, masonry, wrapping, reversed lists, and
 RTL horizontal collections are not supported.
@@ -592,11 +615,13 @@ component Items
 The `refreshes items` clause asks `items` again when the reply lands. To show the
 save before then, the data module exports an `overlay` for `loadItems` (the [agent
 guide](contract-for-agents.md#optimistic-writes-the-overlay) has the pattern).
-`then afterSave` runs a parameterless action in its own commit at the
-host's next clock advance, once for every answer that landed before it, so it
-reads the latest answer (the agent driver lands it at the end of the input
-that settled the answer). It does not run for a failure that brought no answer,
-and it must not send its own mutation. Do not use `then` as a general event queue.
+`then afterSave` runs an action in its own commit at the host's next clock
+advance. The agent driver runs it at the end of the input that settled the
+answer. The action may take one parameter of the mutation's answer type. It
+receives the last reply admitted before it runs, even if the slot has changed.
+A parameterless action can read the slot and is the form the web JS target
+supports. A failure without an answer runs no `then`. The action cannot send
+its own mutation.
 
 `pending(resourceOrMutation)` asks whether a request is in flight.
 `failed(resourceOrMutation)` asks whether its latest admitted request failed
@@ -625,8 +650,9 @@ component Items
 ```
 
 A data module reports `offline`, `timeout`, `refused` or `storage` only by letting
-the `fetch` or storage rejection reach the runner; an error it throws of its own,
-for an HTTP error status or invalid response, is `error`. A read source should
+the `fetch` or storage rejection reach the runner; an error it throws of its own
+without a nonempty `reason`, such as a plain error for an HTTP status or invalid
+response, is `error`. A read source should
 answer with a new value only when it has validated one. It should let a failed
 refresh fail the resource so Exact can retain the prior answer and expose the
 failure separately. A validated empty collection is a successful answer and may
@@ -672,7 +698,20 @@ stays true while anything waits. Assigning `saved = none` forgets nothing under
 `queue`: every reply still lands. Keep newest-wins for a sign-in or a draft whose
 late reply should be dropped (LLP 1092).
 
-For a mutation without `queue`, the action that sends `saved` must not also
+Independent writes a person may repeat before the first answers, such as two
+renames or two comments, want every send at once. Declare the mutation
+`parallel` (`mutation renamed as shape Renamed parallel refreshes issues`):
+each send is asked when it is made, its write shows through the overlay until
+its own reply and the answer asked after it, and its reply lands whatever else
+is out. The slot and `failure(renamed)` follow the latest send that has
+concluded, so a late reply never overwrites a newer outcome, and an earlier
+send's failure shows unless a later send has already concluded. `pending`
+stays true while any send is out, an assignment forgets no request, at most 64
+sends are in flight, and there is no `then`. The source is called once per
+send: one that reads local storage, changes it and writes it back must order
+its own work, or the mutation should be `queue` (LLP 1161.000).
+
+For a newest-wins mutation, the action that sends `saved` must not also
 assign `saved = none`. Assignments commit after sends, so that reset can discard
 the new reply even when it appears first. Hide a previous error while
 `pending(saved)` instead. `none` means the slot contains no reply, not a failed write; use
@@ -697,8 +736,8 @@ changed. During a live replacement request, the prior displayed value may remain
 visible even when call arguments changed, so private-data views must gate it by
 owner and authorization. Neither call arguments nor `with` make a resource wait
 for an upstream request to succeed. The default web JS target keeps no persisted
-resource answers; see
-[the platform scope](../llp/1027.005-resource-identity-and-request-context.rfc.md#d5--where-it-applies-and-the-gap-it-leaves).
+resource answers (LLP 1027.005 D5). Kept-answer diagnostics name a differing
+argument and the state or resource it reads, never an identifying value.
 The minute must already contain the current sample for the first ask; a timer
 can update it thereafter. Use `refresh` or `refreshes` for values whose only job
 is forcing another ask. Await true asynchronous prerequisites, such as a valid
@@ -886,15 +925,19 @@ call outside them fails. The capabilities are:
 
 **What catches people.**
 
-- *A source cannot read the clock, repeat a timer or call `Math.random()`.*
-  `Date.now()`, `new Date()` without a value, `setInterval`,
-  `performance.now()` and `Math.random()` are refused when first used, on every
-  executor (`crypto.getRandomValues` and `crypto.randomUUID` work inside an answer); the type check cannot see it, and only `logs` shows the refusal. Time
-  and seeds are arguments: pass `performanceNow()` from the Contract (the
-  [data-module reference](reference.md#generate-typescript-data-source-types) has the full list).
-  An answer may wait with `setTimeout` or `AbortSignal.timeout`: the timer is
-  due on the app's clock, the agent's `clock +N` fires it, and it is cleared
-  when its answer gives its value.
+- *A source cannot repeat a timer, and ambient clocks skip bake.* `setInterval`,
+  `requestAnimationFrame` and `requestIdleCallback` are refused at build time
+  and on every executor; use a Contract `task` to repeat work. `Date.now()`,
+  `new Date()` without a value, `performance.now()` and `Math.random()` work
+  against the host's deterministic clock and seeded substream (CSPRNG in
+  production), alongside `crypto.getRandomValues` and `crypto.randomUUID`,
+  but a resource that calls them is excluded from launch bake and SSR caching
+  and logs `[ambient-clock]`. Pass `exactTime()` or `performanceNow()` from
+  Contract when the value should bake, cache or stay reactive (the
+  [data-module reference](reference.md#generate-typescript-data-source-types)
+  has the full rules). An answer may wait with `setTimeout` or
+  `AbortSignal.timeout`: the timer is due on the app's clock, the agent's
+  `clock +N` fires it, and it is cleared when its answer gives its value.
 - *There is no storage or network at build time.* The build bakes each
   resource's first value into the plan, and a storage or `native.call` then is refused
   with `code: 'bake'`. An uncaught refusal leaves the resource unbaked;
@@ -964,7 +1007,7 @@ including a data module's `secret.keep`.
 **Rust instead.** A data module can be a Rust crate rather than `app.ts`:
 `bun exact.mjs contract rust app.contract -o shapes.rs` generates the shapes as
 structs with their conversions, and [Caltrain's data crate](../apps/caltrain/data/src/lib.rs)
-answers its sources that way. The [reference](reference.md#generate-typescript-data-source-types)
+answers its sources that way. The [Exact developer reference](reference.md#generate-typescript-data-source-types)
 covers placement on a worker, live replacement, and the platform limits.
 
 ## Styling and layout
@@ -984,7 +1027,15 @@ strings: `width="50%"`, `height="auto"`, `padding-top="env(safe-area-inset-top)"
 `width="calc(100% - 24px)"`, and CSS's `min()`, `max()` and `clamp()` over px,
 percentages, the safe-area insets and viewport lengths: `padding-bottom="clamp(15px,
 env(safe-area-inset-bottom), 60px)"`, `bottom="calc(max(15px,
-env(safe-area-inset-bottom)) + 44px)"`, `width="min(50%, 600px)"`. Supported values
+env(safe-area-inset-bottom)) + 44px)"`, `width="min(50%, 600px)"`. `env()` is the
+screen's safe area; `var(--exact-safe-area-inset-top)` (and `-right`, `-bottom`,
+`-left`) is the one where the box is: inside a route, its bars included. A margin
+that reads its own box's inset moves the edge it reads (`lower-value-moves-reader`),
+so capture the route's inset on the route, `--bar-top="var(--exact-safe-area-inset-top)"`,
+and `margin-top="calc(-1 * var(--bar-top))"` on a box in it takes a background up
+under the navigation bar (LLP 1123 D9). A route is cleared of its bars by itself, the
+clearance added to its padding unless that padding reads the inset; `-exact-safe-area`
+on the route turns it off per edge (D3, D4). Supported values
 are property-specific; this is not
 an unrestricted browser stylesheet. The compiler and kernel reject unsupported
 names or values. `line-height=1.5` is a ratio; `line-height="24px"` is fixed.
@@ -1002,13 +1053,16 @@ component App
       text "A padded panel"
 ```
 
-The element's own attributes override its class. `class=(selected ? Active :
-Idle)` chooses between two named styles. This is not CSS selector matching, a
+The element's own attributes override its class. `class=(c1 ? Active : c2 ?
+Pending : none)` chooses among named styles (or `none`, up to 16 arms; constant
+conditions fold statically). This is not CSS selector matching, a
 cascade, or a string of multiple class names. Put computed values on the node;
-style bodies are constant. Properties omitted by the selected style revert to
-their defaults rather than keeping the other style's previous value. The one
-host-policy prop a style can hold, `buttonStyle`, must be set in both styles or
-neither.
+style bodies are constant. Style rows omitted by the selected style revert to
+their defaults rather than keeping another style's previous value. A style
+can also hold the props `backgroundMaterial`, `glassGroup` and `buttonStyle`.
+In a conditional class, each prop must be set in all arms or none, unless
+the element supplies its own value. Use `backgroundMaterial="none"` to remove
+a material.
 
 Useful property families include flex/block layout; sizes and min/max sizes;
 padding, margin, and gaps; borders and radii; overflow and clipping; text metrics
@@ -1028,7 +1082,8 @@ browser alone.
 order written. For example, `backdrop-filter="blur(12px) saturate(1.14)"`
 blurs the backdrop, then increases its saturation. `saturate(0)` is grayscale;
 `saturate(180%)` is the same as `saturate(1.8)`. A function may appear only once.
-Web, macOS and Linux apply these functions; iOS/tvOS use the fixed `.light`
+Web, macOS and the painted hosts (Android 12 and later, Windows and Linux)
+apply these functions; iOS/tvOS use the fixed `.light`
 system material approximation. macOS samples only the parent layer's subtree
 and clips children to the filter's border box, so make a glass panel a sibling
 of what it covers (a floating composer beside its scrolling transcript), not a
@@ -1042,6 +1097,7 @@ measured layout as well as the compiler's structural checks.
 
 Use `aria-label`, roles, and other admitted ARIA attributes where content alone
 does not name a control. Keep accessible labels separate from driver `testId`s.
+A literal `role` must name a concrete ARIA role, or it is refused.
 They mean on every host what they mean in a browser: `aria-hidden` takes a
 subtree off the tree and out of its ancestors' names; `role="checkbox"`,
 `"radio"` or `"switch"` with `aria-checked` is that control, `role="img"` with a
@@ -1053,17 +1109,28 @@ this one) and `aria-description` are its description. `aria-invalid`,
 `"page"`, a wizard's `"step"`) take their ARIA words or a bool; UIKit has no
 property for those four, so iOS exposes the first three not at all and a
 pressable's (a button's, a link's) `aria-current` other than `false` as its
-selected trait, as `aria-selected` is. A data table is HTML's `table`: an
+selected trait, as `aria-selected` is.
+`aria-activedescendant` names the active option while a field keeps focus
+([combobox recipe](recipes/combobox.md)); the web exposes it, and other hosts carry it
+without using it.
+A data table is HTML's `table`: an
 optional `caption`, then `thead`, `tbody` and `tfoot` row groups of `tr`s (or
 `tr`s alone, which are a `tbody` of their own, as HTML's parser makes them),
 each `tr` holding `th` header cells (`scope="col"` or `"row"`) and `td`
 cells, any cell with `colspan` and `rowspan` (`rowspan=0` reaches the end of
 its row group). Rows and cells may come from a `for`. A sortable
 column's `th` takes `aria-sort` (`"ascending"`, `"descending"`, `"none"` or
-`"other"`; no bool), which only the web exposes. Terms and their descriptions
-are a `dl` of `dt` terms each followed by its `dd` descriptions. On the web
-these are the elements, laid out by the browser; on the native hosts the
-kernel lays a table out as a grid of `auto` columns as wide as its content.
+`"other"`). The web and macOS expose the sort direction to assistive technology.
+On the Mac, unstyled rows with one row of text headers and unspanned cells
+give the table AppKit column headers. Put `press` on a `th` to sort the rows in your
+app and set `aria-sort` to show their order. People can drag a divider to
+resize a column. Its contents wrap at that width, which a named window
+restores when reopened. Use `appearance="none"` on the table to keep the
+authored presentation.
+
+Terms and their descriptions are a `dl` of `dt` terms each followed by its `dd`
+descriptions. The browser lays out the HTML elements. On native hosts the kernel
+lays a table out as a grid. Its columns size to their content until resized.
 Where columns share width (a span wider than the columns it covers, a table
 narrower than its content), the grid shares it equally and the browser in
 proportion to the columns' widths, so unequal columns can differ by a few
@@ -1073,10 +1140,19 @@ data table and a `dl` as a list, its rows and cells with no role of their
 own. A drawn range —
 `role="progressbar"`, `"slider"`, `"meter"`, `"scrollbar"` or `"spinbutton"` —
 takes `aria-valuenow`, `aria-valuemin` and `aria-valuemax` (numbers; ARIA's 0
-and 100 where a bound is unsaid) and `aria-valuetext`: it is one element, its
-children unread, and its value is the platform's (UIKit's `accessibilityValue`
-as a percentage, "30%", or the text; AppKit's value, minimum and maximum, the
-text its description). A `progress` or `input type="range"` says its own value.
+and 100 where a bound is unsaid, and none for a `spinbutton`) and
+`aria-valuetext`: it is one element, its children unread, and its value is the
+platform's (UIKit's `accessibilityValue` as a percentage, "30%", a
+`spinbutton`'s as its number, "3", or the text; AppKit's value, minimum and
+maximum, the text its description). A `slider` or `spinbutton` is adjusted
+by its own keys: give it `tabindex=0` and a `key` handler for the arrows.
+A screen reader's increment and decrement (VoiceOver's swipe up and down,
+TalkBack's and Windows' adjust) are then a keydown and a keyup at it, as
+Safari sends them to an ARIA slider: ArrowUp and ArrowDown for a spin
+button or an `aria-orientation="vertical"` slider, else ArrowRight and
+ArrowLeft, swapped where the slider's `direction` is `rtl` (the
+document's, unless the slider says its own). A `progress` or
+`input type="range"` says its own value.
 Leave font sizes, colours and control metrics unsaid and the platform supplies them;
 what you set on a node wins.
 
@@ -1109,9 +1185,25 @@ the face's own.
 `font-variant-ligatures` turns the face's ligatures on or off, as CSS does:
 `none` keeps a ligating font such as Fira Code from joining `://` or `->` in an
 address or code, and the other keywords (`no-contextual`,
-`discretionary-ligatures`, …) name one kind each. Text fields take it too. A
-terminal draws no ligatures; Android's native text fields, UIKit's grouped list
-cells and content regions keep the font's own; widgets and the watch refuse it.
+`discretionary-ligatures`, …) name one kind each. Text fields take it too,
+including Android's native fields. A terminal draws no ligatures; UIKit's
+grouped list cells and content regions keep the font's own; widgets and the
+watch refuse it.
+
+Any other OpenType feature of the face is set by tag, as CSS sets it:
+`font-feature-settings="'cv05', 'cv11', 'zero'"` draws Inter's tailed `l`,
+single-storey `a` and slashed zero. A tag alone or `on` is 1, `off` is 0, and a
+larger number, up to 65535, picks an alternate (`'salt' 2`); a tag the face
+lacks does nothing. It is an element's property, not a `font` declaration's,
+and it is inherited: it applies to the text under the node it is on, in
+whatever face that text is drawn. Set it on the root to cover the app, or on
+the elements that use the face when another face under the same ancestor has a
+feature of the same tag (`cv05` is a different letter in each face). Up to
+sixteen features are named in one value.
+It applies after `font-variant-numeric` and `font-variant-ligatures` and wins
+for a feature it names, so `'tnum' 0` undoes `tabular-nums`; prefer those
+properties where they say it. It reaches text and text fields, including
+Android's native fields, where `font-variant-ligatures` does.
 
 ## Input, events, and commands
 
@@ -1146,7 +1238,8 @@ a `Picked[]` for a file input. An action taking one more parameter also
 hears the target as the event leaves it, an `InputEvent`: its `value` (a
 checkbox's own), `checked`, and a text field's `selectionStart`, `selectionEnd`
 and `selectionDirection` ([form controls](contract-grammar.md#form-controls-radio-inputevent-setselectionrange)).
-`hover` carries a boolean; `key` (keydown) and `keyup` carry a key name, and to an action that
+`hover` carries a boolean, and on the web only a mouse or a pen fires it, not a finger's touch;
+`key` (keydown) and `keyup` carry a key name, and to an action that
 takes one more parameter its `KeyboardEvent` (the modifiers, the physical key `code`,
 whether it is an auto-`repeat`, and `isComposing`, whether an input method was composing). Captured arguments precede
 the payload: `input=edit(item.id)` calls the bound action with the id followed
@@ -1173,8 +1266,10 @@ and linked checks describe the more specialized picker, sharing, formatting,
 scrolling, and delivery commands. Commands are distinct from pure functions:
 `openURL` does not return a Contract value, and a `fn` cannot issue it; to hear
 whether the URL opened, name an element, `openURL(url, "opened")`, whose `change`
-hears `opened` or `failed`. The compiler does not check most commands'
-arguments, and hosts differ: headless Linux carries neither `focus` nor
+hears `opened` or `failed`. On the web, pass `target="_self"` (`openURL(url,
+target="_self")`) to redirect the current tab to an `http` or `https` URL with
+`location.assign` (preserving Back); native hosts ignore `target`. The compiler does not check most commands'
+arguments, and hosts differ: headless Linux does not carry
 `openURL`. Check the host you target.
 
 A file `input` with no `accept`, an empty `accept`, or `accept="*/*"` offers any
@@ -1228,15 +1323,20 @@ inherits the page's font and colour. Tab/menu projections keep the existing
 ancestor `text-transform` on their projected title. `white-space="nowrap"` is one truncated
 line; `line-clamp=2` caps wrapping; `text-align="start"` places the face at the
 start of the box. An image can set its own `-exact-tint-color`, `font-size` and
-`font-weight`; otherwise its symbol follows the title. Image `width`, `height`
-and `object-fit` are refused.
+`font-weight`; otherwise its symbol follows the title. One exception: where iOS
+draws `buttonStyle="glass"` as glass (iOS 26's design), UIKit keeps the symbol in
+the glass's own ink whatever the title's `color`, and the image's own
+`-exact-tint-color` colours it. Image `width`, `height` and `object-fit` are
+refused.
 
 `gap`, or the gap for the chosen axis (`column-gap` in a row, `row-gap` in a
 column), sets image-to-title spacing. Leave it absent for the platform's
 spacing. Title-to-subtitle spacing stays the platform's. `align-items` and
 `justify-content` accept only `center`. `-exact-control-size` takes `mini`,
 `small`, `medium`, `large`; `-exact-corner-style` takes `dynamic`, `small`,
-`medium`, `large`, `capsule`. These are styleable rows for native buttons only.
+`medium`, `large`, `capsule`. These are styleable rows for native buttons only,
+but a segmented control (a `tablist` or `radiogroup`) also takes
+`-exact-control-size`, which makes it the platform's segmented control of that size.
 With explicit `appearance="auto"`, `border-radius` sets a radius and wins over
 the named corner style. Under the default, a radius makes the button bare. `padding`
 and its longhands set content insets; leave them absent for the style's own.
@@ -1279,12 +1379,44 @@ opacity and transforms remain admitted. `accent-color` tints the styles that sup
 A settings screen is a grouped list: a `list` whose `appearance` is the literal
 `auto`. Its children are `section`s. A section's first child may be a `header`
 and its last a `footer`, each holding a `text`; everything between is its rows.
+A `header` may instead hold boxes of your own, such as a `row` of an `image`
+and a `text` (an avatar beside a name). That header is custom: it keeps its
+views in the platform's header, which still pins in a plain list, and its texts
+name it for a screen reader. Several bare texts are refused; lay them out in a
+`row` or a `column`. A `footer` holds one `text` only.
 A row is read by its shape: an optional leading `image "symbol:…"`, a `text`
 title, an optional second `text` (a value) or a `column` of two texts (a
 subtitle), and an optional trailing accessory — a `forward-chevron` or
 `checkmark` image, a checkbox or switch `input`, or a `button` holding only
 `image "symbol:info"`. `destructive` draws a row red. Any other row is custom
-and keeps its own views. A section written `background-color="transparent"` has no card: its rows sit on the list's background with no separators or corners, as a profile header does (LLP 1084 §6.2). That literal is the only `background-color` a section takes, and not beside a `class`; a section that gains and loses its card is two sections under `if`.
+and keeps its own views. A row with an authored `height`, `background-color` or
+corner radius also keeps its views, including a row laid out as a column. A
+subtitle column does too when it writes any of those or `min-height`. Authored
+`align-items` or `justify-content` on either a nested column or a row laid out
+as a column keeps its views too. Classes count as authored. Such nested
+columns omit subtitle block padding when lowering can establish that their
+row or column writes a box. Literal values and ternary arms are recognized;
+a `none` arm keeps the platform padding. Other expressions keep that padding
+because they may evaluate to `none`. Write explicit padding to control it.
+The title-to-subtitle gap stays the platform's
+unless you write your own gap. A row's own `min-height` alone still works
+on a standard cell. A section written `background-color="transparent"` has no card: its rows sit on the list's background with no separators or corners, as a profile header does (LLP 1084 §6.2). That literal, written as is, is the only `background-color` a section takes, and such a
+section takes no `class`. Another colour is refused because the system draws the card, and a
+computed value is refused even when it comes to `"transparent"`, because whether a section
+has a card is fixed when the app is built. A section that gains and loses its card is two
+sections under `if`.
+
+On a plain horizontal `row` with no class, control, accessory, or other layout properties,
+literal `justify-content` (such as `"center"`) lays out its text and images in a full-width
+inner row, which appears in `tree` as an anonymous view. Write `color` on the row to set
+its inherited ink. A symbol in that box uses its authored font and inherits that ink unless
+it writes `color` or `-exact-symbol-rendering` (with `-exact-symbol-palette`
+for `palette`). A value text keeps the secondary label
+colour unless it writes its own. On iOS a title and value speak as one cell while the title
+has text. With an empty title, a named image stays available to VoiceOver unless it sets
+`aria-hidden=true`. A standard cell tints its leading symbol unless the image writes `color`.
+For controls, accessories, or conditional alignment, write an inner `row width="100%"` with
+its own `justify-content`.
 
 ```text
 list appearance="auto" listStyle="inset-grouped" flex=1
@@ -1299,14 +1431,26 @@ list appearance="auto" listStyle="inset-grouped" flex=1
       text "Who can see you."
 ```
 
+A section's `box-shadow`, written directly or in its `class`, belongs to the
+card around its rows, with the platform's corners. It excludes the header and
+footer. State overrides and the shadow’s transition follow the card. On iOS
+the rows remain UIKit list cells. A section without its card
+(`background-color="transparent"`) takes no shadow. Keyframe shadow animation
+on a grouped section is not supported yet and fails the build; use a shadow
+`transition` instead. On iPad, pointer hover over a grouped section does not
+activate its `:hover` shadow yet.
+
 Row buttons and their detail accessories stay bare by default, preserving the
 cell's title and action. Explicit `appearance="auto"` makes one a custom native control.
 
-`listStyle` is `inset-grouped` (the default), `grouped` or `plain`, a literal.
-iOS draws UIKit's own list (`UICollectionView` with a list configuration); the
-other hosts draw a sheet measured from it, and your own attributes replace any
-of its rows. A section's own `margin-top` or `margin-bottom` is the space iOS
-leaves there too, collapsed with its neighbour's as on the web (LLP 1084 §6.4).
+`listStyle` is `inset-grouped` (the default), `grouped`, `plain` or `sidebar`,
+a literal. iOS draws UIKit's own list (`UICollectionView` with a list
+configuration); the other hosts draw a sheet measured from it, and your own
+attributes replace any of its rows. `sidebar` is UIKit's sidebar list at every
+width, for a list of places to go (folders, sections); the hosts with no
+sidebar list draw it as the plain list. A section's own `margin-top` or
+`margin-bottom` is the space iOS leaves there too, collapsed with its
+neighbour's as on the web (LLP 1084 §6.4).
 The rest of a section's layout is the platform's, its rows one under another
 across the card: besides those margins a section takes only `display` `"block"`
 or `"none"` of its own layout, written or from its `class`, and the compiler
@@ -1380,7 +1524,11 @@ are of one kind, points or percentages (`medium` is half), each taller than the
 one before, and `large` goes last; a literal that breaks this is refused. A point
 height that a small screen's tallest reaches, with a taller detent after it, is
 left out there, so `"900 large"` on a phone is `large` alone.
-`fit-content` goes alone or as `"fit-content large"`.
+`fit-content` goes alone, as `"fit-content large"`, or last after ascending stops
+below `large` (e.g. `"medium fit-content"`) as a content-height ceiling: stops at
+or above the sheet's natural content height are omitted, so short content opens
+fitted and taller content opens at the preceding stop and expands to fit its
+content up to the available height.
 It measures the route laid out on its own with its height left to its
 content, as CSS's `fit-content` does, so nothing the sheet gives it counts:
 rows do not shrink into it, and a percentage `height` or `flex-grow` takes
@@ -1388,10 +1536,36 @@ nothing from it. On iOS every viewport unit (`vw`, `vh`, `vmin`, `vmax` and thei
 `s`/`l`/`d` kin) is the window's in every sheet (`vmin` and `vmax` its
 smaller and larger side), as CSS's `vh` is the viewport's and never a
 dialog's, so `height: 50vh` is half the screen at any sheet height
-and `min-height: 100vh` opens the sheet at its tallest. A route that scrolls itself is measured by what it scrolls,
-laid out in the sheet, so give its rows `flex-shrink: 0`. macOS, the web and
-Linux show a modal route as authored and ignore the detent
-([LLP 1075.003](../llp/1075.003-native-platform-control-merged.plan.md) §9.11).
+and `min-height: 100vh` opens the sheet at its tallest. A scrolling route is
+measured the same way; its rows can keep the default `flex-shrink: 1`. On a window
+narrower than 840 pixels the web's sheet opens at the height iOS opens it at, its foot on
+the window's, and stays there: it has no grabber and is not dragged between
+heights. A route pushed inside it stays in it at that height, as in UIKit's
+sheet. It is the tallest sheet in a window under 480 pixels tall (UIKit's compact
+height), and on a touch screen while a text field in it has the focus, as UIKit
+raises a sheet over the keyboard. A wider window shows the card it always does.
+Android shows a modal route as Material's bottom sheet at these heights (`large`
+the window below the status bar, `medium` half that; `fit-content` rests at
+`medium`), dragged between them or down to dismiss, over a scrim
+(`host/android/README.md`). macOS and desktop Linux ignore the detent
+(LLP 1075.003 §9.11, LLP 1115.000 D4.8).
+
+A sheet's width on an iPad is its route's `navigationSizing`. `automatic`, the
+default, is the platform's own sheet, as UIKit and SwiftUI present one: a form
+sheet, centred at a standard size, on iPadOS 18 and later, and a page sheet
+before. `page` is a page sheet, the window's full width, for a sheet whose
+content needs the room, as a camera's or an editor's does; `form` is a form
+sheet on every version. On an iPhone and a closed iPhone Duo the three are the
+same full-width sheet, and the other hosts' sheets have one size. It is read as
+the sheet is presented.
+
+A route pushed while a sheet is on top is shown inside that sheet, which keeps the
+detents of the route that opened it, and Back returns to the route before it in
+the sheet. iOS and macOS show it in the sheet's own navigation stack, the web and
+Android lay it out in the sheet's box, and desktop Linux in the box the sheet's
+own route was laid out in. On iOS and Android a drag down, or a tap behind a sheet
+with `closedby="any"`, closes the sheet with what was pushed inside it. A route
+pushed over a `fullscreen` route is a page of its own.
 
 `path("item", value)` checks the route and encodes its parameters. Always build
 locations with it: a template literal as a location is refused and a string
@@ -1407,22 +1581,36 @@ top does not add a duplicate visit. The [router corpus](../contract/corpus/route
 shows a full retained navigation stack and tab UI.
 
 A `head` element declares document metadata: `title`, `description`, `canonical`,
-`image`, `robots`, and `status` (a literal 404, 410 or 503). The innermost active
-declaration wins field by field. Use `scroll document` for document scrolling and
-ordinary `scroll` for an inner scrollport; both need a bound. Route rows can
-declare `render`, `activate`, `paint` and `pages` policies; these interact with
-the site's build/render pipeline, not just its client-side view. Leave `activate`
-unsaid unless a page needs otherwise: a rendered page then loads no script until
-the reader acts, when nothing on it needs the runtime sooner
-([LLP 1048.007](../llp/1048.007-pages-that-wait-for-the-reader.rfc.md)). Follow
-[the document corpus](../contract/corpus/document.contract),
-[the document tests](../contract/cli/tests/it/document.rs) and
-[LLP 1048.003](../llp/1048.003-documents-in-contract.spec.md) for accepted policy
-values and serving behavior. A compiled interface alone is not a deployed website.
+`image`, `robots`, `themeColor`, and `status` (a literal 404, 410 or 503). The innermost
+active declaration wins field by field. `themeColor` sets the browser's toolbar colour
+on the web. It takes a colour, `light-dark(…)`, `var(…)` or an `-exact-*` role. While it
+is active, it replaces the manifest's `theme_color` tags, which return when it is no
+longer active. Without it and without a manifest `theme_color`, the toolbar colour
+follows the root background. The title updates the browser tab, the macOS
+window and the iOS scene. On Windows, it sets the window caption and the
+window's UI Automation name. An empty title clears both, and removing the title
+restores the app name. On Android, it sets the activity title. An empty title
+clears it, and removing the title restores the activity label. AOSP's desktop
+caption displays the application label.
+[AOSP window decoration source](https://android.googlesource.com/platform/frameworks/base.git/+/f4e211cf82c8c3bffa3afd671e66c95eafdd28ad/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/DesktopModeWindowDecoration.java#780)
+
+Use `scroll document` for document scrolling and ordinary `scroll` for an inner
+scrollport. Both need a bound. A route the window shows alone, or a split's
+detail beside its list, also scrolls the
+page with its own `scroll`, unmarked, where the route is its `header`, boxes
+above the scroller and the scroller filling the rest; `document=false` keeps it
+inner (LLP 1048.003 D4). Route rows can declare `render`, `activate`,
+`paint` and `pages` policies for the site's build, rendering and client-side view.
+Leave `activate` unsaid unless a page needs otherwise: a rendered page then
+loads no script until the reader acts, when nothing on it needs the runtime sooner
+(LLP 1048.007). Follow
+[the document corpus](../contract/corpus/document.contract) and
+[the document tests](../contract/cli/tests/it/document.rs) for accepted policy
+values and serving behavior (LLP 1048.003). A compiled interface alone is not a deployed website.
 
 ## Time, motion, and geometry
 
-A root task schedules one action, with no arguments:
+A task schedules one action, with no arguments:
 
 ```contract
 component Clock
@@ -1435,11 +1623,14 @@ component Clock
     text `${ticks}` testId="ticks"
 ```
 
-`every(ms, action)` first fires one interval after boot, and `after(ms, action)`
-fires once, `ms` after boot. Intervals are whole-number literals of at least 1.
+`every(ms, action)` first fires one interval after its instance mounts, and
+`after(ms, action)` fires once, `ms` after that mount. Intervals are whole-number literals of at least 1.
 `every(frame, action)` runs once per presented frame without catching up missed
-frames. Each task body contains one schedule. Tasks are root-owned, not child
-lifecycle hooks.
+frames. Each task body contains one schedule. A child at a bounded use owns the
+same forms for its instance's lifetime; each firing runs in that instance's frame.
+A task is a schedule, not a lifecycle hook. A hidden instance stays alive, so use
+`when active` to stop its task while hidden. Each active `every(frame, …)` runs
+once per frame per instance.
 
 A task can wait for state instead of starting at mount:
 
@@ -1494,36 +1685,54 @@ component Motion
       text "Working" animation="breathe 1.6s ease-in-out infinite"
 ```
 
-Keyframe values are literals or calls to the app's own `fn`s with constant
-arguments (standard functions are refused), and keyframes animate paint and
-transform properties, not layout ones such as `width`. Styles remain
-literal-only. CSS easing and the admitted `-exact-spring(…)` timing function, which
+Keyframe values are evaluated at compilation using the runtime's pure operations:
+list literals, `.at()`, option `match`, templates and pure built-ins, including
+`toFixed` and `formatDecimal`. Only executed branches are evaluated. Reading
+state, resources, props, the clock, the locale or a host capability is refused
+by name. Keyframes animate paint and transform properties, not layout ones
+such as `width`. Styles remain literal-only. CSS easing and the admitted `-exact-spring(…)` timing function, which
 belongs only inside `transition`, are not interchangeable guesses: copy the
 appropriate [motion fixture](../contract/corpus/spring.contract).
 In a `list virtualized=true` row, an animation waits until its row first
 shows in the list (`-exact-animation-trigger="view"`, the default), because the list
 builds rows before they scroll in; `-exact-animation-trigger="none"` starts it when
-the row is built, so the row arrives settled. The web build does not hold it
-yet.
+the row is built, so the row arrives settled. Revealing a row preserves an authored
+`animation-play-state="paused"`. A row that stays mounted plays only once;
+retiring and mounting it again starts a new play.
 
 `-exact-exit-animation`, `-exact-layout-transition`, and presentation timelines
 (`-exact-drag-timeline`, `animation-timeline`, `animation-range`, `timeline-scope`) are
 declared extensions with bounded behavior, not arbitrary layout animation.
+
+A value that follows a scroll is CSS's scroll-driven animation, not a `scroll` action
+that writes state (one round trip behind the scroll). `scroll-timeline` on a scroller
+names its offset; `view-timeline` on any node names that node crossing its nearest
+scroller; `animation-timeline` names either, or is `scroll()` or `view()`, and
+`animation-range` takes lengths, percentages and the view ranges (`cover`, `contain`,
+`entry`, `exit`, `entry-crossing`, `exit-crossing`). Every host moves the consumer in the
+scroll's own frame, and the web leaves it to the browser
+([agents' guide](contract-for-agents.md#motion-that-follows-a-scroll)).
 
 For direct manipulation, `pan`, `panrelease`, `heightrelease`,
 `transformgeometry`/`transformrelease`, and `reorderdrop` supply measured payloads.
 The transform pair must be declared together. The height, transform and reorder
 drags start only from a handle that names its target's `id` with `heightDragFor`,
 `transformDragFor` or `reorderFor`, and `reorderdrop` belongs to a vertical
-`list virtualized=true`, whose rows are the only ones a host can drag. The platform owns gesture
+`list virtualized=true` or a grouped settings list, whose reorder rows are keyed by strings. The platform owns gesture
 recognition and competition with scrolling; Contract does not define a general
-gesture arena. See [Interaction Gallery](../apps/interaction-gallery/app.contract)
-and [Spark](../apps/spark/app.contract) for complete bindings.
+gesture arena. A `heightDragFor` handle names its unique strict ancestor by `id`.
+The target needs `box-sizing="border-box"` and a finite nonnegative point height
+(such as `height=200`). A percentage, `auto` or an omitted height cannot bind.
+The handle and its ancestors must be displayed, enabled and non-inert.
+The compiler warns with `lower-height-drag-ineligible` when it can prove a
+requirement fails; computed values remain runtime checks.
+See [Interaction Gallery](../apps/interaction-gallery/app.contract) and
+[Spark](../apps/spark/app.contract) for complete bindings.
 
 `frame("id")` reads the last laid-out border box where the viewer sees it, as
 `getBoundingClientRect` does: in the viewport, every scroll offset above it
-applied (the page's too), but without transforms. `measure("id")` asks for its
-height-auto layout, at the same origin, under its
+applied (the page's too), and every transform, its own and its ancestors'.
+`measure("id")` asks for its height-auto layout, at the same origin, under its
 current offer; its id is literal. Both are action-only and return `Geometry`,
 including `unavailable` and `provisional`; handle those flags rather than assuming
 layout already happened. Geometry reads are not reactive view expressions.
@@ -1546,14 +1755,19 @@ game loops belong in those modules. See [Canvas Gallery](../apps/canvas-gallery/
 Use `object-fit` for replaced media; distinguish text content from markup.
 [Video Player](../apps/video-player/app.contract) shows playback bindings and
 [Markdown Stress](../apps/markdown-stress/app.contract) selection and editing;
-[Markdown](../apps/markdown/app.contract) is a reader. Markdown rendering and
-editing run on the web and Apple hosts; Linux shows `markup="markdown"` text as
-raw source and has no `iframe` or `video`.
+[Markdown](../apps/markdown/app.contract) is a reader. A Markdown reader
+(`text markup="markdown"`) renders on every host. The Markdown editor and
+`format()` run on the web, macOS and iOS; on Linux, Windows and Android a
+`textarea markup="markdown"` is a plain textarea of the source. Linux has no
+`iframe` or `video`.
 
 A hyphenated tag can address the app's native module: the bake checks the tag
 against `app.json`'s `modules` list, and its unknown attributes pass to the
 module unchecked; a known attribute styles or labels the module's box, and one
-the box has no use for is refused. Merely inventing a tag does not create a widget. Native
+the box has no use for is refused. A package view is declared in a dependency's
+`exact.json` `views` and accepts only its declared props and events beyond standard
+box attributes and common module events (`lower-native-attr` for an undeclared
+attribute). Merely inventing a tag does not create a widget. Native
 modules and GPU capabilities are separate optional artifacts; they do not add
 features to every core build. Use [Photo Editor](../apps/photo-editor/app.contract)
 as a concrete native-module example.
@@ -1581,8 +1795,21 @@ component Responsive
         text "Compact layout"
 ```
 
+`exactPage().platform` identifies the host from the first frame. Declare
+`platform: string` or an enum over the following values in the page resource's shape.
+The native hosts report
+`ios`, `macos`, `tvos`, `watchos`, `android`, `linux` or `windows`.
+A browser or server-rendered web page reports `web`, a terminal app reports
+`terminal`, and a runner booted without a host reports `headless`. A browser
+on an Android phone therefore reports `web`.
+
 `exactPage` answers the page's facts by the web's names: `visibilityState`
-(`"visible"` or `"hidden"`), `onLine`, `canShare`, `canOpenFiles`, and
+(`"visible"` or `"hidden"`), `onLine`, `canShare`, `canOpenFiles`, `lang` (the
+page's language: the resolved strings table when the app has tables, else
+`app.json`'s `lang`, defaulting to `"en"`), `dir` (`"ltr"` or `"rtl"`, the page's
+writing direction; `string` or `enum<"ltr", "rtl">`: the host's process direction
+where fixed at launch, such as macOS, else the resolved strings table's script
+direction, else `"ltr"`), and
 `hasFocus`, which is `document.hasFocus()`: true while the app's window has the
 system's focus, false while another app or window is in front. An app that
 tells the person something can show it in the window while it has focus and
@@ -1597,34 +1824,52 @@ component Finished
   view
     main
       if page.hasFocus
-        text "Build finished" role="status"
+        text "Build finished"
 ```
 
 Prefer responsive branches driven by dimensions and actual capabilities to
 inventing platform-specific Contract files. Safe-area lengths use CSS `env()`;
 viewport metadata uses the root element's `viewport-fit` and `interactive-widget`
-attributes. `exactViewport` also carries `prefersReducedMotion`,
+attributes. On the web JS target the two are literals: the page's HTML fixes the
+viewport policy before the app runs, so the build refuses a computed value.
+`exactViewport` also carries `prefersReducedMotion`,
 `prefersReducedTransparency`, `prefersContrast` and `prefersColorScheme`: facts
 for the app to honor, not automatic engine policy. `displayMode: string` reads
-CSS's current `display-mode`: the browser's media query on the web,
-`fullscreen` or `standalone` for the window on macOS, and `standalone` on
-other native hosts. `navigationType` is how the browser loaded the page
-(`navigate`, `reload` or `back_forward`), and empty in a native app. Available fields are documented beside their source validation and
-[the viewport design](../llp/1039-viewport-facts.rfc.md); start with [the viewport corpus](../contract/corpus/viewport.contract).
+CSS's current `display-mode`: the browser's media query on the web (in Chrome,
+an agent's `prefer display-mode` replaces the reading and leaves the query
+alone). macOS and Windows report `fullscreen` while their window is in full
+screen. The window otherwise reports `window-controls-overlay` when the overlay
+is enabled, or `standalone`. Other native hosts report `standalone`. On
+`exactPage`, `navigationType` is how the browser loaded the page
+(`navigate`, `reload` or `back_forward`), and empty in a native app. Available fields are documented beside their source validation (LLP 1039); start with [the viewport corpus](../contract/corpus/viewport.contract).
 
 Localized strings live in the app's `strings/<locale>.json` files. Author calls
 such as `t("greeting", name=person.name)`, with `{name}` in the table value. The
 key must be a literal; keys and placeholder names are checked at compilation. The
 base table is `en` unless `app.json` sets `strings.base`, and a translation may
 omit keys but not add them. The locale comes from the host; lookup falls back from
-the exact tag to shorter tags, then to the base. See
+the exact tag to shorter tags, then to the base. An app's own language setting
+calls `setLocale("de")` in its action, and `setLocale("")` for "System": the
+choice stands over the host's locale, is kept across launches, and applies before
+the next launch's first frame, so the setting needs no mount task.
+`exactTime().resolvedLocale` (which is `""` when the app has no strings tables)
+and `exactPage().lang` follow it; `exactPage().dir` follows the selected table's
+script direction except where the host fixes its process direction at launch (as
+macOS does); `locale` and `formatLocale` stay the device's. See
 [the locale fixture](../host/web-js/conformance/locale) and
 [the string tests](../contract/cli/tests/it/strings.rs).
 
-`formatTime`, `formatDate`, and `formatNumber` are deterministic formatting calls
-with specific accepted format literals. They print en-US whatever the viewer's
-locale, and their vocabulary is not a general `Intl` options object. App-specific
-wording belongs in app `fn`s.
+`formatTime`, `formatDate`, `formatDay` and `formatNumber` are deterministic
+formatting calls with specific accepted format literals. They format in the
+locale of the strings table the app shows, as `Intl` formats it: with a `de` table
+`formatDate(at, offset, "medium")` is `26.09.2026` and `formatNumber(1234.5,
+"decimal")` is `1.234,5`, and `setLocale` moves them with the text. An app with no
+tables, or only English ones, prints en-US. A table's region is its formats' region,
+so an app that wants British dates ships `strings/en-GB.json` (it may be `{}`).
+The viewer's forced 12- or 24-hour clock applies; dates are Gregorian in every
+locale ([formatting by locale](contract-grammar.md#formatting-by-locale)). Their
+vocabulary is not a general `Intl` options object. App-specific wording belongs in
+app `fn`s.
 
 ## Testing, diagnostics, and delivery
 
@@ -1671,13 +1916,31 @@ If a resource fails, check the source implementation, its generated types and
 grants, and its bake behavior. If an event fails, check the captured arguments,
 payload type, current action binding, and whether the node exists.
 
-`app.json` also controls delivery policy. `bun scripts/deploy.mjs <app>` is a
+`app.json` also controls delivery policy. From the app, `bun exact.mjs deploy` is a
 dry run, which expects a committed tree (or `--dirty`); publication uses `--yes`,
-an origin, a signing key, and the configured signed streams. Read
-[LLP 1030.000](../llp/1030.000-dev-server-as-deployer.rfc.md) before changing
-trust or publishing. Writing Contract does not require inventing a deployment
-service. To put an iOS app on someone's iPhone, run `bun exact.mjs share`: it
+an origin, a signing key, and the configured signed streams. Before
+changing trust or publishing, read [the reference](reference.md) on
+`EXACT_UPDATE_TRUST` (LLP 1030.000). Writing Contract does not require inventing a deployment
+service. `bun exact.mjs push` publishes a working-tree edit to installed release binaries
+immediately; `--watch` repeats it on save. A save to any file under `assets/` or `deck/`
+(whatever its type) or to a source file starts a push; a save under `.exact/`, `target/`,
+`node_modules/` or `.git/` does not. `push` needs a production build receipt or
+existing stream and the signing key. It has no dry run and publishes no web root.
+To put an iOS app on someone's iPhone, run `bun exact.mjs share`: it
 builds the app and prints an AppDrop link that installs it with their own Apple ID.
+An app that takes updates on iPhone (`deploy.store.ios` is not `"0"`) needs a
+verification key in `deploy.signing.keys`. Without one, `share` stops before it builds,
+with code `update_keys_missing`. Add `"deploy": { "store": { "ios": "0" } }` to
+`app.json` for a build that takes no updates, or name a key.
+With `EXACT_EXPERIMENTAL=1`, `share` builds on Exact Build when this machine cannot build
+for iOS (no Xcode on a Mac, no Apple cross SDK on Linux, or another system), or on any
+machine when `EXACT_BUILD=1` is also set. The first such share stops with code `exact_build_login`
+and names a page where you sign in to Expo; then run
+`bun exact.mjs share --login <the number the page shows>`, which saves the token to
+`~/.exact-build-token`. `EXACT_BUILD_URL` names another instance of the service, whose
+token goes in a file of its own.
+The AppDrop link's label is the app's version: `version` in `app.json`, else a non-empty
+`EXACT_VERSION`, else `0.1.0`. A share that rebuilds nothing leaves the label as it is.
 
 ## Where to go next
 
@@ -1696,6 +1959,6 @@ builds the app and prints an AppDrop link that installs it with their own Apple 
 | All language forms | [grammar reference](contract-grammar.md) |
 
 Read current source examples rather than predecessor design documents. A feature
-in `llp/research/` is historical evidence, not proof that the current compiler
+in a predecessor's design document is historical evidence, not proof that the current compiler
 accepts it. When the compiler refuses something, keep its diagnostic id and
 source range: its suggested accepted form is often the quickest next step.

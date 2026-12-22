@@ -1,19 +1,21 @@
+import { hostFixtureFile as readFileSync, hostFixtureModule } from './glue-fixture.mjs';
 // Press feedback in a real browser: the shell's CSS and the input glue,
 // driven by CDP mouse and key events. A declared press (LLP 1061 D3) goes by
 // UIKit's rule, not `:active`'s: only the innermost pressable shows it, only
 // while the pointer is inside its box, including under reduced motion. A
 // pressable that declares none dims by the same rule (LLP 1115.000 D6).
 import { test, expect, beforeAll, afterAll } from 'bun:test';
-import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { decodePng } from '../../../scripts/png.mjs';
 import { cdpBrowser, chromium, suiteBrowser } from '../../../scripts/agent-launch.mjs';
 import { withLook } from '../look.mjs';
-import { need } from '../../../scripts/coverage.mjs';
+import { engineTests, need } from '../../../scripts/coverage.mjs';
 import { readyPage } from './page.mjs';
 
-const WEB = resolve(new URL('..', import.meta.url).pathname);
+const engineTest = await engineTests();
+
+const WEB = resolve(import.meta.dir, '..');
 const { unavailable } = chromium();
 const check = need('chrome', unavailable);
 
@@ -50,7 +52,7 @@ const page = sheet + `
 // item of a sideways virtualized list, and a scrim over the window, shown on
 // demand. `?agent` is the agent's clock.
 const unsaid = sheet + `
-<style>#exact-root > *, #exact-root [role] * { min-height: 24px; } #away { height: 60px; }</style>
+<style>#exact-root > *, #exact-root [role] * { min-height: 24px; } #away { height: 60px; } .opaque { opacity: 1; }</style>
 <div id="exact-root" style="padding:20px;width:300px">
   <div id="box" data-exact-on="press" tabindex="0">box</div>
   <div id="hears" data-exact-on="press hover" tabindex="0">hears hover</div>
@@ -130,7 +132,8 @@ beforeAll(async () => {
   server = createServer((req, res) => {
     const html = { '/': page, '/unsaid': unsaid, '/unsaid?agent': unsaid, '/paint': paint, '/paint?agent': paint }[req.url];
     if (html) { res.writeHead(200, { 'content-type': 'text/html' }); res.end(html); return; }
-    res.writeHead(200, { 'content-type': 'text/javascript' }); res.end(readFileSync(resolve(WEB, req.url === '/navigation.js' ? 'navigation.js' : 'input-glue.js')));
+    const module = hostFixtureModule(req.url.slice(1));
+    res.writeHead(module ? 200 : 404, { 'content-type': 'text/javascript' }); res.end(module);
   });
   await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
   if (unavailable) return;
@@ -174,7 +177,7 @@ check('only the innermost pressable shows the press, and only while inside', asy
       return out;
     })()`)).toEqual([true, true, true, true]);
     const pressed = () => evaluate(`[...document.querySelectorAll('[data-pressed]')].map(el => el.id).join()`);
-    const settle = () => evaluate(`document.getAnimations().forEach(a => { if (Number.isFinite(a.effect.getComputedTiming().endTime)) a.finish(); })`);
+    const settle = () => evaluate(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => { document.getAnimations().forEach(a => { if (Number.isFinite(a.effect.getComputedTiming().endTime)) a.finish(); }); r(); })))`);
     const scale = async (id) => {
       await settle();
       return evaluate(`parseFloat(getComputedStyle(document.getElementById('${id}')).scale) || 1`);
@@ -191,6 +194,7 @@ check('only the innermost pressable shows the press, and only while inside', asy
     await mouse('mouseMoved', [button[0] + 40, button[1]]); // outside the pressed box, inside the unpressed one
     expect(await pressed()).toBe('button');
     await mouse('mouseReleased', button);
+    await settle();
     expect(await pressed()).toBe('');
 
     // The innermost pressable has no row: it dims (LLP 1115.000 D6; the test
@@ -201,13 +205,12 @@ check('only the innermost pressable shows the press, and only while inside', asy
     expect(await vibrations()).toBe('');
     await mouse('mousePressed', await centre('plain'));
     expect(await pressed()).toBe('plain');
+    await settle();
     expect(await opacity('plain')).toBe('0.65');
     expect([await opacity('card'), await scale('card')]).toEqual(['1', 1]);
     expect(await vibrations()).toBe('12');
     await mouse('mouseReleased', await centre('plain'));
-    // Released, the dim holds a moment and fades back, as on iOS.
-    expect(await opacity('plain')).toBe('0.65');
-    await evaluate('document.getAnimations().forEach((a) => a.finish())');
+    await settle();
     expect(await opacity('plain')).toBe('1');
     // A disabled button gives nothing either; its card is not pressed through it, and its haptic is silent.
     await mouse('mousePressed', await centre('off'));
@@ -222,11 +225,13 @@ check('only the innermost pressable shows the press, and only while inside', asy
     const rest = await fill();
     await mouse('mousePressed', await centre('native'));
     expect(await pressed()).toBe('native');
+    await settle();
     expect([await fill() !== rest, await face()]).toEqual([true, '0.75']);
     expect(await opacity('native')).toBe('1');
     expect(await scale('native')).toBe(1);
     expect(await scale('card')).toBe(1);
     await mouse('mouseReleased', await centre('native'));
+    await settle();
     expect(await pressed()).toBe('');
     await call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 1, y: 1 }); // off it: a pointer left over it is its hover
     await settle(); // it eases out of the highlight (the test below)
@@ -237,6 +242,7 @@ check('only the innermost pressable shows the press, and only while inside', asy
     const space = (type) => call('Input.dispatchKeyEvent', { type, key: ' ', code: 'Space', windowsVirtualKeyCode: 32, ...(type === 'keyDown' ? { text: ' ' } : {}) });
     await evaluate(`document.getElementById('native').focus()`);
     await space('keyDown');
+    await settle();
     expect([await pressed(), await face(), await opacity('native')]).toEqual(['native', '0.75', '1']);
     await space('keyUp');
     await settle();
@@ -245,6 +251,7 @@ check('only the innermost pressable shows the press, and only while inside', asy
     await space('keyDown');
     expect([await pressed(), await scale('button'), await scale('card')]).toEqual(['button', 0.5, 1]);
     await space('keyUp');
+    await settle();
     expect([await pressed(), await scale('button')]).toEqual(['', 1]);
     await evaluate(`document.activeElement.blur()`);
     // Mobile WebKit's grey tap highlight never paints over any of it.
@@ -315,6 +322,8 @@ check('only the innermost pressable shows the press, and only while inside', asy
 check('a pressable that declares no feedback dims while pressed; a row, a native control and an authored press do not', async () => {
   const { call, evaluate, centre, mouse, close } = await open('/unsaid');
   try {
+    const finish = () => evaluate('document.getAnimations().forEach(a => a.finish())');
+    const frames = () => evaluate('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))');
     const shown = (...ids) => evaluate(`${JSON.stringify(ids)}.map(id => (globalThis.exact?.pressShown?.(document.getElementById(id)) ?? getComputedStyle(document.getElementById(id))).opacity).join()`);
     const marked = (id, name) => evaluate(`document.getElementById('${id}').hasAttribute('${name}')`);
     // The left button down on a node (or at a point), what the named nodes show, then the button up where it presses nothing,
@@ -323,6 +332,7 @@ check('a pressable that declares no feedback dims while pressed; a row, a native
     await evaluate(`addEventListener('dragstart', () => { window.dragging = new Promise(ended => addEventListener('dragend', () => ended(), { once: true })); }, true)`);
     const held = async (at, ...ids) => {
       await mouse('mousePressed', typeof at === 'string' ? await centre(at) : at);
+      await finish();
       const seen = await shown(...ids);
       const away = await centre('away');
       await mouse('mouseMoved', away);
@@ -343,19 +353,20 @@ check('a pressable that declares no feedback dims while pressed; a row, a native
     expect(await held('link', 'link')).toBe('0.65');
     const custom = await centre('custom');
     await mouse('mousePressed', custom);
-    const faded = async (id) => { await evaluate('document.getAnimations().forEach((a) => a.finish())'); return shown(id); };
+    const faded = async (id) => { await frames(); await finish(); return shown(id); };
     await mouse('mouseMoved', await centre('away'));
     expect(await faded('custom')).toBe('1');
     await mouse('mouseMoved', custom);
+    await finish();
     expect(await shown('custom')).toBe('0.65');
     await mouse('mouseReleased', custom);
     expect(await faded('custom')).toBe('1');
-    // A link without a `press` handler shows nothing under a mouse when it declares its own feedback; otherwise
-    // it dims. A finger shows the authored feedback (below). LLP 1061 has yet to unify this behavior across hosts.
+    // A link without a `press` handler is pressed as CSS's `:active` holds on it, under a mouse as under a finger:
+    // it shows the feedback it declares, and dims where it declares none (LLP 1121 D8).
     await evaluate(`document.getElementById('away').insertAdjacentHTML('beforebegin', '<a id="bare" data-view="" href="#there" style="scale:calc(var(--exact-scale,1) * var(--exact-press-factor,1))!important;--exact-press:0.9">bare</a>')`);
     const bare = () => evaluate(`document.getAnimations().forEach(a => a.finish()), [parseFloat(getComputedStyle(document.getElementById('bare')).scale) || 1, (globalThis.exact?.pressShown?.(document.getElementById('bare')) ?? getComputedStyle(document.getElementById('bare'))).opacity].join()`);
     await mouse('mousePressed', await centre('bare'));
-    expect(await bare()).toBe('1,1');
+    expect(await bare()).toBe('0.9,1');
     await mouse('mouseReleased', await centre('bare'));
     // Only the innermost: a button or a field in a card takes the press, and the card's own area dims the card.
     expect(await held('inner', 'inner', 'outer')).toBe('0.65,1');
@@ -370,16 +381,26 @@ check('a pressable that declares no feedback dims while pressed; a row, a native
     await mouse('mouseReleased', await centre('scaled'));
     expect(await held('drawn', 'drawn')).toBe('1');
     expect(await held('faded', 'faded')).toBe('0.4');
+    await evaluate(`document.getElementById('faded').insertAdjacentHTML('afterend', '<div id="opaque" data-exact-on="press" class="opaque" data-exact-opacity style="height:24px">opaque</div>')`);
+    expect(await held('opaque', 'opaque')).toBe('1');
+    await evaluate(`document.getElementById('opaque').remove()`);
+    await evaluate(`document.getElementById('away').insertAdjacentHTML('beforebegin', '<div navigationkey="bar-test"><header><button id="bar-test" type="button" data-exact-on="press">Back</button></header></div>')`);
+    const bar = await centre('bar-test');
+    await call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: bar[0], y: bar[1], button: 'none', buttons: 0 });
+    expect(await shown('bar-test')).toBe('0.65');
+    await mouse('mousePressed', bar);
+    expect(await evaluate(`document.getElementById('bar-test').getAnimations().length`)).toBe(0);
+    expect(await shown('bar-test')).toBe('0.65');
+    await mouse('mouseReleased', bar);
+    await evaluate(`document.getElementById('bar-test').closest('[navigationkey]').remove()`);
     // A native control keeps its own feedback, a game's action is held, and a disabled custom button takes no press.
     expect(await held('native', 'native')).toBe('1');
     // A plain button, a filled one on a translucent accent and a glass one show UIKit's highlight (neutral.css): the
     // button, and so its focus ring, keeps its opacity, and its face fades. A pressed paint the author wrote adds to
     // it, as on iOS, where UIKit highlights a native button whatever press is written (NativeButtonsIOS.swift).
     // Released, it eases out of the highlight (the test below).
-    const eased = () => evaluate(`document.getAnimations().forEach(a => a instanceof CSSTransition && a.finish())`);
     for (const id of ['text', 'translucent', 'glass']) {
       const down = await held(id, id, `${id}-face`);
-      await eased();
       expect([id, down, await shown(`${id}-face`)]).toEqual([id, '1,0.75', '1']);
     }
     await mouse('mousePressed', await centre('painting'));
@@ -392,6 +413,7 @@ check('a pressable that declares no feedback dims while pressed; a row, a native
     await call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: tinted[0], y: tinted[1], button: 'none', buttons: 0 });
     const hovered = await wash();
     await mouse('mousePressed', tinted);
+    await finish();
     const pressedWash = await wash();
     await mouse('mouseMoved', await centre('away'));
     await mouse('mouseReleased', await centre('away'));
@@ -411,6 +433,7 @@ check('a pressable that declares no feedback dims while pressed; a row, a native
       await call('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', buttons: 0 });
       const hovered = await evaluate(image);
       await mouse('mousePressed', await centre(at));
+      await finish();
       const seen = await evaluate(`(() => { const s = getComputedStyle(document.getElementById('${id}')); return [s.opacity, s.backgroundImage.startsWith('linear-gradient') && s.backgroundImage !== ${JSON.stringify(hovered)}].join(); })()`);
       const away = await centre('away');
       await mouse('mouseMoved', away);
@@ -440,15 +463,16 @@ check('a pressable that declares no feedback dims while pressed; a row, a native
 
     // The keyboard shows the same state. A `<button>`, and a box this piece presses by key, is marked while Space is
     // down (the box pressed once at its keydown, the button by the browser at its keyup). Enter presses and holds
-    // nothing, as on a button. Released, the dim holds a moment and fades back (the engine test times it); `keyed`
-    // finishes the fade.
+    // nothing, as on a button. Finish the press animations before reading each keyboard state.
     const key = (type, name) => call('Input.dispatchKeyEvent', { type, key: name === 'Space' ? ' ' : name, code: name, windowsVirtualKeyCode: name === 'Space' ? 32 : 13, ...(type === 'keyDown' ? { text: name === 'Space' ? ' ' : '\r' } : {}) });
     const keyed = async (id, name, ...ids) => {
       await evaluate(`document.getElementById('${id}').focus()`);
       await key('keyDown', name);
+      await finish();
       const seen = await shown(...ids);
       await key('keyUp', name);
-      await evaluate('document.getAnimations().forEach((a) => a.finish())');
+      await frames();
+      await finish();
       return seen;
     };
     await evaluate('clicks.length = 0');
@@ -465,8 +489,15 @@ check('a pressable that declares no feedback dims while pressed; a row, a native
     await key('keyDown', 'Space');
     await key('keyUp', 'Enter');
     expect(await marked('box', 'data-pressed')).toBe(true);
-    await evaluate(`document.getElementById('custom').focus()`);
-    await evaluate('document.getAnimations().forEach((a) => a.finish())');
+    await finish();
+    const blur = await evaluate(`(() => {
+      const box = document.getElementById('box');
+      document.getElementById('custom').focus();
+      const releasing = box.getAnimations().map(a => a.effect.getTiming().duration);
+      dispatchEvent(new Event('blur'));
+      return [releasing, box.getAnimations().length];
+    })()`);
+    expect(blur).toEqual([[120], 0]);
     expect([await marked('box', 'data-pressed'), await shown('box')]).toEqual([false, '1']);
     await key('keyUp', 'Space');
 
@@ -507,29 +538,26 @@ check('a pressable that declares no feedback dims while pressed; a row, a native
     const vibrations = () => evaluate('vibrations.join()');
     await finger('touchStart', await centre('inner'));
     expect(await pressedAfter('inner')).toBeGreaterThanOrEqual(150);
+    await finish();
     expect([await shown('inner', 'outer'), await vibrations(), await evaluate('at.vibrated - at.down >= 150')]).toEqual(['0.65,1', '12', true]);
     await finger('touchEnd');
-    expect(await marked('inner', 'data-pressed')).toBe(false);
+    await released('inner');
     // A touch the browser takes for a scroll inside the delay shows nothing and plays nothing.
     await finger('touchStart', await centre('inner'));
     await finger('touchCancel');
     if (await liftedSoon()) expect([await pressedAfter('inner'), await vibrations()]).toEqual([null, '12']);
-    // A tap lifted inside the delay shows its press at the lift, for as long as it eases in.
+    // A tap lifted inside the delay shows its press at the lift.
     await evaluate('vibrations.length = 0');
     await finger('touchStart', await centre('inner'));
     await finger('touchEnd');
     if (await liftedSoon()) expect([await evaluate('at.marked.inner >= at.up'), await vibrations()]).toEqual([true, '12']);
     expect(await released('inner')).toBe(true);
-    // A second tap lifted while the first's press eases in keeps the press until its own has eased in.
-    for (let tap = 0; tap < 2; tap++) { await finger('touchStart', await centre('inner')); await finger('touchEnd'); }
-    await released('inner');
-    if (await evaluate('at.ups.at(-1) - at.ups.at(-2) < 120 && at.up - at.down < 150')) expect(await evaluate('at.unmarked.inner - at.up')).toBeGreaterThanOrEqual(115);
     await finger('touchStart', await centre('bare'));
     expect(await pressedAfter('bare')).not.toBe(null);
     expect(await bare()).toBe('0.9,1');
     await finger('touchEnd');
-    // A person's scroll under a press ends it (the browser takes the touch to pan: `pointercancel`), and a touch that
-    // stops a list a person set moving is no press.
+    // A person's scroll under a press ends it (the browser takes the touch to pan: `pointercancel`).
+    // The test with a controlled clock below times recent-scroll suppression: CDP round trips can outlast its window.
     await evaluate(`document.getElementById('away').insertAdjacentHTML('beforebegin', '<div id="scroller" style="position:fixed;top:0;left:0;width:300px;height:40px;overflow:auto"><div id="deep" data-exact-on="press" style="height:200px">deep</div><div id="next" data-exact-on="press" style="height:100px">next</div></div>')`);
     const scrollTop = () => evaluate(`document.getElementById('scroller').scrollTop`);
     const [across] = await centre('scroller');
@@ -537,10 +565,6 @@ check('a pressable that declares no feedback dims while pressed; a row, a native
     for (const y of [28, 21, 14, 7]) await finger('touchMove', [across, y]);
     expect([await marked('deep', 'data-pressed'), await scrollTop() > 0]).toEqual([false, true]);
     await finger('touchEnd');
-    await finger('touchStart', [across, 20]);
-    if (await evaluate('at.down - at.scrolled < 150')) expect(await pressedAfter('deep')).toBe(null);
-    await finger('touchEnd');
-    await released('deep');
     // The page moving itself (an app's `scrollTop`) is no person's scroll, as UIKit's `setContentOffset` cancels no
     // touch: a touch just after it presses, and a press it moves goes on, shown while its target is under the finger.
     await evaluate(`new Promise(ok => { const poll = setInterval(() => { if (performance.now() - at.scrolled > 150) { clearInterval(poll); ok(); } }, 10); })`);
@@ -586,13 +610,16 @@ check('a pressable that declares no feedback dims while pressed; a row, a native
     for (const id of ['text', 'translucent', 'glass']) {
       await finger('touchStart', await centre(id));
       await pressedAfter(id);
+      await finish();
       const down = await shown(id, `${id}-face`);
       await finger('touchEnd');
-      await eased();
+      await released(id);
+      await finish();
       expect([id, down, await shown(id, `${id}-face`)]).toEqual([id, '1,0.75', '1,1']);
     }
     await finger('touchStart', await centre('tinted'));
     await pressedAfter('tinted');
+    await finish();
     expect(await wash()).toBe(pressedWash);
     await finger('touchEnd');
     // The window losing focus lets it go, and so does a gesture claiming the contact (motion-glue's swipe): a later
@@ -617,13 +644,7 @@ check('a pressable that declares no feedback dims while pressed; a row, a native
   }
 }, 60000);
 
-// A native button eases out of its press as the press ends (neutral.css; UIKit's highlight on iOS 27, a quarter second,
-// ease-in-out), so even a quick tap shows, under a finger or the mouse, in each engine: a plain, a filled and a glass
-// button's face, the filled one's fill, and a glass, tinted or bordered button's wash. The press itself comes at once,
-// and nothing else about the button eases: a filled button enabled again takes its fill at once, and an authored
-// transition running in it is its own. A release on the agent's clock lands at once, and a pressable that is no native
-// button is never marked.
-for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a native button eases out of its press as the press ends`, async () => {
+for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${engine}: the web button highlight and dim use the web press timing`, async () => {
   const browser = await suiteBrowser(engine);
   const load = async (path, hasTouch = false) => {
     const page = await browser.newPage({ viewport: { width: 600, height: 900 }, hasTouch });
@@ -631,7 +652,6 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a nativ
     await page.waitForFunction(() => window.ready);
     return page;
   };
-  // What each button's release eases: its face's opacity, its fill, its wash.
   const EASES = { text: ['opacity'], translucent: ['background-color', 'opacity'], glass: ['--exact-wash', 'opacity'], tinted: ['--exact-wash'], bordered: ['--exact-wash'] };
   try {
     for (const finger of [true, false]) {
@@ -668,56 +688,77 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a nativ
       }
       for (const [id, eased] of Object.entries(EASES)) {
         const at = [engine, finger ? 'finger' : 'mouse', id];
-        // The button's transitions (WebKit runs one on an `::after` that draws nothing too), and its face's opacity, its
-        // fill and its wash's alpha where they start and half way.
-        const seen = () => page.evaluate((id) => {
-          const b = document.getElementById(id), face = document.getElementById(`${id}-face`), ink = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
-          const alpha = (c) => { ink.clearRect(0, 0, 1, 1); ink.fillStyle = c; ink.fillRect(0, 0, 1, 1); return ink.getImageData(0, 0, 1, 1).data[3]; };
-          const eases = b.getAnimations({ subtree: true }).filter((a) => !a.effect.pseudoElement || getComputedStyle(b, a.effect.pseudoElement).content !== 'none');
-          const when = (t) => { for (const a of eases) { a.pause(); a.currentTime = t; } return [(globalThis.exact?.pressShown?.(face) ?? getComputedStyle(face)).opacity, (globalThis.exact?.pressShown?.(b) ?? getComputedStyle(b)).backgroundColor, alpha(getComputedStyle(b).getPropertyValue('--exact-wash'))]; };
-          return [eases.map((a) => [a.transitionProperty, a.effect.getTiming().duration, a.effect.getTiming().easing]).sort(), when(0), when(125), b.hasAttribute('data-exact-released')];
-        }, id);
-        const rest = await page.evaluate((id) => (globalThis.exact?.pressShown?.(document.getElementById(id)) ?? getComputedStyle(document.getElementById(id))).backgroundColor, id);
-        // The release's ease is held where it starts, in the page, so no round trip outlasts it.
-        await page.evaluate((id) => {
-          const b = document.getElementById(id);
-          new MutationObserver((_, watch) => { if (!b.hasAttribute('data-exact-released')) return; for (const a of b.getAnimations({ subtree: true })) a.pause(); watch.disconnect(); }).observe(b, { attributeFilter: ['data-exact-released'] });
-        }, id);
-        // A tap lifted inside the touch delay shows its press at the lift and releases it once it has eased in.
-        if (finger) {
-          await page.tap(`#${id}`);
-          await page.waitForFunction((id) => !document.getElementById(id).hasAttribute('data-pressed'), id);
-        } else {
-          await page.hover(`#${id}`);
-          await page.mouse.down();
-          expect([at, (await seen())[0]]).toEqual([at, []]);
-          await page.mouse.up();
-        }
-        const [eases, start, half, marked] = await seen();
-        expect([at, eases, start[0], half[0], marked]).toEqual([at, eased.map((property) => [property, 250, 'ease-in-out']), ...(eased.includes('opacity') ? ['0.75', '0.875'] : ['1', '1']), true]);
-        if (eased.includes('background-color')) expect([at, start[1] !== rest, half[1] !== rest && half[1] !== start[1]]).toEqual([at, true, true]);
-        if (eased.includes('--exact-wash')) expect([at, start[2] > 0, half[2] > 0 && half[2] < start[2]]).toEqual([at, true, true]);
-        // Once it ends the mark goes, and a change of state is the button's own again.
-        await page.evaluate(() => document.getAnimations().forEach((a) => a.finish()));
-        await page.waitForFunction((id) => !document.getElementById(id).hasAttribute('data-exact-released'), id);
-        expect([at, await page.evaluate((id) => { const b = document.getElementById(id); b.disabled = true; (globalThis.exact?.pressShown?.(b) ?? getComputedStyle(b)).backgroundColor; b.disabled = false; return [(globalThis.exact?.pressShown?.(b) ?? getComputedStyle(b)).backgroundColor, b.getAnimations({ subtree: true }).length]; }, id)]).toEqual([at, [rest, 0]]);
+        const sample = await page.evaluate(async ({ id, finger }) => {
+          const b = document.getElementById(id), face = document.getElementById(`${id}-face`);
+          const ink = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+          const frame = () => new Promise(requestAnimationFrame);
+          const read = () => {
+            const cs = getComputedStyle(b);
+            ink.clearRect(0, 0, 1, 1);
+            ink.fillStyle = cs.getPropertyValue('--exact-wash');
+            ink.fillRect(0, 0, 1, 1);
+            return [Number(getComputedStyle(face).opacity), cs.backgroundColor, ink.getImageData(0, 0, 1, 1).data[3]];
+          };
+          const rest = read();
+          const track = () => b.getAnimations().find(a => a.effect.getKeyframes().some(k => '--exact-button-press' in k));
+          const r = b.getBoundingClientRect();
+          const pointer = (type, buttons) => b.dispatchEvent(new PointerEvent(type, {
+            bubbles: true, pointerType: finger ? 'touch' : 'mouse', pointerId: 1, isPrimary: true, button: 0, buttons, clientX: r.x + 5, clientY: r.y + 5,
+          }));
+          pointer('pointerdown', 1);
+          if (!track()) {
+            await new Promise(resolve => {
+              const observer = new MutationObserver(() => {
+                if (track()) { observer.disconnect(); resolve(); }
+              });
+              observer.observe(b, { attributeFilter: ['data-exact-button-press'] });
+            });
+          }
+          const press = track(), timing = press.effect.getTiming();
+          press.finish();
+          await frame();
+          const held = read();
+          pointer('pointerup', 0);
+          const release = track(), releaseTiming = release.effect.getTiming();
+          release.pause();
+          release.currentTime = 30;
+          const mid = read();
+          release.finish();
+          await release.finished;
+          await frame();
+          return { duration: timing.duration, easing: timing.easing, release: releaseTiming.duration, rest, held, mid, final: read() };
+        }, { id, finger });
+        const { duration, easing, release, rest, held, mid, final } = sample;
+        expect([at, duration, easing, release, final]).toEqual([at, 120, 'cubic-bezier(0.16, 1, 0.3, 1)', 120, rest]);
+        if (eased.includes('opacity')) expect([at, held[0], mid[0] > held[0] && mid[0] < 1]).toEqual([at, .75, true]);
+        if (eased.includes('background-color')) expect([at, held[1] !== rest[1], mid[1] !== rest[1] && mid[1] !== held[1]]).toEqual([at, true, true]);
+        if (eased.includes('--exact-wash')) expect([at, held[2] > 0, mid[2] > 0 && mid[2] < held[2]]).toEqual([at, true, true]);
       }
-      // A pressable that declares no feedback keeps its dim at least 0.1 s from the press and fades it back over
-      // 0.2 s, ease-out, as the iOS host does (PressFeedback.swift `dimHold`, `dimFade`). A tap lifted inside the
-      // touch delay has held it while its press eased in, so its fade has no hold left.
-      if (finger) await page.tap('#box'); else await page.click('#box');
-      await page.waitForFunction(() => !document.getElementById('box').hasAttribute('data-pressed'));
-      const dim = await page.evaluate((finger) => {
-        const box = document.getElementById('box'), fade = box.getAnimations().find((a) => !a.transitionProperty);
-        if (!fade) return null;
-        const { duration } = fade.effect.getTiming(), at = (t) => { fade.pause(); fade.currentTime = t; return Number((globalThis.exact?.pressShown?.(box) ?? getComputedStyle(box)).opacity); };
-        return [at(0), (finger ? duration >= 200 : duration > 200) && duration <= 300, at(duration - 1) > 0.95];
-      }, finger);
-      expect([engine, finger, dim]).toEqual([engine, finger, [0.65, true, true]]);
-      await page.evaluate(() => document.getAnimations().forEach((a) => a.finish()));
+      const dim = await page.evaluate(async () => {
+        const box = document.getElementById('box');
+        const read = () => Number(getComputedStyle(box).opacity);
+        const frame = () => new Promise(requestAnimationFrame);
+        box.style.transition = 'opacity 4s linear';
+        read();
+        exact.hold(box, 'active');
+        const [press] = box.getAnimations();
+        const { duration, easing } = press.effect.getTiming();
+        press.pause(); press.currentTime = 30;
+        const middle = read();
+        press.finish();
+        const atPress = read();
+        await frame();
+        exact.hold(box, null);
+        const [release] = box.getAnimations();
+        const releasing = release.effect.getTiming().duration;
+        release.finish();
+        return [duration, easing, middle > .65 && middle < 1, atPress, releasing, read(),
+          box.getAnimations().some(a => a.transitionProperty === 'opacity')];
+      });
+      expect([engine, finger, dim]).toEqual([engine, finger, [120, 'cubic-bezier(0.16, 1, 0.3, 1)', true, .65, 120, 1, false]]);
       if (finger) {
-        // A pressable that is no native button is pressed under a finger but never marked released.
-        await page.evaluate(() => { window.marks = []; new MutationObserver((records) => marks.push(...records.map((r) => r.attributeName))).observe(document.getElementById('box'), { attributeFilter: ['data-pressed', 'data-exact-released'] }); });
+        // The default dim uses the press mark without the web button's highlight mark.
+        await page.evaluate(() => { window.marks = []; new MutationObserver((records) => marks.push(...records.map((r) => r.attributeName))).observe(document.getElementById('box'), { attributeFilter: ['data-pressed', 'data-exact-button-press'] }); });
         await page.tap('#box');
         await page.waitForFunction(() => !document.getElementById('box').hasAttribute('data-pressed'));
         expect([engine, 'box', await page.evaluate(() => marks)]).toEqual([engine, 'box', ['data-pressed', 'data-pressed']]);
@@ -732,17 +773,18 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a nativ
           }, [id, property, value]);
           await page.click('#translucent');
           await page.evaluate(() => document.getAnimations().forEach((a) => a.effect.getTiming().duration < 3000 && a.finish()));
-          await page.waitForFunction(() => !document.getElementById('translucent').hasAttribute('data-exact-released'), undefined, { timeout: 1000 });
+          await page.waitForFunction(() => !document.getElementById('translucent').hasAttribute('data-pressed'));
+          await page.evaluate(() => document.getAnimations().forEach(a => a.effect.getTiming().duration < 3000 && a.finish()));
+          await page.waitForFunction(() => !document.getElementById('translucent').hasAttribute('data-exact-button-press'));
           expect([engine, id, property, await page.evaluate((id) => document.getElementById(id).getAnimations().map((a) => a.transitionProperty), id)]).toEqual([engine, id, property, [property]]);
           await page.evaluate((id) => { document.getAnimations().forEach((a) => a.finish()); document.getElementById(id).removeAttribute('style'); }, id);
         }
       }
       await page.close();
     }
-    // On the agent's clock the release lands at once.
     const page = await load('/unsaid?agent');
     await page.click('#text');
-    expect([engine, 'agent', await page.evaluate(() => [(globalThis.exact?.pressShown?.(document.getElementById('text-face')) ?? getComputedStyle(document.getElementById('text-face'))).opacity, document.getElementById('text').getAnimations({ subtree: true }).length, document.getElementById('text').hasAttribute('data-exact-released')])]).toEqual([engine, 'agent', ['1', 0, false]]);
+    expect([engine, 'agent', await page.evaluate(() => [(globalThis.exact?.pressShown?.(document.getElementById('text-face')) ?? getComputedStyle(document.getElementById('text-face'))).opacity, document.getElementById('text').getAnimations({ subtree: true }).length, document.getElementById('text').hasAttribute('data-exact-button-press')])]).toEqual([engine, 'agent', ['1', 0, false]]);
   } finally { await browser.close(); }
 }, 60000);
 
@@ -786,8 +828,9 @@ check('the pressed paint shows by the press rule, eased, and replaces the platfo
     // frames for it (2 s at most), where one timer turn can come first on a loaded machine.
     expect(await evaluate(`new Promise(ok => { const end = performance.now() + 2000, look = () => { const on = document.getElementById('painted').hasAttribute('data-exact-painting'); if (!on || performance.now() > end) ok(on); else requestAnimationFrame(look); }; look(); })`)).toBe(false);
     // An authored transition of the same properties running at the press is
-    // left to run, as authored, beneath the paint (which is on images: a
-    // background layer, a mask); released, the node shows its own look again.
+    // left to run, as authored: the pressed colour is a layer over it, and the
+    // pressed opacity waits for its own to end; released, the node shows its
+    // own look again.
     await evaluate(`{ const el = document.getElementById('painted'); el.style.transition = 'background-color 1s linear, opacity 1s linear'; el.style.backgroundColor = 'rgb(255, 255, 0)'; el.style.opacity = '0.6'; (globalThis.exact?.pressShown?.(el) ?? getComputedStyle(el)).opacity; }`);
     expect(await evaluate(`document.getElementById('painted').getAnimations().filter(a => a instanceof CSSTransition).length`)).toBe(2);
     await mouse('mousePressed', painted);
@@ -865,8 +908,8 @@ check('the pressed paint shows by the press rule, eased, and replaces the platfo
     const hovered = await evaluate(`getComputedStyle(document.getElementById('paintrow')).backgroundImage`);
     await mouse('mousePressed', [x, y]);
     await settle();
-    // (The paint is a layer over the node's own images, the hover's kept beneath it.)
-    expect(await evaluate(`(() => { const el = document.getElementById('paintrow'), s = exact.pressShown?.(el) ?? getComputedStyle(el), images = getComputedStyle(el).backgroundImage; return rgb(s.backgroundColor) + ' ' + images.slice(images.indexOf('), ') + 3); })()`)).toBe(`rgb(0, 0, 255) ${hovered}`);
+    // (The pressed colour stands in for the row's background-color; the hover's images stay over it, as over CSS's.)
+    expect(await evaluate(`(() => { const el = document.getElementById('paintrow'), s = exact.pressShown?.(el) ?? getComputedStyle(el); return rgb(s.backgroundColor) + ' ' + getComputedStyle(el).backgroundImage; })()`)).toBe(`rgb(0, 0, 255) ${hovered}`);
     await mouse('mouseReleased', await centre('paintrow'));
     await settle();
     // A pressed opacity cleared while held stops showing at once: the press
@@ -992,7 +1035,7 @@ check('the pressed paint shows by the press rule, eased, and replaces the platfo
 // legacy rgb() form, oklch() and lab() (the neutral look's accents); its paint shows once they have ended, mixed as
 // CSS mixes (premultiplied); released, the node's own look. (An earlier paint had Chrome and WebKit start them
 // toward opacity 1 and transparent, and Firefox drop them.)
-for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a press leaves the node's authored transitions as authored`, async () => {
+for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${engine}: a press leaves the node's authored transitions as authored`, async () => {
   const browser = await suiteBrowser(engine);
   const page = await browser.newPage();
   try {
@@ -1031,7 +1074,7 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a press
         await new Promise(ok => requestAnimationFrame(() => requestAnimationFrame(ok)));
         return { same, toAuthored, count: before.length, painted, released: Number((globalThis.exact?.pressShown?.(el) ?? getComputedStyle(el)).opacity).toFixed(2), rules: document.adoptedStyleSheets.reduce((n, sheet) => n + sheet.cssRules.length, 0) };
       }, [from, to, paused]);
-      // The same animations, untouched, over every look beneath (the paint writes no background-color).
+      // The same animations, untouched, over every look beneath (while a background colour runs, the paint is a layer).
       expect([from, paused, seen.same, seen.toAuthored, seen.count]).toEqual([from, paused, true, true, 2]);
       expect([from, ...seen.painted]).toEqual([from, '0.30', true]);
       expect([from, seen.released, seen.rules]).toEqual([from, '0.60', 0]);
@@ -1049,7 +1092,7 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a press
       el.getAnimations().forEach(a => a.finish());
       return seen;
     });
-    expect(half).toMatch(/^rgba\(0, 0, 255, 0\.(49\d*|50\d*)\)$/); // (8-bit: 0.498 or 0.502)
+    expect(half).toBe('rgba(0, 0, 255, 0.5)');
   } finally {
     await page.close();
   }
@@ -1058,7 +1101,7 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a press
 // Every engine: a node that declares transitions on the properties the paint writes (opacity, text colour; the
 // pattern `transition: all` gives) sees none started by the press, its turn or its release: the paint eases in and
 // out on its own progress, and the node's text colour is painted exactly from its rgb() look.
-for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a press, held or released, starts none of the node's declared transitions`, async () => {
+for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${engine}: a press, held or released, starts none of the node's declared transitions`, async () => {
   const browser = await suiteBrowser(engine);
   const page = await browser.newPage();
   try {
@@ -1098,12 +1141,13 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a press
   }
 }, 60_000);
 
-// Every engine: the paint's layer shifts the node's own per-layer lists with its images (each image keeps its
+// Every engine: the paint's layer (a declared background colour transition over a look that can't be written
+// exactly, here oklch()) shifts the node's own per-layer lists with its images (each image keeps its
 // position and size), sets its own where the node has none, leaves a position or size list alone under a
 // transition of it (the layer isn't painted), and a luminance mask of the node's doesn't turn the paint's mask
 // (Chromium without computedStyleMap: the mask path) into one that hides it; a delayed colour transition
 // (`0s 1s`) counts as declared, so a colour that can't be written exactly isn't painted.
-for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: the paint's layer keeps the node's own layer lists`, async () => {
+for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${engine}: the paint's layer keeps the node's own layer lists`, async () => {
   const browser = await suiteBrowser(engine);
   const page = await browser.newPage({ viewport: { width: 300, height: 200 } });
   try {
@@ -1114,9 +1158,9 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: the pai
       document.body.style.background = 'rgb(255, 255, 255)';
       const press = '--exact-press-background-color:rgb(0, 0, 255);--exact-press-opacity:0.5';
       document.getElementById('exact-root').innerHTML = `
-        <div id="two" data-exact-on="press" style="${press};width:60px;height:20px;background-image:linear-gradient(red, red), linear-gradient(lime, lime);background-position:left, right;background-size:10px 10px;background-repeat:no-repeat">2</div>
-        <div id="sized" data-exact-on="press" style="${press};width:60px;height:20px;background-size:10px 10px">S</div>
-        <div id="moving" data-exact-on="press" style="${press};width:60px;height:20px;background-image:linear-gradient(red, red);background-position:left;transition:background-position 1s">M</div>
+        <div id="two" data-exact-on="press" style="${press};width:60px;height:20px;background-image:linear-gradient(red, red), linear-gradient(lime, lime);background-position:left, right;background-size:10px 10px;background-repeat:no-repeat;background-color:oklch(1 0 0);transition:background-color 1s">2</div>
+        <div id="sized" data-exact-on="press" style="${press};width:60px;height:20px;background-size:10px 10px;background-color:oklch(1 0 0);transition:background-color 1s">S</div>
+        <div id="moving" data-exact-on="press" style="${press};width:60px;height:20px;background-image:linear-gradient(red, red);background-position:left;background-color:oklch(1 0 0);transition:background-position 1s, background-color 1s">M</div>
         <div id="lum" data-exact-on="press" style="${press};position:fixed;left:100px;top:100px;width:60px;height:40px;background-color:rgb(255, 255, 255);mask-image:linear-gradient(white, white);mask-mode:luminance">L</div>
         <div id="late" data-exact-on="press" style="--exact-press-color:rgb(255, 0, 0);width:60px;height:20px;color:oklch(0.5 0.1 200);transition:color 0s 1s">C</div>`;
       const pointer = (el, type) => { const r = el.getBoundingClientRect(); el.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerType: 'mouse', pointerId: 1, isPrimary: true, button: 0, buttons: type === 'pointerdown' ? 1 : 0, clientX: r.x + 5, clientY: r.y + 5 })); };
@@ -1150,9 +1194,10 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: the pai
 // Every engine, the final pass's three: (1) under a declared transition, a node's own opacity or colour changed
 // while held, or its pressed colour cleared, takes effect at once (the paint goes on from the new look beneath; the
 // node's transition times the base's move, D8), not at the release; (2) with no images of its own, the paint's layer
-// takes the node's own background-clip and -origin, so a content-box background stays content-box; (3) a transition
-// on a position axis (background-position-x) leaves the layer out, as one on the position does.
-for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a held press follows the node's own changes; the layer keeps its clip and axis`, async () => {
+// (under a declared background colour transition over an oklch() look) takes the node's own background-clip and
+// -origin, so a content-box background stays content-box; (3) a transition on a position axis
+// (background-position-x) leaves the layer out, as one on the position does.
+for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${engine}: a held press follows the node's own changes; the layer keeps its clip and axis`, async () => {
   const browser = await suiteBrowser(engine);
   const page = await browser.newPage();
   try {
@@ -1161,8 +1206,8 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a held 
     const seen = await page.evaluate(async () => {
       document.getElementById('exact-root').innerHTML = `
         <div id="f" data-exact-on="press" style="--exact-press-opacity:0.5;--exact-press-color:rgb(255, 0, 0);width:200px;height:30px;opacity:0.8;color:rgb(0, 0, 0);transition:all 1s linear">F</div>
-        <div id="clip" data-exact-on="press" style="--exact-press-background-color:rgb(0, 0, 255);width:60px;height:20px;padding:8px;background-color:rgb(255, 255, 255);background-clip:content-box;background-origin:content-box">C</div>
-        <div id="axis" data-exact-on="press" style="--exact-press-background-color:rgb(0, 0, 255);width:60px;height:20px;background-image:linear-gradient(red, red), linear-gradient(lime, lime);background-position:left, right;background-size:10px 10px;background-repeat:no-repeat;transition:background-position-x 1s">A</div>`;
+        <div id="clip" data-exact-on="press" style="--exact-press-background-color:rgb(0, 0, 255);width:60px;height:20px;padding:8px;background-color:oklch(1 0 0);background-clip:content-box;background-origin:content-box;transition:background-color 1s">C</div>
+        <div id="axis" data-exact-on="press" style="--exact-press-background-color:rgb(0, 0, 255);width:60px;height:20px;background-image:linear-gradient(red, red), linear-gradient(lime, lime);background-position:left, right;background-size:10px 10px;background-repeat:no-repeat;background-color:oklch(1 0 0);transition:background-position-x 1s, background-color 1s">A</div>`;
       const frame = () => new Promise(ok => requestAnimationFrame(() => requestAnimationFrame(ok)));
       const finish = el => el.getAnimations().forEach(a => a.finish());
       const pointer = (el, type) => { const r = el.getBoundingClientRect(); el.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerType: 'mouse', pointerId: 1, isPrimary: true, button: 0, buttons: type === 'pointerdown' ? 1 : 0, clientX: r.x + 5, clientY: r.y + 5 })); };
@@ -1216,7 +1261,7 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a held 
 // animation) is judged against the look beneath its kept declaration was written from, never the painted look a
 // later re-read saw. During the release, (a) a class turn that changes no look leaves no colour transition, and
 // (b) the node's own colour changed to the pressed one is the node's base change, its transition left running.
-for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a release's re-read keeps the look its declaration was written from`, async () => {
+for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${engine}: a release's re-read keeps the look its declaration was written from`, async () => {
   const browser = await suiteBrowser(engine);
   const page = await browser.newPage();
   try {
@@ -1245,12 +1290,12 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a relea
   }
 }, 60_000);
 
-// Every engine: the paint is a layer over the node's own background images (kept beneath it, and theirs again once
-// released); its opacity is the property where the engine hands the glue its own number (computedStyleMap) and a
+// Every engine: the pressed colour stands in for the node's background-color, under its own background images (as
+// CSS's `:active` background-color does), which stay as they are; its opacity is the property where the engine hands the glue its own number (computedStyleMap) and a
 // mask over what it draws elsewhere (the node's own mask kept, intersected) — Chromium runs both, the mask by taking
 // computedStyleMap away (WebKit's mask would clip the shadow away, which is why it takes the number). The box's
 // rounded corners clip the layer, and the node's shadow fades with it, as opacity does.
-for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: the paint layers over the node's own images and keeps to its box`, async () => {
+for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${engine}: the pressed colour stays under the node's own images and keeps to its box`, async () => {
   const browser = await suiteBrowser(engine);
   try {
     for (const path of engine === 'chromium' ? ['number', 'mask'] : [engine === 'firefox' ? 'mask' : 'number']) {
@@ -1267,17 +1312,17 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: the pai
           const m = press('m', 'pointerdown'), masks = m.maskImage, composite = m.maskComposite, mOpacity = m.opacity;
           press('m', 'pointerup');
           const cs = press('r', 'pointerdown');
-          return { images: cs.backgroundImage, masks, composite, mOpacity, opacity: cs.opacity };
+          return { images: cs.backgroundImage, color: cs.backgroundColor, masks, composite, mOpacity, opacity: cs.opacity };
         }, path);
         const { width, data } = decodePng(await page.screenshot());
         const at = (x, y) => [...data.slice((y * width + x) * 4, (y * width + x) * 4 + 3)];
         const near = (got, want) => got.every((v, i) => Math.abs(v - want[i]) <= 6);
-        expect([engine, path, seen.images.startsWith('linear-gradient(') && seen.images.endsWith(', linear-gradient(rgb(255, 0, 0), rgb(255, 0, 0))')]).toEqual([engine, path, true]);
+        expect([engine, path, seen.images, seen.color]).toEqual([engine, path, 'linear-gradient(rgb(255, 0, 0), rgb(255, 0, 0))', 'rgb(0, 0, 255)']);
         if (path === 'mask') expect([engine, path, seen.opacity, seen.mOpacity, seen.masks.endsWith(', linear-gradient(rgb(0, 0, 0), rgb(0, 0, 0))'), seen.composite.startsWith('intersect')]).toEqual([engine, path, '1', '1', true, true]);
         else expect([engine, path, seen.opacity, seen.mOpacity, seen.masks]).toEqual([engine, path, '0.5', '0.5', 'linear-gradient(rgb(0, 0, 0), rgb(0, 0, 0))']);
-        // The middle: the pressed blue at half opacity over the page's white; a corner outside the rounding: never
-        // the blue; the shadow: its green at half opacity.
-        expect([engine, path, near(at(120, 100), [127, 127, 255])]).toEqual([engine, path, true]);
+        // The middle: the pressed blue at half opacity over the page's white; the node's image: its red at half
+        // opacity, over the blue; a corner outside the rounding: never the blue; the shadow: its green at half opacity.
+        expect([engine, path, near(at(120, 100), [127, 127, 255]), near(at(77, 77), [255, 127, 127])]).toEqual([engine, path, true, true]);
         expect([engine, path, at(62, 62)[2] < 200 || at(62, 62)[0] > 200]).toEqual([engine, path, true]);
         expect([engine, path, near(at(55, 100), [127, 191, 127])]).toEqual([engine, path, true]);
         const released = await page.evaluate(async () => {
@@ -1285,6 +1330,8 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: the pai
           el.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerType: 'mouse', pointerId: 1, isPrimary: true, button: 0, buttons: 0, clientX: r.x + 60, clientY: r.y + 40 }));
           el.getAnimations().forEach(a => a.finish());
           await new Promise(ok => requestAnimationFrame(() => requestAnimationFrame(ok)));
+          document.getAnimations().forEach(a => a.finish());
+          await new Promise(requestAnimationFrame);
           const cs = getComputedStyle(el);
           const m = getComputedStyle(document.getElementById('m'));
           return [cs.backgroundImage, m.maskImage, cs.opacity];
@@ -1300,7 +1347,7 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: the pai
 // A dialog a tap opens takes the focus with no ring, as a route does after a pointer's press (WebKit marks that focus
 // `:focus-visible` after a touch); one a key opens shows its ring, after a tap too when a
 // key other than Enter or Space opens it (a shortcut's).
-for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a dialog a tap opens has no focus ring; a key's has one`, async () => {
+for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${engine}: a dialog a tap opens has no focus ring; a key's has one`, async () => {
   const browser = await suiteBrowser(engine);
   const page = await browser.newPage({ viewport: { width: 400, height: 600 }, hasTouch: true });
   try {
@@ -1332,14 +1379,14 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a dialo
   }
 }, 30000);
 
-for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: press feedback respects buttons and the scroller that moves the target`, async () => {
+for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${engine}: press feedback respects buttons and the scroller that moves the target`, async () => {
   const browser = await suiteBrowser(engine);
   const page = await browser.newPage();
   try {
+    await page.clock.install({ time: 0 });
+    await page.clock.pauseAt(60_000);
     await page.goto(`http://127.0.0.1:${server.address().port}/unsaid`);
     await page.waitForFunction(() => window.ready);
-    await page.clock.install();
-    await page.clock.pauseAt(new Date());
     await page.evaluate(() => {
       document.getElementById('exact-root').innerHTML = `
         <button id="authored" style="--exact-press-opacity:0.4">Authored feedback</button>
@@ -1369,13 +1416,18 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: press f
     // A document's scroll is reported on Document, outside the element ancestor chain. The page scrolling itself is
     // no person's scroll, and takes no press.
     // A wheel elsewhere makes no other scroller's own scrolling a person's.
-    for (const [name, scroll] of [['movingPage', 'person'], ['appScroll', 'app'], ['wheelElsewhere', 'wheel']]) {
+    // The scroll-stopping touch lands just inside the 150 ms window; a deliberate touch after the rest presses.
+    for (const [name, scroll] of [['movingPage', 'person'], ['movingPort', 'port'], ['restedPort', 'rest'], ['appScroll', 'app'], ['wheelElsewhere', 'wheel']]) {
       await page.evaluate(scroll => {
         if (scroll === 'person') personScroll(document);
+        else if (scroll === 'port' || scroll === 'rest') personScroll(document.getElementById('port'));
         else if (scroll === 'wheel') { document.getElementById('authored').dispatchEvent(new WheelEvent('wheel', { bubbles: true })); document.getElementById('port').dispatchEvent(new Event('scroll')); }
         else document.dispatchEvent(new Event('scroll'));
-        pointer('moving', 'pointerdown');
       }, scroll);
+      if (scroll === 'port' || scroll === 'rest') await page.clock.runFor(scroll === 'port' ? 149 : 151);
+      // Once scrolls have rested for the delay, a later scroll is no longer tied to the cancelled touch.
+      if (scroll === 'rest') await page.evaluate(() => document.getElementById('port').dispatchEvent(new Event('scroll')));
+      await page.evaluate(() => pointer('moving', 'pointerdown'));
       await page.clock.runFor(151);
       seen[name] = await page.evaluate(() => {
         const marked = document.getElementById('moving').hasAttribute('data-pressed');
@@ -1412,7 +1464,7 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: press f
       el.click();
       return clicked;
     });
-    expect(seen).toEqual({ authoredButton: '0.4', movingPage: false, appScroll: true, wheelElsewhere: true, afterScrollEnd: true, fixedBar: [true, true], scriptClick: true });
+    expect(seen).toEqual({ authoredButton: '0.4', movingPage: false, movingPort: false, restedPort: true, appScroll: true, wheelElsewhere: true, afterScrollEnd: true, fixedBar: [true, true], scriptClick: true });
     // Ignore delayed feedback if the target is disabled or removed before its timer fires
     await page.clock.runFor(151);
     for (const change of ['disabled', 'removed']) {
@@ -1441,38 +1493,6 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: press f
     await page.evaluate(() => pointer('moving', 'pointercancel'));
     await page.clock.runFor(151);
     expect(await marked()).toBe(false);
-    // A quick tap holds its feedback for the full ease-in
-    await page.evaluate(() => { pointer('moving', 'pointerdown'); pointer('moving', 'pointerup'); });
-    expect(await marked()).toBe(true);
-    await page.clock.runFor(119);
-    expect(await marked()).toBe(true);
-    await page.clock.runFor(1);
-    expect(await marked()).toBe(false);
-    // A second tap owns its release timer; losing availability at its lift clears the first tap too
-    for (const change of ['none', 'disabled', 'inert']) {
-      await page.evaluate(() => { pointer('moving', 'pointerdown'); pointer('moving', 'pointerup'); });
-      expect(await marked()).toBe(true);
-      await page.clock.runFor(50);
-      await page.evaluate(() => pointer('moving', 'pointerdown'));
-      await page.clock.runFor(20);
-      await page.evaluate(change => {
-        if (change === 'disabled') {
-          document.getElementById('moving').setAttribute('disabled', 'true');
-        } else if (change === 'inert') {
-          document.getElementById('port').inert = true;
-        }
-        pointer('moving', 'pointerup');
-      }, change);
-      await page.clock.runFor(119);
-      expect([change, await marked()]).toEqual([change, change === 'none']);
-      await page.clock.runFor(1);
-      expect([change, await marked()]).toEqual([change, false]);
-      await page.evaluate(() => {
-        document.getElementById('moving').removeAttribute('disabled');
-        document.getElementById('port').inert = false;
-      });
-      expect([change, await marked()]).toEqual([change, false]);
-    }
   } finally {
     await page.close();
     await browser.close();

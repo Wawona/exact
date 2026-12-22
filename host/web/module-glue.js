@@ -2,11 +2,32 @@
 // LLP 1027.000 D3. Trusted app code, NOT a security sandbox. No page or
 // guest builtin is patched. Loaded only after the page's first pixel.
 import { bindAnswerStorage, createStorage, finishLetGo } from './storage.js';
-import { agentSeed, agentStream, keyStore, storageKey } from './storage-environment.js';
-import { admitsNetwork, grantError, sameGrantDeclaration, scopedGrantSet } from './grant-admission.js';
+import { agentSeed, keyStore, refuseCodeFromStrings, storageKey } from './storage-environment.js';
+import { agentStream } from './agent-stream.js';
+import { admittingGrant, grantError, sameGrantDeclaration, scopedGrantSet } from './grant-admission.js';
 import { faultMatches } from './faults.js';
 const decoder = new TextDecoder('utf-8', { fatal: true });
 const hex = bytes => Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+const authWindowName = () => 'exact-auth-' + hex(crypto.getRandomValues(new Uint8Array(12)));
+const AUTH_RESERVATION_MS = 10 * 60 * 1000;
+const authReservations = () => ((globalThis.exact ??= {}).authReservations ??= new Map());
+const prepareAuthWindow = () => {
+  if (navigator.userActivation && !navigator.userActivation.isActive) return null;
+  const id = authWindowName(), popup = window.open('about:blank', id, 'popup,width=520,height=680');
+  if (!popup) return null;
+  const reservation = { window: popup, timer: null };
+  authReservations().set(id, reservation);
+  reservation.timer = setTimeout(() => cancelAuthWindow(id), AUTH_RESERVATION_MS);
+  reservation.timer?.unref?.();
+  return id;
+};
+const cancelAuthWindow = id => {
+  const reservation = authReservations().get(id);
+  if (!reservation) return;
+  authReservations().delete(id);
+  clearTimeout(reservation.timer);
+  try { reservation.window.close(); } catch {}
+};
 // A presence name's occupancy in the call's snapshot (LLP 1133.010 D5): the door's op 18 (a value is kept), 19
 // (locked or pending), 20 (this device keeps locked secrets, which a browser never does), never a value.
 const presenceRead = (store, op, name) => {
@@ -32,14 +53,17 @@ const hash = async bytes => {
   if (!crypto.subtle) throw new Error('module integrity requires HTTPS or the dev protocol');
   return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), b => b.toString(16).padStart(2, '0')).join('');
 };
-async function read(url, limit) {
+// The bound on either of the realm's scripts, which stops a wrong reply being read without end. It sits well above
+// the scripts both as a build minifies them and as a fixture serves them, from the repository.
+const SCRIPT_LIMIT = 1024 * 1024;
+async function read(url) {
   const response = await fetch(url, { redirect: 'error' });
   if (!response.ok || new URL(response.url).origin !== location.origin) throw new Error('module fetch failed or left the app origin');
   const reader = response.body.getReader(), chunks = []; let size = 0;
   for (;;) {
     const { done, value } = await reader.read(); if (done) break;
     size += value.length;
-    if (size > limit) { await reader.cancel(); throw new Error('module payload too large'); }
+    if (size > SCRIPT_LIMIT) { await reader.cancel(); throw new Error(`module script ${url} is over ${SCRIPT_LIMIT} bytes`); }
     chunks.push(value);
   }
   const bytes = new Uint8Array(size); let at = 0;
@@ -61,7 +85,8 @@ export function fetchEarly(request, grants) {
   // A GET a driver fault will fail is not started early: the request fails it, counted once (LLP 1103 D1).
   // A GET that does not follow redirects is never sent early, nor one a tool, a wake or the device asked,
   // which `request` checks against the local network's rule first (LLP 1133.036 D6).
-  if ((request.origin ?? 'app') !== 'app' || grantError(grants) || request.method !== 'GET' || (request.redirect ?? 'follow') !== 'follow' || request.body || request.body_base64 != null || !admitsNetwork(grants, request.url, 'fetch') || faultMatches(request.url)) return null;
+  const scope = scopedGrantSet(grants, request.scope);
+  if ((request.origin ?? 'app') !== 'app' || grantError(grants) || request.method !== 'GET' || (request.redirect ?? 'follow') !== 'follow' || (request.cache ?? 'default') !== 'default' || request.body || request.body_base64 != null || !admittingGrant(scope, request.url, 'fetch', undefined, false) || faultMatches(request.url)) return null;
   const key = earlyKey(request.url, request.headers), controller = new AbortController();
   const entry = { controller, response: fetch(request.url, { method: 'GET', headers: request.headers, redirect: 'follow', cache: 'default', signal: controller.signal }) };
   entry.response.catch(() => {});
@@ -93,24 +118,25 @@ export async function baked() {
   return { receipt: artifact(0), script: artifact(1) };
 }
 export async function prepare(payload, admitted, id = nextId++) {
-  const ceiling = new Set(admitted.grants.split('\n').map(s=>s.trim()).filter(Boolean));
   const meta = JSON.parse(decoder.decode(payload.receipt));
-  if (meta.version !== 1 || (meta.abi !== 1 && meta.abi !== 2) || meta.appId !== admitted.appId || typeof meta.grants !== 'string' || meta.grants.split('\n').map(s=>s.trim()).filter(Boolean).some(s=>!ceiling.has(s))
+  if (meta.version !== 1 || (meta.abi !== 1 && meta.abi !== 2) || meta.appId !== admitted.appId || typeof meta.grants !== 'string'
       || meta.web?.file !== 'app.js' || meta.web.bytes !== payload.script.length || meta.web.sha256 !== await hash(payload.script)
       || !/^[0-9a-f]{64}$/.test(meta.module?.sha256)) throw new Error('module integrity, ABI, identity, or grants mismatch');
   const childGrantSet = scopedGrantSet(admitted.grantSet, meta.grants);
   if (grantError(childGrantSet)) throw new Error('module integrity, ABI, identity, or grants mismatch');
   admitted = {...admitted,grants:meta.grants,grantSet:childGrantSet};
   // The prelude and its byte helpers (js/src/binary.js), evaluated just before it: each a script of its own, whose hash the served page's CSP names.
-  prelude ??= read(new URL('./module-prelude.js', import.meta.url), 256 * 1024).then(bytes => decoder.decode(bytes)).catch(error => { prelude = null; throw error; });
-  binary ??= read(new URL('./module-binary.js', import.meta.url), 64 * 1024).then(bytes => decoder.decode(bytes)).catch(error => { binary = null; throw error; });
+  prelude ??= read(new URL('./module-prelude.js', import.meta.url)).then(bytes => decoder.decode(bytes)).catch(error => { prelude = null; throw error; });
+  binary ??= read(new URL('./module-binary.js', import.meta.url)).then(bytes => decoder.decode(bytes)).catch(error => { binary = null; throw error; });
   const [helpers, before] = await Promise.all([binary, prelude]);
   if (admitted.placement === 'worker') return prepareWorker(payload, admitted, id, before, meta, helpers);
   const frame = document.createElement('iframe'); frame.hidden = true;
   frame.setAttribute('aria-hidden', 'true'); document.body.append(frame);
   const win = frame.contentWindow;
-  let context = null, initializationError = null, disposed = false, tail = Promise.resolve();
+  let context = null, initializationError = null, disposed = false, tail = Promise.resolve(), moduleClock = false, moduleEntropy = false;
   const seed = agentSeed(), stream = seed === null ? null : agentStream(seed, 'typescript');
+  const randomStream = seed === null ? null : agentStream(seed, 'ts-random');
+  const randomInitStream = seed === null ? null : agentStream(seed, 'ts-init');
   let storage;
   // The module's journal (LLP 1097 D8): the runtime's own lines (a failed
   // storage operation, an unhandled rejection) and its `console`, which the
@@ -130,6 +156,7 @@ export async function prepare(payload, admitted, id = nextId++) {
     const original = win.console[level].bind(win.console);
     win.console[level] = (...args) => { journal.push(`console: ${args.map(a => typeof a === 'string' ? a : String(a)).join(' ')}`); original(...args); };
   }
+  win.__exact_fetch_base = () => document.baseURI;
   win.__exact_browser_secrets = true;
   win.__exact_host = (op, name, value) => {
     if (op === 13) { journal.push(String(name)); return '1'; }
@@ -137,8 +164,25 @@ export async function prepare(payload, admitted, id = nextId++) {
     if (op === 16) { const t = Number(name), m = requestMaps.get(t); requestMaps.delete(t); m?.delete(t); return; }
     // The runner's clock as the turn was dispatched: when a timer armed now is due; none outside a turn.
     if (op === 21) return context?.clock === undefined ? undefined : String(context.clock);
-    // The prelude asks at load whether this host has a local listener (LLP 1133.005): a page never does.
+    // The prelude asks at load whether this host has a local listener (LLP 1133.005), is baking, or is dev.
     if (op === 12 && name === 'listen') return '';
+    if (op === 12 && (name === 'bake' || name === 'dev')) return undefined;
+    // Virtualized clock & Math.random() (LLP 1195.000 D2): allowed at module init too.
+    if (op === 30) {
+      moduleClock = true;
+      if (context) context.clockRead = true;
+      const epoch = context?.epoch !== undefined ? context.epoch : (seed !== null ? 1767225600000 : Date.now());
+      return `${epoch},${context?.clock ?? 0}`;
+    }
+    if (op === 31) {
+      const s = name === 'init' ? randomInitStream : randomStream;
+      return s ? hex(s(7)) : undefined;
+    }
+    if (op === 8 && name === 'ambient') {
+      moduleEntropy = true;
+      if (context) context.entropy = true;
+      return;
+    }
     if (!context) throw new Error('host call outside an answer');
     if (op === 6) {
     // A page module answers `native.later` on the page; nothing here can answer at once.
@@ -159,9 +203,34 @@ export async function prepare(payload, admitted, id = nextId++) {
     if (op === 8) { context.entropy = true; return; }
     // Under the agent, the realm's repeatable random bytes (LLP 1069.005 D2b).
     if (op === 11) return stream ? hex(stream(Number(value))) : undefined;
-    // `authCallback()`: this page's callback page, a device fact (LLP 1069.006 D2).
-    if (op === 12) { if (name !== 'callback') return; context.externalRead = true; return `${location.origin}/.exact/auth/callback`; }
+    // What the prelude asks of this host by name, as the native door answers it (js/src/door.rs, op 12). The host's
+    // kind, the document's process, `authCallback()` and the browsing context reserved at the press (LLP 1069.006
+    // D2, D4) are the device's, so each is a read the runner counts. Any other name has no answer here and reads
+    // nothing: `placement`, and a render's `locale`, which the prelude asks as it builds each fetched reply.
+    if (op === 12) {
+      const device = answer => { context.externalRead = true; return answer; };
+      if (name === 'host') return device('web');
+      if (name === 'process') return device(getDocumentProcessId(seed));
+      if (name === 'callback') return device(`${location.origin}/.exact/auth/callback`);
+      if (name === 'auth-prepare') return device(prepareAuthWindow());
+      if (name === 'auth-cancel') return device(cancelAuthWindow(value));
+      return;
+    }
     if (op >= 18 && op <= 20) { context.externalRead = true; return presenceRead(context.store, op, name); }
+    // The answer's write to the name it holds, or its request with effects, while
+    // it holds its lease (store.js `secretWrite`, `secretEffect`): each arms the
+    // lease's recovery (module-glue.js `publish`). A write of the value the name
+    // holds is no write, as the runner's `Store::set` has it.
+    if (op === 26) {
+      const lease = JSON.parse(value);
+      if (lease.effect) { context.secretEffect = true; return; }
+      if (!context.grants.has(lease.name) || lease.name.startsWith('exact.kept.')) return `secret ${lease.name} is not granted`;
+      if ((context.store.get(lease.name) ?? null) === lease.value) return;
+      (context.leaseWrites ??= []).push(context.writes.length);
+      context.writes.push([lease.name, lease.value]);
+      if (lease.value == null) context.store.delete(lease.name); else context.store.set(lease.name, lease.value);
+      return;
+    }
     if (!context.grants.has(name) || name.startsWith('exact.kept.')) return `secret ${name} is not granted`;
     context.writes.push([name, op === 3 ? value : null]);
     if (op === 3) context.store.set(name, value); else context.store.delete(name);
@@ -171,18 +240,19 @@ export async function prepare(payload, admitted, id = nextId++) {
     // A cell belongs to the answer that accepted the call. The adapter runs
     // later, when the operation is issued, which may be a background round.
     bindAnswerStorage(win, storage, () => context.owner);
-    // Disable accidental browser I/O before the module captures globals: a
-    // function, so `new WebSocket(url)` refuses by name too, as the JS target's
-    // ts-fetch.js does. The prelude refuses the clock and every timer but an
-    // answer's own (binary.js `timers`), by name, as Hermes does.
+    // Remove browser-only I/O constructors so `typeof WebSocket === "undefined"`
+    // matches Hermes and the web JS target (LLP 1195.000 D1.4).
     for (const key of ['XMLHttpRequest', 'WebSocket', 'EventSource']) {
-      Object.defineProperty(win, key, { value: function () { throw new Error(`${key} is unavailable in data sources`); }, configurable: false });
+      for (let o = win; o && o !== win.Object.prototype; o = win.Object.getPrototypeOf(o)) {
+        if (win.Object.getOwnPropertyDescriptor(o, key)?.configurable) delete o[key];
+      }
     }
+    refuseCodeFromStrings(win);
     // A LAN dev page has no `crypto.subtle`: the realm's SHA-256 digest is
     // the dev protocol's, as module integrity's is (LLP 1069.005 D1).
     if (!win.crypto.subtle && globalThis.exact.moduleDigest) win.__exact_digest = bytes => globalThis.exact.moduleDigest(bytes);
     // Kept keys (LLP 1069.005 D1b): the CryptoKeyPair in this realm's IndexedDB.
-    win.__exact_keys = keyStore(storageKey(admitted.appId), win.indexedDB);
+    win.__exact_keys = keyStore(storageKey(admitted.appId), win.indexedDB, line => journal.push(line));
     for (const source of [helpers, before, decoder.decode(payload.script)]) {
       const script = win.document.createElement('script'); script.textContent = source; win.document.head.append(script);
       if (initializationError) throw new Error(initializationError);
@@ -227,9 +297,17 @@ export async function prepare(payload, admitted, id = nextId++) {
       const run = tail.then(() => finishLetGo(storage, owed, letGoHooks)).then(() => { if (parked.length) return resettle(); });
       tail = run.catch(() => {});
     };
-    let parked = [], deliveries = 0; // `deliveries`: storage completions delivered to answers, for `resettle`
+    let parked = [], resettling = [], deliveries = 0, current = null; // `deliveries`: storage completions delivered to answers, for `resettle`
+    const queued = new Set();
+    const dropParked = (list, keep) => list.filter(p => {
+      if ((p.request.target ?? null) === null || keep.has(key(p.request))) return true;
+      unindex(p.context.requests);
+      release(p.context.owner, p.answer.call);
+      p.done.reject(new Error('the runner let this answer go'));
+      return false;
+    });
     const finish = (answer, request) => {
-      const result = {...answer, reads:context.reads, writes:context.writes, externalRead:context.externalRead,entropy:context.entropy,topics:context.topics};
+      const result = {...answer, reads:context.reads, writes:context.writes, externalRead:context.externalRead,entropy:context.entropy,topics:context.topics, leaseWrites:context.leaseWrites, secretEffect:context.secretEffect, ...(context.clockRead ? {clockRead:true} : {}), ...(moduleClock ? {moduleClock:true} : {}), ...(moduleEntropy ? {moduleEntropy:true} : {})};
       if (answer.tag === 1) requestMaps.delete(answer.ticket);
       const reported = answer.tag === 1 ? context.early.get(answer.ticket) : null;
       for (const drop of context.early.values()) if (drop !== reported) drop();
@@ -248,19 +326,28 @@ export async function prepare(payload, admitted, id = nextId++) {
       context = null;
       return result;
     };
+    const cancelActive = (callId, done) => {
+      for (const drop of context?.early.values() ?? []) drop();
+      unindex(context?.requests);
+      release(context.owner, callId);
+      context = null;
+      done.reject(new Error('the runner let this answer go'));
+    };
     // An answer between its storage steps keeps its store context and the
-    // realm's turn until its value is ready. One waiting with the module (its
-    // operation queued behind the background's, or a promise the background
-    // will settle) parks and lets the turn go; a background delivery asks it
-    // again (LLP 1097 D7).
-    const proceed = async (answer, request, done) => {
+    // realm's turn until its value is ready. One waiting behind the
+    // background's storage parks and lets the turn go; a background delivery
+    // asks it again (LLP 1097 D7).
+    const proceed = async (answer, request, done, active) => {
       for (;;) {
         // A `scheduler.yield()`: its yields resolve in a task of their own.
         if (answer.tag === 1 && answer.yielded) {
           await checkpoint();
           if (disposed) throw new Error('module environment disposed');
+          if (active?.forgotten) { cancelActive(answer.call, done); return; }
           win.__exact_yielded(String(answer.call));
           await checkpoint();
+          if (disposed) throw new Error('module environment disposed');
+          if (active?.forgotten) { cancelActive(answer.call, done); return; }
           answer = JSON.parse(win.__exact_settle(String(answer.call)));
           continue;
         }
@@ -269,15 +356,18 @@ export async function prepare(payload, admitted, id = nextId++) {
           deliveries++;
           await checkpoint();
           if (disposed) throw new Error('module environment disposed');
+          if (active?.forgotten) { cancelActive(answer.call, done); return; }
           answer = JSON.parse(win.__exact_settle(String(answer.call)));
           continue;
         }
         if (answer.tag === 1 && answer.waiting) {
           if (disposed) throw new Error('module environment disposed'); // dispose rejected what was parked then
+          if (active?.forgotten) { cancelActive(answer.call, done); return; }
           parked.push({answer, request, context, done});
           context = null;
           return;
         }
+        if (active?.forgotten && answer.tag === 1) { cancelActive(answer.call, done); return; }
         done.resolve(finish(answer, request));
         return;
       }
@@ -294,12 +384,19 @@ export async function prepare(payload, admitted, id = nextId++) {
         const before = deliveries;
         if (owed.size) await finishLetGo(storage, owed, letGoHooks);
         if (disposed) return;
-        const waiting = parked; parked = [];
-        for (const p of waiting) {
+        resettling = parked; parked = [];
+        while (resettling.length) {
+          const p = resettling.shift();
           if (disposed) { p.done.reject(new Error('module environment disposed')); continue; }
+          const active = { request: p.request, forgotten: false };
+          current = active;
           context = p.context;
-          try { await proceed(JSON.parse(win.__exact_settle(String(p.answer.call))), p.request, p.done); }
-          catch (error) { for (const drop of context?.early.values() ?? []) drop(); storage.retire(context?.owner); context = null; p.done.reject(error); }
+          try {
+            const answer = JSON.parse(win.__exact_settle(String(p.answer.call)));
+            await proceed(answer, p.request, p.done, active);
+          }
+          catch (error) { for (const drop of context?.early.values() ?? []) drop(); unindex(context?.requests); storage.retire(context?.owner); context = null; p.done.reject(error); }
+          finally { if (current === active) current = null; }
         }
         if (deliveries === before || !(parked.length || owed.size)) break;
       }
@@ -329,7 +426,7 @@ export async function prepare(payload, admitted, id = nextId++) {
     };
     const begin = request => {
       if (disposed) throw new Error('module environment disposed');
-      context = {owner:{},store:new Map(request.store),grants:new Set(request.grants),reads:[],writes:[],externalRead:false,entropy:false,topics:[],requests:new Map(),early:new Map(),clock:request.clock};
+      context = {owner:{},store:new Map(request.store),grants:new Set(request.grants),reads:[],writes:[],externalRead:false,entropy:false,clockRead:false,topics:[],requests:new Map(),early:new Map(),clock:request.clock,epoch:request.epoch};
       if (request.op === 'answer') return JSON.parse(win.__exact_call(request.source,JSON.stringify(request.args)));
       const parked = pending.get(key(request));
       if (!parked) throw new Error('reply for an answer not in flight');
@@ -347,13 +444,25 @@ export async function prepare(payload, admitted, id = nextId++) {
       // `request.store` is replaced at dispatch, on the runner's thread,
       // with the store as committed then (LLP 1027.002 D3, change 1).
       turns.set(token, {id, request, run: () => {
+        const entry = { request, forgotten: false };
+        queued.add(entry);
         const run = tail.then(async () => {
+          queued.delete(entry);
           if (disposed) throw new Error('module environment disposed');
+          if (entry.forgotten) throw new Error('the runner let this answer go');
+          current = entry;
           try {
             let answer = begin(request);
             if (answer.tag === 3) {
               await checkpoint();
               if (disposed) throw new Error('module environment disposed');
+              if (entry.forgotten) {
+                for (const drop of context?.early.values() ?? []) drop();
+                unindex(context?.requests);
+                release(context.owner, answer.call);
+                context = null;
+                throw new Error('the runner let this answer go');
+              }
               answer = JSON.parse(win.__exact_settle(String(answer.call)));
             }
             // Keep this answer's store context while its own storage is
@@ -361,11 +470,13 @@ export async function prepare(payload, admitted, id = nextId++) {
             // turn normally, and so does an answer that parks.
             const done = {}; done.promise = new Promise((resolve, reject) => { done.resolve = resolve; done.reject = reject; });
             const before = deliveries;
-            await proceed(answer, request, done);
-            // In a turn of its own, after this one: this answer replies now.
+            await proceed(answer, request, done, entry);
+            // In a turn of its own, after this one: a storage delivery may
+            // have made a parked answer ready.
             if (deliveries !== before && (parked.length || owed.size)) { const again = tail.then(resettle); tail = again.catch(() => {}); }
             return done;
-          } catch (error) { for (const drop of context?.early.values() ?? []) drop(); storage.retire(context?.owner); context = null; throw error; }
+          } catch (error) { for (const drop of context?.early.values() ?? []) drop(); unindex(context?.requests); storage.retire(context?.owner); context = null; throw error; }
+          finally { if (current === entry) current = null; }
         });
         tail = run.catch(() => {});
         return run.then(done => done.promise);
@@ -404,12 +515,18 @@ export async function prepare(payload, admitted, id = nextId++) {
         if (disposed) return { error: 'module environment disposed' };
         const k = key(request), open = streams.get(k);
         if (!open) return { error: 'a message for a stream not open' };
+        const prev = context;
         context = {owner:{},store:new Map(request.store),grants:new Set(request.grants),reads:[],writes:[],externalRead:false,entropy:false,topics:[],requests:new Map(),early:new Map()};
         try {
           const answer = JSON.parse(win.__exact_message(String(open.call), JSON.stringify(request.outcome)));
           if (!request.outcome.message) { streams.delete(k); release(open.owner, open.call); }
           return finish(answer, request);
-        } catch (error) { context = null; return { error: String(error?.message ?? error) }; }
+        } catch (error) {
+          for (const drop of context?.early.values() ?? []) drop();
+          unindex(context?.requests);
+          storage.retire(context?.owner);
+          return { error: String(error?.message ?? error) };
+        } finally { context = prev; }
       },
       // The runner let go of every targeted call not in flight (LLP 1016 D5):
       // drop it, its storage owner, and its call in the prelude.
@@ -424,35 +541,52 @@ export async function prepare(payload, admitted, id = nextId++) {
           if (JSON.parse(streamKey)[0] === null || keep.has(streamKey)) continue;
           streams.delete(streamKey); release(open.owner, open.call);
         }
-        parked = parked.filter(p => {
-          if ((p.request.target ?? null) === null || keep.has(key(p.request))) return true;
-          unindex(p.context.requests); release(p.context.owner, p.answer.call);
-          p.done.reject(new Error('the runner let this answer go'));
-          return false;
-        });
+        parked = dropParked(parked, keep);
+        resettling = dropParked(resettling, keep);
+        for (const entry of queued) {
+          if ((entry.request.target ?? null) !== null && !keep.has(key(entry.request))) entry.forgotten = true;
+        }
+        if (current && (current.request.target ?? null) !== null && !keep.has(key(current.request))) current.forgotten = true;
         forgetTurns(id, keep, key);
       },
       dispose() {
         disposed = true; forgetSecretTurns(id); storage.dispose(); pending.clear(); realms.delete(id); frame.remove();
         for (const [token,turn] of turns) if (turn.id === id) turns.delete(token);
         // A parked answer settles too, or a wait raced against it (`clock settle`) runs out its deadline.
-        for (const p of parked) p.done.reject(new Error('module environment disposed'));
-        parked = [];
+        for (const p of [...parked, ...resettling]) p.done.reject(new Error('module environment disposed'));
+        parked = []; resettling = []; queued.clear();
       },
     };
     realms.set(id, realm); return realm;
   } catch (error) { storage?.dispose(); frame.remove(); throw error; }
 }
+let documentProcessId = null;
+function formatUuid(b) {
+  b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
+  return Array.from(b, (x, i) => (i === 4 || i === 6 || i === 8 || i === 10 ? '-' : '') + x.toString(16).padStart(2, '0')).join('');
+}
+function getDocumentProcessId(seed) {
+  if (seed !== null) return formatUuid(agentStream(seed, 'process')(16));
+  if (!documentProcessId) {
+    documentProcessId = typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : formatUuid(crypto.getRandomValues(new Uint8Array(16)));
+  }
+  return documentProcessId;
+}
+
 // The module's realm on a dedicated Worker (LLP 1027.002 D2): the prelude,
 // storage capability and turn discipline of the iframe realm, off the
 // page's main thread (module-worker.js). Same interface as the iframe realm.
 async function prepareWorker(payload, admitted, id, before, meta, helpers) {
   const worker = new Worker(new URL('./module-worker.js', import.meta.url), { type: 'module' });
-  const waiting = new Map(), aborted = []; // `aborted`: the worker's door-23 tickets, as it posts them
+  // `aborted`: the worker's door-23 tickets, and `lines`: its key store's journal lines, as it posts them
+  const waiting = new Map(), aborted = [], lines = [];
   let disposed = false;
   const fail = message => { forgetSecretTurns(id); for (const w of waiting.values()) w.reject(new Error(message)); waiting.clear(); };
   worker.onmessage = ({ data }) => {
     if (data.op === 'aborted') { aborted.push(data.ticket); globalThis.exact?.abortWake?.(); return; }
+    if (data.op === 'journal') { lines.push(data.line); return; }
     // The worker's SHA-256 on a LAN dev page, which has no `crypto.subtle`
     // (LLP 1069.005 D1): the dev protocol's, here on the page.
     if (data.op === 'digest') {
@@ -467,10 +601,13 @@ async function prepareWorker(payload, admitted, id, before, meta, helpers) {
   worker.onerror = event => { event.preventDefault(); fail(`module worker failed: ${event.message}`); };
   worker.onmessageerror = () => fail('module worker message failed');
   const ready = new Promise((resolve, reject) => waiting.set(0, { resolve, reject }));
-  worker.postMessage({ op: 'init', token: 0, binary: helpers, prelude: before, script: decoder.decode(payload.script), admitted,
-    storage: storageKey(admitted.appId), pageDigest: !!globalThis.exact.moduleDigest, seed: agentSeed() });
-  try { await ready; } catch (error) { worker.terminate(); throw error; }
+  worker.postMessage({ op: 'init', token: 0, base: document.baseURI, binary: helpers, prelude: before, script: decoder.decode(payload.script), admitted,
+    storage: storageKey(admitted.appId), pageDigest: !!globalThis.exact.moduleDigest, seed: agentSeed(), processId: getDocumentProcessId(agentSeed()) });
+  let overlayAtLoad;
+  try { overlayAtLoad = (await ready).hasOverlay; } catch (error) { worker.terminate(); throw error; }
   const realm = { frame: null, meta, grantSet: admitted.grantSet, id, placement: 'worker',
+    hasOverlay: () => overlayAtLoad,
+    journal: () => lines.splice(0),
     aborted: () => aborted.splice(0),
     forget(inFlight) {
       forgetSecretTurns(id, new Set(inFlight.map(workerKey)));
@@ -482,7 +619,7 @@ async function prepareWorker(payload, admitted, id, before, meta, helpers) {
       turns.set(token, {id, request, run: () => new Promise((resolve, reject) => {
         if (disposed) return reject(new Error('module environment disposed'));
         waiting.set(token, { resolve, reject });
-        worker.postMessage({ op: 'turn', token, request });
+        worker.postMessage({ op: 'turn', token, request, base: document.baseURI });
       })});
       return {continuation: token};
     },
@@ -511,7 +648,7 @@ export function call(request) {
   if (request.op === 'dispatch') {
     const turn = turns.get(request.token);
     if (!turn || turn.id !== request.id) return { error: 'browser continuation is no longer live' };
-    turn.request.store = request.store; turn.request.grants = request.grants; turn.request.clock = request.clock;
+    turn.request.store = request.store; turn.request.grants = request.grants; turn.request.clock = request.clock; turn.request.epoch = request.epoch;
     return { ok: true };
   }
   if (request.op === 'discard') {
@@ -527,8 +664,7 @@ export function call(request) {
   if (request.op === 'journal') return { lines: realm.journal ? realm.journal() : [] };
   if (request.op === 'aborted') return { tickets: realm.aborted ? realm.aborted() : [] };
   if (request.op === 'draw') return realm.draw ? realm.draw(request.request) : { error: 'a worker-placed module does not draw Canvas 2D yet' };
-  // A worker realm can't say synchronously: it answers yes, and its overlay's `{tag:4, worker}` tells why the writes wait.
-  if (request.op === 'has-overlay') return { has: realm.hasOverlay ? realm.hasOverlay() : true };
+  if (request.op === 'has-overlay') return { has: realm.hasOverlay() };
   if (request.op === 'overlay') return realm.overlay ? realm.overlay(request) : { tag: 4, worker: true };
   if (request.op === 'retire') { realm.retire?.(request.retired); return { ok: true }; }
   if (request.op === 'answer' || request.op === 'resume') return realm.invoke(request);
@@ -552,7 +688,9 @@ function endSecretTurn(turn, completed = false) {
     } catch {} // A surviving marker makes the next holder invalidate before reading.
     finally { release(); }
   }
-  secretTurns.delete(secretTurnKey(turn.id, turn.request));
+  turn.locks.clear();
+  const key = secretTurnKey(turn.id, turn.request);
+  if (secretTurns.get(key) === turn) secretTurns.delete(key);
 }
 function forgetSecretTurns(id, keep) {
   for (const turn of secretTurns.values()) if (turn.id === id && (!keep || (turn.request.target != null && !keep.has(workerKey(turn.request))))) endSecretTurn(turn);
@@ -561,7 +699,6 @@ function takeSecret(turn, name) {
   if (!(turn.request.grants ?? []).includes(name) || name.startsWith('exact.kept.')) return Promise.reject(new Error(`secret ${name} is not granted`));
   if (storageKey(realms.get(turn.id)?.meta.appId) === null) return Promise.reject(new Error('shared secret updates require a named store'));
   if (!globalThis.navigator?.locks) return Promise.reject(new Error('This browser cannot coordinate shared secret updates'));
-  if (turn.locks.has(name)) return Promise.resolve();
   return new Promise((resolve, reject) => {
     navigator.locks.request(`exact.secret.${name}`, { signal: turn.cancel.signal }, () => new Promise(release => {
       if (!turn.live) { release(); reject(new Error('the secret’s answer was let go')); return; }
@@ -584,27 +721,67 @@ export async function run(token, deliver) {
   }
   const { id } = turn, key = secretTurnKey(id, turn.request);
   let held = secretTurns.get(key), carried = { reads: [], writes: [], topics: [], externalRead: false, entropy: false };
+  // Names whose lease this run ended before delivering its writes. Another
+  // holder may write one before that delivery, so each later turn reads it
+  // afresh and the delivery carries the value then kept.
+  const released = new Set();
+  // Persist the lease's writes while holding its lock (an entry marked `true` is
+  // already durable). Recovery is armed before the lease's first write or request
+  // with effects (the realm's door 26: `leased`, `secretEffect`), as a native
+  // lease arms it, and a failed body forgets every armed name. A write the answer
+  // makes after the callback is not the lease's and arms nothing.
+  const arm = name => { localStorage.setItem(`exact.exclusive.exact.secret.${name}`, '1'); held.armed.add(name); };
+  const publish = (result, leased) => {
+    for (const write of result.writes) if (held.locks.has(write[0]) && !write[2]) {
+      const [name, value] = write; globalThis.exact?.discardSecretWrite?.(name);
+      try {
+        // A marker that cannot be kept fails the write, which forgets the credential: a token the lease spent is not kept.
+        if (leased.has(write)) arm(name);
+        if (value == null) localStorage.removeItem(`exact.secret.${name}`); else localStorage.setItem(`exact.secret.${name}`, value);
+      } catch (error) { localStorage.removeItem(`exact.secret.${name}`); throw error; }
+      write[2] = true;
+    }
+    if (result.secretEffect) for (const name of held.locks.keys()) arm(name);
+    if (result.secretFailed) for (const name of held.armed) result.writes.push([name, null, true]);
+  };
   try {
     for (;;) {
       if (held && !held.live) throw new Error('the secret’s answer was let go');
       if (held) {
         const snapshot = new Map(turn.request.store);
-        for (const name of held.locks.keys()) {
-          const fresh = localStorage.getItem(`exact.secret.${name}`);
-          if ((snapshot.get(name) ?? null) !== fresh) carried.writes.push([name, fresh, true]);
+        for (const name of new Set([...released, ...held.locks.keys()])) {
+          // The answer's own later write to a released name stands over what that name's holders left. A held
+          // name's value is the lease's: a write made before it was granted is superseded, as a native lease's
+          // read replaces it.
+          const last = carried.writes.findLast(write => write[0] === name), pending = !!last && !last[2];
+          const own = pending && !held.locks.has(name), superseded = pending && !own;
+          if (superseded) carried.writes = carried.writes.filter(write => write[0] !== name || write[2]);
+          const fresh = own ? last[1] : localStorage.getItem(`exact.secret.${name}`);
+          if (!own && (released.has(name) || superseded || (snapshot.get(name) ?? null) !== fresh)) carried.writes.push([name, fresh, true]);
           if (fresh == null) snapshot.delete(name); else snapshot.set(name, fresh);
         }
         turn.request.store = [...snapshot];
       }
       const result = await turn.run();
+      if (held && (!held.live || secretTurns.get(key) !== held)) throw new Error('the secret’s answer was let go');
+      const leased = new Set((result.leaseWrites ?? []).map(i => result.writes[i]));
+      delete result.leaseWrites;
       for (const field of ['reads', 'writes', 'topics']) result[field] = [...carried[field], ...(result[field] ?? [])];
       result.externalRead ||= carried.externalRead; result.entropy ||= carried.entropy;
+      if (result.clockRead || carried.clockRead) result.clockRead = true;
       if (result.secret !== undefined) {
+        // An answer holds one lease at a time: the completed one ends before the next is asked for.
+        if (held && result.secretComplete) {
+          publish(result, leased);
+          for (const name of held.locks.keys()) released.add(name);
+          endSecretTurn(held, !result.secretFailed);
+          held = undefined;
+        }
         held ??= { id, request: turn.request, live: true, locks: new Map(), armed: new Set(), cancel: new AbortController() };
         secretTurns.set(key, held);
         let secretError;
         try { await takeSecret(held, result.secret); } catch (error) { secretError = String(error.message ?? error); }
-        if (!held.live) throw new Error('the secret’s answer was let go');
+        if (!held.live || secretTurns.get(key) !== held) throw new Error('the secret’s answer was let go');
         const realm = realms.get(id);
         if (!realm) throw new Error('module environment disposed');
         carried = result;
@@ -613,19 +790,13 @@ export async function run(token, deliver) {
         continue;
       }
       // Persist while holding the lock, then let the runner apply the same writes before another owner starts.
-      if (held) for (const write of result.writes) if (held.locks.has(write[0])) {
-        const [name, value] = write; globalThis.exact?.discardSecretWrite?.(name);
-        try { if (value == null) localStorage.removeItem(`exact.secret.${name}`); else localStorage.setItem(`exact.secret.${name}`, value); }
-        catch (error) { localStorage.removeItem(`exact.secret.${name}`); throw error; }
-        write[2] = true;
-      }
-      if (held && result.tag === 1 && result.request && !['GET', 'HEAD'].includes(result.request.method ?? 'GET')) {
-        for (const name of held.locks.keys()) {
-          localStorage.setItem(`exact.exclusive.exact.secret.${name}`, '1'); held.armed.add(name);
-        }
-      }
+      if (held) publish(result, leased);
+      for (const write of result.writes) if (write[2] && released.has(write[0]) && !held?.locks.has(write[0])) write[1] = localStorage.getItem(`exact.secret.${write[0]}`);
+      // The writes are durable and the lock remains held through delivery, but
+      // a continuation that delivery starts is no longer part of this turn.
+      if (held && result.secretComplete) secretTurns.delete(key);
       await deliver?.(result);
-      if (held && (result.tag !== 1 || result.request?.stream)) endSecretTurn(held, result.tag !== 2 && !result.error);
+      if (held && (result.secretComplete || result.tag !== 1 || result.request?.stream)) endSecretTurn(held, result.secretComplete ? !result.secretFailed : result.tag !== 2 && !result.error);
       return result;
     }
   } catch (error) { if (held) endSecretTurn(held); throw error; }

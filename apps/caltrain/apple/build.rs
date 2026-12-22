@@ -7,13 +7,6 @@ fn main() {
     if exact_bake::take_linked(&["entry.rs"]).unwrap_or_else(|e| panic!("linked bake: {e}")) {
         return;
     }
-    contract::rerun_if_changed(std::path::Path::new("../app.contract"));
-    // The watch entry's file is its own plan's source; app.contract does not use it.
-    if let Ok(Some(watch)) =
-        contract::Manifest::read(std::path::Path::new("..")).and_then(|m| m.watch())
-    {
-        contract::rerun_if_changed(&std::path::Path::new("..").join(watch.source));
-    }
     println!("cargo:rerun-if-changed=build.rs");
     let plan = match contract::compile_path(std::path::Path::new("../app.contract")) {
         Ok(p) => p,
@@ -36,7 +29,7 @@ fn main() {
     let target = std::env::var("TARGET").unwrap_or_default();
     let platform = match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
         // tvOS and watchOS reuse the manifest's iOS policy, including interpreted Rust updates.
-        Ok("ios" | "tvos" | "watchos") => "ios",
+        Ok("ios" | "tvos" | "visionos" | "watchos") => "ios",
         _ => "macos",
     };
     let manifest = contract::Manifest::read(&app_dir).unwrap_or_else(|e| panic!("app.json: {e}"));
@@ -49,6 +42,7 @@ fn main() {
         Some(grants),
         None,
         Some(&entries),
+        exact_bake::hands_out_work!(caltrain_data::Caltrain),
     )
     .unwrap_or_else(|e| panic!("compatibility id: {e}"));
     let host = if compat.inputs["store"]["L"] == "0" {
@@ -72,7 +66,8 @@ fn main() {
         contract::rust_entry(
             "caltrain_data::Caltrain",
             "caltrain_data::Caltrain",
-            compat.inputs["rustMode"].as_str().unwrap()
+            compat.inputs["rustMode"].as_str().unwrap(),
+                &compat.inputs,
         ).unwrap(),
         linked
     );

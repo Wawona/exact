@@ -1,18 +1,33 @@
-// Boxes on the device's pixel grid, as a browser paints them. Layout's frames
-// are fractional (LLP 1001 §6). Drawn where they fall, UIKit blends a text
-// raster or an edge across two device pixels: text blurs, and a 0.5 pt line
-// covers two rows. A browser rounds every painted rectangle to device pixels
-// at its absolute position (Chromium's `PhysicalRect::PixelSnappedIntRect`,
-// each edge rounded half up by `LayoutUnit::Round`), so edges that meet in
-// layout meet when drawn, and a box's size is the distance between its
-// rounded edges. Here too: each box keeps its absolute layout origin and
-// its absolute drawn origin in whole device pixels, so the rounding is exact
-// however deep the tree. An absolute edge is taken to Chromium's layout unit
-// (1/64 of a CSS pixel, a point here) before it is rounded, so a half that
-// floating point left a hair short is a half; it is the absolute position
-// that is taken there, once, so two boxes' edges that meet in layout are one
-// value when rounded. A container UIKit places (a cell, the window) is an
-// origin on the grid.
+// Boxes on the device's pixel grid, as a browser paints them. Layout's
+// frames are fractional (LLP 1001 §6). Drawn where they fall, UIKit blends a
+// text raster or an edge across two device pixels: text blurs, and a 0.5 pt
+// line covers two rows. Each box is drawn between its absolute edges, each
+// taken to the nearest layout unit of 1/64 point and then scaled and rounded
+// half up to a device pixel, so edges that meet in layout meet when drawn
+// and a box's size is the distance between its rounded edges, as a browser
+// snaps a painted rectangle in its own pixels (Chromium's
+// `ToPixelSnappedRect`, WebKit's `snapRectToDevicePixels`). Taking an edge
+// to a layout unit first makes a half that floating point left a hair short
+// a half, where the half lies on the layout grid; it is the absolute
+// position that is taken there, once, so two boxes' edges that meet in
+// layout are one value when rounded. For a box whose two edges round to the
+// same pixel, `place` gives a drawn rectangle (`GridPlace.drawn`) with no
+// size along that axis. Safari drew a filled `-exact-hairline` box at 475.5
+// points on the iPhone Duo as nothing, as this host does; Chromium's
+// `SnapSizeToPixel` instead keeps a positive length one layout pixel long
+// where its rounded edges coincide and, quantized to layout units of 1/64
+// layout pixel, it is more than four of them. The host keeps the zero, since
+// a minimum would need matching changes where a box's drawn geometry is
+// worked out apart from its frame: `length` snaps a scroller's content
+// extent; `drawnContentBox()` snaps a box's content rectangle on its own,
+// which a minimum could set a pixel past the box where its content collapses
+// at the trailing edge; reach snaps an outset of the layout frame;
+// layout-only hit regions snap their own rectangles; and an image flight
+// fits its content from layout geometry and crops by a fraction of the
+// flight's bounds. Each box keeps its absolute layout origin, fractional, in
+// points, and its absolute drawn origin in whole device pixels, so the
+// rounding is exact however deep the tree. A container UIKit places (a cell,
+// the window) is an origin on the grid.
 #if os(iOS) || os(tvOS)
 import UIKit
 
@@ -31,10 +46,12 @@ package struct GridPlace: Equatable {
     package var drawn: CGRect
     /// The box's own absolute origin, which its children are placed from.
     package var origin: GridOrigin
+    /// The parent's absolute origin this box was placed from.
+    package var parentOrigin: GridOrigin = .zero
 }
 
 package enum PixelGrid {
-    /// Layout units in `v` points, as Chromium's `LayoutUnit` takes a length.
+    /// `v` points in layout units of 1/64 point, to the nearest.
     static func units(_ v: CGFloat) -> Int {
         let u = (v * 64).rounded()
         return u.isFinite ? Int(max(-1e15, min(1e15, u))) : 0
@@ -58,7 +75,7 @@ package enum PixelGrid {
         let px1 = pixel(x + rect.width, scale: scale), py1 = pixel(y + rect.height, scale: scale)
         let drawn = CGRect(x: CGFloat(px - parent.pixelX) / k, y: CGFloat(py - parent.pixelY) / k,
                            width: CGFloat(px1 - px) / k, height: CGFloat(py1 - py) / k)
-        return GridPlace(layout: rect, drawn: drawn, origin: GridOrigin(layoutX: x, layoutY: y, pixelX: px, pixelY: py, scale: scale))
+        return GridPlace(layout: rect, drawn: drawn, origin: GridOrigin(layoutX: x, layoutY: y, pixelX: px, pixelY: py, scale: scale), parentOrigin: parent)
     }
 
     /// How far a box placed at `place` moves, drawn, for a layout
@@ -136,20 +153,23 @@ extension Presenter {
     /// The scale to place a box under `parent` at: the parent's own, so a
     /// flying subtree the display-scale pass left stays on one grid until it
     /// lands; else the display's.
-    func gridScale(under parent: GridOrigin) -> CGFloat { parent.scale > 0 ? CGFloat(parent.scale) : gridScale }
+    package func gridScale(under parent: GridOrigin) -> CGFloat { parent.scale > 0 ? CGFloat(parent.scale) : gridScale }
 
     /// The absolute origin `view` is placed from: that of the node whose
     /// children it is among (for a row a grouped list carried into its cell,
     /// the node it was carried from), else a container on the grid (a cell,
     /// the window).
-    func gridOrigin(above view: UIView) -> GridOrigin {
+    package func gridOrigin(above view: UIView) -> GridOrigin {
         func origin(_ holder: UIView) -> GridOrigin? {
             var ancestor: UIView? = holder
             while let a = ancestor, !(a is NodeView) { ancestor = a.superview }
-            guard let node = ancestor as? NodeView, node.container === holder else { return nil }
+            guard let node = ancestor as? NodeView, node.container === holder || node.scrollportHolder === holder else { return nil }
             return node.grid?.origin ?? .zero
         }
         guard let holder = view.superview else { return .zero }
+        if let fixed = fixedOverlay.gridOrigin(above: holder) { return fixed }
+        // A node lifted over the tab container is placed from its parent's origin (LLP 1083.000 D4)
+        if let parent = navigation.lifted?.parent(of: view) { return parent.grid?.origin ?? .zero }
         if let found = origin(holder) { return found }
         guard groupedLists?.carriesRows == true, let home = groupedLists?.logicalParent(of: view) else { return .zero }
         return origin(home) ?? .zero
@@ -166,37 +186,66 @@ extension Presenter {
         v.grid = place
         // A frame is set untransformed (UIKit's `frame` is undefined
         // under a transform); the presentation goes back on after.
-        v.transform = .identity
-        v.frame = groupedLists?.carriesRows == true ? groupedLists?.cellFrame(of: v, at: place) ?? place.drawn : place.drawn
-        v.textRasterGeometryChanged()
-        v.scroll?.frame = v.scrollFrame
+        if v.transform != .identity { v.transform = .identity }
+        // A box that does not scroll is drawn past its frame by its reach (LLP 1123 D13)
+        let reached = v.reached(place)
+        let framed = reached?.frame ?? v.unreachedFrame(at: place)
+        if v.kind == "native", framed.size != v.frame.size, UIView.inheritedAnimationDuration > 0, let natives = session?.natives {
+            natives.resize(v) { v.frame = framed }
+        } else if v.frame != framed {
+            v.frame = framed
+        }
+        if v.kind == "image" {
+            v.hasPresenterFrame = true
+            if v.hasLayoutBox, v.bounds.width <= 0 || v.bounds.height <= 0, v.flightLook == nil { session?.rasters?.resized(v) }
+        }
+        if let origin = reached?.origin ?? (v.reach != .zero && v.scrollView == nil ? .zero : nil), v.bounds.origin != origin { v.bounds.origin = origin }
+        if v.isParagraph { v.textRasterGeometryChanged() }
+        // A scroller the kernel gives terms is placed with its reach as the batch writes it (`OwnerBlocks.write`), so a
+        // box and a reach that move in one batch place its scroll view once
+        #if os(iOS)
+        if applying, v.extras?.scrollTerms != nil, v.scroll != nil { owners.write(v.id) }
+        else if let sv = v.scroll { let f = v.scrollFrame; if sv.frame != f { sv.frame = f } }
+        #else
+        if let sv = v.scroll { let f = v.scrollFrame; if sv.frame != f { sv.frame = f } }
+        #endif
         if v.fieldWaits, rect.width > 0 || rect.height > 0 { v.makeWaitingField() } // its box laid out (MenuHost.waitingFields)
-        v.layoutField()
-        v.layoutTextArea()
-        v.metal?.frame = v.bounds
-        v.overlay?.frame = v.bounds
-        v.web?.frame = v.bounds
-        v.fitScroll()
+        if v.field != nil { v.layoutField() }
+        if v.textArea != nil { v.layoutTextArea() }
+        if let m = v.metal, m.frame != v.bounds { m.frame = v.bounds }
+        if let o = v.overlay, o.frame != v.bounds { o.frame = v.bounds }
+        if v.boxExtension != nil { v.placeExtension() }
+        if let w = v.web, w.frame != v.bounds { w.frame = v.bounds }
+        if v.reach != .zero || reached != nil { v.fitArrangement() }
+        if v.scroll != nil || v.extras?.nativeScrollView != nil { v.fitScroll() }
         v.applyTransform()
         if v.surface != nil { v.applySurface() } // its size is the laid-out one plus `layoutResize`
         menus.framed(v)
+        fixedOverlay.raise(in: v)
         stickies.regridded(v.id)
-        if moved { if applying { gridMoved.append(v) } else { regridChildren(of: v) } }
+        if moved, v.hasChildNodes || v.scrollportHolder != nil || flats.hasChildren(of: v.id) {
+            if applying { gridMoved.append(v) } else { regridChildren(of: v) }
+        }
     }
 
     /// `parent`'s children drawn again from its origin: those whose drawn
     /// frame changes, and theirs in turn.
     func regridChildren(of parent: NodeView) {
         let origin = parent.grid?.origin ?? .zero
+        let scale = gridScale(under: origin)
+        let targetScale = PixelGrid.scale(scale)
         func regrid(_ child: NodeView) {
             guard let old = child.grid else { return }
-            let place = PixelGrid.place(old.layout, in: origin, scale: gridScale(under: origin))
+            if old.parentOrigin == origin && old.origin.scale == targetScale { return }
+            let place = PixelGrid.place(old.layout, in: origin, scale: scale)
             guard place != old else { return }
             // Drawn where it was in its parent, which moved by whole pixels (a row below one inserted above it):
             // only the absolute origin its own children are placed from changes, and its box keeps its frame.
             if place.drawn == old.drawn {
                 child.grid = place
-                moveOrPlace(child) { child.placeTextRaster() } // its text's box is placed from its absolute origin
+                if child.isParagraph && child.textRaster != nil {
+                    moveOrPlace(child) { child.placeTextRaster() } // its text's box is placed from its absolute origin
+                }
                 menus.framed(child); stickies.regridded(child.id)
                 regridChildren(of: child)
                 return
@@ -204,6 +253,8 @@ extension Presenter {
             applyFrame(child, old.layout)
         }
         for case let child as NodeView in parent.container.subviews { regrid(child) }
+        parent.scrollportHolder?.bars.compactMap(\.view).forEach(regrid) // a scroller's bars on its scrollport
+        navigation.lifted?.lifted(from: parent).forEach(regrid)
         // A grouped list's carried rows are its children too, in their cells.
         if groupedLists?.carriesRows == true { groupedLists?.carried(from: parent.container).forEach(regrid) }
         flats.regrid(parent: parent)
@@ -214,45 +265,52 @@ extension Presenter {
     /// placed it before its parent's, and each box is then placed from its
     /// parent's final origin once, not once for each ancestor that moved.
     func regridMoved() {
-        func depth(_ v: UIView) -> Int { var d = 0, s = v.superview; while let x = s { d += 1; s = x.superview }; return d }
-        while !gridMoved.isEmpty {
-            var seen = Set<ObjectIdentifier>()
-            let round = gridMoved.filter { seen.insert(ObjectIdentifier($0)).inserted }.map { ($0, depth($0)) }.sorted { $0.1 < $1.1 }
-            gridMoved = []
-            for (v, _) in round where v.grid != nil { regridChildren(of: v) }
+        guard !gridMoved.isEmpty else { flightHost.regridSlots(); return }
+        var depthMemo: [ObjectIdentifier: Int] = [:]
+        func depth(_ v: UIView) -> Int {
+            let key = ObjectIdentifier(v)
+            if let cached = depthMemo[key] { return cached }
+            let d = layoutParent(of: v).map { 1 + depth($0) } ?? 0
+            depthMemo[key] = d
+            return d
         }
-        regridSlots()
+        let run = {
+            while !self.gridMoved.isEmpty {
+                var seen = Set<ObjectIdentifier>()
+                var round: [(NodeView, Int)] = []
+                round.reserveCapacity(self.gridMoved.count)
+                for v in self.gridMoved where v.grid != nil && seen.insert(ObjectIdentifier(v)).inserted {
+                    round.append((v, depth(v)))
+                }
+                if round.count > 1 { round.sort { $0.1 < $1.1 } }
+                self.gridMoved.removeAll(keepingCapacity: true)
+                for (v, _) in round where v.grid != nil { self.regridChildren(of: v) }
+            }
+            self.flightHost.regridSlots()
+        }
+        if !Presenter.animationMayBeOpen { Presenter.withoutAnimation(run) } else { run() }
     }
 
-    /// Each flight's slot, where its view lands, from its parent's final
-    /// origin: the slot is no node, so no parent's pass reaches it.
-    func regridSlots() {
-        for f in flights.values {
-            guard let slot = f.slot, slot.superview != nil else { continue }
-            let rect = f.geometry.map { CGRect(x: $0.x, y: $0.y, width: $0.w, height: $0.h) } ?? f.view?.grid?.layout
-            let origin = gridOrigin(above: slot)
-            if let rect { slot.frame = PixelGrid.place(rect, in: origin, scale: gridScale(under: origin)).drawn }
-        }
-    }
 
     /// Every box drawn again on a new display's grid, parents first, each
     /// from its authored parent (carried rows go home for it, as before a
-    /// batch); a flying view is left to its flight, which lands it. Then
-    /// the flat leaves, and each scroller's end and offset.
+    /// batch, and are carried into their cells again before it returns); a
+    /// flying view is left to its flight, which lands it. Then the flat
+    /// leaves, and each scroller's end and offset.
     func regridAll() {
         groupedLists?.prepare()
-        func depth(_ v: UIView) -> Int { var d = 0, s = v.superview; while let x = s { d += 1; s = x.superview }; return d }
+        func depth(_ v: UIView) -> Int { var d = 0, s = layoutParent(of: v); while let x = s { d += 1; s = layoutParent(of: x) }; return d }
         // A flying view's subtree is placed from it, which its landing places.
         func flying(_ v: UIView) -> Bool {
             var at: UIView? = v
-            while let a = at { if let n = a as? NodeView, isFlying(n) { return true }; at = a.superview }
+            while let a = at { if let n = a as? NodeView, flightHost.isFlying(n) { return true }; at = layoutParent(of: a) }
             return false
         }
         for (v, _) in views.values.map({ ($0, depth($0)) }).sorted(by: { $0.1 < $1.1 }) where !flying(v) {
             if let layout = v.grid?.layout { applyFrame(v, layout) }
         }
         flats.regridAll { !flying($0) }
-        regridSlots()
+        flightHost.regridSlots()
         let s = gridScale
         for id in scrollers {
             guard let v = views[id], let sv = v.scrollView, !flying(v) else { continue }
@@ -260,14 +318,19 @@ extension Presenter {
             let i = sv.adjustedContentInset
             let offset = CGPoint(x: PixelGrid.clamp(sv.contentOffset.x, -i.left, sv.contentSize.width + i.right - sv.bounds.width, scale: s),
                                  y: PixelGrid.clamp(sv.contentOffset.y, -i.top, sv.contentSize.height + i.bottom - sv.bounds.height, scale: s))
-            if sv.contentOffset != offset { sv.contentOffset = offset }
+            if sv.contentOffset != offset { ScrollView.writingOffset { sv.contentOffset = offset } }
         }
         flats.flush()
+        // Carry the rows into their cells again in the same work, as a
+        // batch does as it ends: a frame drawn before the projection's turn
+        // would show the cells without them. Inside a batch, its own sync
+        // carries them.
+        if !applying { groupedLists?.sync(changed: []) }
         requestProjectionSync()
     }
 
     /// `view`, newly among its parent's children (or the roots), drawn from there.
-    func regrid(_ view: NodeView) {
+    package func regrid(_ view: NodeView) {
         let origin = gridOrigin(above: view)
         guard let old = view.grid, PixelGrid.place(old.layout, in: origin, scale: gridScale(under: origin)) != old else { return }
         applyFrame(view, old.layout)

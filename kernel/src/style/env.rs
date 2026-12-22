@@ -46,6 +46,87 @@ impl Edge {
     }
 }
 
+impl From<Edge> for Side {
+    fn from(edge: Edge) -> Side {
+        Side::ALL[edge as usize]
+    }
+}
+
+/// The side an observation's name reads (LLP 1123 D9): an edge, or `start`
+/// or `end`, which resolve against the reading box's `direction`, the left
+/// and right edge under `ltr` and the right and left under `rtl`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Side {
+    /// The top edge.
+    Top = 0,
+    /// The right edge.
+    Right = 1,
+    /// The bottom edge.
+    Bottom = 2,
+    /// The left edge.
+    Left = 3,
+    /// The inline start: the left edge, or the right under `rtl`.
+    Start = 4,
+    /// The inline end: the right edge, or the left under `rtl`.
+    End = 5,
+}
+
+impl Side {
+    /// Every side, in wire order.
+    pub const ALL: [Side; 6] = [
+        Side::Top,
+        Side::Right,
+        Side::Bottom,
+        Side::Left,
+        Side::Start,
+        Side::End,
+    ];
+
+    /// The name's tail: `top`, `right`, `bottom`, `left`, `start`, `end`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Side::Start => "start",
+            Side::End => "end",
+            side => side.edge(false).name(),
+        }
+    }
+
+    /// The side by its name's tail.
+    pub fn from_name(name: &str) -> Option<Side> {
+        Side::ALL.into_iter().find(|s| s.name() == name)
+    }
+
+    /// The side by wire index (0–5).
+    pub fn from_index(i: u8) -> Option<Side> {
+        Side::ALL.get(usize::from(i)).copied()
+    }
+
+    /// The edge it names in a box that lays out right to left where `rtl`.
+    pub fn edge(self, rtl: bool) -> Edge {
+        match (self, rtl) {
+            (Side::Top, _) => Edge::Top,
+            (Side::Right, _) | (Side::Start, true) | (Side::End, false) => Edge::Right,
+            (Side::Bottom, _) => Edge::Bottom,
+            (Side::Left, _) | (Side::Start, false) | (Side::End, true) => Edge::Left,
+        }
+    }
+
+    /// Whether it resolves against a direction, `start` or `end`.
+    pub fn logical(self) -> bool {
+        matches!(self, Side::Start | Side::End)
+    }
+
+    /// The edges it may name, as bits by [`Edge`]'s index: both side edges
+    /// for a logical side.
+    pub fn edges(self) -> u8 {
+        match self.logical() {
+            true => 1 << Edge::Left as u8 | 1 << Edge::Right as u8,
+            false => 1 << self.edge(false) as u8,
+        }
+    }
+}
+
 /// A layout region a native host reports beside the safe area (LLP 1123
 /// D10): UIKit's and AppKit's `LayoutRegion`s, each an inset per edge from
 /// the layout viewport, which `env(-exact-<region>-inset-<edge>)` names.
@@ -164,15 +245,17 @@ impl SegmentVar {
         SegmentVar::ALL.get(i as usize).copied()
     }
 
-    /// The length of a segment this variable names.
-    pub fn of(self, rect: &Rect) -> f32 {
+    /// The length of a segment this variable names, its far edges added in
+    /// `f64`.
+    pub fn of(self, rect: &Rect) -> f64 {
+        let [x, y, width, height] = [rect.x, rect.y, rect.width, rect.height].map(f64::from);
         match self {
-            SegmentVar::Width => rect.width,
-            SegmentVar::Height => rect.height,
-            SegmentVar::Top => rect.y,
-            SegmentVar::Left => rect.x,
-            SegmentVar::Bottom => rect.y + rect.height,
-            SegmentVar::Right => rect.x + rect.width,
+            SegmentVar::Width => width,
+            SegmentVar::Height => height,
+            SegmentVar::Top => y,
+            SegmentVar::Left => x,
+            SegmentVar::Bottom => y + height,
+            SegmentVar::Right => x + width,
         }
     }
 }
@@ -313,6 +396,10 @@ pub struct Env {
     /// Optional per-size button fonts. Separate from `ControlTextStyles` so
     /// existing hosts' control-font struct literals remain source compatible.
     pub button_fonts: Option<crate::ButtonFonts>,
+    /// The font of a plain text bar item's title, which a readout the bar
+    /// hosts takes for what it leaves unsaid (LLP 1141.004 D3). None, on a
+    /// host that hosts no readout: page inheritance.
+    pub bar_item_font: Option<crate::ControlFont>,
     /// The window's own size, whatever is presented in it, on a host that
     /// lays the page out in a smaller viewport while a sheet is up (iOS,
     /// LLP 1075.003 §9.11): every viewport unit resolves against it
@@ -320,10 +407,21 @@ pub struct Env {
     /// viewport and never a dialog, so no length follows a sheet's size.
     /// `None`: the layout viewport.
     pub screen: Option<(f32, f32)>,
+    /// The width and height of one node's query containers (LLP 1123 D16):
+    /// on each axis its nearest owner's content root whose host fixes that
+    /// axis, else the small viewport's; set only in an environment made for
+    /// a node whose lengths read a container unit. `None`: the small
+    /// viewport's on both axes.
+    pub container: Option<(f32, f32)>,
     /// The layout regions' insets (LLP 1123 D10), indexed by [`Region`],
     /// each top right bottom left, from the layout viewport. `None` on a
     /// host that reports none: every region is then the safe area.
     pub regions: Option<[[f32; 4]; 5]>,
+    /// The platform's default padding, top right bottom left, which an
+    /// `auto` edge of `-exact-safe-area-padding` takes (LLP 1123 D11; on
+    /// Apple platforms what SwiftUI's `padding()` adds there). `None` on a
+    /// host that reports none: such an edge pads nothing.
+    pub default_padding: Option<[f32; 4]>,
     /// The title-bar area beside the window's controls, in the layout
     /// viewport's points (Window Controls Overlay): `None` where the window
     /// has no such area to give, where every `titlebar-area-*` is undefined
@@ -335,6 +433,166 @@ pub struct Env {
     /// own ([`crate::Kernel::set_root_font_size`]), which the next commit
     /// writes here; [`crate::Kernel::set_env`] keeps it.
     pub root_font_size: f32,
+    /// The node's computed font size, for object-position lengths in em.
+    pub font_size: f32,
+    /// The session root's `--exact-safe-area-inset-*` (LLP 1123 D9), top
+    /// right bottom left: the insets of the area the document covers, set
+    /// apart from `env()` by a host whose document covers its view while
+    /// `env()` is 0 (iOS under `viewport-fit=auto` with a native primary
+    /// container, D1); [`crate::Kernel::set_root_local_insets`]. `None`: the
+    /// safe-area insets. [`crate::Kernel::set_env`] keeps it.
+    pub root_local: Option<[f32; 4]>,
+    /// What `var(--exact-safe-area-inset-<edge>)` reads at one node, top
+    /// right bottom left: set only in an environment made for that node
+    /// (`NodeArena::env_of`, [`crate::Kernel::env_of`]), since the value
+    /// differs from box to box (an owner's, an author's override). The
+    /// document's environment has none, and a local inset resolved against
+    /// it is a caller's mistake ([`Env::local_inset`]).
+    pub local: Option<[f32; 4]>,
+    /// The values of the custom properties one node's lengths read (LLP
+    /// 1123 D5), set, as `local` is, only in an environment made for that
+    /// node.
+    pub properties: Option<crate::style::safe_area_properties::Resolved>,
+    /// Whether the node this environment was made for lays out right to
+    /// left, which an observation's `start` and `end` resolve against (LLP
+    /// 1123 D9); set only for a node that reads one.
+    pub rtl: bool,
+    /// What one node's observations are, each family top right bottom left,
+    /// `None` where one is unavailable (LLP 1123 D7, D9): the solve's inputs,
+    /// set, as `local` is, only in an environment made for that node.
+    pub observed: Option<[Option<f32>; crate::style::calc::COMPONENTS]>,
+    /// The native targets one node reads raw insets from (LLP 1123 D9),
+    /// set, as `local` is, only in an environment made for a node that reads
+    /// one.
+    pub targets: Option<crate::style::targets::Scope>,
+    /// The owner segments one node reads (LLP 1123 D16), set, as `local` is,
+    /// only in an environment made for a node.
+    pub segments_held: Option<HeldSegments>,
+}
+
+impl Env {
+    /// Fieldwise equality ignoring `viewport_width` and `viewport_height`,
+    /// avoiding a full `Env` clone on hot layout-preparation checks.
+    pub(crate) fn eq_without_viewport(&self, other: &Self) -> bool {
+        let Self {
+            top,
+            right,
+            bottom,
+            left,
+            cols,
+            rows,
+            segments,
+            viewport_width: _,
+            viewport_height: _,
+            cell_borders,
+            border_scale,
+            cell_spaces,
+            control_text_styles,
+            button_fonts,
+            bar_item_font,
+            screen,
+            container,
+            regions,
+            default_padding,
+            titlebar_area,
+            root_font_size,
+            font_size,
+            root_local,
+            local,
+            properties,
+            rtl,
+            observed,
+            targets,
+            segments_held,
+        } = self;
+        *top == other.top
+            && *right == other.right
+            && *bottom == other.bottom
+            && *left == other.left
+            && *cols == other.cols
+            && *rows == other.rows
+            && *segments == other.segments
+            && *cell_borders == other.cell_borders
+            && *border_scale == other.border_scale
+            && *cell_spaces == other.cell_spaces
+            && *control_text_styles == other.control_text_styles
+            && *button_fonts == other.button_fonts
+            && *bar_item_font == other.bar_item_font
+            && *screen == other.screen
+            && *container == other.container
+            && *regions == other.regions
+            && *default_padding == other.default_padding
+            && *titlebar_area == other.titlebar_area
+            && *root_font_size == other.root_font_size
+            && *font_size == other.font_size
+            && *root_local == other.root_local
+            && *local == other.local
+            && *properties == other.properties
+            && *rtl == other.rtl
+            && *observed == other.observed
+            && *targets == other.targets
+            && *segments_held == other.segments_held
+    }
+}
+
+/// The segments a node reads by `--exact-viewport-segment-*` (LLP 1123 D16).
+#[derive(Debug, Clone, PartialEq)]
+pub enum HeldSegments {
+    /// The document's, outside every owner.
+    Document,
+    /// Its holder's report: an owner's, `None` where it reported none or lies
+    /// on one segment, and `None` in a top-layer box its host places, where
+    /// the kernel is not told.
+    Holder(Option<std::sync::Arc<SegmentGrid>>),
+}
+
+/// An owner's segments, `cols × rows` rects row-major in its coordinates, as
+/// the host splits them (LLP 1078's rule, applied to the owner's own division
+/// regions).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SegmentGrid {
+    /// Its columns, 1 to 16.
+    pub cols: u8,
+    /// Its rows, 1 to 16.
+    pub rows: u8,
+    /// Its segments, row-major.
+    pub rects: Vec<Rect>,
+}
+
+impl SegmentGrid {
+    /// The segment at column `x`, row `y`; `None` past the grid.
+    pub fn get(&self, x: u8, y: u8) -> Option<&Rect> {
+        if x >= self.cols || y >= self.rows {
+            return None;
+        }
+        self.rects
+            .get(usize::from(y) * usize::from(self.cols) + usize::from(x))
+    }
+
+    /// Why the grid is refused, if it is. A grid holds more than one segment,
+    /// at most 16 columns and rows, `cols × rows` rects, and each rect finite
+    /// and of a size that is not negative.
+    pub fn refusal(&self) -> Option<&'static str> {
+        let max = SegmentVar::MAX_INDEX + 1;
+        let count = usize::from(self.cols) * usize::from(self.rows);
+        if self.cols == 0 || self.rows == 0 || self.cols > max || self.rows > max {
+            return Some("an owner's segment grid takes 1 to 16 columns and rows; split the owner's active division regions by the document's rule (LLP 1078)");
+        }
+        if count < 2 {
+            return Some("an owner's segment grid of one segment is no grid; report none (`None`) where the owner lies on one segment");
+        }
+        if self.rects.len() != count {
+            return Some("an owner's segment grid holds cols × rows rects, row-major; report one rect for each column of each row");
+        }
+        let finite = |r: &Rect| {
+            [r.x, r.y, r.width, r.height].iter().all(|v| v.is_finite())
+                && r.width >= 0.0
+                && r.height >= 0.0
+        };
+        (!self.rects.iter().all(finite)).then_some(
+            "a segment's rect is nonfinite or of negative size; report its frame in the owner's points",
+        )
+    }
 }
 
 impl Default for Env {
@@ -361,11 +619,100 @@ impl Env {
             cell_spaces: false,
             control_text_styles: None,
             button_fonts: None,
+            bar_item_font: None,
             screen: None,
+            container: None,
             regions: None,
+            default_padding: None,
             titlebar_area: None,
             root_font_size: crate::style::relative::MEDIUM,
+            font_size: crate::style::relative::MEDIUM,
+            root_local: None,
+            local: None,
+            properties: None,
+            observed: None,
+            targets: None,
+            segments_held: None,
+            rtl: false,
         }
+    }
+
+    /// `var(--exact-safe-area-inset-<edge>)`'s value (LLP 1123 D9): the
+    /// node's this environment was made for. One with none is the
+    /// document's, whose length reads the session root's inset where a
+    /// route's bar is: a reader that took it is a mistake, which a test
+    /// stops at and a development build reports once ([`misread`]).
+    pub fn local_inset(&self, edge: Edge) -> f32 {
+        match self.local {
+            Some(local) => local[edge as usize],
+            None => {
+                misread(edge);
+                self.root_inset(edge)
+            }
+        }
+    }
+
+    /// What `leaf` observes at the node (LLP 1123 D7, D9): its own safe area
+    /// or keyboard as the solve gives it, or its target's raw insets; `None`
+    /// where that is unavailable, or the environment was made for no node.
+    pub fn observation(&self, leaf: &crate::style::calc::Observe) -> Option<f32> {
+        let edge = leaf.side.edge(self.rtl) as usize;
+        match &leaf.target {
+            crate::style::targets::Target::Box => {
+                self.observed.and_then(|o| o[leaf.component(self.rtl)])
+            }
+            // A native target reports its safe area alone
+            _ if leaf.family != crate::style::calc::Family::SafeArea => None,
+            target => self.targets.as_ref()?.insets(target).map(|i| i[edge]),
+        }
+    }
+
+    /// An owner segment's field at the node this environment was made for
+    /// (LLP 1123 D16): its holder's, or the document's outside every owner;
+    /// `None` where the segment is absent.
+    pub fn owner_segment(&self, leaf: &crate::style::calc::SegmentRead) -> Option<f64> {
+        self.segment_held(self.segments_held.as_ref(), leaf)
+    }
+
+    /// An owner segment's field as `held` has it. With `held` `None` the
+    /// environment was made for no node, so reading one is a caller's
+    /// mistake, which a test stops at ([`misread_segment`]); the document's
+    /// stands in.
+    pub fn segment_held(
+        &self,
+        held: Option<&HeldSegments>,
+        leaf: &crate::style::calc::SegmentRead,
+    ) -> Option<f64> {
+        let rect = match held {
+            Some(HeldSegments::Holder(grid)) => grid.as_deref()?.get(leaf.x, leaf.y)?,
+            Some(HeldSegments::Document) => self.segment(leaf.x, leaf.y)?,
+            None => {
+                misread_segment(leaf);
+                self.segment(leaf.x, leaf.y)?
+            }
+        };
+        Some(leaf.var.of(rect))
+    }
+
+    /// An author's custom property's value at the node this environment was
+    /// made for (LLP 1123 D5); `None` where it is undeclared or invalid. One
+    /// with no node is the document's, and reading it is a caller's mistake,
+    /// as for a local inset ([`misread`]).
+    pub fn property(&self, name: &str) -> Option<&crate::style::calc::Node> {
+        match &self.properties {
+            Some(properties) => properties.get(name),
+            None => {
+                misread_var(name);
+                None
+            }
+        }
+    }
+
+    /// The session root's local inset at `edge` (LLP 1123 D9): the host's,
+    /// else the safe-area inset.
+    pub fn root_inset(&self, edge: Edge) -> f32 {
+        self.root_local
+            .map_or_else(|| self.inset(edge), |l| l[edge as usize])
     }
 
     /// The inset at an edge.
@@ -385,12 +732,17 @@ impl Env {
             .map_or_else(|| self.inset(edge), |r| r[region as usize][edge as usize])
     }
 
-    /// Whether every inset and every segment side is a finite number.
+    /// Whether every inset and every segment side is a finite number, and
+    /// the screen and the default padding are not negative.
     pub fn is_finite(&self) -> bool {
         self.button_fonts
             .as_ref()
             .is_none_or(crate::ButtonFonts::is_valid)
             && Edge::ALL.iter().all(|e| self.inset(*e).is_finite())
+            && self.local.is_none_or(|l| l.iter().all(|v| v.is_finite()))
+            && self
+                .root_local
+                .is_none_or(|l| l.iter().all(|v| v.is_finite()))
             && self
                 .regions
                 .is_none_or(|r| r.iter().flatten().all(|v| v.is_finite()))
@@ -400,9 +752,16 @@ impl Env {
                 .screen
                 .is_none_or(|(w, h)| w.is_finite() && h.is_finite() && w >= 0.0 && h >= 0.0)
             && self
+                .default_padding
+                .is_none_or(|p| p.iter().all(|v| v.is_finite() && *v >= 0.0))
+            && self
                 .control_text_styles
                 .as_ref()
                 .is_none_or(crate::ControlTextStyles::is_valid)
+            && self
+                .bar_item_font
+                .as_ref()
+                .is_none_or(|f| f.size.is_finite() && f.size > 0.0)
     }
 
     /// Whether the grid is well formed: both counts at least 1, and exactly
@@ -469,6 +828,14 @@ impl Env {
     pub fn with_regions(&self, regions: Option<[[f32; 4]; 5]>) -> Env {
         Env {
             regions,
+            ..self.clone()
+        }
+    }
+
+    /// This environment with its default padding replaced (`None`: none).
+    pub fn with_default_padding(&self, default_padding: Option<[f32; 4]>) -> Env {
+        Env {
+            default_padding,
             ..self.clone()
         }
     }
@@ -602,12 +969,7 @@ pub(crate) fn decode(kind: u8, plus: f32, x: u8, y: u8) -> Option<Dimension> {
 }
 
 fn resolve_segment(var: SegmentVar, x: u8, y: u8, env: &Env) -> Option<f64> {
-    let rect = env.segment(x, y)?;
-    Some(match var {
-        SegmentVar::Right => f64::from(rect.x) + f64::from(rect.width),
-        SegmentVar::Bottom => f64::from(rect.y) + f64::from(rect.height),
-        _ => f64::from(var.of(rect)),
-    })
+    Some(var.of(env.segment(x, y)?))
 }
 
 fn segment_css(var: SegmentVar, x: u8, y: u8, plus: f32, out: &mut String) {
@@ -672,6 +1034,157 @@ pub const ENV_NAMES: [(&str, &str); 8] = [
     ),
     (TitleBarVar::PREFIX, "css Window Controls Overlay"),
 ];
+
+/// The custom property a local inset is read through, before its edge:
+/// `var(--exact-safe-area-inset-<edge>)` (LLP 1123 D9).
+pub const LOCAL_PREFIX: &str = "--exact-safe-area-inset-";
+
+/// The custom property through which a box in a content owner reads its own
+/// value of what `env(<name>)` reads of the window (LLP 1123 D9), where every
+/// host defines one: a safe-area inset's. An owner's layout regions and
+/// segments (D10, D16) are unavailable on the web (D17) and, without
+/// `Kernel::set_owner_layout`, on a native host, so a declaration that reads
+/// one is dropped or takes its fallback.
+pub fn owner_name(name: &str) -> Option<String> {
+    let edge = Edge::from_name(name.strip_prefix(ENV_NAMES[0].0)?)?;
+    Some(format!("{LOCAL_PREFIX}{}", edge.name()))
+}
+
+/// Rewrites each `env()` that [`owner_name`] names as a `var()`, dropping its
+/// fallback because the property is always defined. Returns `None` when
+/// `text` reads no such inset.
+pub fn owner_text(text: &str) -> Option<String> {
+    use cssparser::{ParseError, Parser, SourcePosition, Token};
+
+    fn rewrite(p: &mut Parser<'_>, rest: &mut SourcePosition, out: &mut String) {
+        loop {
+            let start = p.position();
+            let is_env = match p.next_including_whitespace_and_comments() {
+                Ok(Token::Function(name)) => name.eq_ignore_ascii_case("env"),
+                Ok(
+                    Token::ParenthesisBlock | Token::SquareBracketBlock | Token::CurlyBracketBlock,
+                ) => false,
+                Ok(_) => continue,
+                Err(_) => return,
+            };
+            let owner = p.parse_nested_block(|p| {
+                if is_env {
+                    let args = p.state();
+                    let owner = p.expect_ident().ok().and_then(|name| owner_name(name));
+                    if owner.is_some() && (p.is_exhausted() || p.expect_comma().is_ok()) {
+                        while p.next_including_whitespace_and_comments().is_ok() {}
+                        return Ok(owner);
+                    }
+                    p.reset(&args);
+                }
+                rewrite(p, rest, out);
+                Ok::<_, ParseError<()>>(None)
+            });
+            if let Ok(Some(name)) = owner {
+                out.push_str(p.slice(*rest..start));
+                out.push_str("var(");
+                out.push_str(&name);
+                out.push(')');
+                *rest = p.position();
+            }
+        }
+    }
+
+    if !text.contains('(') {
+        return None;
+    }
+    let mut parser = Parser::new(text);
+    let mut rest = parser.position();
+    let mut out = String::new();
+    rewrite(&mut parser, &mut rest, &mut out);
+    if out.is_empty() {
+        return None;
+    }
+    out.push_str(parser.slice_from(rest));
+    Some(out)
+}
+
+#[cfg(test)]
+#[test]
+fn owner_name_only_names_safe_area_edges() {
+    use super::calc::{host_name, Family};
+
+    for edge in Edge::ALL {
+        let name = owner_name(&format!("safe-area-inset-{}", edge.name())).unwrap();
+        assert!(host_name(&name), "{name}");
+        assert_eq!(Family::named(&name), Some((Family::SafeArea, edge.into())));
+        for region in Region::ALL {
+            let name = format!("{}{}", region.prefix(), edge.name());
+            assert_eq!(owner_name(&name), None, "{name}");
+        }
+    }
+    for name in [
+        "viewport-segment-width",
+        "titlebar-area-x",
+        "keyboard-inset-height",
+        "safe-area-inset-start",
+    ] {
+        assert_eq!(owner_name(name), None, "{name}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn owner_text_rewrites_safe_area_functions() {
+    for (text, expected) in [
+        (
+            "calc(env(safe-area-inset-top) + 8px)",
+            "calc(var(--exact-safe-area-inset-top) + 8px)",
+        ),
+        (
+            "env(safe-area-inset-top, 0px)",
+            "var(--exact-safe-area-inset-top)",
+        ),
+        (
+            "max(env(-exact-safe-area-corners-inset-top), env(safe-area-inset-top))",
+            "max(env(-exact-safe-area-corners-inset-top), var(--exact-safe-area-inset-top))",
+        ),
+        (
+            "env(-exact-layout-margins-inset-left, env(safe-area-inset-left, 0px))",
+            "env(-exact-layout-margins-inset-left, var(--exact-safe-area-inset-left))",
+        ),
+        (
+            "ENV(safe-area-inset-top)",
+            "var(--exact-safe-area-inset-top)",
+        ),
+        (
+            "  env(safe-area-inset-top) /* gap */ env(safe-area-inset-bottom)  ",
+            "  var(--exact-safe-area-inset-top) /* gap */ var(--exact-safe-area-inset-bottom)  ",
+        ),
+        (
+            "calc(env(safe-area-inset-top, /* ( */ 0px) + 16px)",
+            "calc(var(--exact-safe-area-inset-top) + 16px)",
+        ),
+        (
+            r#"calc(env(safe-area-inset-top, "(") + 16px)"#,
+            "calc(var(--exact-safe-area-inset-top) + 16px)",
+        ),
+        (
+            "env(/* inset */ safe-area-inset-top)",
+            "var(--exact-safe-area-inset-top)",
+        ),
+    ] {
+        assert_eq!(owner_text(text).as_deref(), Some(expected), "{text}");
+    }
+    for text in [
+        "env(-exact-readable-content-corners-inset-left)",
+        "env(viewport-segment-width 0 0, calc(50% - 1px))",
+        "env(keyboard-inset-height)",
+        "env(titlebar-area-x)",
+        "env(safe-area-inset-top 0)",
+        "env(-exact-keyboard-inset-bottom)",
+        "calc(8px /* env(safe-area-inset-top) */)",
+        r#""env(safe-area-inset-top)""#,
+        "my-env(safe-area-inset-top)",
+    ] {
+        assert_eq!(owner_text(text), None, "{text}");
+    }
+}
 
 pub(super) fn term(inner: &str) -> Result<Dimension, EnvRefusal> {
     let inner = inner.trim();
@@ -738,15 +1251,19 @@ pub fn parse(text: &str) -> Result<Option<Dimension>, EnvRefusal> {
 pub fn browser_css(c: super::Comparison, out: &mut String) {
     let mut text = String::new();
     c.css(&mut text);
-    if !text.contains("-exact-") && !text.contains('\\') {
-        out.push_str(&text);
-        return;
-    }
-    let mut input = cssparser::ParserInput::new(&text);
-    rename_regions(&mut cssparser::Parser::new(&mut input), out);
+    browser_text(&text, out);
 }
 
-fn rename_regions(p: &mut cssparser::Parser<'_, '_>, out: &mut String) {
+/// Translate region names in a CSS value, including fallbacks inside functions.
+pub fn browser_text(text: &str, out: &mut String) {
+    if !text.contains("-exact-") && !text.contains('\\') {
+        out.push_str(text);
+        return;
+    }
+    rename_regions(&mut cssparser::Parser::new(text), out);
+}
+
+fn rename_regions(p: &mut cssparser::Parser<'_>, out: &mut String) {
     use cssparser::Token;
     loop {
         let start = p.position();
@@ -771,7 +1288,7 @@ fn rename_regions(p: &mut cssparser::Parser<'_, '_>, out: &mut String) {
         out.push_str(p.slice_from(start));
         let _ = p.parse_nested_block(|p| {
             rename_regions(p, out);
-            Ok::<(), cssparser::ParseError<'_, ()>>(())
+            Ok::<(), cssparser::ParseError<()>>(())
         });
         out.push(close);
     }
@@ -779,27 +1296,54 @@ fn rename_regions(p: &mut cssparser::Parser<'_, '_>, out: &mut String) {
 
 /// Whether a style reads a viewport or environment length.
 pub fn uses_env(style: &crate::StyleProps) -> bool {
-    style.mask.iter().any(|id| {
+    let reads = |d: &Dimension| {
         matches!(
-            style.get(id),
-            crate::RowValue::Dimension(
-                Dimension::Env(..)
-                    | Dimension::Region(..)
-                    | Dimension::Segment(..)
-                    | Dimension::Viewport(..)
-                    | Dimension::Compare(..)
-            )
+            d,
+            Dimension::Env(..)
+                | Dimension::Region(..)
+                | Dimension::Segment(..)
+                | Dimension::Viewport(..)
+                | Dimension::Compare(..)
         )
+    };
+    style.mask.iter().any(|id| match style.get(id) {
+        crate::RowValue::Dimension(d) => reads(&d),
+        crate::RowValue::ObjectPosition(p) => {
+            reads(&p.x)
+                || reads(&p.y)
+                || p.calculations()
+                    .into_iter()
+                    .flatten()
+                    .any(|c| reads(&Dimension::Compare(c)))
+        }
+        _ => match id {
+            crate::StyleId::GridTemplateColumns => {
+                style.rare.grid_template_columns.reads_viewport()
+            }
+            crate::StyleId::GridTemplateRows => style.rare.grid_template_rows.reads_viewport(),
+            _ => false,
+        },
     })
 }
 
 /// The rows of `style` whose engine value a root font size can change: a
-/// calculation or a grid template that holds a `rem`.
+/// calculation or a grid template that holds a `rem`, or a calculation that
+/// reads a custom property, which may hold one (LLP 1123 D5).
 pub(crate) fn root_font_readers(style: &crate::StyleProps) -> crate::StyleMask {
+    let reads =
+        |d: &Dimension| matches!(d, Dimension::Compare(c) if c.reads_rem() || c.reads_custom());
     let mut rows = crate::StyleMask::EMPTY;
     for id in style.mask.iter() {
         let reads = match style.get(id) {
-            crate::RowValue::Dimension(Dimension::Compare(c)) => c.reads_rem(),
+            crate::RowValue::Dimension(d) => reads(&d),
+            crate::RowValue::ObjectPosition(p) => {
+                reads(&p.x)
+                    || reads(&p.y)
+                    || p.calculations()
+                        .into_iter()
+                        .flatten()
+                        .any(|c| reads(&Dimension::Compare(c)))
+            }
             _ => match id {
                 crate::StyleId::GridTemplateColumns => style.rare.grid_template_columns.reads_rem(),
                 crate::StyleId::GridTemplateRows => style.rare.grid_template_rows.reads_rem(),
@@ -833,5 +1377,68 @@ impl Env {
             },
             ..self.clone()
         }
+    }
+}
+
+/// Whether a process stops at a local inset read against the document's
+/// environment: one with `EXACT_STRICT_LOCAL_INSETS=1`, which the repository
+/// sets for what Cargo runs (`.cargo/config.toml`: `cargo test`, `cargo run`)
+/// and for the Swift host tests (`host/apple/xctest.mjs`). An app the build
+/// scripts make and launch has none.
+static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A box's local inset read against the document's environment (LLP 1123
+/// D9): the reader should have taken the box's own (`NodeArena::env_of`,
+/// `Kernel::env_of`). A test stops there ([`STRICT`], and the kernel's own
+/// tests always); otherwise the read takes the session root's inset, which
+/// a development build says once on the console.
+fn misread(edge: Edge) {
+    report(&format!(
+        "var(--exact-safe-area-inset-{}) resolved against the document's environment: \
+         resolve a box's lengths with NodeArena::env_of or Kernel::env_of (LLP 1123 D9); \
+         the session root's inset stands in",
+        edge.name()
+    ));
+}
+
+/// An owner segment read against an environment made for no node (LLP 1123
+/// D16): the reader should have taken the box's own ([`Env::segments_held`]),
+/// and the document's segments stand in.
+fn misread_segment(leaf: &crate::style::calc::SegmentRead) {
+    report(&format!(
+        "var({}{}-{}-{}) resolved against the document's environment: resolve a box's lengths \
+         with NodeArena::env_of or Kernel::env_of (LLP 1123 D16); the document's segment stands in",
+        crate::style::calc::SegmentRead::PREFIX,
+        leaf.var.name(),
+        leaf.x,
+        leaf.y
+    ));
+}
+
+/// A box's custom property read against the document's environment (LLP
+/// 1123 D5), which has none: the property takes its fallback, as one
+/// undeclared does.
+fn misread_var(name: &str) {
+    report(&format!(
+        "var({name}) resolved against the document's environment: resolve a box's lengths \
+         with NodeArena::env_of or Kernel::env_of (LLP 1123 D5); the fallback stands in"
+    ));
+}
+
+/// Stop a test, or a process with `EXACT_STRICT_LOCAL_INSETS=1`, at a
+/// length a reader resolved against the document's environment; else say so
+/// once in a development build.
+fn report(message: &str) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let strict = cfg!(test)
+        || *STRICT.get_or_init(|| {
+            std::env::var_os("EXACT_STRICT_LOCAL_INSETS").is_some_and(|v| v == "1")
+        });
+    if strict {
+        panic!("{message}");
+    }
+    if cfg!(debug_assertions) && !WARNED.swap(true, Relaxed) {
+        eprintln!("exact: {message}");
     }
 }

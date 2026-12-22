@@ -225,13 +225,17 @@ theorem runAction_slotsOK {p : Program} {o c name args rows c' out} (hp : SlotTy
   next answered hans =>
   split at h
   · exact keep h
+  split at h
+  · exact keep h
   next hw =>
   have hsends := (exec_sound hx).sends (hp.sends a (List.mem_of_find?_eq_some ha)) (by simp) rfl hp.sends
-  have hok : SlotsOK p (Contract.applyWrites c.slots (answered ++ fx.writes)) := by
+  have hok : SlotsOK p (Contract.applyWrites c.slots
+      (answered.map (fun (m, v) => (m, Value.some v)) ++ fx.writes)) := by
     refine hc.applyWrites fun w hw' => ?_
     simp only [List.mem_append] at hw'
     rcases hw' with hw' | hw'
-    · obtain ⟨⟨m, src, vs⟩, hmem, hf⟩ := mapM_mem hans w hw'
+    · obtain ⟨answer, hanswer, rfl⟩ := List.mem_map.mp hw'
+      obtain ⟨⟨m, src, vs⟩, hmem, hf⟩ := mapM_mem hans answer hanswer
       simp only [Except.bind_ok_iff] at hf
       obtain ⟨v, -, hf⟩ := hf
       split at hf
@@ -437,9 +441,9 @@ built. -/
 theorem reachable_slotsOK {p : Program} {c} (hp : WellTyped p) (h : Reachable p c) : SlotsOK p c.slots :=
   Reachable.invariant (fun c => SlotsOK p c.slots)
     (fun _ => boot_slotsOK hp.slotTyped)
-    (fun _ _ _ _ _ hc => hc)
+    (fun _ _ _ _ _ _ hc => hc)
     (fun _ _ _ _ _ _ _ _ _ _ _ _ hc _ _ hr => runAction_slotsOK hp.slotTyped hc hr)
-    (fun _ _ _ _ _ _ hc hr => runAction_slotsOK hp.slotTyped hc hr)
+    (fun _ _ _ _ _ _ _ _ hc hr => runAction_slotsOK hp.slotTyped hc hr)
     (fun _ _ _ _ _ hc hq hr => nextCommit_slotsOK hp.slotTyped hq hc hr) c h
 
 /-- The same as types: each root slot holds a value of its declared type

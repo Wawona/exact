@@ -23,6 +23,7 @@ fn payload(event: &str, control: Option<&str>) -> Vec<(&'static str, &'static st
         ("change" | "input", Some("file")) => one("files", "Picked[]", "the picked `files`"),
         ("change" | "input", Some("select")) => one("value", "string", "the select's new `value`"),
         ("change" | "input", _) => one("value", "string", "the field's new `value`"),
+        ("compositionstart" | "compositionend", _) => one("value", "string", "the field's `value`"),
         ("key" | "keycapture" | "keyup", _) => one("key", "string", "the key's name, `key`"),
         ("message", _) => one("data", "string", "the message's `data`"),
         ("error", _) => one("message", "string", "the error's `message`"),
@@ -43,11 +44,17 @@ fn payload(event: &str, control: Option<&str>) -> Vec<(&'static str, &'static st
         ("navigate", _) => one("location", "string", "the location"),
         ("scroll", _) => numbers(&["scrollLeft", "scrollTop"]),
         ("resize", _) => numbers(&["width", "height"]),
+        ("pinch" | "pinchrelease", _) => numbers(&["scale", "x", "y"]),
         ("pan", _) => numbers(&["dx", "dy"]),
         ("panrelease", _) => numbers(&["vx", "vy"]),
         ("heightrelease", _) => numbers(&["height", "velocity"]),
         ("transformgeometry", _) => numbers(&["bw", "bh", "pw", "ph"]),
         ("transformrelease", _) => numbers(&["x", "y", "scale", "vx", "vy", "vscale"]),
+        ("reordertargetchange", _) => one(
+            "targeted",
+            "bool",
+            "whether this list is the current reorder destination",
+        ),
         ("reorderdrop", _) => vec![("item", "string", ""), ("before", "option<string>", "")],
         _ => Vec::new(),
     }
@@ -79,6 +86,7 @@ fn written(e: &Expr) -> Option<String> {
 /// The refusal's text. `control` is [`contract_syntax::input_control`] of
 /// the element; `params` the action's declared parameters with their types
 /// as far as they are known; `arg_types` the call site's arguments' types.
+/// The formatter omits captures injected by expansion.
 pub fn handler_arity_message(
     event: &str,
     control: Option<&str>,
@@ -87,6 +95,13 @@ pub fn handler_arity_message(
     params: &[(String, Ty)],
     arg_types: &[Option<Ty>],
 ) -> String {
+    let captures = params
+        .iter()
+        .take_while(|(n, _)| n.starts_with(crate::calls::CAPTURE))
+        .count();
+    let params = &params[captures..];
+    let args = &args[captures.min(args.len())..];
+    let arg_types = &arg_types[captures.min(arg_types.len())..];
     let name = name.split('#').next().unwrap_or(name);
     let quoted: Vec<String> = args
         .iter()
@@ -163,7 +178,17 @@ pub fn handler_arity_message(
             "`navigate={name}` passes no arguments of its own, then the location (string) when the action takes one; declare `action {name}` or `action {name}(location: string)`"
         );
     }
-    format!("{calls}; declare {declaration}")
+    let refused = if event == "hover"
+        && params
+            .iter()
+            .skip(args.len())
+            .any(|(_, ty)| matches!(ty, Ty::Record(r) if r == "PointerEvent"))
+    {
+        "; `hover=` supplies no `PointerEvent`"
+    } else {
+        ""
+    };
+    format!("{calls}; declare {declaration}{refused}")
 }
 
 /// The action `event=act` calls, for `contract vocab`: what the event
@@ -192,4 +217,23 @@ pub fn handler_signature(event: &str) -> Option<String> {
         signature += &format!(", or {} for its `{record}`", declare(&params));
     }
     Some(signature)
+}
+
+#[test]
+fn handler_arity_message_omits_lifted_captures() {
+    let span = contract_syntax::Span::default();
+    let args = [
+        Expr::Str("label".into(), span),
+        Expr::Ident("mode".into(), span),
+    ];
+    let params = [
+        ("@capture:1:0".into(), Ty::String),
+        ("x".into(), Ty::Unknown),
+        ("y".into(), Ty::Number),
+    ];
+    let arg_types = [Some(Ty::String), Some(Ty::Bool)];
+    assert_eq!(
+        handler_arity_message("press", None, "pick#1", &args, &params, &arg_types),
+        "`press=pick(mode)` calls `pick` with `mode` and nothing more; declare `action pick(x: bool)`, or `action pick(x: bool, event: MouseEvent)` for its `MouseEvent`"
+    );
 }

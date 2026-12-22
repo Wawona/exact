@@ -28,8 +28,15 @@ fn main() {
     let platform = "linux";
     let manifest = contract::Manifest::read(&app_dir).unwrap_or_else(|e| panic!("app.json: {e}"));
     let grants = messages_stress_data::MessagesStress.grants();
-    let compat = exact_bake::compatibility_id(&app_dir, platform, &target, &manifest, Some(grants))
-        .unwrap_or_else(|e| panic!("compatibility id: {e}"));
+    let compat = exact_bake::compatibility_id(
+        &app_dir,
+        platform,
+        &target,
+        &manifest,
+        Some(grants),
+        exact_bake::hands_out_work!(messages_stress_data::MessagesStress),
+    )
+    .unwrap_or_else(|e| panic!("compatibility id: {e}"));
     std::fs::write(out_dir.join("compat.json"), compat.to_json()).unwrap();
     let host = if compat.inputs["store"]["L"] == "0" {
         "exact_linux"
@@ -43,9 +50,7 @@ fn main() {
         out_dir.join("entry.rs"),
         format!(
             "{}\n{hatches}fn main() {{ std::process::exit({host}::{run}); }}\n",
-            source_factory
-                .entry(compat.inputs["rustMode"].as_str().unwrap())
-                .unwrap()
+            source_factory.entry(&compat.inputs).unwrap()
         ),
     )
     .unwrap();

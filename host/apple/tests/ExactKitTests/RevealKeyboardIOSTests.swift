@@ -3,6 +3,7 @@ import UIKit
 import ObjectiveC.runtime
 import XCTest
 @testable import ExactKit
+@testable import ExactNavigation
 @testable import ExactMarkdown
 
 /// LLP 1086.000.000 D2: the agent's `reveal` counts what a person sees as in
@@ -209,7 +210,7 @@ final class RevealKeyboardIOSTests: XCTestCase {
         XCTAssertFalse(session.booted, "another session's keyboard must not boot this view")
         NotificationCenter.default.post(name: UIResponder.keyboardDidChangeFrameNotification, object: nil)
         XCTAssertFalse(session.booted, "settling the keyboard must not boot this view")
-        XCTAssertTrue(view.inspectionOwned.isEmpty, "an unmounted view needs no keyboard probe")
+        XCTAssertFalse(view.hasKeyboardGuide, "an unmounted view needs no keyboard probe")
         let guides = view.layoutGuides.filter { $0 is UIKeyboardLayoutGuide }.count
         _ = Agent(session: session).stateSections()
         XCTAssertEqual(view.layoutGuides.filter { $0 is UIKeyboardLayoutGuide }.count, guides, "observing state does not create a keyboard guide")
@@ -272,7 +273,7 @@ final class RevealKeyboardIOSTests: XCTestCase {
             XCTAssertEqual(p.viewport.contentInset.bottom, 0)
             XCTAssertEqual(p.viewport.verticalScrollIndicatorInsets.bottom, 0)
             wait(for: [hidden], timeout: 10)
-            XCTAssertEqual(view.keyboardLayoutGuide.layoutFrame.height, 0)
+            XCTAssertEqual(view.keyboardGuideFrame.height, 0)
             XCTAssertEqual(p.viewport.frame, full)
             window.isHidden = true
             session.destroy()
@@ -299,7 +300,7 @@ final class RevealKeyboardIOSTests: XCTestCase {
         let sampler = KeyboardGuideSampler {
             frames += 1
             guard p.hasKeyboardEditor, let top = p.keyboardTop else { return }
-            let guide = view.keyboardLayoutGuide.layoutFrame
+            let guide = view.keyboardGuideFrame
             guard guide.height > 0 else { return }
             compared += 1
             let live = view.convert(CGPoint(x: 0, y: guide.minY), to: window).y
@@ -327,7 +328,7 @@ final class RevealKeyboardIOSTests: XCTestCase {
         }
         let (session, _, _, field) = try liveFixture("keyboard-policy-change", policy: "resizes-visual", plan: "EXACT_HEADLESS_PLAN")
         let p = session.presenter
-        XCTAssertFalse(p.navigation.wantsWholeView, "this page has no native navigation")
+        XCTAssertFalse(p.navigationHost.wantsWholeView, "this page has no native navigation")
         let shown = expectation(forNotification: UIResponder.keyboardDidShowNotification, object: nil)
         XCTAssertTrue(field.becomeFirstResponder())
         wait(for: [shown], timeout: 10)
@@ -405,8 +406,8 @@ final class RevealKeyboardIOSTests: XCTestCase {
         if session.firstDrawMs == nil { session.firstDrawMs = ExactEnv.wall() }
         let opener = try XCTUnwrap(p.views.values.first { $0.props["testId"] == "sheet" })
         p.press(opener.id)
-        until("the sheet is presented") { p.modals.coordinateView?.window != nil && !p.modals.inTransition }
-        let sheet = try XCTUnwrap(p.modals.coordinateView)
+        until("the sheet is presented") { p.modalHost.coordinateView?.window != nil && !p.modalHost.inTransition }
+        let sheet = try XCTUnwrap(p.modalHost.coordinateView)
         let route = try XCTUnwrap(p.views.values.first { $0.props["testId"] == "route-sheet" })
         func height() -> CGFloat? {
             guard let reply = try? JSONSerialization.jsonObject(with: Data(session.runtime.agent("{\"op\":\"frames\"}").utf8)) as? [String: Any],
@@ -516,7 +517,7 @@ final class RevealKeyboardIOSTests: XCTestCase {
         XCTAssertEqual(p.keyboardPolicy, "resizes-visual")
         setKeyboard(p, top: 574)
         spin(0.3)
-        let scrollport = try XCTUnwrap(p.navigation.controllers[route.id]?.contentViewport)
+        let scrollport = try XCTUnwrap(p.navigationHost.controllers[route.id]?.contentViewport)
         XCTAssertEqual(scrollport.contentInset.bottom, 300, accuracy: 0.5, "the route's scrollport takes the overlap")
         XCTAssertEqual(p.viewport.contentInset.bottom, 0, "the outer page gains no keyboard range")
         XCTAssertEqual(bottom(), 874, accuracy: 0.5, "laid out as without a keyboard")
@@ -526,7 +527,7 @@ final class RevealKeyboardIOSTests: XCTestCase {
             setKeyboard(p, top: 574)
             p.hostDocument(fixed: false)
             XCTAssertEqual(p.viewport.contentInset.bottom, 0, "\(policy) adds no scroll range when native ownership ends")
-            p.navigation.fitOwner()
+            p.navigationHost.fitOwner()
             XCTAssertEqual(p.viewport.contentInset.bottom, 0, "\(policy) adds no scroll range when ownership returns")
             setKeyboard(p, top: nil)
         }
@@ -541,12 +542,6 @@ final class RevealKeyboardIOSTests: XCTestCase {
         XCTAssertEqual(reply["scrolled"] as? Bool, false, "\(reply)")
         XCTAssertEqual(try middle(session), 720, accuracy: 0.5)
     }
-    func testThePageScrollerDismissesTheKeyboardInteractively() {
-        let (session, window) = session("page-dismissal", widget: nil, scroller: false)
-        defer { window.isHidden = true; session.destroy() }
-        XCTAssertEqual(session.presenter.viewport.keyboardDismissMode, .interactive)
-    }
-
 
     func testKeyboardRevealLeavesAnInteractiveDragAlone() throws {
         guard let scene = hostedWindowScene() else { throw missing("scene", "keyboard reveal needs a mounted native editor") }
@@ -561,32 +556,64 @@ final class RevealKeyboardIOSTests: XCTestCase {
         let scroll = KeyboardDragScroll(frame: CGRect(x: 0, y: 0, width: 400, height: 400))
         scroll.contentInsetAdjustmentBehavior = .never
         scroll.contentSize = CGSize(width: 400, height: 2000)
-        scroll.keyboardDismissMode = .interactive
         p.viewport.addSubview(scroll)
         scroll.addSubview(node)
         owner.scroll = scroll
+        // The window follows the pans under way on its scroll views
+        KeyboardSampleIOS.install(in: window)
+        let drag = KeyboardDrag.bind(scroll, to: owner)
         let field = UITextField(frame: node.bounds)
         node.addSubview(field)
         window.makeKeyAndVisible()
         XCTAssertTrue(field.becomeFirstResponder())
         setKeyboard(p, top: 460)
-        for (tracking, dragging) in [(true, false), (false, true)] {
-            scroll.simulatedTracking = tracking
-            scroll.simulatedDragging = dragging
+        // What the real keyboard's arrival reveals happens first, so that later only the drag's end reveals
+        let until = Date().addingTimeInterval(2)
+        while Date() < until { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01)) }
+        for dismissal in [UIScrollView.KeyboardDismissMode.interactive, .interactiveWithAccessory] {
+            scroll.keyboardDismissMode = dismissal
+            drag.track(.began)
             scroll.contentOffset = .zero
             p.revealEditorAsTheKeysMove()
             p.revealSettledEditor()
-            XCTAssertEqual(scroll.contentOffset, .zero, "tracking \(tracking), dragging \(dragging): the finger owns the offset")
+            XCTAssertEqual(scroll.contentOffset, .zero, "mode \(dismissal.rawValue): the finger owns the offset")
         }
-        scroll.simulatedTracking = false
-        scroll.simulatedDragging = false
-        p.revealEditorAsTheKeysMove()
-        XCTAssertGreaterThan(scroll.contentOffset.y, 0, "automatic reveal resumes after the drag")
+        drag.track(.ended)
+        XCTAssertEqual(scroll.contentOffset, .zero, "the reveal the drag held waits for the main queue's next turn")
+        waitFor("the reveal the drag held runs as it ends", cap: 5) { scroll.contentOffset.y > 0 }
+        // A touch that rests and lifts without a pan is no drag, as UIKit's keys follow only a pan: the reveal runs
         scroll.contentOffset = .zero
         scroll.simulatedTracking = true
+        p.revealEditorAsTheKeysMove()
+        XCTAssertGreaterThan(scroll.contentOffset.y, 0, "a touch that never pans holds no reveal")
+        scroll.simulatedTracking = false
+        drag.track(.began)
+        scroll.contentOffset = .zero
         scroll.keyboardDismissMode = .onDrag
         p.revealEditorAsTheKeysMove()
         XCTAssertGreaterThan(scroll.contentOffset.y, 0, "a scroller that dismisses the keyboard on drag does not stop the reveal")
+        // A commit that takes the interactive mode from under a resting finger runs the reveal the drag held after its
+        // batch, with no move or lift of the finger
+        p.apply(wireBatch([["op": "props", "id": 2, "set": ["keyboardDismissMode": "interactive"], "clear": []]]))
+        XCTAssertEqual(scroll.keyboardDismissMode, .interactive, "the node's mode reaches the scroller bound to it")
+        scroll.contentOffset = .zero
+        p.revealEditorAsTheKeysMove()
+        XCTAssertEqual(scroll.contentOffset, .zero, "the finger owns the offset again")
+        p.apply(wireBatch([["op": "props", "id": 2, "set": [:], "clear": ["keyboardDismissMode"]]]))
+        XCTAssertEqual(scroll.keyboardDismissMode, UIScrollView.KeyboardDismissMode.none, "cleared: UIKit's")
+        XCTAssertEqual(scroll.contentOffset, .zero, "the reveal the drag held waits for the main queue's next turn")
+        waitFor("the held reveal runs after the batch that cleared the mode", cap: 5) { scroll.contentOffset.y > 0 }
+        // A mode cleared and restored before the main queue's next turn: the reveal waits for the pan's end, and runs then
+        p.apply(wireBatch([["op": "props", "id": 2, "set": ["keyboardDismissMode": "interactive"], "clear": []]]))
+        scroll.contentOffset = .zero
+        p.revealEditorAsTheKeysMove()
+        p.apply(wireBatch([["op": "props", "id": 2, "set": [:], "clear": ["keyboardDismissMode"]]]))
+        p.apply(wireBatch([["op": "props", "id": 2, "set": ["keyboardDismissMode": "interactive"], "clear": []]]))
+        waitForMainQueue("the reveal queued as the mode was cleared has had its turn")
+        XCTAssertEqual(scroll.contentOffset, .zero, "the finger owns the offset while the restored mode follows it")
+        XCTAssertTrue(p.revealOwed, "the reveal still waits")
+        drag.track(.ended)
+        waitFor("the reveal runs as the pan ends", cap: 5) { scroll.contentOffset.y > 0 && !p.revealOwed }
     }
 
     func testAHostedNativeEditorIsRevealedWhenTheKeyboardMoves() throws {
@@ -654,7 +681,7 @@ extension XCTestCase {
             presenter.setKeyboardInset(overlap)
         }
         if top == nil { presenter.pinnedRoom.release() }
-        presenter.navigation.primaryRoutes.forEach { $0.fitContentViewport() }
+        presenter.navigationHost.primaryRoutes.forEach { $0.fitContentViewport() }
         presenter.menus.rehostPopovers()
         presenter.revealEditorAsTheKeysMove()
     }
@@ -676,7 +703,7 @@ private final class KeyboardGuideFixture {
 
     init(_ presenter: Presenter) {
         self.presenter = presenter
-        (presenter.navigation.activeRoute?.contentMount ?? presenter.viewport).addSubview(input)
+        (presenter.navigationHost.activeRoute?.contentMount ?? presenter.viewport).addSubview(input)
         frameMethod = class_getInstanceMethod(UILayoutGuide.self, #selector(getter: UILayoutGuide.layoutFrame))!
         actionMethod = class_getInstanceMethod(UIApplication.self, #selector(UIApplication.sendAction(_:to:from:for:)))!
         frameOriginal = method_getImplementation(frameMethod)
@@ -685,7 +712,8 @@ private final class KeyboardGuideFixture {
         let action = unsafeBitCast(actionOriginal, to: (@convention(c) (UIApplication, Selector, Selector, AnyObject?, AnyObject?, UIEvent?) -> Bool).self)
         let frameBlock: @convention(block) (UILayoutGuide) -> CGRect = { [weak self] guide in
             if guide is UIKeyboardLayoutGuide, let self, let container = guide.owningView, let presenter = self.presenter,
-               container === presenter.session?.view || container === presenter.modals.coordinateView {
+               container === presenter.session?.view || container === presenter.session?.view?.keyboardGuideOwner
+                   || container === presenter.modalHost.coordinateView {
                 let edge = self.top.map { container.convert(CGPoint(x: 0, y: $0), from: container.window).y } ?? container.bounds.maxY
                 return CGRect(x: 0, y: edge, width: container.bounds.width, height: max(0, container.bounds.maxY - edge))
             }
@@ -716,9 +744,7 @@ private final class KeyboardGuideFixture {
 
 private final class KeyboardDragScroll: ScrollView {
     var simulatedTracking = false
-    var simulatedDragging = false
     override var isTracking: Bool { simulatedTracking }
-    override var isDragging: Bool { simulatedDragging }
 }
 
 #endif

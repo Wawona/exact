@@ -18,13 +18,16 @@
 // gives the stack a cross-fade through the forwarded delegate.
 //
 // On every Apple host, nodes the Contract marks `hatch` (LLP 1075.003.000)
-// reach `element`: the `badge` gets a context menu, an interaction Exact
-// leaves to the app; each list row's `dot` hatch does nothing, so what a
-// hatched node costs is the cost of being hatched; with `data-violate` the
-// detail's scroller (`detail-list`) gets an inset Exact owns; the `frame`
-// hatch names the app in its web view's user agent before the view is made.
+// reach `element`: the `badge` gets a seal and, on iOS and macOS, a context
+// menu, an interaction Exact leaves to the app; each list row's `dot` hatch
+// does nothing, so what a hatched node costs is the cost of being hatched;
+// with `data-violate` the detail's scroller (`detail-list`) gets an inset
+// Exact owns; the `frame` hatch names the app in its web view's user agent
+// before the view is made, on hosts with WebKit.
 import Foundation
+#if canImport(WebKit)
 import WebKit
+#endif
 #if os(macOS)
 import AppKit
 #else
@@ -188,17 +191,19 @@ final class FixtureModule: ExactModule {
         guard element.isNew else { return }
         #if os(iOS)
         view.addInteraction(UIContextMenuInteraction(delegate: badgeMenu))
-        #else
+        #elseif os(macOS)
         view.menu = NSMenu(title: "Badge \(element.data[.tone] ?? "")")
         #endif
     }
 
+    #if canImport(WebKit)
     /// The frame's configuration before its web view is made (LLP 1020.002 §9).
     override func elementConfiguration(_ element: ExactElement, _ configuration: AnyObject) {
         guard element.hatch == .frame, let configuration = configuration as? WKWebViewConfiguration else { return }
         element.diagnostics.count("configuring")
         configuration.applicationNameForUserAgent = "NativeFixture/1"
     }
+    #endif
 
     override func elementEnded(_ element: ExactElement) {
         element.diagnostics.count("ended")
@@ -234,15 +239,9 @@ final class FixtureModule: ExactModule {
     private let fade = Fade()
     private var targets: [String: Click] = [:]
 
-    /// The tabs the container hook was handed, kept when the UIKit tests ask
-    /// (`EXACT_FIXTURE_READ_TABS`): every navigation hook then reads every
-    /// tab's controller, its own included while Exact builds it.
-    private var tabContents: ExactTabContents?
-
     override func navigation(_ navigation: ExactNavigation) {
         navigation.controller.navigationBar.tintColor = .systemIndigo
         context.diagnostics.count("navigations")
-        for tab in tabContents?.tabs ?? [] { _ = tab.controller }
     }
 
     override func route(_ route: ExactRoute) {
@@ -272,16 +271,58 @@ final class FixtureModule: ExactModule {
     }
 
     /// The app's own container, when the environment asks for it (the UIKit
-    /// tests': `EXACT_FIXTURE_CONTAINER=app`): a segmented control over the
-    /// selected tab's stack, through the seam alone.
+    /// tests'): `EXACT_FIXTURE_CONTAINER=app`, a segmented control over the
+    /// selected tab's stack, through the seam alone; `tab-bar`, a tab bar
+    /// controller that is its own delegate; `tab-bars`, two such controllers
+    /// inside a container of the app's own.
     override func tabContainer(_ contents: ExactTabContents) -> UIViewController? {
-        if ProcessInfo.processInfo.environment["EXACT_FIXTURE_READ_TABS"] == "1" { tabContents = contents }
-        return ProcessInfo.processInfo.environment["EXACT_FIXTURE_CONTAINER"] == "app" ? FixtureTabs(contents) : nil
+        switch ProcessInfo.processInfo.environment["EXACT_FIXTURE_CONTAINER"] {
+        case "app": return FixtureTabs(contents)
+        case "tab-bar": return FixtureTabBar(contents.tabs.map(\.controller), selected: contents.selected)
+        case "tab-bars": return FixtureTabBars(contents)
+        default: return nil
+        }
     }
     #endif
 }
 
 #if os(iOS)
+/// A tab bar controller the app owns, its delegate slot its own.
+final class FixtureTabBar: UITabBarController, UITabBarControllerDelegate {
+    init(_ stacks: [UIViewController], selected: Int = 0) {
+        super.init(nibName: nil, bundle: nil)
+        setViewControllers(stacks, animated: false)
+        selectedIndex = selected
+        delegate = self
+    }
+    required init?(coder: NSCoder) { nil }
+}
+
+/// A container the app owns around two tab bar controllers of its own, one above the other: the first tab's
+/// stack in the upper, the other tabs' in the lower.
+final class FixtureTabBars: UIViewController {
+    private let bars: [FixtureTabBar]
+    init(_ contents: ExactTabContents) {
+        let stacks = contents.tabs.map(\.controller)
+        bars = [FixtureTabBar(Array(stacks.prefix(1))), FixtureTabBar(Array(stacks.dropFirst()), selected: max(contents.selected - 1, 0))]
+        super.init(nibName: nil, bundle: nil)
+    }
+    required init?(coder: NSCoder) { nil }
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        // Each has its half from the start: a tab bar controller that becomes wider than it is tall shows
+        // its sidebar again (iPadOS 26.5, 27.2)
+        let halves = view.bounds.divided(atDistance: view.bounds.height / 2, from: .minYEdge)
+        for (bar, half) in zip(bars, [halves.slice, halves.remainder]) {
+            addChild(bar)
+            bar.view.frame = half
+            bar.view.autoresizingMask = [.flexibleWidth, .flexibleHeight, bar === bars[0] ? .flexibleBottomMargin : .flexibleTopMargin]
+            view.addSubview(bar.view)
+            bar.didMove(toParent: self)
+        }
+    }
+}
+
 /// A container the app owns: every tab's stack a child, the selected one
 /// shown; its control asks Exact to select, and Exact says what it chose.
 final class FixtureTabs: UIViewController {
@@ -291,9 +332,32 @@ final class FixtureTabs: UIViewController {
         self.contents = contents
         control = UISegmentedControl(items: contents.tabs.map { $0.item.title ?? $0.name })
         super.init(nibName: nil, bundle: nil)
-        contents.onSelect = { [weak self] _ in self?.show() }
+        contents.onSelect = { [weak self] _ in
+            guard let self else { return }
+            show()
+            if let url = openOnNextSelect {
+                openOnNextSelect = nil
+                open(url)
+                selectedJustAfterOpen = self.contents.selected
+            }
+            if backOnNextSelect {
+                backOnNextSelect = false
+                goBack()
+            }
+        }
     }
     required init?(coder: NSCoder) { nil }
+    /// A Back of the app's own and a link it opens (the UIKit tests call
+    /// these), and whether Exact took the last one.
+    @objc private(set) var intentTaken = false
+    /// A URL the container opens from inside the next `onSelect` (a UIKit test sets it).
+    @objc var openOnNextSelect: String?
+    /// The tab Exact's contents said was selected just after that open, inside the same `onSelect`.
+    @objc private(set) var selectedJustAfterOpen = -1
+    /// Whether the container goes back from inside the next `onSelect` (a UIKit test sets it).
+    @objc var backOnNextSelect = false
+    @objc func goBack() { intentTaken = contents.back() }
+    @objc func open(_ url: String) { intentTaken = contents.open(url) }
     override func viewDidLoad() {
         super.viewDidLoad()
         for tab in contents.tabs {
@@ -322,7 +386,9 @@ final class FixtureTabs: UIViewController {
         control.selectedSegmentIndex = contents.selected
     }
 }
+#endif
 
+#if os(iOS) || os(tvOS)
 /// A native screen: a whole controller in the node's box, a child of the
 /// route's controller (LLP 1075.003 §3.6).
 final class Screen: ExactNativeScreen {
@@ -334,7 +400,9 @@ final class Screen: ExactNativeScreen {
         label.frame = controller.view.bounds
         label.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         controller.view.addSubview(label)
+        #if os(iOS)
         controller.view.backgroundColor = .secondarySystemBackground
+        #endif
         super.init(screen: controller, events: events)
     }
 }

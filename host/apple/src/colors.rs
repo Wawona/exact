@@ -45,7 +45,8 @@ impl<D: DataSource> Host<D> {
     /// slice set again in one commit, which paints; the batch says the
     /// window's modes after it.
     pub fn set_modes(&mut self, pins: &[(&str, &str)]) -> String {
-        let batch = match self.runner.set_modes(pins) {
+        let _json = crate::batch::bind_binary_wire(false);
+        let mut batch = match self.runner.set_modes(pins) {
             Ok(Some(receipt)) => self.commit(
                 &[exact_runner::Timed {
                     at_ms: self.now_ms,
@@ -56,8 +57,9 @@ impl<D: DataSource> Host<D> {
             Ok(None) => self.commit(&[], None),
             Err(e) => return self.refused(Some(format!("mode: {e:?}"))),
         };
-        // An object, as every batch is: the modes go first.
-        format!("{{\"modes\":{},{}", self.runner.modes_json(), &batch[1..])
+        batch.pop();
+        batch.push_str(&format!(",\"modes\":{}}}", self.runner.modes_json()));
+        batch
     }
 
     /// Whether [`Host::set_modes`] would take `pins`, changing nothing: the
@@ -65,7 +67,7 @@ impl<D: DataSource> Host<D> {
     pub fn check_modes(&mut self, pins: &[(&str, &str)]) -> String {
         match self.runner.check_modes(pins) {
             Ok(()) => format!("{{\"modes\":{}}}", self.runner.modes_json()),
-            Err(e) => exact_runner::agent::error(&format!("mode: {e:?}")),
+            Err(e) => exact_runner::json::error(&format!("mode: {e:?}")),
         }
     }
 
@@ -113,6 +115,13 @@ impl<D: DataSource> Host<D> {
         moved(&mut self.holds_told.finish, must)
     }
 
+    /// Whether any mounted element holds warm OTA replacement (`deliveryHold=true`,
+    /// LLP 1030.003 D5), when that changed since a batch last said it.
+    pub(super) fn delivery_hold_moved(&mut self) -> Option<bool> {
+        let held = self.runner.delivery_held();
+        moved(&mut self.holds_told.delivery_hold, held)
+    }
+
     /// Take the presenter's resolutions; when anything resolves differently,
     /// re-present what the kernel resolved from the old ones.
     pub fn set_colors(&mut self, report: Vec<(ColorValue, bool, Color)>) -> String {
@@ -140,10 +149,13 @@ impl<D: DataSource> Host<D> {
 
     /// Re-present what the kernel resolved from the reported table.
     fn re_present_colors(&mut self, batch: &mut Batch, first: bool) {
+        self.runner.refresh_surface_colors();
+        for update in self.runner.take_surface_updates() {
+            batch.surface(&update);
+        }
         self.repaint_colors(batch, first);
         self.svg.all_dirty();
         let kernel = self.runner.kernel();
-        let env = kernel.env();
         let views: Vec<ViewId> = self.keys.values().copied().collect();
         for view in views {
             let Some(node) = kernel.node(view) else {
@@ -163,6 +175,7 @@ impl<D: DataSource> Host<D> {
             });
             if resolved {
                 let shown = self.shown_paint(motion_node(node.key));
+                let env = kernel.env_of(view);
                 batch.style(view, &style::style_json_presented(&node, &env, &shown).0);
             }
         }
@@ -204,6 +217,10 @@ pub(super) struct Told {
     wakelock: Option<bool>,
     orientation: Option<String>,
     finish: Option<bool>,
+    delivery_hold: Option<bool>,
+    /// Close/quit queue drain is active: suppress canvas frames, surface
+    /// updates and host commands on subsequent turns.
+    pub(super) quit_drain: bool,
 }
 
 fn moved<T: PartialEq + Clone>(told: &mut Option<T>, now: T) -> Option<T> {

@@ -51,6 +51,33 @@ pub extern "C" fn m_transitions(node: f64, len: u32) -> u32 {
     state().transitions(node as u64, &text) as u32
 }
 
+/// A bound `translate`, the input's `len` bytes of CSS text, as its lengths
+/// and its percentages of the box in the scratch: 1 when it is one, else 0.
+#[no_mangle]
+pub extern "C" fn m_translate(len: u32) -> u32 {
+    let text = unsafe { String::from_utf8_lossy(&IO[..len as usize]).into_owned() };
+    let Some(v) = exact_motion::length::translate(&text, true) else {
+        return 0;
+    };
+    unsafe { SCRATCH = [v.x, v.y, v.z, v.w] };
+    1
+}
+
+/// Parse CSS scale into x and y factors in the scratch.
+#[no_mangle]
+pub extern "C" fn m_scale(len: u32) -> u32 {
+    let text = unsafe { String::from_utf8_lossy(&IO[..len as usize]).into_owned() };
+    match exact_motion::property::scale(&text) {
+        Some(v) => {
+            unsafe {
+                SCRATCH[..2].copy_from_slice(&[v.x, v.y]);
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
 /// A node's four targets after a commit at `now` seconds: translate as its
 /// lengths and its percentages of the box.
 #[no_mangle]
@@ -61,23 +88,36 @@ pub extern "C" fn m_observe(
     y: f64,
     px: f64,
     py: f64,
-    scale: f64,
-    rotate: f64,
+    sx: f64,
+    sy: f64,
+    rotate_len: u32,
     opacity: f64,
+    supplied: u32,
+    vx: f64,
+    vy: f64,
     now: f64,
 ) -> u32 {
+    let text = unsafe { String::from_utf8_lossy(&IO[..rotate_len as usize]).into_owned() };
+    let rotation = exact_motion::rotation::parse(&text).unwrap_or(Value::ZERO);
     state()
-        .observe(node as u64, [x, y, px, py, scale, rotate, opacity], now)
+        .observe(
+            node as u64,
+            [
+                x, y, px, py, sx, sy, rotation.x, opacity, rotation.y, rotation.z, rotation.w,
+            ],
+            (supplied != 0).then(|| Value::new(vx, vy)),
+            now,
+        )
         .is_ok() as u32
 }
 
-/// The height owner's numeric height at `now`.
+/// The authored pixel height at `now`.
 #[no_mangle]
 pub extern "C" fn m_height(node: f64, height: f64, now: f64) -> u32 {
     state().height(node as u64, height, now).is_ok() as u32
 }
 
-/// The node owns height no more: 1 when it had height motion.
+/// Retire a height that lost its box or its drag.
 #[no_mangle]
 pub extern "C" fn m_unheight(node: f64) -> u32 {
     state().retire_height(node as u64) as u32
@@ -102,6 +142,25 @@ pub extern "C" fn m_begin(node: f64, p: u32, x: f64, y: f64, now: f64) -> f64 {
     }
 }
 
+/// Parse `transformDragBounds` (`len` bytes in `IO`) into `[min_px, min_pct, max_px, max_pct]`
+/// in `SCRATCH`; returns 1 when valid, else 0.
+#[no_mangle]
+pub extern "C" fn m_drag_bounds(len: u32) -> u32 {
+    let text = unsafe { String::from_utf8_lossy(&IO[..len as usize]).into_owned() };
+    let Some(bounds) = exact_motion::TransformDragBounds::parse(&text) else {
+        return 0;
+    };
+    unsafe {
+        SCRATCH = [
+            bounds.min.px(),
+            bounds.min.pct(),
+            bounds.max.px(),
+            bounds.max.pct(),
+        ];
+    }
+    1
+}
+
 /// Begin a transform pair on `node`: its translate serial (0 for none);
 /// the scale serial and the values taken (x, y, scale) in the scratch.
 #[no_mangle]
@@ -115,13 +174,49 @@ pub extern "C" fn m_pair_begin(node: f64, x: f64, y: f64, scale: f64, now: f64) 
     }
 }
 
-/// Move a pair by its translate serial: 1 when accepted.
+/// Begin a transform pair with optional 1-axis confinement (`axis`: 0=both, 1=x, 2=y;
+/// `bounded`: 1 if `[min, max]` applies). Leaves clamped `[x, y, scale, scale_serial]` in scratch.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn m_pair_begin_confined(
+    node: f64,
+    x: f64,
+    y: f64,
+    scale: f64,
+    now: f64,
+    axis: u32,
+    bounded: u32,
+    min: f64,
+    max: f64,
+) -> f64 {
+    let axis = match axis {
+        1 => exact_motion::TransformDragAxis::X,
+        2 => exact_motion::TransformDragAxis::Y,
+        _ => exact_motion::TransformDragAxis::Both,
+    };
+    let range = (bounded != 0).then_some([min, max]);
+    let Some(clamp) = exact_motion::TransformClamp::new(axis, range) else {
+        return 0.0;
+    };
+    match state().begin_pair_confined(node as u64, [x, y, scale], now, Some(clamp)) {
+        Ok(Some((t, s, v))) => {
+            unsafe { SCRATCH = [v[0], v[1], v[2], s as f64] };
+            t as f64
+        }
+        _ => 0.0,
+    }
+}
+
+/// Move a pair by its translate serial: 1 when accepted, leaving clamped `[x, y, scale, 0]` in scratch.
 #[no_mangle]
 pub extern "C" fn m_pair_update(serial: f64, x: f64, y: f64, scale: f64, now: f64) -> u32 {
-    matches!(
-        state().update_pair(serial as u64, [x, y, scale], now),
-        Ok(true)
-    ) as u32
+    match state().update_pair_clamped(serial as u64, [x, y, scale], now) {
+        Ok(Some(v)) => {
+            unsafe { SCRATCH = [v[0], v[1], v[2], 0.0] };
+            1
+        }
+        _ => 0,
+    }
 }
 
 /// Move a hold: 1 when accepted.
@@ -215,4 +310,30 @@ pub extern "C" fn m_pan_sample(view: u32, first: u32, x: f64, y: f64, ms: f64) {
 pub extern "C" fn m_pan_release(view: u32, ms: f64) {
     let v = state().pan_release(view, ms);
     unsafe { SCRATCH[..2].copy_from_slice(&[v.x, v.y]) };
+}
+
+/// The first-frame rule: 1 on (the page's clock), 0 off (the agent's).
+#[no_mangle]
+pub extern "C" fn m_start_on_frame(on: u32) {
+    let _ = state().start_on_frame(on != 0);
+}
+
+/// 1 while the browser will present anything: not hidden, not frozen.
+#[no_mangle]
+pub extern "C" fn m_presentable(on: u32) {
+    let _ = state().presentable(on != 0);
+}
+
+/// A held spring's animation became ready at `at` seconds: 1 when the
+/// engine held it and starts it there.
+#[no_mangle]
+pub extern "C" fn m_present(node: f64, p: u32, at: f64) -> u32 {
+    let Some(p) = property(p) else { return 0 };
+    state().present(node as u64, p, at).unwrap_or(false) as u32
+}
+
+/// Release what waited past the deadline by `now` seconds for a ready time.
+#[no_mangle]
+pub extern "C" fn m_release_overdue(now: f64) {
+    let _ = state().release_overdue(now);
 }

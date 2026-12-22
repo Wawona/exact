@@ -5,8 +5,10 @@
 // for it, and what the split view does on a narrow window.
 #if os(macOS)
 import AppKit
+import ExactCore
 import XCTest
 @testable import ExactKit
+@testable import ExactNavigation
 
 final class SidebarMacTests: XCTestCase {
     private var window: NSWindow?
@@ -76,14 +78,22 @@ final class SidebarMacTests: XCTestCase {
 
     """
 
-    private func boot(size: CGSize, scrollingTabs: Bool = false) throws -> ExactSession {
+    private func boot(size: CGSize, scrollingTabs: Bool = false, source: String? = nil) throws -> ExactSession {
         _ = NSApplication.shared
+        let app = source ?? self.app
+        let source = scrollingTabs ? app.replacingOccurrences(of: "row role=\"tablist\"", with: "row overflow-x=\"auto\" role=\"tablist\"") : app
+        let session = ExactApp.shared.makeSession(label: "sidebar-" + UUID().uuidString)
+        self.session = session
+        XCTAssertNil(session.boot(plan: try compile(source), size: size).error)
+        return session
+    }
+
+    private func compile(_ source: String) throws -> Data {
         let dir = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
             .appendingPathComponent("../../target/sidebar-test-" + UUID().uuidString).standardizedFileURL
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         let contract = dir.appendingPathComponent("app.contract"), plan = dir.appendingPathComponent("app.plan")
-        let source = scrollingTabs ? app.replacingOccurrences(of: "row role=\"tablist\"", with: "row overflow-x=\"auto\" role=\"tablist\"") : app
         try source.write(to: contract, atomically: true, encoding: .utf8)
         let compiler = Process(), said = Pipe()
         compiler.executableURL = URL(fileURLWithPath: try XCTUnwrap(ProcessInfo.processInfo.environment["EXACT_CONTRACT"]))
@@ -91,10 +101,7 @@ final class SidebarMacTests: XCTestCase {
         compiler.standardError = said
         try compiler.run(); compiler.waitUntilExit()
         XCTAssertEqual(compiler.terminationStatus, 0, String(decoding: said.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))
-        let session = ExactApp.shared.makeSession(label: "sidebar-" + UUID().uuidString)
-        self.session = session
-        XCTAssertNil(session.boot(plan: try Data(contentsOf: plan), size: size).error)
-        return session
+        return try Data(contentsOf: plan)
     }
 
     private func node(_ testId: String) throws -> NodeView {
@@ -110,14 +117,13 @@ final class SidebarMacTests: XCTestCase {
     /// `shown`: ordered in, off every screen, never key and never active.
     /// AppKit shows a hidden sidebar again, and keeps a split view's panes
     /// by name, only for a window that is shown.
-    private func compose(_ view: ExactView, width: CGFloat = 700, autosave: String? = nil, shown: Bool = false) -> ExactSidebarController {
+    private func compose(_ view: ExactView, width: CGFloat = 700, autosave: String? = nil, shown: Bool = false, sidebar: Bool = true) -> ExactSidebarController {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: 500),
                               styleMask: [.titled, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         self.window = window
-        let split = ExactSidebarController(view: view, autosaveName: autosave, minimumPageWidth: 320)
-        split.view.frame = NSRect(x: 0, y: 0, width: width, height: 500)
-        window.contentViewController = split
+        let split = ExactSidebarController(view: view, autosaveName: autosave, minimumPageWidth: 320, sidebar: sidebar)
+        split.install(in: window)
         window.setContentSize(NSSize(width: width, height: 500))
         XCTAssertTrue(view.attachWindowToolbar(to: window))
         if shown {
@@ -135,6 +141,191 @@ final class SidebarMacTests: XCTestCase {
         XCTAssertEqual(split.table.delegate?.tableView?(split.table, shouldSelectRow: row), false, "the table never selects by itself")
     }
 
+    func testSidebarFooterKeepsItsButtonAndReturnsToTheAuthoredNav() throws {
+        let bar = try XCTUnwrap(app.range(of: "      row role=\"tablist\""))
+        let rows = app[bar.lowerBound...].split(separator: "\n").map { "  " + String($0) }
+        var source = String(app[..<bar.lowerBound]) + "      nav testId=\"rail\"\n"
+        source += rows.joined(separator: "\n")
+        source += "\n        footer testId=\"foot\" height=46\n          button testId=\"account\" press=pick(\"history\")\n            text \"Account\"\n"
+        let session = try boot(size: CGSize(width: 700, height: 500), source: source)
+        let split = compose(ExactView(session: session), shown: true)
+        let footer = try node("foot"), account = try node("account"), rail = try node("rail")
+        let window = try XCTUnwrap(self.window)
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            window.layoutIfNeeded()
+            return footer.superview is BlockView && account.bounds.width > 0 && footer.frame.height == 46
+        }, object: nil)
+        wait(for: [ready], timeout: 5)
+        let pane = try XCTUnwrap(footer.superview as? BlockView)
+        if #available(macOS 26, *) {
+            let item = try XCTUnwrap(split.splitViewItems.first)
+            XCTAssertTrue(item.bottomAlignedAccessoryViewControllers.first?.view === pane)
+        }
+        XCTAssertTrue(account.isDescendant(of: pane))
+        XCTAssertEqual(footer.frame.height, 46, accuracy: 1)
+        XCTAssertGreaterThan(pane.bounds.width, 50)
+        let button = account.convert(CGPoint(x: account.bounds.midX, y: account.bounds.midY), to: window.contentView)
+        let hit = try XCTUnwrap(window.contentView?.hitTest(button))
+        XCTAssertTrue(hit === account || hit.isDescendant(of: account))
+        let reply = Agent(session: session).tap(["id": Int(account.id)])
+        XCTAssertNil(reply["error"])
+        XCTAssertEqual(split.table.selectedRow, 1)
+        try press("authored-history")
+        XCTAssertTrue(footer.superview === rail)
+        if #available(macOS 26, *) { XCTAssertTrue(split.splitViewItems[0].bottomAlignedAccessoryViewControllers.isEmpty) }
+    }
+
+    func testTheRoutesTrailingAsideBecomesTheWindowsInspector() throws {
+        let source = """
+        routes nav
+          document "/"
+            preview "/preview"
+
+        component App
+          action follow(url: string)
+            nav = go(nav, url)
+          action back
+            nav = back(nav)
+          view
+            main navigationKey=`${top(nav).id}` navigationBack="back" navigate=follow width="100%" height="100%"
+              for e in stack(nav) key=e.id
+                row navigationKey=`${e.id}` position="absolute" inset=0 display="flex" flex-direction="row"
+                  column flex=1 min-width=0 testId=`main-${e.name}`
+                    text e.name
+                  if e.name == "document"
+                    aside testId="inspector" width=220 min-width=160 max-width=320
+                      link testId="preview" href=path("preview")
+                        text "Preview"
+        """
+        let session = try boot(size: CGSize(width: 900, height: 500), source: source)
+        let name = "inspector-test-" + UUID().uuidString
+        defer {
+            for key in ["Exact Inspector Hidden ", "Exact Inspector Width ", "NSSplitView Subview Frames "] {
+                UserDefaults.standard.removeObject(forKey: key + name)
+            }
+        }
+        let exact = ExactView(session: session)
+        let split = compose(exact, width: 900, autosave: name, shown: true, sidebar: false)
+        let aside = try node("inspector"), button = try node("preview")
+        let window = try XCTUnwrap(self.window)
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            window.layoutIfNeeded()
+            return aside.window === window && aside.frame.height > 400 && button.frame.height > 0
+        }, object: nil)
+        wait(for: [ready], timeout: 5)
+        let inspector = try XCTUnwrap(split.splitViewItems.last(where: { $0.behavior == .inspector }),
+                                      "the trailing aside opens as an AppKit inspector")
+        XCTAssertTrue(aside.isDescendant(of: inspector.viewController.view))
+        XCTAssertEqual(inspector.minimumThickness, 160)
+        XCTAssertEqual(inspector.maximumThickness, 320)
+        XCTAssertEqual(inspector.viewController.view.frame.width, 220, accuracy: 1)
+        XCTAssertTrue(window.toolbar?.items.contains { $0.itemIdentifier == .toggleInspector } == true)
+        let main = try node("main-document")
+        let openWidth = main.frame.width
+        func waitForPane(_ collapsed: Bool, _ condition: @escaping () -> Bool) {
+            let resized = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                window.layoutIfNeeded()
+                return inspector.isCollapsed == collapsed && condition()
+            }, object: nil)
+            wait(for: [resized], timeout: 5)
+        }
+        split.toggleInspector(nil)
+        waitForPane(true) { main.frame.width >= openWidth + 210 }
+        split.toggleInspector(nil)
+        waitForPane(false) { abs(main.frame.width - openWidth) <= 1 }
+        let divider = try XCTUnwrap(split.splitViewItems.indices.dropLast().last { !split.splitViewItems[$0].isCollapsed })
+        split.splitView.setPosition(split.splitView.bounds.width - 260 - split.splitView.dividerThickness, ofDividerAt: divider)
+        waitForPane(false) { abs(aside.frame.width - 260) <= 1 && abs(main.frame.width - openWidth + 40) <= 1 }
+        split.toggleInspector(nil)
+        waitForPane(true) { main.frame.width >= openWidth + 210 }
+        split.release()
+        window.orderOut(nil)
+        let reopened = compose(exact, width: 900, autosave: name, shown: true, sidebar: false)
+        let newWindow = try XCTUnwrap(self.window)
+        let restored = try XCTUnwrap(reopened.splitViewItems.last(where: { $0.behavior == .inspector }))
+        XCTAssertTrue(restored.isCollapsed)
+        reopened.toggleInspector(nil)
+        let shown = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            newWindow.layoutIfNeeded()
+            return aside.window === newWindow && abs(aside.frame.width - 260) <= 1 && !restored.isCollapsed
+        }, object: nil)
+        wait(for: [shown], timeout: 5)
+        let point = button.convert(CGPoint(x: button.bounds.midX, y: button.bounds.midY), to: newWindow.contentView)
+        let hit = try XCTUnwrap(newWindow.contentView?.hitTest(point))
+        XCTAssertTrue(hit === button || hit.isDescendant(of: button), "the pane routes clicks to Preview")
+        let reply = Agent(session: session).tap(["id": Int(button.id)])
+        XCTAssertNil(reply["error"])
+        let preview = try node("main-preview")
+        let changed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            newWindow.layoutIfNeeded()
+            return preview.window === newWindow && !reopened.splitViewItems.contains { $0.behavior == .inspector && !$0.isCollapsed }
+        }, object: nil)
+        wait(for: [changed], timeout: 5)
+    }
+
+    func testRestartRecomposesTheWindowWhenTheNewPlanNeedsNoSidebar() throws {
+        let session = try boot(size: CGSize(width: 700, height: 500))
+        let view = ExactView(session: session)
+        var split: ExactSidebarController? = compose(view)
+        let window = try XCTUnwrap(self.window)
+        var changes: [Bool] = []
+        view.onWindowSidebar = {
+            let wanted = view.wantsWindowSidebar
+            changes.append(wanted)
+            if wanted, split == nil {
+                window.contentView = NSView()
+                let next = ExactSidebarController(view: view, autosaveName: nil, minimumPageWidth: 320)
+                split = next
+                next.install(in: window)
+            } else if !wanted, let old = split {
+                old.release()
+                split = nil
+                window.contentViewController = nil
+                window.contentView = view
+            }
+        }
+        defer { view.onWindowSidebar = nil; split?.release() }
+        XCTAssertTrue(view.wantsWindowSidebar)
+        XCTAssertEqual(split?.table.numberOfRows, 2)
+        let tabs = try compile(app)
+        let authored = try compile(app.replacingOccurrences(of: "appearance=(mode == \"authored\" ? \"none\" : \"auto\")", with: "appearance=\"none\""))
+        let placed = try compile(app.replacingOccurrences(of: "flex-direction=(mode == \"placed\" ? \"row\" : \"column\")", with: "flex-direction=\"row\""))
+        let plain = try compile("""
+        component App
+          view
+            main width="100%" height="100%"
+              text "No tabs"
+
+        """)
+        for (label, plan, wanted) in [
+            ("same tabs", tabs, true), ("appearance none", authored, false),
+            ("tabs restored", tabs, true), ("authored placement", placed, false),
+            ("tabs restored again", tabs, true), ("no tabs", plain, false),
+            ("still no tabs", plain, false),
+        ] {
+            let was = view.wantsWindowSidebar, previous = split
+            changes.removeAll()
+            XCTAssertTrue(session.apply(plan, label: label), label)
+            window.layoutIfNeeded()
+            XCTAssertEqual(view.wantsWindowSidebar, wanted, label)
+            XCTAssertEqual(changes, was == wanted ? [] : [wanted], label)
+            XCTAssertEqual(session.presenter.sidebarHost.installed, wanted, label)
+            if wanted {
+                let current = try XCTUnwrap(split, label)
+                if was { XCTAssertTrue(current === previous, label) }
+                XCTAssertTrue(window.contentViewController === current, label)
+                XCTAssertEqual(current.table.numberOfRows, 2, label)
+                XCTAssertEqual(try cell(current, 0).textField?.stringValue, "Today", label)
+                XCTAssertTrue(try node("tabs").isHidden, label)
+            } else {
+                XCTAssertNil(window.contentViewController, label)
+                XCTAssertTrue(window.contentView === view, label)
+                XCTAssertEqual(view.bounds.width, 700, accuracy: 1, label)
+                if plan != plain { XCTAssertFalse(try node("tabs").isHidden, label) }
+            }
+        }
+    }
+
     func testAScrollingTablistLeavesLayoutWhileTheSidebarReplacesIt() throws {
         let session = try boot(size: CGSize(width: 700, height: 500), scrollingTabs: true)
         let view = ExactView(session: session)
@@ -149,7 +340,7 @@ final class SidebarMacTests: XCTestCase {
             XCTAssertEqual(panels.frame.size, view.bounds.size)
         }
         try press("authored-today")
-        XCTAssertFalse(session.presenter.sidebar.installed)
+        XCTAssertFalse(session.presenter.sidebarHost.installed)
         XCTAssertFalse(tabs.isHidden)
         XCTAssertEqual(session.presenter.covers.delivered[tabs.id], .gutter(right: 0, bottom: 0))
         XCTAssertGreaterThan(tabs.frame.height, 0)
@@ -224,7 +415,7 @@ final class SidebarMacTests: XCTestCase {
         let batch = session.runtime.press(try node("rename-today").id, now: session.now())
         XCTAssertTrue(batch.controls, "the native face travels in controls")
         session.apply(batch)
-        let row = try XCTUnwrap(session.presenter.sidebar.shown?.rows.first)
+        let row = try XCTUnwrap(session.presenter.sidebarHost.shown?.rows.first)
         XCTAssertEqual(row.face.title, "Renamed")
         XCTAssertEqual(row.face.base, "book")
         XCTAssertEqual(try cell(split, 0).textField?.stringValue, "Renamed")
@@ -237,7 +428,7 @@ final class SidebarMacTests: XCTestCase {
         let view = ExactView(session: session)
         // Wanted, by the kernel's root tabs and the web's placement rule; nothing claimed by mounting.
         XCTAssertTrue(view.wantsWindowSidebar)
-        XCTAssertFalse(p.sidebar.installed)
+        XCTAssertFalse(p.sidebarHost.installed)
         let tablist = try node("tabs"), panels = try node("panels")
         XCTAssertFalse(tablist.isHidden)
         XCTAssertGreaterThan(tablist.frame.height, 0, "as authored: the tab bar takes its row under the panels")
@@ -245,7 +436,7 @@ final class SidebarMacTests: XCTestCase {
 
         let split = compose(view)
         let window = try XCTUnwrap(self.window)
-        XCTAssertTrue(p.sidebar.installed)
+        XCTAssertTrue(p.sidebarHost.installed)
         // AppKit's source list with the system's row size style: nothing set by hand.
         let table = split.table
         XCTAssertEqual(table.style, .sourceList)
@@ -279,9 +470,9 @@ final class SidebarMacTests: XCTestCase {
         try press("go-today-history")
         XCTAssertEqual(table.selectedRowIndexes, [0])
         // The driver's tap on a tab is its row's press.
-        XCTAssertEqual(p.sidebar.activate(try node("tab-history")), true)
+        XCTAssertEqual(p.sidebarHost.activate(try node("tab-history")), true)
         XCTAssertEqual(table.selectedRowIndexes, [1])
-        XCTAssertNil(p.sidebar.activate(panels), "a node that is no tab of the sidebar's")
+        XCTAssertNil(p.sidebarHost.activate(panels), "a node that is no tab of the sidebar's")
         // A press on the selected row is the tab's own re-press: its stack pops to its root.
         try press("open-history")
         XCTAssertFalse(try node("route-day").isHiddenOrHasHiddenAncestor)
@@ -297,7 +488,7 @@ final class SidebarMacTests: XCTestCase {
         XCTAssertEqual(try cell(split, 1).textField?.isEnabled, false)
         choose(split, 1)
         XCTAssertEqual(table.selectedRowIndexes, [0])
-        XCTAssertEqual(p.sidebar.activate(try node("tab-history")), false)
+        XCTAssertEqual(p.sidebarHost.activate(try node("tab-history")), false)
         // A badge box on the tab is the row's badge.
         try press("badge-today")
         let badge = try XCTUnwrap(try cell(split, 1).subviews.compactMap { $0 as? NSButton }.first)
@@ -314,12 +505,12 @@ final class SidebarMacTests: XCTestCase {
         let p = session.presenter, view = ExactView(session: session)
         let split = compose(view)
         let tabs = try node("tabs")
-        XCTAssertTrue(p.sidebar.installed)
+        XCTAssertTrue(p.sidebarHost.installed)
         choose(split, 1)
         try press("open-history")
         try press("authored-day")
         XCTAssertFalse(view.wantsWindowSidebar)
-        XCTAssertFalse(p.sidebar.installed)
+        XCTAssertFalse(p.sidebarHost.installed)
         XCTAssertFalse(tabs.isHidden)
         XCTAssertNil(p.segments.control(of: tabs.id))
         XCTAssertNil(p.covers.delivered[tabs.id])
@@ -330,7 +521,7 @@ final class SidebarMacTests: XCTestCase {
         XCTAssertFalse(try node("route-day").isHiddenOrHasHiddenAncestor)
         try press("plain-day")
         XCTAssertTrue(view.wantsWindowSidebar)
-        XCTAssertTrue(p.sidebar.installed)
+        XCTAssertTrue(p.sidebarHost.installed)
         XCTAssertTrue(tabs.isHidden)
         XCTAssertEqual(split.table.selectedRowIndexes, [1])
         XCTAssertFalse(try node("route-day").isHiddenOrHasHiddenAncestor)
@@ -366,7 +557,7 @@ final class SidebarMacTests: XCTestCase {
         // (NSToolbarItemViewer minSize) laying out one item in two toolbars.
         try press("tab-history")
         try press("open-history")
-        XCTAssertEqual(window.toolbar?.items.map(\.itemIdentifier).contains(WindowToolbarHost.backIdentifier), true)
+        XCTAssertEqual(window.toolbar?.items.map(\.itemIdentifier).contains(WindowToolbarHost.historyIdentifier), true)
         var backs: [NSToolbarItem] = []
         for (target, authored) in [("authored-day", true), ("plain-day", false), ("authored-day", true)] {
             let reply = Agent(session: session).tap(["id": Int(try node(target).id)])
@@ -376,11 +567,11 @@ final class SidebarMacTests: XCTestCase {
                 RunLoop.main.run(mode: .default, before: Date())
             }
             XCTAssertEqual(view.wantsWindowSidebar, !authored)
-            XCTAssertEqual(session.presenter.sidebar.installed, !authored)
+            XCTAssertEqual(session.presenter.sidebarHost.installed, !authored)
             XCTAssertTrue(view.window === window)
             XCTAssertFalse(try node("route-day").isHiddenOrHasHiddenAncestor)
             let toolbar = try XCTUnwrap(window.toolbar)
-            let back = try XCTUnwrap(toolbar.items.first { $0.itemIdentifier == WindowToolbarHost.backIdentifier })
+            let back = try XCTUnwrap(toolbar.items.first { $0.itemIdentifier == WindowToolbarHost.historyIdentifier })
             XCTAssertTrue(back.isEnabled)
             XCTAssertFalse(backs.contains { $0 === back }, "each toolbar has its own Back")
             backs.append(back)
@@ -466,14 +657,16 @@ final class SidebarMacTests: XCTestCase {
         XCTAssertEqual(changes, 0)
 
         // A tablist the app places itself (a row beside the panels) is the app's: no sidebar, and its box comes back.
-        // The placement is the kernel's to read, asked again when the root's level moves, as a window's resize
-        // moves it (what turns a responsive app's bar into its own rail).
+        // The host reads the placement from the kernel's layout rows at each batch, so the batch that places it is
+        // followed, with nothing moving while the sidebar covers the tablist; then a resize, as a responsive app's
+        // rail would have it.
         try press("placed-today")
+        XCTAssertFalse(view.wantsWindowSidebar, "followed in the batch that places it")
         window.setContentSize(NSSize(width: 760, height: 500))
         window.layoutIfNeeded()
         XCTAssertFalse(view.wantsWindowSidebar)
         XCTAssertEqual(changes, 1, "the owner hears, and takes the view back")
-        XCTAssertFalse(p.sidebar.installed)
+        XCTAssertFalse(p.sidebarHost.installed)
         XCTAssertFalse(tablist.isHidden)
         XCTAssertEqual(p.covers.delivered, [:])
         XCTAssertGreaterThan(tablist.frame.width, 0)
@@ -543,9 +736,9 @@ final class SidebarMacTests: XCTestCase {
         XCTAssertEqual(split.sidebarWidth, first + 76, accuracy: 1, "the next window's sidebar opens at the width the person left")
     }
 
-    /// The kernel names the root's tabs: a presenter with no kernel behind
-    /// it has no sidebar, and where the kernel and the views disagree the
-    /// tablist stays as authored.
+    /// The root's tabs are the kernel's, as a batch says them: with none
+    /// said there is no sidebar, whatever the views hold, and the sidebar
+    /// follows the placement the batch says.
     func testTheKernelsRootTabsDecide() throws {
         _ = NSApplication.shared
         let p = Presenter()
@@ -560,22 +753,36 @@ final class SidebarMacTests: XCTestCase {
             ["op": "children", "id": 1, "ids": [2, 4]],
             ["op": "roots", "ids": [1]],
         ]))
-        XCTAssertNotNil(p.navigation.root?.tabs, "the views name a root tab")
-        XCTAssertFalse(p.sidebar.wanted, "no kernel to ask")
-        let touch = { p.apply(wireBatch([["op": "props", "id": 4, "set": ["accessibilityLabel": "Tabs"]]])) }
-        p.rootTabs = { _ in RootTabs(tablist: 4, tabs: [5], panels: [2], unsaid: true) }
-        touch()
-        XCTAssertTrue(p.sidebar.wanted)
-        XCTAssertEqual(p.sidebar.shown?.rows.map(\.face.title), ["One"])
-        p.rootTabs = { _ in RootTabs(tablist: 4, tabs: [5], panels: [2], unsaid: false) }
-        touch()
-        XCTAssertFalse(p.sidebar.wanted, "placed by the app")
-        p.rootTabs = { _ in RootTabs(tablist: 9, tabs: [5], panels: [2], unsaid: true) }
-        touch()
-        XCTAssertFalse(p.sidebar.wanted, "the kernel's tablist is not the views'")
-        p.rootTabs = { _ in nil }
-        touch()
-        XCTAssertFalse(p.sidebar.wanted, "the views name tabs the kernel does not")
+        XCTAssertNil(p.navigationHost.root?.tabs, "no batch said the root's tabs")
+        XCTAssertFalse(p.sidebarHost.wanted)
+        let touch = { (said: [RootTabs]) in
+            var batch = wireBatch([["op": "props", "id": 4, "set": ["accessibilityLabel": "Tabs"]]])
+            batch.rootTabs = said
+            p.apply(batch)
+        }
+        touch([RootTabs(root: 1, tablist: 4, tabs: [5], panels: [2], unsaid: true)])
+        XCTAssertTrue(p.sidebarHost.wanted)
+        XCTAssertEqual(p.sidebarHost.shown?.rows.map(\.face.title), ["One"])
+        touch([RootTabs(root: 1, tablist: 4, tabs: [5], panels: [2], unsaid: false)])
+        XCTAssertFalse(p.sidebarHost.wanted, "placed by the app")
+        touch([RootTabs(root: 1, tablist: 4, tabs: [5], panels: [2], unsaid: true)])
+        XCTAssertTrue(p.sidebarHost.wanted)
+        touch([])
+        XCTAssertNil(p.navigationHost.root?.tabs, "a batch that says no root tabs clears them")
+        XCTAssertFalse(p.sidebarHost.wanted, "the kernel names no root tabs")
+    }
+
+    /// The root's tabs are the first tablist in tree order whose tabs name a
+    /// panel (LLP 1115.001 D11): the sidebar's rows follow a tablist added
+    /// ahead of the one the root booted with, though its view id is the higher.
+    func testTheSidebarFollowsTheFirstTablistInTreeOrder() throws {
+        _ = NSApplication.shared
+        let session = ExactApp.shared.makeSession(label: "sidebar-order-" + UUID().uuidString)
+        self.session = session
+        XCTAssertNil(session.boot(plan: try fixturePlan("ROOT_TABS_ORDER"), size: CGSize(width: 700, height: 500)).error)
+        XCTAssertEqual(session.presenter.sidebarHost.shown?.rows.map(\.face.title), ["Other", "Home"], "the one tablist's order")
+        try press("show-home")
+        XCTAssertEqual(session.presenter.sidebarHost.shown?.rows.map(\.face.title), ["Home", "Other"], "the tablist added ahead")
     }
 }
 #endif

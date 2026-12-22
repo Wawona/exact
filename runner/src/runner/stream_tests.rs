@@ -21,9 +21,15 @@ struct Scripted {
     failing_end: bool,
     /// … whose request is the same for every wave.
     same_request: bool,
+    dropped: usize,
+    discarded: Vec<u64>,
 }
 
 impl DataSource for Scripted {
+    fn discard(&mut self, token: u64) {
+        self.discarded.push(token);
+    }
+
     fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
         unreachable!("the fixture implements answer")
     }
@@ -89,6 +95,13 @@ impl DataSource for Scripted {
             )),
             Outcome::Failed { .. } if self.failing_end => {
                 Err(DataError::Unavailable("the upload failed".into()))
+            }
+            Outcome::Failed {
+                kind: crate::FailureKind::Network,
+                message,
+            } if message == "stream dropped by test" => {
+                self.dropped += 1;
+                Ok(Answer::Now(Value::Number(-3.)))
             }
             // An upload's reply answers its status.
             Outcome::Response(r) if self.upload => Ok(Answer::Now(Value::Number(r.status.into()))),
@@ -175,10 +188,14 @@ fn one_stream(r: &mut Runner<Scripted>) -> u64 {
     out[0].ticket
 }
 
-/// What a render's checkpoint would list now: pending, and open (LLP 1048.000 D6).
+/// What a render's checkpoint would list now: pending, and the answers open,
+/// by name (LLP 1048.000 D6).
 fn listed(r: &Runner<Scripted>) -> (Vec<String>, Vec<String>) {
     let checkpoint = r.document_checkpoint("/");
-    (checkpoint.pending, checkpoint.open)
+    let open = (checkpoint.open.iter())
+        .map(|&k| checkpoint.answers[k].0.clone())
+        .collect();
+    (checkpoint.pending, open)
 }
 
 #[test]
@@ -235,6 +252,55 @@ fn three_messages_then_a_close_commit_four_times() {
         r.take_requests().is_empty(),
         "the host never reconnects by itself"
     );
+}
+
+#[test]
+fn drop_stream_ends_only_the_matching_tickets_and_discards_queued_frames() {
+    let mut b = PlanBuilder::new(exact_kernel::SCHEMA_DIGEST, 1);
+    let number = b.primitive(TypeKind::Number);
+    for wave in [11., 12., 21.] {
+        let arg = b.constant(&Value::Number(wave));
+        b.resource(&format!("photo{wave}"), "photo", &[arg], number, None);
+    }
+    b.node(NodeType::View as u8, None, None, 0, &[], &[], None);
+    let mut r = Runner::boot(
+        b.finish().unwrap(),
+        Scripted::default(),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let requests = r.take_requests();
+    let (first, second, other) = (requests[0].ticket, requests[1].ticket, requests[2].ticket);
+    for ticket in [first, second, other] {
+        r.fulfill(ticket, message("10", 0)).unwrap();
+    }
+    r.mapper_turn(
+        first,
+        Request::continuation::<crate::host_work::StreamTurn>(42),
+    );
+    let turn = r.take_requests()[0].ticket;
+    assert!(r.fulfill(first, message("99", 0)).unwrap().is_none());
+    let op = r#"{"op":"prefer","faults":{"dropStream":"https://example.test/events?wave=1"}}"#;
+    let result = crate::agent::drop_stream(&mut r, op).unwrap().unwrap();
+    assert_eq!(result.receipts.len(), 2);
+    assert!(result.error.is_none());
+    assert_eq!(r.data.dropped, 2);
+    assert_eq!(r.data.discarded, [42]);
+    assert_eq!(value(&r, "photo11"), Value::Number(-3.));
+    assert!(!r.holds(first) && !r.holds(second) && !r.holds(turn));
+    assert!(r.take_explicit_aborts().contains(&first));
+    assert!(r.holds(other));
+    r.fulfill(other, message("11", 0)).unwrap();
+    assert_eq!(value(&r, "photo21"), Value::Number(11.));
+    assert!(r.fulfill(turn, message("98", 0)).unwrap().is_none());
+    assert!(r.fulfill(first, message("97", 0)).unwrap().is_none());
+    assert_eq!(value(&r, "photo11"), Value::Number(-3.));
+    assert!(crate::agent::drop_stream(&mut r, op)
+        .unwrap()
+        .unwrap_err()
+        .contains("matched no open stream"));
 }
 
 #[test]
@@ -363,6 +429,8 @@ fn a_long_poll_s_replies_hold_it_and_each_counts() {
     assert!(r.is_open_stream(ticket));
     assert_eq!(listed(&r), (vec![], vec!["progress".into()]));
     assert_eq!(r.held_replies(), [("progress".to_string(), 2)]);
+    assert!(r.drop_streams("https://example.test/changes").is_err());
+    assert!(r.holds(ticket));
     let state = crate::agent::state(&r);
     assert!(
         state.contains(&format!(
@@ -502,6 +570,39 @@ fn an_upload_is_pending_until_its_reply_while_its_progress_commits() {
     assert!(!r.has_pending() && r.in_flight().is_empty() && !r.holds(ticket));
 }
 
+/// An upload in flight holds the app open until its reply, as a request with
+/// effects does; one let go is aborted and holds nothing (LLP 1133.008.000 D8).
+#[test]
+fn an_upload_must_finish_until_its_reply_and_not_once_let_go() {
+    let mut r = boot_with(Scripted {
+        upload: true,
+        ..Scripted::default()
+    });
+    let ticket = r.take_requests()[0].ticket;
+    assert!(r.must_finish(), "admitted");
+    started(&mut r, ticket);
+    r.fulfill(
+        ticket,
+        Outcome::Message(Message::upload_progress(1024, 4096)),
+    )
+    .unwrap();
+    assert!(r.must_finish(), "going out");
+    let reply = Outcome::Response(Response {
+        status: 201,
+        headers: Vec::new(),
+        body: b"{}".to_vec(),
+    });
+    r.fulfill(ticket, reply).unwrap();
+    assert!(!r.must_finish(), "replied");
+    r.act("wave", vec![Value::Number(2.)]).unwrap();
+    let second = r.take_requests()[0].ticket;
+    assert!(r.must_finish());
+    // Wave 0 answers now, letting the running upload go.
+    r.act("wave", vec![Value::Number(0.)]).unwrap();
+    assert!(!r.holds(second), "the host aborts what the runner let go");
+    assert!(!r.must_finish(), "a let-go upload is not kept");
+}
+
 /// An upload is asked once for its arguments (LLP 1016.000 D10): neither a
 /// topic it watches nor a refresh asks it again, in flight or after its
 /// reply; new arguments do, letting the running one go.
@@ -565,7 +666,7 @@ fn an_upload_that_failed_is_not_asked_again_at_its_arguments() {
     r.changed("clock").unwrap();
     r.act("refresh", vec![]).unwrap();
     // As if its answer had read the store, and another reply's turn wrote it.
-    r.store_readers[0] = true;
+    r.resources[0].store_reader = true;
     r.ask_failed_readers(None);
     r.act("wave", vec![Value::Number(1.)]).unwrap();
     assert!(r.take_requests().is_empty(), "nothing asks it again");
@@ -618,11 +719,15 @@ fn one(r: &mut Runner<Scripted>) -> u64 {
 
 /// Why `progress` failed: its failure's reason, else its message.
 fn failure(r: &Runner<Scripted>) -> Option<String> {
-    let f = crate::failure::state(&r.failed_args, &r.failed_why, 0)?;
-    Some(if f.reason.is_empty() {
+    let f = crate::failure::state(
+        crate::vm::Column::rows(&r.resources, |row| &row.failed_args),
+        crate::vm::Column::rows(&r.resources, |row| &row.failed_why),
+        0,
+    )?;
+    Some(if f.reason().is_empty() {
         f.message
     } else {
-        f.reason
+        f.reason().to_owned()
     })
 }
 
@@ -650,7 +755,7 @@ fn an_uploads_arguments_answer_as_it_ended_when_they_come_back() {
         assert_eq!(failure(&r), None);
     }
     // A store write it read, a topic, a refresh: nothing goes out.
-    assert!(r.store_readers[0]);
+    assert!(r.resources[0].store_reader);
     r.store_changed(vec![("token".into(), b"new".to_vec())])
         .unwrap();
     r.changed("clock").unwrap();
@@ -770,7 +875,7 @@ fn a_refused_commit_puts_the_marks_back() {
     let a = one(&mut r);
     uploaded(&mut r, a, 201);
     let before = r.uploads.clone();
-    let checkpoint = r.checkpoint(true);
+    let checkpoint = r.checkpoint();
     r.act("wave", vec![Value::Number(2.)]).unwrap();
     assert_ne!(r.uploads, before, "wave 2 was asked");
     r.conclude(checkpoint, &Err::<(), _>(RunnerError::Cycle), false);
@@ -977,8 +1082,13 @@ fn an_update_during_a_burst_asks_again_the_uploads_that_never_left() {
         "tickets past the old ones"
     );
     for i in 0..3 {
-        let f = crate::failure::state(&new.failed_args, &new.failed_why, i).expect("cut off");
-        assert_eq!(f.reason, "interrupted", "photo{}", i + 1);
+        let f = crate::failure::state(
+            crate::vm::Column::rows(&new.resources, |row| &row.failed_args),
+            crate::vm::Column::rows(&new.resources, |row| &row.failed_why),
+            i,
+        )
+        .expect("cut off");
+        assert_eq!(f.reason(), "interrupted", "photo{}", i + 1);
     }
 }
 
@@ -1045,4 +1155,143 @@ fn outstanding_answers_the_agent_as_json() {
     let r = boot();
     let reply = crate::agent::handle(&r, r#"{"op":"outstanding"}"#);
     assert!(reply.starts_with(r#"{"clear":false,"dataReady":true,"poisoned":false,"requests":[],"streams":["progress"]"#), "{reply}");
+}
+
+/// `entropy()` draws randomness and `writer()` keeps a secret, each before
+/// it opens its stream; neither can answer until the source is ready.
+#[derive(Default)]
+struct Deferred {
+    ready: bool,
+}
+
+impl DataSource for Deferred {
+    fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
+        unreachable!("the fixture implements answer")
+    }
+
+    fn answer(
+        &mut self,
+        store: &mut Store,
+        source: &str,
+        args: &[Value],
+    ) -> Result<Answer, DataError> {
+        match source {
+            "busy" => return Ok(Answer::Now(args[0].clone())),
+            "entropy" => store.observe_entropy(),
+            _ => store.set("token", "abc").unwrap(),
+        }
+        Ok(Answer::stream(crate::Request::get(&format!(
+            "https://example.test/{source}"
+        ))))
+    }
+
+    fn parse(
+        &mut self,
+        _: &mut Store,
+        _: &str,
+        _: &[Value],
+        _: Outcome,
+    ) -> Result<Answer, DataError> {
+        Ok(Answer::Now(Value::Number(1.)))
+    }
+
+    fn ready(&self) -> bool {
+        self.ready
+    }
+
+    fn grants(&self) -> &str {
+        "secret.keep token\n"
+    }
+}
+
+#[test]
+fn a_stream_asked_at_readiness_is_pending_only_until_its_first_message() {
+    // The writer's write asks the entropy reader again in a second pass of
+    // the same settlement; the writer, asked in the first, is no longer a
+    // stand-in waiting for its source there.
+    let mut b = PlanBuilder::new(exact_kernel::SCHEMA_DIGEST, 1);
+    let number = b.primitive(TypeKind::Number);
+    let boolean = b.primitive(TypeKind::Bool);
+    for name in ["entropy", "writer"] {
+        let resource = b.resource(name, name, &[], number, None);
+        b.set_resource_placeholder_value(resource, &Value::Number(0.));
+        let mut arg = Asm::new();
+        arg.pending_resource(resource);
+        let arg = b.code(arg);
+        b.resource(&format!("{name}Busy"), "busy", &[arg], boolean, None);
+    }
+    b.node(NodeType::View as u8, None, None, 0, &[], &[], None);
+    let mut r = Runner::boot(
+        b.finish().unwrap(),
+        Deferred::default(),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    r.data.ready = true;
+    r.data_ready().unwrap();
+    let out = r.take_requests();
+    assert_eq!(out.len(), 2, "one stream each: {out:?}");
+    for asked in &out {
+        r.fulfill(asked.ticket, message("1", 0)).unwrap();
+    }
+    for name in ["entropyBusy", "writerBusy"] {
+        assert_eq!(r.resource(name), Some(&Value::Bool(false)), "{name}");
+    }
+    assert!(r.in_flight().is_empty() && !r.has_pending());
+}
+
+#[test]
+fn frozen_page_releases_a_gated_stream_in_the_transition_commit() {
+    let plan = contract::compile(
+        r#"shape Page
+  frozen: bool
+component App
+  resource page = exactPage() as shape Page
+  resource feed = progress(1) when not page.frozen as shape number else empty()
+  view
+    text `${page.frozen} ${feed}`
+"#,
+    )
+    .unwrap();
+    let mut r = Runner::boot(
+        plan,
+        Scripted::default(),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    assert_eq!(value(&r, "page"), Value::record(vec![Value::Bool(false)]));
+    let first = one_stream(&mut r);
+    r.fulfill(first, message("5", 0)).unwrap();
+    let hidden = crate::Page {
+        hidden: true,
+        ..r.page()
+    };
+    assert!(
+        r.set_page(hidden).unwrap().is_none(),
+        "visibility alone has no reader"
+    );
+    assert!(r.holds(first), "a hidden desktop keeps its socket");
+    let before = r.kernel().epoch();
+    let frozen = crate::Page {
+        frozen: true,
+        ..hidden
+    };
+    let receipt = r.set_page(frozen).unwrap().unwrap();
+    assert_eq!(receipt.epoch, before + 1);
+    assert_eq!(value(&r, "page"), Value::record(vec![Value::Bool(true)]));
+    assert!(!r.holds(first) && r.streams().is_empty());
+    assert!(r.take_requests().is_empty());
+    assert_eq!(r.fulfill(first, message("99", 0)).unwrap(), None);
+    assert_eq!(value(&r, "feed"), Value::Number(5.));
+    assert!(r.set_page(frozen).unwrap().is_none());
+    r.set_page(hidden).unwrap().unwrap();
+    assert_ne!(
+        one_stream(&mut r),
+        first,
+        "resume asks again while still hidden"
+    );
 }

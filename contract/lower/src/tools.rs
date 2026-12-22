@@ -18,7 +18,7 @@ use contract_syntax::{Component, File, Span, Stmt};
 use contract_types::Ty;
 
 /// The commands a call's commit does not run: each moves the person's view
-/// (LLP 1111 D4a; the runner's `modules/calls.rs` skips them).
+/// (LLP 1111 D4a; the runner's `calls.rs` skips them).
 pub const SKIPPED: &[&str] = &[
     "focus",
     "blur",
@@ -33,6 +33,7 @@ pub const SKIPPED: &[&str] = &[
 pub const RUN: &[&str] = &[
     "postMessage",
     "stopSounds",
+    "setSounds",
     "preventDefault",
     "stopPropagation",
 ];
@@ -178,6 +179,7 @@ fn walk(root: &Component, body: &[Stmt], next: &mut Vec<usize>, out: &mut Vec<(S
                 walk(root, body, next, out);
             }
             Stmt::Let { .. } | Stmt::Assign { .. } | Stmt::Refresh { .. } => {}
+            Stmt::Forget { .. } => {}
         }
     }
 }

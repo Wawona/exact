@@ -10,10 +10,15 @@
 // `tap @t …` / `type @t …` answers it
 // (agent.js). Bundled only for a plan with a file input or one of the
 // commands.
-import { journal, clock, nextTicket, inflight, Hosts, OnHooks, viewId, Views, data, painted } from './rt.js';
+import { journal, clock, nextTicket, inflight, Hosts, OnHooks, PropHooks, viewId, Views, data, painted, pressFeedback, onEnd } from './rt.js';
 import { record } from './pointer.js';
 import { inertAncestor, reportPlace, liveById } from './navigation.js';
 import { appGrantSet, coversPath } from './admission.js';
+import { httpUrlRefusal } from './url.js';
+import { installPreGlueDropGuard, receive, takes } from '../web/drag-in.js';
+import { loadOnce } from '../web/load-once.js';
+
+const loads = {};
 
 const say = line => journal.push(`t=${clock.now} ${line}`);
 const x = () => (globalThis.exact ??= {});
@@ -21,8 +26,8 @@ const x = () => (globalThis.exact ??= {});
 // The web host's glue, as glue.js installs it: `dispatch(view, kind,
 // payload)` in the runner's host event kinds — 26 a file input's picked
 // files, 1 `change` with a string, 27 HTML's `cancel`.
-let Glue = null, picked = 0;
-const glue = () => Glue ??= import(new URL('./picker-glue.js', import.meta.url).href).then(() => x().picker({
+let picked = 0;
+const glue = () => loadOnce(loads, "Glue", () => import(new URL('./picker-glue.js', import.meta.url).href).then(() => x().picker({
   appId: data.appId, log: say,
   pickedPath: async name => `app:/tmp/picked/${reportPlace().split('\0')[2]}-${++picked}.${extension(name)}`,
   dispatch(view, kind, payload) {
@@ -32,10 +37,11 @@ const glue = () => Glue ??= import(new URL('./picker-glue.js', import.meta.url).
     else if (kind === 27) el.dispatchEvent(new Event('cancel'));
     else el.dispatchEvent(new CustomEvent('change', { detail: payload }));
   },
-}));
+})));
 const counted = p => { inflight.n++; return Promise.resolve(p).finally(() => inflight.n--); };
 const extension = name => { const e = /\.([^.]*)$/.exec(name)?.[1]?.toLowerCase() ?? ''; return e && e.length <= 8 && /^[a-z0-9]+$/.test(e) ? e : 'bin'; };
 const byId = id => { const el = liveById(id); return el ? { el, view: viewId(el) } : null; };
+OnHooks.loading = painted().then(() => clock.agent && pressFeedback());
 
 // A file input's `change` payload (picker.rs `Picked::payload`): one line
 // per file, as `Picked` records; null for anything malformed.
@@ -84,28 +90,37 @@ export async function answer(req) {
   const at = Holds.findIndex(h => h.ticket === req.ticket);
   if (at < 0) return null;
   const h = Holds[at], value = req.op === 'type' ? String(req.text ?? '') : null;
-  if (value == null && req.choice !== 'cancel' && !(h.capability === 'share' && req.choice === 'shared'))
-    return { error: `@${h.ticket} (${h.capability}): tap takes cancel${h.capability === 'share' ? ' or shared' : ''}, not ${req.choice}` };
-  const why = value != null ? h.check?.(value) ?? (h.capability === 'share' ? 'answered by tap, not type' : null) : null;
+  const tapChoice = h.capability === 'share' ? 'shared' : h.capability === 'showFile' ? 'closed' : null;
+  if (value == null && req.choice !== 'cancel' && !(tapChoice && req.choice === tapChoice))
+    return { error: `@${h.ticket} (${h.capability}): tap takes cancel${tapChoice ? ` or ${tapChoice}` : ''}, not ${req.choice}` };
+  const why = value != null ? h.check?.(value) ?? (tapChoice ? 'answered by tap, not type' : null) : null;
   if (why) return { error: `@${h.ticket} (${h.capability}): ${why}` };
   Holds.splice(at, 1); inflight.n--;
-  const n = value == null ? 0 : paths(value).length;
+  const n = value == null ? 0 : (h.capability === 'pick' ? paths(value) : documentPaths(value)).length;
   say(`device ${h.capability} ${h.ticket} ${value == null ? (req.choice === 'cancel' ? 'cancelled' : `answered: ${req.choice}`) : h.capability === 'pick' ? `answered: ${n} ${n === 1 ? 'file' : 'files'}` : h.capability === 'export' ? 'answered: a file' : `answered: ${n} ${n === 1 ? 'item' : 'items'}`}`);
   const out = await h.answer(value, req);
   return { ticket: h.ticket, capability: h.capability, answered: value == null ? req.choice : 'value', delivery: 'substituted', ...out };
 }
-Object.assign(x(), { files: { holds, answer } });
+Object.assign(x(), { files: { holds, answer, activate: el => holdPicker(el, el.id) } });
 
 // ---------------------------------------------------------------- showPicker (picker.rs)
 export const tokens = el => (el.getAttribute('accept') ?? '').split(',').map(t => t.trim().toLowerCase()).filter(Boolean);
 const MIME = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp', heic: 'image/heic', heif: 'image/heif', avif: 'image/avif', tif: 'image/tiff', tiff: 'image/tiff',
-  mp4: 'video/mp4', mov: 'video/quicktime', m4v: 'video/x-m4v', webm: 'video/webm', pdf: 'application/pdf', json: 'application/json', md: 'text/markdown', markdown: 'text/markdown', txt: 'text/plain', html: 'text/html', htm: 'text/html', xml: 'application/xml', log: 'text/plain', csv: 'text/csv', tsv: 'text/tab-separated-values', css: 'text/css', yaml: 'application/yaml', yml: 'application/yaml' };
+  svg: 'image/svg+xml', bmp: 'image/bmp', ico: 'image/vnd.microsoft.icon',
+  mp4: 'video/mp4', mov: 'video/quicktime', m4v: 'video/x-m4v', webm: 'video/webm', mp3: 'audio/mpeg', wav: 'audio/wav', m4a: 'audio/mp4', ogg: 'audio/ogg', xhtml: 'application/xhtml+xml', pdf: 'application/pdf', json: 'application/json', md: 'text/markdown', markdown: 'text/markdown', txt: 'text/plain', html: 'text/html', htm: 'text/html', xml: 'application/xml', log: 'text/plain', csv: 'text/csv', tsv: 'text/tab-separated-values', css: 'text/css', yaml: 'application/yaml', yml: 'application/yaml' };
 export const accepts = (accept, name, mime) => !accept.length || accept.some(t => t === '*/*' || t === '.' + extension(name) || t === mime || (t.endsWith('/*') && mime.split('/')[0] === t.slice(0, -2)));
 export const deliveredType = (mime, accept) => {
   const heic = mime === 'image/heic' || mime === 'image/heif', keeps = accept.some(t => ['*/*', 'image/*', 'image/heic', 'image/heif', '.heic', '.heif'].includes(t));
   return heic && !keeps && accept.some(t => t.startsWith('image/')) ? 'image/jpeg' : mime;
 };
-const paths = v => { const l = v.split('\n').map(s => s.trim()).filter(Boolean); return v.includes('\n') ? l : String(v).trim().split(/\s+/).filter(Boolean); };
+const documentPaths = v => v.split('\n').map(s => s.trim()).filter(Boolean);
+const paths = v => v.includes('\n') ? documentPaths(v) : String(v).trim().split(/\s+/).filter(Boolean);
+// Paths belong to the driver, which may run on Windows even when the browser does not.
+const isAbsolutePath = path => {
+  if (path.startsWith('/') || /^[a-z]:[/\\]/i.test(path)) return true;
+  if (path.startsWith('\\\\?\\') || /^[/\\]{2}\.[/\\]/.test(path)) return true;
+  return /^[/\\]{2}[^/\\]+[/\\][^/\\]+/.test(path);
+};
 Hosts.showPicker = id => {
   const found = byId(String(id ?? ''));
   const el = found?.el.localName === 'input' && found.el.type === 'file' ? found.el : null;
@@ -114,9 +129,13 @@ Hosts.showPicker = id => {
     try { el.showPicker(); } catch (e) { say(`picker: refused: ${e.name}`); counted(glue().then(m => m.cancel(viewId(el)))); }
     return;
   }
+  holdPicker(el, String(id));
+};
+function holdPicker(el, id) {
   if (Holds.some(h => h.capability === 'pick' && h.el === el)) return say(`picker: "${id}" is already open`);
   const accept = tokens(el), multiple = el.hasAttribute('multiple');
   hold('pick', el, { id: String(id), accept, multiple }, (value, req) => counted(glue().then(m => m.answer(viewId(el), value == null ? null : req.files ?? []))));
+  x().pickerOpened?.();
   const h = Holds.at(-1);
   // What the real picker would have let the person choose (`check_pick`), with iOS Safari's HEIC rule (D6).
   h.check = v => {
@@ -131,29 +150,35 @@ Hosts.showPicker = id => {
     }
     return null;
   };
-};
+}
 
 // ---------------------------------------------------------------- saveFile (save_file.rs)
 // `(id, from, suggestedName)`, or `(id, none, suggestedName, text)` for
 // `text=`: the text itself, with no file to write first (x2apps notes #4).
+// `startIn=` makes either five, `none` fourth for a copy (LLP 1173 D2).
 Hosts.saveFile = (...args) => {
   const refuse = (why, el) => { say(`saveFile: refused: ${why}`); if (el) el.dispatchEvent(new Event('cancel')); };
+  let startIn = args.length === 5 ? args.pop() : undefined;
+  if (args.length === 4 && args[1] != null && args[3] == null) args.pop();
   const text = args.length === 4 && args[1] == null ? args[3] : undefined;
-  if (text !== undefined ? [args[0], args[2], text].some(a => typeof a !== 'string') : args.length !== 3 || args.some(a => typeof a !== 'string')) return refuse('saveFile takes (id, from, suggestedName) or (id, text=, suggestedName=), strings');
+  if (text !== undefined ? [args[0], args[2], text].some(a => typeof a !== 'string') : args.length !== 3 || args.some(a => typeof a !== 'string') || (startIn != null && typeof startIn !== 'string')) return refuse('saveFile takes (id, from, suggestedName) or (id, text=, suggestedName=), strings');
   const [id, from, suggestedName] = text !== undefined ? [args[0], '', args[2]] : args, found = byId(id);
   if (!found) return refuse(`no element with id "${id}"`);
   const rest = from.startsWith('app:/') ? from.slice(5).split('/') : [];
   if (text === undefined && (rest.length < 2 || rest.some(p => !p || p === '.' || p === '..' || p.includes('\0')))) return refuse(`${from} is not an app:/ file`, found.el);
   if (text === undefined && !coversPath(appGrantSet(), 'fs.read', from)) return refuse(`${from} is outside the app's fs.read grants`, found.el);
   if (!suggestedName || suggestedName.length > 255 || suggestedName === '.' || suggestedName === '..' || /[/\\\x00-\x1f\x7f]/.test(suggestedName)) return refuse('suggestedName is not a file name', found.el);
+  startIn = ruledStartIn('saveFile', startIn);
   const r = text !== undefined ? { present: true, view: found.view, text, suggestedName } : { present: true, view: found.view, from, suggestedName };
   if (clock.agent) {
-    hold('export', found.el, text !== undefined ? { id, text, suggestedName } : { id, from, suggestedName }, (value, req) => counted(glue().then(m => m.answerSave({ node: found.view, answered: value == null ? 'cancel' : 'value', request: r }, req.text))));
-    Holds.at(-1).check = v => { v = v.trim(); return (v.startsWith('/') || /^.:\\/.test(v)) && !/[\\/]$/.test(v) ? null : 'type an absolute file path to save to'; };
+    hold('export', found.el, { ...(text !== undefined ? { id, text, suggestedName } : { id, from, suggestedName }), ...(startIn != null && { startIn }) }, (value, req) => counted(glue().then(m => m.answerSave({ node: found.view, answered: value == null ? 'cancel' : 'value', request: r }, req.text))));
+    Holds.at(-1).check = v => { v = v.trim(); return isAbsolutePath(v) && !/[\\/]$/.test(v) ? null : 'type an absolute file path to save to'; };
     return;
   }
   // The save picker starts inside the press's activation, else a download.
-  const chosen = typeof showSaveFilePicker === 'function' ? showSaveFilePicker({ suggestedName }) : null;
+  const chosen = typeof showSaveFilePicker !== 'function' ? null : startIn?.startsWith('doc:/')
+    ? docs().then(m => m.startIn(startIn, 'saveFile')).then(at => showSaveFilePicker({ suggestedName, ...(at && { startIn: at }) }))
+    : showSaveFilePicker({ suggestedName, ...(startIn != null && { startIn: startIn === 'screenshots' ? 'pictures' : startIn }) });
   chosen?.catch(() => {});
   counted(glue().then(m => m.save(r, chosen)));
 };
@@ -164,7 +189,8 @@ Hosts.share = (title, text, url, files) => {
   files ??= [];
   if (!Array.isArray(files) || files.some(f => typeof f !== 'string')) return refuse('files= is a list of strings');
   if (text == null && url == null && !files.length) return refuse('needs text=, url= or files=');
-  if (url != null && !/^https?:\/\/[^/?#\s]\S*$/i.test(url)) return refuse('url is not an absolute http: or https: URL');
+  const why = url == null ? null : httpUrlRefusal(String(url));
+  if (why) return refuse(`url is not an absolute http: or https: URL: ${why}`);
   // `files=` (LLP 1125 D12): app:/ files behind `fs.read`; a picture of an element is refused on the web.
   for (const f of files) {
     if (f.startsWith('#')) return refuse('a picture of an element is not available on the web');
@@ -176,17 +202,53 @@ Hosts.share = (title, text, url, files) => {
   const source = globalThis.event?.currentTarget, anchor = source instanceof Element ? viewId(source) : null;
   if (clock.agent) return hold('share', null, { title: title ?? null, text: text ?? null, url: url ?? null, files, anchor }, (_, req) => { say(req.choice === 'shared' ? 'share: shared' : 'share: dismissed'); });
   if (typeof navigator.share !== 'function') return refuse('unavailable');
-  if (files.length) return void counted(glue().then(m => m.share({ title, text, url }, files.map(path => ({ path })))).then(say));
+  if (files.length) return void counted(glue().then(m => m.share({ title, text, url }, files.map(path => ({ path })))).then(say, e => refuse(e?.name ?? e)));
   navigator.share(Object.fromEntries(Object.entries({ title, text, url }).filter(([, v]) => v != null)))
     .then(() => 'share: shared', e => e?.name === 'AbortError' ? 'share: dismissed' : `share: refused: ${e?.name ?? e}`).then(say);
+};
+
+// ---------------------------------------------------------------- showFile (show_file.rs)
+// Strictly passive inline extensions opened in an opener-severed tab synchronously
+// inside dispatch; all active/unknown types (.html, .htm, .xhtml, .svg, .xml, etc.)
+// skip `window.open` and download as `application/octet-stream` (LLP 1069.012 D3).
+const PASSIVE_INLINE_EXT = new Set([
+  'pdf', 'txt', 'log', 'md', 'markdown', 'csv', 'tsv', 'json', 'yaml', 'yml', 'css',
+  'png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'bmp', 'ico',
+  'mp3', 'wav', 'm4a', 'ogg', 'flac',
+  'mp4', 'webm', 'mov', 'm4v',
+]);
+Hosts.showFile = (path, title) => {
+  const refuse = why => say(`showFile: refused: ${why}`);
+  if (typeof path !== 'string') return refuse('path must be a string');
+  if (title != null && typeof title !== 'string') return refuse('title= must be a string');
+  const rest = path.startsWith('app:/') ? path.slice(5).split('/') : [];
+  if (rest.length < 2 || !['data', 'cache', 'tmp'].includes(rest[0]) || rest.some(p => !p || p === '.' || p === '..' || p.includes('\0')))
+    return refuse(`${path} is not a plain app:/ path`);
+  if (!coversPath(appGrantSet(), 'fs.read', path)) return refuse(`${path} is outside the app's fs.read grants`);
+  const base = rest.at(-1), resolvedTitle = title ? title : base;
+  const source = globalThis.event?.currentTarget, anchor = source instanceof Element ? viewId(source) : null;
+  if (clock.agent) {
+    return hold('showFile', null, { path, title: resolvedTitle, anchor }, (_, req) => {
+      say(req.choice === 'closed' ? 'showFile: closed' : 'showFile: dismissed');
+    });
+  }
+  let tab = null;
+  if (PASSIVE_INLINE_EXT.has(extension(base)) && typeof globalThis.open === 'function') {
+    tab = globalThis.open('', '_blank');
+    if (tab) { try { tab.opener = null; } catch {} }
+  }
+  counted(glue().then(m => m.showFile(path, resolvedTitle, tab)).then(say, e => {
+    try { tab?.close?.(); } catch {}
+    refuse(e?.message ?? e);
+  }));
 };
 
 // ---------------------------------------------------------------- the document pickers (file_pickers.rs)
 // What the person chooses becomes a `doc:/<n>/<name>` path the app reaches
 // through `storage.fs` (the glue's handles; storage-request.js routes it).
-let Docs = null;
+
 // An app granted `doc.keep` keeps what the person chooses (LLP 1069.010.000 D3).
-const docs = () => Docs ??= import(new URL('./documents-glue.js', import.meta.url).href).then(() => (x().documents.keeping(data.appId, appGrantSet()), x().documents.install({
+const docs = () => loadOnce(loads, "Docs", () => import(new URL('./documents-glue.js', import.meta.url).href).then(() => (x().documents.keeping(data.appId, appGrantSet()), x().documents.install({
   log: say, openFile: () => false,
   dispatch(view, kind, payload) {
     const el = Views.get(view);
@@ -194,38 +256,101 @@ const docs = () => Docs ??= import(new URL('./documents-glue.js', import.meta.ur
     if (kind === 27) el.dispatchEvent(new Event('cancel'));
     else el.dispatchEvent(new CustomEvent('change', { detail: payload }));
   },
-})));
-// Files and folders dropped from outside (DOM's `drop`, studio diary R19),
-// of any type: Chromium's handles, asked for while the event lasts
-// (`getAsFileSystemHandle`), else a folder's entry or each File read-only,
-// minted as a picker's choice is and heard with the `DragEvent` record. The
-// innermost element with the handler takes them, over a text field too (its
-// own drop is the default this prevents). A `dragover` that carries files
-// is accepted, or the browser would open them itself.
-const allowed = e => () => !inertAncestor(e) && !e.matches(':disabled'); // a disabled control, never a box (review b5-b 4)
+}))));
+// What a drag drops (DOM's `drop`; LLP 1094.001): files
+// and folders of any type, Chromium's handles asked for while the event
+// lasts (`getAsFileSystemHandle`), else a folder's entry or each File
+// read-only, minted as a picker's choice is; its plain text and its link
+// (drag-in.js), all heard with the `DragEvent` record. The innermost element
+// with the handler takes it, over a text field too when it carries files
+// (the field's own drop is the default this prevents); a field inserts a
+// drag of plain text itself. A drag it takes is accepted at the `dragenter`
+// that reaches it and at each `dragover`, or the browser would open dropped
+// files itself: HTML's drag-and-drop processing model takes the drag's
+// operation from that enter, and WebKit fires no `dragover` in that step, so
+// a release right after it would drop nothing.
+const isDisabled = e => e.matches(':disabled') || (e.hasAttribute('disabled') && e.getAttribute('disabled') !== 'false');
+const allowed = e => () => !inertAncestor(e) && !isDisabled(e);
 // The glue fetched after the first paint, so a drag's enter and a paste find it loaded; the agent waits for it (rt.js `pieces`).
 const warm = (then = () => {}) => { const p = painted().then(docs).then(then); OnHooks.loading = Promise.all([OnHooks.loading, p]); return p; };
+const dragging = new WeakSet();
+function retireWithView(el) {
+  if (dragging.has(el)) return;
+  dragging.add(el);
+  onEnd(() => {
+    el.exactRetired = true;
+    if (x().documents?.retireDrags) x().documents.retireDrags(el);
+    else globalThis[Symbol.for('exact.retireEarlyDrag')]?.(el);
+  });
+}
+for (const attr of ['data-dropaccept', 'data-dropreject', 'data-springload']) {
+  PropHooks[attr] = (e, v) => {
+    const doc = e.ownerDocument ?? globalThis.document;
+    if (v == null || v === false || (attr === 'data-springload' && v === 'false')) {
+      e.removeAttribute(attr);
+      if (x().documents?.refreshDrag) x().documents.refreshDrag();
+      else doc?.[Symbol.for('exact.earlyDragState')]?.owe?.(true);
+    } else {
+      e.setAttribute(attr, String(v));
+      if (x().documents?.refreshDrag) x().documents.refreshDrag(e);
+      else {
+        doc?.[Symbol.for('exact.earlyDragState')]?.owe?.(true);
+        if (attr === 'data-springload') warm(() => x().documents.refreshDrag(e));
+      }
+    }
+    return true;
+  };
+}
+const dropRefusals = (globalThis[Symbol.for('exact.dropRefused')] ??= new WeakMap());
+const logDropRefusal = (el, line) => {
+  let seen = dropRefusals.get(el);
+  if (!seen) dropRefusals.set(el, seen = new Set());
+  if (seen.has(line)) return;
+  seen.add(line);
+  say(line);
+};
 OnHooks.drop = (e, f) => {
-  warm();
-  e.addEventListener('dragover', ev => { if (ev.dataTransfer?.types?.includes('Files') && allowed(e)()) { ev.preventDefault(); ev.dataTransfer.dropEffect = 'copy'; } });
+  retireWithView(e);
+  const live = () => e.isConnected && !e.closest('[data-exiting]');
+  // The single document-level owner in documents-glue.js owns dragenter/dragover/drop verdicts (LLP 1094.002 D3).
+  // While documents-glue.js is still loading after mount, the synchronous pre-glue guard enforces the same verdicts.
+  e.exactDrop = { allowed: allowed(e), capture: ev => record(e, ev).slice(0, 2) };
+  if (x().documents?.registerDrop) x().documents.registerDrop(e);
+  else {
+    const doc = e.ownerDocument ?? globalThis.document;
+    installPreGlueDropGuard(doc, logDropRefusal, say);
+    doc?.[Symbol.for('exact.earlyDragState')]?.owe?.(true);
+    warm(() => x().documents.registerDrop(e));
+  }
   e.addEventListener('drop', ev => {
-    const dt = ev.dataTransfer;
-    if (!dt?.types?.includes('Files') || !allowed(e)()) return;
-    ev.preventDefault(); ev.stopPropagation();
-    const [offsetX, offsetY] = record(e, ev), held = [ev.shiftKey, ev.ctrlKey, ev.altKey, ev.metaKey];
-    const items = [...dt.items].filter(i => i.kind === 'file');
-    const handles = items.map(i => i.getAsFileSystemHandle?.().catch(() => null) ?? null), entries = items.map(i => i.webkitGetAsEntry?.() ?? null), files = [...dt.files];
-    counted(docs().then(async m => {
-      const found = await m.dropped(await Promise.all(handles), files, entries);
-      if (!found.length) return say('drop: refused: the browser handed over no file');
-      f([offsetX, offsetY, found, ...held]);
-    }));
+    // The tracker picks the sole target and captures its point before a crossing or ancestor's leave can move it
+    // (`exactDropAt`, LLP 1094.000 D18).
+    if (!live() || !allowed(e)() || (ev.exactDropAt ? ev.exactDropAt.el !== e : !takes(e, ev))) return;
+    ev.preventDefault(); ev.stopPropagation(); ev.exactTaken = true;
+    const [offsetX, offsetY] = ev.exactDropAt?.line ?? record(e, ev), held = [ev.shiftKey, ev.ctrlKey, ev.altKey, ev.metaKey];
+    // The claim already checked eligibility. Delivery still needs the original node.
+    receive(ev, docs, (found, text, url, types, items) => live() && (f([offsetX, offsetY, found, text, url, 'copy', ...held, ev.clientX, ev.clientY, types, items]), true), say, e, counted);
   });
 };
-// `dragenter` and `dragleave` of a file drag (documents-glue.js `hearDrags`):
-// the point, no files (the DOM's are protected until the drop).
+// A drag's `dragenter`, `dragover` and `dragleave` (documents-glue.js `hearDrags`): the point and offer `types` (the DOM
+// keeps a drag's data from a page until the drop); a `dragover`, heard at a display frame, carries the host's answer
+// for the node there (LLP 1094.000 D18, LLP 1094.002 D1/D3).
 OnHooks.drag = (e, kind, f) => {
-  warm(() => x().documents.hearDrags(e, kind, allowed(e), ev => f([...record(e, ev).slice(0, 2), [], ev.shiftKey, ev.ctrlKey, ev.altKey, ev.metaKey])));
+  retireWithView(e);
+  // Each with the offsets documents-glue.js took for it before any handler of its step ran (`exactLine`).
+  // Register on `exactEarlyDrags` synchronously so startup drags run `dragenter`/`dragleave` before glue loads.
+  const allow = allowed(e);
+  const offsets = ev => record(e, ev).slice(0, 2);
+  const fire = ev => f([...(ev.exactLine ?? offsets(ev)), [], '', '', kind === 'dragover' ? ev.exactAnswer : 'none', ev.shiftKey, ev.ctrlKey, ev.altKey, ev.metaKey, ev.clientX, ev.clientY, ev.exactTypes ?? [], []]);
+  if (x().documents?.hearDrags) x().documents.hearDrags(e, kind, allow, fire, offsets);
+  else {
+    (e.exactEarlyDrags ??= { kinds: new Map(), allowed: allow, capture: offsets }).kinds.set(kind, fire);
+    const doc = e.ownerDocument ?? globalThis.document;
+    installPreGlueDropGuard(doc, logDropRefusal, say);
+    if (kind === 'dragover' && doc) doc[Symbol.for('exact.earlyDragState')]?.hovering?.add(new WeakRef(e));
+    doc?.[Symbol.for('exact.earlyDragState')]?.owe?.(true);
+    warm(() => x().documents.hearDrags(e, kind, allow, fire, offsets));
+  }
 };
 // A paste's files (`clipboardData.files`), minted in the paste's own event; none before the glue has loaded.
 OnHooks.pasteWarm = () => warm();
@@ -236,11 +361,25 @@ OnHooks.pasted = ev => {
   if (!x().documents?.pasted) { say('paste: its files came before the page could hold them'); return []; }
   return x().documents.pasted(ev.clipboardData, driver);
 };
+// `startIn` (LLP 1173 D2): a well-known folder's name or a `doc:/` path
+// passes on to the picker (documents-glue.js resolves a handle); anything
+// else is journalled and left out, and the picker opens where it would.
+const WELL_KNOWN = ['desktop', 'documents', 'downloads', 'music', 'pictures', 'videos', 'screenshots'];
+function ruledStartIn(name, start) {
+  if (start == null || WELL_KNOWN.includes(start) || /^doc:\/\d+(\/|$)/.test(start)) return start ?? undefined;
+  say(`${name}: startIn: refused: "${start}" is neither a well-known folder (${WELL_KNOWN.join(', ')}) nor a doc:/ path`);
+}
 const PICKERS = { showOpenFilePicker: ['open-file', 'showOpenFilePicker takes (id) or (id, multiple)'], showDirectoryPicker: ['open-directory', 'showDirectoryPicker takes (id)'], showSaveFilePicker: ['save-file', 'showSaveFilePicker takes (id, suggestedName)'] };
 for (const [name, [capability, usage]] of Object.entries(PICKERS)) Hosts[name] = (...args) => {
   const refuse = (why, el) => { say(`${name}: refused: ${why}`); if (el) el.dispatchEvent(new Event('cancel')); };
+  // `startIn=` trails the arguments: `(id, multiple, startIn)`, `multiple` none when absent.
+  const withStart = capability === 'open-directory' ? 2 : 3;
+  if (args.length === withStart + 1 && typeof args[withStart] === 'string') args.pop(); // apple.message
+  const named = args.length === withStart;
+  let startIn = named ? args.pop() : undefined;
+  if (named && capability === 'open-file' && args[1] == null) args.pop();
   const [id, second] = args, rest = args.slice(1);
-  if (typeof id !== 'string') return refuse(usage);
+  if (typeof id !== 'string' || (startIn != null && typeof startIn !== 'string')) return refuse(usage);
   const ok = capability === 'open-file' ? rest.length === 0 || (rest.length === 1 && typeof second === 'boolean')
     : capability === 'open-directory' ? rest.length === 0 : rest.length === 1 && typeof second === 'string';
   if (!ok) return refuse(usage);
@@ -248,11 +387,12 @@ for (const [name, [capability, usage]] of Object.entries(PICKERS)) Hosts[name] =
   if (capability === 'save-file' && (!suggestedName || suggestedName.length > 255 || suggestedName === '.' || suggestedName === '..' || /[/\\\x00-\x1f\x7f]/.test(suggestedName))) return refuse('suggestedName is not a file name');
   const found = byId(id);
   if (!found) return refuse(`no element with id "${id}"`);
-  const r = { present: true, view: found.view, id, multiple, suggestedName };
+  startIn = ruledStartIn(name, startIn);
+  const r = { present: true, view: found.view, id, multiple, suggestedName, startIn };
   if (clock.agent) {
-    hold(capability, found.el, capability === 'open-file' ? { id, multiple } : capability === 'save-file' ? { id, suggestedName } : { id },
+    hold(capability, found.el, { ...(capability === 'open-file' ? { id, multiple } : capability === 'save-file' ? { id, suggestedName } : { id }), ...(startIn != null && { startIn }) },
       (value, req) => counted(docs().then(m => m.answer({ node: found.view, answered: value == null ? 'cancel' : 'value' }, name, req.files))));
-    Holds.at(-1).check = v => { const list = paths(v); return !list.length || list.some(p => !p.startsWith('/')) ? 'type an absolute path' : list.length > 1 && !multiple ? `one path, not ${list.length}` : null; };
+    Holds.at(-1).check = v => { const list = documentPaths(v); return !list.length || list.some(p => !isAbsolutePath(p)) ? 'type an absolute path' : list.length > 1 && !multiple ? `one path, not ${list.length}` : null; };
     return;
   }
   // A save without the browser's picker downloads (documents-glue.js), as `saveFile` does.

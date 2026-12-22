@@ -58,6 +58,7 @@ fn errors_render_up_to_the_last_good_segment() {
         "a path must start with a move"
     );
     assert_eq!(parse_d("M0 0 L10").0.len(), 1);
+    assert_eq!(parse_d("M5 5 L10 5 Z L x").0.len(), 3);
     // Drawing after a close starts again at the subpath's start.
     let p = parse_d("M5 5 L10 5 Z L5 10");
     assert_eq!(p.0[3], Seg::Move(5.0, 5.0));
@@ -87,6 +88,117 @@ fn arcs_become_cubics_on_the_ellipse() {
     close(q.length(), std::f64::consts::PI * 10.0, 0.01);
     // A zero radius is a line.
     assert_eq!(parse_d("M0 0 A0 5 0 0 1 10 0").0[1], Seg::Line(10.0, 0.0));
+}
+
+fn coordinates(path: &Path) -> Vec<f32> {
+    let mut all = Vec::new();
+    for seg in &path.0 {
+        match *seg {
+            Seg::Move(x, y) | Seg::Line(x, y) => all.extend([x, y]),
+            Seg::Cubic(x1, y1, x2, y2, x, y) => all.extend([x1, y1, x2, y2, x, y]),
+            Seg::Close => {}
+        }
+    }
+    all
+}
+
+#[test]
+fn an_arc_scaled_too_far_draws_a_line() {
+    for (d, end) in [
+        // One radius is near zero, and spanning the ends scales the other
+        // past `f32`: in the first to 10 × 50 / 1e-40.
+        ("M0 0 A1e-40 10 0 0 1 100 0", Seg::Line(100.0, 0.0)),
+        ("M0 0 A10 1e-40 0 0 1 0 100", Seg::Line(0.0, 100.0)),
+        ("M0 0 A1e-40 10 30 1 0 100 0", Seg::Line(100.0, 0.0)),
+        // A radius written past the range, scaled to 1e29.
+        ("M0 0 A1e-20 2e7 0 0 1 100 0", Seg::Line(100.0, 0.0)),
+        // 10 × 50 / 0.000029 is 17,241,379: outside ±2^24, and more than
+        // 2^24 past the 150 the ends reach, 50 from the centre and 100 from
+        // the origin.
+        ("M0 0 A0.000029 10 0 0 1 100 0", Seg::Line(100.0, 0.0)),
+    ] {
+        assert_eq!(parse_d(d).0, [Seg::Move(0.0, 0.0), end], "{d}");
+    }
+    // 10 × 50 / 0.00003 is 16,666,667, inside it: the half ellipse draws.
+    let tall = parse_d("M0 0 A0.00003 10 0 0 1 100 0");
+    assert_eq!(tall.0.len(), 3);
+    let (_, top, _, _) = tall.bounds().unwrap();
+    close(top as f64, -500.0 / 0.00003, 4.0);
+    for d in [
+        // Outside ±2^24 and no further than the ends reach: a circle on its
+        // chord, and an ellipse twice as tall.
+        "M0 0 A1 1 0 0 1 40000000 0",
+        "M0 0 A1 2 0 0 1 100000000 0",
+        // Scaled to 19,798,990, past the 19,191,430 its ends allow, and
+        // inside ±2^24 at 45°.
+        "M-1000000 -1000000 A1 14 45 0 1 1000000 1000000",
+    ] {
+        assert_eq!(parse_d(d).0.len(), 3, "{d}");
+    }
+}
+
+#[test]
+fn a_moving_arc_stays_drawable_as_its_radius_passes_through_zero() {
+    // The ends reach 50 from the centre and 100 from the origin.
+    let reach = exact_motion::PathValue::LIMIT as f32 + 150.0;
+    let samples = [0.0, 1e-10, 0.25, 0.5 - 1e-9, 0.5, 0.5 + 1e-12, 0.75, 1.0];
+    for (from, to, curved) in [
+        // `rx` runs from 5 through 0 to -5, which draws as 5 does.
+        (
+            "M0 0A5 10 0 0 1 100 0",
+            "M0 0A-5 10 0 0 1 100 0",
+            &[0.0, 1e-10, 0.25, 0.75, 1.0][..],
+        ),
+        // `rx` runs from 0 to 1e-30: at 1e-10 it scales `ry` past `f32`.
+        ("M0 0A0 10 0 0 1 100 0", "M0 0A1e-30 10 0 0 1 100 0", &[]),
+    ] {
+        let (from, to) = (parse_d_motion(from).unwrap(), parse_d_motion(to).unwrap());
+        for progress in samples {
+            let d = from.lerp(&to, progress).to_d();
+            let path = parse_d(&d);
+            if curved.contains(&progress) {
+                assert!(
+                    matches!(path.0[..], [Seg::Move(..), Seg::Cubic(..), Seg::Cubic(..)]),
+                    "{d}: {path:?}"
+                );
+            } else {
+                assert_eq!(path.0, [Seg::Move(0.0, 0.0), Seg::Line(100.0, 0.0)], "{d}");
+            }
+            assert!(
+                coordinates(&path).iter().all(|v| v.abs() <= reach),
+                "{d}: {path:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_coordinate_f32_cannot_hold_ends_the_path() {
+    for (d, kept) in [
+        // A relative sum.
+        ("M3e38 0 l3e38 0 L1 1", 1),
+        // After a close, with the move that would have restarted the subpath.
+        ("M3e38 0 Z l3e38 0", 2),
+        // A smooth command's reflected control point.
+        ("M0 0 C0 0 -3e38 0 3e38 0 S1 1 2 2 L3 3", 2),
+        // An arc's far side.
+        ("M3e38 3e38 A3e38 3e38 0 1 1 3e38 2.9e38 L1 1", 1),
+    ] {
+        let path = parse_d(d);
+        assert_eq!(path.0.len(), kept, "{d}: {path:?}");
+        assert!(coordinates(&path).iter().all(|v| v.is_finite()), "{d}");
+        assert!(parse_d_whole(d).is_none(), "{d}");
+    }
+    // Points `f32` holds draw, though twice a coordinate or a difference of
+    // two is past it.
+    for d in [
+        "M0 0 C0 0 3e38 0 3e38 0 S1 1 2 2",
+        "M-3e38 0 Q3e38 0 0 0 T3e38 0",
+    ] {
+        let path = parse_d_whole(d).unwrap();
+        assert_eq!(path.0.len(), 3, "{d}");
+        assert!(coordinates(&path).iter().all(|v| v.is_finite()), "{d}");
+    }
 }
 
 #[test]
@@ -210,6 +322,38 @@ fn the_view_box_equations() {
 }
 
 #[test]
+fn an_invalid_preserve_aspect_ratio_is_the_default() {
+    // A 10 × 10 view box in 80 × 40: `xMidYMid meet` scales by 4 and centres
+    // (Chrome 156's `getCTM()` for each of these values).
+    let vb = Some(ViewBox {
+        x: 0.0,
+        y: 0.0,
+        width: 10.0,
+        height: 10.0,
+    });
+    let default = Some([4.0, 0.0, 0.0, 4.0, 20.0, 0.0]);
+    for value in [
+        "foo",
+        "xmaxymax",
+        "xMaxYMax slice extra",
+        "xMaxYMax meetx",
+        "xMaxYMaxx",
+        "",
+    ] {
+        assert_eq!(
+            view_box_transform(vb, Some(value), 80.0, 40.0),
+            default,
+            "{value:?}"
+        );
+    }
+    assert_eq!(
+        view_box_transform(vb, Some(" xMaxYMax  slice "), 80.0, 40.0),
+        Some([8.0, 0.0, 0.0, 8.0, 0.0, -40.0]),
+        "white space around a valid value"
+    );
+}
+
+#[test]
 fn paint_and_dasharray_grammar() {
     assert_eq!(Paint::parse("none"), Some(Paint::None));
     assert_eq!(Paint::parse("currentColor"), Some(Paint::CurrentColor));
@@ -239,6 +383,21 @@ fn paint_and_dasharray_grammar() {
         DashArray::parse("0 0").unwrap().pattern(1.0).is_empty(),
         "a zero sum is solid"
     );
+    assert_eq!(
+        DashArray::parse("1 2").unwrap().pattern(0.0),
+        vec![0.0, 0.0],
+        "a zero scale does not establish zero-length geometry"
+    );
+    assert_eq!(
+        DashArray::parse("1e-30").unwrap().pattern(1e-30),
+        vec![0.0, 0.0],
+        "underflow must retain the pattern for dash budgeting"
+    );
+    assert_eq!(
+        DashArray::parse("0 2").unwrap().pattern(0.5),
+        vec![0.0, 1.0],
+        "an individual zero dash does not make a pattern solid"
+    );
     assert_eq!(DashArray::parse("1").unwrap().css(), "1");
 }
 
@@ -259,7 +418,8 @@ fn lengths_take_units_and_percentages() {
     assert_eq!(Length::parse("50%"), Some(Length::Percent(50.0)));
     assert_eq!(Length::Percent(50.0).resolve(30.0), 15.0);
     // Font-relative and viewport units wait for a consumer (LLP 1055.000 D4).
-    for refused in ["2em", "1ex", "3vw", "px", ""] {
+    // A unit or `%` follows its number with no space (CSS Values 4 §6).
+    for refused in ["2em", "1ex", "3vw", "px", "", "3 px", "50 %", "3\tin"] {
         assert_eq!(Length::parse(refused), None, "{refused}");
     }
 }
@@ -286,6 +446,17 @@ fn transform_lists_read_both_grammars() {
         "translate(10px, 10px) rotate(30deg) translate(-10px, -10px)"
     );
     assert_eq!(TransformList::parse("none").unwrap().css(), "none");
+    // CSS units are ASCII case-insensitive, like the function names.
+    let upper = "ROTATE(45DEG) translateX(10PX) skew(1GRAD) rotate(0.5TURN) rotate(1RAD)";
+    let lower = "rotate(45deg) translatex(10px) skew(1grad) rotate(0.5turn) rotate(1rad)";
+    assert_eq!(TransformList::parse(upper), TransformList::parse(lower));
+    assert!(TransformList::parse(upper).is_some());
+    assert_eq!(
+        TransformList::parse("translate(10PX, 2Px) rotate(45Deg)")
+            .unwrap()
+            .css(),
+        "translate(10px, 2px) rotate(45deg)"
+    );
     for bad in [
         "rotate(1 2)",
         "translate(10%)",
@@ -327,6 +498,42 @@ fn a_filter_chain_reaches_as_far_as_its_primitives_read() {
         Some((7.0, 0.0))
     );
     assert_eq!(chain(vec![Op::Tile]).reach(), None);
+}
+
+#[test]
+fn drop_shadow_currentcolor_matches_the_omitted_color() {
+    use crate::svg::filter::{FilterFn, FilterList};
+
+    for (lengths, blur) in [("0 2px", 0.0), ("0 2px 4px", 4.0)] {
+        let expected = FilterList(vec![FilterFn::DropShadow(0.0, 2.0, blur, None)]);
+        assert_eq!(
+            FilterList::parse(&format!("drop-shadow({lengths})")),
+            Some(expected.clone())
+        );
+        for keyword in ["currentcolor", "currentColor", "CURRENTCOLOR"] {
+            for args in [
+                format!("{lengths} {keyword}"),
+                format!("{keyword} {lengths}"),
+            ] {
+                let css = format!("drop-shadow({args})");
+                let parsed = FilterList::parse(&css).unwrap_or_else(|| panic!("{css}"));
+                assert_eq!(parsed, expected, "{css}");
+                assert_eq!(FilterList::parse(&parsed.css()), Some(expected.clone()));
+                assert_eq!(FilterList::parse(&parsed.wire()), Some(expected.clone()));
+            }
+        }
+    }
+    for args in [
+        "0 2px currentcolor currentColor",
+        "currentcolor 0 2px #000",
+        "#000 0 2px currentcolor",
+        "currentcolor 0",
+        "0 2px -4px currentcolor",
+        "0 2px 4px 6px currentcolor",
+    ] {
+        let css = format!("drop-shadow({args})");
+        assert!(FilterList::parse(&css).is_none(), "{css}");
+    }
 }
 
 #[test]
@@ -391,6 +598,17 @@ fn a_boxs_css_filter_is_the_functions_chain_over_a_box_of_no_size() {
     let current = FilterList::parse("drop-shadow(0 2px 4px)").unwrap();
     let text = crate::style::ColorValue::parse_light_dark("light-dark(#ff0000, #0000ff)").unwrap();
     assert_eq!(shade(&current, text, true), [0.0, 0.0, 1.0, 1.0]);
+    // Each function spreads the previous one's result (Filter Effects 1 §5).
+    for (css, region) in [
+        (
+            "drop-shadow(10px 0 0) drop-shadow(10px 0 0)",
+            (0.0, 0.0, 20.0, 0.0),
+        ),
+        ("drop-shadow(10px 0 0) blur(2px)", (-6.0, -6.0, 22.0, 12.0)),
+    ] {
+        let f = crate::svg::scene::box_filter(&FilterList::parse(css).unwrap(), black, false);
+        assert_eq!(f.unwrap().region, region, "{css}");
+    }
     assert!(
         crate::svg::scene::box_filter(&FilterList::parse("url(#f)").unwrap(), black, false)
             .is_none()
@@ -418,8 +636,12 @@ fn region_coordinates_keep_initial_values_for_undefined_environment_lengths() {
         "clamp(1px, env(viewport-segment-width 1 0), 100px)",
     ] {
         let d = Some(Dimension::parse_env(text).unwrap());
-        assert_eq!(vp.coord(d, -0.1, vp.width), -20.0, "mask x: {text}");
-        assert_eq!(vp.coord(d, 0.5, vp.width), 100.0, "gradient cx: {text}");
+        assert_eq!(vp.coord(d.clone(), -0.1, vp.width), -20.0, "mask x: {text}");
+        assert_eq!(
+            vp.coord(d.clone(), 0.5, vp.width),
+            100.0,
+            "gradient cx: {text}"
+        );
         assert_eq!(
             vp.coord(d, 1.2, 1.0),
             1.2,
@@ -433,7 +655,204 @@ fn region_coordinates_keep_initial_values_for_undefined_environment_lengths() {
             &crate::StyleValue::Text("env(viewport-segment-width 1 0, 25%)".into()),
         )
         .unwrap();
-    let fallback = style.cx;
+    let fallback = style.cx.clone();
     assert_eq!(vp.coord(Some(fallback), 0.5, vp.width), 50.0);
     assert_eq!(vp.coord(Some(Dimension::Points(0.0)), 0.5, vp.width), 0.0);
+}
+
+#[test]
+fn filter_functions_read_numbers_units_and_names_as_css_does() {
+    use crate::svg::filter::FilterList;
+    // CSS units match in any ASCII case, and a zero needs no unit however
+    // it is spelled (Chrome reads each of these).
+    for (css, canonical) in [
+        ("blur(2PX)", "blur(2px)"),
+        ("hue-rotate(90DEG)", "hue-rotate(90deg)"),
+        ("hue-rotate(0.5TURN)", "hue-rotate(180deg)"),
+        ("hue-rotate(200Grad)", "hue-rotate(180deg)"),
+        (
+            "drop-shadow(2PX 2Px red)",
+            "drop-shadow(2px 2px 0px #ff0000ff)",
+        ),
+        ("blur(0.0)", "blur(0px)"),
+        ("blur(+0)", "blur(0px)"),
+        ("hue-rotate(0.0)", "hue-rotate(0deg)"),
+        (
+            "drop-shadow(0.0 0 red)",
+            "drop-shadow(0px 0px 0px #ff0000ff)",
+        ),
+        ("opacity( 50% )", "opacity(0.5)"),
+        (
+            "drop-shadow(red 1px 2px)",
+            "drop-shadow(1px 2px 0px #ff0000ff)",
+        ),
+    ] {
+        let parsed = FilterList::parse(css).unwrap_or_else(|| panic!("{css}"));
+        assert_eq!(parsed.css(), canonical, "{css}");
+    }
+    assert_eq!(
+        FilterList::parse("brightness(1E1%)"),
+        FilterList::parse("brightness(0.1)")
+    );
+    // Text CSS refuses (Chrome too): numbers outside CSS's number token,
+    // a space inside a function token or a dimension, a negative amount,
+    // and a colour between a shadow's lengths.
+    for css in [
+        "brightness(1.)",
+        "blur(1.px)",
+        "brightness(50 %)",
+        "hue-rotate(90 deg)",
+        "saturate (2)",
+        "brightness(-1e-50)",
+        "drop-shadow(1px red 2px)",
+        "drop-shadow(1px 2px red 3px)",
+    ] {
+        assert!(FilterList::parse(css).is_none(), "{css}");
+    }
+}
+
+#[test]
+fn repeated_url_paints_are_refused_without_recursing() {
+    let repeated = "url(#a)".repeat(50_000);
+    assert_eq!(Paint::parse(&repeated), None);
+    assert_eq!(Paint::parse("url(#a) url(#b)"), None);
+    assert_eq!(crate::clip::ClipPath::parse(&repeated), None);
+    assert!(Paint::parse("url(#a) #ff0000").is_some());
+}
+
+#[test]
+fn a_gradient_with_no_length_or_radius_paints_its_last_stop() {
+    use super::server::{resolve, Resolved};
+    use crate::{Kernel, NodeType, Op, StyleId, StyleValue};
+    crate::style::link_all();
+    let mut ops = vec![
+        Op::CreateView {
+            id: 1,
+            node_type: NodeType::Svg,
+        },
+        Op::CreateView {
+            id: 2,
+            node_type: NodeType::SvgRect,
+        },
+    ];
+    let mut next = 3;
+    let mut node =
+        |ops: &mut Vec<Op>, t, rows: &[(StyleId, StyleValue)], props: &[(PropId, &str)]| {
+            let id = next;
+            next += 1;
+            ops.push(Op::CreateView { id, node_type: t });
+            let mut patch = StyleProps::default();
+            for (row, v) in rows {
+                patch.set_dynamic(*row, v).unwrap();
+            }
+            ops.push(Op::SetStyle {
+                id,
+                patch: Box::new(patch),
+            });
+            for (p, v) in props {
+                ops.push(Op::SetProp {
+                    id,
+                    prop: *p,
+                    value: PropValue::Str((*v).into()),
+                });
+            }
+            id
+        };
+    use NodeType::{SvgLinearGradient as Linear, SvgRadialGradient as Radial};
+    let user = (PropId::GradientUnits, "userSpaceOnUse");
+    let zero = [(StyleId::R, StyleValue::Number(0.0))];
+    // Name, type, `r`, attributes; the last two take their stops from `href`.
+    let cases: [(&str, NodeType, &[_], &[_]); 9] = [
+        ("r-fr", Radial, &zero, &[(PropId::Fr, "0.2")]),
+        ("r-fx", Radial, &zero, &[(PropId::Fx, "0.2")]),
+        (
+            "l-box",
+            Linear,
+            &[],
+            &[(PropId::X1, "0.5"), (PropId::X2, "50%")],
+        ),
+        (
+            "l-user",
+            Linear,
+            &[],
+            &[user, (PropId::X1, "10"), (PropId::X2, "10")],
+        ),
+        ("r-box", Radial, &zero, &[]),
+        ("r-user", Radial, &zero, &[user]),
+        ("whole", Linear, &[], &[]),
+        (
+            "pad",
+            Radial,
+            &[],
+            &[(PropId::Href, "#r-user"), (PropId::SpreadMethod, "pad")],
+        ),
+        (
+            "reflect",
+            Radial,
+            &[],
+            &[(PropId::Href, "#r-box"), (PropId::SpreadMethod, "reflect")],
+        ),
+    ];
+    let mut children = vec![2];
+    for (i, (name, t, rows, props)) in cases.iter().enumerate() {
+        let g = node(
+            &mut ops,
+            *t,
+            rows,
+            &[*props, &[(PropId::Id, *name)]].concat(),
+        );
+        if i < 7 {
+            let first = node(
+                &mut ops,
+                NodeType::SvgStop,
+                &[(StyleId::StopColor, StyleValue::Text("#000000".into()))],
+                &[],
+            );
+            let last = node(
+                &mut ops,
+                NodeType::SvgStop,
+                &[
+                    (StyleId::StopColor, StyleValue::Text("#ff0000".into())),
+                    (StyleId::StopOpacity, StyleValue::Number(0.5)),
+                ],
+                &[(PropId::Offset, "1")],
+            );
+            ops.push(Op::SetChildren {
+                id: g,
+                children: vec![first, last],
+            });
+        }
+        children.push(g);
+    }
+    ops.push(Op::SetChildren { id: 1, children });
+    ops.push(Op::AttachRoot { id: 1 });
+    let mut k = Kernel::with_monospace();
+    k.apply(0, 1, &ops).unwrap();
+    let env = crate::Env::default();
+    let vp = Viewport {
+        env: &env,
+        width: 100.0,
+        height: 100.0,
+    };
+    let red = ColorValue::Fixed(Color::rgba(255, 0, 0, 255));
+    let bbox = Some((0.0, 0.0, 20.0, 10.0));
+    // Equal end points (SVG 2 §14.2.2.2), or a zero radius about the focus
+    // (SVG 1.1 §13.2.3), paint the last stop's colour and opacity. Chrome
+    // does so under `pad`.
+    for name in ["l-box", "l-user", "r-box", "r-user", "pad"] {
+        assert_eq!(
+            resolve(&k, 2, name, bbox, vp),
+            Resolved::Color(red, 0.5),
+            "{name}"
+        );
+    }
+    // Under `reflect` Chrome paints the stops' average instead, and a zero
+    // radius with a focal radius or an off-centre focus is still a two-circle
+    // gradient, so the server stays, as it does for a gradient with a length.
+    for name in ["reflect", "whole", "r-fr", "r-fx"] {
+        assert!(
+            matches!(resolve(&k, 2, name, bbox, vp), Resolved::Server(_)),
+            "{name}"
+        );
+    }
 }

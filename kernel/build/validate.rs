@@ -1,7 +1,12 @@
 fn validate(schema: &Schema) {
+    validate_roles(schema);
     validate_controls(schema);
+    validate_style_hosts(schema);
     let mut roles = BTreeSet::new();
-    for [role, apple, path] in &schema.symbols {
+    for SymbolRow {
+        role, apple, path, ..
+    } in &schema.symbols
+    {
         // Digits name a skip's seconds (`skip-back-15`, podcast F3), never first.
         assert!(
             role.starts_with(|c: char| c.is_ascii_lowercase())
@@ -23,13 +28,19 @@ fn validate(schema: &Schema) {
         let base = role.strip_suffix("-fill");
         assert!(
             base.is_some() == apple.ends_with(".fill")
-                && base.is_none_or(|base| schema.symbols.iter().any(|row| row[0] == base)),
+                && base.is_none_or(|base| schema.symbols.iter().any(|row| row.role == base)),
             "schema: symbol {role}: `-fill` is exactly Apple's `.fill`, beside its role"
         );
     }
     symbol_spellings(schema);
     let mut glyphs = BTreeSet::new();
-    for (role, platform, path, _) in &schema.symbol_glyphs {
+    for SymbolGlyphRow {
+        role,
+        platform,
+        path,
+        ..
+    } in &schema.symbol_glyphs
+    {
         assert!(
             roles.contains(role) && ["fluent", "material"].contains(&platform.as_str()),
             "schema: symbol glyph {role} on {platform}: no such role or platform"
@@ -114,6 +125,10 @@ fn validate(schema: &Schema) {
             def.values.contains(&def.default),
             "schema: enum `{name}` default is not a member"
         );
+        assert!(
+            def.refused.iter().all(|v| def.values.contains(v) && *v != def.default),
+            "schema: enum `{name}` refuses a value it lacks, or its default"
+        );
     }
     let mut fields = BTreeSet::new();
     for (i, row) in schema.styles.iter().enumerate() {
@@ -156,17 +171,22 @@ fn validate(schema: &Schema) {
             "schema: ends applies to animations rows (`{}`)",
             row.field
         );
-        if row.admits_auto || row.refuses_percent {
+        assert!(
+            matches!(row.size_keywords.as_deref(), None | Some("size" | "basis")),
+            "schema: sizeKeywords is \"size\" or \"basis\" (`{}`)",
+            row.field
+        );
+        if row.admits_auto || row.size_keywords.is_some() || row.refuses_percent {
             assert!(
                 matches!(codec, Codec::Dimension),
-                "schema: admitsAuto and refusesPercent only apply to dimension rows (`{}`)",
+                "schema: admitsAuto, sizeKeywords and refusesPercent only apply to dimension rows (`{}`)",
                 row.field
             );
         }
     }
     assert!(
-        schema.styles.len() <= 64 * 4,
-        "schema: more style rows than the mask can carry"
+        schema.styles.len() <= 1 << 16,
+        "schema: more style rows than a style id (u16) can name"
     );
     for row in &schema.styles {
         match parse_codec(&row.codec) {
@@ -237,6 +257,7 @@ fn write_validate_domain(w: &mut String, schema: &Schema) {
                 if row.refuses_percent {
                     writeln!(w, "        if self.mask.has(StyleId::{id}) && self.{field}.has_percent() {{ return Err(StyleDomainError::PercentNotAdmitted(StyleId::{id})); }}").unwrap();
                 }
+                writeln!(w, "        if self.mask.has(StyleId::{id}) && matches!(self.{field}, Dimension::Keyword(k) if !StyleId::{id}.admits_size_keyword(k)) {{ return Err(StyleDomainError::KeywordNotAdmitted(StyleId::{id})); }}").unwrap();
             }
             Codec::Tracks => {
                 writeln!(w, "        if self.mask.has(StyleId::{id}) && !self.{field}.is_valid() {{ return Err(StyleDomainError::InvalidGridTrack(StyleId::{id})); }}").unwrap();
@@ -245,10 +266,10 @@ fn write_validate_domain(w: &mut String, schema: &Schema) {
                 writeln!(w, "        if self.mask.has(StyleId::{id}) && !self.{field}.is_valid() {{ return Err(StyleDomainError::InvalidGridSpan(StyleId::{id})); }}").unwrap();
             }
             Codec::Transitions => {
-                writeln!(w, "        if self.mask.has(StyleId::{id}) {{ self.{field}.validate().map_err(StyleDomainError::InvalidTransition)?; }}").unwrap();
+                writeln!(w, "        if self.mask.has(StyleId::{id}) {{ self.{field}.validate_linked().map_err(StyleDomainError::InvalidTransition)?; }}").unwrap();
             }
             Codec::Animations => {
-                let check = ["validate", "validate_ending"][row.ends as usize];
+                let check = ["validate_linked", "validate_ending_linked"][row.ends as usize];
                 writeln!(w, "        if self.mask.has(StyleId::{id}) {{ self.{field}.{check}().map_err(StyleDomainError::InvalidAnimation)?; }}").unwrap();
             }
             _ => {}
@@ -262,7 +283,7 @@ fn write_validate_domain(w: &mut String, schema: &Schema) {
 /// part's state where it names one; a parameter `accent-color` or a colour
 /// role; each host a fidelity, `: why` after it; one row a pair.
 fn validate_controls(schema: &Schema) {
-    const CONTROLS: [&str; 10] = ["switch", "checkbox", "radio", "range", "progress", "spinner", "select", "button-prominent", "field", "textarea"];
+    const CONTROLS: [&str; 11] = ["switch", "checkbox", "radio", "range", "segmented-group", "progress", "spinner", "select", "button-prominent", "field", "textarea"];
     const STATES: [&str; 5] = ["active", "hover", "focus-visible", "disabled", "checked"];
     let mut seen = BTreeSet::new();
     for [control, parameter, hosts @ ..] in &schema.controls {
@@ -289,28 +310,86 @@ fn validate_controls(schema: &Schema) {
     }
 }
 
+/// One entry of a style row's `hosts` (LLP 1159.000 D2).
+#[derive(Deserialize)]
+struct StyleHostRow {
+    host: String,
+    #[serde(default)]
+    on: Option<String>,
+    fidelity: String,
+    why: String,
+}
+
+/// A style row's `hosts`: a native host or `painted`, a scope where it has
+/// one, `none` or `best-effort`, and why; a host and scope once a row.
+fn validate_style_hosts(schema: &Schema) {
+    const HOSTS: [&str; 6] = ["ios", "macos", "linux", "windows", "android", "painted"];
+    for row in &schema.styles {
+        let mut seen = BTreeSet::new();
+        for entry in &row.hosts {
+            let field = &row.field;
+            assert!(HOSTS.contains(&entry.host.as_str()), "schema: styles: {field}: hosts: unknown host {}", entry.host);
+            assert!(
+                entry.on.as_deref().is_none_or(|on| on == "box" || on == "svg"),
+                "schema: styles: {field}: hosts: `on` is box or svg"
+            );
+            assert!(
+                entry.fidelity == "none" || entry.fidelity == "best-effort",
+                "schema: styles: {field}: hosts: `{}` is neither none nor best-effort",
+                entry.fidelity
+            );
+            assert!(!entry.why.trim().is_empty(), "schema: styles: {field}: hosts: {} says no why", entry.host);
+            assert!(
+                seen.insert((entry.host.as_str(), entry.on.as_deref())),
+                "schema: styles: {field}: hosts: {} twice",
+                entry.host
+            );
+        }
+    }
+}
+
 /// A path's `d` that starts with a move and then draws: each command but a
-/// close takes numbers, and one besides the moves and closes draws a segment.
+/// close takes numbers, and a segment is drawn by a command besides the moves
+/// and closes, or by a move's pairs after its first (SVG 2 §9.3.3: implicit
+/// lines).
 fn drawn_path(d: &str) -> bool {
     let mut commands = Vec::new();
     let mut numbers = 0;
+    let (mut in_number, mut dot) = (false, false);
     for c in d.chars() {
         if c.is_ascii_alphabetic() {
             if !"MmLlHhVvCcSsQqTtAaZz".contains(c) {
                 return false;
             }
             commands.push((c, numbers));
-        } else if !(c.is_ascii_digit() || " .,-".contains(c)) {
-            return false;
+            in_number = false;
         } else if c.is_ascii_digit() {
+            if !in_number {
+                numbers += 1;
+                (in_number, dot) = (true, false);
+            }
+        } else if c == '.' {
+            // A second point starts the next number: `1.5.5` is 1.5 and .5.
+            if !in_number || dot {
+                numbers += 1;
+                in_number = true;
+            }
+            dot = true;
+        } else if c == '-' {
             numbers += 1;
+            (in_number, dot) = (true, false);
+        } else if " ,".contains(c) {
+            in_number = false;
+        } else {
+            return false;
         }
     }
-    let takes_numbers = commands.iter().enumerate().all(|(i, &(c, at))| {
-        let next = commands.get(i + 1).map_or(numbers, |&(_, n)| n);
-        "Zz".contains(c) || next > at
-    });
+    let taken = |i: usize| commands.get(i + 1).map_or(numbers, |&(_, n)| n) - commands[i].1;
+    let draws = |i: usize| {
+        let c = commands[i].0;
+        !"MmZz".contains(c) || "Mm".contains(c) && taken(i) >= 4
+    };
     commands.first().is_some_and(|&(c, _)| "Mm".contains(c))
-        && takes_numbers
-        && commands.iter().any(|&(c, _)| !"MmZz".contains(c))
+        && (0..commands.len()).all(|i| "Zz".contains(commands[i].0) || taken(i) > 0)
+        && (0..commands.len()).any(draws)
 }

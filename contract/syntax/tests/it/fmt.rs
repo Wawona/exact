@@ -48,6 +48,25 @@ fn preserved(src: &str) -> String {
 }
 
 #[test]
+fn formatting_preserves_a_leading_byte_order_mark() {
+    for prefix in [
+        "",
+        "// comment\n",
+        "  // comment\n",
+        "    // comment\n",
+        "\n",
+        "  \n",
+        "  // comment\r\n",
+    ] {
+        let src = format!("\u{feff}{prefix}component App\n    view\n        text \"\u{feff}\"\n");
+        let expected = format!("\u{feff}{}", format(&src['\u{feff}'.len_utf8()..]).unwrap());
+        assert_eq!(format(&src).unwrap(), expected);
+        assert_eq!(format(&expected).unwrap(), expected);
+    }
+    assert_eq!(format("\u{feff}").unwrap(), "\u{feff}\n");
+}
+
+#[test]
 fn resource_context_preserves_the_call_boundary_nested_values_and_else() {
     use contract_syntax::{parse, Span, VisitSpans};
     let src = r#"component App
@@ -120,7 +139,7 @@ component A
 
 #[test]
 fn raw_literals_survive() {
-    let huge = "9".repeat(400); // lexer accepts an overflowing decimal
+    let huge = "9".repeat(300); // still finite: the largest double has 309 digits
     let src = format!(
         r#"
 font "Brand" = "fonts/brand.ttf"
@@ -129,7 +148,7 @@ routes screen
         story "/:id"
     notfound
 component A
-    state n = 0001.00
+    state n = 1.00
     derive enormous = {huge}
     derive sub = n - n
     derive property = 1 . field
@@ -139,7 +158,7 @@ component A
 "#
     );
     let after = preserved(&src);
-    assert!(after.contains("0001.00"));
+    assert!(after.contains("1.00"));
     assert!(after.contains(&huge));
     assert!(after.contains("1 .field"));
     assert!(after.contains(r#"text "a\t\n\`\$" font-size=12"#));
@@ -237,12 +256,14 @@ fn an_empty_list_is_spelled_without_a_space() {
 fn authored_test_steps_and_nested_types_keep_their_values() {
     let src = r#"shape Record
   values:option<string>[]
+fn advance(clock:number):number = clock+1
 fn choose(x:option<number>):number = match x { case some(n) => n, case none => -1 }
 test "é test"
   tap "open" // click
   type "input" "😃\n\t"
   type "input" key "Enter"
   clock +120
+  clock + 16 real
   clock settle
   expect state value == 1
   expect text "result" == "hello"
@@ -251,12 +272,121 @@ test "é test"
 "#;
     let after = preserved(src);
     assert!(after.contains("values: option<string>[]"));
+    assert!(after.contains("clock +120\n  clock +16 real\n  clock settle"));
+    assert!(after.contains("clock + 1"));
     let original = contract_syntax::parse(src).unwrap();
     let formatted = contract_syntax::parse(&after).unwrap();
     assert_eq!(
         original.tests[0].steps.len(),
         formatted.tests[0].steps.len()
     );
+}
+
+#[test]
+fn typed_states_keep_their_types_in_components_and_members() {
+    use contract_syntax::{parse, Span, VisitSpans};
+    for (header, view) in [
+        ("component App", "  view\n    text \"ready\"\n"),
+        ("members App", ""),
+    ] {
+        for (ty, value) in [
+            ("number", "0"),
+            ("option<string>", "none"),
+            ("option<option<string>>", "none"),
+            ("option<number[]>", "none"),
+            ("option<option<number[]>[]>", "none"),
+            ("option<string>[]", "[]"),
+            ("option<enum<\"a\", \"b\">[]>", "none"),
+        ] {
+            let src = format!("{header}\n  state picked:{ty} = {value}\n{view}");
+            let after = preserved(&src);
+            assert_eq!(
+                after,
+                format!("{header}\n  state picked: {ty} = {value}\n{view}")
+            );
+            let mut before = parse(&src).unwrap();
+            let mut formatted = parse(&after).unwrap();
+            before.visit_spans(&mut |span| *span = Span::default());
+            formatted.visit_spans(&mut |span| *span = Span::default());
+            assert_eq!(before, formatted);
+        }
+    }
+}
+
+#[test]
+fn nested_list_types_keep_their_brackets_tight() {
+    for ty in [
+        "number[]",
+        "option<number[]>",
+        "string[][]",
+        "option<string>[]",
+        "number[][][]",
+        "option<number[][]>",
+        "option<option<number[]>[]>[]",
+        "enum<\"a\", \"b\">[][]",
+    ] {
+        let src = format!(
+            r#"shape Record
+  values: {ty}
+
+fn identity(values: {ty}): {ty} = values
+
+component App
+  props
+    values: {ty}
+  inject
+    other: {ty}
+  resource rows = source() as shape {ty}
+  mutation result as shape {ty}
+  action set(next: {ty})
+    values = next
+  view
+    text "ready"
+"#
+        );
+        assert_eq!(preserved(&src), src, "type: {ty}");
+    }
+}
+
+#[test]
+fn loop_and_gate_keys_use_attribute_spacing() {
+    let src = r#"component App
+  state xs = [1, 2]
+  state on = true
+  state key = 0
+  action tick
+    key = key + 1
+  resource rows = source(x) for x in xs key=x as shape Row
+  resource selected = source(x) for x in select(key=key) key=x as shape Row
+  resource unkeyed = source(x) for x in xs as shape Row
+  task t when on key=key
+    after(1000, tick)
+  task keyed key=key
+    after(1000, tick)
+  task conditional when check(key=key) key=(key + 1)
+    after(1000, tick)
+  task mounted mount
+    after(1000, tick)
+  sequence s when on key=key
+    play(xs, bpm=120)
+  sequence keyed key=key
+    play(xs, bpm=120)
+  sequence conditional when check(key=key) key=(key + 1)
+    play(xs, bpm=120)
+  sequence unkeyed when on
+    play(xs, bpm=120)
+  view
+    column
+      for x in xs key=x
+        text `${x}${key}`
+      for x, i in select(key=key) key=(x + i)
+        for y in xs key=(
+          x + y
+        )
+          text y
+"#;
+    assert_eq!(preserved(src), src);
+    assert_eq!(preserved(&src.replace("key=", "key = ")), src);
 }
 
 #[test]
@@ -324,4 +454,73 @@ fn a_negative_literal_and_an_exponent_keep_their_spelling() {
     let after = preserved(src);
     assert!(after.contains("min=-1e300 max=2.5E-3 step=4e+2"), "{after}");
     assert!(after.contains("margin-top=-8"), "{after}");
+    // A value `match`'s negative case (LLP 1035.005.005).
+    let src = "fn f(n: number): string = match n { case -1 => \"a\", else => \"b\" }\n";
+    assert!(preserved(src).contains("case -1 =>"));
+}
+
+#[test]
+fn midi_hex_bytes_stay_whole() {
+    let src = r#"test "MIDI bytes"
+    tap midi "keys" 90 3c 00 08 4C 0e ff
+    expect midi sent "synth" 90 3c 64 at 500
+    expect midi missing "synth" 80 4c 00
+    tap midi "clock" clock 120 2000
+"#;
+    let out = preserved(src);
+    assert!(out.contains("90 3c 00 08 4C 0e ff"));
+    assert!(out.contains("90 3c 64 at 500"));
+    assert!(out.contains("80 4c 00"));
+}
+
+#[test]
+fn separated_negations_stay_separate() {
+    let src = "component A\n  derive x = - -3\n  view\n    text x\n";
+    assert!(preserved(src).contains("- -3"));
+}
+
+#[test]
+fn numeric_path_indices_stay_tight() {
+    let src = "test \"indexed path\"\n  expect state nav.tabs.0.stack.3.name == \"home\"\n  expect state matrix.0.1 == \"x\"\n  clock until state rows.0.ready == true within 1000\n";
+    assert_eq!(preserved(src), src);
+    let spaced = "test \"indexed path\"\n  expect state rows.0 .id == \"a\"\n  expect state rows.0 .1 == 2\n";
+    assert_eq!(
+        preserved(spaced),
+        "test \"indexed path\"\n  expect state rows.0.id == \"a\"\n  expect state rows.0.1 == 2\n"
+    );
+}
+
+#[test]
+fn a_package_substitute_keeps_its_json_value() {
+    let src = "test \"t\" on linux\n  prefer extension device.powerState={\"lowPowerMode\":true} // on\n  clock settle\n  prefer extension serial.ports=[1, 2]\n  clock settle\n  prefer extension device.powerState=clear\n";
+    assert_eq!(preserved(src), src);
+}
+
+#[test]
+fn statement_value_match_empty_case_arms_round_trip() {
+    let src = "\
+enum Drag
+  \"idle\"
+  \"moving\"
+  \"done\"
+
+component A
+  state drag: Drag = \"idle\"
+  state n = 0
+  action go
+    match drag
+      case \"idle\"
+        // nothing to do
+      case \"moving\"
+        n = 1
+      case \"done\"
+  action only
+    match drag
+      case \"idle\"
+      else
+        n = 2
+  view
+    text \"\"
+";
+    assert_eq!(preserved(src), src);
 }

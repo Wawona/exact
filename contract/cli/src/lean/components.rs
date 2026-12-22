@@ -36,12 +36,22 @@ fn emit_file(
     name: &str,
     strings: Option<std::sync::Arc<contract_types::strings::Strings>>,
 ) -> Result<String, CompileError> {
+    // `Contract.Components` has no `slot` lines yet (LLP 1006 §2); the
+    // expanded program `contract lean` emits holds none.
+    if let Some(first) = file.components.iter().find_map(|c| c.exposes.first()) {
+        return Err(super::refuse(
+            "the Lean component model does not hold a `slot`'s names yet; `contract lean` emits the expanded program",
+            first.span,
+        ));
+    }
     let checked = contract_types::check_all(file, false, contract_lower::tags::style, strings)
         .map_err(|mut all| CompileError::from(all.swap_remove(0)))?;
     let e = Emitter {
         out: String::new(),
         checked: &checked,
         root: checked.expanded.root.clone(),
+        format_used: Default::default(),
+        records: Default::default(),
     };
     e.components(name)
 }
@@ -80,7 +90,8 @@ impl Emitter<'_> {
         let _ = writeln!(o, "  routes := {},", self.routes_list());
         let _ = writeln!(o, "  router := {},", self.router());
         let _ = writeln!(o, "  strings := {},", self.strings_list());
-        let _ = writeln!(o, "  locale := {}", self.locale());
+        let _ = writeln!(o, "  locale := {},", self.locale());
+        let _ = writeln!(o, "  format := {}", self.format());
         o.push_str("}\n");
         let head = format!(
             "def {name} : Contract.Components.CProgram := {{\n  shapes := {},\n",
@@ -131,14 +142,17 @@ impl Emitter<'_> {
                 }
             ));
         }
+        // The root's view holds the `notfound` screen the compiler writes
+        // (LLP 1116.009 D2), as the expanded root does.
+        let file = self.checked.file;
+        let screen = (k == 0 && contract_syntax::implicit_notfound(file))
+            .then(|| contract_syntax::implicit_notfound_view(file.routes.as_ref()?, &c.view))
+            .flatten();
         let mut ids = 0usize;
-        let view = self.cnodes(&c.view, &mut ids)?;
-        let resources = self.resources_list(c, ct)?;
-        let (mutations, tasks) = if k == 0 {
-            (self.mutations_list(c, ct), self.tasks_list(c)?)
-        } else {
-            ("[]".into(), "[]".into())
-        };
+        let view = self.cnodes(screen.as_deref().unwrap_or(&c.view), &mut ids)?;
+        let resources = self.resources_list(c, ct, &[])?;
+        let mutations = self.mutations_list(c, ct, &[], &[])?;
+        let tasks = self.tasks_list(c, &[], &[])?;
         Ok(format!(
             "{{\n      name := {}, props := [{}], injects := [{}], provides := [{}], slot := {},\n      \
              states := [{}],\n      derives := {},\n      resources := {},\n      mutations := {},\n      \
@@ -177,7 +191,7 @@ impl Emitter<'_> {
                 children,
                 ..
             } => {
-                let (props, handlers) = self.attrs(attrs)?;
+                let (props, handlers) = self.attrs(tag, attrs)?;
                 format!(
                     "(.element {} {} [{}] [{}] {})",
                     string(tag),

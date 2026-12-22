@@ -24,6 +24,42 @@ impl Wake {
             self.changed.notify_one();
         }
     }
+    pub fn notify_all(&self) {
+        let mut sequence = self.sequence.lock().unwrap();
+        *sequence = sequence.wrapping_add(1);
+        if self.waiters.load(Ordering::Relaxed) > 0 {
+            self.changed.notify_all();
+        }
+    }
+    pub fn sequence(&self) -> u64 {
+        *self.sequence.lock().unwrap()
+    }
+    /// Monotonic, sequence-checked timed wait returning once `(sequence & mask)`
+    /// differs from `(observed & mask)` or `timeout` elapses.
+    pub fn wait_since_mod(&self, observed: u64, mask: u64, timeout: std::time::Duration) -> u64 {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut seq = self.sequence.lock().unwrap();
+        if (*seq & mask) != (observed & mask) {
+            return *seq;
+        }
+        if timeout.is_zero() {
+            return *seq;
+        }
+        self.waiters.fetch_add(1, Ordering::Relaxed);
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next, timed) = self.changed.wait_timeout(seq, remaining).unwrap();
+            seq = next;
+            if (*seq & mask) != (observed & mask) || timed.timed_out() {
+                break;
+            }
+        }
+        self.waiters.fetch_sub(1, Ordering::Relaxed);
+        *seq
+    }
 }
 
 pub(crate) struct BudgetAccount {
@@ -51,13 +87,15 @@ impl BudgetAccount {
     }
     pub fn available(&self) -> u64 {
         let s = self.usage.lock().unwrap();
-        self.budget
-            .load(Ordering::Relaxed)
+        self.budget()
             .saturating_sub(s.resident_bytes + s.reserved_bytes)
+    }
+    pub fn budget(&self) -> u64 {
+        self.budget.load(Ordering::Relaxed)
     }
     pub fn reserve(self: &Arc<Self>, bytes: u64) -> Result<AllocationReservation, Refusal> {
         let mut usage = self.usage.lock().unwrap();
-        let budget = self.budget.load(Ordering::Relaxed);
+        let budget = self.budget();
         if bytes > budget {
             return Err(Refusal::TooLarge);
         }

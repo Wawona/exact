@@ -1,6 +1,83 @@
 use super::*;
 
 impl<D: DataSource> Runner<D> {
+    /// Tell the kernel which buttons of `created` handle a press, as their
+    /// plan sites say: an Apple host draws only those as a segmented
+    /// control's segments (`Kernel::set_presses`). A site's handlers never
+    /// change.
+    pub(super) fn mark_presses(&mut self, created: &[exact_kernel::NodeKey]) {
+        use exact_kernel::style::metrics::{column, Column};
+        if !matches!(column(), Column::Ios | Column::Mac) {
+            return;
+        }
+        let arena = self.kernel.arena();
+        let presses: Vec<ViewId> = (created.iter())
+            .filter(|key| {
+                matches!(
+                    arena.node_type(key.index),
+                    exact_kernel::NodeType::Pressable | exact_kernel::NodeType::Control
+                )
+            })
+            .map(|key| arena.local_id(key.index))
+            .filter(|&view| {
+                self.ids.site(view).is_some_and(|node| {
+                    let handlers = self.plan.node(node).handlers;
+                    handlers.len > 0
+                        && handlers
+                            .iter()
+                            .any(|h| self.plan.handler(h).event == EventKind::Press)
+                })
+            })
+            .collect();
+        if !presses.is_empty() {
+            self.kernel.set_presses(&presses);
+        }
+    }
+
+    /// Rewrite a batch to publish the final placement by `portal`
+    /// (LLP 1013.002 D2); every kernel commit with structure passes here.
+    pub(super) fn place_portals(&mut self, ops: &mut Vec<exact_kernel::Op>) {
+        if let (Some(tree), false) = (self.tree.as_mut(), self.kernel.is_detached()) {
+            tree.place(&self.plan, &self.sites, ops, &mut self.notes);
+        }
+    }
+
+    /// The `portal` movers alive and shown nowhere (LLP 1013.002 D5): each
+    /// heads a subtree a host keeps, unattached, beside the roots' trees.
+    pub fn hidden_movers(&self) -> Vec<ViewId> {
+        self.tree
+            .as_ref()
+            .map(|t| t.hidden_movers())
+            .unwrap_or_default()
+    }
+
+    /// Each `portal` mover shown away from its declaration or hidden, with
+    /// its declaration parent, in id order.
+    pub fn declared_parents(&self) -> Vec<(ViewId, ViewId)> {
+        (self.tree.as_ref())
+            .map(|t| t.declared_parents())
+            .unwrap_or_default()
+    }
+
+    /// A mover's declaration parent: the next step of an event's path up
+    /// from it (LLP 1013.002 D1), where a host walks that path itself.
+    pub fn declared_parent(&self, view: ViewId) -> Option<ViewId> {
+        self.tree.as_ref().and_then(|t| t.declared_parent(view))
+    }
+
+    /// The views a destroy in the batch just placed leaves alive: each
+    /// extracted mover's subtree, which the kernel still shows inside the
+    /// destroyed node until the batch applies.
+    pub(super) fn kept_by_portals(&self) -> std::collections::HashSet<ViewId> {
+        let arena = self.kernel.arena();
+        (self.tree.iter())
+            .flat_map(|t| t.extracted())
+            .filter_map(|v| self.kernel.node(*v))
+            .flat_map(|n| arena.subtree(n.key.index))
+            .map(|slot| arena.local_id(slot))
+            .collect()
+    }
+
     pub(super) fn apply(
         &mut self,
         mut ops: Vec<exact_kernel::Op>,
@@ -12,6 +89,8 @@ impl<D: DataSource> Runner<D> {
             prefix.append(&mut ops);
             ops = prefix;
         }
+        self.place_portals(&mut ops);
+        self.admit_drag_files(&mut ops);
         let change = self.router_change()?;
         let live_undo = self.prepare_live_times(&mut ops);
         let axes = self.prepare_text_axes(&ops);
@@ -30,6 +109,8 @@ impl<D: DataSource> Runner<D> {
                     return Err(e.into());
                 }
             };
+        self.mark_presses(&receipt.created);
+        self.update_resize_observations(&receipt);
         let renewed = self.settle_shown(shown, &mut receipt);
         self.tally(&ops, &receipt.touched);
         for note in std::mem::take(&mut self.notes) {
@@ -47,10 +128,13 @@ impl<D: DataSource> Runner<D> {
             let kernel = &self.kernel;
             self.ids.retain(|view| kernel.node(view).is_some());
         }
-        let cleanup = self.reconcile_reorder()?;
+        let mut cleanup = self.reconcile_reorder()?;
+        self.place_portals(&mut cleanup);
         if !cleanup.is_empty() {
             self.batch += 1;
             let tail = self.kernel.apply(0, self.batch, &cleanup)?;
+            self.mark_presses(&tail.created);
+            self.update_resize_observations(&tail);
             self.tally(&cleanup, &tail.touched);
             take_tail(&mut receipt, tail);
         }
@@ -60,6 +144,37 @@ impl<D: DataSource> Runner<D> {
         }
         self.commit_router(change);
         self.retire_holds();
+        self.refresh_drag_leave_scopes();
+        self.note_receipt(&receipt);
+        // Recycle pure scalar paint/transform patch boxes so per-frame updates
+        // avoid allocating fresh `Box<StyleProps>` values.
+        const MAX_PATCH_POOL: usize = 512;
+        if self.patch_pool.len() < MAX_PATCH_POOL {
+            let mut scalar = exact_kernel::StyleMask::EMPTY;
+            scalar.set(exact_kernel::StyleId::Translate);
+            scalar.set(exact_kernel::StyleId::TranslatePercent);
+            scalar.set(exact_kernel::StyleId::TranslateZ);
+            scalar.set(exact_kernel::StyleId::Opacity);
+            scalar.set(exact_kernel::StyleId::Rotate);
+            scalar.set(exact_kernel::StyleId::RotateAxis);
+            scalar.set(exact_kernel::StyleId::Scale);
+            for op in ops {
+                if self.patch_pool.len() >= MAX_PATCH_POOL {
+                    break;
+                }
+                if let exact_kernel::Op::SetStyle { mut patch, .. } = op {
+                    let affected = patch.mask.union(patch.written);
+                    if !affected.is_empty()
+                        && affected.minus(scalar).is_empty()
+                        && patch.relative.is_empty()
+                    {
+                        patch.clear(affected);
+                        debug_assert_eq!(*patch, exact_kernel::StyleProps::default());
+                        self.patch_pool.push(patch);
+                    }
+                }
+            }
+        }
         Ok(receipt)
     }
 }

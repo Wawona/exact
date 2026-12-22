@@ -5,39 +5,44 @@
 // 127.0.0.1 only, as the app's `serve` verb does unless given --lan.
 // Usage: bun host/web/serve.mjs [<dir> | --origin <dir>] [--port <n>] [--loopback|--lan]
 import { createServer } from 'node:http';
-import { createServer as createSocketServer } from 'node:net';
-import { brotliCompress, brotliCompressSync, constants as zlib, gzip, gzipSync } from 'node:zlib';
+import { brotliCompressSync, constants as zlib, createBrotliCompress, createGzip, gzipSync } from 'node:zlib';
 import { createHash, randomBytes } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { arch, cpus, networkInterfaces, platform } from 'node:os';
 import { basename, dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { filesystem, filesystemRead } from '../../scripts/filesystem.mjs';
+import { filesystem, filesystemRead, filesystemTree } from '../../scripts/filesystem.mjs';
 import { withLock } from './build-lock.mjs';
-import { canonicalBytes } from '../../scripts/deploy-signing.mjs';
-import { copyShaders, developmentURLScheme, resolveApp, webDist, webHostFiles } from '../../scripts/app.mjs';
+import { linkedSourcesChanged } from '../../scripts/web-build.mjs';
+import { canonicalBytes, readAssetIndex } from '../../scripts/deploy-signing.mjs';
+import { copyShaders, resolveApp, webDist, webHostFiles } from '../../scripts/app.mjs';
 import { settingChanges } from '../../js/bake/src/__exact_env.mjs';
-import { acceptsHTML, appDocumentPath, webRequestURL, parseWebRoot, sha256, webReleasePath, webRootPath } from '../../scripts/origin.mjs';
-import { canonical, matchPattern } from '../web-js/route-pattern.js';
+import { acceptsHTML, appDocumentPath, hasOriginStreams, prefersMarkdown, reservedPath, webRequestURL, parseWebRoot, sha256, webReleasePath, webRootPath } from '../../scripts/origin.mjs';
+import { canonical, filePathOf, matchPattern, withoutBase, withBase } from '../web-js/route-pattern.js';
 import { guardFlags } from '../../scripts/help.mjs';
-
-import { INSTALL_FILES, INSTALL_PUBLIC, INSTALL_ROOT, installRoute, installNetworkPage } from '../../scripts/install-page.mjs';
-import { generationOf, keepGeneration, reapGenerations, servedFile, withGenerationBase } from './generations.mjs';
+import { slashRelative, within } from '../../scripts/paths.mjs';
+import { webPathQuery } from './navigation/urls.js';
+import { INSTALL_FILES, INSTALL_PUBLIC, installRoute, installNetworkPage } from '../../scripts/install-page.mjs';
+import { compressible, acceptedEncodings, bodyDigest, byteRange, compressionCache, matchesETag } from './compression.mjs';
+import { buildBase, foreignBeside, generationPath, keepGeneration, reapGenerations, servedFile, treeNames } from './generations.mjs';
+import { hostedPage, sendNoFile } from './hosting-rule.mjs';
+import { builtFile } from '../web-js/content-names.mjs';
 
 const PUBLIC_FILES = new Set([
   ...INSTALL_PUBLIC,
   ...Object.keys(webHostFiles()).map(name => '/' + name),
-  '/app.js', '/app.hbc', '/app.module.json', '/app.plan', '/app.wasm', '/exact.json',
+  '/app.js', '/app.hbc', '/app.module.json', '/app.plan', '/app.wasm', '/assets.json', '/exact.json',
   '/gpu.js', '/gpu_bg.wasm', '/markup-editor.wasm', '/textflow.wasm', '/index.html', '/manifest.json',
+  '/shell.html', '/404.html', '/robots.txt', '/sitemap.xml',
   // The one dot path a static origin serves: the deep-link association
-  // file bake generates (LLP 1030 D1), read by Apple's CDN over HTTPS.
-  '/.well-known/apple-app-site-association',
+  // file the web build writes (LLP 1030 D1), read by Apple's CDN over HTTPS.
+  '/.well-known/apple-app-site-association', '/.well-known/assetlinks.json',
 ]);
 // `/gpu/`: each declared GPU module's wasm and its glue (LLP 1009 D6).
 // `/stages/`: the core's staged capabilities, named by digest (LLP 1047.000).
 // `/modules/`: the app's native-module web executor (LLP 1024 D3), page code.
-const PUBLIC_TREES = ['/assets/', '/deck/', '/shaders/', '/rust/', '/gpu/', '/stages/', '/modules/', '/plans/', '/activities/'];
+const PUBLIC_TREES = ['/assets/', '/deck/', '/shaders/', '/rust/', '/gpu/', '/stages/', '/packages/', '/modules/', '/plans/', '/activities/'];
 const REQUIRED_BUILD_FILES = ['app.plan', 'app.wasm', 'exact.json', 'glue.js', 'navigation.js', 'index.html', 'manifest.json'];
 // An origin's update streams (LLP 1030.000 D7; `scripts/origin.mjs`):
 // `.exact/blobs/<sha256>` and `.exact/<channel>/<compatibility id>/…` — the
@@ -47,30 +52,6 @@ const UPDATE_TREE = '/.exact/';
 // The web's auth callback page and its script (LLP 1069.006 D4), under the
 // update tree: never stored, and sent with no referrer.
 export const AUTH_CALLBACK = '/.exact/auth/callback';
-
-/** Dev-only opening instructions. Never infers installation or publishes a
- * build. `links` are the token-bearing opening links this Mac's development
- * clients admit for the page's origin (`developmentLinks`, LLP 1030.000 §7). */
-export function developmentOpenPage(app, links = [], page = '/') {
-  const escape = value => String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-  const name = escape(app.displayName), crate = escape(app.crate('apple')), url = escape(page);
-  const scheme = developmentURLScheme(app.id);
-  const labels = { macos: 'Open in the Mac client', 'ios-simulator': 'Open in the Simulator client', ios: 'Open in the iPhone or iPad client' };
-  const native = links.map(link => `<a class="native" href="${escape(link.href)}">${escape(labels[link.destination] ?? 'Open in native client')}</a>`).join('');
-  return `<!doctype html><html lang="${escape(app.manifest.lang ?? 'en')}"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="referrer" content="no-referrer"><title>Open ${name}</title>
-<style>body{font:17px/1.5 system-ui;margin:0;background:#f4f5f8;color:#172033}main{max-width:620px;margin:6vh auto;padding:28px}h1{line-height:1.15}a{color:#164bc4}nav{display:flex;flex-wrap:wrap;gap:14px;margin:28px 0}nav a{padding:12px 18px;border:1px solid #164bc4;border-radius:10px;text-decoration:none}nav a.native{background:#164bc4;color:white}input{box-sizing:border-box;width:100%;padding:12px;font:14px ui-monospace,monospace}pre{overflow:auto;background:#e7eaf0;padding:12px;border-radius:8px}small{color:#4b566b}</style>
-<main><small>Exact · development</small><h1>Open ${name}</h1>
-<p>One app URL. Use the browser here, or hand it to this app’s installed native development client.</p>
-<nav>${native}<a id="browser" href="${url}">Continue in browser</a></nav>
-${native ? '' : '<p id="status" role="status">No development client built on this Mac admits this server yet; build one with <code>--url</code> as below.</p>'}
-<label for="url">App URL — also works in the native menu’s Open Project</label><input id="url" readonly value="${url}">
-<details${native ? '' : ' open'}><summary>Need a native client?</summary><p>Build this app’s client from its source workspace against this server. A client built with <code>--url</code> opens <code>${scheme}://open?url=…&amp;token=…</code> links for that server only, with a token made for that build.</p>
-<h2>macOS</h2><pre>bun host/apple/build.mjs ${crate} --bundle --url ${url}</pre><p>Open the printed <code>.app</code> once, then return here. This is a local development bundle, not a notarized download.</p>
-<h2>iPhone / iPad</h2><pre>bun host/apple/build.mjs --device ${crate} --url ${url}</pre><p>Connect an unlocked, paired device to the signing Mac. Developer Mode and a matching provisioning profile are required. Allow Local Network access and keep the app visible; the dev server needs <code>--lan</code>.</p>
-<p>For an external app, use its existing <code>EXACT_APP_DIR</code> setup. A cloud workspace needs a device-reachable URL and a Mac builder; automatic cloud builds, downloads and Exact2 Go are not available in this flow yet.</p></details>
-<p><small>Open only a development server you trust. This page cannot detect whether a client is installed; it lists the clients built on this Mac. The native loader still checks compatibility and may refuse the app. LAN addresses require the same network.</small></p></main></html>`;
-}
 
 function staticRelative(name) {
   if (typeof name !== 'string' || !name || name.startsWith('/') || name.includes('\\') || name.includes('\0')) throw new Error(`not a relative static-file path: ${JSON.stringify(name)}`);
@@ -113,12 +94,22 @@ export function moduleCards(files, appId) {
     return [key, { bytes: bytes.length, sha256: sha256(bytes) }];
   }));
 }
-export function retainDevGeneration(cache, epoch, seq, files, quota = DEV_GENERATION_CACHE_BYTES, previousToken = null) {
+export function retainDevGeneration(cache, epoch, seq, files, quota = DEV_GENERATION_CACHE_BYTES, previousToken = null, batch = 64 * 1024 * 1024) {
   if (!/^[0-9a-f]{32}$/.test(epoch) || !Number.isSafeInteger(seq) || seq < 0) throw new Error('invalid dev generation identity');
+  // The assets the index names are kept once, by digest, for every generation. One request cannot hold a large
+  // generation: batches of new assets go first, each admitted with the bytes still to come (`reserve`).
+  const root = resolve(cache), index = files.get('assets.json'), own = {}, fresh = new Map(), sent = [], kept = new Set(filesystem({ op: 'list', root, path: 'blobs' }) ?? []);
+  const digests = new Map(index ? JSON.parse(index).assets.map((asset) => [asset.name, asset.sha256]) : []);
+  for (const [name, bytes] of files) { const digest = digests.get(name); if (!digest) own[staticRelative(name)] = bytes; else if (!kept.has(digest)) fresh.set(digest, bytes); }
+  let reserve = [...Object.values(own), ...fresh.values()].reduce((sum, bytes) => sum + bytes.length, 0), blobs = {}, pending = 0, result;
+  const send = (more) => { reserve -= pending; result = filesystem({ op: 'retain', root, path: `${epoch}/${seq}`, quota, previousToken, blobs, reserve: more ? 0 : reserve, ...more }); previousToken = result.token; sent.push(...Object.keys(blobs)); blobs = {}; pending = 0; };
   try {
-    return filesystem({ op: 'retain', root: resolve(cache), path: `${epoch}/${seq}`, quota, previousToken,
-      files: Object.fromEntries([...files].map(([name, bytes]) => [staticRelative(name), Buffer.from(bytes).toString('base64')])) });
+    for (const [digest, bytes] of fresh) { blobs[digest] = Buffer.from(bytes).toString('base64'); if ((pending += bytes.length) >= batch) send(); }
+    send({ files: Object.fromEntries(Object.entries(own).map(([name, bytes]) => [name, Buffer.from(bytes).toString('base64')])) });
+    return result;
   } catch (error) {
+    // A refused publication's blobs that no published generation names are not left charged against the quota.
+    if (sent.length) try { filesystem({ op: 'release', root, blobs: sent }); } catch (release) { error.message += `; its kept assets were not released: ${release.message}`; }
     if (error.message.includes('cache quota exceeded')) throw new Error(`dev generation cache is full: ${resolve(cache)}; close all pages and native dev connections before manually removing this cache, then restart the dev server`);
     throw error;
   }
@@ -131,19 +122,20 @@ function* devGenerationRead(cache, pathname) {
     const match = /^\/__dev\/generation\/([0-9a-f]{32})\/([0-9]+)\/(.+)$/.exec(pathname);
     if (!match) return null;
     const name = staticRelative(decodeURIComponent(match[3]));
-    if (!['app.plan', 'app.plan.map.json', 'exact.json', ...Object.values(MODULE_FILES)].includes(name) && !PUBLIC_TREES.some((tree) => ('/' + name).startsWith(tree))) return null;
+    if (!['app.plan', 'app.plan.map.json', 'assets.json', 'exact.json', ...Object.values(MODULE_FILES)].includes(name) && !PUBLIC_TREES.some((tree) => ('/' + name).startsWith(tree))) return null;
     const prefix = `${match[1]}/${match[2]}`;
     const raw = (yield { op: 'get', root: resolve(cache), path: `${prefix}/exact.json` });
     if (raw === null) return null;
     const envelopeBytes = Buffer.from(raw, 'base64');
     const envelope = JSON.parse(envelopeBytes.toString('utf8'));
-    if (envelope.dev?.epoch !== match[1] || String(envelope.dev?.seq) !== match[2]) return null;
-    if (name === 'exact.json') return { name, body: envelopeBytes };
+    if (envelope.dev?.epoch !== match[1] || String(envelope.dev?.seq) !== match[2]) return null; if (name === 'exact.json') return { name, body: envelopeBytes };
     const moduleKey = Object.keys(MODULE_FILES).find(key => MODULE_FILES[key] === name);
     const rustCard = Object.values(envelope.rust ?? {}).flatMap(v => [v.receipt, v.module]).find(card => card.url?.endsWith('/' + name) || card.url === name);
-    const card = name === 'app.plan.map.json' ? envelope.dev.sourceMap : name === 'app.plan' ? envelope.plan : moduleKey ? envelope.module?.[moduleKey] : rustCard ?? envelope.assets?.find((asset) => asset.name === name);
+    let card = name === 'app.plan.map.json' ? envelope.dev.sourceMap : name === 'app.plan' ? envelope.plan : name === 'assets.json' ? envelope.assets : moduleKey ? envelope.module?.[moduleKey] : rustCard;
+    let path = `${prefix}/${name}`;
+    if (!card && envelope.assets) { const index = (yield { op: 'get', root: resolve(cache), path: `${prefix}/assets.json` }); card = index !== null && readAssetIndex(envelope.assets, Buffer.from(index, 'base64')).find((asset) => asset.name === name); path = `blobs/${card?.sha256}`; }
     if (!card) return null;
-    const value = (yield { op: 'get', root: resolve(cache), path: `${prefix}/${name}` });
+    const value = (yield { op: 'get', root: resolve(cache), path });
     if (value === null) return null;
     const body = Buffer.from(value, 'base64');
     if (body.length !== card.bytes || sha256(body) !== card.sha256) return null;
@@ -155,8 +147,8 @@ function* devGenerationRead(cache, pathname) {
 export function readDevGeneration(cache, pathname) { return runReads(devGenerationRead(cache, pathname)); }
 export function readDevGenerationAsync(cache, pathname) { return runReadsAsync(devGenerationRead(cache, pathname)); }
 
-/** Every regular file under a static source tree, sorted and refused when
- * the root or any entry is a symlink or another special filesystem object. */
+/** Static files other than Finder's `.DS_Store` metadata, sorted and refused
+ * when the root or any entry is a symlink or another special filesystem object. */
 export function listStaticFiles(source) {
   return Object.keys(filesystem({ op: 'names', root: resolve(source) }));
 }
@@ -196,14 +188,6 @@ export function applyShaderTreeChange(app, target, validate = null) {
     copyShaders(app, source);
     return applyStaticTreeChange(source, target, validate);
   } finally { rmSync(source, {recursive:true,force:true}); }
-}
-
-/** Copy one complete static source tree under the same no-symlink policy
- * used by the live candidate path. Intended for private build stages. */
-export function copyStaticTree(source, target) {
-  // Capture the whole source through one root handle before exposing bytes
-  // to the private candidate. A link/race fails before the caller commits it.
-  filesystem({ op: 'copy', root: resolve(source), target: resolve(target) });
 }
 
 function optionalInfo(path) {
@@ -249,9 +233,15 @@ export function syncStaticTree(source, target, validate = null) {
   }
 }
 
-function staticTreeSnapshot(root) {
-  return new Map(Object.entries(filesystem({ op: 'tree', root: resolve(root), optionalRoot: true }) ?? {}).map(([name, bytes]) => [name, Buffer.from(bytes, 'base64')]));
+/** Package `appDir`'s static trees into `output`, checking every folder name once before any tree is replaced.
+ * Each replaces `output`'s copy whole: dropped files, Finder `.DS_Store` metadata and absent trees are removed. */
+export function packageStaticTrees(appDir, output, trees) {
+  const names = Array.isArray(trees) ? [...trees] : null;
+  if (!names || !names.every((tree) => typeof tree === 'string' && /^[A-Za-z0-9_-]+$/.test(tree))) throw new TypeError(`packageStaticTrees requires plain folder names: ${JSON.stringify(names ?? trees)}`);
+  for (const tree of names) syncStaticTree(resolve(appDir, tree), resolve(output, tree));
 }
+
+const staticTreeSnapshot = (root) => filesystemTree(resolve(root)) ?? new Map();
 
 /** Atomically reconcile a watched whole-tree creation/deletion and return
  * only changed leaf rows. Root events are common when Darwin removes a
@@ -444,7 +434,7 @@ const stillBuild = (dist, was) => { const now = buildRoot(dist); return !!now &&
 /** Resolve and read together, retrying when a build rename moved the path
  * between those operations. The opened response is wholly old or wholly
  * new; a request never observes the rename window as a synthetic 404. */
-function* publishedFile(dist, pathname) {
+function* publishedFile(dist, pathname, unread) {
   let route;
   try { route = installRoute(decodeURIComponent(pathname === '/' ? '/index.html' : pathname)); }
   catch { return null; }
@@ -458,7 +448,7 @@ function* publishedFile(dist, pathname) {
   if (release) {
     const name = release[2] || 'index.html';
     if (!releaseFile(name)) return null;
-    staticRelative(name);
+    try { staticRelative(name); } catch { return null; }
     const rel = `${webReleasePath(release[1])}/${name}`;
     const body = (yield { op: 'get', root: resolve(dist), path: rel });
     return body === null ? null : { path: resolve(dist, rel), route: '/' + name, body: Buffer.from(body, 'base64'), immutable: true, published: true };
@@ -471,17 +461,20 @@ function* publishedFile(dist, pathname) {
   if (!card || !releaseFile(card.name)) return null;
   const rel = `${webReleasePath(root.id)}/${card.name}`;
   const value = (yield { op: 'get', root: resolve(dist), path: rel });
-  if (value === null) return null;
+  if (value === null) return unread;
   const body = Buffer.from(value, 'base64');
-  if (body.length !== card.bytes || sha256(body) !== card.sha256) return null;
-  return { path: resolve(dist, rel), route, body, immutable: false, published: true };
+  if (body.length !== card.bytes || sha256(body) !== card.sha256) return unread;
+  return { path: resolve(dist, rel), route, body, immutable: false, published: true, inventory: root.files };
 }
 
-function* staticRead(dist, pathname) {
+/** The file at a path, or null. `unread` is the answer for a file that is there and was not read (a read that failed,
+ * a published file that is not its card's bytes, a pointer that does not parse), for a caller that tells that from
+ * a file that is absent. */
+function* staticRead(dist, pathname, unread = null) {
   try {
-    const published = yield* publishedFile(dist, pathname);
+    const published = yield* publishedFile(dist, pathname, unread);
     if (published !== undefined) return published;
-  } catch { return null; } // a malformed pointer or unsafe path never falls back to stale files
+  } catch { return unread; } // a malformed pointer or a failed read never falls back to stale files
   for (let attempt = 0; attempt < 4; attempt++) {
     // (staticFile asks again itself while a build is put in place.)
     const found = staticFile(dist, pathname);
@@ -492,7 +485,7 @@ function* staticRead(dist, pathname) {
     }
     catch { /* retry against dist or dist.previous */ }
   }
-  return null;
+  return unread;
 }
 
 // One route/integrity policy, driven synchronously by build tooling and through
@@ -530,7 +523,7 @@ export function listPublicFiles(dist) {
     }
     out.push(asset.name);
   }
-  for (const tree of ['rust', 'gpu', 'stages']) if (existsSync(resolve(root, tree))) for (const name of listStaticFiles(resolve(root, tree))) out.push(`${tree}/${name}`);
+  for (const tree of ['rust', 'gpu', 'stages', 'packages']) if (existsSync(resolve(root, tree))) for (const name of listStaticFiles(resolve(root, tree))) out.push(`${tree}/${name}`);
   return out.sort();
 }
 
@@ -558,33 +551,49 @@ function planAppId(bytes) {
   return bytes.subarray(36, 36 + idLen).toString('utf8');
 }
 
-// The schema is the wire authority; no table offsets or row sizes are mirrored here.
+// The schema defines the wire layout. The version's high bit requires expanded event records (LLP 1005 §3).
 const planFormat = JSON.parse(readFileSync(new URL('../../plan/tables/format.json', import.meta.url), 'utf8'));
 const planFormatDigest = createHash('sha256').update('EXACT.PLAN.FORMAT.SHA256.V1\0').update(canonicalBytes(planFormat)).digest().subarray(0, 8);
-const renderPolicies = planFormat.enums.RenderPolicy;
+const planFormatVersion = bytes => bytes.readUInt32LE(4) & 0x7fff_ffff;
+
 const routeBuffers = new WeakMap();
 function planRoutes(bytes) {
-  if (routeBuffers.has(bytes)) return routeBuffers.get(bytes);
-  let routes;
-  try { routes = planRouteTable(bytes); } catch { routes = []; } // An absent or unfinished build admits no additional document paths.
-  routeBuffers.set(bytes, routes);
-  return routes;
+  if (!routeBuffers.has(bytes)) {
+    try { routeBuffers.set(bytes, planRouteTable(bytes)); } catch { routeBuffers.set(bytes, null); }
+  }
+  return routeBuffers.get(bytes);
 }
-/** The plan's route table, in its order: each route's name, pattern, render policy and whether it is the
- * `notfound` route (`routes.json`, LLP 1153 D3). Throws on a plan this format does not read. */
-export function planRouteTable(bytes) {
-  if (bytes.subarray(0, 4).toString() !== 'EXPL' || bytes.readUInt32LE(4) !== planFormat.formatVersion
+/** A plan's route table for the hosting rule. A plan this server cannot parse (another format's) is `single`: it is
+ * served as a host with a single fallback page serves a site (LLP 1153 D3.2). */
+const routePlan = (bytes, read = {}) => { const routes = planRoutes(bytes); return { routes: routes ?? [], single: routes === null, ...read }; };
+/** The ordered routes for routes.json (LLP 1153 D3). An unknown plan format throws. */
+export const planRouteTable = bytes => planRows(bytes, 'routes', ['name', 'pattern', 'render', 'notfound']);
+/** The package views placed by this plan, including tags in conditional branches. */
+export const planViewTable = bytes => planRows(bytes, 'views', ['tag', 'extension', 'package', 'displayed', 'binds']);
+
+export function planRows(bytes, name, fields) {
+  if (bytes.subarray(0, 4).toString() !== 'EXPL' || planFormatVersion(bytes) !== planFormat.formatVersion
     || !bytes.subarray(8, 16).equals(planFormatDigest)) throw new Error('unknown plan format');
   let at = 32;
   const take = n => { const start = at; at += n; if (at > bytes.length) throw new Error('truncated plan'); return start; };
   const u32 = () => bytes.readUInt32LE(take(4));
   const decoder = new TextDecoder('utf-8', { fatal: true });
-  const string = () => { const n = u32(); return decoder.decode(bytes.subarray(take(n), at)); };
-  for (const field of planFormat.header) {
-    if (field.codec === 'string') string(); else take(4);
+  const string = (length = u32()) => decoder.decode(bytes.subarray(take(length), at));
+  for (const { codec } of planFormat.header) if (codec === 'string') string(); else take(4);
+  const count = u32(), strings = [], members = [], owners = [];
+  for (let i = 0; i < count; i++) {
+    const tag = u32();
+    if (tag < 0x80000000) {
+      strings.push(string(tag));
+    } else {
+      const owner = tag - 0x80000000, member = u32();
+      if (owner > owners.length || member > members.length) throw new Error('unknown qualified plan name');
+      if (member === members.length) members.push(string());
+      if (owner === owners.length) owners.push(bytes.subarray(take(32), at).toString('hex'));
+      strings.push(`${members[member]}#${owners[owner]}`);
+    }
   }
-  const count = u32(), strings = [];
-  for (let i = 0; i < count; i++) strings.push(string());
+  if (!name) return strings;
   take(u32()); // code pool
   take(u32()); // data pool
   const width = codec => {
@@ -595,27 +604,30 @@ export function planRouteTable(bytes) {
     if (['f64', 'range', 'code', 'bytes'].includes(kind)) return 8;
     throw new Error('unknown plan codec');
   };
-  const routes = [];
+  const rows = [];
   for (const table of planFormat.tables) {
     const count = u32(), size = table.fields.reduce((n, field) => n + width(field.codec), 0);
     const start = take(count * size);
-    if (table.name !== 'routes') continue;
+    if (table.name !== name) continue;
     for (let i = 0; i < count; i++) {
       let offset = start + i * size;
       const row = {};
       for (const field of table.fields) {
-        if (field.name === 'name') row.name = strings[bytes.readUInt32LE(offset)];
-        if (field.name === 'pattern') row.pattern = strings[bytes.readUInt32LE(offset)];
-        if (field.name === 'render') { row.render = renderPolicies[bytes[offset]]; if (!row.render) throw new Error('invalid route render policy'); }
-        if (field.name === 'notfound') { const value = bytes[offset]; if (value > 1) throw new Error('invalid route'); row.notfound = !!value; }
+        if (fields.includes(field.name)) {
+          let value;
+          if (field.codec === 'str') value = strings[bytes.readUInt32LE(offset)];
+          else if (field.codec === 'bool') value = [false, true][bytes[offset]];
+          else value = planFormat.enums[field.codec.slice(5)][bytes[offset]];
+          if (value === undefined) throw new Error(`invalid ${name} ${field.name}`);
+          row[field.name] = value;
+        }
         offset += width(field.codec);
       }
-      if (typeof row.pattern !== 'string' || typeof row.name !== 'string') throw new Error('invalid route pattern');
-      routes.push(row);
+      rows.push(row);
     }
   }
   if (at !== bytes.length) throw new Error('trailing plan bytes');
-  return routes;
+  return rows;
 }
 const servedRoutePlans = new Map();
 function routeFileIdentity(dist, files) {
@@ -627,7 +639,8 @@ function routeFileIdentity(dist, files) {
       return [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs, s.mode].join(':');
     } catch (error) { if (error.code === 'ENOENT') return '-'; throw error; }
   };
-  return [was.root, was.at.dev, was.at.ino, ...files.map(stamp)].join('|');
+  const stamps = files.map(stamp);
+  return { key: [was.root, was.at.dev, was.at.ino, ...stamps].join('|'), missing: stamps.every(value => value === '-') };
 }
 /** The route table of a JS-target build, from the `routes.json` its build writes from the plan: `[]` for none, or
  * for one this does not parse (no route is then declared), and null when it cannot be read: a read that fails, or
@@ -637,39 +650,56 @@ function* servedRouteTable(dist) {
   for (let attempt = 0; attempt < 4; attempt++) {
     let identity, bytes;
     try {
-      identity = routeFileIdentity(dist, ['routes.json']);
+      identity = routeFileIdentity(dist, ['routes.json'])?.key;
       if (!identity) return [];
       const cached = servedRoutePlans.get(key);
       if (cached?.identity === identity) return cached.plan;
       bytes = yield {op: 'get', root: resolve(dist), path: 'routes.json'};
-      if (routeFileIdentity(dist, ['routes.json']) !== identity) continue;
+      if (routeFileIdentity(dist, ['routes.json'])?.key !== identity) continue;
     } catch { continue; }
-    let routes = [];
+    let routes = [], kept = new Set();
     try {
       const table = bytes === null ? null : JSON.parse(Buffer.from(bytes, 'base64').toString('utf8'));
       if (Array.isArray(table?.routes) && table.routes.every((r) => typeof r?.pattern === 'string')) routes = table.routes.map((r) => ({pattern: r.pattern, notfound: r.notfound === true, render: r.render}));
+      kept = new Set(Object.values(table?.files ?? {}).filter((name) => typeof name === 'string').map((name) => `/${name}`));
     } catch { /* not a route table */ }
     if (servedRoutePlans.size >= 32) servedRoutePlans.delete(servedRoutePlans.keys().next().value);
-    servedRoutePlans.set(key, {identity, plan: routes});
+    servedRoutePlans.set(key, {identity, plan: routes, kept});
     return routes;
   }
   return null;
 }
-// Check the build, plan and published head before reading. A producer may
-// rewrite a local plan without replacing its build directory.
+/** The routes of the files the build at `dist` names by content (`routes.json` `files`, LLP 1153.004 D6), read with its
+ * route table: a client may keep them for good. */
+function* servedContentRoutes(dist) {
+  yield* servedRouteTable(dist);
+  return servedRoutePlans.get(`routes:${resolve(dist)}`)?.kept ?? new Set();
+}
+/** The route table a static root's plan declares, with where it was read (`path`; for a release's, `published` and
+ * the release's `inventory`). `{ routes: [] }` where there is no plan: a directory with neither a plan nor a published pointer, and a published
+ * inventory that lists none. Null for a plan that is there and was not read. The build, the plan and the published
+ * head are checked before and after the read: a producer may rewrite a local plan without replacing its build
+ * directory. */
 function* servedRoutePlan(dist) {
   const key = `plan:${resolve(dist)}`;
+  const files = ['app.plan', webRootPath];
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
-      const identity = routeFileIdentity(dist, ['app.plan', webRootPath]);
-      if (!identity) return null;
+      const snapshot = routeFileIdentity(dist, files);
+      // No build root just now (one is being put in place): asked again.
+      if (!snapshot) continue;
+      if (snapshot.missing) return { routes: [] };
+      const identity = snapshot.key;
       const cached = servedRoutePlans.get(key);
       if (cached?.identity === identity) return cached.plan;
       let plan = yield* staticRead(dist, '/app.plan');
-      if (routeFileIdentity(dist, ['app.plan', webRootPath]) !== identity) continue;
-      // Static reads return null for both absence and failure; neither should suppress a retry.
-      if (!plan) return null;
-      plan = {routes: planRoutes(plan.body), path: plan.path, published: plan.published};
+      if (routeFileIdentity(dist, files)?.key !== identity) continue;
+      if (!plan) {
+        const head = yield {op: 'get', root: resolve(dist), path: webRootPath};
+        const root = head === null ? null : parseWebRoot(Buffer.from(head, 'base64'));
+        return root && !root.files.some((file) => file.name === 'app.plan') ? {routes: [], path: resolve(dist, webReleasePath(root.id), 'app.plan'), published: true, inventory: root.files} : null;
+      }
+      plan = routePlan(plan.body, {path: plan.path, published: plan.published, inventory: plan.inventory});
       if (servedRoutePlans.size >= 32) servedRoutePlans.delete(servedRoutePlans.keys().next().value);
       servedRoutePlans.set(key, {identity, plan});
       return plan;
@@ -691,7 +721,7 @@ export async function builtAppMatches(dist, app) {
     const js = marker.target === 'js';
     const files = js ? buildFileCards(root) : await publicFileCards(root);
     const names = new Set(files.map((file) => file.name));
-    if ((js ? JS_BUILD_FILES : REQUIRED_BUILD_FILES).some((name) => !names.has(name))) return false;
+    if ((js ? [...JS_BUILD_FILES, builtFile(root, 'app.js')] : REQUIRED_BUILD_FILES).some((name) => !names.has(name))) return false;
     if (!Array.isArray(marker.files) || marker.files.length !== files.length
       || files.some((file, i) => marker.files[i]?.name !== file.name
         || marker.files[i]?.sha256 !== file.sha256 || marker.files[i]?.bytes !== file.bytes
@@ -714,11 +744,11 @@ export async function builtAppMatches(dist, app) {
 }
 
 // A JS-target build (LLP 1071, `host/web-js/build.mjs`) is whatever its
-// bundler wrote — the entry, content-named chunks, pages at their locations —
-// so the local tools list and serve it as a tree: every regular file whose
-// path has no dot component, never through a symlink. Its completion marker
-// (`host/web/build.mjs`) says `target: 'js'`.
-const JS_BUILD_FILES = ['app.js', 'app.plan', 'index.html'];
+// bundler wrote — the entry and chunks, named by content (`routes.json`),
+// pages at their locations — so the local tools list and serve it as a tree:
+// every regular file whose path has no dot component, never through a
+// symlink. Its completion marker (`host/web/build.mjs`) says `target: 'js'`.
+const JS_BUILD_FILES = ['routes.json', 'app.plan', 'index.html'];
 export function listBuildFiles(dist) {
   const root = realpathSync(dist), out = [];
   const walk = (sub) => {
@@ -736,18 +766,27 @@ export const buildFileCards = (dist) => listBuildFiles(dist).map((name) => {
   const bytes = readFileSync(resolve(dist, name));
   return { name, sha256: sha256(bytes), bytes: bytes.length };
 });
-/** Put the complete build in `stage` (a sibling of `dist`, or on its volume) in place of `dist`; a server reads
- * `dist.previous` meanwhile. Builds that run at once (`test web` beside `agent web`, the dev loop's watcher) each
- * build in a stage of their own and swap here in turn, under `dist.lock`, so none deletes or overwrites the files
- * another is writing (app farm round 1: two of three concurrent builds failed and the third lost `app.css`). */
-export function replaceBuild(stage, dist) {
+/** Publish a private stage on the same volume under `dist.lock` so concurrent builds stay whole.
+ * A server can read `dist.previous` during the swap. */
+export function replaceBuild(stage, dist, beforeSwap) {
   mkdirSync(dirname(dist), { recursive: true });
   withLock(`${dist}.lock`, () => {
+    beforeSwap?.();
     // Before `.previous` goes: it may be the only tree left by a swap that
     // was killed between its renames.
     if (!realDirectory(stage)) throw new Error(`${stage}: no build to put in place`);
+    const foreign = foreignBeside(dist);
+    if (foreign) throw new Error(foreign);
     // No dist (that swap's state): the stage in place first, then `.previous` gone.
-    if (!existsSync(dist)) { renameSync(stage, dist); keepGeneration(`${dist}.previous`, dist); reapGenerations(dist); return; }
+    if (!existsSync(dist)) {
+      renameSync(stage, dist);
+      // This swap did not move `.previous`; another process may have created it during the rename.
+      const foreign = foreignBeside(dist);
+      if (foreign) throw new Error(foreign);
+      keepGeneration(`${dist}.previous`, dist);
+      reapGenerations(dist);
+      return;
+    }
     rmSync(`${dist}.previous`, { recursive: true, force: true });
     // One step where the system has one: dist is the new tree from one
     // instant to the next, never absent, and the old tree is left at the
@@ -760,23 +799,6 @@ export function replaceBuild(stage, dist) {
     catch (error) { if (existsSync(`${dist}.previous`)) renameSync(`${dist}.previous`, dist); throw error; }
     keepGeneration(`${dist}.previous`, dist); reapGenerations(dist);
   });
-}
-
-/** The lines `web-build --out` ends with (LLP 1153 D3): the routes the browser draws, each route a static root
- * cannot render on request, which `serve` renders, then the directory and the rule any static host serves it by, which `serve` applies
- * (`buildTreeFile`). */
-export function hostingNotes(dist, serve = 'bun exact.mjs serve') {
-  const shown = relative(process.cwd(), dist) || '.', routes = JSON.parse(readFileSync(resolve(dist, 'routes.json'), 'utf8')).routes;
-  const missing = existsSync(resolve(dist, '404.html')) ? '404.html with status 404' : 'status 404, a page with shell.html as its body (the client draws the notfound route)';
-  // A public page left at the default reaches its reader last, after the runtime and then its data.
-  const client = routes.filter((r) => r.render === 'client' && !r.notfound).map((r) => r.pattern);
-  return [
-    ...client.length ? [`${client.join(', ')}: render=client, the default, so the browser draws the page only once app.js and its data have loaded; a page every reader sees alike arrives whole sooner as render=request, which serve renders with the API's answer at each request (docs/recipes/website.md)`] : [],
-    ...routes.filter((r) => r.render === 'request' || r.render === 'cached').map((r) => `${r.notfound ? 'notfound' : r.pattern}: render=${r.render}, so serve renders its page ${r.render === 'cached' ? 'and keeps it 60 s' : 'for each request'}; a static host serves its shell, and the client draws it`),
-    `${shown}: the site, for any static host. ${serve} ${shown} serves it by the rule a host applies:`,
-    `  a file at the path; else, for a browser's navigation to a path a route in routes.json matches, shell.html with status 200; else ${missing}.`,
-    '  A host with a single fallback page serves shell.html for every page it lacks; the client then draws the notfound route.',
-  ];
 }
 
 const realDirectory = (path) => { try { return lstatSync(path).isDirectory(); } catch { return false; } };
@@ -830,16 +852,18 @@ export function jsTargetBuild(dist) {
  * index.html (a page rendered at build); else, for an HTML navigation (`acceptsHTML`) whose path a route in the
  * build's `routes.json` matches, `shell.html`. With `miss`, a request the rule finds nothing for gets the build's
  * `404.html`, else, for a navigation to a page, the shell, whose client draws the notfound route; either marked
- * `status: 404`. The previous build answers during a rebuild's rename. */
+ * `status: 404`; and a navigation's other spelling of a page's path gets `status: 301` and the page's `location`. The
+ * previous build answers during a rebuild's rename. */
 export function buildTreeFile(dist, pathname, accept = '', { miss = false } = {}) { return runReads(treeFile(dist, pathname, accept, miss)); }
 export function buildTreeFileAsync(dist, pathname, accept = '', { miss = false } = {}) { return runReadsAsync(treeFile(dist, pathname, accept, miss)); }
 function* treeFile(dist, pathname, accept, miss) {
   let path;
   try { path = installRoute(decodeURIComponent(pathname)); } catch { return null; }
-  // No dot path, but the auth callback page's (LLP 1069.006 D4: `/.exact/auth/…`)
-  // and the install pages and their data (LLP 1030.003 D6a).
-  if (!path.startsWith('/') || path.includes('\\') || path.includes('\0') || (!INSTALL_PUBLIC.includes(path) && path.replace(/^\/\.exact\/auth\//, '/').split('/').some((part) => part.startsWith('.')))) return null;
-  const navigation = acceptsHTML(accept), page = navigation && appDocumentPath(pathname, true);
+  // Hidden paths serve only a declared build page, the auth callback (LLP 1069.006 D4: `/.exact/auth/…`), the
+  // install pages and their data (LLP 1030.003 D6a), or the deep-link association file (`PUBLIC_FILES`).
+  if (!path.startsWith('/') || path.includes('\\') || path.includes('\0') || path.split('/').some(part => part === '.' || part === '..')) return null;
+  const hidden = !PUBLIC_FILES.has(path) && path.replace(/^\/\.exact\/auth\//, '/').split('/').some(part => part.startsWith('.'));
+  const navigation = acceptsHTML(accept);
   // Asked again, three times at most: a build put in place as it was looked up
   // moves the tree it resolved away under it (its files then resolve to
   // where the old tree went).
@@ -852,30 +876,28 @@ function* treeFile(dist, pathname, accept, miss) {
       try { if (at.startsWith(prefix) && realpathSync(at) === at && statSync(at).isFile()) return { path: at, route }; } catch { /* none */ }
       return null;
     };
-    const exact = file(path);
-    if (exact) return exact;
-    const index = file(path.replace(/\/?$/, '/index.html'));
-    // Only a navigation gets the shell; a dotted last segment is a page only when it is no file's extension or a
-    // route matches it (`appDocumentPath`).
-    if (navigation) {
+    const named = filePathOf(pathname).replace(/\/?$/, '/index.html'), decoded = path.replace(/\/?$/, '/index.html');
+    let index = file(named);
+    // A hidden path is only a build route's page, whose file keeps its escapes; an asset directory's is decoded.
+    if (hidden || (!index && named !== decoded && !/%2f/i.test(pathname))) {
       const routes = yield* servedRouteTable(root);
       if (!stillBuild(dist, was)) continue;
-      // A route table that cannot be read is no answer yet (503 when serving), never "no route" (a 404 for a page).
-      if (routes === null) return miss ? { status: 503 } : null;
-      const at = appDocumentPath(pathname, true, routes) ? matchPattern(routes, canonical(pathname)) : -1;
-      const render = at >= 0 ? routes[at].render : null, shell = file('/shell.html'), served = (policy) => policy === 'request' || policy === 'cached';
-      // The shell, with its route's render policy, which `serve` renders in its place (`render=request` or `cached`):
-      // before a directory's index.html for such a route, since the root's is the shell too; a page built for its
-      // path (`render=build`) is served as built.
-      if (shell && served(render)) return { ...shell, render };
-      if (index) return index;
-      if (shell && at >= 0) return { ...shell, render };
-      // A miss: the notfound route's page, with 404, rendered per request where it is declared so.
-      const notfound = routes.find((r) => r.notfound);
-      if (miss && page && shell && served(notfound?.render)) return { ...shell, status: 404, render: notfound.render };
-    } else if (index) return index;
-    const missed = miss && (file('/404.html') ?? (page ? file('/shell.html') : null));
-    if (missed) return { ...missed, status: 404 };
+      const built = routes?.[matchPattern(routes, canonical(pathname))]?.render === 'build';
+      if (hidden) return built ? index : null;
+      if (!built) index = file(decoded);
+    }
+    const exact = /%2f/i.test(pathname) ? null : file(path);
+    if (exact) {
+      const kept = yield* servedContentRoutes(root);
+      if (!stillBuild(dist, was)) continue;
+      return kept.has(exact.route) ? { ...exact, immutable: true } : exact;
+    }
+    const routes = navigation ? yield* servedRouteTable(root) : [];
+    if (navigation && !stillBuild(dist, was)) continue;
+    const result = yield* hostedPage(pathname, {
+      navigation, miss, routes, index, renderRequests: true, file: function* (route) { return file(route); },
+    });
+    if (result || routes === null) return result;
     // None there: asked again only if the build moved meanwhile.
     if (stillBuild(dist, was)) return null;
   }
@@ -886,111 +908,91 @@ const asksPage = (req, pathname) => acceptsHTML(req.headers.accept) || (!!pathna
 /** A JS-target build's file for a request, from the build the page booted (generations.mjs): a document names its
  * generation in its base, and a path under one, or any path for a drive's `pinned` one, is read from that build. A
  * generation kept no more is 410, which the page's glue answers by loading the page again. With `pages` (`serve`'s
- * `sitePages`, LLP 1153 D3.4), a `render=request` or `cached` route's page is rendered for the request in place of
+ * `workerPages`, LLP 1153 D3.4), a `render=request` or `cached` route's page is rendered for the request in place of
  * its shell. With `compression` (`serve`'s, `compressionCache`), it is a site's server: a page goes compressed as the
  * reader accepts, and a file as its warmed variant, revalidated by its ETag; else (the drivers, the dev server) every
  * response is identity and never kept. */
-export async function serveBuildTree(dist, req, res, { pinned = null, pages = null, compression = null } = {}) {
+export async function serveBuildTree(dist, req, res, { base = buildBase(dist), pinned = null, pages = null, compression = null } = {}) {
   // The raw target is refused as serveStatic refuses it (an encoded dot
   // segment); a parsed URL would resolve one into another route.
   const target = webRequestURL(req.url);
-  // A waiting page's answers, kept by the renderer that made it (render.mjs `deferredAnswers`, LLP 1048.007 D10).
-  const answers = target && pages?.answers?.(target.pathname);
-  if (answers) {
-    sendStaticBody(req, res, answers.body, { 'content-type': answers.status === 200 ? 'application/json' : 'text/plain; charset=utf-8', 'cache-control': answers.status === 200 ? 'private, max-age=3600, immutable' : 'no-store' }, answers.status);
-    return;
+  if (target && base !== '/' && target.pathname === base.slice(0, -1)) {
+    res.writeHead(308, { location: base + target.search, 'cache-control': 'no-store' }); res.end(); return;
   }
-  let r = target ? await servedFile(dist, target.pathname, req.headers.accept, { pinned }) : { status: 404 };
+  // Crawlers and association protocols discover these files at the origin root: a file there, never the site's page for a miss.
+  if (target && base !== '/' && /^(?:\/\.well-known\/(?:apple-app-site-association|assetlinks\.json)|\/robots\.txt)$/.test(target.pathname)) {
+    return serveStatic(dist, req, res, undefined, compression, { pages: false });
+  }
+  if (target && withoutBase(target.pathname, base) === null) { res.writeHead(404, { 'cache-control': 'no-store' }); res.end(); return; }
+  const renderFailed = error => {
+    console.error(`render ${target.pathname}: ${error.message}`);
+    res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }); res.end('This page could not be rendered.\n');
+  };
+  // A waiting page's answers, kept by the renderer that made it (render.mjs `deferredAnswers`, LLP 1048.007 D10).
+  let answers;
+  try { answers = target && await pages?.answers?.(withoutBase(target.pathname, base)); } catch (error) { return renderFailed(error); }
+  if (answers) return sendStaticBody(req, res, answers.body, { 'content-type': answers.status === 200 ? 'application/json' : 'text/plain; charset=utf-8', 'cache-control': answers.status === 200 ? 'private, max-age=3600, immutable' : 'no-store' }, answers.status);
+  const under = target && generationPath(target.pathname, base), path = under?.path ?? (target && withoutBase(target.pathname, base)), prefix = under ? target.pathname.slice(0, -path.length) : base.slice(0, -1);
+  const negotiated = !!target && under !== 'bad' && !extname(path), markdown = negotiated && prefersMarkdown(req.headers.accept) ? await servedFile(dist, `${prefix}${path.replace(/\/+$/, '') || '/index'}.md`, req.headers.accept, { pinned, base }) : null;
+  let r = markdown?.status === 200 && markdown.route.endsWith('.md') ? markdown : target ? await servedFile(dist, target.pathname, req.headers.accept, { pinned, base }) : { status: 404 };
   // A request taking any type (curl's) is answered as a navigation where that is a page rendered for it, as any
   // server rendering pages answers it; a route the client draws stays a browser's.
-  if (pages && target && asksPage(req, target.pathname) && !acceptsHTML(req.headers.accept)) {
-    const page = await servedFile(dist, target.pathname, 'text/html', { pinned });
-    if (page.route === '/shell.html' && ['request', 'cached'].includes(page.render)) r = page;
+  if (pages && target && r !== markdown && asksPage(req, path) && !acceptsHTML(req.headers.accept)) {
+    const page = await servedFile(dist, target.pathname, 'text/html', { pinned, base });
+    if (page.status === 301 || page.route === '/shell.html' && ['request', 'cached'].includes(page.render)) r = page;
   }
+  if (markdown && r.status === 404 && (await servedFile(dist, target.pathname, 'text/html', { pinned, base })).status === 404) {
+    const missing = await servedFile(dist, `${prefix}/404.md`, req.headers.accept, { pinned, base });
+    if (missing.status === 200 && missing.route === '/404.md') r = { ...missing, status: 404 };
+  }
+  if (r.status === 301) return sendNoFile(req, res, target, r);
   if (r.status === 410) { res.writeHead(410, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }); res.end(`build generation ${r.id} is no longer kept here: load the page again\n`); return; }
   if (pages && [200, 404].includes(r.status) && r.route === '/shell.html' && ['request', 'cached'].includes(r.render) && ['GET', 'HEAD'].includes(req.method)) {
     let page = null;
-    try { page = await pages(r.id, (r.location ?? target.pathname) + target.search, (name) => req.headers[name]); } catch (error) {
-      console.error(`render ${target.pathname}: ${error.message}`);
-      res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }); res.end('This page could not be rendered.\n'); return;
-    }
+    // A HEAD has no body to send the head of before the render.
+    const header = (name) => (name === 'sec-fetch-dest' && req.method === 'HEAD' ? undefined : req.headers[name]);
+    try { page = await pages(r.id, webPathQuery({ pathname: r.location ? withBase(r.location, base) : target.pathname, search: target.search, href: target.href }), header); }
+    catch (error) { return renderFailed(error); }
     if (page) {
-      const headers = { 'content-type': 'text/html; charset=utf-8', 'cache-control': page.cacheControl, ...(page.acceptCH ? { 'accept-ch': page.acceptCH } : {}), ...(page.retryAfter ? { 'retry-after': page.retryAfter } : {}) };
+      const headers = { 'content-type': page.contentType ?? 'text/html; charset=utf-8', 'cache-control': page.cacheControl, ...(page.acceptCH ? { 'accept-ch': page.acceptCH } : {}), ...(page.retryAfter ? { 'retry-after': page.retryAfter } : {}) };
       // A page made for this request is compressed as it goes: brotli at quality 5 takes a few milliseconds for a
-      // page and is a tenth of its size, which the reader's first paint waits on (LLP 1048.007 D6).
+      // page and is a tenth of its size, which the reader's first paint waits on (LLP 1048.007 D6). A range counts the page's own bytes, as a file's.
       const accepted = compression ? acceptedEncodings(req.headers['accept-encoding']) : new Set();
-      const encoding = ['br', 'gzip'].find(name => accepted.has(name));
+      const encoding = !page.stream && page.status === 200 && byteRange(req) ? undefined : ['br', 'gzip'].find(name => accepted.has(name));
+      const vary = [compression && 'Accept-Encoding', negotiated && 'Accept', ...(page.vary ?? '').split(', ').filter(v => v && v !== 'Accept-Encoding' && v !== 'Accept')].filter(Boolean).join(', ');
+      if (page.stream) {
+        // A navigation's head, sent before the render settles (LLP 1048.005), each part flushed through the encoder.
+        res.writeHead(page.status, { ...headers, ...(vary ? { vary } : {}), ...(encoding ? { 'content-encoding': encoding } : {}) });
+        const z = encoding === 'br' ? createBrotliCompress({ params: { [zlib.BROTLI_PARAM_QUALITY]: 5 } }) : encoding ? createGzip() : null;
+        z?.pipe(res);
+        // Read to its end even when the reader has gone: the render disposes its realm when it finishes.
+        for await (const part of page.stream) if (!res.destroyed) await new Promise(ok => (z ? (z.write(part), z.flush(ok)) : res.write(part, ok)));
+        if (z) z.end(); else res.end();
+        return;
+      }
       const body = encoding === 'br' ? brotliCompressSync(page.html, { params: { [zlib.BROTLI_PARAM_QUALITY]: 5 } }) : encoding ? gzipSync(page.html) : page.html;
-      const vary = [compression && 'Accept-Encoding', ...(page.vary ?? '').split(', ').filter(v => v && v !== 'Accept-Encoding')].filter(Boolean).join(', ');
       sendStaticBody(req, res, body, { ...headers, ...(vary ? { vary } : {}), ...(encoding ? { 'content-encoding': encoding } : {}) }, page.status);
       return;
     }
   }
-  // A request that does not ask for HTML (`curl`'s `*/*`) gets no page, and a site without a 404 page sends nothing:
-  // where a browser's would get a page, that empty 404 says how to ask for it.
-  if (r.status === 404 && !r.body && target && !acceptsHTML(req.headers.accept) && (await servedFile(dist, target.pathname, 'text/html', { pinned })).status === 200) {
-    res.writeHead(404, { 'cache-control': 'no-store', 'content-type': 'text/plain; charset=utf-8' });
-    res.end(`${target.pathname} is a page: ask for it as a browser does, with Accept: text/html (curl -H 'Accept: text/html' …).\n`);
-    return;
-  }
-  if (!r.body) { res.writeHead(r.status, { 'cache-control': 'no-store', ...(r.status === 503 ? { 'retry-after': '1' } : {}) }); res.end(); return; }
+  if (!r.body) return sendNoFile(req, res, target, r,
+    async () => (await servedFile(dist, target.pathname, 'text/html', { pinned, base })).status);
   const type = webContentType(r.route);
-  if (!compression || r.status !== 200) { sendStaticBody(req, res, r.body, { 'content-type': type, 'cache-control': 'no-store' }, r.status); return; }
+  if (!compression || r.status !== 200) { sendStaticBody(req, res, r.body, { 'content-type': type, 'cache-control': 'no-store', ...(negotiated ? { vary: 'Accept' } : {}) }, r.status); return; }
   const body = Buffer.isBuffer(r.body) ? r.body : Buffer.from(r.body), digest = bodyDigest(body);
   let encoding = null;
-  if (COMPRESSIBLE.has(type)) {
+  if (compressible(type)) {
     const accepted = acceptedEncodings(req.headers['accept-encoding']);
-    encoding = ['br', 'gzip'].find(name => accepted.has(name) && compression.get(digest, name)) ?? null;
+    encoding = byteRange(req) ? null : ['br', 'gzip'].find(name => accepted.has(name) && compression.get(digest, name)) ?? null;
     void compression.warm(digest, body);
   }
-  const headers = { 'content-type': type, 'cache-control': 'no-cache', etag: `"${digest}${encoding ? `-${encoding}` : ''}"`,
-    ...(COMPRESSIBLE.has(type) ? { vary: 'Accept-Encoding' } : {}), ...(encoding ? { 'content-encoding': encoding } : {}) };
+  const headers = { 'content-type': type, 'cache-control': r.immutable ? 'public, max-age=31536000, immutable' : 'no-cache', etag: `"${digest}${encoding ? `-${encoding}` : ''}"`,
+    ...(compressible(type) || negotiated ? { vary: [negotiated && 'Accept', compressible(type) && 'Accept-Encoding'].filter(Boolean).join(', ') } : {}), ...(encoding ? { 'content-encoding': encoding } : {}) };
   if (matchesETag(req.headers['if-none-match'], headers.etag)) {
     const { 'content-type': _, 'content-encoding': __, ...validators } = headers;
     res.writeHead(304, validators); res.end(); return;
   }
   sendStaticBody(req, res, encoding ? compression.get(digest, encoding) : body, headers);
-}
-
-/** `serve`'s `pages` for the JS-target build at `dist`: `(id, location, header)`, the page for `location` rendered by
- * render.mjs's `pageServer` from build generation `id` (`servedFile`'s), wherever that build is (`dist`, or `<dist>.gen`
- * once another replaced it), and bound to it as a document `servedFile` sends is: its base that generation's, and
- * rendered again from where the build was kept when another replaced it during the render. Whole, not streamed, so
- * its head is sent only when all of it is known to be that build's. Null for a build with no server bundle (`--render
- * none`), whose `render=request` and `cached` routes are then served their shell. */
-function sitePages(dist, { pageServer, deferredAnswers, deferredPath }) {
-  const servers = new Map(); // `${id} ${tree}` -> its page server, a `cached` route's pages kept in it
-  const serverOf = (id, tree) => {
-    const key = `${id} ${tree}`;
-    if (!servers.has(key)) {
-      if (servers.size >= 8) servers.delete(servers.keys().next().value);
-      servers.set(key, existsSync(resolve(tree, '.gen/server.js')) ? pageServer(tree) : null);
-    }
-    return servers.get(key);
-  };
-  const pages = async (id, location, header) => {
-    // The page whole (no `sec-fetch-dest`) and uncompressed (no `accept-encoding`), as every file here is sent; laid
-    // out for the viewport the request tells (render.mjs `viewportOf`, LLP 1048.006).
-    const asked = (name) => (name === 'cache-control' || name === 'user-agent' || name.startsWith('sec-ch-') || name === 'viewport-width' ? header(name) : undefined);
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const current = !id || generationOf(dist) === id, tree = current ? dist : resolve(`${dist}.gen`, id);
-      const render = existsSync(tree) && serverOf(id, tree);
-      if (!render) return null;
-      const { status, headers, body } = await render(location, asked);
-      if (current && id && generationOf(dist) !== id) continue;
-      const html = Buffer.from(body).toString('utf8');
-      return { status, cacheControl: headers['cache-control'], vary: headers.vary, acceptCH: headers['accept-ch'], retryAfter: headers['retry-after'], html: id ? withGenerationBase(html, id) : html };
-    }
-    return null;
-  };
-  // `/.exact/checkpoint/<hash>.json`: the answers a waiting page named (render.mjs `deferAnswers`), else null.
-  pages.answers = (path) => {
-    const hash = deferredPath(path);
-    if (!hash) return null;
-    const body = deferredAnswers(hash);
-    return body === undefined ? { status: 404, body: "These answers are no longer kept; the page builds itself afresh.\n" } : { status: 200, body };
-  };
-  return pages;
 }
 
 const assetTrees = (rust) => ['assets', 'deck', 'shaders', 'plans', 'activities', ...(rust ? ['rust'] : [])];
@@ -999,8 +1001,7 @@ const assetTrees = (rust) => ['assets', 'deck', 'shaders', 'plans', 'activities'
 export function captureAssets(dir, rust = false) {
   const files = new Map();
   for (const tree of assetTrees(rust)) {
-    const captured = filesystem({ op: 'tree', root: resolve(dir, tree), optionalRoot: true }) ?? {};
-    for (const [relative, encoded] of Object.entries(captured)) files.set(`${tree}/${relative}`, Buffer.from(encoded, 'base64'));
+    for (const [relative, bytes] of filesystemTree(resolve(dir, tree)) ?? []) files.set(`${tree}/${relative}`, bytes);
   }
   return files;
 }
@@ -1032,15 +1033,6 @@ export function listAssets(dir, rust = false, extraTrees = []) {
   return files.sort((a, b) => Buffer.compare(Buffer.from(a.name), Buffer.from(b.name)));
 }
 
-/** Named snapshot plans share the asset roster's authenticated bytes. */
-export function entryPlans(assets) {
-  const plans = Object.fromEntries(assets.flatMap(card => {
-    const kind = /^plans\/([A-Za-z][A-Za-z0-9_-]*)\.plan$/.exec(card.name)?.[1];
-    return kind ? [[kind, card]] : [];
-  }));
-  return Object.keys(plans).length ? { plans } : {};
-}
-
 /** A dev generation's identity (LLP 1007 §6): the SHA-256 of the canonical
  * JSON of its plan, asset, module and Rust cards, each by its name, digest
  * and length, assets in UTF-8 order, as a client checks it (host/web/dev.js
@@ -1066,32 +1058,30 @@ export function webEnvelope(app, bytes, assets, live = {}) {
     exact: 1,
     app: { id: appId, name: app.displayName },
     plan: { url: './app.plan', sha256: createHash('sha256').update(bytes).digest('hex'), bytes: bytes.length,
-      formatVersion: bytes.readUInt32LE(4), kernelSchema: bytes.readBigUInt64LE(16).toString(16).padStart(16, '0') },
+      formatVersion: planFormatVersion(bytes), kernelSchema: bytes.readBigUInt64LE(16).toString(16).padStart(16, '0') },
     assets,
-    ...entryPlans(assets),
     ...live,
   };
 }
 
+/** The media type of each extension this server names. The render host names the same (`content_type`, host/render/src/files.rs). */
+export const WEB_CONTENT_TYPES = {
+  '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.mjs': 'text/javascript', '.json': 'application/json',
+  '.txt': 'text/plain; charset=utf-8', '.md': 'text/markdown; charset=utf-8', '.xml': 'application/xml', '.wasm': 'application/wasm', '.plan': 'application/vnd.exact.plan',
+  '.mp4': 'video/mp4', '.webm': 'video/webm', '.vtt': 'text/vtt', '.wav': 'audio/wav', '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.aac': 'audio/aac', '.ogg': 'audio/ogg', '.oga': 'audio/ogg',
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.pdf': 'application/pdf',
+  '.svg': 'image/svg+xml', '.ttf': 'font/ttf', '.otf': 'font/otf', '.woff': 'font/woff', '.woff2': 'font/woff2', '.wgsl': 'text/wgsl',
+  // A game's baked assets (game/README "Assets"): binary, and compressible. Warming brotli-11 variants of every family (rivals: 43 MiB)
+  // takes CPU time at server start, off the request path; a request before its variant exists gets identity bytes.
+  '.model': 'application/vnd.exact.model', '.tex': 'application/vnd.exact.texture',
+};
 export function webContentType(route) {
   if (route === '/exact.json') return 'application/vnd.exact.envelope+json';
   if (route === '/manifest.json') return 'application/manifest+json';
   if (route === '/.well-known/apple-app-site-association') return 'application/json';
   // The auth callback page (LLP 1069.006 D4): one static page at exactly this path.
   if (route === AUTH_CALLBACK) return 'text/html';
-  return {
-    '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.mjs': 'text/javascript', '.json': 'application/json',
-    '.txt': 'text/plain; charset=utf-8', '.md': 'text/markdown; charset=utf-8', '.xml': 'application/xml',
-    '.wasm': 'application/wasm', '.plan': 'application/vnd.exact.plan',
-    '.mp4': 'video/mp4', '.webm': 'video/webm', '.vtt': 'text/vtt', '.wav': 'audio/wav', '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.aac': 'audio/aac', '.ogg': 'audio/ogg', '.oga': 'audio/ogg',
-    '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.pdf': 'application/pdf',
-    '.svg': 'image/svg+xml', '.ttf': 'font/ttf', '.woff2': 'font/woff2', '.wgsl': 'text/wgsl',
-    // A game's baked assets (game/README "Assets"): binary, and compressible.
-    // Warming brotli-11 variants of every family (rivals: 43 MiB) takes CPU
-    // time at server start, off the request path; a request before its
-    // variant exists gets identity bytes.
-    '.model': 'application/vnd.exact.model', '.tex': 'application/vnd.exact.texture',
-  }[extname(route).toLowerCase()] ?? 'application/octet-stream';
+  return WEB_CONTENT_TYPES[extname(route).toLowerCase()] ?? 'application/octet-stream';
 }
 
 /** Cache policy is enforced by the supported origin server, not metadata
@@ -1105,93 +1095,57 @@ export function webCacheControl(found) {
   return found.route.startsWith(UPDATE_TREE) && !INSTALL_PUBLIC.includes(found.route) ? 'no-store' : 'no-cache';
 }
 
-// Compressed representations for the production server (`serve.mjs` itself;
-// the dev server and drivers send identity bytes). Brotli at quality 11 takes
-// seconds for an app's wasm, so a variant is made once per body digest, off
-// the request path — the server warms its tree at startup — and a request that
-// arrives first gets the identity bytes. A variant no smaller is not kept.
-const COMPRESSIBLE = new Set(['application/wasm', 'text/javascript', 'text/css', 'text/html', 'application/json',
-  'application/manifest+json', 'application/vnd.exact.envelope+json', 'image/svg+xml', 'text/wgsl',
-  'application/vnd.exact.model', 'application/vnd.exact.texture']);
-export function compressionCache(limit = 256 * 1024 * 1024) {
-  const variants = new Map(), pending = new Map();
-  let held = 0;
-  const make = (digest, body, encoding) => {
-    const key = `${digest}:${encoding}`;
-    if (variants.has(key)) return Promise.resolve();
-    if (!pending.has(key)) pending.set(key, new Promise(done => {
-      const finish = (error, out) => {
-        pending.delete(key);
-        if (!error && out.length < body.length && held + out.length <= limit) { variants.set(key, out); held += out.length; }
-        done();
-      };
-      if (encoding === 'br') brotliCompress(body, { params: { [zlib.BROTLI_PARAM_QUALITY]: 11, [zlib.BROTLI_PARAM_SIZE_HINT]: body.length } }, finish);
-      else gzip(body, { level: 9 }, finish);
-    }));
-    return pending.get(key);
-  };
-  return {
-    get: (digest, encoding) => variants.get(`${digest}:${encoding}`) ?? null,
-    warm: (digest, body) => Promise.all(['br', 'gzip'].map(encoding => make(digest, body, encoding))),
-  };
-}
-const bodyDigest = body => createHash('sha256').update(body).digest('base64url').slice(0, 32);
-/** The encodings a request accepts, per RFC 9110 §12.5.3 (a q of 0 refuses). */
-function acceptedEncodings(header = '') {
-  const accepted = new Set();
-  for (const part of String(header).split(',')) {
-    const [name, ...params] = part.trim().toLowerCase().split(';');
-    const q = params.map(p => /^\s*q=([0-9.]+)\s*$/.exec(p)?.[1]).find(Boolean);
-    if (name && (q === undefined || Number(q) > 0)) accepted.add(name);
-  }
-  return accepted;
-}
-const matchesETag = (header, etag) => typeof header === 'string'
-  && header.split(',').some(tag => { const t = tag.trim(); return t === '*' || t.replace(/^W\//, '') === etag; });
-
-/** Warm every compressible file the server will answer for: a local build's
- * public files, or a published root's current release. */
+/** Warm every compressible file the server will answer for: a local build's public files, a published root's current
+ * release, or (`js`) every file a JS-target build's server sends by name, each as that server reads it. */
+export { compressionCache };
 export async function warmCompression(dist, compression, js = false) {
-  let names;
-  try { names = listPublicFiles(dist); } catch { names = []; }
-  if (!js && !names.includes('app.wasm')) {
+  let names = []; try { names = listPublicFiles(dist); } catch { /* none */ }
+  if (js) names = [...new Set([...names, ...treeNames(dist)])];
+  else if (!names.includes('app.wasm')) {
     try { names = parseWebRoot(readFileSync(resolve(dist, webRootPath))).files.map(card => card.name); } catch { return 0; }
   }
   let warmed = 0;
-  await Promise.all(names.filter(name => COMPRESSIBLE.has(webContentType('/' + name))).map(async name => {
-    const found = await readStaticFileAsync(dist, '/' + name);
-    if (found) { await compression.warm(bodyDigest(found.body), found.body); warmed++; }
+  await Promise.all(names.filter(name => compressible(webContentType('/' + name))).map(async name => {
+    const found = await (js ? servedFile(dist, buildBase(dist) + name.split('/').map(encodeURIComponent).join('/')) : readStaticFileAsync(dist, '/' + name));
+    if (found?.body && (found.status ?? 200) === 200) { await compression.warm(bodyDigest(found.body), Buffer.isBuffer(found.body) ? found.body : Buffer.from(found.body)); warmed++; }
   }));
   return warmed;
 }
 
-// @ref LLP 1038 D7 — preserve file precedence and negotiate the app
-// document after resolving the shared extensionless-location fallback.
-export async function readWebRequest(dist, pathname, accept = '', admittedPlan = undefined) {
-  if (!webRequestURL(pathname)) return { found: null, index: false };
-  let route = pathname;
-  let found = await readStaticFileAsync(dist, route);
-  if (!found) {
-    const navigation = acceptsHTML(accept), ordinary = appDocumentPath(route, navigation);
-    // Dev generations can carry a plan newer than the build on disk.
-    let plan = null;
-    if (!ordinary && navigation) {
-      if (admittedPlan === undefined) plan = await runReadsAsync(servedRoutePlan(dist));
-      else if (admittedPlan !== null) plan = {routes: planRoutes(admittedPlan)};
-    }
-    if (ordinary || appDocumentPath(route, navigation, plan?.routes ?? [])) {
-      route = '/index.html';
-      // A published route table belongs to that immutable release, even if
-      // another publish moves the head before the document is read.
-      const document = plan?.published ? '/' + relative(resolve(dist), resolve(dirname(plan.path), 'index.html')).split(sep).join('/') : route;
-      found = await readStaticFileAsync(dist, document);
-      if (found && plan?.published) found = {...found, immutable: false};
-    }
+/** In place of a file that is there and was not read (`staticRead`). */
+const UNREAD = new Error('a file that is there was not read');
+// @ref LLP 1038 D7 — resolve exact files before negotiating a page or its native envelope.
+/** A static root's answer for a request path, by the hosting rule (`hostedPage`): a published root's, or a build
+ * directory's. `found` is the file to send with `status`, and null for an answer with no body (`sendNoFile`: `location`
+ * with a 301, and `page` where a navigation here gets a page). `index`: the path is the app's document or one of its
+ * locations, so the answer varies by `Accept`. The dev loop passes the plan it admitted and answers the envelope
+ * itself (`liveEnvelope`). Without `pages` the answer is a file at the path or none. */
+export async function readWebRequest(dist, pathname, accept = '', { admittedPlan, liveEnvelope = false, pages = true } = {}) {
+  if (!webRequestURL(pathname)) return { found: null, index: false, status: 404 };
+  let found = await runReadsAsync(staticRead(dist, pathname, UNREAD));
+  // A file that is there and was not read is no answer yet (503), and never another page in its place.
+  const unread = found === UNREAD;
+  if (unread) found = null;
+  if (!pages) return { found, index: false, status: found ? 200 : unread ? 503 : 404 };
+  if (!found && !unread && reservedPath(decodeURIComponent(pathname))) return { found: null, index: false, status: 404 };
+  const navigation = acceptsHTML(accept), wantsEnvelope = accept.includes('application/vnd.exact.envelope+json');
+  let index = pathname === '/' || pathname === '/index.html' || found?.route === '/index.html'
+    || (!found && !unread && appDocumentPath(pathname, navigation));
+  // Dev generations can carry a plan newer than the build on disk.
+  const routePlanHere = async () => admittedPlan === undefined ? runReadsAsync(servedRoutePlan(dist)) : admittedPlan === null ? { routes: [] } : routePlan(admittedPlan);
+  let plan = null, page = false;
+  if (!found && !unread && (navigation || wantsEnvelope) && !(index && wantsEnvelope)) {
+    plan = await routePlanHere();
+    // A plan that is there and was not read is no answer yet for a request its routes decide.
+    if (!plan) return { found: null, index, status: 503 };
+    // A declared route makes a dotted path a location: for a navigation as `appDocumentPath` says, and for a request
+    // that takes the envelope alone where a route matches it.
+    index ||= navigation ? appDocumentPath(pathname, true, plan.routes) : matchPattern(plan.routes, canonical(pathname)) >= 0;
   }
-  const index = route === '/' || route === '/index.html' || found?.route === '/index.html';
-  if (index && accept.includes('application/vnd.exact.envelope+json')) {
+  if (index && wantsEnvelope) {
+    if (liveEnvelope) return { found: null, index, status: 200, envelope: true };
     const release = found?.immutable && /^\/\.exact\/root\/web\/releases\/[0-9a-f]{64}\//.exec(decodeURIComponent(pathname));
-    route = release ? release[0] + 'exact.json' : '/exact.json';
+    const route = release ? release[0] + 'exact.json' : '/exact.json';
     found = await readStaticFileAsync(dist, route);
     // An envelope resolves against its response URL, not HTML's <base>.
     // A deep location must still name the root's payloads (1023 D2).
@@ -1203,11 +1157,52 @@ export async function readWebRequest(dist, pathname, accept = '', admittedPlan =
       });
       found = { ...found, body: Buffer.from(body) };
     }
-  } else if (index && found && !found.published) {
-    // Native HTML discovery scans the alternate link without executing HTML.
+    return { found, index, status: found ? 200 : 404 };
+  }
+  if (unread) return { found: null, index, status: 503 };
+  if (!found) {
+    // A published route table belongs to that immutable release, even if another publish moves the head before the
+    // document is read: the shell and the 404 page are that release's, each by the release's own inventory.
+    const releaseOf = (file) => '/' + slashRelative(resolve(dist), dirname(file.path));
+    const release = plan?.published ? releaseOf(plan) : '';
+    // A document of the root: null where it has none, `UNREAD` where it is there and was not read.
+    const document = function* (name) {
+      if (!release) {
+        const held = yield* staticRead(dist, name, UNREAD);
+        return held === null && existsSync(resolve(dist, name.slice(1))) ? UNREAD : held;
+      }
+      const card = plan.inventory.find((file) => '/' + file.name === name);
+      if (!card) return null;
+      const held = yield* staticRead(dist, release + name, UNREAD);
+      return held && held !== UNREAD && held.body.length === card.bytes && sha256(held.body) === card.sha256 ? { ...held, immutable: false } : UNREAD;
+    };
+    const rule = (asked) => hostedPage(pathname, { routes: plan?.routes ?? null, single: plan?.single, ...asked });
+    let result;
+    try {
+      result = await runReadsAsync(rule({ navigation, miss: true, file: function* (route) {
+        let held = yield* document(route);
+        // A build that rendered no page, and a release published without its shell, have the shell as index.html.
+        if (held === null && route === '/shell.html') held = yield* document('/index.html');
+        if (held === UNREAD) throw UNREAD;
+        if (!held) return null;
+        // Native HTML discovery scans the alternate link without executing HTML, so at a location the link names
+        // the envelope from the root: a published document's in its release, as `webRelease` writes index.html's.
+        const body = held.body.toString().replace('href="./exact.json"', `href="${held.published ? releaseOf(held) : ''}/exact.json"`);
+        return { ...held, body: Buffer.from(body) };
+      } }));
+    } catch (error) { if (error !== UNREAD) throw error; return { found: null, index, status: 503 }; }
+    if (result && !result.body) return { found: null, index, ...result };
+    found = result;
+    if (!found && !navigation) {
+      // Whether a navigation here gets a page, for the server to say so to a request that does not ask for HTML.
+      plan ??= await routePlanHere();
+      page = !!plan && await runReadsAsync(rule({ navigation: true, miss: false, file: function* () { return {}; } })) !== null;
+      index ||= page;
+    }
+  } else if (index && !found.published) {
     found = { ...found, body: Buffer.from(found.body.toString().replace('href="./exact.json"', 'href="/exact.json"')) };
   }
-  return { found, index };
+  return { found, index, page, status: found?.status ?? (found ? 200 : 404) };
 }
 
 /** The production directory origin and diagnostic server share actual HTTP
@@ -1218,9 +1213,9 @@ export async function readWebRequest(dist, pathname, accept = '', admittedPlan =
 export function sendStaticBody(req, res, body, headers = {}, status = 200) {
   const bytes = Buffer.isBuffer(body) ? body : Buffer.from(body);
   const size = bytes.length;
-  const range = status === 200 && req.method !== 'HEAD' && !req.headers['if-range'] && /^bytes=(\d*)-(\d*)$/.exec(req.headers.range ?? '');
+  const range = status === 200 && byteRange(req);
   const common = { ...headers, 'accept-ranges': 'bytes' };
-  if (range && (range[1] || range[2])) {
+  if (range) {
     const start = range[1] ? Number(range[1]) : Math.max(0, size - Number(range[2]));
     const end = range[1] && range[2] ? Math.min(size - 1, Number(range[2])) : size - 1;
     if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start >= size || end < start) {
@@ -1233,22 +1228,24 @@ export function sendStaticBody(req, res, body, headers = {}, status = 200) {
   res.end(req.method === 'HEAD' ? undefined : bytes);
 }
 
-export async function serveStatic(dist, req, res, listener, compression = null) {
+export async function serveStatic(dist, req, res, listener, compression = null, reading = {}) {
   const target = webRequestURL(req.url);
   if (!target) { res.writeHead(404, { 'cache-control': 'no-store' }); res.end(); return; }
   if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405, { 'cache-control': 'no-store' }); res.end(); return; }
-  const route = target.pathname;
-  const { found, index } = await readWebRequest(dist, route, req.headers.accept);
-  if (!found) { res.writeHead(404, { 'cache-control': 'no-store', ...(index ? { vary: 'Accept' } : {}) }); res.end(); return; }
+  const result = await readWebRequest(dist, target.pathname, req.headers.accept, reading);
+  const { found, index, status } = result;
+  if (!found) return sendNoFile(req, res, target, result, () => (result.page ? 200 : 404));
+  if (status === 404) return sendStaticBody(req, res, found.body,
+    { 'content-type': webContentType(found.route), 'cache-control': 'no-store', vary: 'Accept' }, status);
   let body = !found.immutable && INSTALL_FILES.includes(found.route) ? found.body.toString().replace('<!-- exact-serving -->Static hosting<!-- /exact-serving -->', found.published ? 'Hosted release' : 'Development server') : found.body;
   if (!found.immutable && !found.published && INSTALL_FILES.includes(found.route)) body = installNetworkPage(body, listener ?? {host:req.socket.localAddress,port:req.socket.localPort});
   body = Buffer.isBuffer(body) ? body : Buffer.from(body);
   const type = webContentType(found.route), digest = bodyDigest(body);
-  const compressed = compression && COMPRESSIBLE.has(type);
+  const compressed = compression && compressible(type);
   let encoding = null;
   if (compressed) {
     const accepted = acceptedEncodings(req.headers['accept-encoding']);
-    encoding = ['br', 'gzip'].find(name => accepted.has(name) && compression.get(digest, name)) ?? null;
+    encoding = byteRange(req) ? null : ['br', 'gzip'].find(name => accepted.has(name) && compression.get(digest, name)) ?? null;
     void compression.warm(digest, body);
   }
   const vary = [index && 'Accept', compressed && 'Accept-Encoding'].filter(Boolean).join(', ');
@@ -1262,8 +1259,10 @@ export async function serveStatic(dist, req, res, listener, compression = null) 
   sendStaticBody(req, res, encoding ? compression.get(digest, encoding) : body, headers);
 }
 
-async function main() {
-  const argv = guardFlags('serve', process.argv.slice(2));
+/** `serve` with `args`, as its command line takes them; `js` and `workerPages` from a caller that knows them
+ * (`render.mjs --serve`, whose module is still being evaluated and so cannot be imported here). */
+export async function serve(args = process.argv.slice(2), { js = null, workerPages = null } = {}) {
+  const argv = guardFlags('serve', [...args]);
   const value = (flag) => {
     const at = argv.indexOf(flag);
     if (at < 0) return null;
@@ -1278,8 +1277,8 @@ async function main() {
   if (settled) return settled;
   // A JS-target build (LLP 1071) is served as its tree. A published root is its pointer's release, whose page is the
   // JS target's or the wasm's.
-  const js = jsTargetBuild(dist);
-  if (!js && !await readStaticFileAsync(dist, origin && existsSync(resolve(dist, webRootPath)) ? '/index.html' : '/app.wasm')) {
+  js ??= jsTargetBuild(dist);
+  if (!js && !await readStaticFileAsync(dist, origin && existsSync(resolve(dist, webRootPath)) ? '/index.html' : '/app.wasm') && !(origin && !existsSync(resolve(dist, webRootPath)) && await hasOriginStreams(dist))) {
     // A build that is there but unreadable says why: the reader is a Cargo-built
     // helper, and "build first" misled when cargo was not on PATH (LLP 1054 O5).
     let why = null;
@@ -1299,10 +1298,11 @@ async function main() {
   const host = loopback ? '127.0.0.1' : '0.0.0.0';
   const compression = compressionCache();
   const warming = warmCompression(dist, compression, js);
-  const pages = js ? sitePages(dist, await import('../web-js/render.mjs')) : null;
+  const pages = js ? (workerPages ?? (await import('../web-js/render.mjs')).workerPages)(dist) : null;
   const rebuild = rebuildOnChange(dist);
-  const server = createServer(async (req, res) => {
-    if (rebuild && asksPage(req, webRequestURL(req.url)?.pathname)) {
+  const server = createServer({ maxHeaderSize: 128 * 1024 }, async (req, res) => {
+    const pathname = webRequestURL(req.url)?.pathname, path = pathname && withoutBase(pathname, js ? buildBase(dist) : '/');
+    if (rebuild && path !== null && (asksPage(req, path) || (prefersMarkdown(req.headers.accept) && appDocumentPath(path ?? '')))) {
       const failed = await rebuild();
       if (failed) { res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }); res.end(`The app's build failed, so this is the last build's page no more:\n\n${failed.slice(-6000)}`); return; }
     }
@@ -1310,10 +1310,11 @@ async function main() {
   });
   server.on('error', (error) => { console.error(error.code === 'EADDRINUSE' ? `serve: port ${port} is in use; --port <n> names another` : `serve: ${error.message}`); process.exit(1); });
   server.listen(port, host, () => {
-    const urls = [`http://127.0.0.1:${server.address().port}/`];
+    const base = js ? buildBase(dist) : '/';
+    const urls = [`http://127.0.0.1:${server.address().port}${base}`];
     if (!loopback) {
       const priv = (a) => /^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(a);
-      urls.push(...Object.values(networkInterfaces()).flat().filter((a) => a && !a.internal && a.family === 'IPv4').map((a) => a.address).sort((a, b) => priv(b) - priv(a)).map((a) => `http://${a}:${server.address().port}/`));
+      urls.push(...Object.values(networkInterfaces()).flat().filter((a) => a && !a.internal && a.family === 'IPv4').map((a) => a.address).sort((a, b) => priv(b) - priv(a)).map((a) => `http://${a}:${server.address().port}${base}`));
     }
     // Name the app, so a directory another build replaced is seen at once (LLP 1054 O5).
     let served = '';
@@ -1336,10 +1337,12 @@ function settleBuild(dist) {
   let marker;
   try { marker = JSON.parse(readFileSync(resolve(dist, '.exact-build.json'), 'utf8')); } catch { return 0; }
   if (!marker.env) return 0;
-  const app = sourcesOf(dist, marker.app?.id), changed = settingChanges(marker.env, process.env, app);
+  const source = sourcesOf(dist, marker.app?.id), app = source?.dir;
+  const env = source ? rebuildEnvironment(source, dist, marker.release) : process.env;
+  const changed = settingChanges(marker.env, env, app);
   if (!changed.length) return 0;
-  const said = (s) => (s ? `${JSON.stringify(s.value)} (${s.source})` : 'unset');
-  const what = changed.map(({ name, built, now }) => `import.meta.env.${name} was built as ${said(built)} and is ${said(now)} here`).join('; ');
+  const said = (s) => (s ? s.source : 'unset');
+  const what = changed.map(({ name, built, now }) => `import.meta.env.${name} was built from ${said(built)} and is ${said(now)} here`).join('; ');
   if (!app) {
     console.error(`${dist}: ${what}, and the app's sources are not beside this build to build it again: build it with these settings (bun exact.mjs web-build), or serve it with the ones it was built with`);
     return 2;
@@ -1356,70 +1359,119 @@ function settleBuild(dist) {
   // development build into its.
   const target = marker.target === 'js' ? [] : ['--wasm'], release = marker.release ? ['--out', dist] : [];
   const built = spawnSync(process.execPath, [fileURLToPath(new URL('./build.mjs', import.meta.url)), app, ...target, ...release],
-    { stdio: 'inherit', env: { ...process.env, EXACT_APP_DIR: app, ...(marker.release ? {} : { EXACT_WEB_DIST: dist }) } });
+    { stdio: 'inherit', env });
   return built.status === 0 ? 0 : built.status ?? 1;
 }
 
-/** For a build whose app's sources are beside it, as `settleBuild` builds a changed setting again: a function a
- * request for a page awaits (`asksPage`), which builds the site again once a source changed since the build (newer than its
- * receipt), as a framework's dev server does, or once another build with other settings replaced it (a test run's,
- * for its own API), and answers the build's output when it failed (null when it built or nothing changed). Null for a build without its sources (a site copied to a host), which is served as it is. */
-function rebuildOnChange(dist) {
-  let marker;
-  try { marker = JSON.parse(readFileSync(resolve(dist, '.exact-build.json'), 'utf8')); } catch { return null; }
-  const app = sourcesOf(dist, marker.app?.id);
-  if (!app || (!marker.release && resolve(dist) !== webDist())) return null;
-  const out = resolve(dist), receipt = () => { try { return statSync(resolve(dist, '.exact-build.json')).mtimeMs; } catch { return 0; } };
-  // What a build reads: the app's files, but for what builds and tools write (its outputs, dependencies, dot
-  // directories but `.env`s, generated types, test reports).
-  const SKIP = new Set(['node_modules', 'target', 'test-results', 'playwright-report']);
-  const newest = (dir, depth = 0) => {
-    let at = 0;
+/** The files of the app in `app` that a build of it into `out` reads: its files at any depth, but for what builds and
+ * tools write (`out` and what is kept beside it, dependencies, Cargo's target directory, `target` or `CARGO_TARGET_DIR`
+ * as resolveApp takes it, dot directories but `.env`s, generated types, test reports). `newest`: the latest modification
+ * time among them. `digest`: of their paths, which a build's receipt records as `sources`, so that a file come or gone
+ * since the build is a change whatever its time; it names no file. As real paths: the app may be named through a link. */
+export function appSources(app, out) {
+  const real = (p) => { try { return realpathSync(p); } catch { try { return resolve(realpathSync(dirname(p)), basename(p)); } catch { return resolve(p); } } };
+  const SKIP = new Set(['node_modules', 'target', 'test-results', 'playwright-report']), cargo = process.env.CARGO_TARGET_DIR ? real(process.env.CARGO_TARGET_DIR) : null;
+  let paths = [], newest = 0, root = real(app), output = real(out);
+  const walk = (dir) => {
     for (const e of readdirSync(dir, { withFileTypes: true })) {
       const path = resolve(dir, e.name);
-      if (SKIP.has(e.name) || (e.name.startsWith('.') && !e.name.startsWith('.env')) || e.name.endsWith('.d.ts') || path === out || path.startsWith(`${out}.`)) continue;
-      if (e.isDirectory()) { if (depth < 4) at = Math.max(at, newest(path, depth + 1)); } else if (e.isFile()) at = Math.max(at, statSync(path).mtimeMs);
+      if (SKIP.has(e.name) || (cargo && within(cargo, path)) || (e.name.startsWith('.') && !e.name.startsWith('.env')) || e.name.endsWith('.d.ts') || within(output, path) || path.startsWith(`${output}.`)) continue;
+      if (e.isDirectory()) walk(path); else if (e.isFile()) { paths.push(slashRelative(root, path)); newest = Math.max(newest, statSync(path).mtimeMs); }
     }
-    return at;
   };
-  let since = receipt(), checked = 0, running = null;
+  walk(root); return { newest, digest: sha256(Buffer.from(paths.sort().join('\n'))) };
+}
+
+/** For a build whose app's sources are beside it, as `settleBuild` builds a changed setting again: a function a
+ * request for a page awaits (`asksPage`), which builds the site again once a source changed since the build or one
+ * came or went (`appSources`), as a framework's dev server does, or once another build with other settings replaced it
+ * (a test run's, for its own API), and answers the build's output when it failed (null when it built or nothing
+ * changed). Null for a build without its sources (a site copied to a host), which is served as it is. `build` runs one
+ * build and answers its exit code and output; a test gives its own.
+ *
+ * A build this server ran covers the sources as they were when it started, not when it wrote its receipt: a save
+ * during the build is newer than the first and older than the second, so the server builds once more before the
+ * requests waiting on it are answered. A build it did not run is taken to cover what its receipt's time does. */
+export function rebuildOnChange(dist, build = null) {
+  let marker;
+  try { marker = JSON.parse(readFileSync(resolve(dist, '.exact-build.json'), 'utf8')); } catch { return null; }
+  const source = sourcesOf(dist, marker.app?.id), app = source?.dir;
+  if (!app || (!marker.release && resolve(dist) !== webDist())) return null;
+  const env = rebuildEnvironment(source, dist, marker.release);
+  const out = resolve(dist), receipt = () => { try { return statSync(resolve(dist, '.exact-build.json')).mtimeMs; } catch { return 0; } };
   const target = marker.target === 'js' ? [] : ['--wasm'], release = marker.release ? ['--out', dist] : [];
+  build ??= () => new Promise((done) => {
+    const child = spawn(process.execPath, [fileURLToPath(new URL('./build.mjs', import.meta.url)), app, ...target, ...release],
+      { stdio: ['ignore', 'pipe', 'pipe'], env });
+    let said = '';
+    for (const stream of [child.stdout, child.stderr]) stream.on('data', (d) => { said += d; });
+    child.on('close', (code) => done({ code, said }));
+  });
+  // `covered`: the newest source time the served build includes; `ours`: the receipt time this server's last build
+  // wrote, which tells a receipt another build wrote apart.
+  let covered = receipt(), ours = null, checked = 0, running = null;
+  const newer = (sources) => sources.newest > (receipt() === ours ? covered : Math.max(covered, receipt()));
+  const readMarker = () => {
+    try { return JSON.parse(readFileSync(resolve(out, '.exact-build.json'), 'utf8')); } catch { return null; }
+  };
+  const linkedChanged = card => !card || linkedSourcesChanged(app, out, card.linkedSources);
+  const again = async () => {
+    for (;;) {
+      const basis = appSources(app, out).newest, { code, said } = await build();
+      if (code !== 0) { console.error(said.trimEnd()); return said; }
+      covered = basis; ours = receipt();
+      if (!newer(appSources(app, out)) && !linkedChanged(readMarker())) return null;
+      console.log(`${app}: a source changed while it built: building it again`);
+    }
+  };
   return () => {
     if (running) return running;
     if (Date.now() - checked < 300) return null;
     checked = Date.now();
-    let settings = [];
-    try { settings = settingChanges(JSON.parse(readFileSync(resolve(dist, '.exact-build.json'), 'utf8')).env ?? {}, process.env, app); } catch { /* being replaced */ }
-    if (!settings.length && newest(app) <= Math.max(since, receipt())) return null;
-    const started = Date.now();
+    const card = readMarker(), settings = settingChanges(card?.env ?? {}, env, app);
+    const sources = appSources(app, out);
+    // Older local release receipts did not record their package imports.
+    const legacy = card?.release && card.target === 'js' && !('linkedSources' in card);
+    if (!legacy && !settings.length && !newer(sources) && sources.digest === card?.sources && !linkedChanged(card)) return null;
     console.log(`${app}: ${settings.length ? `the build has other settings than this server (${settings.map((c) => c.name).join(', ')})` : 'a source changed since the build'}: building it again`);
-    running = new Promise((done) => {
-      const child = spawn(process.execPath, [fileURLToPath(new URL('./build.mjs', import.meta.url)), app, ...target, ...release],
-        { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, EXACT_APP_DIR: app, ...(marker.release ? {} : { EXACT_WEB_DIST: dist }) } });
-      let said = '';
-      for (const stream of [child.stdout, child.stderr]) stream.on('data', (d) => { said += d; });
-      child.on('close', (code) => { if (code === 0) since = started; else console.error(said.trimEnd()); done(code === 0 ? null : said); });
-    }).finally(() => { running = null; });
+    running = again().finally(() => { running = null; });
     return running;
   };
 }
 
 /** The directory of the app whose sources made the build in `dist` (its marker's app `id`), when they are beside it:
- * an `app.json` of that id above it, or the app whose own build directory it is (an app of this checkout builds into
- * host/web/dist); else null. */
+ * an `app.json` of that id, or of a variant with it (LLP 1030.008), above it, or the app whose own build directory it
+ * is (an app of this checkout builds into host/web/dist); else null. */
 function sourcesOf(dist, id) {
+  if (!id) return null;
   for (let dir = dirname(dist); ; dir = dirname(dir)) {
-    try { if (JSON.parse(readFileSync(resolve(dir, 'app.json'), 'utf8')).app?.id === id) return dir; } catch { /* none here */ }
+    try {
+      const { app, variants } = JSON.parse(readFileSync(resolve(dir, 'app.json'), 'utf8'));
+      if (app?.id === id) return { dir };
+      for (const [variant, row] of Object.entries(variants ?? {})) {
+        if (app.id + row.idSuffix === id) return { dir, variant };
+      }
+    } catch { /* no app manifest here */ }
     if (dirname(dir) === dir) break;
   }
-  try { const app = resolveApp(); if (app.id === id && webDist() === dist) return app.dir; } catch { /* no app resolves */ }
+  try {
+    const app = resolveApp();
+    if (app.id === id && webDist() === dist) return { dir: app.dir, variant: app.manifest.variant?.name };
+  } catch { /* no app resolves */ }
   return null;
+}
+
+/** A serve process can be started outside the build's shell. Its receipt selects the same
+ * identity and settings for both the change check and the child that rebuilds the site. */
+function rebuildEnvironment({ dir, variant }, dist, release) {
+  return { ...process.env, EXACT_APP_DIR: dir, EXACT_VARIANT: variant ?? '', EXACT_VARIANT_APP: variant ? dir : '',
+    ...(release ? {} : { EXACT_WEB_DIST: dist }) };
 }
 
 /** A development page's trace (LLP 1079 D5): ⌥⇧T posts its journal, frames and
  * `perf`; this adds what only the server knows — the build's identity, as
  * stress-metrics.mjs writes it, the plan's digest and its source map — and
- * writes it under the app's target/traces/ for `agent.mjs trace <file>`. */
+ * writes it under the app's .exact/traces/ for `agent.mjs trace <file>`. */
 export async function saveTrace(req, res, { app, dist, root }) {
   const reply = (status, body) => { res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify(body)); };
   try {
@@ -1434,66 +1486,15 @@ export async function saveTrace(req, res, { app, dist, root }) {
     trace.plan = trace.perf?.plan ?? plan;
     if (trace.perf && !trace.perf.plan) trace.perf.plan = plan;
     if (trace.plan === plan && existsSync(mapFile)) trace.map = JSON.parse(readFileSync(mapFile, 'utf8'));
-    mkdirSync(resolve(app.target, 'traces'), { recursive: true });
-    const path = resolve(app.target, 'traces', `trace-${new Date().toISOString().replace(/[:.]/g, '-')}.json`);
+    const dir = resolve(app.dir, '.exact', 'traces');
+    mkdirSync(dir, { recursive: true });
+    const path = resolve(dir, `trace-${new Date().toISOString().replace(/[:.]/g, '-')}.json`);
     writeFileSync(path, JSON.stringify(trace));
     console.log(`trace: ${path}`);
     reply(200, { path });
   } catch (error) { reply(400, { error: error.message }); }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) process.exitCode = await main();
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) process.exitCode = await serve();
 
-/** A dev loop its launcher started stops when that process is gone, however it ended: `EXACT_LAUNCHER_PID` names
- * it (an app's `exact.mjs`, or the JS loop for the resident producers it starts). A SIGKILL forwards no signal, and
- * an orphaned server keeps its port (chat and onboarding F20). Without the variable a loop runs until stopped. */
-/** A dev loop answers on IPv6's loopback too, the same port: `localhost`
- * resolves to [::1] first, and the design tool frames the page as
- * localhost (another site than the tool's 127.0.0.1). An HTTP server of
- * its own there, each request and upgrade handed to `server`'s handlers:
- * a raw socket handed over instead (`emit('connection')`) loses its
- * requests' `close` under Bun, so a page's stream there never ended and
- * the tool listed every canvas it had framed as connected. Closed, its
- * connections with it, when `server` closes. Resolves once it listens, or
- * when there is no IPv6; rejects (EADDRINUSE) when another server holds
- * the port there, which a localhost URL would reach instead. */
-export function alsoOnIPv6Loopback(server, port) {
-  const six = createServer((req, res) => server.emit('request', req, res));
-  // (An upgrade no one takes is closed, as an HTTP server with no `upgrade` listener closes it.)
-  six.on('upgrade', (req, socket, head) => { if (!server.emit('upgrade', req, socket, head)) socket.destroy(); });
-  // Its connections ended first: Bun's close() lets go of the native server, after which they cannot be.
-  server.on('close', () => { six.closeAllConnections?.(); six.close(); });
-  return new Promise((ok, fail) => {
-    six.once('error', (e) => (e.code === 'EADDRINUSE' ? fail(e) : ok(null)));
-    six.listen(port, '::1', () => ok(six));
-  });
-}
-
-/** TEST ONLY: a dev loop's wait before it listens, so a test shows its
- * 'plan ready' never comes before the server answers (the gap a loaded
- * machine opened, the agent then navigating to a refused connection).
- * EXACT_DEV_LISTEN_DELAY_MS, read only under EXACT_TEST_TIMING=1: a whole number of ms
- * from 1 to 60000, or `generation`, until `generated` (the first generation) resolves or
- * 60000 ms pass; said on stderr. Anything else, or `generation` without `generated`, is ignored. */
-export async function listenDelay(env = process.env, generated = null) {
-  if (env.EXACT_TEST_TIMING !== '1') return;
-  const said = env.EXACT_DEV_LISTEN_DELAY_MS, until = said === 'generation' ? generated : null, ms = until ? 60_000 : /^\d+$/.test(said ?? '') ? Number(said) : NaN;
-  if (!(ms >= 1 && ms <= 60_000)) return;
-  console.error(`dev: TEST delay ${until ? 'until the first generation' : `${ms} ms`} before listening (EXACT_TEST_TIMING=1)`);
-  let bound; await Promise.race([new Promise(ok => { bound = setTimeout(ok, ms); }), ...(until ? [until] : [])]);
-  clearTimeout(bound);
-}
-
-/** Whether `port` is free on IPv6's loopback too (no IPv6: yes). */
-export const freeOnIPv6Loopback = (port) => new Promise((ok) => {
-  const t = createSocketServer();
-  t.once('error', (e) => ok(e.code !== 'EADDRINUSE'));
-  t.listen(port, '::1', () => t.close(() => ok(true)));
-});
-
-export function watchLauncher(stop, pid = Number(process.env.EXACT_LAUNCHER_PID)) {
-  if (!Number.isInteger(pid) || pid <= 1) return null;
-  const timer = setInterval(() => { try { process.kill(pid, 0); } catch (e) { if (e.code === 'ESRCH') { clearInterval(timer); stop(); } } }, 1000);
-  timer.unref?.();
-  return timer;
-}
+export { alsoOnIPv6Loopback, listenDelay, freeOnIPv6Loopback, freePort, watchLauncher } from './listen.mjs';

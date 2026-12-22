@@ -2,6 +2,7 @@
 import AppKit
 import XCTest
 @testable import ExactKit
+@testable import ExactControls
 
 /// `tree --ax` on AppKit (LLP 1080.002 §3 stage 3): the unignored tree in
 /// navigation order, AppKit's own roles and names, each element joined to
@@ -38,6 +39,38 @@ final class AccessibilityTreeMacTests: XCTestCase {
         XCTAssertNil((button["states"] as? [String: Any])?["pressed"])
     }
 
+    /// A native view's accessibility element with a non-finite frame is reported
+    /// without a frame instead of crashing JSONSerialization on AppKit.
+    func testNonFiniteAccessibilityFramesAreOmittedInsteadOfCrashingJson() throws {
+        final class UnboundedHostView: NSView {
+            var fakeChildren: [NSAccessibilityElement] = []
+            override func isAccessibilityElement() -> Bool { false }
+            override func accessibilityChildren() -> [Any]? { fakeChildren }
+        }
+        let p = try fixture()
+        let host = UnboundedHostView(frame: NSRect(x: 200, y: 0, width: 60, height: 60))
+        let cases: [(String, NSRect)] = [
+            ("Infinite", NSRect(x: -1e38, y: -1e38, width: CGFloat.infinity, height: .infinity)),
+            ("NaN", NSRect(x: CGFloat.nan, y: 0, width: 60, height: 60)),
+            ("Overflow", NSRect(x: -1e308, y: 0, width: 60, height: 60)),
+        ]
+        host.fakeChildren = cases.map { name, rect in
+            let el = NSAccessibilityElement()
+            el.setAccessibilityParent(host)
+            el.setAccessibilityRole(.image)
+            el.setAccessibilityLabel(name)
+            el.setAccessibilityFrame(rect)
+            return el
+        }
+        try XCTUnwrap(p.views[1]).addSubview(host)
+        let ax = p.axElements(roots: [p.viewport])
+        XCTAssertNoThrow(try JSONSerialization.data(withJSONObject: ax))
+        for (name, _) in cases {
+            let found = try XCTUnwrap(elements(ax).first { $0["name"] as? String == name }, name)
+            XCTAssertNil(found["frame"], name)
+        }
+    }
+
     /// `painted`: a dialog and a popover in the page's top layer, the
     /// driver's own chrome, which is what the page's own projection of a
     /// modal is about; the last case here holds a dialog in AppKit's sheet.
@@ -62,6 +95,48 @@ final class AccessibilityTreeMacTests: XCTestCase {
         return p
     }
     private func elements(_ ax: [String: Any]) -> [[String: Any]] { ax["elements"] as? [[String: Any]] ?? [] }
+
+    /// A tablist's tabs are hidden by the host while a segmented control draws their words: what the
+    /// tablist labels, and a live region that holds it beside a grouped list, read the same once the
+    /// control is adopted.
+    func testATablistASegmentedControlDrawsStillNamesAndSpeaks() throws {
+        let p = try fixture()
+        p.apply(wireBatch([
+            ["op": "create", "id": 29, "kind": "view", "props": ["accessibilityLive": "polite"]],
+            ["op": "create", "id": 30, "kind": "view", "props": ["id": "views"]],
+            ["op": "create", "id": 31, "kind": "button", "handlers": ["press"], "props": ["accessibilityRole": "tab"]],
+            ["op": "create", "id": 32, "kind": "button", "handlers": ["press"], "props": ["accessibilityRole": "tab"]],
+            ["op": "create", "id": 33, "kind": "text", "props": ["text": "One"]],
+            ["op": "create", "id": 34, "kind": "text", "props": ["text": "Two"]],
+            ["op": "create", "id": 35, "kind": "control", "props": ["type": "checkbox", "accessibilityLabelledBy": "views"], "handlers": ["change"]],
+            ["op": "create", "id": 36, "kind": "list", "props": ["listStyle": "inset-grouped"]],
+            ["op": "create", "id": 37, "kind": "view", "props": ["semanticTag": "section"]],
+            ["op": "create", "id": 38, "kind": "view"],
+            ["op": "create", "id": 39, "kind": "text", "props": ["text": "Name"]],
+            ["op": "children", "id": 31, "ids": [33]], ["op": "children", "id": 32, "ids": [34]],
+            ["op": "children", "id": 30, "ids": [31, 32]],
+            ["op": "children", "id": 38, "ids": [39]], ["op": "children", "id": 37, "ids": [38]], ["op": "children", "id": 36, "ids": [37]],
+            ["op": "children", "id": 29, "ids": [30, 36]],
+            ["op": "children", "id": 1, "ids": [2, 3, 29, 35]],
+            ["op": "frame", "id": 29, "x": 0.0, "y": 100.0, "w": 400.0, "h": 120.0],
+            ["op": "frame", "id": 30, "x": 0.0, "y": 0.0, "w": 400.0, "h": 40.0],
+            ["op": "frame", "id": 36, "x": 0.0, "y": 50.0, "w": 400.0, "h": 60.0],
+            ["op": "frame", "id": 35, "x": 0.0, "y": 230.0, "w": 22.0, "h": 22.0],
+        ]))
+        let live = try XCTUnwrap(p.views[29]), tab = try XCTUnwrap(p.views[31]), control = try XCTUnwrap(p.controls.controls[35])
+        func reads(_ when: String) {
+            p.syncAccessibility()
+            XCTAssertEqual(control.accessibilityLabel(), "One Two", when)
+            XCTAssertEqual(live.liveText, "One Two Name", when)
+        }
+        XCTAssertNil(p.segments.control(of: 30))
+        XCTAssertFalse(tab.isHidden)
+        reads("as authored")
+        p.apply(wireBatch([["op": "props", "id": 30, "set": ["accessibilityRole": "tablist"]]], segments: [segmented(30, [31, 32])]))
+        XCTAssertNotNil(p.segments.control(of: 30))
+        XCTAssertTrue(tab.isHidden)
+        reads("drawn by the segmented control")
+    }
 
     /// A native control is named by `aria-labelledby` as by `aria-label`
     /// (accname), and follows the text it names.
@@ -247,6 +322,235 @@ final class AccessibilityTreeMacTests: XCTestCase {
         XCTAssertEqual(slider.doubleValue, 70, "another prop leaves it")
         p.apply(wireBatch([["op": "props", "id": 11, "set": ["value": "40"]]]))
         XCTAssertEqual(slider.doubleValue, 40, "the bound value, once it changes")
+    }
+
+    /// A control's own action that assigns what its `value` reads shows the
+    /// committed value: the runner writes `value` in that action's batch,
+    /// the value it had included (LLP 1069.001 D4). An action that writes
+    /// nothing leaves the choice.
+    func testAControlShowsTheValueItsOwnActionCommitted() throws {
+        let p = try fixture()
+        p.selectOptions = { _ in SelectMenu(options: [.init(value: "a", label: "Alpha", disabled: false), .init(value: "b", label: "Beta", disabled: false)], chosen: 0) }
+        let bound: [UInt32: String] = [10: "2026-11-25", 11: "40", 12: "a"]
+        p.apply(wireBatch([
+            ["op": "create", "id": 10, "kind": "control", "props": ["type": "date", "value": "2026-11-25"], "handlers": ["change"], "style": [:]],
+            ["op": "create", "id": 11, "kind": "control", "props": ["type": "range", "value": "40"], "handlers": ["input"], "style": [:]],
+            ["op": "create", "id": 12, "kind": "control", "props": ["type": "select", "value": "a"], "handlers": ["change"], "style": [:]],
+            ["op": "children", "id": 1, "ids": [2, 3, 10, 11, 12]],
+            ["op": "frame", "id": 10, "x": 0.0, "y": 100.0, "w": 140.0, "h": 24.0],
+            ["op": "frame", "id": 11, "x": 0.0, "y": 140.0, "w": 129.0, "h": 24.0],
+            ["op": "frame", "id": 12, "x": 0.0, "y": 180.0, "w": 129.0, "h": 24.0],
+        ]))
+        var commits = false
+        p.onControlValue = { id, _, _, _ in
+            if commits { p.apply(wireBatch([["op": "props", "id": Int(id), "set": ["value": bound[id] ?? ""]]])) }
+        }
+        let choices: [(UInt32, String)] = [(10, "2026-12-01"), (11, "41"), (12, "b")]
+        for (id, choice) in choices {
+            let reply = try XCTUnwrap(p.controls.type(try XCTUnwrap(p.views[id]), choice))
+            XCTAssertEqual(reply["value"] as? String, choice, "an action that writes nothing: \(reply)")
+        }
+        commits = true
+        for (id, choice) in choices {
+            let reply = try XCTUnwrap(p.controls.type(try XCTUnwrap(p.views[id]), choice))
+            XCTAssertEqual(reply["value"] as? String, bound[id], "\(reply)")
+        }
+        XCTAssertEqual(p.controls.shownDate(try XCTUnwrap(p.controls.controls[10] as? DateField), "date"), "2026-11-25")
+        XCTAssertEqual((p.controls.controls[12] as? NSPopUpButton)?.indexOfSelectedItem, 0)
+        let slider = try XCTUnwrap(p.controls.controls[11] as? NSSlider)
+        XCTAssertEqual(slider.doubleValue, 40)
+        // Under a drag the knob stops at the action's cap and follows the
+        // pointer back: the cell's own tracking steps, each followed by the
+        // action a continuous slider sends.
+        var heard: [Double] = []
+        p.onControlValue = { id, value, input, _ in
+            guard input, let value = Double(value) else { return }
+            heard.append(value)
+            p.apply(wireBatch([["op": "props", "id": Int(id), "set": ["value": RangeSpec.format(min(value, 40))]]]))
+        }
+        let cell = try XCTUnwrap(slider.cell as? NSSliderCell)
+        func at(_ fraction: CGFloat) -> NSPoint { NSPoint(x: slider.bounds.minX + slider.bounds.width * fraction, y: slider.bounds.midY) }
+        try rangeCurrentEvent(.leftMouseDown)
+        XCTAssertTrue(cell.startTracking(at: at(0.5), in: slider))
+        var last = at(0.5)
+        try rangeCurrentEvent(.leftMouseDragged)
+        for (fraction, capped) in [(0.6, true), (0.7, true), (0.7, true), (0.3, false), (0.25, false)] {
+            XCTAssertTrue(cell.continueTracking(last: last, current: at(fraction), in: slider))
+            last = at(fraction)
+            XCTAssertTrue(slider.sendAction(slider.action, to: slider.target))
+            let pointed = try XCTUnwrap(heard.last)
+            XCTAssertEqual(pointed > 40, capped, "the pointer's value at \(fraction): \(heard)")
+            XCTAssertEqual(slider.doubleValue, min(pointed, 40), "dragged to \(fraction)")
+        }
+        XCTAssertEqual(heard.count, 5, "a move past the cap asks again: \(heard)")
+        // Another commit's value waits for the release.
+        let dragged = slider.doubleValue
+        p.apply(wireBatch([["op": "props", "id": 11, "set": ["value": "10"]]]))
+        XCTAssertEqual(slider.doubleValue, dragged)
+        p.onControlValue = { _, _, _, _ in }
+        try rangeCurrentEvent(.leftMouseUp)
+        cell.stopTracking(last: last, current: last, in: slider, mouseIsUp: true)
+        XCTAssertTrue(slider.sendAction(slider.action, to: slider.target))
+        XCTAssertEqual(slider.doubleValue, 10)
+    }
+
+    func testRangeAccessibilityStepsCommitAfterUnrelatedEvents() throws {
+        let p = try fixture()
+        p.apply(wireBatch([
+            ["op": "create", "id": 11, "kind": "control",
+             "props": ["type": "range", "min": "0", "max": "100", "step": "5", "value": "50"],
+             "handlers": ["input", "change"]],
+            ["op": "children", "id": 1, "ids": [2, 3, 11]],
+            ["op": "frame", "id": 11, "x": 0, "y": 140, "w": 129, "h": 24],
+        ]))
+        let slider = try XCTUnwrap(p.controls.controls[11] as? NSSlider)
+        let cell = try XCTUnwrap(slider.cell as? NSSliderCell)
+        var heard: [String] = []
+        p.onControlValue = { id, value, input, change in
+            XCTAssertEqual(id, 11)
+            if input { heard.append("input:\(value)") }
+            if change { heard.append("change:\(value)") }
+        }
+        for type: NSEvent.EventType in [.mouseMoved, .keyUp, .flagsChanged, .applicationDefined, .leftMouseUp] {
+            try rangeCurrentEvent(type)
+            heard = []
+            _ = slider.accessibilityPerformIncrement()
+            XCTAssertEqual(slider.doubleValue, 55)
+            XCTAssertEqual(heard, ["input:55", "change:55"], "after \(type)")
+            heard = []
+            _ = cell.accessibilityPerformDecrement()
+            XCTAssertEqual(slider.doubleValue, 50)
+            XCTAssertEqual(heard, ["input:50", "change:50"], "after \(type)")
+            XCTAssertNil(p.controls.lastRange[11])
+        }
+
+        try rangeCurrentEvent(.keyDown)
+        heard = []
+        slider.moveRight(nil)
+        XCTAssertEqual(heard, ["input:55", "change:55"])
+
+        heard = []
+        try rangeCurrentEvent(.leftMouseDown)
+        slider.doubleValue = 61
+        XCTAssertTrue(slider.sendAction(slider.action, to: slider.target))
+        XCTAssertEqual(slider.doubleValue, 60)
+        XCTAssertEqual(heard, ["input:60"])
+        try rangeCurrentEvent(.leftMouseDragged)
+        slider.doubleValue = 69
+        XCTAssertTrue(slider.sendAction(slider.action, to: slider.target))
+        XCTAssertTrue(slider.sendAction(slider.action, to: slider.target))
+        XCTAssertEqual(slider.doubleValue, 70)
+        XCTAssertEqual(heard, ["input:60", "input:70"])
+        try rangeCurrentEvent(.leftMouseUp)
+        XCTAssertTrue(slider.sendAction(slider.action, to: slider.target))
+        XCTAssertEqual(heard, ["input:60", "input:70", "change:70"])
+        XCTAssertNil(p.controls.lastRange[11])
+    }
+
+    /// An assistive app's increment or decrement of a range is first its
+    /// arrow key (LLP 1069.001, amended 2026-11-16): where a `key` handler
+    /// calls `preventDefault()` the move is the handler's and AppKit's step
+    /// does not happen; where none does, AppKit steps as before.
+    func testARangesAccessibilityStepIsItsArrowKeyFirst() throws {
+        let p = try fixture()
+        p.apply(wireBatch([
+            ["op": "create", "id": 11, "kind": "control",
+             "props": ["type": "range", "min": "0", "max": "240", "step": "any", "value": "40"],
+             "handlers": ["input", "change", "key", "keyup"]],
+            ["op": "children", "id": 1, "ids": [2, 3, 11]],
+            ["op": "frame", "id": 11, "x": 0, "y": 140, "w": 129, "h": 24],
+        ]))
+        let slider = try XCTUnwrap(p.controls.controls[11] as? NSSlider)
+        let cell = try XCTUnwrap(slider.cell as? NSSliderCell)
+        var keys: [String] = [], sent: [String] = [], takes = true
+        p.onControlValue = { _, value, _, _ in sent.append(value) }
+        p.onKey = { id, key in
+            keys.append("\(id):\(key.up ? "up" : "down"):\(key.chord)")
+            if takes, !key.up { p.defaultPrevented = true }
+        }
+        XCTAssertFalse(cell.accessibilityPerformIncrement(), "the answer is whether the value moved")
+        XCTAssertFalse(slider.accessibilityPerformDecrement(), "the control's own method is the cell's")
+        XCTAssertEqual(keys, ["11:down:ArrowRight", "11:up:ArrowRight", "11:down:ArrowLeft", "11:up:ArrowLeft"])
+        XCTAssertEqual(slider.doubleValue, 40, "the handler took both: AppKit moved nothing")
+        XCTAssertEqual(sent, [])
+        // The handler's change to the bound value is the move.
+        p.apply(wireBatch([["op": "props", "id": 11, "set": ["value": "50"]]]))
+        XCTAssertEqual(slider.doubleValue, 50)
+
+        takes = false
+        keys = []
+        XCTAssertTrue(cell.accessibilityPerformIncrement())
+        XCTAssertEqual(keys, ["11:down:ArrowRight", "11:up:ArrowRight"], "heard, and left to AppKit")
+        XCTAssertEqual(slider.doubleValue, 62, "AppKit's own step, a twentieth of the span")
+        XCTAssertEqual(sent, ["62", "62"], "input, then change")
+
+        p.apply(wireBatch([["op": "props", "id": 11, "set": ["disabled": "true"]]]))
+        takes = true
+        keys = []
+        _ = cell.accessibilityPerformIncrement()
+        XCTAssertEqual(keys, [], "a disabled range sends no key")
+        XCTAssertEqual(slider.doubleValue, 62)
+    }
+
+    /// A step nothing prevented is the key's default action: AppKit makes
+    /// it between the keydown and the keyup, as a keyboard's arrow lands,
+    /// from the value the keydown's handler left; and a range that handler
+    /// disabled or made inert does not move, as an inert one gets no key.
+    func testAnUnpreventedRangeStepFollowsItsKeydown() throws {
+        let p = try fixture()
+        p.apply(wireBatch([
+            ["op": "create", "id": 11, "kind": "control",
+             "props": ["type": "range", "min": "0", "max": "240", "step": "any", "value": "40"],
+             "handlers": ["input", "change", "key", "keyup"]],
+            ["op": "children", "id": 1, "ids": [2, 3, 11]],
+            ["op": "frame", "id": 11, "x": 0, "y": 140, "w": 129, "h": 24],
+        ]))
+        let slider = try XCTUnwrap(p.controls.controls[11] as? NSSlider)
+        let cell = try XCTUnwrap(slider.cell as? NSSliderCell)
+        var heard: [String] = [], onKeydown = ["value": "60"]
+        p.onControlValue = { _, value, input, change in
+            if input { heard.append("input:\(value)") }
+            if change { heard.append("change:\(value)") }
+        }
+        p.onKey = { _, key in
+            heard.append(key.up ? "up" : "down")
+            if !key.up { p.apply(wireBatch([["op": "props", "id": 11, "set": onKeydown]])) }
+        }
+        _ = cell.accessibilityPerformIncrement()
+        XCTAssertEqual(heard, ["down", "input:72", "change:72", "up"], "a twentieth past the handler's 60, before the keyup")
+        for prop in ["disabled", "inert"] {
+            onKeydown = [prop: "true"]
+            heard = []
+            _ = cell.accessibilityPerformIncrement()
+            XCTAssertEqual(heard, ["down"], prop)
+            XCTAssertEqual(slider.doubleValue, 72, prop)
+            p.apply(wireBatch([["op": "props", "id": 11, "clear": [prop]]]))
+        }
+        p.apply(wireBatch([["op": "props", "id": 11, "set": ["inert": "true"]]]))
+        heard = []
+        _ = cell.accessibilityPerformIncrement()
+        XCTAssertEqual(heard, [], "an inert range gets no key")
+        XCTAssertEqual(slider.doubleValue, 72)
+    }
+
+    private func rangeCurrentEvent(_ type: NSEvent.EventType) throws {
+        let event: NSEvent?
+        switch type {
+        case .keyDown, .keyUp, .flagsChanged:
+            event = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, characters: "\u{F703}",
+                charactersIgnoringModifiers: "\u{F703}", isARepeat: false, keyCode: 124)
+        case .applicationDefined:
+            event = NSEvent.otherEvent(with: type, location: .zero, modifierFlags: [], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, subtype: 0, data1: 0, data2: 0)
+        default:
+            event = NSEvent.mouseEvent(with: type, location: .zero, modifierFlags: [], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 0)
+        }
+        NSApp.postEvent(try XCTUnwrap(event), atStart: true)
+        let mask = NSEvent.EventTypeMask(rawValue: 1 << type.rawValue)
+        _ = try XCTUnwrap(NSApp.nextEvent(matching: mask, until: .distantPast, inMode: .default, dequeue: true))
+        XCTAssertEqual(NSApp.currentEvent?.type, type)
     }
 
     /// An attached sheet is the modal: the driver judges everything else against it.

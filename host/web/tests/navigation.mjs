@@ -5,49 +5,77 @@ import { createServer } from 'node:http';
 import { cpSync, existsSync, readFileSync, writeFileSync, mkdirSync, rmSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { Cdp, open } from '../../../scripts/agent.mjs';
-import { chromium } from '../../../scripts/agent-launch.mjs';
+import { chromium, quitBrowser } from '../../../scripts/agent-launch.mjs';
 import { serveStatic, serveBuildTree, readWebRequest } from '../serve.mjs';
 import { publishRoot } from '../../../scripts/deploy.mjs';
 import { DirectoryOrigin, appDocumentPath, sha256 } from '../../../scripts/origin.mjs';
+import { bundleHostModule } from '../../web-js/glue.mjs';
+const navigationModule = await bundleHostModule(process.cwd(), 'navigation.js');
 const dir = process.env.EXACT_ROUTER_TEST, dist = resolve(dir, 'dist');
 // `EXACT_ROUTER_TARGET=js` (host/web/tests/it/navigation.rs): the JS target
 // (LLP 1071), each plan a JS build (the Caltrain carrier; the plans read no
 // sources), its fixture a script ahead of the runtime; else the wasm host,
 // the plan substituted at its boot.
 const js = process.env.EXACT_ROUTER_TARGET === 'js';
+// `script` goes ahead of the runtime's `entry` in every document a navigation can be answered with: the root's, the
+// shell a declared deep route gets and the miss's, where the build wrote them (host/web/hosting-rule.mjs). `source`
+// holds the pages to start from; the answer puts the documents back.
+function injectDocuments(out, entry, script, source = out) {
+  const originals = new Map();
+  for (const name of ['index.html', 'shell.html', '404.html']) {
+    const path = resolve(out, name);
+    if (!existsSync(path)) continue;
+    originals.set(path, readFileSync(path));
+    const page = readFileSync(resolve(source, name), 'utf8'), injected = page.replace(entry, match => script + match);
+    assert.notEqual(injected, page, `${name} has no runtime entry to put the fixture ahead of`);
+    writeFileSync(path, injected);
+  }
+  return () => { for (const [path, body] of originals) writeFileSync(path, body); };
+}
 const jsBuild = (plan, out) => {
   const b = spawnSync(process.execPath, ['host/web-js/build.mjs', 'caltrain', '--plan', resolve(dir, plan), '--out', out, '--render', 'none'], { encoding: 'utf8' });
   if (b.status !== 0) throw new Error(`${plan}: its JS build failed: ${b.stderr}`);
-  // Into every document a navigation can be answered with: the root's, the shell a declared deep route gets
-  // (serve.mjs `buildTreeFile`), and the miss's, where the build wrote one.
-  for (const name of ['index.html', 'shell.html', '404.html'].filter((name) => existsSync(`${out}/${name}`))) {
-    const page = readFileSync(`${out}/${name}`, 'utf8');
-    writeFileSync(`${out}/${name}`, page.replace('<script type="module" src="./app.js"></script>', `<script>(${jsFixture})()</script><script type="module" src="./app.js"></script>`));
-  }
-  cpSync('host/web/navigation.js', out + '/navigation.js'); // the host-seam cases import it
+  injectDocuments(out, /<script type="module" data-entry src="[^"]*"><\/script>/, `<script>(${jsFixture})(${plan === 'fragment.plan'})</script>`);
+  writeFileSync(out + '/navigation.js', navigationModule); // the host-seam cases import it
   // A bare plan has no bake to copy `manifest.json` from; the link-file case needs a file there.
   writeFileSync(out + '/manifest.json', '{}\n');
 };
 if (js) jsBuild('app.plan', dist);
 else cpSync(process.env.EXACT_ROUTER_DIST, dist, { recursive: true });
-if (!js) for (const name of ['glue.js', 'navigation.js', 'motion-glue.js', 'collection-glue.js']) cpSync('host/web/' + name, dist + '/' + name);
+if (!js) for (const name of ['motion-glue.js', 'touch-action.js', 'collection-glue.js']) cpSync('host/web/' + name, dist + '/' + name);
 const bytes = [...readFileSync(dir + '/app.plan')];
-if (!js) {
-  const plan = Buffer.from(bytes), envelope = JSON.parse(readFileSync(dist + '/exact.json', 'utf8'));
-  writeFileSync(dist + '/app.plan', plan);
-  envelope.plan.sha256 = sha256(plan); envelope.plan.bytes = plan.length;
-  writeFileSync(dist + '/exact.json', JSON.stringify(envelope));
-}
 const noNavigate = [...readFileSync(dir + '/no-navigate.plan')];
 const noNotfound = [...readFileSync(dir + '/no-notfound.plan')];
 const noRoot = [...readFileSync(dir + '/no-root.plan')];
+// The fixture changes the plan, keeping the carrier's module bytes, identity and grants.
+async function reloadFixture(plan, card) {
+  const envelopeURL = new URL('exact.json', document.baseURI);
+  const envelope = await fetch(envelopeURL).then(r => r.json());
+  const read = async entry => {
+    const response = await fetch(new URL(entry.url, envelopeURL));
+    if (!response.ok) throw new Error(`fixture module HTTP ${response.status}`);
+    return new Uint8Array(await response.arrayBuffer());
+  };
+  const paired = async (entries, field) => {
+    if (!entries) return null;
+    const [receipt, bytes] = await Promise.all([read(entries.receipt), read(entries[field])]);
+    const meta = JSON.parse(new TextDecoder().decode(receipt));
+    meta.plan = card;
+    return { receipt: new TextEncoder().encode(JSON.stringify(meta)), [field === 'web' ? 'script' : 'module']: bytes };
+  };
+  const [module, rust] = await Promise.all([paired(envelope.module, 'web'), paired(envelope.rust?.wasm, 'module')]);
+  return exact.reloadGeneration(new Uint8Array(plan), new Map(), () => true, module, rust);
+}
 // Only substitute the baked plan at the actual wasm's boot ABI. All
 // commits, keyed rows, control presses and journal lines are production.
-function fixture(plan) {
+function fixture(plan, blockDocument = false) {
+  if (blockDocument) {
+    // The replacement plan has no rendered checkpoint to adopt.
+    document.querySelector('script[type="application/vnd.exact.checkpoint"]')?.remove();
+    const image = new Image(); image.hidden = true; image.src = '/__test-document.svg'; document.documentElement.append(image);
+  }
   globalThis.fixtureBoot = crypto.randomUUID();
   globalThis.fixturePlan = plan;
-  const agentURL = new URL(location.href); agentURL.searchParams.set('agent', '1');
-  history.replaceState(null, '', agentURL);
   const instantiate = WebAssembly.instantiateStreaming;
   let wrapped = false; // the app's own instantiation; its staged capabilities (LLP 1047.000) load as they are
   WebAssembly.instantiateStreaming = async (...args) => {
@@ -75,12 +103,12 @@ function fixture(plan) {
     } } } };
   };
 }
-// The JS target's fixture uses real agent query parameters, as the wasm
-// fixture does, and the same History recorders.
-function jsFixture() {
+// The JS target's fixture keeps the same History recorders as the wasm
+// fixture; each case opens its page with `?agent=1`, as a drive does, since
+// agent mode is the launch's (Navigation Timing), not a URL rewritten after it.
+function jsFixture(blockDocument = false) {
+  if (blockDocument) { const image = new Image(); image.hidden = true; image.src = '/__test-document.svg'; document.documentElement.append(image); }
   globalThis.fixtureBoot = crypto.randomUUID();
-  const agentURL = new URL(location.href); agentURL.searchParams.set('agent', '1');
-  history.replaceState(null, '', agentURL);
   globalThis.historyCalls = [];
   for (const name of ['pushState', 'replaceState', 'go']) {
     const original = history[name].bind(history);
@@ -92,25 +120,40 @@ function jsFixture() {
   globalThis.popEvents = [];
   addEventListener('popstate', e => popEvents.push({ state: e.state, url: location.pathname + location.search }));
 }
-if (!js) {
-  let html = readFileSync(dist + '/index.html', 'utf8');
-  html = html.replace('<script type="module" src="./glue.js"></script>', `<script>(${fixture})(${JSON.stringify(bytes)})</script><script type="module" src="./glue.js"></script>`);
-  writeFileSync(dist + '/index.html', html);
+// The wasm host's fixture: `plan` ahead of the runtime in every document, and on disk with its envelope's card, since
+// the server reads its routes from the plan it serves. The answer puts back what was there.
+function wasmFixture(plan, blockDocument = false, source = dist) {
+  const kept = ['app.plan', 'exact.json'].map(name => [resolve(dist, name), readFileSync(resolve(dist, name))]);
+  const body = Buffer.from(plan), envelope = JSON.parse(kept[1][1]);
+  envelope.plan.sha256 = sha256(body); envelope.plan.bytes = body.length;
+  writeFileSync(kept[0][0], body); writeFileSync(kept[1][0], JSON.stringify(envelope));
+  const documents = injectDocuments(dist, '<script type="module" src="./glue.js"></script>', `<script>(${fixture})(${JSON.stringify(plan)}, ${blockDocument})</script>`, source);
+  return () => { documents(); for (const [path, was] of kept) writeFileSync(path, was); };
 }
+if (!js) wasmFixture(bytes);
 const published = resolve(dir, 'origin');
 await publishRoot({ origin: new DirectoryOrigin(published), row: {}, web: dist });
 let served = dist;
+const slowPictures = new Set();
+function releasePictures() {
+  for (const res of slowPictures) {
+    res.setHeader('content-type', 'image/svg+xml');
+    res.setHeader('cache-control', 'no-store');
+    res.end('<svg xmlns="http://www.w3.org/2000/svg" width="100" height="180"><rect width="100" height="180"/></svg>');
+  }
+  slowPictures.clear();
+}
 const server = createServer((req, res) => {
   if (req.url === '/__test-mirror') { res.setHeader('content-type', 'text/html'); res.end('<main id="host"></main>'); return; }
   if (req.url === '/__test-guest') { res.setHeader('content-type', 'text/html'); res.end('<script>parent.postMessage("h","*")</script>'); return; }
-  if (req.url === '/__test-slow.png') { setTimeout(() => { res.setHeader('content-type', 'image/png'); res.setHeader('cache-control', 'no-store'); res.end(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64')); }, 2500); return; } // a picture that keeps a fragment's hold (fragment.js)
+  if (['/__test-slow.png', '/__test-document.svg'].includes(req.url)) { slowPictures.add(res); res.on('close', () => slowPictures.delete(res)); return; }
   (js && served !== published ? serveBuildTree : serveStatic)(served, req, res);
 });
 await new Promise(r => server.listen(0, '127.0.0.1', r));
 const url = `http://127.0.0.1:${server.address().port}`;
 const browser = chromium();
 if (browser.unavailable) throw new Error(`Chrome is required: ${browser.unavailable}`);
-const child = spawn(browser.executable, ['--headless=new', '--no-sandbox', '--remote-debugging-pipe', '--no-first-run', '--disable-background-networking', `--user-data-dir=${dir}/chrome`, 'about:blank'], { detached: true, stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
+const child = spawn(browser.executable, ['--headless=new', '--no-sandbox', '--remote-debugging-pipe', '--no-first-run', '--disable-background-networking', `--user-data-dir=${dir}/chrome`, 'about:blank'], { detached: process.platform !== 'win32', windowsHide: true, stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
 const cdp = new Cdp(child.stdio[3], child.stdio[4]);
 const exited = new Promise(r => child.on('exit', () => { cdp.fail('Chrome closed'); r(); }));
 const rows = [], failures = [], consoleLines = [], consoleErrors = [], skipped = [];
@@ -127,6 +170,10 @@ try {
     const r = await call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
     if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
     return r.result.value;
+  };
+  const reload = async plan => {
+    const card = { file: 'app.plan', bytes: plan.length, sha256: sha256(Buffer.from(plan)) };
+    assert.equal(await evaluate(`(${reloadFixture})(${JSON.stringify(plan)}, ${JSON.stringify(card)})`), true, 'the paired fixture generation was accepted');
   };
   const until = async expression => {
     for (let n = 0; n < 300; n++) {
@@ -154,6 +201,10 @@ try {
   };
   let since = 0;
   const record = async (name, path, length, depth, presses, journal = null) => {
+    // After pushState updates the route, Chromium can still show the old joint history length.
+    await until(`history.length === ${length}`).catch(async error => {
+      throw new Error(`${name}: expected history length ${length}, found ${await evaluate('history.length')}`, { cause: error });
+    });
     const row = await evaluate(`(async()=>{const state=await exact.agent({op:'state'});return {origin:location.origin,location:location.pathname+location.search,agent:new URLSearchParams(location.search).get('agent'),length:history.length,stamp:history.state,navigation:state.navigation,backPresses:state.slots.backPresses,navigatePresses:state.slots.navigatePresses,logs:await exact.agent({op:'logs',since:${since}}),calls:historyCalls.splice(0),pops:popEvents.splice(0)};})()`);
     since = row.logs.next; rows.push({ name, ...row }); console.log(JSON.stringify({ name, ...row }));
     const shown = new URL(url + row.location); shown.searchParams.delete('agent');
@@ -201,9 +252,12 @@ try {
       renderMarkup(document.getElementById('host'), JSON.stringify(links.map((href,i)=>['link '+i,1,0,8,href])));
       for (const el of document.getElementById('host').children) el.style.display = 'block';
     })`);
-    const rendered = await evaluate(`[...document.getElementById('host').children].map(el=>({tag:el.tagName,href:el.getAttribute('href'),text:el.textContent}))`);
-    assert.deepEqual(rendered.slice(0, unsafe.length).map(el=>[el.tag,el.href]), unsafe.map(()=>['SPAN',null]));
-    assert.deepEqual(rendered.slice(unsafe.length).map(el=>[el.tag,el.href]), safe.map(href=>['A',new URL(href,url+'/__test-mirror').href]));
+    const rendered = await evaluate(`[...document.getElementById('host').children].map(el=>({tag:el.tagName,href:el.getAttribute('href'),authored:el.getAttribute('data-exact-href'),destination:el.href}))`);
+    assert.deepEqual(rendered.slice(0, unsafe.length).map(el=>[el.tag,el.href,el.authored]), unsafe.map(()=>['SPAN',null,null]));
+    assert.deepEqual(rendered.slice(unsafe.length).map(el=>[el.tag,el.href,el.authored,el.destination]), safe.map(href=>{
+      const pageRelative = href.startsWith('?') || href.startsWith('#');
+      return ['A', href === '../sibling' ? '/sibling' : pageRelative ? '/__test-mirror' + href : href, pageRelative ? href : null, new URL(href, url + '/__test-mirror').href];
+    }));
     const click = async index => {
       const at = await evaluate(`(()=>{const el=document.getElementById('host').children[${index}];el.scrollIntoView({block:'center'});const r=el.getBoundingClientRect();return {x:r.x+20,y:r.y+r.height/2};})()`);
       await call('Input.dispatchMouseEvent', {type:'mousePressed',button:'left',clickCount:1,...at});
@@ -392,7 +446,7 @@ try {
     const pushed = await record('reload prelude', '/post/42', n + 1, 2, 0);
     // The replacement plan has no navigate handler: only the Back control
     // can accept the traversal and perform the app's Back-side effects.
-    await evaluate(`exact.reload(new Uint8Array(${JSON.stringify(noNavigate)}))`);
+    await reload(noNavigate);
     const reloaded = await record('carried router after reload', '/post/42', n + 1, 2, 0);
     assert.deepEqual(reloaded.stamp, pushed.stamp);
     assert.equal(reloaded.calls.length, 0, 'a carried boot writes no History entry');
@@ -405,7 +459,7 @@ try {
     const freshBoot = await record('fresh document starts at index zero', '/post/42', m, 2, 0);
     assert.equal(freshBoot.stamp.exact, 0);
     assert.equal(freshBoot.calls.filter(c => c.name === 'pushState').length, 0);
-  }, 'an in-document plan swap (exact.reload) is the wasm runner\'s; the JS target compiles one plan');
+  }, 'an in-document plan swap (exact.reloadGeneration) is the wasm runner\'s; the JS target compiles one plan');
   await run('Forward whose handler pushes /other', async () => {
     const n = await fresh(); await tap('push-post'); await tap('push-person');
     await historyTap(-1); await until(`location.pathname==='/post/42'`);
@@ -451,17 +505,18 @@ try {
     followed(undo);
     assert.deepEqual(undo.calls.filter(c => c.name === 'go').map(c => c.args[0]), [-1]);
     await tap('select-prompts'); await record('tab switch truncates Forward', '/prompts', n + 2, 1, 0);
-    await tap('select-home'); await record('select retained top pushes', '/post/42', n + 3, 2, 0);
+    await tap('select-home');
+    const home = await record('select retained top pushes', '/post/42', n + 3, 2, 0);
+    assert.deepEqual(home.calls.filter(c => c.name === 'pushState').map(c => c.args[2]), [url + '/post/42?agent=1']);
     await tap('back'); const back = await record('Back after tab switch pushes', '/', n + 4, 1, 1);
-    assert.equal(back.calls.filter(c => c.name === 'pushState').length, 1);
+    assert.deepEqual(back.calls.filter(c => c.name === 'pushState').map(c => c.args[2]), [url + '/?agent=1']);
   });
   await run('disabled Back restores once', async () => {
     const n = await fresh(); await tap('push-post'); await tap('refuse'); await record('disabled fixture', '/post/42', n + 1, 2, 0);
     await historyTap(-1); await until(`location.pathname==='/post/42'`);
     const back = await record('refused Back', '/post/42', n + 1, 2, 0, 'history: Back refused');
     assert.deepEqual(back.calls.filter(c => c.name === 'go').map(c => c.args[0]), [-1, 1]);
-    // One refusal. The fixture's three resources fail (it has no data), and say so in the same log whenever they
-    // settle: before this step's lines begin on a fast boot, among them on a slower one (a page that loads a face).
+    // One refusal.
     assert.equal(back.logs.lines.filter(l => l.includes('Back refused')).length, 1, back.logs.lines.join('\n'));
   });
   await run('Back from a route with no Back control follows navigate', async () => {
@@ -474,20 +529,20 @@ try {
   });
   await run('Back from a route with no Back control and no navigate handler is the runner\'s own back', async () => {
     const n = await fresh(); await tap('push-notifications');
-    await evaluate(`exact.reload(new Uint8Array(${JSON.stringify(noNavigate)}))`);
+    await reload(noNavigate);
     await record('no-control, no-handler prelude', '/notifications', n + 1, 2, 0);
     await historyTap(-1); await until(`location.pathname==='/'`);
     const back = await record('Back without a control or a handler (LLP 1115 D5)', '/', n + 1, 1, 0, 'host back');
     assert.equal(back.navigatePresses, 0);
     assert.deepEqual(back.calls.filter(c => c.name === 'go').map(c => c.args[0]), [-1], 'accepted where it landed: no restoring go');
     assert.equal(back.logs.lines.filter(l => l.includes('history:')).length, 0, 'no Back refused');
-  }, 'an in-document plan swap (exact.reload) is the wasm runner\'s; the JS target compiles one plan');
+  }, 'an in-document plan swap (exact.reloadGeneration) is the wasm runner\'s; the JS target compiles one plan');
   // LLP 1115.000 D4.3, on both targets: the handler-less plan is the JS target's own build, and the wasm page's swap.
   await run('a link to a route and the browser\'s Forward with no navigate handler are the runner\'s own go', async () => {
     if (js) { served = dir + '/no-navigate'; jsBuild('no-navigate.plan', served); }
     try {
       const n = await fresh();
-      if (!js) await evaluate(`exact.reload(new Uint8Array(${JSON.stringify(noNavigate)}))`);
+      if (!js) await reload(noNavigate);
       const boot = await evaluate('fixtureBoot'), own = js ? null : 'host go'; // the JS runtime journals no commit
       await record('no-handler boot', '/', n, 1, 0);
       await tap('link-post'); await until(`location.pathname==='/post/42'`);
@@ -555,7 +610,7 @@ try {
     try {
       const lines = consoleLines.length;
       const n = await fresh('/absent/path');
-      if (!js) await evaluate(`exact.reload(new Uint8Array(${JSON.stringify(noNotfound)}))`);
+      if (!js) await reload(noNotfound);
       const kept = await record('unmatched launch', '/absent/path', n, 2, 0);
       assert.equal(kept.calls.filter(c => c.name === 'pushState').length, 0, 'the entry is replaced, not pushed');
       assert.equal(await evaluate(`document.querySelector('[data-testid="not-found-message"]')?.textContent`), 'There is no page at /absent/path.');
@@ -575,7 +630,7 @@ try {
     try {
       const lines = consoleLines.length;
       await fresh('/absent/path');
-      if (!js) await evaluate(`exact.reload(new Uint8Array(${JSON.stringify(noRoot)}))`);
+      if (!js) await reload(noRoot);
       await until(`location.pathname === '/'`);
       const got = await evaluate(`(async()=>{const state=await exact.agent({op:'state'}); return {url:state.slots.nav.tabs[0].stack.at(-1).url, depth:state.slots.nav.tabs[0].stack.length, logs:(await exact.agent({op:'logs',since:0})).lines}})()`);
       assert.deepEqual([got.url, got.depth], ['/', 1]);
@@ -661,12 +716,13 @@ try {
       await record('extension route', '/post/photos.zip', n, 2, 0);
       for (const [path, accept, status] of [
         ['/post/photos.zip', 'text/html', 200], ['/post/a%2Fb.zip', 'text/html', 200],
-        ['/post/photos.zip/', 'text/html', 404], ['/post/photos.zip', '*/*', 404],
+        ['/post/photos.zip/', 'text/html', 301], ['/post/photos.zip', '*/*', 404],
         ['/deck/missing.html', 'text/html', 404], ['/missing.pdf', 'text/html', 404],
         ['/manifest.json', 'text/html', 200],
       ]) {
-        const response = await fetch(url + path, {headers: {accept}});
+        const response = await fetch(url + path, {headers: {accept}, redirect: 'manual'});
         assert.equal(response.status, status, path);
+        if (status === 301) assert.equal(response.headers.get('location'), '/post/photos.zip');
         assert.equal(response.headers.get('cache-control'), status === 200 && (!js || tree === published) ? 'no-cache' : 'no-store', path);
         if (status === 200) assert.equal(response.headers.get('content-type'), path === '/manifest.json' ? 'application/manifest+json' : 'text/html');
       }
@@ -676,17 +732,22 @@ try {
     served = published;
     const n = await fresh('/post/42'); await record('published /post/42', '/post/42', n, 2, 0);
     await fresh('/prompt/5/write'); const s = await state(); assert.deepEqual(s.navigation.stack, ['1','5','6']);
+    const shell = existsSync(dist + '/shell.html') ? '/shell.html' : '/index.html';
+    // At a location the shell's envelope link names its release's, as index.html's does (a JS-target build has none).
+    const shellFile = await fetch(url + shell).then(response => response.text());
+    const shellBody = shellFile.replace('href="./exact.json"', `href="${/<base href="([^"]+)">/.exec(shellFile)[1]}exact.json"`);
     // A JS-target build carries no envelope (a deploy's root takes the bake's, deploy.mjs); both carry the install pages.
-    for (const path of ['/post/42', '/prompt/5/write', '/.exact/install/', '/missing.png', '/__dev/missing', '/.exact/missing', '/.git/config']) {
-      const response = await fetch(url + path), body = await response.text();
+    for (const path of ['/post/42', '/prompt/5/write', '/.exact/install/', '/no/such/page', '/missing.png', '/__dev/missing', '/.exact/missing', '/.git/config']) {
+      const response = await fetch(url + path, {headers: {accept: 'text/html'}}), body = await response.text();
       const entry = { name: 'published HTTP', path, status: response.status, type: response.headers.get('content-type'), vary: response.headers.get('vary') }; rows.push(entry); console.log(JSON.stringify(entry));
       assert.equal(response.status, path === '/post/42' || path === '/prompt/5/write' || path === '/.exact/install/' ? 200 : 404);
       if (response.status === 200) assert.equal(entry.type, 'text/html');
       if (path.startsWith('/.exact/install')) assert.ok(body.includes('Install') && !body.includes('exact-root'));
+      else if (response.status === 200) assert.equal(body, shellBody, path);
     }
     if (!js) for (const path of ['/__dev/missing/index.html', '/.exact/missing/index.html', '/absent/index.html']) {
       const absent = await readWebRequest(dist, path, 'application/vnd.exact.envelope+json');
-      assert.equal(absent.index, false); assert.equal(absent.found, null);
+      assert.equal(absent.index, false); assert.equal(absent.status, 404); assert.notEqual(absent.found?.route, '/exact.json');
     }
     if (!js) {
     const envelope = await fetch(url + '/post/42', { headers: { accept: 'application/vnd.exact.envelope+json' } });
@@ -699,7 +760,7 @@ try {
       assert.equal(native.found?.route, '/exact.json');
     }
     for (const path of ['/post/42', '/prompt/5/write']) {
-      const { found, index } = await readWebRequest(dist, path); assert.equal(index, true); assert.equal(found.route, '/index.html');
+      const { found, index } = await readWebRequest(dist, path, 'text/html'); assert.equal(index, true); assert.equal(found.route, shell);
       const native = await readWebRequest(dist, path, 'application/vnd.exact.envelope+json');
       assert.equal(new URL(JSON.parse(native.found.body).plan.url, url + path).pathname, '/app.plan');
       assert.ok(found.body.toString().includes('href="/exact.json"'));
@@ -730,19 +791,32 @@ try {
   // computed. Back to an entry whose router is the router shown puts back the place it had; a newer destination and the
   // app's own scrollIntoView win over the hold while a picture loads.
   await run('a fragment scrolls once per navigation the router is assigned, and gives way to the person, the app and Back', async () => {
-    const original = js ? null : readFileSync(dist + '/index.html', 'utf8');
+    let restore;
     if (js) { served = dir + '/fragment'; jsBuild('fragment.plan', served); }
-    else writeFileSync(dist + '/index.html', readFileSync(process.env.EXACT_ROUTER_DIST + '/index.html', 'utf8').replace('<script type="module" src="./glue.js"></script>',
-      `<script>(${fixture})(${JSON.stringify([...readFileSync(dir + '/fragment.plan')])})</script><script type="module" src="./glue.js"></script>`));
+    else { served = dist; restore = wasmFixture([...readFileSync(dir + '/fragment.plan')], true, process.env.EXACT_ROUTER_DIST); }
     try {
+      assert.equal((await fetch(url + '/item/7', {headers: {accept: 'text/html'}, redirect: 'manual'})).status, 200, 'the launch is at a route the served plan declares');
       const port = () => evaluate(`document.querySelector('[data-testid="port"]').scrollTop`);
       const offset = id => evaluate(`(()=>{const p=document.querySelector('[data-testid="port"]'),e=document.getElementById('${id}');return Math.round(e.getBoundingClientRect().top-p.getBoundingClientRect().top+p.scrollTop);})()`);
       const centre = id => evaluate(`(()=>{const r=document.querySelector('[data-testid="${id}"]').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};})()`);
-      const pause = ms => evaluate(`new Promise(r => setTimeout(r, ${ms}))`);
+      const frames = () => evaluate('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))');
       const press = async id => { const at = await centre(id); for (const type of ['mousePressed', 'mouseReleased']) await call('Input.dispatchMouseEvent', { type, button: 'left', clickCount: 1, ...at }); };
-      const wheel = async dy => { await call('Input.dispatchMouseEvent', { type: 'mouseWheel', deltaX: 0, deltaY: dy, ...await centre('port') }); await pause(400); };
+      const wheel = async dy => {
+        const destination = Math.max(0, await port() + dy);
+        await evaluate(`(globalThis.fixtureWheelEnded = false, document.querySelector('[data-testid="port"]').addEventListener('scrollend', () => { fixtureWheelEnded = true; }, { once: true }), true)`);
+        await call('Input.dispatchMouseEvent', { type: 'mouseWheel', deltaX: 0, deltaY: dy, ...await centre('port') });
+        await at(destination, 'the wheel reaches its destination');
+        await until('fixtureWheelEnded');
+      };
       const at = (to, why) => until(`Math.round(document.querySelector('[data-testid="port"]').scrollTop) === ${to}`).catch(async () => assert.fail(`${why}: the port is at ${await port()}, not ${to}`));
+      const landPicture = async () => {
+        assert.ok(slowPictures.size, 'the picture is still pending');
+        releasePictures();
+        await until('[...document.images].every(image => image.complete)');
+        await frames();
+      };
       const launch = async () => {
+        releasePictures();
         const before = await evaluate('globalThis.fixtureBoot ?? null');
         await call('Page.resetNavigationHistory');
         await call('Page.navigate', { url: 'about:blank' }); // else, at that URL, only a fragment's navigation
@@ -752,49 +826,67 @@ try {
         if (js) await evaluate(`(exact.agent = exact.agentSettled, true)`);
         const moves = await offset('moves');
         await at(moves, 'the launch at #moves');
+        await evaluate(`document.querySelector('[data-testid="port"]').style.overflowAnchor = 'none'`);
         return moves;
       };
-      const moves = await launch();
+      await launch();
+      await landPicture();
+      const moves = await offset('moves');
+      await at(moves, 'the fragment follows the picture\'s natural height');
+      await launch();
+      await press('to-other');
+      await landPicture();
+      await at(await offset('other'), 'a newer fragment replaces the picture hold');
+      await launch();
+      await wheel(-300);
+      const chosen = await port();
+      await landPicture();
+      assert.equal(await port(), chosen, 'the person cancels the picture hold');
+      await launch();
       await wheel(-300);
       const scrolled = await port();
       assert.ok(scrolled < moves, `the wheel scrolled: ${scrolled}`);
-      await press('refused'); await pause(300);
+      await press('refused'); await frames();
       assert.equal(await port(), scrolled, 'a navigation in a refused commit scrolls nothing');
-      await press('peek'); await pause(300);
+      await press('peek'); await frames();
       assert.equal(await port(), scrolled, 'a navigation only computed scrolls nothing');
       assert.equal((await state()).slots.peeked, 'moves');
-      await press('to-moves'); await at(moves, 'a link to the fragment shown, after the person scrolled');
+      const unloadedMoves = await offset('moves');
+      await press('to-moves'); await at(unloadedMoves, 'a link to the fragment shown, after the person scrolled');
       await wheel(-300);
       const kept = await port();
       await press('to-other'); await at(await offset('other'), '#other');
-      await press('to-moves'); await at(moves, '#moves again');
-      // Loaded: while its document loads, Chrome holds its own fragment's element in view after a traversal.
-      await until('[...document.images].every(image => image.complete)');
+      await press('to-moves'); await at(unloadedMoves, '#moves again');
+      await wheel(-200);
+      const forward = await port();
+      assert.notEqual(forward, unloadedMoves, 'the entry is left away from its fragment');
+      assert.notEqual(await evaluate('document.readyState'), 'complete', 'the traversal happens while the document loads');
       await evaluate('history.go(-2)');
       await at(kept, 'Back two entries, to #moves as it was left');
+      await evaluate('history.go(2)');
+      await at(forward, 'Forward two entries, to #moves as it was left');
+      await landPicture();
+      await at(forward, 'the traversed entry keeps its place when the picture lands');
       await launch();
       const start = await offset('first'); // the route's, below the bar
       await press('to-top'); await at(start, '#top');
-      await pause(3000);
+      await landPicture();
       assert.equal(await port(), start, 'the picture landed, and #top stands');
       await launch();
       await press('aim');
       const row = await offset('row-3');
       await at(row, "the app's scrollIntoView");
-      await pause(3000);
+      await landPicture();
       assert.equal(await port(), row, "the picture landed, and the app's place stands");
-    } finally { served = dist; if (original !== null) writeFileSync(dist + '/index.html', original); }
+      console.log(`fragment (${js ? 'JS' : 'wasm'}): launch, image alignment, cancellation and history passed`);
+    } finally { releasePictures(); served = dist; restore?.(); }
   });
   await run('autofocus preserves existing focus, and a reload keeps it at its place', async () => {
     served = dist;
     const plan = [...readFileSync(dir + '/accessibility.plan')];
     if (js) { served = dir + '/accessibility'; jsBuild('accessibility.plan', served); }
-    else {
-      const page = readFileSync(process.env.EXACT_ROUTER_DIST + '/index.html', 'utf8');
-      writeFileSync(dist + '/index.html', page.replace('<script type="module" src="./glue.js"></script>',
-        `<script>(${fixture})(${JSON.stringify(plan)})</script><script type="module" src="./glue.js"></script>`));
-    }
-    await call('Page.navigate', {url:url+'/'});
+    else wasmFixture(plan, false, process.env.EXACT_ROUTER_DIST);
+    await call('Page.navigate', {url:url+'/?agent=1'});
     await until(`globalThis.exact?.ready?.then(()=>!!document.querySelector('[data-testid="first"]'))`);
     await evaluate('exact.ready');
     if (js) await evaluate(`(exact.agent = exact.agentSettled, true)`);
@@ -808,18 +900,19 @@ try {
     await evaluate(`(async()=>{await exact.agent({op:'clock',to:1000}); await exact.agent({op:'clock',to:2000});})()`);
     assert.equal(await first(), 'other');
     // The JS target compiles one plan: it has no carried reload to keep focus through.
-    if (js) { served = dist; skipped.push({ name: 'autofocus: a carried reload keeps focus at its place', why: 'an in-document plan swap (exact.reload) is the wasm runner\'s' }); return; }
+    if (js) { served = dist; skipped.push({ name: 'autofocus: a carried reload keeps focus at its place', why: 'an in-document plan swap (exact.reloadGeneration) is the wasm runner\'s' }); return; }
     // A carried reload is the same document (LLP 1035.000 D9): focus stays at
     // Other's place in the tree, and First's autofocus does not take it back.
-    await evaluate(`exact.reload(new Uint8Array(${JSON.stringify(plan)}))`);
+    await reload(plan);
     assert.equal(await first(), 'other');
     assert.equal(await evaluate(`document.querySelector('[data-testid="first"]').hasAttribute('autofocus')`), false);
   });
 
 } finally {
   if (process.env.EXACT_ROUTER_EVIDENCE) { mkdirSync(process.env.EXACT_ROUTER_EVIDENCE, { recursive: true }); writeFileSync(process.env.EXACT_ROUTER_EVIDENCE + '/browser.json', JSON.stringify({ rows, failures, consoleLines }, null, 2)); }
-  process.kill(-child.pid, 'SIGKILL'); await exited;
-  server.close(); server.closeAllConnections();
+  try { await quitBrowser(child, cdp, exited); }
+  finally { server.close(); server.closeAllConnections(); }
+  rmSync(dir + '/chrome', { recursive: true, force: true });
 }
 assert.deepEqual(failures, []);
 console.log(`router browser${js ? ' (the JS target)' : ''}: all session-history and serving cases passed${js ? `; ${skipped.length} not the JS target's: ${skipped.map(s => s.name).join('; ')}` : ''}`);

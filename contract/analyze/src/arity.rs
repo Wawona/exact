@@ -2,9 +2,14 @@
 //! @ref LLP 1035.005 D2: invocation, declaration and binding in one diagnostic.
 
 use super::{handler_arity, AnalyzeError, Related, HANDLERS};
-use contract_syntax::{Component, Expr, File, Node, Span};
-use contract_types::{Ref, Scope, Ty, Types};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use contract_checking::{Checking, View};
+use contract_syntax::{Expr, Span};
+use contract_types::{Ref, Scope, Ty};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::rc::Rc;
+
+/// A non-action provider still shadows an outer action of the same name.
+type Providers = HashMap<String, Option<Binding>>;
 
 #[derive(Clone)]
 struct Origin {
@@ -65,9 +70,7 @@ struct Edge {
     span: Span,
 }
 struct Graph<'a> {
-    file: &'a File,
-    types: &'a Types,
-    component_ids: BTreeMap<&'a str, usize>,
+    checking: &'a Checking<'a>,
     // Explicit props followed by injects, matching Ref::Prop's indices.
     params: Vec<Vec<Option<usize>>>,
     // Ambient provider channels also cross components that do not inject them.
@@ -78,27 +81,9 @@ struct Graph<'a> {
     queue: VecDeque<usize>,
 }
 
-pub(super) fn check(file: &File, types: &Types, expanded: &Component) -> Result<(), AnalyzeError> {
-    let context_names: BTreeSet<_> = file
-        .components
-        .iter()
-        .enumerate()
-        .flat_map(|(ci, c)| {
-            c.injects.iter().enumerate().filter_map(move |(i, p)| {
-                matches!(types.components[ci].props[c.props.len() + i], Ty::Action(_))
-                    .then_some(p.name.clone())
-            })
-        })
-        .collect();
+pub(super) fn check(checking: &Checking<'_>) -> Result<(), AnalyzeError> {
     let mut graph = Graph {
-        file,
-        types,
-        component_ids: file
-            .components
-            .iter()
-            .enumerate()
-            .map(|(i, c)| (c.name.as_str(), i))
-            .collect(),
+        checking,
         params: Vec::new(),
         contexts: Vec::new(),
         interfaces: Vec::new(),
@@ -106,23 +91,24 @@ pub(super) fn check(file: &File, types: &Types, expanded: &Component) -> Result<
         concrete: Vec::new(),
         queue: VecDeque::new(),
     };
-    for (ci, c) in file.components.iter().enumerate() {
+    let carried = carried(checking);
+    for (ci, c) in checking.declarations().enumerate() {
         let mut contexts = BTreeMap::new();
-        for name in &context_names {
-            let declared = c.injects.iter().find(|p| &p.name == name);
-            let id = graph.interface(format!("{}.{}", c.name, name), declared.map(|p| p.span));
+        for name in &carried[ci] {
+            let declared = c.injects().iter().find(|p| &p.name == name);
+            let id = graph.interface(format!("{}.{}", c.name(), name), declared.map(|p| p.span));
             contexts.insert(name.clone(), id);
         }
         let mut params = Vec::new();
-        for (i, p) in c.props.iter().enumerate() {
+        for (i, p) in c.props().iter().enumerate() {
             params.push(
-                matches!(types.components[ci].props[i], Ty::Action(_))
-                    .then(|| graph.interface(format!("{}.{}", c.name, p.name), Some(p.span))),
+                matches!(c.prop_types()[i], Ty::Action(_))
+                    .then(|| graph.interface(format!("{}.{}", c.name(), p.name), Some(p.span))),
             );
         }
-        for (i, p) in c.injects.iter().enumerate() {
+        for (i, p) in c.injects().iter().enumerate() {
             params.push(
-                matches!(types.components[ci].props[c.props.len() + i], Ty::Action(_))
+                matches!(c.prop_types()[c.props().len() + i], Ty::Action(_))
                     .then(|| contexts[&p.name]),
             );
         }
@@ -132,17 +118,38 @@ pub(super) fn check(file: &File, types: &Types, expanded: &Component) -> Result<
     if graph.interfaces.is_empty() {
         return Ok(());
     }
-    for (ci, c) in file.components.iter().enumerate() {
-        let scoped = if ci == 0 { expanded } else { c };
-        let mut scope = types.component_scope(scoped, &types.components[ci]);
+    // A component that never renders `children` never mounts its fill
+    // (LLP 1017 P4b). A `slot` line reads its own component's scope, as a
+    // `provide` line does, and joins the providers of each rendered fill
+    // (LLP 1006 §2).
+    let discarded = checking.discarded_slots();
+    debug_assert_eq!(discarded.len(), checking.declarations().len());
+    let exposures: Vec<Vec<(String, Option<Binding>)>> = checking
+        .declarations()
+        .enumerate()
+        .map(|(ci, c)| {
+            if c.exposes().is_empty() || discarded[ci] {
+                return Vec::new();
+            }
+            let view = checking.authored(ci);
+            let scope = view.scope();
+            c.exposes()
+                .iter()
+                .map(|b| (b.name.clone(), graph.binding(ci, &b.expr, scope, b.span)))
+                .collect()
+        })
+        .collect();
+    for (ci, c) in checking.declarations().enumerate() {
+        let view = checking.authored(ci);
+        let scope = view.scope();
         // The component's `provide` section covers its whole view (LLP
-        // 1035.005.000 D9); a slot fill is walked in its caller's view.
-        let mut providers: Vec<_> = c
-            .provides
+        // 1035.005.000 D9); a rendered slot fill is walked in its caller's view.
+        let providers = c
+            .provides()
             .iter()
-            .map(|b| (b.name.clone(), graph.binding(ci, &b.expr, &scope, b.span)))
+            .map(|b| (b.name.clone(), graph.binding(ci, &b.expr, scope, b.span)))
             .collect();
-        graph.nodes(ci, &c.view, &mut scope, &mut providers)?;
+        graph.nodes(ci, &view, providers, &discarded, &exposures)?;
     }
     while let Some(id) = graph.queue.pop_front() {
         let need = graph.interfaces[id]
@@ -199,6 +206,53 @@ pub(super) fn check(file: &File, types: &Types, expanded: &Component) -> Result<
         return Err(error);
     }
     Ok(())
+}
+
+/// Only channels reachable from an action inject cross a component.
+fn carried(checking: &Checking<'_>) -> Vec<BTreeSet<String>> {
+    let uses: Vec<BTreeSet<usize>> = (0..checking.declarations().len())
+        .map(|ci| {
+            checking
+                .authored(ci)
+                .walk()
+                .filter_map(|node| {
+                    let (declaration, _, _) = node.component_use()?;
+                    declaration
+                })
+                .collect()
+        })
+        .collect();
+    let provided: Vec<BTreeSet<&str>> = (checking.declarations())
+        .map(|c| c.provides().iter().map(|b| b.name.as_str()).collect())
+        .collect();
+    let mut carried: Vec<BTreeSet<String>> = checking
+        .declarations()
+        .map(|c| {
+            (c.injects().iter().enumerate())
+                .filter(|(i, _)| matches!(c.prop_types()[c.props().len() + i], Ty::Action(_)))
+                .map(|(_, p)| p.name.clone())
+                .collect()
+        })
+        .collect();
+    let mut parents = vec![Vec::new(); carried.len()];
+    for (parent, children) in uses.iter().enumerate() {
+        for &child in children {
+            parents[child].push(parent);
+        }
+    }
+    let mut queue: VecDeque<_> = carried
+        .iter()
+        .enumerate()
+        .flat_map(|(ci, names)| names.iter().map(move |name| (ci, name.clone())))
+        .collect();
+    while let Some((child, name)) = queue.pop_front() {
+        for &parent in &parents[child] {
+            if !provided[parent].contains(name.as_str()) && carried[parent].insert(name.clone()) {
+                queue.push_back((parent, name.clone()));
+            }
+        }
+    }
+    carried
 }
 
 fn refusal(
@@ -306,7 +360,7 @@ impl Graph<'_> {
             Expr::Ident(name, _) => (name, 0),
             Expr::Call(name, args, _) => {
                 // Expression calls use the function namespace before actions.
-                if self.types.shapes.fns.contains_key(name) {
+                if self.checking.shapes().fns.contains_key(name) {
                     return None;
                 }
                 (name, args.len())
@@ -344,123 +398,102 @@ impl Graph<'_> {
     fn nodes(
         &mut self,
         ci: usize,
-        nodes: &[Node],
-        scope: &mut Scope,
-        providers: &mut Vec<(String, Option<Binding>)>,
+        nodes: &View<'_>,
+        providers: Providers,
+        discarded: &[bool],
+        exposures: &[Vec<(String, Option<Binding>)>],
     ) -> Result<(), AnalyzeError> {
-        for node in nodes {
-            match node {
-                Node::Element {
-                    tag,
-                    attrs,
-                    children,
-                    ..
-                } => {
-                    let control = contract_syntax::payload_control(tag, attrs);
-                    for attr in attrs {
-                        if !HANDLERS.contains(&attr.name.as_str()) {
-                            continue;
-                        }
-                        let event = contract_syntax::typed_event(&attr.name, control);
-                        let (name, given) = match &attr.value {
-                            Expr::Ident(name, _) => (name, 0),
-                            Expr::Call(name, args, _) => (name, args.len()),
-                            _ => continue,
-                        };
-                        let Some((Ref::Prop(pi), Ty::Action(_))) = scope.lookup(name) else {
-                            continue;
-                        };
-                        let Some(id) = self.params[ci][pi as usize] else {
-                            continue;
-                        };
-                        let declaration = self.interfaces[id]
-                            .declaration
-                            .expect("authored action parameter");
-                        let Some(range) = handler_arity(event, given) else {
-                            return Err(refusal(
-                                format!(
-                                    "`{}=` does not accept explicitly bound arguments",
-                                    attr.name
-                                ),
-                                attr.span,
-                                declaration,
-                                attr.value.span(),
-                                "remove the explicit arguments here".into(),
-                            ));
-                        };
-                        let origin = Origin {
-                            invocation: attr.value.span(),
+        for (node, scope, providers) in
+            nodes.scoped_pruning(Rc::new(providers), |visit, _, active, _| {
+                let Some((Some(target), _, _)) = visit.component_use() else {
+                    return Some(Rc::clone(active));
+                };
+                if discarded[target] {
+                    return None;
+                }
+                if exposures[target].is_empty() {
+                    return Some(Rc::clone(active));
+                }
+                let mut inner = (**active).clone();
+                for (name, binding) in &exposures[target] {
+                    inner.insert(name.clone(), binding.clone());
+                }
+                Some(Rc::new(inner))
+            })
+        {
+            let scope = &scope;
+            if let Some((tag, _, attrs)) = node.element() {
+                let control = contract_syntax::payload_control(tag, attrs);
+                for attr in attrs {
+                    if !HANDLERS.contains(&attr.name.as_str()) {
+                        continue;
+                    }
+                    let event = contract_syntax::typed_event(&attr.name, control);
+                    let (name, given) = match &attr.value {
+                        Expr::Ident(name, _) => (name, 0),
+                        Expr::Call(name, args, _) => (name, args.len()),
+                        _ => continue,
+                    };
+                    let Some((Ref::Prop(pi), Ty::Action(_))) = scope.lookup(name) else {
+                        continue;
+                    };
+                    let Some(id) = self.params[ci][pi as usize] else {
+                        continue;
+                    };
+                    let declaration = self.interfaces[id]
+                        .declaration
+                        .expect("authored action parameter");
+                    let Some(range) = handler_arity(event, given) else {
+                        return Err(refusal(
+                            format!(
+                                "`{}=` does not accept explicitly bound arguments",
+                                attr.name
+                            ),
+                            attr.span,
                             declaration,
-                        };
-                        self.require(
-                            id,
-                            Need {
-                                min: *range.start(),
-                                max: *range.end(),
-                                record: contract_types::event_record(event),
-                                low: origin.clone(),
-                                high: origin,
-                            },
-                            None,
-                        )?;
-                    }
-                    self.nodes(ci, children, scope, providers)?;
+                            attr.value.span(),
+                            "remove the explicit arguments here".into(),
+                        ));
+                    };
+                    let origin = Origin {
+                        invocation: attr.value.span(),
+                        declaration,
+                    };
+                    self.require(
+                        id,
+                        Need {
+                            min: *range.start(),
+                            max: *range.end(),
+                            record: contract_types::event_record(event),
+                            low: origin.clone(),
+                            high: origin,
+                        },
+                        None,
+                    )?;
                 }
-                Node::Use {
-                    name,
-                    args,
-                    children,
-                    ..
-                } => {
-                    // Slot fills are expanded in the caller's lexical/provider scope.
-                    self.nodes(ci, children, scope, providers)?;
-                    let target = self.component_ids[name.as_str()];
-                    for (i, p) in self.file.components[target].props.iter().enumerate() {
-                        let Some(id) = self.params[target][i] else {
-                            continue;
-                        };
-                        let Some(arg) = args.iter().find(|arg| arg.name == p.name) else {
-                            continue;
-                        };
-                        if let Some(binding) = self.binding(ci, &arg.value, scope, arg.span) {
-                            self.connect(id, binding);
-                        }
-                    }
-                    for (name, id) in self.contexts[target].clone() {
-                        match providers
-                            .iter()
-                            .rev()
-                            .find(|(provided, _)| provided == &name)
-                        {
-                            Some((_, Some(binding))) => self.connect(id, binding.clone()),
-                            Some((_, None)) => {} // A non-action provider still shadows an outer one.
-                            None => self.edges[id].push(Edge {
-                                to: self.contexts[ci][&name],
-                                bound: 0,
-                                span: node.span(),
-                            }),
-                        }
+            } else if let Some((declaration, _, args)) = node.component_use() {
+                let target = declaration.expect("checked component invocation");
+                for (i, p) in self.checking.declaration(target).props().iter().enumerate() {
+                    let Some(id) = self.params[target][i] else {
+                        continue;
+                    };
+                    let Some(arg) = args.iter().find(|arg| arg.name == p.name) else {
+                        continue;
+                    };
+                    if let Some(binding) = self.binding(ci, &arg.value, scope, arg.span) {
+                        self.connect(id, binding);
                     }
                 }
-                Node::Children { .. } => {}
-                Node::When {
-                    then, otherwise, ..
-                } => {
-                    self.nodes(ci, then, scope, providers)?;
-                    self.nodes(ci, otherwise, scope, providers)?;
-                }
-                Node::Each {
-                    var, index, body, ..
-                } => {
-                    scope.push_each(var, index.as_deref(), Ty::Unknown);
-                    self.nodes(ci, body, scope, providers)?;
-                    scope.pop();
-                }
-                Node::Match { some, none, .. } => {
-                    scope.push_region(Some((some.0.clone(), Ref::Bound(0), Ty::Unknown)));
-                    self.nodes(ci, &some.1, scope, providers)?;
-                    scope.pop();
-                    self.nodes(ci, none, scope, providers)?;
+                for (name, id) in self.contexts[target].clone() {
+                    match providers.get(&name) {
+                        Some(Some(binding)) => self.connect(id, binding.clone()),
+                        Some(None) => {} // A non-action provider still shadows an outer one.
+                        None => self.edges[id].push(Edge {
+                            to: self.contexts[ci][&name],
+                            bound: 0,
+                            span: node.span(),
+                        }),
+                    }
                 }
             }
         }

@@ -5,9 +5,10 @@
 //! v1 animates the four CSS properties a compositor applies without relayout:
 //! the individual transform properties `translate`, `scale`, `rotate`, and
 //! `opacity`. Names, units, identity values, and interpolation are CSS's:
-//! `translate` is two lengths in points, `scale` one number, `rotate` an angle
-//! in degrees, `opacity` a number; each interpolates componentwise and
-//! linearly (CSS Transitions §4, "animation type: by computed value"). The
+//! `translate` is two lengths in points, `scale` two factors, `rotate` an angle
+//! in degrees with an optional axis, and `opacity` a number. Rotation
+//! keyframes interpolate through [`crate::rotation`]; the others interpolate
+//! componentwise (CSS Transitions §4, "animation type: by computed value"). The
 //! numeric `height` trial adds a scalar in pixels, with host-owned admission
 //! and layout (LLP 1041 §8.12). Its CSS initial `auto` has no numeric value.
 //! SVG 2's `stroke-dashoffset` and `r` are scalars in user units (LLP 1055 D6),
@@ -41,6 +42,9 @@
 //! and the paths at its two ends live beside it ([`crate::path`]). It is
 //! named by `transition` (never `@keyframes` yet), so it is outside
 //! [`Property::ALL`]; a `transition` row carries it by its own code.
+//! `filter` is the same (LLP 1003.002): its slot holds a progress, and the
+//! two lists at its ends are [`crate::filter::FilterValue`]s. So is a box's
+//! `clip-path` (LLP 1003.003), whose ends are [`crate::clip::ClipValue`]s.
 
 /// One animatable property.
 #[repr(u8)]
@@ -48,9 +52,9 @@
 pub enum Property {
     /// `translate: <x> <y>`, in points.
     Translate = 0,
-    /// `scale: <n>`, uniform; one is the natural size.
+    /// `scale: <x> <y>`; one on each axis is the natural size.
     Scale = 1,
-    /// `rotate: <angle>`, in degrees.
+    /// `rotate`: degrees in x, its optional axis in y/z/w.
     Rotate = 2,
     /// `opacity: <n>`, zero to one.
     Opacity = 3,
@@ -110,15 +114,25 @@ pub enum Property {
     /// running transition's progress from one path to the next; the paths
     /// are [`crate::path::PathValue`]s the engine keeps beside it.
     D = 28,
+    /// CSS `filter` (LLP 1003.002). Its slot's value is a running
+    /// transition's progress from one list to the next; the lists are
+    /// [`crate::filter::FilterValue`]s the engine keeps beside it.
+    Filter = 29,
+    /// CSS `clip-path` on a box, a `path()` (LLP 1003.003). Its slot's value
+    /// is a running transition's progress from one clip to the next; the
+    /// clips are [`crate::clip::ClipValue`]s the engine keeps beside it.
+    ClipPath = 30,
 }
 
 impl Property {
     /// The property numbered `slot` (its discriminant): every property,
-    /// [`Property::Layout`] and [`Property::D`] included.
+    /// [`Property::Layout`] and the transition-only lists included.
     pub(crate) fn from_slot(slot: u32) -> Property {
         match slot {
             27 => Property::Layout,
             28 => Property::D,
+            29 => Property::Filter,
+            30 => Property::ClipPath,
             slot => Property::ALL[slot as usize],
         }
     }
@@ -159,8 +173,14 @@ impl Property {
     pub const COUNT: usize = 27;
 
     /// How many properties the engine has slots for: the wire's, then
-    /// [`Property::Layout`] and [`Property::D`].
-    pub const SLOTS: usize = Property::COUNT + 2;
+    /// [`Property::Layout`], then [`Property::TRANSITION_ONLY`].
+    pub const SLOTS: usize = Property::COUNT + 4;
+
+    /// The properties `transition` names that no keyframe carries, so
+    /// outside [`Property::ALL`]: a path's `d`, `filter` and a box's
+    /// `clip-path`, each a list the engine moves as a progress (LLP 1055.000
+    /// D15, LLP 1003.002, LLP 1003.003).
+    pub const TRANSITION_ONLY: [Property; 3] = [Property::D, Property::Filter, Property::ClipPath];
 
     /// The paint properties: repainted, never laid out. A native host's
     /// paint pass owns them (LLP 1062 D2): CSS's box colours and
@@ -213,6 +233,8 @@ impl Property {
             Property::FontVariationSettings => "font-variation-settings",
             Property::Layout => "layout",
             Property::D => "d",
+            Property::Filter => "filter",
+            Property::ClipPath => "clip-path",
         }
     }
 
@@ -286,10 +308,12 @@ impl Property {
     /// How many components the value carries: four for `translate` (its x
     /// and y lengths, then its x and y percentages of the box, which CSS
     /// interpolates componentwise as a `calc()`), three for `box-shadow`'s
-    /// geometry and for a variation axis, four for a colour and for `layout`'s box, else one.
+    /// geometry and for a variation axis, two for scale, four for rotation, colour and
+    /// `layout`'s box, else one.
     pub fn components(self) -> usize {
         match self {
-            Property::Translate => 4,
+            Property::Translate | Property::Rotate => 4,
+            Property::Scale => 2,
             Property::BoxShadow | Property::FontVariationSettings => 3,
             Property::Layout => 4,
             p if p.is_color() => 4,
@@ -303,7 +327,8 @@ impl Property {
     pub fn identity(self) -> Option<Value> {
         match self {
             Property::Translate => Some(Value::ZERO),
-            Property::Scale | Property::Opacity => Some(Value::scalar(1.0)),
+            Property::Scale => Some(Value::new(1.0, 1.0)),
+            Property::Opacity => Some(Value::scalar(1.0)),
             Property::Rotate
             | Property::StrokeDashoffset
             | Property::R
@@ -393,6 +418,16 @@ impl Value {
         let rgb = [self.x / alpha, self.y / alpha, self.z / alpha].map(exact_color::srgb_to_linear);
         let [l, a, b] = exact_color::MixSpace::Oklab.from_linear_srgb(rgb);
         Value::oklab(l, a, b, alpha)
+    }
+
+    /// Whether `other` is the same value: a colour in the other encoding is
+    /// compared in OKLab, where a transition between the two keeps it.
+    pub fn same(self, other: Value) -> bool {
+        if self.oklab == other.oklab {
+            self == other
+        } else {
+            self.to_oklab() == other.to_oklab()
+        }
     }
 
     /// A colour's straight extended linear sRGB and alpha, unclipped.
@@ -513,4 +548,22 @@ impl core::ops::Add for Value {
     fn add(self, other: Value) -> Value {
         self.zip(other, |a, b| a + b)
     }
+}
+
+/// CSS scale factors, x then y. One factor applies to both axes.
+pub fn scale(text: &str) -> Option<Value> {
+    if text.trim().eq_ignore_ascii_case("none") {
+        return Some(Value::new(1.0, 1.0));
+    }
+    let factor = |text: &str| {
+        let (n, divisor) = text.strip_suffix('%').map_or((text, 1.0), |n| (n, 100.0));
+        exact_num::parse_f64(n)
+            .ok()
+            .map(|n| n / divisor)
+            .filter(|n| n.is_finite())
+    };
+    let mut parts = text.split_ascii_whitespace();
+    let x = factor(parts.next()?)?;
+    let y = parts.next().map_or(Some(x), factor)?;
+    parts.next().is_none().then_some(Value::new(x, y))
 }

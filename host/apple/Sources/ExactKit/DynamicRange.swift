@@ -36,14 +36,23 @@ package enum DisplayRange {
 /// `contentHeadroom` model it (LLP 1100 D2, D8). A colour in an extended or
 /// PQ/HLG space is tagged with its own peak, so an untagged PQ white doesn't
 /// draw at Core Graphics' implied 1000 nits.
-enum ColorRange {
+package enum ColorRange {
+    private static let extendedLinear2020 = CGColorSpace(name: CGColorSpace.extendedLinearITUR_2020)
+
     /// A colour's peak over SDR white, at least 1; 0 for a standard space.
     static func headroom(_ color: CGColor?) -> Float {
         guard let color, let space = color.colorSpace,
               CGColorSpaceUsesExtendedRange(space) || CGColorSpaceUsesITUR_2100TF(space) else { return 0 }
+        // Standard sRGB and gray values in [0, 1] lie within Rec. 2020 SDR white.
+        if let name = space.name, (name == CGColorSpace.extendedSRGB || name == CGColorSpace.extendedGray),
+           let c = color.components, c.count >= 2 {
+            var inUnit = true
+            for i in 0..<(c.count - 1) where c[i] < 0 || c[i] > 1 { inUnit = false; break }
+            if inUnit { return 1 }
+        }
         // Measured in linear Rec. 2020, not read off the colour: Core Graphics
         // answers 1000 nits for any untagged PQ/HLG colour.
-        guard let linear = CGColorSpace(name: CGColorSpace.extendedLinearITUR_2020),
+        guard let linear = extendedLinear2020,
               let c = color.converted(to: linear, intent: .relativeColorimetric, options: nil)?.components, c.count == 4
         else { return 1 }
         return max(1, Float(max(c[0], c[1], c[2])))
@@ -51,14 +60,16 @@ enum ColorRange {
 
     /// Extended components can encode SDR colors outside the storage gamut.
     static func needsExtendedComponents(_ color: CGColor?) -> Bool {
-        guard let color, let c = color.components, color.colorSpace?.model == .rgb else { return false }
+        guard let color, let space = color.colorSpace, space.model == .rgb,
+              CGColorSpaceUsesExtendedRange(space) || CGColorSpaceUsesITUR_2100TF(space),
+              let c = color.components else { return false }
         return c.prefix(3).contains { $0 < 0 || $0 > 1 }
     }
 
     static func isHDR(_ color: CGColor?) -> Bool { headroom(color) > 1 }
 
     /// The colour tagged with its headroom (`CGColor(headroom:)`), components unchanged.
-    static func tagged(_ color: CGColor) -> CGColor {
+    package static func tagged(_ color: CGColor) -> CGColor {
         guard #available(iOS 26, macOS 26, tvOS 26, *), let space = color.colorSpace, space.model == .rgb,
               let c = color.components, c.count == 4, case let h = headroom(color), h >= 1,
               let tagged = CGColor(headroom: h, colorSpace: space, red: c[0], green: c[1], blue: c[2], alpha: c[3]) else { return color }
@@ -67,14 +78,14 @@ enum ColorRange {
 }
 
 /// `dynamic-range-limit` as a layer's range.
-@available(iOS 26, macOS 26, tvOS 26, *)
+@available(iOS 26, macOS 26, tvOS 26, visionOS 26, *)
 package func layerRange(_ limit: String?) -> CALayer.DynamicRange {
     limit == "standard" ? .standard : limit == "constrained" ? .constrainedHigh : .high
 }
 
 extension CALayer {
     private func setColorRange(hdr: Bool, limit: String?) {
-        if #available(iOS 26, macOS 26, tvOS 26, *) {
+        if #available(iOS 26, macOS 26, tvOS 26, visionOS 26, *) {
             let range: CALayer.DynamicRange = hdr ? layerRange(limit) : .standard
             if preferredDynamicRange != range { preferredDynamicRange = range }
         } else {
@@ -85,19 +96,44 @@ extension CALayer {
         }
     }
 
-    /// The colours this layer paints itself.
-    private var ownColors: [CGColor?] {
-        var colors = [backgroundColor, borderWidth > 0 ? borderColor : nil, shadowOpacity > 0 ? shadowColor : nil]
-        if let shape = self as? CAShapeLayer { colors += [shape.fillColor, shape.strokeColor] }
-        if let gradient = self as? CAGradientLayer { colors += (gradient.colors as? [CGColor] ?? []).map { Optional($0) } }
-        return colors
+    @inline(__always)
+    private static func colorHasExtended(_ c: CGColor?) -> Bool {
+        guard let c, let space = c.colorSpace,
+              CGColorSpaceUsesExtendedRange(space) || CGColorSpaceUsesITUR_2100TF(space) else { return false }
+        return ColorRange.isHDR(c) || ColorRange.needsExtendedComponents(c)
+    }
+
+    private func hasExtendedOwnColor() -> Bool {
+        if Self.colorHasExtended(backgroundColor) { return true }
+        if borderWidth > 0, Self.colorHasExtended(borderColor) { return true }
+        if shadowOpacity > 0, Self.colorHasExtended(shadowColor) { return true }
+        if let shape = self as? CAShapeLayer {
+            if Self.colorHasExtended(shape.fillColor) || Self.colorHasExtended(shape.strokeColor) { return true }
+        }
+        if let gradient = self as? CAGradientLayer, let colors = gradient.colors as? [CGColor] {
+            for c in colors where Self.colorHasExtended(c) { return true }
+        }
+        return false
+    }
+
+    private func hasHDROwnColor() -> Bool {
+        if ColorRange.isHDR(backgroundColor) { return true }
+        if borderWidth > 0, ColorRange.isHDR(borderColor) { return true }
+        if shadowOpacity > 0, ColorRange.isHDR(shadowColor) { return true }
+        if let shape = self as? CAShapeLayer {
+            if ColorRange.isHDR(shape.fillColor) || ColorRange.isHDR(shape.strokeColor) { return true }
+        }
+        if let gradient = self as? CAGradientLayer, let colors = gradient.colors as? [CGColor] {
+            for c in colors where ColorRange.isHDR(c) { return true }
+        }
+        return false
     }
 
     /// An HDR colour this layer paints asks for what `limit` allows; `deep`
     /// does the same for every sublayer (a shadow caster, an SVG scene).
-    func applyColorRange(limit: String?, deep: Bool = false) {
-        setColorRange(hdr: ownColors.contains { ColorRange.isHDR($0) || ColorRange.needsExtendedComponents($0) }, limit: limit)
-        if self is CAGradientLayer { mapsExtendedRange(ownColors.contains(where: ColorRange.isHDR)) }
+    package func applyColorRange(limit: String?, deep: Bool = false) {
+        setColorRange(hdr: hasExtendedOwnColor(), limit: limit)
+        if self is CAGradientLayer { mapsExtendedRange(hasHDROwnColor()) }
         if deep { sublayers?.forEach { $0.applyColorRange(limit: limit, deep: true) } }
     }
 
@@ -121,7 +157,7 @@ extension CALayer {
         if hdr {
             applyDynamicRange(hdr: true, headroom: max(1, h), limit: limit)
         } else {
-            if #available(iOS 26, macOS 26, tvOS 26, *), contentsHeadroom != 0 { contentsHeadroom = 0 }
+            if #available(iOS 26, macOS 26, tvOS 26, visionOS 26, *), contentsHeadroom != 0 { contentsHeadroom = 0 }
             applyColorRange(limit: limit)
         }
         return contentsFormat != previous
@@ -131,9 +167,20 @@ extension CALayer {
     static let textHeadroomKey = "exactTextHeadroom"
 
     /// A text raster's layer, and the layer of its HDR `text-shadow` under it.
-    func applyTextRange(headroom: Float? = nil, limit: String?) {
-        if let headroom { setValue(NSNumber(value: headroom), forKey: Self.textHeadroomKey) }
-        let ink = (value(forKey: Self.textHeadroomKey) as? NSNumber)?.floatValue ?? 0
+    func applyTextRange(headroom: Float? = nil, limit: String?, skipZeroKVC: Bool = false) {
+        let ink: Float
+        if let headroom {
+            if headroom > 0 {
+                setValue(NSNumber(value: headroom), forKey: Self.textHeadroomKey)
+            } else if !skipZeroKVC {
+                setValue(nil, forKey: Self.textHeadroomKey)
+            }
+            ink = headroom
+        } else if skipZeroKVC {
+            ink = 0
+        } else {
+            ink = (value(forKey: Self.textHeadroomKey) as? NSNumber)?.floatValue ?? 0
+        }
         let h = max(ink, shadowOpacity > 0 ? ColorRange.headroom(shadowColor) : 0)
         let extended = ink >= 1 || (shadowOpacity > 0 && ColorRange.needsExtendedComponents(shadowColor))
         applyDynamicRange(hdr: h > 1 || extended, headroom: max(1, h), limit: limit)
@@ -144,7 +191,7 @@ extension CALayer {
     /// An HDR bitmap's layer asks for what `limit` allows, with its headroom.
     /// Anything else stays standard: an EDR layer costs the compositor even
     /// when its content is SDR.
-    func applyDynamicRange(hdr: Bool, headroom: Float, limit: String?) {
+    package func applyDynamicRange(hdr: Bool, headroom: Float, limit: String?) {
         if #available(iOS 26, macOS 26, tvOS 26, *) {
             let range: CALayer.DynamicRange = hdr ? layerRange(limit) : .standard
             if preferredDynamicRange != range { preferredDynamicRange = range }
@@ -160,7 +207,7 @@ extension CALayer {
     }
 
     /// What the agent reports of a layer's range (LLP 1100 D12).
-    var dynamicRangeFacts: [String: Any] {
+    package var dynamicRangeFacts: [String: Any] {
         if #available(iOS 26, macOS 26, tvOS 26, *) {
             let names: [CALayer.DynamicRange: String] = [.standard: "standard", .constrainedHigh: "constrained", .high: "high", .automatic: "automatic"]
             return ["dynamicRange": names[preferredDynamicRange] ?? "\(preferredDynamicRange)", "contentsHeadroom": contentsHeadroom]
@@ -176,7 +223,7 @@ extension CALayer {
 extension NodeView {
     /// UIKit puts fitted bitmaps inside a clipping layer; flights and AppKit
     /// use the image layer itself.
-    var imageContentLayer: CALayer? {
+    package var imageContentLayer: CALayer? {
         #if os(iOS) || os(tvOS)
         return imageLayer?.contents != nil ? imageLayer : imageLayer?.sublayers?.first
         #else
@@ -190,9 +237,13 @@ extension NodeView {
         guard old["dynamic_range_limit"] != style["dynamic_range_limit"] else { return }
         applyColorRanges()
         guard kind == "image" else { return }
-        presenter?.session?.rasters.rangeChanged(self)
+        presenter?.session?.rasters?.rangeChanged(self)
         if let bitmap = raster?.image {
+            #if os(iOS) || os(tvOS)
+            applyImageRange(bitmap, limit: style["dynamic_range_limit"]?.string)
+            #else
             imageContentLayer?.applyDynamicRange(hdr: bitmap.isHDR, headroom: bitmap.headroom, limit: style["dynamic_range_limit"]?.string)
+            #endif
         }
     }
 
@@ -201,31 +252,46 @@ extension NodeView {
     /// at whatever headroom other layers raised the display to.
     func applyColorRanges(drawing: Bool = false) {
         let limit = style["dynamic_range_limit"]?.string
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         let own: CALayer? = layer
-        let fills: [CALayer?] = [boxBorder, boxFill, boxGradient]
         let ink = textRasterLayer
         #else
         let own = layer
-        let fills: [CALayer?] = [boxBorder, boxFill, boxGradient]
         let ink = textRasterOverflowLayer
         #endif
-        own?.applyColorRange(limit: limit)
-        if own?.applyDrawnRange(headroom: drawnHeadroom(drawing: drawing), extended: drawnExtended, limit: limit) == true {
+        let (headroom, extended) = drawnRange(drawing: drawing)
+        if own?.applyDrawnRange(headroom: headroom, extended: extended, limit: limit) == true {
             #if os(iOS) || os(tvOS)
             setNeedsDisplay()
             #else
             needsDisplay = true
             #endif
         }
-        for l in fills { l?.applyColorRange(limit: limit) }
-        for l in [shadowCaster as CALayer?, insetCaster] { l?.applyColorRange(limit: limit, deep: true) }
+        boxBorder?.applyColorRange(limit: limit)
+        boxFill?.applyColorRange(limit: limit)
+        boxGradient?.applyColorRange(limit: limit)
+        #if os(iOS) || os(tvOS)
+        if let ext = boxExtension {
+            ext.picture?.layer.applyColorRange(limit: limit)
+            (ext.view as? ExtensionStrip)?.strip.applyColorRange(limit: limit)
+        }
+        #endif
+        shadowCaster?.applyColorRange(limit: limit, deep: true)
+        insetCaster?.applyColorRange(limit: limit, deep: true)
+        #if os(iOS) || os(tvOS)
+        ink?.applyTextRange(limit: limit, skipZeroKVC: specs?.hasStoredTextHeadroom != true)
+        #else
         ink?.applyTextRange(limit: limit)
+        #endif
         #if os(macOS)
         if textRaster != nil && textRasterOverflowLayer == nil { own?.applyTextRange(limit: limit) }
         #endif
-        for l in own?.sublayers ?? [] where l.name == SvgHost.rootName { l.applyColorRange(limit: limit, deep: true) }
+        if hasSvgScene {
+            for l in own?.sublayers ?? [] where l.name == SvgLink.rootName { l.applyColorRange(limit: limit, deep: true) }
+        }
     }
+
+    private static let drawnColorKeys = ["background_color", "border_color_top", "border_color_right", "border_color_bottom", "border_color_left"]
 
     func paragraphHeadroom(drawing: Bool) -> Float {
         if let h = cachedTextHeadroom { return h }
@@ -236,38 +302,40 @@ extension NodeView {
         return h
     }
 
-    /// The peak of what this view draws itself (a drawn box, a paragraph
-    /// drawn rather than rastered), or 0.
-    func drawnHeadroom(drawing: Bool) -> Float {
+    /// The peak and extended-component need of what this view draws itself
+    /// (a drawn box, a paragraph drawn rather than rastered) in a single pass.
+    private func drawnRange(drawing: Bool) -> (headroom: Float, extended: Bool) {
         #if os(iOS) || os(tvOS)
         let (box, text) = (boxDrawn, isParagraph && textRaster == nil)
         #else
         let (box, text) = (boxNeedsDraw, isParagraph && !rastersText)
         #endif
         var h: Float = 0
+        var extended = false
         if box {
-            for gradient in Gradient.layers(style["background_image"]) {
-                for c in gradient.stops(dark: drawsDark).1 { h = max(h, ColorRange.headroom(c)) }
+            if let bgImage = style["background_image"] {
+                let dark = drawsDark
+                for gradient in GradientLink.layers(bgImage, tint: gradientTint) {
+                    for c in gradient.stops(dark: dark).1 {
+                        h = max(h, ColorRange.headroom(c))
+                        if !extended && ColorRange.needsExtendedComponents(c) { extended = true }
+                    }
+                }
             }
-            for key in ["background_color", "border_color_top", "border_color_right", "border_color_bottom", "border_color_left"] {
-                h = max(h, ColorRange.headroom(cgColor(key)))
+            for key in Self.drawnColorKeys {
+                if let val = style[key], val.isWideColor, let c = cgColor(key) {
+                    h = max(h, ColorRange.headroom(c))
+                    if !extended && ColorRange.needsExtendedComponents(c) { extended = true }
+                }
             }
         }
         if text { h = max(h, paragraphHeadroom(drawing: drawing)) }
-        return h
+        return (h, extended)
     }
 
-    private var drawnExtended: Bool {
-        #if os(iOS) || os(tvOS)
-        let box = boxDrawn
-        #else
-        let box = boxNeedsDraw
-        #endif
-        guard box else { return false }
-        let stops = Gradient.layers(style["background_image"]).flatMap { $0.stops(dark: drawsDark).1 }
-        return stops.contains { ColorRange.needsExtendedComponents($0) }
-            || ["background_color", "border_color_top", "border_color_right", "border_color_bottom", "border_color_left"].contains { ColorRange.needsExtendedComponents(cgColor($0)) }
-    }
+    /// The peak of what this view draws itself (a drawn box, a paragraph
+    /// drawn rather than rastered), or 0.
+    func drawnHeadroom(drawing: Bool) -> Float { drawnRange(drawing: drawing).headroom }
 
     /// Before a paragraph draws: its backing store in the format its colours need.
     func syncDrawnRange() {

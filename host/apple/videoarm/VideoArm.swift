@@ -13,6 +13,7 @@ private typealias PlatformView = UIView
 private typealias PlatformImageView = UIImageView
 #endif
 public typealias VideoCallback = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<UInt8>?, Int) -> Void
+public typealias VideoConfiguring = @convention(c) (UnsafeMutableRawPointer?, UnsafeMutableRawPointer?) -> Void
 
 private final class VideoContainer: PlatformView {
     weak var arm: VideoArm?
@@ -30,14 +31,14 @@ private final class VideoContainer: PlatformView {
     #endif
 }
 
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 private final class VideoLayerView: UIView {
     override class var layerClass: AnyClass { AVPlayerLayer.self }
     var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
 }
 #endif
 
-#if os(iOS)
+#if os(iOS) || os(visionOS)
 /// AVKit's video overlay hides its controls in an audio element's 54-point
 /// box. UIKit controls keep an audio-only player usable at that size.
 private final class AudioControls: UIView {
@@ -123,10 +124,20 @@ private enum SharedAssets {
     static func forget(_ url: URL) { if let key = key(url) { cache.removeObject(forKey: key) } }
 }
 
+public typealias VideoPlacement = @convention(c) (UnsafeMutableRawPointer?, Double, Double, Double, Double, UnsafeMutablePointer<Double>?) -> Void
+
 private final class VideoArm: NSObject, NowPlayingPlayer {
-    let player = AVPlayer()
+    /// A queue player: with loop it runs on into a copy of the item queued
+    /// behind it (`queueLoop`).
+    let player = AVQueuePlayer()
+    var placement: VideoPlacement?
+    var configuringHook: VideoConfiguring?
     let container = VideoContainer(frame: .zero)
     let poster = PlatformImageView(frame: .zero)
+    var positionedPicture: AVPlayerLayer?
+    var positionedObservation: NSKeyValueObservation?
+    weak var pictureOverlay: PlatformView?
+    var nativeFullscreen = false
     #if os(macOS)
     let presentation = AVPlayerView(frame: .zero)
     /// The full-screen window `requestFullscreen` opened, while it shows.
@@ -137,6 +148,7 @@ private final class VideoArm: NSObject, NowPlayingPlayer {
     /// The full-screen presentation `requestFullscreen` made, while it shows.
     var fullscreen: FullscreenPlayer?
     #if os(iOS)
+    private var floatingController: AVPlayerViewController?
     var audioControls: AudioControls?
     var presentation: UIView? { audioControls ?? controller?.view ?? inline }
     #else
@@ -153,6 +165,9 @@ private final class VideoArm: NSObject, NowPlayingPlayer {
     var lastError: String?
     var invalidated = false
     var generation = 0
+    /// The item followed (`follow`). When the player's current item is
+    /// another, the queue has moved on to a loop's copy.
+    var watched: AVPlayerItem?
     var posterGeneration = 0
     /// HTML's show-poster flag, cleared: playback or a seek has begun since
     /// the source loaded. The poster still shows until the presentation has
@@ -160,6 +175,12 @@ private final class VideoArm: NSObject, NowPlayingPlayer {
     var posterDismissed = false
     var displayObservations: [NSKeyValueObservation] = []
     var pendingSeek: Double?
+    /// A source waiting for the box to have a size (`loadSource`).
+    var sizedLoad: (asset: AVURLAsset, url: URL)?
+    /// The new item's bound until its first variant is chosen, and the read
+    /// of the playlist's variants it comes from (`makeItem`).
+    var startBound: CGSize?
+    var variantRead: Task<Void, Never>?
     /// A seek in flight: HTML's official playback position, which `currentTime`
     /// reads at once, while AVPlayer still reports where it was (jukebox F20).
     var seekTarget: Double?
@@ -167,14 +188,25 @@ private final class VideoArm: NSObject, NowPlayingPlayer {
     /// Whether the current item reached readyToPlay: a failure before it is
     /// HTML's "source not supported", one after it a network or decode error.
     var itemReady = false
+    var hdrItem = false
+    var hdrTask: Task<Void, Never>?
     var naturalSize = CGSize.zero
-    var wantsPlay = false
+    var wantsPlay = false {
+        didSet {
+            #if os(iOS)
+            if !wantsPlay { mayContinueAfterHome = false }
+            #endif
+        }
+    }
     /// The item played to its end (HTML's "ended playback"): the next play
     /// starts it over, as HTML's play() does (LLP 1042 §8: a sound effect
     /// replays by asking to play again).
     var atEnd = false
     var lastPaused = true
     var lastTimeStatus = AVPlayer.TimeControlStatus.paused
+    var playingReported = false
+    var observedTimebase: CMTimebase?
+    var timebaseNotifications: [NSObjectProtocol] = []
     /// The playback rate last reported by `ratechange` (HTML's playbackRate):
     /// starting and pausing change the player's rate, not this.
     var reportedRate: Float = 1
@@ -185,7 +217,8 @@ private final class VideoArm: NSObject, NowPlayingPlayer {
     /// cross the ABI, as the web glue sends only handled events.
     var listeners: Set<String> = []
     /// AVKit's own Now Playing publication, off while a claimant owns the
-    /// media session (LLP 1098 D7); a controller made later takes it.
+    /// media session (LLP 1098 D7); a controller made later, inline or full
+    /// screen, takes it.
     var avkitPublishes = true
 
     init(context: UnsafeMutableRawPointer?, callback: @escaping VideoCallback) {
@@ -195,6 +228,7 @@ private final class VideoArm: NSObject, NowPlayingPlayer {
         #if os(macOS)
         container.wantsLayer = true; container.layer?.masksToBounds = true
         presentation.player = player
+        presentation.delegate = self
         poster.imageScaling = .scaleAxesIndependently
         #else
         container.clipsToBounds = true
@@ -210,18 +244,28 @@ private final class VideoArm: NSObject, NowPlayingPlayer {
         displayObservations = [presentation.observe(\.isReadyForDisplay, options: [.new]) { [weak self] _, _ in self?.displayReadinessChanged() }]
         #endif
         playerObservations = [
-            player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in self?.timeStatusChanged() },
+            player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, change in
+                guard let self else { return }
+                self.timeStatusChanged(change.newValue ?? player.timeControlStatus, generation: self.generation)
+            },
             player.observe(\.rate, options: [.new]) { [weak self] _, _ in self?.rateChanged() },
             player.observe(\.volume, options: [.new]) { [weak self] _, _ in self?.volumeChanged() },
-            player.observe(\.isMuted, options: [.new]) { [weak self] _, _ in self?.volumeChanged() }
+            player.observe(\.isMuted, options: [.new]) { [weak self] _, _ in self?.volumeChanged() },
+            // A loop comes round when the queue moves on to the copy.
+            player.observe(\.currentItem, options: [.new]) { [weak self] _, _ in
+                DispatchQueue.main.async { [weak self] in self?.advanced() }
+            }
         ]
+        #if os(iOS)
+        NotificationCenter.default.addObserver(self, selector: #selector(backgrounded), name: UIApplication.didEnterBackgroundNotification, object: nil)
+        #endif
         NowPlaying.shared.joined(self)
     }
     /// The periodic observer serves `timeupdate` handlers and inline audio
     /// controls; `state` reads the time from the player when asked.
     func updateTick() {
         var wants = listeners.contains("timeupdate")
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         wants = wants || audioControls != nil && bool("controls")
         #endif
         wants = wants && !invalidated
@@ -229,7 +273,7 @@ private final class VideoArm: NSObject, NowPlayingPlayer {
             tick = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { [weak self] _ in
                 // A seek in flight reports its own time when it lands.
                 guard let self, !self.invalidated, self.seekTarget == nil else { return }
-                #if os(iOS)
+                #if os(iOS) || os(visionOS)
                 self.audioControls?.refresh()
                 #endif
                 self.emit("timeupdate", payload: String(self.seconds))
@@ -238,11 +282,46 @@ private final class VideoArm: NSObject, NowPlayingPlayer {
             player.removeTimeObserver(tick); self.tick = nil
         }
     }
+    #if os(iOS)
+    private var continuesVideo: Bool {
+        props["audiovisualBackgroundPlaybackPolicy"] == "continuesIfPossible"
+            && VideoBackgroundPlayback.configured && !player.isMuted && player.volume > 0
+    }
+
+    private let backgroundTracks = VideoBackgroundPlayback()
+    private var mayContinueAfterHome = false
+
+    @objc private func backgrounded() {
+        guard !invalidated, props["semanticTag"] != "audio" else { return }
+        mayContinueAfterHome = continuesVideo && player.timeControlStatus == .playing
+            && backgroundTracks.hasAudio(player.currentItem)
+        guard !mayContinueAfterHome else { return }
+        wantsPlay = false
+        let nativePause = VideoBackgroundPlayback.willPauseAtHome(player)
+        backgroundPolicy()
+        if !nativePause { player.pause() }
+    }
+
+    private func backgroundPolicy() {
+        guard props["semanticTag"] != "audio" else { return }
+        let background = UIApplication.shared.applicationState == .background
+        if background && mayContinueAfterHome && !continuesVideo {
+            mayContinueAfterHome = false
+            sessionPause()
+        }
+        let allow = continuesVideo && (!background || mayContinueAfterHome)
+        set(\.audiovisualBackgroundPlaybackPolicy, allow ? .continuesIfPossible : .pauses)
+    }
+    #endif
+
     func volumeChanged() {
         guard Thread.isMainThread else { DispatchQueue.main.async { [weak self] in self?.volumeChanged() }; return }
         let now = (player.volume, player.isMuted)
         guard !invalidated, now != reportedVolume else { return }
         reportedVolume = now
+        #if os(iOS)
+        backgroundPolicy()
+        #endif
         emit("volumechange")
     }
     func rateChanged() {
@@ -273,7 +352,7 @@ private final class VideoArm: NSObject, NowPlayingPlayer {
         #if os(macOS)
         return "AVKit"
         #else
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         if audioControls != nil { return "UIKit" }
         #endif
         return controller != nil ? "AVKit" : inline != nil ? "AVPlayerLayer" : "AVPlayer"
@@ -282,8 +361,8 @@ private final class VideoArm: NSObject, NowPlayingPlayer {
     var isFullscreen: Bool { fullscreen != nil }
     var snapshot: [String: Any] {
         let duration = player.currentItem?.duration.seconds ?? .nan
-        return ["currentTime": seconds, "duration": duration.isFinite ? duration as Any : NSNull(),
-                "paused": player.rate == 0, "muted": player.isMuted, "volume": player.volume,
+        var state: [String: Any] = ["currentTime": seconds, "duration": duration.isFinite ? duration as Any : NSNull(),
+                "playing": player.timeControlStatus == .playing, "paused": player.rate == 0, "muted": player.isMuted, "volume": player.volume,
                 "playbackRate": player.rate, "readyState": player.currentItem?.status == .readyToPlay ? 4 : 0,
                 "videoWidth": naturalSize.width, "videoHeight": naturalSize.height,
                 "error": (lastError ?? player.currentItem?.error?.localizedDescription).map { $0 as Any } ?? NSNull(),
@@ -292,7 +371,11 @@ private final class VideoArm: NSObject, NowPlayingPlayer {
                 // @ref LLP 1100 D11
                 "hdr": hdrItem, "eligibleForHDR": AVPlayer.eligibleForHDRPlayback,
                 "dynamicRange": props["dynamicRangeLimit"] ?? "no-limit",
-                "appliedDynamicRange": appliedDynamicRange].merging(fullscreenReport) { $1 }
+                "appliedDynamicRange": appliedDynamicRange]
+        #if os(iOS)
+        state["pictureInPicture"] = floatingController != nil
+        #endif
+        return state.merging(fullscreenReport) { $1 }
     }
     func emit(_ event: String = "snapshot", payload: String = "") {
         guard !invalidated else { return }
@@ -331,8 +414,8 @@ private final class VideoArm: NSObject, NowPlayingPlayer {
         guard !invalidated else { return }
         send(["remote": "play"])
         wantsPlay = true
-        if player.currentItem == nil { loadSource() }
-        play()
+        loadIfNeeded()
+        if lastError == nil { play() }
     }
     func sessionPause() { guard !invalidated else { return }; wantsPlay = false; player.pause() }
     func sessionAction(_ name: String, payload: String) { emit(name, payload: payload) }
@@ -340,8 +423,9 @@ private final class VideoArm: NSObject, NowPlayingPlayer {
         avkitPublishes = on
         #if os(macOS)
         presentation.updatesNowPlayingInfoCenter = on
-        #elseif os(iOS)
+        #elseif os(iOS) || os(visionOS)
         controller?.updatesNowPlayingInfoCenter = on
+        fullscreen?.updatesNowPlayingInfoCenter = on
         #endif
     }
     /// `error`'s payload is a stable code, never AVFoundation's text (jukebox
@@ -361,20 +445,60 @@ private final class VideoArm: NSObject, NowPlayingPlayer {
         }
         return "decode"
     }
-    func timeStatusChanged() {
-        guard Thread.isMainThread else { DispatchQueue.main.async { [weak self] in self?.timeStatusChanged() }; return }
-        guard !invalidated else { return }
+    func timeStatusChanged(_ status: AVPlayer.TimeControlStatus, generation token: Int) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.timeStatusChanged(status, generation: token) }; return
+        }
+        guard !invalidated, generation == token else { return }
         #if os(iOS)
+        if status == .paused, player.timeControlStatus == .paused { mayContinueAfterHome = false }
         audioControls?.refresh()
         #endif
-        let status = player.timeControlStatus
         let paused = status == .paused
         if paused != lastPaused { lastPaused = paused; emit(paused ? "pause" : "play"); if !paused { NowPlaying.shared.played(self) } }
         if status != lastTimeStatus {
             lastTimeStatus = status
-            if status == .playing { posterDismissed = true; showPoster(); emit("playing") }
+            if status == .playing { posterDismissed = true; showPoster() }
+            else { playingReported = false }
             if status == .waitingToPlayAtSpecifiedRate { emit("waiting") }
         }
+        observePlaybackClock()
+        playbackClockChanged()
+    }
+    /// AVPlayer's `.playing` can precede the item's clock by hundreds of
+    /// milliseconds. Core Media's effective rate includes its source clocks;
+    /// observing it leaves the 250 ms timeupdate observer unchanged.
+    func observePlaybackClock() {
+        guard let timebase = player.currentItem?.timebase, observedTimebase !== timebase else { return }
+        clearPlaybackClock()
+        observedTimebase = timebase
+        let token = generation
+        timebaseNotifications = [kCMTimebaseNotification_EffectiveRateChanged, kCMTimebaseNotification_TimeJumped].map { name in
+            NotificationCenter.default.addObserver(forName: Notification.Name(name as String), object: timebase, queue: nil) { [weak self] _ in
+                let advancing = CMTimebaseGetEffectiveRate(timebase) > 0
+                // Core Media can post while holding a lock AVKit needs on
+                // main. A notification queue of .main waits and deadlocks.
+                DispatchQueue.main.async {
+                    guard let self, !self.invalidated, self.generation == token,
+                          self.observedTimebase === timebase else { return }
+                    self.playbackClockChanged(advancing)
+                }
+            }
+        }
+    }
+    func playbackClockChanged(_ advancing: Bool? = nil) {
+        guard !invalidated, let timebase = observedTimebase, player.currentItem?.timebase === timebase else { return }
+        guard advancing ?? (CMTimebaseGetEffectiveRate(timebase) > 0) else { playingReported = false; return }
+        guard !playingReported, player.timeControlStatus == .playing, seekTarget == nil,
+              player.currentItem?.status == .readyToPlay, !atEnd else { return }
+        playingReported = true
+        emit("playing")
+    }
+    func clearPlaybackClock() {
+        timebaseNotifications.forEach(NotificationCenter.default.removeObserver)
+        timebaseNotifications.removeAll()
+        observedTimebase = nil
+        playingReported = false
     }
     func update(_ values: [String: String]) {
         let old = props
@@ -385,6 +509,9 @@ private final class VideoArm: NSObject, NowPlayingPlayer {
         for (name, min, max) in [("volume", 0.0, 1.0), ("playbackRate", 0.25, 4.0), ("currentTime", 0.0, Double.greatestFiniteMagnitude), ("preferredPeakBitRate", 0.0, Double.greatestFiniteMagnitude), ("preferredForwardBufferDuration", 0.0, Double.greatestFiniteMagnitude)] {
             if let text = props[name], let value = Double(text), value.isFinite, value >= min, value <= max { continue }
             if props[name] != nil { fail("invalid-value", "Invalid \(name)"); props.removeValue(forKey: name) }
+        }
+        if let text = props["preferredMaximumResolution"], Self.resolution(text) == nil {
+            fail("invalid-value", "Invalid preferredMaximumResolution"); props.removeValue(forKey: "preferredMaximumResolution")
         }
         #if os(macOS)
         presentation.controlsStyle = bool("controls") ? .inline : .none
@@ -404,7 +531,7 @@ private final class VideoArm: NSObject, NowPlayingPlayer {
         controller?.exitsFullScreenWhenPlaybackEnds = bool("exitsFullScreenWhenPlaybackEnds")
         #endif
         controller?.requiresLinearPlayback = bool("requiresLinearPlayback")
-        #if !os(tvOS)
+        #if os(iOS)
         controller?.allowsVideoFrameAnalysis = bool("allowsVideoFrameAnalysis", true)
         #endif
         #endif
@@ -412,12 +539,19 @@ private final class VideoArm: NSObject, NowPlayingPlayer {
         // changed value is sent.
         set(\.isMuted, bool("muted"))
         set(\.volume, Float(number("volume", 1)))
+        // visionOS's player decides external playback and display sleep itself.
+        #if !os(visionOS)
         set(\.allowsExternalPlayback, !bool("disableremoteplayback") && !(props["controlslist"] ?? "").split(separator: " ").contains("noremoteplayback"))
+        #endif
         set(\.automaticallyWaitsToMinimizeStalling, bool("automaticallyWaitsToMinimizeStalling", true))
+        #if !os(visionOS)
         set(\.preventsDisplaySleepDuringVideoPlayback, bool("preventsDisplaySleepDuringVideoPlayback", true))
-        // HTML's loop seeks to the start at the end without pausing (no pause, play or ended).
-        set(\.actionAtItemEnd, bool("loop") ? .none : .pause)
-        if changed("poster") { loadPoster() }
+        #endif
+        // HTML's loop starts over at the end without pausing (no pause, play
+        // or ended). The queue advances into the item's copy; a seek to the
+        // start instead leaves an audible gap.
+        set(\.actionAtItemEnd, bool("loop") ? .advance : .pause)
+        if changed("poster") { loadPoster(keepExisting: !changed("src")) }
         if changed("dynamicRangeLimit") { applyDynamicRange() }
         if changed("src") {
             wantsPlay = props["paused"].map { $0 == "false" } ?? bool("autoplay")
@@ -425,7 +559,10 @@ private final class VideoArm: NSObject, NowPlayingPlayer {
         }
         if changed("paused"), let value = props["paused"] {
             wantsPlay = value == "false"
-            if wantsPlay { if player.currentItem == nil { loadSource() }; play() } else { player.pause() }
+            if wantsPlay {
+                loadIfNeeded()
+                if lastError == nil { play() }
+            } else { player.pause() }
         }
         if changed("playbackRate") {
             if rate != reportedRate { reportedRate = rate; emit("ratechange") }
@@ -443,8 +580,13 @@ private final class VideoArm: NSObject, NowPlayingPlayer {
         if changed("exactSeek"), let request = props["exactSeek"]?.split(separator: " ").last.flatMap({ Double($0) }) {
             if request.isFinite, request >= 0 { seek(request) } else { fail("invalid-value", "Invalid fastSeek") }
         }
+        #if os(iOS)
+        backgroundPolicy()
+        #endif
         configureItem()
+        queueLoop()
         if let error = props["sourceError"], error != old["sourceError"] { fail("src-not-supported", error) }
+        applyAccessibility()
         layout()
         NowPlaying.shared.updated(self)
         // The driver's `tap … mediasession` (LLP 1098 D10): `<n> <action> [seconds]`,
@@ -465,51 +607,179 @@ private final class VideoArm: NSObject, NowPlayingPlayer {
         }
         emit()
     }
-    func set<Value: Equatable>(_ key: ReferenceWritableKeyPath<AVPlayer, Value>, _ value: Value) {
+    func set<Value: Equatable>(_ key: ReferenceWritableKeyPath<AVQueuePlayer, Value>, _ value: Value) {
         if player[keyPath: key] != value { player[keyPath: key] = value }
     }
-    func configureItem() {
-        guard let item = player.currentItem else { return }
+    /// The props' item settings, on `next` before the player has it, else on
+    /// every item in the queue: a loop's waiting copy plays with them too.
+    /// Only a changed value is set, as setting one on an item that is
+    /// playing interrupts its sound.
+    func configureItem(_ next: AVPlayerItem? = nil) {
         let peak = number("preferredPeakBitRate", 0), buffer = number("preferredForwardBufferDuration", 0)
         let pitch: AVAudioTimePitchAlgorithm = bool("preservesPitch", true) ? .spectral : .varispeed
-        if item.preferredPeakBitRate != peak { item.preferredPeakBitRate = peak }
-        if item.preferredForwardBufferDuration != buffer { item.preferredForwardBufferDuration = buffer }
-        if item.audioTimePitchAlgorithm != pitch { item.audioTimePitchAlgorithm = pitch }
+        // @ref LLP 1042.000 D1, D2 — unset, AVFoundation's own cap by the
+        // presenter's size applies; the author's bound is under it.
+        // The start bound is a variant within the author's bound (`boundedItem`).
+        let resolution = startBound ?? props["preferredMaximumResolution"].flatMap(Self.resolution) ?? .zero
+        for item in next.map({ [$0] }) ?? player.items() {
+            if item.preferredPeakBitRate != peak { item.preferredPeakBitRate = peak }
+            if item.preferredForwardBufferDuration != buffer { item.preferredForwardBufferDuration = buffer }
+            if item.preferredMaximumResolution != resolution { item.preferredMaximumResolution = resolution }
+            if item.audioTimePitchAlgorithm != pitch { item.audioTimePitchAlgorithm = pitch }
+        }
+    }
+    /// HLS's `<width>x<height>` (RFC 8216 §4.3.4.2), as the compiler checks a literal.
+    static func resolution(_ text: String) -> CGSize? {
+        let parts = text.split(separator: "x", omittingEmptySubsequences: false)
+        guard parts.count == 2, parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isASCII) && $0.allSatisfy(\.isNumber) }),
+              let width = UInt32(parts[0]), let height = UInt32(parts[1]), width > 0, height > 0 else { return nil }
+        return CGSize(width: Int(width), height: Int(height))
+    }
+    func loadIfNeeded() {
+        // A first-variant read or the first layout already owns the next
+        // item. A simultaneous play request must keep its configured asset.
+        if player.currentItem == nil, sizedLoad == nil, variantRead == nil, lastError == nil { loadSource() }
     }
     func loadSource() {
         generation += 1
+        sizedLoad = nil; startBound = nil
+        variantRead?.cancel(); variantRead = nil
+        clearPlaybackClock()
+        hdrTask?.cancel(); hdrTask = nil
+        hdrItem = false
         lastError = nil
         observations.removeAll()
         notifications.forEach(NotificationCenter.default.removeObserver)
         notifications.removeAll()
-        player.replaceCurrentItem(with: nil)
+        player.removeAllItems()
+        watched = nil
         naturalSize = .zero
         itemReady = false; seekTarget = nil; atEnd = false
         posterDismissed = false; showPoster()
         pendingSeek = props["currentTime"].flatMap(Double.init)
         guard let source = props["src"], !source.isEmpty, let url = URL(string: source) else { return }
-        // preload is a hint: AVKit may prepare an item so its native Play control works.
-        let item = AVPlayerItem(asset: SharedAssets.asset(url))
-        player.replaceCurrentItem(with: item)
-        configureItem()
+        makeItem(url)
+    }
+    /// The source's item, given to the player. The hatch runs before any
+    /// asset properties are loaded, which can choose an HLS rendition.
+    func makeItem(_ url: URL) {
+        let asset: AVURLAsset
+        if props["hatch"] != nil, let configuringHook {
+            let configuration: NSMutableDictionary = ["url": url]
+            configuringHook(context, Unmanaged.passUnretained(configuration).toOpaque())
+            asset = configuration["asset"] as? AVURLAsset ?? SharedAssets.asset(url)
+        } else {
+            asset = SharedAssets.asset(url)
+        }
+        // AVFoundation leaves local HLS items unknown without reporting an error;
+        // isPlayable also returns true for them on iOS.
+        if asset.url.isFileURL, ["m3u8", "m3u"].contains(asset.url.pathExtension.lowercased()) {
+            fail("src-not-supported", "Local HLS playlists are not supported; use MP4 or an HTTP(S) playlist URL")
+            return
+        }
+        guard bool("startsOnFirstEligibleVariant"), props["semanticTag"] != "audio" else { return giveItem(asset) }
+        guard !container.bounds.isEmpty else {
+            // The box has no size until the node is laid out. Past that turn
+            // the start is AVFoundation's (a video with no box loads, as
+            // HTML's does).
+            sizedLoad = (asset, url)
+            let token = generation
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.invalidated, self.generation == token, self.sizedLoad?.asset === asset else { return }
+                self.sizedLoad = nil; self.giveItem(asset)
+            }
+            return
+        }
+        boundedItem(asset)
+    }
+    /// @ref LLP 1042.000 D3 — AVFoundation's first eligible variant does not
+    /// weigh the view (measured, §2), so the listed
+    /// start is bounded by the variant the view needs, from the playlist's
+    /// variants on the asset the player then plays, until the first choice.
+    /// No bound, no flag: a playlist that cannot be read or lists no sizes,
+    /// or `object-fit: none`, starts where AVFoundation starts it.
+    func boundedItem(_ asset: AVURLAsset) {
         let token = generation
+        variantRead = Task { @MainActor [weak self] in
+            let variants = (try? await asset.load(.variants)) ?? []
+            guard let self, !Task.isCancelled, !self.invalidated, self.generation == token else { return }
+            self.variantRead = nil
+            let author = self.props["preferredMaximumResolution"].flatMap(Self.resolution)
+            let sizes = variants.compactMap { $0.videoAttributes?.presentationSize }
+                .filter { size in author.map { size.width <= $0.width && size.height <= $0.height } ?? true }
+            let bound = self.neededVariant(sizes)
+            self.giveItem(asset, bound: bound, first: bound != nil)
+        }
+    }
+    /// The smallest of `sizes` that is at least the picture `object-fit`
+    /// makes of it in this box, in device pixels (the rule AVFoundation's
+    /// own choice follows on iOS, LLP 1042.000 §2); else the largest.
+    /// `scale-down` is `contain`'s, the largest picture it can show. None
+    /// for `none`, an empty box or no sizes.
+    func neededVariant(_ sizes: [CGSize]) -> CGSize? {
+        #if os(macOS)
+        let scale = container.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1
+        #else
+        let scale = container.window?.screen.scale ?? container.traitCollection.displayScale
+        #endif
+        let box = CGSize(width: container.bounds.width * scale, height: container.bounds.height * scale)
+        let fit = props["objectFit"] ?? "fill"
+        guard fit != "none", box.width > 0, box.height > 0 else { return nil }
+        let usable = sizes.filter { $0.width > 0 && $0.height > 0 }.sorted { $0.width * $0.height < $1.width * $1.height }
+        let fills = { (size: CGSize) -> Bool in
+            switch fit {
+            case "fill": return size.width >= box.width && size.height >= box.height
+            case "cover": return max(box.width / size.width, box.height / size.height) <= 1
+            default: return min(box.width / size.width, box.height / size.height) <= 1
+            }
+        }
+        return usable.first(where: fills) ?? usable.last
+    }
+    func giveItem(_ asset: AVURLAsset, bound: CGSize? = nil, first: Bool = false) {
+        // preload is a hint: AVKit may prepare an item so its native Play control works.
+        #if os(iOS)
+        if VideoBackgroundPlayback.configured, props["semanticTag"] != "audio" { backgroundTracks.prepare(asset) }
+        #endif
+        let item = AVPlayerItem(asset: asset)
+        // Read only before the item's first variant choice.
+        item.startsOnFirstEligibleVariant = first
+        startBound = bound
+        configureItem(item)
+        player.replaceCurrentItem(with: item)
+        follow(item)
+        if wantsPlay { play() }
+    }
+    /// Follows the item the player now plays, the source's own or a loop's
+    /// copy: its status, size, end and clock. What the source reports once
+    /// (its metadata, `canplay`, HDR) comes from its first item's readiness.
+    func follow(_ item: AVPlayerItem) {
+        let token = generation
+        watched = item
         observations = [item.observe(\.status, options: [.initial, .new]) { [weak self, weak item] _, _ in
             DispatchQueue.main.async {
-                guard let self, let item, !self.invalidated, self.generation == token else { return }
+                guard let self, let item, !self.invalidated, self.generation == token, self.watched === item else { return }
                 if item.status == .failed {
-                    SharedAssets.forget(url)
+                    self.clearPlaybackClock()
+                    if let url = (item.asset as? AVURLAsset)?.url { SharedAssets.forget(url) }
                     self.fail(Self.code(item.error, ready: self.itemReady), item.error?.localizedDescription ?? "Media could not be loaded")
                 }
-                if item.status == .readyToPlay {
+                guard item.status == .readyToPlay else { return }
+                self.naturalSize = item.presentationSize
+                if !self.itemReady {
                     self.itemReady = true
-                    self.naturalSize = item.presentationSize
+                    // The first variant is chosen: after it, AVFoundation's own.
+                    if self.startBound != nil { self.startBound = nil; self.configureItem() }
+                    self.loadHDR(item, generation: token)
                     self.emit(self.listeners.contains("loadedmetadata") ? "loadedmetadata" : "snapshot")
                     if item.duration.seconds.isFinite { self.emit("durationchange", payload: String(item.duration.seconds)) }
                     self.emit("canplay")
-                    if let time = self.pendingSeek { self.pendingSeek = nil; self.seek(time) }
-                    if self.wantsPlay { self.play() }
-                    self.layout()
                 }
+                if let time = self.pendingSeek { self.pendingSeek = nil; self.seek(time) }
+                if self.wantsPlay { self.play() }
+                self.observePlaybackClock()
+                self.playbackClockChanged()
+                self.queueLoop()
+                self.layout()
             }
         }, item.observe(\.presentationSize, options: [.new]) { [weak self] item, _ in
             DispatchQueue.main.async { [weak self] in
@@ -517,20 +787,55 @@ private final class VideoArm: NSObject, NowPlayingPlayer {
                 self.naturalSize = item.presentationSize; self.layout(); self.emit()
             }
         }]
-        notifications.append(NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
-            guard let self, !self.invalidated, self.generation == token else { return }
-            // The player keeps its rate at the end (`actionAtItemEnd` is none);
-            // the seek reports seeking, seeked and timeupdate, as Chrome does.
+        notifications.forEach(NotificationCenter.default.removeObserver)
+        notifications = [NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self, weak item] _ in
+            guard let self, let item, !self.invalidated, self.generation == token else { return }
+            // With loop the queue has moved on to the copy (`advanced`).
+            guard !self.bool("loop"), self.player.currentItem === item else { return }
             // HTML's end without loop: `pause`, then `ended` (AVPlayer's
             // own pause arrives after this notification; it is the same one).
-            guard !self.bool("loop") else { self.seek(0); return }
             self.wantsPlay = false; self.atEnd = true
             if !self.lastPaused { self.lastPaused = true; self.emit("pause") }
             self.emit("ended")
-        })
-        if wantsPlay { play() }
+        }]
+        observePlaybackClock()
+    }
+    /// The player's current item changed. When the queue has moved on to a
+    /// loop's copy, which already plays from the start, this follows it and
+    /// reports the jump to the start as a seek, as Chrome reports a loop. It
+    /// follows the copy even when `loop` was switched off since, so the
+    /// copy's end is reported. A queue that ran dry at the end (no copy was
+    /// ready) starts the source over.
+    func advanced() {
+        guard !invalidated, watched != nil else { return }
+        guard let current = player.currentItem else {
+            if !(props["src"] ?? "").isEmpty { loadSource() }
+            return
+        }
+        guard current !== watched else { return }
+        follow(current)
+        queueLoop()
+        emit("seeking"); emit("seeked"); emit("timeupdate", payload: String(seconds))
+    }
+    /// With loop, keeps one copy of the current item queued behind it, so
+    /// the queue (`actionAtItemEnd` `.advance`) runs on into it with no gap.
+    /// The copy is made once the item is ready, when its start bound is
+    /// gone. Without loop, removes any copy.
+    func queueLoop() {
+        let waiting = player.items().dropFirst()
+        guard let current = player.currentItem, bool("loop") else { waiting.forEach(player.remove); return }
+        guard waiting.isEmpty, current.status == .readyToPlay, startBound == nil else { return }
+        let copy = AVPlayerItem(asset: current.asset)
+        configureItem(copy)
+        player.insert(copy, after: current)
     }
     func play() {
+        #if os(iOS)
+        if props["semanticTag"] != "audio", UIApplication.shared.applicationState == .background, !(continuesVideo && mayContinueAfterHome) {
+            sessionPause()
+            return
+        }
+        #endif
         player.defaultRate = rate
         if atEnd { atEnd = false; seek(0) }
         player.play()
@@ -545,6 +850,7 @@ private final class VideoArm: NSObject, NowPlayingPlayer {
         guard player.currentItem?.status == .readyToPlay else { pendingSeek = time; return }
         posterDismissed = true; showPoster()
         seekTarget = time; seeks += 1; atEnd = false
+        playingReported = false
         emit("seeking")
         let token = generation, mine = seeks
         player.seek(to: CMTime(seconds: time, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] completed in
@@ -553,17 +859,22 @@ private final class VideoArm: NSObject, NowPlayingPlayer {
                 guard let self, !self.invalidated, self.generation == token, mine == self.seeks else { return }
                 self.seekTarget = nil
                 guard completed else { return }
-                #if os(iOS)
+                #if os(iOS) || os(visionOS)
                 self.audioControls?.refresh()
                 #endif
                 self.emit("seeked"); self.emit("timeupdate", payload: String(self.seconds))
+                self.playbackClockChanged()
             }
         }
     }
     /// Whether the presentation has the item's first frame to show.
     var frameReady: Bool {
+        if let positionedPicture { return positionedPicture.isReadyForDisplay }
         #if os(macOS)
         return presentation.isReadyForDisplay
+        #elseif os(visionOS)
+        // visionOS's player controller does not report its first frame; the item's readiness stands in.
+        return controller != nil ? player.currentItem?.status == .readyToPlay : inline?.playerLayer.isReadyForDisplay ?? false
         #else
         return controller?.isReadyForDisplay ?? inline?.playerLayer.isReadyForDisplay ?? false
         #endif
@@ -580,17 +891,13 @@ private final class VideoArm: NSObject, NowPlayingPlayer {
     var posterFrame: CGRect {
         let bounds = container.bounds
         guard let size = poster.image?.size, size.width > 0, size.height > 0, bounds.width > 0, bounds.height > 0 else { return bounds }
-        let x = bounds.width / size.width, y = bounds.height / size.height
-        let scale: CGFloat
-        switch props["objectFit"] ?? "contain" {
-        case "fill": return bounds
-        case "cover": scale = max(x, y)
-        case "none": scale = 1
-        case "scale-down": scale = min(1, min(x, y))
-        default: scale = min(x, y)
-        }
-        let width = size.width * scale, height = size.height * scale
-        return CGRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2, width: width, height: height)
+        return placed(size, in: bounds)
+    }
+    func placed(_ natural: CGSize, in box: CGRect) -> CGRect {
+        guard let placement else { return box }
+        var rect = [Double](repeating: 0, count: 4)
+        rect.withUnsafeMutableBufferPointer { placement(context, natural.width, natural.height, box.width, box.height, $0.baseAddress) }
+        return CGRect(x: box.minX + rect[0], y: box.minY + rect[1], width: rect[2], height: rect[3])
     }
     func displayReadinessChanged() {
         guard Thread.isMainThread else { DispatchQueue.main.async { [weak self] in self?.displayReadinessChanged() }; return }
@@ -601,11 +908,11 @@ private final class VideoArm: NSObject, NowPlayingPlayer {
     /// asked; `NSImage` keeps it (LLP 1100 D11). A remote one is fetched
     /// through the shared HTTP cache; either is decoded here, off the main
     /// thread.
-    func loadPoster() {
+    func loadPoster(keepExisting: Bool = false) {
         posterGeneration += 1
         let token = posterGeneration
-        poster.image = nil; poster.isHidden = true
-        guard let source = props["poster"], let url = URL(string: source) else { return }
+        guard let source = props["poster"], let url = URL(string: source) else { poster.image = nil; poster.isHidden = true; return }
+        if !keepExisting { poster.image = nil; poster.isHidden = true }
         let show: (Data?) -> Void = { [weak self] data in
             #if !os(macOS)
             let image = data.flatMap { data -> UIImage? in
@@ -618,7 +925,8 @@ private final class VideoArm: NSObject, NowPlayingPlayer {
             let image = data.flatMap { NSImage(data: $0) }
             #endif
             DispatchQueue.main.async {
-                guard let self, !self.invalidated, self.posterGeneration == token, let image else { return }
+                guard let self, !self.invalidated, self.posterGeneration == token else { return }
+                guard let image else { self.poster.image = nil; self.poster.isHidden = true; return }
                 self.poster.image = image
                 self.poster.frame = self.posterFrame
                 self.applyDynamicRange()
@@ -634,15 +942,30 @@ private final class VideoArm: NSObject, NowPlayingPlayer {
         }
     }
 
-    var hdrItem: Bool {
-        player.currentItem?.asset.tracks(withMediaType: .video).contains { $0.hasMediaCharacteristic(.containsHDRVideo) } ?? false
+    /// Snapshots read only the cached flag: unloaded track properties can wait on the network.
+    func loadHDR(_ item: AVPlayerItem, generation token: Int) {
+        hdrTask = Task { @MainActor [weak self] in
+            var hdr = false
+            if let tracks = try? await item.asset.loadTracks(withMediaType: .video) {
+                for track in tracks {
+                    if let characteristics = try? await track.load(.mediaCharacteristics), characteristics.contains(.containsHDRVideo) {
+                        hdr = true
+                        break
+                    }
+                }
+            }
+            guard !Task.isCancelled, let self, !self.invalidated, self.generation == token else { return }
+            self.hdrTask = nil
+            self.hdrItem = hdr
+            self.emit()
+        }
     }
 
     /// Read the presentation objects, so diagnostics can catch a missed update.
     var appliedDynamicRange: [String: String] {
         var result: [String: String] = [:]
-        #if os(iOS) || os(tvOS)
-        if #available(iOS 26, tvOS 26, *), let layer = inline?.playerLayer {
+        #if os(iOS) || os(visionOS) || os(tvOS)
+        if #available(iOS 26, tvOS 26, visionOS 26, *), let layer = inline?.playerLayer {
             let range = layer.preferredDynamicRange
             result["layer"] = range == .standard ? "standard" : range == .constrainedHigh ? "constrained" : "no-limit"
         }
@@ -667,25 +990,28 @@ private final class VideoArm: NSObject, NowPlayingPlayer {
     /// layer (LLP 1100 D11). Before iOS/macOS 26 AVKit has no range control.
     func applyDynamicRange() {
         let limit = props["dynamicRangeLimit"] ?? "no-limit"
+        if #available(iOS 26, tvOS 26, macOS 26, *), let positionedPicture {
+            positionedPicture.preferredDynamicRange = limit == "standard" ? .standard : limit == "constrained" ? .constrainedHigh : .high
+        }
         #if !os(macOS)
         let image: UIImage.DynamicRange = limit == "standard" ? .standard : limit == "constrained" ? .constrainedHigh : .high
         #else
         let image: NSImage.DynamicRange = limit == "standard" ? .standard : limit == "constrained" ? .constrainedHigh : .high
         #endif
         if poster.preferredImageDynamicRange != image { poster.preferredImageDynamicRange = image }
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         if let layer = inline?.playerLayer {
-            if #available(iOS 26, tvOS 26, *) {
+            if #available(iOS 26, tvOS 26, visionOS 26, *) {
                 let wanted: CALayer.DynamicRange = limit == "standard" ? .standard : limit == "constrained" ? .constrainedHigh : .high
                 if layer.preferredDynamicRange != wanted { layer.preferredDynamicRange = wanted }
             } else {
-                #if os(iOS)
+                #if os(iOS) || os(visionOS)
                 layer.wantsExtendedDynamicRangeContent = limit != "standard"
                 #endif
             }
         }
         #endif
-        // tvOS has no AVKit range preference.
+        // tvOS and visionOS have no AVKit range preference.
         #if os(iOS) || os(macOS)
         if #available(iOS 26, macOS 26, *) {
             let range: AVDisplayDynamicRange = limit == "standard" ? .standard : limit == "constrained" ? .constrainedHigh : .high
@@ -697,7 +1023,7 @@ private final class VideoArm: NSObject, NowPlayingPlayer {
         }
         #endif
     }
-    #if os(iOS) || os(tvOS)
+    #if os(iOS) || os(visionOS) || os(tvOS)
     /// A video without `controls` uses the native player layer, as Chrome's
     /// `<video>` without controls draws no UI (LLP 1042 §7 A): PiP and frame
     /// analysis select AVKit only when set by name, since without controls or
@@ -709,7 +1035,7 @@ private final class VideoArm: NSObject, NowPlayingPlayer {
         // An `audio` has no picture to take full screen or to picture in
         // picture. Its inline controls are UIKit on iOS (LLP 1042 §8).
         let audio = props["semanticTag"] == "audio"
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         if audio {
             if audioControls == nil && bool("controls") {
                 let controls = AudioControls(arm: self)
@@ -737,18 +1063,23 @@ private final class VideoArm: NSObject, NowPlayingPlayer {
         if controller == nil && needsController {
             let native = AVPlayerViewController()
             native.player = player
+            native.delegate = self
             // Its gravity before it is on screen: AVKit animates a later
             // change, and on iOS 17 that animation's mirrored
             // `sublayerTransform.scale.y` carries a CGSize, which
             // `renderInContext` throws on (object-fit does not animate in CSS).
             native.videoGravity = gravity
             controller = native
-            #if os(iOS)
+            #if os(iOS) || os(visionOS)
             native.updatesNowPlayingInfoCenter = avkitPublishes
             #endif
             applyDynamicRange()
             container.insertSubview(native.view, belowSubview: poster)
+            #if os(visionOS)
+            displayObservations = [player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in self?.displayReadinessChanged() }]
+            #else
             displayObservations = [native.observe(\.isReadyForDisplay, options: [.new]) { [weak self] _, _ in self?.displayReadinessChanged() }]
+            #endif
             showPoster() // the controller has no frame yet
             inline?.playerLayer.player = nil
             inline?.removeFromSuperview()
@@ -786,17 +1117,52 @@ private final class VideoArm: NSObject, NowPlayingPlayer {
         controller.removeFromParent()
     }
     #endif
+    /// Forward authored `aria-label` / `aria-labelledby` onto the media view:
+    /// a named container for players with controls (keeping Play/scrubber reachable),
+    /// or the inline surface itself when there are no controls.
+    private func applyAccessibility() {
+        let label = props["accessibilityLabel"].flatMap { $0.isEmpty ? nil : $0 }
+        #if os(macOS)
+        presentation.setAccessibilityLabel(label)
+        #else
+        #if os(iOS)
+        if audioControls != nil {
+            container.isAccessibilityElement = false
+            container.accessibilityContainerType = label == nil ? .none : .semanticGroup
+            container.accessibilityLabel = label
+            return
+        }
+        #endif
+        if let controller {
+            container.isAccessibilityElement = false
+            container.accessibilityContainerType = label == nil ? .none : .semanticGroup
+            container.accessibilityLabel = label
+            controller.view.accessibilityLabel = label
+        } else if let inline {
+            container.isAccessibilityElement = false
+            container.accessibilityContainerType = .none
+            container.accessibilityLabel = nil
+            inline.isAccessibilityElement = label != nil
+            inline.accessibilityLabel = label
+        } else {
+            container.isAccessibilityElement = false
+            container.accessibilityContainerType = label == nil ? .none : .semanticGroup
+            container.accessibilityLabel = label
+        }
+        #endif
+    }
     /// CSS `object-fit` as AVFoundation's gravity.
     var gravity: AVLayerVideoGravity {
-        let fit = props["objectFit"] ?? "contain"
+        let fit = props["objectFit"] ?? "fill"
         return fit == "contain" || fit == "scale-down" ? .resizeAspect : fit == "cover" ? .resizeAspectFill : .resize
     }
     func layout() {
         guard !invalidated else { return }
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         attach()
         #endif
-        let fit = props["objectFit"] ?? "contain", gravity = self.gravity
+        let gravity = self.gravity
+        let fittedView = props["objectPositionAuthored"] == "true" || ["none", "scale-down"].contains(props["objectFit"] ?? "fill")
         #if os(macOS)
         presentation.videoGravity = gravity
         if let fullscreen, fullscreen.player.videoGravity != gravity { fullscreen.player.videoGravity = gravity }
@@ -804,31 +1170,88 @@ private final class VideoArm: NSObject, NowPlayingPlayer {
         if let controller, controller.videoGravity != gravity {
             UIView.performWithoutAnimation { controller.videoGravity = gravity }
         }
-        if let layer = inline?.playerLayer, layer.videoGravity != gravity { layer.videoGravity = gravity }
-        // Full screen keeps the element's `object-fit`, as the web's does.
+        let inlineGravity: AVLayerVideoGravity = fittedView ? .resize : gravity
+        if let layer = inline?.playerLayer, layer.videoGravity != inlineGravity { layer.videoGravity = inlineGravity }
+        // Full screen is the platform player's presentation; inline object-position belongs to the element's box.
         if let fullscreen, fullscreen.videoGravity != gravity { fullscreen.videoGravity = gravity }
         guard let presentation else { poster.frame = posterFrame; return }
         #endif
-        var frame = container.bounds
-        if (fit == "none" || fit == "scale-down"), naturalSize.width > 0, naturalSize.height > 0 {
-            let scale = fit == "none" ? 1 : min(1, min(frame.width / naturalSize.width, frame.height / naturalSize.height))
-            frame = CGRect(x: (frame.width - naturalSize.width * scale) / 2, y: (frame.height - naturalSize.height * scale) / 2, width: naturalSize.width * scale, height: naturalSize.height * scale)
-        }
-        if presentation.superview === container { presentation.frame = frame }
+        let object = naturalSize.width > 0 && naturalSize.height > 0 ? placed(naturalSize, in: container.bounds) : container.bounds
+        #if os(macOS)
+        if presentation.superview === container { presentation.frame = container.bounds }
+        presentation.layoutSubtreeIfNeeded()
+        let overlay = presentation.contentOverlayView
+        #else
+        if presentation.superview === container { presentation.frame = controller == nil && inline != nil && fittedView ? object : container.bounds }
+        presentation.layoutIfNeeded()
+        let overlay = controller?.contentOverlayView
+        #endif
+        placePicture(fittedView && !nativeFullscreen ? object : nil, overlay: overlay)
+        if let pending = sizedLoad, !container.bounds.isEmpty { sizedLoad = nil; boundedItem(pending.asset) }
         #if os(iOS)
         audioControls?.refresh()
         #endif
         poster.frame = posterFrame
     }
+    /// AVKit's public overlay sits below its controls. Cover its centered picture
+    /// and place a layer on the same player without moving the controls' container.
+    func placePicture(_ rect: CGRect?, overlay: PlatformView?) {
+        guard let rect, let overlay else {
+            positionedObservation = nil
+            positionedPicture?.player = nil
+            positionedPicture?.removeFromSuperlayer(); positionedPicture = nil
+            #if os(macOS)
+            pictureOverlay?.layer?.backgroundColor = nil
+            #else
+            pictureOverlay?.layer.backgroundColor = nil
+            #endif
+            pictureOverlay = nil
+            return
+        }
+        #if os(macOS)
+        overlay.wantsLayer = true
+        guard let layer = overlay.layer else { return }
+        #else
+        let layer = overlay.layer
+        #endif
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        layer.backgroundColor = CGColor(gray: 0, alpha: 1)
+        layer.masksToBounds = true
+        if positionedPicture == nil {
+            let picture = AVPlayerLayer(player: player)
+            picture.videoGravity = .resize
+            positionedPicture = picture
+            positionedObservation = picture.observe(\.isReadyForDisplay, options: [.new]) { [weak self] _, _ in self?.displayReadinessChanged() }
+            applyDynamicRange()
+        }
+        if let picture = positionedPicture {
+            if picture.superlayer !== layer { layer.addSublayer(picture) }
+            picture.frame = overlay.convert(rect, from: container)
+        }
+        pictureOverlay = overlay
+        CATransaction.commit()
+    }
     func invalidate() {
         guard !invalidated else { return }
         invalidated = true; generation += 1; posterGeneration += 1
+        #if os(iOS)
+        if let floatingController {
+            self.floatingController = nil
+            floatingController.player = nil
+            // Removal ends this presentation before AVKit can report its stop (LLP 1042 §9.3).
+            if listeners.contains("leavepictureinpicture") { send(["event": "leavepictureinpicture", "payload": ""]) }
+        }
+        #endif
+        placePicture(nil, overlay: nil)
+        variantRead?.cancel(); variantRead = nil
+        clearPlaybackClock()
+        hdrTask?.cancel(); hdrTask = nil
         NowPlaying.shared.left(self)
         player.pause()
         if let tick { player.removeTimeObserver(tick) }; tick = nil
         observations.removeAll(); playerObservations.removeAll(); displayObservations.removeAll()
         notifications.forEach(NotificationCenter.default.removeObserver); notifications.removeAll()
-        player.replaceCurrentItem(with: nil)
+        player.removeAllItems(); watched = nil
         #if os(iOS) || os(tvOS)
         fullscreen?.left = nil; fullscreen?.dismiss(animated: false); fullscreen = nil
         detach()
@@ -842,6 +1265,50 @@ private final class VideoArm: NSObject, NowPlayingPlayer {
         container.removeFromSuperview()
     }
 }
+
+#if os(macOS)
+extension VideoArm: AVPlayerViewDelegate {
+    func playerViewWillEnterFullScreen(_ playerView: AVPlayerView) {
+        nativeFullscreen = true; layout()
+    }
+    func playerViewDidExitFullScreen(_ playerView: AVPlayerView) {
+        nativeFullscreen = false; layout()
+    }
+}
+#else
+extension VideoArm: AVPlayerViewControllerDelegate {
+    #if os(iOS)
+    func playerViewControllerDidStartPictureInPicture(_ source: AVPlayerViewController) {
+        guard !invalidated, source.delegate === self else { return }
+        let entered = floatingController == nil
+        floatingController = source
+        if entered { emit("enterpictureinpicture") }
+    }
+    func playerViewControllerDidStopPictureInPicture(_ source: AVPlayerViewController) {
+        guard floatingController === source else { return }
+        floatingController = nil
+        emit("leavepictureinpicture")
+    }
+    func playerViewController(_ source: AVPlayerViewController, failedToStartPictureInPictureWithError error: Error) {
+        guard !invalidated, source.delegate === self else { return }
+        emit("pictureinpictureerror", payload: error.localizedDescription)
+    }
+    func playerViewController(_ playerViewController: AVPlayerViewController, willBeginFullScreenPresentationWithAnimationCoordinator coordinator: UIViewControllerTransitionCoordinator) {
+        guard playerViewController === controller else { return }
+        nativeFullscreen = true; layout()
+        coordinator.animate(alongsideTransition: nil) { [weak self] context in
+            if context.isCancelled { self?.nativeFullscreen = false; self?.layout() }
+        }
+    }
+    func playerViewController(_ playerViewController: AVPlayerViewController, willEndFullScreenPresentationWithAnimationCoordinator coordinator: UIViewControllerTransitionCoordinator) {
+        guard playerViewController === controller else { return }
+        coordinator.animate(alongsideTransition: nil) { [weak self] context in
+            if !context.isCancelled { self?.nativeFullscreen = false; self?.layout() }
+        }
+    }
+    #endif
+}
+#endif
 
 #if os(iOS) || os(tvOS)
 /// The full-screen player: AVKit's own controller on the inline one's
@@ -869,6 +1336,12 @@ extension VideoArm {
         guard var host = responder as? UIViewController else { return }
         while let shown = host.presentedViewController { host = shown }
         let full = FullscreenPlayer()
+        #if os(iOS)
+        // AVKit's default publishes Now Playing, which a claimant may own.
+        full.delegate = self
+        full.allowsPictureInPicturePlayback = !bool("disablepictureinpicture") && bool("allowsPictureInPicturePlayback", true)
+        full.updatesNowPlayingInfoCenter = avkitPublishes
+        #endif
         full.player = player
         full.videoGravity = gravity
         full.modalPresentationStyle = .fullScreen
@@ -1006,9 +1479,15 @@ extension VideoArm {
 #endif
 
 @_cdecl("exact_video_create")
-public func videoCreate(_ context: UnsafeMutableRawPointer?, _ callback: VideoCallback?) -> UnsafeMutableRawPointer? {
+public func videoCreate(_ context: UnsafeMutableRawPointer?, _ callback: VideoCallback?, _ configuring: VideoConfiguring?, _ placement: VideoPlacement?,
+                        _ player: UnsafeMutablePointer<UnsafeMutableRawPointer?>?) -> UnsafeMutableRawPointer? {
     guard let callback else { return nil }
-    return Unmanaged.passRetained(VideoArm(context: context, callback: callback)).toOpaque()
+    let object = VideoArm(context: context, callback: callback)
+    object.configuringHook = configuring
+    object.placement = placement
+    // Borrowed for the arm's lifetime, as exact_video_view's view is.
+    player?.pointee = Unmanaged.passUnretained(object.player).toOpaque()
+    return Unmanaged.passRetained(object).toOpaque()
 }
 private func arm(_ raw: UnsafeMutableRawPointer?) -> VideoArm? { raw.map { Unmanaged<VideoArm>.fromOpaque($0).takeUnretainedValue() } }
 @_cdecl("exact_video_view")

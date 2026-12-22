@@ -80,6 +80,7 @@ theorem cmono_aux : ∀ n,
           next => exact ihP hm h
           next => exact ihP hm h
           next => exact ihP hm h
+          next => exact ihP hm h
           next =>
             simp only [Except.bind_ok_iff] at h ⊢
             obtain ⟨vs, h1, h2⟩ := h
@@ -162,6 +163,8 @@ theorem cmono_aux : ∀ n,
           rintro ⟨C, hC, h⟩
           refine ⟨C, hC, ?_⟩
           revert h
+          split
+          · split <;> exact fun h => h
           split
           · split
             · exact ihP hm

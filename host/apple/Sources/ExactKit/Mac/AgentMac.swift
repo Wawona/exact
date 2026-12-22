@@ -65,13 +65,14 @@ extension Agent {
         Thread { serve(fd: 0) }.start()
     }
 
-    var presenter: Presenter { session.presenter }
+    package var presenter: Presenter { session.presenter }
 
     /// A modal route's sheet has arrived or left by the time the input
     /// that asked for it returns (AppKit's `beginSheet` and `endSheet` do
-    /// not return before), so there is nothing to wait for (the iOS host's
-    /// `awaitModalTransitions`).
-    @discardableResult func awaitModalTransitions(bound: TimeInterval = 2) -> Bool { true }
+    /// not return before), and the Mac's navigation counts no transition in
+    /// flight (`nativeInFlight`). So there is nothing to wait for (the iOS
+    /// host's `awaitTransitions`).
+    @discardableResult func awaitTransitions(bound: TimeInterval = 2) -> Bool { true }
     @discardableResult func awaitChosenPress(bound: TimeInterval = 2) -> Bool { true }
 
     /// AppKit's list corrections and element reveals finish on its clock,
@@ -170,7 +171,7 @@ extension Agent {
             if let range = NavigationRules.stack(routeKeys: keys, selected: key) {
                 navigation["stack"] = Array(keys[range])
                 let selected = routes[range.upperBound - 1]
-                navigation["presentation"] = selected.props["navigationPresentation"] == "modal" ? "modal" : NSNull()
+                navigation["presentation"] = NavigationRules.sheetLike(selected.props["navigationPresentation"]) ? "modal" : NSNull()
                 navigation["closedby"] = selected.props["closedby"] ?? NSNull()
             }
         }
@@ -183,7 +184,7 @@ extension Agent {
         navigation["popover"] = presenter.menus.observation ?? NSNull()
         // The window's title as AppKit shows it (LLP 1048.003 D1).
         let window: [String: Any] = ["title": presenter.root.window?.title ?? NSNull(), "toolbar": presenter.toolbar.summary,
-                                     "sidebar": presenter.sidebar.summary, "split": presenter.navigation.split.summary]
+                                     "sidebar": presenter.sidebar.summary, "split": presenter.navigation.stackSplit.summary]
         let kernelState = (try? JSONSerialization.jsonObject(with: Data(session.agent("{\"op\":\"state\"}").utf8))) as? [String: Any]
         let kernelLayout = kernelState?["kernelLayout"] as? [String: Any] ?? [:]
         let layout = kernelLayout.merging(["provisional": session.fieldChrome.presentedProvisional]) { _, host in host }
@@ -242,6 +243,16 @@ extension Agent {
                 "ry": r2(max(0, document.height + i.top + i.bottom - visible.height))]
     }
 
+    /// A zoomable scroller's offsets and ranges in zoomed points, and its
+    /// zoom and range (LLP 1057.001.000 §6).
+    static func zoomed(_ v: NodeView, _ sv: NSScrollView) -> [String: Any] {
+        let clip = sv.contentView, i = sv.contentInsets, z = sv.magnification, o = clip.bounds.origin
+        let document = sv.documentView?.frame.size ?? .zero, port = clip.frame.size
+        return ["sx": r2(o.x * z + i.left), "sy": r2(o.y * z + i.top),
+                "rx": r2(max(0, i.left + document.width * z + i.right - port.width)), "ry": r2(max(0, i.top + document.height * z + i.bottom - port.height)),
+                "scrollZoom": Double(z), "minZoom": Double(v.zoomRange?.lowerBound ?? 1), "maxZoom": Double(v.zoomRange?.upperBound ?? 1)]
+    }
+
     /// The same, for a live scroller.
     static func overscroll(of sv: NSScrollView) -> (CGFloat, CGFloat) {
         overscroll(origin: sv.contentView.bounds.origin,
@@ -263,9 +274,10 @@ extension Agent {
             if let sv = v.scroll {
                 n["scrollGeometry"] = Self.scrollGeometry(sv)
                 let o = sv.contentView.bounds.origin
-                n["sx"] = Agent.r2(o.x)
-                n["sy"] = Agent.r2(o.y)
+                n["sx"] = Agent.r2(o.x - sv.contentShift.x)
+                n["sy"] = Agent.r2(o.y - sv.contentShift.y)
                 n.merge(Agent.range(of: sv)) { _, new in new }
+                if sv.zoom != nil { n.merge(Agent.zoomed(v, sv)) { _, new in new } }
                 // How far past its own ends this scroller currently sits.
                 // A stretched rubber band is a real state a driver could not
                 // otherwise see: the offset alone reads as an ordinary
@@ -311,6 +323,7 @@ extension Agent {
         guard let d = session.agent("{\"op\":\"node\",\"id\":\(id),\"plan\":\(includePlan)}").data(using: .utf8),
               var node = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { return ["error": "node #\(id): unreadable"] }
         if let e = node["error"] { return ["error": e] }
+        node = editorValued(node)
         // A live node with no view of its own (a native button's face draws
         // its svg): the runner's rows, and that nothing was mounted for it.
         guard let v = presenter.textHost(UInt32(id)) else { return Self.unmounted(node, into: reply, now: session.now()) }
@@ -329,6 +342,9 @@ extension Agent {
         let b = presenter.inlineFrame(UInt32(id)) ?? box(host, region: local)
         var space: [String: Any] = ["viewport": rect(b), "local": ["w": Agent.r2(local.width), "h": Agent.r2(local.height)],
                                     "capture": ["scale": Agent.r2(host.pixelScale ?? 1)]]
+        if let baseline = host.firstPaintedBaseline(presenter.inlineText(UInt32(id))) {
+            space["baseline"] = Agent.r2(box(host, region: CGRect(origin: baseline, size: .zero)).minY)
+        }
         if let w = host.window, let content = w.contentView {
             let inWindow = host.convert(local, to: nil)
             space["window"] = rect(NSRect(x: inWindow.origin.x, y: content.frame.height - inWindow.maxY, width: inWindow.width, height: inWindow.height))
@@ -345,7 +361,7 @@ extension Agent {
         var above = host.superview
         while let s = above {
             if let n = s as? NodeView {
-                if let sv = n.scroll { let o = sv.contentView.bounds.origin; chain.append(["id": Int(n.id), "sx": Agent.r2(o.x), "sy": Agent.r2(o.y)].merging(Agent.range(of: sv)) { a, _ in a }) }
+                if let sv = n.scroll { let o = sv.contentView.bounds.origin; chain.append(["id": Int(n.id), "sx": Agent.r2(o.x - sv.contentShift.x), "sy": Agent.r2(o.y - sv.contentShift.y)].merging(Agent.range(of: sv)) { a, _ in a }) }
                 if n.clipsToBounds || n.clipBox != nil { clippers.append((n, "overflow")) }
                 if n.clipPath != nil { clippers.append((n, "clip-path")) }
             }
@@ -357,7 +373,11 @@ extension Agent {
         var clip: [[String: Any]] = []
         for (n, kind) in clippers.reversed() {
             clip.append(["id": Int(n.id), "kind": kind])
-            if host.window != nil, !host.convert(host.bounds, to: nil).intersects(n.convert(n.bounds, to: nil)) { clipped = true }
+            if host.window != nil {
+                let intersects = kind == "overflow" ? n.overflowClipIntersects(host.convert(host.bounds, to: n))
+                    : host.convert(host.bounds, to: nil).intersects(n.convert(n.bounds, to: nil))
+                if !intersects { clipped = true }
+            }
         }
         node["scroll"] = scroll
         node["clip"] = clip
@@ -413,7 +433,7 @@ extension Agent {
         return reply
     }
 
-    func view(_ req: [String: Any]) -> NodeView? {
+    package func view(_ req: [String: Any]) -> NodeView? {
         guard let id = req["id"] as? Int else { return nil }
         return presenter.textHost(UInt32(id))
     }
@@ -481,6 +501,7 @@ extension Agent {
         var up: NSView? = hit, found: NodeView?
         while let u = up, u !== clip {
             if u is NSScrollView { return nil }
+            if let holder = u as? FixedHolder, FixedOverlay.of(presenter).covers(clip, via: holder) { up = clip; break }
             if let n = u as? NodeView {
                 if n.props["popover"] != nil { return nil }
                 if found == nil, ["sticky", "fixed"].contains(n.layoutPosition) { found = n }
@@ -499,7 +520,7 @@ extension Agent {
     /// other operation answers while the button is down. Mouse cancellation
     /// releases the platform contact and clears the driver ownership. The
     /// `down`'s `modifiers` are held in every event of the contact, and a
-    /// `move` or `up` that names others holds those from it on (#107).
+    /// `move` or `up` that names others holds those from it on.
     func contact(_ phase: String, _ req: [String: Any]) -> [String: Any] {
         guard let win = phase == "down" ? view(req)?.window : contactWindow else {
             return ["error": phase == "down" ? "no view \(req["id"] ?? "?") on screen" : "no contact is down"]
@@ -523,7 +544,7 @@ extension Agent {
                         // Return the down reply first. Common-mode blocks let
                         // the agent's next request run inside AppKit tracking.
                         CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) {
-                            NSApp.sendEvent(e)
+                            ExactAgentWindow.sendPointerEvent(e)
                         }
                         CFRunLoopWakeUp(CFRunLoopGetMain())
                     } else {
@@ -538,7 +559,7 @@ extension Agent {
                         }
                     }
                 } else {
-                    NSApp.sendEvent(e)
+                    ExactAgentWindow.sendPointerEvent(e)
                 }
             }
         }
@@ -563,12 +584,24 @@ extension Agent {
             contactTracksNative = contactButton != nil
             contactWindow = win
             contact = p
+            #if EXACT_INSPECT
+            // A native button tracks its own contact, and AppKit leaves it out of the region.
+            contactMovesWindow = button == nil && TitleBarAreaMac.windowServerMoves(win, at: toWindow(p))
+            #endif
             send(.leftMouseDown, p)
             return ["contact": Int(v.id), "phase": "down", "at": at(p), "delivery": "platform"]
         case "move":
             guard let from = contact else { return ["error": "no contact is down"] }
             let to = CGPoint(x: req["x"] as? Double ?? from.x + (req["dx"] as? Double ?? 0), y: req["y"] as? Double ?? from.y + (req["dy"] as? Double ?? 0))
             guard to.x.isFinite, to.y.isFinite else { return ["malformed": true, "error": "move needs finite coordinates"] }
+            #if EXACT_INSPECT
+            // The press ends as a person's does when the window moves under it; the contact stays down for its `up` or `cancel`.
+            if contactMovesWindow {
+                presenter.endPresses(in: contactWindow)
+                return ["refused": "window-drag",
+                        "error": "the contact went down under the window's title bar, where a person's drag moves the window and no node follows it. Put what takes a drag below the title bar"]
+            }
+            #endif
             let ms = max(0, req["ms"] as? Double ?? 0)
             if req["modifiers"] != nil { contactFlags = named }
             let steps = max(1, Int(ms / 16))
@@ -602,6 +635,8 @@ extension Agent {
         case "cancel":
             guard let p = contact else { return ["error": "no contact is down"] }
             contactClock += 1.0 / 60
+            presenter.mouseLayoutPan.systemCancel()
+            presenter.endPresses(in: contactWindow) // the release below lands where the contact went down
             contactButton?.cancelHeldContact()
             // End AppKit's tracking loop outside the button's bounds.
             let release = contactTracksNative ? CGPoint(x: -10000, y: -10000) : p
@@ -628,7 +663,22 @@ extension Agent {
         // AppKit's layout pass, and a tap right after a commit can come before it,
         // so the point and the hit test would read its children a box-height off.
         view(req)?.window?.layoutIfNeeded()
+        // An attached session's tap (LLP 1012.000 D3) is the click alone: never a host activation of a control, an
+        // alert's button, a toolbar or sidebar item, a status item or a web view's content.
+        let attached = req["attached"] as? Bool == true
+        if attached, presenter.alerts.presented != nil { return ["error": "background: an alert is up in the window", "refused": "background"] }
         if req["holdState"] != nil { return holdTap(req) } // a held state (LLP 1122 D8, HeldState.swift)
+        // A drag from outside the window reaches only what FileDrag routes (LLP 1094.002 D6): never an alert's button, a
+        // status item or a web view's content, which AppKit and WebKit would take it through
+        if req["dragleave"] != nil, let node = view(req) {
+            FileDrag.ended()
+            session.presenter.settlePump()
+            return ["tapped": Int(node.id), "dragleave": true, "delivery": "presenter"]
+        }
+        let externalDrag = req["drop"] != nil || req["dragenter"] != nil
+        if externalDrag, presenter.alerts.presented != nil {
+            return ["error": "unsupported: an alert is up in the window, and the agent's drag reaches nothing while it is", "refused": "unsupported"]
+        }
         // An alert's buttons are AppKit's (LLP 1115.000 D7.6): a tap on an
         // authored button of it presses the alert's, and nothing behind its
         // sheet takes one.
@@ -636,9 +686,13 @@ extension Agent {
             guard req["phase"] == nil, let activated = presenter.alerts.click(node) else { return ["error": "view \(id) is behind an alert"] }
             return activated ? ["tapped": id, "delivery": "host-activation", "native": "NSAlert"] : ["error": "alert button #\(id) is unavailable"]
         }
-        if let node = view(req), presenter.dialogs.blocks(node) { return ["error": "view \(node.id) is blocked by a modal dialog"] }
+        if let node = view(req), presenter.dialogs.blocks(node) { return ["error": "view \(node.id) is inert under the open modal dialog"] }
+        if req["phase"] == nil || req["phase"] as? String == "down",
+           let node = view(req), let button = presenter.toolbar.unseenButton(containing: node) {
+            return ["error": "bar item #\(button.id) is hidden by `visibility`: its bar shows no item to tap"]
+        }
         // A status item and the menu its tap opened are AppKit's (LLP 1133.025 §11).
-        if req["phase"] == nil, req["wheel"] == nil, let node = view(req),
+        if !attached, !externalDrag, req["phase"] == nil, req["wheel"] == nil, let node = view(req),
            let clicked = presenter.statusItems.agentClick(node) ?? presenter.statusItems.agentChoose(node) { return clicked }
         if view(req)?.placedAncestor?.placementHidden == true { return ["error": "placed child is hidden"] }
         if req["phase"] == nil, req["wheel"] == nil,
@@ -654,17 +708,26 @@ extension Agent {
         // platform's at the run (X77), as the web's driver sends it, not its activation.
         let secondary = req["contextmenu"] as? Bool == true || Agent.heldModifiers(req)?.contains(.control) == true
         if req["phase"] == nil, req["wheel"] == nil, req["x"] == nil, req["y"] == nil, req["at"] == nil, req["mouse"] == nil, req["auxclick"] == nil, req["clicks"] == nil,
+           ["drop", "dragenter", "dragleave"].allSatisfy({ req[$0] == nil }),
            let id = req["id"] as? UInt32, let run = presenter.inlineText(id), let node = presenter.textHost(id) {
             guard node.window != nil, !node.inert, !(secondary ? node.formDisabled : node.disabled), !run.hidden else { return ["error": "inline node #\(id) is unavailable"] }
-            if req["hover"] as? Bool != true, !secondary, node.activateInline(id) { return ["tapped": Int(id), "delivery": "host-activation", "native": "inline-text"] }
+            if !attached, req["hover"] as? Bool != true, !secondary {
+                let point = tapPoint(req, node: node).map { p -> CGPoint in
+                    let clip = presenter.viewport.contentView
+                    return clip.convert(NSPoint(x: p.x + clip.bounds.minX, y: p.y + clip.bounds.minY), to: nil)
+                }
+                if node.activateInline(id, at: point) { return ["tapped": Int(id), "delivery": "host-activation", "native": "inline-text"] }
+            }
         }
 
         if let phase = req["phase"] as? String { return contact(phase, req) }
+        // A plain press activates a native control; any other form, a drag from outside the window among them (LLP 1094.002 D6), goes to the point below
+        let pressesOnly = ["wheel", "hover", "contextmenu", "dblclick", "mouse", "auxclick", "clicks", "drop", "dragenter", "dragleave"].allSatisfy { req[$0] == nil }
         // `--chrome platform`: a root tab the window's sidebar stands for is
         // pressed as its row presses it (LLP 1115.002 D3), as iOS's tab bar
         // item is. The tablist's own boxes are nowhere to click.
-        if let id = req["id"] as? Int, let node = presenter.views[UInt32(id)],
-           req["wheel"] == nil, req["hover"] == nil, req["contextmenu"] == nil, req["dblclick"] == nil, req["mouse"] == nil, req["auxclick"] == nil, req["clicks"] == nil,
+        if !attached, let id = req["id"] as? Int, let node = presenter.views[UInt32(id)],
+           pressesOnly,
            let activated = presenter.sidebar.activate(node) {
             return activated ? ["tapped": id, "pressed": id, "delivery": "host-activation", "native": "sidebar-row"]
                 : ["error": "sidebar row #\(id) is unavailable (its tab is disabled or inert, or the sidebar is hidden)"]
@@ -672,8 +735,8 @@ extension Agent {
         if let node = view(req), presenter.sidebar.suppresses(node) {
             return ["error": "view \(node.id) is in the authored tablist AppKit's sidebar stands for; only a tab's host activation is supported"]
         }
-        if let id = req["id"] as? Int, let node = presenter.views[UInt32(id)],
-           req["wheel"] == nil, req["hover"] == nil, req["contextmenu"] == nil, req["dblclick"] == nil, req["mouse"] == nil, req["auxclick"] == nil, req["clicks"] == nil,
+        if !attached, let id = req["id"] as? Int, let node = presenter.views[UInt32(id)],
+           pressesOnly,
            let activated = presenter.toolbar.activate(node) {
             return activated ? ["tapped": id, "delivery": "host-activation", "native": "NSToolbarItem"]
                 : ["error": "native toolbar item #\(id) is unavailable"]
@@ -682,27 +745,28 @@ extension Agent {
             return ["error": "native toolbar geometry is system-owned; only button host activation is supported"]
         }
         // A modal route's Cancel or confirming action in its sheet's own row (LLP 1115.002 D7.4): the row's click.
-        if let id = req["id"] as? Int, let node = presenter.views[UInt32(id)],
-           req["wheel"] == nil, req["hover"] == nil, req["contextmenu"] == nil, req["dblclick"] == nil, req["mouse"] == nil, req["auxclick"] == nil, req["clicks"] == nil,
+        if !attached, let id = req["id"] as? Int, let node = presenter.views[UInt32(id)],
+           pressesOnly,
            let activated = presenter.dialogs.activate(node) {
             return activated ? ["tapped": id, "delivery": "host-activation", "native": "NSButton"]
                 : ["error": "sheet button #\(id) is unavailable (it is disabled, or something stands over its sheet)"]
         }
-        if let id = req["id"] as? Int, let node = presenter.views[UInt32(id)],
-           req["wheel"] == nil, req["hover"] == nil, req["contextmenu"] == nil, req["dblclick"] == nil, req["mouse"] == nil, req["auxclick"] == nil, req["clicks"] == nil,
+        if !attached, let id = req["id"] as? Int, let node = presenter.views[UInt32(id)],
+           pressesOnly,
            let activated = presenter.controls.activate(node) {
             return activated ? ["tapped": id, "delivery": "host-activation", "native": "control"]
                 : ["error": "control #\(id) is disabled, inert or not shown"]
         }
-        if let id = req["id"] as? Int, let node = presenter.views[UInt32(id)],
-           req["wheel"] == nil, req["hover"] == nil, req["contextmenu"] == nil, req["dblclick"] == nil, req["mouse"] == nil, req["auxclick"] == nil, req["clicks"] == nil,
+        if !attached, let id = req["id"] as? Int, let node = presenter.views[UInt32(id)],
+           pressesOnly,
            let activated = presenter.segments.activate(node) {
             return activated ? ["tapped": id, "delivery": "host-activation", "native": "segmented-control"]
                 : ["error": "native segment #\(id) is unavailable"]
         }
         guard let v = view(req), let win = v.window else { return ["error": "no view \(req["id"] ?? "?") on screen"] }
         guard presenter.toolbar.visible(v), !v.inert else { return ["error": "view \(v.id) is hidden or inert"] }
-        let b = v.tapBox(box(v))
+        // A row drawn as a push button is clicked on its bezel, which bounds its hit (FormRowsMac.swift).
+        let b = v.rowBezelRect.map { box(v, region: $0) } ?? v.tapBox(box(v))
         // A wrapped run's union can include blank space. Hover or click a
         // painted fragment of a run (the web's driver clicks the span's), not
         // its paragraph's middle, then let the normal hit test decide who
@@ -729,12 +793,11 @@ extension Agent {
         // LLP 1115.002 D7): the point is that window's, and it may stand
         // outside the viewport, as a popover does.
         let page = clip.window, apart = page != nil && win !== page
-        // A node in the detail's pane of a split (LLP 1115.002 D4) stands
-        // beside the viewport, in its window: what shows of it is in its pane.
-        let port: NSView = presenter.navigation.split.pane(holding: v) ?? clip
+        // An authored subtree mounted beside the page is reachable within its own pane.
+        let port: NSView = presenter.blocks.pagePane(holding: v) ?? clip
         if req["wheel"] == nil, !apart,
            !port.bounds.contains(port.convert(p, from: nil)) {
-            return ["error": "tap #\(v.id): its middle is outside the \(port === clip ? "viewport" : "detail's pane"); scroll it into view first"]
+            return ["error": "tap #\(v.id): its middle is outside the \(port === clip ? "viewport" : "pane"); scroll it into view first"]
         }
         if req["hover"] as? Bool == true {
             // The pointer rests here until the next hover: a layout that moves
@@ -781,7 +844,9 @@ extension Agent {
                 var r: [String: Any] = ["tapped": Int(v.id), "at": at, "pid": Int(getpid()), "window": win.windowNumber,
                                         "point": [p.x, win.frame.height - p.y], "screen": [screen.x, (NSScreen.screens.first?.frame.height ?? 0) - screen.y],
                                         "mark": ChainingScrollView.driverMark, "delivered": ChainingScrollView.driverWheels]
-                if let owner, let id = owner.pointerOwner?.id { r["scroller"] = Int(id); r["offset"] = [owner.contentView.bounds.origin.x, owner.contentView.bounds.origin.y] }
+                // The page is no node: it is named `page`.
+                let scroller: Any? = owner is PageScrollView ? "page" : (owner as? ChainingScrollView)?.pointerOwner.map { Int($0.id) }
+                if let owner, owner.window === win, let scroller { r["scroller"] = scroller; r["offset"] = [owner.contentView.bounds.origin.x, owner.contentView.bounds.origin.y] }
                 return r
             }
             guard Agent.privateEvents else { return Agent.developmentOnly("tap wheel") }
@@ -790,6 +855,12 @@ extension Agent {
             // A wheel is the mouse's, where it then rests (CDP's `mouseWheel` moves it there too):
             // the target's middle, or `at` in it.
             presenter.agentPointer = p
+            if req["paced"] as? Bool == true {
+                // A fling played in the app, a frame at a time (`PacedWheel`).
+                let plan = (req["plan"] as? [[Any]])?.map { $0.compactMap { ($0 as? NSNumber)?.doubleValue } }
+                guard let played = PacedWheel.play(wheel, plan: plan, at: p, in: win, view: v) else { return ["error": "no wheel event at a window point"] }
+                return ["tapped": Int(v.id), "wheel": wheel, "paced": true, "events": played.events, "ms": played.ms, "postedBefore": PacedWheel.posted, "ticksBefore": PacedWheel.ticks, "at": at, "delivery": "synthetic", "inputPath": "NSApplication.postEvent"]
+            }
             let gesture = req["gesture"] as? Bool == true
             let halfX: Double = wheel[0] / 2
             let halfY: Double = wheel[1] / 2
@@ -807,21 +878,19 @@ extension Agent {
             // constructor for them; a gesture CGEvent carries the zoom fields.
             guard Agent.privateEvents else { return Agent.developmentOnly("tap pinch") }
             guard scale.isFinite, scale > 0 else { return ["malformed": true, "error": "pinch: expected a positive finite scale"] }
-            let point = (req["at"] as? [Double]).map { v.convert(CGPoint(x: $0[0], y: $0[1]), to: nil) } ?? p
-            let screen = win.convertPoint(toScreen: point)
-            let target = win.contentView?.hitTest(point) ?? v
-            let place = CGPoint(x: screen.x, y: (NSScreen.screens.first?.frame.height ?? 0) - screen.y)
+            let target = win.contentView?.hitTest(p) ?? v
             var previous = 1.0
             for step in 0...9 {
                 let factor = step == 0 || step == 9 ? previous : 1 + (scale - 1) * Double(step) / 8
-                guard let e = Agent.magnifyEvent(at: place, delta: factor / previous - 1, phase: step == 0 ? 1 : step == 9 ? 4 : 2) else { return ["error": "no magnify event"] }
+                guard let e = Agent.magnifyEvent(at: p, in: win, delta: factor / previous - 1, phase: step == 0 ? 1 : step == 9 ? 4 : 2) else { return ["error": "no magnify event"] }
                 target.magnify(with: e)
                 previous = factor
             }
             session.presenter.settlePump()
             return ["tapped": Int(v.id), "pinch": scale, "at": at, "delivery": "platform"]
         }
-        if v.kind == "iframe" { return session.webviews.tap(v, request: req, at: at) }
+        if v.kind == "iframe", externalDrag { return ["error": "unsupported: a web view takes a drag through WebKit, which the agent's drag does not reach", "refused": "unsupported"] }
+        if v.kind == "iframe" { return attached ? ["error": "unsupported: a web view's content is not tapped by an attached session", "refused": "unsupported"] : session.webviews.tap(v, request: req, at: at) }
         // Files dragged in from Finder (studio diary R19; FileDragMac.swift).
         if let reply = fileDragTap(req, v, at: p, in: win, reply: at) { return reply }
         // Named, a plain click presses what it names (`AgentAddressedTap.swift`):
@@ -836,7 +905,7 @@ extension Agent {
                 return ["error": "tap #\(v.id): #\(cover.id) (\(cover.layoutPosition)) covers its middle, and no scroll clears it", "covered": Int(cover.id)]
             }
             let window = { [self] (q: CGPoint) in pointerPoint(q, in: win) }
-            switch Agent.addressedAim(v, middle: center, area: apart ? b : b.intersection(CGRect(origin: .zero, size: clip.bounds.size)), reach: { q in pressReach(v, at: window(q), in: win) }) {
+            switch Agent.addressedAim(v, middle: center, area: apart ? b : b.intersection(port === clip ? CGRect(origin: .zero, size: clip.bounds.size) : box(port)), landsOutside: { [self] q in landing(at: window(q), in: win) }, reach: { q in pressReach(v, at: window(q), in: win) }) {
             case .refused(let refusal): return refusal.reply
             case .at(let q, let middle):
                 if let middle { avoided = middle; p = window(q); at = [Agent.r2(q.x), Agent.r2(q.y)] }
@@ -860,6 +929,16 @@ extension Agent {
         guard (1...3).contains(count) else { return ["malformed": true, "error": "tap: clicks is 1, 2 or 3"] }
         // What the click will reach, by the window's own hit test: a part's landing reads it (AgentParts.swift).
         PartLanding.view = win.contentView?.superview?.hitTest(p) ?? win.contentView?.hitTest(p)
+        // An attached tap clicks only the view it names, at the moment the connection still may.
+        if attached {
+            // The node the window hit-tests there, as `landing` names it (a table's row through its cell).
+            let landed = landing(at: p, in: win)
+            let node = landed.hasPrefix("#") ? UInt32(landed.dropFirst()).flatMap { presenter.views[$0] } : nil
+            guard let node, node === v || node.isDescendant(of: v) else {
+                return ["error": "target: view #\(v.id) is covered where it would be clicked, by \(landed)", "refused": "target"]
+            }
+            guard Agent.inputGate?() == true else { return ["error": "input-not-granted: the grant, the connection or the window changed before the click", "refused": "input-not-granted"] }
+        }
         PartLanding.delivered = true
         PartLanding.point = p
         for clicks in 1...count {
@@ -874,15 +953,15 @@ extension Agent {
             NSApp.postEvent(up, atStart: true)
             presenter.menus.pointer(down)
             // Through the application, as a hand's click comes: its local
-            // monitors see it, then the window (#107).
-            NSApp.sendEvent(down)
+            // monitors see it, then the window.
+            ExactAgentWindow.sendPointerEvent(down)
             // The queue's wrapper identifies the release, but its window location
             // is re-derived from the window server's and lands elsewhere by the
             // window's screen offset: a pointer tap pressed down and released
             // outside its button. Send this click's own release.
             presenter.menus.pointer(up)
             if release.takeQueued(from: NSApp) != nil {
-                NSApp.sendEvent(up)
+                ExactAgentWindow.sendPointerEvent(up)
             }
         }
         var reply: [String: Any] = ["tapped": Int(v.id), "at": at, "delivery": "platform"]
@@ -922,7 +1001,7 @@ extension Agent {
         if presenter.alerts.presented != nil {
             // A prompt's field is the alert's own (`AlertHost.prompt`), typed as a person types it.
             if req["key"] == nil, let v = view(req), let value = presenter.alerts.type(v, req["text"] as? String ?? "") {
-                return ["typed": Int(v.id), "value": value, "delivery": "host-activation", "native": "NSAlert"]
+                return ["typed": Int(v.id), "value": Agent.shownValue(value, of: v), "delivery": "host-activation", "native": "NSAlert"]
             }
             guard let key = req["key"] as? String else { return ["error": "an alert is up: only a key or its prompt's field reaches it"] }
             let typed = req["id"] ?? NSNull()
@@ -938,12 +1017,12 @@ extension Agent {
         // `key` handlers, then the event, which forwards to the surface.
         // canvasType sent the surface only, so Escape and KeyP never reached
         // Contract (platformer repro canvas-keys-macos).
-        if req["key"] == nil, let reply = presenter.controls.type(v, req["text"] as? String ?? "") { return reply }
+        if req["key"] == nil, let reply = presenter.controls.family.type(v, req["text"] as? String ?? "") { return reply }
         if v.props["editable"] == "false", req["key"] == nil { return ["error": "view \(v.id) is readonly"] }
         // @ref LLP 1038 D11 — type on the root delivers a location.
         if v.props["navigationBack"] != nil, req["key"] == nil {
             let location = session.typedLocation(req["text"] as? String ?? "")
-            return session.navigate(location) ? ["typed": Int(v.id), "value": location, "delivery": "recognized"] : ["error": "navigate refused"]
+            return session.navigate(location, external: true) ? ["typed": Int(v.id), "value": location, "delivery": "recognized"] : ["error": "navigate refused"]
         }
         if v.kind == "iframe" { return session.webviews.type(v, request: req) }
         if let chord = req["key"] as? String {
@@ -1043,11 +1122,19 @@ extension Agent {
             guard let down = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: t, windowNumber: win.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: repeats, keyCode: code),
                   let up = NSEvent.keyEvent(with: .keyUp, location: .zero, modifierFlags: upModifiers, timestamp: t, windowNumber: win.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)
             else { return ["error": "no key event"] }
-            // The release's `keyup` handlers at the focus then (#140), as the
+            // A lone modifier is AppKit's flagsChanged event, not a keyDown.
+            // Agent delivery bypasses NSApplication's local monitor, so build
+            // the same edge explicitly and route it to the target window once
+            // the session handlers have had their chance to prevent it.
+            let sideBit = device.flatMap { KeyCodes.sides[$0.code]?.0 } ?? 0
+            let modifierDownFlags = NSEvent.ModifierFlags(rawValue: modifiers.rawValue | sideBit)
+            let modifierDown = lone ? NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: modifierDownFlags, timestamp: t, windowNumber: win.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: code) : nil
+            let modifierUp = lone ? NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: upModifiers, timestamp: t, windowNumber: win.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: code) : nil
+            // The release's `keyup` handlers at the focus then, as the
             // monitor's route hears a keyboard's (`Presenter.keyUp`).
             // A chord's modifiers are their own keys around it (Charlie, 2026-10-07;
             // KeyCodes.modifierPresses): down in order, up in reverse after the
-            // key's, each up without its own flag (#140), as a keyboard's.
+            // key's, each up without its own flag, as a keyboard's.
             let flagsOf = { (held: String) in NSEvent.ModifierFlags([.shift, .control, .option, .command].enumerated().compactMap { i, f in held.contains(["Shift+", "Control+", "Alt+", "Meta+"][i]) ? f : nil }) }
             let presses = KeyCodes.modifierPresses(chord)
             let modifierKeys: [(down: NSEvent, up: NSEvent)] = presses.enumerated().compactMap { i, m in
@@ -1056,8 +1143,9 @@ extension Agent {
                       let u = NSEvent.keyEvent(with: .keyUp, location: .zero, modifierFlags: flagsOf(i > 0 ? presses[i - 1].held : ""), timestamp: t, windowNumber: win.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: UInt16(mac)) else { return nil }
                 return (d, u)
             }
+            let upEvent = (lone ? modifierUp : nil) ?? up
             let heardUp: () -> Void = { [weak presenter, weak win] in
-                presenter?.keyUp(up, in: win)
+                presenter?.keyUp(upEvent, in: win)
                 for m in modifierKeys.reversed() { presenter?.keyUp(m.up, in: win) }
             }
             // A down a command took still comes up through the handlers.
@@ -1069,13 +1157,25 @@ extension Agent {
             }
             // This driver sends directly to NSWindow, bypassing NSApplication's
             // local monitor. Use the same session command router first.
-            presenter.flushKeyViewLoop()
+            let deferredEditor = phase == "up" ? nil : presenter.prepareKeyViewLoop(for: down, in: win)
             // The monitor's route (`Presenter.routeKey`): shortcuts, the focus's
             // `key` handlers (a prevented key goes no further), then the menus'
             // and dialogs' defaults.
             // Each modifier's own keydown first (a held key's repeat finds them down).
-            if phase != "up", !repeats { for m in modifierKeys { _ = presenter.routeKey(m.down, focused: true, in: win) } }
-            if phase != "up", presenter.routeKey(down, focused: true, in: win) {
+            if phase != "up", !repeats {
+                for m in modifierKeys { _ = presenter.routeKey(m.down, focused: true, in: win) }
+            }
+            // Repeated lone modifiers keep the existing keyDown route; first edges
+            // use flagsChanged so canvases observe the physical side.
+            var downTaken = false
+            if phase != "up" {
+                if lone, !repeats, let modifierDown {
+                    downTaken = presenter.routeKey(modifierDown, focused: true, in: win)
+                } else {
+                    downTaken = presenter.routeKey(down, focused: true, in: win)
+                }
+            }
+            if downTaken {
                 if phase != "down" { heardUp(); _ = presenter.menus.key(up) }
                 if phase == "down", let release = req["releaseKey"] as? String {
                     // A host command consumed the down; its up belongs to no module instance.
@@ -1087,6 +1187,7 @@ extension Agent {
                 }
                 return ["typed": Int(v.id), "key": chord, "value": Agent.shownValue(v.textArea?.string ?? v.field?.stringValue ?? "", of: v)]
             }
+            if let deferredEditor, win.firstResponder !== deferredEditor { presenter.flushKeyViewLoop() }
             // A native view takes the key itself; the chord's modifiers still come up here.
             if v.kind == "native" {
                 let reply = nativeType(v, req, token: nativeToken)
@@ -1110,17 +1211,25 @@ extension Agent {
                 releaseHeard()
                 return ["typed": Int(v.id), "key": chord, "delivery": "platform"]
             }
-            if phase != "up", modifiers.contains(.command), v.performKeyEquivalent(with: down) || NSApp.mainMenu?.performKeyEquivalent(with: down) == true {
+            // A chord holding ⌘ or ⌃ asks the window and then the menu bar, as AppKit does.
+            if phase != "up", !lone, !modifiers.isDisjoint(with: [.command, .control]), v.performKeyEquivalent(with: down) || NSApp.mainMenu?.performKeyEquivalent(with: down) == true {
                 releaseHeard()
                 return ["typed": Int(v.id), "key": chord]
             }
-            if phase != "up", !lone { win.sendEvent(down) }
-            if phase != "down" { heardUp() }
-            if phase != "down", !lone { win.sendEvent(up) }
+            if phase != "up" {
+                if lone { if !repeats, let modifierDown { win.sendEvent(modifierDown) } }
+                else { win.sendEvent(down) }
+            }
+            if phase != "down" {
+                heardUp()
+                if lone, let modifierUp { win.sendEvent(modifierUp) }
+                else if !lone { win.sendEvent(up) }
+            }
             if phase == "down", let token = req["releaseKey"] as? String {
-                keyReleases[token] = { [weak v] in
+                keyReleases[token] = { [weak win, weak v] in
                     heardUp()
-                    v?.keyUp(with: up)
+                    if lone, let modifierUp { win?.sendEvent(modifierUp) }
+                    else if !lone { v?.keyUp(with: up) }
                     return ["typed": Int(v?.id ?? 0), "phase": "up", "delivery": "platform"]
                 }
             }
@@ -1152,22 +1261,10 @@ extension Agent {
         return ["typed": Int(v.id), "value": Agent.shownValue(f.stringValue, of: v)]
     }
 
-    /// `CGWindowListCreateImage` of one window of this process, without its
-    /// frame's shadow, at the backing resolution. The SDK marks the call
-    /// unavailable (ScreenCaptureKit replaces it, and asks for Screen
-    /// Recording even for the caller's own windows), so it is looked up at
-    /// run time; the window server still answers it for the caller's own.
     /// EXACT_AGENT_ACTIVATE=1 (only scripts/measure-controls.mjs sets it): an
     /// activated run, whose pictures say whether they were (ExactMac main.swift).
-    nonisolated static let activated = ExactEnv.agentMode && ExactEnv.environment["EXACT_AGENT_ACTIVATE"] == "1"
-    static func ownWindowImage(_ number: Int) -> CGImage? {
-        typealias Create = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
-        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage") else { return nil } // RTLD_DEFAULT
-        let create = unsafeBitCast(symbol, to: Create.self)
-        // kCGWindowListOptionIncludingWindow; kCGWindowImageBoundsIgnoreFraming | kCGWindowImageBestResolution
-        guard let image = create(.null, 1 << 3, UInt32(number), 1 << 0 | 1 << 3)?.takeRetainedValue(), !emptyPicture(image) else { return nil }
-        return image
-    }
+    nonisolated static let activated = ExactEnv.agentActivates
+    package static func ownWindowImage(_ number: Int) -> CGImage? { WindowServerPicture.ownWindow(number) }
 
     /// The window server's own composite of `window` and `attached`, all
     /// this process's, in `window`'s frame: one over another as a person
@@ -1191,17 +1288,9 @@ extension Agent {
     /// sheet on that sheet, a popover (LLP 1115.002 D7). Each is a window
     /// of its own, which the picture of one window leaves out; what stands
     /// outside the window's frame (a popover may) is outside the picture.
-    /// The window server composes them; where it gives no such picture, or
-    /// one of them is painted, each window's own is drawn over the last.
-    /// Each window, this one and each attached, that is covered and holds a GPU
-    /// canvas has its content painted as the capture paints it (`paintedContent`);
-    /// `painted` says whether any did.
-    private static func withSheet(_ image: CGImage, of window: NSWindow, shown: inout [String], painted: inout Bool) -> CGImage {
-        func own(_ image: CGImage, of window: NSWindow) -> CGImage {
-            guard coveredCanvases(window) else { return image }
-            painted = true
-            return paintedContent(image, of: window)
-        }
+    /// The window server composes them; where it gives no such picture,
+    /// each window's own is drawn over the last.
+    private static func withSheet(_ image: CGImage, of window: NSWindow, shown: inout [String]) -> CGImage {
         var attached: [NSWindow] = []
         func collect(_ parent: NSWindow) {
             for child in ([parent.attachedSheet].compactMap { $0 } + (parent.childWindows ?? [])) where child.isVisible && !attached.contains(where: { $0 === child }) {
@@ -1211,43 +1300,19 @@ extension Agent {
         }
         collect(window)
         if attached.isEmpty, let sheet = window.attachedSheet { shown.append("\(Swift.type(of: sheet)): not visible") }
-        let image = own(image, of: window)
-        if !attached.isEmpty, !painted, !attached.contains(where: coveredCanvases), let composed = ownWindowsImage(window, with: attached), composed.width == image.width, composed.height == image.height {
+        if !attached.isEmpty, let composed = ownWindowsImage(window, with: attached), composed.width == image.width, composed.height == image.height {
             shown += attached.map { String(describing: Swift.type(of: $0)) }
             return composed
         }
-        guard !attached.isEmpty, window.frame.width > 0,
-              let context = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: 0,
-                                      space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
-                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return image }
-        let scale = CGFloat(image.width) / window.frame.width
-        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
-        for child in attached {
-            guard let picture = ownWindowImage(child.windowNumber).map({ own($0, of: child) }) else { shown.append("\(Swift.type(of: child)): no picture"); continue }
+        let pictures = attached.compactMap { child -> (CGRect, CGImage)? in
+            guard let picture = ownWindowImage(child.windowNumber) else { shown.append("\(Swift.type(of: child)): no picture"); return nil }
             shown.append(String(describing: Swift.type(of: child)))
-            context.draw(picture, in: CGRect(x: (child.frame.minX - window.frame.minX) * scale, y: (child.frame.minY - window.frame.minY) * scale,
-                                             width: CGFloat(picture.width), height: CGFloat(picture.height)))
+            return (child.frame, picture)
         }
-        return context.makeImage() ?? image
+        return pictures.isEmpty ? image : drawingWindows(pictures, over: image, in: window.frame)
     }
 
-    /// Whether the window server's picture holds nothing. A display that is
-    /// asleep, or a locked screen, still answers, with a transparent picture
-    /// a pixel or two short of the window: no picture, not a wrong one. It
-    /// is read at sixteen places across it, not one: a sheet's corners are
-    /// transparent, and scaled to a single pixel a 460 by 226 sheet read as
-    /// empty and was left out of its window's picture (LLP 1115.002 D7.2).
-    static func emptyPicture(_ image: CGImage) -> Bool {
-        let side = 4
-        var pixels = [UInt8](repeating: 0, count: side * side * 4)
-        let drawn = pixels.withUnsafeMutableBytes { bytes -> Bool in
-            guard let few = CGContext(data: bytes.baseAddress, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side * 4,
-                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
-            few.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
-            return true
-        }
-        return !drawn || stride(from: 3, to: pixels.count, by: 4).allSatisfy { pixels[$0] == 0 }
-    }
+    static func emptyPicture(_ image: CGImage) -> Bool { WindowServerPicture.isEmpty(image) }
 
     func screenshot(_ req: [String: Any]) -> [String: Any] {
         let loading = settleForPicture()
@@ -1257,14 +1322,17 @@ extension Agent {
         if let now = session.clock, session.canvases.waitUntilReady() { session.canvases.settle(now: now) }
         presenter.canvas2d.waitForReplays()
         guard let path = req["path"] as? String else { return ["malformed": true, "error": "screenshot needs a path"] }
-        if req["window"] as? String == "pictureinpicture" { return pictureInPictureShot(path, of: (req["id"] as? NSNumber)?.uint32Value) } // LLP 1042 §9.1
-        let v = presenter.navigation.split.agentRoot
+        if req["window"] as? String == "pictureinpicture" { return MediaLink.pictureShot?(self, path, (req["id"] as? NSNumber)?.uint32Value) ?? ["error": "picture in picture is not linked"] } // LLP 1042 §9.1
+        let split = presenter.navigation.stackSplit
+        let v = split.agentRoot
         if req["window"] as? Bool == true {
-            // The window server's picture of this window — Metal layers
-            // included, which cacheDisplay cannot see. A process may read
+            // The window server's picture of this window, with canvas pixels
+            // supplied by their readbacks below. A process may read
             // its own windows without the Screen Recording permission that
             // `screencapture` (another process) needs.
             guard let window = v.window else { return ["error": "the session's view is not in a window"] }
+            let readbacks = Self.canvasReadbacks(in: window)
+            defer { readbacks.restore() }
             // The window server shows what the last committed transaction
             // held one refresh after it composites: commit now (a tap's
             // change, a canvas replay that just landed), then let two
@@ -1273,24 +1341,37 @@ extension Agent {
             let refresh = 1 / Double(max(30, window.screen?.maximumFramesPerSecond ?? 60))
             RunLoop.main.run(until: Date(timeIntervalSinceNow: 2 * refresh + 0.004))
             guard let alone = Self.ownWindowImage(window.windowNumber) else { return ["error": "the window server gave no picture of window \(window.windowNumber); a display that is asleep or a locked screen gives an empty one"] }
-            var attached: [String] = [], painted = false
-            let image = Self.withSheet(alone, of: window, shown: &attached, painted: &painted)
+            var attached: [String] = []
+            let image = Self.withSheet(alone, of: window, shown: &attached)
             guard let png = NSBitmapImageRep(cgImage: image).converting(to: .sRGB, renderingIntent: .default)?.representation(using: .png, properties: [:]) else { return ["error": "no PNG"] }
             do { try png.write(to: URL(fileURLWithPath: path)) } catch { return ["error": "write \(path): \(error)"] }
             var r: [String: Any] = ["screenshot": path, "window": true, "w": Agent.r2(v.bounds.width), "h": Agent.r2(v.bounds.height), "scale": Agent.r2(window.backingScaleFactor)]
             if Self.activated { r["active"] = NSApp.isActive && window.isKeyWindow }
             // The windows drawn over it where they sit: a sheet, a sheet on it, a popover.
             if !attached.isEmpty { r["attached"] = attached }
-            // Covered, with a GPU canvas: the content is the capture's painting, not the window server's.
-            if painted { r["content"] = "painted" }
+            if readbacks.painted { r["content"] = "painted" }
             if loading > 0 { r["imagesPending"] = loading }
             return r
         }
         // As a capture: every canvas paints its picture, read back from the
         // module, and every iframe paints its arm snapshot at its node.
-        var picture = Capture.withGuests(of: [session]) { Capture.picture(of: v) }
-        let area = presenter.navigation.split.agentCaptureArea
-        if presenter.navigation.split.active, let full = picture, let image = full.cgImage {
+        var picture: NSBitmapImageRep?, captureNote: String?
+        if Capture.hasGlass(in: v), let window = v.window {
+            let readbacks = Self.canvasReadbacks(in: window)
+            let serverPicture = Capture.windowServerPictureResult(of: v)
+            readbacks.restore()
+            switch serverPicture {
+            case let .success(capture):
+                picture = capture
+            case let .failure(error):
+                picture = Capture.withGuests(of: [session]) { Capture.picture(of: v, flipped: v.isFlipped) }
+                captureNote = "glass was not composited: \(error.message); the viewport layer tree was used"
+            }
+        } else {
+            picture = Capture.withGuests(of: [session]) { Capture.picture(of: v, flipped: v.isFlipped) }
+        }
+        let area = split.agentCaptureArea
+        if split.agentSpansWindow, let full = picture, let image = full.cgImage {
             let scale = CGFloat(full.pixelsWide) / v.bounds.width
             picture = image.cropping(to: area.applying(CGAffineTransform(scaleX: scale, y: scale))).map(NSBitmapImageRep.init(cgImage:))
             picture?.size = area.size
@@ -1302,9 +1383,26 @@ extension Agent {
         // as it was taken, which the measure requires of each picture.
         if Self.activated { r["active"] = NSApp.isActive && (v.window?.isKeyWindow ?? false) }
         if loading > 0 { r["imagesPending"] = loading }
+        if let captureNote { r["note"] = captureNote }
         // This is the viewport's own drawing: a dialog's sheet and AppKit's popover are other windows (LLP 1115.002 D7).
         let apart = presenter.sheets(on: v.window).map { String(describing: Swift.type(of: $0)) } + presenter.menus.windowed.map { _ in "NSPopover" }
-        if !apart.isEmpty { r["notShown"] = ["windows": apart, "see": "screenshot <png> window"] as [String: Any] }
+        var notShown: [String: Any] = [:]
+        if !apart.isEmpty { notShown["windows"] = apart }
+        // And what lies left of the page's edge, where the picture starts: the part of a full-screen route's
+        // cover over the sidebar, a sidebar's footer.
+        var leftClipped: CGFloat = 0
+        if area.minX > 0 {
+            let left = v.bounds.minX + area.minX
+            for pane in split.liftedPanes where !pane.isHiddenOrHasHiddenAncestor && pane.isDescendant(of: v) {
+                let rect = v.convert(pane.bounds, from: pane)
+                leftClipped = max(leftClipped, min(left, rect.maxX) - rect.minX)
+            }
+        }
+        if leftClipped > 0 { notShown["leftClippedPoints"] = Agent.r2(leftClipped) }
+        if !notShown.isEmpty {
+            notShown["see"] = "screenshot <png> window"
+            r["notShown"] = notShown
+        }
         return r
     }
 
@@ -1314,13 +1412,21 @@ extension Agent {
     /// returns to `system` later shows the Mac's own again. Every session
     /// tells its runner, as for any other preference.
     func systemScheme(dark: Bool) {
-        let following = NSApp.appearance == nil || NSApp.appearance === Agent.systemAppearance
+        let following = Agent.followsSystem
         Agent.systemAppearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         if following { NSApp.appearance = Agent.systemAppearance }
         DisplayPreferences.changed()
     }
+    /// Whether the app shows the system appearance: it sets none of its
+    /// own, or the agent's stands in it. Never under a fixed
+    /// `userInterfaceStyle`, which the agent's switch does not move, as the
+    /// Mac's does not; AppKit hands out one object per named appearance, so
+    /// identity alone would take the fixed one for the agent's.
+    static var followsSystem: Bool {
+        ExactEnv.fixedAppearance == nil && (NSApp.appearance == nil || NSApp.appearance === Agent.systemAppearance)
+    }
     var systemDark: Bool {
-        (Agent.systemAppearance ?? NSApp.effectiveAppearance).bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        (ExactEnv.fixedAppearance ?? Agent.systemAppearance ?? NSApp.effectiveAppearance).bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
     }
     /// The agent's system appearance, the whole process's; `nil` follows the
     /// Mac. Under the agent it is set at launch (`launchAppearance`): its
@@ -1339,7 +1445,7 @@ extension Agent {
     /// system appearance, so views redraw and platform colours resolve as
     /// Increase Contrast shows them.
     func systemContrast(more: Bool) {
-        let following = NSApp.appearance == nil || NSApp.appearance === Agent.systemAppearance
+        let following = Agent.followsSystem
         let dark = systemDark
         let name: NSAppearance.Name = dark ? (more ? .accessibilityHighContrastDarkAqua : .darkAqua) : (more ? .accessibilityHighContrastAqua : .aqua)
         Agent.systemAppearance = NSAppearance(named: name)
@@ -1347,114 +1453,43 @@ extension Agent {
     }
 }
 
-extension Capture {
-    /// `view` as the agent's screenshot shows it, in sRGB: drawn into sRGB,
-    /// so a translucent fill blends there as Chrome blends it, whatever the
-    /// display's profile (spreadsheet F18), and agent pixel comparisons and
-    /// films read sRGB bytes.
-    static func picture(of view: NSView) -> NSBitmapImageRep? {
-        guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)?.retagging(with: .sRGB) else { return nil }
-        draw(view, to: rep)
-        return rep
+open class ExactAgentWindow: ExactSessionWindow, DrivenOcclusion {
+    private(set) static var pointerEvent: NSEvent?
+
+    /// An inactive process cannot make its window key. AppKit checks the target
+    /// window's key state when a native table receives a primary button event.
+    static func sendPointerEvent(_ event: NSEvent) {
+        let previous = pointerEvent
+        pointerEvent = event
+        defer { pointerEvent = previous }
+        NSApp.sendEvent(event)
     }
 
-    /// `view` drawn by `cacheDisplay` as the window shows it: as a capture
-    /// (`capturing`), box fills an inset shadow paints hidden, siblings in
-    /// their z order, animations at what they present, and a backdrop box's
-    /// shadow drawn by a view under it (`standShadows`). Undoing the reorder
-    /// moves the boxes' layers, so the shadows' stands find their places again.
-    static func draw(_ view: NSView, to rep: NSBitmapImageRep) {
-        let shown = showAnimations(in: view.layer)
-        let fills = hideBoxFills(in: view), ordered = paintOrder(in: view), stands = standShadows(in: view)
-        capturing = true
-        view.cacheDisplay(in: view.bounds, to: rep)
-        capturing = false
-        stands(); ordered(); restore(fills); shown()
-        ShadowStand.followAll()
+    public override var isKeyWindow: Bool { (!NSApp.isActive && self === Self.pointerEvent?.window) || super.isKeyWindow }
+
+    /// WebKit reads this public AppKit property when deciding whether to run a
+    /// page's frames and timers. At the driver's reserved level, a covered window
+    /// and its sheets still have live pages; their window-server order never changes.
+    public override var occlusionState: NSWindow.OcclusionState {
+        drivenOcclusion(super.occlusionState)
     }
 
-    /// `cacheDisplay` draws subviews in array order; the window server
-    /// composites siblings by `zPosition`, which carries CSS `z-index`
-    /// (the kernel's paint rank, LLP 1083.000). For the capture, each view's subviews are in the
-    /// order they show — a sticky header over the rows that scroll under it
-    /// (spreadsheet F13), a raised dropdown over the content after it (shop
-    /// F18) — and the closure returned puts them back.
-    private static func paintOrder(in root: NSView) -> () -> Void {
-        var undo: [(NSView, [NSView])] = []
-        func walk(_ view: NSView) {
-            let subviews = view.subviews
-            if subviews.contains(where: { ($0.layer?.zPosition ?? 0) != 0 }) {
-                // Stable: equal z keeps document order.
-                let shown = subviews.enumerated().sorted {
-                    let (a, b) = ($0.element.layer?.zPosition ?? 0, $1.element.layer?.zPosition ?? 0)
-                    return a != b ? a < b : $0.offset < $1.offset
-                }.map(\.element)
-                if shown != subviews { undo.append((view, subviews)); arrange(view, shown) }
-            }
-            subviews.forEach(walk)
-        }
-        walk(root)
-        return { for (view, subviews) in undo.reversed() { arrange(view, subviews) } }
-    }
-
-    /// Reorder in place: assigning `subviews` detaches and reattaches them,
-    /// which resigns a first responder among them (`CollectionMac`).
-    private static func arrange(_ view: NSView, _ order: [NSView]) {
-        var ranks = Dictionary(uniqueKeysWithValues: order.enumerated().map { (ObjectIdentifier($0.element), $0.offset) })
-        withUnsafeMutablePointer(to: &ranks) { context in
-            view.sortSubviews({ left, right, raw in
-                let rank = raw!.assumingMemoryBound(to: [ObjectIdentifier: Int].self).pointee
-                let a = rank[ObjectIdentifier(left)] ?? 0, b = rank[ObjectIdentifier(right)] ?? 0
-                return a < b ? .orderedAscending : a > b ? .orderedDescending : .orderedSame
-            }, context: context)
-        }
-    }
-
-    /// `cacheDisplay` draws the layers' model values, never what Core
-    /// Animation shows: a lowered animation (a box's `opacity` keyframes,
-    /// an SVG shape's paint) was captured at its underlying value while the
-    /// window showed it playing (shop F25). For the capture, each animated
-    /// key path's model value is what the layer presents; the closure
-    /// returned puts the model back.
-    private static func showAnimations(in root: CALayer?) -> () -> Void {
-        guard let root else { return {} }
-        CATransaction.flush() // presentation() reads committed animations
-        var undo: [(CALayer, String, Any?)] = []
-        func walk(_ layer: CALayer) {
-            if let keys = layer.animationKeys(), !keys.isEmpty, let shown = layer.presentation() {
-                var paths: Set<String> = []
-                for key in keys { if let path = (layer.animation(forKey: key) as? CAPropertyAnimation)?.keyPath { paths.insert(path) } }
-                for path in paths {
-                    undo.append((layer, path, layer.value(forKeyPath: path)))
-                    layer.setValue(shown.value(forKeyPath: path), forKeyPath: path)
-                }
-            }
-            layer.sublayers?.forEach(walk)
-            if let mask = layer.mask { walk(mask) }
-        }
-        CATransaction.begin(); CATransaction.setDisableActions(true)
-        walk(root)
-        CATransaction.commit()
-        return {
-            CATransaction.begin(); CATransaction.setDisableActions(true)
-            for (layer, path, value) in undo.reversed() { layer.setValue(value, forKeyPath: path) }
-            CATransaction.commit()
-        }
-    }
+    package var physicalOcclusionState: NSWindow.OcclusionState { super.occlusionState }
 }
 
-extension NSWindow.Level {
-    /// A driven window's level, one below every other app's ordinary windows:
-    /// AppKit orders a window forward for a drive's click or sheet as for a
-    /// person's, and within this level that never shows it over what the person
-    /// is working on. A drive on the agent's clock needs nothing from being seen:
-    /// its pictures are of this window alone (`CGWindowListCreateImage`), a
-    /// covered one's content painted as the capture paints it (`paintedContent`),
-    /// and page visibility is the driver's (`PageFacts.hidden`). A live frame
-    /// observation (`liveFrames`) lifts it while it records.
-    public static let agentBehind = NSWindow.Level(rawValue: NSWindow.Level.normal.rawValue - 1)
+/// A window whose covered WebKit guests can keep drawing at the driven level.
+package protocol DrivenOcclusion: AnyObject {
+    var physicalOcclusionState: NSWindow.OcclusionState { get }
 }
 
+extension NSWindow {
+    func drivenOcclusion(_ actual: NSWindow.OcclusionState) -> NSWindow.OcclusionState {
+        var parent: NSWindow = self
+        while let over = parent.sheetParent { parent = over }
+        guard parent.level == .agentBehind, isVisible, !isMiniaturized, !NSApp.isHidden else { return actual }
+        return actual.union(.visible)
+    }
+}
 extension Agent {
     /// Whether this process's windows sit at `NSWindow.Level.agentBehind`: a drive
     /// on the agent's clock, not activated. Under `--timing platform` the clock and

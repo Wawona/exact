@@ -39,10 +39,10 @@ package enum ThemeRoles {
     /// The boot's table (`{"op": "roles"}`), the last plan's replaced, for
     /// the presenter at `root` (none: the last to apply's); whether it changed.
     @discardableResult
-    static func apply(_ batch: Batch, root: PlatformView? = nil) -> Bool {
+    static func apply(_ op: BatchOp?, root: PlatformView? = nil) -> Bool {
         let table = root.map(table(of:)) ?? last
         last = table
-        guard let op = batch.ops.last(where: { $0.op == .roles }), op.style != table.style else { return false }
+        guard let op, op.style != table.style else { return false }
         table.style = op.style
         generation += 1
         return true
@@ -60,7 +60,7 @@ package enum ThemeRoles {
     /// `view`, a surface a presenter presents outside its root (a sheet's),
     /// resolves by the table of the presenter at `root` (none: the one
     /// applying now).
-    static func adopt(_ view: PlatformView, from root: PlatformView?) {
+    package static func adopt(_ view: PlatformView, from root: PlatformView?) {
         guard let table = root.map(table(of:)) ?? applying else { return }
         own(view, table)
     }
@@ -117,28 +117,30 @@ extension Presenter {
     /// sets its root's (LLP 1095 D4): rows that name the tint resolve by it,
     /// and an authored `accent-color` below still sets its subtree's.
     func applyThemeTint() {
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         root.tintColor = ThemeRoles.color("AccentColor", in: root)
         // Its sheets sit outside the root, and its bars' titles were set
         // once: a live edit sets them again (LLP 1121 stage 5).
         for sheet in ThemeRoles.adopted(by: root) {
             sheet.tintColor = root.tintColor
-            #if os(iOS)
+            #if os(iOS) || os(visionOS)
             // A popover's layer over a sheet is clear: only what it holds paints.
             if sheet is PopoverLayer { continue }
+            #if os(iOS)
             if let owner = sheet.next as? PaintsSheetSurface { owner.paintSurface(); continue }
+            #endif
             sheet.backgroundColor = ThemeRoles.color("background", in: sheet) ?? ThemeRoles.color("Canvas", in: sheet, or: .systemBackground)
             #endif
         }
         navigation.retheme()
         #else
         // The page's ground where the app sets none (LLP 1115 D2).
-        viewport.backgroundColor = ThemeRoles.color("background", in: root) ?? ThemeRoles.color("Canvas", in: root, or: .windowBackgroundColor)
+        paintCanvas(canvasColor())
         // AppKit has no tint: what names it, here and in what the presenter
         // shows outside its root, resolves the theme's `AccentColor` again
         // (a live edit, LLP 1121 stage 5).
         for view in [root] + ThemeRoles.adopted(by: root) {
-            for case let node as NodeView in view.subviews {
+            for node in NodeView.structural(view.subviews) {
                 node.retint(changed: true)
                 node.accentChanged()
             }

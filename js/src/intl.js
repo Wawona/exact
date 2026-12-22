@@ -20,6 +20,18 @@
 // the mode.
 (function (global) {
   "use strict";
+  // What the runtime itself says (js/src/console.js). This file is the
+  // prelude's last, so console.js's hand-off goes here, before the app loads,
+  // and so do the two names Ibex's events binding adds that a data module has
+  // on no host (LLP 1175 D1): libraries read them to decide they run in a browser.
+  var runtimeLine = global.__exact_runtime_line;
+  delete global.__exact_runtime_line;
+  delete global.self;
+  delete global.navigator;
+  // A render's default locale, from the door (prelude.js; none in any other module): read at each use, since the plan
+  // that names it may be bound after this runs.
+  var renderLocale = global.__exact_locale;
+  delete global.__exact_locale;
   // The cache key of an Intl formatter's arguments when they read the same
   // whenever they are read: locales as a string or strings, and options as a
   // plain object of finite primitives in own enumerable data properties;
@@ -43,8 +55,8 @@
   // Apple's engine makes an NSDateFormatter for every DateTimeFormat and
   // every Date `toLocale…String` call, which a module labelling a few
   // hundred rows a turn pays for each (500 dates twice: 130 ms, 7 ms kept).
-  // A formatter made with locales and options that read the same whenever
-  // they are read (`formatKey`) is made once; each `new` is still an object
+  // A formatter with an explicit timeZone and locales and options that read
+  // the same (`formatKey`) is made once; each `new` is still an object
   // of its own, which the prototype's methods read through to the one made
   // (`shared`; the prelude's guarded `format` and `formatToParts` too).
   function dates(guard) {
@@ -55,7 +67,9 @@
     guard.engineOf(engineOf);
     var madeFor = function (prefix, locales, options) {
       var key = formatKey(locales, options);
-      if (key === null) return null;
+      // An omitted zone is the system's at construction (ECMA-402
+      // CreateDateTimeFormat); argument equality cannot establish that it stayed.
+      if (key === null || options === undefined || options.timeZone === undefined) return null;
       var format = made.get(prefix + key);
       if (!format) {
         if (made.size >= 64) made.clear();
@@ -112,22 +126,35 @@
       });
     });
   }
-  var Native = global.Intl && global.Intl.NumberFormat, hasCompact, roundsEven, probed = false;
+  var Native = global.Intl && global.Intl.NumberFormat, hasCompact, roundsEven, ignoresSign, probed = false;
   if (!Native) return;
-  // One formatter answers both: an engine without compact formats 1000
-  // in full, and one that rounds to even prints 0.125 as `0.12`; one that
-  // refuses it is left alone. It is made at the first number formatted,
-  // not as the prelude runs: Apple's engine reads every locale's name and
-  // makes an NSNumberFormatter for it, which an app that formats no number
-  // should not keep.
+  // One formatter answers all three: an engine without compact formats
+  // 1000 in full, one that rounds to even prints 0.125 as `0.12`, and one
+  // that ignores signDisplay prints no plus; one that refuses it is left
+  // alone. It is made at the first number formatted, not as the prelude
+  // runs: Apple's engine reads every locale's name and makes an
+  // NSNumberFormatter for it, which an app that formats no number should
+  // not keep.
   function probe() {
     if (probed) return;
     probed = true;
     try {
-      var formatter = new Native("en-US", { notation: "compact", maximumFractionDigits: 2 });
-      hasCompact = formatter.format(1000) === "1K";
-      roundsEven = formatter.format(0.125) === "0.12";
-    } catch (e) { hasCompact = true; roundsEven = false; }
+      var formatter = new Native("en-US", { notation: "compact", maximumFractionDigits: 2, signDisplay: "always" });
+      var thousand = formatter.format(1000);
+      hasCompact = thousand.replace(/^\+/, "") === "1K";
+      ignoresSign = thousand.charAt(0) !== "+";
+      roundsEven = formatter.format(0.125).replace(/^\+/, "") === "0.12";
+    } catch (e) { hasCompact = true; roundsEven = ignoresSign = false; }
+  }
+  // An engine formatter for these options. One that ignores signDisplay
+  // refuses "negative" (ECMA-402 2023), so it is made with "auto" in its
+  // place, and its `format` applies the formatter's own (`signed`).
+  function engineFormat(locales, options, target) {
+    var sign = ignoresSign && options != null && options.signDisplay !== undefined ? String(options.signDisplay) : "auto";
+    if (sign === "negative") options = Object.create(options, { signDisplay: { value: "auto", enumerable: true } });
+    var format = target ? Reflect.construct(Native, [locales, options], target) : Native(locales, options);
+    if (ignoresSign) stateOf(format).sign = sign;
+    return format;
   }
   var MODES = ["ceil", "floor", "expand", "trunc", "halfCeil", "halfFloor", "halfExpand", "halfTrunc", "halfEven"];
   function modeOf(options) {
@@ -231,18 +258,51 @@
     if (!s) state.set(format, (s = { mode: "halfExpand" }));
     return s;
   }
+  // What a compact formatter reads from its options after construction.
+  var compactOptions = ["maximumSignificantDigits", "minimumSignificantDigits", "maximumFractionDigits", "minimumFractionDigits", "signDisplay"];
   function Compact(locales, options) {
-    this.native = new Native(locales, options);
-    this.options = options;
+    this.native = engineFormat(locales, options, Native);
+    // Options are read once, here, as ECMA-402's constructor reads them: a
+    // later change to the caller's object changes nothing.
+    this.options = {};
+    for (var i = 0; i < compactOptions.length; i++) this.options[compactOptions[i]] = options[compactOptions[i]];
     this.mode = modeOf(options);
     if (roundsEven) stateOf(this.native).mode = this.mode;
     var resolved = this.native.resolvedOptions();
     this.cells = options.compactDisplay === "long" || resolved.style !== "decimal" ? null : table(resolved.locale);
-    if (!this.cells && !said[resolved.locale] && global.console) {
+    if (!this.cells && !said[resolved.locale]) {
       said[resolved.locale] = true;
-      global.console.error("Intl.NumberFormat: notation \"compact\" (" + (options.compactDisplay || "short") + ", " + resolved.style + ") in " +
+      runtimeLine("Intl.NumberFormat: notation \"compact\" (" + (options.compactDisplay || "short") + ", " + resolved.style + ") in " +
         resolved.locale + " is not available on this host; numbers are formatted in full");
     }
+  }
+  // The sign `signDisplay` gives a number (ECMA-402 GetNumberFormatPattern):
+  // `zero` says it rounded to zero, and -0 counts as negative.
+  function signOf(display, negative, zero) {
+    if (display === "never" || (zero && (display === "exceptZero" || display === "negative"))) return "";
+    if (negative) return "-";
+    return display === "always" || display === "exceptZero" ? "+" : "";
+  }
+  // `n` formatted by the engine's `bound` with the sign the formatter's
+  // signDisplay gives it, as ICU derives its plus pattern: the engine's
+  // negative form with its minus replaced, or where that form has none
+  // (an accounting `($0.50)`) the unsigned form after a plus. A number is
+  // zero when its digits are those of 0, and NaN takes only "always"'s
+  // plus. Apple's engine prints NaN and ∞ as bare symbols (`NaN`, `+∞`, no
+  // currency or percent), so they are a zero formatted with the same sign,
+  // its digits replaced.
+  function signed(bound, s, n) {
+    var big = typeof n === "bigint", x = big ? n : Number(n), display = s.sign || "auto";
+    var negative = x < 0 || (!big && x === 0 && 1 / x < 0), finite = big || isFinite(x);
+    var y = finite ? x : negative ? -0 : 0, text = bound(negative ? -y : y);
+    if (s.zero === undefined) s.zero = bound(0);
+    var sign = x !== x ? (display === "always" ? "+" : "") : signOf(display, negative, finite && text === s.zero);
+    if (sign === "-") text = bound(y);
+    else if (sign === "+") {
+      var minus = bound(-y);
+      text = /[-\u2212]/.test(minus) ? minus.replace(/[-\u2212]/, "+") : "+" + text;
+    }
+    return finite ? text : text.replace(/\p{Nd}(?:.*\p{Nd})?/u, x !== x ? bound(NaN) : "∞");
   }
   Compact.prototype = Object.create(Native.prototype);
   Compact.prototype.constructor = Compact;
@@ -283,17 +343,27 @@
     n = Number(n);
     if (!this.cells || !isFinite(n)) return partsOf(this.native, n);
     var s = this.scale(Math.abs(n), n < 0), o = this.options, text = s.text;
-    // Trailing zeros go, down to the app's minimum.
-    var least = o.minimumFractionDigits !== undefined ? o.minimumFractionDigits : 0;
-    if (o.minimumSignificantDigits === undefined)
-      while (text.indexOf(".") >= 0 && text.split(".")[1].length > least && /0$/.test(text)) text = text.slice(0, -1);
+    // Trailing zeros go, down to the app's minimum: fraction digits, or the
+    // fraction digits that keep its significant digits, counted from the
+    // first nonzero digit (a zero's one integer digit).
+    var least = o.minimumFractionDigits !== undefined ? o.minimumFractionDigits : 0, sd = o.minimumSignificantDigits;
+    if (sd !== undefined) {
+      var int = text.split(".")[0];
+      least = Number(text) === 0 ? sd - 1 : int !== "0" ? Math.max(0, sd - int.length) : /^0\.(0*)/.exec(text)[1].length + sd;
+    }
+    while (text.indexOf(".") >= 0 && text.split(".")[1].length > least && /0$/.test(text)) text = text.slice(0, -1);
     text = text.replace(/\.$/, "");
     var fraction = (text.split(".")[1] || "").length, value = Number(text);
-    // Grouping as compact's (`min2`): only from five integer digits.
+    var sign = signOf(o.signDisplay, n < 0 || (n === 0 && 1 / n < 0), value === 0);
+    // Grouping as compact's (`min2`): only from five integer digits. The
+    // engine prints its locale's minus; Apple's ignores signDisplay, so a
+    // plus takes the minus's place, as ICU derives its plus pattern.
     var digits = partsOf(new Native(this.native.resolvedOptions().locale, {
-      minimumFractionDigits: fraction, maximumFractionDigits: fraction,
-      useGrouping: value >= 10000, signDisplay: o.signDisplay,
-    }), n < 0 || (n === 0 && 1 / n < 0) ? -value : value);
+      minimumFractionDigits: fraction, maximumFractionDigits: fraction, useGrouping: value >= 10000,
+    }), sign ? -value : value);
+    if (sign === "+") digits = digits.map(function (p) {
+      return { type: p.type === "minusSign" ? "plusSign" : p.type, value: p.value.replace(/[-\u2212]/, "+") };
+    });
     if (!s.cell) return digits;
     var suffix = s.cell.suffix, space = /^[\s  ]*/.exec(suffix)[0], tail = /[‎‏]*$/.exec(suffix)[0];
     var word = suffix.slice(space.length, suffix.length - tail.length);
@@ -357,11 +427,14 @@
       configurable: true,
       get: function () {
         probe();
-        if (!roundsEven) return bind.call(this);
+        if (!roundsEven && !ignoresSign) return bind.call(this);
         var s = stateOf(this), self = this;
         if (s.format) return s.format;
         var bound = bind.call(this);
-        return (s.format = function (n) { return bound(roundFor(self, s, n)); });
+        return (s.format = function (n) {
+          var x = roundsEven ? roundFor(self, s, n) : n;
+          return ignoresSign ? signed(bound, s, x) : bound(x);
+        });
       },
     });
     Object.defineProperty(Native.prototype, "resolvedOptions", {
@@ -370,6 +443,7 @@
         probe();
         var r = resolve.call(this);
         if (roundsEven) r.roundingMode = stateOf(this).mode;
+        if (ignoresSign) r.signDisplay = stateOf(this).sign || "auto";
         return r;
       },
     });
@@ -377,7 +451,7 @@
   function NumberFormat(locales, options) {
     probe();
     if (!hasCompact && options && options.notation === "compact") return new Compact(locales, options);
-    var format = new.target ? Reflect.construct(Native, [locales, options], new.target) : Native(locales, options);
+    var format = engineFormat(locales, options, new.target);
     if (roundsEven) stateOf(format).mode = modeOf(options);
     return format;
   }
@@ -406,5 +480,48 @@
     value: function toLocaleString(locales, options) {
       return formatterFor(locales, options).format(Number.prototype.valueOf.call(this));
     },
+  });
+  // A render's default locale: the page's language, so a page
+  // is the same on every server, where an engine's own default is its
+  // machine's. Each `Intl` constructor and each method that takes `locales`
+  // is given it where the app names none, by `undefined` or an empty list
+  // (ECMA-402 ResolveLocale), with `en-US` behind it: a language the engine
+  // has no data for would otherwise resolve to the machine's too. A locale
+  // the app names is passed as it is.
+  if (!renderLocale) return;
+  var apply = Reflect.apply, construct = Reflect.construct, canonical = global.Intl.getCanonicalLocales, tag, list;
+  function located(args, at) {
+    var named = args[at];
+    if (named !== undefined && !(Array.isArray(named) && named.length === 0)) return args;
+    var read = renderLocale();
+    if (read !== tag) {
+      tag = read;
+      try { list = canonical([tag, "en-US"]); } catch (e) { list = ["en-US"]; }
+    }
+    var given = Array.prototype.slice.call(args);
+    while (given.length < at) given.push(undefined);
+    given[at] = list;
+    return given;
+  }
+  Object.getOwnPropertyNames(global.Intl).forEach(function (name) {
+    var service = global.Intl[name];
+    if (typeof service !== "function" || typeof service.supportedLocalesOf !== "function") return;
+    var proxy = new Proxy(service, {
+      apply: function (target, self, args) { return apply(target, self, located(args, 0)); },
+      construct: function (target, args, derived) { return construct(target, located(args, 0), derived); },
+    });
+    Object.defineProperty(global.Intl, name, { value: proxy, writable: true, configurable: true });
+    Object.defineProperty(service.prototype, "constructor", { value: proxy, writable: true, configurable: true });
+  });
+  [[Number.prototype, "toLocaleString", 0], [global.BigInt && BigInt.prototype, "toLocaleString", 0],
+    [Date.prototype, "toLocaleString", 0], [Date.prototype, "toLocaleDateString", 0], [Date.prototype, "toLocaleTimeString", 0],
+    [String.prototype, "toLocaleLowerCase", 0], [String.prototype, "toLocaleUpperCase", 0], [String.prototype, "localeCompare", 1],
+  ].forEach(function (m) {
+    var proto = m[0], method = proto && proto[m[1]];
+    if (typeof method !== "function") return;
+    Object.defineProperty(proto, m[1], {
+      writable: true, configurable: true,
+      value: new Proxy(method, { apply: function (target, self, args) { return apply(target, self, located(args, m[2])); } }),
+    });
   });
 })(globalThis);

@@ -10,19 +10,27 @@
 //! moves its clocks (the runner's through `Runner::advance`; motion's through
 //! the host's engine, whose `settle` this module also answers for it).
 //!
-//! Requests and replies are JSON built and read by hand (no serde anywhere
-//! in the runtime): a request is `{"op":"…"}` with at most a couple of flat
-//! fields, so [`field_str`] and [`field_num`] are the whole parser.
+//! Requests and replies are JSON built and read by hand ([`crate::json`]).
 
 use crate::instance::InstanceStep;
+use crate::json::{
+    after_key, error, field_bool, field_num, field_str, num, quote, typed_json, untyped_json,
+};
 use crate::runner::{DataSource, Runner};
-use exact_kernel::{NodeRef, PropValue, RowValue, StyleId};
-use exact_plan::{BindingKind, Plan, TypeKind, TypesId, Value};
+use exact_kernel::{Frame, Kernel, NodeRef, PropValue, RowValue, StyleId};
+use exact_plan::BindingKind;
 use std::fmt::Write as _;
 
+mod faults;
+pub use faults::{drop_stream, release_fetch};
 mod lineage;
 mod looks;
+mod owned;
+pub(crate) use owned::declared_name;
+mod password;
 mod pending;
+pub use password::{password_fields, shown_value, MASKED};
+mod place;
 mod row;
 /// A row's value as `node` prints it: the JS target's inspect table (LLP 1122 T2b) writes the same words.
 pub use row::row_json;
@@ -32,6 +40,22 @@ mod source;
 mod streams;
 mod transport;
 mod tree;
+use tree::props_json;
+pub use tree::tagged;
+
+/// Open a scripted streaming 2xx fixture handed off from the web Wasm page (`kind == 12`, LLP 1103).
+pub fn open_web_stream_fixture<D: DataSource>(
+    runner: &mut Runner<D>,
+    ticket: u64,
+    payload: &[u8],
+) -> Result<Vec<crate::Timed>, crate::RunnerError> {
+    runner.open_web_stream_fixture_inner(ticket, payload)
+}
+
+/// Whether this launch carries the native agent in either clock mode.
+pub fn carried() -> bool {
+    matches!(std::env::var("EXACT_AGENT").as_deref(), Ok("1" | "live"))
+}
 
 /// Answer one request: `{"op":"tree"}`, `{"op":"state"}`,
 /// `{"op":"logs","since":N}`, `{"op":"node","id":V}` — the runner's half
@@ -39,18 +63,24 @@ mod tree;
 /// a host stamps on its own replies (D3). Anything else is an
 /// `{"error":…}`.
 pub fn handle<D: DataSource>(runner: &Runner<D>, request: &str) -> String {
-    match field_str(request, "op").as_deref() {
-        Some("tree") => tree::request(runner, request),
+    let reply = match field_str(request, "op").as_deref() {
+        Some("tree") => tree_request(runner, request),
         Some("state") => state_with(runner, request),
         Some("tags") => tags(runner),
         Some("frames") => frames(runner, request, &|_| false),
         Some("holds") => holds(runner),
         // @ref LLP 1103 D3 — the driver's fetch faults, a form of `prefer`:
         // the network is the environment, as `online` is (LLP 1012 §1).
-        Some("prefer") if after_key(request, "faults").is_some() => faults(runner, request),
+        Some("prefer") if after_key(request, "faults").is_some() => faults::faults(runner, request),
         // Whether the app must finish work an answer started (`must_finish`):
         // what a host's quit waits for, cheaper than `state`.
         Some("background") => format!("{{\"mustFinish\":{}}}", runner.must_finish()),
+        // Recent background action endings for diagnostics (LLP 1133.004
+        // stage 2). A host drains delivery through `take_ended_actions`.
+        Some("actions") => format!("{{\"ended\":{}}}", runner.ended_actions()),
+        // What the app's literals declare (LLP 1133.004 stage 2): the
+        // notification categories a host registers at launch.
+        Some("declared") => runner.declared_values().to_string(),
         // A polled module source's ask in flight (LLP 1133.009 D10 item 7):
         // what a jump waits for before it replies.
         Some("polls") => format!("{{\"asking\":{}}}", runner.polls_asking()),
@@ -61,65 +91,102 @@ pub fn handle<D: DataSource>(runner: &Runner<D>, request: &str) -> String {
         // The runner's outstanding work, which time-to-interactive waits on.
         Some("outstanding") => runner.outstanding().json(),
         Some("perf") => crate::perf::reply(runner, request),
-        // What `showPicker(id)` names (LLP 1069.002 D2): the file input's
-        // view, `accept` and `multiple`, for the host that presents it.
-        Some("picker") => match field_str(request, "id") {
-            Some(id) => match runner
-                .device_links()
-                .picker
-                .and_then(|picker| (picker.picker)(runner, &id))
-            {
-                Some(p) => p.json(&id, true),
-                None => error(&format!("no file input with id \"{id}\"")),
-            },
-            None => error("picker needs an id"),
-        },
+        Some("picker") => picker(runner, request),
         // Every view's plan site, and the plan's digest (LLP 1122 D5): what a
         // development page outlines by, without a node's whole explanation.
         Some("sites") => runner.view_sites_json(),
         // A view and each logical ancestor to the root with its plan site (null for none): what a development
-        // page walks to move a selection up its call sites (tamber/1.16 `inspect` `select`), with no node's rows.
+        // page walks to move a selection up its call sites (forma/1.16 `inspect` `select`), with no node's rows.
         Some("ancestors") => match field_num(request, "id") {
             Some(n) if n >= 0.0 && n == n.trunc() => lineage::ancestors(runner, n as u32),
             _ => error("ancestors needs a numeric id"),
         },
-        Some("node") => match field_num(request, "id") {
-            Some(n) if n >= 0.0 && n == n.trunc() => {
-                let mut reply = node(runner, n as u32);
-                if field_bool(request, "plan") && !reply.starts_with("{\"error\"") {
-                    // The digest and site belong to this exact synchronous read.
-                    // Kernel incarnations can repeat across host replacements.
-                    // Only an explicit development inspection computes identity.
-                    reply.pop();
-                    reply.push_str(",\"planDigest\":");
-                    quote(runner.inspection_digest(), &mut reply);
-                    reply.push('}');
-                }
-                reply
-            }
-            _ => error("node needs an id"),
-        },
-        Some("logs") => match (after_key(request, "since"), field_num(request, "since")) {
-            (None, _) => logs(runner, 0),
-            (Some(_), Some(n)) if n >= 0.0 => logs(runner, n as usize),
-            (Some(_), _) => error("since must be a non-negative number"),
-        },
+        Some("node") => node_request(runner, request),
+        Some("logs") => logs_request(runner, request),
         Some(other) => error(&format!("unknown op: {other}")),
         None => error("no op"),
+    };
+    tagged(runner, reply)
+}
+
+/// `{"op":"picker","id":I}` (LLP 1069.002 D2): what `showPicker(id)`
+/// names, the file input's view, `accept` and `multiple`, for the host that
+/// presents it.
+pub fn picker<D: DataSource>(runner: &Runner<D>, request: &str) -> String {
+    match field_str(request, "id") {
+        Some(id) => match runner
+            .device_links()
+            .picker
+            .and_then(|picker| (picker.picker)(runner, &id))
+        {
+            Some(p) => p.json(&id, true),
+            None => error(&format!("no file input with id \"{id}\"")),
+        },
+        None => error("picker needs an id"),
     }
 }
 
-/// `{"epoch":E,"incarnation":I,"clock":C}`: what every reply carries (LLP
+/// `{"op":"node","id":V}`, with `"plan":true` the plan's digest beside it:
+/// [`node`] for a request.
+pub fn node_request<D: DataSource>(runner: &Runner<D>, request: &str) -> String {
+    match field_num(request, "id") {
+        Some(n) if n >= 0.0 && n == n.trunc() => {
+            let mut reply = node(runner, n as u32);
+            if field_bool(request, "plan") && !reply.starts_with("{\"error\"") {
+                // The digest and site belong to this exact synchronous read.
+                // Kernel incarnations can repeat across host replacements.
+                // Only an explicit development inspection computes identity.
+                reply.pop();
+                reply.push_str(",\"planDigest\":");
+                quote(runner.inspection_digest(), &mut reply);
+                reply.push('}');
+            }
+            reply
+        }
+        _ => error("node needs an id"),
+    }
+}
+
+/// `{"op":"logs","since":N}`: [`logs`] for a request.
+pub fn logs_request<D: DataSource>(runner: &Runner<D>, request: &str) -> String {
+    match (after_key(request, "since"), field_num(request, "since")) {
+        (None, _) => logs(runner, 0),
+        (Some(_), Some(n)) if n >= 0.0 => logs(runner, n as usize),
+        (Some(_), _) => error("since must be a non-negative number"),
+    }
+}
+
+/// `{"op":"tree",…}`: the view tree, or the subtree a `target` names.
+pub fn tree_request<D: DataSource>(runner: &Runner<D>, request: &str) -> String {
+    tree::request(runner, request)
+}
+
+/// `{"generation":G,"epoch":E,"incarnation":I,"clock":C}`: what every reply carries (LLP
 /// 1035.002 D3). The runner's own replies are tagged where they are built;
 /// a host asks for this after an operation it answered itself.
 pub fn tags<D: DataSource>(runner: &Runner<D>) -> String {
     let kernel = runner.kernel();
     format!(
-        "{{\"epoch\":{},\"incarnation\":{},\"clock\":{}}}",
+        "{{\"generation\":{},\"epoch\":{},\"incarnation\":{},\"clock\":{}}}",
+        runner.generation(),
         kernel.epoch(),
         kernel.incarnation(),
         num(runner.now_ms())
     )
+}
+
+fn relative_frame(kernel: &Kernel, node: &NodeRef<'_>) -> Frame {
+    // A block's root is in its block's space, not its parent's.
+    let (px, py) = node
+        .parent
+        .filter(|_| kernel.host_block(node.id).is_none())
+        .and_then(|p| kernel.node(p))
+        .map_or((0.0, 0.0), |p| (p.frame.x, p.frame.y));
+    Frame {
+        x: node.frame.x - px,
+        y: node.frame.y - py,
+        ..node.frame
+    }
 }
 
 /// The kernel's half of `layout agree` (LLP 1080.001 D2), a private
@@ -153,7 +220,8 @@ pub fn frames<D: DataSource>(
     let mut s = String::new();
     let _ = write!(
         s,
-        "{{\"epoch\":{},\"incarnation\":{},\"clock\":{},\"nodes\":[",
+        "{{\"generation\":{},\"epoch\":{},\"incarnation\":{},\"clock\":{},\"nodes\":[",
+        runner.generation(),
         kernel.epoch(),
         kernel.incarnation(),
         num(runner.now_ms())
@@ -173,13 +241,7 @@ pub fn frames<D: DataSource>(
             s.push(',');
         }
         count += 1;
-        let f = node.frame;
-        // A block's root is in its block's space, not its parent's.
-        let (px, py) = node
-            .parent
-            .filter(|_| kernel.host_block(id).is_none())
-            .and_then(|p| kernel.node(p))
-            .map_or((0.0, 0.0), |p| (p.frame.x, p.frame.y));
+        let f = relative_frame(kernel, &node);
         let mut bits = 0u32;
         if matches!(node.style.get(StyleId::Display), RowValue::Enum("none")) {
             bits |= 1;
@@ -206,8 +268,8 @@ pub fn frames<D: DataSource>(
         let _ = write!(
             s,
             ",{},{},{},{},{bits}]",
-            num((f.x - px) as f64),
-            num((f.y - py) as f64),
+            num(f.x as f64),
+            num(f.y as f64),
             num(f.width as f64),
             num(f.height as f64)
         );
@@ -250,30 +312,10 @@ pub fn answer<D: DataSource>(
     // `showPicker` is held for the agent (D9), and each picked file is named
     // under `app:/tmp/picked/` before a host copies it in (D3).
     if op == "showPicker" {
-        let id = field_str(request, "id").unwrap_or_default();
-        let Some(picker) = runner.device_links().picker else {
-            return Some((
-                error("the file picker is not linked into this artifact"),
-                None,
-            ));
-        };
-        return Some(match (picker.hold)(runner, &id) {
-            Ok(ticket) => (format!("{{\"ticket\":{ticket}}}"), None),
-            Err(e) => (error(&e), None),
-        });
+        return Some((show_picker(runner, request), None));
     }
     if op == "pickedPath" {
-        let name = field_str(request, "name").unwrap_or_default();
-        let mut s = String::from("{\"path\":");
-        let Some(picker) = runner.device_links().picker else {
-            return Some((
-                error("the file picker is not linked into this artifact"),
-                None,
-            ));
-        };
-        quote(&(picker.picked_path)(runner, &name), &mut s);
-        s.push('}');
-        return Some((s, None));
+        return Some((picked_path(runner, request), None));
     }
     if op == "frameRequest" {
         let reply = runner.hold_frame_request(request);
@@ -283,44 +325,111 @@ pub fn answer<D: DataSource>(
     if let Some(reply) = runner.listed_op(&op, request) {
         return Some((reply.unwrap_or_else(|e| error(&e)), None));
     }
-    // A system's call of a tool, and the content index's query (LLP 1133.023 §10).
+    // The content index's query, which a system asks with or without tools.
+    if op == "entities" {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(request) {
+            let Some(kind) = v["kind"].as_str() else {
+                return Some((error("entities <kind> [<text>]"), None));
+            };
+            let found = runner.index_entities(kind, v["matching"].as_str());
+            return Some((serde_json::json!({ "entities": found }).to_string(), None));
+        }
+    }
+    // A system's call of a tool (LLP 1133.023 §10).
     if let Some(reply) = runner.call_agent(&op, request) {
         return Some((reply.unwrap_or_else(|e| error(&e)), None));
     }
     if !matches!(op.as_str(), "tap" | "type") || after_key(request, "ticket").is_none() {
         return None;
     }
+    // An agent's answer is the person's choice, never a host's refusal
+    Some(answer_hold(runner, &op, request, None))
+}
+
+/// `{"op":"showPicker","id":I}` or `{…,"view":V}` (LLP 1069.002 D9): hold
+/// the file input's picker for an answer; the reply names its ticket.
+pub fn show_picker<D: DataSource>(runner: &mut Runner<D>, request: &str) -> String {
+    let id = field_str(request, "id").unwrap_or_default();
+    let Some(picker) = runner.device_links().picker else {
+        return error("the file picker is not linked into this artifact");
+    };
+    let held = match field_num(request, "view") {
+        Some(view) if view >= 0.0 && view <= u32::MAX as f64 && view == view.trunc() => {
+            (picker.hold_view)(runner, view as u32)
+        }
+        Some(_) => Err("showPicker needs a valid view".into()),
+        None => (picker.hold)(runner, &id),
+    };
+    match held {
+        Ok(ticket) => format!("{{\"ticket\":{ticket}}}"),
+        Err(e) => error(&e),
+    }
+}
+
+/// `{"op":"pickedPath","name":N}` (LLP 1069.002 D3): the `app:/tmp/picked/`
+/// path a picked file named `N` is copied in at.
+pub fn picked_path<D: DataSource>(runner: &mut Runner<D>, request: &str) -> String {
+    let name = field_str(request, "name").unwrap_or_default();
+    let Some(picker) = runner.device_links().picker else {
+        return error("the file picker is not linked into this artifact");
+    };
+    let mut s = String::from("{\"path\":");
+    quote(&(picker.picked_path)(runner, &name), &mut s);
+    s.push('}');
+    s
+}
+
+/// A host's answer to held device request `T`, `{"op":"tap","ticket":T,
+/// "choice":C}` or `{"op":"type","ticket":T,"text":V}`, as [`answer`]
+/// describes for the agent's: a host that presents a held share answers with
+/// the sheet's outcome, and with `"refused":"<reason>"` when it failed to
+/// present or complete the share, which the runner journals in place of a
+/// dismissal (LLP 1069.003).
+pub fn answer_ticket<D: DataSource>(
+    runner: &mut Runner<D>,
+    op: &str,
+    request: &str,
+) -> (String, Option<crate::Hold>) {
+    answer_hold(runner, op, request, field_str(request, "refused"))
+}
+
+fn answer_hold<D: DataSource>(
+    runner: &mut Runner<D>,
+    op: &str,
+    request: &str,
+    refused: Option<String>,
+) -> (String, Option<crate::Hold>) {
     let Some(ticket) = field_num(request, "ticket")
         .filter(|n| *n >= 1.0 && *n <= u32::MAX as f64 && *n == n.trunc())
         .map(|n| n as u64)
     else {
-        return Some((error("ticket must be a positive whole number"), None));
+        return (error("ticket must be a positive whole number"), None);
     };
     let reply = if op == "tap" {
         match field_str(request, "choice") {
             Some(choice) => crate::HoldAnswer::Choice(choice),
-            None => return Some((error(&format!("tap @{ticket} needs a choice")), None)),
+            None => return (error(&format!("tap @{ticket} needs a choice")), None),
         }
     } else {
         match field_str(request, "text") {
             Some(text) => crate::HoldAnswer::Value(text),
-            None => return Some((error(&format!("type @{ticket} needs a value")), None)),
+            None => return (error(&format!("type @{ticket} needs a value")), None),
         }
     };
     if runner.holds(ticket) && !runner.device_holds().iter().any(|h| h.ticket == ticket) {
         let e = format!("@{ticket} is a network request; only a held device request is answered");
-        return Some((error(&e), None));
+        return (error(&e), None);
     }
     match runner.answer_hold(ticket, &reply) {
         Ok(hold) => {
-            // A share has nothing to deliver but its journal line (LLP
-            // 1069.003 D2), so every host's answer is this one.
-            if let ("share", crate::HoldAnswer::Choice(c), Some((_, answered))) = (
-                hold.capability.as_str(),
-                &reply,
-                runner.device_links().share,
-            ) {
-                answered(runner, c);
+            // A share or showFile has nothing to deliver but its journal line
+            // (LLP 1069.003 D2, LLP 1069.012 D2), so every host's answer is this one.
+            if let (crate::HoldAnswer::Choice(c), Some(s)) = (&reply, runner.device_links().share) {
+                match hold.capability.as_str() {
+                    "share" => (s.share_answered)(runner, c, refused.as_deref()),
+                    "showFile" => (s.show_file_answered)(runner, c, refused.as_deref()),
+                    _ => {}
+                }
             }
             let mut s = format!("{{\"ticket\":{ticket},\"capability\":");
             quote(&hold.capability, &mut s);
@@ -341,18 +450,10 @@ pub fn answer<D: DataSource>(
                 crate::HoldAnswer::Value(_) => s.push_str("\"value\""),
             }
             s.push_str(",\"delivery\":\"substituted\"}");
-            Some((s, Some(hold)))
+            (s, Some(hold))
         }
-        Err(e) => Some((error(&e), None)),
+        Err(e) => (error(&e), None),
     }
-}
-
-/// `{"error":"…"}`.
-pub fn error(message: &str) -> String {
-    let mut s = String::from("{\"error\":");
-    quote(message, &mut s);
-    s.push('}');
-    s
 }
 
 /// The view a request's `target` names — a view id, or a testId's first
@@ -415,57 +516,11 @@ pub(crate) fn target<D: DataSource>(
 /// their schema names, the events it handles, `inactive` when it is under a
 /// route its navigation root has not selected, and `hidden` too when that
 /// route is not shown (any but one a sheet covers), `unopened` on a tab panel not
-/// yet built (LLP 1075.003 §9.14), its children — plus the kernel's epoch
+/// yet built (LLP 1075.003 §9.14), its children — plus the session generation, kernel epoch
 /// and incarnation (the consistency token: nothing moves between two calls
 /// unless the agent moved it).
 pub fn tree<D: DataSource>(runner: &Runner<D>) -> String {
     tree::all(runner, false)
-}
-
-/// What agent output shows for a non-empty password field's value (#134):
-/// a fixed mark, whatever its length, as no reply, log or transcript should
-/// carry a secret. The app's own state still holds the value.
-pub const MASKED: &str = "•••";
-
-/// A field's value as agent output shows it: an `input type="password"`'s,
-/// when not empty, is [`MASKED`]; any other is itself (a `textarea` has no
-/// password type in HTML, and shows its text). Every host's tree and `type`
-/// reply passes its value through this.
-pub fn shown_value<'a>(props: &exact_kernel::PropList, value: &'a str) -> &'a str {
-    use exact_kernel::PropId;
-    if !value.is_empty()
-        && props.str(PropId::Type) == Some("password")
-        && props.str(PropId::SemanticTag) != Some("textarea")
-    {
-        MASKED
-    } else {
-        value
-    }
-}
-
-/// A node's own props by their schema names, as JSON object members; a
-/// password field's value is [`shown_value`]'s.
-fn props_json(node: &NodeRef<'_>, s: &mut String) {
-    for (i, (id, value)) in node.props.iter().enumerate() {
-        if i > 0 {
-            s.push(',');
-        }
-        quote(id.name(), s);
-        s.push(':');
-        match value {
-            PropValue::Str(t) if id == exact_kernel::PropId::Value => {
-                quote(shown_value(node.props, t), s)
-            }
-            PropValue::Str(t) => quote(t, s),
-            PropValue::Bool(b) => s.push_str(if *b { "true" } else { "false" }),
-            PropValue::Int(i) => {
-                let _ = write!(s, "{i}");
-            }
-            PropValue::Float(f) => {
-                let _ = write!(s, "{}", num(*f));
-            }
-        }
-    }
 }
 
 /// A row's token, when it read one (LLP 1121 D7's index): `"token":{"names":
@@ -506,9 +561,12 @@ pub(super) fn token_fields(
 /// `style` or `heading` that gives it (LLP 1115.000 D12.2), or `initial`
 /// ([`source::write`]) — its props, the plan site it was instantiated from with the
 /// instance path to it (D6), and the kernel's frames: `frame` relative to
-/// the parent, `absolute` in the root's space or the viewport when the host
-/// places its block (as `frame()` reports it), `content` when it scrolls.
-/// Observations of the runner's memory, tagged with the epoch and
+/// the parent (a block's root in its own block), `absolute` in the root's
+/// space or the viewport when the host places its block (as `frame()`
+/// reports it), `content` when it scrolls, a scroller's D13 and D14 terms
+/// (`scrollTerms`), another box's reach where it reaches (`reach`), and an `edge-effect` bar's
+/// registration (`barEdgeEffect`).
+/// Observations of the runner's memory, tagged with the generation, epoch and
 /// incarnation; a host adds the spaces and what it mounted. An id that is
 /// not a live node in this incarnation is refused by name.
 pub fn node<D: DataSource>(runner: &Runner<D>, id: u32) -> String {
@@ -522,7 +580,8 @@ pub fn node<D: DataSource>(runner: &Runner<D>, id: u32) -> String {
     let mut s = String::new();
     let _ = write!(
         s,
-        "{{\"epoch\":{},\"incarnation\":{},\"clock\":{},\"id\":{id},\"type\":",
+        "{{\"generation\":{},\"epoch\":{},\"incarnation\":{},\"clock\":{},\"id\":{id},\"type\":",
+        runner.generation(),
         kernel.epoch(),
         kernel.incarnation(),
         num(runner.now_ms())
@@ -562,6 +621,10 @@ pub fn node<D: DataSource>(runner: &Runner<D>, id: u32) -> String {
         }
         s.push(']');
     }
+    if let Some(path) = runner.view_place(id) {
+        s.push_str(",\"place\":");
+        place::write(&path, &mut s);
+    }
     // The app modes it is in (LLP 1121 D5): the window's, overridden by the
     // pins above it (LLP 1122 D5's selected node's tuple).
     if let Some(modes) = runner.modes_of_view_json(id) {
@@ -578,7 +641,7 @@ pub fn node<D: DataSource>(runner: &Runner<D>, id: u32) -> String {
                 let b = plan.binding(b);
                 b.kind == BindingKind::Style
                     && StyleId::from_bit(b.id as u32) == Some(row)
-                    && !crate::vm::is_literal(plan.code(b.expr))
+                    && !crate::vm::is_literal(plan, plan.code(b.expr))
             })
         })
     };
@@ -610,17 +673,14 @@ pub fn node<D: DataSource>(runner: &Runner<D>, id: u32) -> String {
     props_json(&node, &mut s);
     let f = node.frame;
     let absolute = runner.top_layer_open().agent_frame(kernel, node.id, f);
-    let (px, py) = node
-        .parent
-        .and_then(|p| kernel.node(p))
-        .map_or((0.0, 0.0), |p| (p.frame.x, p.frame.y));
+    let frame = relative_frame(kernel, &node);
     let _ = write!(
         s,
         "}},\"frame\":{{\"x\":{},\"y\":{},\"w\":{},\"h\":{}}},\"absolute\":{{\"x\":{},\"y\":{},\"w\":{},\"h\":{}}}",
-        num((f.x - px) as f64),
-        num((f.y - py) as f64),
-        num(f.width as f64),
-        num(f.height as f64),
+        num(frame.x as f64),
+        num(frame.y as f64),
+        num(frame.width as f64),
+        num(frame.height as f64),
         num(absolute.x),
         num(absolute.y),
         num(absolute.width),
@@ -686,6 +746,39 @@ pub fn node<D: DataSource>(runner: &Runner<D>, id: u32) -> String {
             num(node.content.1 as f64)
         );
     }
+    // A scroller's terms for its host's writer (LLP 1123 D13, D14), each top right bottom left
+    if let Some(t) = kernel.scroll_terms(node.key) {
+        s.push_str(",\"scrollTerms\":");
+        crate::json::scroll_terms(&t, &mut s);
+    }
+    // A non-scrolling box's reach (LLP 1123 D13) where it reaches on some edge, each top right
+    // bottom left
+    if let Some(r) = kernel
+        .box_reach(node.key)
+        .filter(|r| r.iter().any(|&x| x != 0.0))
+    {
+        s.push_str(",\"reach\":");
+        crate::json::edges(r, &mut s);
+    }
+    // A box's extension (LLP 1123 D13): how far its picture is mirrored past its border box, each
+    // top right bottom left
+    if let Some(e) = kernel.extension(node.key) {
+        let _ = write!(
+            s,
+            ",\"extension\":[{}]",
+            e.map(|x| num(x as f64).to_string()).join(",")
+        );
+    }
+    // An `edge-effect` bar's registration (LLP 1123 D12)
+    if let Some(b) = kernel.bar_edge_effect(node.key) {
+        let scroller = b.scroller.and_then(|k| kernel.node_by_key(k)).map(|n| n.id);
+        let _ = write!(
+            s,
+            ",\"barEdgeEffect\":{{\"edge\":\"{}\",\"scroller\":{}}}",
+            b.edge.name(),
+            scroller.map_or("null".into(), |id| id.to_string())
+        );
+    }
     // LLP 1056 §5: a 2D canvas's last list, readable (bounded: 200 lines,
     // 16 KiB), wherever inspection is linked.
     {
@@ -705,20 +798,43 @@ pub fn node<D: DataSource>(runner: &Runner<D>, id: u32) -> String {
 }
 
 /// The state: the clock and every slot, derive, and resource by the name the
-/// plan declares, as typed JSON (records carry their field names); the
-/// requests in flight; the names the store holds (LLP 1018); the active
-/// head's fields (LLP 1048.003 D1).
+/// plan declares, as typed JSON (records carry their field names); a child's
+/// resources by instance path; the requests in flight; the names the store
+/// holds (LLP 1018); the active head's fields (LLP 1048.003 D1).
 pub fn state<D: DataSource>(runner: &Runner<D>) -> String {
     state_with(runner, "{}")
 }
 
 /// [`state`] for a request, which may ask `"sounds":"all"` (LLP 1096 D10).
-fn state_with<D: DataSource>(runner: &Runner<D>, request: &str) -> String {
+pub fn state_with<D: DataSource>(runner: &Runner<D>, request: &str) -> String {
+    state_at(runner, request, runner.now_ms())
+}
+
+/// Read committed state, evaluating the sound journal at the observation time.
+/// The request's `passwords` is the text its host's password editors hold.
+pub fn state_at<D: DataSource>(runner: &Runner<D>, request: &str, observed_ms: f64) -> String {
+    match password::editor_passwords(request) {
+        Some(passwords) => state_masking(runner, request, observed_ms, passwords),
+        None => error("state: passwords must be an array of strings"),
+    }
+}
+
+/// [`state_at`] for a host in this process, which hands over the text its
+/// password editors hold instead of writing it into the request: the
+/// request's own `passwords` is not read.
+pub fn state_masking<D: DataSource>(
+    runner: &Runner<D>,
+    request: &str,
+    observed_ms: f64,
+    passwords: Vec<String>,
+) -> String {
+    let reveal = field_bool(request, "reveal");
     let plan = runner.plan();
     let mut s = String::new();
     let _ = write!(
         s,
-        "{{\"epoch\":{},\"incarnation\":{},\"clock\":{},\"slots\":{{",
+        "{{\"generation\":{},\"epoch\":{},\"incarnation\":{},\"clock\":{},\"slots\":{{",
+        runner.generation(),
         runner.kernel().epoch(),
         runner.kernel().incarnation(),
         num(runner.now_ms())
@@ -740,8 +856,10 @@ fn state_with<D: DataSource>(runner: &Runner<D>, request: &str) -> String {
             None => s.push_str("null"),
         }
     }
-    s.push_str("},\"language\":{\"lang\":");
-    quote(runner.resolved_locale(), &mut s);
+    s.push_str("},\"replacement\":");
+    runner.replacement_state_json(&mut s);
+    s.push_str(",\"language\":{\"lang\":");
+    quote(runner.page_lang(), &mut s);
     s.push_str(",\"dir\":");
     quote(runner.direction(), &mut s);
     // The host's date and place facts (LLP 1027.000.000 D3), so two agent
@@ -790,6 +908,8 @@ fn state_with<D: DataSource>(runner: &Runner<D>, request: &str) -> String {
     );
     s.push_str(",\"displayMode\":");
     quote(media.display_mode.keyword(), &mut s);
+    s.push_str(",\"screenReader\":");
+    quote(media.screen_reader.keyword(), &mut s);
     s.push_str(",\"navigationType\":");
     quote(page.navigation_type(), &mut s);
     let _ = write!(
@@ -799,18 +919,30 @@ fn state_with<D: DataSource>(runner: &Runner<D>, request: &str) -> String {
         page.restores,
         page.in_background()
     );
+    let _ = write!(s, ",\"frozen\":{}", page.frozen);
+    let _ = write!(s, ",\"presented\":{}", runner.presented().value());
     s.push_str(",\"gpuTier\":");
     quote(page.gpu_tier(), &mut s);
     s.push('}');
     // The driver's fetch faults (LLP 1103 D3), when any are armed or spent.
     if !runner.faults().is_empty() {
         s.push_str(",\"faults\":");
-        s.push_str(&runner.faults().json());
+        s.push_str(&runner.faults_json());
+    }
+    // The requests `answer fetch` fixtures matched (#3518).
+    if !runner.faults().fetches_empty() {
+        s.push_str(",\"fetches\":");
+        s.push_str(&runner.faults().fetches_json(reveal));
     }
     s.push_str(",\"derives\":{");
-    for (i, row) in plan.derives.iter().enumerate() {
+    for (i, row) in plan
+        .derives
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| !r.unsettled)
+    {
         let name = plan.str(row.name);
-        if i > 0 {
+        if !s.ends_with('{') {
             s.push(',');
         }
         quote(name, &mut s);
@@ -822,11 +954,14 @@ fn state_with<D: DataSource>(runner: &Runner<D>, request: &str) -> String {
     }
     s.push_str("},\"resources\":{");
     for (i, row) in runner.declared_resources().iter().enumerate() {
-        let name = plan.str(row.name);
-        if i > 0 {
+        if row.owner.is_some() {
+            // Each instance has its own, listed under it below.
+            continue;
+        }
+        if !s.ends_with('{') {
             s.push(',');
         }
-        quote(name, &mut s);
+        quote(plan.str(row.name), &mut s);
         s.push(':');
         match runner.shown_resource_at(i) {
             Some(v) => typed_json(plan, row.ty, v, &mut s),
@@ -834,6 +969,7 @@ fn state_with<D: DataSource>(runner: &Runner<D>, request: &str) -> String {
         }
     }
     s.push('}');
+    owned::state(runner, &mut s);
     // The writes shown over resources until they end or are answered.
     let writes = runner.writes();
     if !writes.is_empty() {
@@ -855,6 +991,35 @@ fn state_with<D: DataSource>(runner: &Runner<D>, request: &str) -> String {
     // Why each failed resource failed (app farm round 1: a shape refusal
     // showed only in the journal while the view kept its placeholder).
     let _ = write!(s, ",\"mutationRequests\":{}", runner.mutation_requests());
+    let sent = runner.sent_sources();
+    if !sent.is_empty() {
+        s.push_str(",\"sent\":{");
+        for (i, (source, (times, args))) in sent.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            quote(source, &mut s);
+            let _ = write!(s, ":{{\"times\":{times},\"last\":[");
+            let params = plan
+                .sources
+                .iter()
+                .find(|r| plan.str(r.name) == source)
+                .map(|r| r.params);
+            for (j, arg) in args.iter().enumerate() {
+                if j > 0 {
+                    s.push(',');
+                }
+                match params.and_then(|p| p.iter().nth(j)) {
+                    Some(pid) => {
+                        typed_json(plan, plan.source_params[pid.0 as usize].ty, arg, &mut s)
+                    }
+                    None => crate::instance::value_json(arg, &mut s),
+                }
+            }
+            s.push_str("]}");
+        }
+        s.push('}');
+    }
     let failed = runner.failed_resources();
     if !failed.is_empty() {
         s.push_str(",\"failed\":{");
@@ -865,6 +1030,22 @@ fn state_with<D: DataSource>(runner: &Runner<D>, request: &str) -> String {
             quote(name, &mut s);
             s.push(':');
             quote(why, &mut s);
+        }
+        s.push('}');
+    }
+    let failed_muts = runner.failed_mutations();
+    if !failed_muts.is_empty() {
+        s.push_str(",\"mutationFailures\":{");
+        for (i, (name, code, message)) in failed_muts.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            quote(name, &mut s);
+            s.push_str(":{\"code\":");
+            quote(code, &mut s);
+            s.push_str(",\"message\":");
+            quote(message, &mut s);
+            s.push('}');
         }
         s.push('}');
     }
@@ -918,7 +1099,7 @@ fn state_with<D: DataSource>(runner: &Runner<D>, request: &str) -> String {
         s.push_str(",\"wake\":");
         s.push_str(&wake.to_string());
     }
-    sound::state(runner, request, &mut s);
+    sound::state(runner, request, observed_ms.max(runner.now_ms()), &mut s);
     crate::wakelock::state(runner, &mut s);
     crate::orientation::state(runner, &mut s);
     crate::desktop::state(runner, &mut s);
@@ -982,7 +1163,11 @@ fn state_with<D: DataSource>(runner: &Runner<D>, request: &str) -> String {
         quote(why, &mut s);
     }
     s.push_str("}}");
-    s
+    if reveal {
+        s
+    } else {
+        password::mask(runner, passwords, s)
+    }
 }
 
 // The revision comes from the admitted source, not a host's copy of metadata.
@@ -1042,6 +1227,14 @@ fn delivery<D: DataSource>(runner: &Runner<D>, s: &mut String) {
     }
     s.push_str("],\"compatibilityId\":");
     quote(&d.compatibility_id, s);
+    s.push_str(",\"version\":");
+    quote(&d.version, s);
+    s.push_str(",\"buildNumber\":");
+    quote(&d.build_number, s);
+    let _ = write!(s, ",\"production\":{}", d.production);
+    s.push_str(",\"refusedReason\":");
+    quote(&d.refused_reason, s);
+    let _ = write!(s, ",\"refusedSeq\":{}", d.refused_seq);
     s.push_str(",\"L\":");
     quote(&d.store.to_string(), s);
     s.push_str(",\"E\":[");
@@ -1129,141 +1322,6 @@ pub fn logs<D: DataSource>(runner: &Runner<D>, since: usize) -> String {
     s
 }
 
-/// A plan value as JSON under its declared type: numbers, strings, booleans;
-/// `null` for unit and `none`; lists; records as objects keyed by field
-/// name. A value that does not match its type (never, past the runner's
-/// conformance checks) falls back to the positional form.
-pub fn typed_json(plan: &Plan, ty: TypesId, v: &Value, out: &mut String) {
-    let row = plan.type_(ty);
-    match (row.kind, v) {
-        (_, Value::Number(n)) => {
-            let _ = write!(out, "{}", num(*n));
-        }
-        (_, Value::Bool(b)) => out.push_str(if *b { "true" } else { "false" }),
-        (_, v @ exact_plan::str_value!()) => quote(v.text(), out),
-        (_, Value::Unit) | (_, Value::Option(None)) => out.push_str("null"),
-        (TypeKind::Option, Value::Option(Some(inner))) => match row.elem {
-            Some(elem) => typed_json(plan, elem, inner, out),
-            None => untyped_json(inner, out),
-        },
-        (_, Value::Option(Some(inner))) => untyped_json(inner, out),
-        (TypeKind::List, Value::List(items)) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                match row.elem {
-                    Some(elem) => typed_json(plan, elem, item, out),
-                    None => untyped_json(item, out),
-                }
-            }
-            out.push(']');
-        }
-        (TypeKind::Record, Value::Record(fields)) if row.fields.len as usize == fields.len() => {
-            out.push('{');
-            for (i, (f, value)) in row.fields.iter().zip(fields.iter()).enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                let field = plan.field(f);
-                quote(plan.str(field.name), out);
-                out.push(':');
-                typed_json(plan, field.ty, value, out);
-            }
-            out.push('}');
-        }
-        (_, Value::List(_)) | (_, Value::Record(_)) => untyped_json(v, out),
-    }
-}
-
-/// A plan value as JSON with no type to hand: records positional.
-pub fn untyped_json(v: &Value, out: &mut String) {
-    match v {
-        Value::Number(n) => {
-            let _ = write!(out, "{}", num(*n));
-        }
-        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        v @ exact_plan::str_value!() => quote(v.text(), out),
-        Value::Unit | Value::Option(None) => out.push_str("null"),
-        Value::Option(Some(inner)) => untyped_json(inner, out),
-        Value::List(items) | Value::Record(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                untyped_json(item, out);
-            }
-            out.push(']');
-        }
-    }
-}
-
-/// Format a finite number as JSON, or `null`, without a temporary string.
-pub fn num(n: f64) -> Num {
-    Num(n)
-}
-
-/// [`num`]'s number: a piece of `exact_num::text!` for the journal's lines,
-/// which skip `core::fmt`, and `Display` (the same text) for the agent's
-/// replies.
-pub struct Num(f64);
-
-impl std::fmt::Display for Num {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        use exact_num::Piece;
-        let mut text = String::new();
-        self.push_to(&mut text);
-        f.write_str(&text)
-    }
-}
-
-impl exact_num::Piece for Num {
-    fn push_to(&self, out: &mut String) {
-        let n = self.0;
-        if !n.is_finite() {
-            out.push_str("null");
-        } else if n == n.trunc() && n.abs() < 1e15 {
-            (n as i64).push_to(out);
-        } else {
-            exact_num::Shortest(n).push_to(out);
-        }
-    }
-}
-
-/// A JSON string.
-pub fn quote(s: &str, out: &mut String) {
-    out.push('"');
-    let mut start = 0;
-    let bytes = s.as_bytes();
-    let mut cursor = 0;
-    while cursor < bytes.len() {
-        let i = cursor;
-        let byte = bytes[i];
-        cursor += 1;
-        if !matches!(byte, b'"' | b'\\' | 0..=0x1f) {
-            continue;
-        }
-        // Every escape is ASCII, so both slice boundaries are UTF-8 boundaries.
-        // Copy ordinary text together instead of decoding and pushing each char.
-        out.push_str(&s[start..i]);
-        match byte {
-            b'"' => out.push_str("\\\""),
-            b'\\' => out.push_str("\\\\"),
-            b'\n' => out.push_str("\\n"),
-            b'\r' => out.push_str("\\r"),
-            b'\t' => out.push_str("\\t"),
-            _ => {
-                let _ = write!(out, "\\u{byte:04x}");
-            }
-        }
-        start = i + 1;
-    }
-    out.push_str(&s[start..]);
-    out.push('"');
-}
-
 fn ids(ids: &[u32], out: &mut String) {
     out.push('[');
     for (i, id) in ids.iter().enumerate() {
@@ -1273,142 +1331,6 @@ fn ids(ids: &[u32], out: &mut String) {
         let _ = write!(out, "{id}");
     }
     out.push(']');
-}
-
-/// `prefer` with `faults` (LLP 1103 D3): `{"fail": prefix, "times"?: n}`
-/// arms a prefix, `{"pass": prefix}` stops it failing; either way, and with
-/// neither, the reply is the session's table as `state.faults` shows it.
-fn faults<D: DataSource>(runner: &Runner<D>, request: &str) -> String {
-    let table = runner.faults();
-    let request = after_key(request, "faults").unwrap_or("{}");
-    if let Some(prefix) = field_str(request, "fail") {
-        let times = match after_key(request, "times") {
-            None => None,
-            Some(_) => match field_num(request, "times") {
-                Some(n) if n >= 1.0 && n == n.trunc() && n <= u32::MAX as f64 => Some(n as u32),
-                _ => return error("fail fetch: `times` is a positive integer"),
-            },
-        };
-        if let Err(e) = table.arm(&prefix, times) {
-            return error(&e);
-        }
-    } else if let Some(prefix) = field_str(request, "pass") {
-        if !table.pass(&prefix) {
-            return error(&format!(
-                "pass fetch \"{prefix}\": no fault was armed for it"
-            ));
-        }
-    }
-    format!("{{\"faults\":{}}}", table.json())
-}
-
-/// The string value of a top-level `"key":"…"` field in a JSON object, with
-/// JSON's escapes decoded (surrogate pairs included). `None` when the key is
-/// absent at the top level, the value is not a string, or the string never
-/// ends.
-pub fn field_str(json: &str, key: &str) -> Option<String> {
-    let rest = after_key(json, key)?;
-    let rest = rest.strip_prefix('"')?;
-    let mut out = String::new();
-    let mut chars = rest.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
-                'n' => out.push('\n'),
-                't' => out.push('\t'),
-                'r' => out.push('\r'),
-                'b' => out.push('\u{8}'),
-                'f' => out.push('\u{c}'),
-                'u' => {
-                    let mut unit = hex4(&mut chars)?;
-                    if (0xD800..0xDC00).contains(&unit) {
-                        // A high surrogate: the low one must follow as `\uXXXX`.
-                        if chars.next()? != '\\' || chars.next()? != 'u' {
-                            return None;
-                        }
-                        let low = hex4(&mut chars)?;
-                        if !(0xDC00..0xE000).contains(&low) {
-                            return None;
-                        }
-                        unit = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00);
-                    }
-                    out.push(char::from_u32(unit)?);
-                }
-                other => out.push(other),
-            },
-            c => out.push(c),
-        }
-    }
-    None
-}
-
-fn hex4(chars: &mut std::str::Chars<'_>) -> Option<u32> {
-    let hex: String = chars.by_ref().take(4).collect();
-    if hex.len() != 4 {
-        return None;
-    }
-    u32::from_str_radix(&hex, 16).ok()
-}
-
-/// The numeric value of a top-level `"key":N` field.
-pub fn field_num(json: &str, key: &str) -> Option<f64> {
-    let rest = after_key(json, key)?;
-    let end = rest
-        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E')))
-        .unwrap_or(rest.len());
-    exact_num::parse_f64(&rest[..end]).ok()
-}
-
-/// Whether a top-level `"key":true` field is set.
-pub fn field_bool(json: &str, key: &str) -> bool {
-    after_key(json, key).is_some_and(|rest| rest.starts_with("true"))
-}
-
-/// What follows `"key":` at the top level of a JSON object — a one-pass scan
-/// that steps over string tokens and nested objects and arrays, so a key
-/// inside a string value or a nested object never matches. The whole
-/// parser: requests are flat.
-fn after_key<'a>(json: &'a str, key: &str) -> Option<&'a str> {
-    let b = json.as_bytes();
-    let mut i = 0;
-    let mut depth = 0i32;
-    while i < b.len() {
-        match b[i] {
-            b'"' => {
-                let start = i + 1;
-                let mut j = start;
-                loop {
-                    let c = *b.get(j)?;
-                    if c == b'\\' {
-                        j += 2;
-                    } else if c == b'"' {
-                        break;
-                    } else {
-                        j += 1;
-                    }
-                }
-                let token = &json[start..j.min(b.len())];
-                i = j + 1;
-                if depth == 1 && token == key {
-                    let rest = json.get(i..)?.trim_start();
-                    if let Some(rest) = rest.strip_prefix(':') {
-                        return Some(rest.trim_start());
-                    }
-                }
-            }
-            b'{' | b'[' => {
-                depth += 1;
-                i += 1;
-            }
-            b'}' | b']' => {
-                depth -= 1;
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-    None
 }
 
 #[cfg(test)]

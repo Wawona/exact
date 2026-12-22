@@ -1,8 +1,20 @@
-//! Completing a module's answer: a field it left out, by its declaration
-//! (`fill`) or by its shape (`absent_is_none`); a permission's state written
-//! into a status at its path (`set_path`).
+//! Reading and completing a module's answer: an error answer's code
+//! (`error_code`); a field it left out, by its declaration (`fill`; by its
+//! shape, the core's `absent_is_none`); a permission's state written into a
+//! status at its path (`set_path`).
 
 use serde_json::{Map, Value as Json};
+
+/// The code of an error answer, `{"error": "POSITION_UNAVAILABLE"}`, which
+/// may say more in a `message`.
+/// Each platform's own code may travel beside it (`apple`, `android`; LLP
+/// 1133.011 D1). An answer with any other key is a value.
+pub(super) fn error_code(json: &Json) -> Option<&str> {
+    let object = json.as_object()?;
+    let only =
+        (object.keys()).all(|k| matches!(k.as_str(), "error" | "message" | "apple" | "android"));
+    only.then(|| object.get("error")?.as_str())?
+}
 
 /// Set `path` (`coords.accuracy`) in `value` to `filler` where it is absent.
 pub(super) fn fill(value: &mut Json, path: &str, filler: Json) {
@@ -56,27 +68,39 @@ pub(super) fn set_path(value: &mut Json, path: &str, to: Json) {
     }
 }
 
-/// A module's answer leaves out an option field it has nothing for (a
-/// platform's words where another platform answers, a declared default):
-/// absent is `none`, as an omitted word is (LLP 1133.002 D2).
-pub(super) fn absent_is_none(json: &mut Json, shape: &exact_js_value::Shape) {
-    use exact_js_value::Shape;
-    match (json, shape) {
-        (Json::Object(map), Shape::Record(fields)) => {
-            for (name, field) in fields {
-                match map.get_mut(name) {
-                    Some(value) => absent_is_none(value, field),
-                    None if matches!(field, Shape::Option(_)) => {
-                        map.insert(name.clone(), Json::Null);
-                    }
-                    None => {}
-                }
-            }
+#[cfg(test)]
+mod tests {
+    use super::error_code;
+    use serde_json::{json, Value as Json};
+
+    /// Android's language model refuses a prompt made in the background
+    /// with the first text (`BackgroundTest`, packages/language-model/test).
+    /// The second is the same refusal with its reason beside the name: a
+    /// value, so the call would fail on its shape, not with the name.
+    #[test]
+    fn an_error_answer_is_its_name_and_another_key_makes_it_a_value() {
+        let code = |text: &str| {
+            let json: Json = serde_json::from_str(text).unwrap();
+            error_code(&json).map(str::to_owned)
+        };
+        assert_eq!(
+            code(r#"{"error":"NotAllowedError"}"#).as_deref(),
+            Some("NotAllowedError")
+        );
+        assert_eq!(
+            code(r#"{"error":"NotAllowedError","reason":"background"}"#),
+            None
+        );
+
+        let every = json!({ "error": "E", "message": "why", "apple": {}, "android": null });
+        assert_eq!(error_code(&every), Some("E"));
+        for value in [
+            json!({ "message": "why" }),
+            json!({ "error": 7 }),
+            json!("E"),
+            json!(null),
+        ] {
+            assert_eq!(error_code(&value), None, "{value}");
         }
-        (Json::Array(items), Shape::List(item)) => {
-            items.iter_mut().for_each(|v| absent_is_none(v, item))
-        }
-        (value, Shape::Option(inner)) if !value.is_null() => absent_is_none(value, inner),
-        _ => {}
     }
 }

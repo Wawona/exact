@@ -1,17 +1,32 @@
 //! The abstract syntax tree.
 pub use crate::colours::{ColorProfileDecl, DesignSource, ThemeDecl};
 pub use crate::tap::TapForm;
-pub use crate::test_steps::{Step, TestDecl};
+pub use crate::test_steps::{
+    DragLeg, DuringOp, FetchCheck, LayoutOperand, StateComparison, StateOperand, Step, TestDecl,
+    TicketAnswer,
+};
 use crate::Span;
-use std::collections::BTreeMap;
-/// Identifier ranges that are distinct from their AST construct's diagnostic span.
-/// Compiler tooling consumes these; they never enter an executable plan.
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+/// Identifier ranges that are distinct from their AST construct's diagnostic
+/// span, and the names scoping replaced. Compiler tooling and diagnostics
+/// consume these; they never enter an executable plan.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct NameSpans {
     /// Declaration, local binding, or target name, keyed by its construct.
     pub names: BTreeMap<Span, Span>,
     /// Data source name in a resource or send, keyed by its construct.
     pub sources: BTreeMap<Span, Span>,
+    /// The module name a resource or send wrote, where scoping gave it the
+    /// module's program-unique name, keyed by its construct.
+    pub written: BTreeMap<Span, String>,
+    /// Authored view ranges for focused symbol lookups, keyed by control
+    /// keyword, attribute name or positional expression span.
+    pub view_ranges: BTreeMap<Span, (Span, Span)>,
+    /// Authored margin values for diagnostics on windowed flow roots.
+    pub margin_values: BTreeMap<Span, (Span, Box<str>)>,
+    /// Style-row attribute spans whose literal text was rewritten from `var(...)`.
+    pub var_rewritten: BTreeSet<Span>,
 }
 impl NameSpans {
     /// The exact identifier range, or the construct when it already names a token.
@@ -24,14 +39,21 @@ impl NameSpans {
 pub struct Hidden {
     /// The name, as written.
     pub name: String,
+    /// The word that declared it (`fn`, `state`, `action`), or `use` for a
+    /// name a refused `use` line imported.
+    pub kind: String,
     /// The component whose member it named; `None` for a declaration.
     pub component: Option<String>,
+    /// The first and last lines of that component, where alone its member's
+    /// name is read; `None` for a declaration, and for a member of a
+    /// component some of whose members are in another file.
+    pub lines: Option<(u32, u32)>,
 }
 
 /// One source file.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct File {
-    /// Parser-owned identifier ranges for navigation.
+    /// Identifier ranges for navigation, and the names scoping replaced.
     pub names: NameSpans,
     /// The app's router declaration. @ref LLP 1038 D2/D3.
     pub routes: Option<RoutesDecl>,
@@ -44,6 +66,8 @@ pub struct File {
     pub sounds: Vec<SoundDecl>,
     /// `shape` declarations, in order.
     pub shapes: Vec<ShapeDecl>,
+    /// `enum` declarations, in order (#2290).
+    pub enums: Vec<EnumDecl>,
     /// `style` declarations, in order (LLP 1017 P6).
     pub styles: Vec<StyleDecl>,
     /// Named textarea decoration rows (LLP 1114.007).
@@ -64,10 +88,13 @@ pub struct File {
     pub color_profiles: Vec<ColorProfileDecl>,
     /// The app's `theme` (LLP 1095 D4): the root file's only.
     pub theme: Option<ThemeDecl>,
-    /// The app's design, `app.tamber` (LLP 1121 D2), set by the driver.
+    /// The app's design, `app.forma` (LLP 1121 D2), set by the driver.
     pub design: Option<DesignSource>,
+    /// Whether default design discovery searched for `app.forma` beside the
+    /// entry (`app.contract`), set by the driver.
+    pub design_searched: bool,
     /// The designs of the packages the app's sources link (LLP 1121 D11),
-    /// each `<name>.tamber` beside its package's entry, set by the driver.
+    /// each `<name>.forma` beside its package's entry, set by the driver.
     pub package_designs: Vec<DesignSource>,
     /// The identities of the exported library components (LLP 1139 D0):
     /// each component a private package that ships a design declares in
@@ -79,6 +106,8 @@ pub struct File {
     pub library_packages: Vec<String>,
     /// `fn` declarations, in order (LLP 1017 P5).
     pub fns: Vec<FnDecl>,
+    /// `source` declarations (LLP 1162.001): the root file's only.
+    pub sources: Vec<SourceDecl>,
     /// Native modules' sources and sends, read from packages (LLP 1133.001).
     pub modules: Vec<crate::ModuleDecl>,
     /// `test` declarations, in order (LLP 1017 P7) — normally in a file of
@@ -98,7 +127,54 @@ pub struct File {
     /// Refusals left to the loader (LLP 1091.002).
     pub deferred: Vec<crate::members::Deferred>,
 }
+impl Component {
+    /// Whether a use's argument or a `provide` is `name` or `name(args)` for
+    /// a `name` that `named` accepts: how the components this one uses come
+    /// to call its actions.
+    pub fn hands_on(&self, named: impl Fn(&str) -> bool) -> bool {
+        let names = |e: &Expr| matches!(e, Expr::Ident(n, _) | Expr::Call(n, ..) if named(n));
+        self.provides
+            .iter()
+            .chain(&self.exposes)
+            .any(|p| names(&p.expr))
+            || Node::walk(&self.view).any(
+                |n| matches!(n, Node::Use { args, .. } if args.iter().any(|a| names(&a.value))),
+            )
+    }
+}
+
 impl File {
+    /// For each component, whether it is the selected one or is placed by
+    /// the view of one that is reached.
+    pub fn component_tree(&self, root: usize) -> Vec<bool> {
+        let components: BTreeMap<_, _> = self
+            .components
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.name.as_str(), i))
+            .collect();
+        let mut reached = vec![false; self.components.len()];
+        let mut next = vec![root];
+        while let Some(i) = next.pop() {
+            if std::mem::replace(&mut reached[i], true) {
+                continue;
+            }
+            next.extend(
+                Node::walk(&self.components[i].view).filter_map(|node| match node {
+                    Node::Use { name, .. } => components.get(name.as_str()).copied(),
+                    _ => None,
+                }),
+            );
+        }
+        reached
+    }
+
+    /// Keep the selected component and every component placed by its view.
+    pub fn retain_component_tree(&mut self, root: usize) {
+        let mut keep = self.component_tree(root).into_iter();
+        self.components.retain(|_| keep.next().unwrap());
+    }
+
     /// Describe an unknown component and the merged declarations in source order.
     /// Only refusal paths call this; valid uses allocate no diagnostic list.
     pub fn unknown_component_message(&self, name: &str) -> String {
@@ -121,6 +197,8 @@ impl File {
 pub struct RoutesDecl {
     /// The root slot filled at launch.
     pub slot: String,
+    /// Table-level policy fields (`external=`, `fallback=`; LLP 1038 D2).
+    pub fields: Vec<Attr>,
     /// The table, flattened from indentation.
     pub rows: Vec<RouteDecl>,
     /// Where.
@@ -190,6 +268,10 @@ pub struct PropertyDecl {
     pub name: String,
     /// Predicates in source order.
     pub lines: Vec<PropertyLine>,
+    /// For `after` and `never refuses`, the expanded root's names of the
+    /// action named: the name as written, until the app resolves a child's
+    /// `Component.action` to the action of each of its instances.
+    pub actions: Vec<String>,
 }
 /// The observations a property quantifies over.
 #[derive(Debug, Clone, PartialEq)]
@@ -289,6 +371,33 @@ pub struct FnDecl {
     /// Where.
     pub span: Span,
 }
+/// `source name(param: type, …) as shape T` and its request's lines (LLP
+/// 1162.001 D1): a source the runner answers with one HTTP request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceDecl {
+    /// The source's name, which a `resource` or a `send` calls.
+    pub name: String,
+    /// Typed parameters.
+    pub params: Vec<Param>,
+    /// The answer's shape.
+    pub shape: TypeExpr,
+    /// The request's lines, in order, as written; lowering reads them.
+    pub lines: Vec<SourceLine>,
+    /// Where.
+    pub span: Span,
+}
+/// One line of a `source`: a key (`url`, `method`, `header`, `body`,
+/// `graphql`, `pointer`) and its words, each a string literal's text or a
+/// bare word.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceLine {
+    /// The key.
+    pub key: String,
+    /// Its words.
+    pub words: Vec<String>,
+    /// Where.
+    pub span: Span,
+}
 /// `use A, B as C from "./file.contract"` — declarations of another Contract
 /// file, named one by one, each optionally renamed in this file (LLP 1017 P8,
 /// LLP 1091 D1/D2); never anything else (`contract-no-imports`).
@@ -367,6 +476,16 @@ pub struct ShapeDecl {
     /// Where it was declared.
     pub span: Span,
 }
+/// `enum Name` with its quoted string members in declaration order (#2290).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumDecl {
+    /// The name.
+    pub name: String,
+    /// Members in declaration order, each with its span.
+    pub values: Vec<(String, Span)>,
+    /// Where it was declared.
+    pub span: Span,
+}
 /// One shape field.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Field {
@@ -409,7 +528,7 @@ impl TypeExpr {
     }
 }
 /// A component.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Component {
     /// The name.
     pub name: String,
@@ -424,6 +543,9 @@ pub struct Component {
     /// unless a nearer component's section provides it too. A bare name is
     /// `name = name`; the span is the name's.
     pub provides: Vec<Binding>,
+    /// Bindings listed under `slot` (LLP 1006 §2): same form as `provides`,
+    /// reaching only the `inject`s of components in that use's fill.
+    pub exposes: Vec<Binding>,
     /// Whether the component declares `slot`: the nodes indented under a use
     /// of it fill its `children` node (LLP 1017 P4b).
     pub slot: bool,
@@ -476,13 +598,20 @@ impl Component {
 pub struct Persist {
     /// The state's name.
     pub name: String,
+    /// Whether this value belongs to one window.
+    pub window: bool,
     /// Where `persist` is written.
     pub span: Span,
 }
 impl Component {
+    /// The state's storage declaration, when it has one.
+    pub fn persistence(&self, name: &str) -> Option<&Persist> {
+        self.persist.iter().find(|p| p.name == name)
+    }
+
     /// Whether the state `name` says `persist`.
     pub fn persists(&self, name: &str) -> bool {
-        self.persist.iter().any(|p| p.name == name)
+        self.persistence(name).is_some()
     }
 }
 /// `name = expr`.
@@ -517,6 +646,13 @@ pub struct ResourceDecl {
     /// `for x in list [key=k]`: one request for each element (LLP 1017.000
     /// P4c, amended 2026-11-04).
     pub each: Option<ResourceEach>,
+    /// `transient` (LLP 1156.005 D4): its answer is never kept across
+    /// launches.
+    pub transient: bool,
+    /// Keep this surface reader's last publication for launch.
+    pub keep: bool,
+    /// `when cond` (LLP 1161.002): asked only while `cond` holds.
+    pub gate: Option<Expr>,
     /// Where.
     pub span: Span,
 }
@@ -554,9 +690,9 @@ pub struct MutationDecl {
     pub name: String,
     /// The reply's shape, `T`.
     pub shape: TypeExpr,
-    /// `queue`: one send in flight, later sends wait their turn in order
-    /// (LLP 1092 D1, D2); otherwise the newest send wins (LLP 1016 §4).
-    pub queue: bool,
+    /// How its sends overlap: the newest wins, they wait their turn
+    /// (`queue`), or they run together (`parallel`).
+    pub mode: MutationMode,
     /// `refreshes a, b`: resources the runner re-asks, forced, when a send
     /// to this mutation runs and when its reply lands (LLP 1054.000.000 D1).
     pub refreshes: Vec<(String, Span)>,
@@ -564,6 +700,19 @@ pub struct MutationDecl {
     pub then: Option<(String, Span)>,
     /// Where.
     pub span: Span,
+}
+/// How a mutation's sends overlap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MutationMode {
+    /// A send forgets the one in flight: the newest wins (LLP 1016 §4).
+    #[default]
+    Newest,
+    /// `queue`: one send in flight, later sends wait their turn in order
+    /// (LLP 1092 D1, D2).
+    Queue,
+    /// `parallel`: every send is asked when it is made, and its reply
+    /// lands whatever else is out (LLP 1161.000 D1, D2).
+    Parallel,
 }
 /// A typed parameter (`props` entry or action parameter).
 #[derive(Debug, Clone, PartialEq)]
@@ -612,16 +761,12 @@ impl Action {
         fn walk<'a>(stmts: &'a [Stmt], call: Option<(&'a str, Span)>, out: &mut Vec<Effect<'a>>) {
             for stmt in stmts {
                 match stmt {
-                    Stmt::Assign { target, span, .. } => out.push(Effect {
+                    Stmt::Assign { target, span, .. }
+                    | Stmt::Forget { target, span }
+                    | Stmt::Send { target, span, .. } => out.push(Effect {
                         target,
                         span: *span,
-                        send: false,
-                        call,
-                    }),
-                    Stmt::Send { target, span, .. } => out.push(Effect {
-                        target,
-                        span: *span,
-                        send: true,
+                        send: matches!(stmt, Stmt::Send { .. }),
                         call,
                     }),
                     Stmt::If {
@@ -665,6 +810,13 @@ pub enum Stmt {
         target: String,
         /// The value.
         expr: Expr,
+        /// Where.
+        span: Span,
+    },
+    /// `forget slot` restores a persisted setting's initializer and removes its key (LLP 1018 D2).
+    Forget {
+        /// The persisted state.
+        target: String,
         /// Where.
         span: Span,
     },
@@ -755,6 +907,7 @@ impl Stmt {
         match self {
             Stmt::Let { span, .. }
             | Stmt::Assign { span, .. }
+            | Stmt::Forget { span, .. }
             | Stmt::Command { span, .. }
             | Stmt::Send { span, .. }
             | Stmt::Refresh { span, .. }
@@ -766,17 +919,17 @@ impl Stmt {
 }
 
 /// `task name mount` (or `when cond [key=expr]`, or `key=expr`) with
-/// `every(ms, action)`, `every(frame, action)` or `after(ms, action)`.
+/// `every(ms, action)`, `every(frame, action)`, `after(ms, action)` or keyed `change(action)`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Task {
     /// Name.
     pub name: String,
-    /// Whether the timer repeats or fires once.
+    /// The timer or keyed change schedule.
     pub kind: TaskKind,
     /// `when cond`: the timer exists while `cond` holds (LLP 1092 D7);
     /// `None` for `mount` and for `key=` alone (`when true`).
     pub gate: Option<Expr>,
-    /// `key=expr`: a new key restarts the timer, as a new `for` key makes
+    /// `key=expr`: a new key restarts the timer or queues a change action, as a `for` key makes
     /// a new row (LLP 1092 D7).
     pub key: Option<Expr>,
     /// `(ms, action)` and the entry's span.
@@ -797,6 +950,8 @@ pub enum TaskKind {
     /// `every(frame, action)`: fires once per presented frame (LLP 1073);
     /// the timer's expression is a placeholder `0`.
     Frame,
+    /// `change(action)`: once after activation or a changed key, without a delay.
+    Change,
 }
 
 /// A view node.
@@ -820,6 +975,12 @@ pub enum Node {
         /// root's own elements are 0, a used component's are its use's;
         /// 0 as parsed. The development map and refusal diagnostics read it.
         instance: u32,
+        /// The local source step in the expansion, absent on a generated element.
+        place: Option<u32>,
+        /// Lowering's (LLP 1075.003 §9.14): the tag of the arm a tab panel's
+        /// children are lowered in, taken from the `if true` the inliner
+        /// wrapped them in; `None` as parsed and as expanded.
+        panel: Option<u32>,
     },
     /// `Name(arg=expr, …)`, with the nodes indented under it filling the
     /// component's `slot` (LLP 1017 P4b).
@@ -1008,6 +1169,7 @@ pub fn unsupported_input_type(value: &Expr) -> Option<&str> {
         Expr::Match { some, none, .. } => {
             unsupported_input_type(some).or_else(|| unsupported_input_type(none))
         }
+        Expr::Let { body, .. } => unsupported_input_type(body),
         _ => None,
     }
 }
@@ -1017,16 +1179,20 @@ pub fn unsupported_input_type(value: &Expr) -> Option<&str> {
 /// (`shown ? "text" : "password"`, a password's show and hide). The node is
 /// a text field either way, so the choice can be made as the app runs, as
 /// the attribute can be set on the web; any other expression could name a
-/// control the compiler has to know (LLP 1069.001 D1).
+/// control the compiler has to know (LLP 1069.001 D1). A `let` around the
+/// choice (a prop read twice, evaluated once) is the same choice.
 pub fn text_input_type(value: &Expr) -> bool {
     match value {
         Expr::Str(t, _) => control_type(t).is_none() && unsupported_input_type(value).is_none(),
         Expr::Ternary(_, a, b, _) => text_input_type(a) && text_input_type(b),
+        Expr::Let { body, .. } => text_input_type(body),
         _ => false,
     }
 }
 
-pub use crate::part::{part_attr, PLACEHOLDER_COLOR};
+pub use crate::part::{
+    part_attr, BACKDROP_COLOR, PLACEHOLDER_COLOR, VIEW_TRANSITION_NEW, VIEW_TRANSITION_OLD,
+};
 
 /// `name=expr`.
 #[derive(Debug, Clone, PartialEq)]
@@ -1104,8 +1270,9 @@ pub enum Expr {
     Some(Box<Expr>, Span),
     /// A name.
     Ident(String, Span),
-    /// `expr.field`.
-    Member(Box<Expr>, String, Span),
+    /// `expr.field`. Inlining a prop can put an entire record here.
+    /// Share the receiver across copies until a rewrite changes it.
+    Member(Arc<Expr>, String, Span),
     /// `name(args)`.
     Call(String, Vec<Expr>, Span),
     /// An authored named surface argument.
@@ -1113,7 +1280,7 @@ pub enum Expr {
     /// A unary operation.
     Unary(UnOp, Box<Expr>, Span),
     /// A binary operation.
-    Binary(BinOp, Box<Expr>, Box<Expr>, Span),
+    Binary(BinOp, Arc<Expr>, Arc<Expr>, Span),
     /// `cond ? a : b`.
     Ternary(Box<Expr>, Box<Expr>, Box<Expr>, Span),
     /// `match subject { case some(x) => a, case none => b }`.
@@ -1171,6 +1338,13 @@ pub enum TemplatePart {
 }
 
 impl Expr {
+    /// A shape built in place, `Shape(key=value, …)`: a call whose arguments are all
+    /// named, at least one of them. Observe's commands send its fields by name.
+    pub fn constructs_shape(&self) -> bool {
+        matches!(self, Expr::Call(_, args, _)
+            if !args.is_empty() && args.iter().all(|a| matches!(a, Expr::NamedArg(..))))
+    }
+
     /// Where.
     pub fn span(&self) -> Span {
         match self {

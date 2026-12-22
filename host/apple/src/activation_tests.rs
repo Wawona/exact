@@ -9,6 +9,10 @@ use std::sync::{Arc, Mutex};
 
 type Wake = Box<dyn FnOnce() + Send>;
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "activation_native_tests.rs"]
+mod native;
+
 /// Prepares in the background until `ready`; keeps the wakes it is given.
 struct Loading {
     ready: Arc<AtomicBool>,
@@ -176,6 +180,104 @@ fn prepared_data_activates_once_and_its_refusal_is_committed_then_retried() {
     assert!(host.data_activated);
     host.prepare_data();
     assert_eq!(count(), 2, "nothing to prepare once activated");
+}
+
+/// Says only what `evaluates_from_draw` reads: whether it has a native slot
+/// (a TypeScript module), where it runs, and its grants.
+struct Shaped {
+    native: bool,
+    placement: exact_runner::Placement,
+    grants: &'static str,
+}
+impl DataSource for Shaped {
+    fn query(&mut self, name: &str, _: &[Value]) -> Result<Value, DataError> {
+        Err(DataError::UnknownSource(name.into()))
+    }
+    fn native(&self) -> Option<exact_runner::Native> {
+        self.native.then(exact_runner::Native::default)
+    }
+    fn placement(&self) -> exact_runner::Placement {
+        self.placement
+    }
+    fn grants(&self) -> &str {
+        self.grants
+    }
+}
+
+/// LLP 1027.008 D3: the presenter posts the evaluation from the first draw
+/// only for a TypeScript module on the runner's thread.
+#[test]
+fn only_a_module_on_the_runners_thread_is_evaluated_from_the_draw() {
+    use exact_runner::Placement::{Main, Worker};
+    let mut builder = PlanBuilder::new(exact_kernel::SCHEMA_DIGEST, 1);
+    builder.node(NodeType::View as u8, None, None, 0, &[], &[], None);
+    let plan = builder.finish().unwrap().encode();
+    let evaluates = |native, placement, grants| {
+        let source = Shaped {
+            native,
+            placement,
+            grants,
+        };
+        let measurer = Box::new(MonospaceMeasurer::default());
+        let (host, _) = Host::boot(&plan, source, measurer, 10.0, 10.0).unwrap();
+        host.evaluates_from_draw()
+    };
+    assert!(evaluates(true, Main, ""), "a module on the runner's thread");
+    assert!(!evaluates(false, Main, ""), "a Rust source");
+    assert!(!evaluates(true, Worker, ""), "a module on a worker");
+    assert_eq!(
+        evaluates(true, Main, "doc.keep\n"),
+        !cfg!(target_os = "macos"),
+        "a module that keeps documents waits for them on a Mac"
+    );
+}
+
+#[test]
+fn window_restore_publishes_its_values_without_writing_shared_preferences() {
+    use crate::store::{KeptStore, Platform};
+    let plan = contract::compile(
+        r#"
+component App
+  state thread = "" persist window
+  action choose
+    thread = "second"
+  view
+    text thread
+"#,
+    )
+    .unwrap()
+    .encode();
+    crate::store::PLATFORM
+        .with(|p| *p.borrow_mut() = Some(Arc::new(ibex2::secrets::MemoryStore::new())));
+    let bindings = crate::store::endow("").unwrap();
+    crate::store::PLATFORM.with(|p| *p.borrow_mut() = None);
+    let platform = Platform::of(&bindings);
+    let key = format!("{}thread", exact_runner::Store::WINDOW_STATE);
+    let (mut host, first) = Host::boot_stored(
+        &plan,
+        (),
+        Box::new(MonospaceMeasurer::default()),
+        300.,
+        200.,
+        None,
+        vec![(key.clone(), br#""first""#.to_vec())],
+        Some(platform.clone()),
+    )
+    .unwrap();
+    let batch: serde_json::Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(batch["windowState"]["thread"], r#""first""#);
+    assert_eq!(host.runner.slot("thread"), Some(&Value::str("first")));
+
+    let receipt = host.runner.act("choose", vec![]).unwrap();
+    let batch: serde_json::Value =
+        serde_json::from_str(&host.commit(&[Timed { at_ms: 0., receipt }], None)).unwrap();
+    assert_eq!(batch["windowState"]["thread"], r#""second""#);
+    assert!(batch.get("stored").is_none());
+    assert!(platform
+        .snapshot(Vec::new())
+        .values
+        .iter()
+        .all(|(name, _)| name != &key));
 }
 
 #[test]
@@ -349,12 +451,14 @@ fn app_side_writes_publish_without_reasking_a_time_varying_reader() {
     if std::env::var("EXACT_WP12_WRITER_TEST").as_deref() != Ok("1") {
         // Environment is fixed before the child starts; parallel tests in
         // this process never observe a changed app group or writer identity.
-        let root = std::env::temp_dir().join(format!("exact-wp12-self-{}", std::process::id()));
+        let root = crate::TempDir(
+            std::env::temp_dir().join(format!("exact-wp12-self-{}", std::process::id())),
+        );
         std::fs::create_dir_all(&root).unwrap();
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "host::activation_tests::app_side_writes_publish_without_reasking_a_time_varying_reader", "--test-threads=1"])
             .env("EXACT_WP12_WRITER_TEST", "1")
-            .env("EXACT_APP_GROUP_ROOT", &root)
+            .env("EXACT_APP_GROUP_ROOT", &*root)
             .env("EXACT_APP_GROUP_APP", app)
             .env("EXACT_WIDGET_WRITER", app)
             .output().unwrap();
@@ -417,7 +521,7 @@ fn app_side_writes_publish_without_reasking_a_time_varying_reader() {
     host.secrets = None;
     assert_eq!(
         host.refresh_store(),
-        "{\"ops\":[],\"unchanged\":true}",
+        "{\"ops\":[],\"unchanged\":true,\"timers\":false}",
         "an archive without I/O performs no commit"
     );
     struct UnboundWriter(bool);
@@ -607,6 +711,75 @@ impl DataSource for DeferredReader {
             value,
         )])))
     }
+}
+
+#[test]
+fn prepared_data_waits_for_activation_to_send_and_ask() {
+    let plan = contract::compile(
+        r#"
+shape Text
+  value: string
+component App
+  mutation saved as shape Text
+  derive name = match saved { case some(s) => s.value, case none => "" }
+  resource favourite = favourite(name) as shape Text
+  task save mount
+    after(1, save)
+  action save
+    send saved = save()
+  view
+    text favourite.value
+"#,
+    )
+    .unwrap()
+    .encode();
+    let asks = Arc::new(AtomicUsize::new(0));
+    let sends = Arc::new(AtomicUsize::new(0));
+    let (mut host, _) = Host::boot(
+        &plan,
+        DeferredReader {
+            ready: false,
+            later: false,
+            asks: asks.clone(),
+            sends: sends.clone(),
+            refused: true,
+        },
+        Box::new(MonospaceMeasurer::default()),
+        300.,
+        200.,
+    )
+    .unwrap();
+    let counts = || (sends.load(Ordering::SeqCst), asks.load(Ordering::SeqCst));
+
+    host.prepare_data();
+    assert!(host.runner.data_ref().ready());
+    host.advance(2.0);
+    assert_eq!(counts(), (0, 0), "sends and asks before activation");
+    host.activate_data();
+    assert_eq!(counts(), (1, 1), "sends and asks after activation");
+}
+
+#[test]
+fn a_source_that_answers_from_boot_is_asked_before_its_activation() {
+    let plan = contract::compile(
+        "shape Text\n  value: string\ncomponent App\n  mutation saved as shape Text\n  task save mount\n    after(1, save)\n  action save\n    send saved = save()\n  view\n    text \"x\"\n",
+    )
+    .unwrap()
+    .encode();
+    let sends = Arc::new(AtomicUsize::new(0));
+    let source = DeferredReader {
+        ready: true,
+        later: false,
+        asks: Arc::default(),
+        sends: sends.clone(),
+        refused: true,
+    };
+    let measurer = Box::new(MonospaceMeasurer::default());
+    let (mut host, _) = Host::boot(&plan, source, measurer, 300., 200.).unwrap();
+
+    host.prepare_data();
+    host.advance(2.0);
+    assert_eq!(sends.load(Ordering::SeqCst), 1, "a Rust source is not held");
 }
 
 #[test]
@@ -809,7 +982,22 @@ impl crate::store::KeptStore for RefusedWrite {
 
 #[test]
 fn failed_persistence_is_reported_and_retried_without_another_value_change() {
-    let plan = contract::compile("component App\n  state count = 0 persist\n  action step\n    count = count + 1\n  action keep\n    count = count\n  view\n    text \"State\"\n").unwrap().encode();
+    let plan = contract::compile(
+        r#"component App
+  state count = 0 persist
+  state other = 0 persist
+  action step
+    count = count + 1
+  action step_other
+    other = other + 1
+  action keep
+    count = count
+  view
+    text "State"
+"#,
+    )
+    .unwrap()
+    .encode();
     let (mut host, _) = Host::boot(
         &plan,
         ChangingReader {
@@ -827,44 +1015,74 @@ fn failed_persistence_is_reported_and_retried_without_another_value_change() {
         refusing: refusing.clone(),
         attempts: attempts.clone(),
     }));
-    let mut act = |name| {
+    let act = |host: &mut Host<ChangingReader>, name| {
         let receipt = host.runner.act(name, vec![]).unwrap();
         serde_json::from_str::<serde_json::Value>(
             &host.commit(&[Timed { at_ms: 0., receipt }], None),
         )
         .unwrap()
     };
-    let failed = act("step");
+    let reports = |host: &Host<ChangingReader>| {
+        ["count", "other"].map(|name| {
+            let prefix = format!("store exact.state.{name} failed:");
+            host.runner
+                .journal()
+                .filter(|line| line.contains(&prefix))
+                .count()
+        })
+    };
+    let failed = act(&mut host, "step");
     assert!(
         failed["error"].is_null(),
         "committed work is accepted: {failed}"
     );
+    for _ in 0..2 {
+        let retried = act(&mut host, "keep");
+        assert!(retried["error"].is_null(), "{retried}");
+    }
+    assert_eq!(attempts.lock().unwrap().len(), 3);
+    assert_eq!(reports(&host), [1, 0], "retries report a failure once");
+
+    act(&mut host, "step_other");
+    act(&mut host, "keep");
+    assert_eq!(reports(&host), [1, 1], "each name reports independently");
+
+    act(&mut host, "step");
+    act(&mut host, "keep");
+    assert_eq!(
+        reports(&host),
+        [2, 1],
+        "a replacement can report again without re-reporting other names"
+    );
+
     refusing.store(false, Ordering::SeqCst);
-    let retried = act("keep");
+    let retried = act(&mut host, "keep");
     assert!(retried["error"].is_null(), "{retried}");
-    assert_eq!(
-        attempts.lock().unwrap().len(),
-        2,
-        "an unchanged value still retries its failed write"
-    );
+    assert!(host.pending_store_writes.is_empty());
+    act(&mut host, "keep");
+    assert_eq!(attempts.lock().unwrap().len(), 13, "success clears retries");
+    assert_eq!(reports(&host), [2, 1]);
+
     refusing.store(true, Ordering::SeqCst);
-    act("step");
+    act(&mut host, "step");
+    act(&mut host, "keep");
+    assert_eq!(reports(&host), [3, 1], "a later failure reports again");
     refusing.store(false, Ordering::SeqCst);
-    act("step");
-    act("keep");
+    act(&mut host, "step");
+    act(&mut host, "keep");
     let attempts = attempts.lock().unwrap();
-    let values: Vec<serde_json::Value> = attempts
-        .iter()
-        .map(|w| serde_json::from_slice(w.value.as_ref().unwrap()).unwrap())
-        .collect();
-    assert_eq!(
-        values,
-        serde_json::json!([1, 1, 2, 3])
-            .as_array()
-            .unwrap()
-            .as_slice(),
-        "a newer value supersedes the pending write; success clears it"
-    );
+    for (name, expected) in [
+        ("count", vec![1, 1, 1, 1, 1, 2, 2, 2, 3, 3, 4]),
+        ("other", vec![1; 5]),
+    ] {
+        let values: Vec<i32> = attempts
+            .iter()
+            .filter(|w| w.name == format!("exact.state.{name}"))
+            .map(|w| serde_json::from_slice(w.value.as_ref().unwrap()).unwrap())
+            .collect();
+        assert_eq!(values, expected, "{name}: retries retain the latest value");
+    }
+    assert_eq!(reports(&host), [3, 1], "success adds no failure report");
 }
 
 #[test]
@@ -1055,4 +1273,111 @@ fn shared_secret_lease_fences_a_pending_host_retry() {
         bindings.secrets.get("favourite").unwrap().as_deref(),
         Some("rotated")
     );
+}
+
+// A lease reads and writes through the platform's secret store, which admits
+// only the names the grants keep: one they do not list is `denied: secret.keep`.
+#[test]
+fn a_shared_secret_lease_on_a_name_the_grants_do_not_keep_is_denied() {
+    use crate::store::KeptStore;
+    let bindings = ibex2::host::Host::new()
+        .with_secret_store(Box::new(ibex2::secrets::MemoryStore::new()))
+        .endow(ibex2::grant::GrantSet::parse("secret.keep favourite").unwrap());
+    let shared = crate::store::Platform::of(&bindings)
+        .with_namespace(exact_data::secrets::Namespace::memory())
+        .shared_secrets()
+        .unwrap();
+    let lease = |name: &str| {
+        let (send, receive) = std::sync::mpsc::channel();
+        let mut wait = shared.acquire(
+            name,
+            Arc::new(move || {
+                let _ = send.send(());
+            }),
+        );
+        receive
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        wait.take().unwrap().unwrap()
+    };
+    let granted = lease("favourite");
+    assert_eq!(granted.read(), Ok(None));
+    granted.write(Some("kept")).unwrap();
+    drop(granted);
+    let other = lease("other");
+    assert_eq!(other.read(), Err("denied: secret.keep".into()));
+    assert_eq!(other.write(Some("x")), Err("denied: secret.keep".into()));
+}
+
+#[test]
+fn a_refresh_keeps_a_failed_write_the_disk_has_not_superseded() {
+    /// A disk that refuses writes to `exact.state.count` while `refusing`.
+    struct Disk {
+        values: Arc<Mutex<std::collections::BTreeMap<String, Vec<u8>>>>,
+        refusing: Arc<AtomicBool>,
+    }
+    impl crate::store::KeptStore for Disk {
+        fn snapshot(&self, _: Vec<(String, Vec<u8>)>) -> crate::store::StoreRead {
+            crate::store::StoreRead {
+                values: self.values.lock().unwrap().clone().into_iter().collect(),
+                omitted: vec![],
+                complete: true,
+            }
+        }
+        fn write(&self, write: &exact_runner::StoreWrite) -> Result<(), String> {
+            if write.name == "exact.state.count" && self.refusing.load(Ordering::SeqCst) {
+                return Err("injected storage full".into());
+            }
+            let mut values = self.values.lock().unwrap();
+            match &write.value {
+                Some(value) => values.insert(write.name.clone(), value.clone()),
+                None => values.remove(&write.name),
+            };
+            Ok(())
+        }
+        fn kept_failures(&self) -> Vec<String> {
+            vec![]
+        }
+    }
+    let plan = contract::compile("component App\n  state count = 0 persist\n  state other = 0 persist\n  action step\n    count = count + 1\n  action step_other\n    other = other + 1\n  action keep\n    count = count\n  view\n    text `${count}`\n").unwrap().encode();
+    let values = Arc::new(Mutex::new(std::collections::BTreeMap::new()));
+    let refusing = Arc::new(AtomicBool::new(true));
+    let (mut host, _) = Host::boot(
+        &plan,
+        ChangingReader {
+            asks: Arc::new(AtomicUsize::new(0)),
+        },
+        Box::new(MonospaceMeasurer::default()),
+        300.,
+        200.,
+    )
+    .unwrap();
+    host.activate_data();
+    host.runner.take_store_writes();
+    host.secrets = Some(Box::new(Disk {
+        values: values.clone(),
+        refusing: refusing.clone(),
+    }));
+    for name in ["step", "step_other"] {
+        let receipt = host.runner.act(name, vec![]).unwrap();
+        host.commit(&[Timed { at_ms: 0., receipt }], None);
+    }
+    assert_eq!(values.lock().unwrap()["exact.state.other"], b"1");
+    assert!(!values.lock().unwrap().contains_key("exact.state.count"));
+
+    // Committing `other` moves the counter; the refresh reads a disk on
+    // which `count` is still what it was when its write failed.
+    host.refresh_store();
+    assert_eq!(host.runner.slot("count"), Some(&Value::Number(1.)));
+    assert_eq!(
+        host.pending_store_writes.len(),
+        1,
+        "the write is still owed"
+    );
+
+    refusing.store(false, Ordering::SeqCst);
+    let receipt = host.runner.act("keep", vec![]).unwrap();
+    host.commit(&[Timed { at_ms: 0., receipt }], None);
+    assert_eq!(values.lock().unwrap()["exact.state.count"], b"1");
+    assert!(host.pending_store_writes.is_empty());
 }

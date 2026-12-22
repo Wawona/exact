@@ -17,7 +17,7 @@ use std::{
 // v3 writes each static collider that its entry rebuilds bit-exactly as a hole.
 const SNAPSHOT: &[u8] = b"EXPHYS\0\x03";
 
-#[derive(Clone, Debug, Default, Data)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Entry {
     pub entity: Entity,
     pub body_handle: Option<[u32; 2]>,
@@ -25,7 +25,17 @@ pub(crate) struct Entry {
     pub body: Option<Body>,
     pub collider: Option<Collider>,
     pub pose: Transform,
+    // The handles of `Collider::extra`, in its order; written only when present.
+    pub extra_handles: Vec<[u32; 2]>,
 }
+crate::types::record!(Entry {
+    entity,
+    body_handle,
+    collider_handle,
+    body,
+    collider,
+    pose,
+} named { extra_handles });
 impl Entry {
     pub fn bh(&self) -> Option<RigidBodyHandle> {
         self.body_handle
@@ -34,6 +44,13 @@ impl Entry {
     pub fn ch(&self) -> Option<ColliderHandle> {
         self.collider_handle
             .map(|h| ColliderHandle::from_raw_parts(h[0], h[1]))
+    }
+    // The primary collider's handle, then the extras'.
+    pub fn colliders(&self) -> impl Iterator<Item = [u32; 2]> + '_ {
+        self.collider_handle
+            .iter()
+            .chain(&self.extra_handles)
+            .copied()
     }
 }
 // The world and write revisions the last sync observed; derived, never saved.
@@ -51,12 +68,14 @@ pub(crate) struct Live {
     // parented at the last sync, and each index's entry.
     pub bodies: BTreeSet<Entity>,
     pub parented: BTreeSet<Entity>,
+    // Entities whose collider has extras.
+    pub extended: BTreeSet<Entity>,
     pub slots: BTreeMap<u32, Entity>,
     // Collider handles removed this step, unmapped once its events are named.
     pub removed: Vec<[u32; 2]>,
     pub synced: Option<Synced>,
     // Static colliders verified equal to their entry's rebuild since last edited;
-    // sync forgets every row it visits.
+    // sync invalidates only colliders it touches.
     pub elidable: BTreeSet<[u32; 2]>,
     // Each entry's hash, kept until sync or writeback next touches the entry.
     pub digests: BTreeMap<Entity, u64>,
@@ -66,7 +85,12 @@ impl Live {
         Self {
             reverse: entries
                 .values()
-                .filter_map(|e| e.collider_handle.map(|h| (h, e.entity)))
+                .flat_map(|e| e.colliders().map(|h| (h, e.entity)))
+                .collect(),
+            extended: entries
+                .values()
+                .filter(|e| !e.extra_handles.is_empty())
+                .map(|e| e.entity)
                 .collect(),
             bodies: entries
                 .values()
@@ -113,6 +137,9 @@ impl Saved {
     }
     fn decode(&mut self) -> Result<(), DataError> {
         if self.bytes.is_empty() {
+            if !self.entries.is_empty() {
+                return Err(DataError::new("physics: saved entries without a snapshot"));
+            }
             return Ok(());
         }
         let payload = self.bytes.strip_prefix(SNAPSHOT).ok_or_else(|| {
@@ -121,12 +148,31 @@ impl Saved {
                 &self.bytes[..self.bytes.len().min(8)]
             ))
         })?;
-        let entries: BTreeMap<_, _> = self.entries.iter().map(|e| (e.entity, e)).collect();
-        let owners: BTreeMap<_, _> = self
-            .entries
-            .iter()
-            .filter_map(|e| Some((e.collider_handle?, e)))
-            .collect();
+        let mut entries = BTreeMap::new();
+        let mut body_handles = BTreeSet::new();
+        let mut collider_handles = BTreeSet::new();
+        let mut owners = BTreeMap::new();
+        for entry in &self.entries {
+            if entries.insert(entry.entity, entry).is_some() {
+                return Err(DataError::new("physics: duplicate saved entry"));
+            }
+            if let Some(h) = entry.body_handle {
+                if !body_handles.insert(h) {
+                    return Err(DataError::new("physics: duplicate saved body handle"));
+                }
+            }
+            if let Some(h) = entry.collider_handle {
+                if !collider_handles.insert(h) {
+                    return Err(DataError::new("physics: duplicate saved collider handle"));
+                }
+                owners.insert(h, entry);
+            }
+            for &h in &entry.extra_handles {
+                if !collider_handles.insert(h) {
+                    return Err(DataError::new("physics: duplicate saved collider handle"));
+                }
+            }
+        }
         // A hole over a missing or invalid entry fails the read by name; nothing
         // here may panic, since release builds abort.
         let mut refused = None;
@@ -148,6 +194,44 @@ impl Saved {
                 Some(why) => DataError::new(format!("physics: invalid snapshot: {why}")),
                 None => DataError::new(format!("physics: invalid snapshot: {e}")),
             })?;
+        for entry in &self.entries {
+            if entry.body_handle.is_some() != entry.body.is_some() {
+                return Err(DataError::new(
+                    "physics: mismatched body handle and component",
+                ));
+            }
+            if entry.collider_handle.is_some() != entry.collider.is_some() {
+                return Err(DataError::new(
+                    "physics: mismatched collider handle and component",
+                ));
+            }
+            let expected_extras = match (&entry.body, &entry.collider) {
+                (Some(_), Some(c)) => c.extra.len(),
+                (None, Some(c)) if !c.extra.is_empty() => {
+                    return Err(DataError::new("physics: extra shapes need a Body"));
+                }
+                _ => 0,
+            };
+            if entry.extra_handles.len() != expected_extras {
+                return Err(DataError::new("physics: mismatched extra collider handles"));
+            }
+        }
+        for &h in &body_handles {
+            if !rapier
+                .bodies
+                .contains(RigidBodyHandle::from_raw_parts(h[0], h[1]))
+            {
+                return Err(DataError::new("physics: dangling saved body handle"));
+            }
+        }
+        for &h in &collider_handles {
+            if !rapier
+                .colliders
+                .contains(ColliderHandle::from_raw_parts(h[0], h[1]))
+            {
+                return Err(DataError::new("physics: dangling saved collider handle"));
+            }
+        }
         let entries = entries.into_iter().map(|(k, e)| (k, e.clone())).collect();
         let mut live = Live::new(rapier, entries);
         live.elidable = filled;
@@ -269,7 +353,7 @@ fn rebuild(e: &Entry) -> Result<rapier3d::prelude::Collider, &'static str> {
     let c = e
         .collider
         .as_ref()
-        .filter(|_| e.body.is_none())
+        .filter(|c| e.body.is_none() && c.extra.is_empty())
         .ok_or("physics: a collider hole's entry is not a static collider")?;
     Ok(crate::step::try_collider(c, e.pose, None)?
         .position(crate::math::try_pose(e.pose)?)
@@ -303,6 +387,115 @@ pub(crate) fn raw(handle: ColliderHandle) -> [u32; 2] {
 mod tests {
     use super::*;
     use exact_game::bin;
+
+    #[test]
+    fn restored_static_colliders_stay_elidable_after_a_moving_step() {
+        use crate::{CapsuleController, Physics, Shape};
+        use exact_game::{Vec3, World};
+
+        let mut w = World::new(60, 0);
+        crate::register(&mut w);
+        w.spawn((
+            Transform::at(0.0, -0.5, 0.0),
+            Collider {
+                shape: Shape::Box {
+                    half: Vec3::new(20.0, 0.5, 20.0),
+                },
+                ..Collider::default()
+            },
+        ));
+        for i in 0..8 {
+            w.spawn((
+                Transform::at(i as f32 * 2.0, 0.0, 5.0),
+                Collider {
+                    shape: Shape::Cylinder {
+                        radius: 0.35,
+                        height: 6.0,
+                    },
+                    offset: Vec3::Y * 3.0,
+                    ..Collider::default()
+                },
+            ));
+        }
+        w.spawn_named(
+            "player",
+            (Transform::at(0.0, 1.0, 0.0), CapsuleController::default()),
+        );
+        let advance = |w: &mut World| {
+            crate::capsule(w, "player").step(Vec3::X);
+            crate::step(w);
+        };
+        advance(&mut w);
+        let mut restored = World::new(60, 0);
+        crate::register(&mut restored);
+        restored.load(&w.save()).unwrap();
+        let elidable = |w: &World| {
+            w.resource::<Physics>()
+                .executor
+                .0
+                .borrow_mut()
+                .live()
+                .elidable
+                .clone()
+        };
+        let rebuilt = elidable(&restored);
+        assert_eq!(rebuilt.len(), 9);
+        for _ in 0..3 {
+            advance(&mut w);
+            advance(&mut restored);
+            assert_eq!(elidable(&restored), rebuilt);
+            assert_eq!(restored.hash(), w.hash());
+            assert_eq!(restored.save(), w.save());
+        }
+    }
+
+    #[test]
+    fn static_collider_edits_invalidate_their_verified_rebuilds() {
+        use crate::Physics;
+        use exact_game::{Vec3, World};
+
+        let mut w = World::new(60, 0);
+        crate::register(&mut w);
+        let entities: Vec<_> = (0..7)
+            .map(|i| w.spawn((Transform::at(i as f32 * 3.0, 0.0, 0.0), Collider::default())))
+            .collect();
+        crate::step(&mut w);
+        w.load(&w.save()).unwrap();
+        let handle = {
+            let p = w.resource::<Physics>();
+            let mut saved = p.executor.0.borrow_mut();
+            assert_eq!(saved.live().elidable.len(), entities.len());
+            saved.live().entries[&entities[0]].collider_handle.unwrap()
+        };
+        // A write without a value change still visits the row during sync.
+        w.get_mut::<Transform>(entities[0]).unwrap().position += Vec3::ZERO;
+        w.get_mut::<Transform>(entities[1]).unwrap().position.y += 1.0;
+        w.get_mut::<Transform>(entities[2]).unwrap().scale *= 2.0;
+        w.get_mut::<Collider>(entities[3]).unwrap().friction = 0.75;
+        w.insert(entities[4], Body::default());
+        w.remove::<Collider>(entities[5]);
+        w.despawn(entities[6]);
+        crate::step(&mut w);
+        {
+            let p = w.resource::<Physics>();
+            let mut saved = p.executor.0.borrow_mut();
+            assert_eq!(saved.live().elidable, BTreeSet::from([handle]));
+        }
+        for remove_body in [false, true] {
+            if remove_body {
+                w.remove::<Body>(entities[4]);
+                crate::step(&mut w);
+            }
+            let p = w.resource::<Physics>();
+            let mut saved = p.executor.0.borrow_mut();
+            saved.refresh();
+            let cached = saved.bytes.clone();
+            saved.live().elidable.clear();
+            saved.dirty = true;
+            saved.refresh();
+            assert_eq!(saved.bytes, cached);
+        }
+    }
 
     #[test]
     fn snapshot_refusal_names_expected_format_and_seen_bytes() {
@@ -507,6 +700,239 @@ mod tests {
         }
     }
 
+    // A rounded cube's mass and inertia are those of the cube swept by the ball,
+    // with a density or an authored mass, at creation and after the collider
+    // changes, offset or not.
+    #[test]
+    fn a_rounded_hull_takes_the_mass_and_inertia_of_its_rounded_solid() {
+        use crate::{Physics, Shape};
+        use exact_game::{Vec3, World};
+        use std::f64::consts::PI;
+        // Volume and inertia about an axis through the centre at unit density of
+        // the cube [-a, a]³ swept by a ball of radius r: the cube, six face slabs,
+        // twelve quarter cylinders along the edges and eight eighth balls.
+        let solid = |a: f64, r: f64| {
+            let disk = |a: f64| a * a * PI * r * r / 4.0 + 2.0 * a * r.powi(3) / 3.0;
+            let disk = |a: f64| disk(a) + PI * r.powi(4) / 16.0;
+            let volume = 8.0 * a.powi(3)
+                + 24.0 * a * a * r
+                + 6.0 * PI * a * r * r
+                + 4.0 * PI * r.powi(3) / 3.0;
+            let inertia = 16.0 * a.powi(5) / 3.0
+                + 16.0 * a.powi(4) * r / 3.0
+                + 4.0
+                    * (4.0 * a * a * ((a + r).powi(3) - a.powi(3)) / 3.0
+                        + 4.0 * a.powi(4) * r / 3.0)
+                + 4.0 * 2.0 * a * 2.0 * disk(a)
+                + 8.0 * (2.0 * a.powi(3) / 3.0 * PI * r * r / 4.0 + 2.0 * a * disk(a))
+                + 8.0
+                    * 2.0
+                    * (a * a * PI * r.powi(3) / 6.0
+                        + 2.0 * a * PI * r.powi(4) / 16.0
+                        + PI * r.powi(5) / 30.0);
+            (volume, inertia)
+        };
+        let cube = |round: f32, offset: Vec3| Collider {
+            shape: Shape::ConvexHull {
+                points: (0..8)
+                    .map(|i| {
+                        Vec3::new(
+                            [-0.5, 0.5][i & 1],
+                            [-0.5, 0.5][i >> 1 & 1],
+                            [-0.5, 0.5][i >> 2],
+                        )
+                    })
+                    .collect(),
+                round,
+            },
+            offset,
+            ..Collider::default()
+        };
+        let close = |seen: f32, want: f64, what: &str| {
+            let error = (f64::from(seen) - want).abs() / want;
+            assert!(error < 0.005, "{what}: {seen} against {want}");
+        };
+        for mass in [0.0, 2.0] {
+            let mut w = World::new(60, 0);
+            crate::register(&mut w);
+            let e = w.spawn((
+                Transform::default(),
+                Body {
+                    gravity: 0.0,
+                    mass,
+                    ..Body::default()
+                },
+                cube(0.1, Vec3::ZERO),
+            ));
+            for (round, offset) in [(0.1, Vec3::ZERO), (0.25, Vec3::new(0.0, 1.0, 0.0))] {
+                *w.get_mut::<Collider>(e).unwrap() = cube(round, offset);
+                crate::step(&mut w);
+                let p = w.resource::<Physics>();
+                let mut saved = p.executor.0.borrow_mut();
+                let live = saved.live();
+                let h = live.entries[&e].bh().unwrap();
+                let m = live.rapier.bodies[h].mass_properties().local_mprops;
+                let (volume, inertia) = solid(0.5, round.into());
+                let want = if mass > 0.0 {
+                    mass.into()
+                } else {
+                    1000.0 * volume
+                };
+                let what = format!("mass {mass}, round {round}");
+                close(m.mass(), want, &what);
+                for i in m.principal_inertia().to_array() {
+                    close(i, inertia * want / volume, &what);
+                }
+                let com = crate::math::vec3(m.local_com);
+                assert!((com - offset).length() < 1e-5, "{what}: {com}");
+            }
+            // A world saved with other mass properties, as an older build computed
+            // them, keeps them through a restore and an edit of the material alone.
+            let inertia = |w: &World| {
+                let p = w.resource::<Physics>();
+                let mut saved = p.executor.0.borrow_mut();
+                let live = saved.live();
+                let h = live.entries[&e].bh().unwrap();
+                live.rapier.bodies[h]
+                    .mass_properties()
+                    .local_mprops
+                    .principal_inertia()
+            };
+            {
+                let p = w.resource::<Physics>();
+                let mut saved = p.executor.0.borrow_mut();
+                saved.dirty = true;
+                let live = saved.live();
+                let ch = live.entries[&e].ch().unwrap();
+                live.rapier.colliders[ch].set_mass(2.0);
+            }
+            crate::step(&mut w);
+            let stored = inertia(&w);
+            let mut restored = World::new(60, 0);
+            crate::register(&mut restored);
+            restored.load(&w.save()).unwrap();
+            restored.get_mut::<Collider>(e).unwrap().friction = 0.9;
+            crate::step(&mut restored);
+            assert_eq!(inertia(&restored), stored, "mass {mass}");
+        }
+    }
+
+    // An authored inertia replaces the derived one along the body's axes and keeps
+    // the derived mass and centre of mass, with a collider or without one.
+    #[test]
+    fn an_authored_inertia_replaces_the_derived_one() {
+        use crate::{Physics, Shape};
+        use exact_game::{Vec3, World};
+        let inertia = Vec3::new(1.0, 2.0, 3.0);
+        let offset = Vec3::new(0.0, 0.25, 0.0);
+        let collider = Collider {
+            shape: Shape::Box {
+                half: Vec3::new(0.5, 0.1, 0.2),
+            },
+            offset,
+            ..Collider::default()
+        };
+        for (mass, collider, com) in [
+            (0.0, Some(collider.clone()), offset),
+            (3.0, Some(collider), offset),
+            (3.0, None, Vec3::ZERO),
+        ] {
+            let mut w = World::new(60, 0);
+            crate::register(&mut w);
+            let body = Body {
+                gravity: 0.0,
+                mass,
+                inertia,
+                ..Body::default()
+            };
+            let e = w.spawn((Transform::default(), body));
+            if let Some(c) = collider.clone() {
+                w.insert(e, c);
+            }
+            crate::step(&mut w);
+            let p = w.resource::<Physics>();
+            let mut saved = p.executor.0.borrow_mut();
+            let live = saved.live();
+            let rb = &live.rapier.bodies[live.entries[&e].bh().unwrap()];
+            let m = rb.mass_properties().local_mprops;
+            let want = match (mass, collider.is_some()) {
+                (0.0, true) => 1000.0 * 1.0 * 0.2 * 0.4,
+                _ => mass,
+            };
+            assert!((m.mass() - want).abs() < 1e-3, "{mass}: {}", m.mass());
+            assert_eq!(crate::math::vec3(m.principal_inertia()), inertia);
+            assert_eq!(crate::math::vec3(m.local_com), com);
+            assert_eq!(
+                m.principal_inertia_local_frame,
+                rapier3d::math::Rotation::IDENTITY
+            );
+        }
+    }
+
+    // The solver settings are written only when set, reach Rapier's integration
+    // parameters at the next step, and survive a save; a world loaded from a save
+    // that omits them takes the defaults.
+    #[test]
+    fn solver_settings_are_saved_only_when_set_and_reach_rapier() {
+        use crate::Physics;
+        use exact_game::{json, World};
+        use rapier3d::dynamics::FrictionModel;
+        let mut w = World::new(60, 0);
+        crate::register(&mut w);
+        w.spawn((Transform::default(), Body::default(), Collider::default()));
+        crate::step(&mut w);
+        let plain = w.save();
+        let text = json::to_string(&*w.resource::<Physics>()).unwrap();
+        for name in [
+            "solver_iterations",
+            "contact_frequency",
+            "coulomb_friction",
+            "friction_",
+        ] {
+            assert!(!text.contains(name), "{text}");
+        }
+        {
+            let mut p = w.resource_mut::<Physics>();
+            p.solver_iterations = 8;
+            p.contact_frequency = 20.0;
+            p.static_contact_frequency = 40.0;
+            p.contact_damping_ratio = 5.0;
+            p.coulomb_friction = true;
+            p.friction_gravity = 50.0;
+            p.friction_slip_speed = 0.2;
+        }
+        crate::step(&mut w);
+        let check = |w: &World| {
+            let p = w.resource::<Physics>();
+            let mut saved = p.executor.0.borrow_mut();
+            let ip = saved.live().rapier.integration_parameters;
+            assert_eq!(ip.num_solver_iterations, 8);
+            assert_eq!(ip.contact_softness.natural_frequency, 20.0);
+            assert_eq!(ip.static_contact_softness.natural_frequency, 40.0);
+            assert_eq!(ip.static_contact_softness.damping_ratio, 5.0);
+            assert_eq!(ip.friction_model, FrictionModel::Coulomb);
+            assert_eq!((ip.friction_gravity, ip.friction_slip_speed), (50.0, 0.2));
+        };
+        check(&w);
+        let text = json::to_string(&*w.resource::<Physics>()).unwrap();
+        assert!(
+            text.contains("\"solver_iterations\":8") && text.contains("\"coulomb_friction\":true"),
+            "{text}"
+        );
+        let mut restored = World::new(60, 0);
+        crate::register(&mut restored);
+        restored.load(&w.save()).unwrap();
+        assert_eq!(restored.hash(), w.hash());
+        assert_eq!(restored.resource::<Physics>().solver_iterations, 8);
+        crate::step(&mut w);
+        crate::step(&mut restored);
+        assert_eq!(restored.hash(), w.hash());
+        check(&restored);
+        restored.load(&plain).unwrap();
+        let p = restored.resource::<Physics>();
+        assert_eq!((p.solver_iterations, p.coulomb_friction), (4, false));
+    }
+
     #[test]
     fn stale_physics_is_refused_during_read() {
         for bytes in [
@@ -522,6 +948,150 @@ mod tests {
             let result = bin::from_slice::<Executor>(&bin::to_vec(&saved));
             assert!(result.is_err(), "stale physics accepted by Data::read");
             assert!(result.unwrap_err().to_string().contains("physics"));
+        }
+    }
+
+    #[test]
+    fn unvalidated_handles_entries_and_solver_settings_refuse_on_load() {
+        use crate::{ExtraShape, Physics};
+        use exact_game::{Vec3, World};
+
+        let mut empty_world = World::new(60, 0);
+        crate::register(&mut empty_world);
+        crate::step(&mut empty_world);
+        let empty_bytes = {
+            let p = empty_world.resource::<Physics>();
+            let mut s = p.executor.0.borrow_mut();
+            s.refresh();
+            s.bytes.clone()
+        };
+
+        let mut one_world = World::new(60, 0);
+        crate::register(&mut one_world);
+        let e1 = one_world.spawn((Transform::default(), Body::default(), Collider::default()));
+        let e2 = one_world.spawn(Transform::default());
+        crate::step(&mut one_world);
+        let (one_bytes, valid_entry) = {
+            let p = one_world.resource::<Physics>();
+            let mut s = p.executor.0.borrow_mut();
+            s.refresh();
+            s.entries();
+            (s.bytes.clone(), s.entries[0].clone())
+        };
+
+        let load_saved = |bytes: Vec<u8>, entries: Vec<Entry>| {
+            let mut w = World::new(60, 0);
+            crate::register(&mut w);
+            {
+                let p = w.resource::<Physics>();
+                let mut s = p.executor.0.borrow_mut();
+                s.bytes = bytes;
+                s.entries = entries;
+                s.live = None;
+                s.dirty = false;
+                s.entries_stale = false;
+            }
+            let save = w.save();
+            let mut restored = World::new(60, 0);
+            crate::register(&mut restored);
+            restored.load(&save)
+        };
+
+        // Non-empty entries with empty snapshot bytes.
+        assert!(load_saved(Vec::new(), vec![valid_entry.clone()]).is_err());
+        // Dangling body handle.
+        assert!(load_saved(
+            empty_bytes.clone(),
+            vec![Entry {
+                entity: e1,
+                body_handle: Some([999, 0]),
+                body: Some(Body::default()),
+                ..Entry::default()
+            }]
+        )
+        .is_err());
+        // Dangling collider handle.
+        assert!(load_saved(
+            empty_bytes.clone(),
+            vec![Entry {
+                entity: e1,
+                collider_handle: Some([999, 0]),
+                collider: Some(Collider::default()),
+                ..Entry::default()
+            }]
+        )
+        .is_err());
+        // Dangling extra collider handle.
+        assert!(load_saved(
+            one_bytes.clone(),
+            vec![Entry {
+                collider: Some(Collider {
+                    extra: vec![ExtraShape::default()],
+                    ..Collider::default()
+                }),
+                extra_handles: vec![[999, 0]],
+                ..valid_entry.clone()
+            }]
+        )
+        .is_err());
+        // body_handle present with body: None.
+        assert!(load_saved(
+            one_bytes.clone(),
+            vec![Entry {
+                body: None,
+                ..valid_entry.clone()
+            }]
+        )
+        .is_err());
+        // collider_handle present with collider: None.
+        assert!(load_saved(
+            one_bytes.clone(),
+            vec![Entry {
+                collider: None,
+                ..valid_entry.clone()
+            }]
+        )
+        .is_err());
+        // Duplicate entity entry.
+        assert!(load_saved(
+            one_bytes.clone(),
+            vec![valid_entry.clone(), valid_entry.clone()]
+        )
+        .is_err());
+        // Duplicate body/collider handle across distinct entities.
+        assert!(load_saved(
+            one_bytes,
+            vec![
+                valid_entry.clone(),
+                Entry {
+                    entity: e2,
+                    ..valid_entry
+                }
+            ]
+        )
+        .is_err());
+
+        // Invalid Physics solver settings and gravity.
+        let invalid_settings: Vec<Box<dyn Fn(&mut Physics)>> = vec![
+            Box::new(|p| p.solver_iterations = 0),
+            Box::new(|p| p.gravity = Vec3::NAN),
+            Box::new(|p| p.contact_frequency = 0.0),
+            Box::new(|p| p.static_contact_frequency = -1.0),
+            Box::new(|p| p.contact_damping_ratio = 0.0),
+            Box::new(|p| {
+                p.coulomb_friction = false;
+                p.friction_gravity = 1.0;
+            }),
+            Box::new(|p| p.friction_slip_speed = -0.5),
+        ];
+        for mutate in invalid_settings {
+            let mut w = World::new(60, 0);
+            crate::register(&mut w);
+            mutate(&mut w.resource_mut::<Physics>());
+            let save = w.save();
+            let mut restored = World::new(60, 0);
+            crate::register(&mut restored);
+            assert!(restored.load(&save).is_err());
         }
     }
 }

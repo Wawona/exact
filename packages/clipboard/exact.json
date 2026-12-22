@@ -3,12 +3,18 @@
   "name": "@exact/clipboard",
   "version": "1.0.0",
   "substitute": "implementation",
+  "grants": ["clipboard.read", "clipboard.probe"],
   "shapes": {
     "ClipboardItem": {
       "record": {
         "text/plain": {
           "type": "string",
           "maxBytes": 1048576
+        },
+        "text/html": {
+          "type": "string",
+          "maxBytes": 1048576,
+          "targets": ["macos", "ios", "web"]
         },
         "image/png": {
           "type": "path",
@@ -21,6 +27,58 @@
   },
   "names": [
     {
+      "send": "has",
+      "contract": false,
+      "params": ["type"],
+      "options": {
+        "type": "string"
+      },
+      "answers": "bool",
+      "origin": "app",
+      "foreground": true,
+      "grants": ["clipboard.probe"],
+      "substitute": {
+        "unsupported": ["android", "linux", "terminal", "tvos", "web", "windows"]
+      }
+    },
+    {
+      "send": "changeCount",
+      "contract": false,
+      "params": [],
+      "options": {},
+      "answers": "string",
+      "origin": "app",
+      "foreground": true,
+      "grants": ["clipboard.probe"],
+      "substitute": {
+        "unsupported": ["android", "linux", "terminal", "tvos", "web", "windows"]
+      }
+    },
+    {
+      "send": "read",
+      "contract": false,
+      "params": [],
+      "options": {},
+      "answers": "ClipboardItem[]",
+      "origin": "input",
+      "grants": ["clipboard.read"],
+      "substitute": {
+        "unsupported": ["linux", "tvos", "windows"]
+      }
+    },
+    {
+      "send": "readText",
+      "contract": false,
+      "params": [],
+      "options": {},
+      "answers": "string",
+      "origin": "input",
+      "grants": ["clipboard.read"],
+      "substitute": {
+        "unsupported": ["linux", "tvos", "windows"]
+      }
+    },
+    {
       "send": "write",
       "contract": false,
       "params": ["data"],
@@ -31,7 +89,7 @@
       "origin": "app",
       "sequence": "write",
       "substitute": {
-        "unsupported": ["android", "linux", "windows", "tvos"]
+        "unsupported": ["android", "linux", "tvos"]
       }
     },
     {
@@ -48,7 +106,7 @@
       "origin": "app",
       "sequence": "write",
       "substitute": {
-        "unsupported": ["android", "linux", "windows", "tvos"]
+        "unsupported": ["android", "linux", "tvos"]
       }
     }
   ]

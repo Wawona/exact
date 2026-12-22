@@ -1,73 +1,79 @@
-# Recipe: a native module in Swift
+# Answer a native call in Swift or Kotlin
 
-**Sound and MIDI are built in** ([guide](../contract-for-agents.md#sound-midi-and-media),
-`apps/metronome`): write no module. Another platform API with no view (a hook) is the module `app.ts` asks: `modules/apple/*.swift`, one `ExactModule` subclass that `let exactModule` names.
-app.json needs nothing for it ([app-json](app-json.md)).
+Put one `ExactModule` per app in `modules/apple/*.swift` (`let exactModule` names it; combine calls and views in one class).
+On Android, put `class exact.app.Module : ExactModule()` in `modules/android/Module.kt`.
+
+Declare device [grants](permissions.md) in the activating source. On Apple, `device.photos-add purpose.savePhoto` derives `NSPhotoLibraryAddUsageDescription`. Fetch sources cannot use native.
 
 ```swift
 import Foundation
 
-final class Engine: ExactModule {
-    override func call(_ request: [String: Any]) throws -> [String: Any] {
-        switch request["op"] as? String {
-        case "flags": return ["autoPlay": UserDefaults.standard.bool(forKey: "AutoPlay")]
-        default: throw ExactNativeRefusal("engine answers flags")
-        }
+final class Thermal: ExactModule {
+    override func call(_ request: [String: Any]) -> [String: Any] {
+        if context.agent { return ["state": "nominal"] }
+        let state = ProcessInfo.processInfo.thermalState
+        return ["state": state == .nominal ? "nominal" : "elevated"]
     }
-    override func later(_ request: [String: Any], reply: ExactReply) {
-        DispatchQueue.global().async { reply.send(["ok": true]) }
-    }
+    override func later(_ request: [String: Any], reply: ExactReply) { reply.send(call(request)) }
 }
-let exactModule: ExactModule.Type = Engine.self
+let exactModule: ExactModule.Type = Thermal.self
 ```
 
-```contract
-shape Flags
-  autoPlay: bool
+```kotlin
+package exact.app
 
-shape Reply
-  ok: bool
+import android.os.PowerManager
+import dev.exact.canvas.ExactModule
+import org.json.JSONObject
+
+class Module : ExactModule() {
+    override fun call(request: JSONObject): JSONObject {
+        if (context.agent) return JSONObject().put("state", "nominal")
+        val power = context.application.getSystemService(PowerManager::class.java)
+        val state = when (power?.currentThermalStatus) {
+            null -> "unknown"
+            PowerManager.THERMAL_STATUS_NONE -> "nominal"
+            else -> "elevated"
+        }
+        return JSONObject().put("state", state)
+    }
+}
+```
+
+`context.after(1000.0) { … }` follows the session clock; `context.changed("thermal")` refreshes `native.watch("thermal")`.
+Apple: `context.file("app:/data/…")` (storage), `context.asset("foo.mp3")` (OTA `assets/`, any thread after connect), `context.wrote("app:/data")` (watchers/widgets).
+
+```contract
+shape Thermal
+  state: string
 
 component App
-  resource flags = engineFlags() as shape Flags else empty()
-  mutation played as shape Reply
-  action play
-    send played = enginePlay()
+  resource thermal = thermalState() as shape Thermal else empty()
+  action check
+    refresh thermal
   view
-    button press=play testId="play"
-      text (flags.autoPlay ? "Playing" : "Play")
+    column
+      if pending(thermal)
+        progress aria-label="Reading"
+      if failed(thermal)
+        text "Couldn't read the thermal state."
+      text thermal.state testId="thermal"
+      button press=check testId="check"
+        text "Check again"
 ```
 
 ```ts
 import type { Answer, Result, Sources } from './app.contract.d.ts';
 
+export const grants = '';
 const sources: Sources = {
-  engineFlags: async (_args, _store, _storage, native) => {
-    if (!native?.available) return { autoPlay: false }; // the build, or no module here
-    native.watch('flags');
-    try { return native.call({ op: 'flags' }) as Result<'engineFlags'>; }
-    catch { return (await native.later({ op: 'flags' })) as Result<'engineFlags'>; } // the web
-  },
-  enginePlay: async (_args, _store, _storage, native) =>
-    (await native!.later({ op: 'play' })) as Result<'enginePlay'>,
+  thermalState: async (_args, _store, _storage, native) =>
+    native?.available ? await native.later({}) as Result<'thermalState'> : { state: 'unknown' },
 };
 export const answer: Answer = (source, args, store, storage, native) =>
   sources[source](args, store, storage, native);
 ```
 
-- **`call`** runs on main within the answer's 100 ms; throw to refuse. **`later`** replies once,
-  `send` or `fail(_:)`, from any thread. Values are JSON's. The web has no `call`; it answers
-  `later` only from `modules/web/index.js`.
-- **`context`:** `changed("flags")` asks again every answer that called `native.watch("flags")`;
-  `now()` and `after(ms)` are the session's clock; `agent` is true under the agent. Files,
-  secrets: [files-and-grants](files-and-grants.md).
-- **Launch arguments:** Exact passes none. `xcrun simctl launch <udid> <bundle id> -AutoPlay
-  1` puts each `-Name value` in `UserDefaults`.
-- **Printing:** `print` shows in `agent ios logs`, `agent macos logs` and
-  `xcrun simctl launch --console`; `NSLog` not.
-- **`app.onLine`** (app hatch) is watched from its first read: read it once, even when
-  `isNew`, to hear changes.
-- **Exiting:** iOS has no quit. `exit(0)` skips pending writes: keep it to a measurement
-  hook, after `fflush(stdout)`.
-- **A Swift edit rebuilds** (`bun exact.mjs ios`, Swift 5 mode); views from the same module are
-  [native-views](native-views.md).
+`call` runs within 100 ms (main on Apple, caller thread on Android); throw to refuse. `later` starts on main; answer once via `reply.send` or `reply.fail` from any thread. Rebuild with `bun exact.mjs ios` or `android`.
+
+For `API_BASE_URL`, set `launch: true` in manifest `env` and read `import.meta.env.API_BASE_URL` (`SIMCTL_CHILD_API_BASE_URL` on iOS simulator; Android/web use build value).

@@ -34,6 +34,27 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
         pass.set_viewport(0.0, 0.0, size.0 as f32, size.1 as f32, near, far);
         pass.set_scissor_rect(0, 0, size.0, size.1);
     }
+    /// The frame's shared model key bits, kept for `Game::PREPARE`'s warm-up.
+    pub(super) fn model_frame(
+        &self,
+        state: &super::draw::Resolved,
+        frame: &FrameInput<'_>,
+    ) -> crate::models::ModelFrame {
+        let shadows = self.shadows.as_ref();
+        let model_frame = crate::models::ModelFrame {
+            forward: state.variant
+                + 128 * usize::from(shadows.is_some_and(|s| s.count == 1))
+                + crate::pipeline::MODEL_DIRECT * usize::from(state.direct)
+                + crate::pipeline::MODEL_BILINEAR * usize::from(state.bilinear)
+                + crate::pipeline::MODEL_LIGHTS
+                    * usize::from(self.lights.info[0] != 0. || frame.fill.is_some()),
+            prepass: self.prepass_active,
+            direct: state.direct,
+            casts: shadows.is_some() || self.local.is_some(),
+        };
+        self.model_frame.set(Some(model_frame));
+        model_frame
+    }
     /// Whether a batch's records are posed by skin palettes, as a crowd's
     /// avatars are. Those skip the depth prepass: small, many and moving, a
     /// second vertex pass over them costs more than the overdraw it saves.
@@ -52,6 +73,7 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
         bound: &mut Bound<'a>,
         view: u32,
         group: usize,
+        viewmodel: bool,
     ) {
         let began = self.probe_begin(pass, || Drew::Group {
             group,
@@ -60,7 +82,15 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
         });
         if self.cull.direct {
             let mesh = &self.meshes[self.batches[self.cull.groups[group].batch].mesh.0];
-            bound.scene(pass, &self.scene_binds[self.current], 0);
+            bound.scene(
+                pass,
+                if viewmodel && self.has_viewmodel_proj {
+                    &self.viewmodel_scene_binds[self.current]
+                } else {
+                    &self.scene_binds[self.current]
+                },
+                0,
+            );
             bound.flush(pass);
             pass.draw_indexed(
                 mesh.indices.clone(),
@@ -69,7 +99,15 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
             );
         } else {
             let (offset, draw) = self.cull.draw(view, group);
-            bound.scene(pass, &self.culled_binds[self.current], offset);
+            bound.scene(
+                pass,
+                if viewmodel && self.has_viewmodel_proj {
+                    &self.viewmodel_culled_binds[self.current]
+                } else {
+                    &self.culled_binds[self.current]
+                },
+                offset,
+            );
             bound.indirect(pass, &self.cull.indirect.raw, draw);
         }
         Probe::end(pass, began);
@@ -80,10 +118,19 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
         pass: &mut wgpu::RenderPass<'_>,
         bound: &mut Bound<'a>,
         group: usize,
+        viewmodel: bool,
     ) {
         if self.cull.direct {
             let mesh = &self.meshes[self.batches[self.cull.groups[group].batch].mesh.0];
-            bound.scene(pass, &self.scene_binds[self.current], 0);
+            bound.scene(
+                pass,
+                if viewmodel && self.has_viewmodel_proj {
+                    &self.viewmodel_scene_binds[self.current]
+                } else {
+                    &self.scene_binds[self.current]
+                },
+                0,
+            );
             pass.draw_indexed(
                 mesh.indices.clone(),
                 0,
@@ -91,7 +138,15 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
             );
         } else {
             let (region, _) = self.cull.draw(0, group);
-            bound.scene(pass, &self.culled_binds[self.current], region);
+            bound.scene(
+                pass,
+                if viewmodel && self.has_viewmodel_proj {
+                    &self.viewmodel_culled_binds[self.current]
+                } else {
+                    &self.culled_binds[self.current]
+                },
+                region,
+            );
             pass.draw_indexed_indirect(&self.cull.indirect.raw, self.cull.hull_draw(group));
         }
     }
@@ -102,21 +157,20 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
         encoder: &mut wgpu::CommandEncoder,
         frame: &FrameInput<'_>,
         custom: &[CustomMaterial],
+        cached: bool,
     ) -> u32 {
         let Some(shadows) = &self.shadows else {
             return 0;
         };
         let mut draws = 0;
-        // A look frame draws every caster itself and leaves the cache as the
-        // live frames left it (`prepare_shadow_cache`).
-        let cache = shadows.cached.as_ref().filter(|_| self.probe.is_none());
+        let cache = shadows.cached.as_ref().filter(|_| cached);
         for i in 0..shadows.count as usize {
             let view = 1 + i as u32;
             self.probe_stage(Stage::SunShadow(i as u8));
             let stamped = cache.is_some()
                 && timing::encoder_stamp(&self.device, encoder, frame.timestamps, i as u32, false);
             if let Some(cache) = cache {
-                if cache.dirty {
+                if cache.dirty && self.probe.is_none() {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("game static sun casters"),
                         color_attachments: &[],
@@ -146,11 +200,14 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
                             &shadows.cameras[i],
                             custom,
                         );
-                        self.draw_group(&mut pass, &mut bound, view, index);
+                        self.draw_group(&mut pass, &mut bound, view, index, false);
                         draws += 1;
                     }
                     bound.flush(&mut pass);
                 }
+            }
+            if cache.is_some() {
+                self.probe_note(|| Drew::Summary("cached sun casters"));
             }
             let copied = cache.is_some_and(|c| c.copy(encoder, shadows.view.texture(), i));
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -186,12 +243,12 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
                     continue;
                 }
                 self.set_depth_pipeline(&mut pass, &mut bound, group, &shadows.cameras[i], custom);
-                self.draw_group(&mut pass, &mut bound, view, index);
+                self.draw_group(&mut pass, &mut bound, view, index, false);
                 draws += 1;
             }
             bound.flush(&mut pass);
         }
-        if let Some(cache) = cache {
+        if let Some(cache) = cache.filter(|_| self.probe.is_none()) {
             cache.encoded.set(true);
         }
         draws
@@ -224,7 +281,7 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
         self.probe_stage(Stage::Occluders);
         for &(index, offset) in &occlusion.groups {
             pass.set_bind_group(1, &occlusion.uniforms_bind, &[offset]);
-            self.draw_group(&mut pass, &mut bound, 0, index);
+            self.draw_group(&mut pass, &mut bound, 0, index, false);
         }
         drop(pass);
         occlusion.reduce(encoder);
@@ -251,9 +308,7 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
                 let material = &self.models.materials[material.0];
                 let opaque = material.alpha == exact_game::asset::AlphaMode::Opaque
                     && !self.batch_fading(group.batch);
-                let key = 4 * usize::from(material.double_sided)
-                    + 16 * usize::from(group.mirrored)
-                    + 32 * usize::from(opaque);
+                let key = crate::models::caster(material, group.mirrored, opaque);
                 self.probe_variant(key);
                 bound.pipeline(pass, self.pipelines.model_variant(&self.device, key, true));
                 bound.group(pass, 2, self.depth_material(material, opaque));
@@ -290,7 +345,6 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
         hooks: &mut H,
         view: &crate::FrameView<'_>,
     ) -> Result<(), RenderError> {
-        let time = view.time;
         // Soft particles: translucency follows in its own pass over this depth.
         let split = self.quads.split();
         let sky = frame
@@ -370,6 +424,7 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
         self.scene_viewport(&mut pass, state.size, false);
         let mut layer = false;
         let variant = state.variant;
+        let model_frame = self.model_frame(state, frame);
         pass.set_vertex_buffer(0, self.vertices.raw.slice(..));
         pass.set_index_buffer(self.indices.raw.slice(..), wgpu::IndexFormat::Uint32);
         let mut bound = Bound::merging(self.probe.is_none());
@@ -385,20 +440,13 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
                 } else {
                     let material = &self.models.materials[material.0];
                     let prepassed = self.prepass_active && !self.batch_skinned(group.batch);
-                    let key = variant
-                        + crate::pipeline::PREPASS * usize::from(prepassed)
-                        + 64 * usize::from(material.untextured)
-                        + 128 * usize::from(self.shadows.as_ref().is_some_and(|s| s.count == 1))
-                        + 4 * usize::from(material.double_sided)
-                        + 16 * usize::from(group.mirrored)
-                        + 32 * usize::from(
-                            material.alpha == exact_game::asset::AlphaMode::Opaque
-                                && !self.batch_fading(group.batch),
-                        )
-                        + crate::pipeline::MODEL_DIRECT * usize::from(state.direct)
-                        + crate::pipeline::MODEL_BILINEAR * usize::from(state.bilinear)
-                        + crate::pipeline::MODEL_LIGHTS
-                            * usize::from(self.lights.info[0] != 0. || frame.fill.is_some());
+                    let key = model_frame.forward(
+                        material,
+                        group.mirrored,
+                        prepassed,
+                        material.alpha == exact_game::asset::AlphaMode::Opaque
+                            && !self.batch_fading(group.batch),
+                    );
                     self.probe_variant(key);
                     let pipeline = self.pipelines.model_variant(&self.device, key, false);
                     bound.pipeline(&mut pass, pipeline);
@@ -427,25 +475,39 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
                 self.scene_viewport(&mut pass, state.size, viewmodel);
                 layer = viewmodel;
             }
-            self.draw_group(&mut pass, &mut bound, 0, index);
+            self.draw_group(&mut pass, &mut bound, 0, index, viewmodel);
         }
         bound.flush(&mut pass);
         drop(bound);
         if layer {
             self.scene_viewport(&mut pass, state.size, false);
+            layer = false;
         }
         for (index, _) in
             (self.quads.draws.iter().enumerate()).filter(|(_, d)| self.quads.opaque(d))
         {
-            let pipeline =
-                (self.quads).bind::<ASSETS>(&mut pass, index, &self.models.textures, state.direct);
+            let viewmodel = self.quads.draw_viewmodel(&self.quads.draws[index]);
+            if viewmodel != layer {
+                self.scene_viewport(&mut pass, state.size, viewmodel);
+                layer = viewmodel;
+            }
+            let pipeline = (self.quads).bind::<ASSETS>(
+                &mut pass,
+                index,
+                &self.models.textures,
+                state.direct,
+                self.has_viewmodel_proj,
+            );
             let began = self.probe_begin(&mut pass, || self.quads.record(index, pipeline));
             self.quads.submit(&mut pass, index);
             Probe::end(&mut pass, began);
             state.draws += 1;
         }
+        if layer {
+            self.scene_viewport(&mut pass, state.size, false);
+        }
         if H::ENABLED {
-            let start = (!time.seekable).then(crate::perf::Stamp::now);
+            let start = state.measure.then(crate::perf::Stamp::now);
             timing::pass_stamp(&self.device, &mut pass, frame.timestamps, 18, false);
             self.probe_note(|| Drew::Summary("hook opaque"));
             hooks
@@ -476,7 +538,7 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
             state.draws += 1;
         }
         if H::ENABLED {
-            let start = (!time.seekable).then(crate::perf::Stamp::now);
+            let start = state.measure.then(crate::perf::Stamp::now);
             timing::pass_stamp(&self.device, &mut pass, frame.timestamps, 19, false);
             self.probe_note(|| Drew::Summary("hook background"));
             hooks
@@ -575,7 +637,6 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
         hooks: &mut H,
         view: &crate::FrameView<'_>,
     ) -> Result<(), RenderError> {
-        let time = view.time;
         let targets = self.hook_targets.as_ref().unwrap();
         if targets.resolve_depth(
             encoder,
@@ -634,7 +695,7 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
         });
         self.probe_stage(Stage::Translucent);
         self.scene_viewport(&mut pass, state.size, false);
-        let start = (!time.seekable).then(crate::perf::Stamp::now);
+        let start = state.measure.then(crate::perf::Stamp::now);
         self.probe_note(|| Drew::Summary("hook surface"));
         hooks
             .surface(&mut pass, &targets.scene().unwrap(), view)
@@ -654,7 +715,6 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
         hooks: &mut H,
         view: &crate::FrameView<'_>,
     ) -> Result<(), RenderError> {
-        let time = view.time;
         if let Some(targets) = &self.hook_targets {
             if targets.resolve_depth(
                 encoder,
@@ -671,7 +731,7 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
                 state.draws += 1;
             }
             if let Some(inputs) = targets.post(&self.targets.resolved) {
-                let start = (!time.seekable).then(crate::perf::Stamp::now);
+                let start = state.measure.then(crate::perf::Stamp::now);
                 timing::encoder_stamp(&self.device, encoder, frame.timestamps, 21, false);
                 self.probe_note(|| Drew::Summary("hook post"));
                 hooks
@@ -753,7 +813,7 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
         state: &Resolved,
         size: (u32, u32),
     ) -> u32 {
-        let variant = state.variant;
+        let model_frame = self.model_frame(state, frame);
         self.scene_viewport(pass, size, false);
         let mut layer = false;
         pass.set_index_buffer(self.indices.raw.slice(..), wgpu::IndexFormat::Uint32);
@@ -764,11 +824,7 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
             // Blended viewmodel parts keep the viewmodel layer's depth range.
             let viewmodel = matches!(draw.kind, crate::quads::Kind::Model(index, _)
                 if self.batches[index].viewmodel)
-                || matches!(
-                    draw.kind,
-                    crate::quads::Kind::Particle(_, _, _, true)
-                        | crate::quads::Kind::Primitive(true)
-                );
+                || self.quads.draw_viewmodel(draw);
             if viewmodel != layer {
                 self.scene_viewport(pass, size, viewmodel);
                 layer = viewmodel;
@@ -779,19 +835,18 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
                 let batch = &self.batches[index];
                 let material = &self.models.materials[self.model_batches[index].unwrap().0];
                 let mirrored = self.slot_mirrored(self.slot_list[slot as usize], frame);
-                let key = variant
-                    + 64 * usize::from(material.untextured)
-                    + 128 * usize::from(self.shadows.as_ref().is_some_and(|s| s.count == 1))
-                    + 4 * usize::from(material.double_sided)
-                    + 8
-                    + 16 * usize::from(mirrored)
-                    + crate::pipeline::MODEL_DIRECT * usize::from(state.direct)
-                    + crate::pipeline::MODEL_BILINEAR * usize::from(state.bilinear)
-                    + crate::pipeline::MODEL_LIGHTS
-                        * usize::from(self.lights.info[0] != 0. || frame.fill.is_some());
+                let key = model_frame.blended(material, mirrored);
                 self.probe_variant(key);
                 pass.set_pipeline(self.pipelines.model_variant(&self.device, key, false));
-                pass.set_bind_group(0, &self.scene_binds[self.current], &[0]);
+                pass.set_bind_group(
+                    0,
+                    if batch.viewmodel && self.has_viewmodel_proj {
+                        &self.viewmodel_scene_binds[self.current]
+                    } else {
+                        &self.scene_binds[self.current]
+                    },
+                    &[0],
+                );
                 pass.set_bind_group(1, &self.shadow_sample, &[]);
                 pass.set_bind_group(2, material.bind.as_ref().unwrap(), &[]);
                 pass.set_bind_group(3, self.models.bind.as_ref().unwrap(), &[]);
@@ -805,8 +860,13 @@ impl<const ASSETS: bool> RendererWithAssets<ASSETS> {
                 pass.draw_indexed(mesh.indices.clone(), mesh.base_vertex, slot..slot + 1);
                 Probe::end(pass, began);
             } else {
-                let pipeline =
-                    (self.quads).bind::<ASSETS>(pass, index, &self.models.textures, state.direct);
+                let pipeline = (self.quads).bind::<ASSETS>(
+                    pass,
+                    index,
+                    &self.models.textures,
+                    state.direct,
+                    self.has_viewmodel_proj,
+                );
                 let began = self.probe_begin(pass, || self.quads.record(index, pipeline));
                 self.quads.submit(pass, index);
                 Probe::end(pass, began);

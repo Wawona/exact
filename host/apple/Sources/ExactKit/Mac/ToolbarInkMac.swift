@@ -19,14 +19,20 @@ final class ToolbarInkMac {
         let button = (item.view as? NSButton) ?? NSButton(title: "", target: target, action: action)
         button.tag = Int(node.id)
         button.bezelStyle = .texturedRounded
+        button.isBordered = item.isBordered
         button.title = face?.title ?? item.title
-        button.image = symbolInk.flatMap { ink in item.image.map { FaceSymbol.tinted($0, ink) } } ?? item.image
+        button.image = (face?.symbol.map(FaceSymbol.isOriginal) == true ? nil : symbolInk).flatMap { ink in item.image.map { FaceSymbol.tinted($0, ink) } } ?? item.image
         button.imagePosition = button.title.isEmpty ? .imageOnly : button.image == nil ? .noImage : .imageLeading
         button.contentTintColor = titleInk
         button.attributedTitle = NSAttributedString(string: button.title,
             attributes: titleInk.map { [.foregroundColor: $0] } ?? [:])
         button.isEnabled = enabled
-        button.setAccessibilityLabel(item.label)
+        if let label = node.props["accessibilityLabel"] ?? face?.title {
+            button.setAccessibilityLabel(label)
+        } else {
+            let spoken = node.spokenContent
+            button.setAccessibilityLabel(spoken.isEmpty ? item.label : spoken)
+        }
         button.sizeToFit()
         item.view = button
     }

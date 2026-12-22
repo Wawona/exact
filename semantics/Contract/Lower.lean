@@ -130,12 +130,12 @@ def roster : List String :=
    "endsWith", "slice", "replaceAll", "toLowerCase", "concat", "indexOf", "split",
    "elementFromPoint", "parseNumber", "ceil", "round", "calendarDiff",
    "toFixed", "formatDecimal", "formatDay", "sin", "cos", "sum", "sortBy", "toUpperCase", "range",
-   "flat"]
+   "flat", "cbrt", "atan2"]
 
 /-- A roster entry's result type. -/
 def rosterTy (f : String) (args : List STy) : STy :=
   if f = "performanceNow" ∨ f = "length" ∨ f = "floor" ∨ f = "ceil" ∨ f = "round" ∨ f = "max" ∨ f = "min"
-    ∨ f = "indexOf" ∨ f = "sin" ∨ f = "cos" ∨ f = "sum" then .number
+    ∨ f = "indexOf" ∨ f = "sin" ∨ f = "cos" ∨ f = "cbrt" ∨ f = "atan2" ∨ f = "sum" then .number
   else if f = "isEmpty" ∨ f = "includes" ∨ f = "startsWith" ∨ f = "endsWith" then .bool
   else if f = "toString" ∨ f = "trim" ∨ f = "encodeURIComponent" ∨ f = "join"
     ∨ f = "replaceAll" ∨ f = "toLowerCase" ∨ f = "toUpperCase" ∨ f = "formatTime" ∨ f = "formatDate" ∨ f = "formatNumber"
@@ -305,9 +305,14 @@ def compile : Nat → Program → Nat → Scope → Nat → Expr → Except Stri
         match scopeLookup x sc with
         | .some (.resource i, _) => .ok ([.failureResource i], .option (.record "Failure"))
         | _ => .error s!"`{x}` is not a resource"
+      | "current", [.var x] =>
+        match scopeLookup x sc with
+        | .some (.resource i, _) => .ok ([.currentResource i], .bool)
+        | _ => .error s!"`{x}` is not a resource"
       | _, _ =>
         if name = "map" ∨ name = "filter" ∨ name = "pending" ∨ name = "failed" ∨ name = "failure"
-          ∨ name = "sortBy" ∨ name = "t" ∨ name = "path" then .error s!"`{name}` as written"
+          ∨ name = "current" ∨ name = "sortBy" ∨ name = "t" ∨ name = "path" then
+          .error s!"`{name}` as written"
         else if !roster.contains name then .error s!"`{name}` is not in the roster"
         else do
           let (c, ts) ← compileArgs fuel p depth sc n args

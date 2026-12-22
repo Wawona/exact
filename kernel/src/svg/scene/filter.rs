@@ -9,13 +9,15 @@
 //! blur(2px)` blurs what `a` made. A reference to nothing that is a
 //! `filter` makes the element not render, as Chrome does.
 
-use super::{cascade, Resolver, Viewport};
-use crate::generated::{ColorInterpolationFilters, NodeType, PropId, StyleId, StyleMask};
+use super::{budget, cascade, Resolver, Viewport};
+use crate::generated::{
+    ColorInterpolationFilters, ColorScheme, NodeType, PropId, StyleId, StyleMask, StyleProps,
+};
 use crate::kernel::NodeRef;
 use crate::style::Dimension;
 use crate::svg::filter::{
     CompositeOp, Convolve, Filter, FilterFn, Input, Light, Lighting, Op, Primitive, Transfer,
-    BLEND_MODES,
+    BLEND_MODES, MAX_CONVOLVE_ORDER, MAX_OCTAVES, MAX_PRIMITIVES, MAX_TABLE_VALUES,
 };
 use crate::svg::Paint;
 
@@ -30,6 +32,43 @@ fn numbers(text: Option<&str>) -> Vec<f32> {
             .filter(|v| v.is_finite())
             .collect()
     })
+}
+
+/// Like [`numbers`], retaining at most `limit` values and charging each skipped
+/// value against `budget` immediately, returning `None` as soon as the expansion
+/// limit is exhausted.
+fn numbers_capped(text: Option<&str>, limit: usize, budget: &budget::Budget) -> Option<Vec<f32>> {
+    let mut out = Vec::new();
+    let Some(t) = text else { return Some(out) };
+    for v in t
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .filter(|p| !p.is_empty())
+        .filter_map(|p| exact_num::parse_f64(p).ok().map(|v| v as f32))
+        .filter(|v| v.is_finite())
+    {
+        if out.len() < limit {
+            out.push(v);
+        } else if !budget.cost(1) {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Charge all finite numbers in an attribute against `budget` without retaining them.
+fn charge_numbers(text: Option<&str>, budget: &budget::Budget) -> bool {
+    let Some(t) = text else { return true };
+    for _ in t
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .filter(|p| !p.is_empty())
+        .filter_map(|p| exact_num::parse_f64(p).ok().map(|v| v as f32))
+        .filter(|v| v.is_finite())
+    {
+        if !budget.cost(1) {
+            return false;
+        }
+    }
+    true
 }
 
 fn number(text: Option<&str>, default: f32) -> f32 {
@@ -119,32 +158,58 @@ const IDENTITY: [f32; 20] = [
 struct Chain {
     primitives: Vec<Primitive>,
     region: Option<Rect>,
+    overflowed: bool,
 }
 
 impl Chain {
-    /// The input standing for this entry's `SourceGraphic`.
-    fn source(&self) -> Input {
-        match self.primitives.len() {
-            0 => Input::SourceGraphic,
-            n => Input::Result(n as u16 - 1),
+    fn new() -> Chain {
+        Chain {
+            primitives: Vec::new(),
+            region: None,
+            overflowed: false,
         }
     }
 
-    fn push(&mut self, op: Op, inputs: [Input; 2], sub: Rect) -> Input {
-        self.primitives.push(Primitive {
+    fn last_index(&self) -> Option<u16> {
+        self.primitives
+            .len()
+            .checked_sub(1)
+            .and_then(|i| u16::try_from(i).ok())
+    }
+
+    /// The input standing for this entry's `SourceGraphic`.
+    fn source(&self) -> Input {
+        self.last_index()
+            .map_or(Input::SourceGraphic, Input::Result)
+    }
+
+    fn push_primitive(&mut self, primitive: Primitive) -> Option<u16> {
+        if self.overflowed || self.primitives.len() >= MAX_PRIMITIVES {
+            self.overflowed = true;
+            return None;
+        }
+        let idx = u16::try_from(self.primitives.len()).ok()?;
+        self.primitives.push(primitive);
+        Some(idx)
+    }
+
+    fn push(&mut self, op: Op, inputs: [Input; 2], sub: Rect) -> Option<Input> {
+        self.push_primitive(Primitive {
             op,
             inputs,
             subregion: sub,
             linear: false,
-        });
-        Input::Result(self.primitives.len() as u16 - 1)
+        })
+        .map(Input::Result)
     }
 }
 
 /// One CSS filter function (Filter Effects 1 §12) appended to `chain`, its
-/// `SourceGraphic` the chain so far, growing the region from `visual` (the
-/// box it filters, with any stroke) by what it spreads. Colours resolve
-/// under the `dark` appearance; `text_color` already has.
+/// `SourceGraphic` the chain so far, growing the region by what it spreads.
+/// What it spreads is the chain's output so far, or `visual` (the box it
+/// filters, with any stroke) when it is first: each function consumes the
+/// previous one's result (§5), so a second shadow shadows the first.
+/// Colours resolve under the `dark` appearance; `text_color` already has.
 fn function(
     chain: &mut Chain,
     f: &FilterFn,
@@ -154,7 +219,7 @@ fn function(
 ) {
     let src = chain.source();
     let grow = |chain: &mut Chain, by: Rect| {
-        if let Some(v) = visual {
+        if let Some(v) = chain.region.or(visual) {
             let r = (v.0 + by.0, v.1 + by.1, v.2 + by.2, v.3 + by.3);
             chain.region = Some(chain.region.map_or(r, |c| union(c, r)));
         }
@@ -295,13 +360,13 @@ pub fn box_filter(
     text_color: crate::style::ColorValue,
     dark: bool,
 ) -> Option<Filter> {
-    if list.0.is_empty() || list.0.iter().any(|f| matches!(f, FilterFn::Url(_))) {
+    if list.0.is_empty()
+        || list.0.len() > MAX_PRIMITIVES
+        || list.0.iter().any(|f| matches!(f, FilterFn::Url(_)))
+    {
         return None;
     }
-    let mut chain = Chain {
-        primitives: Vec::new(),
-        region: None,
-    };
+    let mut chain = Chain::new();
     for f in &list.0 {
         function(
             &mut chain,
@@ -310,6 +375,9 @@ pub fn box_filter(
             text_color.resolve(dark),
             dark,
         );
+        if chain.overflowed {
+            return None;
+        }
     }
     Some(Filter {
         region: chain.region.unwrap_or((0.0, 0.0, 0.0, 0.0)),
@@ -323,11 +391,12 @@ impl Resolver<'_, '_> {
     pub(super) fn filter(
         &mut self,
         node: &NodeRef<'_>,
+        style: &StyleProps,
         bbox: Option<Rect>,
         stroke: f32,
         vp: Viewport,
     ) -> Option<Filter> {
-        let list = &node.style.filter;
+        let list = &style.filter;
         if list.0.is_empty() {
             return None;
         }
@@ -344,10 +413,7 @@ impl Resolver<'_, '_> {
                 b.3 + 2.0 * stroke,
             )
         });
-        let mut chain = Chain {
-            primitives: Vec::new(),
-            region: None,
-        };
+        let mut chain = Chain::new();
         for f in &list.0 {
             if let FilterFn::Url(id) = f {
                 let Some(target) = self
@@ -358,27 +424,58 @@ impl Resolver<'_, '_> {
                 else {
                     return Some(nothing);
                 };
+                if chain.overflowed {
+                    // Continue charging referenced primitives and their numeric
+                    // payloads against the expansion budget even after the
+                    // per-chain wire cap stops emitting new primitives.
+                    if !self.charge_skipped_filter(&target, 0) {
+                        return Some(nothing);
+                    }
+                    continue;
+                }
                 let before = chain.primitives.len();
-                let region = self.filter_element(&target, bbox, vp, &mut chain);
+                let mut parsed_children = 0usize;
+                let region =
+                    self.filter_element(&target, bbox, vp, &mut chain, &mut parsed_children);
                 // A list can name one filter many times: each a copy.
                 let made = &chain.primitives[before..];
-                let Some(region) = region.filter(|_| self.budget.primitives(made)) else {
+                if !self.budget.primitives(made) {
+                    return Some(nothing);
+                }
+                if chain.overflowed {
+                    // Charge the remaining primitives and their payloads in `target`
+                    // starting from the child cursor where emission stopped.
+                    if !self.charge_skipped_filter(&target, parsed_children) {
+                        return Some(nothing);
+                    }
+                    continue;
+                }
+                let Some(region) = region else {
                     return Some(nothing);
                 };
                 chain.region = Some(chain.region.map_or(region, |c| union(c, region)));
             } else {
+                if chain.overflowed {
+                    if !self.budget.cost(budget::ITEM) {
+                        return Some(nothing);
+                    }
+                    continue;
+                }
                 let before = chain.primitives.len();
                 function(
                     &mut chain,
                     f,
                     visual,
-                    node.style.text_color.resolve(false),
-                    false,
+                    style.text_color.resolve(self.appearance(style)),
+                    self.appearance(style),
                 );
                 if !self.budget.primitives(&chain.primitives[before..]) {
                     return Some(nothing);
                 }
             }
+        }
+        if chain.overflowed {
+            return Some(nothing);
         }
         let region = chain.region.unwrap_or((0.0, 0.0, 0.0, 0.0));
         if !(region.2 > 0.0 && region.3 > 0.0) {
@@ -396,6 +493,59 @@ impl Resolver<'_, '_> {
         })
     }
 
+    /// Charge `SvgFe` children starting at `skip` (and any numeric payloads they
+    /// carry) against the expansion budget without building primitives.
+    fn charge_skipped_filter(&self, target: &NodeRef<'_>, skip: usize) -> bool {
+        for p in target
+            .children()
+            .into_iter()
+            .filter_map(|c| self.kernel.node(c))
+            .filter(|c| c.node_type == NodeType::SvgFe)
+            .skip(skip)
+        {
+            if !self.budget.cost(budget::ITEM) {
+                return false;
+            }
+            match p.props.str(PropId::Fe).unwrap_or("") {
+                "feComponentTransfer" => {
+                    for c in p.children().into_iter().filter_map(|c| self.kernel.node(c)) {
+                        if matches!(
+                            c.props.str(PropId::Fe),
+                            Some("feFuncR" | "feFuncG" | "feFuncB" | "feFuncA")
+                        ) && matches!(c.props.str(PropId::Type), Some("table" | "discrete"))
+                            && !charge_numbers(c.props.str(PropId::TableValues), &self.budget)
+                        {
+                            return false;
+                        }
+                    }
+                }
+                "feConvolveMatrix" => {
+                    if !charge_numbers(p.props.str(PropId::KernelMatrix), &self.budget) {
+                        return false;
+                    }
+                }
+                "feColorMatrix" => {
+                    if !charge_numbers(p.props.str(PropId::Values), &self.budget) {
+                        return false;
+                    }
+                }
+                "feMerge" => {
+                    let count = p
+                        .children()
+                        .into_iter()
+                        .filter_map(|c| self.kernel.node(c))
+                        .filter(|c| c.props.str(PropId::Fe) == Some("feMergeNode"))
+                        .count();
+                    if count > 0 && !self.budget.cost(count as u64) {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
     /// A `filter` element's primitives, appended to `chain` with its
     /// `SourceGraphic` standing for the chain so far; its region, or
     /// `None` when it renders nothing.
@@ -405,6 +555,7 @@ impl Resolver<'_, '_> {
         bbox: Option<Rect>,
         vp: Viewport,
         chain: &mut Chain,
+        parsed_children: &mut usize,
     ) -> Option<Rect> {
         let obb = f.props.str(PropId::FilterUnits) != Some("userSpaceOnUse");
         let pobb = f.props.str(PropId::PrimitiveUnits) == Some("objectBoundingBox");
@@ -412,10 +563,20 @@ impl Resolver<'_, '_> {
         let coord = |d, default, obb, basis| vp.coord(d, default, if obb { 1.0 } else { basis });
         let row = |n: &NodeRef<'_>, s: StyleId, d: Dimension| n.style.mask.has(s).then_some(d);
         let raw = (
-            coord(row(f, StyleId::X, f.style.x), -0.1, obb, vp.width),
-            coord(row(f, StyleId::Y, f.style.y), -0.1, obb, vp.height),
-            coord(row(f, StyleId::Width, f.style.width), 1.2, obb, vp.width),
-            coord(row(f, StyleId::Height, f.style.height), 1.2, obb, vp.height),
+            coord(row(f, StyleId::X, f.style.x.clone()), -0.1, obb, vp.width),
+            coord(row(f, StyleId::Y, f.style.y.clone()), -0.1, obb, vp.height),
+            coord(
+                row(f, StyleId::Width, f.style.width.clone()),
+                1.2,
+                obb,
+                vp.width,
+            ),
+            coord(
+                row(f, StyleId::Height, f.style.height.clone()),
+                1.2,
+                obb,
+                vp.height,
+            ),
         );
         let region = match (obb, bx) {
             (true, Some(b)) => (
@@ -439,9 +600,8 @@ impl Resolver<'_, '_> {
             (true, Some(b)) => (b.2, b.3),
             _ => (1.0, 1.0),
         };
-        let inherited = f.arena.computed_rows(f.slot, StyleMask::INHERITED);
-        let fstyle = cascade(f, &inherited);
-        let base = chain.primitives.len() as u16;
+        let fstyle = f.arena.computed_rows(f.slot, StyleMask::INHERITED);
+        let base = chain.primitives.len();
         let source = chain.source();
         let mut names: Vec<(&str, u16)> = Vec::new();
         let mut alpha: Option<Input> = None;
@@ -452,6 +612,11 @@ impl Resolver<'_, '_> {
             .filter(|c| c.node_type == NodeType::SvgFe)
             .collect();
         for p in &children {
+            if chain.overflowed || chain.primitives.len() >= MAX_PRIMITIVES {
+                chain.overflowed = true;
+                return None;
+            }
+            *parsed_children += 1;
             let style = cascade(p, &fstyle);
             let kind = p.props.str(PropId::Fe).unwrap_or("");
             let prop = |id: PropId| p.props.str(id);
@@ -465,23 +630,39 @@ impl Resolver<'_, '_> {
                         *alpha.get_or_insert_with(|| {
                             let mut m = [0.0; 20];
                             m[18] = 1.0;
-                            chain.push(Op::ColorMatrix(m), [source, Input::None], region)
+                            chain
+                                .push(Op::ColorMatrix(m), [source, Input::None], region)
+                                .unwrap_or(Input::None)
                         })
                     }
-                    Some(name) if !name.is_empty() => names
-                        .iter()
-                        .rev()
-                        .find(|(n, _)| *n == name)
-                        .map_or(Input::None, |(_, i)| Input::Result(*i)),
-                    // The previous result, or the source for the first.
-                    _ => match chain.primitives.len() as u16 {
-                        n if n > base => Input::Result(n - 1),
-                        _ => source,
-                    },
+                    name => {
+                        if let Some((_, i)) =
+                            name.and_then(|name| names.iter().rev().find(|(n, _)| *n == name))
+                        {
+                            return Input::Result(*i);
+                        }
+                        if let Some(
+                            "FillPaint" | "StrokePaint" | "BackgroundImage" | "BackgroundAlpha",
+                        ) = name
+                        {
+                            return Input::None;
+                        }
+                        // The previous result, or the source for the first; a
+                        // name no earlier primitive gave counts as no name
+                        // (Filter Effects 1, the `in` attribute).
+                        if chain.primitives.len() > base {
+                            chain.last_index().map_or(source, Input::Result)
+                        } else {
+                            source
+                        }
+                    }
                 }
             };
             let i1 = resolve(prop(PropId::In), chain);
             let i2 = resolve(prop(PropId::In2), chain);
+            if chain.overflowed {
+                return None;
+            }
             let pair = |v: Option<&str>, d: f32| {
                 let n = numbers(v);
                 match n.as_slice() {
@@ -526,17 +707,32 @@ impl Resolver<'_, '_> {
                     Op::Composite(op, k)
                 }
                 "feMerge" => {
-                    let nodes: Vec<Input> = p
+                    let mut nodes = Vec::new();
+                    let mut extra = 0u64;
+                    for c in p
                         .children()
                         .into_iter()
                         .filter_map(|c| self.kernel.node(c))
                         .filter(|c| c.props.str(PropId::Fe) == Some("feMergeNode"))
-                        .map(|c| resolve(c.props.str(PropId::In), chain))
-                        .collect();
+                    {
+                        if nodes.len() < MAX_TABLE_VALUES {
+                            nodes.push(resolve(c.props.str(PropId::In), chain));
+                            if chain.overflowed {
+                                return None;
+                            }
+                        } else {
+                            extra += 1;
+                        }
+                    }
+                    if extra > 0 && !self.budget.cost(extra) {
+                        return None;
+                    }
                     Op::Merge(nodes)
                 }
                 "feColorMatrix" => {
-                    let v = numbers(prop(PropId::Values));
+                    // Retain up to 21 values so an overlong matrix still fails the
+                    // `v.len() == 20` check instead of truncating into a valid matrix.
+                    let v = numbers_capped(prop(PropId::Values), 21, &self.budget)?;
                     Op::ColorMatrix(match prop(PropId::Type).unwrap_or("matrix") {
                         "saturate" => saturate(v.first().copied().unwrap_or(1.0)),
                         "hueRotate" => hue_rotate(v.first().copied().unwrap_or(0.0)),
@@ -574,8 +770,16 @@ impl Resolver<'_, '_> {
                         };
                         let q = |id: PropId| c.props.str(id);
                         funcs[slot] = match q(PropId::Type).unwrap_or("identity") {
-                            "table" => Transfer::Table(numbers(q(PropId::TableValues))),
-                            "discrete" => Transfer::Discrete(numbers(q(PropId::TableValues))),
+                            "table" => Transfer::Table(numbers_capped(
+                                q(PropId::TableValues),
+                                MAX_TABLE_VALUES,
+                                &self.budget,
+                            )?),
+                            "discrete" => Transfer::Discrete(numbers_capped(
+                                q(PropId::TableValues),
+                                MAX_TABLE_VALUES,
+                                &self.budget,
+                            )?),
                             "linear" => Transfer::Linear(
                                 number(q(PropId::Slope), 1.0),
                                 number(q(PropId::Intercept), 0.0),
@@ -593,10 +797,12 @@ impl Resolver<'_, '_> {
                 "feTile" => Op::Tile,
                 "feTurbulence" => {
                     let (bx, by) = pair(prop(PropId::BaseFrequency), 0.0);
+                    let octaves =
+                        number(prop(PropId::NumOctaves), 1.0).clamp(0.0, MAX_OCTAVES as f32) as u32;
                     Op::Turbulence(
                         bx,
                         by,
-                        number(prop(PropId::NumOctaves), 1.0).max(0.0) as u32,
+                        octaves,
                         number(prop(PropId::Seed), 0.0),
                         prop(PropId::Type) == Some("fractalNoise"),
                         prop(PropId::StitchTiles) == Some("stitch"),
@@ -609,6 +815,9 @@ impl Resolver<'_, '_> {
                         Some("B") => 2,
                         _ => 3,
                     };
+                    // One scale for both axes, the box's width in bounding-box
+                    // units, as Chrome has it (Blink's `FEDisplacementMap`
+                    // applies only `ApplyHorizontalScale`).
                     Op::Displacement(
                         number(prop(PropId::FeScale), 0.0) * kx,
                         ch(PropId::XChannelSelector),
@@ -616,34 +825,76 @@ impl Resolver<'_, '_> {
                     )
                 }
                 "feConvolveMatrix" => {
-                    let (ox, oy) = pair(prop(PropId::FeOrder), 3.0);
-                    let (ox, oy) = (ox.max(1.0) as u32, oy.max(1.0) as u32);
-                    let kernel = numbers(prop(PropId::KernelMatrix));
+                    let (ox_f, oy_f) = pair(prop(PropId::FeOrder), 3.0);
+                    let valid_order = ox_f >= 1.0
+                        && ox_f <= MAX_CONVOLVE_ORDER as f32
+                        && oy_f >= 1.0
+                        && oy_f <= MAX_CONVOLVE_ORDER as f32;
+                    let (ox, oy) = if valid_order {
+                        (ox_f as u32, oy_f as u32)
+                    } else {
+                        (0, 0)
+                    };
+                    let kernel_cap = if valid_order {
+                        (ox * oy) as usize
+                    } else {
+                        (MAX_CONVOLVE_ORDER * MAX_CONVOLVE_ORDER) as usize
+                    };
+                    // Retain up to `kernel_cap + 1` so an overlong kernel still fails
+                    // the exact-length check below instead of truncating into a valid matrix.
+                    let kernel =
+                        numbers_capped(prop(PropId::KernelMatrix), kernel_cap + 1, &self.budget)?;
+                    let tx_f = number(prop(PropId::TargetX), (ox / 2) as f32);
+                    let ty_f = number(prop(PropId::TargetY), (oy / 2) as f32);
                     let sum: f32 = kernel.iter().sum();
                     let divisor = match number(prop(PropId::Divisor), 0.0) {
-                        0.0 if sum != 0.0 => sum,
+                        0.0 if sum != 0.0 && sum.is_finite() => sum,
                         0.0 => 1.0,
                         d => d,
                     };
-                    Op::Convolve(Box::new(Convolve {
-                        order: (ox, oy),
-                        target: (
-                            number(prop(PropId::TargetX), (ox / 2) as f32) as u32,
-                            number(prop(PropId::TargetY), (oy / 2) as f32) as u32,
-                        ),
-                        kernel,
-                        divisor,
-                        bias: number(prop(PropId::Bias), 0.0),
-                        edge: match prop(PropId::EdgeMode) {
-                            Some("wrap") => 1,
-                            Some("none") => 2,
-                            _ => 0,
-                        },
-                        preserve_alpha: prop(PropId::PreserveAlpha) == Some("true"),
-                    }))
+                    if valid_order
+                        && kernel.len() == (ox * oy) as usize
+                        && tx_f >= 0.0
+                        && tx_f < ox as f32
+                        && ty_f >= 0.0
+                        && ty_f < oy as f32
+                        && divisor.is_finite()
+                        && divisor != 0.0
+                    {
+                        Op::Convolve(Box::new(Convolve {
+                            order: (ox, oy),
+                            target: (tx_f as u32, ty_f as u32),
+                            kernel,
+                            divisor,
+                            bias: number(prop(PropId::Bias), 0.0),
+                            edge: match prop(PropId::EdgeMode) {
+                                Some("wrap") => 1,
+                                Some("none") => 2,
+                                _ => 0,
+                            },
+                            preserve_alpha: prop(PropId::PreserveAlpha) == Some("true"),
+                        }))
+                    } else {
+                        // Filter Effects 1 §15.10: invalid order, kernel length
+                        // or target renders transparent black.
+                        Op::Flood([0.0; 4])
+                    }
                 }
                 "feDiffuseLighting" | "feSpecularLighting" => {
                     let specular = kind == "feSpecularLighting";
+                    // A light's position in primitive units: under
+                    // objectBoundingBox, x and y are fractions of the box and
+                    // z of its normalized diagonal, as Chrome resolves them
+                    // (Blink's `Filter::Resolve3dPoint`); `Light` is in user
+                    // units.
+                    let at = |x: f32, y: f32, z: f32| match (pobb, bx) {
+                        (true, Some(b)) => [
+                            b.0 + x * b.2,
+                            b.1 + y * b.3,
+                            z * ((b.2 * b.2 + b.3 * b.3) / 2.0).sqrt(),
+                        ],
+                        _ => [x, y, z],
+                    };
                     let light = p
                         .children()
                         .into_iter()
@@ -655,33 +906,46 @@ impl Resolver<'_, '_> {
                                     q(PropId::Azimuth, 0.0),
                                     q(PropId::Elevation, 0.0),
                                 ),
-                                "fePointLight" => Light::Point(
-                                    q(PropId::LightX, 0.0),
-                                    q(PropId::LightY, 0.0),
-                                    q(PropId::LightZ, 0.0),
-                                ),
-                                "feSpotLight" => Light::Spot(
-                                    [
+                                "fePointLight" => {
+                                    let [x, y, z] = at(
                                         q(PropId::LightX, 0.0),
                                         q(PropId::LightY, 0.0),
                                         q(PropId::LightZ, 0.0),
+                                    );
+                                    Light::Point(x, y, z)
+                                }
+                                "feSpotLight" => {
+                                    let [x, y, z] = at(
+                                        q(PropId::LightX, 0.0),
+                                        q(PropId::LightY, 0.0),
+                                        q(PropId::LightZ, 0.0),
+                                    );
+                                    let [px, py, pz] = at(
                                         q(PropId::PointsAtX, 0.0),
                                         q(PropId::PointsAtY, 0.0),
                                         q(PropId::PointsAtZ, 0.0),
-                                    ],
-                                    q(PropId::SpecularExponent, 1.0),
-                                    numbers(c.props.str(PropId::LimitingConeAngle))
-                                        .first()
-                                        .copied(),
-                                ),
+                                    );
+                                    Light::Spot(
+                                        [x, y, z, px, py, pz],
+                                        q(PropId::SpecularExponent, 1.0),
+                                        numbers(c.props.str(PropId::LimitingConeAngle))
+                                            .first()
+                                            .copied(),
+                                    )
+                                }
                                 _ => return None,
                             })
                         });
                     let Some(light) = light else {
                         // No light: transparent black.
-                        chain.push(Op::Flood([0.0; 4]), [Input::None, Input::None], region);
-                        if let Some(name) = prop(PropId::Result) {
-                            names.push((name, chain.primitives.len() as u16 - 1));
+                        let idx = chain.push_primitive(Primitive {
+                            op: Op::Flood([0.0; 4]),
+                            inputs: [Input::None, Input::None],
+                            subregion: region,
+                            linear: false,
+                        })?;
+                        if let Some(name) = prop(PropId::Result).filter(|n| !n.is_empty()) {
+                            names.push((name, idx));
                         }
                         continue;
                     };
@@ -704,8 +968,30 @@ impl Resolver<'_, '_> {
                 // result is transparent black.
                 _ => Op::Flood([0.0; 4]),
             };
+            // The default subregion (Filter Effects 1 §9.5): the union of the
+            // subregions of the results it reads, or the region when it reads
+            // a standard input (an earlier entry's result stands for
+            // `SourceGraphic`), reads nothing, or is `feTile`.
+            let reads: Vec<Input> = match (kind, &op) {
+                (_, Op::Merge(nodes)) => nodes.clone(),
+                ("feComposite" | "feBlend" | "feDisplacementMap", _) => vec![i1, i2],
+                ("feFlood" | "feTurbulence" | "feTile", _) => Vec::new(),
+                (_, Op::Flood(_)) if kind != "feConvolveMatrix" => Vec::new(),
+                _ => vec![i1],
+            };
+            let default = reads
+                .iter()
+                .map(|i| match *i {
+                    Input::Result(r) if usize::from(r) >= base => {
+                        chain.primitives[usize::from(r)].subregion
+                    }
+                    _ => region,
+                })
+                .reduce(union)
+                .unwrap_or(region);
             // The subregion: its own x, y, width, height (a fraction of the
-            // box under objectBoundingBox), else the region's; clipped to it.
+            // box under objectBoundingBox), else the default's; clipped to
+            // the region.
             let sub = {
                 let b = bx.unwrap_or((0.0, 0.0, 1.0, 1.0));
                 let len = |s: StyleId, d: Dimension, basis: f32, bo: f32, bs: f32| {
@@ -720,12 +1006,13 @@ impl Resolver<'_, '_> {
                         }
                     })
                 };
-                let x = len(StyleId::X, p.style.x, vp.width, b.0, b.2).unwrap_or(region.0);
-                let y = len(StyleId::Y, p.style.y, vp.height, b.1, b.3).unwrap_or(region.1);
-                let w = len(StyleId::Width, p.style.width, vp.width, 0.0, b.2)
-                    .unwrap_or(region.0 + region.2 - x);
-                let h = len(StyleId::Height, p.style.height, vp.height, 0.0, b.3)
-                    .unwrap_or(region.1 + region.3 - y);
+                let x = len(StyleId::X, p.style.x.clone(), vp.width, b.0, b.2).unwrap_or(default.0);
+                let y =
+                    len(StyleId::Y, p.style.y.clone(), vp.height, b.1, b.3).unwrap_or(default.1);
+                let w = len(StyleId::Width, p.style.width.clone(), vp.width, 0.0, b.2)
+                    .unwrap_or(default.2);
+                let h = len(StyleId::Height, p.style.height.clone(), vp.height, 0.0, b.3)
+                    .unwrap_or(default.3);
                 let x0 = x.max(region.0);
                 let y0 = y.max(region.1);
                 let x1 = (x + w).min(region.0 + region.2);
@@ -733,28 +1020,37 @@ impl Resolver<'_, '_> {
                 (x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
             };
             let linear = style.color_interpolation_filters == ColorInterpolationFilters::LinearRGB;
-            chain.primitives.push(Primitive {
+            let idx = chain.push_primitive(Primitive {
                 op,
                 inputs: [i1, i2],
                 subregion: sub,
                 linear,
-            });
+            })?;
             if let Some(name) = prop(PropId::Result).filter(|n| !n.is_empty()) {
-                names.push((name, chain.primitives.len() as u16 - 1));
+                names.push((name, idx));
             }
         }
-        if chain.primitives.len() as u16 == base {
+        if chain.primitives.len() == base {
             // SVG 2: a filter with no primitives renders nothing.
             return None;
         }
         Some(region)
     }
 
+    fn appearance(&self, style: &StyleProps) -> bool {
+        match style.color_scheme {
+            ColorScheme::Light => false,
+            ColorScheme::Dark => true,
+            ColorScheme::Normal => self.dark,
+        }
+    }
+
     /// `flood-color` with `flood-opacity`, straight sRGB.
     fn flood(&self, style: &crate::generated::StyleProps) -> [f32; 4] {
+        let dark = self.appearance(style);
         let c = match &style.rare.flood_color {
-            Paint::CurrentColor => style.text_color.resolve(false),
-            Paint::Color(c) => c.resolve(false),
+            Paint::CurrentColor => style.text_color.resolve(dark),
+            Paint::Color(c) => c.resolve(dark),
             _ => crate::style::Color(0x0000_00ff),
         };
         rgba(c, style.rare.flood_opacity)
@@ -762,9 +1058,10 @@ impl Resolver<'_, '_> {
 
     /// `lighting-color`, straight sRGB.
     fn lighting_color(&self, style: &crate::generated::StyleProps) -> [f32; 3] {
+        let dark = self.appearance(style);
         let c = match &style.rare.lighting_color {
-            Paint::CurrentColor => style.text_color.resolve(false),
-            Paint::Color(c) => c.resolve(false),
+            Paint::CurrentColor => style.text_color.resolve(dark),
+            Paint::Color(c) => c.resolve(dark),
             _ => crate::style::Color(0xffff_ffff),
         };
         let v = rgba(c, 1.0);

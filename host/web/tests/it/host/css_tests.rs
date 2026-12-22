@@ -88,7 +88,8 @@ component App
                         assert_eq!(op["clear"], serde_json::json!([attr]), "{length}: {batch}");
                     }
                 }
-                let document = exact_web::document::project(host.runner()).unwrap();
+                let document =
+                    exact_web::document::project(host.runner(), host.location()).unwrap();
                 assert!(
                     !document.root.contains("env("),
                     "{length}: {}",
@@ -250,28 +251,37 @@ fn style_rows_lower_to_css_by_their_names() {
 
     s.set_dynamic(StyleId::FontFamily, &StyleValue::Number(2.0))
         .unwrap();
-    let families = vec![String::new(), String::new(), "sans-serif".into()];
+    let families = vec![String::new(), String::new(), "Inter, sans-serif".into()];
     let (css, skipped) = css_text(&s, &families);
-    assert!(css.contains("font-family:sans-serif;"), "{css}");
-    assert!(!css.contains("font-family:\"sans-serif\";"), "{css}");
+    assert!(css.contains("font-family:Inter, sans-serif;"), "{css}");
     assert!(skipped.is_empty(), "{skipped:?}");
-    // Chrome knows no `ui-*` family: bare, each rendered as Times.
-    for (family, stack) in [
-        ("ui-monospace", "ui-monospace,monospace"),
-        ("ui-serif", "ui-serif,serif"),
-        ("ui-sans-serif", "ui-sans-serif,system-ui,sans-serif"),
-        ("ui-rounded", "ui-rounded,system-ui,sans-serif"),
-        ("system-ui", "system-ui"),
-    ] {
-        let families = vec![String::new(), String::new(), family.into()];
-        let (css, _) = css_text(&s, &families);
-        assert!(css.contains(&format!("font-family:{stack};")), "{css}");
+}
+
+/// Every case of font_family_cases.tsv a compiled style can write, which
+/// the run-time writers read too: the three serve one list.
+#[test]
+fn a_compiled_font_family_is_written_as_the_shared_cases_say() {
+    let cases = include_str!("../../../src/font_family_cases.tsv").lines();
+    for case in cases.filter(|line| !line.starts_with('#')) {
+        let mut columns = case.split('\t');
+        let (written, served) = (columns.next().unwrap(), columns.next().unwrap());
+        let plan = contract::compile(&format!(
+            "component App\n  view\n    text \"x\" font-family=`{written}`\n"
+        ));
+        if columns.next() == Some("-") {
+            assert!(plan.is_err(), "{written}");
+            continue;
+        }
+        let plan = plan.unwrap_or_else(|e| panic!("{written}: {e:?}"));
+        let stack = exact_runner::bridge::plan_stack(&plan, written).expect(written);
+        let names = exact_web::css::font_family_names(&plan);
+        assert_eq!(names[usize::from(stack)], served, "{written}");
     }
 }
 
 #[test]
 #[allow(clippy::field_reassign_with_default)]
-fn the_transition_row_lowers_to_css_transition_and_springs_are_named() {
+fn the_transition_row_delegates_springs_without_reporting_them_as_skipped() {
     use exact_motion::{
         Easing, LinearStop, SpringConfig, StepPosition, TimingFunction, Transition,
         TransitionProperty, Transitions,
@@ -302,9 +312,9 @@ fn the_transition_row_lowers_to_css_transition_and_springs_are_named() {
     let (css, spring) = transition_css(&rows);
     assert_eq!(
         css,
-        "opacity 0.25s ease-in-out 0s,all 0.5s cubic-bezier(0.4,0,0.2,1) 0s"
+        "opacity 0.25s ease-in-out 0s,all 0.5s cubic-bezier(0.4,0,0.2,1) 0s,translate 0s ease 0s"
     );
-    assert!(spring, "the spring is reported, not silently dropped");
+    assert!(spring, "the host must play the spring");
     assert_eq!(
         easing_css(&Easing::Steps {
             count: 4,
@@ -335,8 +345,7 @@ fn the_transition_row_lowers_to_css_transition_and_springs_are_named() {
     s.mask.set(exact_kernel::StyleId::Transition);
     let (css, skipped) = css_text(&s, &[]);
     assert!(css.starts_with("transition:opacity 0.25s"));
-    assert_eq!(skipped.len(), 1);
-    assert!(skipped[0].reason.contains("spring"));
+    assert!(skipped.is_empty(), "{skipped:?}");
 }
 
 #[test]
@@ -390,17 +399,17 @@ fn dynamic_unavailable_colors_take_the_initial_value() {
     }
 }
 
-/// LLP 1069.000 D3 (#136): the live page writes the pixels the kernel
-/// resolves a `rem`/`em` row to, and re-resolves them; a page that keeps no
-/// kernel (the JS target's stylesheet) writes the units, for the browser.
+/// Both targets leave `em` to the browser's font. The live host resolves
+/// `rem` through the kernel; templates retain it (LLP 1069.000 D3).
 #[test]
-fn relative_lengths_are_pixels_live_and_units_ahead_of_time() {
+fn relative_lengths_keep_em_live_and_rem_ahead_of_time() {
     use exact_kernel::{StyleId, StyleProps, StyleValue};
     let mut s = StyleProps::default();
     for (id, value) in [
         (StyleId::Width, "10rem"),
         (StyleId::Height, "48px"),
         (StyleId::MarginLeft, "-0.5em"),
+        (StyleId::PaddingLeft, "0.5em"),
         (StyleId::FontSize, "1.5em"),
         (StyleId::LineHeight, "1.25em"),
         (StyleId::LetterSpacing, "0.1em"),
@@ -419,11 +428,12 @@ fn relative_lengths_are_pixels_live_and_units_ahead_of_time() {
     for (live_decl, ahead_decl) in [
         ("width:160px;".to_string(), "width:10rem;".to_string()),
         ("height:48px;".into(), "height:48px;".into()),
-        ("margin-left:-8px;".into(), "margin-left:-0.5em;".into()),
-        ("font-size:24px;".into(), "font-size:1.5em;".into()),
-        ("line-height:20px;".into(), "line-height:1.25em;".into()),
+        ("margin-left:-0.5em;".into(), "margin-left:-0.5em;".into()),
+        ("padding-left:0.5em;".into(), "padding-left:0.5em;".into()),
+        ("font-size:1.5em;".into(), "font-size:1.5em;".into()),
+        ("line-height:1.25em;".into(), "line-height:1.25em;".into()),
         (
-            "letter-spacing:1.6px;".into(),
+            "letter-spacing:0.1em;".into(),
             "letter-spacing:0.1em;".into(),
         ),
         (
@@ -437,6 +447,38 @@ fn relative_lengths_are_pixels_live_and_units_ahead_of_time() {
     ] {
         assert!(live.contains(&live_decl), "{live_decl} in {live}");
         assert!(ahead.contains(&ahead_decl), "{ahead_decl} in {ahead}");
+    }
+}
+
+#[test]
+fn scalar_viewport_units_stay_authored_on_both_web_targets() {
+    use exact_kernel::{StyleId, StyleProps, StyleValue, ViewportUnit};
+    // A container unit is not built on these rows (LLP 1123 D16), which refuse it
+    for unit in ViewportUnit::ALL.into_iter().filter(|u| !u.is_container()) {
+        for (id, name) in [
+            (StyleId::FontSize, "font-size"),
+            (StyleId::LineHeight, "line-height"),
+            (StyleId::LetterSpacing, "letter-spacing"),
+            (StyleId::TextIndent, "text-indent"),
+            (StyleId::RowGap, "row-gap"),
+            (StyleId::ColumnGap, "column-gap"),
+            (StyleId::BorderWidthTop, "border-top-width"),
+            (StyleId::BorderSpacing, "border-spacing"),
+            (StyleId::ShapeMargin, "shape-margin"),
+        ] {
+            let value = format!("2{}", unit.name());
+            let mut style = StyleProps::default();
+            style
+                .set_dynamic(id, &StyleValue::Text(value.clone().into()))
+                .unwrap();
+            for (css, skipped) in [
+                css_text(&style, &[]),
+                exact_web::css::css_text_relative(&style, &[]),
+            ] {
+                assert!(skipped.is_empty(), "{skipped:?}");
+                assert!(css.contains(&format!("{name}:{value};")), "{css}");
+            }
+        }
     }
 }
 
@@ -601,6 +643,7 @@ fn explicit_clears_preserve_special_host_row_contracts() {
             "--exact-placeholder-color:initial;",
             false,
         ),
+        (BackdropColor, "--exact-backdrop-color:initial;", false),
         (
             TintColor,
             "--exact-tint:var(--exact-symbol, var(--exact-accent, AccentColor));",
@@ -669,6 +712,35 @@ fn press_haptic_is_the_glues_property_and_a_rotation_skips_nothing() {
     assert_eq!(css, "rotate:3deg;--exact-press-haptic:impact-medium;");
     assert!(skipped.is_empty(), "{skipped:?}");
     assert_eq!(declared(&[(StyleId::PressHaptic, text("none"))]), "");
+}
+
+/// `-exact-symbol-effect` is the custom property navigation/symbol.js plays
+/// for the three effects the web stands in for, and nothing for the rest
+/// (LLP 1077 D12).
+#[test]
+fn a_symbol_effect_is_the_stand_ins_property() {
+    use exact_kernel::StyleId;
+    for effect in ["bounce", "pulse", "scale"] {
+        let css = declared(&[(StyleId::SymbolEffect, text(effect))]);
+        assert_eq!(css, format!("--exact-symbol-effect:{effect};"));
+    }
+    for effect in ["none", "wiggle", "rotate", "replace"] {
+        assert_eq!(declared(&[(StyleId::SymbolEffect, text(effect))]), "");
+    }
+}
+
+#[test]
+fn accent_color_auto_resets_authored_spinner_accent() {
+    use exact_kernel::StyleId;
+    assert_eq!(
+        declared(&[(StyleId::AccentColor, text("auto"))]),
+        "accent-color:auto;--exact-accent:AccentColor;--exact-accent-said:var(--exact-accent-design);"
+    );
+    let authored = declared(&[(StyleId::AccentColor, text("#ff0000"))]);
+    assert_eq!(
+        authored,
+        "accent-color:rgba(255,0,0,1);--exact-accent:rgba(255,0,0,1);--exact-accent-said:rgba(255,0,0,1);"
+    );
 }
 
 /// The pressed paint is three custom properties input-glue.js reads from
@@ -741,6 +813,26 @@ fn user_select_writes_the_webkit_name_too() {
         assert!(skipped.is_empty(), "{skipped:?}");
         assert!(
             css.contains(&format!("-webkit-user-select:{value};user-select:{value};")),
+            "{css}"
+        );
+    }
+}
+
+/// WebKit and Chromium require `-webkit-box-decoration-break` alongside the
+/// standard name (CSS Fragmentation 3 §5.1, LLP 1093 §5).
+#[test]
+fn box_decoration_break_writes_the_webkit_name_too() {
+    use exact_kernel::{StyleId, StyleProps, StyleValue};
+    for value in ["slice", "clone"] {
+        let mut s = StyleProps::default();
+        s.set_dynamic(StyleId::BoxDecorationBreak, &StyleValue::Text(value.into()))
+            .unwrap();
+        let (css, skipped) = css_text(&s, &[]);
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert!(
+            css.contains(&format!(
+                "-webkit-box-decoration-break:{value};box-decoration-break:{value};"
+            )),
             "{css}"
         );
     }

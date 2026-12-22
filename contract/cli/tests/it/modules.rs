@@ -5,6 +5,7 @@
 //! `file:` dependency installs it.
 
 #[cfg(unix)]
+use crate::source::{boxed, Source};
 use std::os::unix::fs::symlink as symlink_dir;
 #[cfg(windows)]
 use std::os::windows::fs::symlink_dir;
@@ -26,6 +27,15 @@ impl App {
         )
         .unwrap();
         Self(path.canonicalize().unwrap())
+    }
+    fn compile_for_rust(
+        &self,
+        body: &str,
+    ) -> Result<(exact_plan::Plan, std::collections::BTreeSet<String>), Vec<contract::CompileError>>
+    {
+        let path = self.0.join("app.contract");
+        std::fs::write(&path, format!("{HEAD}{body}")).unwrap();
+        contract::compile_path_for_rust(&path)
     }
     fn compile(&self, body: &str) -> Result<exact_plan::Plan, Vec<contract::CompileError>> {
         let path = self.0.join("app.contract");
@@ -181,7 +191,7 @@ impl exact_runner::DataSource for NoData {
     }
 }
 
-fn logs(r: &exact_runner::Runner<NoData>) -> String {
+fn logs<D: exact_runner::DataSource>(r: &exact_runner::Runner<D>) -> String {
     exact_runner::agent::handle(r, r#"{"op":"logs"}"#)
 }
 
@@ -196,13 +206,13 @@ fn an_unbound_module_answers_its_default_or_the_preferred_value() {
     let plan = app.compile(APP).unwrap_or_else(|e| panic!("{e:?}"));
     let mut r = exact_runner::Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         exact_kernel::Kernel::with_monospace(),
         Default::default(),
         "/",
     )
     .unwrap();
-    let status = |r: &exact_runner::Runner<NoData>| format!("{:?}", r.resource("status"));
+    let status = |r: &exact_runner::Runner<Source>| format!("{:?}", r.resource("status"));
     assert!(
         status(&r).contains("\"prompt\""),
         "{} {}",
@@ -238,7 +248,10 @@ fn an_unbound_module_answers_its_default_or_the_preferred_value() {
 
 /// The host's part, as a native host plays it: each request dispatched (a
 /// held one parked), released work run, and each outcome fulfilled.
-fn pump(r: &mut exact_runner::Runner<NoData>, parked: &mut Vec<(u64, u64)>) {
+fn pump<D: exact_runner::DataSource>(
+    r: &mut exact_runner::Runner<D>,
+    parked: &mut Vec<(u64, u64)>,
+) {
     for out in r.take_requests() {
         let token = out
             .request
@@ -255,14 +268,18 @@ fn pump(r: &mut exact_runner::Runner<NoData>, parked: &mut Vec<(u64, u64)>) {
     r.apply_announced();
 }
 
-fn run(r: &mut exact_runner::Runner<NoData>, ticket: u64, dispatch: exact_runner::Dispatch) {
+fn run<D: exact_runner::DataSource>(
+    r: &mut exact_runner::Runner<D>,
+    ticket: u64,
+    dispatch: exact_runner::Dispatch,
+) {
     if let exact_runner::Dispatch::Run(exact_runner::Work::Now(work)) = dispatch {
         r.fulfill(ticket, work()).unwrap();
     }
 }
 
-fn answer(
-    r: &mut exact_runner::Runner<NoData>,
+fn answer<D: exact_runner::DataSource>(
+    r: &mut exact_runner::Runner<D>,
     op: &str,
     capability: &str,
     answer: &str,
@@ -287,13 +304,13 @@ fn a_module_send_waits_on_the_agent_s_permission_and_position_tickets() {
     let plan = app.compile(APP).unwrap_or_else(|e| panic!("{e:?}"));
     let mut r = exact_runner::Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         exact_kernel::Kernel::with_monospace(),
         Default::default(),
         "/",
     )
     .unwrap();
-    let show = |r: &exact_runner::Runner<NoData>, name: &str| {
+    let show = |r: &exact_runner::Runner<Source>, name: &str| {
         format!("{:?}", r.resource(name).or(r.slot(name)))
     };
     let mut parked = Vec::new();
@@ -353,7 +370,7 @@ fn a_position_ticket_times_out_on_the_agent_clock() {
     let plan = app.compile(body).unwrap_or_else(|e| panic!("{e:?}"));
     let mut r = exact_runner::Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         exact_kernel::Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -391,64 +408,98 @@ fn a_position_ticket_times_out_on_the_agent_clock() {
     );
 }
 
-/// LLP 1133.002 D10 through the substitute: precise location for a task.
-/// While `granted` and `approximate` the send waits on a `precision` ticket;
-/// `allow` raises `accuracy` and the send answers the status; declined, it
-/// answers the status unchanged, never a failure; once `precise`, at once.
+struct LocationData(&'static str);
+impl exact_runner::DataSource for LocationData {
+    fn query(
+        &mut self,
+        source: &str,
+        args: &[exact_runner::Value],
+    ) -> Result<exact_runner::Value, exact_runner::DataError> {
+        NoData.query(source, args)
+    }
+    fn grants(&self) -> &str {
+        self.0
+    }
+}
+
+/// LLP 1133.002 D7, D10, D14: only the full grant can raise precision.
 #[test]
-fn a_precision_ticket_raises_the_status_or_answers_it_unchanged() {
+fn a_precision_request_respects_the_grant_ceiling_and_ticket_answers() {
     let app = App::new("precision");
     let head = "use requestPreciseLocation from \"@exact/geolocation\"\n";
     let body = format!("{head}component App\n  resource status = geolocationStatus() as shape GeolocationStatus\n  mutation raised as shape GeolocationStatus\n  action raise\n    send raised = requestPreciseLocation(purposeKey=\"forecastPurpose\")\n  view\n    text status.accuracy\n");
     let plan = app.compile(&body).unwrap_or_else(|e| panic!("{e:?}"));
-    let mut r = exact_runner::Runner::boot(
-        plan,
-        NoData,
-        exact_kernel::Kernel::with_monospace(),
-        Default::default(),
-        "/",
-    )
-    .unwrap();
-    let mut parked = Vec::new();
-    let show = |r: &exact_runner::Runner<NoData>, name: &str| {
-        format!("{:?}", r.resource(name).or(r.slot(name)))
-    };
-    r.act("raise", Vec::new()).unwrap();
-    pump(&mut r, &mut parked);
-    answer(&mut r, "tap", "permission", "allow");
-    pump(&mut r, &mut parked);
-    assert!(
-        show(&r, "status").contains("\"approximate\""),
-        "{}",
-        show(&r, "status")
-    );
-    answer(&mut r, "tap", "precision", "deny");
-    pump(&mut r, &mut parked);
-    assert!(
-        show(&r, "raised").contains("\"approximate\""),
-        "declined is the status unchanged: {}",
-        show(&r, "raised")
-    );
-    r.act("raise", Vec::new()).unwrap();
-    pump(&mut r, &mut parked);
-    answer(&mut r, "tap", "precision", "allow");
-    pump(&mut r, &mut parked);
-    assert!(
-        show(&r, "raised").contains("\"precise\""),
-        "{}",
-        show(&r, "raised")
-    );
-    assert!(
-        show(&r, "status").contains("\"precise\""),
-        "{}",
-        show(&r, "status")
-    );
-    r.act("raise", Vec::new()).unwrap();
-    pump(&mut r, &mut parked);
-    assert!(
-        r.device_holds().is_empty(),
-        "precise already: answered at once"
-    );
+    for (grant, accuracy) in [
+        (
+            "device.geolocation-approximate locationPurpose",
+            "approximate",
+        ),
+        ("device.geolocation locationPurpose", "precise"),
+    ] {
+        let mut r = exact_runner::Runner::boot(
+            plan.clone(),
+            boxed(LocationData(grant)),
+            exact_kernel::Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        let mut parked = Vec::new();
+        let show = |r: &exact_runner::Runner<Source>, name: &str| {
+            format!("{:?}", r.resource(name).or(r.slot(name)))
+        };
+        r.act("raise", Vec::new()).unwrap();
+        pump(&mut r, &mut parked);
+        answer(&mut r, "tap", "permission", "allow");
+        pump(&mut r, &mut parked);
+        assert!(
+            r.device_holds().is_empty(),
+            "{grant}: {:?}",
+            r.device_holds()
+        );
+        assert!(
+            show(&r, "raised").contains(&format!("\"{accuracy}\"")),
+            "{}",
+            show(&r, "raised")
+        );
+        if accuracy == "precise" {
+            r.extension_agent(r#"{"op":"prefer","extension":{"geolocation.geolocationStatus":{"available":true,"accuracy":"approximate"}}}"#)
+                .unwrap().1.unwrap();
+            for choice in ["deny", "cancel", "allow"] {
+                r.act("raise", Vec::new()).unwrap();
+                pump(&mut r, &mut parked);
+                answer(&mut r, "tap", "precision", choice);
+                pump(&mut r, &mut parked);
+                let expected = if choice == "allow" {
+                    "precise"
+                } else {
+                    "approximate"
+                };
+                assert!(
+                    show(&r, "raised").contains(&format!("\"{expected}\"")),
+                    "{choice}: {}",
+                    show(&r, "raised")
+                );
+                assert!(
+                    show(&r, "status").contains(&format!("\"{expected}\"")),
+                    "{choice}: {}",
+                    show(&r, "status")
+                );
+            }
+        }
+        r.act("raise", Vec::new()).unwrap();
+        pump(&mut r, &mut parked);
+        assert!(r.device_holds().is_empty(), "{grant}: answered at once");
+        r.set_module_target("web");
+        r.act("raise", Vec::new()).unwrap();
+        pump(&mut r, &mut parked);
+        assert!(r.device_holds().is_empty());
+        assert!(
+            logs(&r).contains("geolocation.requestPreciseLocation: NotSupportedError"),
+            "{}",
+            logs(&r)
+        );
+    }
 }
 
 /// LLP 1133.002 D6, D13: an app that reads or sends a module's name writes
@@ -520,7 +571,7 @@ fn a_bound_module_answers_through_the_native_slot() {
     let plan = app.compile(APP).unwrap_or_else(|e| panic!("{e:?}"));
     let mut r = exact_runner::Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         exact_kernel::Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -540,7 +591,7 @@ fn a_bound_module_answers_through_the_native_slot() {
     })));
     r.bind_extensions(&["geolocation"], &[]);
     r.apply_announced();
-    let pump = |r: &mut exact_runner::Runner<NoData>| {
+    let pump = |r: &mut exact_runner::Runner<Source>| {
         for out in r.take_requests() {
             let exact_runner::Dispatch::Run(exact_runner::Work::Later(work)) =
                 r.native_work(&out.request)
@@ -553,7 +604,7 @@ fn a_bound_module_answers_through_the_native_slot() {
         }
     };
     pump(&mut r);
-    let show = |r: &exact_runner::Runner<NoData>, name: &str| {
+    let show = |r: &exact_runner::Runner<Source>, name: &str| {
         format!("{:?}", r.resource(name).or(r.slot(name)))
     };
     assert!(
@@ -584,7 +635,7 @@ fn a_synchronous_form_answers_from_the_substitute_until_its_module_is_bound() {
     let plan = app.compile(APP).unwrap_or_else(|e| panic!("{e:?}"));
     let mut r = exact_runner::Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         exact_kernel::Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -618,6 +669,231 @@ fn a_synchronous_form_answers_from_the_substitute_until_its_module_is_bound() {
     assert_eq!(now(r#"{"op":"level"}"#), r#"{"state":"module"}"#);
     r.bind_extensions(&["geolocation"], &[]);
     assert_eq!(now(status), r#"{"state":"module"}"#);
+}
+
+#[test]
+fn rust_shapes_exclude_module_call_records() {
+    let app = App::new("rust-shapes");
+    for body in [APP, "component App\n  view\n    text \"unused import\"\n"] {
+        let (plan, call_records) = app
+            .compile_for_rust(&format!(
+                "shape Local__options\n  position: GeolocationPosition\nshape getCurrentPosition__custom\n  value: number\n{body}"
+            ))
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let plan = exact_plan::Plan::decode(&plan.encode()).unwrap();
+        let rust = contract::rust(&plan, &call_records).unwrap();
+        for call in [
+            "getCurrentPosition",
+            "watchPosition",
+            "requestPreciseLocation",
+        ] {
+            for suffix in ["options", "apple", "android"] {
+                assert!(
+                    !rust.contains(&format!("/// Contract `shape {call}__{suffix}`.")),
+                    "{call}__{suffix}\n{rust}"
+                );
+            }
+        }
+        for name in [
+            "GeolocationPosition",
+            "GeolocationCoordinates",
+            "GeolocationStatus",
+            "LocalOptions",
+            "GetCurrentPositionCustom",
+        ] {
+            assert!(
+                rust.contains(&format!("pub struct {name} {{")),
+                "{name}\n{rust}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rust_shapes_preserve_scoped_names_that_look_like_call_records() {
+    let app = App::new("rust-scoped-options");
+    std::fs::write(
+        app.0.join("options.contract"),
+        "shape geolocationStatus\n  value: number\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app.0.join("web.contract"),
+        "shape getCurrentPosition\n  value: number\n",
+    )
+    .unwrap();
+    let (plan, call_records) = app
+        .compile_for_rust(&format!(
+            "use geolocationStatus as StatusRow from \"./options.contract\"\nuse getCurrentPosition as PositionRow from \"./web.contract\"\n{APP}"
+        ))
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let plan = exact_plan::Plan::decode(&plan.encode()).unwrap();
+    let rust = contract::rust(&plan, &call_records).unwrap();
+    for (module, suffix, name) in [
+        ("geolocationStatus", "options", "GeolocationStatusOptions"),
+        ("getCurrentPosition", "web", "GetCurrentPositionWeb"),
+    ] {
+        assert!(plan.module_named(module).is_some());
+        let scoped = format!("{module}__{suffix}");
+        assert!(plan.types.iter().any(|row| plan.str(row.name) == scoped));
+        assert!(!call_records.contains(&scoped));
+        assert!(rust.contains(&format!("pub struct {name} {{")), "{rust}");
+    }
+    assert!(call_records.contains("getCurrentPosition__options"));
+    assert!(call_records.contains("getCurrentPosition__android"));
+    assert!(
+        !rust.contains("pub struct GetCurrentPositionOptions {"),
+        "{rust}"
+    );
+    assert!(
+        !rust.contains("pub struct GetCurrentPositionAndroid {"),
+        "{rust}"
+    );
+}
+
+#[test]
+fn rust_shapes_preserve_authored_module_option_records() {
+    let app = App::new("rust-authored-options");
+    let package = app.0.join("node_modules/@scratch/records");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(
+        package.join("package.json"),
+        r#"{"name":"@scratch/records","exports":{".":"./exact.json"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        package.join("exact.json"),
+        r#"{
+  "kind": "interface", "name": "@scratch/records", "version": "1.0.0",
+  "shapes": {
+    "Fetch__input": {"value": "string"},
+    "Fetch__unused": {"count": "number"},
+    "Fetch__android": {"quality": "option<number>"},
+    "Envelope": {"input": "Fetch__input"}
+  },
+  "names": [{"source": "Fetch", "options": {
+    "input": "option<Fetch__input>", "unused": "option<Fetch__unused>",
+    "android": "option<Fetch__android>"
+  }, "answers": "Envelope"}]
+}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        app.0.join("app.contract"),
+        "use Fetch, Envelope from \"@scratch/records\"\ncomponent App\n  resource result = Fetch() as shape Envelope\n  view\n    text result.input.value\n",
+    )
+    .unwrap();
+    let (plan, call_records) = contract::compile_path_for_rust(&app.0.join("app.contract"))
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let plan = exact_plan::Plan::decode(&plan.encode()).unwrap();
+    let rust = contract::rust(&plan, &call_records).unwrap();
+    for name in ["Envelope", "FetchInput", "FetchUnused", "FetchAndroid"] {
+        assert!(
+            rust.contains(&format!("pub struct {name} {{")),
+            "{name}\n{rust}"
+        );
+    }
+    assert!(rust.contains("pub input: FetchInput,"), "{rust}");
+    assert!(!rust.contains("pub struct FetchOptions {"), "{rust}");
+}
+
+#[test]
+fn rust_shapes_include_call_records_reached_from_authored_shapes() {
+    let app = App::new("rust-reached-options");
+    for ty in [
+        "getCurrentPosition__options",
+        "option<getCurrentPosition__options>[]",
+        "option<getCurrentPosition__apple>[]",
+    ] {
+        let (plan, call_records) = app
+            .compile_for_rust(&format!("shape Saved\n  options: {ty}\n{APP}"))
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let plan = exact_plan::Plan::decode(&plan.encode()).unwrap();
+        let rust = contract::rust(&plan, &call_records).unwrap();
+        assert!(rust.contains("pub struct Saved {"), "{rust}");
+        assert!(
+            rust.contains("pub struct GetCurrentPositionApple {"),
+            "{rust}"
+        );
+        let options = ty.contains("__options");
+        for name in ["GetCurrentPositionOptions", "GetCurrentPositionAndroid"] {
+            assert_eq!(
+                rust.contains(&format!("pub struct {name} {{")),
+                options,
+                "{rust}"
+            );
+        }
+        assert!(
+            !rust.contains("pub struct WatchPositionOptions {"),
+            "{rust}"
+        );
+        let collision = if options {
+            "GetCurrentPositionOptions"
+        } else {
+            "GetCurrentPositionApple"
+        };
+        let (plan, call_records) = app
+            .compile_for_rust(&format!(
+                "shape {collision}\n  unrelated: string\nshape Saved\n  options: {ty}\n{APP}"
+            ))
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let error = contract::rust(&plan, &call_records).unwrap_err();
+        assert!(
+            error.contains(collision) && error.contains("both become Rust"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn rust_shapes_include_call_records_used_as_data_results() {
+    let app = App::new("rust-result-options");
+    let (plan, call_records) = app
+        .compile_for_rust(
+            "component App\n  resource options = loadOptions() as shape getCurrentPosition__options\n  view\n    text \"options\"\n",
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let plan = exact_plan::Plan::decode(&plan.encode()).unwrap();
+    let rust = contract::rust(&plan, &call_records).unwrap();
+    for expected in [
+        "pub struct GetCurrentPositionOptions {",
+        "pub struct GetCurrentPositionApple {",
+        "pub struct GetCurrentPositionAndroid {",
+        "impl ContractValue for GetCurrentPositionOptions {",
+        "impl ::core::convert::From<&GetCurrentPositionOptions> for ::exact_runner::Value {",
+        "impl ::core::convert::TryFrom<&::exact_runner::Value> for GetCurrentPositionOptions {",
+    ] {
+        assert!(rust.contains(expected), "{expected}\n{rust}");
+    }
+    assert!(
+        !rust.contains("pub struct WatchPositionOptions {"),
+        "{rust}"
+    );
+}
+
+#[test]
+fn rust_shapes_include_call_records_used_as_data_parameters() {
+    let app = App::new("rust-parameter-options");
+    let (plan, call_records) = app
+        .compile_for_rust(
+            "component App\n  state options: option<getCurrentPosition__options>[] = []\n  resource saved = saveOptions(options) as shape bool\n  view\n    text \"options\"\n",
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let plan = exact_plan::Plan::decode(&plan.encode()).unwrap();
+    let rust = contract::rust(&plan, &call_records).unwrap();
+    for expected in [
+        "pub struct GetCurrentPositionOptions {",
+        "pub struct GetCurrentPositionApple {",
+        "pub struct GetCurrentPositionAndroid {",
+        "pub apple: ::core::option::Option<GetCurrentPositionApple>,",
+        "pub android: ::core::option::Option<GetCurrentPositionAndroid>,",
+    ] {
+        assert!(rust.contains(expected), "{expected}\n{rust}");
+    }
+    assert!(
+        !rust.contains("pub struct WatchPositionOptions {"),
+        "{rust}"
+    );
 }
 
 #[test]
@@ -670,20 +946,23 @@ fn a_modules_shapes_may_take_names_rust_predefines() {
   "name": "@scratch/prelude",
   "version": "1.0.0",
   "shapes": {
+    "Input": {"value": "string"},
     "Option": {"values": "string[]", "result": "option<Result>"},
     "Result": {"items": "Vec[]", "mode": "enum<a|b>"},
     "Vec": {"first": "option<String>", "all": "String[]"},
     "String": {"count": "number", "flag": "bool"},
     "ModuleValue": {"inner": "option<Option>"}
   },
-  "names": [{"send": "fetch", "request": true, "options": {"limit": "option<number>"}, "answers": "ModuleValue"}]
+  "names": [{"send": "fetch", "request": true, "options": {"limit": "option<number>", "input": "option<Input>"}, "answers": "ModuleValue"}]
 }"#,
     )
     .unwrap();
     let source = "use fetch, ModuleValue from \"@scratch/prelude\"\ncomponent App\n  mutation got as shape ModuleValue\n  action go\n    send got = fetch(limit=3)\n  view\n    text \"x\"\n";
     std::fs::write(app.0.join("app.contract"), source).unwrap();
-    let (plan, _) = contract::compile_path_all(&app.0.join("app.contract"), false)
+    let (plan, call_records) = contract::compile_path_for_rust(&app.0.join("app.contract"))
         .unwrap_or_else(|e| panic!("{e:?}"));
+    let shapes = contract::rust(&plan, &call_records).unwrap();
+    assert!(shapes.contains("pub struct Input {"), "{shapes}");
     let rust = contract::module_rust(&plan).unwrap();
     for name in ["Option", "Result", "Vec", "String", "ModuleValue"] {
         assert!(
@@ -720,4 +999,456 @@ fn a_modules_shapes_may_take_names_rust_predefines() {
             .count();
         assert_eq!(unqualified, 0, "bare `{bare}` in:\n{rust}");
     }
+}
+
+/// A package written into `app`'s `node_modules` as `@scratch/<name>`.
+fn scratch_package(app: &App, name: &str, declaration: &str) {
+    let package = app.0.join("node_modules/@scratch").join(name);
+    std::fs::create_dir_all(&package).unwrap();
+    let manifest = format!(
+        r#"{{"name": "@scratch/{name}", "version": "1.0.0", "exports": {{".": "./exact.json"}}}}"#
+    );
+    std::fs::write(package.join("package.json"), manifest).unwrap();
+    std::fs::write(package.join("exact.json"), declaration).unwrap();
+}
+
+#[test]
+fn a_value_passed_whole_as_json_may_be_a_list_and_binds_in_rust_as_json() {
+    // `json<T>` holds any JSON value's type a declaration may name (#316).
+    let app = App::new("rust-json");
+    let declaration = |records: &str| {
+        format!(
+            r#"{{
+  "kind": "interface", "name": "@scratch/cloud", "version": "1.0.0",
+  "shapes": {{ "CloudRecordWrite": {{ "key": "string" }}, "Done": {{ "ok": "bool" }} }},
+  "names": [
+    {{ "send": "write", "request": true, "contract": false, "answers": "json<CloudRecordWrite[]>",
+       "options": {{ "records": "{records}", "extra": "option<json<CloudRecordWrite>[]>" }} }},
+    {{ "send": "flush", "request": true, "answers": "Done" }}
+  ]
+}}"#
+        )
+    };
+    scratch_package(&app, "cloud", &declaration("json<CloudRecordWrite[]>"));
+    let source = "use flush, Done from \"@scratch/cloud\"\ncomponent App\n  mutation done as shape Done\n  action go\n    send done = flush()\n  view\n    text \"x\"\n";
+    std::fs::write(app.0.join("app.contract"), source).unwrap();
+    let (plan, _) = contract::compile_path_for_rust(&app.0.join("app.contract"))
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let rust = contract::module_rust(&plan).unwrap();
+    for expected in [
+        "pub records: ::exact_data::modules::serde_json::Value,",
+        "pub extra: ::core::option::Option<::std::vec::Vec<::exact_data::modules::serde_json::Value>>,",
+        // The body carries the value as `put` encodes it: a JSON null as null
+        // (exact-data's `a_json_null_is_sent_and_an_absent_option_is_omitted`).
+        "::exact_data::modules::put(&mut o, \"records\", &self.records)?;",
+    ] {
+        assert!(rust.contains(expected), "{expected}\n---\n{rust}");
+    }
+    // What JSON cannot carry is refused, naming what `json<T>` holds.
+    for refused in ["json<bytes>", "json<handle<file>>", "json<json<Done>>"] {
+        scratch_package(&app, "cloud", &declaration(refused));
+        let errors = contract::compile_path_for_rust(&app.0.join("app.contract")).unwrap_err();
+        let text = format!("{errors:?}");
+        assert!(
+            text.contains(&format!("`{refused}` is not a JSON value's type"))
+                && text.contains("`option<T>` or `T[]` of one"),
+            "{refused}: {text}"
+        );
+    }
+}
+
+#[test]
+fn an_implementations_names_keep_their_owner_and_bind_through_the_interface() {
+    let app = App::new("implementation");
+    scratch_package(
+        &app,
+        "sensor",
+        r#"{"kind":"interface","name":"@scratch/sensor","grants":["device.sensor"],
+            "shapes":{"Shared":{"ok":"bool"}},"names":[{"source":"available","answers":"bool","substitute":{"default":false}}]}"#,
+    );
+    let package = app.0.join("node_modules/@scratch/sensor");
+    std::fs::write(
+        package.join("package.json"),
+        r#"{"name":"@scratch/sensor","version":"1.0.0","exports":{
+            ".":"./exact.json","./apple":"./apple/exact.json"}}"#,
+    )
+    .unwrap();
+    std::fs::create_dir(package.join("apple")).unwrap();
+    std::fs::write(
+        package.join("apple/exact.json"),
+        r#"{"kind":"implementation","implements":"@scratch/sensor@^1.0","platform":"apple",
+            "targets":["ios","tvos"],"shapes":{"Reading":{"value":"number"}},
+            "names":[
+              {"source":"reading","live":true,"answers":"Reading","sync":{"name":"readingSync","from":"read"},
+               "substitute":{"default":{"value":0},"targets":{"ios":{"value":9}}}},
+              {"send":"sample","targets":["ios"],"answers":"Reading","options":{"count":"number"},
+               "substitute":{"unsupported":["web"]}},
+              {"source":"sharedReading","answers":"Shared","substitute":{"default":{"ok":true}}},
+              {"send":"raw","contract":false,"answers":"Reading"}]}"#,
+    )
+    .unwrap();
+    let path = app.0.join("app.contract");
+    let body = r#"component App
+  resource now = reading() as shape Reading
+  resource shared = sharedReading() as shape Shared
+  resource supported = available() as shape bool
+  mutation last as shape Reading
+  action sampleNow
+    send last = sample(count=2)
+  view
+    text `${now.value}`
+"#;
+    std::fs::write(
+        &path,
+        format!("use reading, sharedReading, sample, Reading from \"@scratch/sensor/apple\"\nuse Shared, available from \"@scratch/sensor\"\n{body}"),
+    )
+    .unwrap();
+    let (plan, _) = contract::compile_path_for_rust(&path).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(
+        plan.package_extensions().get("sensor"),
+        Some(&"@scratch/sensor")
+    );
+    let row = plan
+        .modules
+        .iter()
+        .find(|m| plan.str(m.declared) == "reading")
+        .unwrap();
+    let sub: serde_json::Value = serde_json::from_str(plan.str(row.substitute)).unwrap();
+    assert_eq!(sub["owner"], "@scratch/sensor/apple");
+    assert_eq!(sub["grants"], serde_json::json!(["device.sensor"]));
+    assert_eq!(sub["targets"]["ios"]["value"], 9);
+    assert_eq!(
+        sub["implementationTargets"],
+        serde_json::json!(["ios", "tvos"])
+    );
+    assert_eq!(plan.str(row.sync), "readingSync");
+    let rust = contract::module_rust(&plan).unwrap();
+    assert!(rust.contains("pub mod sensor"), "{rust}");
+    assert!(rust.contains("pub count: ::core::primitive::f64"), "{rust}");
+    let mut runner = exact_runner::Runner::boot(
+        plan,
+        boxed(LocationData("device.sensor")),
+        exact_kernel::Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    runner.set_module_target("linux");
+    runner.bind_extensions(&["sensor"], &[]);
+    assert!(format!("{:?}", runner.resource("now")).contains("Number(0.0)"));
+    runner.act("sampleNow", Vec::new()).unwrap();
+    pump(&mut runner, &mut Vec::new());
+    assert!(
+        logs(&runner).contains("NotSupportedError"),
+        "{}",
+        logs(&runner)
+    );
+    assert!(runner.device_holds().is_empty());
+
+    std::fs::write(
+        &path,
+        format!("use reading, Reading from \"@scratch/sensor\"\n{body}"),
+    )
+    .unwrap();
+    let errors = contract::compile_path_all(&path, false)
+        .err()
+        .expect("interface import refused");
+    assert!(
+        errors.iter().any(|e| e.id == "contract-use-unknown"),
+        "{errors:?}"
+    );
+
+    std::fs::write(&path, "component App\n  view\n    text \"data only\"\n").unwrap();
+    std::fs::write(
+        app.0.join("app.ts"),
+        "import { raw } from '@scratch/sensor/apple';\n",
+    )
+    .unwrap();
+    let (plan, _) = contract::compile_path_all(&path, false).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(plan.modules.iter().any(|m| plan.str(m.declared) == "raw"));
+
+    scratch_package(
+        &app,
+        "sensor-fast",
+        r#"{
+        "kind":"implementation","implements":"@scratch/sensor@^1.0","targets":["ios"],
+        "names":[{"source":"fast","answers":"Shared","substitute":{"default":{"ok":true}}}]
+    }"#,
+    );
+    std::fs::remove_file(app.0.join("app.ts")).unwrap();
+    std::fs::write(
+        app.0.join("package.json"),
+        r#"{"dependencies":{"@scratch/sensor-fast":"1.0.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(&path, "use fast from \"@scratch/sensor-fast\"\nuse Shared from \"@scratch/sensor\"\ncomponent App\n  resource status = fast() as shape Shared\n  view\n    text \"fast\"\n").unwrap();
+    let (plan, _) = contract::compile_path_all(&path, false).unwrap_or_else(|e| panic!("{e:?}"));
+    let row = plan
+        .modules
+        .iter()
+        .find(|m| plan.str(m.declared) == "fast")
+        .unwrap();
+    let sub: serde_json::Value = serde_json::from_str(plan.str(row.substitute)).unwrap();
+    assert_eq!(sub["owner"], "@scratch/sensor-fast");
+    assert_eq!(plan.str(row.extension), "sensor");
+    assert_eq!(sub["implementationTargets"], serde_json::json!(["ios"]));
+}
+
+#[test]
+fn an_implementation_send_retains_primitive_interface_dependencies() {
+    let app = App::new("primitive-interface");
+    scratch_package(
+        &app,
+        "sensor",
+        r#"{"kind":"interface","name":"@scratch/sensor","names":[
+          {"source":"reading","answers":"number","substitute":{"default":3}}]}"#,
+    );
+    scratch_package(
+        &app,
+        "sensor-own",
+        r#"{"kind":"implementation","implements":"@scratch/sensor@^1.0","targets":["linux"],
+          "names":[{"send":"sample","answers":"number","substitute":{"answers":"reading"}}]}"#,
+    );
+    std::fs::write(
+        app.0.join("package.json"),
+        r#"{"dependencies":{"@scratch/sensor-own":"1.0.0"}}"#,
+    )
+    .unwrap();
+    let plan = app
+        .compile(
+            r#"use sample from "@scratch/sensor-own"
+component App
+  mutation last as shape number
+  action sampleNow
+    send last = sample()
+  view
+    text "sensor"
+"#,
+        )
+        .unwrap();
+    let mut runner = exact_runner::Runner::boot(
+        plan,
+        boxed(NoData),
+        exact_kernel::Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    runner.set_module_target("linux");
+    runner.act("sampleNow", Vec::new()).unwrap();
+    pump(&mut runner, &mut Vec::new());
+    assert!(
+        format!("{:?}", runner.slot("last")).contains("Number(3.0)"),
+        "{}",
+        logs(&runner)
+    );
+}
+
+#[test]
+fn implementation_declarations_with_the_same_name_remain_distinct() {
+    let app = App::new("distinct-implementations");
+    scratch_package(
+        &app,
+        "sensor",
+        r#"{"kind":"interface","name":"@scratch/sensor","names":[{"source":"reading","answers":"number","substitute":{"default":3}}]}"#,
+    );
+    for (name, value) in [("first", 1), ("second", 2)] {
+        scratch_package(
+            &app,
+            name,
+            &format!(
+                r#"{{"kind":"implementation","implements":"@scratch/sensor@^1.0","targets":["ios"],
+            "names":[{{"source":"reading","answers":"number","sync":{{"name":"readingSync"}},"substitute":{{"default":{value}}}}}]}}"#
+            ),
+        );
+    }
+    // Both declarations are elsewhere on Linux; neither may select the other's default.
+    std::fs::write(
+        app.0.join("app.json"),
+        r#"{"app":{"id":"test.sensor","name":"Sensor"},"implementations":{"@scratch/sensor":{"ios":"@scratch/first"}}}"#,
+    )
+    .unwrap();
+    let path = app.0.join("app.contract");
+    std::fs::write(&path, "use reading as first from \"@scratch/first\"\nuse reading as second from \"@scratch/second\"\nuse reading as common from \"@scratch/sensor\"\ncomponent App\n  resource c = common() as shape number\n  resource a = first() as shape number\n  resource b = second() as shape number\n  view\n    text `${a} ${b}`\n").unwrap();
+    let (plan, _) = contract::compile_path_all(&path, false).unwrap();
+    let rust = contract::module_rust(&plan).unwrap();
+    let mut runner = exact_runner::Runner::boot(
+        plan,
+        boxed(NoData),
+        exact_kernel::Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    fn call(runner: &mut exact_runner::Runner<Source>, owner: Option<&str>) -> serde_json::Value {
+        let request = exact_runner::Request::native(
+            serde_json::json!({"extension":"sensor","owner":owner,"source":"reading","args":{}})
+                .to_string()
+                .into_bytes(),
+        );
+        let outcome = match runner.native_work(&request) {
+            exact_runner::Dispatch::Run(exact_runner::Work::Now(work)) => work(),
+            exact_runner::Dispatch::Run(exact_runner::Work::Later(work)) => {
+                let (tx, rx) = std::sync::mpsc::channel();
+                work(exact_runner::Reply::new(move |out| tx.send(out).unwrap()));
+                rx.recv().unwrap()
+            }
+            _ => panic!("a module response"),
+        };
+        let exact_runner::Outcome::Response(response) = outcome else {
+            panic!("a JSON response")
+        };
+        serde_json::from_slice(&response.body).unwrap()
+    }
+    runner.set_module_target("linux");
+    assert_eq!(call(&mut runner, None), 3);
+    for (name, expected) in [("first", 1), ("second", 2)] {
+        assert_eq!(
+            call(&mut runner, Some(&format!("@scratch/{name}"))),
+            expected
+        );
+    }
+    runner
+        .native_slot()
+        .host_call(Some(std::sync::Arc::new(|_| Ok(b"9".to_vec()))));
+    runner.advance(0.0).unwrap();
+    let synced = runner.native_slot().hosted_call().unwrap();
+    for (name, expected) in [("first", 1), ("second", 2)] {
+        let body = serde_json::json!({"extension":"sensor","owner":format!("@scratch/{name}"),"sync":"readingSync"}).to_string();
+        assert_eq!(
+            synced(body.as_bytes()).unwrap(),
+            expected.to_string().as_bytes()
+        );
+    }
+    runner
+        .native_slot()
+        .host(Some(std::sync::Arc::new(|_, reply| {
+            reply.send(exact_runner::Outcome::Response(exact_runner::Response {
+                status: 200,
+                headers: Vec::new(),
+                body: b"9".to_vec(),
+            }));
+        })));
+    runner.set_module_target("ios");
+    runner.bind_extensions(&["sensor"], &[]);
+    assert_eq!(call(&mut runner, Some("@scratch/first")), 9);
+    assert_eq!(call(&mut runner, Some("@scratch/second")), 2);
+    let state: serde_json::Value =
+        serde_json::from_str(&runner.extensions_json().unwrap()).unwrap();
+    assert_eq!(
+        state["sensor"]["names"]["reading#@scratch/second"]["route"],
+        "substitute"
+    );
+    for (name, expected) in [("first", 9), ("second", 2)] {
+        let body = serde_json::json!({"extension":"sensor","owner":format!("@scratch/{name}"),"sync":"readingSync"}).to_string();
+        assert_eq!(
+            synced(body.as_bytes()).unwrap(),
+            expected.to_string().as_bytes()
+        );
+    }
+    let functions: Vec<_> = rust
+        .lines()
+        .filter_map(|line| {
+            line.trim()
+                .strip_prefix("pub fn ")
+                .and_then(|line| line.split_once('(').map(|(name, _)| name))
+        })
+        .collect();
+    assert_eq!(functions.len(), 6, "{rust}");
+    assert_eq!(
+        functions
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        6,
+        "{rust}"
+    );
+    std::fs::remove_file(app.0.join("app.json")).unwrap();
+    std::fs::write(
+        app.0.join("package.json"),
+        r#"{"dependencies":{"@scratch/second":"1.0.0"}}"#,
+    )
+    .unwrap();
+    let errors = contract::compile_path_all(&path, false)
+        .err()
+        .expect("an unbound implementation import");
+    assert!(
+        errors.iter().any(|e| e.id == "bake-implementation-unbound"
+            && e.message.contains("binds `@scratch/second`")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn a_linked_packages_implementation_reads_its_own_interface() {
+    let app = App::new("linked-implementation");
+    let outside = app.0.with_extension("sensor");
+    let _ = std::fs::remove_dir_all(&outside);
+    std::fs::create_dir_all(outside.join("apple")).unwrap();
+    std::fs::write(
+        outside.join("package.json"),
+        r#"{"name":"@scratch/sensor","version":"1.0.0","exports":{
+            ".":"./exact.json","./apple":"./apple/exact.json"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        outside.join("exact.json"),
+        r#"{"kind":"interface","name":"@scratch/sensor","shapes":{"Shared":{"ok":"bool"}},"names":[]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        outside.join("apple/exact.json"),
+        r#"{"kind":"implementation","implements":"@scratch/sensor@^1.0","platform":"apple",
+            "targets":["ios"],"names":[{"source":"reading","answers":"Shared","substitute":{"default":{"ok":true}}}]}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(app.0.join("node_modules/@scratch")).unwrap();
+    symlink_dir(&outside, app.0.join("node_modules/@scratch/sensor")).unwrap();
+    let compiled = app.compile(
+        r#"use reading from "@scratch/sensor/apple"
+use Shared from "@scratch/sensor"
+component App
+  resource now = reading() as shape Shared
+  view
+    text "sensor"
+"#,
+    );
+    let _ = std::fs::remove_dir_all(&outside);
+    let plan = compiled.unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(plan
+        .modules
+        .iter()
+        .any(|m| plan.str(m.declared) == "reading"));
+}
+
+#[test]
+fn package_records_keep_the_declared_surface_field_order() {
+    let app = App::new("surface-order");
+    let package = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/model-viewer")
+        .canonicalize()
+        .unwrap();
+    symlink_dir(package, app.0.join("node_modules/@exact/model-viewer")).unwrap();
+    let root = app.0.join("app.contract");
+    std::fs::write(&root, r##"use ModelNode from "@exact/model-viewer"
+component App
+  view
+    canvas surface=modelViewer(nodes=[ModelNode(name="Housing", color="#0080ff", opacity=0.5, visibility="visible", occlusion="occluder", occludedOpacity=0.3)])
+"##).unwrap();
+    let plan = contract::compile_path(&root).unwrap();
+    let mut runner = exact_runner::Runner::boot(
+        plan,
+        boxed(NoData),
+        exact_kernel::Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let updates = runner.take_surface_updates();
+    assert_eq!(updates.len(), 1);
+    let args: serde_json::Value = serde_json::from_str(&updates[0].arguments_json()).unwrap();
+    assert_eq!(
+        args["nodes"][0],
+        serde_json::json!(["Housing", "#0080ff", 0.5, "visible", "occluder", 0.3])
+    );
 }

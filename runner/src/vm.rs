@@ -9,7 +9,15 @@
 //! trusted. There is no closure, no heap of the VM's own, no ambient read that
 //! is not an operand: `performanceNow()` reads the clock the runner passes in.
 
+mod constant;
+pub use constant::{eval_constant, ConstantFailure};
+mod column;
+pub use column::Column;
+mod constants;
 mod decoded;
+mod fast;
+pub(crate) use constants::Constants;
+pub(crate) use fast::{FastProg, MAX_FAST_OPS};
 mod list_call;
 mod prepared;
 use decoded::Decoded;
@@ -53,16 +61,85 @@ pub const MAX_VALUE_DEPTH: u32 = 64;
 /// forward jumps, so this bounds how many instructions an evaluation runs.
 pub const MAX_LIST_STEPS: u32 = 1 << 16;
 
+/// The deepest executable derive calls may nest in one evaluation.
+pub const MAX_CALL_DEPTH: u16 = 64;
+
 /// Only extents at least this large are remembered: smaller ones cost less
 /// to walk again than to look up.
 const REMEMBERED: u64 = 64;
 
-/// An instance's own slots — the values of the `state` a child component
+/// An instance's own storage — the values of the `state` a child component
 /// declared, one set per keyed row or shown `if`/`match` arm (LLP 1017
-/// P4c) — shared by the instance and every frame that reaches it, so a
-/// read during an update and a write applied after an action's commit see
-/// one storage.
-pub type RowSlots = Rc<RefCell<BTreeMap<u32, Value>>>;
+/// P4c), and what its own requests show (LLP 1035.005.004 D1) — shared by
+/// the instance and every frame that reaches it, so a read during an update
+/// and a write applied after an action's commit see one storage.
+pub type RowSlots = Rc<RefCell<Owned>>;
+
+/// What one instance owns.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Owned {
+    /// Its state, by slot index.
+    pub slots: BTreeMap<u32, Value>,
+    /// Its requests, one per resource its arm owns, in plan order.
+    pub requests: Vec<OwnedRequest>,
+    /// The runner's row for each mutation its arm owns that it has sent,
+    /// by the plan's mutation (LLP 1035.005.004 D6).
+    pub sends: Vec<(u32, usize)>,
+    /// The task sites this instance owns.
+    pub tasks: Vec<u32>,
+}
+
+impl Owned {
+    /// A storage holding nothing yet.
+    pub fn shared() -> RowSlots {
+        Rc::new(RefCell::new(Owned::default()))
+    }
+
+    /// What resource `resource` shows in this instance.
+    pub fn request(&self, resource: u32) -> Option<&OwnedRequest> {
+        self.requests.iter().find(|r| r.resource == resource)
+    }
+
+    /// The runner's row for this instance's sends to `mutation`, once it
+    /// has sent one.
+    pub fn send(&self, mutation: u32) -> Option<usize> {
+        self.sends
+            .iter()
+            .find(|(m, _)| *m == mutation)
+            .map(|(_, row)| *row)
+    }
+}
+
+/// One instance's request for a resource its arm owns: what its view reads,
+/// copied from the runner's row for it before each render (`owned.rs`), and
+/// that row.
+#[derive(Debug, Clone)]
+pub struct OwnedRequest {
+    /// The plan's resource.
+    pub resource: u32,
+    /// The runner's row for this instance's request, once the render that
+    /// made the instance has been followed by its asks.
+    pub row: Option<usize>,
+    /// The answer shown: the placeholder until one lands.
+    pub value: crate::held::Held,
+    /// A request is in flight.
+    pub pending: bool,
+    /// The value answers the arguments asked now (LLP 1161.001).
+    pub current: bool,
+    /// Why the latest request for the arguments asked now failed.
+    pub failed: Option<crate::failure::Failure>,
+}
+
+impl PartialEq for OwnedRequest {
+    fn eq(&self, other: &Self) -> bool {
+        self.resource == other.resource
+            && self.row == other.row
+            && crate::held::Held::same(&self.value, &other.value)
+            && self.pending == other.pending
+            && self.current == other.current
+            && self.failed == other.failed
+    }
+}
 
 /// One instance scope: what a `for` row or a `match` arm binds.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -73,8 +150,7 @@ pub struct Frame {
     pub index: Option<usize>,
     /// The `match` binding, when this scope is a `some(x)` arm.
     pub bound: Option<Value>,
-    /// The region this instance belongs to, when this scope is a row or an
-    /// arm that owns slots.
+    /// The region this instance belongs to, including arms with no state.
     pub region: Option<u32>,
     /// The instance's slots, when this scope is a row or an arm owning some.
     pub row: Option<RowSlots>,
@@ -92,6 +168,7 @@ impl Frame {
 }
 
 /// Everything an expression may read.
+#[derive(Clone, Copy)]
 pub struct Env<'a> {
     /// The plan the code belongs to.
     pub plan: &'a Plan,
@@ -112,7 +189,7 @@ pub struct Env<'a> {
     /// Derives by index; `None` while not yet settled this update.
     pub derives: &'a [Option<Value>],
     /// Resource values by index; `None` while not yet settled this update.
-    pub resources: &'a [Option<crate::held::Held>],
+    pub resources: Column<'a, Option<crate::held::Held>>,
     /// Action parameters (empty outside an action).
     pub params: &'a [Value],
     /// Enclosing instance scopes, innermost last.
@@ -120,11 +197,13 @@ pub struct Env<'a> {
     /// The clock, in milliseconds.
     pub now_ms: f64,
     /// Whether each resource has a request in flight (LLP 1016 D3).
-    pub pending_resources: &'a [bool],
+    pub pending_resources: Column<'a, bool>,
+    /// Whether each resource shows an answer to its call arguments (LLP 1161.001).
+    pub current_resources: Column<'a, bool>,
     /// Arguments whose latest request failed, by resource (LLP 1054.000.002).
-    pub failed_resources: &'a [Option<Vec<Value>>],
+    pub failed_resources: Column<'a, Option<Vec<Value>>>,
     /// Why, while `failed_resources` holds (LLP 1109 D3); may be shorter.
-    pub failed_why: &'a [Option<crate::failure::Failure>],
+    pub failed_why: Column<'a, Option<crate::failure::Failure>>,
     /// Whether each mutation has a request in flight.
     pub pending_mutations: &'a [bool],
     /// Latest mutation failure; cleared by a new send or assignment.
@@ -132,7 +211,31 @@ pub struct Env<'a> {
     /// Store dependence of settled derives, for bake provenance propagation.
     pub store_dependent_derives: &'a [bool],
     /// Store dependence of settled resources, for bake provenance propagation.
-    pub store_dependent_resources: &'a [bool],
+    pub store_dependent_resources: Column<'a, bool>,
+}
+
+/// What the instance in `env`'s frames that owns resource `i` shows of it
+/// (LLP 1035.005.004 D1): `None` for the root's.
+fn owned(env: &Env<'_>, i: usize, pc: usize) -> Result<Option<OwnedRequest>, Trap> {
+    let Some(arm) = env.plan.resources.get(i).and_then(|r| r.owner) else {
+        return Ok(None);
+    };
+    let region = env.plan.arm(arm).region.0;
+    Frame::row_of(env.frames, region)
+        .and_then(|r| r.borrow().request(i as u32).cloned())
+        .map(Some)
+        .ok_or(Trap::BadScope { pc, depth: 0 })
+}
+
+/// The runner's row for mutation `i` as read in `env`'s frames (LLP
+/// 1035.005.004 D6): `i` itself for the root's, the instance's own row for
+/// a child's, or `None` before that instance has sent it.
+fn mutation_row(env: &Env<'_>, i: usize) -> Option<usize> {
+    let Some(arm) = env.plan.mutations.get(i).and_then(|m| m.owner) else {
+        return Some(i);
+    };
+    let region = env.plan.arm(arm).region.0;
+    Frame::row_of(env.frames, region).and_then(|r| r.borrow().send(i as u32))
 }
 
 /// Take `n` list steps, or trap at `pc`.
@@ -286,12 +389,27 @@ pub struct Outcome {
     pub store_dependent: bool,
 }
 
+/// The counters one evaluation consumed. Differential semantics checks use
+/// this receipt; ordinary callers continue to use [`eval`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Accounting {
+    /// Executable derive rows entered, including a refused entry.
+    pub calls: u32,
+    /// Callback and roster list steps, including a refused step.
+    pub list_steps: u32,
+    /// The active executable-row depth after the evaluation returns.
+    pub call_depth: u16,
+}
+
 /// The plan's strings as values (`Env::strings`), each made when first read:
 /// a plan has a thousand strings and a screen's bindings read a hundred of
 /// them. A string read twice is the same object, inline text or one shared
 /// allocation, never a fresh one.
 pub struct Strings {
+    /// Host notation for strings this VM formats, fixed before the first settlement.
+    keyboard: crate::page::Keyboard,
     cells: Vec<std::cell::OnceCell<Value>>,
+    constants: Option<std::sync::Arc<Constants>>,
 }
 
 impl Strings {
@@ -299,15 +417,40 @@ impl Strings {
     pub fn new(plan: &Plan) -> Strings {
         let cells = (0..plan.strings.len()).map(|_| std::cell::OnceCell::new());
         Strings {
+            keyboard: crate::page::BootPlatform::effective_keyboard(),
             cells: cells.collect(),
+            constants: None,
         }
+    }
+
+    pub(crate) fn with_constants_and_keyboard(
+        plan: &Plan,
+        constants: std::sync::Arc<Constants>,
+        keyboard: crate::page::Keyboard,
+    ) -> Self {
+        Self {
+            keyboard,
+            constants: (!constants.is_empty()).then_some(constants),
+            ..Self::new(plan)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_constants(plan: &Plan, constants: std::sync::Arc<Constants>) -> Self {
+        Self::with_constants_and_keyboard(
+            plan,
+            constants,
+            crate::page::BootPlatform::effective_keyboard(),
+        )
     }
 
     /// A table holding `values` already (a test's: shorter than the plan's,
     /// or holding what is not text).
     pub fn of(values: impl IntoIterator<Item = Value>) -> Strings {
         Strings {
+            keyboard: crate::page::Keyboard::Unknown,
             cells: values.into_iter().map(std::cell::OnceCell::from).collect(),
+            constants: None,
         }
     }
 
@@ -375,13 +518,38 @@ pub fn instructions(code: &[u8]) -> impl Iterator<Item = Result<Instruction, Tra
         Some(next)
     })
 }
+/// Instructions reachable through at-read rows, each row scanned once.
+/// This is a dependency walk; nested offsets remain local to their bodies.
+pub fn transitive_instructions<'a>(
+    plan: &'a Plan,
+    code: &'a [u8],
+) -> impl Iterator<Item = Result<Instruction, Trap>> + 'a {
+    let mut bodies = vec![code];
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    while let Some(body) = bodies.pop() {
+        for i in instructions(body) {
+            if let Ok(i) = &i {
+                if i.op == Opcode::LoadDerive {
+                    if let Some(row) = plan.unsettled_body(i.args[0] as u32) {
+                        if seen.insert(i.args[0]) {
+                            bodies.push(plan.code(row.body));
+                        }
+                    }
+                }
+            }
+            out.push(i);
+        }
+    }
+    out.into_iter()
+}
 
 /// Whether `code` is a literal — pushes of values and `Return`, nothing
 /// read — so a binding can be told from an expression without running it
 /// (LLP 1035.002 D5: a row bound by an expression is `dynamic`). Malformed
 /// code is not a literal.
-pub fn is_literal(code: &[u8]) -> bool {
-    instructions(code).all(|i| {
+pub fn is_literal(plan: &Plan, code: &[u8]) -> bool {
+    transitive_instructions(plan, code).all(|i| {
         i.is_ok_and(|i| {
             matches!(
                 i.op,
@@ -392,7 +560,7 @@ pub fn is_literal(code: &[u8]) -> bool {
                     | Opcode::Unit
                     | Opcode::Some
                     | Opcode::Return
-            )
+            ) || i.op == Opcode::LoadDerive && plan.unsettled_body(i.args[0] as u32).is_some()
         })
     })
 }
@@ -406,12 +574,37 @@ pub fn eval(code: &[u8], env: &Env<'_>, allowed_writes: &[u32]) -> Result<Outcom
     eval_reusing(code, env, allowed_writes, &mut Scratch::default())
 }
 
+/// Evaluate as [`eval`] does and retain the shared counters after success or
+/// refusal. This is the runner side of the formal-semantics comparison.
+pub fn eval_accounted(
+    code: &[u8],
+    env: &Env<'_>,
+    allowed_writes: &[u32],
+) -> (Result<Outcome, Trap>, Accounting) {
+    let mut scratch = Scratch::default();
+    match prepare_projection(code, env, &mut scratch) {
+        Ok(Some(value)) => {
+            return (
+                Ok(Outcome {
+                    value,
+                    ..Outcome::default()
+                }),
+                Accounting::default(),
+            );
+        }
+        Err(error) => return (Err(error), Accounting::default()),
+        Ok(None) => {}
+    }
+    eval_machine_accounted(code, env, allowed_writes, &mut scratch)
+}
+
 /// Allocation storage shared by evaluations in one tree update. Values
 /// never survive an evaluation, including one that traps inside a callback.
 pub(crate) struct Scratch {
     machine: Machine<Value, Extent>,
     extents: Extents,
     decoded: Decoded,
+    fast: fast::FastScratch,
 }
 
 impl Default for Scratch {
@@ -422,6 +615,7 @@ impl Default for Scratch {
             machine,
             extents: Extents::default(),
             decoded: Decoded::default(),
+            fast: fast::FastScratch::default(),
         }
     }
 }
@@ -449,6 +643,36 @@ pub(crate) fn eval_value_reusing(
     env: &Env<'_>,
     scratch: &mut Scratch,
 ) -> Result<Value, Trap> {
+    if let Some(value) = prepare_projection(code, env, scratch)? {
+        return Ok(value);
+    }
+    if scratch.machine.pos == 0 {
+        if let Some(value) = fast::eval(code, env, &mut scratch.fast) {
+            return Ok(value);
+        }
+    }
+    Ok(eval_machine(code, env, &[], scratch)?.value)
+}
+
+/// A binding's value through its compiled program, or, when the program
+/// declines, through the general VM alone, which gives the value or the trap.
+#[inline]
+pub(crate) fn eval_compiled(
+    prog: &FastProg,
+    code: &[u8],
+    env: &Env<'_>,
+    scratch: &mut Scratch,
+) -> Result<Value, Trap> {
+    if let Some(value) = prog.eval(env, scratch) {
+        return Ok(value);
+    }
+    eval_value_general(code, env, scratch)
+}
+
+/// General-VM fallback for callers that already tried a pre-compiled `FastProg`,
+/// avoiding a second fast-path pass on miss.
+#[inline]
+fn eval_value_general(code: &[u8], env: &Env<'_>, scratch: &mut Scratch) -> Result<Value, Trap> {
     if let Some(value) = prepare_projection(code, env, scratch)? {
         return Ok(value);
     }
@@ -496,6 +720,19 @@ fn projected_string_default(code: &[u8], env: &Env<'_>, value: &Value) -> Option
     }
 }
 
+/// Observe the loads executed by one binding, including an at-read derive.
+pub(crate) fn observe_reads(code: &[u8], env: &Env<'_>, observer: ReadObserver<'_>) {
+    let _ = eval_machine_main(
+        true,
+        code,
+        env,
+        &[],
+        &mut Scratch::default(),
+        Some(observer),
+        |_| (),
+    );
+}
+
 // The general interpreter remains the oracle for a projected row field.
 fn eval_machine(
     code: &[u8],
@@ -503,17 +740,55 @@ fn eval_machine(
     allowed_writes: &[u32],
     scratch: &mut Scratch,
 ) -> Result<Outcome, Trap> {
+    eval_machine_main(false, code, env, allowed_writes, scratch, None, |_| ()).0
+}
+
+fn eval_machine_accounted(
+    code: &[u8],
+    env: &Env<'_>,
+    allowed_writes: &[u32],
+    scratch: &mut Scratch,
+) -> (Result<Outcome, Trap>, Accounting) {
+    eval_machine_main(false, code, env, allowed_writes, scratch, None, |run| {
+        Accounting {
+            calls: run.calls,
+            list_steps: run.steps,
+            call_depth: run.depth,
+        }
+    })
+}
+
+// The generic capture is unit on the ordinary path, so that instantiation
+// neither constructs an Accounting nor reads the counters after evaluation.
+type ReadObserver<'a> = &'a dyn Fn(&Env<'_>, &Instruction);
+
+fn eval_machine_main<R>(
+    constant: bool,
+    code: &[u8],
+    env: &Env<'_>,
+    allowed_writes: &[u32],
+    scratch: &mut Scratch,
+    observer: Option<ReadObserver<'_>>,
+    capture: impl FnOnce(&Run<'_, '_>) -> R,
+) -> (Result<Outcome, Trap>, R) {
     let mut run = Run {
         env,
         code,
+        observer,
+        constant,
         allowed_writes,
+        constants: Constants::for_code(env, code),
         cursor: Reader::new(code),
         out: Outcome::default(),
         extents: std::mem::take(&mut scratch.extents),
         decoded: std::mem::take(&mut scratch.decoded),
         steps: 0,
+        calls: 0,
+        depth: 0,
+        refused_read: None,
     };
     let value = machine::run(&mut run, &mut scratch.machine);
+    let captured = capture(&run);
     scratch.machine.pos = 0;
     scratch.machine.stack.clear();
     scratch.machine.locals.clear();
@@ -522,8 +797,11 @@ fn eval_machine(
     scratch.extents = run.extents;
     run.decoded.clear();
     scratch.decoded = run.decoded;
-    run.out.value = value?;
-    Ok(run.out)
+    let outcome = value.map(|value| {
+        run.out.value = value;
+        run.out
+    });
+    (outcome, captured)
 }
 
 /// Read an initial row field without cloning its enclosing record. The rest
@@ -661,8 +939,16 @@ impl Val for Value {
     #[inline]
     fn concat(a: &Value, b: &Value) -> Option<Value> {
         let (a, b) = (a.as_str()?, b.as_str()?);
-        if a.len() + b.len() > MAX_STRING {
+        let len = a.len() + b.len();
+        if len > MAX_STRING {
             return None;
+        }
+        if len <= exact_plan::InlineStr::CAP {
+            let mut buf = [0u8; exact_plan::InlineStr::CAP];
+            buf[..a.len()].copy_from_slice(a.as_bytes());
+            buf[a.len()..len].copy_from_slice(b.as_bytes());
+            // Both `a` and `b` are valid UTF-8, so their concatenation is valid UTF-8.
+            return std::str::from_utf8(&buf[..len]).ok().map(Value::str);
         }
         Some(stdlib::assembled(|s| {
             s.push_str(a);
@@ -674,23 +960,64 @@ impl Val for Value {
 /// One evaluation's environment, effects and bounds: the machine's host.
 struct Run<'e, 'a> {
     env: &'e Env<'a>,
+    observer: Option<ReadObserver<'e>>,
+    constant: bool,
     code: &'e [u8],
     allowed_writes: &'e [u32],
     /// Where the last instruction was read up to.
     cursor: Reader<'e>,
+    constants: Option<(&'e Constants, usize)>,
     out: Outcome,
     extents: Extents,
     decoded: Decoded,
     steps: u32,
+    calls: u32,
+    depth: u16,
+    refused_read: Option<String>,
 }
 
-impl Host<Value> for Run<'_, '_> {
-    type Extent = Extent;
+impl Run<'_, '_> {
+    #[inline]
+    fn fetch_instruction(&mut self, pos: usize) -> Result<Option<(Instruction, usize)>, Trap> {
+        let found = self.decode_instruction(pos)?;
+        if self.constant {
+            self.check_constant(pos, &found)?;
+        }
+        Ok(found)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_constant(
+        &mut self,
+        pos: usize,
+        found: &Option<(Instruction, usize)>,
+    ) -> Result<(), Trap> {
+        if let Some(observer) = self.observer {
+            if let Some((ins, _)) = found {
+                observer(self.env, ins);
+            }
+            return Ok(());
+        }
+        if let Some(name) = found
+            .as_ref()
+            .and_then(|(ins, _)| constant::read(self.env.plan, ins))
+        {
+            self.refused_read = Some(name);
+            return Err(Trap::Malformed { pc: pos });
+        }
+        Ok(())
+    }
 
     #[inline]
-    fn fetch(&mut self, pos: usize) -> Result<Option<(Instruction, usize)>, Trap> {
+    fn decode_instruction(&mut self, pos: usize) -> Result<Option<(Instruction, usize)>, Trap> {
         if pos >= self.code.len() {
             return Ok(None);
+        }
+        if let Some((pool, base)) = self.constants {
+            if let Some(kept) = pool.get(base, pos, self.code.len()) {
+                return Ok(Some(kept));
+            }
         }
         if let Some(kept) = self.decoded.get(pos) {
             return Ok(Some(kept));
@@ -707,6 +1034,15 @@ impl Host<Value> for Run<'_, '_> {
         let next = self.cursor.position();
         self.decoded.keep(pos, ins, next);
         Ok(Some((ins, next)))
+    }
+}
+
+impl Host<Value> for Run<'_, '_> {
+    type Extent = Extent;
+
+    #[inline]
+    fn fetch(&mut self, pos: usize) -> Result<Option<(Instruction, usize)>, Trap> {
+        self.fetch_instruction(pos)
     }
 
     #[inline]
@@ -730,7 +1066,7 @@ impl Host<Value> for Run<'_, '_> {
             // An owned slot: the value the innermost instance of its region
             // (a row, an arm) holds.
             Some(region) => Frame::row_of(env.frames, region.0)
-                .and_then(|r| r.borrow().get(&(slot as u32)).cloned())
+                .and_then(|r| r.borrow().slots.get(&(slot as u32)).cloned())
                 .ok_or(Trap::BadScope { pc, depth: 0 }),
             None => env.slots.get(slot).cloned().ok_or(Trap::Malformed { pc }),
         }
@@ -739,6 +1075,48 @@ impl Host<Value> for Run<'_, '_> {
     fn load_derive(&mut self, i: u64, pc: usize) -> Result<Value, Trap> {
         let derive = i as usize;
         let env = self.env;
+        if let Some(row) = env.plan.unsettled_body(derive as u32) {
+            self.calls += 1;
+            if self.calls > 65_536 {
+                return Err(Trap::CallLimit { pc });
+            }
+            if self.depth >= MAX_CALL_DEPTH {
+                return Err(Trap::CallDepth { pc });
+            }
+            let frames = env
+                .plan
+                .owner_frames(env.frames, row.owner, |f| f.region)
+                .ok_or(Trap::BadScope { pc, depth: 0 })?;
+            let nested_env = Env {
+                frames,
+                params: &[],
+                ..*env
+            };
+            let code = env.plan.code(row.body);
+            let mut nested = Run {
+                env: &nested_env,
+                observer: self.observer,
+                constant: self.constant,
+                code,
+                allowed_writes: &[],
+                constants: Constants::for_code(env, code),
+                cursor: Reader::new(code),
+                out: Outcome::default(),
+                extents: std::mem::take(&mut self.extents),
+                decoded: Decoded::default(),
+                steps: self.steps,
+                calls: self.calls,
+                depth: self.depth + 1,
+                refused_read: None,
+            };
+            let value = machine::run(&mut nested, &mut Machine::default());
+            self.refused_read = nested.refused_read;
+            self.steps = nested.steps;
+            self.calls = nested.calls;
+            self.extents = nested.extents;
+            self.out.store_dependent |= nested.out.store_dependent;
+            return value;
+        }
         let value = env
             .derives
             .get(derive)
@@ -756,6 +1134,9 @@ impl Host<Value> for Run<'_, '_> {
     fn load_resource(&mut self, i: u64, pc: usize) -> Result<Value, Trap> {
         let resource = i as usize;
         let env = self.env;
+        if let Some(owned) = owned(self.env, resource, pc)? {
+            return Ok(owned.value.read(env.plan));
+        }
         let value = env
             .resources
             .get(resource)
@@ -801,11 +1182,20 @@ impl Host<Value> for Run<'_, '_> {
         // Known once the resource settled this pass, like its value.
         let i = i as usize;
         let env = self.env;
+        if let Some(owned) = owned(self.env, i, pc)? {
+            return Ok(match op {
+                Opcode::FailedResource => owned.failed.is_some(),
+                Opcode::CurrentResource => owned.current,
+                _ => owned.pending,
+            });
+        }
         if env.resources.get(i).is_none_or(Option::is_none) {
             return Err(Trap::Pending { pc });
         }
         Ok(if op == Opcode::FailedResource {
             env.failed_resources.get(i).is_some_and(Option::is_some)
+        } else if op == Opcode::CurrentResource {
+            env.current_resources.get(i).copied().unwrap_or(false)
         } else {
             env.pending_resources.get(i).copied().unwrap_or(false)
         })
@@ -817,9 +1207,13 @@ impl Host<Value> for Run<'_, '_> {
         if !self.resource_flag(Opcode::FailedResource, i, pc)? {
             return Ok(Value::Option(None));
         }
-        let why = self.env.failed_why.get(i as usize).and_then(Option::as_ref);
+        let owned = owned(self.env, i as usize, pc)?.and_then(|o| o.failed);
+        let why = match &owned {
+            Some(why) => Some(why),
+            None => self.env.failed_why.get(i as usize).and_then(Option::as_ref),
+        };
         let (code, message, reason) = why.map_or(("error", "it failed", ""), |w| {
-            (w.exposed_code(), w.message.as_str(), w.reason.as_str())
+            (w.exposed_code(), w.message.as_str(), w.reason())
         });
         let record = Value::Record(
             [Value::str(code), Value::str(message), Value::str(reason)]
@@ -831,17 +1225,14 @@ impl Host<Value> for Run<'_, '_> {
 
     #[inline]
     fn mutation_failed(&self, i: u64) -> bool {
-        self.env
-            .failed_mutations
-            .get(i as usize)
+        mutation_row(self.env, i as usize)
+            .and_then(|m| self.env.failed_mutations.get(m))
             .is_some_and(Option::is_some)
     }
 
     fn mutation_failure(&mut self, i: u64, pc: usize) -> Result<Value, Trap> {
-        let Some(why) = self
-            .env
-            .failed_mutations
-            .get(i as usize)
+        let Some(why) = mutation_row(self.env, i as usize)
+            .and_then(|m| self.env.failed_mutations.get(m))
             .and_then(Option::as_ref)
         else {
             return Ok(Value::Option(None));
@@ -851,7 +1242,7 @@ impl Host<Value> for Run<'_, '_> {
                 [
                     Value::str(why.exposed_code()),
                     Value::str(&why.message),
-                    Value::str(&why.reason),
+                    Value::str(why.reason()),
                 ]
                 .into_iter()
                 .collect(),
@@ -861,9 +1252,8 @@ impl Host<Value> for Run<'_, '_> {
     }
 
     fn pending_mutation(&self, i: u64) -> bool {
-        self.env
-            .pending_mutations
-            .get(i as usize)
+        mutation_row(self.env, i as usize)
+            .and_then(|m| self.env.pending_mutations.get(m))
             .copied()
             .unwrap_or(false)
     }
@@ -918,10 +1308,44 @@ impl Host<Value> for Run<'_, '_> {
         Ok(f.arity())
     }
 
+    #[inline]
     fn call(&mut self, f: u64, stack: &[Value], at: usize, pc: usize) -> Result<Value, Trap> {
         let f = Stdlib::from_wire(f as u8).ok_or(Trap::Malformed { pc })?;
         let op = Opcode::Call;
         let call_args = &stack[at..];
+        match f {
+            Stdlib::Floor => {
+                return match call_args {
+                    [Value::Number(n)] => Ok(Value::Number(n.floor())),
+                    _ => Err(Trap::TypeMismatch { pc, op }),
+                };
+            }
+            Stdlib::Max => {
+                return match call_args {
+                    [Value::Number(a), Value::Number(b)] => {
+                        Ok(Value::Number(stdlib::js_max(*a, *b)))
+                    }
+                    _ => Err(Trap::TypeMismatch { pc, op }),
+                };
+            }
+            Stdlib::Min => {
+                return match call_args {
+                    [Value::Number(a), Value::Number(b)] => {
+                        Ok(Value::Number(stdlib::js_min(*a, *b)))
+                    }
+                    _ => Err(Trap::TypeMismatch { pc, op }),
+                };
+            }
+            Stdlib::ToString => {
+                return match call_args {
+                    [Value::Number(n)] => Ok(fast::format_number_fast(*n)),
+                    [Value::Bool(b)] => Ok(Value::str(if *b { "true" } else { "false" })),
+                    [v] if v.is_str() => Ok(v.clone()),
+                    _ => Err(Trap::TypeMismatch { pc, op }),
+                };
+            }
+            _ => {}
+        }
         if f == Stdlib::Join {
             if let Some(Value::List(items)) = call_args.first() {
                 step(&mut self.steps, items.len(), pc)?;
@@ -936,6 +1360,18 @@ impl Host<Value> for Run<'_, '_> {
             return Ok(v);
         }
         let env = self.env;
+        // Like the implicit locale of a localized formatter, the keyboard is
+        // supplied by the VM. It is never a platform value in the Contract.
+        let shortcut_args;
+        let call_args = if f == Stdlib::FormatShortcut {
+            shortcut_args = [
+                call_args[0].clone(),
+                Value::Number(env.strings.keyboard as u8 as f64),
+            ];
+            &shortcut_args[..]
+        } else {
+            call_args
+        };
         stdlib::call(
             f,
             call_args,
@@ -1008,8 +1444,7 @@ impl Host<Value> for Run<'_, '_> {
         self.out.refreshes.push(r as u32);
     }
 
-    /// Called as each callback item begins: from the first, instructions
-    /// are kept decoded.
+    /// A callback keeps instructions that miss the shared pool locally.
     #[inline]
     fn steps(&mut self, n: usize, pc: usize) -> Result<(), Trap> {
         self.decoded.start(self.code.len());
@@ -1043,451 +1478,23 @@ thread_local! {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use exact_plan::asm::Asm;
-    use exact_plan::builder::PlanBuilder;
+mod tests;
 
-    pub(super) fn run(body: Asm) -> Result<Outcome, Trap> {
-        run_reusing(body, &mut Scratch::default())
-    }
-
-    fn run_reusing(body: Asm, scratch: &mut Scratch) -> Result<Outcome, Trap> {
-        let mut b = PlanBuilder::new(exact_kernel::SCHEMA_DIGEST, 1);
-        let code = b.code(body);
-        let plan = b.finish().unwrap();
-        let strings = intern(&plan);
-        let env = Env {
-            plan: &plan,
-            strings: &strings,
-            router: None,
-            lists: None,
-            format: None,
-            geometry: None,
-            slots: &[],
-            derives: &[],
-            resources: &[],
-            params: &[],
-            frames: &[],
-            now_ms: 0.0,
-            pending_resources: &[],
-            failed_resources: &[],
-            failed_why: &[],
-            pending_mutations: &[],
-            failed_mutations: &[],
-            store_dependent_derives: &[],
-            store_dependent_resources: &[],
-        };
-        eval_reusing(plan.code(code), &env, &[], scratch)
-    }
-
-    #[test]
-    fn reused_storage_does_not_carry_locals_stacks_or_failed_callbacks() {
-        let mut scratch = Scratch::default();
-        for _ in 0..100 {
-            let mut local = Asm::new();
-            local.number(2.0).bind_local().number(7.0);
-            assert_eq!(
-                run_reusing(local, &mut scratch).unwrap().value,
-                Value::Number(7.0)
-            );
-            let mut read = Asm::new();
-            read.load_local(0);
-            assert!(matches!(
-                run_reusing(read, &mut scratch),
-                Err(Trap::BadScope { .. })
-            ));
-            let mut pop = Asm::new();
-            pop.simple(Opcode::Pop);
-            assert!(matches!(
-                run_reusing(pop, &mut scratch),
-                Err(Trap::StackUnderflow { .. })
-            ));
-            let mut callback = Asm::new();
-            let end = callback.label();
-            ones(&mut callback, 2)
-                .each_item(Opcode::Map, end)
-                .number(1.0)
-                .simple(Opcode::Return)
-                .place(end);
-            assert!(matches!(
-                run_reusing(callback, &mut scratch),
-                Err(Trap::Malformed { .. })
-            ));
-            let mut valid = Asm::new();
-            valid.number(41.0).number(1.0).simple(Opcode::Add);
-            assert_eq!(
-                run_reusing(valid, &mut scratch).unwrap().value,
-                Value::Number(42.0)
-            );
+impl Trap {
+    /// The bound in diagnostic text, after the unchanged trap token.
+    pub fn bound(&self) -> &'static str {
+        match self {
+            Self::IterationLimit { .. } => ": past the 65,536 list steps one evaluation may take",
+            Self::CallLimit { .. } => ": past the 65,536 derive calls one evaluation may take",
+            Self::CallDepth { .. } => ": past 64 derive call levels",
+            Self::StringTooLong { .. } => ": past the 64 MiB a string may hold",
+            Self::ValueTooLarge { .. } => ": past the 16,777,216 nodes or 64 MiB a value may hold",
+            Self::ValueTooDeep { .. } => ": past 64 levels",
+            _ => "",
         }
-    }
-
-    /// `x` on the stack becomes `[x, x]`, `times` times, through a local.
-    fn doubled(body: &mut Asm, times: usize) -> &mut Asm {
-        for _ in 0..times {
-            body.bind_local()
-                .load_local(0)
-                .load_local(0)
-                .list(2)
-                .drop_local();
-        }
-        body
-    }
-
-    fn measured(f: impl FnOnce()) -> u64 {
-        MEASURED.with(|m| m.set(0));
-        f();
-        MEASURED.with(|m| m.get())
-    }
-
-    /// Doubling through a local makes one instruction's value exponential in
-    /// instructions: 2^k leaves after k doublings, which equality, shape
-    /// checks and encoding then walk leaf by leaf. The VM refuses the
-    /// doubling that passes `MAX_VALUE_NODES`, and sizing a shared part
-    /// costs one lookup, not its expansion.
-    #[test]
-    fn a_doubled_list_is_refused_where_it_is_built() {
-        // k doublings of a number hold 2^(k+1) - 1 values: 23 fit in 2^24.
-        let mut body = Asm::new();
-        body.number(1.0);
-        doubled(&mut body, 23);
-        let mut value = Value::Unit;
-        let walked = measured(|| value = run(body).unwrap().value);
-        assert!(walked < 1_000, "sizing 23 doublings walked {walked} values");
-        let (mut leaves, mut v) = (1u64, &value);
-        while let Value::List(items) = v {
-            assert_eq!(items.len(), 2);
-            leaves *= 2;
-            v = &items[0];
-        }
-        assert_eq!(leaves, 1 << 23);
-
-        let mut body = Asm::new();
-        body.number(1.0);
-        doubled(&mut body, 64);
-        match run(body) {
-            // The 24th doubling's `List`: `Number` is 9 bytes, a doubling
-            // 13 (bind 1, load 3, load 3, list 5, drop 1).
-            Err(Trap::ValueTooLarge { pc }) => assert_eq!(pc, 9 + 23 * 13 + 7),
-            other => panic!("{other:?}"),
-        }
-    }
-
-    /// A shared string counts its bytes wherever it appears: 64 copies of a
-    /// 1 MiB string fit `MAX_VALUE_BYTES`, 128 do not.
-    #[test]
-    fn a_shared_string_counts_its_bytes_in_every_place() {
-        let mut b = PlanBuilder::new(exact_kernel::SCHEMA_DIGEST, 1);
-        let x = b.str("x");
-        let mut fits = Asm::new();
-        fits.str(x);
-        for _ in 0..20 {
-            fits.bind_local()
-                .load_local(0)
-                .load_local(0)
-                .op(exact_plan::Opcode::Concat, &[])
-                .drop_local();
-        }
-        let mut refused = Asm::new();
-        refused.str(x);
-        for _ in 0..20 {
-            refused
-                .bind_local()
-                .load_local(0)
-                .load_local(0)
-                .op(exact_plan::Opcode::Concat, &[])
-                .drop_local();
-        }
-        doubled(&mut fits, 6);
-        doubled(&mut refused, 7);
-        let fits = b.code(fits);
-        let refused = b.code(refused);
-        let plan = b.finish().unwrap();
-        let strings = intern(&plan);
-        let env = Env {
-            plan: &plan,
-            strings: &strings,
-            router: None,
-            lists: None,
-            format: None,
-            geometry: None,
-            slots: &[],
-            derives: &[],
-            resources: &[],
-            params: &[],
-            frames: &[],
-            now_ms: 0.0,
-            pending_resources: &[],
-            failed_resources: &[],
-            failed_why: &[],
-            pending_mutations: &[],
-            failed_mutations: &[],
-            store_dependent_derives: &[],
-            store_dependent_resources: &[],
-        };
-        assert!(eval(plan.code(fits), &env, &[]).is_ok());
-        assert!(matches!(
-            eval(plan.code(refused), &env, &[]),
-            Err(Trap::ValueTooLarge { .. })
-        ));
-    }
-
-    /// A `some` adds a level and no value (LLP 1090 D2): 23 doublings each
-    /// wrapped in one fit as the bare doublings do (they would hold
-    /// 3 · 2^23 values counted the old way), and the 24th still traps.
-    #[test]
-    fn a_some_measures_as_its_value() {
-        let wrapped = |times: usize| {
-            let mut body = Asm::new();
-            body.number(1.0);
-            for _ in 0..times {
-                doubled(&mut body, 1).simple(exact_plan::Opcode::Some);
-            }
-            run(body)
-        };
-        assert!(wrapped(23).is_ok());
-        assert!(matches!(wrapped(24), Err(Trap::ValueTooLarge { .. })));
-    }
-
-    /// The VM nests no deeper than `Value::decode` reads: 64 `some`s around a
-    /// number round-trip through the canonical bytes, a 65th is refused.
-    #[test]
-    fn nesting_stops_where_decoding_does() {
-        let nested = |n: usize| {
-            let mut body = Asm::new();
-            body.number(1.0);
-            for _ in 0..n {
-                body.simple(exact_plan::Opcode::Some);
-            }
-            run(body)
-        };
-        let deepest = nested(64).unwrap().value;
-        assert_eq!(Value::from_bytes(&deepest.to_bytes()).unwrap(), deepest);
-        assert!(matches!(nested(65), Err(Trap::ValueTooDeep { .. })));
-        let mut too_deep = deepest.clone();
-        too_deep = Value::some(too_deep);
-        assert!(Value::from_bytes(&too_deep.to_bytes()).is_err());
-    }
-
-    /// Push a list of `n` ones.
-    fn ones(body: &mut Asm, n: u32) -> &mut Asm {
-        for _ in 0..n {
-            body.number(1.0);
-        }
-        body.list(n)
-    }
-
-    /// `map(outer, x => map(inner, y => 1))`, then, when `extra`, one more
-    /// `map` over a one-item list; its value is the nested lists' length.
-    fn nested(outer: u32, inner: u32, extra: bool) -> Result<Outcome, Trap> {
-        let mut body = Asm::new();
-        ones(&mut body, inner).bind_local();
-        ones(&mut body, outer);
-        let (end, end_inner) = (body.label(), body.label());
-        body.each_item(exact_plan::Opcode::Map, end)
-            .load_local(0)
-            .each_item(exact_plan::Opcode::Map, end_inner)
-            .number(1.0)
-            .place(end_inner)
-            .place(end);
-        if extra {
-            let last = body.label();
-            body.simple(exact_plan::Opcode::Pop);
-            ones(&mut body, 1)
-                .each_item(exact_plan::Opcode::Map, last)
-                .number(1.0)
-                .place(last);
-        }
-        body.drop_local();
-        run(body)
-    }
-
-    /// LLP 1017.003 D3: 256 outer runs of 255 inner are 65,536 runs, which
-    /// fit; one more run anywhere in the evaluation is `IterationLimit`.
-    #[test]
-    fn callback_runs_are_counted_across_nesting_and_capped() {
-        let Value::List(outer) = nested(256, 255, false).unwrap().value else {
-            panic!("a list")
-        };
-        assert_eq!(outer.len(), 256);
-        assert!(matches!(&outer[0], Value::List(inner) if inner.len() == 255));
-        assert!(matches!(
-            nested(256, 255, true),
-            Err(Trap::IterationLimit { .. })
-        ));
-        assert!(nested(255, 255, true).is_ok());
-    }
-
-    #[test]
-    fn map_and_filter_bind_the_item_and_index_and_filter_keeps_by_bool() {
-        // map([1, 1, 1], (x, i) => x + i) == [1, 2, 3]
-        let mut body = Asm::new();
-        let end = body.label();
-        ones(&mut body, 3)
-            .each_item(exact_plan::Opcode::Map, end)
-            .load_local(0)
-            .load_local(1)
-            .simple(exact_plan::Opcode::Add)
-            .place(end);
-        let expected: Vec<Value> = [1.0, 2.0, 3.0].map(Value::Number).into();
-        assert_eq!(run(body).unwrap().value, Value::list(expected));
-        // filter(xs, (x, i) => i > 0) drops the first; `true` keeps the list itself.
-        let mut body = Asm::new();
-        let end = body.label();
-        ones(&mut body, 3)
-            .each_item(exact_plan::Opcode::Filter, end)
-            .load_local(1)
-            .number(0.0)
-            .simple(exact_plan::Opcode::Gt)
-            .place(end);
-        assert!(matches!(run(body).unwrap().value, Value::List(l) if l.len() == 2));
-        let mut body = Asm::new();
-        let end = body.label();
-        ones(&mut body, 2).bind_local().load_local(0);
-        body.each_item(exact_plan::Opcode::Filter, end)
-            .bool(true)
-            .place(end)
-            .load_local(0)
-            .op(exact_plan::Opcode::Eq, &[])
-            .drop_local();
-        assert_eq!(run(body).unwrap().value, Value::Bool(true));
-        // A filter body that is not a bool; an empty list runs no body.
-        let mut body = Asm::new();
-        let end = body.label();
-        ones(&mut body, 1)
-            .each_item(exact_plan::Opcode::Filter, end)
-            .number(1.0)
-            .place(end);
-        assert!(matches!(
-            run(body),
-            Err(Trap::TypeMismatch {
-                op: exact_plan::Opcode::Filter,
-                ..
-            })
-        ));
-        let mut body = Asm::new();
-        let end = body.label();
-        body.list(0)
-            .each_item(exact_plan::Opcode::Map, end)
-            .simple(exact_plan::Opcode::Return)
-            .place(end);
-        assert_eq!(run(body).unwrap().value, Value::list(vec![]));
-        // A `Return` inside a body is malformed.
-        let mut body = Asm::new();
-        let end = body.label();
-        ones(&mut body, 1)
-            .each_item(exact_plan::Opcode::Map, end)
-            .number(1.0)
-            .simple(exact_plan::Opcode::Return)
-            .place(end);
-        assert!(matches!(run(body), Err(Trap::Malformed { .. })));
-    }
-
-    /// A body runs on a stack of its own and drops only the locals it bound.
-    #[test]
-    fn a_callback_body_cannot_touch_what_its_caller_holds() {
-        let mut body = Asm::new();
-        let end = body.label();
-        body.number(7.0);
-        ones(&mut body, 1)
-            .each_item(exact_plan::Opcode::Map, end)
-            .simple(exact_plan::Opcode::Pop)
-            .simple(exact_plan::Opcode::Pop)
-            .number(1.0)
-            .place(end);
-        assert!(matches!(run(body), Err(Trap::StackUnderflow { .. })));
-        let mut body = Asm::new();
-        let end = body.label();
-        ones(&mut body, 1)
-            .each_item(exact_plan::Opcode::Map, end)
-            .drop_local()
-            .number(1.0)
-            .place(end);
-        assert!(matches!(run(body), Err(Trap::Malformed { .. })));
-        // Its caller's operands are there again after it.
-        let mut body = Asm::new();
-        let end = body.label();
-        body.number(7.0);
-        ones(&mut body, 2)
-            .each_item(exact_plan::Opcode::Map, end)
-            .number(1.0)
-            .place(end)
-            .simple(exact_plan::Opcode::Pop);
-        assert_eq!(run(body).unwrap().value, Value::Number(7.0));
-    }
-
-    /// Each item `join` prints is a step against the same bound.
-    #[test]
-    fn join_takes_a_step_per_item() {
-        let joined = |n: u32| {
-            let mut body = Asm::new();
-            let mut b = PlanBuilder::new(exact_kernel::SCHEMA_DIGEST, 1);
-            let sep = b.str("");
-            ones(&mut body, n).str(sep).call(Stdlib::Join);
-            let code = b.code(body);
-            let plan = b.finish().unwrap();
-            let strings = intern(&plan);
-            let env = Env {
-                plan: &plan,
-                strings: &strings,
-                router: None,
-                lists: None,
-                format: None,
-                geometry: None,
-                slots: &[],
-                derives: &[],
-                resources: &[],
-                params: &[],
-                frames: &[],
-                now_ms: 0.0,
-                pending_resources: &[],
-                failed_resources: &[],
-                failed_why: &[],
-                pending_mutations: &[],
-                failed_mutations: &[],
-                store_dependent_derives: &[],
-                store_dependent_resources: &[],
-            };
-            eval(plan.code(code), &env, &[]).map(|o| o.value)
-        };
-        assert!(
-            matches!(joined(MAX_LIST_STEPS), Ok(s) if s.as_str().map(str::len) == Some(MAX_LIST_STEPS as usize))
-        );
-        assert!(matches!(
-            joined(MAX_LIST_STEPS + 1),
-            Err(Trap::IterationLimit { .. })
-        ));
-    }
-
-    #[test]
-    fn join_prints_items_as_to_string_does() {
-        let join = |items: Vec<Value>, sep: &str| {
-            stdlib::join(&[Value::list(items), Value::str(sep)], MAX_STRING)
-        };
-        let n = Value::Number;
-        assert_eq!(
-            join(vec![n(1.5), n(-0.0), n(1e21), n(0.1 + 0.2)], ","),
-            Ok(Value::str("1.5,0,1e+21,0.30000000000000004"))
-        );
-        assert_eq!(
-            join(vec![Value::str("a"), Value::Bool(false)], " · "),
-            Ok(Value::str("a · false"))
-        );
-        assert_eq!(join(vec![], ","), Ok(Value::str("")));
-        assert_eq!(
-            join(vec![Value::record(vec![])], ","),
-            Err(stdlib::JoinError::Type)
-        );
-        assert_eq!(
-            stdlib::join(
-                &[
-                    Value::list(vec![Value::str("ab"), Value::str("cd")]),
-                    Value::str("-")
-                ],
-                4
-            ),
-            Err(stdlib::JoinError::TooLong)
-        );
     }
 }
+#[cfg(test)]
+mod fast_tests;
+#[cfg(test)]
+mod unsettled_tests;

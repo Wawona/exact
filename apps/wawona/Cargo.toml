@@ -1,0 +1,17 @@
+# Authored workspace (LLP 1153.003 D3): host crates bake Contract + wawona-data.
+# Exact generates no .exact/shells host for this app.
+[workspace]
+members = ["apple", "data", "windows"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[patch.crates-io]
+accesskit_windows = { path = "../../vendor/accesskit-windows" }
+taffy = { path = "../../vendor/taffy" }
+parley = { path = "../../vendor/parley" }
+fontique = { path = "../../vendor/fontique" }
+wgpu-hal = { path = "../../vendor/wgpu-hal" }

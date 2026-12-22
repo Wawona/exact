@@ -233,18 +233,26 @@ fn number(text: &str) -> Option<f32> {
     v.is_finite().then_some(v)
 }
 
+/// `text` without the unit `unit`, which CSS matches in any ASCII case.
+fn strip_unit<'a>(text: &'a str, unit: &str) -> Option<&'a str> {
+    let at = text.len().checked_sub(unit.len())?;
+    text.get(at..)?
+        .eq_ignore_ascii_case(unit)
+        .then(|| &text[..at])
+}
+
 fn length(text: &str) -> Option<f32> {
-    number(text.strip_suffix("px").unwrap_or(text))
+    number(strip_unit(text, "px").unwrap_or(text))
 }
 
 fn angle(text: &str) -> Option<f32> {
-    let (n, scale) = if let Some(n) = text.strip_suffix("deg") {
+    let (n, scale) = if let Some(n) = strip_unit(text, "deg") {
         (n, 1.0)
-    } else if let Some(n) = text.strip_suffix("grad") {
+    } else if let Some(n) = strip_unit(text, "grad") {
         (n, 0.9)
-    } else if let Some(n) = text.strip_suffix("rad") {
+    } else if let Some(n) = strip_unit(text, "rad") {
         (n, 180.0 / std::f32::consts::PI)
-    } else if let Some(n) = text.strip_suffix("turn") {
+    } else if let Some(n) = strip_unit(text, "turn") {
         (n, 360.0)
     } else {
         (text, 1.0)
@@ -255,7 +263,7 @@ fn angle(text: &str) -> Option<f32> {
 /// CSS `transform-origin`: two positions (a third, `z`, must be zero).
 /// Its CSS initial value is `50% 50%`; an SVG element without the row
 /// takes the UA stylesheet's `0 0` ([`TransformOrigin::SVG`]).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TransformOrigin {
     /// Horizontal: user units, or a percentage of the reference box.
     pub x: Dimension,
@@ -339,7 +347,7 @@ impl TransformOrigin {
             Dimension::Points(v) => format!("{}px", exact_num::Shortest(v as f64)),
             _ => "0px".into(),
         };
-        format!("{} {}", d(self.x), d(self.y))
+        format!("{} {}", d(self.x.clone()), d(self.y.clone()))
     }
 
     /// Whether both numbers are finite.
@@ -351,8 +359,8 @@ impl TransformOrigin {
     /// (a box's origin, LLP 1061 D6).
     pub fn resolve(&self, width: f32, height: f32) -> (f32, f32) {
         (
-            resolve_length(self.x, width),
-            resolve_length(self.y, height),
+            resolve_length(self.x.clone(), width),
+            resolve_length(self.y.clone(), height),
         )
     }
 
@@ -364,8 +372,8 @@ impl TransformOrigin {
     /// The origin in user units, against a reference box `(x, y, w, h)`.
     pub fn point(&self, reference: (f32, f32, f32, f32)) -> (f32, f32) {
         (
-            reference.0 + resolve_length(self.x, reference.2),
-            reference.1 + resolve_length(self.y, reference.3),
+            reference.0 + resolve_length(self.x.clone(), reference.2),
+            reference.1 + resolve_length(self.y.clone(), reference.3),
         )
     }
 }

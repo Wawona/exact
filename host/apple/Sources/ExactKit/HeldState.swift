@@ -11,6 +11,7 @@
 // it, the pointer coming over it or leaving it for a hover, the focus coming
 // or going for a focus), its disabling and its going let it go, each said why
 // (`dropped`); letting go leaves what the real state shows.
+import CExact
 #if os(macOS)
 import AppKit
 #else
@@ -67,7 +68,7 @@ enum HeldState {
         dropped = nil
         if let held {
             if state == "active" { if !(held.pressed && !held.pressPaint.outside) { held.showPress(false) }; held.heldHighlight() } else { held.relook() }
-            #if os(iOS)
+            #if os(iOS) || os(visionOS)
             if state == "hover" { held.lookHover(NodeView.look("hover", in: held.pressPaint.lookBase ?? [:]) != nil) } // the hold's recognizer off again
             #endif
         }
@@ -82,7 +83,9 @@ enum HeldState {
     }
 
     /// A dev loop's new generation is about to replace the tree: the hold
-    /// let go unsaid, its frame kept for `rehold`.
+    /// let go unsaid, its frame kept for `rehold`. A node whose view the swap
+    /// keeps (LLP 1029.000.002 D3) is let go and held again as any other:
+    /// under the same plan the server hears one `held` at the frame's revision.
     static func swap() {
         swapping = true
         letGo(nil)
@@ -154,8 +157,8 @@ enum HeldState {
         while let n = at {
             if let view = presenter.views[n] {
                 if view.disabled { return (nil, "disabled", false) }
-                // Active feedback follows the nearest declared press handler.
-                if state != "active" || view.handlers.contains("press") { found = view; break }
+                // Active feedback follows the nearest press: a declared handler or a link (LLP 1121 D8).
+                if state != "active" || view.handlers.contains("press") || view.defaultLink != nil { found = view; break }
             } else if state != "active" { return (nil, "gone", false) }
             at = presenter.logicalParent(of: n)
         }
@@ -168,7 +171,7 @@ enum HeldState {
         // Over it now: a live hit test of the resting pointer (a new generation's tree included), else the path last seen.
         #if os(macOS)
         over = presenter.pointerOver(node) ?? pointerPath.contains { $0.view === node }
-        #elseif os(iOS)
+        #elseif os(iOS) || os(visionOS)
         // As its look recognizer last said (one put on for the hold has said
         // nothing: the pointer is taken to be elsewhere, so it coming over the
         // node lets the hold go).
@@ -192,11 +195,11 @@ enum HeldState {
         // The runner's `node` answer for the node it is held on: its own D7 rows (`:active` lowered to them) or its
         // look's, each with the token it read (stage 9 E), and its site and instance path.
         let node = presenter.session.flatMap { s -> [String: Any]? in
-            guard let data = s.agent("{\"op\":\"node\",\"id\":\(held.id),\"plan\":true}").data(using: .utf8) else { return nil }
+            guard let data = s.runtime.ask(exact_node, "{\"id\":\(held.id),\"plan\":true}").data(using: .utf8) else { return nil }
             return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         }
         let own = state == "active" ? node?["style"] as? [String: Any] : (node?["looks"] as? [String: Any])?[state == "hover" ? "hover" : "focus_visible"] as? [String: Any]
-        let names = state == "active" ? ["press_scale", "press_opacity", "press_opacity_to", "press_background_color", "press_color"] : (own ?? [:]).keys.sorted()
+        let names = state == "active" ? ["press_translate", "press_translate_percent", "press_scale", "press_opacity", "press_opacity_to", "press_background_color", "press_color"] : (own ?? [:]).keys.sorted()
         var rows: [[String: Any]] = []
         for name in names {
             if let row = own?[name] as? [String: Any], let value = row["value"] {
@@ -239,7 +242,7 @@ extension NodeView {
     /// A native button's highlight again, as the platform's tracking and a
     /// held press have it (`NativeButtonIOS`, `NativeButtonCellMac`).
     func heldHighlight() {
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         if let button = presenter?.controls.controls[id] as? NativeButtonIOS { button.isHighlighted = button.isTracking && button.isTouchInside }
         #elseif os(macOS)
         (presenter?.controls.controls[id] as? NativeButtonMac)?.applyActiveState()
@@ -270,11 +273,11 @@ extension Presenter {
     /// flat leaf's parent (iOS), else as the runner says it.
     package func logicalParent(of id: UInt32) -> UInt32? {
         if let run = inlineText(id) { return run.parent }
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         if let parent = flats.parent(of: id) { return parent }
         #endif
         if let view = views[id] { return logicalAncestry(of: view).dropFirst().first { $0 is NodeView }.map { ($0 as! NodeView).id } }
-        guard let data = session?.agent("{\"op\":\"node\",\"id\":\(id)}").data(using: .utf8),
+        guard let data = session?.runtime.ask(exact_node, "{\"id\":\(id)}").data(using: .utf8),
               let node = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
         return (node["parent"] as? NSNumber)?.uint32Value
     }
@@ -298,6 +301,7 @@ extension ExactApp {
     }
 }
 
+#if EXACT_AGENT
 extension Agent {
     /// The agent's `{"op":"tap","id":V,"holdState":…}` (LLP 1012, LLP 1122
     /// D8): the state held on the node as the real one, or let go (null).
@@ -314,3 +318,4 @@ extension Agent {
         return ["tapped": id, "holdState": r.held ?? NSNull(), "delivery": "recognized"]
     }
 }
+#endif

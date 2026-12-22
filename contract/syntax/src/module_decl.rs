@@ -66,12 +66,27 @@ pub struct ModuleDecl {
     /// D10 item 1): a Contract `use` of it is refused, so its answer never
     /// becomes a mutation's value in `state`.
     pub data_only: bool,
+    /// The app's TypeScript data code imports its package, so the module is
+    /// in the plan though no Contract file reads one of its names.
+    pub imported: bool,
+    /// Read only to type a package view, with no explicit Contract or data
+    /// import. Its names enter the plan only if the expanded root uses it.
+    pub view_only: bool,
     /// The agent's substitute as the package declares it, a JSON object
     /// (LLP 1133.002 §6): `default`, `from`, `ticket`, `short`, `fill`,
     /// `cancel`, `timeout`, and the interface's `permission`.
     pub substitute: String,
     /// The declaration, in the package's `exact.json`.
     pub span: Span,
+}
+
+impl ModuleDecl {
+    /// The option that names the widget whose configuration a source answers
+    /// (LLP 1126.005 D4): each reader of such a source names its own shape.
+    pub fn answers_widget(&self) -> Option<String> {
+        let sub: serde_json::Value = serde_json::from_str(&self.substitute).ok()?;
+        sub["answersWidget"].as_str().map(str::to_owned)
+    }
 }
 
 /// One platform's words on a module name (LLP 1133 D2, tier 2), as the

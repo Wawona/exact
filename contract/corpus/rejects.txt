@@ -184,13 +184,15 @@ component A
       text "a"
 ---
 == type-child-resource
-# A child may own state, derives, and actions (LLP 1017 P4c) — never a
-# resource, mutation, or task: a row must not open N requests.
+# A child owns its resource (LLP 1035.005.004 D1), but not where data sizes
+# its uses: a row must not open N requests no line states.
 shape S
   id: string
 component A
+  state ids = ["a"]
   view
-    Row()
+    for id in ids key=id
+      Row()
 component Row
   resource s = s() as shape S
   view
@@ -821,6 +823,15 @@ component App
   view
     text "home"
 ---
+== route-pattern
+# a pattern that ends in a space, which a browser trims from every location
+routes nav
+  home "/"
+  about "/about "
+component App
+  view
+    text "home"
+---
 == route-no-match
 routes nav
   home "/"
@@ -1176,6 +1187,24 @@ component A
     button press=go
       text "a"
 ---
+== type-file-picker-argument
+# `startIn=` is a well-known folder or a `doc:/` path (LLP 1173 D2).
+component A
+  action go
+    showDirectoryPicker("out", startIn="Pictures")
+  view
+    button press=go
+      text "a"
+---
+== type-file-picker-argument
+# The pickers take no other named argument.
+component A
+  action go
+    showOpenFilePicker("out", multiple=true)
+  view
+    button press=go
+      text "a"
+---
 == type-save-file-argument
 # `saveFile` takes (id, from, suggestedName), three strings (LLP 1069.010 D3).
 component A
@@ -1190,6 +1219,24 @@ component A
 component A
   action go
     saveFile("out", "app:/data/a.json", text="a", suggestedName="a.md")
+  view
+    button press=go
+      text "a"
+---
+== type-save-file-argument
+# `startIn=` on a copy is a well-known folder (LLP 1173 D2).
+component A
+  action go
+    saveFile("out", "app:/data/a.json", "a.json", startIn="~/Desktop")
+  view
+    button press=go
+      text "a"
+---
+== type-save-file-argument
+# `startIn=` on the text form is a string.
+component A
+  action go
+    saveFile("out", text="a", suggestedName="a.md", startIn=true)
   view
     button press=go
       text "a"
@@ -1625,6 +1672,22 @@ component A
     button "go" press=go
 ---
 == type-play-sound
+# `setSounds` with nothing to set.
+component A
+  action go
+    setSounds(group="drag")
+  view
+    button "go" press=go
+---
+== type-play-sound
+# A literal ramp below 0.
+component A
+  action go
+    setSounds(gain=0.5, ramp=-5)
+  view
+    button "go" press=go
+---
+== type-play-sound
 # `stopSounds` takes only `group=`.
 component A
   action go
@@ -1838,36 +1901,6 @@ component B
   view
     button "b" press=pick("b")
     text pick(["a"], 0)
----
-== type-prop-hides-fn
-# A value prop can redirect the call head to another fn during inlining.
-fn pick(n: number): number = n + 1
-fn other(n: number): number = n + 100
-component App
-  state other = 7
-  view
-    Seg(pick=other)
-component Seg
-  props
-    pick: number
-  view
-    text `${pick(1)}`
----
-== type-prop-hides-fn
-# Injected values undergo the same call-head substitution as props.
-fn pick(n: number): number = n + 1
-fn other(n: number): number = n + 100
-component App
-  state other = 7
-  provide
-    pick = other
-  view
-    Seg()
-component Seg
-  inject
-    pick: number
-  view
-    text `${pick(1)}`
 ---
 == type-handler-action
 # B's handler names A's action: B takes it as an `action` prop.
@@ -2166,6 +2199,15 @@ component A
   view
     text "a"
 ---
+== syntax-resource-clause-order
+shape G
+  phase: string
+component A
+  state on = true
+  resource got = receive("a") as shape G else empty() when on
+  view
+    text "a"
+---
 == type-resource-for-list
 shape G
   phase: string
@@ -2192,5 +2234,147 @@ shape T
 component A
   state zones = ["a"]
   resource time = exactTime() for z in zones as shape T
+  view
+    text "a"
+---
+== type-data-transfer
+# A drag carries the file itself; a picture of an element is `share`'s (LLP 1094.000 D2).
+component A
+  view
+    column draggable=true dataTransfer=DataTransfer(files=["#card"])
+      text "a"
+---
+== lower-draggable-data
+# A drag's data is declared on the node (LLP 1094.000 D1).
+component A
+  view
+    link href="/a" draggable=true
+      text "a"
+---
+== lower-attr-pair
+# What a drag carries, on a node that never drags (LLP 1094.000 D1).
+component A
+  view
+    column dataTransfer=DataTransfer(text="a")
+      text "a"
+---
+== lower-draggable-gesture
+# A `pan` and a drag's lift claim the same movement (LLP 1094.000 D8).
+component A
+  state dx = 0
+  action moved(x: number, y: number)
+    dx = x
+  view
+    column draggable=true dataTransfer=DataTransfer(text="a") pan=moved
+      text "a"
+---
+== lower-draggable-grouped
+# A grouped list's rows are the platform's cells (LLP 1094.000 D4).
+component A
+  view
+    list appearance="auto"
+      section
+        column
+          link href="/a" draggable=true dataTransfer=DataTransfer(text="a")
+            text "a"
+---
+== lower-handler-later
+# A drag's continuous motion at its source is not heard (LLP 1094.000 D16).
+component A
+  state n = 0
+  action go
+    n = 1
+  view
+    column drag=go
+      text "a"
+---
+== lower-portal-mover
+component A
+  view
+    list
+      for x in [1, 2] key=x
+        text `${x}` portal="slot"
+---
+== lower-portal-target
+component A
+  view
+    column
+      button id="slot"
+        text "Not a place"
+      box portal="slot"
+---
+== lower-media-class
+# LLP 1048.003 D3: a conditional class expands differing rows as computed values.
+style PaneMain
+  width="60%"
+  @media (max-width: 899px)
+    width="44%"
+style Pane
+  width="40%"
+component A
+  state main = true
+  view
+    box class=(main ? PaneMain : Pane)
+      text "a"
+---
+== lower-media-class
+# LLP 1048.003 D3: an `@media` row absent from another arm becomes computed even without a base row.
+style PaneMain
+  opacity=1
+  @media (max-width: 899px)
+    padding=8
+style Pane
+  opacity=0.8
+component A
+  state main = true
+  view
+    box class=(main ? PaneMain : Pane)
+      text "a"
+---
+== type-then-reply
+shape Ack
+  error: string
+component A
+  mutation saved as shape Ack then record
+  action record(reply: option<Ack>)
+    saved = none
+  view
+    text "a"
+---
+== type-argument
+component A
+  state savedValue = ""
+  mutation saved as shape string then record
+  action direct
+    record(1)
+  action record(reply)
+    savedValue = reply
+  view
+    button "Record" press=direct
+---
+== analyze-handler-arity
+component A
+  mutation saved as shape number then record
+  action record(reply: number, extra: number)
+    saved = none
+  view
+    text "a"
+---
+== analyze-handler-arity
+shape Ack
+  error: string
+component A
+  state message = ""
+  mutation saved as shape Ack then record
+  action record(reply, extra)
+    message = reply.error
+  view
+    text message
+---
+== type-parallel-then
+component A
+  mutation saved as shape number parallel then record
+  action record(reply: number)
+    saved = none
   view
     text "a"

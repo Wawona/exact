@@ -1,7 +1,13 @@
-use super::{BoxFacts, RegionFrame, RegionGeometry, RegionOffset, OWNER, REGION_NODES};
+use super::{
+    BoxFacts, RegionFrame, RegionGeometry, RegionMoves, RegionOffset, RegionPosition, OWNER,
+    REGION_NODES,
+};
 use crate::{
-    arena::NodeArena, layout::LayoutTree, style::taffy_style, Frame, LayoutError, NodeType, Offer,
-    TextMeasurer,
+    arena::NodeArena,
+    kernel::{is_room, layout_hidden},
+    layout::LayoutTree,
+    style::taffy_style,
+    Frame, LayoutError, NodeType, Offer, TextMeasurer,
 };
 use std::collections::HashMap;
 use taffy::prelude::NodeId;
@@ -26,18 +32,22 @@ impl Derived {
         let mut nodes = HashMap::new();
         let mut stack = vec![root];
         while let Some(s) = stack.pop() {
+            // A closed top-layer box has no block while covered whole, but
+            // remains outside the region publication.
+            if s != root && (arena.blocks.holds(s) || crate::style::top_layer::is_box(arena, s)) {
+                continue;
+            }
             if bounded && slots.len() == REGION_NODES {
                 return Err(LayoutError::ContentRegion("mounted node limit"));
             }
             slots.push(s);
-            nodes.insert(
+            let node = tree.new_leaf_for(
+                arena,
+                taffy_style(arena, s),
                 s,
-                tree.new_leaf(
-                    taffy_style(arena, s),
-                    s,
-                    arena.node_type(s).is_measured_leaf(),
-                ),
+                arena.node_type(s).is_measured_leaf(),
             );
+            nodes.insert(s, node);
             if Some(s) == cut {
                 if let Some(b) = branch {
                     stack.push(b)
@@ -50,20 +60,26 @@ impl Derived {
             if matches!(arena.node_type(s), NodeType::Text | NodeType::Control) {
                 continue;
             }
+            // An alert's title is its first item, as `rebuild` makes it.
+            let title = arena
+                .has_alert_prefix(s)
+                .then(|| tree.new_alert_prefix(s, arena.grouped_alert(s)));
             let children = if Some(s) == cut {
-                branch
+                title
                     .into_iter()
-                    .filter_map(|b| nodes.get(&b).copied())
+                    .chain(branch.and_then(|b| nodes.get(&b).copied()))
                     .collect()
             } else {
-                arena
+                let authored = arena
                     .children(s)
                     .iter()
-                    .filter_map(|c| nodes.get(c).copied())
-                    .collect::<Vec<_>>()
+                    .filter_map(|c| Some((arena.style(*c).order, nodes.get(c).copied()?)));
+                let items = title.map(|n| (0, n)).into_iter().chain(authored).collect();
+                crate::layout::order::ordered(arena, s, items)
             };
             tree.set_children(nodes[&s], &children);
         }
+        tree.find_tables(arena, &slots);
         let root = nodes[&root];
         Ok(Self {
             tree,
@@ -82,8 +98,8 @@ impl Derived {
             height: taffy::style::Dimension::length(frame.height),
         };
         style.min_size = taffy::geometry::Size {
-            width: taffy::style::LengthPercentageAuto::length(frame.width),
-            height: taffy::style::LengthPercentageAuto::length(frame.height),
+            width: taffy::style::Dimension::length(frame.width),
+            height: taffy::style::Dimension::length(frame.height),
         };
         style.max_size = style.min_size;
         style.margin = taffy::geometry::Rect {
@@ -120,12 +136,13 @@ impl Derived {
                     || arena.node_type(s) == NodeType::Image
                     || arena.node_type(s) == NodeType::Control
                     || arena.is_inline_run(s)
+                    || is_room(arena, s)
                 {
                     return None;
                 }
                 let mut ancestor = Some(s);
                 while let Some(a) = ancestor {
-                    if arena.style(a).display == crate::Display::None {
+                    if layout_hidden(arena, a) {
                         return None;
                     }
                     ancestor = arena.parent(a);
@@ -150,83 +167,113 @@ impl Derived {
         cut: Option<u32>,
         branch: Option<u32>,
     ) -> Result<RegionGeometry, LayoutError> {
-        let mut frames = Vec::with_capacity(self.slots.len());
-        let mut offsets = Vec::with_capacity(self.slots.len());
-        let mut facts = BoxFacts::default();
-        let mut stack = vec![(root, 0., 0., OWNER, false)];
-        while let Some((s, x, y, parent, hidden)) = stack.pop() {
-            let hidden = hidden || arena.style(s).display == crate::Display::None;
-            let l = self.tree.layout(self.nodes[&s]);
-            let inline = arena.is_inline_run(s);
-            let frame = if inline {
-                Frame::default()
+        let mut geometry = RegionGeometry {
+            frames: Vec::with_capacity(self.slots.len()),
+            offsets: Vec::with_capacity(self.slots.len()),
+            provisional_chrome: self.provisional_chrome(),
+            ..Default::default()
+        };
+        let mut stack = vec![(root, OWNER, (0., 0.), None, false)];
+        while let Some((s, parent, from, grid, hidden)) = stack.pop() {
+            let Some(&node) = self.nodes.get(&s) else {
+                continue;
+            };
+            let hidden = hidden || layout_hidden(arena, s);
+            let l = self.tree.layout(node);
+            let o = l.scrollable_overflow_rect;
+            let extent = crate::layout::overflow_extent(&l);
+            let (position, mut frame, safe_area, content) = if hidden {
+                (RegionPosition::Hidden, Frame::default(), None, (0., 0.))
+            } else if arena.is_inline_run(s) {
+                (RegionPosition::Inline, Frame::default(), None, extent)
             } else {
-                Frame {
-                    x: x + l.location.x,
-                    y: y + l.location.y,
+                let size = Frame {
                     width: l.size.width,
                     height: l.size.height,
-                }
+                    ..Frame::default()
+                };
+                let (frame, taken, content) =
+                    crate::kernel::ignore::place(arena, s, size, extent, o.is_reversed());
+                (
+                    RegionPosition::Box((l.location.x, l.location.y)),
+                    frame,
+                    arena.ignoring.contains(s).then_some(taken),
+                    content,
+                )
             };
+            let moves = RegionMoves {
+                grid,
+                safe_area,
+                flat: self.tree.part_displacement(arena, s, Some(node)),
+            };
+            let (border, children) = position.place(from, &moves)?;
+            (frame.x, frame.y) = border;
             if ![
-                frame.x,
-                frame.y,
                 frame.width,
                 frame.height,
-                l.scrollable_overflow_rect.right,
-                l.scrollable_overflow_rect.bottom,
+                o.left(),
+                o.right(),
+                o.top(),
+                o.bottom(),
+                content.0,
+                content.1,
             ]
             .into_iter()
             .all(f32::is_finite)
             {
                 return Err(LayoutError::ContentRegion("nonfinite candidate geometry"));
             }
-            // The constrained owner supplies only the external origin/size.
-            // Omit it from publication, keeping direct-child parent=OWNER.
-            let next_parent = if s == root {
-                if frame.x != 0. || frame.y != 0. || inline {
+            let ordinal = if s == root {
+                if frame.x != 0. || frame.y != 0. || !matches!(position, RegionPosition::Box(_)) {
                     return Err(LayoutError::ContentRegion("nonzero derived owner origin"));
                 }
                 OWNER
             } else {
-                if frames.len() == REGION_NODES {
+                let index = geometry.frames.len();
+                if index == REGION_NODES {
                     return Err(LayoutError::ContentRegion("mounted node limit"));
                 }
-                let ordinal = frames.len() as u32;
-                facts.record(arena, &self.tree, s, self.nodes[&s], hidden);
-                frames.push(RegionFrame {
+                let moves = if moves == RegionMoves::default() {
+                    None
+                } else {
+                    geometry.moves.push(moves);
+                    std::num::NonZeroU16::new(geometry.moves.len() as u16)
+                };
+                geometry.offsets.push(RegionOffset {
+                    parent,
+                    position,
+                    moves,
+                });
+                geometry.facts.record(arena, &self.tree, s, node, hidden);
+                geometry.frames.push(RegionFrame {
                     node: arena.key(s),
                     frame,
-                    content: (
-                        l.scrollable_overflow_rect.right,
-                        l.scrollable_overflow_rect.bottom,
-                    ),
-                    height_measured: self.tree.height_measured(self.nodes[&s]),
+                    content,
+                    reversed: [o.is_reversed().x, o.is_reversed().y],
+                    height_measured: self.tree.height_measured(node),
                 });
-                offsets.push(RegionOffset {
-                    parent,
-                    x: l.location.x,
-                    y: l.location.y,
-                    inline,
-                });
-                ordinal
+                index as u16
+            };
+            let mut push = |child| {
+                stack.push((
+                    child,
+                    ordinal,
+                    children,
+                    self.tree.grid_offset(s, child),
+                    hidden,
+                ))
             };
             if Some(s) == cut {
                 if let Some(b) = branch {
-                    stack.push((b, frame.x, frame.y, next_parent, hidden))
+                    push(b);
                 }
             } else {
                 for &c in arena.children(s).iter().rev() {
-                    stack.push((c, frame.x, frame.y, next_parent, hidden))
+                    push(c);
                 }
             }
         }
-        Ok(RegionGeometry {
-            frames,
-            offsets,
-            facts,
-            provisional_chrome: self.provisional_chrome(),
-        })
+        Ok(geometry)
     }
 }
 
@@ -246,9 +293,13 @@ impl BoxFacts {
         if let Some(basis) = tree.button_containing_width(n).filter(|_| !hidden) {
             self.button_bases.insert(key, basis);
         }
-        let inset = crate::id::BoxInset::of(arena, s, tree.layout(n));
+        let inset = crate::id::BoxInset::of(arena, s, tree.layout(n), tree.text_item(n));
+        let inset = crate::kernel::ignore::inset(arena, tree, s, n, inset);
         if inset != crate::id::BoxInset::default() {
             self.insets.insert(key, inset);
+        }
+        if arena.ignoring.contains(s) {
+            self.margins.insert(key, tree.margins(n));
         }
     }
 }
@@ -275,7 +326,7 @@ pub(super) fn shell(
     let mut facts = BoxFacts::default();
     let mut stack = vec![(root, 0., 0., false)];
     while let Some((s, x, y, hidden)) = stack.pop() {
-        let hidden = hidden || arena.style(s).display == crate::Display::None;
+        let hidden = hidden || layout_hidden(arena, s);
         // An inline run or image has no engine node: its paragraph's.
         if arena.in_paragraph(s) {
             continue;
@@ -284,19 +335,25 @@ pub(super) fn shell(
             .taffy(s)
             .ok_or_else(|| LayoutError::Engine("shell node absent".into()))?;
         let l = tree.layout(n);
+        let o = l.scrollable_overflow_rect;
         let frame = Frame {
             x: x + l.location.x,
             y: y + l.location.y,
             width: l.size.width,
             height: l.size.height,
         };
+        let extent = crate::layout::overflow_extent(&l);
+        let (frame, _, content) =
+            crate::kernel::ignore::place(arena, s, frame, extent, o.is_reversed());
         if ![
             frame.x,
             frame.y,
             frame.width,
             frame.height,
-            l.scrollable_overflow_rect.right,
-            l.scrollable_overflow_rect.bottom,
+            o.left(),
+            o.right(),
+            o.top(),
+            o.bottom(),
         ]
         .into_iter()
         .all(f32::is_finite)
@@ -307,15 +364,12 @@ pub(super) fn shell(
         frames.push(RegionFrame {
             node: arena.key(s),
             frame,
-            content: (
-                l.scrollable_overflow_rect.right,
-                l.scrollable_overflow_rect.bottom,
-            ),
+            content,
+            reversed: [o.is_reversed().x, o.is_reversed().y],
             height_measured: tree.height_measured(n),
         });
         if s != cut {
-            // A popover in the shell is laid out in its block, after the
-            // region (one in the region stays in its trial: imply_blocks).
+            // Each independent subtree is laid out after the region.
             for &c in arena.children(s).iter().rev() {
                 if !arena.blocks.holds(c) {
                     stack.push((c, frame.x, frame.y, hidden))
@@ -360,6 +414,7 @@ mod tests {
         assert_eq!(geometry.frames.len(), REGION_NODES - 1);
         assert!(geometry.facts.field_content.is_empty());
         assert_eq!(geometry.facts.field_content.capacity(), 0);
+        assert_eq!(geometry.moves.capacity(), 0);
         assert_eq!(geometry.facts.insets.capacity(), 0);
         assert_eq!(
             geometry.project(Frame::default()).unwrap().len(),

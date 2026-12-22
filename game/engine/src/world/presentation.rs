@@ -35,15 +35,37 @@ impl World {
             }
         }
     }
+    /// Stage previous presentation rows off the active masks so `Game::present`
+    /// starts from empty storages while unchanged re-inserts keep revisions idle.
+    pub(crate) fn begin_presentation(&mut self) {
+        self.leases.restructure();
+        for (name, registration) in &self.registry {
+            if registration.presentation {
+                if let Some(storage) = self.components.get_mut(name) {
+                    storage.begin_presentation();
+                }
+            }
+        }
+    }
+    /// Drop any staged presentation rows that `Game::present` did not re-insert.
+    pub(crate) fn finish_presentation(&mut self) {
+        for (name, registration) in &self.registry {
+            if registration.presentation {
+                if let Some(storage) = self.components.get_mut(name) {
+                    storage.finish_presentation();
+                }
+            }
+        }
+    }
     pub(crate) fn present_each<C: Component, P: crate::PresentationComponent>(
         &mut self,
         derive: &mut impl FnMut(&crate::PresentRead<'_>, Entity, &C) -> Option<P>,
     ) {
         self.leases.restructure();
         self.register::<P>();
-        self.components
-            .entry(P::NAME)
-            .or_insert_with(|| storage::make::<P>(P::NAME, self.presentation_epoch.clone()));
+        self.components.get_or_insert::<P>(P::NAME, || {
+            storage::make::<P>(P::NAME, self.presentation_epoch.clone())
+        });
         let mut next = 0;
         while let Some(index) = self.storage::<C>().and_then(|s| s.next_index(next)) {
             next = index + 1;
@@ -59,7 +81,7 @@ impl World {
             if let Some(value) = value {
                 if P::accepts(self, e) {
                     self.components
-                        .get_mut(P::NAME)
+                        .typed_mut::<P>()
                         .unwrap()
                         .any_mut()
                         .downcast_mut::<Storage<P>>()

@@ -5,8 +5,6 @@
   "id": "com.exact.metronome",
   "start_url": "/",
   "display": "standalone",
-  "theme_color": "#ffffff",
-  "background_color": "#ffffff",
   "app": {
     "id": "com.exact.metronome",
     "name": "Metronome"
@@ -41,5 +39,6 @@
       "ios": "0",
       "linux": "0"
     }
-  }
+  },
+  "rust": { "data": { "crate": "metronome-data", "type": "metronome_data::Metronome", "source": "metronome_data::Metronome" } }
 }

@@ -1044,64 +1044,54 @@ fn text_color_inherits_through_reparenting_and_cleared_overrides() {
 
 #[test]
 fn spelling_hint_inherits_without_losing_authored_values() {
-    let mut k = build();
-    let hint = |id, value: &str| Op::SetProp {
-        id,
-        prop: PropId::Spellcheck,
-        value: value.into(),
-    };
-    assert_eq!(k.node(4).unwrap().spellcheck(), None);
-    k.apply(0, 2, &[hint(1, "FaLsE"), hint(2, ""), hint(4, " true")])
+    for prop in [PropId::Spellcheck, PropId::WritingSuggestions] {
+        let read = |k: &Kernel| {
+            let n = k.node(4).unwrap();
+            if prop == PropId::Spellcheck {
+                n.spellcheck()
+            } else {
+                n.writing_suggestions()
+            }
+        };
+        let mut k = build();
+        let hint = |id, value: &str| Op::SetProp {
+            id,
+            prop,
+            value: value.into(),
+        };
+        assert_eq!(read(&k), None);
+        k.apply(0, 2, &[hint(1, "FaLsE"), hint(2, ""), hint(4, " true")])
+            .unwrap();
+        assert_eq!(read(&k), Some(false));
+        assert_eq!(k.node(4).unwrap().props.str(prop), Some(" true"));
+        k.apply(
+            0,
+            3,
+            &[
+                Op::SetChildren {
+                    id: 3,
+                    children: vec![],
+                },
+                Op::SetChildren {
+                    id: 2,
+                    children: vec![4],
+                },
+            ],
+        )
         .unwrap();
-    assert_eq!(k.node(4).unwrap().spellcheck(), Some(false));
-    assert_eq!(
-        k.node(4).unwrap().props.str(PropId::Spellcheck),
-        Some(" true")
-    );
-    k.apply(
-        0,
-        3,
-        &[
-            Op::SetChildren {
-                id: 3,
-                children: vec![],
-            },
-            Op::SetChildren {
-                id: 2,
-                children: vec![4],
-            },
-        ],
-    )
-    .unwrap();
-    assert_eq!(k.node(4).unwrap().spellcheck(), Some(true));
-    k.apply(0, 4, &[hint(4, "false")]).unwrap();
-    assert_eq!(k.node(4).unwrap().spellcheck(), Some(false));
-    k.apply(
-        0,
-        5,
-        &[Op::ClearProp {
-            id: 4,
-            prop: PropId::Spellcheck,
-        }],
-    )
-    .unwrap();
-    assert_eq!(k.node(4).unwrap().spellcheck(), Some(true));
-    k.apply(
-        0,
-        6,
-        &[
-            Op::ClearProp {
-                id: 2,
-                prop: PropId::Spellcheck,
-            },
-            Op::ClearProp {
-                id: 1,
-                prop: PropId::Spellcheck,
-            },
-        ],
-    )
-    .unwrap();
-    assert_eq!(k.node(4).unwrap().spellcheck(), None);
+        assert_eq!(read(&k), Some(true));
+        k.apply(0, 4, &[hint(4, "false")]).unwrap();
+        assert_eq!(read(&k), Some(false));
+        k.apply(0, 5, &[Op::ClearProp { id: 4, prop }]).unwrap();
+        assert_eq!(read(&k), Some(true));
+        k.apply(
+            0,
+            6,
+            &[Op::ClearProp { id: 2, prop }, Op::ClearProp { id: 1, prop }],
+        )
+        .unwrap();
+        assert_eq!(read(&k), None);
+    }
 }
 
 #[test]
@@ -1198,14 +1188,15 @@ fn text_rows_inherit_into_runs_and_a_change_touches_only_the_runs_that_follow_it
         k.node(3).unwrap().text_style(),
         TextStyle {
             font_size: 20.0,
-            line_height: Some(24.0),
+            line_height: exact_kernel::LineHeight::Length(24.0),
             ..initial
         }
     );
     assert_eq!(k.node(4).unwrap().text_style().font_weight, 700);
     assert_eq!(k.node(4).unwrap().text_style().font_size, 20.0);
-    assert_eq!(k.node(5).unwrap().text_style().font_size, 12.0);
-    assert_eq!(k.node(5).unwrap().text_style().line_height, Some(24.0));
+    let small = k.node(5).unwrap().text_style();
+    assert_eq!(small.font_size, 12.0);
+    assert_eq!(small.used_line_height(), Some(24.0));
     assert!(!k.node(3).unwrap().style.mask.has(StyleId::FontSize));
     assert_eq!(k.node(3).unwrap().source_of(StyleId::FontSize), Some(2));
     assert_eq!(k.node(5).unwrap().source_of(StyleId::FontSize), Some(5));
@@ -1253,7 +1244,7 @@ fn text_rows_inherit_into_runs_and_a_change_touches_only_the_runs_that_follow_it
         .unwrap();
     assert!(ids(&k, &receipt.touched).contains(&3));
     assert_eq!(k.node(3).unwrap().text_style().font_size, 14.0);
-    assert_eq!(k.node(3).unwrap().text_style().line_height, None);
+    assert_eq!(k.node(3).unwrap().text_style().used_line_height(), None);
     assert_eq!(k.node(3).unwrap().source_of(StyleId::FontSize), Some(6));
     // Clearing falls back to the initial value, and touches only followers.
     let mut mask = StyleMask::EMPTY;

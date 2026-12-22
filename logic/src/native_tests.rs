@@ -1,5 +1,7 @@
 //! Real shared-library fixture; exercises the C seam and private retained loading.
 use super::*;
+use crate::target_tests::{draw_now, paint_request};
+use exact_runner::exact_canvas::Context2d;
 use std::{fs, process::Command};
 
 #[test]
@@ -8,10 +10,10 @@ fn native_library_uses_copied_buffers_and_keeps_existing_sessions_alive() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
+    let dir = crate::TempDir(std::env::temp_dir().join(format!(
         "exact-logic-test-{}-{timestamp}",
         std::process::id()
-    ));
+    )));
     fs::create_dir(&dir).unwrap();
     let source = dir.join("fixture.c");
     let entered = dir.join("entered");
@@ -25,7 +27,14 @@ fn native_library_uses_copied_buffers_and_keeps_existing_sessions_alive() {
     encoded.u32(abi::ABI);
     encoded.u8(2);
     encoded.u8(0);
+    // No topic, no draw of randomness, no write.
     encoded.u32(0);
+    encoded.u32(0);
+    encoded.u32(0);
+    // No socket operation, no overload (LLP 1016.003 D5).
+    encoded.u32(0);
+    encoded.u8(0);
+    encoded.string("");
     encoded.u8(0);
     Value::Number(99.).encode(&mut encoded);
     let answer = encoded.into_vec();
@@ -85,6 +94,7 @@ fn native_library_uses_copied_buffers_and_keeps_existing_sessions_alive() {
             memcpy(((Session*)session)->output,bytes,length);
             ((Session*)session)->length = length; return 0;
         }}
+        uint32_t exact_logic_draw(uintptr_t session,uintptr_t ptr,uint32_t len) {{ return 1; }}
         uintptr_t exact_logic_output(uintptr_t session) {{ return (uintptr_t)((Session*)session)->output; }}
         uint32_t exact_logic_output_len(uintptr_t session) {{ return ((Session*)session)->length; }}
     "#, entered=entered.display(), release=release.display())).unwrap();
@@ -136,7 +146,7 @@ fn native_library_uses_copied_buffers_and_keeps_existing_sessions_alive() {
         crate::tiered::load(&pair(&crate::tests::wasm_with_contract("", false), &bytes)).is_err()
     );
     let mut store = Store::new("secret.keep token", []);
-    let input = abi::call_request(&store, "answer", &[], None).unwrap();
+    let input = abi::call_request(None, &store, "answer", &[], None).unwrap();
     abi::unit_reply(&tiered.call(&abi::activate_request()).unwrap()).unwrap();
     assert_eq!(
         abi::call_reply(&tiered.call(&input).unwrap(), &mut store).unwrap(),
@@ -174,7 +184,7 @@ fn native_library_uses_copied_buffers_and_keeps_existing_sessions_alive() {
     }
     assert_eq!(crate::native::mapping_count(&bytes), 1);
     fs::remove_dir_all(&dir).unwrap();
-    let input = abi::call_request(&Store::default(), "answer", &[], None).unwrap();
+    let input = abi::call_request(None, &Store::default(), "answer", &[], None).unwrap();
     let first_bytes = first.call(&input).unwrap();
     let second_bytes = second.call(&input).unwrap();
     drop(second);
@@ -183,6 +193,17 @@ fn native_library_uses_copied_buffers_and_keeps_existing_sessions_alive() {
         Answer::Now(Value::Number(99.))
     );
     assert_eq!(first.call(&input).unwrap(), second_bytes);
+
+    let mut module = Swappable::native(());
+    module.embedded = None;
+    module.executor = Some(first);
+    let reply = draw_now(&mut module, &paint_request(), &Context2d::new());
+    assert_eq!(
+        reply.error.as_deref(),
+        Some("the replaced Rust module's Canvas 2D draw export is missing or older than the host's: rebuild it with exact_logic_abi::export_draw!")
+    );
+    module.canvases_retired(&[(paint_request().canvas, 0)]);
+    assert_eq!(module.query("answer", &[]).unwrap(), Value::Number(99.));
 
     let refused = b"not a shared library";
     let first_error = crate::native::load(refused).err().unwrap();

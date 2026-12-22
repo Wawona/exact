@@ -1,17 +1,10 @@
 //! LLP 1011.002: `contract/corpus/inline-image.contract`, an image in a
 //! paragraph's text, lowered to an `Image` child of its `Text` and placed in
 //! the line by the reference measurer.
+use crate::source::{boxed, NoData, Source};
 use exact_kernel::{Kernel, VerticalAlign, INLINE_BOX_TEXT};
-use exact_plan::Value;
-use exact_runner::{DataError, DataSource, Runner};
+use exact_runner::Runner;
 use std::path::Path;
-
-struct NoData;
-impl DataSource for NoData {
-    fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
-        Err(DataError::UnknownSource(source.into()))
-    }
-}
 
 fn corpus(name: &str) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -23,10 +16,10 @@ fn corpus(name: &str) -> String {
 #[test]
 fn an_image_in_a_paragraph_is_a_run_between_its_words() {
     let plan = contract::compile(&corpus("inline-image.contract")).unwrap();
-    let plan = contract::bake(plan, NoData).unwrap();
+    let plan = contract::bake(plan, boxed(NoData)).unwrap();
     let mut r = Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -131,4 +124,52 @@ fn vertical_align_is_an_inline_images_alone() {
         "component App\n  state big = false\n  view\n    text\n      image \"app:/a.png\" vertical-align=(big ? \"middle\" : \"-2px\")\n",
     )
     .unwrap();
+}
+
+/// LLP 1011.002 D1: a `match` among a paragraph's runs is read as an `if`
+/// is, its arms' runs the paragraph's.
+#[test]
+fn a_match_among_a_paragraphs_runs_is_read_as_an_if() {
+    let app = |state: &str, choice: &str| {
+        format!("component App\n  {state}\n  action clear\n    {}\n  view\n    column\n      text testId=\"greeting\"\n        text \"Hello, \"\n{choice}      button \"Clear\" press=clear testId=\"clear\"\n",
+            if state.contains("name") { "name = none" } else { "known = false" })
+    };
+    let by_if = app(
+        "state known = true",
+        "        if known\n          text \"Ada\"\n        else\n          text \"stranger\"\n",
+    );
+    let by_match = app(
+        "state name = some(\"Ada\")",
+        "        match name\n          case some(n)\n            text n\n          case none\n            text \"stranger\"\n",
+    );
+    for source in [by_if, by_match] {
+        let plan = contract::compile(&source).unwrap_or_else(|e| panic!("{e}\n{source}"));
+        let mut r = Runner::boot(
+            contract::bake(plan, boxed(NoData)).unwrap(),
+            boxed(NoData),
+            Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        let runs = |r: &Runner<Source>| -> Vec<String> {
+            let k = r.kernel();
+            let greeting = k.node_by_key(k.find_by_test_id("greeting")[0]).unwrap();
+            greeting
+                .text_runs()
+                .iter()
+                .map(|run| run.text.to_string())
+                .collect()
+        };
+        assert_eq!(runs(&r), ["Hello, ", "Ada"], "{source}");
+        let clear = {
+            let k = r.kernel();
+            k.node_by_key(k.find_by_test_id("clear")[0]).unwrap().id
+        };
+        r.dispatch(clear, exact_runner::Event::Press).unwrap();
+        assert_eq!(runs(&r), ["Hello, ", "stranger"], "{source}");
+    }
+    // A multi-column paragraph's image is refused under a `match` too.
+    let columns = "component App\n  state o: option<string> = none\n  view\n    text column-count=2\n      match o\n        case some(s)\n          image \"app:/a.png\"\n        case none\n          text \"a\"\n";
+    assert_eq!(contract::compile(columns).unwrap_err().id, "lower-attr-tag");
 }

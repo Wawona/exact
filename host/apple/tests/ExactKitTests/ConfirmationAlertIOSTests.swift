@@ -241,6 +241,41 @@ final class ConfirmationAlertIOSTests: XCTestCase {
         XCTAssertFalse(p.menus.isOpen(pop))
     }
 
+    /// HTML's close request (the agent's `back`, as Escape) fires `cancel` at
+    /// a modal dialog, then `close`. Its Cancel is its `command="close"`, as
+    /// are its actions and the page's `close(id)`: `close` alone.
+    func testACloseRequestFiresCancelBeforeCloseAndTheCancelButtonCloseAlone() throws {
+        let (p, controller, scene) = confirmation(label: "Keep?", texts: ["A message."], actions: ["Keep"], cancel: true)
+        defer { dismiss(p, controller) }
+        guard scene else { throw missing("scene", "a presentation completes only in a scene's window") }
+        let pop = try XCTUnwrap(p.views[2])
+        pop.props["semanticTag"] = "dialog"
+        pop.handlers.formUnion(["close", "cancel"])
+        for id: UInt32 in [3, 9] {
+            let row = try XCTUnwrap(p.views[id])
+            row.props["popovertarget"] = nil; row.props["popovertargetaction"] = nil
+            row.props["commandfor"] = "confirm"; row.props["command"] = "close"
+        }
+        var events: [String] = []
+        p.onCancel = { events.append("cancel \($0)") }
+        p.onClose = { events.append("close \($0)") }
+        p.onPress = { events.append("press \($0)") }
+        func run(_ end: (UIAlertController) throws -> Void) throws -> [String] {
+            events = []
+            p.dialogCommand("showModal", "confirm")
+            spin(5) { !p.menus.inTransition && controller.presentedViewController is UIAlertController }
+            try end(try XCTUnwrap(controller.presentedViewController as? UIAlertController))
+            spin(5) { !p.menus.inTransition && controller.presentedViewController == nil && events.contains { $0.hasPrefix("close") } }
+            spin(0.1) { false }
+            return events
+        }
+        XCTAssertEqual(try run { _ in XCTAssertEqual(p.menus.agentCancel(), true) }, ["cancel 2", "close 2"], "the agent's back")
+        XCTAssertEqual(try run { try choose(try XCTUnwrap($0.actions.last)) }, ["close 2"], "UIKit's Cancel")
+        XCTAssertEqual(try run { _ in XCTAssertEqual(p.menus.activate(try XCTUnwrap(p.views[9])), true) }, ["close 2"], "the agent's tap of Cancel")
+        XCTAssertEqual(try run { _ in p.dialogCommand("close", "confirm") }, ["close 2"], "the page's close(id)")
+        XCTAssertEqual(try run { try choose($0.actions[0]) }, ["press 3", "close 2"], "an action")
+    }
+
     /// "Remove book?" — the shape of React Native's `Alert.alert`: a
     /// centred alert, titled by the label, its text the message, the
     /// destructive action and the Cancel both drawn.
@@ -305,10 +340,10 @@ final class ConfirmationAlertIOSTests: XCTestCase {
         let (p, controller, _) = confirmation(label: "Keep?", texts: ["A message."], actions: ["Keep"], cancel: true, bareLead: ["text_color": tint, "written": ["text_color"]])
         defer {
             dismiss(p, controller)
-            _ = ThemeRoles.apply(wireBatch([["op": "roles", "roles": [String: Any]()]]), root: p.root)
+            _ = ThemeRoles.apply(wireBatch([["op": "roles", "roles": [String: Any]()]]).ops[0], root: p.root)
             p.applyThemeTint()
         }
-        _ = ThemeRoles.apply(wireBatch([["op": "roles", "roles": ["AccentColor": [0, 200, 0, 255]]]]), root: p.root)
+        _ = ThemeRoles.apply(wireBatch([["op": "roles", "roles": ["AccentColor": [0, 200, 0, 255]]]]).ops[0], root: p.root)
         p.applyThemeTint()
         XCTAssertEqual(p.menus.activate(try XCTUnwrap(p.views[1])), true)
         let alert = try XCTUnwrap(controller.presentedViewController as? UIAlertController)
@@ -351,7 +386,11 @@ final class ConfirmationAlertIOSTests: XCTestCase {
         field.text = "Kick"
         field.sendActions(for: .editingChanged)
         XCTAssertEqual(events, ["input 20 Kick"])
-        p.apply(wireBatch([["op": "props", "id": 4, "set": ["disabled": "true"]]]))
+        p.apply(wireBatch([
+            ["op": "props", "id": 20, "set": ["accessibilityLabel": "Edited name"]],
+            ["op": "props", "id": 4, "set": ["disabled": "true"]],
+        ]))
+        XCTAssertEqual(field.text, "Kick")
         XCTAssertNotNil(p.menus.observation(), "still presented")
         XCTAssertFalse(alert.actions[1].isEnabled, "Save follows its author's disabled")
         p.apply(wireBatch([["op": "props", "id": 4, "clear": ["disabled"]]]))
@@ -680,6 +719,37 @@ final class ConfirmationAlertIOSTests: XCTestCase {
         XCTAssertEqual(p.menus.observation()?["presentation"] as? String, "popover")
     }
 
+    /// Text with two actions and no cancel is React Native's two-button
+    /// alert ("Save Changes?" Discard / Save): UIKit's centred alert, titled
+    /// by its label, its actions as written, Discard red, and no Cancel.
+    func testTextWithTwoActionsAndNoCancelIsAnAlert() throws {
+        let (p, controller, _) = confirmation(label: "Save Changes?", texts: ["Would you like to save the changes you've made?"], actions: ["Discard", "Save"], cancel: false)
+        defer { dismiss(p, controller) }
+        XCTAssertEqual(p.menus.activate(try XCTUnwrap(p.views[1])), true)
+        let alert = try XCTUnwrap(controller.presentedViewController as? UIAlertController)
+        XCTAssertEqual(alert.preferredStyle, .alert)
+        XCTAssertEqual(alert.title, "Save Changes?")
+        XCTAssertEqual(alert.message, "Would you like to save the changes you've made?")
+        XCTAssertEqual(alert.actions.map(\.title), ["Discard", "Save"])
+        XCTAssertEqual(alert.actions.map(\.style), [.destructive, .default], "Discard is red, and there is no cancel")
+        XCTAssertEqual(p.menus.observation()?["presentation"] as? String, "alert")
+    }
+
+    /// A prompt with two disabled actions and no cancel cannot trap the user:
+    /// it is refused until at least one action is enabled or a cancel exists.
+    func testPromptWithTwoDisabledActionsAndNoCancelIsRefused() throws {
+        let (p, controller, _) = confirmation(label: "Rename?", texts: ["Choose a name."], actions: ["Keep", "Rename"], cancel: false)
+        defer { dismiss(p, controller) }
+        p.apply(wireBatch([
+            ["op": "create", "id": 50, "kind": "input", "props": ["type": "text", "value": ""]],
+            ["op": "props", "id": 20, "set": ["disabled": "true"]],
+            ["op": "props", "id": 21, "set": ["disabled": "true"]],
+            ["op": "children", "id": 2, "ids": [10, 50, 20, 21]],
+        ]))
+        XCTAssertEqual(p.menus.activate(try XCTUnwrap(p.views[1])), false)
+        XCTAssertNil(controller.presentedViewController)
+    }
+
     /// A chooser — several actions, no message — with a cancel is an
     /// unanchored action sheet on a compact screen, its Cancel drawn,
     /// not an arrowed popover that drops it.
@@ -837,7 +907,7 @@ final class ConfirmationAlertIOSTests: XCTestCase {
         // covers both, so the tap's reply comes after the press has landed.
         XCTAssertEqual(p.menus.activate(try node(session, "clear-confirm-clear")), true)
         XCTAssertTrue(try counts(session).hasPrefix("count 1"), "the press waits for the dismissal")
-        XCTAssertTrue(session.agentInstance.awaitModalTransitions())
+        XCTAssertTrue(session.agentInstance.awaitTransitions())
         XCTAssertNil(p.menus.observation())
         XCTAssertTrue(try counts(session).hasPrefix("count 0"), "the press has landed")
         settle { controller.presentedViewController == nil }

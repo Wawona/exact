@@ -8,7 +8,7 @@
 //! measures ([`Runner::measure`]). A read changes nothing: two reads tagged
 //! with the same `incarnation` and `plan` are subtracted by the driver.
 
-use crate::agent::{error, field_bool, num, quote};
+use crate::json::{error, field_bool, num, quote};
 use crate::runner::{DataSource, Runner};
 use exact_plan::NodesId;
 use std::collections::BTreeMap;
@@ -68,13 +68,13 @@ pub struct Work {
     pub reported: std::cell::Cell<u64>,
     /// Measuring waits for the host's first ask ([`Runner::measure_later`]).
     pub later: bool,
-    /// Refused answers by resource index since measuring began (LLP 1142 D4).
+    /// Refused answers by declaring plan resource index since measuring began (LLP 1142 D4).
     pub failures: Vec<Failures>,
-    /// Asks of the app's data source by resource index since measuring
+    /// Asks of the app's data source by declaring plan resource index since measuring
     /// began: `perf`'s `resources` (LLP 1146 D3). Never rolled back.
     pub asked: Vec<u64>,
-    /// Current request and last successful request, only while measuring (LLP 1142 D9).
-    pub resources: Vec<ResourceWork>,
+    /// Whether resource request provenance is being measured (LLP 1142 D9).
+    pub resource_inspection: bool,
     /// Next observation identifier; refusals never reuse one.
     pub resource_serial: u64,
     /// Runner clock when resource observation began.
@@ -82,6 +82,8 @@ pub struct Work {
     /// Failure lines a development host also writes to its platform's log,
     /// oldest first, and how many were dropped past [`ALERTS`] (D4).
     pub alerts: std::cell::RefCell<(std::collections::VecDeque<String>, u64)>,
+    /// The latest refused source turn for this session's development overlay.
+    pub budget_warning: std::cell::RefCell<Option<String>>,
     /// Every other journal line, kept the same way for a development host's
     /// platform log at a lower level (LLP 1143 open question 1).
     pub journal: std::cell::RefCell<(std::collections::VecDeque<String>, u64)>,
@@ -348,7 +350,18 @@ pub fn reply<D: DataSource>(runner: &Runner<D>, request: &str) -> String {
             s.push(',');
         }
         s.push_str("{\"name\":");
-        quote(plan.str(plan.resources[r].name), &mut s);
+        // A child's resource counts every instance's asks under the name
+        // its component declares (LLP 1035.005.004 D8).
+        let name = plan.str(plan.resources[r].name);
+        let owned = plan.resources[r].owner.is_some();
+        quote(
+            if owned {
+                crate::agent::declared_name(name)
+            } else {
+                name
+            },
+            &mut s,
+        );
         let _ = write!(s, ",\"asked\":{n}}}");
     }
     let _ = write!(s, "],\"walked\":{walked},\"truncated\":{truncated}}}");

@@ -1,5 +1,5 @@
 //! Compile and bake `app.contract` into `OUT_DIR/app.plan` at build time, with
-//! the compatibility id beside it, for `exact_linux::canvas_jni!` to embed
+//! the compatibility id beside it, for `exact_painted::canvas_jni!`
 //! (as `apps/caltrain/android/build.rs` does).
 
 use contract::DataSource;
@@ -8,6 +8,9 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     // The library is empty off Android (src/lib.rs): nothing to bake.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("android") {
+        return;
+    }
+    if exact_bake::host::take_android_linked(&[]).unwrap_or_else(|e| panic!("Android bake: {e}")) {
         return;
     }
     contract::rerun_if_changed(std::path::Path::new("../app.contract"));
@@ -24,8 +27,15 @@ fn main() {
     let target = std::env::var("TARGET").unwrap_or_default();
     let manifest = contract::Manifest::read(&app_dir).unwrap_or_else(|e| panic!("app.json: {e}"));
     let grants = hello_data::Hello.grants();
-    let compat = exact_bake::compatibility_id(&app_dir, "linux", &target, &manifest, Some(grants))
-        .unwrap_or_else(|e| panic!("compatibility id: {e}"));
+    let compat = exact_bake::compatibility_id(
+        &app_dir,
+        "linux",
+        &target,
+        &manifest,
+        Some(grants),
+        exact_bake::hands_out_work!(hello_data::Hello),
+    )
+    .unwrap_or_else(|e| panic!("compatibility id: {e}"));
     std::fs::write(out_dir.join("compat.json"), compat.to_json()).unwrap();
     // The app's hatches and what its plan links (LLP 1115.001.000 D2, D4).
     contract::native::android_entry(&app_dir, &manifest, &baked, &out_dir)

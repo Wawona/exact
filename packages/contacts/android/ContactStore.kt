@@ -34,6 +34,7 @@ import android.provider.ContactsContract.CommonDataKinds.Phone
 import android.provider.ContactsContract.CommonDataKinds.StructuredPostal
 import android.provider.ContactsContract.Contacts
 import android.provider.ContactsContract.Data
+import dev.exact.canvas.Cause
 import dev.exact.canvas.ExtensionContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -61,12 +62,12 @@ internal class ContactStore(private val context: ExtensionContext, private val s
         Manifest.permission.READ_CONTACTS in app.packageManager.getPackageInfo(app.packageName, PackageManager.GET_PERMISSIONS).requestedPermissions.orEmpty()
     }
 
-    fun later(name: String, args: JSONObject, reply: (JSONObject) -> Unit) {
+    fun later(name: String, args: JSONObject, cause: Cause, reply: (JSONObject) -> Unit) {
         when (name) {
             "getContactProperties" -> reply(JSONObject().put("properties", JSONArray(AgentContacts.properties)))
             "contactsStatus" -> reply(status())
             "selectContacts" -> pick(args, reply)
-            "queryContacts" -> readable(reply) { observe(); page(args, reply) }
+            "queryContacts" -> readable(cause, reply) { observe(); page(args, reply) }
             else -> reply(ContactsModule.error("NotSupportedError"))
         }
     }
@@ -99,12 +100,12 @@ internal class ContactStore(private val context: ExtensionContext, private val s
     }
 
     /** [then] once the app may read: asked while `prompt`; refused while `denied` or undeclared. */
-    private fun readable(reply: (JSONObject) -> Unit, then: () -> Unit) {
+    private fun readable(cause: Cause, reply: (JSONObject) -> Unit, then: () -> Unit) {
         if (!declared) return reply(ContactsModule.error("NotAllowedError", "the manifest declares no READ_CONTACTS"))
         when (status().getString("state")) {
             "granted" -> then()
             "denied" -> reply(ContactsModule.error("NotAllowedError"))
-            else -> context.askPermission(Manifest.permission.READ_CONTACTS) {
+            else -> context.askPermission(cause, Manifest.permission.READ_CONTACTS) {
                 say("asked: ${status().getString("state")}")
                 if (status().getString("state") == "granted") then() else reply(ContactsModule.error("NotAllowedError"))
             }
@@ -138,7 +139,12 @@ internal class ContactStore(private val context: ExtensionContext, private val s
         ContactsModule.pickIntentHatch?.invoke(intent)
         picking = true
         say("picker shown (${properties.joinToString(",")}${if (multiple) ", multiple" else ""}${if (system) "" else ", one ${type?.first ?: "contact"}"})")
-        context.startActivityForResult(intent) { code, data ->
+        context.startActivityForResult(intent, { refusal ->
+            // Nothing started: no contacts app (`NotFoundError`), the app left first, or the platform refused.
+            picking = false
+            say("picker not shown: $refusal")
+            reply(ContactsModule.error(refusal))
+        }) { code, data ->
             picking = false
             val uri = data?.data
             if (code != Activity.RESULT_OK || uri == null) {
@@ -281,7 +287,7 @@ internal class ContactStore(private val context: ExtensionContext, private val s
         directories.clear()
     }
 
-    private fun remove(dir: String) { context.file("$dir/x")?.parentFile?.deleteRecursively() }
+    private fun remove(dir: String) { context.removeTree(dir) }
 
     // A contact, as read
 
@@ -330,9 +336,7 @@ internal class ContactStore(private val context: ExtensionContext, private val s
             return try {
                 val bytes = resolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
                 val path = "$icons/$n-0.${if (bytes.size > 1 && bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte()) "png" else "jpg"}"
-                val file = context.file(path) ?: return null
-                file.parentFile?.mkdirs()
-                file.writeBytes(bytes)
+                context.write(path, bytes)
                 path
             } catch (e: java.io.IOException) { null } catch (e: SecurityException) { null }
         }

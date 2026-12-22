@@ -2,6 +2,7 @@
 // browser provides Custom Tabs, else the default browser.
 //
 // - The embedder decides first ([ExtensionContext.leave], D22 item 7): a refusal answers `NotAllowedError`.
+// - The intent carries no package (D12, ruled 2026-11-11), so a link an installed app claims opens that app.
 // - It answers `opened` at launch: the platform reports a tab's navigation and hiding only to a bound
 //   `CustomTabsSession`, which the module does not keep (§18).
 // - `overApp` is whether a Custom Tabs provider resolves, read again at each resume (D11); the package's `queries`
@@ -58,9 +59,14 @@ class InAppBrowserModule(context: ExtensionContext) : ExactExtension(context) {
         if (uri == null || uri.scheme?.lowercase() !in setOf("http", "https") || uri.host.isNullOrEmpty()) {
             return reply(JSONObject().put("error", "TypeError").put("message", "openBrowser takes an absolute http or https URL; open any other with openURL"))
         }
-        val origin = "${uri.scheme}://${uri.authority}"
+        // Not `uri.authority`, which carries the user name and password the URL may have.
+        val origin = "${uri.scheme}://${uri.host}${if (uri.port != -1) ":${uri.port}" else ""}"
         if (context.agent) {
-            val action = tap ?: "opened"
+            val action = when (tap) {
+                null -> "opened"
+                "cancel" -> "dismissed"
+                else -> tap
+            }
             say("$action $origin")
             return reply(JSONObject().put("action", action))
         }
@@ -91,7 +97,8 @@ class InAppBrowserModule(context: ExtensionContext) : ExactExtension(context) {
         }
         customTabsBuilder?.invoke(builder)
         try {
-            builder.build().launchUrl(activity, uri)
+            val tab = builder.build()
+            dev.exact.canvas.SystemBrowser.launch(activity, uri, tab.intent, options = tab.startAnimationBundle)
         } catch (e: android.content.ActivityNotFoundException) {
             return reply(JSONObject().put("error", "NotSupportedError").put("message", "no browser opens this page"))
         }

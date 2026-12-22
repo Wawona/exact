@@ -34,7 +34,8 @@ pub(super) struct Look<const ASSETS: bool> {
     /// Tell lines the next `logs` reply carries. They stay out of the world's
     /// journal, which a save carries: presentation never enters a save.
     unread: Vec<String>,
-    /// The canvas's size in points: its last frame's, or the last request that said it.
+    /// The canvas's size in points: its last frame's, the host's `size`, or
+    /// the last request that said it.
     pub(super) points: (f32, f32),
     /// The last live frame: a look frame draws it held.
     pub(super) held: Option<Frame>,
@@ -197,7 +198,7 @@ impl<G: Game, P: Executor, const ASSETS: bool, H: crate::Hooks> WorldSurface<G, 
         // canvas's size is the look frame's own (`look.points`); the input's
         // viewport, which a save carries, is left as it is.
         if size.now.is_finite() {
-            sim.advance_with(
+            sim.advance_observed(
                 size.now,
                 Clock::Seekable,
                 observer(
@@ -207,8 +208,8 @@ impl<G: Game, P: Executor, const ASSETS: bool, H: crate::Hooks> WorldSurface<G, 
                     &mut self.trace,
                     &mut self.error,
                     &mut self.hook_poses,
-                    false,
-                    0,
+                    None,
+                    None,
                 ),
             );
         }
@@ -389,7 +390,8 @@ impl<G: Game, P: Executor, const ASSETS: bool, H: crate::Hooks> WorldSurface<G, 
         if !self.storage_fits(device) {
             return Err(self.error.clone().map_or_else(String::new, |e| e.0).into());
         }
-        self.prepare_assets(device, queue, format);
+        // Untimed, as the look's encode is.
+        self.prepare_now(device, queue, format);
         let sim = self
             .sim
             .as_mut()
@@ -405,7 +407,7 @@ impl<G: Game, P: Executor, const ASSETS: bool, H: crate::Hooks> WorldSurface<G, 
                     device,
                     queue,
                     format,
-                    crate::quality::samples(self.rung, G::SAMPLES),
+                    crate::quality::samples(self.rung, G::samples(sim.args())),
                     G::DEPTH_PREPASS,
                 )
                 .with_matte_models(G::MATTE_MODELS),
@@ -443,12 +445,11 @@ impl<G: Game, P: Executor, const ASSETS: bool, H: crate::Hooks> WorldSurface<G, 
         });
         // A look frame is the world's picture: its rung's samples, clamps and
         // scale, as the live frame has them (LLP 1139.003 D3).
-        let game = G::render_scale(sim.args());
-        let factor = self
-            .rung
-            .map_or(crate::quality::unresolved_scale(game), |rung| {
-                rung.scale(game)
-            });
+        let factor = crate::quality::effective_scale(
+            self.rung,
+            G::render_scale(sim.args()),
+            self.hooks.render_scale(),
+        );
         let frame = Frame {
             width: points.0,
             height: points.1,
@@ -474,6 +475,7 @@ impl<G: Game, P: Executor, const ASSETS: bool, H: crate::Hooks> WorldSurface<G, 
         };
         let mut input = feed.frame_pixels(sim.world(), sim.alpha(), points);
         input.headroom = frame.headroom;
+        renderer.rung = self.rung.map_or(crate::GpuTier::High, |rung| rung.level);
         if let Some(rung) = self.rung {
             let authored = sim.world().try_resource::<exact_game::Shadows>().is_some();
             rung.clamp(&mut input, authored);
@@ -509,6 +511,8 @@ impl<G: Game, P: Executor, const ASSETS: bool, H: crate::Hooks> WorldSurface<G, 
             Some(sim.world()),
             hook_time,
             &self.hook_poses,
+            // Observational read: times nothing and does not wake a resting live canvas.
+            None,
         );
         if let Err(e) = encoded {
             renderer.disarm_probe();
@@ -523,8 +527,8 @@ impl<G: Game, P: Executor, const ASSETS: bool, H: crate::Hooks> WorldSurface<G, 
         let labels = renderer.probe_labels(&feed.shape_names());
         let readback = renderer.probe_copies(&mut encoder, &texture, &facts);
         queue.submit([encoder.finish()]);
-        renderer.end_look();
         renderer.submitted();
+        renderer.end_look();
         readback.map();
         Ok((readback, facts, records, labels))
     }

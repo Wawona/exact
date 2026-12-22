@@ -17,6 +17,8 @@ import AppKit
 import ExactKit
 import ExactComposition
 
+AgentLink.install()
+
 let app = NSApplication.shared
 app.setActivationPolicy(ExactEnv.agentMode ? .accessory : .regular)
 setvbuf(stdout, nil, _IOLBF, 0)
@@ -59,7 +61,7 @@ var views: [String: ExactView] = ["a": viewA, "b": viewB]
 /// screen can replace the Exact view inside it (a push) and give it back (a pop).
 var panes: [String: NSView] = [:]
 
-let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1040, height: 720), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+let window = ExactDrivenWindow(contentRect: NSRect(x: 0, y: 0, width: 1040, height: 720), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
 window.title = "Host (not Exact)"
 let split = NSSplitView(frame: window.contentView!.bounds)
 split.isVertical = true
@@ -120,6 +122,7 @@ func pop(_ label: String) {
 /// means, and it happens after the batch that carried it was applied (D2).
 final class HostDelegate: ExactSessionDelegate {
     func exactSession(_ session: ExactSession, command name: String, args: [Any]) {
+        guard session.acceptsRouting else { return }
         log("host: command \(name)\(args.isEmpty ? "" : " \(args)") from \(session.label)")
         switch (name, args.first as? String) {
         case ("setScheme", "dark"): push(over: "a")
@@ -162,7 +165,8 @@ func readControls() {
         switch verb {
         case "open":
             let target = arg.split(separator: " ", maxSplits: 1).map(String.init)
-            if target.count == 2, let session = sessions.first(where: { $0.0 == target[0] })?.1, let url = URL(string: target[1]) {
+            if target.count == 2, let session = sessions.first(where: { $0.0 == target[0] })?.1,
+               session.acceptsRouting, let url = URL(string: target[1]) {
                 // The same incoming-location path a notification response uses.
                 session.openURL(url)
                 log("host: opened \(url) in \(session.label)")
@@ -183,8 +187,8 @@ func readControls() {
             }
         case "apply":
             let bytes = FileManager.default.contents(atPath: arg) ?? Data()
-            let ok = exact.apply(bytes, label: String(arg.split(separator: "/").last ?? "plan"))
-            log("host: apply \(arg): \(ok ? "every session took it" : "refused")")
+            let result = exact.apply(bytes, label: String(arg.split(separator: "/").last ?? "plan"))
+            log("host: apply \(arg): \(result)")
         default:
             log("host: unknown control \(line)")
         }
@@ -201,25 +205,30 @@ if ExactEnv.environment["EXACT_HOST_CONTROL"] != nil {
 
 final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationWillFinishLaunching(_ notification: Notification) {
-        exact.installNotificationClicks { _ in
+        ExactComposition.installNotificationClicks(on: exact, boot: nil, activate: { _ in
             guard launched else { return } // finishLaunching presents a cold click.
             app.windows.first?.makeKeyAndOrderFront(nil)
             app.activate(ignoringOtherApps: true)
-        }
+        })
     }
     func applicationDidFinishLaunching(_ notification: Notification) {
         readControls() // A launching notification can arrive after willFinish, before the views boot.
         finishLaunching()
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
-    /// A quit waits while a session's storage is still landing, a request
-    /// with effects is in flight or its native module's quit work runs, five
-    /// seconds at most for all of it (LLP 1097 D10, LLP 1146 D2, LLP 1069.010
-    /// Q4); a repeated quit joins that hold.
+    /// A quit waits while a session's queued writes, storage or request with
+    /// effects are landing or its native module's quit work runs, five seconds
+    /// at most for all of it (LLP 1097 D10, LLP 1146 D2, LLP 1069.010 Q4); a
+    /// repeated quit joins that hold.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if quitting?.holding == true { return .terminateLater }
-        for (_, s) in sessions { s.willQuit() }
-        let hold = QuitHold(bound: 5, pending: { sessions.contains { $0.1.quitWorkPending || $0.1.mustFinish } },
+        let live = sessions.map(\.1).filter { $0.state != .destroyed }
+        for (label, s) in sessions {
+            AgentLink.route(label, nil)
+            s.beginQuitDrain()
+        }
+        for s in live { s.willQuit() }
+        let hold = QuitHold(bound: 5, pending: { ExactSession.pumpQuitDrain(live, includeModuleQuit: true) },
                             end: { NSApp.reply(toApplicationShouldTerminate: true) })
         guard hold.hold() else { return .terminateNow }
         quitting = hold
@@ -231,10 +240,19 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         for (_, s) in sessions { s.destroy() }
     }
+    /// Closing the host window takes both sessions out of command routing
+    /// while keeping them alive for `applicationShouldTerminate` and agent exit.
+    func windowWillClose(_ notification: Notification) {
+        for (label, s) in sessions {
+            AgentLink.route(label, nil)
+            s.beginQuitDrain()
+        }
+    }
     func windowDidBecomeKey(_ notification: Notification) { agentReady() }
     func windowDidChangeOcclusionState(_ notification: Notification) { for (_, s) in sessions { s.occlusionChanged() } }
 }
 let appDelegate = Delegate()
+ExactComposition.installHostEvents(on: exact, applicationDelegate: Delegate.self, sceneDelegate: nil)
 app.delegate = appDelegate
 window.delegate = appDelegate
 
@@ -256,13 +274,13 @@ func finishLaunching() {
     }
     window.initialFirstResponder = viewA
     launched = true
-    if Agent.windowsBehind {
+    if AgentLink.windowsBehind {
         // Below the normal level, which alone would make it float across Spaces, out of ⌘`'s cycle.
         window.level = .agentBehind
         window.collectionBehavior.formUnion([.managed, .participatesInCycle])
     }
     window.makeKeyAndOrderFront(nil)
-    if Agent.windowsBehind {} else if ExactEnv.agentMode { window.orderFrontRegardless() } else { app.activate(ignoringOtherApps: true) }
+    if AgentLink.windowsBehind {} else if ExactEnv.agentMode { window.orderFrontRegardless() } else { app.activate(ignoringOtherApps: true) }
     agentReady()
 }
 
@@ -271,8 +289,8 @@ func agentReady() {
     guard ExactEnv.agentMode, launched, !readySent else { return }
     readySent = true
     let error: Any = (a.bootError ?? b.bootError).map { $0 as Any } ?? NSNull()
-    Agent.reply(["ready": true, "boot": max(a.bootMs, b.bootMs), "views": a.viewCount + b.viewCount, "sessions": sessions.map(\.0), "error": error])
-    Agent.startStdio(sessions: sessions)
+    AgentLink.reply(["ready": true, "boot": max(a.bootMs, b.bootMs), "views": a.viewCount + b.viewCount, "sessions": sessions.map(\.0), "error": error])
+    AgentLink.startStdio(sessions: sessions)
 }
 if ExactEnv.agentMode { DispatchQueue.main.async { agentReady() } }
 app.run()

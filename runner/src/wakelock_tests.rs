@@ -276,6 +276,7 @@ fn a_splits_list_beside_its_detail_holds_under_a_sheet_too() {
     press(&mut r, "close");
     let detail = r.kernel().node(view(&r, "back")).unwrap().parent.unwrap();
     let pane = HostBlock {
+        tactic: Default::default(),
         width: BlockAxis::Is(500.0),
         height: BlockAxis::Is(400.0),
     };
@@ -304,6 +305,22 @@ fn a_whole_host_cover_holds_nothing() {
     assert_eq!(super::holders(&r), vec![id]);
 }
 
+/// A box a native bar keeps the room of (a root tablist with a row between it
+/// and the panels, LLP 1083.000 D4) shows nothing it holds, and so holds
+/// nothing, as the bar is all that shows there.
+#[test]
+fn a_room_host_cover_holds_nothing() {
+    let mut r = boot();
+    let id = player(&r).unwrap();
+    let parent = r.kernel().node(id).unwrap().parent.unwrap();
+    r.kernel_mut()
+        .set_host_cover(parent, Some(exact_kernel::HostCover::Room(83.0)))
+        .unwrap();
+    assert!(super::holders(&r).is_empty());
+    r.kernel_mut().set_host_cover(parent, None).unwrap();
+    assert_eq!(super::holders(&r), vec![id]);
+}
+
 /// A `dialog` or popover holds nothing until its host reports it open: a
 /// host other than iOS and tvOS lays a closed box out and hides it only in
 /// its views (LLP 1133.029 §12).
@@ -318,4 +335,176 @@ fn a_closed_dialog_holds_nothing_until_its_host_opens_it() {
     assert_eq!(super::holders(&r), vec![view(&r, "player")], "open");
     r.top_layer(&[]);
     assert!(super::holders(&r).is_empty(), "closed again");
+}
+
+/// A split's detail under the list that overlays it is shown but not live:
+/// its controls are inactive and the list over it is live (LLP 1127 D8),
+/// while what reads only whether a route shows still sees it.
+#[test]
+fn a_detail_under_the_list_over_it_is_shown_but_not_live() {
+    use exact_kernel::{BlockAxis, BlockShown, HostBlock};
+    let mut r = boot_source(STACK);
+    press(&mut r, "open");
+    let (back, open) = (view(&r, "back"), view(&r, "open"));
+    let detail = r.kernel().node(back).unwrap().parent.unwrap();
+    let list = r.kernel().node(open).unwrap().parent.unwrap();
+    let pane = HostBlock {
+        tactic: Default::default(),
+        width: BlockAxis::Is(500.0),
+        height: BlockAxis::Is(400.0),
+    };
+    for route in [list, detail] {
+        r.kernel_mut().set_host_block(route, Some(pane)).unwrap();
+    }
+    r.kernel_mut()
+        .set_host_block_shown(list, BlockShown::Beside);
+    assert!(!r.inactive(back) && !r.inactive(open), "side by side");
+    r.kernel_mut()
+        .set_host_block_shown(detail, BlockShown::Under);
+    assert!(r.inactive(back), "the detail under the list");
+    assert!(!r.inactive(open), "the list over it");
+    let tree = crate::head::activity(r.kernel(), &r.roots());
+    assert_eq!(
+        tree.get(&back),
+        Some(&(true, false)),
+        "the agent's tree: the detail not live, shown"
+    );
+    assert_eq!(
+        tree.get(&open),
+        Some(&(false, false)),
+        "the agent's tree: the list live"
+    );
+    assert!(
+        !crate::head::hidden_route(r.kernel(), back),
+        "shown all the same"
+    );
+    r.kernel_mut()
+        .set_host_block_shown(detail, BlockShown::InStack);
+    assert!(!r.inactive(back), "beside it again");
+}
+
+/// A split's detail the router keeps while the folded split shows its list is
+/// neither live nor shown, and holds nothing; the list beside it is live and
+/// holds (LLP 1127 D5, D12).
+#[test]
+fn a_detail_kept_behind_the_folded_list_is_hidden_and_holds_nothing() {
+    use exact_kernel::{BlockAxis, BlockShown, HostBlock};
+    let source = STACK.replace(
+        "            button press=back testId=\"back\"",
+        "            text \"Video\" testId=\"video\" wakelock=\"screen\"\n            button press=back testId=\"back\"",
+    );
+    let mut r = boot_source(&source);
+    press(&mut r, "open");
+    let (back, open, video) = (view(&r, "back"), view(&r, "open"), view(&r, "video"));
+    let detail = r.kernel().node(back).unwrap().parent.unwrap();
+    let list = r.kernel().node(open).unwrap().parent.unwrap();
+    let pane = HostBlock {
+        tactic: Default::default(),
+        width: BlockAxis::Is(500.0),
+        height: BlockAxis::Is(400.0),
+    };
+    for route in [list, detail] {
+        r.kernel_mut().set_host_block(route, Some(pane)).unwrap();
+    }
+    assert_eq!(super::holders(&r), vec![video], "the detail on top holds");
+    r.kernel_mut()
+        .set_host_block_shown(list, BlockShown::Beside);
+    r.kernel_mut()
+        .set_host_block_shown(detail, BlockShown::Hidden);
+    assert!(r.inactive(back), "the kept detail is not live");
+    assert!(!r.inactive(open), "the list is");
+    let tree = crate::head::activity(r.kernel(), &r.roots());
+    assert_eq!(
+        tree.get(&back),
+        Some(&(true, true)),
+        "the agent's tree: the detail hidden"
+    );
+    assert_eq!(
+        tree.get(&open),
+        Some(&(false, false)),
+        "the agent's tree: the list live"
+    );
+    assert!(crate::head::hidden_route(r.kernel(), back), "not shown");
+    assert_eq!(
+        super::holders(&r),
+        vec![player(&r).unwrap()],
+        "the list holds, the kept detail does not"
+    );
+    r.kernel_mut()
+        .set_host_block_shown(detail, BlockShown::InStack);
+    assert_eq!(
+        super::holders(&r),
+        vec![player(&r).unwrap(), video],
+        "beside the list again, it holds again"
+    );
+}
+
+/// A sheet over a split covers its columns first (LLP 1127 D8): the list
+/// its host shows under the sheet is not live but shown, so it holds.
+#[test]
+fn a_splits_list_under_a_sheet_is_shown_but_not_live() {
+    use exact_kernel::{BlockAxis, BlockShown, HostBlock};
+    let mut r = boot_source(STACK);
+    let id = player(&r).unwrap();
+    press(&mut r, "open");
+    let (back, open) = (view(&r, "back"), view(&r, "open"));
+    let detail = r.kernel().node(back).unwrap().parent.unwrap();
+    let list = r.kernel().node(open).unwrap().parent.unwrap();
+    let pane = HostBlock {
+        tactic: Default::default(),
+        width: BlockAxis::Is(500.0),
+        height: BlockAxis::Is(400.0),
+    };
+    for route in [list, detail] {
+        r.kernel_mut().set_host_block(route, Some(pane)).unwrap();
+    }
+    press(&mut r, "item-add");
+    r.kernel_mut().set_host_block_shown(list, BlockShown::Under);
+    assert!(r.inactive(open) && r.inactive(back), "under the sheet");
+    assert!(!r.inactive(view(&r, "close")), "the sheet");
+    assert!(
+        !crate::head::hidden_route(r.kernel(), open),
+        "the list is shown all the same"
+    );
+    assert_eq!(super::holders(&r), vec![id]);
+}
+
+#[test]
+fn delivery_hold_is_mounted_scoped_even_when_hidden() {
+    let source = r#"component App
+  state shown = true
+  state mounted = true
+  state active = true
+  action toggleShown
+    shown = not shown
+  action toggleMounted
+    mounted = not mounted
+  action toggleActive
+    active = not active
+  view
+    column
+      button press=toggleShown testId="shown"
+        text "shown"
+      button press=toggleMounted testId="mounted"
+        text "mounted"
+      button press=toggleActive testId="active"
+        text "active"
+      column display=(shown ? "flex" : "none")
+        if mounted
+          column testId="holder" deliveryHold=active
+            text "in call"
+"#;
+    let mut r = boot_source(source);
+    assert!(r.delivery_held());
+    // Hiding the subtree (`display: none`) must keep the hold active.
+    press(&mut r, "shown");
+    assert!(r.delivery_held());
+    // Turning the prop false releases the hold.
+    press(&mut r, "active");
+    assert!(!r.delivery_held());
+    press(&mut r, "active");
+    assert!(r.delivery_held());
+    // Unmounting the element releases the hold.
+    press(&mut r, "mounted");
+    assert!(!r.delivery_held());
 }

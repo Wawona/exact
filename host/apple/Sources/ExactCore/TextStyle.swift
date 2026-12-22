@@ -2,6 +2,11 @@ import Foundation
 
 /// The metric half of a node's paragraph, shared by every Apple presentation.
 package enum TextStyle {
+    /// Natural text (LLP 1060.000 D3): the kernel says so beside the style.
+    package static func isNatural(_ style: NodeStyle) -> Bool {
+        if case .bool(true)? = style["direction_natural"] { return true }
+        return false
+    }
     package static func alignment(_ style: NodeStyle) -> Int {
         let rtl = style["direction"]?.string == "rtl"
         switch style["text_align"]?.string {
@@ -13,22 +18,30 @@ package enum TextStyle {
         default: return rtl ? 2 : 0
         }
     }
+    /// Multiply in Double, then round to the kernel's f32 points.
+    package static func lineHeight(ratio: Double, size: CGFloat) -> CGFloat {
+        CGFloat(Float(ratio * Double(Float(size))))
+    }
+
+    package static func lineHeight(_ value: BatchValue?, size: CGFloat) -> CGFloat? {
+        if let ratio = value?.number { return lineHeight(ratio: ratio, size: size) }
+        if let px = value?.string, px.hasSuffix("px"), let n = Float(px.dropLast(2)) { return CGFloat(n) }
+        return nil
+    }
+
     package static func run(_ text: String, style: NodeStyle, defaultSize: Double = Double(SessionFacts.defaultRootFontSize)) -> Run {
-        let size = Float(style["font_size"]?.number ?? defaultSize)
-        let height: CGFloat?
-        if let ratio = style["line_height"]?.number { height = CGFloat(Float(ratio) * size) }
-        else if let px = style["line_height"]?.string, px.hasSuffix("px"), let value = Float(px.dropLast(2)) { height = CGFloat(value) }
-        else { height = nil }
-        return Run(text: text, size: CGFloat(size), weight: Int(style["font_weight"]?.number ?? 400),
+        let size = CGFloat(Float(style["font_size"]?.number ?? defaultSize))
+        return Run(text: text, size: size, weight: Int(style["font_weight"]?.number ?? 400),
                    family: Int(style["font_family"]?.number ?? 0), italic: style["font_style"]?.string == "italic",
-                   lineHeight: height, letterSpacing: CGFloat(Float(style["letter_spacing"]?.number ?? 0)),
+                   lineHeight: lineHeight(style["line_height"], size: size), letterSpacing: CGFloat(Float(style["letter_spacing"]?.number ?? 0)),
                    numeric: Int(style["font_variant_numeric"]?.number ?? 0),
                    ligatures: Int(style["font_variant_ligatures"]?.number ?? 0),
                    stretch: CGFloat(Float(style["font_stretch"]?.number ?? 100)),
-                   variations: FontAxis.of(style))
+                   variations: FontAxis.of(style), features: FontFeature.of(style))
     }
     package static func spec(runs input: [Run], style: NodeStyle, props: [String: String], strut: Run,
-                             color: [Double] = [0, 0, 0, 255], language: String = "", flow: Bool = false) -> Spec {
+                             color: [Double] = [0, 0, 0, 255], language: String = "", flow: Bool = false,
+                             resolveRuns: ([Run]) -> [Run] = { $0 }) -> Spec {
         var runs = input
         let align = alignment(style), rtl = style["direction"]?.string == "rtl"
         func number(_ name: String) -> Double { style[name]?.number ?? 0 }
@@ -36,7 +49,15 @@ package enum TextStyle {
         // for it, as it was measured (`-exact-fit`, LLP 1116.001 D1.4).
         let fit = props["fitScale"].flatMap(Float.init) ?? 1
         if fit != 1 { runs = runs.map { $0.scaled(fit) } }
-        let whiteSpace = ["pre-wrap": 1, "nowrap": 2, "pre-line": 3, "pre": 4][style["white_space"]?.string ?? ""] ?? 0
+        runs = resolveRuns(runs)
+        let whiteSpace: Int
+        switch style["white_space"]?.string {
+        case "pre-wrap": whiteSpace = 1
+        case "nowrap": whiteSpace = 2
+        case "pre-line": whiteSpace = 3
+        case "pre": whiteSpace = 4
+        default: whiteSpace = 0
+        }
         // CSS collapses white space before shaping, as the measurer does in
         // Rust with the same function (LLP 1053 G5); Markdown keeps its lines.
         let source = whiteSpace == 1 || whiteSpace == 4 || props["markup"] == "markdown" ? SourceMap() : SourceMap.collapse(&runs, whiteSpace: whiteSpace)
@@ -47,10 +68,20 @@ package enum TextStyle {
                         color: color,
                         overflowWrap: style["overflow_wrap"]?.string == "anywhere" ? 2 : style["overflow_wrap"]?.string == "break-word" ? 1 : 0, direction: rtl ? 1 : 0, whiteSpace: whiteSpace, strut: strut.scaled(fit))
         spec.ellipsis = lineClamp == 0 && clips && style["text_overflow"]?.string == "ellipsis"
+        spec.natural = isNatural(style) && props["markup"] != "markdown" // its source is not what it shows, as the kernel measures it
         spec.source = source
         spec.textIndent = CGFloat(Float(number("text_indent")))
-        spec.hyphens = ["none": 1, "auto": 2][style["hyphens"]?.string ?? ""] ?? 0
-        spec.textBoxTrim = ["trim-start": 1, "trim-end": 2, "trim-both": 3][style["text_box_trim"]?.string ?? ""] ?? 0
+        switch style["hyphens"]?.string {
+        case "none": spec.hyphens = 1
+        case "auto": spec.hyphens = 2
+        default: spec.hyphens = 0
+        }
+        switch style["text_box_trim"]?.string {
+        case "trim-start": spec.textBoxTrim = 1
+        case "trim-end": spec.textBoxTrim = 2
+        case "trim-both": spec.textBoxTrim = 3
+        default: spec.textBoxTrim = 0
+        }
         let edge = style["text_box_edge"]?.string ?? "auto"
         spec.textBoxOver = edge.hasPrefix("cap") ? 1 : edge.hasPrefix("ex") ? 2 : 0
         spec.textBoxUnder = edge.hasSuffix("alphabetic") ? 1 : 0

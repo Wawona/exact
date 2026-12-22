@@ -112,6 +112,13 @@ impl<'a> Overflow<'a> {
         all.all(|v| v == first).then_some(first)
     }
 
+    /// Whether both axes scroll in every case, each known to be `auto` or
+    /// `scroll` (a zoomable container, LLP 1057.001.000 D4).
+    pub(crate) fn scrolls_both(&self) -> bool {
+        let scrolls = |v: Option<&str>| matches!(v, Some("auto" | "scroll"));
+        self.0.iter().all(|&(x, y)| scrolls(x) && scrolls(y))
+    }
+
     /// Whether y may scroll: a known y that scrolls, or a computed y. A
     /// computed x beside a `visible` y is not counted: before the
     /// two-value split no x row made a scroll ancestor.
@@ -119,6 +126,16 @@ impl<'a> Overflow<'a> {
         self.0.iter().any(|case| {
             case.1
                 .is_none_or(|y| !matches!(y, "visible" | "hidden" | "clip"))
+        })
+    }
+
+    /// Whether the chosen axis is certainly non-`visible` (`auto`, `scroll`,
+    /// `hidden` or `clip`) in every case, which makes a flex item's automatic
+    /// minimum size zero on that axis (CSS Flexbox 1 §4.5).
+    pub(crate) fn clips_or_scrolls(&self, horizontal: bool) -> bool {
+        self.0.iter().all(|&(x, y)| {
+            let v = if horizontal { x } else { y };
+            matches!(v, Some("auto" | "scroll" | "hidden" | "clip"))
         })
     }
 }

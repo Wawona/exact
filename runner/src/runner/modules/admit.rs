@@ -23,147 +23,13 @@
 //! preferred value for the name laid over each answer; else by its
 //! declared substitute (§6).
 //!
-//! **Origin** (D12). Each commit has one: a person's input or the app's own
-//! code (`app`), a tool invocation, a wake. Each request carries its
-//! commit's, an answer's commit carries its request's, and a re-ask the
-//! device causes carries each reader's own last ask's. A data-code call
-//! cannot be traced to its answer here, so it is admitted under the least
-//! privileged origin in flight. A permission ticket is never raised for a
-//! tool or a wake: the call fails `person-required` instead.
-//!
-//! **Invocations** (LLP 1133.023 D7). A wake's event and a tool call each
-//! run as an invocation with an id, which its dispatch commit stamps on
-//! every request, armed `then`, held call and queued send it makes; a
-//! commit that answers a stamped request, or runs a stamped `then` or
-//! queued send, is stamped too. A resource's re-ask by the device and a
-//! model's handler (`invoke.rs`) carry none. What an invocation owns, and
-//! what lets go of it, is read by id alone. The tables are part of a
-//! commit's checkpoint, and an invocation is superseded only when the
-//! commit that let go of its work stands (`let_go`).
+//! Each call is admitted under its origin and causes (`provenance.rs`).
 
-use super::super::{CommitReceipt, DataSource, Runner, RunnerError, Target};
+use super::super::processes::{given, held_to_app};
+use super::super::provenance::{CallOrigin, Cause, ORIGINS};
+use super::super::{DataSource, Runner};
 use super::{error_code, Decision, Json, ModulesRow, Waits};
-use exact_plan::Value;
 use serde_json::json;
-use std::collections::BTreeMap;
-
-/// Who a call comes from (LLP 1133.002 D12), least privileged first.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub enum CallOrigin {
-    /// The device: an event a package emitted (LLP 1133.004 D6).
-    Device,
-    /// A background wake (LLP 1133.017 D5).
-    Wake,
-    /// A tool invocation (LLP 1111).
-    Tool,
-    /// A person's input, or the app's own code in a foreground session.
-    #[default]
-    App,
-}
-
-impl CallOrigin {
-    /// Its word in the journal, a ticket and `state.extensions`.
-    pub fn word(self) -> &'static str {
-        match self {
-            CallOrigin::Device => "device",
-            CallOrigin::Wake => "wake",
-            CallOrigin::Tool => "tool",
-            CallOrigin::App => "app",
-        }
-    }
-}
-
-/// A set of origins: every cause a commit or a request has (LLP 1133.035
-/// D16 item 6). A request that a later commit keeps with newer arguments
-/// takes that commit's causes too, and its answer's commit, its `then` and
-/// what they ask carry them all, so a rule that refuses a tool sees a
-/// tool's arguments however they arrived. The rest of admission reads one
-/// origin; only the `none` rule reads the set.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(in crate::runner) struct Causes(u8);
-
-impl Causes {
-    fn bit(origin: CallOrigin) -> u8 {
-        1 << origin as u8
-    }
-
-    pub(in crate::runner) fn with(self, origin: CallOrigin) -> Causes {
-        Causes(self.0 | Self::bit(origin))
-    }
-
-    pub(in crate::runner) fn union(self, other: Causes) -> Causes {
-        Causes(self.0 | other.0)
-    }
-
-    pub(in crate::runner) fn has(self, origin: CallOrigin) -> bool {
-        self.0 & Self::bit(origin) != 0
-    }
-
-    /// Whether the app (a person, or its own code) is the only cause.
-    fn app_only(self) -> bool {
-        self.0 & !Self::bit(CallOrigin::App) == 0
-    }
-}
-
-/// The origins the runner keeps. Only those other than `app` are kept, so
-/// an app with no tool or wake keeps nothing.
-#[derive(Default)]
-pub(in crate::runner) struct Origins {
-    /// The commit being made.
-    now: CallOrigin,
-    /// The commit being made's causes beside `now`: for an answer's commit
-    /// and its `then`, the request's whole set.
-    causes: Causes,
-    /// Each request in flight's causes, by ticket, where one is not the app.
-    ticket_causes: BTreeMap<u64, Causes>,
-    /// Each resource's last ask's causes, where one is not the app.
-    asked_causes: BTreeMap<usize, Causes>,
-    /// Each armed `then`'s causes, where one is not the app.
-    then_causes: BTreeMap<usize, Causes>,
-    /// The causes of the call being admitted where the caller knows them
-    /// better than the commit does: a data-code call's are every cause in
-    /// flight (`data_causes`).
-    calling: Option<Causes>,
-    /// Each request in flight, by ticket.
-    tickets: BTreeMap<u64, CallOrigin>,
-    /// Each resource's last ask, by resource.
-    asked: BTreeMap<usize, CallOrigin>,
-    /// Each resource whose ask waits for the data source (`stale`), where
-    /// that ask's origin is not the app's: the origin, and the arguments it
-    /// asked. `data_ready` asks it under that origin.
-    deferred: BTreeMap<usize, (CallOrigin, Vec<Value>)>,
-    /// A re-ask the device causes is being made: each resource asks under
-    /// its own last ask's origin, or its waiting ask's.
-    reasking: bool,
-    /// Each armed `then`, by mutation, whose answer's commit was not the
-    /// app's: the `then` runs under it (LLP 1133.002 D12).
-    thens: BTreeMap<usize, CallOrigin>,
-    /// The invocation the commit being made is part of; 0 for none.
-    id: u64,
-    /// The last invocation id given.
-    last_id: u64,
-    /// Each stamped request in flight, by ticket.
-    ids: BTreeMap<u64, u64>,
-    /// Each stamped armed `then`, by mutation.
-    then_ids: BTreeMap<usize, u64>,
-    /// The invocations whose work a commit let go of, each with whether
-    /// that work was a send; taken when the commit stands.
-    let_go: Vec<(u64, bool)>,
-}
-
-/// The origin tables as a commit found them (`commit.rs`'s checkpoint).
-pub(in crate::runner) struct OriginsSaved {
-    tickets: BTreeMap<u64, CallOrigin>,
-    asked: BTreeMap<usize, CallOrigin>,
-    deferred: BTreeMap<usize, (CallOrigin, Vec<Value>)>,
-    thens: BTreeMap<usize, CallOrigin>,
-    ticket_causes: BTreeMap<u64, Causes>,
-    asked_causes: BTreeMap<usize, Causes>,
-    then_causes: BTreeMap<usize, Causes>,
-    ids: BTreeMap<u64, u64>,
-    then_ids: BTreeMap<usize, u64>,
-    let_go: usize,
-}
 
 /// What answers a module's name.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -177,420 +43,85 @@ pub(in crate::runner) enum Route {
 }
 
 impl<D: DataSource> Runner<D> {
-    /// [`Runner::act`] as a commit of `origin`: a tool invocation's door
-    /// (LLP 1111) or a wake's (LLP 1114.001) runs its action through this.
-    pub fn act_from(
-        &mut self,
-        origin: CallOrigin,
-        name: &str,
-        args: Vec<Value>,
-    ) -> Result<CommitReceipt, RunnerError> {
-        let before = std::mem::replace(&mut self.extensions.origins.now, origin);
-        let out = self.act(name, args);
-        self.extensions.origins.now = before;
-        out
+    /// Whether invocation `id` owns module work: a native statement, a
+    /// statement waiting for its module or a held call stamped with it
+    /// ([`Self::invocation_owns`]).
+    pub(super) fn modules_own_linked(&self, id: u64) -> bool {
+        let declared = &self.extensions.declared;
+        (declared.statements.lock())
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&id)
+            || (id != 0
+                && declared
+                    .statements_waiting_for_binding
+                    .iter()
+                    .any(|(_, _, cause)| cause.owner() == id))
+            || (self.extensions.held.iter()).any(|h| h.cause.owner() == id)
     }
 
-    /// The origin of the commit being made.
-    pub fn call_origin(&self) -> CallOrigin {
-        self.extensions.origins.now
+    /// Whether the host bound its own implementation of `extension`.
+    pub(super) fn bound_here_linked(&self, extension: &str) -> bool {
+        self.extensions.bound.contains(extension)
     }
 
-    /// Run `f` as a commit of `origin`, part of invocation `id` (0: none).
-    pub(in crate::runner) fn as_invocation<T>(
-        &mut self,
-        origin: CallOrigin,
-        id: u64,
-        f: impl FnOnce(&mut Self) -> T,
-    ) -> T {
-        let before = std::mem::replace(&mut self.extensions.origins.id, id);
-        let out = self.as_origin(origin, f);
-        self.extensions.origins.id = before;
-        out
+    /// Whether a host's implementation answers some name of `extension`.
+    pub(super) fn implemented_linked(&self, extension: &str) -> bool {
+        (self.plan.modules.iter())
+            .any(|m| self.plan.str(m.extension) == extension && self.route(m) != Route::Substitute)
     }
 
-    /// The invocation the commit being made is part of; 0 for none.
-    pub(in crate::runner) fn invocation_id(&self) -> u64 {
-        self.extensions.origins.id
+    /// Invocation `id`'s statements are dropped, the native ones and those
+    /// waiting for their module: it expired.
+    pub(super) fn drop_statements_of_linked(&mut self, id: u64) {
+        if id == 0 {
+            return;
+        }
+        let declared = &mut self.extensions.declared;
+        (declared.statements.lock())
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+        declared
+            .statements_waiting_for_binding
+            .retain(|(_, _, cause)| cause.owner() != id);
     }
 
-    /// A new invocation's id.
-    pub(in crate::runner) fn next_invocation(&mut self) -> u64 {
-        self.extensions.origins.last_id += 1;
-        self.extensions.origins.last_id
-    }
-
-    /// The invocation request `ticket` is stamped with; 0 for none.
-    pub(in crate::runner) fn ticket_id(&self, ticket: u64) -> u64 {
-        self.extensions
-            .origins
-            .ids
-            .get(&ticket)
-            .copied()
-            .unwrap_or(0)
-    }
-
-    /// Whether invocation `id` owns work in flight: a request, an armed
-    /// `then`, a held call or a queued send stamped with it.
-    pub(in crate::runner) fn invocation_owns(&self, id: u64) -> bool {
-        !self.invocation_tickets(id).is_empty()
-            || (self.extensions.origins.then_ids.iter())
-                .any(|(m, i)| *i == id && self.then_due[*m].is_finite())
-            || (self.extensions.held.iter()).any(|h| h.id == id)
-            || self.queued_of(id)
-    }
-
-    /// The requests in flight stamped with invocation `id`, by ticket.
-    pub(in crate::runner) fn invocation_tickets(&self, id: u64) -> Vec<u64> {
-        let o = &self.extensions.origins;
-        (self.pending.iter())
-            .filter(|p| o.ids.get(&p.ticket) == Some(&id))
-            .map(|p| p.ticket)
-            .collect()
-    }
-
-    /// Drop the `then`s stamped with invocation `id`.
-    pub(in crate::runner) fn drop_invocation_thens(&mut self, id: u64) {
-        let thens: Vec<usize> = (self.extensions.origins.then_ids.iter())
-            .filter(|(_, i)| **i == id)
-            .map(|(m, _)| *m)
+    /// Invocation `id`'s held calls end `AbortError` with `message`.
+    pub(super) fn abort_held_of_linked(&mut self, id: u64, message: &str) {
+        let held: Vec<(u64, u64)> = (self.extensions.held.iter())
+            .filter(|h| h.cause.owner() == id && id != 0)
+            .map(|h| (h.token, h.hold))
             .collect();
-        for m in thens {
-            self.extensions.origins.then_ids.remove(&m);
-            self.extensions.origins.thens.remove(&m);
-            self.then_due[m] = f64::INFINITY;
+        for (token, hold) in held {
+            self.retire_hold(hold);
+            self.release(token, json!({ "error": "AbortError", "message": message }));
         }
     }
 
-    /// Request `ticket` of `target` is let go by the commit being made: an
-    /// invocation's request, let go by a commit not its own (a device's
-    /// re-ask is none's), supersedes it when that commit stands.
-    pub(in crate::runner) fn note_let_go(&mut self, ticket: u64, target: Target) {
-        let o = &self.extensions.origins;
-        let owner = o.ids.get(&ticket).copied().unwrap_or(0);
-        let by = match target {
-            Target::Resource(_) if o.reasking => 0,
-            _ => o.id,
-        };
-        if owner != 0 && owner != by {
-            let send = matches!(target, Target::Mutation(_));
-            self.extensions.origins.let_go.push((owner, send));
+    /// Resource row `i` is a new member's: its last poll answer no longer
+    /// stands.
+    pub(super) fn forget_module_row_linked(&mut self, i: usize) {
+        for within in self.extensions.within.values_mut() {
+            within.remove(&i);
         }
     }
 
-    /// The origin tables, for a commit's checkpoint.
-    pub(in crate::runner) fn origins_saved(&self) -> OriginsSaved {
-        let o = &self.extensions.origins;
-        OriginsSaved {
-            tickets: o.tickets.clone(),
-            asked: o.asked.clone(),
-            deferred: o.deferred.clone(),
-            thens: o.thens.clone(),
-            ticket_causes: o.ticket_causes.clone(),
-            asked_causes: o.asked_causes.clone(),
-            then_causes: o.then_causes.clone(),
-            ids: o.ids.clone(),
-            then_ids: o.then_ids.clone(),
-            let_go: o.let_go.len(),
-        }
-    }
-
-    /// A refused commit's: the tables as it found them.
-    pub(in crate::runner) fn origins_restore(&mut self, saved: OriginsSaved) {
-        let o = &mut self.extensions.origins;
-        o.tickets = saved.tickets;
-        o.asked = saved.asked;
-        o.deferred = saved.deferred;
-        o.thens = saved.thens;
-        o.ticket_causes = saved.ticket_causes;
-        o.asked_causes = saved.asked_causes;
-        o.then_causes = saved.then_causes;
-        o.ids = saved.ids;
-        o.then_ids = saved.then_ids;
-        o.let_go.truncate(saved.let_go);
-    }
-
-    /// The invocations superseded by commits that stood: each ends so.
-    pub(in crate::runner) fn invocations_let_go(&mut self) {
-        for (id, send) in std::mem::take(&mut self.extensions.origins.let_go) {
-            self.wake_superseded(id);
-            self.call_superseded(id, send);
-        }
-    }
-
-    /// Run `f` as a commit of `origin`.
-    pub(in crate::runner) fn as_origin<T>(
-        &mut self,
-        origin: CallOrigin,
-        f: impl FnOnce(&mut Self) -> T,
-    ) -> T {
-        self.as_caused(origin, Causes::default(), f)
-    }
-
-    /// Run `f` as a commit of `origin` with `causes` besides.
-    fn as_caused<T>(
-        &mut self,
-        origin: CallOrigin,
-        causes: Causes,
-        f: impl FnOnce(&mut Self) -> T,
-    ) -> T {
-        let o = &mut self.extensions.origins;
-        let before = std::mem::replace(&mut o.now, origin);
-        let caused = std::mem::replace(&mut o.causes, causes);
-        let out = f(self);
-        let o = &mut self.extensions.origins;
-        o.now = before;
-        o.causes = caused;
-        out
-    }
-
-    /// [`Self::as_invocation`] with the causes of the request or `then`
-    /// whose commit this is.
-    pub(in crate::runner) fn as_invocation_caused<T>(
-        &mut self,
-        origin: CallOrigin,
-        id: u64,
-        causes: Causes,
-        f: impl FnOnce(&mut Self) -> T,
-    ) -> T {
-        let before = std::mem::replace(&mut self.extensions.origins.id, id);
-        let out = self.as_caused(origin, causes, f);
-        self.extensions.origins.id = before;
-        out
-    }
-
-    /// The causes of the commit being made: its origin and its request's.
-    pub(in crate::runner) fn commit_causes(&self) -> Causes {
-        let o = &self.extensions.origins;
-        o.causes.with(o.now)
-    }
-
-    /// The causes a request of `target` asked now carries: the commit's,
-    /// or, for the device's re-ask of a resource, its last ask's.
-    pub(in crate::runner) fn causes_for(&self, target: Target) -> Causes {
-        let o = &self.extensions.origins;
-        match target {
-            Target::Resource(i) if o.reasking => {
-                let causes = o.asked_causes.get(&i).copied().unwrap_or_default();
-                causes.with(self.origin_for(Some(target)))
-            }
-            _ => self.commit_causes(),
-        }
-    }
-
-    /// Request `ticket`'s causes.
-    pub(in crate::runner) fn ticket_causes(&self, ticket: u64) -> Causes {
-        let o = &self.extensions.origins;
-        (o.ticket_causes.get(&ticket).copied().unwrap_or_default()).with(self.ticket_origin(ticket))
-    }
-
-    /// Request `ticket` of `target`, in flight, is kept with the newer
-    /// arguments of the commit being made: it takes that commit's causes.
-    pub(in crate::runner) fn note_kept(&mut self, target: Target, ticket: u64) {
-        let causes = self.ticket_causes(ticket).union(self.causes_for(target));
-        if !causes.app_only() {
-            self.extensions.origins.ticket_causes.insert(ticket, causes);
-        }
-    }
-
-    /// Run `f`, admitting the call it makes with `causes` as its own.
-    pub(in crate::runner) fn calling<T>(
-        &mut self,
-        causes: Causes,
-        f: impl FnOnce(&mut Self) -> T,
-    ) -> T {
-        let before = self.extensions.origins.calling.replace(causes);
-        let out = f(self);
-        self.extensions.origins.calling = before;
-        out
-    }
-
-    /// Run `f` as the device's re-ask of its readers (D12).
-    pub(in crate::runner) fn reasking<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
-        let before = std::mem::replace(&mut self.extensions.origins.reasking, true);
-        let out = f(self);
-        self.extensions.origins.reasking = before;
-        out
-    }
-
-    /// The origin a request of `target` asked now carries: in a re-ask,
-    /// the least privileged of a resource's last ask's and its waiting
-    /// ask's.
-    pub(in crate::runner) fn origin_for(&self, target: Option<Target>) -> CallOrigin {
-        let o = &self.extensions.origins;
-        match target {
-            Some(Target::Resource(i)) if o.reasking => {
-                let asked = o.asked.get(&i).copied().unwrap_or_default();
-                o.deferred
-                    .get(&i)
-                    .map_or(asked, |(waiting, _)| asked.min(*waiting))
-            }
-            _ => o.now,
-        }
-    }
-
-    /// Resource `i`'s ask at `args` waits for the data source (LLP 1027
-    /// D4): its origin is kept for `data_ready`'s ask (D12), the least
-    /// privileged of the commits that asked these arguments; a commit that
-    /// changes them asks under its own.
-    pub(in crate::runner) fn note_deferred(&mut self, i: usize, args: &[Value]) {
-        let now = self.origin_for(Some(Target::Resource(i)));
-        let deferred = &mut self.extensions.origins.deferred;
-        let origin = match deferred.get(&i) {
-            Some((was, asked)) if asked[..] == *args => now.min(*was),
-            _ => now,
-        };
-        match origin {
-            CallOrigin::App => deferred.remove(&i),
-            _ => deferred.insert(i, (origin, args.to_vec())),
-        };
-    }
-
-    /// Resource `i` answered at once: no ask of it waits.
-    pub(in crate::runner) fn note_answered(&mut self, i: usize) {
-        self.extensions.origins.deferred.remove(&i);
-    }
-
-    /// Resource `i` is to be asked again for the commit being made, at a
-    /// later commit (a send `data_ready` makes): that ask is no more
-    /// privileged than this commit (D12).
-    pub(in crate::runner) fn note_reasked(&mut self, i: usize) {
-        let o = &mut self.extensions.origins;
-        if o.now != CallOrigin::App {
-            let asked = o.asked.get(&i).copied().unwrap_or_default();
-            o.asked.insert(i, asked.min(o.now));
-        }
-    }
-
-    /// The origin of resource `i`'s last ask, when it was not the app's.
-    pub(in crate::runner) fn origin_asked(&self, i: usize) -> Option<CallOrigin> {
-        self.extensions.origins.asked.get(&i).copied()
-    }
-
-    /// The origin of request `ticket`'s answer, the commit it lands in.
-    pub(in crate::runner) fn ticket_origin(&self, ticket: u64) -> CallOrigin {
-        let o = &self.extensions.origins;
-        o.tickets.get(&ticket).copied().unwrap_or_default()
-    }
-
-    /// Request `ticket` of `target` goes out: it keeps its origin, and a
-    /// resource's ask is its readers' origin for the device's re-asks.
-    pub(in crate::runner) fn note_asked(&mut self, target: Target, ticket: u64) {
-        let origin = self.origin_for(Some(target));
-        let causes = self.causes_for(target);
-        let o = &mut self.extensions.origins;
-        if origin != CallOrigin::App {
-            o.tickets.insert(ticket, origin);
-        }
-        if !causes.app_only() {
-            o.ticket_causes.insert(ticket, causes);
-        }
-        if let Target::Resource(i) = target {
-            match causes.app_only() {
-                true => o.asked_causes.remove(&i),
-                false => o.asked_causes.insert(i, causes),
-            };
-            o.deferred.remove(&i);
-        }
-        let id = match target {
-            Target::Resource(_) if o.reasking => 0,
-            _ => o.id,
-        };
-        if id != 0 {
-            o.ids.insert(ticket, id);
-        }
-        if let Target::Resource(i) = target {
-            match origin {
-                CallOrigin::App => o.asked.remove(&i),
-                other => o.asked.insert(i, other),
-            };
-        }
-    }
-
-    /// A data-code call's origin: the least privileged of the commit being
-    /// made, every request in flight and every handler running, since such
-    /// a call cannot be traced to the answer that made it.
-    pub(in crate::runner) fn data_origin(&self) -> CallOrigin {
-        let o = &self.extensions.origins;
-        // (a re-ask's wait runs nothing, `overrun.rs`)
-        (self.pending.iter())
-            .filter(|p| p.reask_at.is_none())
-            .filter_map(|p| o.tickets.get(&p.ticket).copied())
-            .chain(self.tool_origin())
-            .fold(o.now, CallOrigin::min)
-    }
-
-    /// Every input [`Self::data_origin`] folds, kept apart: the commit's
-    /// causes, each request in flight's, and each handler running (LLP
-    /// 1133.035 D16 item 6).
-    pub(in crate::runner) fn data_causes(&self) -> Causes {
-        let tools = self.tool_origin().into_iter();
-        (self.pending.iter())
-            .map(|p| self.ticket_causes(p.ticket))
-            .fold(self.commit_causes(), Causes::union)
-            .union(tools.fold(Causes::default(), Causes::with))
-    }
-
-    /// Mutation `m`'s `then` is armed by the commit being made.
-    pub(in crate::runner) fn note_then(&mut self, m: usize) {
-        let causes = self.commit_causes();
-        let o = &mut self.extensions.origins;
-        match o.now {
-            CallOrigin::App => o.thens.remove(&m),
-            other => o.thens.insert(m, other),
-        };
-        match causes.app_only() {
-            true => o.then_causes.remove(&m),
-            false => o.then_causes.insert(m, causes),
-        };
-        match o.id {
-            0 => o.then_ids.remove(&m),
-            id => o.then_ids.insert(m, id),
-        };
-    }
-
-    /// The origin, invocation and causes mutation `m`'s armed `then` runs
-    /// under, its answer's commit's; spent here.
-    pub(in crate::runner) fn then_origin(&mut self, m: usize) -> (CallOrigin, u64, Causes) {
-        let o = &mut self.extensions.origins;
-        let origin = o.thens.remove(&m).unwrap_or_default();
-        let causes = o.then_causes.remove(&m).unwrap_or_default();
-        (origin, o.then_ids.remove(&m).unwrap_or(0), causes)
-    }
-
-    /// Request `to` carries on request `from`'s ask: its origin and invocation.
-    pub(in crate::runner) fn restamp(&mut self, from: u64, to: u64) {
-        let o = &mut self.extensions.origins;
-        if let Some(origin) = o.tickets.remove(&from) {
-            o.tickets.insert(to, origin);
-        }
-        if let Some(id) = o.ids.remove(&from) {
-            o.ids.insert(to, id);
-        }
-    }
-
-    /// Request `to` takes request `from`'s place: its origin, invocation and
-    /// causes.
-    pub(in crate::runner) fn pass_on(&mut self, from: u64, to: u64) {
-        self.restamp(from, to);
-        let o = &mut self.extensions.origins;
-        if let Some(causes) = o.ticket_causes.remove(&from) {
-            o.ticket_causes.insert(to, causes);
-        }
-    }
-
-    /// Forget the origins of requests no longer in flight.
-    pub(in crate::runner) fn prune_origins(&mut self) {
-        let pending = &self.pending;
-        let o = &mut self.extensions.origins;
-        (o.tickets).retain(|t, _| pending.iter().any(|p| p.ticket == *t));
-        (o.ticket_causes).retain(|t, _| pending.iter().any(|p| p.ticket == *t));
-        (o.ids).retain(|t, _| pending.iter().any(|p| p.ticket == *t));
+    pub(super) fn implementation_here(&self, row: &ModulesRow) -> bool {
+        let sub = self.substitute(row);
+        let target = self.host_target();
+        sub["implementationTargets"]
+            .as_array()
+            .is_none_or(|targets| targets.iter().any(|t| t == target))
+            && !sub["implementationOverrides"]
+                .as_array()
+                .is_some_and(|targets| targets.iter().any(|t| t == target))
     }
 
     /// What answers `row` now (module doc).
     pub(in crate::runner) fn route(&self, row: &ModulesRow) -> Route {
         let extension = self.plan.str(row.extension);
+        if !self.implementation_here(row) {
+            return Route::Substitute;
+        }
         if self.extensions.bound.contains(extension) && !self.kept_by_runner(row) {
             Route::Real
         } else if self.extensions.bound.contains(extension) {
@@ -611,10 +142,11 @@ impl<D: DataSource> Runner<D> {
         &mut self,
         row: &ModulesRow,
         args: &Json,
-        origin: CallOrigin,
+        cause: Cause,
         send: bool,
         timeout: Option<f64>,
     ) -> Decision {
+        let origin = cause.origin();
         // A member is an option of its owner's call, never a call of its own.
         if let Some(owner) = self.substitute(row)["memberOf"].as_str() {
             let why = format!(
@@ -642,7 +174,10 @@ impl<D: DataSource> Runner<D> {
             self.log(format!("{}: refused, {why}", self.key(row)));
             return Decision::Now(json!({ "error": code, "message": why }));
         }
-        if let Err(why) = self.admit(row, args, origin) {
+        if let Some(refused) = self.undeclared(row, args) {
+            return Decision::Now(refused);
+        }
+        if let Err(why) = self.admit(row, args, cause) {
             self.log(format!("{}: refused, {why}", self.key(row)));
             if why.starts_with("person-required") {
                 self.call_person_required();
@@ -657,6 +192,9 @@ impl<D: DataSource> Runner<D> {
             let why = refused["message"].as_str().unwrap_or_default();
             self.log(format!("{}: refused, {why}", self.key(row)));
             return Decision::Now(refused);
+        }
+        if self.route(row) != Route::Substitute && self.substitute(row)["shortcut"] == "register" {
+            self.note_shortcut_site(row, args, cause);
         }
         let decision = match self.route(row) {
             Route::Real => return Decision::Forward,
@@ -677,13 +215,19 @@ impl<D: DataSource> Runner<D> {
             {
                 Decision::Now(self.pin_shortcut(row, args))
             }
+            // The app's icon (LLP 1163.000 D4, `declared/app_icon.rs`).
+            Route::Substitute
+                if self.substitute(row)["appIcon"] == "set" && !self.unsupported_here(row) =>
+            {
+                self.app_icon_decide(row, args)
+            }
             // A login item's registration and a global shortcut's (LLP
             // 1133.025 §11, `declared/desktop.rs`).
             Route::Substitute if self.desktop_form(row) => {
                 if !send && self.substitute(row)["shortcut"] == "register" {
                     self.note_registration_reader(row, args);
                 }
-                Decision::Now(self.desktop_answer(row, args))
+                Decision::Now(self.desktop_answer(row, args, cause))
             }
             // A host that names its target after boot: what the first read
             // registered goes with the answer it no longer has.
@@ -725,8 +269,47 @@ impl<D: DataSource> Runner<D> {
             }
             decision => decision,
         };
-        self.span_admitted(row, args, origin, &decision);
+        self.span_admitted(row, args, cause, &decision);
         decision
+    }
+
+    /// An option whose values are the app's declarations takes one of them
+    /// (LLP 1133.004 stage 2): the platform shows only what was registered
+    /// at launch, so data code cannot add to it. The refusal, journaled.
+    pub(super) fn undeclared(&mut self, row: &ModulesRow, args: &Json) -> Option<Json> {
+        let sub = self.substitute(row);
+        let declares = sub["declares"].as_object()?;
+        let source = &self.plan.sources[row.source.0 as usize];
+        let shape = self
+            .plan
+            .source_params
+            .get(source.params.start as usize)
+            .and_then(|p| exact_js_value::Shape::from_plan(&self.plan, p.ty).ok());
+        let option = declares.iter().find(|(option, _)| {
+            let field = match &shape {
+                Some(exact_js_value::Shape::Record(fields)) => fields
+                    .iter()
+                    .find(|(name, _)| name == *option)
+                    .map(|(_, field)| field),
+                _ => None,
+            };
+            let normalize = |value: &Json| {
+                let mut value = value.clone();
+                if let Some(field) = field {
+                    super::absent_is_none(&mut value, field);
+                }
+                value
+            };
+            let given = normalize(&args[option.as_str()]);
+            let declared = sub["declared"][option.as_str()].as_array();
+            !given.is_null() && !declared.is_some_and(|d| d.iter().any(|v| normalize(v) == given))
+        })?;
+        let why = format!(
+            "{} not declared: only a literal the app's Contract writes declares them",
+            option.0
+        );
+        self.log(format!("{}: refused, {why}", self.key(row)));
+        Some(json!({ "error": "TypeError", "message": why }))
     }
 
     /// The permission a call of `row` with `args` asks: its declared one,
@@ -753,7 +336,8 @@ impl<D: DataSource> Runner<D> {
                 (p["grants"].as_array().into_iter().flatten())
                     .filter_map(Json::as_str)
                     .any(|l| {
-                        (self.data.grants().lines()).any(|g| g.split_whitespace().next() == Some(l))
+                        (self.module_grants().lines())
+                            .any(|g| g.split_whitespace().next() == Some(l))
                     })
             };
             return any
@@ -874,8 +458,8 @@ impl<D: DataSource> Runner<D> {
         match self.decide_permission(row, send, args) {
             Some(Decision::Now(answer)) => self.release(token, answer),
             Some(Decision::Hold(waits)) => {
-                if let Some((held_by, origin)) = self.held_name(token, row) {
-                    let hold = self.device_hold(row, held_by, waits, origin, &name, args);
+                if let Some((held_by, cause)) = self.held_name(token, row) {
+                    let hold = self.device_hold(row, held_by, waits, cause, &name, args);
                     if let Some(h) = self.extensions.held.iter_mut().find(|h| h.token == token) {
                         h.hold = hold;
                         h.permission = name;
@@ -888,12 +472,12 @@ impl<D: DataSource> Runner<D> {
     }
 
     /// What held call `token` is held for, as its ticket names it (a
-    /// resource or mutation, or a data-code call's key), and its origin.
+    /// resource or mutation, or a data-code call's key), and its cause.
     pub(in crate::runner) fn held_name(
         &self,
         token: u64,
         row: &ModulesRow,
-    ) -> Option<(String, CallOrigin)> {
+    ) -> Option<(String, Cause)> {
         let target = (self.pending.iter())
             .find(|p| p.continuation == Some(token))
             .map(|p| p.target);
@@ -903,18 +487,60 @@ impl<D: DataSource> Runner<D> {
             (None, true) => self.key(row),
             (None, false) => return None,
         };
-        Some((name, held.origin))
+        Some((name, held.cause))
+    }
+
+    /// Effective grants for a call: the app's grants intersected with the
+    /// calling executor's `scope` in a mixed app, or the app's grants alone.
+    pub(in crate::runner) fn effective_grants(&self, scope: Option<&str>) -> String {
+        let app = self.data.grants();
+        let Some(scope) = scope else {
+            return app.to_owned();
+        };
+        let app_lines: Vec<&str> = app
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        scope
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && app_lines.contains(l))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Grants active for the module call currently being admitted.
+    pub(in crate::runner) fn module_grants(&self) -> &str {
+        self.extensions
+            .call_grants
+            .as_deref()
+            .unwrap_or_else(|| self.data.grants())
+    }
+
+    /// Run `f` with module admission narrowed to `scope` (intersected with
+    /// the app's grants).
+    pub(in crate::runner) fn with_module_grants<T>(
+        &mut self,
+        scope: Option<&str>,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let next = scope.map(|_| self.effective_grants(scope));
+        let prev = std::mem::replace(&mut self.extensions.call_grants, next);
+        let out = f(self);
+        self.extensions.call_grants = prev;
+        out
     }
 
     /// The checks before any decision: why the call is refused, if it is.
-    pub(super) fn admit(
-        &self,
-        row: &ModulesRow,
-        args: &Json,
-        origin: CallOrigin,
-    ) -> Result<(), String> {
+    pub(super) fn admit(&self, row: &ModulesRow, args: &Json, cause: Cause) -> Result<(), String> {
+        let origin = cause.origin();
         let sub = self.substitute(row);
-        let lines: Vec<&str> = (self.data.grants().lines())
+        if sub["origin"] == "input" && (!cause.input_started() || self.page.hidden) {
+            return Err(format!("person-required ({} origin)", origin.word()));
+        }
+        let grants = self.module_grants();
+        let lines: Vec<&str> = (grants.lines())
             .filter_map(|l| l.split_whitespace().next())
             .collect();
         let granted = |v: &Json| match v {
@@ -965,7 +591,8 @@ impl<D: DataSource> Runner<D> {
         // `fs.read` or `fs.write` lines (LLP 1133.009 D10 item 4); each of a
         // list's (LLP 1133.024 D16); a keyed shape's path keys (`keys`),
         // each item's, an item being the option or each of its list (LLP
-        // 1133.006 D8 item 3).
+        // 1133.006 D8 item 3). One declared a `directory` names a directory,
+        // an app root itself included.
         for (option, path) in sub["paths"].as_object().into_iter().flatten() {
             let given: Vec<&str> = match (&args[option], path["keys"].as_array()) {
                 (Json::Array(items), Some(keys)) => (items.iter())
@@ -980,9 +607,16 @@ impl<D: DataSource> Runner<D> {
                 _ => continue,
             };
             let capability = format!("fs.{}", path["access"].as_str().unwrap_or("read"));
+            let directory = path["directory"] == true;
             if let Some(given) = given.into_iter().find(|given| {
-                !crate::save_file::plain_app_path(given)
-                    || !crate::save_file::covered(self.data.grants(), &capability, given)
+                let (plain, at) = match directory {
+                    true => (
+                        crate::save_file::plain_app_directory(given),
+                        given.strip_suffix('/').unwrap_or(given),
+                    ),
+                    false => (crate::save_file::plain_app_path(given), *given),
+                };
+                !plain || !self.covers_in(grants, &capability, at)
             }) {
                 return Err(format!(
                     "grant-missing ({option}={given} needs {capability})"
@@ -991,7 +625,6 @@ impl<D: DataSource> Runner<D> {
         }
         // An option's records name URLs and app files (`"admit"`, LLP
         // 1133.017 D3): each admitted as a fetch's URL or a path option is.
-        // A refusal names the URL without its query or fragment.
         for (option, fields) in sub["admits"].as_object().into_iter().flatten() {
             let records: Vec<&Json> = match &args[option] {
                 Json::Array(list) => list.iter().collect(),
@@ -1000,26 +633,20 @@ impl<D: DataSource> Runner<D> {
             };
             for (i, record) in records.into_iter().enumerate() {
                 for (field, capability) in fields.as_object().into_iter().flatten() {
-                    let (Some(given), Some(capability)) =
-                        (record[field].as_str(), capability.as_str())
-                    else {
-                        continue;
-                    };
-                    let grants = self.data.grants();
-                    let (ok, shown) = if capability == "net.fetch" {
-                        let web = given.starts_with("https://") || given.starts_with("http://");
-                        let ok = web && crate::grants::admitting(grants, None, given).is_some();
-                        (ok, given.split(['?', '#']).next().unwrap_or_default())
-                    } else {
-                        let ok = crate::save_file::plain_app_path(given)
-                            && crate::save_file::covered(grants, capability, given);
-                        (ok, given)
-                    };
-                    if !ok {
-                        return Err(format!(
-                            "grant-missing ({option}[{i}].{field}={shown} needs {capability})"
-                        ));
-                    }
+                    let capability = capability.as_str().unwrap_or_default();
+                    let at = format!("{option}[{i}]");
+                    admit_field(record, field, &at, &|at, given| {
+                        if capability == "net.fetch" {
+                            if let Some(why) = fetch_refusal(self.links.grants, grants, at, given) {
+                                return Err(why);
+                            }
+                        } else if !crate::save_file::plain_app_path(given)
+                            || !self.covers_in(grants, capability, given)
+                        {
+                            return Err(format!("grant-missing ({at}={given} needs {capability})"));
+                        }
+                        Ok(())
+                    })?;
                 }
             }
         }
@@ -1031,7 +658,7 @@ impl<D: DataSource> Runner<D> {
         // call's possible causes, read before they are folded to one (LLP
         // 1133.035 D16 item 6).
         if let Some(none) = sub["origin"]["none"].as_array().filter(|_| applies) {
-            let causes = (self.extensions.origins.calling).unwrap_or_else(|| self.commit_causes());
+            let causes = cause.causes();
             let found = (none.iter().filter_map(Json::as_str))
                 .find(|w| ORIGINS.iter().any(|o| o.word() == *w && causes.has(*o)));
             if let Some(word) = found {
@@ -1045,7 +672,12 @@ impl<D: DataSource> Runner<D> {
         // (LLP 1133.036 D3).
         let joins = (sub["samples"]["stream"].as_str()).is_some_and(|s| self.app_rate(s).is_some())
             || self.joins_running(row, args);
-        if applies && app_only && origin != CallOrigin::App && !joins {
+        // A background action is the person's act while it is live: it may
+        // call a name held to the app, which shows nothing there (the
+        // foreground rule below refuses one that would). Its work after it
+        // ends may not (LLP 1133.023 D7a).
+        let persons = self.persons(cause);
+        if applies && app_only && !persons && !joins {
             return Err(format!("person-required ({} origin)", origin.word()));
         }
         // A call the app holds admits a capture's start while hidden on iOS
@@ -1057,10 +689,36 @@ impl<D: DataSource> Runner<D> {
                 && origin == CallOrigin::App
                 && self.in_call()
         };
-        if applies && sub["foreground"] == true && self.page.in_background() && !calling() {
+        // A background action among the call's causes holds it to the
+        // action's rule however the origins fold (LLP 1133.023 D7a).
+        if applies
+            && sub["foreground"] == true
+            && (cause.causes().has(CallOrigin::Action) || (self.page.in_background() && !calling()))
+            && !(origin == CallOrigin::Action && self.press_starts_audio(row, args, cause))
+        {
             return Err("not in the foreground".into());
         }
         Ok(())
+    }
+
+    /// Whether `row` called with `args` is one of the two names a live press
+    /// of a recording control starts while hidden (LLP 1126.004 D4, §6d):
+    /// `getUserMedia` for audio and no video, and `startMediaRecorder`.
+    /// Which tracks the recorder's stream holds, and the press's own Live
+    /// Activity, are piece 4's checks.
+    pub(super) fn press_starts_audio(&self, row: &ModulesRow, args: &Json, cause: Cause) -> bool {
+        let audio_only = match (self.plan.str(row.package), self.plan.str(row.declared)) {
+            ("@exact/media-capture", "getUserMedia") => {
+                (args["audio"] == true || args["audioConstraints"].is_object()) && !asks_video(args)
+            }
+            ("@exact/recording", "startMediaRecorder") => true,
+            _ => false,
+        };
+        // Data code holds no press record (LLP 1126.004 D2), and work the
+        // press joined with another cause holds what both allow, so not the
+        // press's own exemption (LLP 1133.023 D7a).
+        let alone = cause.only(CallOrigin::Action);
+        audio_only && alone && !cause.is_data() && self.press_records(cause.invocation())
     }
 
     /// The implementation's answer for `row` under the agent, the agent's
@@ -1082,30 +740,53 @@ impl<D: DataSource> Runner<D> {
     }
 }
 
-/// Every origin, least privileged first.
-pub(in crate::runner) const ORIGINS: [CallOrigin; 4] = [
-    CallOrigin::Device,
-    CallOrigin::Wake,
-    CallOrigin::Tool,
-    CallOrigin::App,
-];
-
-/// Whether a name declared `sub` holds a call giving `args` to the `app`
-/// origin: `"origin": "app"`, or `{"whenAny": [options], "is": "app"}` when
-/// the call gives one of them (LLP 1133.012 D12 item 5).
-pub(super) fn held_to_app(sub: &Json, args: &Json) -> bool {
-    match &sub["origin"] {
-        Json::Object(o) if o.contains_key("none") => false,
-        Json::Object(o) => (o["whenAny"].as_array().into_iter().flatten())
-            .any(|a| a.as_str().is_some_and(|a| given(args, a))),
-        o => o == "app",
-    }
+/// Whether `getUserMedia`'s `args` ask for video: `video` as `true` or as
+/// a constraints object, or `videoConstraints`.
+fn asks_video(args: &Json) -> bool {
+    !matches!(args["video"], Json::Null | Json::Bool(false)) || !args["videoConstraints"].is_null()
 }
 
-/// Whether a call gave option `argument`: set and not `false`. The grant
-/// key `"*"` is given by every call.
-fn given(args: &Json, argument: &str) -> bool {
-    argument == "*" || (!args[argument].is_null() && args[argument] != false)
+fn admit_field(
+    record: &Json,
+    field: &str,
+    at: &str,
+    admit: &impl Fn(&str, &str) -> Result<(), String>,
+) -> Result<(), String> {
+    if let Some((list, tail)) = field.split_once("[].") {
+        if let Some(parts) = record[list].as_array() {
+            for (i, part) in parts.iter().enumerate() {
+                admit_field(part, tail, &format!("{at}.{list}[{i}]"), admit)?;
+            }
+        }
+    } else if let Some(value) = record[field].as_str() {
+        admit(&format!("{at}.{field}"), value)?;
+    }
+    Ok(())
+}
+
+/// Why a record's URL at `at` is refused under `grants`, naming it without
+/// its userinfo, query or fragment: it has a user name or password, which a
+/// browser's `Request` refuses too
+/// (<https://fetch.spec.whatwg.org/#dom-request>), or no `net.fetch` line
+/// admits it, read through `link` (none does without I/O).
+fn fetch_refusal(
+    link: crate::grants::GrantsLink,
+    grants: &str,
+    at: &str,
+    given: &str,
+) -> Option<String> {
+    let (shown, userinfo) = crate::grants::redacted(given);
+    if userinfo {
+        return Some(format!(
+            "userinfo ({at}={shown} has a user name or password)"
+        ));
+    }
+    let web = given.starts_with("https://") || given.starts_with("http://");
+    let ok = web
+        && link
+            .and_then(|link| (link.admitting)(grants, None, given))
+            .is_some();
+    (!ok).then(|| format!("grant-missing ({at}={shown} needs net.fetch)"))
 }
 
 /// `over`'s fields laid over `value`'s, record by record.
@@ -1122,5 +803,93 @@ pub(in crate::runner) fn overlay(value: &mut Json, over: &Json) {
             }
         }
         (value, over) => *value = over.clone(),
+    }
+}
+
+/// On the web, the substitute's `web` fields laid over `value`'s, one level
+/// deep as in `valueOf` for records. For other values, the `web` fields stand alone.
+pub(super) fn web_value(target: &str, sub: &Json, value: Option<Json>) -> Option<Json> {
+    let Some(web) = sub["web"].as_object().filter(|_| target == "web") else {
+        return value;
+    };
+    let mut fields = match value {
+        Some(Json::Object(fields)) => fields,
+        _ => serde_json::Map::new(),
+    };
+    fields.extend(
+        web.iter()
+            .map(|(name, value)| (name.clone(), value.clone())),
+    );
+    Some(Json::Object(fields))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn web_fields_replace_top_level_fields() {
+        let sub = json!({"web": {"details": {"state": "unknown"}}});
+        let value =
+            Some(json!({"details": {"state": "prompt", "hint": "system"}, "available": true}));
+        assert_eq!(
+            super::web_value("web", &sub, value.clone()),
+            Some(json!({"details": {"state": "unknown"}, "available": true}))
+        );
+        assert_eq!(super::web_value("macos", &sub, value.clone()), value);
+        for value in [None, Some(json!("prompt")), Some(json!(["prompt"]))] {
+            assert_eq!(
+                super::web_value("web", &sub, value),
+                Some(sub["web"].clone())
+            );
+        }
+    }
+
+    /// [`super::fetch_refusal`] in an archive that links I/O.
+    fn fetch_refusal(grants: &str, at: &str, given: &str) -> Option<String> {
+        super::fetch_refusal(Some(&crate::grants::LINKED), grants, at, given)
+    }
+
+    #[test]
+    fn nested_grants_check_each_file_in_order() {
+        let request = serde_json::json!({"form": [{"name":"x","value":"private"}, {"from":"app:/data/ok"}, {"from":"app:/cache/no"}]});
+        let result = super::admit_field(&request, "form[].from", "requests[1]", &|at, path| {
+            if path == "app:/data/ok" {
+                Ok(())
+            } else {
+                Err(at.to_owned())
+            }
+        });
+        assert_eq!(result, Err("requests[1].form[2].from".into()));
+    }
+
+    #[test]
+    fn a_record_url_with_a_password_is_refused_without_showing_it() {
+        let grants = "net.fetch https://example.com";
+        let at = "requests[0].url";
+        assert_eq!(
+            fetch_refusal(grants, at, "https://example.com/f?token=t"),
+            None
+        );
+        for url in [
+            "https://alice:secret@example.com/f",
+            "http://alice:secret@other.example/f?token=t",
+            "https:alice:secret@example.com/f",
+        ] {
+            let why = fetch_refusal(grants, at, url).unwrap_or_default();
+            assert!(
+                why.starts_with("userinfo (") && !why.contains("alice") && !why.contains("secret"),
+                "{why}"
+            );
+        }
+        assert_eq!(
+            fetch_refusal(grants, at, "https://other.example/f?token=t#x").as_deref(),
+            Some("grant-missing (requests[0].url=https://other.example/f needs net.fetch)")
+        );
+        // Without I/O nothing is admitted, as under grants that name nothing.
+        assert_eq!(
+            super::fetch_refusal(None, grants, at, "https://example.com/f").as_deref(),
+            Some("grant-missing (requests[0].url=https://example.com/f needs net.fetch)")
+        );
     }
 }

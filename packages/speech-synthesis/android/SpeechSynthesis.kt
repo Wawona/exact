@@ -180,8 +180,10 @@ class SpeechSynthesisModule(context: ExtensionContext) : ExactExtension(context)
             else -> { t.defaultVoice?.let { t.voice = it }; null }
         }
         if (refused != null) return end(u, "error", refused)
-        t.setSpeechRate(u.rate.toFloat())
-        t.setPitch(if (u.args.has("pitch")) u.args.optDouble("pitch", 1.0).toFloat() else 1f)
+        // `TextToSpeech` refuses a rate or pitch under 0.01 and keeps the previous utterance's, so a rate under the
+        // web's lowest, 0.1, is given as 0.1 and a pitch under the engine's lowest, 0.01, as 0.01.
+        t.setSpeechRate(maxOf(0.1f, u.rate.toFloat()))
+        t.setPitch(maxOf(0.01f, if (u.args.has("pitch")) u.args.optDouble("pitch", 1.0).toFloat() else 1f))
         val params = Bundle()
         if (u.args.has("volume")) params.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, u.args.optDouble("volume", 1.0).toFloat().coerceIn(0f, 1f))
         u.attempts += 1
@@ -240,6 +242,8 @@ class SpeechSynthesisModule(context: ExtensionContext) : ExactExtension(context)
     private fun reclaim() {
         val holds = (current != null || queue.isNotEmpty()) && reasons.all { it == "focus-transient" }
         val want = if (holds) strongest() else "auto"
+        // Without a held claim Android will never deliver AUDIOFOCUS_GAIN, so a transient pause cannot stay set.
+        if (want == "auto") reasons.remove("focus-transient")
         if (want == claimed) return
         claim?.release(); claim = null; claimed = want
         if (want == "auto" || context.agent) return
@@ -311,7 +315,7 @@ class SpeechSynthesisModule(context: ExtensionContext) : ExactExtension(context)
         queue.clear()
         current?.let { utterances[it] }?.let { it.state = "ended"; it.outcome = "error"; it.error = "interrupted"; it.spokenAs = null }
         current = null
-        reasons.remove("requested")
+        reasons.removeAll(listOf("requested", "interrupted", "focus", "focus-transient", "route"))
         boundary = noBoundary()
         tts?.stop()
         reclaim()
@@ -402,7 +406,8 @@ class SpeechSynthesisModule(context: ExtensionContext) : ExactExtension(context)
     /** Utterances whose reply was dropped: never the app's (D2). */
     override fun dispose(ids: List<String>) {
         advance()
-        for (id in ids) {
+        // The speaking one last: ending it begins the next queued, which must not be one dropped with it.
+        for (id in ids.filter { it != current } + ids.filter { it == current }) {
             val u = utterances[id] ?: continue
             if (u.state == "ended") continue
             say("$id: its reply was dropped")

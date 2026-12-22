@@ -2,7 +2,7 @@
 // `@exact/media-capture` opened, reached through the session's track table,
 // recorded to a file and metered.
 //
-// - A recorder is a consumer of its stream's audio track, so it holds the
+// - An audio recorder is a consumer of its stream's track, so it holds the
 //   track's lease while it is not `inactive`; its start is a start (D6). A
 //   level reader is a consumer too, and never a start.
 // - `audio/mp4` (the unsaid default, D2) is AAC in a fragmented MP4
@@ -19,9 +19,10 @@
 // - `audioLevel` (D1): the RMS of each `interval`, computed on the audio
 //   thread; an answer covers every interval since the last one.
 // - `<audio-waveform>` (D13) draws a track's level on the display link from
-//   a meter of its own, so no level crosses into Contract.
+//   a meter of its own, so no level crosses into Contract. A bar's height is
+//   the level in decibels, as a recorder's meter shows it (`WaveformBars`).
 // - Under the agent (§10) no engine runs: the level is the synthetic signal
-//   on the session clock, and a stopped recorder's file is WAV of a tone that
+//   on the session clock, and a stopped audio recorder's file is WAV of a tone that
 //   follows it, answered as `audio/wav`.
 // - At the session's end every recorder stops and its file is finished
 //   (`destroy`, D10 item 1).
@@ -36,11 +37,13 @@ import UIKit
 
 public final class RecordingModule: ExactPackage {
     private let context: ExactPackageContext
-    private var recorders: [String: Recorder] = [:]
+    private var recorders: [String: MediaTake] = [:]
     private var meters: [String: Meter] = [:]
+    private var waveforms: [String: Waveform] = [:]
     private var next = 0
 
     public init(context: ExactPackageContext) { self.context = context }
+    deinit { context.holdReplacement(false, key: "recording") }
 
     /// The synthetic signal at step `i` (one step a 50 ms of the session clock): the recorder's formula (§10).
     static func synthetic(_ i: Int) -> Double {
@@ -55,6 +58,7 @@ public final class RecordingModule: ExactPackage {
         case "pauseMediaRecorder", "resumeMediaRecorder":
             guard let r = recorder else { return reply(["error": "NotFoundError"]) }
             guard r.state != "inactive" else { return reply(["error": "InvalidStateError"]) }
+            if name == "pauseMediaRecorder", let video = r as? VideoTake, !video.supportsPause { return reply(["error": "NotSupportedError"]) }
             if name == "pauseMediaRecorder" { r.pause("requested") } else if r.state == "paused" { r.resume() }
             reply(r.info())
         case "stopMediaRecorder":
@@ -66,7 +70,7 @@ public final class RecordingModule: ExactPackage {
             reply(recorder?.info() ?? ["error": "NotFoundError"])
         case "isTypeSupported":
             let type = args["type"] as? String ?? ""
-            reply(["type": type, "supported": context.agent ? type == "audio/wav" : ["audio/mp4", "audio/wav"].contains(type)])
+            reply(["type": type, "supported": context.agent ? ["audio/wav", "video/mp4"].contains(type) : ["audio/mp4", "audio/wav", "video/mp4"].contains(type)])
         case "audioLevel": reply(level(args))
         default: reply(["error": "NotSupportedError"])
         }
@@ -79,26 +83,56 @@ public final class RecordingModule: ExactPackage {
     /// `<audio-waveform>` (D13).
     public func view(_ tag: String, id: String, props: [String: String], events: ExactPackageEvents) throws -> ExactPackageView {
         guard tag == "audio-waveform" else { throw ExactPackageRefusal("no view \(tag)") }
-        let waveform = Waveform(module: self)
+        waveforms[id]?.destroy()
+        let waveform = Waveform(id: id, module: self)
+        waveforms[id] = waveform
         try waveform.setProps(props)
         return waveform
     }
 
-    var now: Double { context.now() }
-
-    /// A waveform's own meter of `track`, a reader that never starts it.
-    func waveformMeter(_ track: String) -> Meter? {
-        let m = Meter(interval: 50, history: 1000, agent: context.agent, now: context.now())
-        m.subscription = try? context.tracks.subscribe(track, m, start: false, origin: context.origin)
-        return m.subscription == nil ? nil : m
+    func propsChanged(_ waveform: Waveform) {
+        guard waveforms[waveform.id] === waveform else { return }
+        waveform.presentation?.cancel()
+        let agent = context.agent, now = context.now
+        waveform.presentation = context.tracks.present("audio-waveform", id: waveform.id, prop: "track", value: waveform.track, kind: "audio") { _ in
+            WaveformMeter(agent: agent, now: now())
+        } show: { [weak waveform] reader in waveform?.canvas.meter = reader as? WaveformMeter }
     }
 
-    private func announce() { context.changed("recording.mediaRecorderState") }
+    func gone(_ waveform: Waveform) {
+        waveform.presentation?.cancel()
+        if waveforms[waveform.id] === waveform { waveforms[waveform.id] = nil }
+    }
+
+    var now: Double { context.now() }
+
+    private func announce() {
+        context.holdReplacement(recorders.values.contains { $0.state != "inactive" }, key: "recording")
+        context.changed("recording.mediaRecorderState")
+    }
 
     // MARK: recorders
 
     private func start(_ args: [String: Any]) -> [String: Any] {
         guard let stream = args["stream"] as? String, let entry = context.tracks.lookup(stream), entry.kind == "stream" else { return ["error": "NotFoundError"] }
+        let maxDuration = args["maxDuration"] as? Double ?? 0
+        if args["maxDuration"] != nil && (!maxDuration.isFinite || maxDuration <= 0) { return ["error": "TypeError"] }
+        if let video = entry.tracks.first(where: { context.tracks.lookup($0)?.kind == "video" }) {
+            guard entry.tracks.count == 1 else { return ["error": "NotSupportedError"] }
+            let type = args["mimeType"] as? String ?? "video/mp4"
+            guard context.agent || type == "video/mp4",
+                  let path = Recorder.path(args["path"] as? String ?? "", "video/mp4"), let url = context.file(path) else { return ["error": "NotSupportedError"] }
+            next += 1
+            let r = VideoTake(id: "recorder-\(context.session)-\(next)", path: path, url: url, context: context, maxDuration: maxDuration,
+                              changed: { [weak self] in self?.announce() })
+            do {
+                r.subscription = try context.tracks.subscribe(video, r, start: true, origin: context.origin)
+                r.arm()
+            } catch { return ["error": (error as? ExactTrackError)?.code ?? "NotReadableError"] }
+            recorders[r.id] = r
+            announce()
+            return r.info()
+        }
         guard let track = entry.tracks.first(where: { context.tracks.lookup($0)?.kind == "audio" }) else { return ["error": "NotSupportedError"] }
         let asked = args["mimeType"] as? String
         let type = context.agent ? "audio/wav" : asked ?? "audio/mp4"
@@ -109,10 +143,11 @@ public final class RecordingModule: ExactPackage {
         guard let path = Recorder.path(args["path"] as? String ?? "", type), let url = context.file(path) else { return ["error": "NotSupportedError"] }
         next += 1
         let r = Recorder(id: "recorder-\(context.session)-\(next)", track: track, type: type, path: path, url: url, context: context,
-                         bitRate: args["audioBitsPerSecond"] as? Double,
+                         maxDuration: maxDuration, bitRate: args["audioBitsPerSecond"] as? Double,
                          bitRateMode: args["audioBitrateMode"] as? String, apple: args["apple"] as? [String: Any] ?? [:], changed: { [weak self] in self?.announce() })
         do {
             r.subscription = try context.tracks.subscribe(track, r, start: true, origin: context.origin)
+            r.arm()
         } catch {
             return ["error": (error as? ExactTrackError)?.code ?? "NotFoundError"]
         }
@@ -162,9 +197,10 @@ public final class RecordingModule: ExactPackage {
 
     /// The session ends: every recorder stops and its file is finished (D6).
     public func destroy(_ done: @escaping () -> Void) {
+        for w in waveforms.values { w.destroy() }
         for m in meters.values { m.stop() }
         let group = DispatchGroup()
-        for r in recorders.values where r.state != "inactive" {
+        for r in recorders.values {
             group.enter()
             r.finish("session-ended") { _ in group.leave() }
         }
@@ -173,11 +209,21 @@ public final class RecordingModule: ExactPackage {
 }
 
 /// One recorder: a consumer of its track, writing on its own queue.
-final class Recorder: ExactTrackConsumer {
+final class Recorder: ExactTrackConsumer, MediaTake {
     let id: String, type: String, path: String, url: URL
     private let track: String
     private(set) var state = "recording", reason: String?, error: String?
     private var result: [String: Any]?
+    /// What every stop is answered once finished: `result`, or the error that prevented a valid file.
+    private var answer: [String: Any]?
+    private var limit: (() -> Void)?
+    private let maxDuration: Double
+    func arm() {
+        limit?(); limit = nil
+        if maxDuration > 0, state == "recording" {
+            limit = context.after(max(0, maxDuration - duration)) { [weak self] in self?.finish("max-duration") { _ in } }
+        }
+    }
     private var recorded = 0.0, since: Double?
     private let context: ExactPackageContext, changed: () -> Void
     private let bitRate: Double?, bitRateMode: String?, apple: [String: Any]
@@ -192,9 +238,10 @@ final class Recorder: ExactTrackConsumer {
     /// Frames handed to the queue and not yet written: the bound (D6).
     private let pending = Pending()
 
-    init(id: String, track: String, type: String, path: String, url: URL, context: ExactPackageContext, bitRate: Double?, bitRateMode: String?, apple: [String: Any], changed: @escaping () -> Void) {
+    init(id: String, track: String, type: String, path: String, url: URL, context: ExactPackageContext, maxDuration: Double, bitRate: Double?, bitRateMode: String?, apple: [String: Any], changed: @escaping () -> Void) {
         self.id = id; self.type = type; self.path = path; self.url = url; self.context = context
         self.track = track
+        self.maxDuration = maxDuration
         self.bitRate = bitRate; self.bitRateMode = bitRateMode; self.apple = apple; self.changed = changed
         queue = DispatchQueue(label: "exact.recording.\(id)")
         since = context.now()
@@ -203,7 +250,7 @@ final class Recorder: ExactTrackConsumer {
 
     /// The path with its container's extension: added when the app wrote none, nil when it disagrees.
     static func path(_ path: String, _ type: String) -> String? {
-        let ext = ["audio/mp4": ".m4a", "audio/wav": ".wav"][type] ?? ""
+        let ext = ["audio/mp4": ".m4a", "audio/wav": ".wav", "video/mp4": ".mp4"][type] ?? ""
         let name = path.split(separator: "/").last.map(String.init) ?? ""
         guard let dot = name.lastIndex(of: "."), dot != name.startIndex else { return path + ext }
         return String(name[dot...]) == ext ? path : nil
@@ -225,6 +272,7 @@ final class Recorder: ExactTrackConsumer {
         recorded = duration; since = nil
         if context.agent, let last = spans.indices.last { spans[last].1 = context.now() }
         state = "paused"; reason = why; recordingFlag.value = false
+        limit?(); limit = nil
         context.log("recording: \(id) paused (\(why))")
         changed()
     }
@@ -232,7 +280,9 @@ final class Recorder: ExactTrackConsumer {
     func resume() {
         state = "recording"; reason = nil; since = context.now(); recordingFlag.value = true
         if context.agent { spans.append((context.now(), nil)) }
-        // A reset or a failed foreground activation can leave the track without a capture.
+        arm()
+        // A resumed subscription gets its own tap and appends to the same writer.
+        tap?.cancel(); tap = nil
         subscription?.cancel(); subscription = nil
         do {
             subscription = try context.tracks.subscribe(track, self, start: true, origin: context.origin)
@@ -249,8 +299,11 @@ final class Recorder: ExactTrackConsumer {
         guard let source, tap == nil, state != "inactive" else { return }
         let format = source.format, pending = pending, limit = AVAudioFrameCount(format.sampleRate * 2)
         do {
-            let writer = try Writer(url: url, type: type, format: format, bitRate: bitRate, bitRateMode: bitRateMode, apple: apple)
-            queue.sync { self.writer = writer }
+            try queue.sync {
+                if writer == nil {
+                    writer = try Writer(url: url, type: type, format: format, bitRate: bitRate, bitRateMode: bitRateMode, apple: apple)
+                }
+            }
             context.log("recording: \(id) writes \(Writer.describe(format))")
         } catch {
             return finish("error", error: "the file did not open: \(error)") { _ in }
@@ -288,36 +341,57 @@ final class Recorder: ExactTrackConsumer {
 
     /// Stop for `why`, finish the file, answer the result; sticky once inactive (D1).
     func finish(_ why: String, error: String? = nil, _ done: @escaping ([String: Any]) -> Void) {
-        if let result { return done(result) }
+        if let answer { return done(answer) }
         finishing.append(done)
         guard state != "inactive" else { return }
         recorded = duration; since = nil
         if context.agent, let last = spans.indices.last, spans[last].1 == nil { spans[last].1 = context.now() }
         state = "inactive"; reason = why; self.error = error
+        limit?(); limit = nil
         recordingFlag.value = false
         tap?.cancel(); tap = nil
         changed()
         let spans = spans, agent = context.agent, url = url, duration = recorded, writer = writer
         queue.async { [self] in
+            var agentFailure: String?
             if agent {
-                try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try? Writer.tone(spans).write(to: url)
+                do {
+                    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try Writer.tone(spans).write(to: url)
+                } catch {
+                    agentFailure = "the file was not written: \(error)"
+                }
             }
-            let complete = { let failure = writer?.failure; DispatchQueue.main.async { self.completed(why, duration, failure: failure) } }
+            let complete = {
+                let failure = agentFailure ?? writer?.failure
+                DispatchQueue.main.async { self.completed(why, duration, failure: failure) }
+            }
             if let writer { writer.finish(complete) } else { complete() }
         }
     }
 
-    /// The file is finished: the result, answered to every stop that waited.
+    /// The file is finished: the result or failure, answered to every stop that waited.
     private func completed(_ why: String, _ duration: Double, failure: String?) {
         let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue ?? 0
         subscription?.cancel(); subscription = nil
-        let result: [String: Any] = ["path": path, "mimeType": type, "duration": duration, "size": size]
-        self.result = result
-        context.log("recording: \(id) stopped (\(why)), \(path), \(size) bytes" + (failure.map { "; the writer failed: \($0)" } ?? ""))
+        let unwritten = self.error ?? failure ?? (size == 0 ? "the file was not written" : nil)
+        let out: [String: Any]
+        if let unwritten {
+            reason = "error"
+            self.error = unwritten
+            self.result = nil
+            out = ["error": "UnknownError", "message": unwritten]
+            context.log("recording: \(id) stopped (\(why)), \(path) not written: \(unwritten)")
+        } else {
+            out = ["path": path, "mimeType": type, "duration": duration, "size": size]
+            self.result = out
+            context.log("recording: \(id) stopped (\(why)), \(path), \(size) bytes")
+        }
+        self.answer = out
         changed()
-        for f in finishing { f(result) }
+        let callbacks = finishing
         finishing = []
+        for f in callbacks { f(out) }
     }
 
     /// A buffer's frames, copied off the audio thread's reuse.
@@ -420,11 +494,16 @@ final class Writer {
     /// One buffer, on the recorder's queue. Its time is the frames written,
     /// so a pause leaves no gap in the file.
     func append(_ buffer: AVAudioPCMBuffer) {
-        guard let buffer = conformed(buffer) else {
+        guard buffer.frameLength > 0 else { return }
+        guard let converted = conformed(buffer) else {
             let why = "a buffer of \(Writer.describe(buffer.format)) did not convert to \(Writer.describe(format))"
             backupFailure = why
             return fail(why)
         }
+        for chunk in converted where chunk.frameLength > 0 { writeChunk(chunk) }
+    }
+
+    private func writeChunk(_ buffer: AVAudioPCMBuffer) {
         if let file {
             do { try file.write(from: buffer) } catch { fail(Writer.code(error)) }
             return
@@ -450,19 +529,66 @@ final class Writer {
 
     static func describe(_ f: AVAudioFormat) -> String { "\(Int(f.sampleRate)) Hz, \(f.channelCount) ch" }
 
-    /// `buffer` in the file's format.
-    private func conformed(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
-        if buffer.format == format { return buffer }
-        if converter?.inputFormat != buffer.format { converter = AVAudioConverter(from: buffer.format, to: format) }
-        guard let converter else { return nil }
-        let capacity = AVAudioFrameCount((Double(buffer.frameLength) * format.sampleRate / buffer.format.sampleRate).rounded(.up)) + 1
-        guard let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return nil }
-        var given = false
-        let status = converter.convert(to: out, error: nil) { _, state in
-            if given { state.pointee = .noDataNow; return nil }
-            given = true; state.pointee = .haveData; return buffer
+    /// `buffer` in the file's format, draining any prior converter at a format boundary
+    /// and looping until `buffer` is fully consumed.
+    private func conformed(_ buffer: AVAudioPCMBuffer) -> [AVAudioPCMBuffer]? {
+        guard buffer.format.sampleRate > 0, format.sampleRate > 0 else { return nil }
+        var chunks: [AVAudioPCMBuffer] = []
+        if let previous = converter,
+           buffer.format == format || previous.inputFormat != buffer.format || previous.outputFormat != format {
+            drainConverter(previous, into: &chunks)
+            converter = nil
         }
-        return status == .error ? nil : out
+        if buffer.format == format {
+            chunks.append(buffer)
+            return chunks
+        }
+        if converter == nil { converter = AVAudioConverter(from: buffer.format, to: format) }
+        guard let active = converter else { return nil }
+        let capacity = max(AVAudioFrameCount((Double(buffer.frameLength) * format.sampleRate / buffer.format.sampleRate).rounded(.up)) + 64, 256)
+        var given = false
+        while true {
+            guard let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return nil }
+            var error: NSError?
+            let status = active.convert(to: out, error: &error) { _, state in
+                if given { state.pointee = .noDataNow; return nil }
+                given = true; state.pointee = .haveData; return buffer
+            }
+            if status == .error || error != nil {
+                converter = nil
+                return nil
+            }
+            if out.frameLength > 0 { chunks.append(out) }
+            switch status {
+            case .haveData:
+                if out.frameLength == 0 && given { return chunks }
+            case .inputRanDry:
+                return chunks
+            case .endOfStream:
+                converter = nil
+                return chunks
+            case .error:
+                converter = nil
+                return nil
+            @unknown default:
+                return chunks
+            }
+        }
+    }
+
+    private func drainConverter(_ active: AVAudioConverter, into chunks: inout [AVAudioPCMBuffer]) {
+        let capacity: AVAudioFrameCount = 1024
+        while true {
+            guard let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return }
+            var error: NSError?
+            let status = active.convert(to: out, error: &error) { _, state in
+                state.pointee = .endOfStream
+                return nil
+            }
+            if status == .error || error != nil { return }
+            if out.frameLength > 0 { chunks.append(out) }
+            if status != .haveData || out.frameLength == 0 { return }
+        }
     }
 
     private func sample(_ buffer: AVAudioPCMBuffer) -> CMSampleBuffer? {
@@ -501,13 +627,14 @@ final class Writer {
     }
 
     /// Re-encode only a failed take, with bounded memory. Preserve the original
-    /// and PCM if recovery fails; replace the playable path only after closing AAC.
+    /// and PCM if recovery fails; replace the playable path only after closing the re-encoded file.
     func recover() throws {
         if let backupFailure { throw CaptureFailure(backupFailure) }
         guard let backupURL else { throw CaptureFailure("no recovery audio") }
         backup = nil
         let source = try AVAudioFile(forReading: backupURL, commonFormat: format.commonFormat, interleaved: format.isInterleaved)
-        let rebuilt = url.deletingPathExtension().appendingPathExtension("recovered.m4a")
+        let ext = (encoding[AVFormatIDKey] as? AudioFormatID) == kAudioFormatOpus ? "recovered.mp4" : "recovered.m4a"
+        let rebuilt = url.deletingPathExtension().appendingPathExtension(ext)
         defer { try? FileManager.default.removeItem(at: rebuilt) }
         var output: AVAudioFile? = try AVAudioFile(forWriting: rebuilt, settings: encoding,
                                                   commonFormat: format.commonFormat, interleaved: format.isInterleaved)
@@ -550,7 +677,7 @@ struct CaptureFailure: Error, CustomStringConvertible {
 }
 
 /// A level on one track with one argument group (D1).
-final class Meter: ExactTrackConsumer {
+class Meter: ExactTrackConsumer {
     let interval: Double, history: Int, agent: Bool
     var subscription: ExactSubscription?
     private var tap: ExactSubscription?
@@ -581,18 +708,38 @@ final class Meter: ExactTrackConsumer {
 
     /// Every interval since the last answer (D1).
     func read(_ now: Double) -> [String: Any] {
+        advance(now)
+        return ["audioLevel": last, "totalAudioEnergy": energy, "totalSamplesDuration": duration, "levels": levels]
+    }
+
+    /// The levels of the intervals since the meter last advanced, kept in its
+    /// history. Silence by the clock; the measured audio as the tap delivers
+    /// it, each window once: the input tap hands over about 100 ms at a time,
+    /// two 50 ms windows, which the clock's one step a read would drop.
+    @discardableResult
+    func advance(_ now: Double) -> [Double] {
         let steps = Int(floor((now - at) / interval))
         var fresh: [Double] = []
-        if steps > 0 {
-            if !running || quiet { fresh = Array(repeating: 0, count: steps) }
-            else if agent { fresh = (1...steps).map { RecordingModule.synthetic(Int(floor((at + Double($0) * interval) / 50))) } }
-            else { fresh = Array(measured.take().suffix(steps)) }
-            at += Double(steps) * interval
+        let silent = !running || quiet
+        if silent {
+            _ = measured.take()
+            // Silence adds no energy: its whole span is counted, and only the
+            // levels the history keeps are made, so a meter left unread for
+            // hours answers at once.
+            if steps > 0 {
+                fresh = Array(repeating: 0, count: min(steps, history))
+                duration += Double(steps) * interval / 1000; last = 0
+            }
+        } else if agent {
+            if steps > 0 { fresh = (1...steps).map { RecordingModule.synthetic(Int(floor((at + Double($0) * interval) / 50))) } }
+        } else {
+            fresh = measured.take()
         }
-        for level in fresh { energy += level * level * interval / 1000; duration += interval / 1000; last = level }
-        levels.append(contentsOf: fresh)
+        if steps > 0 { at += Double(steps) * interval }
+        if !silent { for level in fresh { energy += level * level * interval / 1000; duration += interval / 1000; last = level } }
+        levels.append(contentsOf: fresh.suffix(history))
         if levels.count > history { levels.removeFirst(levels.count - history) }
-        return ["audioLevel": last, "totalAudioEnergy": energy, "totalSamplesDuration": duration, "levels": levels]
+        return fresh
     }
 }
 
@@ -620,19 +767,76 @@ typealias WaveformColor = NSColor
 typealias WaveformColor = UIColor
 #endif
 
+/// What `<audio-waveform>` draws, as the web's `WaveformBars` draws it
+/// (`web/index.js`): one bar a `step` of the session's time, newest last, each
+/// the height of a level as the meter's ballistics carry it, and how far the
+/// newest bar has moved on from its place (`phase`, 0 to 1), so the bars
+/// scroll with time between steps. Levels that arrive together (the input
+/// tap's 100 ms) are queued and drawn a step apart; when none has arrived by
+/// its step the bars wait at a full step.
+struct WaveformBars {
+    static let step = 50.0, floorDB = -50.0, history = 1000
+    /// A meter's ballistics, each the share of the way a step goes: a bar
+    /// rises within the step (20 ms) and falls back over a few (120 ms).
+    static let attack = 1 - exp(-step / 20), release = 1 - exp(-step / 120)
+    /// Levels at most this many steps behind the time are drawn at once.
+    static let lag = 4
+    private(set) var bars: [Double] = []
+    private(set) var phase = 0.0
+    private var at: Double, queue: [Double] = [], shown = 0.0
+
+    init(start: Double) { at = start }
+
+    /// A bar's height, 0 to 1, for a level (an interval's RMS, 0 to 1): its
+    /// decibels over the last 50 dB below full scale, as `AVAudioRecorder`'s
+    /// `averagePower` reads. Speech at an RMS near 0.03 is −30 dBFS, two
+    /// fifths of the height, where the linear level drew it a thirtieth.
+    static func height(_ level: Double) -> Double {
+        level > 0 ? min(1, max(0, (20 * log10(level) - floorDB) / -floorDB)) : 0
+    }
+
+    /// Take `levels`, the meter's since the last frame, and move to `now`.
+    mutating func advance(_ now: Double, _ levels: [Double]) {
+        queue.append(contentsOf: levels.map(Self.height))
+        while now - at >= Self.step, !queue.isEmpty { take(); at += Self.step }
+        while queue.count > Self.lag { take() }
+        if now - at > Self.step { at = now - Self.step }
+        phase = min(1, max(0, (now - at) / Self.step))
+    }
+
+    private mutating func take() {
+        let target = queue.removeFirst()
+        shown += (target - shown) * (target > shown ? Self.attack : Self.release)
+        bars.append(shown)
+        if bars.count > Self.history { bars.removeFirst(bars.count - Self.history) }
+    }
+}
+
+/// A runner node owns the meter and its scrolling history across native view replacement.
+final class WaveformMeter: Meter {
+    var bars: WaveformBars
+    init(agent: Bool, now: Double) {
+        bars = WaveformBars(start: now)
+        super.init(interval: WaveformBars.step, history: WaveformBars.history, agent: agent, now: now)
+    }
+}
+
 /// `<audio-waveform track=…>`: the track's levels as bars, newest at the
 /// right, drawn each display frame from a meter of its own, so no level
 /// crosses into Contract. A reader of the track, never a start: an idle
 /// track draws silence.
 final class Waveform: NSObject, ExactPackageView {
-    private let canvas = WaveformCanvas()
+    fileprivate let canvas = WaveformCanvas()
+    fileprivate var presentation: ExactSubscription?
     private let module: RecordingModule
-    private var track = ""
+    private(set) var track = ""
+    let id: String
 
-    init(module: RecordingModule) {
+    init(id: String, module: RecordingModule) {
+        self.id = id
         self.module = module
         super.init()
-        canvas.levels = { [weak self] fit in self?.levels(fit) ?? [] }
+        canvas.advance = { [weak self] in self?.advance() }
     }
 
     var view: ExactPackagePlatformView { canvas }
@@ -640,20 +844,23 @@ final class Waveform: NSObject, ExactPackageView {
     func setProps(_ props: [String: String]) throws {
         canvas.color = props["tint"].flatMap(Waveform.color) ?? canvas.color
         let next = props["track"] ?? ""
-        guard next != track else { return }
-        canvas.meter?.stop()
-        track = next
-        canvas.meter = track.isEmpty ? nil : module.waveformMeter(track)
-        canvas.bars = []
+        if next != track {
+            track = next
+            module.propsChanged(self)
+        }
     }
 
-    private func levels(_ fit: Int) -> [Double] {
-        guard let meter = canvas.meter else { return [] }
-        _ = meter.read(module.now)
-        return Array(meter.levels.suffix(fit))
+    private func advance() {
+        guard let meter = canvas.meter else { return }
+        let now = module.now
+        meter.bars.advance(now, meter.advance(now))
     }
 
-    func destroy() { canvas.stop(); canvas.meter?.stop() }
+    func destroy() {
+        module.gone(self)
+        canvas.stop()
+        canvas.meter = nil
+    }
 
     /// `#rgb` or `#rrggbb`.
     static func color(_ hex: String) -> WaveformColor? {
@@ -667,9 +874,8 @@ final class Waveform: NSObject, ExactPackageView {
 
 final class WaveformCanvas: ExactPackagePlatformView {
     var color: WaveformColor = .systemRed
-    var meter: Meter?
-    var bars: [Double] = []
-    var levels: (Int) -> [Double] = { _ in [] }
+    var meter: WaveformMeter?
+    var advance: () -> Void = {}
     private var link: AnyObject?
     static let bar: CGFloat = 3, gap: CGFloat = 2
 
@@ -698,8 +904,7 @@ final class WaveformCanvas: ExactPackagePlatformView {
     #endif
 
     @objc private func tick() {
-        let fit = max(0, Int((bounds.width + Self.gap) / (Self.bar + Self.gap)))
-        bars = levels(fit)
+        advance()
         #if os(macOS)
         needsDisplay = true
         #else
@@ -715,10 +920,13 @@ final class WaveformCanvas: ExactPackagePlatformView {
         #else
         guard let g = UIGraphicsGetCurrentContext() else { return }
         #endif
+        guard let bars = meter?.bars else { return }
         let w = bounds.width, h = bounds.height
+        // One bar more than fits: the oldest slides out at the left as the bars scroll.
+        let fit = max(0, Int((w + Self.gap) / (Self.bar + Self.gap))) + 1, shown = bars.bars.suffix(fit), phase = CGFloat(bars.phase)
         g.setFillColor(color.cgColor)
-        for (i, level) in bars.enumerated() {
-            let x = w - CGFloat(bars.count - i) * (Self.bar + Self.gap) + Self.gap
+        for (i, level) in shown.enumerated() {
+            let x = w - (CGFloat(shown.count - i) + phase) * (Self.bar + Self.gap) + Self.gap
             let half = max(1, CGFloat(level) * (h / 2 - 2))
             g.fill(CGRect(x: x, y: h / 2 - half, width: Self.bar, height: half * 2))
         }

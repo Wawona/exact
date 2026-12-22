@@ -59,6 +59,12 @@ pub struct CRun {
     pub variation_values: [f32; 8],
     /// 1 for CSS `font-optical-sizing: none`: the face keeps its own `opsz`.
     pub optical_sizing_none: u8,
+    /// CSS `font-feature-settings`: how many features are set.
+    pub feature_count: u8,
+    /// Their tags, big-endian (`'tnum'` is `0x746e756d`).
+    pub feature_tags: [u32; 16],
+    /// Their values: 0 off, 1 on, more an alternate's index.
+    pub feature_values: [u32; 16],
     /// 1 when the run is an image in the paragraph's text (LLP 1011.002).
     pub inline_box: u8,
     /// Its `vertical-align` keyword, as `VerticalAlign`'s wire value.
@@ -69,6 +75,19 @@ pub struct CRun {
     pub box_height: f32,
     /// Its `vertical-align` length, points: how far it is raised.
     pub box_shift: f32,
+    /// Its inline boxes' padding, border and margin before its first glyph
+    /// and after its last, points (`TextRun::edges`).
+    pub inline_start: f32,
+    /// See `inline_start`.
+    pub inline_end: f32,
+    /// Cloned inline-box break insets (`TextRun::clone_edges`, LLP 1093 §5).
+    pub clone_start: f32,
+    /// See `clone_start`.
+    pub clone_end: f32,
+    /// See `clone_start`.
+    pub join_start: f32,
+    /// See `clone_start`.
+    pub join_end: f32,
 }
 
 /// One request, as the callback sees it.
@@ -143,6 +162,14 @@ pub struct CRequest {
     pub faces: *const u8,
     /// Its length in bytes.
     pub faces_len: usize,
+    /// 1 for natural text (LLP 1060.000 D3): each paragraph's base is its
+    /// first strong character's (`exact_text_paragraph_bases`), `direction`
+    /// where it has none; `direction` still resolves alignment.
+    pub natural: u8,
+    /// Whether the Markdown source gives its pieces a unitless line height.
+    pub has_markup_line_height_ratio: u8,
+    /// That ratio, resolved at each piece's font size rather than the source's.
+    pub markup_line_height_ratio: f64,
 }
 
 /// What the callback returns.
@@ -153,7 +180,7 @@ pub struct CMetrics {
     pub width: f32,
     /// Points.
     pub height: f32,
-    /// Top to first alphabetic baseline, points; negative when unknown.
+    /// Top to first alphabetic baseline, points; -1 unknown, -2 pending geometry.
     pub baseline: f32,
 }
 
@@ -165,8 +192,9 @@ pub type MeasureFn = extern "C" fn(ctx: *mut c_void, request: *const CRequest) -
 pub type LinesFn =
     extern "C" fn(ctx: *mut c_void, request: *const CRequest, out: *mut f32, cap: usize) -> usize;
 
-/// A system symbol's natural size (an Apple symbol name, UTF-8, at a point
-/// size and CSS weight): writes width and height and answers 1, or 0 when it
+/// A symbol's natural size (an Apple name or `icon-asset:<SVG source>`,
+/// UTF-8, at a point size and CSS weight): writes width and height and
+/// answers 1, or 0 when it
 /// cannot say. Called on the runtime's thread with the context
 /// `exact_set_measure` was given.
 pub type SymbolFn = extern "C" fn(
@@ -234,7 +262,8 @@ pub fn install_fonts(plan: &Plan, runtime: &[String], callback: FontsFn, ctx: *m
             let (name, family) = if let Some(id) = member.family {
                 (plan.str(plan.familie(id).name), Some(plan.familie(id)))
             } else {
-                (member.kind.name(), None)
+                // The catalogue knows a generic by its native kind's name.
+                (member.kind.native().name(), None)
             };
             if family.is_none_or(|f| f.faces.len == 0) {
                 faces.push(CFontFace {
@@ -280,19 +309,15 @@ pub fn install_fonts(plan: &Plan, runtime: &[String], callback: FontsFn, ctx: *m
         })
         .collect();
     for (member, stack) in &runtime_members {
-        let name = &member.name;
-        let generic = !member.quoted
-            && matches!(
-                name.to_ascii_lowercase().as_str(),
-                "system-ui"
-                    | "ui-sans-serif"
-                    | "sans-serif"
-                    | "ui-serif"
-                    | "serif"
-                    | "ui-monospace"
-                    | "monospace"
-                    | "ui-rounded"
-            );
+        // As a compiled member is sent: `-apple-system` under `system-ui`'s name.
+        let kind = (!member.quoted)
+            .then(|| exact_plan::StackMemberKind::generic(&member.name))
+            .flatten();
+        let generic = kind.is_some();
+        let name = match kind {
+            Some(kind) if kind.native() != kind => kind.native().name(),
+            _ => member.name.as_str(),
+        };
         faces.push(CFontFace {
             family: name.as_ptr(),
             family_len: name.len(),
@@ -319,6 +344,7 @@ pub struct CallbackMeasurer {
     time_format: Option<crate::time::TimeFormatFn>,
     field_chrome: Option<crate::control_text::FieldChromeFn>,
     button_measure: Option<crate::control_text::ButtonMeasureFn>,
+    segmented_measure: Option<crate::control_text::SegmentedMeasureFn>,
     measure_revision: Option<std::rc::Rc<std::cell::Cell<u64>>>,
     lines: Option<LinesFn>,
     /// Each inline box's origin (LLP 1011.002 D2), with `ctx`.
@@ -344,6 +370,7 @@ impl CallbackMeasurer {
             time_format: None,
             field_chrome: None,
             button_measure: None,
+            segmented_measure: None,
             measure_revision: None,
             lines,
             inline_boxes: None,
@@ -365,7 +392,29 @@ fn offer(a: AxisOffer) -> f32 {
     }
 }
 
-fn c_run(text: &str, style: exact_kernel::TextStyle, inline: Option<InlineBox>) -> CRun {
+pub(crate) fn c_hyphens(hyphens: exact_kernel::Hyphens) -> u8 {
+    match hyphens {
+        exact_kernel::Hyphens::Manual => 0,
+        exact_kernel::Hyphens::None => 1,
+        exact_kernel::Hyphens::Auto => 2,
+    }
+}
+
+/// A kernel run as the callback sees it, its edges with it.
+fn c_run_of(text: &str, run: &exact_kernel::TextRun<'_>) -> CRun {
+    CRun {
+        inline_start: run.edges.start,
+        inline_end: run.edges.end,
+        clone_start: run.clone_edges.start,
+        clone_end: run.clone_edges.end,
+        join_start: run.clone_edges.join_start,
+        join_end: run.clone_edges.join_end,
+        ..c_run(text, run.style, run.inline)
+    }
+}
+
+pub(crate) fn c_run(text: &str, style: exact_kernel::TextStyle, inline: Option<InlineBox>) -> CRun {
+    let line_height = style.used_line_height();
     let b = inline.unwrap_or(InlineBox {
         width: 0.0,
         height: 0.0,
@@ -378,14 +427,20 @@ fn c_run(text: &str, style: exact_kernel::TextStyle, inline: Option<InlineBox>) 
         box_width: b.width,
         box_height: b.height,
         box_shift: b.shift,
+        inline_start: 0.0,
+        inline_end: 0.0,
+        clone_start: 0.0,
+        clone_end: 0.0,
+        join_start: 0.0,
+        join_end: 0.0,
         text: text.as_ptr(),
         len: text.len(),
         font_size: style.font_size,
         font_weight: style.font_weight,
         font_family: style.font_family,
         italic: u8::from(style.font_style != exact_kernel::FontStyle::Normal),
-        has_line_height: u8::from(style.line_height.is_some()),
-        line_height: style.line_height.unwrap_or(0.0),
+        has_line_height: u8::from(line_height.is_some()),
+        line_height: line_height.unwrap_or(0.0),
         letter_spacing: style.letter_spacing,
         font_variant_numeric: style.font_variant_numeric,
         font_variant_ligatures: style.font_variant_ligatures,
@@ -400,6 +455,13 @@ fn c_run(text: &str, style: exact_kernel::TextStyle, inline: Option<InlineBox>) 
         optical_sizing_none: u8::from(
             style.font_optical_sizing == exact_kernel::FontOpticalSizing::None,
         ),
+        feature_count: style.font_features.features().len() as u8,
+        feature_tags: std::array::from_fn(|i| {
+            style.font_features.features().get(i).map_or(0, |f| f.0)
+        }),
+        feature_values: std::array::from_fn(|i| {
+            style.font_features.features().get(i).map_or(0, |f| f.1)
+        }),
     }
 }
 
@@ -434,7 +496,7 @@ impl CallbackMeasurer {
         self
     }
 
-    /// Measure system symbols with `f` (`TextMeasurer::symbol_size`).
+    /// Measure symbols and catalog icons with `f` (`TextMeasurer::symbol_size`).
     pub fn with_symbol(mut self, f: Option<SymbolFn>) -> Self {
         self.symbol = f;
         self
@@ -446,6 +508,16 @@ impl CallbackMeasurer {
         callback: Option<crate::control_text::ButtonMeasureFn>,
     ) -> Self {
         self.button_measure = callback;
+        self
+    }
+
+    /// Measure the host's segmented controls with `callback`
+    /// (`TextMeasurer::segmented_size`).
+    pub fn with_segmented_measure(
+        mut self,
+        callback: Option<crate::control_text::SegmentedMeasureFn>,
+    ) -> Self {
+        self.segmented_measure = callback;
         self
     }
 
@@ -487,18 +559,26 @@ impl CallbackMeasurer {
         let single;
         let owned;
         let runs: &[CRun] = if let [run] = request.runs {
-            single = c_run(text(0), run.style, run.inline);
+            single = c_run_of(text(0), run);
             std::slice::from_ref(&single)
         } else {
             owned = request
                 .runs
                 .iter()
                 .enumerate()
-                .map(|(i, r)| c_run(text(i), r.style, r.inline))
+                .map(|(i, r)| c_run_of(text(i), r))
                 .collect::<Vec<CRun>>();
             &owned
         };
         let shapes = crate::textflow::Shapes::new(request.exclusions);
+        let markup = request.paragraph.markup == exact_kernel::Markup::Markdown;
+        let ratio = match (
+            markup,
+            request.runs.first().map(|run| run.style.line_height),
+        ) {
+            (true, Some(exact_kernel::LineHeight::Number(n))) => Some(n),
+            _ => None,
+        };
         let c = CRequest {
             view: stamp.map_or(0, ParagraphStamp::view),
             node_index: stamp.map_or(0, |s| s.owner().index),
@@ -526,13 +606,9 @@ impl CallbackMeasurer {
             direction: request.paragraph.direction as u8,
             exclusions: shapes.flat.as_ptr(),
             exclusion_count: shapes.flat.len(),
-            markup: u8::from(request.paragraph.markup == exact_kernel::Markup::Markdown),
+            markup: u8::from(markup),
             text_indent: request.paragraph.text_indent,
-            hyphens: match request.paragraph.hyphens {
-                exact_kernel::Hyphens::Manual => 0,
-                exact_kernel::Hyphens::None => 1,
-                exact_kernel::Hyphens::Auto => 2,
-            },
+            hyphens: c_hyphens(request.paragraph.hyphens),
             lang: self.language.as_ptr(),
             lang_len: self.language.len(),
             text_box_trim: request.paragraph.text_box_trim as u8,
@@ -543,6 +619,9 @@ impl CallbackMeasurer {
             atoms_len: request.atoms.kinds.len(),
             faces: request.atoms.faces.as_ptr(),
             faces_len: request.atoms.faces.len(),
+            natural: u8::from(request.paragraph.natural),
+            has_markup_line_height_ratio: u8::from(ratio.is_some()),
+            markup_line_height_ratio: ratio.unwrap_or_default(),
         };
         // The one foreign call: the app's function, with the structs above
         // alive for its duration and read-only.
@@ -563,6 +642,7 @@ fn sanitize(m: CMetrics) -> TextMetrics {
             0.0
         },
         first_baseline: (m.baseline.is_finite() && m.baseline >= 0.0).then_some(m.baseline),
+        pending: m.baseline == -2.0,
     }
 }
 
@@ -623,6 +703,11 @@ impl TextMeasurer for CallbackMeasurer {
             .map(|f| crate::control_text::button_measure(f, self.ctx, request))
     }
 
+    fn segmented_size(&mut self, request: &exact_kernel::SegmentedRequest) -> Option<(f32, f32)> {
+        let f = self.segmented_measure?;
+        crate::control_text::segmented_size(f, self.ctx, request)
+    }
+
     fn symbol_size(&mut self, request: &exact_kernel::SymbolRequest<'_>) -> Option<(f32, f32)> {
         let f = self.symbol?;
         let revision = self.measure_revision();
@@ -630,7 +715,10 @@ impl TextMeasurer for CallbackMeasurer {
             self.symbols_revision = revision;
             self.symbols.clear();
         }
-        let name = exact_kernel::apple_symbol_name(request.role);
+        let asset = crate::icon_path::asset(request.role).map(|svg| format!("icon-asset:{svg}"));
+        let name = asset
+            .as_deref()
+            .unwrap_or_else(|| exact_kernel::apple_symbol_name(request.role));
         let key = (
             name.to_string(),
             request.font_size.to_bits(),
@@ -689,7 +777,7 @@ impl TextMeasurer for CallbackMeasurer {
         });
         out.truncate(count.min(out.len()));
         // A non-finite pair is a box on no line, which the kernel hides.
-        origins.extend(out.chunks_exact(2).map(|p| (p[0], p[1])));
+        origins.extend(out.as_chunks::<2>().0.iter().map(|p| (p[0], p[1])));
     }
 
     /// @ref LLP 1093 D6 — the paragraph's line boxes, from the app's hook.
@@ -731,7 +819,8 @@ impl TextMeasurer for CallbackMeasurer {
             return metrics;
         }
         let raw = self.foreign_measure(request, Some(stamp));
-        if raw.baseline == -2.0 {
+        let metrics = sanitize(raw);
+        if metrics.pending {
             self.memo.defer_to_owner(stamp);
         }
         let valid = raw.width.is_finite()
@@ -739,8 +828,7 @@ impl TextMeasurer for CallbackMeasurer {
             && raw.height.is_finite()
             && raw.height >= 0.0
             && raw.baseline.is_finite()
-            && raw.baseline != -2.0; // pending worker metrics are never memoized here
-        let metrics = sanitize(raw);
+            && !metrics.pending;
         // A negative finite baseline is the existing C "unknown" sentinel.
         // Invalid raw output keeps its existing sanitized return behavior, but
         // must retry the callback next time instead of caching a synthetic zero.

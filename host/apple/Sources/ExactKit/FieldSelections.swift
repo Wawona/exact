@@ -67,11 +67,20 @@ struct FieldSelection: Equatable {
     }
 }
 
-final class FieldSelections {
+package final class FieldSelections {
     unowned let presenter: Presenter
     var onChange: ((UInt32, String, FieldSelection) -> Void)?
     var onBeforeInput: ((UInt32, String, FieldSelection, FieldInput) -> Void)?
+    private(set) var inputSource: UInt32?
+    func input(_ id: UInt32, _ value: String) {
+        let outer = inputSource
+        inputSource = id
+        defer { inputSource = outer }
+        presenter.onInput?(id, value)
+    }
     var inputDetails: [UInt32: FieldInput] = [:]
+    /// The person's edit each field's `input` is still to come for, which its dispatch ends (`shouldEdit`).
+    var editActs: [UInt32: PersonAct] = [:]
     var editIntent: [UInt32: String] = [:]
     var composing: Set<UInt32> = []
     var editing: Set<UInt32> = []
@@ -100,15 +109,20 @@ final class FieldSelections {
     private var observer: NSObjectProtocol?
     #endif
 
+    #if os(macOS)
+    private static func owner(of editor: NSTextView) -> NodeView? {
+        (editor as? TextArea)?.owner ?? ((editor.delegate as? NSTextField)?.delegate as? NodeView)
+    }
+    #endif
+
     init(_ presenter: Presenter) {
         self.presenter = presenter
         #if os(macOS)
         // AppKit tells a field editor's selection to its field, not to the
         // field's delegate; every text view posts the notification.
         observer = NotificationCenter.default.addObserver(forName: NSTextView.didChangeSelectionNotification, object: nil, queue: nil) { [weak self] note in
-            guard let self, let editor = note.object as? NSTextView else { return }
-            let owner = (editor as? TextArea)?.owner ?? ((editor.delegate as? NSTextField)?.delegate as? NodeView)
-            if let owner { changed(owner) }
+            guard let self, let editor = note.object as? NSTextView, let owner = Self.owner(of: editor) else { return }
+            changed(owner)
         }
         #endif
     }
@@ -126,7 +140,7 @@ final class FieldSelections {
         #endif
     }
 
-    func quietly<T>(_ work: () -> T) -> T {
+    package func quietly<T>(_ work: () -> T) -> T {
         quiet += 1
         defer { quiet -= 1 }
         return work()
@@ -139,7 +153,7 @@ final class FieldSelections {
     /// yet (`NodeView.makeWaitingField`): a command on its value or
     /// selection makes it, so both stand when the box opens.
     static func makeField(_ node: NodeView) {
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         node.makeWaitingField()
         #endif
     }
@@ -151,6 +165,8 @@ final class FieldSelections {
     /// The Markdown editor applying an edit of its own (a format, a range
     /// edit, its undo): asked about already, or a script's.
     static func applying(_ node: NodeView) -> Bool { (node.textArea as? TextArea)?.markup?.applying == true }
+    /// The Markdown editor restyling attributes: transient selection callbacks are ignored.
+    static func styling(_ node: NodeView) -> Bool { (node.textArea as? TextArea)?.markup?.styling == true }
 
     /// The field's selection now: the editor's, its direction the one last
     /// seen for that range; else the one waiting for its focus or last seen;
@@ -175,8 +191,9 @@ final class FieldSelections {
     }
 
     /// The editor's selection moved (the platform's notification).
-    func changed(_ node: NodeView) {
-        guard presenter.views[node.id] === node, Self.tracks(node), let range = node.liveSelection else { return }
+    package func changed(_ node: NodeView) {
+        guard presenter.views[node.id] === node, Self.tracks(node), !Self.applying(node), !Self.styling(node),
+              let range = node.liveSelection else { return }
         var next = FieldSelection(range)
         let before = last[node.id]
         guard !next.same(before) else { return }
@@ -196,7 +213,7 @@ final class FieldSelections {
 
     /// The field took the focus: a selection set while it had none is
     /// shown now, else the editor's is what was last seen.
-    func focused(_ node: NodeView) {
+    package func focused(_ node: NodeView) {
         guard Self.tracks(node) else { return }
         #if os(macOS)
         focused(node, by: NSApp.currentEvent)
@@ -207,6 +224,7 @@ final class FieldSelections {
                 last[node.id] = s
             } else if let live = node.liveSelection.map(FieldSelection.init), !live.same(last[node.id]) {
                 last[node.id] = live
+                selectionChanged(node)
             }
         }
     }
@@ -259,9 +277,9 @@ final class FieldSelections {
 
     /// HTML's range replacement, after the command's commit. It is not the
     /// person's edit; the admitted extra input keeps the app's binding
-    /// synchronized (LLP 1069.001, issue #275). It is one undo step, on the
-    /// Markdown editor as a format is (LLP 1045 D1), and on the Mac on a
-    /// plain field with an editor (LLP 1069.001, amended 2026-11-04).
+    /// synchronized (LLP 1069.001). It is one undo step, on the
+    /// Markdown editor as a format is (LLP 1045 D1), and on a plain Apple
+    /// field with an editor (LLP 1069.001, amended 2026-11-04).
     func setRangeText(_ args: [Any]) {
         guard [2, 4, 5].contains(args.count), let name = args[0] as? String,
               let replacement = args[1] as? String else { return }
@@ -302,14 +320,14 @@ final class FieldSelections {
         selection = .clamped(Double(selection.start), Double(selection.end), nil, length: next.utf16.count)
         if Self.markdown(node) {
             guard quietly({ node.replaceMarkdownSource(next, selecting: selection.range) }) else { refuse("this editor does not edit"); return }
-            scripted[node.id] = nil
+            invalidateScriptedSelection(node)
+            if old != selection { selectionChanged(node) }
             set(node, selection, notify: false)
             replacementInput(node, next, selection, data: replacement)
             return
         }
-        quietly { node.replaceFieldRange(next, fields: self) }
-        // Value mutation invalidates the prior scripted-selection suppression.
-        scripted[node.id] = nil
+        quietly { node.replaceFieldRange(next, selecting: selection, fields: self) }
+        invalidateScriptedSelection(node)
         set(node, selection, notify: false)
         replacementInput(node, next, selection, data: replacement)
         if old != selection {
@@ -338,11 +356,29 @@ final class FieldSelections {
         set(node, FieldSelection(start: 0, end: length))
     }
 
+    func invalidateScriptedSelection(_ node: NodeView) {
+        scripted[node.id] = nil
+    }
+
+    /// UIKit and AppKit expose ordered ranges. Keep the edit's moving end
+    /// when the accepted value still has a selection.
+    func carried(_ node: NodeView, direction: String?) {
+        guard let direction, direction != "none", let range = node.liveSelection, range.length > 0 else { return }
+        last[node.id] = FieldSelection(start: range.location, end: NSMaxRange(range), direction: direction)
+    }
+
+    /// An editor replacement keeps the selection's direction and whether
+    /// a script last set it. Restoring the range is no script command.
+    func restore(_ node: NodeView, _ selection: FieldSelection) {
+        quietly { _ = node.showSelection(selection.range) }
+        last[node.id] = selection
+    }
+
     #if os(macOS)
     /// The event the field took the focus in, when it is a press: for that
     /// press's `pressing` (the window makes a pressed view first responder
     /// before its `mouseDown`), which alone matches its timestamp.
-    func focused(_ node: NodeView, by event: NSEvent?) {
+    package func focused(_ node: NodeView, by event: NSEvent?) {
         if let event, event.type == .leftMouseDown { pressFocus[node.id] = (event.timestamp, nil) }
     }
 
@@ -401,22 +437,46 @@ final class FieldSelections {
         }
     }
 
+    /// Synchronously deliver pending field `selectionchange` events before a
+    /// `press`, `key`, or `atompress` handler reads selection state (#2418).
+    package func flush() {
+        guard !applying else { return }
+        #if os(iOS) || os(tvOS)
+        if let editing = presenter.editing, !editing.composingText { changed(editing) }
+        #elseif os(macOS)
+        if let editor = presenter.viewport.window?.firstResponder as? NSTextView,
+           let owner = Self.owner(of: editor), !owner.composingText { changed(owner) }
+        #endif
+        guard !changedTasks.isEmpty else { return }
+        for (id, identity) in changedTasks.sorted(by: { $0.key < $1.key }) {
+            guard changedTasks[id] == identity else { continue }
+            changedTasks[id] = nil
+            guard let node = presenter.views[id], ObjectIdentifier(node) == identity else { continue }
+            onChange?(id, node.fieldText, current(node))
+        }
+    }
+
     private func select(_ node: NodeView, _ s: FieldSelection) {
         guard node.handlers.contains("select"), !node.disabled, !Self.markdown(node) else { return }
         onSelect?(node.id, node.fieldText, s)
     }
 
     func reset() {
+        inputSource = nil
         changedTasks.removeAll()
         inputDetails.removeAll()
+        for act in editActs.values { presenter.session?.releaseAct(act) }
+        editActs.removeAll()
         editIntent.removeAll()
         composing.removeAll()
         editing.removeAll()
+        replacing.removeAll()
         last.removeAll()
         scripted.removeAll()
         pending.removeAll()
         #if os(macOS)
         pressFocus.removeAll()
+        pressed.removeAll()
         #endif
     }
 }
@@ -427,6 +487,9 @@ extension NodeView {
     /// describe this buffer; discard only this field's history.
     func replaceFieldValue(_ value: String) {
         pendingValue = nil
+        #if os(iOS)
+        headerSearch?.dropHeldValue()
+        #endif
         guard !fieldText.utf16.elementsEqual(value.utf16) else { return }
         toldText = nil
         #if os(macOS)
@@ -444,7 +507,7 @@ extension NodeView {
         #endif
     }
 
-    /// `edit` as one undo step of `manager`'s, of its own (issue #792). The
+    /// `edit` as one undo step of `manager`'s, of its own. The
     /// manager groups by event: an edit earlier in this event (the person's
     /// typing, another call) has opened the event's group, which a group
     /// begun now would join. That group is closed, and this step's own is
@@ -462,15 +525,15 @@ extension NodeView {
         manager?.groupsByEvent = byEvent
     }
 
-    /// A plain field's `setRangeText`, on the Mac: `value` goes in through
-    /// the editor's own undoable change, as one undo step that restores the
+    /// A plain Apple field's `setRangeText`: `value` goes in through
+    /// the editor and its undo manager, as one undo step that restores the
     /// text and selection before it, as the Markdown editor's does (LLP
     /// 1069.001, amended 2026-11-04). It is the script's edit: the app hears no
     /// `beforeinput` and no `input` for it (the caller sends the
-    /// replacement's), and `maxlength` does not apply. Where there is no
-    /// editor to undo in (an input not being edited) or text is being
-    /// composed, the value is written as the app's own value is.
-    func replaceFieldRange(_ value: String, fields: FieldSelections) {
+    /// replacement's), and `maxlength` does not apply. Without an editor,
+    /// without focus on iOS, or while text is being composed, the value is
+    /// written as the app's own value is.
+    func replaceFieldRange(_ value: String, selecting selection: FieldSelection, fields: FieldSelections) {
         #if os(macOS)
         guard let editor = selectionEditor, !editor.hasMarkedText(), let manager = editor.undoManager,
               let edit = minimalTextEdit(from: editor.string, to: value) else { return replaceFieldValue(value) }
@@ -492,14 +555,57 @@ extension NodeView {
         editor.isEditable = editable
         fields.replacing.remove(id)
         writingValue = false
+        #elseif os(iOS)
+        guard let editor: UIView & UITextInput = (textArea as (UIView & UITextInput)?) ?? selectionField,
+              editor.isFirstResponder, editor.markedTextRange == nil, let manager = editor.undoManager,
+              minimalTextEdit(from: fieldText, to: value) != nil else { return replaceFieldValue(value) }
+        oneUndoStep(manager) {
+            replaceUndoableField(value, selecting: selection, restoring: (fieldText, fields.current(self)),
+                                 editor: editor, manager: manager, fields: fields)
+        }
         #else
-        // UIKit's text undo takes such a step back, but its redo restores
-        // nothing (measured through `insertText` and `replace(_:withText:)`).
         replaceFieldValue(value)
         #endif
         // An editor that refused the change: the value is written all the same.
         if !fieldText.utf16.elementsEqual(value.utf16) { replaceFieldValue(value) }
     }
+
+    #if os(iOS)
+    /// UIKit's text redo restores its own caret after registered selection
+    /// actions. Keep the value and the script's selection in the same action.
+    /// Both snapshots survive selection moves made before undo or redo.
+    private func replaceUndoableField(_ value: String, selecting selection: FieldSelection, restoring previous: (value: String, selection: FieldSelection),
+                                      editor: UIView & UITextInput, manager: UndoManager, fields: FieldSelections) {
+        guard let edit = minimalTextEdit(from: fieldText, to: value),
+              let start = editor.position(from: editor.beginningOfDocument, offset: edit.range.location),
+              let end = editor.position(from: start, offset: edit.range.length),
+              let range = editor.textRange(from: start, to: end) else { return }
+        let oldValue = fieldText
+        manager.registerUndo(withTarget: self) { [weak editor, weak manager, weak fields] node in
+            guard let editor, let manager, let fields else { return }
+            node.replaceUndoableField(previous.value, selecting: previous.selection, restoring: (value, selection),
+                                      editor: editor, manager: manager, fields: fields)
+        }
+        pendingValue = nil
+        headerSearch?.dropHeldValue()
+        toldText = value
+        fields.replacing.insert(id)
+        manager.disableUndoRegistration()
+        fields.quietly {
+            editor.selectedTextRange = range
+            editor.replace(range, withText: edit.text)
+            fields.restore(self, selection)
+        }
+        manager.enableUndoRegistration()
+        fields.replacing.remove(id)
+        if manager.isUndoing || manager.isRedoing {
+            fields.invalidateScriptedSelection(self)
+            fields.inputDetails[id] = FieldInput(inputType: manager.isUndoing ? "historyUndo" : "historyRedo", cancelable: false)
+            toldText = oldValue
+            typedText(value)
+        }
+    }
+    #endif
 
     /// The Markdown editor's `setRangeText`: the source becomes `value`
     /// through the editor's own input, as an undo step of its own that
@@ -551,14 +657,19 @@ extension NodeView {
         #endif
     }
 
-    /// The field's value as its editor holds it.
-    var fieldText: String {
+    /// Whether the node is an `input type="password"`, by the runner's rule
+    /// (`agent::shown_value`): a `textarea` has no password type.
+    var isPasswordField: Bool { props["type"] == "password" && kind != "textarea" }
+
+    /// The field's value as its editor holds it. Nil when the node has no editor.
+    var editorText: String? {
         #if os(macOS)
-        textArea?.string ?? field?.stringValue ?? ""
+        textArea?.string ?? field?.stringValue
         #else
-        textArea?.text ?? selectionField?.text ?? ""
+        textArea?.text ?? selectionField?.text
         #endif
     }
+    var fieldText: String { editorText ?? "" }
 
     #if os(macOS)
     /// The text view whose selection is the field's: a textarea's own, an
@@ -597,4 +708,15 @@ extension NodeView {
         return true
     }
     #endif
+}
+
+extension Presenter {
+    /// The text in each live password field's editor, empty ones left out. A
+    /// field no binding holds has its typed text nowhere else.
+    var passwordEditorTexts: [String] {
+        views.values.compactMap { node in
+            guard node.isPasswordField, let text = node.editorText, !text.isEmpty else { return nil }
+            return text
+        }
+    }
 }

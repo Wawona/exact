@@ -8,10 +8,20 @@
 //! against the app's data source and writes every resource's boot value into
 //! the plan, so the first frame on a device needs no host and no seam. The
 //! compiler is, for one frame, a host.
-#![forbid(unsafe_code)]
+// One audited `#[allow(unsafe_code)]` lives in `output::blocking_output`.
+#![deny(unsafe_code)]
 #![deny(missing_docs)]
+mod build_advice;
+use build_advice::compile_path_all_warned_with;
+pub mod controls;
+pub use build_advice::{
+    compile_path_advised, compile_web_js, information, resource_clock_warnings, surface_findings,
+    warning_rank, web_only, web_only_line, web_only_said, Advised,
+};
+
 mod activities;
 mod excerpt;
+mod fence;
 pub use excerpt::excerpt;
 
 /// Whether an attribute writes paint rows alone (LLP 1122 D14): `set-row`
@@ -26,6 +36,7 @@ mod declaration;
 pub mod faces;
 pub mod functions;
 pub mod gallery;
+mod gpu_requirements;
 mod grants;
 /// The Lean backend: a program as a term of `semantics/` (LLP-free; see
 /// `semantics/README.md`).
@@ -39,48 +50,71 @@ mod module_rust;
 mod modules;
 pub mod native;
 mod orientationlock;
+pub mod output;
+pub mod package_gpu;
 mod package_views;
 pub mod picker;
 mod resolve;
 mod retained;
+pub mod root;
 mod shape_schema;
-pub use retained::{retention_build, Kept, Retained};
+pub use retained::{check_path_reusing, retention_build, Check, Kept, Retained, Stop};
 mod properties;
 mod reach;
 mod rust;
 mod sources;
 mod strings;
 mod surface;
+use surface::fact_shape;
 mod symbols;
 pub use contract_analyze::SuggestionCheck;
-pub use properties::{check_properties_path, check_suggestions_path, properties, tests};
+pub use properties::{
+    check_and_resolve_test_substitutes, check_properties, check_properties_path,
+    check_suggestions_path, check_test_substitutes, properties, property_program,
+    resolve_properties_path, resolve_test_states_path, tests, tests_with_defaults,
+};
 mod tests_json;
 pub use tests_json::{authored_json, tests_json};
-pub mod snapshot;
-pub mod tamber_levels;
-pub mod tamber_params;
+pub mod forma_gen;
+pub mod forma_levels;
+pub mod forma_params;
 /// `uses` (LLP 1121 stage 4, commit 6): where the app reads a token.
-pub mod tamber_uses;
+pub mod forma_uses;
+pub mod snapshot;
 pub mod terminal;
 mod typescript;
 pub mod watch;
+pub mod watch_sync;
 pub use contract_lower::vocab::collection_edge_refusal;
+use contract_lower::{Profile, SourceOutput};
 pub use contract_types::strings::Strings;
 /// The data seam, re-exported for an app's build script: the bake asks the
 /// crate its grants for the compatibility id (`Caltrain.grants()`).
 pub use exact_runner::DataSource;
-pub use logic::{apple_linked, linux_entry, rust_entry, web_linked, web_rust_mode};
-pub use manifest::{Activity, Manifest, Widget};
-pub use map::{plan_digest, SourceMap};
-pub use module_rust::module_rust;
-pub use resolve::Origin;
-pub use rust::rust;
-pub use sources::{
-    code_beside, design_path, with_contract_texts, with_design_text, GraphBase, Package, Source,
-    SourceGraph,
+mod preload;
+mod rerun;
+pub use logic::{
+    apple_linked, linux_entry, native_storage_constructor, rust_entry, rust_entry_composed,
+    rust_entry_naming, web_linked, web_rust_mode,
 };
-pub use symbols::{symbols_json, PartialSymbols};
-pub use typescript::{design_exports, typescript, typescript_exporting};
+pub use manifest::{Activity, Choices, Configuration, Manifest, Parameter, RustData, Widget};
+pub use manifest::{Control, ControlAction};
+pub use map::{compile_for_comparison, plan_digest, ComparisonInput, SourceMap};
+pub use module_rust::{build_module_rust, module_rust, module_rust_path};
+pub use preload::preload_expression;
+pub use rerun::{rerun_if_changed, watch_native_build, watch_sources, NativeWatch};
+pub use resolve::Origin;
+pub use rust::{build_rust, compile_path_for_rust, rust, write_output};
+pub use sources::{
+    code_beside, design_name_error, design_path, with_contract_texts, with_design_text, GraphBase,
+    Package, Source, SourceGraph,
+};
+pub use symbols::{
+    editor_elements_json, editor_symbols_json, symbols_json, ElementFilters, PartialSymbols,
+};
+pub use typescript::{
+    design_exports, typescript, typescript_entry_answer, typescript_exporting, typescript_sources,
+};
 /// The app's strings tables (LLP 1060 D1), `None` for an app without a
 /// `strings` directory, every refusal in one message: the bake reads grant
 /// purposes from them (LLP 1069.008 D1).
@@ -164,7 +198,7 @@ pub struct CompileError {
     pub message: String,
     /// Original token range, including its compilation-local source identity.
     pub span: Span,
-    /// Resolved file path, absent only when compiling standalone source text.
+    /// Resolved file path, absent for standalone source text or a failure outside a source file.
     pub file: Option<Box<Path>>,
     /// Other authored declarations or bindings involved in this rejection.
     pub related: Box<[RelatedLocation]>,
@@ -286,18 +320,25 @@ pub(crate) fn params(file: &mut contract_syntax::File) -> Result<(), CompileErro
 /// writes them for a file, from the one design a text has, its inline
 /// `theme`: the first row refused, or the warning for a fallback dropped.
 fn vars(file: &mut contract_syntax::File) -> Result<Vec<CompileError>, CompileError> {
-    let tokens = contract_lower::var_tokens::Tokens::of(None, &[], file.theme.as_ref());
+    let tokens = contract_lower::var_tokens::Tokens::of(None, &[], file.theme.as_ref())
+        .with_runtime([&*file]);
     let found = contract_lower::var_tokens::rewrite(file, &tokens);
     if let Some(e) = found.refused.into_iter().next() {
         return Err(e.into());
     }
-    let warning = contract_lower::var_tokens::fallback_warning(&found.fallbacks);
-    Ok(warning.map(CompileError::warning).into_iter().collect())
+    let fallback = contract_lower::var_tokens::fallback_warning(&found.fallbacks);
+    let undeclared = contract_lower::var_tokens::undeclared_warning(&found.undeclared);
+    Ok(fallback
+        .into_iter()
+        .chain(undeclared)
+        .map(CompileError::warning)
+        .collect())
 }
-/// Compile one source text to a validated plan. A text has no path, so a
-/// `use … from "./file.contract"` in it cannot be resolved: compile a file
-/// that uses others with [`compile_path`].
+/// Compile standalone text to a validated plan. Use [`compile_path`] for relative imports.
 pub fn compile(src: &str) -> Result<Plan, CompileError> {
+    compile_text(src, SourceOutput::Places)
+}
+fn compile_text(src: &str, output: SourceOutput) -> Result<Plan, CompileError> {
     let mut file = contract_syntax::parse(src)?;
     contract_syntax::resolve_clock_timelines(&mut file)?;
     params(&mut file)?;
@@ -316,7 +357,13 @@ pub fn compile(src: &str) -> Result<Plan, CompileError> {
             related: Box::new([]),
         });
     }
-    compile_file(file, None)
+    // Media alone: a text has no app, so no `file_handlers` (LLP 1069.002 D1).
+    picker::check(&file, None)
+        .and(orientationlock::check(&file, None))
+        .map_err(first)?;
+    compile_file_output(&file, None, None, output, Profile::Web)
+        .map(|(plan, _)| plan)
+        .map_err(first)
 }
 /// [`compile`], with the warnings beside its result (LLP 1116 D6): every
 /// one the text earns once it type-checks, whether it then compiled or not.
@@ -336,8 +383,12 @@ pub fn compile_warned(src: &str) -> (Result<Plan, CompileError>, Vec<CompileErro
                 None,
                 None,
                 false,
-                contract_lower::Profile::Web,
-                Some(&mut warned),
+                Profile::Web,
+                Some((
+                    &contract_lower::WarningSelection::new(contract_lower::MAX_WARNINGS, [src]),
+                    &mut warned,
+                )),
+                None,
             )
             .map(|(plan, _)| plan)
             .map_err(first)
@@ -356,7 +407,7 @@ pub fn compile_terminal(src: &str) -> Result<Plan, CompileError> {
     picker::check(&file, None)
         .and(orientationlock::check(&file, None))
         .map_err(first)?;
-    compile_file_output(&file, None, None, false, contract_lower::Profile::Terminal)
+    compile_file_output(&file, None, None, false, Profile::Terminal)
         .map(|(plan, _)| plan)
         .map_err(first)
 }
@@ -391,25 +442,21 @@ fn read_source(path: &Path) -> Result<String, CompileError> {
 /// resolution. Unlike [`compile_path`], this never re-reads the root file;
 /// callers that watch a file can compile the exact snapshot they observed.
 pub fn compile_path_source(path: &Path, src: &str) -> Result<Plan, CompileError> {
-    compile_path_output(path, src, false)
+    compile_path_source_all(path, src, false)
         .map(|(plan, _)| plan)
         .map_err(first)
 }
-/// At most this many diagnostics from one compile, except retired spellings.
+/// Distinct error limit for passes that bound their independent diagnostics.
 pub const MAX_DIAGNOSTICS: usize = 20;
-/// Compile a file by path, as [`compile_path`] does, and report every
-/// independent refusal rather than the first: within a pass each
-/// declaration, statement, element and attribute is checked whatever its
-/// neighbours' fate, a misspelled or mistyped call site comes before what
-/// it broke, and a pass runs only when the ones before it succeeded. At
-/// most [`MAX_DIAGNOSTICS`], except retired spellings, which are all reported.
+/// Compile a file as [`compile_path`] does, collecting independent refusals in
+/// each pass. Later passes run when their prerequisites hold.
 /// `mapped` also returns the development map.
 pub fn compile_path_all(
     path: &Path,
     mapped: bool,
 ) -> Result<(Plan, Option<SourceMap>), Vec<CompileError>> {
     let src = read_source(path).map_err(|e| vec![e])?;
-    compile_path_output(path, &src, mapped)
+    compile_path_source_all(path, &src, mapped)
 }
 
 /// [`compile_path_all`] over the exact observed root source snapshot, as
@@ -420,7 +467,7 @@ pub fn compile_path_source_all(
     src: &str,
     mapped: bool,
 ) -> Result<(Plan, Option<SourceMap>), Vec<CompileError>> {
-    compile_path_output(path, src, mapped)
+    compile_path_checked(path, src, mapped, true, Profile::Web)
 }
 
 fn first(mut all: Vec<CompileError>) -> CompileError {
@@ -433,7 +480,7 @@ pub fn compile_path_source_mapped(
     path: &Path,
     src: &str,
 ) -> Result<(Plan, SourceMap), CompileError> {
-    compile_path_output(path, src, true)
+    compile_path_source_all(path, src, true)
         .map(|(plan, map)| (plan, map.expect("map requested")))
         .map_err(first)
 }
@@ -448,6 +495,20 @@ pub fn source_graph(path: &Path) -> SourceGraph {
 /// [`source_graph`]'s Contract half ([`sources::GraphBase`]), which reads no design file, or its refusal (the root
 /// unreadable) as the whole graph: the design server's walk keeps it across a design-only edit.
 pub fn source_graph_base(path: &Path) -> Result<GraphBase, SourceGraph> {
+    graph_base_for(path, None, contract_lower::image_svg_paths)
+}
+
+/// The inputs to a web frame built in its owning app.
+pub fn frame_source_graph(path: &Path, frame: &Path) -> SourceGraph {
+    graph_base_for(path, Some(frame), contract_lower::image_svg_paths)
+        .map_or_else(|refused| refused, |base| base.tail())
+}
+
+fn graph_base_for(
+    path: &Path,
+    frame: Option<&Path>,
+    image_paths: impl FnOnce(&File) -> Vec<String>,
+) -> Result<GraphBase, SourceGraph> {
     // The server's planned text of the root, where it has one (stage 8 D).
     let refused = |message: String| SourceGraph {
         sources: Vec::new(),
@@ -472,7 +533,13 @@ pub fn source_graph_base(path: &Path) -> Result<GraphBase, SourceGraph> {
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     match source_root.canonicalize() {
-        Ok(app_root) => Ok(sources::graph_base(path, &src, &app_root)),
+        Ok(app_root) => Ok(sources::graph_base(
+            path,
+            &src,
+            &app_root,
+            frame,
+            image_paths,
+        )),
         Err(e) => Err(refused(format!("{}: {e}", source_root.display()))),
     }
 }
@@ -544,52 +611,6 @@ pub fn fix_uses(path: &Path) -> Result<(Vec<WrittenUses>, Vec<CompileError>), Ve
     Ok((written, Vec::new()))
 }
 
-/// For a build script: `cargo:rerun-if-changed` for every source compiling
-/// `path` reads, and each package's `package.json` (LLP 1091 D10), so an
-/// edit to a used file or a library rebuilds the plan, not only an edit to
-/// the root.
-pub fn rerun_if_changed(path: &Path) {
-    // The builder also detects restored bytes whose mtime predates the bake.
-    println!("cargo:rerun-if-env-changed=EXACT_BAKE_INPUTS");
-    println!("cargo:rerun-if-changed={}", path.display());
-    let graph = source_graph(path);
-    for source in &graph.sources {
-        if source.path.is_absolute() {
-            println!("cargo:rerun-if-changed={}", source.path.display());
-        }
-    }
-    // Only what exists: Cargo reruns a script whose path is missing on every
-    // build, and a failed build reruns it anyway (a resolution that looked
-    // for a file not there failed, or found one farther up).
-    for consulted in graph.consulted.iter().filter(|path| path.exists()) {
-        println!("cargo:rerun-if-changed={}", consulted.display());
-    }
-    // A nearer `node_modules` an install could create or fill: installing
-    // edits the `package.json` and lockfile beside it, which exist.
-    for consulted in graph.consulted.iter().filter(|path| !path.exists()) {
-        // A package's design not there yet (LLP 1121 D11): its directory,
-        // which making it changes.
-        if consulted.extension().is_some_and(|e| e == "tamber") {
-            if let Some(dir) = consulted.parent().filter(|d| d.is_dir()) {
-                println!("cargo:rerun-if-changed={}", dir.display());
-            }
-            continue;
-        }
-        let Some(modules) = consulted
-            .ancestors()
-            .find(|a| a.file_name().is_some_and(|n| n == "node_modules"))
-        else {
-            continue;
-        };
-        for file in ["package.json", "bun.lock", "package-lock.json"] {
-            let beside = modules.with_file_name(file);
-            if beside.is_file() {
-                println!("cargo:rerun-if-changed={}", beside.display());
-            }
-        }
-    }
-}
-
 /// Canvas surface arguments checked against a game's emitted declaration
 /// (`.shells/surfaces.json`, written by its last GPU build), apart from the
 /// compile: the author's commands report them as warnings while the game's
@@ -603,39 +624,6 @@ pub struct SurfaceFindings {
     pub newer: Option<PathBuf>,
 }
 
-/// [`SurfaceFindings`] for the file at `path`; Err when its sources or the
-/// declaration cannot be read.
-pub fn surface_findings(path: &Path) -> Result<SurfaceFindings, Vec<CompileError>> {
-    let src = read_source(path).map_err(|e| vec![e])?;
-    let app_root = app_root(path)?;
-    let (file, sources) = sources::load(path, &src, &app_root)?;
-    let findings = match surface::arguments(&app_root).map_err(|e| vec![e])? {
-        Some(declared) => contract_analyze::check_surface_arguments(&file, &declared)
-            .err()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|e| sources.resolve(e.into()))
-            .collect(),
-        None => Vec::new(),
-    };
-    Ok(SurfaceFindings {
-        findings,
-        newer: surface::newer_rust(&app_root),
-    })
-}
-
-/// Non-blocking advice for resource arguments fed by a live frame clock.
-/// Includes imported derives and functions, with the authored resource location.
-pub fn resource_clock_warnings(path: &Path) -> Result<Vec<CompileError>, Vec<CompileError>> {
-    let src = read_source(path).map_err(|e| vec![e])?;
-    let app_root = app_root(path)?;
-    let (file, sources) = sources::load(path, &src, &app_root)?;
-    Ok(contract_analyze::resource_clock_warnings(&file)
-        .into_iter()
-        .map(|e| sources.resolve(e.into()))
-        .collect())
-}
-
 /// Compile a terminal entry (LLP 1101 D2): the terminal profile's refusals,
 /// every one, then the ordinary compile.
 pub fn compile_path_terminal(path: &Path) -> Result<Plan, Vec<CompileError>> {
@@ -647,14 +635,14 @@ pub fn compile_path_terminal(path: &Path) -> Result<Plan, Vec<CompileError>> {
             .map(|e| sources.resolve(e))
             .collect::<Vec<_>>()
     })?;
-    compile_path_checked(path, &src, false, true, contract_lower::Profile::Terminal)
-        .map(|(plan, _)| plan)
+    compile_path_checked(path, &src, false, true, Profile::Terminal).map(|(plan, _)| plan)
 }
 
 /// Compile an app's watch entry (LLP 1126.002 D4): its own file, whose first
 /// component is the root, refused by the watch's admission (D9) and then
-/// compiled as a whole live plan with the main plan's checks, as a terminal
-/// entry is its own file (LLP 1101 D2).
+/// compiled as a whole live plan with the main plan's checks, less the iOS
+/// navigation bar's (LLP 1141.004 D1), as a terminal entry is its own file
+/// (LLP 1101 D2).
 pub fn compile_watch(app: &Path, entry: &manifest::WatchEntry) -> Result<Plan, Vec<CompileError>> {
     let path = app.join(&entry.source);
     let src = read_source(&path).map_err(|e| vec![e])?;
@@ -677,9 +665,18 @@ pub fn compile_watch(app: &Path, entry: &manifest::WatchEntry) -> Result<Plan, V
             related: Box::default(),
         }]);
     }
-    // The app's own plan's profile: the watch runs the same runner and kernel.
-    compile_path_checked(&path, &src, false, true, contract_lower::Profile::Web)
-        .map(|(plan, _)| plan)
+    compile_path_warned(
+        &path,
+        &src,
+        false,
+        true,
+        Profile::Watch,
+        None,
+        None,
+        None,
+        Some(app),
+    )
+    .map(|(plan, _)| plan)
 }
 
 /// The buttons whose `aria-keyshortcuts` chord types a key the game's
@@ -761,13 +758,13 @@ fn game_shortcut_warnings(file: &contract_syntax::File, app_root: &Path) -> Vec<
     out
 }
 
-/// [`compile_path_all`] without the surface-argument check, which the
-/// author's commands make apart ([`surface_findings`]).
+/// Lower a plan for declaration generation. Surface arguments are checked
+/// separately, and the plan can describe actions specific to the web JS host.
 pub fn compile_path_all_unchecked(
     path: &Path,
     mapped: bool,
 ) -> Result<(Plan, Option<SourceMap>), Vec<CompileError>> {
-    compile_path_all_warned(path, mapped).0
+    compile_path_all_warned_with(path, None, mapped, false, None, Profile::WebJs, None).0
 }
 
 /// What a build's result and warnings are: the plan or the refusals, and
@@ -777,12 +774,11 @@ pub type Warned = (
     Vec<CompileError>,
 );
 
-/// [`compile_path_all_unchecked`], with the warnings beside the result
-/// (LLP 1116 D6): every one the checked file earns, at most
-/// [`contract_lower::MAX_WARNINGS`], whether lowering then succeeded or
-/// refused. A file the type checker refuses has none.
+/// Lower a runner plan without surface-argument checks, with warnings beside the result
+/// (LLP 1116 D6), in rank order, whether lowering succeeded or refused.
+/// A file the type checker refuses has none.
 pub fn compile_path_all_warned(path: &Path, mapped: bool) -> Warned {
-    compile_path_all_warned_with(path, mapped, false)
+    compile_path_all_warned_with(path, None, mapped, false, None, Profile::Web, None)
 }
 
 /// [`compile_path_all`], surface arguments checked, with the warnings beside
@@ -790,63 +786,32 @@ pub fn compile_path_all_warned(path: &Path, mapped: bool) -> Warned {
 /// web's, a bake) prints, so they reach whoever ran it and not only
 /// `contract build` (LLP 1116.004 D7).
 pub fn compile_path_all_with_warnings(path: &Path, mapped: bool) -> Warned {
-    compile_path_all_warned_with(path, mapped, true)
+    compile_path_all_warned_with(path, None, mapped, true, None, Profile::Web, None)
 }
 
-fn compile_path_all_warned_with(path: &Path, mapped: bool, surfaces: bool) -> Warned {
-    let mut warned = Vec::new();
-    let result = read_source(path).map_err(|e| vec![e]).and_then(|src| {
-        compile_path_warned(
-            path,
-            &src,
-            mapped,
-            surfaces,
-            contract_lower::Profile::Web,
-            Some(&mut warned),
-        )
-    });
-    warned.sort_by_key(warning_rank);
-    (result, warned)
+/// [`compile_path_all_with_warnings`] for an entry belonging to `app` (such as
+/// a nested `--contract views/detail.contract`): the manifest is read from
+/// `app`, never from an `app.json` beside the entry file.
+pub fn compile_path_in_app_with_warnings(path: &Path, app: &Path, mapped: bool) -> Warned {
+    compile_path_all_warned_with(path, Some(app), mapped, true, None, Profile::Web, None)
 }
 
-/// Where a warning stands among a build's: lowering's order
-/// ([`contract_lower::warning_rank::rank`]), which also chose which warnings
-/// its cap kept.
-pub fn warning_rank(warning: &CompileError) -> u8 {
-    contract_lower::warning_rank::rank(&warning.id, &warning.message)
+/// Compile the frame's component tree with the declarations and data of the app at `path`.
+pub fn compile_frame_with_warnings(path: &Path, frame: &Path, mapped: bool) -> Warned {
+    compile_path_all_warned_with(path, None, mapped, true, Some(frame), Profile::Web, None)
 }
 
-/// A warning only the web's picture shows
-/// ([`contract_lower::warning_rank::web_only`]).
-pub fn web_only(warning: &CompileError) -> bool {
-    contract_lower::warning_rank::web_only(&warning.id, &warning.message)
-}
-
-/// A warning that is information, not a problem
-/// ([`contract_lower::warning_rank::information`]).
-pub fn information(warning: &CompileError) -> bool {
-    contract_lower::warning_rank::information(&warning.id)
-}
-
-/// [`web_only`] for a warning as it is said (`file:line:col warning [id] message`).
-pub fn web_only_said(said: &str) -> bool {
-    said.split_once(" warning [")
-        .and_then(|(_, rest)| rest.split_once("] "))
-        .is_some_and(|(id, message)| contract_lower::warning_rank::web_only(id, message))
-}
-
-/// The one line a build's text says for its [`web_only`] warnings, the
-/// first as said and their number, at the first's place: the euxy port's
-/// 21 of them buried the warnings above them. `contract build --json`
-/// lists each.
-pub fn web_only_line(first: &str, count: usize) -> String {
-    let at = first.split_once(" warning [").map_or("", |(at, _)| at);
-    let one = count == 1;
-    format!(
-        "{at} warning [lower-symbol-platform] {count} SF Symbol use{} draw{} blank on the web, here first: an icon token or a role draws on every host (`contract build --json` says each, and how)",
-        if one { "" } else { "s" },
-        if one { "s" } else { "" },
-    )
+pub(crate) fn canonical_dir(dir: &Path, file: &Path) -> Result<PathBuf, Vec<CompileError>> {
+    dir.canonicalize().map_err(|e| {
+        vec![CompileError {
+            pass: "use",
+            id: "contract-use-unreadable".into(),
+            message: format!("{}: {e}", dir.display()),
+            span: Span::default(),
+            file: Some(file.into()),
+            related: Box::new([]),
+        }]
+    })
 }
 
 pub(crate) fn app_root(path: &Path) -> Result<PathBuf, Vec<CompileError>> {
@@ -854,54 +819,71 @@ pub(crate) fn app_root(path: &Path) -> Result<PathBuf, Vec<CompileError>> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    source_root.canonicalize().map_err(|e| {
-        vec![CompileError {
-            pass: "use",
-            id: "contract-use-unreadable".into(),
-            message: format!("{}: {e}", source_root.display()),
-            span: Span::default(),
-            file: Some(path.into()),
-            related: Box::new([]),
-        }]
-    })
-}
-
-fn compile_path_output(
-    path: &Path,
-    src: &str,
-    mapped: bool,
-) -> Result<(Plan, Option<SourceMap>), Vec<CompileError>> {
-    compile_path_checked(path, src, mapped, true, contract_lower::Profile::Web)
+    canonical_dir(source_root, path)
 }
 
 fn compile_path_checked(
     path: &Path,
     src: &str,
-    mapped: bool,
+    mapped: impl Into<SourceOutput>,
     surfaces: bool,
-    profile: contract_lower::Profile,
+    profile: Profile,
 ) -> Result<(Plan, Option<SourceMap>), Vec<CompileError>> {
-    compile_path_warned(path, src, mapped, surfaces, profile, None)
+    compile_path_warned(path, src, mapped, surfaces, profile, None, None, None, None)
 }
 
+enum CompileCapture<'a> {
+    Swift(&'a mut Option<String>),
+    Watch(rerun::WatchOutput),
+}
+
+#[allow(clippy::too_many_arguments)]
 fn compile_path_warned(
     path: &Path,
     src: &str,
-    mapped: bool,
+    mapped: impl Into<SourceOutput>,
     surfaces: bool,
-    profile: contract_lower::Profile,
+    profile: Profile,
     warned: Option<&mut Vec<CompileError>>,
+    frame: Option<&Path>,
+    capture: Option<CompileCapture<'_>>,
+    app_dir: Option<&Path>,
 ) -> Result<(Plan, Option<SourceMap>), Vec<CompileError>> {
     let app_root = app_root(path)?;
+    let manifest = reach::ManifestScope::resolve(path, &app_root, app_dir)?;
     // A file's syntax refusals do not stop the passes after it: they check
     // what parsed, and the refusals lead what they report (`Refused::join`).
     let mut refused = sources::Refused::default();
-    let loaded = sources::load_partial(path, src, &app_root, &mut refused);
+    let loaded = sources::load_partial_with(path, src, &app_root, &mut refused, None, frame);
     let mut own = Vec::new();
     let compiled = loaded.and_then(|(file, sources)| {
-        let warned = warned.is_some().then_some(&mut own);
+        let watch = match capture {
+            Some(CompileCapture::Swift(output)) => {
+                *output = forma_gen::swift_names(&file);
+                None
+            }
+            Some(CompileCapture::Watch(output)) if refused.errors.is_empty() => Some(output),
+            _ => None,
+        };
+        let selection = warned.as_ref().map(|_| {
+            contract_lower::WarningSelection::new(
+                usize::MAX,
+                sources.texts.iter().map(AsRef::as_ref),
+            )
+        });
+        let warned = selection.as_ref().map(|selection| (selection, &mut own));
         compile_loaded(
-            path, &app_root, file, sources, mapped, surfaces, profile, warned,
+            path,
+            &app_root,
+            &manifest,
+            file,
+            sources,
+            mapped,
+            surfaces,
+            profile,
+            warned,
+            watch,
+            &mut refused,
         )
     });
     // A warning about a program some of which was refused may be about what
@@ -916,33 +898,34 @@ fn compile_path_warned(
 fn compile_loaded(
     path: &Path,
     app_root: &Path,
+    manifest: &reach::ManifestScope,
     file: File,
     sources: sources::Sources,
-    mapped: bool,
+    mapped: impl Into<SourceOutput>,
     surfaces: bool,
-    profile: contract_lower::Profile,
-    warned: Option<&mut Vec<CompileError>>,
+    profile: Profile,
+    warned: Option<(&contract_lower::WarningSelection, &mut Vec<CompileError>)>,
+    watch: Option<rerun::WatchOutput>,
+    refused: &mut sources::Refused,
 ) -> Result<(Plan, Option<SourceMap>), Vec<CompileError>> {
-    let app_root = app_root.to_path_buf();
-    let views = native::check(&file, &app_root).map_err(|all| {
-        all.into_iter()
-            .map(|e| sources.resolve(e))
-            .collect::<Vec<_>>()
-    })?;
+    debug_assert!(refused.data_words.is_empty());
+    let views = native::check(&file, app_root, profile, &sources, &mut refused.data_words)?;
     let _declared = contract_lower::DeclaredViews::set(
         (views.iter())
             .map(|v| (v.tag.clone(), v.declared.clone()))
             .collect(),
     );
-    picker::check(&file, Some(&app_root))
-        .and(orientationlock::check(&file, Some(&app_root)))
+    let components = sources.frame_components.as_deref();
+    picker::check(&file, Some(app_root))
+        .and(orientationlock::check(&file, Some(app_root)))
+        .and(snapshot::placed::check(&file, app_root, components))
         .map_err(|all| {
             all.into_iter()
                 .map(|e| sources.resolve(e))
                 .collect::<Vec<_>>()
         })?;
     // Surface findings join the compile's own refusals; neither hides the other.
-    let surface: Vec<CompileError> = match surfaces.then(|| surface::arguments(&app_root)) {
+    let surface: Vec<CompileError> = match surfaces.then(|| surface::arguments(app_root)) {
         Some(declared) => match declared.map_err(|e| vec![e])? {
             Some(declared) => contract_analyze::check_surface_arguments(&file, &declared)
                 .err()
@@ -956,57 +939,65 @@ fn compile_loaded(
     };
     let joined = |mut all: Vec<CompileError>| {
         all.extend(surface.iter().cloned());
-        all.truncate(MAX_DIAGNOSTICS);
-        all
+        CompileError::distinct(all, MAX_DIAGNOSTICS)
     };
     retained::keep_paths(sources.paths());
-    let strings = strings::load(&app_root, path).map_err(joined)?;
+    let strings = strings::load(app_root, path).map_err(joined)?;
     let mut own = match warned {
-        Some(_) => grants::check(&file, &app_root, strings.as_deref()),
+        Some(_) => grants::check(&file, app_root, strings.as_deref()),
         None => Vec::new(),
     };
     if warned.is_some() {
-        own.extend(shortcut_warnings(&file, &app_root));
+        own.extend(shortcut_warnings(&file, app_root));
         let fallbacks = contract_lower::var_tokens::fallback_warning(&sources.var_fallbacks);
         own.extend(fallbacks.map(CompileError::warning));
+        let undeclared = contract_lower::var_tokens::undeclared_warning(&sources.var_undeclared);
+        own.extend(undeclared.map(CompileError::warning));
     }
     let compiled = compile_file_warned(
         &file,
-        Some(&app_root),
+        Some(app_root),
         strings,
         mapped,
         profile,
-        warned.is_some().then_some(&mut own),
+        warned.as_ref().map(|(selection, _)| (*selection, &mut own)),
+        // A refused entry leaves Cargo's watch scan to find image paths from source.
+        watch.filter(|_| refused.data_words.is_empty()),
     );
-    if let Some(warned) = warned {
+    if let Some((_, warned)) = warned {
         warned.extend(own.into_iter().map(|e| sources.resolve(e)));
+        *warned = CompileError::distinct(std::mem::take(warned), usize::MAX);
     }
     let (mut plan, sites) = compiled.map_err(|all| {
         joined(
             all.into_iter()
-                .map(|e| sources.resolve(e))
+                .map(|e| {
+                    if e.file.is_some() {
+                        e
+                    } else {
+                        sources.resolve(e)
+                    }
+                })
                 .collect::<Vec<_>>(),
         )
     })?;
     if !surface.is_empty() {
         return Err(surface);
     }
-    for v in &views {
+    let placed = package_views::placed(&plan);
+    for v in views.iter().filter(|v| placed.contains(&v.tag)) {
         let binds: Vec<&str> = v.binds.iter().map(String::as_str).collect();
-        plan.add_view(&v.tag, &v.extension, v.displayed, &binds);
+        plan.add_view(
+            &v.tag,
+            (&v.extension, &v.package),
+            v.displayed,
+            &binds,
+            &v.agent,
+        );
     }
-    reach::from_manifest(path, &app_root, &file, &mut plan)?;
+    native::implementation_imports(path, app_root, &mut plan)?;
+    reach::from_manifest(path, manifest, &file, &mut plan)?;
     Ok((plan, sites.map(|sites| SourceMap::new(sites, sources))))
-}
-
-fn compile_file(file: File, asset_root: Option<&Path>) -> Result<Plan, CompileError> {
-    // Media alone: a text has no app, so no `file_handlers` (LLP 1069.002 D1).
-    picker::check(&file, None)
-        .and(orientationlock::check(&file, None))
-        .map_err(first)?;
-    compile_file_output(&file, asset_root, None, false, contract_lower::Profile::Web)
-        .map(|(plan, _)| plan)
-        .map_err(first)
 }
 
 impl From<CompileError> for Vec<CompileError> {
@@ -1019,10 +1010,10 @@ fn compile_file_output(
     file: &File,
     asset_root: Option<&Path>,
     strings: Option<std::sync::Arc<contract_types::strings::Strings>>,
-    mapped: bool,
-    profile: contract_lower::Profile,
+    mapped: impl Into<SourceOutput>,
+    profile: Profile,
 ) -> Result<(Plan, Option<contract_lower::Sites>), Vec<CompileError>> {
-    compile_file_warned(file, asset_root, strings, mapped, profile, None)
+    compile_file_warned(file, asset_root, strings, mapped, profile, None, None)
 }
 
 /// [`compile_file_output`], adding to `warned`, when given, the warnings of
@@ -1034,9 +1025,10 @@ fn compile_file_warned(
     file: &File,
     asset_root: Option<&Path>,
     strings: Option<std::sync::Arc<contract_types::strings::Strings>>,
-    mapped: bool,
-    profile: contract_lower::Profile,
-    warned: Option<&mut Vec<CompileError>>,
+    mapped: impl Into<SourceOutput>,
+    profile: Profile,
+    warned: Option<(&contract_lower::WarningSelection, &mut Vec<CompileError>)>,
+    watch: Option<rerun::WatchOutput>,
 ) -> Result<(Plan, Option<contract_lower::Sites>), Vec<CompileError>> {
     // Each pass runs on what the one before it accepted, and reports all of
     // its own refusals.
@@ -1044,11 +1036,10 @@ fn compile_file_warned(
         all: Vec<E>,
         hint: impl Fn(CompileError) -> CompileError,
     ) -> Vec<CompileError> {
-        all.into_iter()
-            .take(MAX_DIAGNOSTICS)
-            .map(|e| hint(e.into()))
-            .collect()
+        CompileError::distinct(all.into_iter().map(|e| hint(e.into())), MAX_DIAGNOSTICS)
     }
+    let output = mapped.into();
+    let mapped = output == SourceOutput::Mapped;
     let hint = |error| symbols::authored_action_hint(file, error);
     // Lowering needs what types and analysis establish; when either refuses,
     // what it would find without them (tags, attribute names, literal values)
@@ -1059,8 +1050,7 @@ fn compile_file_warned(
                 .into_iter()
                 .map(CompileError::from),
         );
-        all.truncate(MAX_DIAGNOSTICS);
-        all
+        CompileError::distinct(all, MAX_DIAGNOSTICS)
     };
     contract_analyze::check_routes_root(file, true).map_err(CompileError::from)?;
     // The design server's retention build reuses the last types and
@@ -1089,7 +1079,10 @@ fn compile_file_warned(
             fresh
         }
     };
-    retained::keep(file, &held, mapped, &checked.types, &checked.expanded);
+    if let Some(watch) = watch {
+        let images = contract_lower::image_svg_paths_from_view(&checked.expanded.root.view);
+        let _ = watch.send((file.clone(), images));
+    }
     let analysis = contract_analyze::check_all(&checked);
     let mut lower_warnings = Vec::new();
     let result = match analysis {
@@ -1097,37 +1090,76 @@ fn compile_file_warned(
             &checked,
             &analysis,
             asset_root,
-            mapped,
+            output,
             profile,
-            warned.as_ref().map(|_| &mut lower_warnings),
+            warned
+                .as_ref()
+                .map(|(selection, _)| (*selection, &mut lower_warnings)),
         )
-        .map_err(|all| each(all, |e| e)),
+        .map_err(|all| each(all, |e| e))
+        .and_then(|built| {
+            // A component nothing uses is not lowered; its literal values
+            // are checked as the lint checks them (LLP 1156.005 D3).
+            let unused = contract_lower::lint_unused(file, &checked.types.shapes);
+            if !unused.is_empty() {
+                return Err(each(unused, |e| e));
+            }
+            // @ref LLP 1123 D6 — no path from a geometry fact to what moves it
+            let refused = fence::check(&checked);
+            if !refused.is_empty() {
+                return Err(each(refused, |e| e));
+            }
+            if let Some(app) = asset_root {
+                package_gpu::check(app, &checked.expanded.root.view)?;
+            }
+            Ok(built)
+        }),
         Err(all) => {
-            if warned.is_some() {
-                lower_warnings = contract_lower::warnings(&checked);
+            if let Some((selection, _)) = &warned {
+                lower_warnings = contract_lower::warnings(&checked, selection);
             }
             Err(with_lint(each(all, hint)))
         }
     };
-    if let Some(warned) = warned {
+    if let Some((_, warned)) = warned {
         warned.extend(lower_warnings.into_iter().map(CompileError::warning));
+        *warned = CompileError::distinct(std::mem::take(warned), usize::MAX);
     }
+    retained::keep(file, &held, mapped, checked);
     result
 }
 
 /// Boot the plan once against `data` and write every resource's boot value
 /// into the plan as compiled data. The result still validates and its bytes
 /// are a pure function of (source, data).
-pub fn bake<D: DataSource>(mut plan: Plan, data: D) -> Result<Plan, BakeError> {
+pub fn bake<D: DataSource>(plan: Plan, data: D) -> Result<Plan, BakeError> {
+    bake_with_warnings(plan, data).map(|(plan, _)| plan)
+}
+
+/// Bake the first frame and retain warnings about calls deferred until launch.
+pub fn bake_with_warnings<D: DataSource>(
+    mut plan: Plan,
+    data: D,
+) -> Result<(Plan, Vec<String>), BakeError> {
     // The manifest names the app. An unnamed stand-in source preserves it;
     // Runner::boot refuses a nonempty source identity that disagrees.
     if plan.app_id.is_empty() {
         plan.app_id = data.app_id().to_string();
     }
+    // A source naming its product boots the plan of the selected variant
+    // (LLP 1030.008 D2); the plan keeps the variant's id.
+    let variant = (plan.app_id != data.app_id())
+        .then(|| manifest::selected_base(&plan.app_id))
+        .flatten()
+        .filter(|base| base == data.app_id())
+        .map(|base| std::mem::replace(&mut plan.app_id, base));
     let runner = first_frame(&plan, data, true)?;
+    if let Some(id) = variant {
+        plan.app_id = id;
+    }
     let mut b = PlanBuilder::from_plan(plan);
     let pending: Vec<String> = runner.pending().into_iter().map(|(n, _)| n).collect();
-    let dated = runner.resources_reading_clock();
+    let dated = runner.resources_tainted_for_bake();
     // A resource over a list compiles nothing: its elements are the
     // launch's to ask (LLP 1017.000 P4c), and they follow the plan's rows.
     for i in 0..runner.declared_resources().len() {
@@ -1174,7 +1206,10 @@ pub fn bake<D: DataSource>(mut plan: Plan, data: D) -> Result<Plan, BakeError> {
             );
         }
     }
+    // @ref LLP 1035.005.004 D8 — and the answers of the boot render's instances.
+    runner.bake_launch_answers(&mut b, &dated);
     b.finish()
+        .map(|plan| (plan, runner.bake_warnings().to_vec()))
         .map_err(|e| BakeError::Runner(RunnerError::Plan(e)))
 }
 
@@ -1235,37 +1270,38 @@ fn first_frame<D: DataSource>(
     fact_shape(
         plan,
         "exactActivities",
-        &["activities", "frequentPushesEnabled", "linked"],
+        &[
+            "activities",
+            "frequentPushesEnabled",
+            "linked",
+            "pushToStartToken",
+            "pushToStartActivities",
+        ],
         "bake-activities-field",
     )?;
     activities::shape(plan)?;
-    fact_shape(
-        plan,
-        delivery::SOURCE,
-        &delivery::FIELDS,
-        "bake-delivery-field",
-    )?;
-    fact_shape(
-        plan,
-        viewport::SOURCE,
-        viewport::FIELDS,
-        "bake-viewport-field",
-    )?;
-    fact_shape(plan, page::SOURCE, page::FIELDS, "bake-page-field")?;
-    fact_shape(
-        plan,
-        transport::SOURCE,
-        transport::FIELDS,
-        "bake-transport-field",
-    )?;
+    let facts: [(&str, &[&str], &str); 4] = [
+        (delivery::SOURCE, &delivery::FIELDS, "bake-delivery-field"),
+        (viewport::SOURCE, viewport::FIELDS, "bake-viewport-field"),
+        (page::SOURCE, page::FIELDS, "bake-page-field"),
+        (transport::SOURCE, transport::FIELDS, "bake-transport-field"),
+    ];
+    for (source, fields, id) in facts {
+        fact_shape(plan, source, fields, id)?;
+    }
+    surface::geometry_shapes(plan)?; // @ref LLP 1123 D6 — the geometry facts
     surface::shape(plan)?;
-    let mut runner = Runner::boot(
+    // The bake answers `presented` false: no picture of it was presented.
+    let was = exact_runner::page::set_awaits_present(true);
+    let runner = Runner::boot(
         plan.clone(),
         data,
         Kernel::with_monospace(),
         exact_runner::Viewport::sized(LINT_VIEWPORT.0 as f64, LINT_VIEWPORT.1 as f64),
         "/",
-    )?;
+    );
+    exact_runner::page::set_awaits_present(was);
+    let mut runner = runner?;
     // A binding that traps on the baked answers fails the build, where the
     // runner would unset its row and go on (LLP 1017.003 D3).
     if let Some(line) = runner.journal().find(|l| l.contains(" trapped Trap(")) {
@@ -1283,50 +1319,6 @@ fn first_frame<D: DataSource>(
     Ok(runner)
 }
 
-/// The runner's own sources (LLP 1030 D7 delivery; LLP 1039 D1 viewport;
-/// LLP 1069.000 D2 page) are answered by the runner, not by the data crate,
-/// so the fields each can fill are a closed set — a declared field it does
-/// not know would refuse every boot on every device, which is a build-time
-/// refusal here instead, naming the field.
-fn fact_shape(
-    plan: &Plan,
-    source: &str,
-    fields: &[&str],
-    id: &'static str,
-) -> Result<(), BakeError> {
-    for row in plan.resources.iter() {
-        if plan.str(row.source) != source {
-            continue;
-        }
-        let name = plan.str(row.name);
-        let ty = plan.type_(row.ty);
-        if ty.kind != exact_plan::TypeKind::Record {
-            return Err(BakeError::Lint {
-                site: None,
-                id,
-                message: format!(
-                    "`resource {name} = {source}()` must be `as shape` a record of {}",
-                    fields.join(", ")
-                ),
-            });
-        }
-        for f in ty.fields.iter() {
-            let field = plan.str(plan.field(f).name);
-            if !fields.contains(&field) {
-                return Err(BakeError::Lint {
-                    site: None,
-                    id,
-                    message: format!(
-                        "`{name}` declares `{field}`, which {source} does not answer; it answers {}",
-                        fields.join(", ")
-                    ),
-                });
-            }
-        }
-    }
-    Ok(())
-}
-
 /// The layout lint (LLP 1017 P1d): the compiler cannot see layout, bake can.
 /// The first frame is laid out at [`LINT_VIEWPORT`] on the monospace
 /// measurer, and two things the diaries lost hours to are refused with the
@@ -1334,13 +1326,12 @@ fn fact_shape(
 /// nothing bounding it (it grows, and never scrolls — 0102, 0103), and a
 /// pressable with zero area (nothing can press it — valet 0003). A pressable
 /// holding an image or a canvas is exempt: their size is the host's.
+/// A pressable under `display: none` or in a closed `dialog` has no box and is skipped.
 ///
 /// Unanswered (`answered` false, [`check`]), a verdict that could rest on a
 /// placeholder is not given: an empty list's `scroll`, or a button whose
-/// label is a resource's empty zero. What stays is a pressable whose zero
-/// area is its own style's — `display: none` on it or an ancestor, a zero
-/// `width` or `height` — which no answer changes (files diary F13: a hidden
-/// shortcut button).
+/// label is a resource's empty zero. A zero-area pressable is still refused
+/// if its own `width` or `height` is explicitly zero.
 fn lint<D: DataSource>(runner: &mut Runner<D>, answered: bool) -> Result<(), BakeError> {
     let (w, h) = LINT_VIEWPORT;
     let roots = runner.roots();
@@ -1382,8 +1373,8 @@ fn lint<D: DataSource>(runner: &mut Runner<D>, answered: bool) -> Result<(), Bak
                 if matches!(s.overflow_y, exact_kernel::Overflow::Hidden) {
                     continue;
                 }
-                let unbounded = matches!(s.height, Dimension::Auto)
-                    && matches!(s.max_height, Dimension::Auto)
+                let unbounded = s.height.is_content_sized()
+                    && s.max_height.is_content_sized()
                     && s.flex_grow == 0.0;
                 if !unbounded {
                     continue;
@@ -1420,7 +1411,7 @@ fn lint<D: DataSource>(runner: &mut Runner<D>, answered: bool) -> Result<(), Bak
                 if node.frame.width > 0.0 && node.frame.height > 0.0 {
                     continue;
                 }
-                if (!answered && !styled_out(kernel, node)) || in_placeholder(kernel, node) {
+                if (!answered && !has_zero_dimension(node)) || in_placeholder(kernel, node) {
                     continue;
                 }
                 let mut stack = node.children();
@@ -1464,20 +1455,15 @@ fn in_placeholder(kernel: &Kernel, node: exact_kernel::NodeRef<'_>) -> bool {
     false
 }
 
-/// Whether a node's zero area is its style's: `display: none` on it or an
-/// ancestor, or a zero `width` or `height` of its own.
-fn styled_out(kernel: &Kernel, node: exact_kernel::NodeRef<'_>) -> bool {
+fn has_zero_dimension(node: exact_kernel::NodeRef<'_>) -> bool {
     let zero = |d: Dimension| matches!(d, Dimension::Points(p) if p == 0.0);
-    if zero(node.style.width) || zero(node.style.height) {
-        return true;
-    }
-    hidden(kernel, node)
+    zero(node.style.width.clone()) || zero(node.style.height.clone())
 }
 
 fn hidden(kernel: &Kernel, node: exact_kernel::NodeRef<'_>) -> bool {
     let mut at = Some(node);
     while let Some(n) = at {
-        if matches!(n.style.display, exact_kernel::Display::None) {
+        if matches!(n.style.display, exact_kernel::Display::None) || kernel.is_closed_dialog(n.id) {
             return true;
         }
         at = n.parent.and_then(|p| kernel.node(p));

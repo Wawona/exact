@@ -104,7 +104,17 @@ fn reads(plan: &Plan) -> Vec<&'static str> {
         .looks
         .iter()
         .map(|l| (l.bindings, plan.nodes.get(l.node.0 as usize).unwrap().arm));
-    for (range, arm) in plan.nodes.iter().map(|n| (n.bindings, n.arm)).chain(looks) {
+    let media = plan
+        .media
+        .iter()
+        .map(|m| (m.bindings, plan.nodes.get(m.node.0 as usize).unwrap().arm));
+    for (range, arm) in plan
+        .nodes
+        .iter()
+        .map(|n| (n.bindings, n.arm))
+        .chain(looks)
+        .chain(media)
+    {
         for b in range.iter() {
             arms[b.0 as usize] = arm;
         }
@@ -275,7 +285,7 @@ fn returns(plan: &Plan, code: &[u8], arm: Option<exact_plan::ArmsId>) -> Option<
 
 /// The region whose frame `depth` frames out of `arm` is (every region
 /// pushes one: a `when`'s, a `match`'s, an `each`'s), when the plan says.
-fn region_at(
+pub(crate) fn region_at(
     plan: &Plan,
     arm: Option<exact_plan::ArmsId>,
     depth: u64,
@@ -323,6 +333,8 @@ fn frame_value(
 /// [`returns`]' walk: the joined value `code` may return, its type where
 /// every way says one.
 fn walk(plan: &Plan, code: &[u8], arm: Option<exact_plan::ArmsId>, nested: u8) -> Option<Value> {
+    let (code, owner) = plan.read_code(code);
+    let arm = owner.unwrap_or(arm);
     let program: Vec<_> = exact_runner::vm::instructions(code)
         .collect::<Result<_, _>>()
         .ok()?;
@@ -400,10 +412,15 @@ fn walk(plan: &Plan, code: &[u8], arm: Option<exact_plan::ArmsId>, nested: u8) -
             Opcode::LoadSlot => {
                 stack.push(Value::typed(plan, plan.slots.get(ins.args[0] as usize)?.ty))
             }
-            Opcode::LoadDerive => stack.push(Value::typed(
-                plan,
-                plan.derives.get(ins.args[0] as usize)?.ty,
-            )),
+            Opcode::LoadDerive => {
+                let value = match plan.unsettled_body(ins.args[0] as u32) {
+                    Some(row) if nested < 64 => {
+                        walk(plan, plan.code(row.body), row.owner, nested + 1)?
+                    }
+                    _ => Value::typed(plan, plan.derives.get(ins.args[0] as usize)?.ty),
+                };
+                stack.push(value);
+            }
             Opcode::LoadResource => stack.push(Value::typed(
                 plan,
                 plan.resources.get(ins.args[0] as usize)?.ty,

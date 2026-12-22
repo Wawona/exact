@@ -109,6 +109,82 @@ fn sent(host: &Host<NoData>) -> usize {
     items.len()
 }
 
+const FORWARD: &str = r#"routes nav
+  home "/"
+    thread "/t/:thread"
+component App
+  state n = 0
+  state shown = true
+  task due mount
+    after(100, tick)
+  action tick
+    TIMER
+  action open
+    nav = push(nav, "/t/a")
+  action follow(url: string)
+    nav = go(nav, url)
+  view
+    main navigationKey=`${top(nav).id}` ROOT testId="root"
+      if shown
+        column testId="target"
+          button testId="open" press=open
+            text "Open"
+"#;
+
+#[test]
+fn forward_survives_a_timer_refusal_and_reports_it() {
+    for root in ["navigate=follow", ""] {
+        let mut host = boot(&FORWARD.replace("ROOT", root).replace("TIMER", "n = 1 / 0"));
+        press(&mut host, "open", 0.0);
+        let top = exact_route::top(&host.runner.carry().router.unwrap().1)
+            .unwrap()
+            .id;
+        host.host_back(top, 0.0);
+        let kernel = host.runner.kernel();
+        let root = kernel
+            .node_by_key(kernel.find_by_test_id("root")[0])
+            .unwrap()
+            .id;
+        let batch = host.host_forward(root, 200.0);
+        assert!(batch.contains("\"error\":\"NonFiniteValue"), "{batch}");
+        assert_eq!(host.runner.location_ahead(), None, "{batch}");
+        assert_eq!(
+            exact_route::top(&host.runner.carry().router.unwrap().1)
+                .unwrap()
+                .url,
+            "/t/a"
+        );
+        assert_eq!(host.runner.slot("n"), Some(&Value::Number(0.0)));
+    }
+}
+
+#[test]
+fn forward_refuses_a_target_removed_by_a_due_timer() {
+    for root in ["navigate=follow", ""] {
+        let mut host = boot(
+            &FORWARD
+                .replace("ROOT", root)
+                .replace("TIMER", "shown = false"),
+        );
+        press(&mut host, "open", 0.0);
+        let top = exact_route::top(&host.runner.carry().router.unwrap().1)
+            .unwrap()
+            .id;
+        host.host_back(top, 0.0);
+        let kernel = host.runner.kernel();
+        let root = kernel
+            .node_by_key(kernel.find_by_test_id("target")[0])
+            .unwrap()
+            .id;
+        let before = host.runner.carry().router.unwrap().1;
+        let batch = host.host_forward(root, 200.0);
+        assert!(host.runner.kernel().node(root).is_none());
+        assert!(batch.contains("UnknownView"), "{batch}");
+        assert_eq!(host.runner.carry().router.unwrap().1, before);
+        assert_eq!(host.runner.location_ahead().as_deref(), Some("/t/a"));
+    }
+}
+
 #[test]
 fn an_answer_nothing_shows_skips_layout_and_one_shown_lays_out() {
     let mut host = boot(MIDI);
@@ -190,6 +266,7 @@ fn an_unchanged_advance_in_a_native_region_lays_out() {
         844.0,
         registration,
         NativeProjectionLimits::default(),
+        exact_runner::time::Launch::NONE,
     )
     .unwrap();
     assert!(host.native_mode());
@@ -213,6 +290,7 @@ fn an_unchanged_advance_lays_out_after_a_failed_layout() {
                 TextMetrics {
                     width: f32::NAN,
                     height: 0.,
+                    pending: false,
                     first_baseline: None,
                 }
             } else {
@@ -280,4 +358,62 @@ fn settle_is_a_reasks_time() {
     host.runner_mut().act("next", vec![]).unwrap();
     assert_eq!(host.runner().resource("value"), Some(&Value::Number(1.)));
     assert_eq!(host.agent("{\"op\":\"settle\"}"), "{\"settle\":250}");
+}
+
+/// LLP 1141.004 D3: the rows a readout's bar type changes are sent before
+/// the layout that follows, so its frames go with them and no layout is owed.
+/// They carry no `color-scheme`, though the page writes one: sent none, a
+/// view takes the scheme around it, which is the bar's.
+#[test]
+fn a_readouts_bar_type_is_sent_with_its_layout() {
+    let mut host = boot(
+        "component Page\n  view\n    column font-size=30 color-scheme=\"dark\"\n      header testId=\"head\"\n        row role=\"status\" testId=\"readout\"\n          text \"Updating\" testId=\"word\"\n",
+    );
+    let k = host.runner.kernel();
+    let id = |test_id: &str| k.node_by_key(k.find_by_test_id(test_id)[0]).unwrap().id;
+    let (head, readout, word) = (id("head"), id("readout"), id("word"));
+    let mut env = k.env();
+    env.bar_item_font = Some(exact_kernel::ControlFont {
+        family: "system-ui".into(),
+        family_id: 0,
+        size: 17.0,
+        weight: 500,
+        style: exact_kernel::FontStyle::Normal,
+    });
+    let k = host.runner.kernel_mut();
+    k.set_env(env).unwrap();
+    k.set_host_cover(head, Some(exact_kernel::HostCover::Bar))
+        .unwrap();
+    let block = exact_kernel::HostBlock {
+        tactic: Default::default(),
+        width: exact_kernel::BlockAxis::AtMost(300.0),
+        height: exact_kernel::BlockAxis::AtMost(44.0),
+    };
+    k.set_host_block(readout, Some(block)).unwrap();
+    let mut batch = Batch::new();
+    host.layout(&mut batch).unwrap();
+    host.runner
+        .kernel_mut()
+        .set_bar_item(readout, true)
+        .unwrap();
+    let mut batch = Batch::new();
+    host.layout(&mut batch).unwrap();
+    let batch = host.finish(batch, None);
+    let styled = |id| {
+        batch
+            .split("{\"op\"")
+            .find(|op| op.contains(&format!("\"id\":{id},")) && op.contains("\"style\""))
+            .unwrap_or_else(|| panic!("{id} is sent again: {batch}"))
+    };
+    assert!(
+        styled(word).contains("\"font_size\":17"),
+        "the word in the bar's size: {batch}"
+    );
+    for id in [readout, word] {
+        assert!(
+            !styled(id).contains("color_scheme"),
+            "no scheme, so the bar's: {batch}"
+        );
+    }
+    assert!(host.pending_layout.is_empty(), "nothing waits for a layout");
 }

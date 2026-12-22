@@ -82,7 +82,7 @@ pub(crate) fn roles(e: &Expr) -> Option<Expr> {
 }
 
 /// A template's text when every part of it is a literal.
-fn constant(parts: &[TemplatePart]) -> Option<String> {
+pub(crate) fn constant(parts: &[TemplatePart]) -> Option<String> {
     parts.iter().try_fold(String::new(), |mut out, part| {
         match part {
             TemplatePart::Text(t) => out.push_str(t),
@@ -94,12 +94,6 @@ fn constant(parts: &[TemplatePart]) -> Option<String> {
     })
 }
 
-/// An image source's warnings: a symbol by another spelling (`aliases`). An SVG file draws
-/// as a picture on every host (LLP 1011.001), so none names one.
-pub(crate) fn image_source(e: &Expr, platform: &mut Vec<LowerError>) -> Vec<LowerError> {
-    aliases(e, platform)
-}
-
 /// `lower-symbol-alias`: a literal source that names a role by another spelling builds as the
 /// role, and says which. The role is what the recipe, `contract vocab` and the refusal's list
 /// name, so the next edit finds it by search.
@@ -108,12 +102,21 @@ pub(crate) fn image_source(e: &Expr, platform: &mut Vec<LowerError>) -> Vec<Lowe
 /// `platform`. The first use of a build says the whole advice and each later one is a line
 /// pointing at it; the caller keeps the group whole and out of [`crate::MAX_WARNINGS`] (the
 /// euxy port's forty paragraphs filled the cap, so the warnings after them were never printed).
-pub(crate) fn aliases(e: &Expr, platform: &mut Vec<LowerError>) -> Vec<LowerError> {
+/// Without `blank_too` it is left out, for a source drawn as its role whatever its spelling (a
+/// row's disclosure, LLP 1084.000 D1).
+pub(crate) fn image_source(
+    e: &Expr,
+    platform: &mut Vec<LowerError>,
+    selection: &crate::WarningSelection,
+    blank_too: bool,
+) -> Vec<LowerError> {
     match e {
         // A template of literals is linted as the literal it folds to.
-        Expr::Template(parts, span) if constant(parts).is_some() => aliases(
+        Expr::Template(parts, span) if constant(parts).is_some() => image_source(
             &Expr::Str(constant(parts).unwrap_or_default(), *span),
             platform,
+            selection,
+            blank_too,
         ),
         Expr::Str(s, span) => {
             let alias = |message| LowerError {
@@ -135,11 +138,14 @@ pub(crate) fn aliases(e: &Expr, platform: &mut Vec<LowerError>) -> Vec<LowerErro
                     "symbol `{name}` is the role `{role}`: write `symbol:{role}`"
                 ))];
             }
-            let Some(sf) = s.strip_prefix("symbol:sf/") else {
+            let Some(sf) = s.strip_prefix("symbol:sf/").filter(|_| blank_too) else {
                 return Vec::new();
             };
             let targets = crate::icons::non_apple_targets();
-            if sf.is_empty() || targets.is_empty() {
+            if sf.is_empty()
+                || targets.is_empty()
+                || selection.accepts("lower-symbol-platform", *span)
+            {
                 return Vec::new();
             }
             let token = sf.replace('.', "-");
@@ -175,7 +181,7 @@ pub(crate) fn aliases(e: &Expr, platform: &mut Vec<LowerError>) -> Vec<LowerErro
             platform.push(LowerError {
                 id: "lower-symbol-platform",
                 message: format!(
-                    "symbol `sf/{sf}` draws only on Apple, and the app ships {}, where it is blank. {role}{}eclare an icon token for them: in app.tamber's `icons` (a new app.tamber's first line is `tamber <name>`), `icon.{token} = icon(sf \"{sf}\", svg \"icons/{token}.svg\")`, with `assets/icons/{token}.svg` drawn as {} (a Material Symbols SVG is), and write `symbol:icon.{token}`{}",
+                    "symbol `sf/{sf}` draws only on Apple, and the app ships {}, where it is blank. {role}{}eclare an icon token for them: in app.forma's `icons` (a new app.forma's first line is `forma <name>`), `icon.{token} = icon(sf \"{sf}\", svg \"icons/{token}.svg\")`, with `assets/icons/{token}.svg` drawn as {} (a Material Symbols SVG is), and write `symbol:icon.{token}`{}",
                     targets.iter().map(|t| t.described()).collect::<Vec<_>>().join(" and "),
                     if role.is_empty() { "D" } else { "d" },
                     crate::icons::TEMPLATE,
@@ -186,10 +192,23 @@ pub(crate) fn aliases(e: &Expr, platform: &mut Vec<LowerError>) -> Vec<LowerErro
             Vec::new()
         }
         Expr::Ternary(_, a, b, _) => {
-            let mut out = aliases(a, platform);
-            out.extend(aliases(b, platform));
+            let mut out = image_source(a, platform, selection, blank_too);
+            out.extend(image_source(b, platform, selection, blank_too));
             out
         }
+        _ => Vec::new(),
+    }
+}
+
+/// Each literal source [`image_source`] reads in `e`, with its text: a string, a template of
+/// literals as the string it folds to, and each arm of a choice.
+pub(crate) fn diagnosed(e: &Expr) -> Vec<(String, Expr)> {
+    match e {
+        Expr::Template(parts, span) => constant(parts)
+            .map(|text| vec![(text.clone(), Expr::Str(text, *span))])
+            .unwrap_or_default(),
+        Expr::Str(text, _) => vec![(text.clone(), e.clone())],
+        Expr::Ternary(_, a, b, _) => [diagnosed(a), diagnosed(b)].concat(),
         _ => Vec::new(),
     }
 }
@@ -235,7 +254,7 @@ pub(crate) fn check(e: &Expr, span: Span) -> Result<(), LowerError> {
             return err(
                 "lower-attr-value",
                 format!(
-                    "symbol `{role}` is not a role; {near}`contract vocab symbol` lists the roles; or name any SF Symbol as `symbol:sf/<name>` (`symbol:sf/{}`), drawn on Apple and blank elsewhere, so a tab or button that must show everywhere takes a role or an icon token (`icons` in app.tamber)",
+                    "symbol `{role}` is not a role; {near}`contract vocab symbol` lists the roles; or name any SF Symbol as `symbol:sf/<name>` (`symbol:sf/{}`), drawn on Apple and blank elsewhere, so a tab or button that must show everywhere takes a role or an icon token (`icons` in app.forma)",
                     role
                 ),
                 span,

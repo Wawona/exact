@@ -17,7 +17,7 @@ pub(super) struct HeightDrag {
 }
 
 impl<D: DataSource> Host<D> {
-    pub(super) fn track_height_handle(&mut self, id: ViewId) {
+    pub(crate) fn track_height_handle(&mut self, id: ViewId) {
         let Some(node) = self.runner.kernel().node(id) else {
             return;
         };
@@ -31,7 +31,7 @@ impl<D: DataSource> Host<D> {
     }
 
     // Called only after boot/tree commits, never by ordinary compositor ticks.
-    pub(super) fn reconcile_height_handles(&mut self, batch: &mut Batch, auto_register: bool) {
+    pub(crate) fn reconcile_height_handles(&mut self, batch: &mut Batch, auto_register: bool) {
         let kernel = self.runner.kernel();
         let single_root = kernel.roots().len() == 1;
         let candidates: Vec<_> = self
@@ -99,7 +99,7 @@ impl<D: DataSource> Host<D> {
                 && self.height_binding_matches(drag.handle, drag.target)
         })
     }
-    pub(super) fn cancel_invalid_height_drag(&mut self) {
+    pub(crate) fn cancel_invalid_height_drag(&mut self) {
         let Some(drag) = self.height_drag else { return };
         if self.live_height_drag(drag.token.serial()).is_none() {
             self.height_drag = None;
@@ -113,6 +113,19 @@ impl<D: DataSource> Host<D> {
 
     /// Begin only the exported generational binding, before advancing any clock.
     pub fn height_drag_begin(&mut self, handle: NodeKey, target: NodeKey, now_ms: f64) -> String {
+        match self.turn.drag {
+            Some(drag) => (drag.height_begin)(self, handle, target, now_ms),
+            None => self.hold_refusal(super::transform_drag::UNLINKED),
+        }
+    }
+
+    /// [`Host::height_drag_begin`], where drags are linked.
+    pub(crate) fn height_drag_begin_linked(
+        &mut self,
+        handle: NodeKey,
+        target: NodeKey,
+        now_ms: f64,
+    ) -> String {
         if !self.height_binding_matches(handle, target) {
             return self.finish(Batch::new(), None);
         }
@@ -146,16 +159,41 @@ impl<D: DataSource> Host<D> {
     }
 
     /// Update only a live header/target/token triple; stale values are ignored.
-    pub fn height_drag_update(&mut self, serial: u64, height: f64, now_ms: f64) -> String {
+    /// `at_ms` is when the input was sampled, on its own timeline carried onto
+    /// this clock from where the drag began; the release velocity reads it.
+    pub fn height_drag_update(
+        &mut self,
+        serial: u64,
+        height: f64,
+        now_ms: f64,
+        at_ms: f64,
+    ) -> String {
+        match self.turn.drag {
+            Some(drag) => (drag.height_update)(self, serial, height, now_ms, at_ms),
+            None => self.hold_refusal(super::transform_drag::UNLINKED),
+        }
+    }
+
+    /// [`Host::height_drag_update`], where drags are linked.
+    pub(crate) fn height_drag_update_linked(
+        &mut self,
+        serial: u64,
+        height: f64,
+        now_ms: f64,
+        at_ms: f64,
+    ) -> String {
         let Some(drag) = self.live_height_drag(serial).filter(|drag| !drag.released) else {
             return self.finish(Batch::new(), None);
         };
-        let out = self.hold_update(serial, Value::scalar(height), now_ms);
+        let out = self.hold_update_at(serial, Value::scalar(height), now_ms, at_ms);
         // An accepted sample: record the constrained height shown, which the
         // release velocity follows (LLP 1057.001 §3).
-        if self.engine.now() == now_ms / 1000. {
+        let held = self
+            .engine
+            .value(motion_node(drag.target), Property::Height);
+        if self.engine.now() == now_ms / 1000. && held == Some(Value::scalar(height)) {
             if let Some(shown) = self.height_catch(drag.target) {
-                self.engine.track_hold(drag.token, now_ms / 1000., shown);
+                self.engine.track_hold(drag.token, at_ms / 1000., shown);
             }
         }
         out
@@ -170,13 +208,37 @@ impl<D: DataSource> Host<D> {
         velocity: f64,
         now_ms: f64,
     ) -> String {
-        self.dispatch_height(serial, height, Some(velocity), now_ms)
+        if self.turn.drag.is_none() {
+            return self.hold_refusal(super::transform_drag::UNLINKED);
+        }
+        self.dispatch_height(serial, height, Some(velocity), now_ms, now_ms)
     }
 
     /// The same, at the velocity the engine measured over the heights shown
-    /// (LLP 1057.001 §3): what the native bridge sends.
-    pub fn dispatch_height_measured(&mut self, serial: u64, height: f64, now_ms: f64) -> String {
-        self.dispatch_height(serial, height, None, now_ms)
+    /// (LLP 1057.001 §3) at `at_ms`, the release's input time: what the
+    /// native bridge sends.
+    pub fn dispatch_height_measured(
+        &mut self,
+        serial: u64,
+        height: f64,
+        now_ms: f64,
+        at_ms: f64,
+    ) -> String {
+        match self.turn.drag {
+            Some(drag) => (drag.height_release)(self, serial, height, now_ms, at_ms),
+            None => self.hold_refusal(super::transform_drag::UNLINKED),
+        }
+    }
+
+    /// [`Host::dispatch_height_measured`], where drags are linked.
+    pub(crate) fn dispatch_height_measured_linked(
+        &mut self,
+        serial: u64,
+        height: f64,
+        now_ms: f64,
+        at_ms: f64,
+    ) -> String {
+        self.dispatch_height(serial, height, None, now_ms, at_ms)
     }
 
     fn dispatch_height(
@@ -185,6 +247,7 @@ impl<D: DataSource> Host<D> {
         height: f64,
         velocity: Option<f64>,
         now_ms: f64,
+        at_ms: f64,
     ) -> String {
         let Some(drag) = self.live_height_drag(serial).filter(|drag| !drag.released) else {
             return self.finish(Batch::new(), None);
@@ -195,18 +258,45 @@ impl<D: DataSource> Host<D> {
         {
             return self.hold_refusal("invalid height release coordinates");
         }
+        if !now_ms.is_finite() || !at_ms.is_finite() {
+            return self.hold_refusal("height drag: NonFinite");
+        }
+        if now_ms / 1000. < self.engine.now() {
+            return self.hold_refusal("height drag: ClockWentBackwards");
+        }
+        let view = self
+            .runner
+            .kernel()
+            .node_by_key(drag.handle)
+            .expect("live handle")
+            .id;
+        let (mut batch, early_error, _) = self.commit_input_timers(now_ms);
+        if self.live_height_drag(serial).is_none() {
+            let (receipts, error, _) = self.deliver_after(
+                view,
+                Event::HeightRelease {
+                    height,
+                    velocity: velocity.unwrap_or(0.),
+                },
+                Vec::new(),
+                early_error,
+                false,
+            );
+            return self.commit_into(&receipts, error, batch);
+        }
         // Do not dispatch after a rejected clock/sample or failed layout.
         // Compose the final sample and action in one native batch.
-        let mut batch = Batch::new();
-        if let Err(error) =
-            self.engine
-                .update_hold(drag.token, now_ms / 1000., Value::scalar(height))
-        {
+        if let Err(error) = self.engine.update_hold_at(
+            drag.token,
+            now_ms / 1000.,
+            at_ms / 1000.,
+            Value::scalar(height),
+        ) {
             return self.hold_refusal(&format!("height drag: {error:?}"));
         }
         self.now_ms = now_ms;
         if let Err(error) = self.height_layout_if_needed(&mut batch) {
-            return self.finish(batch, Some(error));
+            return self.finish(batch, early_error.or(Some(error)));
         }
         // Action receives actual constrained CSS height, not a min/max-clipped input.
         let Some(height) = self.height_catch(drag.target).map(|v| v.x) else {
@@ -214,34 +304,23 @@ impl<D: DataSource> Host<D> {
         };
         // The shown (constrained) height is what the release velocity follows.
         self.engine
-            .track_hold(drag.token, now_ms / 1000., Value::scalar(height));
+            .track_hold(drag.token, at_ms / 1000., Value::scalar(height));
         let velocity = velocity.unwrap_or_else(|| {
             self.engine
-                .hold_velocity(drag.token, now_ms / 1000.)
+                .hold_velocity(drag.token, at_ms / 1000.)
                 .map_or(0., |v| v.x)
         });
-        let Some(view) = self
-            .runner
-            .kernel()
-            .node_by_key(drag.handle)
-            .map(|node| node.id)
-        else {
-            return self.finish(batch, None);
-        };
         if let Some(active) = self.height_drag.as_mut() {
             active.released = true;
         }
         // Keep the pre-action frame operations: the commit mirror has already
         // observed them, so they cannot be reconstructed from the action batch.
-        let (early, early_error) = self.advance_for_input(now_ms);
-        let still = early.is_empty()
-            || self.runner.kernel().height_drag_target(drag.handle) == Some(drag.target);
         let (receipts, error, _) = self.deliver_after(
             view,
             Event::HeightRelease { height, velocity },
-            early,
+            Vec::new(),
             early_error,
-            still,
+            true,
         );
         self.commit_into(&receipts, error, batch)
     }
@@ -351,7 +430,7 @@ mod tests {
             .and_then(|t| t.split('"').next())
             .and_then(|t| t.parse().ok())
             .unwrap_or_else(|| panic!("{start}"));
-        h.height_drag_update(serial, 180., 5005.);
+        h.height_drag_update(serial, 180., 5005., 5005.);
         let batch = h.dispatch_height_held(serial, 160., 0., 5010.);
         assert!(batch.contains("\"error\":null"), "{batch}");
         let slot = |h: &Host<Empty>, name: &str| match h.runner.slot(name) {

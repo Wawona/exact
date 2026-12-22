@@ -49,17 +49,19 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 async function load(storage: Storage) {
   if (loaded) return;
+  // Only a missing file is a first launch. Any other failure (and the build's 'bake') leaves the
+  // module unloaded, so no command saves an empty list over the file.
+  const bytes = await storage.fs.readFile(FILE).catch((e: { code?: string }) => { if (e.code === 'ENOENT') return null; throw e; });
+  if (loaded) return;
   try {
-    const data = JSON.parse(new TextDecoder().decode(await storage.fs.readFile(FILE)));
-    if (data.version === 1 && Array.isArray(data.conversations)) {
+    const data = bytes && JSON.parse(new TextDecoder().decode(bytes));
+    if (data?.version === 1 && Array.isArray(data.conversations)) {
       conversations = data.conversations;
       serial = Number(data.serial) || 0;
       // An answer that was streaming when the app quit is kept as far as it got.
       for (const c of conversations) { if (c.streaming) { c.streaming = false; c.job = ''; } c.session = ''; }
     }
-  } catch (e) {
-    if ((e as { code?: string }).code === 'bake') throw e;
-  }
+  } catch { /* A damaged file starts with no conversations. */ }
   loaded = true;
 }
 async function persist(storage: Storage) {
@@ -178,13 +180,13 @@ async function start(c: Conversation, at: number, storage: Storage) {
   if (c.model === DEVICE.id) return startOnDevice(c, history as Turn[], reply, storage);
   try {
     const job = await api('/turns', 'POST', { model: c.model, effort: c.effort, messages: history });
-    if (!c.streaming || c.reply !== reply.id) {
+    if (!conversations.includes(c) || !c.streaming || c.reply !== reply.id) {
       try { await api(`/turns/${job.id}`, 'DELETE'); } catch { /* the service bounds abandoned jobs */ }
       return;
     }
     c.job = job.id; connected = true;
   } catch (e) {
-    if (!c.streaming || c.reply !== reply.id) return;
+    if (!conversations.includes(c) || !c.streaming || c.reply !== reply.id) return;
     c.streaming = false; c.job = ''; reply.error = offline(e);
   }
   await persist(storage);
@@ -205,28 +207,40 @@ const FIND = {
   inputSchema: { type: 'object', properties: { query: { type: 'string', description: 'The topic, in a few words' } }, required: ['query'] },
 };
 
-/** The conversation's session: the one this launch made, or one made now from the history before `newest`. */
+/** The conversation's session: the one this launch made, or one made now from the history before `newest`.
+ *  `''` when the conversation stopped wanting one while it was made. */
 async function sessionFor(c: Conversation, earlier: Turn[]) {
   if (c.session) return c.session;
   const { tools } = await languageModelAvailability({});
   const made = await createLanguageModel({ initialPrompts: earlier, tools: tools ? [FIND] : [] });
+  // Deleted, moved to another model or given another session meanwhile: nothing would own this one.
+  if (!conversations.includes(c) || c.model !== DEVICE.id || c.session) {
+    try { await destroyLanguageModel({ session: made.id }); } catch { /* gone already */ }
+    return c.session ?? '';
+  }
   c.session = made.id;
   if (made.overflowed) c.overflowed = true;
   return made.id;
+}
+/** Let go of the conversation's session: the module keeps one alive until the app that made it destroys it. */
+async function release(c: Conversation) {
+  const session = c.session;
+  c.session = '';
+  if (session) try { await destroyLanguageModel({ session }); } catch { /* gone already */ }
 }
 async function startOnDevice(c: Conversation, history: Turn[], reply: Msg, storage: Storage) {
   const input = history.pop();
   try {
     const session = await sessionFor(c, history);
-    if (!c.streaming || c.reply !== reply.id) return;
+    if (!session || !conversations.includes(c) || !c.streaming || c.reply !== reply.id) return;
     const response = await promptStreaming({ session, input: input?.content ?? '' });
-    if (!c.streaming || c.reply !== reply.id) {
+    if (!conversations.includes(c) || !c.streaming || c.reply !== reply.id) {
       try { await abortLanguageModelResponse({ response: response.id }); } catch { /* already ended */ }
       return;
     }
     c.job = response.id;
   } catch (e) {
-    if (!c.streaming || c.reply !== reply.id) return;
+    if (!conversations.includes(c) || !c.streaming || c.reply !== reply.id) return;
     c.streaming = false; c.job = ''; reply.error = unavailable(e);
   }
   await persist(storage);
@@ -235,13 +249,14 @@ async function startOnDevice(c: Conversation, history: Turn[], reply: Msg, stora
 async function pulseOnDevice(c: Conversation, reply: Msg, at: number, storage: Storage) {
   let r;
   try { r = await languageModelResponse({ response: c.job }); } catch (e) {
+    if (!conversations.includes(c) || !c.streaming || c.reply !== reply.id) return;
     // A response the module no longer holds (a reload while it streamed): the reply keeps what it had.
     c.streaming = false; c.job = '';
     if (!reply.body) reply.error = unavailable(e);
     await persist(storage);
     return;
   }
-  if (!c.streaming) return;
+  if (!conversations.includes(c) || !c.streaming || c.reply !== reply.id) return;
   reply.body = r.text;
   const search = r.toolCalls.find((t) => t.name === FIND.name);
   if (search) try { reply.searched = String(JSON.parse(search.arguments).query ?? ''); } catch { /* cut at 4 KB: no query to show */ }
@@ -287,18 +302,18 @@ export const tools = {
 
 async function name(c: Conversation, storage: Storage) {
   const first = c.messages.find((m) => m.mine);
-  if (c.titled || !first) return;
+  if (!conversations.includes(c) || c.titled || !first) return;
   c.titled = true;
   if (c.model === DEVICE.id) {
     try {
       const title = await titleOnDevice(first.body);
-      if (title) { c.title = title.slice(0, 64); revision++; await persist(storage); }
+      if (title && conversations.includes(c)) { c.title = title.slice(0, 64); revision++; await persist(storage); }
     } catch { /* the first words stay the title */ }
     return;
   }
   try {
     const { title } = await api('/title', 'POST', { text: first.body });
-    if (title) { c.title = title; revision++; await persist(storage); }
+    if (title && conversations.includes(c)) { c.title = title; revision++; await persist(storage); }
   } catch { /* the first words stay the title */ }
 }
 
@@ -309,7 +324,7 @@ async function pulse(at: number, storage: Storage) {
     if (c.model === DEVICE.id) { if (reply) await pulseOnDevice(c, reply, at, storage); return; }
     try {
       const job = await api(`/turns/${c.job}`);
-      if (!c.streaming || !reply) return;
+      if (!conversations.includes(c) || !c.streaming || !reply || c.reply !== reply.id) return;
       reply.body = job.content; reply.reasoning = job.reasoning; reply.thinkingMs = job.thinkingMs;
       if (job.done) {
         c.streaming = false; c.job = ''; c.updated = at; reply.error = job.error;
@@ -318,8 +333,9 @@ async function pulse(at: number, storage: Storage) {
         void name(c, storage);
       }
     } catch (e) {
+      if (!conversations.includes(c) || !c.streaming || !reply || c.reply !== reply.id) return;
       c.streaming = false; c.job = '';
-      if (reply) reply.error = offline(e);
+      reply.error = offline(e);
       await persist(storage);
     }
   }));
@@ -353,7 +369,7 @@ async function command(op: string, id: string, value: string, at: number, storag
     if (!c.titled && c.title === 'New Conversation') c.title = value.trim().split(/\s+/).slice(0, 6).join(' ').slice(0, 48);
     await start(c, at, storage);
   } else if (op === 'retry' && !c.streaming) {
-    c.session = ''; // the on-device session holds the failed turn: the retry makes one from the history
+    await release(c); // the on-device session holds the failed turn: the retry makes one from the history
     const last = c.messages[c.messages.length - 1];
     if (last && !last.mine) c.messages.pop();
     if (c.messages.length && c.messages[c.messages.length - 1]!.mine) await start(c, at, storage);
@@ -371,11 +387,15 @@ async function command(op: string, id: string, value: string, at: number, storag
     c.effort = value; await persist(storage);
   } else if (op === 'model') {
     const option = [DEVICE, ...FEATURED, ...catalogCache].find((m) => m.id === value);
-    if (option && !c.streaming) { c.session = ''; c.model = option.id; c.modelName = option.name; c.maker = option.maker; await persist(storage); }
+    if (option && !c.streaming) { c.model = option.id; c.modelName = option.name; c.maker = option.maker; await release(c); await persist(storage); }
   } else if (op === 'delete') {
-    if (c.session) try { await destroyLanguageModel({ session: c.session }); } catch { /* gone with it */ }
-    if (c.job && c.model !== DEVICE.id) try { await api(`/turns/${c.job}`, 'DELETE'); } catch { /* gone with it */ }
+    // Gone from the list and cleared first, so in-flight turns, polls, and sessions stop adopting or naming it.
+    const job = c.job;
+    c.streaming = false; c.reply = ''; c.job = '';
     conversations = conversations.filter((x) => x !== c);
+    if (job && c.model === DEVICE.id) try { await abortLanguageModelResponse({ response: job }); } catch { /* gone with it */ }
+    await release(c);
+    if (job && c.model !== DEVICE.id) try { await api(`/turns/${job}`, 'DELETE'); } catch { /* gone with it */ }
     await persist(storage);
   }
   return change(c.id);

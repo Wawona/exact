@@ -14,8 +14,9 @@ use std::{
     sync::Arc,
 };
 
-/// The host supplies existing absolute directories. Handles pin the selected
-/// directories even if their names are subsequently moved or replaced.
+/// The host supplies existing absolute directories; symbolic link roots are
+/// refused. Handles pin the selected directories even if their names are
+/// subsequently moved or replaced.
 #[derive(Clone, Debug)]
 pub struct AppDirectories {
     roots: Arc<[Option<File>; 3]>,
@@ -257,35 +258,36 @@ fn remove_raw(dir: &File, path: &CStr) -> io::Result<bool> {
         Err(_) => unlink_raw(dir, path, false).map(|_| true),
     }
 }
-fn atomic(dir: &File, target: &str, data: &[u8]) -> io::Result<()> {
-    let mut bytes = [0; 16];
-    getrandom::getrandom(&mut bytes).map_err(|e| io::Error::other(e.to_string()))?;
-    let temp = format!(
-        ".ibex-{}",
-        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
-    );
-    let mut file = open_at(dir, &temp, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)?;
-    let result = (|| {
-        file.write_all(data)?;
-        file.sync_all()?;
-        rename(dir, &temp, dir, target)
-    })();
-    if result.is_err() {
-        let _ = unlink(dir, &temp, false);
-    }
-    result
+#[path = "app_fs_create.rs"]
+mod create;
+pub(crate) use create::create_below;
+use create::{atomic, atomic_in};
+#[path = "app_fs_staging.rs"]
+pub(super) mod staging;
+
+/// A folder where `what` needs a file: EISDIR, the code a write to one gets
+/// from the kernel and the web's store gives every such operation.
+fn is_directory(what: &str) -> HostError {
+    error(format!(
+        "{what} needs a regular file: {}",
+        io::Error::from_raw_os_error(libc::EISDIR)
+    ))
 }
 
 /// Copy `source`'s bytes over the regular file `leaf` in `parent`, made if absent.
 fn copy(mut source: File, parent: &File, leaf: &str) -> Result<FsResult, HostError> {
+    use std::os::unix::fs::MetadataExt;
+    let a = source.metadata().map_err(error)?;
+    // Before the target is opened, which would make it: a folder copies nothing.
+    if a.is_dir() {
+        return Err(is_directory("copy"));
+    }
     let mut target = open_at(
         parent,
         leaf,
         libc::O_WRONLY | libc::O_CREAT | libc::O_NONBLOCK,
     )
     .map_err(error)?;
-    use std::os::unix::fs::MetadataExt;
-    let a = source.metadata().map_err(error)?;
     let b = target.metadata().map_err(error)?;
     if !a.is_file() || !b.is_file() || (a.dev(), a.ino()) == (b.dev(), b.ino()) {
         return Err(error("copy requires distinct regular files"));
@@ -320,14 +322,17 @@ impl AppDirectories {
             if !path.is_absolute() {
                 return Err(error("app directory must be absolute"));
             }
-            let file = match File::open(path) {
+            use std::os::unix::fs::OpenOptionsExt;
+            // A trailing slash or `.` must not make O_NOFOLLOW follow the root.
+            let file = match std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(path.components().as_path())
+            {
                 Ok(file) => file,
                 Err(e) if missing_ok && e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(error(e)),
             };
-            if !file.metadata().map_err(error)?.is_dir() {
-                return Err(error("app root is not a directory"));
-            }
             physical[i] = std::fs::canonicalize(path).map_err(error)?;
             roots[i] = Some(file);
         }
@@ -347,7 +352,7 @@ impl AppDirectories {
     fn root(&self, index: usize) -> Result<File, HostError> {
         self.roots[index]
             .as_ref()
-            .ok_or_else(|| error(io::Error::from(io::ErrorKind::NotFound)))?
+            .ok_or_else(|| error(io::Error::from_raw_os_error(libc::ENOENT)))?
             .try_clone()
             .map_err(error)
     }
@@ -368,6 +373,9 @@ impl AppDirectories {
             .any(|s| *s == ".." || *s == "." || s.contains('\0'))
         {
             return Err(error("app path contains traversal or NUL"));
+        }
+        if parts.first().is_some_and(|part| staging::reserved(part)) {
+            return Err(error("app path names the host's staging directory"));
         }
         Ok((index, parts))
     }
@@ -421,10 +429,15 @@ impl AppDirectories {
         grants: &GrantSet,
         path: &str,
     ) -> Result<AtomicTarget, HostError> {
-        self.parse(path)?;
+        let (index, _) = self.parse(path)?;
         crate::boundary::admit(grants, &Operation::FsWrite { path: path.into() })?;
         let (parent, leaf) = self.open_parent(path)?;
-        Ok(AtomicTarget { parent, leaf })
+        let staging = self.staging_or(index, &parent)?;
+        Ok(AtomicTarget {
+            parent,
+            leaf,
+            staging,
+        })
     }
     /// Open a granted regular file relative to the retained app roots.
     /// Trusted Rust callers own subsequent read scheduling and byte bounds.
@@ -432,6 +445,22 @@ impl AppDirectories {
         self.parse(path)?;
         crate::boundary::admit(grants, &Operation::FsRead { path: path.into() })?;
         let file = self.open(path)?;
+        if !file.metadata().map_err(error)?.is_file() {
+            return Err(error("read needs a regular file"));
+        }
+        Ok(file)
+    }
+    /// A granted regular file's path alone (`O_PATH`), relative to the
+    /// retained app roots. Closing it drops none of this process's POSIX
+    /// locks on the file, as closing a readable descriptor would (fcntl(2)),
+    /// so another process can reopen it through `/proc/self/fd` and read it
+    /// while this process's SQLite keeps its locks.
+    #[cfg(target_os = "linux")]
+    pub fn open_path(&self, grants: &GrantSet, path: &str) -> Result<File, HostError> {
+        self.parse(path)?;
+        crate::boundary::admit(grants, &Operation::FsRead { path: path.into() })?;
+        let (parent, leaf) = self.open_parent(path)?;
+        let file = open_at(&parent, &leaf, libc::O_PATH).map_err(error)?;
         if !file.metadata().map_err(error)?.is_file() {
             return Err(error("read needs a regular file"));
         }
@@ -532,18 +561,31 @@ impl AppDirectories {
             Some(to) => Some(below(to)?),
             None => None,
         };
+        let (index, parts) = self.parse(path)?;
+        if op == FsOp::ReadDir && parts.is_empty() {
+            return Ok(FsResult::Names(
+                staging::listed(&self.root(index)?).map_err(error)?,
+            ));
+        }
+        if op == FsOp::AtomicWriteFile {
+            let (parent, leaf) = below(path)?.parent()?;
+            let staging = self.staging_or(index, &parent)?;
+            atomic_in(&staging, &parent, &leaf, data.unwrap_or(&[])).map_err(error)?;
+            return Ok(FsResult::Done);
+        }
         run_below(op, below(path)?, destination, data.unwrap_or(&[]))
     }
 }
 
 /// A path below a retained directory: an `app:/` path's root, or a `home:`
-/// or `bundle:` one's (exact2 LLP 1133.007 D6, Exact patch 24). Each
+/// or `bundle:` one's (exact2 LLP 1133.007 D6), or a well-known folder
+/// (LLP 1173 D4). Each
 /// component is opened `O_NOFOLLOW` from the root, so a link anywhere below
 /// it, planted or not, is refused rather than followed.
 pub(crate) struct Below {
     pub(crate) root: File,
     pub(crate) parts: Vec<String>,
-    /// The root's name in errors: `app`, `home` or `bundle`.
+    /// The root's role in errors.
     pub(crate) name: &'static str,
 }
 
@@ -570,6 +612,16 @@ impl Below {
         let (parent, leaf) = self.parent()?;
         open_at(&parent, &leaf, libc::O_RDONLY | libc::O_NONBLOCK).map_err(error)
     }
+    /// Check existence without reading the leaf or following a link to it.
+    pub(crate) fn exists(&self) -> Result<(), HostError> {
+        if self.parts.is_empty() {
+            document_metadata(&self.root, None).map_err(error)?;
+        } else {
+            let (parent, leaf) = self.parent()?;
+            document_metadata(&parent, Some(&leaf)).map_err(error)?;
+        }
+        Ok(())
+    }
 }
 
 /// Run `op`, admitted above, on `path` (and `destination`) below their roots.
@@ -582,7 +634,11 @@ pub(crate) fn run_below(
     match op {
         FsOp::ReadFile => {
             let file = path.open()?;
-            if !file.metadata().map_err(error)?.is_file() {
+            let meta = file.metadata().map_err(error)?;
+            if meta.is_dir() {
+                return Err(is_directory("read"));
+            }
+            if !meta.is_file() {
                 return Err(error("read needs a regular file"));
             }
             Ok(FsResult::Bytes(
@@ -991,22 +1047,26 @@ pub fn resolve_sqlite(
     }
 }
 
-/// An app file written in pieces beside its target and put in its place
-/// whole (Exact local patch 19): the staging file is removed unless
-/// [`Staged::publish`] renames it over the target.
+#[path = "app_fs_publish.rs"]
+mod publication;
+
+/// An app file written in pieces in this launch's staging directory and put
+/// in its place whole (Exact local patches 19 and 54): the staging file is
+/// removed unless [`Staged::publish`] renames it over the target.
 pub struct Staged {
     parent: File,
     leaf: String,
+    staging: File,
     /// The staging file's name; empty once published.
     temp: String,
     file: Option<File>,
 }
 impl AppDirectories {
-    /// Admit `fs.write` on `path` and create its staging file in the pinned
-    /// parent, `.exact-<32 hex>.partial`. A missing parent, or a target that
-    /// is not a regular file, is refused before anything is written.
+    /// Admit `fs.write` on `path` and create its staging file,
+    /// `.exact-<32 hex>.partial`, in this launch's staging directory. A missing
+    /// parent, or a target that is not a regular file, is refused first.
     pub fn stage(&self, grants: &GrantSet, path: &str) -> Result<Staged, HostError> {
-        self.parse(path)?;
+        let (index, _) = self.parse(path)?;
         crate::boundary::admit(grants, &Operation::FsWrite { path: path.into() })?;
         let (parent, leaf) = self.open_parent(path)?;
         match open_at(&parent, &leaf, libc::O_RDONLY | libc::O_NONBLOCK) {
@@ -1020,8 +1080,9 @@ impl AppDirectories {
         getrandom::getrandom(&mut bytes).map_err(error)?;
         let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         let temp = format!(".exact-{hex}.partial");
+        let staging = self.staging_or(index, &parent)?;
         let file = open_at(
-            &parent,
+            &staging,
             &temp,
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
         )
@@ -1029,6 +1090,7 @@ impl AppDirectories {
         Ok(Staged {
             parent,
             leaf,
+            staging,
             temp,
             file: Some(file),
         })
@@ -1042,14 +1104,22 @@ impl Staged {
         }
     }
     /// Sync the staging file and rename it over the target.
-    pub fn publish(mut self) -> Result<(), HostError> {
+    pub fn publish(self) -> Result<(), HostError> {
+        self.publish_if(|| Ok(()))
+    }
+    /// Sync, then admit the rename. A refusal removes the staging file.
+    pub fn publish_if(
+        mut self,
+        admit: impl FnOnce() -> Result<(), HostError>,
+    ) -> Result<(), HostError> {
         let file = self
             .file
             .take()
             .ok_or_else(|| error("staged file already published"))?;
         file.sync_all().map_err(error)?;
+        admit()?;
         drop(file);
-        rename(&self.parent, &self.temp, &self.parent, &self.leaf).map_err(error)?;
+        rename(&self.staging, &self.temp, &self.parent, &self.leaf).map_err(error)?;
         self.temp.clear();
         Ok(())
     }
@@ -1058,7 +1128,7 @@ impl Drop for Staged {
     fn drop(&mut self) {
         drop(self.file.take());
         if !self.temp.is_empty() {
-            let _ = unlink(&self.parent, &self.temp, false);
+            let _ = unlink(&self.staging, &self.temp, false);
         }
     }
 }
@@ -1066,10 +1136,11 @@ impl Drop for Staged {
 pub(crate) struct AtomicTarget {
     parent: File,
     leaf: String,
+    staging: File,
 }
 impl AtomicTarget {
     pub(crate) fn write(self, data: &[u8]) -> Result<(), HostError> {
-        atomic(&self.parent, &self.leaf, data).map_err(error)
+        atomic_in(&self.staging, &self.parent, &self.leaf, data).map_err(error)
     }
     /// The same file with `.extension` appended, in the directory already pinned.
     pub(crate) fn extended(self, extension: &str) -> Self {
@@ -1342,12 +1413,12 @@ mod tests {
         let f = Fixture::new();
         let grants = GrantSet::parse("fs.write app:/cache").unwrap();
         std::fs::write(f.path.join("cache/a"), b"old").unwrap();
-        let names = || std::fs::read_dir(f.path.join("cache")).unwrap().count();
+        let names = || std::fs::read_dir(f.path.join("cache")).unwrap().count() - 1;
         let mut staged = f.dirs.stage(&grants, "app:/cache/a").unwrap();
         staged.write_all(b"ne").unwrap();
         staged.write_all(b"w").unwrap();
         assert_eq!(std::fs::read(f.path.join("cache/a")).unwrap(), b"old");
-        assert_eq!(names(), 2);
+        assert_eq!(names(), 1);
         staged.publish().unwrap();
         assert_eq!(std::fs::read(f.path.join("cache/a")).unwrap(), b"new");
         assert_eq!(names(), 1);

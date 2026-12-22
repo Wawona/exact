@@ -1,6 +1,6 @@
 // @ref LLP 1126 D14 — development previews and agent reads use the same
 // headless entry and snapshot view. The running app keeps its presenter.
-#if EXACT_WIDGET_GALLERY && (os(iOS) || os(macOS))
+#if EXACT_WIDGET_GALLERY && ((os(iOS) || os(visionOS)) || os(macOS))
 import Foundation
 import SwiftUI
 import WidgetKit
@@ -8,7 +8,7 @@ import ImageIO
 import UniformTypeIdentifiers
 import ExactCore
 import ExactSnapshot
-#if os(iOS)
+#if os(iOS) || os(visionOS)
 import UIKit
 #else
 import AppKit
@@ -19,6 +19,41 @@ struct WidgetEntry {
     let families: [String]
     let preview: [String: Any]
     let assets: AssetResolver
+    /// A configured widget's parameters (app.json `configuration`), in the Edit Widget sheet's order.
+    var parameters: [WidgetParameter] = []
+    /// Each fixed parameter at its default, and no entity chosen: what an unconfigured widget renders.
+    var defaults: [String: String] {
+        parameters.reduce(into: [:]) { defaults, parameter in
+            if case .fixed(_, let defaultValue) = parameter.choices { defaults[parameter.name] = defaultValue }
+        }
+    }
+    /// The defaults with `supplied` over them, refusing a name or value the configuration does not declare.
+    /// An entity parameter takes any entry's id: the gallery has no published list to check it against.
+    func configuration(_ supplied: [String: String]) throws -> [String: String] {
+        for (name, value) in supplied {
+            guard let parameter = parameters.first(where: { $0.name == name }) else {
+                throw ExactFailure(description: parameters.isEmpty ? "widget \(kind) has no configuration" : "widget --configuration: \(kind) has no parameter \(name); parameters: \(parameters.map(\.name).joined(separator: ", "))")
+            }
+            switch parameter.choices {
+            case .fixed(let values, _) where !values.contains(value):
+                throw ExactFailure(description: "widget --configuration: \(name) is one of \(values.joined(separator: ", "))")
+            case .entity where value.isEmpty:
+                throw ExactFailure(description: "widget --configuration: \(name) is an entry's id, which is not empty")
+            default: break
+            }
+        }
+        return defaults.merging(supplied) { $1 }
+    }
+}
+
+struct WidgetParameter {
+    enum Choices {
+        case fixed(values: [String], defaultValue: String)
+        /// app.json `type: "entity"`: the id of a content-index entry.
+        case entity
+    }
+    let name: String
+    let choices: Choices
 }
 
 struct WidgetVariant: Hashable, Identifiable {
@@ -29,6 +64,8 @@ struct WidgetVariant: Hashable, Identifiable {
     var size = "large"
     /// Pixels per point of the rendered picture: 1 unless asked, a device's 2 or 3.
     var scale: CGFloat = 1
+    /// A configured widget's chosen values; empty renders its defaults.
+    var configuration: [String: String] = [:]
     var id: Self { self }
     var typeSize: DynamicTypeSize { size == "xxxl" ? .xxxLarge : .large }
     var displaySize: CGSize {
@@ -37,6 +74,7 @@ struct WidgetVariant: Hashable, Identifiable {
         case "systemMedium": return CGSize(width: 338, height: 158)
         case "systemLarge": return CGSize(width: 338, height: 354)
         case "systemExtraLarge": return CGSize(width: 720, height: 354)
+        case "systemExtraLargePortrait": return CGSize(width: 354, height: 720)
         case "accessoryCircular", "accessoryCorner": return CGSize(width: 58, height: 58)
         case "accessoryInline": return CGSize(width: 225, height: 26)
         default: return CGSize(width: 160, height: 72)
@@ -53,6 +91,8 @@ final class WidgetPreview: ObservableObject {
     let session: HeadlessSession
     let environment: SnapshotEnvironment
     let props: [String: Any]
+    /// The configuration refreshed and rendered: the variant's choices over the defaults.
+    let configuration: [String: String]
     let refresh: String
     let refreshReason: String?
     let clock: Double
@@ -64,10 +104,10 @@ final class WidgetPreview: ObservableObject {
         generation = entry.assets.publicationID
         clock = appSession.now(); epochAtZero = appSession.dateNow().epoch
         guard let family = SnapshotEnvironment.Family(rawValue: variant.family) else {
-            throw HeadlessSession.Failure(description: "invalid widget family: \(variant.family)")
+            throw ExactFailure(description: "invalid widget family: \(variant.family)")
         }
         guard let plan = entry.assets.bytes("plans/\(entry.kind).plan") else {
-            throw HeadlessSession.Failure(description: "missing widget plan: \(entry.kind); rebuild the app")
+            throw ExactFailure(description: "missing widget plan: \(entry.kind); rebuild the app")
         }
         let place = appSession.launchPlace
         let date = Date(timeIntervalSince1970: (epochAtZero + clock) / 1000)
@@ -75,17 +115,19 @@ final class WidgetPreview: ObservableObject {
             rootFontSize: Double(SnapshotDriver.bodySize(for: variant.typeSize)),
             date: date, clock: clock,
             timeZone: TimeZone(identifier: place.timeZone) ?? TimeZone(secondsFromGMT: 0)!, locale: place.locale, formatLocale: place.formatLocale, seed: place.seed)
+        configuration = try entry.configuration(variant.configuration)
+        let chosen = entry.parameters.isEmpty ? nil : try JSONSerialization.data(withJSONObject: configuration, options: [.sortedKeys])
         var result: [String: Any] = [:]
         if suppliedProps == nil {
             let initial = try HeadlessSession(plan: plan, entry: entry.kind, size: variant.contentSize, facts: facts, assets: entry.assets)
             defer { initial.close() }
-            result = try initial.previewTimeline(at: date)
+            result = try initial.previewTimeline(at: date, configuration: chosen)
         }
         let first = (result["timeline"] as? [[String: Any]])?.first
         var given: [String: Any]?
         if let suppliedProps {
             guard let object = try JSONSerialization.jsonObject(with: Data(suppliedProps.utf8)) as? [String: Any] else {
-                throw HeadlessSession.Failure(description: "widget --props: expected a JSON object")
+                throw ExactFailure(description: "widget --props: expected a JSON object")
             }
             given = object
         }
@@ -93,7 +135,7 @@ final class WidgetPreview: ObservableObject {
         refresh = suppliedProps != nil ? "props" : first != nil ? "timeline" : result["entryRefresh"] as? String == "timeline" ? "empty" : result["entryRefresh"] as? String ?? "preview"
         refreshReason = result["reason"] as? String
         let bytes = try JSONSerialization.data(withJSONObject: props, options: [.sortedKeys])
-        let rendered = try HeadlessSession(plan: plan, entry: entry.kind, props: bytes, size: variant.contentSize, facts: facts, assets: entry.assets)
+        let rendered = try HeadlessSession(plan: plan, entry: entry.kind, props: bytes, configuration: chosen, size: variant.contentSize, facts: facts, assets: entry.assets)
         do { try rendered.advance(to: clock) } catch { rendered.close(); throw error }
         session = rendered
         let entryDate = (first?["date"] as? Double).map { Date(timeIntervalSince1970: $0 / 1000) } ?? date
@@ -104,6 +146,13 @@ final class WidgetPreview: ObservableObject {
             frozenDate: appSession.clock == nil ? nil : date)
     }
     deinit { session.close() }
+
+    /// The refresh here runs on an empty, disposable store and sends no
+    /// requests, so a widget that reads the app's saved data, or asks the
+    /// network, refreshes as if there were none. The extension reads both.
+    static let refreshWithoutStorage = "the gallery's refresh reads none of the app's saved data and sends no requests; on the Home Screen the extension's refresh reads both"
+    /// Whether a refresh made the props, and so ran without storage.
+    var refreshed: Bool { suppliedProps == nil }
 }
 
 /// WidgetKit's container is supplied by the system only in an extension.
@@ -114,10 +163,15 @@ struct WidgetPreviewView: View {
     @ObservedObject var preview: WidgetPreview
     var body: some View {
         let variant = preview.variant
+        let root = (try? preview.session.snapshot()).flatMap { s in s.roots.first.flatMap { s.nodes[$0] } }
         ZStack {
             if variant.mode == "fullColor" {
-                if variant.margin > 0 { RoundedRectangle(cornerRadius: 22, style: .continuous).fill(.background) }
-                else { Rectangle().fill(.background) }
+                if variant.margin > 0 {
+                    ContainerBackground(root: root)
+                        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                } else {
+                    ContainerBackground(root: root)
+                }
             }
             else { Color(white: 0.35) }
             SnapshotDriver.view(session: preview.session, displaySize: variant.displaySize, environment: preview.environment)
@@ -139,10 +193,10 @@ private struct WidgetGalleryCell: View {
     @State private var failure: String?
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("\(variant.family) · \(variant.mode) · \(variant.scheme) · \(variant.size)").font(.caption)
+            Text(([variant.family, variant.mode, variant.scheme, variant.size] + variant.configuration.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value)" }).joined(separator: " · ")).font(.caption)
             if let preview {
                 WidgetPreviewView(preview: preview)
-                Text(preview.refresh == "timeline" ? "First timeline entry" : "Preview · \(preview.refresh)").font(.caption).foregroundStyle(.secondary)
+                Text((preview.refresh == "timeline" ? "First timeline entry" : "Preview · \(preview.refresh)") + " · no saved data or requests").font(.caption).foregroundStyle(.secondary)
             } else if let failure { Text(failure).foregroundStyle(.red) }
             else { ProgressView() }
         }
@@ -180,7 +234,7 @@ final class ActivityPreview {
         self.entry = entry; self.scheme = scheme
         clock = appSession.now(); epochAtZero = appSession.dateNow().epoch; suppliedState = supplied
         guard let plan = entry.assets.bytes("plans/\(entry.kind).plan") else {
-            throw HeadlessSession.Failure(description: "missing activity plan: \(entry.kind); rebuild the app")
+            throw ExactFailure(description: "missing activity plan: \(entry.kind); rebuild the app")
         }
         let place = appSession.launchPlace
         let date = Date(timeIntervalSince1970: (epochAtZero + clock) / 1000)
@@ -424,6 +478,14 @@ private struct WidgetGalleryView: View {
                                     }
                                 }
                             }
+                            // Each configuration choice apart from the defaults, in full colour.
+                            ForEach(WidgetGallery.choices(entry), id: \.self) { choice in
+                                ForEach(entry.families, id: \.self) { family in
+                                    ForEach(["light", "dark"], id: \.self) { scheme in
+                                        WidgetGalleryCell(variant: WidgetVariant(entry: entry.kind, family: family, scheme: scheme, configuration: choice), entry: entry, appSession: appSession)
+                                    }
+                                }
+                            }
                         }
                         ForEach(activities, id: \.kind) { entry in
                             Text("\(entry.kind) (Live Activity)").font(.title2)
@@ -451,7 +513,21 @@ enum WidgetGallery {
         return values.compactMap { value in
             guard let kind = value["kind"] as? String, let families = value[familyKey] as? [String],
                   let preview = value["preview"] as? [String: Any] else { return nil }
-            return WidgetEntry(kind: kind, families: families, preview: preview, assets: assets)
+            let rows = (value["configuration"] as? [String: Any])?["parameters"] as? [[String: Any]] ?? []
+            let parameters = rows.compactMap { row -> WidgetParameter? in
+                guard let name = row["name"] as? String else { return nil }
+                if row["type"] as? String == "entity" { return WidgetParameter(name: name, choices: .entity) }
+                guard let values = row["values"] as? [[String: Any]], let defaultValue = row["default"] as? String else { return nil }
+                return WidgetParameter(name: name, choices: .fixed(values: values.compactMap { $0["value"] as? String }, defaultValue: defaultValue))
+            }
+            return WidgetEntry(kind: kind, families: families, preview: preview, assets: assets, parameters: parameters)
+        }
+    }
+    /// One configuration per value a fixed parameter takes other than its default, the others at theirs.
+    static func choices(_ entry: WidgetEntry) -> [[String: String]] {
+        entry.parameters.flatMap { parameter -> [[String: String]] in
+            guard case .fixed(let values, let defaultValue) = parameter.choices else { return [] }
+            return values.filter { $0 != defaultValue }.map { [parameter.name: $0] }
         }
     }
     static func activities(in assets: AssetResolver) -> [ActivityEntry] {
@@ -469,7 +545,7 @@ enum WidgetGallery {
     static func show() {
         MainActor.assumeIsolated {
             guard let appSession = DevMenu.session else { return }
-            #if os(iOS)
+            #if os(iOS) || os(visionOS)
             guard let controller = DevMenu.controller else { return }
             let host = UIHostingController(rootView: WidgetGalleryView(appSession: appSession) { [weak controller] in controller?.dismiss(animated: true) })
             // The action sheet finishes its dismissal before this presentation.
@@ -493,18 +569,25 @@ enum WidgetGallery {
                 let entries = entries(in: agent.session.app.resolver)
                 guard let address = request["widget"] as? [String: String], let kind = address["entry"],
                       let entry = entries.first(where: { $0.kind == kind }) else {
-                    throw HeadlessSession.Failure(description: "unknown widget; available: \(entries.map(\.kind).joined(separator: ", "))")
+                    throw ExactFailure(description: "unknown widget; available: \(entries.map(\.kind).joined(separator: ", "))")
+                }
+                var configuration: [String: String] = [:]
+                if let supplied = address["configuration"] {
+                    guard let object = try JSONSerialization.jsonObject(with: Data(supplied.utf8)) as? [String: String] else {
+                        throw ExactFailure(description: "widget --configuration: expected a JSON object of parameter names to values")
+                    }
+                    configuration = object
                 }
                 let variant = WidgetVariant(entry: kind, family: address["family"] ?? entry.families.first ?? "systemSmall",
                     mode: address["mode"] ?? "fullColor", scheme: address["scheme"] ?? "light", size: address["size"] ?? "large",
-                    scale: CGFloat(Int(address["scale"] ?? "1") ?? 0))
+                    scale: CGFloat(Int(address["scale"] ?? "1") ?? 0), configuration: configuration)
                 guard entry.families.contains(variant.family), SnapshotEnvironment.Family(rawValue: variant.family) != nil,
                       ["fullColor", "accented", "vibrant"].contains(variant.mode), ["light", "dark"].contains(variant.scheme),
                       ["large", "xxxl"].contains(variant.size), [1, 2, 3].contains(variant.scale) else {
-                    throw HeadlessSession.Failure(description: "invalid widget variant; families: \(entry.families.joined(separator: ", ")); modes: fullColor, accented, vibrant; schemes: light, dark; sizes: large, xxxl; scales: 1, 2, 3")
+                    throw ExactFailure(description: "invalid widget variant; families: \(entry.families.joined(separator: ", ")); modes: fullColor, accented, vibrant; schemes: light, dark; sizes: large, xxxl; scales: 1, 2, 3")
                 }
                 guard ["tree", "screenshot", "state"].contains(op) else {
-                    throw HeadlessSession.Failure(description: "widget gallery supports tree, screenshot, state and app clock")
+                    throw ExactFailure(description: "widget gallery supports tree, screenshot, state and app clock")
                 }
                 if request["availability"] as? Bool == true { return ["available": true] }
                 let old = agent.widgetPreview
@@ -514,6 +597,8 @@ enum WidgetGallery {
                 }
                 let preview = agent.widgetPreview!
                 var result: [String: Any] = ["widget": ["entry": variant.entry, "family": variant.family, "mode": variant.mode, "scheme": variant.scheme, "size": variant.size]]
+                if !entry.parameters.isEmpty { result["configuration"] = preview.configuration }
+                if preview.refreshed { result["storage"] = WidgetPreview.refreshWithoutStorage }
                 switch op {
                 case "tree":
                     let snapshot = try preview.session.snapshot()
@@ -529,18 +614,17 @@ enum WidgetGallery {
                     for root in snapshot.roots { visit(root, parent: nil, depth: 0) }
                     result["roots"] = snapshot.roots; result["nodes"] = nodes
                 case "state":
-                    result["props"] = preview.props; result["slots"] = ["snapshot_props": preview.props]
+                    result["props"] = preview.props
+                    result["slots"] = entry.parameters.isEmpty ? ["snapshot_props": preview.props] : ["snapshot_props": preview.props, "snapshot_configuration": preview.configuration]
                     result["refresh"] = preview.refresh; result["refreshReason"] = preview.refreshReason
                 case "screenshot":
-                    guard let path = request["path"] as? String else { throw HeadlessSession.Failure(description: "screenshot needs a path") }
-                    let renderer = ImageRenderer(content: WidgetPreviewView(preview: preview))
-                    renderer.scale = variant.scale; renderer.proposedSize = ProposedViewSize(variant.displaySize)
-                    guard let image = renderer.cgImage,
+                    guard let path = request["path"] as? String else { throw ExactFailure(description: "screenshot needs a path") }
+                    guard let image = GalleryCapture.image(WidgetPreviewView(preview: preview), width: variant.displaySize.width, height: variant.displaySize.height, scale: variant.scale),
                           let destination = CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL, UTType.png.identifier as CFString, 1, nil) else {
-                        throw HeadlessSession.Failure(description: "could not render widget screenshot")
+                        throw ExactFailure(description: "could not render widget screenshot")
                     }
                     CGImageDestinationAddImage(destination, image, nil)
-                    guard CGImageDestinationFinalize(destination) else { throw HeadlessSession.Failure(description: "could not write widget screenshot") }
+                    guard CGImageDestinationFinalize(destination) else { throw ExactFailure(description: "could not write widget screenshot") }
                     result["screenshot"] = path; result["w"] = variant.displaySize.width; result["h"] = variant.displaySize.height; result["scale"] = variant.scale
                     result["rendering"] = "in-process WidgetKit container stand-in"
                 default: break

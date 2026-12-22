@@ -4,6 +4,8 @@ import CoreGraphics
 import CoreImage
 import UniformTypeIdentifiers
 @testable import ExactKit
+@testable import ExactPickers
+@testable import ExactImages
 
 /// LLP 1100 D13: a photo the picker converts to JPEG keeps its color
 /// profile and, where the system can encode one, its gain map.
@@ -15,12 +17,25 @@ final class PickerColorTests: XCTestCase {
     }
 
     #if os(macOS)
+    func testDocumentPanelMessage() {
+        _ = NSApplication.shared
+        for name in ["showOpenFilePicker", "showDirectoryPicker", "showSaveFilePicker"] {
+            for message in [nil, "Choose a project folder."] as [String?] {
+                let panel = Picker.documentPanel(name, multiple: false, suggestedName: "Notes", message: message, startIn: nil)
+                let stock = name == "showSaveFilePicker" ? NSSavePanel() : NSOpenPanel()
+                XCTAssertEqual(panel.message, message ?? stock.message, name)
+            }
+        }
+    }
+
     func testUnrestrictedPanelHasNoTypeFilter() {
+        let session = ExactApp.shared.makeSession(label: "panel")
+        defer { session.destroy() }
         for accept in [[], ["*/*"], ["image/jpeg", "*/*"]] {
-            let request = Picker.Request(view: 1, id: "attach", accept: accept, multiple: false)
+            let request = Picker.Request(view: 1, id: "attach", accept: accept, multiple: false, issued: SessionLease(session))
             XCTAssertTrue(Picker.panel(for: request).allowedContentTypes.isEmpty, "\(accept) must leave the panel unrestricted")
         }
-        let request = Picker.Request(view: 1, id: "photo", accept: ["image/jpeg"], multiple: false)
+        let request = Picker.Request(view: 1, id: "photo", accept: ["image/jpeg"], multiple: false, issued: SessionLease(session))
         XCTAssertEqual(Picker.panel(for: request).allowedContentTypes, [.jpeg])
     }
     #endif

@@ -1,3 +1,4 @@
+import { hostFixtureFile as readFileSync } from './glue-fixture.mjs';
 // `pointerdown`/`pointerup` in a real browser (LLP 1005 §Events): the input
 // glue's `pointer`, driven by CDP mouse events. Down before any press, up
 // wherever the button lifts (heard on the document; no click), both bubbling
@@ -5,14 +6,14 @@
 // nothing on a disabled node; `pointermove` and the `PointerEvent` record
 // (LLP 1056 §8.6): a held pointer's moves anywhere, a free one's over it.
 import { test, expect } from 'bun:test';
-import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { cdpBrowser, chromium } from '../../../scripts/agent-launch.mjs';
 import { need } from '../../../scripts/coverage.mjs';
 import { readyPage } from './page.mjs';
+import { fileURLToPath } from 'node:url';
 
-const WEB = resolve(new URL('..', import.meta.url).pathname);
+const WEB = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const { unavailable } = chromium();
 const check = need('chrome', unavailable);
 
@@ -37,11 +38,11 @@ const page = `<!doctype html>
   addEventListener('pointerup', e => { if (e.button === 3 || e.button === 4) e.preventDefault(); });
   for (const id of ['mic', 'off', 'outer', 'inner', 'wrap', 'dparent', 'dkid', 'hoverbox', 'tapkid', 'lid', 'mover', 'panbox']) {
     const el = document.getElementById(id);
-    el.exactHandlers = id === 'mover' ? ['pointermove'] : ['pointerdown', 'pointerup', 'press', ...(id === 'mic' || id === 'hoverbox' ? ['pointermove'] : [])];
+    el.exactHandlers = id === 'mover' ? ['pointermove'] : ['pointerdown', 'pointerup', 'pointercancel', 'press', ...(id === 'mic' || id === 'hoverbox' ? ['pointermove'] : [])];
     const on = (type, f) => el.addEventListener(type, f);
     let p;
     const own = () => p ??= h.pointer(el, on, (k, r) => {
-      window.log.push(id + (k === 29 ? ' down' : k === 30 ? ' up' : ' move')); window.records.push(r);
+      window.log.push(id + (k === 29 ? ' down' : k === 30 ? ' up' : k === 65 ? ' cancel' : ' move')); window.records.push(r);
       // A down handler that removes the branch around it (window.detach).
       if (k === 29 && window.detach === id) document.getElementById('outer').remove();
       if (k === 29 && window.disable === id) document.getElementById('outer').setAttribute('disabled', '');
@@ -62,7 +63,10 @@ const page = `<!doctype html>
 check('down before the press, up wherever the button lifts, nothing when disabled', async () => {
   const server = createServer((req, res) => {
     if (req.url === '/') { res.writeHead(200, { 'content-type': 'text/html' }); res.end(page); return; }
-    res.writeHead(200, { 'content-type': 'text/javascript' }); res.end(readFileSync(resolve(WEB, req.url === '/navigation.js' ? 'navigation.js' : 'input-glue.js')));
+    if (!['/input-glue.js', '/shortcut-keys.js', '/navigation.js', '/drag-accept.js', '/drag-in.js', '/page-drag.js', '/prompt-glue.js', '/alert-message.js'].includes(req.url)) {
+      res.writeHead(404); res.end(); return;
+    }
+    res.writeHead(200, { 'content-type': 'text/javascript' }); res.end(readFileSync(resolve(WEB, '.' + req.url)));
   });
   await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
   const suite = await cdpBrowser({ args: ['--window-size=600,900'] }), { cdp } = suite;
@@ -160,6 +164,17 @@ check('down before the press, up wherever the button lifts, nothing when disable
     await mouse('mouseMoved', await centre('tapkid'), 'none', 0);
     await frame();
     expect(await log()).toEqual(['hoverbox move']);
+    // The first move in a frame goes out in its own event; later ones in that frame wait for the next, which sends
+    // the latest (#543). A move held a frame lands its action two frames after the event.
+    const moves = await evaluate(`new Promise(done => requestAnimationFrame(() => {
+      const box = document.getElementById('hoverbox'), r = box.getBoundingClientRect(), log = window.log;
+      log.length = 0;
+      const move = x => box.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, isPrimary: true, pointerId: 1, clientX: r.x + x, clientY: r.y + 5 }));
+      move(1); const first = log.length; move(2); move(3); const held = log.length;
+      requestAnimationFrame(() => done([first, held, log.length, +window.records.at(-1).split(",")[7] - r.x]));
+    }))`);
+    expect(moves).toEqual([1, 1, 2, 3]);
+    await log(); await records();
     // Held, the innermost holds the moves: its parent hears the down and
     // up, and none of the moves.
     await mouse('mousePressed', await centre('tapkid'));
@@ -167,14 +182,14 @@ check('down before the press, up wherever the button lifts, nothing when disable
     await frame();
     await mouse('mouseReleased', [500, 800]);
     expect(await log()).toEqual(['tapkid down', 'hoverbox down', 'tapkid up', 'hoverbox up']);
-    // The window losing focus ends the hold: every holder's up is at the
+    // The window losing focus ends the hold: every holder's cancel is at the
     // pointer's latest point, the parent's too, though only the child holds
     // the moves.
     await mouse('mousePressed', await centre('tapkid'));
     await mouse('mouseMoved', [500, 800], 'left', 1);
     await records();
     await evaluate("window.dispatchEvent(new Event('blur'))");
-    expect(await log()).toEqual(['tapkid down', 'hoverbox down', 'tapkid up', 'hoverbox up']);
+    expect(await log()).toEqual(['tapkid down', 'hoverbox down', 'tapkid cancel', 'hoverbox cancel']);
     expect((await records()).map(r => [+r[7], +r[8]])).toEqual([[500, 800], [500, 800]]);
     await mouse('mouseReleased', [500, 800]);
     // A pan that takes its contact takes nothing from the pointer events:
@@ -197,6 +212,35 @@ check('down before the press, up wherever the button lifts, nothing when disable
     await mouse('mousePressed', gone);
     await mouse('mouseReleased', gone);
     expect((await log()).filter(l => l.startsWith('outer'))).toEqual([]);
+    // Multi-touch (#3002): simultaneous touches (including isPrimary: false) on
+    // the same node and across siblings track independent pointerIds, moves,
+    // lifts, and window-blur cancellations.
+    await evaluate(`(() => {
+      const box = document.getElementById('hoverbox'), kid = document.getElementById('tapkid');
+      const rb = box.getBoundingClientRect(), rk = kid.getBoundingClientRect();
+      const fire = (target, type, opts) => target.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerType: 'touch', ...opts }));
+      window.log.length = 0; window.records.length = 0;
+      fire(kid, 'pointerdown', { pointerId: 10, isPrimary: true, button: 0, buttons: 1, clientX: rk.x + 5, clientY: rk.y + 5 });
+      fire(box, 'pointerdown', { pointerId: 11, isPrimary: false, button: 0, buttons: 1, clientX: rb.x + 5, clientY: rb.y + 5 });
+      fire(box, 'pointermove', { pointerId: 11, isPrimary: false, button: -1, buttons: 1, clientX: rb.x + 15, clientY: rb.y + 5 });
+      fire(document, 'pointerup', { pointerId: 10, isPrimary: true, button: 0, buttons: 0, clientX: rk.x + 5, clientY: rk.y + 5 });
+      fire(document, 'pointermove', { pointerId: 11, isPrimary: false, button: -1, buttons: 1, clientX: rb.x + 25, clientY: rb.y + 5 });
+      fire(document, 'pointerup', { pointerId: 11, isPrimary: false, button: 0, buttons: 0, clientX: rb.x + 25, clientY: rb.y + 5 });
+    })()`);
+    await frame();
+    expect(await log()).toEqual(['tapkid down', 'hoverbox down', 'hoverbox down', 'hoverbox move', 'tapkid up', 'hoverbox up', 'hoverbox move', 'hoverbox up']);
+    expect((await records()).map(r => +r[6])).toEqual([10, 10, 11, 11, 10, 10, 11, 11]);
+    // Window blur cancels every held pointer on a node.
+    await evaluate(`(() => {
+      const box = document.getElementById('hoverbox'), rb = box.getBoundingClientRect();
+      const fire = (type, id, x) => box.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerType: 'touch', pointerId: id, isPrimary: id === 20, button: 0, buttons: 1, clientX: rb.x + x, clientY: rb.y + 5 }));
+      window.log.length = 0; window.records.length = 0;
+      fire('pointerdown', 20, 4);
+      fire('pointerdown', 21, 12);
+      window.dispatchEvent(new Event('blur'));
+    })()`);
+    expect(await log()).toEqual(['hoverbox down', 'hoverbox down', 'hoverbox cancel', 'hoverbox cancel']);
+    expect((await records()).map(r => +r[6])).toEqual([20, 21, 20, 21]);
   } finally {
     await suite.close();
     server.close();

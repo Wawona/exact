@@ -44,7 +44,7 @@ function written(c) {
   return out;
 }
 
-export function video({ changed, agent, log, tracks, nextId, media, shown }) {
+export function video({ changed, agent, log, tracks, nextId, media, shown, now = () => 0 }) {
   const own = new Map(), origins = new WeakMap();
   let overlay = null, opened = false, devices = null;
   const say = line => log?.(`media-capture: ${line}`);
@@ -81,8 +81,10 @@ export function video({ changed, agent, log, tracks, nextId, media, shown }) {
     };
   };
 
-  /** The browser's track as this track's source: its settings, and its events as the track's. */
+  /** The browser's track as this track's source: its settings, and its events as the track's. A source it replaces
+   * is stopped. */
   const adopt = (t, source) => {
+    if (t.source && t.source !== source) t.source.stop();
     t.source = source;
     source.enabled = t.enabled;
     const s = source.getSettings?.() ?? {}, c = source.getCapabilities?.() ?? {};
@@ -110,14 +112,18 @@ export function video({ changed, agent, log, tracks, nextId, media, shown }) {
   /** Take the lease: the camera runs. */
   async function activate(t) {
     t.active = true;
+    // This activation's lease: one given back and taken again while the device opens is another, whose own open adopts.
+    const lease = t.lease = (t.lease ?? 0) + 1;
     if (!agent && (!t.source || t.source.readyState === 'ended')) {
       try {
         const source = await reopen(t);
-        if (!t.active || t.readyState !== 'live') { source.stop(); return; }
+        if (!t.active || t.lease !== lease || t.readyState !== 'live') { source.stop(); return; }
         adopt(t, source);
         say(`${t.id}: opened again`);
       } catch (e) {
         say(`${t.id}: could not open again: ${failure(e).error}`);
+        // A superseded open's failure is not the track's: a later lease's open may already have adopted.
+        if (t.lease !== lease) return;
         t.active = false;
         return end(t, failure(e).error);
       }
@@ -128,13 +134,13 @@ export function video({ changed, agent, log, tracks, nextId, media, shown }) {
   }
   /** Give the lease back: the camera stops and the track is idle. */
   function deactivate(t) {
-    t.active = false;
+    t.active = false; t.lease = (t.lease ?? 0) + 1;
     if (!agent) stopSource(t);
     mute(t, 'idle');
   }
   function end(t, why) {
     if (t.readyState === 'ended') return;
-    t.readyState = 'ended'; t.active = false;
+    t.readyState = 'ended'; t.active = false; t.lease = (t.lease ?? 0) + 1;
     stopSource(t);
     say(`${t.id}: ended (${why})`);
     each(t, c => c.ended?.());
@@ -183,7 +189,18 @@ export function video({ changed, agent, log, tracks, nextId, media, shown }) {
     /** Under the agent: the picture a viewfinder of track `id` draws, a promise of an `ImageBitmap` or null (D17 item 2). */
     picture(id, frame) {
       const t = own.get(id);
-      if (t) t.picture = frame;
+      if (t && t.picture !== frame) {
+        t.picture = frame;
+        for (const changed of [...t.pictureObservers]) {
+          try { changed(); }
+          catch (e) {
+            // Describing the throw must not throw: a Symbol or a throwing `message` getter would leave the loop.
+            let why;
+            try { why = String(e?.message ?? e); } catch { why = 'an unprintable value'; }
+            say(`a picture observer of ${t.id} failed: ${why}`);
+          }
+        }
+      }
     },
   };
 
@@ -204,7 +221,7 @@ export function video({ changed, agent, log, tracks, nextId, media, shown }) {
       opened = true;
       const t = {
         id: `track-${nextId()}`, stream, kind: 'video', label: '', enabled: true, muted: true, muteReason: 'idle', readyState: 'live',
-        settings: {}, capabilities: null, constraints, consumers: new Set(), observers: new Set(), active: false, source: null, grace: null, picture: null,
+        settings: {}, capabilities: null, constraints, consumers: new Set(), observers: new Set(), active: false, source: null, grace: null, picture: null, pictureObservers: new Set(),
         overlayMuted: overlay?.muted ? overlay.muteReason ?? 'interrupted' : null,
       };
       if (agent) Object.assign(t, agentCamera(constraints.facingMode === 'user' ? 'user' : 'environment'));
@@ -213,7 +230,8 @@ export function video({ changed, agent, log, tracks, nextId, media, shown }) {
         t.grace = setTimeout(() => { if (!t.active) { say(`${t.id}: no consumer joined; the browser's track stops`); stopSource(t); } }, GRACE);
       }
       own.set(t.id, t);
-      tracks.add({ id: t.id, kind: 'video', owner, extension: 'media-capture', state: () => shape(t), source: () => t.source, frame: () => t.picture });
+      tracks.add({ id: t.id, kind: 'video', startedAt: now(), owner, extension: 'media-capture', state: () => shape(t), source: () => t.source, frame: () => t.picture,
+        observePicture(changed) { t.pictureObservers.add(changed); return () => t.pictureObservers.delete(changed); } });
       say(`${stream}: opened with ${t.id} (${t.label})`);
       announce();
       changed('media-capture.enumerateDevices');
@@ -235,14 +253,27 @@ export function video({ changed, agent, log, tracks, nextId, media, shown }) {
         if (agent) {
           const facing = c.facingMode ?? (c.deviceId === AGENT.user.deviceId ? 'user' : 'environment');
           Object.assign(t, agentCamera(facing));
-        } else if (t.source) {
+        } else {
+          // Opened even while idle, so the answer and the next lease name the camera moved to; idle, it closes again.
+          // Each move owns a lease so a superseded open or rejection leaves a newer move or activation untouched.
+          const lease = t.lease = (t.lease ?? 0) + 1;
           stopSource(t);
-          t.settings = { ...t.settings, deviceId: null };
-          try { adopt(t, (await media.getUserMedia({ video: next })).getVideoTracks()[0]); }
-          catch (e) { say(`${t.id}: could not move: ${failure(e).error}`); end(t, failure(e).error); return failure(e); }
+          t.settings = { ...t.settings, deviceId: null, facingMode: null };
+          let source;
+          try { source = (await media.getUserMedia({ video: next })).getVideoTracks()[0]; }
+          catch (e) {
+            say(`${t.id}: could not move: ${failure(e).error}`);
+            if (t.lease !== lease) return failure(e);
+            end(t, failure(e).error);
+            return failure(e);
+          }
+          if (t.lease !== lease || t.readyState === 'ended') { source.stop(); return shape(t); }
+          stopSource(t);
+          adopt(t, source);
+          if (!t.active) stopSource(t);
         }
         say(`${t.id}: moved to ${t.label}`);
-        if (t.active) each(t, x => x.live?.(t.source));
+        if (t.active) { each(t, x => x.live?.(t.source)); muteNow(t); }
         announce();
         return shape(t);
       }

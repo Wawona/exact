@@ -9,6 +9,7 @@ mod upload;
 mod visibility;
 pub(crate) use scene::snap as trace_snap;
 use scene::Scene;
+pub(crate) use visibility::ParentChanges;
 
 // The same feed algorithm runs against the GPU and the recording test backend.
 /// Pages in one transform write: 2 MiB, so the queue's staging buffer fits a
@@ -24,7 +25,7 @@ pub(crate) trait Writes {
         _: &World,
         _: bool,
         _: bool,
-        _: bool,
+        _: Option<&visibility::ParentChanges>,
         _: bool,
     ) {
     }
@@ -35,6 +36,21 @@ pub(crate) trait Writes {
     }
     fn assets_revision(&self) -> u64 {
         0
+    }
+    /// Whether a delivered texture is resident and can draw.
+    fn texture_ready(&self, _: &str) -> bool {
+        false
+    }
+    /// `material` with the textures `names` gives replacing its own (by
+    /// `MaterialData` slot order), once all of them can draw. `layered`
+    /// enables the coat family without making a variant for each scalar value.
+    fn material_variant(
+        &mut self,
+        _: crate::MaterialId,
+        _: &[Option<String>; 5],
+        _: bool,
+    ) -> Option<crate::MaterialId> {
+        None
     }
     fn instances(&mut self, _: &[crate::DrawInstance]) -> Result<(), RenderError> {
         Ok(())
@@ -95,7 +111,7 @@ impl<const ASSETS: bool> Writes for crate::renderer::RendererWithAssets<ASSETS> 
         w: &World,
         initial: bool,
         tick: bool,
-        parent: bool,
+        chains: Option<&visibility::ParentChanges>,
         models: bool,
     ) {
         if ASSETS {
@@ -108,7 +124,7 @@ impl<const ASSETS: bool> Writes for crate::renderer::RendererWithAssets<ASSETS> 
                         .map(|(name, model)| (name.clone(), model.digest)),
                 );
             }
-            a.feed(w, initial, tick, parent, models);
+            a.feed(w, initial, tick, chains, models);
         }
     }
     fn model(&self, name: &str) -> Option<crate::models::Draws<'_>> {
@@ -133,6 +149,21 @@ impl<const ASSETS: bool> Writes for crate::renderer::RendererWithAssets<ASSETS> 
     }
     fn assets_revision(&self) -> u64 {
         self.models.revision
+    }
+    fn texture_ready(&self, name: &str) -> bool {
+        ASSETS && self.models.textures.get(name).is_some_and(|t| t.active)
+    }
+    fn material_variant(
+        &mut self,
+        material: crate::MaterialId,
+        names: &[Option<String>; 5],
+        layered: bool,
+    ) -> Option<crate::MaterialId> {
+        if ASSETS {
+            self.override_variant(material, names, layered)
+        } else {
+            None
+        }
     }
     fn opacity(&mut self, values: &[(u32, f32)]) {
         if self.lights.set_opacity(&self.device, &self.queue, values) {
@@ -442,6 +473,96 @@ impl Versions {
     }
 }
 
+/// Renderer inputs for the last complete picture of a resting canvas.
+#[derive(PartialEq)]
+pub(crate) struct IdlePicture {
+    mesh: Option<Versions>,
+    lights: Option<[u64; 7]>,
+    components: [u64; 8],
+    resources: [Option<(u64, u64)>; 5],
+}
+
+impl IdlePicture {
+    pub(crate) fn changed_storages(&self, next: &Self, record: &mut dyn FnMut(&str)) {
+        let mut changed = |name: &str| record(&format!("world:{name}"));
+        match (self.mesh, next.mesh) {
+            (Some(a), Some(b)) => {
+                macro_rules! columns {
+                    ($($field:ident => $name:literal),+) => {
+                        $(if a.$field != b.$field { changed($name); })+
+                    }
+                }
+                columns!(assets => "assets", transform => "Transform", parent => "Parent",
+                    material => "Material", glow => "Glow", mesh => "Mesh", visible => "Visible",
+                    viewmodel => "ViewModel", opacity => "Opacity", node_materials => "NodeMaterials",
+                    material_overrides => "MaterialOverrides", lod => "ModelLod", pose => "Pose",
+                    offset => "Offset", node_offsets => "NodeOffsets", tint => "Tint",
+                    live => "entities", membership => "Transform-membership");
+            }
+            _ if self.mesh != next.mesh => changed("mesh-feed"),
+            _ => {}
+        }
+        if let (Some(a), Some(b)) = (self.lights, next.lights) {
+            columns_changed(
+                a,
+                b,
+                [
+                    "Camera",
+                    "DirectionalLight",
+                    "PointLight",
+                    "Lit",
+                    "SpotLight",
+                    "LightShadows",
+                    "Visible",
+                ],
+                &mut changed,
+            );
+        } else if self.lights != next.lights {
+            changed("light-feed");
+        }
+        columns_changed(
+            self.components,
+            next.components,
+            [
+                "Emitter",
+                "LightShadows",
+                "MouseLook",
+                "ParticleLook",
+                "Placed",
+                "PointerPan",
+                "SocketFollow",
+                "Sprite",
+            ],
+            &mut changed,
+        );
+        columns_changed(
+            self.resources,
+            next.resources,
+            [
+                "AmbientOcclusion",
+                "Environment",
+                "EnvironmentMap",
+                "Shadows",
+                "Water",
+            ],
+            &mut changed,
+        );
+    }
+}
+
+fn columns_changed<T: PartialEq, const N: usize>(
+    a: [T; N],
+    b: [T; N],
+    names: [&str; N],
+    record: &mut dyn FnMut(&str),
+) {
+    for ((a, b), name) in a.into_iter().zip(b).zip(names) {
+        if a != b {
+            record(name);
+        }
+    }
+}
+
 /// Persistent bridge from one world to one renderer. World loads invalidate it
 /// automatically; reset it when replacing a World with an unrelated instance.
 /// Replacement invalidates world-derived records, never renderer asset residency.
@@ -576,6 +697,41 @@ impl Feed {
     ) -> Result<(), RenderError> {
         self.feed_to(world, renderer)
     }
+    /// Inputs to the retained picture. Feed already tracks mesh data and lights.
+    /// Draw-time resources and quads are read separately.
+    pub(crate) fn idle_picture(&self, w: &World) -> IdlePicture {
+        use exact_game::{
+            AmbientOcclusion, Emitter, Environment, EnvironmentMap, LightShadows, MouseLook,
+            ParticleLook, Placed, PointerPan, Shadows, SocketFollow, Sprite, Water,
+        };
+        IdlePicture {
+            mesh: self.versions,
+            lights: self.scene.versions,
+            components: [
+                w.revision::<Emitter>(),
+                w.revision::<LightShadows>(),
+                w.revision::<MouseLook>(),
+                w.revision::<ParticleLook>(),
+                w.revision::<Placed>(),
+                w.revision::<PointerPan>(),
+                w.revision::<SocketFollow>(),
+                w.revision::<Sprite>(),
+            ],
+            resources: [
+                w.resource_revision::<AmbientOcclusion>(),
+                w.resource_revision::<Environment>(),
+                w.resource_revision::<EnvironmentMap>(),
+                w.resource_revision::<Shadows>(),
+                w.resource_revision::<Water>(),
+            ],
+        }
+    }
+
+    /// The models this feed last drew, a model kept in place of one in flight
+    /// included; the surface passes them to `Sim::hold_assets`.
+    pub fn drawn_assets(&self) -> &std::collections::BTreeSet<String> {
+        self.assets.held()
+    }
     /// Each primitive shape's mesh, named, for the look frame's draw listing.
     pub(crate) fn shape_names(&self) -> Vec<(MeshId, String)> {
         (self.shapes.iter())
@@ -589,9 +745,6 @@ impl Feed {
                 (self.groups[group].mesh, name)
             })
             .collect()
-    }
-    pub(crate) fn trace_camera(&self, alpha: f32) -> [f64; 3] {
-        self.scene.trace_camera(alpha)
     }
     /// Frame inputs: interpolated camera and up to 16 positive tick-end lights,
     /// ordered by tick-end camera distance then entity index. Lit samples frame time.
@@ -608,11 +761,20 @@ impl Feed {
     /// The pointer motion the next frame's camera `MouseLook` turns by: the
     /// simulation's `Sim::unshown_motion` at that frame.
     pub fn unshown_motion(&mut self, motion: glam::Vec2) {
-        self.scene.unshown = motion;
+        self.scene.pointer.unshown = motion;
     }
     /// Whether the fed camera has a `MouseLook` (else no frame reads the motion).
     pub fn mouse_look(&self) -> bool {
-        self.scene.has_look()
+        self.scene.pointer.look.is_some()
+    }
+    /// The camera's contact, if it has a `PointerPan` presentation component.
+    pub fn pointer_pan(&self) -> Option<u64> {
+        self.scene.pointer.contact()
+    }
+    /// Supply the newest host sample for the next frame's `PointerPan`.
+    /// Obtain it from `Sim::frame_pointer`; it is consumed once by `frame`.
+    pub fn pointer_sample(&mut self, sample: Option<exact_game::PointerSample>) {
+        self.scene.pointer.sample = sample;
     }
     /// Frame projection at the CSS-pixel viewport size, including integer scaling.
     pub fn frame_pixels(
@@ -665,6 +827,7 @@ impl Feed {
             // gameplay-only rows. Rebuild draw records only if their effective
             // membership changed, or a draw's own mesh/LOD/assets changed.
             self.visibility.begin(w);
+            let materials = w.components::<Material>();
             let entities: Vec<_> = w
                 .query::<(&Mesh, &Transform)>()
                 .iter()
@@ -672,7 +835,8 @@ impl Feed {
                     (
                         entity,
                         self.visibility.get(w, entity),
-                        w.get::<Material>(entity)
+                        materials
+                            .get(entity)
                             .is_some_and(|m| (0.0..1.0).contains(&m.color[3])),
                     )
                 })
@@ -687,6 +851,10 @@ impl Feed {
         } else {
             None
         };
+        // A texture an instance waited for arrived: its look changes.
+        if !batches && self.assets.arrived(r) {
+            batches = true;
+        }
         // Present rewrites looks every tick: patch changed content in place.
         if !batches && looks_changed && !self.assets.patch_looks(w, r)? {
             batches = true;
@@ -716,13 +884,13 @@ impl Feed {
             // A scene without offsets already has exact propagated globals.
             // Check once per feed, not once per entity's entire parent chain.
             let has_offsets = w.query::<&exact_game::Offset>().iter().next().is_some();
-            let globals = w.globals();
+            let poses = scene::PoseRows::new(w);
             let world_pose = |e| {
-                scene::primitive_endpoint(w, e, || {
+                poses.primitive_endpoint(e, || {
                     if has_offsets {
-                        scene::drawn(w, e)
+                        poses.drawn(e)
                     } else {
-                        globals.get(e)
+                        poses.global(e)
                     }
                 })
             };
@@ -887,7 +1055,7 @@ impl Feed {
             }
             if !initial {
                 for &e in w.fresh() {
-                    if let Some(t) = scene::interpolation_origin(w, e).or_else(|| world_pose(e)) {
+                    if let Some(t) = poses.interpolation_origin(e).or_else(|| world_pose(e)) {
                         self.previous.push((e.index(), floats(t)));
                         self.transforms[1 - self.current].invalidate(e.index() as usize / PAGE);
                     }
@@ -906,17 +1074,17 @@ impl Feed {
                         && if parent_changed {
                             self.parent_changes.get(w, e)
                         } else {
-                            scene::snap(w, e, false)
+                            poses.snap(e, false)
                         }
                     {
-                        let previous = scene::interpolation_origin(w, e).map(floats).unwrap_or(t);
+                        let previous = poses.interpolation_origin(e).map(floats).unwrap_or(t);
                         self.previous.push((e.index(), previous));
                         self.transforms[1 - self.current].invalidate(e.index() as usize / PAGE);
                     }
                 }
                 if parent_changed {
                     for &e in &self.parents {
-                        if !w.has::<Parent>(e) && self.parent_changes.get(w, e) {
+                        if !poses.has_parent(e) && self.parent_changes.get(w, e) {
                             if let Some(t) = world_pose(e) {
                                 self.previous.push((e.index(), floats(t)));
                                 self.transforms[1 - self.current]
@@ -958,6 +1126,7 @@ impl Feed {
             for group in &mut self.groups {
                 group.slots.clear();
             }
+            let viewmodels = w.components::<ViewModel>();
             for ((e, (mesh, _)), &(expected, visible, translucent)) in
                 w.query::<(&Mesh, &Transform)>().iter().zip(drawn)
             {
@@ -975,7 +1144,7 @@ impl Feed {
                 if !visible || translucent {
                     continue;
                 }
-                let viewmodel = w.has::<ViewModel>(e);
+                let viewmodel = viewmodels.has(e);
                 let group = *self.shapes.entry((shape, viewmodel)).or_insert_with(|| {
                     let (v, i) = shape.geometry();
                     let index = self.groups.len();
@@ -1060,7 +1229,9 @@ impl Feed {
                 let len = page_len(first, r.max_slots());
                 let default = material_floats(Material::default());
                 for (i, out) in self.page_scratch[..len * 12]
-                    .chunks_exact_mut(12)
+                    .as_chunks_mut::<12>()
+                    .0
+                    .iter_mut()
                     .enumerate()
                 {
                     if let Some(p) = page
@@ -1147,15 +1318,18 @@ impl Feed {
             w,
             initial,
             initial || self.tick != w.tick(),
-            parent_changed,
+            parent_changed.then_some(&self.parent_changes),
             initial || next.assets != old.assets,
         );
         if material {
             self.glows.clear();
+            let materials = w.components::<Material>();
+            let tints = w.components::<exact_game::Tint>();
+            let meshes = w.components::<Mesh>();
             for (entity, glow) in w.query::<&exact_game::Glow>().iter() {
                 let mut values =
-                    material_floats(w.get::<Material>(entity).map(|m| *m).unwrap_or_default());
-                if let Some(t) = w.get::<exact_game::Tint>(entity) {
+                    material_floats(materials.get(entity).map(|m| *m).unwrap_or_default());
+                if let Some(t) = tints.get(entity) {
                     tinted(&mut values, &t);
                 }
                 values[9..12].copy_from_slice(
@@ -1168,8 +1342,8 @@ impl Feed {
                     material: values,
                     tween: glow.0.clone(),
                     hz: w.hz(),
-                    model: w
-                        .get::<Mesh>(entity)
+                    model: meshes
+                        .get(entity)
                         .is_some_and(|m| matches!(*m, Mesh::Asset(_))),
                 });
             }
@@ -1179,7 +1353,7 @@ impl Feed {
             initial || self.tick != w.tick(),
             moved,
             next.live != old.live || next.membership != old.membership,
-            parent_changed,
+            parent_changed.then_some(&self.parent_changes),
         );
         self.tick = w.tick();
         self.versions = Some(next);

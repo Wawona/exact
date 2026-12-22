@@ -1,0 +1,481 @@
+//! Visibility comes from the native painter's nested scroll/clip geometry.
+use super::*;
+
+/// `EXACT_PICTURES_AT_MOUNT=1`: every mounted picture is asked for, in view
+/// or not. For a host whose rows a reader moves before this presenter hears
+/// of the scroll (the Android canvas host: its window leads the travel, and
+/// the reader draws a mounted row where the scroll has brought it): there a
+/// row is on screen before its box is in this viewport, and a picture asked
+/// for only then came frames late (heavy at 24,000 dp/s: 39% of the view
+/// was pictures not yet there, against 28% once they are asked at mount;
+/// most were held decoded and only waiting to be asked for).
+static AT_MOUNT: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var("EXACT_PICTURES_AT_MOUNT").is_ok_and(|v| v != "0"));
+
+impl<D: DataSource> Presenter<D> {
+    pub(crate) fn sync_canvases(&mut self, frame: bool) -> bool {
+        self.host.sync_canvases(
+            self.brush.scale as f64,
+            frame,
+            &self.assets,
+            &mut self.images,
+        )
+    }
+
+    /// Restore the ordinary image policy after the painted carrier retires boot.
+    #[cfg(target_os = "macos")]
+    pub fn finish_boot_images(&mut self) {
+        if !self.images.boot_visible_only {
+            return;
+        }
+        self.images.finish_boot();
+        // An ordinary first sync asks mounted first loads before boxes exist.
+        // Painted boot defers that pass until its visible frame has displayed.
+        if let Some(error) = self.sync_images_policy(&BTreeMap::new(), true) {
+            self.host.log(error);
+        }
+    }
+
+    /// The images, for a test to set up.
+    #[cfg(test)]
+    pub(crate) fn images_mut(&mut self) -> &mut Images {
+        &mut self.images
+    }
+
+    /// A landed picture needs the next display tick, without waiting for a
+    /// window-system redraw. Painting consumes this demand.
+    pub fn pictures_need_paint(&self) -> bool {
+        self.image_paint_pending
+    }
+
+    /// Loads that arrived since the last call: their sizes reach the kernel.
+    /// Whether anything changed.
+    pub fn poll_images(&mut self) -> bool {
+        self.images.paint_with(self.brush.text.clone());
+        let reports = self.images.poll();
+        // A picture's time to ask again for a failed download has come: the
+        // next paint's sync asks (`Images::sync_visible`).
+        if self.images.retry_due_in().is_some_and(|d| d.is_zero()) {
+            self.dirty = true;
+        }
+        self.apply_image_results(reports)
+    }
+
+    pub(super) fn drain_image_journal(&mut self) {
+        for line in self.images.take_journal() {
+            self.host.log(line);
+        }
+    }
+
+    /// A source's first picture sends its `load`, and a failure for good its
+    /// `error` with the reason, to an image that hears it
+    /// (LLP 1011 §4) and is still that node showing that source, assigned
+    /// that time, as it is sent: since it landed, input, a timer or an
+    /// earlier load's action may have changed any of them. It is sent with
+    /// nothing run before its handler (`Host::dispatch_now`), so the handler
+    /// sees what was checked; what the clock owes runs after, at the loop's
+    /// next advance. A source changed and changed back between two of the
+    /// presenter's image syncs (commits of one advance) was never shown
+    /// changed, and counts as unchanged. Loads are taken one at a time, so a
+    /// source an earlier load's action changes drops the rest's
+    /// (`Images::sync_shown`), and at most as many as were waiting: a handler
+    /// that keeps changing sources can't hold the loop. Whether any was sent.
+    pub(crate) fn deliver_image_loads(&mut self) -> bool {
+        self.drain_image_journal();
+        let mut loads = false;
+        for _ in 0..self.images.load_events.len() {
+            if self.images.load_events.is_empty() {
+                break;
+            }
+            let event = self.images.load_events.remove(0);
+            let same = self.host.kernel().node(event.id).is_some_and(|n| {
+                n.node_type == NodeType::Image
+                    && (u64::from(n.key.index) | (u64::from(n.key.generation) << 32)) == event.key
+                    && n.props.str(PropId::ImageSource) == Some(event.source.as_str())
+            }) && self.images.assignment(event.id) == Some(event.assignment);
+            // Its `load`, or its `error` with the reason (as Apple sends it).
+            let (kind, sent) = match event.error {
+                None => (EventKind::Load, Event::Load),
+                Some(message) => (EventKind::Error, Event::Media(EventKind::Error, message)),
+            };
+            if !same || !(self.host.runner().handlers_of(event.id)).contains(&kind) {
+                continue;
+            }
+            let sent = self.host.dispatch_now(event.id, sent);
+            let after = self.after_commit();
+            if let Some(error) = sent.or(after) {
+                self.host.log(error);
+            }
+            loads = true;
+        }
+        loads
+    }
+
+    /// Milliseconds until the pictures owe a turn: at once while a `load`
+    /// waits to be sent (a picture from the cache lands in a paint's sync,
+    /// with no decode to wake the loop), else when a picture on screen asks
+    /// again for a failed download.
+    pub(crate) fn image_turn_due_in_ms(&self) -> Option<f64> {
+        if !self.images.load_events.is_empty() {
+            return Some(0.0);
+        }
+        self.images.retry_due_in().map(|d| d.as_secs_f64() * 1000.0)
+    }
+
+    /// Before a window's first present after a show: draw its canvases, then
+    /// wait, at most `bound`, while a picture they or a visible image asked
+    /// for is loading (`Images::awaited`), so the window shows with its
+    /// pictures (LLP 1178 D3). A missing or failing file settles at once;
+    /// one still loading at the bound lands in a later frame.
+    pub fn settle_pictures(&mut self, bound: Duration) -> bool {
+        let start = std::time::Instant::now();
+        self.images.paint_with(self.brush.text.clone());
+        self.draw_and_capture_canvases(false);
+        let mut changed = false;
+        loop {
+            let left = bound.saturating_sub(start.elapsed());
+            let reports = self.images.wait_until(left, |images| !images.awaited());
+            changed |= self.apply_image_results(reports);
+            let awaited = self.host.runner().canvas_images_pending() || self.images.awaited();
+            if !awaited || start.elapsed() >= bound {
+                return changed;
+            }
+        }
+    }
+
+    /// Wait for every load in flight (bounded).
+    pub fn wait_images(&mut self, timeout: Duration) -> bool {
+        self.images.paint_with(self.brush.text.clone());
+        self.draw_and_capture_canvases(false);
+        let start = std::time::Instant::now();
+        let mut changed = false;
+        loop {
+            let reports = self.images.wait(timeout.saturating_sub(start.elapsed()));
+            changed |= self.apply_image_results(reports);
+            if !self.host.runner().canvas_images_pending() || start.elapsed() >= timeout {
+                return changed;
+            }
+        }
+    }
+
+    fn apply_image_results(&mut self, reports: Vec<crate::image::Report>) -> bool {
+        let canvases = !self.images.canvas_answers.is_empty();
+        if canvases {
+            self.draw_and_capture_canvases(false);
+            self.image_paint_pending = true;
+        }
+        self.apply_reports(reports) || canvases
+    }
+
+    pub(super) fn apply_reports(&mut self, reports: Vec<crate::image::Report>) -> bool {
+        self.drain_image_journal();
+        // A poster's picture is no natural size, but it paints (LLP 1042.001 D5).
+        let posters = !self.images.posters_changed.is_empty();
+        if posters {
+            self.dirty = true;
+            self.image_paint_pending = true;
+        }
+        let any = !reports.is_empty();
+        if any {
+            if let Some(e) = self.host.set_intrinsics(reports) {
+                eprintln!("exact: {e}");
+            }
+        }
+        if any {
+            self.dirty = true;
+            self.image_paint_pending = true;
+            self.clamp_scroll();
+            self.queue_collections();
+            if let Some(error) = self.refresh_transform_geometry() {
+                self.host.log(error);
+            }
+        }
+        // After the sizes.
+        let loads = self.deliver_image_loads();
+        any || loads || posters
+    }
+
+    /// Read-only geometry walk + ready-pixel acceptance + bounded 4 ms
+    /// reveal wait before a non-geometry frame paints (LLP 1145 D6).
+    pub(crate) fn reveal_before_frame_paint(
+        &mut self,
+        override_scroll: Option<&BTreeMap<ViewId, (f32, f32)>>,
+        page: (f32, f32),
+        shows: &[ViewId],
+        roots: &[ViewId],
+    ) -> Vec<crate::image::Report> {
+        if let Some(cause) = self.host.reveal_cause.take() {
+            self.images.begin_reveal(cause);
+        }
+        let walk = {
+            let host = &self.host;
+            let hidden = |id: ViewId| match shows.is_empty() {
+                true => host.route_visibility(id).0,
+                false => host.route_hidden_but(id, shows),
+            };
+            let presented = |id: ViewId| host.presented(id);
+            let clips = |id: ViewId| host.presented_clip(id);
+            let scroll = override_scroll.unwrap_or(&self.scroll);
+            let scene = crate::paint::reveal_walk::RevealScene {
+                kernel: host.kernel(),
+                hidden: &hidden,
+                roots,
+                presented: &presented,
+                clips: &clips,
+                scroll,
+                page,
+                viewport: self.viewport,
+            };
+            crate::paint::reveal_walk::walk(&self.brush, &scene)
+        };
+        let scrolling =
+            self.reader_dragging() || self.has_active_scroll_end() || self.has_active_wheel_snap();
+        let stage_moving = self.stage_moving();
+        let keep_open = self.collection.pending();
+        let (reports, journal) = self.images.prepare_reveal_before_paint(
+            self.host.kernel(),
+            &walk,
+            self.brush.scale,
+            scrolling,
+            stage_moving,
+            keep_open,
+        );
+        for note in journal {
+            self.host.log(note);
+        }
+        reports
+    }
+
+    pub(super) fn sync_images(&mut self) -> Option<String> {
+        self.sync_images_moved(&BTreeMap::new())
+    }
+
+    /// Which pictures show, when the last paint was moved since (`moved`: by
+    /// scroller, how far its rows moved, in points): those rows' boxes are
+    /// taken where they are now, inside their scroller's box.
+    pub(crate) fn sync_images_moved(
+        &mut self,
+        moved: &BTreeMap<ViewId, (f32, f32)>,
+    ) -> Option<String> {
+        self.sync_images_policy(moved, false)
+    }
+
+    fn sync_images_policy(
+        &mut self,
+        moved: &BTreeMap<ViewId, (f32, f32)>,
+        initial_mounts: bool,
+    ) -> Option<String> {
+        self.drain_image_journal();
+        let epoch = self.host.kernel().epoch();
+        // A tree whose only images are symbols (a list's icons) has nothing
+        // that loads by whether it shows: once synced at this epoch, a move
+        // or a paint finds the same. Walking them all at every pass and
+        // paint was 8% of a fling's thread on a list of icon rows.
+        if self.images.settled == Some(epoch) {
+            return None;
+        }
+        self.prime_zooms();
+        if self.images.order.as_ref().is_none_or(|(e, _)| *e != epoch) {
+            let kernel = self.host.kernel();
+            let order = if kernel.has_type(NodeType::Image) || kernel.has_type(NodeType::Video) {
+                kernel.preorder_where(&self.host.roots(), |t, props| {
+                    t == NodeType::Image
+                        || t == NodeType::Video && props.str(PropId::Poster).is_some()
+                })
+            } else {
+                Vec::new()
+            };
+            self.images.order = Some((epoch, order));
+        }
+        // Both go back below; nothing in between replaces them.
+        let (order_epoch, live) = self.images.order.take().unwrap_or_default();
+        // The pictures' and the row groups' own boxes (each one's first), not
+        // every painted box: found once for this paint's boxes and this
+        // order, and only when a box is asked for (a picture's, or a moved
+        // group's: a list of icon rows asks for none, at every commit).
+        let index = std::cell::OnceCell::new();
+        if let Some((serial, epoch, kept)) = self.images.box_index.take() {
+            if serial == self.boxes_serial && epoch == order_epoch {
+                let _ = index.set(kept);
+            }
+        }
+        // A route the stage still draws (one a push covers, while it slides
+        // out) keeps its pictures, as the painter draws it (`stage_shows`).
+        let shows = self.stage_shows();
+        let host = &self.host;
+        let hidden = |id: ViewId| match shows.is_empty() {
+            true => host.route_visibility(id).0,
+            false => host.route_hidden_but(id, &shows),
+        };
+        let boxes = |id: &ViewId| {
+            let index = index.get_or_init(|| {
+                let mut index = std::collections::HashMap::new();
+                let mut wanted: std::collections::HashSet<ViewId> = live.iter().copied().collect();
+                wanted.extend(self.brush.row_groups().iter().map(|(g, _, _)| *g));
+                for (i, b) in self.boxes.iter().enumerate() {
+                    if wanted.contains(&b.id) {
+                        index.entry(b.id).or_insert(i);
+                    }
+                }
+                index
+            });
+            index.get(id).map(|&i| (i, &self.boxes[i]))
+        };
+        type Shift = (usize, usize, (f32, f32), Option<crate::paint::Rect4>);
+        let shifts: Vec<Shift> = self
+            .brush
+            .row_groups()
+            .iter()
+            .filter_map(|(g, a, b)| {
+                let d = moved.get(g)?;
+                Some((*a, *b, *d, boxes(g).map(|(_, s)| s.rect)))
+            })
+            .collect();
+        self.images.scroll_tracker.update(&self.scroll, moved);
+        let tracker = std::mem::take(&mut self.images.scroll_tracker);
+        let page_travel = tracker.get(PAGE).unwrap_or((0., 0.));
+        let non_page_travel = tracker.has_non_page();
+        let row_groups = self.brush.row_groups();
+        let travel_for = |id: ViewId, box_index: usize| -> (f32, f32) {
+            for (g, a, b) in row_groups.iter().rev() {
+                if (*a..*b).contains(&box_index) {
+                    if let Some(v) = tracker.get(*g) {
+                        return v;
+                    }
+                }
+            }
+            if non_page_travel {
+                let mut cur = host.kernel().node(id).and_then(|n| n.parent);
+                while let Some(parent) = cur {
+                    if let Some(v) = tracker.get(parent) {
+                        return v;
+                    }
+                    cur = host.kernel().node(parent).and_then(|n| n.parent);
+                }
+            }
+            page_travel
+        };
+        let viewport = self.viewport;
+        self.images.screen = (viewport.0 * self.brush.scale, viewport.1 * self.brush.scale);
+        self.images.paint_with(self.brush.text.clone());
+        // Where its painted box is in the viewport: None for a picture with no
+        // painted box (not painted yet, or under `display: none`).
+        let boot_visible_only = self.images.boot_visible_only;
+        let status_sizes = self.images.status_sizes.clone();
+        let bar_sizes = self.images.bar_sizes.clone();
+        let has_picture_zoom = self.zooms.has_picture_zoom();
+        let placed = |id: ViewId| -> crate::image::order::Placement {
+            use crate::image::order::{score_rect, Placement, RANK_UNPLACED};
+            if status_sizes.get(&id).is_some_and(|&s| s > 0)
+                || bar_sizes.get(&id).is_some_and(|&(s, _)| s > 0)
+            {
+                return Placement {
+                    visible: true,
+                    on_screen: true,
+                    rank: 1,
+                    zoom: 1.,
+                };
+            }
+            let zoom = if has_picture_zoom {
+                self.zooms
+                    .picture_zoom(host.kernel(), &self.brush.alerts, id)
+            } else {
+                1.
+            };
+            if hidden(id) {
+                return Placement {
+                    visible: false,
+                    on_screen: false,
+                    rank: RANK_UNPLACED,
+                    zoom,
+                };
+            }
+            let Some((i, b)) = boxes(&id) else {
+                if boot_visible_only {
+                    return host.kernel().node(id).map_or(
+                        Placement {
+                            visible: false,
+                            on_screen: false,
+                            rank: RANK_UNPLACED,
+                            zoom,
+                        },
+                        |n| {
+                            let f = n.frame;
+                            let (on_screen, rank) = score_rect(
+                                (f.x, f.y, f.width, f.height),
+                                None,
+                                viewport,
+                                page_travel,
+                            );
+                            Placement {
+                                visible: on_screen,
+                                on_screen,
+                                rank,
+                                zoom,
+                            }
+                        },
+                    );
+                }
+                return Placement {
+                    visible: true,
+                    on_screen: false,
+                    rank: RANK_UNPLACED,
+                    zoom,
+                };
+            };
+            let (mut x, mut y, w, h) = b.rect;
+            let mut clip = b.clip;
+            let mut moved_any = false;
+            for (_, _, d, port) in shifts
+                .iter()
+                .rev()
+                .filter(|(a, e, _, _)| (*a..*e).contains(&i))
+            {
+                x += d.0;
+                y += d.1;
+                if moved_any {
+                    clip = clip.map(|(cx, cy, cw, ch)| (cx + d.0, cy + d.1, cw, ch));
+                }
+                clip = match (moved_any.then_some(clip).flatten(), *port) {
+                    (Some(c), Some(p)) => Some(crate::paint::intersect(c, p)),
+                    (c, p) => p.or(c),
+                };
+                moved_any = true;
+            }
+            let travel = travel_for(id, i);
+            let (on_screen, rank) = score_rect((x, y, w, h), clip, viewport, travel);
+            let visible = if initial_mounts || *AT_MOUNT {
+                true
+            } else {
+                on_screen
+            };
+            Placement {
+                visible,
+                on_screen,
+                rank,
+                zoom,
+            }
+        };
+        let reports = (self.images).sync_placed(host.kernel(), &live, self.brush.scale, &placed);
+        self.drain_image_journal();
+        self.images.scroll_tracker = tracker;
+        self.images.box_index = index
+            .into_inner()
+            .map(|index| (self.boxes_serial, order_epoch, index));
+        self.images.order = Some((order_epoch, live));
+        let mut reports = reports;
+        reports.extend(self.pictures_out());
+        let painted = !reports.is_empty() || !self.images.posters_changed.is_empty();
+        self.dirty |= painted;
+        self.image_paint_pending |= painted;
+        self.images.settled = self.images.settled_at(epoch, reports.is_empty());
+        if reports.is_empty() {
+            return None;
+        }
+        self.host.set_intrinsics(reports)
+    }
+}
+
+#[cfg(test)]
+#[path = "images_tests.rs"]
+mod tests;

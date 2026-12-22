@@ -7,7 +7,7 @@
 //! colour. An enum is its CSS name, a vector is `[x, y]`, and a clip path is
 //! its canonical text. The engine's and the grid's rows are named, not spelled.
 
-use super::{num, quote};
+use crate::json::{num, quote};
 use exact_kernel::{Color, ColorValue, Dimension, Edge, RowValue, StyleId};
 use std::fmt::Write as _;
 
@@ -31,6 +31,7 @@ pub fn row_json(row: StyleId, v: RowValue<'_>, out: &mut String) {
             quote(&format!("{}{}", num(n as f64), unit.name()), out)
         }
         RowValue::Dimension(Dimension::Auto) => out.push_str("\"auto\""),
+        RowValue::Dimension(Dimension::Keyword(k)) => quote(k.css(), out),
         RowValue::Dimension(Dimension::Points(p)) => {
             let _ = write!(out, "{}", num(p as f64));
         }
@@ -94,14 +95,14 @@ pub fn row_json(row: StyleId, v: RowValue<'_>, out: &mut String) {
         }
         RowValue::LineHeight(v) => match v {
             exact_kernel::LineHeight::Number(n) => {
-                let _ = write!(out, "{}", num(n as f64));
+                let _ = write!(out, "{}", num(n));
             }
             _ => quote(&v.css(), out),
         },
         RowValue::Number(n) => {
             let _ = write!(out, "{}", num(n));
         }
-        RowValue::Color(c) | RowValue::ColorValue(ColorValue::Fixed(c)) => quote(&hex(c), out),
+        RowValue::ColorValue(ColorValue::Fixed(c)) => quote(&hex(c), out),
         RowValue::ColorValue(ColorValue::LightDark(l, d)) => {
             quote(&format!("light-dark({}, {})", hex(l), hex(d)), out)
         }
@@ -131,15 +132,23 @@ pub fn row_json(row: StyleId, v: RowValue<'_>, out: &mut String) {
             let _ = write!(out, "[{},{}]", num(v.x as f64), num(v.y as f64));
         }
         RowValue::ClipPath(p) => quote(&p.css(), out),
+        RowValue::LiftShape(s) => quote(&s.css(), out),
         RowValue::AspectRatio(r) => quote(&r.css(), out),
+        RowValue::AspectFit(r) => quote(&r.css(), out),
         RowValue::DragTimeline(d) => quote(&d.css(), out),
         RowValue::AnimationTimeline(t) => quote(&t.css(), out),
         RowValue::AnimationRange(r) => quote(&r.css(), out),
         RowValue::TimelineScope(s) => quote(&s.css(), out),
+        RowValue::SafeAreaProperties(c) => quote(&c.css(), out),
+        RowValue::TimelineName(n) => quote(&n.css(), out),
+        RowValue::ViewTimelineInset(i) => quote(&i.css(), out),
         RowValue::PositionTryFallbacks(s) => quote(&s.css(), out),
+        RowValue::AnchorInset(s) => quote(s.css(), out),
         RowValue::BackgroundImage(g) | RowValue::MaskImage(g) => quote(&g.css(), out),
         RowValue::TextShadow(s) => quote(&s.css(), out),
+        RowValue::TextDecorationThickness(t) => quote(&t.css(), out),
         RowValue::FontVariations(v) => quote(&v.css(), out),
+        RowValue::FontFeatures(f) => quote(&f.css(), out),
         RowValue::BoxShadow(s) => quote(&s.css(), out),
         RowValue::CornerShape(c) => quote(&c.css(), out),
         RowValue::RotateAxis(a) => quote(&a.css(), out),
@@ -150,12 +159,13 @@ pub fn row_json(row: StyleId, v: RowValue<'_>, out: &mut String) {
         RowValue::DashArray(d) => quote(&d.css(), out),
         RowValue::Transform(t) => quote(&t.css(), out),
         RowValue::TransformOrigin(t) => quote(&t.css(), out),
+        RowValue::ObjectPosition(t) => quote(&t.css(), out),
         RowValue::PaintOrder(p) => quote(&p.css(), out),
         RowValue::Marker(m) => quote(&m.css(), out),
         RowValue::Filter(f) => quote(&f.css(), out),
         RowValue::BackdropFilter(f) => quote(&f.css(), out),
         RowValue::Animations(a) => quote(&a.css(), out),
-        RowValue::Color2(_) | RowValue::Tracks(_) | RowValue::Placement(_) => quote("(grid)", out),
+        RowValue::Tracks(_) | RowValue::Placement(_) => quote("(grid)", out),
     }
 }
 

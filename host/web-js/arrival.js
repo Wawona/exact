@@ -74,7 +74,7 @@ const settings = args => JSON.stringify({
  */
 export function arrivals({ rows, held, preferred, release, raise, say, valueOf }) {
   const extensionOf = row => row.key.slice(0, row.key.indexOf("."));
-  const declaredOf = row => row.key.slice(row.key.indexOf(".") + 1);
+  const declaredOf = row => row.key.slice(row.key.indexOf(".") + 1).split("#")[0];
   const arrivalOf = row => row?.sub?.arrival && typeof row.sub.arrival === "object" ? row.sub.arrival : null;
   const byExtension = new Map();
   for (const row of rows()) { const a = arrivalOf(row); if (a && !byExtension.has(extensionOf(row))) byExtension.set(extensionOf(row), a); }
@@ -144,13 +144,13 @@ export function arrivals({ rows, held, preferred, release, raise, say, valueOf }
       });
       return busy ? { now: { error: "InvalidStateError", message: "busy" } } : { hold: "value" };
     },
-    /** A claim of `row` was just held: a newer write replaces the waiting one. */
-    claimed(row) {
-      const a = arrivalOf(row);
+    /** Call `h` was just held, or its permission granted: a write or lock that now waits on its ticket replaces every other that does. */
+    claimed(h) {
+      const row = h.row, a = arrivalOf(row);
       if (!a || ![a.write, a.lock].includes(declaredOf(row))) return;
       const writes = claims(extensionOf(row), [a.write, a.lock]);
-      writes.pop();
-      for (const c of writes) { say(`${extensionOf(row)}.${declaredOf(c.row)}: replaced by a newer write`); release(c, { error: "AbortError" }); }
+      if (!writes.includes(h)) return;
+      for (const c of writes) if (c !== h) { say(`${extensionOf(row)}.${declaredOf(c.row)}: replaced by a newer write`); release(c, { error: "AbortError" }); }
     },
     /** A send that `stops` the session's claims of its names; false for any other. */
     stops(row) {
@@ -166,7 +166,7 @@ export function arrivals({ rows, held, preferred, release, raise, say, valueOf }
     /** Why `prefer extension key=value` is refused for a field word, or null. */
     refusal(key, v, group) {
       const extension = key.slice(0, key.indexOf(".")), word = key.slice(key.indexOf(".") + 1), a = byExtension.get(extension);
-      if (!a || a.field !== word || v === "clear") return null;
+      if (!a || a.field !== word) return null;
       const from = `${extension}.${a.from}`, tags = Object.hasOwn(group, from) ? group[from] : fixtures(extension, a);
       return (Array.isArray(tags) ? tags : []).some(t => t.id === v) ? null : `prefer extension: no tag \`${v}\` in \`${from}\``;
     },
@@ -187,8 +187,8 @@ export function arrivals({ rows, held, preferred, release, raise, say, valueOf }
             if (system) release(c, { reason: "interrupted", reading: null, message: "background" });
             else { say(`${extension}.${declaredOf(c.row)}: suspended`); suspended.add(c); }
           }
-        } else if (suspended.size) {
-          suspended.clear();
+        } else if (claims(extension, [a.scan]).filter(c => suspended.delete(c)).length) {
+          // Only this extension's scans: the set holds every extension's.
           say(`${extension}: scans resumed`);
           const field = preferred.get(`${extension}.${a.field}`);
           if (typeof field === "string") arrive(extension, a, field);

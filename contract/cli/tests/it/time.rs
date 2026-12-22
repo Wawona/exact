@@ -1,6 +1,8 @@
 //! @ref LLP 1027.000.000 — the date is a host fact: unknown (0) at bake and
 //! boot, then one commit when the host says it; refused when implausible.
 //! And tasks that wait for state (LLP 1092 D7–D11), below.
+use crate::scratch::Scratch;
+use crate::source::{boxed, Source};
 use exact_kernel::Kernel;
 use exact_runner::{DataError, DataSource, Runner, RunnerError, Value};
 
@@ -13,7 +15,7 @@ impl DataSource for NoData {
 
 const APP: &str = "shape Time\n  epochAtZero: number\n  utcOffset: number\ncomponent App\n  resource time = exactTime() as shape Time\n  derive date = time.epochAtZero + performanceNow()\n  view\n    text `${date}/${time.utcOffset}` testId=\"date\"\n";
 
-fn text(r: &Runner<NoData>) -> String {
+fn text(r: &Runner<Source>) -> String {
     let key = r.kernel().find_by_test_id("date")[0];
     let node = r.kernel().node_by_key(key).unwrap();
     node.props
@@ -24,10 +26,10 @@ fn text(r: &Runner<NoData>) -> String {
 
 #[test]
 fn the_date_arrives_as_one_commit_and_bad_facts_are_refused() {
-    let plan = contract::bake(contract::compile(APP).unwrap(), NoData).unwrap();
+    let plan = contract::bake(contract::compile(APP).unwrap(), boxed(NoData)).unwrap();
     let mut r = Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -49,17 +51,44 @@ fn the_date_arrives_as_one_commit_and_bad_facts_are_refused() {
     assert_eq!(text(&r), "1790000000000/120");
 }
 
+#[test]
+fn a_child_reads_the_host_clock_after_its_slots_exist() {
+    let app = r#"shape Time
+  epochAtZero: number
+  utcOffset: number
+component App
+  view
+    Clock()
+component Clock
+  resource time = exactTime() as shape Time else empty(epochAtZero=-1)
+  view
+    text `${time.epochAtZero}/${time.utcOffset}` testId="date"
+"#;
+    let plan = contract::bake(contract::compile(app).unwrap(), boxed(NoData)).unwrap();
+    let mut r = Runner::boot(
+        plan,
+        boxed(NoData),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    assert_eq!(text(&r), "0/0");
+    r.set_time(1_790_000_000_000.0, 120.0).unwrap();
+    assert_eq!(text(&r), "1790000000000/120");
+}
+
 /// A host that knows the date at launch boots under it: the first frame
 /// reads it, and telling the same fact after commits nothing; an invalid
 /// fact boots on zero, as before.
 #[test]
 fn a_date_known_at_launch_is_read_from_the_first_frame() {
-    let plan = contract::bake(contract::compile(APP).unwrap(), NoData).unwrap();
+    let plan = contract::bake(contract::compile(APP).unwrap(), boxed(NoData)).unwrap();
     let boot = |time| {
         exact_runner::time::launching(time, || {
             Runner::boot(
                 plan.clone(),
-                NoData,
+                boxed(NoData),
                 Kernel::with_monospace(),
                 Default::default(),
                 "/",
@@ -83,7 +112,7 @@ fn a_date_known_at_launch_is_read_from_the_first_frame() {
     let outside = || {
         Runner::boot(
             plan.clone(),
-            NoData,
+            boxed(NoData),
             Kernel::with_monospace(),
             Default::default(),
             "/",
@@ -105,7 +134,7 @@ fn a_date_known_at_launch_is_read_from_the_first_frame() {
 #[test]
 fn a_live_clock_known_at_launch_starts_a_fresh_runners_clock() {
     const TIMER_APP: &str = "component App\n  state ticks = 0\n  task tick mount\n    after(10000, step)\n  action step\n    ticks = ticks + 1\n  view\n    text `${ticks}/${performanceNow()}` testId=\"date\"\n";
-    let plan = contract::bake(contract::compile(TIMER_APP).unwrap(), NoData).unwrap();
+    let plan = contract::bake(contract::compile(TIMER_APP).unwrap(), boxed(NoData)).unwrap();
     let boot = |clock: Option<f64>| {
         let launch = exact_runner::time::Launch {
             clock,
@@ -114,7 +143,7 @@ fn a_live_clock_known_at_launch_starts_a_fresh_runners_clock() {
         exact_runner::time::launching_with(launch, || {
             Runner::boot(
                 plan.clone(),
-                NoData,
+                boxed(NoData),
                 Kernel::with_monospace(),
                 Default::default(),
                 "/",
@@ -144,7 +173,7 @@ fn a_live_clock_known_at_launch_starts_a_fresh_runners_clock() {
 #[test]
 fn a_place_known_at_launch_is_read_from_the_first_frame() {
     const PLACE_APP: &str = "shape Time\n  locale: string\n  timeZone: string\n  seed: number\ncomponent App\n  resource time = exactTime() as shape Time\n  view\n    text `${time.locale}/${time.timeZone}/${time.seed}` testId=\"date\"\n";
-    let plan = contract::bake(contract::compile(PLACE_APP).unwrap(), NoData).unwrap();
+    let plan = contract::bake(contract::compile(PLACE_APP).unwrap(), boxed(NoData)).unwrap();
     let boot = |place: Option<exact_runner::time::Place>| {
         let launch = exact_runner::time::Launch {
             place,
@@ -153,7 +182,7 @@ fn a_place_known_at_launch_is_read_from_the_first_frame() {
         exact_runner::time::launching_with(launch, || {
             Runner::boot(
                 plan.clone(),
-                NoData,
+                boxed(NoData),
                 Kernel::with_monospace(),
                 Default::default(),
                 "/",
@@ -183,7 +212,7 @@ fn a_place_known_at_launch_is_read_from_the_first_frame() {
 #[test]
 fn the_format_locale_answers_the_locale_until_a_host_tells_one() {
     const APP: &str = "shape Time\n  locale: string\n  formatLocale: string\ncomponent App\n  resource time = exactTime() as shape Time\n  view\n    text `${time.locale}/${time.formatLocale}` testId=\"date\"\n";
-    let plan = contract::bake(contract::compile(APP).unwrap(), NoData).unwrap();
+    let plan = contract::bake(contract::compile(APP).unwrap(), boxed(NoData)).unwrap();
     let boot = |place: Option<exact_runner::time::Place>| {
         let launch = exact_runner::time::Launch {
             place,
@@ -192,7 +221,7 @@ fn the_format_locale_answers_the_locale_until_a_host_tells_one() {
         exact_runner::time::launching_with(launch, || {
             Runner::boot(
                 plan.clone(),
-                NoData,
+                boxed(NoData),
                 Kernel::with_monospace(),
                 Default::default(),
                 "/",
@@ -246,7 +275,8 @@ fn the_bake_compiles_no_answer_asked_at_its_unknown_date() {
         }
     }
     let ready = || std::rc::Rc::new(std::cell::Cell::new(true));
-    let plan = contract::bake(contract::compile(LIBRARY).unwrap(), Library(ready())).unwrap();
+    let plan =
+        contract::bake(contract::compile(LIBRARY).unwrap(), boxed(Library(ready()))).unwrap();
     let compiled = |name: &str| {
         plan.resources
             .iter()
@@ -264,14 +294,14 @@ fn the_bake_compiles_no_answer_asked_at_its_unknown_date() {
     let mut r = exact_runner::time::launching(Some(at), || {
         Runner::boot(
             plan.clone(),
-            Library(loaded.clone()),
+            boxed(Library(loaded.clone())),
             Kernel::with_monospace(),
             Default::default(),
             "/",
         )
     })
     .unwrap();
-    let shown = |r: &Runner<Library>| {
+    let shown = |r: &Runner<Source>| {
         let key = r.kernel().find_by_test_id("date")[0];
         let node = r.kernel().node_by_key(key).unwrap();
         node.props
@@ -360,7 +390,7 @@ component App
             })
         }
     }
-    let plan = contract::bake(contract::compile(APP).unwrap(), Source).unwrap();
+    let plan = contract::bake(contract::compile(APP).unwrap(), boxed(Source)).unwrap();
     let compiled = |name: &str| {
         plan.resources
             .iter()
@@ -413,7 +443,7 @@ fn the_resources_reading_the_date_are_found_in_one_pass() {
     let plan = contract::compile(&src).unwrap();
     let r = Runner::boot(
         plan,
-        Source,
+        boxed(Source),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -430,10 +460,10 @@ const PLACED: &str = "shape Time\n  epochAtZero: number\n  locale: string\n  tim
 
 #[test]
 fn the_locale_and_zone_arrive_beside_the_date_and_bad_ones_are_refused() {
-    let plan = contract::bake(contract::compile(PLACED).unwrap(), NoData).unwrap();
+    let plan = contract::bake(contract::compile(PLACED).unwrap(), boxed(NoData)).unwrap();
     let mut r = Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -473,10 +503,10 @@ fn the_locale_and_zone_arrive_beside_the_date_and_bad_ones_are_refused() {
 #[test]
 fn the_launch_seed_arrives_as_a_host_fact_and_nothing_else_is_one() {
     const SEEDED: &str = "shape Time\n  seed: number\n  locale: string\ncomponent App\n  resource time = exactTime() as shape Time\n  view\n    text `${time.seed}|${time.locale}` testId=\"date\"\n";
-    let plan = contract::bake(contract::compile(SEEDED).unwrap(), NoData).unwrap();
+    let plan = contract::bake(contract::compile(SEEDED).unwrap(), boxed(NoData)).unwrap();
     let mut r = Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -567,11 +597,15 @@ impl DataSource for Gated {
     }
 }
 
-fn gated(src: &str, data: Gated) -> Runner<Gated> {
-    let plan = contract::bake(contract::compile(src).unwrap(), Gated { flag: data.flag }).unwrap();
+fn gated(src: &str, data: Gated) -> Runner<Source> {
+    let plan = contract::bake(
+        contract::compile(src).unwrap(),
+        boxed(Gated { flag: data.flag }),
+    )
+    .unwrap();
     Runner::boot(
         plan,
-        data,
+        boxed(data),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -579,7 +613,7 @@ fn gated(src: &str, data: Gated) -> Runner<Gated> {
     .unwrap()
 }
 
-fn num(r: &Runner<Gated>, slot: &str) -> f64 {
+fn num(r: &Runner<Source>, slot: &str) -> f64 {
     r.slot(slot).and_then(Value::as_number).unwrap()
 }
 
@@ -885,7 +919,7 @@ component App
   view
     text `${ticks}`
 ";
-    let jump = |r: &mut Runner<Gated>, to: f64| loop {
+    let jump = |r: &mut Runner<Source>, to: f64| loop {
         let a = r.advance_until_request(to);
         assert!(a.error.is_none());
         let requests = r.take_requests();
@@ -951,11 +985,11 @@ component Row
       text `${n}` testId=`n-${id}`
 ";
     let mut r = gated(src, Gated::default());
-    let row = |r: &Runner<Gated>| {
+    let row = |r: &Runner<Source>| {
         let key = r.kernel().find_by_test_id("row-a")[0];
         r.kernel().node_by_key(key).unwrap().id
     };
-    let label = |r: &Runner<Gated>| {
+    let label = |r: &Runner<Source>| {
         let k = r.kernel();
         let key = k.find_by_test_id("n-a")[0];
         let node = k.node_by_key(key).unwrap();
@@ -1031,6 +1065,164 @@ fn a_gate_takes_a_bool_a_key_a_scalar_and_neither_reads_the_clock() {
     contract::compile(&src("when toast != \"\" key=n")).unwrap();
 }
 
+fn clock_gate_app(fns: &str, derives: &str, task: &str) -> String {
+    format!(
+        "{fns}\ncomponent App
+  state start = 0
+  state shownFor = 0
+  state xs = [1, 2]
+  state toast = \"x\"
+{derives}
+  action clear()
+    toast = \"\"
+  {task}
+  view
+    text toast
+"
+    )
+}
+
+#[test]
+fn clock_gates_distinguish_a_derive_from_its_function() {
+    for name in ["since", "elapsed"] {
+        for (declaration, id, what) in [
+            (
+                format!("task hide when {name} > 5000\n    after(1000, clear)"),
+                "analyze-task-gate-clock",
+                "`task hide`'s gate",
+            ),
+            (
+                format!("task hide key={name}\n    after(1000, clear)"),
+                "analyze-task-gate-clock",
+                "`task hide`'s key",
+            ),
+            (
+                format!("sequence hide when {name} > 5000\n    play([], bpm=120)"),
+                "analyze-task-gate-clock",
+                "`sequence hide`'s gate",
+            ),
+            (
+                format!("sequence hide key={name}\n    play([], bpm=120)"),
+                "analyze-task-gate-clock",
+                "`sequence hide`'s key",
+            ),
+            (
+                format!("sequence hide when true\n    play([], bpm={name})"),
+                "analyze-sequence-clock",
+                "`sequence hide`'s `bpm`",
+            ),
+        ] {
+            let src = clock_gate_app(
+                "fn elapsed(start: number): number = performanceNow() - start",
+                &format!("  derive {name} = elapsed(start)"),
+                &declaration,
+            );
+            let e = contract::compile(&src).expect_err(&src);
+            assert_eq!(e.id, id, "{src}: {e}");
+            assert!(
+                e.message.starts_with(&format!(
+                    "{what} reads `performanceNow()` through `{name}`."
+                )),
+                "{src}: {e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn clock_gates_respect_function_parameters() {
+    for parameter in ["ms", "elapsed"] {
+        let fns = format!("fn late({parameter}: number): bool = {parameter} > 5000");
+        for declaration in [
+            "task hide when late(shownFor)\n    after(1000, clear)",
+            "task hide key=late(shownFor)\n    after(1000, clear)",
+            "sequence hide when late(shownFor)\n    play([], bpm=120)",
+            "sequence hide key=late(shownFor)\n    play([], bpm=120)",
+        ] {
+            let src = clock_gate_app(
+                &fns,
+                "  derive elapsed = performanceNow() - start",
+                declaration,
+            );
+            contract::compile(&src).unwrap_or_else(|e| panic!("{src}: {e}"));
+        }
+    }
+}
+
+#[test]
+fn clock_gates_respect_arrow_and_match_binders() {
+    for expr in [
+        "xs.filter(elapsed => elapsed > 1).length > 0",
+        "xs.filter((x, elapsed) => elapsed > 1).length > 0",
+        "match some(shownFor) { case some(elapsed) => elapsed > 5000, case none => false }",
+        "xs.filter(elapsed => xs.filter(x => elapsed > x).length > 0).length > 0",
+    ] {
+        for declaration in [
+            format!("task hide when {expr}\n    after(1000, clear)"),
+            format!("sequence hide when {expr}\n    play([], bpm=120)"),
+        ] {
+            let src = clock_gate_app(
+                "",
+                "  derive elapsed = performanceNow() - start",
+                &declaration,
+            );
+            contract::compile(&src).unwrap_or_else(|e| panic!("{src}: {e}"));
+        }
+    }
+}
+
+#[test]
+fn clock_gates_keep_reads_outside_local_scopes() {
+    for expr in [
+        "late(shownFor) or late(elapsed)",
+        "xs.filter(elapsed => elapsed > 1).length > elapsed",
+        "match some(shownFor) { case some(elapsed) => elapsed > 5000, case none => elapsed > 0 }",
+        "match some(elapsed) { case some(elapsed) => elapsed > 5000, case none => false }",
+        "xs.filter(elapsed => since > elapsed).length > 0",
+        "xs.filter(elapsed => late(elapsed)).length > since",
+    ] {
+        let src = clock_gate_app(
+            "fn late(elapsed: number): bool = elapsed > 5000",
+            "  derive elapsed = performanceNow() - start\n  derive since = elapsed",
+            &format!("task hide when {expr}\n    after(1000, clear)"),
+        );
+        let e = contract::compile(&src).expect_err(&src);
+        assert_eq!(e.id, "analyze-task-gate-clock", "{src}: {e}");
+    }
+}
+
+#[test]
+fn clock_gates_bind_a_let_only_in_its_body() {
+    use contract_syntax::Expr;
+
+    for (value, reads_clock) in [("shownFor", false), ("elapsed", true)] {
+        let src = clock_gate_app(
+            "",
+            "  derive elapsed = performanceNow() - start",
+            "task hide when elapsed > 5000\n    after(1000, clear)",
+        );
+        let file = contract_syntax::parse(&src).unwrap();
+        let mut checked = contract_types::check(&file, contract_lower::tags::style).unwrap();
+        // `Let` is compiler-only, so install it in the expanded gate.
+        let gate = &mut checked.expanded.root.tasks[0].gate;
+        let body = gate.take().unwrap();
+        let span = body.span();
+        *gate = Some(Expr::Let {
+            name: "elapsed".into(),
+            value: Box::new(Expr::Ident(value.into(), span)),
+            body: Box::new(body),
+            span,
+        });
+        match contract_analyze::check(&checked) {
+            Ok(_) => assert!(!reads_clock, "{value}"),
+            Err(e) => {
+                assert!(reads_clock, "{value}: {e}");
+                assert_eq!(e.id, "analyze-task-gate-clock", "{value}: {e}");
+            }
+        }
+    }
+}
+
 /// @ref LLP 1109 D1 — `now()` is deleted, not deprecated: wherever an
 /// expression may call it, it is refused at its own span with both repairs
 /// in one sentence, and an app's `fn now` still shadows nothing away.
@@ -1091,13 +1283,15 @@ fn now_is_refused_with_both_repairs_at_its_span() {
 fn live_resource_arguments_warn_through_derives_and_functions_but_sampled_state_does_not() {
     let file = contract_syntax::parse(
         r#"
+fn forwardedClock(): number = laterClock()
+fn laterClock(): number = clockValue()
 fn clockValue(): number = performanceNow()
 shape Reply
   value: number
 component App
-  state sampledAt = 0
-  derive live = clockValue() + 1
+  state sampledAt = performanceNow()
   derive forwarded = live
+  derive live = forwardedClock() + 1
   resource direct = read(performanceNow()) as shape Reply else empty()
   resource indirect = read(forwarded) as shape Reply else empty()
   resource context = read() with performanceNow() as shape Reply else empty()
@@ -1120,9 +1314,83 @@ component App
 }
 
 #[test]
+fn resource_clock_advice_preserves_lexical_scope() {
+    let file = contract_syntax::parse(
+        r#"
+fn clockValue(): number = performanceNow()
+fn sampled(clockValue: number): number = clockValue
+fn sampledAt(): number = performanceNow()
+fn callback(): number[] = [1].map((clockValue) => clockValue)
+fn matched(): number = match some(1) { case some(clockValue) => clockValue, case none => 0 }
+fn fallback(): number = match none { case some(clockValue) => clockValue, case none => clockValue() }
+shape Reply
+  value: number
+component App
+  state sampledAt = performanceNow()
+  derive forwarded = sampledAt
+  resource parameter = read(sampled(1)) as shape Reply else empty()
+  resource arrow = read(callback().length) as shape Reply else empty()
+  resource matched = read(matched()) as shape Reply else empty()
+  resource fallback = read(fallback()) as shape Reply else empty()
+  resource nested = read([1].map((clockValue) => match some(2) { case some(item) => clockValue + item, case none => clockValue }).length) as shape Reply else empty()
+  resource liveArrow = read([1].map((item) => clockValue() + item).length) as shape Reply else empty()
+  resource sibling = read([1].map((clockValue) => clockValue).length + clockValue()) as shape Reply else empty()
+  resource argument = read(sampled(clockValue())) as shape Reply else empty()
+  resource state = read(forwarded) as shape Reply else empty()
+  view
+    text parameter.value
+"#,
+    )
+    .unwrap();
+    let warnings = contract_analyze::resource_clock_warnings(&file);
+    let expected = ["fallback", "liveArrow", "sibling", "argument"];
+    assert_eq!(warnings.len(), expected.len(), "{warnings:?}");
+    for (warning, name) in warnings.iter().zip(expected) {
+        assert!(warning.message.contains(&format!("`{name}`")), "{warning}");
+    }
+}
+
+#[test]
+fn resource_clock_advice_tracks_let_values_in_their_scope() {
+    use contract_syntax::Expr;
+    let mut file = contract_syntax::parse(
+        "component App\n  resource reply = read(0) as shape Reply else empty()\n  view\n    text reply.value\n",
+    )
+    .unwrap();
+    let span = file.components[0].resources[0].span;
+    let clock = Expr::Call("performanceNow".into(), Vec::new(), span);
+    let name = "value".to_string();
+    let read = Expr::Ident(name.clone(), span);
+    for (value, body, warns) in [
+        (clock.clone(), read.clone(), true),
+        (clock.clone(), Expr::Number(0.0, span), false),
+        (
+            clock,
+            Expr::Let {
+                name: name.clone(),
+                value: Box::new(Expr::Number(0.0, span)),
+                body: Box::new(read),
+                span,
+            },
+            false,
+        ),
+    ] {
+        file.components[0].resources[0].args = vec![Expr::Let {
+            name: name.clone(),
+            value: Box::new(value),
+            body: Box::new(body),
+            span,
+        }];
+        assert_eq!(
+            contract_analyze::resource_clock_warnings(&file).len(),
+            usize::from(warns)
+        );
+    }
+}
+
+#[test]
 fn resource_clock_advice_keeps_json_build_success_and_stdout_valid() {
-    let root = std::env::temp_dir().join(format!("exact-clock-advice-{}", std::process::id()));
-    std::fs::create_dir_all(&root).unwrap();
+    let root = Scratch::new(format!("exact-clock-advice-{}", std::process::id()));
     let path = root.join("app.contract");
     std::fs::write(&path, "shape Reply\n  value: number\ncomponent App\n  resource reply = read(performanceNow()) as shape Reply else empty()\n  view\n    text `${reply.value}`\n").unwrap();
     let run = std::process::Command::new(env!("CARGO_BIN_EXE_contract"))
@@ -1149,6 +1417,53 @@ fn resource_clock_advice_keeps_json_build_success_and_stdout_valid() {
         .args(["build", path.to_str().unwrap()])
         .output()
         .unwrap();
-    assert!(String::from_utf8_lossy(&human.stderr).contains("analyze-resource-clock"));
+    // Each as the editor's problem matcher reads a warning (editors/vscode,
+    // `$exact-contract`): `file:line:col warning [id] message`.
+    let stderr = String::from_utf8_lossy(&human.stderr);
+    let advice: Vec<_> = stderr
+        .lines()
+        .filter(|l| l.contains("analyze-resource-clock"))
+        .collect();
+    assert!(!advice.is_empty(), "{stderr}");
+    for line in advice {
+        let (at, _) = line
+            .split_once(" warning [analyze-resource-clock] ")
+            .unwrap_or_else(|| panic!("{line}"));
+        let mut parts = at.rsplitn(3, ':');
+        let numbers = [parts.next(), parts.next()];
+        assert!(
+            numbers
+                .iter()
+                .all(|n| n.is_some_and(|n| n.parse::<u32>().is_ok())),
+            "{line}"
+        );
+        assert!(
+            parts
+                .next()
+                .is_some_and(|file| file.ends_with("app.contract")),
+            "{line}"
+        );
+    }
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn child_task_when_and_key_read_derives_referenced_only_by_the_task() {
+    let src = "component App\n  view\n    Child(open=true)\ncomponent Child\n  props\n    open: bool\n  state ticks = 0\n  derive under = ticks < 3\n  derive armed = open and under\n  derive phase = `p${ticks}`\n  action tick\n    ticks = ticks + 1\n  task pulse when armed key=phase\n    after(10, tick)\n  view\n    text `${ticks}` testId=\"date\"\n";
+    let plan = contract::bake(contract::compile(src).unwrap(), boxed(NoData)).unwrap();
+    let mut r = Runner::boot(
+        plan,
+        boxed(NoData),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    assert_eq!(text(&r), "0");
+    for (t, want) in [(10.0, "1"), (20.0, "2"), (30.0, "3")] {
+        assert_eq!(r.timer_due_ms(), Some(t));
+        r.advance(t).unwrap();
+        assert_eq!(text(&r), want);
+    }
+    assert_eq!(r.timer_due_ms(), None);
 }

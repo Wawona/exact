@@ -6,7 +6,6 @@
   "start_url": "/",
   "display": "standalone",
   "theme_color": "#fd297b",
-  "background_color": "#ffffff",
   "icons": [
     {
       "src": "assets/icon.png",
@@ -44,5 +43,6 @@
       "ios": "0",
       "linux": "0"
     }
-  }
+  },
+  "rust": { "data": { "crate": "spark-data", "type": "spark_data::Profiles", "source": "spark_data::Profiles" } }
 }

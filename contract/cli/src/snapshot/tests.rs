@@ -3,7 +3,11 @@ use crate::{Manifest, Widget};
 use exact_plan::Plan;
 use serde_json::json;
 
-fn widget() -> Widget {
+/// The host work these tests hand out (LLP 1047.001 D12).
+struct TestWork;
+impl exact_runner::HostWork for TestWork {}
+
+pub(super) fn widget() -> Widget {
     Widget {
         requires_secrets: false,
         kind: "next-trains".into(),
@@ -15,10 +19,11 @@ fn widget() -> Widget {
         props: "Props".into(),
         refresh: "refreshCard".into(),
         preview: json!({"title":"Next train"}),
+        configuration: None,
     }
 }
 
-fn source(view: &str, declarations: &str, members: &str) -> String {
+pub(super) fn source(view: &str, declarations: &str, members: &str) -> String {
     format!("shape Props\n  title: string\n{declarations}\ncomponent App\n  state nowMs = 0\n  action tick\n    nowMs = performanceNow()\n  task ticker mount\n    every(1000, tick)\n  view\n    scroll height=100\n      text nowMs.toString()\ncomponent Card\n  props\n    title: string\n{members}  view\n{view}\n")
 }
 
@@ -85,7 +90,7 @@ fn entry_shares_route_urls_and_only_reachable_types_and_helpers() {
 
 #[test]
 fn the_family_size_is_injected_and_no_resource_is_declared() {
-    let shape = "shape Viewport\n  width: number\n  height: number\n  prefersColorScheme: string";
+    let shape = "shape Viewport\n  width: number\n  height: number\n  prefersColorScheme: string\n  orientationType: string\n  orientationAngle: number";
     let inject = "  inject\n    snapshot_viewport: Viewport\n";
     let src = source(
         "    column\n      if snapshot_viewport.height < 100\n        text title testId=\"short\"\n      else\n        text `${title} ${snapshot_viewport.width}` testId=\"tall\"",
@@ -340,6 +345,60 @@ fn manifest_and_preview_are_checked_and_no_widgets_is_unchanged() {
 }
 
 #[test]
+fn preview_refusals_name_the_field_and_written_type() {
+    let src = "shape Props\n  count: number\n  tags: string[]\ncomponent Card\n  props\n    count: number\n    tags: string[]\n  view\n    text count.toString()\n";
+    let mut w = widget();
+    w.preview = json!({"count":7,"tags":[]});
+    compile(src, &w).unwrap();
+    for (value, says) in [
+        (
+            json!({"count":"7","tags":[]}),
+            "`count`: \"7\" does not match number",
+        ),
+        (json!({"tags":[]}), "missing `count`; add it to preview"),
+        (json!({"count":7}), "missing `tags`; add it to preview"),
+        (
+            json!({"count":7,"tags":false}),
+            "`tags`: false does not match string[]",
+        ),
+        (
+            json!({"count":7,"tags":[7]}),
+            "`tags`: 7 does not match string",
+        ),
+        (
+            json!({"count":7,"tags":[],"extra":true}),
+            "does not match Props",
+        ),
+        (
+            json!({"tags":[],"extra":true}),
+            "missing `count`; add it to preview",
+        ),
+    ] {
+        w.preview = value;
+        let errors = compile(src, &w).unwrap_err();
+        assert_eq!(errors[0].id, "snapshot-entry", "{errors:?}");
+        assert!(errors[0].message.contains(says), "{errors:?}");
+        assert!(!errors[0].message.contains("Span {"), "{errors:?}");
+    }
+}
+
+#[test]
+fn viewport_refusal_uses_the_written_type() {
+    let errors = compile(
+        &source(
+            "    text title",
+            "",
+            "  inject\n    snapshot_viewport: number[]\n",
+        ),
+        &widget(),
+    )
+    .unwrap_err();
+    assert_eq!(errors[0].id, "snapshot-viewport", "{errors:?}");
+    assert!(errors[0].message.contains("not `number[]`"), "{errors:?}");
+    assert!(!errors[0].message.contains("Span {"), "{errors:?}");
+}
+
+#[test]
 fn manifest_entries_do_not_change_the_app_plan() {
     let temp = TempDir::new();
     let dir = &temp.0;
@@ -387,7 +446,41 @@ fn caltrain_entry_reaches_only_its_departure_card() {
     assert_eq!(entry.resources.len(), 1);
     assert_eq!(entry.str(entry.resources[0].source), "exactViewport");
     assert_eq!(entry.actions.len(), 0);
-    assert_eq!(entry.slots.len(), 1);
+    assert_eq!(entry.slots.len(), 2);
+}
+
+/// LLP 1126.002 D4: a TypeScript app ships its watch entry when the watch
+/// plan calls none of app.ts's sources, and is refused, naming them, when it does.
+#[test]
+fn a_typescript_apps_watch_entry_is_refused_only_when_it_reaches_app_ts() {
+    let temp = TempDir::new();
+    let dir = &temp.0;
+    std::fs::write(dir.join("app.contract"), source("    text title", "", "")).unwrap();
+    std::fs::write(dir.join("app.ts"), "export {};\n").unwrap();
+    std::fs::write(
+        dir.join("app.json"),
+        json!({"app":{"id":"test.watch","name":"Test"},"watch":{"source":"watch.contract","component":"Wrist"}}).to_string(),
+    )
+    .unwrap();
+    let watch = |extra: &str| {
+        format!("shape Clock\n  epochAtZero: number\n\nshape Train\n  id: string\n\ncomponent Wrist\n  resource clock = exactTime() as shape Clock\n{extra}  view\n    text \"Next train\"\n")
+    };
+    std::fs::write(dir.join("watch.contract"), watch("")).unwrap();
+    let manifest = Manifest::read(dir).unwrap();
+    let entries = compile_entries(dir, &manifest).unwrap();
+    assert!(super::entry::watch_app_sources(&entries["watch"].plan).is_empty());
+    std::fs::write(
+        dir.join("watch.contract"),
+        watch("  resource trains = board(\"mv\") as shape Train[]\n"),
+    )
+    .unwrap();
+    let refused = compile_entries(dir, &manifest).unwrap_err();
+    assert_eq!(refused[0].id, "watch-typescript", "{refused:?}");
+    assert!(
+        refused[0].message.contains("`board`"),
+        "{}",
+        refused[0].message
+    );
 }
 
 struct TempDir(std::path::PathBuf);
@@ -499,31 +592,46 @@ fn images_are_local_and_clock_reads_are_refused_even_on_live_leaves() {
 }
 
 #[test]
-fn fonts_keep_only_reachable_literal_families() {
+fn reached_bundled_fonts_are_refused_and_runtime_families_bake_without_faces() {
     let temp = TempDir::new();
-    std::fs::create_dir(temp.0.join("assets")).unwrap();
-    std::fs::copy(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../scripts/fixtures/fonts/assets/DejaVuSans.ttf"),
-        temp.0.join("assets/font.ttf"),
-    )
-    .unwrap();
     let manifest = Manifest {
         id: "test.fonts".into(),
         name: "Test".into(),
         declared: true,
         json: json!({"widgets":[{"kind":"next-trains","component":"Card","props":"Props","refresh":"refreshCard","families":["systemSmall"],"preview":{"title":"system-ui"}}]}),
     };
-    let fonts = "font \"A\" = \"assets/font.ttf\"\nfont \"B\" = \"assets/font.ttf\"\nfont \"Unused\" = \"assets/missing.ttf\"";
-    for (family, count) in [("(title == \"a\" ? \"A\" : \"B\")", 2), ("title", 0)] {
+    let fonts = "font \"A\" = \"assets/a.ttf\"\nfont \"B\" = \"assets/b.ttf\"\nfont \"Unused\" = \"assets/c.ttf\"";
+    let write = |family: &str| {
         std::fs::write(
             temp.0.join("app.contract"),
             source(&format!("    text title font-family={family}"), fonts, ""),
         )
-        .unwrap();
-        let entries = compile_entries(&temp.0, &manifest).unwrap();
-        assert_eq!(entries["next-trains"].plan.faces.len(), count);
+        .unwrap()
+    };
+    write("(title == \"x\" ? \"a\" : \"B, system-ui\")");
+    let errors = compile_entries(&temp.0, &manifest).unwrap_err();
+    let refused: Vec<_> = errors
+        .iter()
+        .filter(|e| e.id == "snapshot-font-bundled")
+        .collect();
+    assert_eq!(refused.len(), 2, "{errors:?}");
+    // Each is at its use and names the font as declared, whatever its case.
+    let written = std::fs::read_to_string(temp.0.join("app.contract")).unwrap();
+    let used = written.lines().position(|l| l.contains("font-family"));
+    for family in ["`A`", "`B`"] {
+        assert!(
+            refused
+                .iter()
+                .any(|e| Some(e.span.line as usize) == used.map(|l| l + 1)
+                    && e.message.contains(family)
+                    && e.message.contains("`system-ui`")),
+            "{errors:?}"
+        );
     }
+    assert_ne!(refused[0].span.col, refused[1].span.col, "{errors:?}");
+    write("title");
+    let entries = compile_entries(&temp.0, &manifest).unwrap();
+    assert!(entries["next-trains"].plan.faces.is_empty());
 }
 
 #[test]
@@ -747,7 +855,10 @@ fn refresh_checks_distinguish_pending_sources_and_result_mismatches() {
             plan,
         },
     )]);
-    let mut pending = Data(Ok(Answer::Later(Request::continuation(7))), false);
+    let mut pending = Data(
+        Ok(Answer::Later(Request::continuation::<TestWork>(7))),
+        false,
+    );
     check_refreshes(&entries, &mut pending).unwrap();
     assert!(pending.1);
     check_refreshes(
@@ -909,6 +1020,11 @@ fn snapshot_v1_refusals_have_the_driver_edit() {
             "sRGB colour",
         ),
         (
+            r#"progress value=0.5 accent-color="color(display-p3 1 0 0)""#,
+            "snapshot-color",
+            "sRGB colour",
+        ),
+        (
             r#"view background-color="light-dark(red, oklch(70% 0.3 60))""#,
             "snapshot-color",
             "sRGB colour",
@@ -994,6 +1110,9 @@ fn snapshot_v1_admitted_paint_and_layout_bake() {
         r#"image "app:/train.png" width=40 height=30"#,
         r#"progress value=0.5 max=1"#,
         r#"progress start=1700000000000 end=1700003600000"#,
+        r##"progress value=0.5 accent-color="#5e5ce6""##,
+        r#"progress start=1700000000000 end=1700003600000 accent-color="auto""#,
+        "view accent-color=\"AccentColor\"\n      progress value=0.5",
         r#"time datetime=1792254600000 format="date-full""#,
         r#"time datetime=1792254600123 format="time-short""#,
         "link href=\"/\"\n      text title",
@@ -1163,4 +1282,253 @@ fn a_source_text_entry_names_no_members_file() {
     );
     let errors = compile(&block, &widget()).unwrap_err();
     assert_eq!(errors[0].id, "contract-members-unlisted", "{errors:?}");
+}
+
+fn configured() -> Widget {
+    let manifest = Manifest {
+        json: json!({"widgets":[{"kind":"next-trains","families":["systemSmall","systemLarge"],"component":"Card",
+            "props":"Props","refresh":"refreshCard","preview":{"title":"Next train"},
+            "configuration":{"title":"Next trains","parameters":[{"name":"rows","type":"enum","title":"Rows",
+                "values":[{"value":"automatic","title":"Automatic"},{"value":"one","title":"1"},{"value":"three","title":"3"}]}]}}]}),
+        id: "test.app".into(),
+        name: "Test".into(),
+        declared: true,
+    };
+    manifest.widgets().unwrap().remove(0)
+}
+
+#[test]
+fn watch_configuration_refuses_more_than_64_recommendations() {
+    let values = (0..8)
+        .map(|i| json!({"value":i.to_string(),"title":i.to_string()}))
+        .collect::<Vec<_>>();
+    let mut manifest = Manifest {
+        json: json!({"widgets":[{"kind":"card","families":["systemSmall"],"watchFamilies":["accessoryRectangular"],
+            "component":"Card","props":"Props","refresh":"refreshCard","preview":{},
+            "configuration":{"title":"Card","parameters":[
+                {"name":"rows","type":"enum","title":"Rows","values":values},
+                {"name":"detail","type":"enum","title":"Detail","values":values}]}}]}),
+        id: "test.app".into(),
+        name: "Test".into(),
+        declared: true,
+    };
+    assert!(manifest.widgets().is_ok(), "64 combinations fit");
+    manifest.json["widgets"][0]["configuration"]["parameters"][0]["values"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"value":"extra","title":"Extra"}));
+    let error = manifest.widgets().unwrap_err();
+    assert!(
+        error.contains("at most 64 watch recommendations"),
+        "{error}"
+    );
+    manifest.json["widgets"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("watchFamilies");
+    assert!(
+        manifest.widgets().is_ok(),
+        "widgets with no watch families need no recommendations"
+    );
+    manifest.json["widgets"][0]["families"] = json!(["accessoryRectangular"]);
+    assert!(
+        manifest.widgets().is_err(),
+        "implicit watch families have the same bound"
+    );
+}
+
+#[test]
+fn a_configuration_is_read_fills_its_defaults_and_refuses_with_an_edit() {
+    use exact_plan::Value;
+    use exact_runner::{DataError, DataSource};
+    let widget = configured();
+    let configuration = widget.configuration.clone().unwrap();
+    assert_eq!(configuration.description, None);
+    let written = &configuration.json()["parameters"][0];
+    assert_eq!(written["default"], "automatic", "the first value");
+    assert_eq!(written["values"][1], json!({"value":"one","title":"1"}));
+    let manifest = |configuration: serde_json::Value| Manifest {
+        json: json!({"widgets":[{"kind":"card","families":["systemSmall"],"component":"Card","props":"Props",
+            "refresh":"refreshCard","preview":{"title":"Preview"},"configuration":configuration}]}),
+        id: "test.app".into(),
+        name: "Test".into(),
+        declared: true,
+    };
+    let row = |row: serde_json::Value| json!({"title":"Card","parameters":[row]});
+    for (configuration, edit) in [
+        (json!([]), "configuration must be an object"),
+        (json!({"parameters":[]}), "title is required"),
+        (
+            json!({"title":"Card","parameters":[]}),
+            "parameters must be a nonempty array",
+        ),
+        (
+            json!({"title":"Card","parameters":[],"kind":"enum"}),
+            "configuration.kind is unknown",
+        ),
+        (
+            row(
+                json!({"name":"Rows","type":"enum","title":"Rows","values":[{"value":"a","title":"A"}]}),
+            ),
+            "lowerCamelCase",
+        ),
+        (
+            row(json!({"name":"rows","type":"enum","values":[{"value":"a","title":"A"}]})),
+            "parameters[0].title is required",
+        ),
+        (
+            row(json!({"name":"rows","type":"enum","title":"Rows","values":[]})),
+            "values must be a nonempty array",
+        ),
+        (
+            row(
+                json!({"name":"rows","type":"enum","title":"Rows","values":[{"value":"a","title":"A"},{"value":"a","title":"B"}]}),
+            ),
+            "repeats a",
+        ),
+        (
+            row(json!({"name":"rows","type":"enum","title":"Rows","values":[{"value":"a"}]})),
+            "values[0].title is required",
+        ),
+        (
+            row(
+                json!({"name":"rows","type":"enum","title":"Rows","values":[{"value":"a","title":"A"}],"default":"b"}),
+            ),
+            "default must be one of its values",
+        ),
+        (
+            row(
+                json!({"name":"rows","type":"list","title":"Rows","values":[{"value":"a","title":"A"}]}),
+            ),
+            "parameters[0].type must be `enum` (a fixed list of values) or `entity`",
+        ),
+        (
+            row(
+                json!({"name":"rows","type":"enum","title":"Rows\nWide","values":[{"value":"a","title":"A"}]}),
+            ),
+            "without control characters",
+        ),
+    ] {
+        let error = manifest(configuration.clone()).widgets().unwrap_err();
+        assert!(error.contains(edit), "{configuration}: {error}");
+    }
+
+    // The inject reads the slot the wrapper holds at the defaults.
+    for field in ["string", "enum<\"automatic\", \"one\", \"three\">"] {
+        let src = source(
+            "    text `${title} ${snapshot_configuration.rows}`",
+            &format!("shape Configuration\n  rows: {field}"),
+            "  inject\n    snapshot_configuration: Configuration\n",
+        );
+        let plan = compile(&src, &widget).unwrap();
+        let slot = plan
+            .slots
+            .iter()
+            .find(|s| plan.str(s.name) == CONFIGURATION_SLOT)
+            .expect("configuration slot");
+        assert!(slot.owner.is_none(), "{field}");
+        assert!(plan.strings.iter().any(|s| s == "automatic"), "{field}");
+        // The app's plan is untouched by the entry's slot.
+        let app = crate::compile(&src).unwrap();
+        assert!(!app
+            .slots
+            .iter()
+            .any(|s| app.str(s.name) == CONFIGURATION_SLOT));
+        // The refresh takes the date, then the slot's record; the bake asks with the defaults.
+        let refresh = plan.source(plan.snapshot_refresh.unwrap());
+        let parameters: Vec<_> = refresh.params.iter().collect();
+        assert_eq!(parameters.len(), 2, "{field}");
+        assert_eq!(plan.source_param(parameters[1]).ty, slot.ty, "{field}");
+        struct Asked(Vec<Value>);
+        impl DataSource for Asked {
+            fn query(&mut self, _: &str, args: &[Value]) -> Result<Value, DataError> {
+                self.0 = args.to_vec();
+                Err(DataError::Unavailable("checked by declarations".into()))
+            }
+        }
+        let entry = |kind: &str, widget: &Widget, plan: Plan| {
+            let declaration = Declaration::Widget(widget.clone());
+            (kind.to_owned(), Entry { declaration, plan })
+        };
+        let mut entries = std::collections::BTreeMap::from([entry("card", &widget, plan)]);
+        let mut asked = Asked(vec![]);
+        check_refreshes(&entries, &mut asked).unwrap();
+        let defaults = Value::record(vec![Value::str("automatic")]);
+        assert_eq!(asked.0, [Value::Number(0.0), defaults], "{field}");
+        let declarations = crate::typescript(&source_plan(&entries, &app).unwrap()).unwrap();
+        let written =
+            r#"refreshCard: (args: [number, { rows: "automatic" | "one" | "three" }]) =>"#;
+        assert!(declarations.contains(written), "{field}: {declarations}");
+        // One refresh name has one signature, so one configuration.
+        let plain = compile(&source("    text title", "", ""), &super::tests::widget()).unwrap();
+        entries.extend([entry("plain", &super::tests::widget(), plain)]);
+        let error = source_plan(&entries, &app).unwrap_err();
+        let edit = "widgets `card` and `plain` share refresh `refreshCard`";
+        assert!(
+            error.contains(edit) && error.contains("`configuration`"),
+            "{error}"
+        );
+    }
+    let inject = "  inject\n    snapshot_configuration: Configuration\n";
+    for (shape, members, widget, edit) in [
+        (
+            "shape Configuration\n  rows: string",
+            inject,
+            super::tests::widget(),
+            "the widget does not declare",
+        ),
+        ("", "", configured(), "is read by no component"),
+        (
+            "shape Configuration\n  count: string",
+            inject,
+            configured(),
+            "has no field `rows`",
+        ),
+        (
+            "shape Configuration\n  rows: string\n  more: string",
+            inject,
+            configured(),
+            "exactly the configuration's parameters",
+        ),
+        (
+            "shape Configuration\n  rows: number",
+            inject,
+            configured(),
+            "as `string` or `enum<\"automatic\", \"one\", \"three\">`",
+        ),
+        (
+            "shape Configuration\n  rows: enum<\"automatic\", \"one\">",
+            inject,
+            configured(),
+            "the parameter's values",
+        ),
+        (
+            "",
+            "  inject\n    snapshot_configuration: string\n",
+            configured(),
+            "takes a shape",
+        ),
+    ] {
+        let errors = compile(&source("    text title", shape, members), &widget).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.id == "snapshot-configuration" && e.message.contains(edit)),
+            "{shape} {members}: {errors:?}"
+        );
+    }
+    // The slot's name is the reader's.
+    let errors = compile(
+        &source(
+            "    text title",
+            "",
+            "  state snapshot_configuration = \"\"\n",
+        ),
+        &super::tests::widget(),
+    )
+    .unwrap_err();
+    assert!(
+        errors.iter().any(|e| e.id == "snapshot-props-name"),
+        "{errors:?}"
+    );
 }

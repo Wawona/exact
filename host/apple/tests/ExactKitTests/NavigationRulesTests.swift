@@ -9,14 +9,17 @@
 import AppKit
 import XCTest
 @testable import ExactKit
+@testable import ExactNavigation
 
 final class NavigationRulesTests: XCTestCase {
     func testRawSymbolMissKeepsImageOnlySegmentsBlank() throws {
         _ = NSApplication.shared
         let p = Presenter()
         defer { p.reset() }
-        func apply(_ ops: [[String: Any]]) {
-            p.apply(batchFixture(ops: ops, timers: false, motion: false, clock: nil, error: nil))
+        func apply(_ ops: [[String: Any]], segments: [SegmentGroup]? = nil) {
+            var batch = batchFixture(ops: ops, timers: false, motion: false, clock: nil, error: nil)
+            batch.segmentGroups = segments
+            p.apply(batch)
         }
         apply([
             ["op": "create", "id": 1, "kind": "view", "props": ["accessibilityRole": "tablist"]],
@@ -28,7 +31,7 @@ final class NavigationRulesTests: XCTestCase {
             ["op": "children", "id": 3, "ids": [5]],
             ["op": "children", "id": 1, "ids": [2, 3]],
             ["op": "roots", "ids": [1]],
-        ])
+        ], segments: [SegmentGroup(id: 1, kind: .segmented, members: [2, 3], reports: true)])
         let owner = try XCTUnwrap(p.views[1]), icon = try XCTUnwrap(p.views[4])
         let segments = try XCTUnwrap(owner.subviews.first { $0 is NSSegmentedControl } as? NSSegmentedControl)
         for name in ["airpodsmax", "exact.nonexistent.symbol", "", "airpodsmax"] {
@@ -90,24 +93,24 @@ final class NavigationRulesTests: XCTestCase {
         input.field = NSTextField(); area.textArea = NSTextView()
         p.views = [1: owner, 2: input, 3: area]
         p.root.addSubview(owner); owner.addSubview(input); owner.addSubview(area)
-        p.navigation.sync(batchFixture(ops: [["op": "roots", "ids": [1]]], timers: false, motion: false, clock: nil, error: nil))
+        p.navigationHost.sync(batchFixture(ops: [["op": "roots", "ids": [1]]], timers: false, motion: false, clock: nil, error: nil))
         XCTAssertFalse(input.isAccessibilityHidden())
         XCTAssertTrue(input.field!.isEnabled); XCTAssertTrue(area.textArea!.isEditable)
-        owner.props["inert"] = "true"; p.navigation.sync(batchFixture(ops: [["op": "props", "id": 1], ["op": "props", "id": 2], ["op": "props", "id": 3]], timers: false, motion: false, clock: nil, error: nil))
+        owner.props["inert"] = "true"; p.navigationHost.sync(batchFixture(ops: [["op": "props", "id": 1], ["op": "props", "id": 2], ["op": "props", "id": 3]], timers: false, motion: false, clock: nil, error: nil))
         XCTAssertTrue(input.isAccessibilityHidden()); XCTAssertTrue(area.isAccessibilityHidden())
         XCTAssertFalse(input.field!.isEnabled); XCTAssertFalse(area.textArea!.isEditable)
-        owner.props.removeValue(forKey: "inert"); p.navigation.sync(batchFixture(ops: [["op": "props", "id": 1], ["op": "props", "id": 2], ["op": "props", "id": 3]], timers: false, motion: false, clock: nil, error: nil))
+        owner.props.removeValue(forKey: "inert"); p.navigationHost.sync(batchFixture(ops: [["op": "props", "id": 1], ["op": "props", "id": 2], ["op": "props", "id": 3]], timers: false, motion: false, clock: nil, error: nil))
         XCTAssertFalse(input.isAccessibilityHidden()); XCTAssertTrue(input.field!.isEnabled)
         XCTAssertTrue(area.textArea!.isEditable)
-        input.props["disabled"] = "true"; area.props["editable"] = "false"; p.navigation.sync(batchFixture(ops: [["op": "props", "id": 1], ["op": "props", "id": 2], ["op": "props", "id": 3]], timers: false, motion: false, clock: nil, error: nil))
+        input.props["disabled"] = "true"; area.props["editable"] = "false"; p.navigationHost.sync(batchFixture(ops: [["op": "props", "id": 1], ["op": "props", "id": 2], ["op": "props", "id": 3]], timers: false, motion: false, clock: nil, error: nil))
         XCTAssertFalse(input.field!.isEnabled); XCTAssertFalse(area.textArea!.isEditable)
-        owner.isHidden = true; p.navigation.sync(batchFixture(ops: [["op": "props", "id": 1], ["op": "props", "id": 2], ["op": "props", "id": 3]], timers: false, motion: false, clock: nil, error: nil))
+        owner.isHidden = true; p.navigationHost.sync(batchFixture(ops: [["op": "props", "id": 1], ["op": "props", "id": 2], ["op": "props", "id": 3]], timers: false, motion: false, clock: nil, error: nil))
         XCTAssertTrue(input.isAccessibilityHidden())
-        owner.isHidden = false; p.navigation.sync(batchFixture(ops: [["op": "props", "id": 1], ["op": "props", "id": 2], ["op": "props", "id": 3]], timers: false, motion: false, clock: nil, error: nil))
+        owner.isHidden = false; p.navigationHost.sync(batchFixture(ops: [["op": "props", "id": 1], ["op": "props", "id": 2], ["op": "props", "id": 3]], timers: false, motion: false, clock: nil, error: nil))
         XCTAssertFalse(input.isAccessibilityHidden())
         // Another native projection can change state between identical batches.
         input.setAccessibilityHidden(true); input.field!.isEnabled = true
-        area.textArea!.isEditable = true; p.navigation.sync(batchFixture(ops: [["op": "props", "id": 1], ["op": "props", "id": 2], ["op": "props", "id": 3]], timers: false, motion: false, clock: nil, error: nil))
+        area.textArea!.isEditable = true; p.navigationHost.sync(batchFixture(ops: [["op": "props", "id": 1], ["op": "props", "id": 2], ["op": "props", "id": 3]], timers: false, motion: false, clock: nil, error: nil))
         XCTAssertFalse(input.isAccessibilityHidden())
         XCTAssertFalse(input.field!.isEnabled); XCTAssertFalse(area.textArea!.isEditable)
     }
@@ -189,23 +192,21 @@ final class NavigationRulesTests: XCTestCase {
         XCTAssertFalse(NavigationRules.dispatchesBack(shownKey: "", rootKey: "compose", sourceKey: "compose", modalActive: true))
     }
 
-    /// UIKit's finished pop decides: the app follows it when its top is among the routes UIKit took
-    /// away, however the source's node or the root's key fared during the swipe.
-    func testTheAppFollowsAPopUIKitFinished() {
-        // A swipe from Updates back to Settings: the app still names Updates
-        XCTAssertTrue(NavigationRules.appIsBehind(poppedKeys: ["updates"], uikitTop: "settings", shownKeys: ["settings", "updates"], rootKey: "updates"))
-        // UIKit's long-press Back menu took two routes away
-        XCTAssertTrue(NavigationRules.appIsBehind(poppedKeys: ["updates", "log"], uikitTop: "settings", shownKeys: ["settings", "updates", "log"], rootKey: "log"))
+    /// D2: a pop UIKit committed takes the router from its selected route to
+    /// the deepest route beneath it that UIKit kept.
+    func testAPopUIKitCommittedTakesTheRouterToTheDeepestRouteItKept() {
+        // UIKit's Back from Updates to Settings: one step, the authored Back
+        XCTAssertEqual(NavigationRules.backTarget(shownKeys: ["settings", "updates"], popped: ["updates"], selected: "updates")?.to, "settings")
+        XCTAssertEqual(NavigationRules.backTarget(shownKeys: ["settings", "updates"], popped: ["updates"], selected: "updates")?.steps, 1)
+        // UIKit's long-press Back menu, or a tap on the selected tab, took two routes: a history jump
+        XCTAssertEqual(NavigationRules.backTarget(shownKeys: ["settings", "updates", "log"], popped: ["updates", "log"], selected: "log")?.steps, 2)
         // The app selected Updates again during a pop from Log to Settings: the pop took it
-        XCTAssertTrue(NavigationRules.appIsBehind(poppedKeys: ["updates", "log"], uikitTop: "settings", shownKeys: ["settings", "updates"], rootKey: "updates"))
-        // Nothing popped is the app's top: nothing popped, or the app already went back
-        XCTAssertFalse(NavigationRules.appIsBehind(poppedKeys: [], uikitTop: "updates", shownKeys: ["settings", "updates"], rootKey: "updates"))
-        XCTAssertFalse(NavigationRules.appIsBehind(poppedKeys: ["updates"], uikitTop: "settings", shownKeys: ["settings"], rootKey: "settings"))
-        // A route the app pushed during the pop was never on UIKit's stack
-        XCTAssertFalse(NavigationRules.appIsBehind(poppedKeys: ["thread"], uikitTop: "inbox", shownKeys: ["inbox", "thread", "compose"], rootKey: "compose"))
-        // UIKit's top is above the app's top in the app's stack, or not in it
-        XCTAssertFalse(NavigationRules.appIsBehind(poppedKeys: ["updates"], uikitTop: "log", shownKeys: ["settings", "updates", "log"], rootKey: "updates"))
-        XCTAssertFalse(NavigationRules.appIsBehind(poppedKeys: ["updates"], uikitTop: "specs", shownKeys: ["settings", "updates"], rootKey: "updates"))
+        XCTAssertEqual(NavigationRules.backTarget(shownKeys: ["settings", "updates"], popped: ["updates", "log"], selected: "updates")?.to, "settings")
+        // The pop took a route under the one the app pushed meanwhile, or none of the router's
+        XCTAssertNil(NavigationRules.backTarget(shownKeys: ["inbox", "thread", "compose"], popped: ["thread"], selected: "compose"))
+        XCTAssertNil(NavigationRules.backTarget(shownKeys: ["settings", "updates"], popped: [], selected: "updates"))
+        // Nothing the router shows is left beneath the selected route
+        XCTAssertNil(NavigationRules.backTarget(shownKeys: ["updates"], popped: ["updates"], selected: "updates"))
     }
 
     /// D2's exception: the app replaced the swiped screen in place while the
@@ -218,6 +219,31 @@ final class NavigationRulesTests: XCTestCase {
         // A newly selected route that did not replace the source keeps D2's rule.
         XCTAssertFalse(NavigationRules.dispatchesBack(shownKey: "journal", rootKey: "compose", sourceKey: nil, sourceReplaced: false, modalActive: false))
         XCTAssertFalse(NavigationRules.dispatchesBack(shownKey: "journal", rootKey: "day", sourceKey: nil, sourceReplaced: true, modalActive: true))
+    }
+
+    /// The inspector (LLP 1127 §7, as built): its column shows the selected
+    /// route, above the detail's top in the app's stack, so a pop of the
+    /// detail's top is judged against the route beneath the inspector's.
+    func testAPopUnderTheInspectorIsJudgedAgainstTheRouteBeneathIt() {
+        let shown = ["home", "landmarks", "landmark", "info"]
+        XCTAssertEqual(NavigationRules.poppedTop(selected: "info", inspecting: "info", shownKeys: shown), "landmark")
+        // No inspector's column (a collapsed split shows the route as a sheet), or no inspector at all
+        XCTAssertEqual(NavigationRules.poppedTop(selected: "info", inspecting: nil, shownKeys: shown), "info")
+        XCTAssertEqual(NavigationRules.poppedTop(selected: "landmark", inspecting: nil, shownKeys: Array(shown.prefix(3))), "landmark")
+        // Nothing beneath the inspector's route
+        XCTAssertEqual(NavigationRules.poppedTop(selected: "info", inspecting: "info", shownKeys: ["info"]), "info")
+        // Back goes past the inspector's route and the route it is above, to the one beneath that
+        XCTAssertEqual(NavigationRules.beneathPoppedTop(selected: "info", inspecting: "info", shownKeys: shown), "landmarks")
+        XCTAssertNil(NavigationRules.beneathPoppedTop(selected: "info", inspecting: nil, shownKeys: shown))
+        XCTAssertNil(NavigationRules.beneathPoppedTop(selected: "info", inspecting: "info", shownKeys: ["landmark", "info"]))
+        // A pop UIKit committed of the detail's top takes the inspector's route too, and the router goes two routes down
+        let popped = NavigationRules.poppedKeys(["landmark"], selected: "info", inspecting: "info", shownKeys: shown)
+        XCTAssertEqual(popped, ["landmark", "info"])
+        XCTAssertEqual(NavigationRules.backTarget(shownKeys: shown, popped: popped, selected: "info")?.to, "landmarks")
+        XCTAssertEqual(NavigationRules.backTarget(shownKeys: shown, popped: popped, selected: "info")?.steps, 2)
+        // A pop of routes under the detail's top, or with no inspector's column, takes what it took
+        XCTAssertEqual(NavigationRules.poppedKeys(["landmarks"], selected: "info", inspecting: "info", shownKeys: shown), ["landmarks"])
+        XCTAssertEqual(NavigationRules.poppedKeys(["landmark"], selected: "info", inspecting: nil, shownKeys: shown), ["landmark"])
     }
 
     /// D1: the Back control is resolved by id among enabled, pressable, live
@@ -374,7 +400,7 @@ final class MacShortcutTests: XCTestCase {
             NSApp.helpMenu = previous.2; NSApp.servicesMenu = previous.3; w.close()
         }
         let root = NodeView(id: 900, kind: "view", presenter: p)
-        root.props = ["menuRemove": "close-all autofill show-tab-bar show-all-tabs enter-full-screen minimize zoom bring-all-to-front show-previous-tab show-next-tab move-tab-to-new-window merge-all-windows"]
+        root.props = ["menuRemove": "close-all show-tab-bar show-all-tabs enter-full-screen minimize zoom bring-all-to-front show-previous-tab show-next-tab move-tab-to-new-window merge-all-windows"]
         p.views[root.id] = root; p.root.addSubview(root)
         let bar = DevMenu.makeMenu(shortcuts: p.shortcuts, documents: false, develop: true)
         NSApp.mainMenu = bar
@@ -386,8 +412,7 @@ final class MacShortcutTests: XCTestCase {
         // AppKit's own inserted items, not facsimiles, retain their identifiers.
         file.update(); edit.update()
         let closeAll = try XCTUnwrap(file.items.first { $0.action == Selector(("closeAll:")) })
-        let autofill = try XCTUnwrap(edit.items.first { $0.identifier?.rawValue == "_NSMenuItemAutoFillIdentifier" })
-        XCTAssertTrue(closeAll.isHidden); XCTAssertTrue(autofill.isHidden)
+        XCTAssertTrue(closeAll.isHidden)
         XCTAssertFalse(closeAll.allowsKeyEquivalentWhenHidden)
         // A later AppKit insertion is filtered too, without an app batch or English title.
         view.title = "Présentation"; windows.title = "Fenêtre"
@@ -420,7 +445,7 @@ final class MacShortcutTests: XCTestCase {
         // Root replacement restores the same objects; no commands accumulate.
         root.removeFromSuperview(); p.shortcuts.sync()
         file.update(); edit.update(); view.update(); windows.update()
-        XCTAssertFalse(closeAll.isHidden); XCTAssertFalse(autofill.isHidden)
+        XCTAssertFalse(closeAll.isHidden)
         XCTAssertFalse(tab.isHidden); XCTAssertFalse(next.isHidden)
         p.root.addSubview(root); p.shortcuts.sync(); view.update()
         XCTAssertTrue(tab.isHidden)
@@ -431,6 +456,32 @@ final class MacShortcutTests: XCTestCase {
         NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
                          timestamp: 0, windowNumber: window.windowNumber, context: nil,
                          characters: key, charactersIgnoringModifiers: ignoring ?? key, isARepeat: repeating, keyCode: code)!
+    }
+
+    /// Supply layout translations without changing the Mac's input source.
+    private final class LayoutEvent: NSEvent {
+        let wrapped: NSEvent, unshifted: String, command: String, commandShift: String
+        init(_ event: NSEvent, unshifted: String, command: String, commandShift: String) {
+            wrapped = event; self.unshifted = unshifted
+            self.command = command; self.commandShift = commandShift
+            super.init()
+        }
+        required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+        override var type: NSEvent.EventType { wrapped.type }
+        override var window: NSWindow? { wrapped.window }
+        override var characters: String? { wrapped.characters }
+        override var charactersIgnoringModifiers: String? { wrapped.charactersIgnoringModifiers }
+        override var modifierFlags: NSEvent.ModifierFlags { wrapped.modifierFlags }
+        override var keyCode: UInt16 { wrapped.keyCode }
+        override var isARepeat: Bool { wrapped.isARepeat }
+        override func characters(byApplyingModifiers modifiers: NSEvent.ModifierFlags) -> String? {
+            switch modifiers {
+            case []: return unshifted
+            case .command: return command
+            case [.command, .shift]: return commandShift
+            default: return wrapped.characters(byApplyingModifiers: modifiers)
+            }
+        }
     }
 
     func testNamedKeysPrintablePlusAndContextKeysReachTheirDeclaredAction() {
@@ -629,23 +680,60 @@ final class MacShortcutTests: XCTestCase {
         XCTAssertEqual(sent, ["Toggle Sidebar"])
     }
 
-    func testOptionMatchesProducedCharactersAndDoesNotMatchDeadKeys() {
+    func testCommandUsesTheCommandLayoutsCharacter() {
         let presenter = Presenter(), window = window(presenter)
         defer { window.close() }
-        let node = button(1, "Context", "Alt+c Alt+e", in: presenter)
+        _ = button(1, "Stop", "Meta+.", in: presenter)
+        _ = button(2, "Edit", "Meta+e Meta+Shift+e Meta+Control+e", in: presenter)
+        _ = button(3, "Paste", "Meta+Shift+v", in: presenter)
+        _ = button(4, "Greater", "Meta+Shift+>", in: presenter)
+        _ = button(5, "Shift Period", "Meta+Shift+.", in: presenter)
+        var presses: [UInt32] = []
+        presenter.onPress = { presses.append($0) }
+        let cases: [(String, String, String, String, String, UInt16, NSEvent.ModifierFlags, UInt32)] = [
+            // Dvorak - QWERTY Command changes the layout while Command is held.
+            (".", "v", "v", ".", ">", 47, .command, 1),
+            ("e", ".", ".", "e", "e", 14, .command, 2),
+            (".", "V", "v", ".", ">", 47, [.command, .shift], 4),
+            (">", "V", "v", ".", ">", 47, [.command, .shift], 4),
+            ("e", ">", ".", "e", "e", 14, [.command, .shift], 2),
+            // Ordinary Dvorak keeps its layout under Command.
+            ("v", "V", "v", "v", "v", 47, [.command, .shift], 3),
+            (".", ">", ".", ".", ".", 14, [.command, .shift], 4),
+            // US Shift and Control retain their logical keys.
+            (".", ">", ".", ".", ".", 47, [.command, .shift], 4),
+            ("\u{5}", "e", "e", "e", "e", 14, [.command, .control], 2),
+        ]
+        for (character, ignoring, unshifted, command, commandShift, code, modifiers, id) in cases {
+            presses.removeAll()
+            let key = LayoutEvent(event(character, window: window, modifiers: modifiers, code: code, ignoring: ignoring),
+                                  unshifted: unshifted, command: command, commandShift: commandShift)
+            XCTAssertTrue(presenter.shortcuts.perform(key), "\(character), ignoring modifiers: \(ignoring)")
+            XCTAssertEqual(presses, [id])
+        }
+    }
+
+    func testOptionMatchesUnoptionedOutsideEditorAndPreservesProducedCharacters() {
+        let presenter = Presenter(), window = window(presenter)
+        defer { window.close() }
+        let node = button(1, "Context", "Alt+c Alt+e Meta+Alt+k Shift+1", in: presenter)
         var presses = 0
         presenter.onPress = { _ in presses += 1 }
         let cedilla = event("ç", window: window, modifiers: .option, code: 8, ignoring: "c")
-        XCTAssertFalse(presenter.shortcuts.perform(cedilla))
-        XCTAssertFalse(presenter.shortcuts.perform(event("", window: window, modifiers: .option, code: 14, ignoring: "e")))
-        node.props["accessibilityKeyShortcuts"] = "Alt+ç"
         XCTAssertTrue(presenter.shortcuts.perform(cedilla))
-        XCTAssertEqual(presses, 1)
+        XCTAssertTrue(presenter.shortcuts.perform(event("", window: window, modifiers: .option, code: 14, ignoring: "e")))
+        XCTAssertTrue(presenter.shortcuts.perform(event("!", window: window, modifiers: .shift, code: 18, ignoring: "!")))
+        XCTAssertEqual(presses, 3)
+        node.props["accessibilityKeyShortcuts"] = "Alt+ç Meta+Alt+k"
+        XCTAssertTrue(presenter.shortcuts.perform(cedilla))
+        XCTAssertEqual(presses, 4)
         let editor = NSTextView(frame: .zero)
         presenter.root.addSubview(editor)
         XCTAssertTrue(window.makeFirstResponder(editor))
         XCTAssertFalse(presenter.shortcuts.perform(cedilla), "Option text still belongs to the editor")
-        XCTAssertEqual(presses, 1)
+        XCTAssertTrue(presenter.shortcuts.perform(event("˚", window: window, modifiers: [.command, .option], code: 40, ignoring: "k")),
+                      "Meta+Alt commands still fire inside an editor")
+        XCTAssertEqual(presses, 5)
     }
 
     func testEditorKeepsTypingAndCompositionButPermitsDeclaredCommands() {
@@ -944,9 +1032,9 @@ final class MacShortcutTests: XCTestCase {
         let development = DevMenu.makeMenu(shortcuts: presenter.shortcuts, documents: false, develop: true)
         XCTAssertEqual(titles(development), ["File", "Edit", "View", "Go", "Window", "Develop", "Help"])
         let develop = development.items.first { $0.submenu?.title == "Develop" }!.submenu!
-        // The frame-health commands (#1141) take no chord.
-        XCTAssertEqual(develop.items.map(\.title), ["Reload", "Open Project…", "App Info…", "Frame Health", "Save Trace"])
-        XCTAssertEqual(develop.items.map(\.keyEquivalent), ["r", "o", "d", "", "t"])
+        // The frame-health commands take no chord.
+        XCTAssertEqual(develop.items.map(\.title), ["Reload", "Open Project…", "App Info…", "Frame Health", "Record Frames", "Save Trace"])
+        XCTAssertEqual(develop.items.map(\.keyEquivalent), ["r", "o", "d", "", "", "t"])
         XCTAssertEqual(develop.items.filter { !$0.keyEquivalent.isEmpty }.map(\.keyEquivalentModifierMask), [.command, .command, .command, [.command, .option]])
         // Which build is which: production trust, or `build.mjs`'s stamp of a
         // production or distributed build (`exact release`); an unstamped

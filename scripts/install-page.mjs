@@ -1,7 +1,66 @@
 // @ref LLP 1030.003#d6a--the-standard-install-page — generated public UI, separate from the app boot graph.
 import { mkdirSync, writeFileSync, readFileSync, realpathSync } from 'node:fs';
 import { networkInterfaces } from 'node:os';
+import { spawn } from 'node:child_process';
 import { resolve, extname, sep } from 'node:path';
+
+// https://reproducible-builds.org/specs/source-date-epoch/
+const EPOCH_DIGITS = /^\d+$/, MAX_EPOCH_SECONDS = 8_640_000_000_000;
+
+/** Parse `SOURCE_DATE_EPOCH` from `env` as a UTC `Date`, or `null` when unset.
+ * Any set value that is not a non-negative integer within ECMAScript `Date`
+ * range fails the build by name. */
+export function sourceDateEpoch(env = process.env) {
+  const raw = env?.SOURCE_DATE_EPOCH;
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'string' || !EPOCH_DIGITS.test(raw)) {
+    throw new Error(`SOURCE_DATE_EPOCH must be a non-negative integer (seconds since the Unix epoch), got ${JSON.stringify(raw)}`);
+  }
+  const seconds = Number(raw), date = new Date(seconds * 1000);
+  if (!Number.isSafeInteger(seconds) || seconds > MAX_EPOCH_SECONDS || Number.isNaN(date.getTime())) {
+    throw new Error(`SOURCE_DATE_EPOCH must be a non-negative integer within representable UTC time, got ${JSON.stringify(raw)}`);
+  }
+  return date;
+}
+
+/** Optional source revision and porcelain status for an install page. Reading
+ * status never refreshes the index. A slow git gets SIGTERM at five seconds,
+ * then SIGKILL after one second and releases the read even if stdout stays open.
+ * Failed or timed-out reads and output beyond one MiB yield no provenance. */
+export function sourceProvenance(dir) {
+  const git = (...args) => new Promise(done => {
+    let child, text = '', bytes = 0, expired = false, settled = false, force;
+    try { child = spawn('git', ['--no-optional-locks', ...args], { cwd: dir, stdio: ['ignore', 'pipe', 'ignore'] }); }
+    catch { done(null); return; }
+    const finish = value => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer); clearTimeout(force);
+      done(value);
+    };
+    const stop = () => {
+      if (settled) return;
+      child.kill('SIGKILL');
+      child.stdout.destroy();
+      child.unref();
+      finish(null);
+    };
+    const timer = setTimeout(() => {
+      expired = true;
+      child.kill('SIGTERM');
+      force = setTimeout(stop, 1000);
+    }, 5000);
+    child.on('error', () => finish(null));
+    child.on('close', code => finish(!expired && code === 0 ? text.trim() : null));
+    child.stdout.on('data', data => {
+      if (settled) return;
+      bytes += data.length;
+      if (bytes > 1024 * 1024) stop();
+      else text += data;
+    });
+  });
+  return Promise.all([git('rev-parse', '--short=10', 'HEAD'), git('status', '--porcelain')]);
+}
 
 export const INSTALL_ROOT = '/.exact/install/';
 export const INSTALL_PLATFORMS = ['web', 'ios', 'macos'];
@@ -76,17 +135,36 @@ function methodsFor(manifest, platform) {
  * the origin it was read from. A terminal method's `command` is shown for a
  * person to copy, never run. `reach` is null where the build did not compute
  * it (a JS development build has no bake receipt), never an empty claim;
- * `build.source` and `build.dirty` are null where git did not answer. */
+ * `build.source` and `build.dirty` are null where git did not answer.
+ * Release builds leave `builtAt` null so identical builds keep identical pages. */
+/** The reach table's `rows` (LLP 1069.008 D7) with a row for each vendor key the app writes into an Apple bundle
+ * (D4, `host.<platform>.infoPlist`); null, where the build computed none, stays null. */
+export const withVendorReach = (rows, manifest) => rows && [...rows, ...['ios', 'macos'].flatMap(platform => {
+  const keys = manifest.host?.[platform]?.infoPlist;
+  return Object.keys(keys && typeof keys === 'object' && !Array.isArray(keys) ? keys : {}).map(key => ({
+    grant: `Info.plist ${key} (${platform === 'ios' ? 'iOS' : 'macOS'})`, purpose: null, enforced: `nothing; declared by app.json host.${platform}.infoPlist` }));
+}), ...(manifest.host?.ios?.adAttribution?.skAdNetworkIds?.length ? [{
+  grant: 'Info.plist SKAdNetworkItems (iOS)', purpose: null, enforced: 'nothing; declared by app.json host.ios.adAttribution' }] : []),
+...(manifest.host?.ios?.adAttribution?.reportEndpoint ? [{
+  grant: 'Info.plist NSAdvertisingAttributionReportEndpoint (iOS)', purpose: null, enforced: 'nothing; declared by app.json host.ios.adAttribution' }] : []),
+...(manifest.host?.android?.backupExclude?.length ? [{
+  grant: 'Android backup exclusions', purpose: null, enforced: 'declared by app.json host.android.backupExclude (exact-presence/ stays excluded)' }] : []),
+...(manifest.host?.android?.removeProviders?.length ? [{
+  grant: `Android removed providers (${manifest.host.android.removeProviders.join(', ')})`, purpose: null, enforced: 'declared by app.json host.android.removeProviders' }] : []),
+...(manifest.host?.android?.callbacks?.length ? [{
+  grant: `Android callbacks (${manifest.host.android.callbacks.map(c => c.role).join(', ')})`, purpose: null, enforced: 'closed explicit-component allow-list (app.json host.android.callbacks)' }] : [])];
+
 export function installData(manifest, build = {}) {
   const errors = installProblems(manifest);
   if (methodsFor(manifest, 'web').some(m => !validURL(m.url, 'browser'))) errors.push('install.web: invalid browser URL');
   if (errors.length) throw new Error(errors.join('\n'));
-  const brand = manifest.brand ?? {}, rooted = path => path && '/' + path;
+  const base = manifest.host?.web?.base ?? '/';
+  const brand = manifest.brand ?? {}, rooted = path => path && base + path;
   const wordmark = brand.wordmark && { ...brand.wordmark, ...(brand.wordmark.image ? { image: rooted(brand.wordmark.image) } : {}), ...(brand.wordmark.font ? { font: rooted(brand.wordmark.font) } : {}) };
   const platforms = Object.fromEntries(INSTALL_PLATFORMS.map(platform => [platform, {
     methods: methodsFor(manifest, platform).map(({ order, ...m }) => {
       const description = m.description ?? details[m.kind] ?? 'Install this app on your device.';
-      return { ...m, label: m.label ?? labels[m.kind], ...(description ? { description } : {}) };
+      return { ...m, ...(platform === 'web' && m.url.startsWith('/') && base !== '/' ? { url: base.slice(0, -1) + m.url } : {}), label: m.label ?? labels[m.kind], ...(description ? { description } : {}) };
     }),
     ...(platform === 'web' && manifest.install?.web?.urls ? { urls: manifest.install.web.urls } : {}),
   }]));
@@ -96,7 +174,7 @@ export function installData(manifest, build = {}) {
     ...(brand.logo || wordmark ? { brand: { ...(brand.logo ? { logo: rooted(brand.logo) } : {}), ...(wordmark ? { wordmark } : {}) } } : {}),
     build: { id: build.id ?? null, source: build.source ?? null, dirty: build.dirty ?? null, builtAt: build.builtAt ?? null, mode: build.mode ?? null },
     platforms,
-    reach: build.reach ?? null,
+    reach: withVendorReach(build.reach ?? null, manifest),
   };
 }
 
@@ -109,7 +187,7 @@ export function installPage(manifest, presentation = {}) {
   const meta = presentation.build ?? {};
   const buildLabel = meta.id ? `Build ${meta.id.slice(0, 10)}` : 'Build not recorded';
   const version = manifest.app?.version ? `Version ${manifest.app.version} · ` : '';
-  const exactMark = readFileSync(new URL('../assets/brand/exact-mark.svg', import.meta.url), 'utf8');
+  const exactMark = readFileSync(new URL('../assets/brand/exact-mark-small.svg', import.meta.url), 'utf8');
   const panels = INSTALL_PLATFORMS.map(platform => {
     const { methods, urls = [] } = data.platforms[platform];
     const local = platform === 'ios' ? '<!-- exact-local-ios -->' : '';
@@ -125,7 +203,7 @@ export function installPage(manifest, presentation = {}) {
 <html lang="${escape(manifest.lang ?? 'en')}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="no-referrer"><title>Get ${name}</title>
 <style>
 ${presentation.font ? `@font-face{font-family:AppWordmark;src:url("${presentation.font}");font-weight:${Number(wordmark.weight ?? 600)};font-display:swap}` : ''}
-:root{color-scheme:light;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#1c1c1c;background:#fafaf9}*{box-sizing:border-box}body{margin:0}main{max-width:700px;margin:auto;padding:64px 26px 36px}.brand{display:flex;align-items:center;gap:18px;margin:0 0 24px}.app-logo{width:60px;height:60px;object-fit:contain}h1{margin:0;line-height:1.2;font-size:44px;font-weight:600;letter-spacing:-1.5px}.wordmark{font-family:${presentation.font ? 'AppWordmark' : 'inherit'};font-weight:${Number(wordmark.weight ?? 600)};letter-spacing:${Number(wordmark.letterSpacing ?? -1.5)}px}.wordmark-image{width:auto;max-width:100%;height:56px;object-fit:contain}.eyebrow{font-size:12px;color:#797979;margin-bottom:16px}header{padding-bottom:32px}.release{font:12px/1.8 ui-monospace,SFMono-Regular,monospace;color:#666;overflow-wrap:anywhere}.context{display:flex;gap:8px;flex-wrap:wrap;align-items:center;color:#6b6b6b;font-size:12px;margin-bottom:10px}.context span{padding:5px 9px;border:1px solid #dededb;border-radius:5px}.platform{border-top:1px solid #dededb;padding:26px 0 30px}h2{font-size:18px;letter-spacing:-.02em;margin:0 0 20px}article+article{margin-top:28px}h3{font-size:15px;font-weight:500;margin:0 0 8px}article p{font-size:14px;line-height:1.6;color:#666;margin:8px 0 16px}.browser-url{display:block;font:13px/1.6 ui-monospace,SFMono-Regular,monospace;color:#656565;text-decoration:none;overflow-wrap:anywhere;margin-bottom:18px}.browser-urls{margin:0 0 18px}.browser-destination{margin:12px 0}.browser-destination .browser-url{margin:3px 0}.url-label{font-size:11px;color:#858585}.badge{display:inline-block;background:#efefec;font-size:11px;border-radius:4px;padding:4px 7px;margin:0 0 10px}.action,button{display:inline-block;border:0;background:#222;color:white;border-radius:8px;padding:12px 16px;font:500 13px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;text-decoration:none;cursor:pointer}.secondary{display:inline-block;font-size:13px;margin:10px;color:#555}.version{font:12px ui-monospace,monospace}pre{background:#eee;padding:16px;border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.6}.unavailable h2{color:#969696;margin-bottom:10px}.unavailable-note{font-size:14px;color:#8b8b8b;margin:0}.local-device{display:block;width:100%;max-width:420px;margin:14px 0;padding:11px 12px;border:1px solid #cfcfca;border-radius:8px;background:#fff;font:14px system-ui}.local-actions{display:flex;align-items:center;gap:9px;flex-wrap:wrap}.local-actions .quiet{background:transparent;color:#555;border:1px solid #cfcfca}.local-state{min-height:1.5em;margin-bottom:0}.local-log{margin-top:14px}.local-log pre{max-height:220px;overflow:auto;font-size:11px}button:disabled,select:disabled{opacity:.5;cursor:not-allowed}footer{border-top:1px solid #dededb;padding-top:25px;display:flex;align-items:center;gap:10px;color:#858585;font-size:12px}footer svg{width:30px;height:20px}footer .exact-wordmark{font-size:22px;font-weight:600;letter-spacing:-1px;margin-left:-3px}a:focus-visible,button:focus-visible,select:focus-visible{outline:3px solid #777;outline-offset:4px}.reach ul{list-style:none;margin:0;padding:0}.reach li+li{margin-top:16px}.reach code{font:13px ui-monospace,SFMono-Regular,monospace;overflow-wrap:anywhere}.reach p{font-size:14px;line-height:1.6;color:#666;margin:4px 0 0}.reach .enforced{font-size:12px;color:#858585}#status:empty{display:none}#status{color:#555;font-size:13px}@media(max-width:480px){main{padding:36px 24px 28px}h1{font-size:40px}.platform{padding:22px 0 26px}.brand{gap:12px}.app-logo{width:48px;height:48px}}
+:root{color-scheme:light;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#1c1c1c;background:#fafaf9}*{box-sizing:border-box}body{margin:0}main{max-width:700px;margin:auto;padding:64px 26px 36px}.brand{display:flex;align-items:center;gap:18px;margin:0 0 24px}.app-logo{width:60px;height:60px;object-fit:contain}h1{margin:0;line-height:1.2;font-size:44px;font-weight:600;letter-spacing:-1.5px}.wordmark{font-family:${presentation.font ? 'AppWordmark' : 'inherit'};font-weight:${Number(wordmark.weight ?? 600)};letter-spacing:${Number(wordmark.letterSpacing ?? -1.5)}px}.wordmark-image{width:auto;max-width:100%;height:56px;object-fit:contain}.eyebrow{font-size:12px;color:#797979;margin-bottom:16px}header{padding-bottom:32px}.release{font:12px/1.8 ui-monospace,SFMono-Regular,monospace;color:#666;overflow-wrap:anywhere}.context{display:flex;gap:8px;flex-wrap:wrap;align-items:center;color:#6b6b6b;font-size:12px;margin-bottom:10px}.context span{padding:5px 9px;border:1px solid #dededb;border-radius:5px}.platform{border-top:1px solid #dededb;padding:26px 0 30px}h2{font-size:18px;letter-spacing:-.02em;margin:0 0 20px}article+article{margin-top:28px}h3{font-size:15px;font-weight:500;margin:0 0 8px}article p{font-size:14px;line-height:1.6;color:#666;margin:8px 0 16px}.browser-url{display:block;font:13px/1.6 ui-monospace,SFMono-Regular,monospace;color:#656565;text-decoration:none;overflow-wrap:anywhere;margin-bottom:18px}.browser-urls{margin:0 0 18px}.browser-destination{margin:12px 0}.browser-destination .browser-url{margin:3px 0}.url-label{font-size:11px;color:#858585}.badge{display:inline-block;background:#efefec;font-size:11px;border-radius:4px;padding:4px 7px;margin:0 0 10px}.action,button{display:inline-block;border:0;background:#222;color:white;border-radius:8px;padding:12px 16px;font:500 13px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;text-decoration:none;cursor:pointer}.secondary{display:inline-block;font-size:13px;margin:10px;color:#555}.version{font:12px ui-monospace,monospace}pre{background:#eee;padding:16px;border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.6}.unavailable h2{color:#969696;margin-bottom:10px}.unavailable-note{font-size:14px;color:#8b8b8b;margin:0}.local-device{display:block;width:100%;max-width:420px;margin:14px 0;padding:11px 12px;border:1px solid #cfcfca;border-radius:8px;background:#fff;font:14px system-ui}.local-actions{display:flex;align-items:center;gap:9px;flex-wrap:wrap}.local-actions .quiet{background:transparent;color:#555;border:1px solid #cfcfca}.local-state{min-height:1.5em;margin-bottom:0}.local-log{margin-top:14px}.local-log pre{max-height:220px;overflow:auto;font-size:11px}button:disabled,select:disabled{opacity:.5;cursor:not-allowed}footer{border-top:1px solid #dededb;padding-top:25px;display:flex;align-items:center;gap:10px;color:#858585;font-size:12px}footer svg{width:26.5px;height:15.5px}footer .exact-wordmark{font-size:22px;font-weight:600;letter-spacing:-1px;margin-left:-3px}a:focus-visible,button:focus-visible,select:focus-visible{outline:3px solid #777;outline-offset:4px}.reach ul{list-style:none;margin:0;padding:0}.reach li+li{margin-top:16px}.reach code{font:13px ui-monospace,SFMono-Regular,monospace;overflow-wrap:anywhere}.reach p{font-size:14px;line-height:1.6;color:#666;margin:4px 0 0}.reach .enforced{font-size:12px;color:#858585}#status:empty{display:none}#status{color:#555;font-size:13px}@media(max-width:480px){main{padding:36px 24px 28px}h1{font-size:40px}.platform{padding:22px 0 26px}.brand{gap:12px}.app-logo{width:48px;height:48px}}
 </style></head><body><main><header><div class="eyebrow">Install</div><div class="brand">${presentation.logo ? `<img class="app-logo" src="${escape(presentation.logo)}" alt="">` : ''}<h1>${heading}</h1></div><div class="context"><span>${escape(meta.mode ?? 'Build type not recorded')}</span><span data-serving><!-- exact-serving -->Static hosting<!-- /exact-serving --></span></div><div class="release">${escape(version + buildLabel)}${meta.source ? `<br>Source ${escape(meta.source)}${meta.dirty ? ' · local changes' : ''}` : ''}${meta.builtAt ? `<br>Built <time datetime="${escape(meta.builtAt)}">${escape(meta.builtAt)}</time>` : ''}</div></header>${panels}${reach}<p id="status" role="status" aria-live="polite"></p><footer><span>Built with</span>${exactMark}<span class="exact-wordmark">Exact2</span></footer></main>
 <!-- exact-browser-origins -->
 <script>
@@ -176,7 +254,7 @@ export function developmentInstallPage(page, token) {
   const refresh = document.querySelector('#local-ios-refresh');
   const state = document.querySelector('#local-ios-state');
   const log = document.querySelector('#local-ios-log');
-  let polling = null;
+  let polling = null, building = false, failures = 0;
   async function request(method = 'GET', body, refresh = false) {
     const response = await fetch(endpoint + (refresh ? '?refresh=1' : ''), { method, headers: {'x-exact-install-token': token, ...(body ? {'content-type':'application/json'} : {})}, body: body ? JSON.stringify(body) : undefined });
     const value = await response.json().catch(() => ({message:'The development server returned an unreadable response.'}));
@@ -191,7 +269,7 @@ export function developmentInstallPage(page, token) {
       return option;
     }));
     if (selected && [...select.options].some(option => option.value === selected)) select.value = selected;
-    const busy = value.state === 'building';
+    const busy = building = value.state === 'building';
     select.disabled = busy || !value.available || !select.options.length;
     start.disabled = select.disabled;
     refresh.disabled = busy;
@@ -202,7 +280,17 @@ export function developmentInstallPage(page, token) {
     clearTimeout(polling);
     if (busy) polling = setTimeout(load, 1500);
   }
-  async function load(force = false) { try { paint(await request('GET', undefined, force)); } catch (error) { state.textContent = error.message; } }
+  // A poll that fails while a build runs is tried again, a few times, so a
+  // dropped connection does not hide the build's end; Refresh asks at once.
+  async function load(force = false) {
+    try { paint(await request('GET', undefined, force)); failures = 0; }
+    catch (error) {
+      state.textContent = error.message;
+      refresh.disabled = false;
+      clearTimeout(polling);
+      if (building && ++failures <= 5) polling = setTimeout(load, 1500 * 2 ** failures);
+    }
+  }
   refresh.addEventListener('click', () => load(true));
   start.addEventListener('click', async () => {
     start.disabled = true; refresh.disabled = true; state.textContent = 'Starting the local Apple build…';

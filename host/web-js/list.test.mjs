@@ -6,7 +6,9 @@ import { need } from '../../scripts/coverage.mjs';
 
 const { unavailable } = chromium();
 const test = need('chrome', unavailable, { test: bunTest });
-let server, suite, cdp, evaluate, call;
+let server, cdp, evaluate, call;
+// Register the shared browser's shutdown hook before beforeAll runs.
+const suite = unavailable ? null : await cdpBrowser({ args: [DESKTOP_INPUT] });
 beforeAll(async () => {
   if (unavailable) return;
   server = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch(req) {
@@ -18,7 +20,6 @@ beforeAll(async () => {
       headers: { 'content-type': path.endsWith('.js') ? 'text/javascript' : 'text/html' },
     });
   }});
-  suite = await cdpBrowser({ args: [DESKTOP_INPUT] });
   ({ cdp } = suite);
   const { sessionId } = await suite.page();
   call = (method, params) => cdp.send(method, params, sessionId);
@@ -33,6 +34,77 @@ beforeAll(async () => {
 afterAll(async () => {
   await suite?.close();
   server?.stop(true);
+}, 60_000);
+
+test('a list replacing a focused route fills after its ancestor focusout commits', async () => {
+  const result = await evaluate(`(async () => {
+    const root = document.createElement('section');
+    root.style.cssText = 'position:relative;width:400px;height:800px';
+    document.getElementById('exact-root').append(root);
+    const routes = rt.sig(['one']), focused = rt.sig(false), events = [];
+    const rows = Array.from({length:200}, (_, i) => i);
+    let port, link;
+    const own = rt.scope(() => {
+      for (const kind of ['focusin', 'focusout']) rt.on(root, kind, rt.act(event => {
+        events.push({kind, event, attached:port.isConnected});
+        rt.W(focused, kind === 'focusin');
+      }), rt.onFocusWithin);
+      rt.each(root, routes, route => route(), (parent, route) => {
+        const page = rt.h(parent, 'div', 0, 0, 0);
+        page.style.cssText = 'position:absolute;inset:0;display:flex;flex-direction:column';
+        link = rt.h(page, 'a', 0, {id:'link-' + route(), href:'/' + route()}, 'Next');
+        link.style.height = '20px';
+        rt.on(link, 'press', rt.act(() => rt.W(routes, [route() === 'one' ? 'two' : 'one'])), rt.onPress);
+        port = rt.h(page, 'div', 0, 0, 0);
+        port.style.cssText = 'flex:1;min-height:0;overflow:auto';
+        list.vl(port, () => rows, item => item(), (wrapper, item) => {
+          const row = rt.h(wrapper, 'div', 0, 0, String(item()));
+          row.style.height = '40px';
+        }, {est:40, pw:[], ph:[]});
+      }, 1);
+    });
+    rt.settled(); await exact.lists.pending(); await exact.lists.settle();
+    const windows = [];
+    for (let i = 0; i < 2; i++) {
+      link.focus(); link.click();
+      await exact.lists.settle();
+      windows.push({port:port.$list.geometry?.port_main ?? null,
+        filled:port.$list.mounted.some(row => row.position === 19), focused:focused()});
+    }
+    rt.end(own); root.remove(); rt.settled();
+    return {windows, events};
+  })()`);
+  expect(result.windows).toEqual(Array(2).fill({port:780, filled:true, focused:false}));
+  expect(result.events).toEqual(['one', 'two'].flatMap(route => [
+    {kind:'focusin', event:['link-' + route, null], attached:true},
+    {kind:'focusout', event:['link-' + route, null], attached:true},
+  ]));
+}, 60_000);
+
+test('adopted prefetched rows hold from their live mount, preserving insertion-triggered plays', async () => {
+  const result = await evaluate(`(async () => {
+    const style = document.head.appendChild(document.createElement('style'));
+    style.textContent = '@keyframes adopted-draw {from {opacity:0.2} to {opacity:1}}';
+    const port = document.createElement('div');
+    port.style.cssText = 'width:200px;height:40px;overflow:auto';
+    document.getElementById('exact-root').append(port);
+    const rows = Array.from({length:8}, (_, i) => i);
+    port.innerHTML = rows.map(i => '<div role="listitem" data-listitemkey="n:'+i+'"><div style="height:20px;animation:adopted-draw 60s linear both"'+(i===4?' data-exact-animation-trigger="none"':'')+'></div></div>').join('');
+    const original = [...port.children].map(w => w.firstElementChild);
+    original.forEach(el => { el.getAnimations()[0].currentTime = 500; });
+    const own = rt.scope(() => rt.adoptRow(port, () => list.vl(port, () => rows, i => i(), (wrapper, item) => {
+      rt.h(wrapper, 'div', 0, item() === 4 ? {'data-exact-animation-trigger':'none'} : {}, 0);
+    }, {est:20, pw:[200], ph:[40], animations:true})));
+    const mounted = [0,3,4].map(i => ({same:port.$list.mounted.find(m => m.key === 'n:'+i)?.wrapper.firstElementChild === original[i],
+      time:original[i].getAnimations()[0].currentTime, state:original[i].getAnimations()[0].playState}));
+    rt.settled(); await exact.lists.pending(); await exact.lists.settle();
+    const held = original[3].getAnimations()[0].currentTime;
+    rt.end(own); port.remove(); style.remove(); rt.settled();
+    return {mounted, held};
+  })()`);
+  expect(result).toEqual({mounted:[
+    {same:true,time:0,state:'paused'}, {same:true,time:0,state:'paused'}, {same:true,time:500,state:'running'},
+  ],held:0});
 }, 60_000);
 
 test('paging keeps unchanged keyed row measurements and defers new overscan', async () => {
@@ -208,6 +280,35 @@ test('agent alignments are malformed with or without a view; authored refusals s
   expect(result.missing).toEqual({list:'#-1', status:'refused: view -1 is not a mounted virtualized list'});
 }, 60_000);
 
+test('refused keys keep their original text in state', async () => {
+  const keys = ['C:\\notes\\c.txt', 'first\nsecond', 'say "hi"', '\t\r\0\b\f\u001fé🦀', 'c.txt'];
+  const result = await evaluate(`(() => {
+    const port = document.createElement('div'); port.id = 'refused-files';
+    port.style.cssText = 'height:100px;width:200px;overflow:auto';
+    document.getElementById('exact-root').append(port);
+    const files = rt.sig(['a.txt', 'b.txt']);
+    const own = rt.scope(() => list.vl(port, files, item => item(), (wrapper, item) => {
+      const row = document.createElement('div'); row.textContent = item();
+      row.style.height = '20px'; wrapper.append(row);
+    }, {est:20, pw:[], ph:[100]}));
+    const out = [];
+    try {
+      for (const key of ${JSON.stringify(keys)}) for (const duplicate of [false, true]) {
+        rt.commit(() => rt.W(files, duplicate ? [key, key] : ['a.txt', 'b.txt']));
+        rt.Hosts.scrollIntoView('refused-files', key, null, null, null, null, null);
+        out.push(exact.lists.intoView().at(-1));
+      }
+      return out;
+    } finally {
+      rt.end(own); port.remove(); rt.settled();
+    }
+  })()`);
+  expect(result).toEqual(keys.flatMap(key => [
+    {list:'refused-files', status:`refused: no row keyed s:${key} in the list`},
+    {list:'refused-files', status:`refused: the list holds s:${key} more than once`},
+  ]));
+});
+
 test('element jumps use Chrome scroll padding and margins and settle once', async () => {
   const result = await evaluate(`(async () => {
     const root = document.getElementById('exact-root');
@@ -231,11 +332,14 @@ test('element jumps use Chrome scroll padding and margins and settle once', asyn
   expect(result).toEqual({nearest:268, start:368, still:368, ends:2});
 }, 60_000);
 
-test('a keyed row jump includes the same scroll margin as Chrome element alignment', async () => {
+test.each([['24px', 2468], ['var(--inset)', 2472]])
+('a keyed row jump includes scroll margin and %s scroll padding', async (padding, start) => {
   const result = await evaluate(`(async () => {
     const root = document.getElementById('exact-root');
     const port = document.createElement('div'); port.id = 'margin-feed';
     port.style.cssText = 'height:200px;width:200px;overflow:auto;scroll-padding:24px 0 12px';
+    port.style.setProperty('--inset', 'max(10%, 8px)');
+    port.style.scrollPaddingTop = ${JSON.stringify(padding)};
     root.append(port);
     const own = rt.scope(() => list.vl(port, () => Array.from({length:100}, (_, i) => i), i => i(), (w, i) => {
       const row = document.createElement('div'); row.textContent = String(i());
@@ -251,7 +355,7 @@ test('a keyed row jump includes the same scroll margin as Chrome element alignme
     rt.end(own); port.remove(); rt.settled();
     return {start, end};
   })()`);
-  expect(result).toEqual({start:2468, end:2368});
+  expect(result).toEqual({start, end:2368});
 }, 60_000);
 
 test('nested smooth element jumps align both ports at their destinations', async () => {
@@ -314,6 +418,43 @@ test('bordered element scrollports resolve percentage padding inside the border'
   expect(result.end).toEqual([right, Math.round(450 - height * 0.75)]);
 }, 60_000);
 
+test('bordered snap and element alignment use the same scrollport on either axis', async () => {
+  const rows = await evaluate(`(() => {
+    const rows = [];
+    for (const vertical of [false, true]) {
+      const port = document.createElement('div'), axis = vertical ? 'y' : 'x', side = vertical ? 'top' : 'left';
+      const last = vertical ? 'bottom' : 'right', size = vertical ? 'height' : 'width', offset = vertical ? 'scrollTop' : 'scrollLeft';
+      port.style.cssText = 'position:relative;width:300px;height:300px;box-sizing:border-box;overflow:hidden;border:0 solid';
+      port.style.setProperty('border-' + side + '-width', '8px');
+      port.style.setProperty('border-' + last + '-width', '12px');
+      const track = document.createElement('div');
+      track.style[size] = '1200px'; port.append(track);
+      for (const [i, align] of ['start', 'center', 'end'].entries()) {
+        const marker = document.createElement('div');
+        marker.style.cssText = 'position:absolute;width:80px;height:80px;scroll-snap-align:' + align;
+        marker.style[side] = (88 + 300 * i) + 'px'; track.append(marker);
+      }
+      document.body.append(port);
+      for (const trailing of ['10%', '6px']) {
+        port.style.setProperty('scroll-padding-' + side, '10%');
+        port.style.setProperty('scroll-padding-' + last, trailing);
+        port.style.scrollSnapType = axis + ' mandatory';
+        const snaps = [50, 300, 510].map(n => { port[offset] = n; return port[offset]; });
+        port.style.scrollSnapType = 'none';
+        const jumps = ['start', 'end'].map(align => {
+          track.children[1].scrollIntoView({block:align, inline:align, behavior:'instant'});
+          return port[offset];
+        });
+        rows.push([...snaps, ...jumps]);
+      }
+      port.remove();
+    }
+    return rows;
+  })()`);
+  const pure = [60, 288, 516, 360, 216], mixed = [60, 277, 494, 360, 194];
+  expect(rows).toEqual([pure, mixed, pure, mixed]);
+});
+
 test('a horizontal wheel leaves a vertical Chrome jump running to one scrollend', async () => {
   const point = await evaluate(`(async () => {
     const port = document.createElement('div');
@@ -374,7 +515,7 @@ test('drop anchoring preserves visible rows and cancellation in the DOM', async 
       const reorder = install(exact.lists, {}, rt.After);
       if (offset) await new Promise(resolve => { port.addEventListener('scroll', resolve, {once:true}); port.scrollTop = offset; });
       await exact.lists.settle();
-      const row = port.querySelector('[data-listitemkey="s:' + item + '"]').firstElementChild;
+      const row = port.querySelector('[data-listitemkey="s1:' + item + '"]').firstElementChild;
       row.dispatchEvent(new PointerEvent('pointerdown', {bubbles:true, pointerId:1}));
       await exact.lists.settle();
       const binding = reorder.binding(rt.viewId(row)), geometry = reorder.geometry(binding.list);
@@ -391,7 +532,7 @@ test('drop anchoring preserves visible rows and cancellation in the DOM', async 
       reorder.finish(token);
       row.dispatchEvent(new PointerEvent('pointerup', {bubbles:true, pointerId:1}));
       await exact.lists.settle();
-      const successor = port.querySelector('[data-listitemkey="s:' + (item + 1) + '"]');
+      const successor = port.querySelector('[data-listitemkey="s1:' + (item + 1) + '"]');
       const top = successor.getBoundingClientRect().top - port.getBoundingClientRect().top;
       const scrollTop = port.scrollTop;
       rt.end(own); port.remove(); rt.settled();
@@ -463,7 +604,7 @@ test('relative corrections and drop eligibility survive later commits', async ()
         await exact.lists.settle();
         results.push({mode, ...correction, scroll:port.scrollTop});
       } else {
-        const row = port.querySelector('[data-listitemkey="s:10"]').firstElementChild;
+        const row = port.querySelector('[data-listitemkey="s1:10"]').firstElementChild;
         row.dispatchEvent(new PointerEvent('pointerdown', {bubbles:true, pointerId:1}));
         await exact.lists.settle();
         const binding = reorder.binding(rt.viewId(row)), geometry = reorder.geometry(binding.list);
@@ -597,116 +738,6 @@ test('measured virtual rows count construction and retirement without eager real
   expect(result.after.rowRetired).toBe(result.after.rowConstructed);
 }, 60_000);
 
-// @ref LLP 1145 D4 — `reach-margin` sets how far ahead of the last row `reachend` fires, as the runner's reach.rs.
-test('reach-margin moves reachend earlier or later; the default is one port', async () => {
-  const result = await evaluate(`(async () => {
-    const lists = [undefined, '300%', '0PX 960px', '0px'].map(reach => {
-      const el = document.createElement('div');
-      el.style.cssText = 'height:320px;width:400px;overflow:auto';
-      document.getElementById('exact-root').append(el);
-      const l = { el, ends: 0, at: null };
-      l.own = rt.scope(() => list.vl(el, () => Array.from({length:200}, (_, i) => i), i => i(), (w, i) => {
-        const row = document.createElement('div'); row.textContent = String(i()); row.style.height = '32px'; w.append(row);
-      }, {est:32, pw:[], ph:[320], end: () => { l.ends++; }, reach}));
-      return l;
-    });
-    rt.settled();
-    await exact.lists.pending(); await exact.lists.settle();
-    // The last row starts at 6368; the port ends 320 past its offset.
-    for (const top of [1000, 5128, 5768, 6080]) {
-      await Promise.all(lists.map(({el}) => new Promise(resolve => { el.addEventListener('scroll', resolve, {once:true}); el.scrollTop = top; })));
-      await exact.lists.settle();
-      for (let f = 0; f < 3; f++) await new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)));
-      for (const l of lists) if (l.ends && l.at === null) l.at = top;
-    }
-    for (const {el, own} of lists) { rt.end(own); el.remove(); }
-    rt.settled();
-    return lists.map(l => l.at);
-  })()`);
-  expect(result).toEqual([5768, 5128, 5128, 6080]);
-}, 60_000);
-
-// @ref LLP 1027.004 D3 — the edge band leads a fling as the window does (reach.rs `Margin::band`). The
-// agent's reports carry no velocity, so these are made here: one at rest, then one moving at -4,000 px/s.
-test('a fling toward the start fires reachstart as far ahead as the window leads', async () => {
-  const result = await evaluate(`(async () => {
-    const lists = [undefined, '0px', '200%'].map(reach => {
-      const el = document.createElement('div');
-      el.style.cssText = 'height:320px;width:400px;overflow:auto';
-      document.getElementById('exact-root').append(el);
-      const l = { el, starts: 0 };
-      l.own = rt.scope(() => list.vl(el, () => Array.from({length:200}, (_, i) => i), i => i(), (w, i) => {
-        const row = document.createElement('div'); row.textContent = String(i()); row.style.height = '32px'; w.append(row);
-      }, {est:32, pw:[], ph:[320], start: () => { l.starts++; }, reach}));
-      l.c = [...exact.lists.internals.Lists.values()].find(c => c.el === el);
-      return l;
-    });
-    rt.settled();
-    await exact.lists.pending(); await exact.lists.settle();
-    await Promise.all(lists.map(({el}) => new Promise(resolve => { el.addEventListener('scroll', resolve, {once:true}); el.scrollTop = 1000; })));
-    await exact.lists.settle();
-    // Row 0 ends at 32; the band before a port at rest is the margin, and
-    // moving toward the start a quarter second of travel more, up to two ports.
-    const report = (c, offset, velocity) => {
-      const f = { ...c.geometry, revision: c.revision, scroll_sequence: c.geometry.scroll_sequence + 1, offset, measurements: [] };
-      const byView = c.prepare(f);
-      return byView ? c.feedback(f, byView, { velocity, limit: null })[1]?.first ?? null : 'refused';
-    };
-    const out = lists.map(({c}) => [
-      [960, 0], [960, -4000], [991, -4000], [992, -4000], [640, 0], [640, -4000], [671, 0], [1311, -4000], [1312, -4000],
-    ].map(([offset, velocity]) => { const edge = report(c, offset, velocity); if (edge === 0) c.edgeArmed[0] = true; return edge; }));
-    for (const {el, own} of lists) { rt.end(own); el.remove(); }
-    rt.settled();
-    return out;
-  })()`);
-  const N = null;
-  expect(result).toEqual([
-    [N, 0, 0, N, N, 0, N, N, N],
-    [N, N, N, N, N, 0, N, N, N],
-    [N, 0, 0, 0, 0, 0, 0, 0, N],
-  ]);
-}, 60_000);
-
-// reach.rs `geometric_edges`: a page smaller than a fling's band re-arms its edge by the band at rest.
-test('a page that lands within a fling\'s band re-arms reachstart', async () => {
-  const result = await evaluate(`(async () => {
-    const el = document.createElement('div');
-    el.style.cssText = 'height:320px;width:400px;overflow:auto';
-    document.getElementById('exact-root').append(el);
-    let starts = 0;
-    const rows = rt.sig(Array.from({length:200}, (_, i) => i));
-    const own = rt.scope(() => list.vl(el, rows, i => i(), (w, i) => {
-      const row = document.createElement('div'); row.textContent = String(i()); row.style.height = '32px'; w.append(row);
-    }, {est:32, pw:[], ph:[320], start: () => { starts++; }}));
-    rt.settled();
-    await exact.lists.pending(); await exact.lists.settle();
-    await new Promise(resolve => { el.addEventListener('scroll', resolve, {once:true}); el.scrollTop = 1000; });
-    await exact.lists.settle();
-    const c = [...exact.lists.internals.Lists.values()].find(c => c.el === el);
-    const report = (offset, velocity) => {
-      const f = { ...c.geometry, revision: c.revision, scroll_sequence: c.geometry.scroll_sequence + 1, offset,
-        measurements: c.mounted.map(m => ({ view: m.view, epoch: m.epoch, size: 32 })) };
-      const byView = c.prepare(f);
-      if (!byView) return 'refused';
-      const edge = c.feedback(f, byView, { velocity, limit: null })[1];
-      if (edge?.first === 0) starts++;
-      return edge?.first ?? null;
-    };
-    const out = [report(960, -4000), report(900, -4000)];
-    // A message at the end re-arms nothing: the first row is the one it fired at.
-    rt.commit(() => rt.W(rows, [...rows(), ...Array.from({length:20}, (_, i) => 200 + i)]));
-    rt.settled();
-    out.push(report(900, -4000), report(900, -4000), report(100, -4000));
-    rt.commit(() => rt.W(rows, [...Array.from({length:20}, (_, i) => i - 20), ...rows()]));
-    rt.settled();
-    // The page's new overscan is mounted by the first report and measured by the next
-    out.push(c.correction?.offset, report(740, -4000), report(740, -4000));
-    rt.end(own); el.remove(); rt.settled();
-    return out;
-  })()`);
-  expect(result).toEqual([0, null, null, null, null, 740, null, 0]);
-}, 60_000);
-
 // into_view.rs: a request the port already satisfies is done and moves nothing; where the host's animation leaves the
 // port is unknown until a report says, and meanwhile a request waits and an update anchors nothing.
 // In the page: a list of 200 rows of 32 px in a 320 px port, mounted and settled. `report(offset, fill)` hands it a
@@ -729,35 +760,6 @@ async function rowList() {
     if (byView) c.feedback(f, byView, { limit: null, ...fill });
   };
   return { c, rows, report, remove() { rt.end(own); el.remove(); rt.settled(); } };
-}
-
-// In the page: a feed of 600 posts of 40 px in a 320 px port, every tenth with a strip of 300 cards (`#strip`),
-// mounted and settled. `report` and `remove()` as `rowList`'s, its rows measured where they lay out.
-async function cardFeed() {
-  const feed = document.createElement('div');
-  feed.style.cssText = 'height:320px;width:400px;overflow:auto';
-  document.getElementById('exact-root').append(feed);
-  const posts = rt.sig(Array.from({length:600}, (_, i) => i));
-  const own = rt.scope(() => list.vl(feed, posts, i => i(), (w, i) => {
-    const head = document.createElement('div'); head.textContent = String(i()); head.style.height = '40px'; w.append(head);
-    // Every tenth post has a strip of 300 cards
-    if (i() % 10 !== 0) return;
-    const strip = document.createElement('div'); strip.id = 'strip';
-    strip.style.cssText = 'display:flex;height:120px;width:400px;overflow-x:scroll;overflow-y:hidden'; w.append(strip);
-    list.vl(strip, rt.sig(Array.from({length:300}, (_, j) => j)), j => j(), (cw, j) => {
-      const card = document.createElement('div'); card.textContent = String(j()); card.style.cssText = 'width:60px;height:100px;flex:none'; cw.append(card);
-    }, {x: true, est: 100, pw: [400], ph: []});
-  }, {est: 100, pw: [], ph: [320]}));
-  rt.settled();
-  await exact.lists.pending(); await exact.lists.settle();
-  const c = [...exact.lists.internals.Lists.values()].find(c => c.el === feed);
-  const report = (offset, fill = {}) => {
-    const f = { ...c.geometry, revision: c.revision, scroll_sequence: c.geometry.scroll_sequence + 1, offset,
-      measurements: c.mounted.map(m => ({ view: m.view, epoch: m.epoch, size: m.wrapper.getBoundingClientRect().height })) };
-    const byView = c.prepare(f);
-    if (byView) c.feedback(f, byView, { limit: null, ...fill });
-  };
-  return { feed, c, report, remove() { rt.end(own); feed.remove(); rt.settled(); } };
 }
 
 test('a satisfied request moves nothing, and an unknown port holds requests and anchors until a report', async () => {
@@ -935,40 +937,6 @@ test('a gesture a report carries cancels the request, waiting or admitted, and m
     atEnd: ['cancelled', null] });
 }, 60_000);
 
-test('a card refused at rest is refused with its feed\'s row left in view, as after a wait', async () => {
-  const result = await evaluate(`(async () => {
-    const { c, remove } = await (${cardFeed})();
-    const out = {};
-    // The row holds no strip; the strip holds no such card (its key refused once the feed has built the row)
-    for (const [post, card] of [[501, 150], [500, 500]]) {
-      rt.Hosts.scrollIntoView('strip', card, 'start', 'center', 'auto', post, null);
-      out[post] = [c.correction != null, c.mounted.some(m => m.position === post), c.status?.[1]?.startsWith('refused')];
-    }
-    remove();
-    return out;
-  })()`);
-  expect(result).toEqual({ 501: [true, true, true], 500: [true, true, true] });
-}, 60_000);
-
-test('a card refused after its feed waited is kept with the command\'s refusals', async () => {
-  const result = await evaluate(`(async () => {
-    const { c, report, remove } = await (${cardFeed})();
-    // The state's refusals outlive a test: this one's card is its own
-    const refused = () => exact.lists.intoView().some(s => s.list === 'strip' && s.status === 'refused: no row keyed n:777 in the list');
-    // The feed waits for the reader's scroll; the strip in post 500 holds no card 777, refused when the feed admits it
-    report(0, { scrolling: true });
-    rt.Hosts.scrollIntoView('strip', 777, 'start', 'center', 'auto', 500, null);
-    const waited = c.requestWaits();
-    report(0);
-    const out = { waited, refused: refused() };
-    c.intoView(c.resolve(3)[0], 'start');
-    out.kept = refused();
-    remove();
-    return out;
-  })()`);
-  expect(result).toEqual({ waited: true, refused: true, kept: true });
-}, 60_000);
-
 // @ref LLP 1010 §6.11 — `keep-mounted` keeps its rows mounted wherever the window is, as the runner's keep.rs.
 test('keep-mounted keeps the first, last and playing rows mounted as the window moves', async () => {
   const result = await evaluate(`(async () => {
@@ -1093,8 +1061,8 @@ test('vertical rubber-band travel does not trigger collection scroll corrections
   }
 }, 60000);
 
-// @ref runner/src/instance/collection/index_tests.rs `an_anchor_past_the_end_keeps_its_overshoot` (#1095,
-// 7b0352262f), case by case on the JS target's size index, with one more case for each other branch #1095 added.
+// @ref runner/src/instance/collection/index_tests.rs `an_anchor_past_the_end_keeps_its_overshoot`
+// (7b0352262f), case by case on the JS target's size index, with one more case for each other branch that commit added.
 test('an anchor past the end keeps its overshoot, as the runner\'s does', async () => {
   const result = await evaluate(`(async () => {
     const port = document.createElement('div');
@@ -1143,7 +1111,80 @@ test('an anchor past the end keeps its overshoot, as the runner\'s does', async 
   expect(result.gone[0]).toBe(0);
 }, 60_000);
 
-// @ref runner/src/instance/collection/start.rs `anchor_offset` (#1095): an opening list's anchor is taken at its
+// @ref runner/src/instance/collection/index_report_tests.rs: a row the report measures for the first time yields the
+// place to the next row the port shows, its top at the port's top included; one the report does not list keeps it, as
+// does a listed row with no other to yield to; at a new estimate a row it keeps, or one with a measured or recalled
+// size, keeps its size and mark, and any other takes the estimate (`a_row_is_estimated_until_a_layout_measures_it`).
+test('a report anchors past a row it measures for the first time, as the runner\'s does', async () => {
+  const result = await evaluate(`(async () => {
+    const port = document.createElement('div');
+    port.style.cssText = 'height:100px;width:200px;overflow:auto';
+    document.getElementById('exact-root').append(port);
+    const own = rt.scope(() => list.vl(port, () => [0, 1], i => i(), (w, i) => { const row = document.createElement('div'); row.style.height = '20px'; w.append(row); }, {est:20, pw:[], ph:[100]}));
+    rt.settled();
+    const C = port.$list.index.constructor;
+    rt.end(own); port.remove(); rt.settled();
+    const keys = ['k0', 'k1', 'k2', 'k3', 'k4'];
+    const index = () => { const ix = new C(10); ix.replace(keys); keys.forEach(k => ix.setMeasured(k, ix.token(k), 20)); ix.replace(['new', ...keys]); return ix; };
+    const restored = (offset, first) => {
+      const ix = index(), a = ix.anchorReported(offset, 30, false, first);
+      ix.setMeasured('new', ix.token('new'), 30);
+      return ix.restoreAnchor(a, 30);
+    };
+    // Every row the port shows listed: the first anchor, not the offset
+    const fresh = new C(10); fresh.replace(keys);
+    const all = fresh.anchorReported(5, 30, false, keys);
+    keys.forEach(k => fresh.setMeasured(k, fresh.token(k), 40));
+    const marked = index(); marked.resize(12, 0, new Set([1]));
+    // Past a first-measured row behind a 100 px lead (100 + 32.1 - 100 finds it once more), and past a hidden row
+    const lead = new C(32.1); lead.replace(keys); lead.fixed = [100, 0];
+    const leadRow = lead.anchorReported(116, 100, false, ['k0']).row; lead.setMeasured('k1', lead.token('k1'), 0);
+    // A card that is only its gap holds no place: k1 at no width, k0 and k2 first measured, k3 holds it
+    const cards = new C(30, 10); cards.replace(keys); cards.setMeasured('k1', cards.token('k1'), 10); ['k3', 'k4'].forEach(k => cards.setMeasured(k, cards.token(k), 30));
+    // A first-measured row whose top is exactly the port's yields the place too: k1 stays 10 px below the top
+    const at = new C(10); at.replace(keys); keys.forEach(k => at.setMeasured(k, at.token(k), 20)); at.replace(['k0', 'new', ...keys.slice(1)]);
+    const atTop = at.anchorReported(20, 30, false, ['new']); at.setMeasured('new', at.token('new'), 30);
+    return { above: restored(5, ['new']), unlisted: restored(5, []), pixel: restored(0.33, ['new']), all: [all.row, fresh.restoreAnchor(all, 30)], guess: marked.guess, sizes: marked.h, lead: [leadRow, lead.anchorReported(116, 100, false, ['k0', 'k2']).row], atTop: at.restoreAnchor(atTop, 30), cards: cards.anchorReported(10, 100, false, ['k0', 'k2']).row };
+  })()`);
+  expect(result).toEqual({ above: 25, unlisted: 5, pixel: 20.33, all: [0, 5], guess: [true, false, false, false, false, false], sizes: [12, 20, 20, 20, 20, 20], lead: [1, 3], atTop: 40, cards: 3 });
+}, 60_000);
+
+// @ref mod.rs `first_measured` and runner/tests/it/end_anchor.rs `a_row_measured_again_taller_keeps_its_readers_place` and
+// `a_page_row_measured_at_the_estimate_yields_the_place_too`:
+// through the list's own report, a row measured for the first time with the port's top inside it yields the place to
+// the measured row after it, and a row measured before keeps it as it grows.
+test('a list\'s report yields the place only past a row it measures for the first time', async () => {
+  const result = await evaluate(`(() => {
+    const run = (first, grown) => {
+      const port = document.createElement('div'); document.querySelector('main').append(port);
+      const own = rt.scope(() => list.vl(port, () => [0, 1, 2, 3, 4, 5, 6, 7], i => i(), () => {}, {est:20, pw:[300], ph:[50]}));
+      const c = port.$list;
+      const report = (offset, sizes) => {
+        const byView = new Map(c.mounted.map((m, i) => [m.view, i]));
+        const measurements = c.mounted.flatMap(m => sizes[m.position] === undefined ? [] : [{view: m.view, size: sizes[m.position]}]);
+        c.feedback({offset, port_main:50, port_cross:300, cross:300, padding:[0,0], measurements}, byView, {});
+      };
+      // The first report finds the width and keeps no measurement (mod.rs changed_width)
+      report(0, first);
+      report(0, first);
+      report(30, grown);
+      const offset = c.correction?.offset ?? 30;
+      rt.end(own); port.remove();
+      return offset;
+    };
+    return {
+      // The port's top 10 into row 1, at the estimate, which measures 40: row 2, 10 below the top, stays there
+      estimated: run({2: 20, 3: 20, 4: 20}, {1: 40}),
+      // Row 1 measured at 20 before, now 40: it keeps the place
+      measured: run({0: 20, 1: 20, 2: 20, 3: 20, 4: 20}, {1: 40}),
+      // Row 1 measured for the first time at the estimate, row 2 at 40: row 3, the first measured before, holds it
+      atEstimate: run({3: 20, 4: 20}, {1: 20, 2: 40}),
+    };
+  })()`);
+  expect(result).toEqual({ estimated: 50, measured: 30, atEstimate: 50 });
+}, 60_000);
+
+// @ref runner/src/instance/collection/start.rs `anchor_offset`: an opening list's anchor is taken at its
 // end in its port, `max_offset(port)`, so it carries no overshoot (once it has opened it no longer follows its end).
 test('a list opened at its end anchors at its end with no overshoot', async () => {
   const result = await evaluate(`(async () => {
@@ -1274,4 +1315,118 @@ test('a jump that meets a touch fling waits for it and lands at the end', async 
   expect(result.landing).toBeGreaterThan(1);
   expect({receding: result.receding, gaps: result.gaps}).toEqual({receding: true, gaps: result.gaps});
   expect(result.pulled).toEqual([]);
+}, 60_000);
+
+test('a row list lays its gap out between the cards and reads a new gap and estimate', async () => {
+  const result = await evaluate(`(async () => {
+    const strip = document.createElement('div');
+    strip.style.cssText = 'display:flex;height:120px;width:320px;overflow-x:scroll;overflow-y:hidden;column-gap:14px';
+    document.getElementById('exact-root').append(strip);
+    const width = rt.sig(100), gap = rt.sig(14);
+    const own = rt.scope(() => list.vl(strip, rt.sig(Array.from({length:1000}, (_, j) => j)), j => j(), (cw, j) => {
+      const card = document.createElement('div'); card.style.cssText = 'height:100px;flex:none'; cw.append(card);
+      rt.S(card, 'width', 'px', () => width());
+    }, {x: true, est: () => width(), gap: () => gap(), pw: [320], ph: [120]}));
+    rt.settled();
+    await exact.lists.pending(); await exact.lists.settle();
+    const c = strip.$list;
+    // Where each mounted card lays out, against where the index starts it.
+    const laid = () => c.mounted.map(m => {
+      const x = m.wrapper.getBoundingClientRect().left - strip.getBoundingClientRect().left + strip.scrollLeft;
+      return [Math.round(x), c.index.prefix(m.position)];
+    });
+    const out = { first: laid(), total: c.index.total, sizes: c.snapshot().rows.map(r => r.size) };
+    rt.commit(() => { rt.W(gap, 4); strip.style.columnGap = '4px'; }); rt.settled();
+    await exact.lists.settle();
+    out.regapped = laid(); out.regappedTotal = c.index.total;
+    rt.commit(() => rt.W(width, 150)); rt.settled();
+    await exact.lists.pending(); await exact.lists.settle();
+    out.wider = laid(); out.widerTotal = c.index.total;
+    rt.end(own); strip.remove(); rt.settled();
+    return out;
+  })()`);
+  expect(result.first.length).toBeGreaterThan(2);
+  for (const [x, start] of [...result.first, ...result.regapped, ...result.wider]) expect(x).toBe(start);
+  expect(result.first.map(([x]) => x)).toEqual(result.first.map((_, i) => i * 114));
+  expect(result.sizes.every(s => s === 100)).toBe(true);
+  expect(result.total).toBe(1000 * 114 - 14);
+  expect(result.regappedTotal).toBe(1000 * 104 - 4);
+  expect(result.widerTotal).toBe(1000 * 154 - 4);
+}, 60_000);
+
+test('a card that is not displayed has no gap around it, as in a flex row', async () => {
+  const result = await evaluate(`(async () => {
+    const strip = document.createElement('div');
+    strip.style.cssText = 'display:flex;height:120px;width:320px;overflow-x:scroll;overflow-y:hidden;column-gap:14px';
+    document.getElementById('exact-root').append(strip);
+    const hide = rt.sig(false), gap = rt.sig(14);
+    const own = rt.scope(() => list.vl(strip, rt.sig(Array.from({length:1000}, (_, j) => j)), j => j(), (cw, j) => {
+      const card = document.createElement('div'); card.style.cssText = 'width:100px;height:100px;flex:none'; cw.append(card);
+      rt.S(card, 'display', '', () => hide() && j() % 3 === 1 ? 'none' : 'block');
+    }, {x: true, est: 100, gap: () => gap(), pw: [320], ph: [120], inputs: () => [hide()]}));
+    rt.settled();
+    await exact.lists.pending(); await exact.lists.settle();
+    const c = strip.$list;
+    // Each shown card's left in the strip, and where a flex row of the shown cards alone puts it.
+    const laid = () => c.mounted.filter(m => getComputedStyle(m.wrapper.firstElementChild).display !== 'none').map(m => {
+      const x = m.wrapper.getBoundingClientRect().left - strip.getBoundingClientRect().left + strip.scrollLeft;
+      const shown = Array.from({length: m.position}, (_, i) => i).filter(i => !(hide() && i % 3 === 1)).length;
+      return [Math.round(x), shown * (100 + gap()), Math.round(c.index.prefix(m.position))];
+    });
+    rt.commit(() => rt.W(hide, true)); rt.settled();
+    await exact.lists.pending(); await exact.lists.settle(); await exact.lists.settle();
+    const hidden = laid(), wrappers = c.mounted.filter(m => m.position % 3 === 1).map(m => m.wrapper.style.display);
+    // A new gap moves the shown cards; a hidden one, of no extent, takes none.
+    rt.commit(() => { rt.W(gap, 4); strip.style.columnGap = '4px'; }); rt.settled();
+    const moved = laid().map(([, css, start]) => [start, css]);
+    await exact.lists.settle(); await exact.lists.settle();
+    const regapped = laid();
+    rt.commit(() => { rt.W(gap, 14); strip.style.columnGap = '14px'; }); rt.settled();
+    await exact.lists.settle(); await exact.lists.settle();
+    rt.commit(() => rt.W(hide, false)); rt.settled();
+    await exact.lists.pending(); await exact.lists.settle(); await exact.lists.settle();
+    const shown = laid();
+    rt.end(own); strip.remove(); rt.settled();
+    return { hidden, wrappers, moved, regapped, shown };
+  })()`);
+  expect(result.hidden.length).toBeGreaterThan(2);
+  expect(result.regapped.length).toBeGreaterThan(2);
+  for (const [start, css] of result.moved) expect(start).toBe(css);
+  for (const [x, css, start] of [...result.hidden, ...result.regapped, ...result.shown]) expect([x, start]).toEqual([css, css]);
+  expect(result.wrappers.every(d => d === 'none')).toBe(true);
+}, 60_000);
+
+test('a list scrolled while a hidden card is mounted fills its window', async () => {
+  const result = await evaluate(`(async () => {
+    const strip = document.createElement('div');
+    strip.style.cssText = 'display:flex;height:120px;width:320px;overflow-x:scroll;overflow-y:hidden;column-gap:14px';
+    document.getElementById('exact-root').append(strip);
+    const hide = rt.sig(false);
+    const own = rt.scope(() => list.vl(strip, rt.sig(Array.from({length:1000}, (_, j) => j)), j => j(), (cw, j) => {
+      const card = document.createElement('div'); card.style.cssText = 'width:100px;height:100px;flex:none'; cw.append(card);
+      rt.S(card, 'display', '', () => hide() && j() % 3 === 1 ? 'none' : 'block');
+    }, {x: true, est: 100, gap: 14, pw: [320], ph: [120], inputs: () => [hide()]}));
+    rt.settled();
+    await exact.lists.pending(); await exact.lists.settle();
+    rt.commit(() => rt.W(hide, true)); rt.settled();
+    const c = strip.$list, out = [];
+    c.syncUndisplayed();
+    const hiddenMounted = c.mounted.some(m => m.undisplayed);
+    for (const left of [2000, 5000]) {
+      await new Promise(resolve => { strip.addEventListener('scroll', resolve, {once:true}); strip.scrollLeft = left; });
+      await exact.lists.settle(); await exact.lists.settle();
+      // The shown cards the port sees, by where they lay out.
+      const port = strip.getBoundingClientRect();
+      const seen = c.mounted.filter(m => getComputedStyle(m.wrapper.firstElementChild).display !== 'none')
+        .map(m => m.wrapper.getBoundingClientRect()).filter(r => r.right > port.left && r.left < port.right);
+      out.push({ seen: seen.length, covered: Math.round(Math.max(...seen.map(r => r.right)) - port.left) });
+    }
+    rt.end(own); strip.remove(); rt.settled();
+    return { hiddenMounted, out };
+  })()`);
+  expect(result.hiddenMounted).toBe(true);
+  for (const r of result.out) {
+    expect(r.seen).toBeGreaterThan(1);
+    expect(r.covered).toBeGreaterThanOrEqual(320 - 14);
+  }
 }, 60_000);

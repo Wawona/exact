@@ -1,10 +1,43 @@
-use super::{compatibility_with_trust, stored_module, Manifest};
-use std::path::{Path, PathBuf};
+use super::{compatibility_with_trust, Manifest};
+use std::path::Path;
+
+#[path = "compat_gpu_tests.rs"]
+mod gpu_tests;
+
+#[path = "compat_data_crate_tests.rs"]
+mod data_crate_tests;
+
+#[path = "compat_widgets_tests.rs"]
+mod widgets_tests;
+
+#[test]
+fn default_media_artwork_only_identifies_phone_binaries() {
+    let dir = app("default-artwork");
+    let manifest = Manifest::read(&dir).unwrap();
+    let mut covered = manifest.clone();
+    covered.json["media_session"] = serde_json::json!({"default_artwork":"assets/cover.png"});
+    for (platform, target, packages_cover) in [
+        ("ios", "aarch64-apple-ios", true),
+        ("android", "aarch64-linux-android", true),
+        ("ios", "aarch64-apple-tvos", false),
+        ("ios", "aarch64-apple-watchos", false),
+    ] {
+        let build = |m| {
+            compatibility_with_trust(&dir, platform, target, m, Some(""), "development").unwrap()
+        };
+        assert_eq!(
+            build(&manifest).id != build(&covered).id,
+            packages_cover,
+            "{target}"
+        );
+    }
+}
 
 #[test]
 fn the_baked_painter_round_trips_per_host_without_changing_bundle_compatibility() {
     let dir = app("painter-config");
-    let manifest = Manifest::read(&dir).unwrap();
+    let mut manifest = Manifest::read(&dir).unwrap();
+    manifest.json["deploy"]["store"] = serde_json::json!({"windows": "0"});
     for (platform, target, host) in [
         ("windows", "x86_64-pc-windows-msvc", "windows"),
         ("linux", "x86_64-unknown-linux-gnu", "linux"),
@@ -115,52 +148,6 @@ fn resolved_manifest_is_the_only_reader_dialect() {
 }
 
 #[test]
-fn widget_gallery_labels_require_a_new_binary_cohort() {
-    let dir = app("widget-label-cohort");
-    let mut manifest = Manifest::read(&dir).unwrap();
-    manifest.json["widgets"] = serde_json::json!([{"kind":"card","families":["systemSmall"],
-        "component":"Card","props":"Props","refresh":"refresh","preview":{}}]);
-    let build = |manifest: &Manifest| {
-        compatibility_with_trust(
-            &dir,
-            "ios",
-            "aarch64-apple-ios",
-            manifest,
-            Some(""),
-            "development",
-        )
-        .unwrap()
-    };
-    let original = build(&manifest);
-    for key in ["title", "description"] {
-        let mut labelled = manifest.clone();
-        labelled.json["widgets"][0][key] = serde_json::json!("Next trains");
-        assert_ne!(original.id, build(&labelled).id, "{key} is generated Swift");
-    }
-    let mut account = manifest.clone();
-    account.json["widgets"][0]["requiresSecrets"] = serde_json::json!(true);
-    assert_ne!(
-        original.id,
-        build(&account).id,
-        "account privacy is a binary policy"
-    );
-    let mut watch = manifest.clone();
-    watch.json["widgets"][0]["watchFamilies"] = serde_json::json!(["accessoryCorner"]);
-    assert_ne!(
-        original.id,
-        build(&watch).id,
-        "watch families are generated Swift"
-    );
-    manifest.json["widgets"][0]["preview"] = serde_json::json!({"title":"new preview"});
-    assert_eq!(
-        original.id,
-        build(&manifest).id,
-        "preview props ride the bundle"
-    );
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
 fn activity_state_rides_the_bundle_and_capabilities_require_a_binary() {
     let dir = app("activity-cohort");
     let mut m = Manifest::read(&dir).unwrap();
@@ -202,7 +189,9 @@ fn list_scroll_offset_requires_a_new_binary_cohort() {
         for name in contract_syntax::HOST_COMMANDS {
             let shape = match *name {
                 "share" => "3",
+                "showFile" => "2",
                 "stopSounds" => "1",
+                "setSounds" => "5",
                 "playSounds" => "1:4|5|6",
                 "playSound" => "6",
                 "sendMIDI" => "3",
@@ -342,14 +331,14 @@ fn rust_policy_inherits_and_refuses_invalid_configuration() {
 
 /// A minimal app: a data crate with one file, a manifest with one icon
 /// and a deploy policy, no shaders.
-fn app(name: &str) -> PathBuf {
+fn app(name: &str) -> crate::TempDir {
     let dir = std::env::temp_dir().join(format!("exact-compat-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("data/src")).unwrap();
     std::fs::write(dir.join("data/src/lib.rs"), "pub struct App;\n").unwrap();
     std::fs::write(
         dir.join("data/Cargo.toml"),
-        "[package]\nname = \"app-data\"\n",
+        "[package]\nname = \"app-data\"\n\n[workspace]\n",
     )
     .unwrap();
     std::fs::write(
@@ -357,7 +346,7 @@ fn app(name: &str) -> PathBuf {
         r#"{"name":"App","icons":[{"src":"assets/a.png"}],"app":{"id":"com.example.app","name":"App"},"host":{"ios":{"minimumOS":"17.0","backgroundModes":["fetch"]}},"deploy":{"origin":"continuous","bundles":"continuous"}}"#,
     )
     .unwrap();
-    dir
+    crate::TempDir(dir)
 }
 
 /// A Rust-only app's grants are read here and nowhere earlier: a set a
@@ -374,6 +363,7 @@ fn grants_that_do_not_parse_refuse_the_bake_naming_the_line() {
             &manifest,
             Some(grants),
             rust,
+            false,
         )
     };
     // Crew's set (the port report of 2026-09-24, F1).
@@ -479,6 +469,19 @@ fn the_id_is_stable_and_moves_only_with_identity() {
     std::fs::write(dir.join("data/src/lib.rs"), "pub struct App; // moved\n").unwrap();
     let moved = id(&dir, "ios");
     assert_ne!(with_icon, moved, "a data crate edit moves it");
+    // A target branch is accepted, and an edit to an arm this target never
+    // compiles moves its id all the same (LLP 1030 D3a, amended 2026-11-12).
+    let branch = |n: u32| {
+        format!("pub struct App;\n#[cfg(target_os = \"macos\")]\npub const N: u32 = {n};\n#[cfg(not(target_os = \"macos\"))]\npub const N: u32 = 0;\n")
+    };
+    std::fs::write(dir.join("data/src/lib.rs"), branch(7)).unwrap();
+    let mac_arm = id(&dir, "ios");
+    std::fs::write(dir.join("data/src/lib.rs"), branch(8)).unwrap();
+    assert_ne!(
+        mac_arm,
+        id(&dir, "ios"),
+        "an edit to the macOS arm moves the iOS id"
+    );
     // A `data/` of TypeScript modules is no crate: its edits are not identity.
     std::fs::remove_file(dir.join("data/Cargo.toml")).unwrap();
     let typescript = id(&dir, "ios");
@@ -533,6 +536,108 @@ fn protocol_handler_templates_move_apple_compatibility() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// LLP 1038 D8: Apple signs the claimed hosts and Android's filters carry
+/// the scope, so a scope edit moves the Android binary alone.
+#[test]
+fn link_claims_move_the_binaries_that_bake_them() {
+    let dir = app("links-identity");
+    let manifest = std::fs::read_to_string(dir.join("app.json")).unwrap();
+    let ids = |links: &str| {
+        let with = format!(r#"{{"handle_links":"preferred","start_url":"/notes/",{links}"#);
+        let with = manifest.replacen('{', &with, 1).replacen(
+            r#"App"}"#,
+            r#"App","origin":"https://n.example"}"#,
+            1,
+        );
+        std::fs::write(dir.join("app.json"), with).unwrap();
+        let m = Manifest::read(&dir).unwrap();
+        let of = |p, t| {
+            compatibility_with_trust(&dir, p, t, &m, Some(""), "development")
+                .unwrap()
+                .id
+        };
+        (
+            of("ios", "aarch64-apple-ios"),
+            of("linux", "aarch64-linux-android"),
+        )
+    };
+    let (first, scoped) = (ids(r#""scope":"/notes/","#), ids(r#""scope":"/","#));
+    assert_eq!(first.0, scoped.0, "a scope is the Apple origin's file");
+    assert_ne!(first.1, scoped.1, "an Android filter carries the scope");
+    let other = r#""scope_extensions":[{"type":"origin","origin":"https://s.example"}],"#;
+    let extended = ids(other);
+    let moved = first.0 != extended.0 && first.1 != extended.1;
+    assert!(moved, "a claimed host is signed and filtered");
+
+    // LLP 1038 D8 (2026-12-02): multi-prefix link_scopes moves Android on path changes,
+    // ignores order, and leaves iOS unchanged when origins match.
+    let multi_a = ids(
+        r#""link_scopes":[{"origin":"https://n.example","pathPrefixes":["/a/","/b/"],"paths":["/a"]}],"#,
+    );
+    let multi_reordered = ids(
+        r#""link_scopes":[{"origin":"https://N.example:443","pathPrefixes":["/b/","/a/"],"paths":["/a"]}],"#,
+    );
+    let multi_edited = ids(
+        r#""link_scopes":[{"origin":"https://n.example","pathPrefixes":["/a/","/b/","/c/"],"paths":["/a"]}],"#,
+    );
+    assert_eq!(
+        multi_a, multi_reordered,
+        "order and origin casing do not churn compat"
+    );
+    assert_eq!(
+        multi_a.0, multi_edited.0,
+        "Apple compat tracks origins, not AASA paths"
+    );
+    assert_ne!(
+        multi_a.1, multi_edited.1,
+        "Android compat tracks link_scopes paths"
+    );
+
+    // Raw host.android.appLinks moves Android compat even when handle_links is absent.
+    let base_manifest: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+    let raw = |app_links: serde_json::Value| {
+        let mut json = base_manifest.clone();
+        json["app"]["origin"] = serde_json::json!("https://n.example");
+        json["host"]["android"]["appLinks"] = app_links;
+        std::fs::write(dir.join("app.json"), json.to_string()).unwrap();
+        let m = Manifest::read(&dir).unwrap();
+        let of = |p, t| {
+            compatibility_with_trust(&dir, p, t, &m, Some(""), "development")
+                .unwrap()
+                .id
+        };
+        (
+            of("ios", "aarch64-apple-ios"),
+            of("linux", "aarch64-linux-android"),
+        )
+    };
+    let raw_a = raw(serde_json::json!([
+        {"host": "example.com", "pathPrefixes": ["/a/", "/b/"]},
+        {"host": "www.example.com", "pathPrefixes": ["/a/"]}
+    ]));
+    let raw_reordered = raw(serde_json::json!([
+        {"host": "www.example.com", "pathPrefixes": ["/a/"]},
+        {"host": "EXAMPLE.com", "pathPrefixes": ["/b/", "/a/"]}
+    ]));
+    let raw_edited = raw(serde_json::json!([
+        {"host": "example.com", "pathPrefixes": ["/a/", "/help/"]},
+        {"host": "www.example.com", "pathPrefixes": ["/a/"]}
+    ]));
+    assert_eq!(
+        raw_a, raw_reordered,
+        "host.android.appLinks order does not churn compat"
+    );
+    assert_eq!(
+        raw_a.0, raw_edited.0,
+        "host.android.appLinks does not move Apple compat"
+    );
+    assert_ne!(
+        raw_a.1, raw_edited.1,
+        "host.android.appLinks moves Android compat"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn shortcuts_move_a_native_binary_but_not_the_web() {
     let dir = app("shortcuts-identity");
@@ -547,57 +652,6 @@ fn shortcuts_move_a_native_binary_but_not_the_web() {
     assert_ne!(macos, first.0, "a shortcut is compiled into the binary");
     assert_ne!(first.0, with("/new").0, "so is its url");
     assert_eq!(web, first.1, "the web's manifest.json is the web root's");
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-/// A faced tool's signature is compiled into the Apple and Android doors
-/// (LLP 1133.023 D8): a change to it moves those binaries' id, never the
-/// web's or tvOS's, and an unfaced tool moves none.
-#[test]
-fn a_faced_tools_signature_moves_the_binaries_with_its_door() {
-    let dir = app("faces-identity");
-    let manifest = std::fs::read_to_string(dir.join("app.json")).unwrap();
-    let ids = |description: &str, faced: bool| {
-        let source = format!("component A\n  state n = 0\n  tool add writes \"{description}\" = add\n  action add(by: number)\n    n = n + by\n  view\n    text `${{n}}`\n");
-        std::fs::write(dir.join("app.contract"), source).unwrap();
-        let face = if faced {
-            r#"{"intents":{"tools":{"add":{"title":"Add"}}},"#
-        } else {
-            "{"
-        };
-        std::fs::write(dir.join("app.json"), manifest.replacen('{', face, 1)).unwrap();
-        let plan = contract::compile_path(&dir.join("app.contract")).unwrap();
-        let targets = [
-            ("ios", "aarch64-apple-ios"),
-            ("android", "aarch64-linux-android"),
-            ("web", "wasm32-unknown-unknown"),
-            ("ios", "aarch64-apple-tvos"),
-        ];
-        targets.map(|(platform, target)| {
-            let m = Manifest::read(&dir).unwrap();
-            let mut c =
-                compatibility_with_trust(&dir, platform, target, &m, Some(""), "development")
-                    .unwrap();
-            super::faces(&mut c, &plan, platform, target);
-            c.id
-        })
-    };
-    let bare = ids("Add.", false);
-    assert_eq!(
-        bare,
-        ids("Add more.", false),
-        "an unfaced tool is plan data"
-    );
-    let faced = ids("Add.", true);
-    let moved = ids("Add more.", true);
-    assert_ne!(
-        bare[0], faced[0],
-        "a face is compiled into the Apple binary"
-    );
-    assert_ne!(faced[0], moved[0], "so is the tool's description");
-    assert_ne!(faced[1], moved[1], "and into Android's");
-    assert_eq!(faced[2], moved[2], "the web registers it at run time");
-    assert_eq!(faced[3], moved[3], "tvOS compiles no faces");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -630,6 +684,7 @@ fn the_inputs_name_every_field_and_an_undeclared_app_gets_defaults() {
         "dataCrate",
         "gpuSurfaces",
         "nativeModules",
+        "notificationService",
         "hatches",
         "icons",
         "capabilities",
@@ -650,6 +705,7 @@ fn the_inputs_name_every_field_and_an_undeclared_app_gets_defaults() {
     assert!(i["rustAbi"].is_null());
     assert!(i["rustTarget"].is_null());
     assert!(i["rustModule"].is_null());
+    assert!(i["notificationService"].is_null());
     assert_eq!(i["executors"], serde_json::json!(["native"]));
     assert_eq!(i["arch"], "aarch64");
     assert_eq!(i["minimumOS"], "17.0");
@@ -716,13 +772,35 @@ fn an_executor_is_linked_only_for_a_named_module() {
 
 #[test]
 fn rust_capability_receipts_bind_executor_abi_target_and_module() {
+    assert_eq!(super::RUST_ABI, 13);
     let dir = app("rust-capabilities");
     let mut manifest = Manifest::read(&dir).unwrap();
     let mut ids = Vec::new();
-    for (mode, target, executor) in [
-        ("native", Some("aarch64-apple-darwin"), Some("native-dylib")),
-        ("wasm", Some("wasm32-unknown-unknown"), Some("wasmi")),
-        ("off", None, None),
+    for (mode, target, executors, kinds) in [
+        (
+            "native",
+            Some("aarch64-apple-darwin"),
+            serde_json::json!(["native", "native-dylib"]),
+            serde_json::json!(["plan", "assets"]),
+        ),
+        (
+            "wasm",
+            Some("wasm32-unknown-unknown"),
+            serde_json::json!(["native", "wasmi"]),
+            serde_json::json!(["plan", "assets", "wasm"]),
+        ),
+        (
+            "tiered",
+            Some("aarch64-apple-darwin"),
+            serde_json::json!(["native", "native-dylib", "wasmi"]),
+            serde_json::json!(["plan", "assets", "wasm"]),
+        ),
+        (
+            "off",
+            None,
+            serde_json::json!(["native"]),
+            serde_json::json!(["plan", "assets"]),
+        ),
     ] {
         manifest.json["rust"] = serde_json::json!({"mode":mode,"module":{"package":"app-logic"}});
         let receipt = compatibility_with_trust(
@@ -744,11 +822,13 @@ fn rust_capability_receipts_bind_executor_abi_target_and_module() {
                 serde_json::json!(super::RUST_ABI)
             }
         );
-        let expected = executor.map_or_else(
-            || serde_json::json!(["native"]),
-            |e| serde_json::json!(["native", e]),
-        );
-        assert_eq!(receipt.inputs["executors"], expected);
+        assert_eq!(receipt.inputs["executors"], executors, "{mode}");
+        assert_eq!(receipt.inputs["store"]["acceptedKinds"], kinds, "{mode}");
+        if matches!(mode, "wasm" | "tiered") {
+            let mut old = receipt.inputs.clone();
+            old["store"]["acceptedKinds"] = serde_json::json!(["plan", "assets"]);
+            assert_ne!(receipt.id, super::compatibility_digest(&old), "{mode}");
+        }
         assert!(
             !ids.contains(&receipt.id),
             "executor capability changes cohort identity"
@@ -756,6 +836,69 @@ fn rust_capability_receipts_bind_executor_abi_target_and_module() {
         ids.push(receipt.id);
     }
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn swappable_receipts_name_wasmi_and_move_the_compatibility_id() {
+    use serde_json::json;
+    let dir = app("swappable-executor");
+    std::fs::create_dir_all(dir.join("apple/src")).unwrap();
+    std::fs::write(dir.join("apple/src/lib.rs"), "Swappable<App>\n").unwrap();
+    let mut manifest = Manifest::read(&dir).unwrap();
+    for (platform, target) in [
+        ("ios", "aarch64-apple-ios"),
+        ("macos", "aarch64-apple-darwin"),
+        ("linux", "x86_64-unknown-linux-gnu"),
+    ] {
+        let receipt =
+            compatibility_with_trust(&dir, platform, target, &manifest, Some(""), "development")
+                .unwrap();
+        let serialized: serde_json::Value = serde_json::from_str(&receipt.to_json()).unwrap();
+        assert_eq!(
+            serialized["inputs"]["executors"],
+            json!(["native", "wasmi"])
+        );
+        assert_eq!(
+            serialized["inputs"]["store"]["acceptedKinds"],
+            json!(["plan", "assets", "wasm"])
+        );
+        let mut old = receipt.inputs.clone();
+        old["executors"] = json!(["native", "wasmtime"]);
+        assert_ne!(receipt.id, super::compatibility_digest(&old), "{platform}");
+    }
+    std::fs::write(dir.join("app.ts"), "").unwrap();
+    let receipt = |manifest: &Manifest| {
+        compatibility_with_trust(
+            &dir,
+            "linux",
+            "x86_64-unknown-linux-gnu",
+            manifest,
+            Some(""),
+            "development",
+        )
+        .unwrap()
+    };
+    let mixed = receipt(&manifest);
+    assert_eq!(
+        mixed.inputs["executors"],
+        json!(["hermes", "native", "wasmi"])
+    );
+    assert_eq!(
+        mixed.inputs["store"]["acceptedKinds"],
+        json!(["plan", "assets", "bytecode", "wasm"])
+    );
+    manifest.json["deploy"]["store"] = json!({"linux":"0"});
+    assert_eq!(
+        receipt(&manifest).inputs["store"]["acceptedKinds"],
+        json!([])
+    );
+    std::fs::create_dir_all(dir.join("linux/src")).unwrap();
+    std::fs::write(dir.join("linux/src/lib.rs"), "pub struct App;\n").unwrap();
+    assert_eq!(
+        receipt(&manifest).inputs["executors"],
+        json!(["hermes", "native"])
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -830,6 +973,81 @@ fn web_receipts_name_the_linked_composition_and_refuse_an_unlinked_store() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The Android bake records platform `android` and reads its own store
+/// level: absent is "0" whatever the Linux binary of the same app has, so
+/// production trust asks for no stream; "A" is a store with the keys and
+/// origin every native store needs (LLP 1030.006 D2).
+#[test]
+fn the_android_bake_reads_its_own_store_level() {
+    let dir = app("android-store");
+    let mut manifest = Manifest::read(&dir).unwrap();
+    manifest.json["app"]["origin"] = serde_json::json!("https://updates.example");
+    let android = |m: &Manifest| {
+        compatibility_with_trust(
+            &dir,
+            "linux",
+            "aarch64-linux-android",
+            m,
+            None,
+            "production",
+        )
+    };
+    for store in [None, Some("0")] {
+        manifest.json["deploy"]["store"] = match store {
+            Some(store) => serde_json::json!({"linux":"A","android":store}),
+            None => serde_json::json!({"linux":"A"}),
+        };
+        let plain = android(&manifest).unwrap();
+        assert_eq!(plain.inputs["platform"], "android");
+        assert_eq!(plain.inputs["store"]["L"], "0");
+        assert!(plain.inputs["keys"].is_null());
+        assert!(plain.inputs["trust"].is_null());
+        assert!(plain.origin.is_none());
+    }
+    let linux =
+        compatibility_with_trust(&dir, "linux", "aarch64", &manifest, None, "development").unwrap();
+    assert_eq!(linux.inputs["platform"], "linux");
+    assert_eq!(linux.inputs["store"]["L"], "A", "Linux keeps its store");
+    // "A" in production needs keys, as every native store does.
+    manifest.json["deploy"]["store"] = serde_json::json!({"linux":"0","android":"A"});
+    let error = android(&manifest).unwrap_err();
+    assert!(error.contains("deploy.signing.keys"), "{error}");
+    manifest.json["deploy"]["signing"] =
+        serde_json::json!({"key":"k","keys":{"k":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}});
+    manifest.json["deploy"]["check"] = serde_json::json!({"interval": 60});
+    let stored = android(&manifest).unwrap();
+    assert_eq!(stored.inputs["store"]["L"], "A");
+    assert_eq!(stored.inputs["trust"], "production");
+    assert_eq!(stored.origin.as_deref(), Some("https://updates.example"));
+    let delivery: serde_json::Value = serde_json::from_str(&stored.to_json()).unwrap();
+    assert_eq!(delivery["delivery"]["checkInterval"], 60.0);
+    // No Rust executor in any trust (LLP 1030.006 D1), though a Linux binary
+    // of the same app replaces its module.
+    manifest.json["rust"] = serde_json::json!({"module":{"package":"app-logic"}});
+    for trust in ["development", "production"] {
+        let linux =
+            compatibility_with_trust(&dir, "linux", "aarch64", &manifest, None, trust).unwrap();
+        assert_eq!(linux.inputs["rustMode"], "native", "{trust}");
+        let android = compatibility_with_trust(
+            &dir,
+            "linux",
+            "aarch64-linux-android",
+            &manifest,
+            None,
+            trust,
+        )
+        .unwrap();
+        assert_eq!(android.inputs["rustMode"], "off", "{trust}");
+        assert!(android.inputs["rustAbi"].is_null(), "{trust}");
+    }
+    for setting in [serde_json::json!("B"), serde_json::json!(0)] {
+        manifest.json["deploy"]["store"]["android"] = setting;
+        let error = android(&manifest).unwrap_err();
+        assert_eq!(error, "deploy.store.android must be \"0\" or \"A\"");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn production_trust_requires_keys_and_has_a_distinct_cohort() {
     let dir = app("trust");
@@ -880,6 +1098,7 @@ fn production_trust_requires_keys_and_has_a_distinct_cohort() {
         "a missing updater has no key or trust epoch"
     );
     assert_eq!(changed.embedded["trust"], "development");
+    assert!(!zero.admits_agent() && changed.admits_agent());
     manifest.json["deploy"]["store"] = serde_json::json!({"linux":"A"});
     manifest.json["deploy"]["signing"]["keys"] =
         serde_json::json!({"k":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="});
@@ -899,8 +1118,48 @@ fn production_trust_requires_keys_and_has_a_distinct_cohort() {
 /// so one that uses nothing newer goes to a binary whose prelude is older.
 #[test]
 fn a_bundle_needs_the_runtime_of_the_newest_option_it_names() {
-    use super::typescript_runtime_of as needs;
+    let needs = |bundle: &[u8]| super::typescript_runtime_of(bundle, "");
     assert_eq!(needs(b"export const answer = () => 'idle';"), 0);
+    assert_eq!(needs(b"fetch(u)"), 0);
+    assert_eq!(needs(b"new FormData()"), 19);
+    assert_eq!(needs(b"crypto.subtle.sign('HMAC', k, b)"), 19);
+    assert_eq!(
+        needs(b"crypto.subtle.encrypt({name: 'AES-GCM', iv}, k, b)"),
+        19
+    );
+    assert_eq!(
+        needs(b"crypto.subtle.deriveBits({name: 'PBKDF2'}, k, 256)"),
+        19
+    );
+    assert_eq!(
+        needs(b"crypto.subtle.deriveBits({name: 'HKDF'}, k, 256)"),
+        19
+    );
+    assert_eq!(
+        needs(b"crypto.subtle.verify('RSASSA-PKCS1-v1_5', k, s, b)"),
+        19
+    );
+    assert_eq!(
+        needs(b"crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify'])"),
+        19
+    );
+    assert_eq!(needs(b"export const turnBudgetsJson = '{}';"), 16);
+    assert_eq!(needs(b"fetch(u, {exactPrefetch: true})"), 13);
+    assert_eq!(
+        needs(b"fetch(u, {exactPrefetch: true, exactPreload: 'feed'})"),
+        13
+    );
+    assert_eq!(needs(b"fetch(u, {exactPreload: 'feed'})"), 13);
+    assert_eq!(
+        needs(b"fetch(u, {exactPreload: 'feed', cache: 'default'})"),
+        13
+    );
+    assert_eq!(needs(b"fetch(u, {redirect: 'manual'})"), 2);
+    assert_eq!(needs(b"fetch(u, {cache: 'no-store'})"), 11);
+    assert_eq!(
+        needs(b"fetch(u, {cache: 'default', exactIdleTimeout: n})"),
+        15
+    );
     assert_eq!(needs(b"fetch(u, {exactBodyFrom: p})"), 1);
     assert_eq!(needs(b"fetch(u, {exactBodyTo: p, exactBodyFrom: q})"), 4);
     assert_eq!(needs(b"fetch(u, {signal: AbortSignal.timeout(5e3)})"), 5);
@@ -914,19 +1173,72 @@ fn a_bundle_needs_the_runtime_of_the_newest_option_it_names() {
         6
     );
     assert_eq!(needs(b"(await fs.lstat(p)).isSymbolicLink"), 6);
-    assert_eq!(needs(b"return new Response(body, {status: 201})"), 7);
-    assert_eq!(needs(b"return new globalThis.Response(body)"), 7);
-    assert_eq!(needs(b"return Response.redirect(u, 303)"), 7);
+    assert_eq!(needs(b"return new Response(body, {status: 201})"), 8);
+    assert_eq!(needs(b"return new globalThis.Response(body)"), 8);
+    assert_eq!(needs(b"return Response.redirect(u, 303)"), 8);
     assert_eq!(needs(b"const copy = (await fetch(u)).clone()"), 7);
     assert_eq!(needs(b"const copy = r.clone.call(r)"), 7);
     assert_eq!(needs(b"const {clone: copy} = r; return copy.call(r)"), 7);
     assert_eq!(needs(b"return (await fetch(u)).statusText"), 7);
     assert_eq!(needs(b"if (r.bodyUsed) return"), 7);
     assert_eq!(needs(b"const c = structuredClone(v)"), 0);
+    assert_eq!(needs(b"return Response.json({a: 1})"), 8);
+    // LLP 1016.000 D11's idle timeout.
     assert_eq!(
-        needs(b"return Response.json({a: 1})"),
-        super::TYPESCRIPT_RUNTIME
+        needs(b"fetch(u, {exactStream: m, exactIdleTimeout: 6e4})"),
+        15
     );
+    // LLP 1016.000 D12's stream open response head.
+    assert_eq!(
+        needs(b"fetch(u, {exactStream: m, exactStreamOpen: true})"),
+        20
+    );
+    // LLP 1133.024 D3's durable share acknowledgement.
+    assert_eq!(needs(b"await acknowledgeShare(id)"), 21);
+    // LLP 1133.000 §2 (#2380): per-process identity.
+    assert_eq!(needs(b"exactProcess().id"), 22);
+    // #2759: encoding streams and disposal well-known symbols.
+    assert_eq!(needs(b"stream.pipeThrough(new TextDecoderStream())"), 23);
+    assert_eq!(needs(b"new TextEncoderStream()"), 23);
+    assert_eq!(needs(b"Symbol.dispose"), 23);
+    assert_eq!(needs(b"Symbol.asyncDispose"), 23);
+    // LLP 1195.000 D5 (#2721): Headers.prototype.getSetCookie().
+    assert_eq!(needs(b"response.headers.getSetCookie()"), 24);
+    assert_eq!(
+        needs(b"fetch(u, {exactStream: m, exactProtocols: names})"),
+        12
+    );
+    // LLP 1153.002: the bundle's launch module asks for the settings a launch may give.
+    assert_eq!(
+        needs(b"var exact = (function(exports) {\n__exact_launch_settings([\"API_BASE_URL\"]);"),
+        14
+    );
+    // A transaction's options are data: what decides 10 is the grant.
+    let transaction = b"await db.transaction(m.commands, m.options)";
+    assert_eq!(needs(transaction), 0);
+    let with = |grants: &str| super::typescript_runtime_of(transaction, grants);
+    assert_eq!(with("browser.automation"), 18);
+    assert_eq!(with("sqlite.open app:/data/a.db"), 10);
+    assert_eq!(with("fs.read app:/data\n  sqlite.open app:/data"), 10);
+    assert_eq!(with("# sqlite.open app:/data/a.db\nfs.read app:/data"), 0);
+    assert_eq!(with("fs.write app:/data/sqlite.open"), 0);
+}
+
+#[test]
+fn stream_bodies_require_a_runtime_that_reads_or_refuses_them() {
+    for bundle in [
+        "new Response(stream).arrayBuffer()",
+        "fetch(url, {method: 'POST', body: new ReadableStream(source)})",
+        "fetch(url, {method: 'POST', body: new CompressionStream('gzip').readable})",
+        "fetch(url, {method: 'POST', body: new DecompressionStream('gzip').readable})",
+        "fetch(url, {method: 'POST', body: new TransformStream().readable})",
+    ] {
+        assert_eq!(
+            super::typescript_runtime_of(bundle.as_bytes(), ""),
+            8,
+            "{bundle}"
+        );
+    }
 }
 
 /// A module client with a store pins its compiled module into the id:
@@ -934,54 +1246,246 @@ fn a_bundle_needs_the_runtime_of_the_newest_option_it_names() {
 #[test]
 fn a_stored_module_client_pins_its_module_into_the_id() {
     let dir = app("pinned-module");
-    let manifest = Manifest::read(&dir).unwrap();
-    let id = |module| {
+    let mut manifest = Manifest::read(&dir).unwrap();
+    let id = |manifest: &Manifest, target: &str, module: Option<serde_json::Value>| {
         super::compatibility_id_pinned(
             &dir,
             "ios",
-            "aarch64-apple-ios",
-            &manifest,
+            target,
+            manifest,
             Some(""),
             None,
             None,
-            module,
+            module.as_ref(),
+            &serde_json::Value::Null,
+            false,
         )
-        .unwrap()
     };
-    let plain = id(None);
-    let a = id(Some("aa"));
+    let receipt = |sha: &str| Some(serde_json::json!({"module": {"sha256": sha}}));
+    let ios = |manifest: &Manifest, module| id(manifest, "aarch64-apple-ios", module).unwrap();
+    let plain = ios(&manifest, None);
+    let a = ios(&manifest, receipt("aa"));
     assert!(plain.inputs["typescriptModule"].is_null());
     assert_eq!(a.inputs["typescriptModule"], "aa");
     assert_ne!(a.id, plain.id, "the module is in the id");
-    assert_eq!(id(Some("aa")).id, a.id, "the same module, the same cohort");
-    assert_ne!(id(Some("bb")).id, a.id, "another module, another cohort");
+    assert_eq!(
+        ios(&manifest, receipt("aa")).id,
+        a.id,
+        "the same module, the same cohort"
+    );
+    assert_ne!(
+        ios(&manifest, receipt("bb")).id,
+        a.id,
+        "another module, another cohort"
+    );
     assert_eq!(
         a.id,
         super::compatibility_digest(&a.inputs),
         "the id digests the inputs it reports"
     );
-}
-
-#[test]
-fn a_store_pins_the_compiled_module_and_its_hash_is_required_without_one_too() {
-    let dir = app("stored-module");
-    let mut manifest = Manifest::read(&dir).unwrap();
-    let meta = serde_json::json!({"module": {"sha256": "abc"}});
-    // A native platform has an update store by default; the web has none
-    assert_eq!(stored_module(&meta, &manifest, "ios"), Ok(Some("abc")));
-    assert_eq!(stored_module(&meta, &manifest, "web"), Ok(None));
+    // A receipt without the hash is refused, with or without a store.
     for bad in [
         serde_json::json!({}),
         serde_json::json!({"module": {"sha256": 7}}),
     ] {
-        for platform in ["ios", "web"] {
-            assert_eq!(
-                stored_module(&bad, &manifest, platform),
-                Err("missing module hash".to_string())
-            );
-        }
+        let error = id(&manifest, "aarch64-apple-ios", Some(bad)).unwrap_err();
+        assert_eq!(error, "missing module hash");
     }
+    // Without a store nothing is pinned.
     manifest.json["deploy"] = serde_json::json!({"store": {"ios": "0"}});
-    assert_eq!(stored_module(&meta, &manifest, "ios"), Ok(None));
+    assert!(ios(&manifest, receipt("aa")).inputs["typescriptModule"].is_null());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// LLP 1030.005 D3: a Mac App Store build links no update store, whatever
+/// app.json says for the Developer ID build, and nothing else changes.
+#[test]
+fn a_mac_app_store_build_links_no_update_store() {
+    let dir = app("appstore-level");
+    let mut manifest = Manifest::read(&dir).unwrap();
+    manifest.json["deploy"]["store"] = serde_json::json!({"macos": "A", "ios": "A"});
+    use crate::compat::store_level_of;
+    assert_eq!(store_level_of(&manifest, "macos", true), "0");
+    assert_eq!(store_level_of(&manifest, "macos", false), "A");
+    assert_eq!(store_level_of(&manifest, "ios", true), "A");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The Apple bundle lists the strings tables as its localizations, so adding
+/// or dropping one moves the Apple ids (expo/exact#664). A translation's text
+/// does not, nor does a single table, nor any other platform.
+#[test]
+fn the_apple_bundles_languages_are_in_the_id() {
+    let dir = app("localizations");
+    let m = Manifest::read(&dir).unwrap();
+    let ids = || {
+        let compat = |platform| {
+            super::compatibility_id(&dir, platform, "aarch64-apple-ios", &m, Some(""), false)
+                .unwrap()
+        };
+        let (ios, macos, web) = (compat("ios"), compat("macos"), compat("web"));
+        assert_eq!(
+            ios.inputs.get("localizations"),
+            macos.inputs.get("localizations")
+        );
+        assert!(web.inputs.get("localizations").is_none());
+        (ios.id, ios.inputs.get("localizations").cloned(), web.id)
+    };
+    let tables = |list: &[(&str, &str)]| {
+        let _ = std::fs::remove_dir_all(dir.join("strings"));
+        std::fs::create_dir_all(dir.join("strings")).unwrap();
+        for (locale, text) in list {
+            std::fs::write(dir.join(format!("strings/{locale}.json")), text).unwrap();
+        }
+        ids()
+    };
+    let (bare, _, web) = ids();
+    let one = tables(&[("en", r#"{"t": "T"}"#)]);
+    assert_eq!(
+        one,
+        (bare, None, web.clone()),
+        "one table keeps the id it had"
+    );
+    let (two, inputs, two_web) = tables(&[("en", r#"{"t": "T"}"#), ("fr", r#"{"t": "Titre"}"#)]);
+    assert_eq!(
+        inputs,
+        Some(serde_json::json!({"base": "en", "locales": ["en", "fr"]}))
+    );
+    assert_ne!(two, one.0);
+    assert_eq!(two_web, web);
+    let edited = tables(&[("en", r#"{"t": "T"}"#), ("fr", r#"{"t": "Le titre"}"#)]);
+    assert_eq!(edited.0, two, "a translation edit is an update");
+    let three = tables(&[("en", "{}"), ("fr", "{}"), ("de", "{}")]);
+    assert_ne!(three.0, two);
+    assert_eq!(three.2, web);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn external_route_policy_enters_compat_cohort_and_blocks_silent_widening() {
+    let dir = app("external-routes");
+    let manifest = Manifest::read(&dir).unwrap();
+    let compat_for = |src: &str| {
+        std::fs::write(dir.join("app.contract"), src).unwrap();
+        crate::compatibility_id(&dir, "ios", "aarch64-apple-ios", &manifest, None, false).unwrap()
+    };
+
+    // No external-entry restriction: `externalRoutes` is omitted so existing ids do not move.
+    let plain = compat_for(
+        "routes nav\n  home \"/\"\n  transfer \"/transfer\"\ncomponent App\n  view\n    text top(nav).url\n",
+    );
+    assert!(plain.inputs.get("externalRoutes").is_none());
+
+    // Default-deny allowlist binds the external surface into `compat.id`.
+    let allowlist = compat_for(
+        "routes nav external=none fallback=unknown\n  home \"/\"\n  item \"/notifications/item/:id\" external=link\n  unknown \"/notifications/unknown\" external=link\n  transfer \"/transfer\"\ncomponent App\n  view\n    text top(nav).url\n",
+    );
+    assert_ne!(allowlist.id, plain.id);
+    assert_eq!(allowlist.inputs["externalRoutes"]["default"], "none");
+    assert_eq!(
+        allowlist.inputs["externalRoutes"]["fallback"],
+        "/notifications/unknown"
+    );
+
+    // Adding a new internal-only route under `external=none` preserves the cohort id.
+    let more_internal = compat_for(
+        "routes nav external=none fallback=unknown\n  home \"/\"\n  item \"/notifications/item/:id\" external=link\n  unknown \"/notifications/unknown\" external=link\n  transfer \"/transfer\"\n  approve \"/approve\"\ncomponent App\n  view\n    text top(nav).url\n",
+    );
+    assert_eq!(more_internal.id, allowlist.id);
+
+    // Widening external admission (marking `transfer` as `external=link` or broadening a pattern) moves the cohort id.
+    let widened = compat_for(
+        "routes nav external=none fallback=unknown\n  home \"/\"\n  item \"/notifications/item/:id\" external=link\n  unknown \"/notifications/unknown\" external=link\n  transfer \"/transfer\" external=link\ncomponent App\n  view\n    text top(nav).url\n",
+    );
+    assert_ne!(widened.id, allowlist.id);
+
+    let broader = compat_for(
+        "routes nav external=none fallback=unknown\n  home \"/\"\n  item \"/notifications/detail/:id\" external=link\n  unknown \"/notifications/unknown\" external=link\n  transfer \"/transfer\"\ncomponent App\n  view\n    text top(nav).url\n",
+    );
+    assert_ne!(broader.id, allowlist.id);
+
+    // Under default-link opt-out mode, moving a parameter route ahead of an `external=none` route moves the cohort id.
+    let opt_out = compat_for(
+        "routes nav\n  home \"/\"\n  secret \"/secret\" external=none\n  any \"/:slug\"\ncomponent App\n  view\n    text top(nav).url\n",
+    );
+    let reordered = compat_for(
+        "routes nav\n  home \"/\"\n  any \"/:slug\"\n  secret \"/secret/x\" external=none\ncomponent App\n  view\n    text top(nav).url\n",
+    );
+    assert_ne!(opt_out.id, plain.id);
+    assert_ne!(opt_out.id, reordered.id);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn android_locales_changes_cohort_only_when_set() {
+    let dir = app("android-locales");
+    let base = Manifest::read(&dir).unwrap();
+    let build = |m: &Manifest| {
+        compatibility_with_trust(
+            &dir,
+            "android",
+            "aarch64-linux-android",
+            m,
+            Some(""),
+            "development",
+        )
+        .unwrap()
+    };
+    let absent = build(&base);
+    assert!(absent.inputs.get("androidLocales").is_none());
+    let mut zh = base.clone();
+    zh.json["host"]["android"]["locales"] = serde_json::json!(["en", "zh"]);
+    let zh_id = build(&zh);
+    assert_eq!(
+        zh_id.inputs["androidLocales"],
+        serde_json::json!(["en", "zh"])
+    );
+    assert_ne!(zh_id.id, absent.id);
+    let mut fr = base.clone();
+    fr.json["host"]["android"]["locales"] = serde_json::json!(["en", "fr"]);
+    assert_ne!(build(&fr).id, zh_id.id);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_plan_that_reads_an_appended_event_field_requires_a_compatible_binary() {
+    use serde_json::{json, Value};
+    let dir = crate::TempDir(
+        std::env::temp_dir().join(format!("exact-event-fields-{}", std::process::id())),
+    );
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("app.json"),
+        r#"{"app":{"id":"com.example.events","name":"Events"}}"#,
+    )
+    .unwrap();
+    let manifest = Manifest::read(&dir).unwrap();
+    let target = "aarch64-apple-darwin";
+    let test = |field| {
+        let path = dir.join("app.contract");
+        std::fs::write(&path, format!("fn read(e: MouseEvent): number = e.{field}\ncomponent App\n  state count = 0\n  action countIt(e: MouseEvent)\n    count = read(e)\n  view\n    button \"Count\" press=countIt\n")).unwrap();
+        let plan = contract::compile_path(&path).unwrap();
+        let compat =
+            crate::compatibility_id(&dir, "macos", target, &manifest, Some(""), false).unwrap();
+        (plan, compat)
+    };
+    let (old, installed) = test("clientX");
+    let (new, expanded) = test("detail");
+    assert!(!old.needs_extended_event_records());
+    assert!(new.needs_extended_event_records());
+    assert_ne!(expanded.id, installed.id);
+    let mut inputs = expanded.inputs;
+    assert_eq!(
+        inputs.as_object_mut().unwrap().remove("eventRecordFields"),
+        Some(json!(true))
+    );
+    assert_eq!(inputs, installed.inputs);
+    for (plan, expected) in [(old, Value::Null), (new, json!(true))] {
+        let graph =
+            crate::receipt::plan_graph(&plan.encode(), &installed.inputs, target, &dir).unwrap();
+        assert_eq!(
+            graph["artifacts"][0]["requires"]["eventRecordFields"],
+            expected
+        );
+    }
 }

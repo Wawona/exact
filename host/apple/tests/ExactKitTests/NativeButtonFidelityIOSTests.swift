@@ -255,6 +255,65 @@ final class NativeButtonFidelityIOSTests: XCTestCase {
         _ = cache.answer(face: try face("123456789", "heart", style: "plain"), widthKind: 0, width: 60)
         XCTAssertEqual(cache.misses, misses + 1)
     }
+    /// Counts answer from their face's reference and are not each kept;
+    /// other titles are kept within the cache's budget, and a face layouts
+    /// keep asking for stays measured.
+    func testTheCacheKeepsRecentFacesWithinItsBudget() throws {
+        let surface = UIView()
+        surface.traitOverrides.preferredContentSizeCategory = .large
+        surface.updateTraitsIfNeeded()
+        let cache = ButtonMeasureCache()
+        cache.configure(surface.traitCollection, in: surface)
+        func data(_ title: String) throws -> Data {
+            try JSONSerialization.data(withJSONObject: ["title": title, "symbol": "heart", "ios": "plain"], options: [.sortedKeys])
+        }
+        _ = cache.answer(face: try data("7"), widthKind: 2, width: 0)
+        let counted = cache.retained.entries
+        for n in 0..<500 { _ = cache.answer(face: try data("\(n)"), widthKind: 2, width: 0) }
+        XCTAssertEqual(cache.retained.entries, counted, "a count is answered from its face's reference")
+        let live = try data("Live")
+        for n in 0..<1_000 {
+            _ = cache.answer(face: try data("Title \(n)"), widthKind: 2, width: 0)
+            guard n % 50 == 0 else { continue }
+            let misses = cache.misses
+            _ = cache.answer(face: live, widthKind: 2, width: 0)
+            if n > 0 { XCTAssertEqual(cache.misses, misses, "the live face at \(n)") }
+        }
+        XCTAssertLessThanOrEqual(cache.retained.entries, 2 * 257 + counted)
+        surface.traitOverrides.preferredContentSizeCategory = .extraExtraLarge
+        surface.updateTraitsIfNeeded()
+        XCTAssertTrue(cache.configure(surface.traitCollection, in: surface))
+        XCTAssertEqual(cache.retained.entries, 0, "a change of traits releases the old measurements")
+    }
+    func testAWrappedCountDoesNotSupplyAnotherCountsHeight() throws {
+        let surface = UIView()
+        surface.traitOverrides.preferredContentSizeCategory = .large
+        surface.updateTraitsIfNeeded()
+        let traits = surface.traitCollection
+        for style in ["plain", "bordered", "filled"] {
+            for first in ["1,234,567", "5"] {
+                let cache = ButtonMeasureCache()
+                cache.configure(traits, in: surface)
+                func data(_ title: String) throws -> Data {
+                    try JSONSerialization.data(withJSONObject: ["title": title, "symbol": "heart", "ios": style], options: [.sortedKeys])
+                }
+                let short = cache.measure(ButtonFace(json: try data("5")), widthKind: 0, width: 100, traits: traits)
+                let wrapped = cache.measure(ButtonFace(json: try data("1,234,567")), widthKind: 0, width: 100, traits: traits)
+                XCTAssertGreaterThan(wrapped.height, short.height, "the reference count wraps: \(style)")
+                for title in [first, "1,234,567", "5", "88", "12,345,678", "9"] {
+                    let face = try data(title)
+                    let answered = cache.answer(face: face, widthKind: 0, width: 100)
+                    let measured = cache.measure(ButtonFace(json: face), widthKind: 0, width: 100, traits: traits)
+                    XCTAssertEqual(answered.width, measured.width, accuracy: 0.001, "\(style) \(first) then \(title)")
+                    XCTAssertEqual(answered.height, measured.height, accuracy: 0.001, "\(style) \(first) then \(title)")
+                }
+                let misses = cache.misses
+                _ = cache.answer(face: try data("4"), widthKind: 0, width: 100)
+                _ = cache.answer(face: try data("1,234,567"), widthKind: 0, width: 100)
+                XCTAssertEqual(cache.misses, misses, "short counts use the shortcut; a repeated wrapped count uses its exact entry")
+            }
+        }
+    }
     // Independent use of UIKit's public system-spacing API for the reference column.
     func testMinContentUsesUnbreakableRunsAndTheNativeChrome() throws {
         let session = try fixture(); defer { session.destroy() }
@@ -643,6 +702,87 @@ final class NativeButtonFidelityIOSTests: XCTestCase {
                 let full = UIButton(configuration: c); host.addSubview(full); defer { full.removeFromSuperview() }
                 XCTAssertLessThan(expected.height, full.sizeThatFits(CGSize(width: size.width, height: .greatestFiniteMagnitude)).height,
                     "the independent reference really clamps")
+            }
+        }
+    }
+
+    /// A count under a symbol wider than its title measures as UIButton does: the symbol sets the width, so a digit
+    /// more does not widen the button
+    func testACountUnderAWiderSymbolMeasuresAsUIButtonDoes() throws {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 700))
+        let host = UIViewController()
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        let cache = ButtonMeasureCache()
+        cache.configure(host.view.traitCollection, in: host.view)
+        func face(_ title: String, placement: String) throws -> Data {
+            try JSONSerialization.data(withJSONObject: ["title": title, "symbol": "rectangle.split.3x1", "placement": placement,
+                "style": "plain", "rows": ["title": ["font_size": 12], "symbol": ["font_size": 44]]], options: [.sortedKeys])
+        }
+        for placement in ["top", "bottom"] {
+            for (widthKind, width): (UInt8, Float) in [(0, 320), (1, 0), (2, 0)] {
+                _ = cache.answer(face: try face("1 reply", placement: placement), widthKind: widthKind, width: width)
+                let data = try face("11 reply", placement: placement)
+                let cached = cache.answer(face: data, widthKind: widthKind, width: width)
+                let direct = cache.measure(ButtonFace(json: data), widthKind: widthKind, width: CGFloat(width), traits: host.view.traitCollection, probe: data)
+                XCTAssertEqual(cached.width, direct.width, accuracy: 0.01, "\(placement) kind=\(widthKind)")
+                XCTAssertEqual(cached.height, direct.height, accuracy: 0.01, "\(placement) kind=\(widthKind)")
+            }
+        }
+    }
+
+    /// A count the line breaker can split at a hyphen measures its min-content as UIButton does, though a shorter count
+    /// of the same digits-collapsed shape could not be split
+    func testACountThatBreaksAtAHyphenMeasuresAsUIButtonDoes() throws {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 700))
+        let host = UIViewController()
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        let cache = ButtonMeasureCache()
+        cache.configure(host.view.traitCollection, in: host.view)
+        func face(_ title: String) throws -> Data {
+            try JSONSerialization.data(withJSONObject: ["title": title, "style": "gray"], options: [.sortedKeys])
+        }
+        _ = cache.answer(face: try face("1.-2"), widthKind: 1, width: 0)
+        let data = try face("111111-222222")
+        let cached = cache.answer(face: data, widthKind: 1, width: 0)
+        let direct = cache.measure(ButtonFace(json: data), widthKind: 1, width: 0, traits: host.view.traitCollection, probe: data)
+        XCTAssertEqual(cached.width, direct.width, accuracy: 0.01)
+        XCTAssertEqual(cached.height, direct.height, accuracy: 0.01)
+    }
+
+    func testCountSkeletonMatchesUIButtonForPrefixedAndSuffixedCounts() throws {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 700))
+        let host = UIViewController()
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        let cache = ButtonMeasureCache()
+        cache.configure(host.view.traitCollection, in: host.view)
+        func faceData(_ title: String, style: String) throws -> Data {
+            try JSONSerialization.data(withJSONObject: ["title": title, "style": style])
+        }
+        let samples: [(style: String, seed: String, titles: [String])] = [
+            ("gray", "♥ 3", ["♥ 0", "♥ 7", "♥ 42", "♥ 1234", "♥ 1,234"]),
+            ("filled", "♥ 10", ["♥ 1", "♥ 99", "♥ 1000"]),
+            ("bordered", "12 replies", ["0 replies", "3 replies", "999 replies"]),
+        ]
+        for group in samples {
+            for widthKind: UInt8 in [0, 1, 2] {
+                let width: Float = widthKind == 0 ? 320 : 0
+                _ = cache.answer(face: try faceData(group.seed, style: group.style), widthKind: widthKind, width: width)
+                let missesAfterSeed = cache.misses
+                for title in group.titles {
+                    let data = try faceData(title, style: group.style)
+                    let cached = cache.answer(face: data, widthKind: widthKind, width: width)
+                    XCTAssertEqual(cache.misses, missesAfterSeed, "\(group.style) '\(title)' kind=\(widthKind) should hit numeral cache")
+                    let direct = cache.measure(ButtonFace(json: data), widthKind: widthKind, width: CGFloat(width),
+                                               traits: host.view.traitCollection, probe: data)
+                    XCTAssertEqual(cached.width, direct.width, accuracy: 0.01, "\(group.style) '\(title)' kind=\(widthKind) width")
+                    XCTAssertEqual(cached.height, direct.height, accuracy: 0.01, "\(group.style) '\(title)' kind=\(widthKind) height")
+                }
             }
         }
     }

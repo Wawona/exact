@@ -14,18 +14,18 @@ use exact_plan::Value;
 
 /// The app's `setRootFontSize` and the host's size beneath it, which the
 /// host keeps setting while the app's stands and which `"medium"` restores.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub(crate) struct RootFont {
     app: Option<AppSize>,
     host: f64,
-    /// The size the host last said, whatever the app's: what
-    /// `exactViewport().accessibilityTextSize` reads.
+    /// The size the host last said, whatever the app's: UIKit's
+    /// `exactViewport().accessibilityTextSize` reading.
     told: Option<f64>,
 }
 
 /// The app's size: px, which stands over the host's, or a percentage of
 /// the host's (`"125%"`, CSS's percentage of `medium`), which follows it.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum AppSize {
     Px(f64),
     Of(f64),
@@ -78,16 +78,6 @@ pub(super) fn system_stacks(
     plan: &exact_plan::Plan,
     runtime: &[String],
 ) {
-    const GENERICS: [&str; 8] = [
-        "system-ui",
-        "ui-sans-serif",
-        "sans-serif",
-        "ui-serif",
-        "serif",
-        "ui-monospace",
-        "monospace",
-        "ui-rounded",
-    ];
     let compiled = plan.stacks.iter().map(|stack| {
         plan.stack_members[stack.members.start as usize..][..stack.members.len as usize]
             .first()
@@ -96,7 +86,7 @@ pub(super) fn system_stacks(
     let runtime = runtime.iter().map(|list| {
         crate::bridge::runtime_family_members(list)
             .first()
-            .is_some_and(|m| !m.quoted && GENERICS.contains(&m.name.to_ascii_lowercase().as_str()))
+            .is_some_and(|m| !m.quoted && exact_plan::StackMemberKind::generic(&m.name).is_some())
     });
     kernel.set_system_stacks(compiled.chain(runtime).collect());
 }
@@ -113,7 +103,7 @@ impl<D: DataSource> Runner<D> {
         } else {
             exact_kernel::Direction::Ltr
         };
-        (self.resolved_locale().to_owned(), direction)
+        (self.page_lang().to_owned(), direction)
     }
 
     /// The root font size in CSS pixels, as last set; 16 until a host says.
@@ -150,68 +140,53 @@ impl<D: DataSource> Runner<D> {
         }
         // A step across the accessibility sizes re-answers the viewport's
         // readers in the same commit: the fact before this size is told.
-        let told = self.root_font.told;
         let was = self.accessibility_text_size();
-        let host = self.root_font.host;
-        if self.root_font.app.is_some() {
-            self.root_font.host = px;
+        let mut next = self.root_font;
+        if next.app.is_some() {
+            next.host = px;
         }
-        self.root_font.told = Some(px);
-        let which: Vec<usize> = if was == self.accessibility_text_size() {
-            Vec::new()
-        } else {
-            (0..self.plan.resources.len())
-                .filter(|i| {
-                    self.plan.str(self.plan.resources[*i].source) == crate::viewport::SOURCE
-                })
-                .collect()
-        };
-        if let Some(AppSize::Px(_)) = self.root_font.app {
-            let result = self.recommit(which, "root font size");
-            if result.is_err() {
-                self.root_font.told = told;
-            }
-            return result;
-        }
-        let px = root;
-        let previous = self.kernel.root_font_size();
-        if !self
-            .kernel
-            .set_root_font_size(px as f32)
-            .map_err(RunnerError::Kernel)?
-        {
-            // The layout's size already (one primed before boot): the fact
-            // may still have stepped.
-            let result = self.recommit(which, "root font size");
-            if result.is_err() {
-                self.root_font.told = told;
-            }
-            return result;
-        }
-        let result = self.commit_again(which, "root font size");
-        if result.is_err() {
-            // The kernel applies the size with the next commit; put back
-            // the one the tree was laid out at.
-            let _ = self.kernel.set_root_font_size(previous);
-            self.root_font.host = host;
-            self.root_font.told = told;
-        }
-        result.map(Some)
+        next.told = Some(px);
+        self.replace_fact(
+            |r| &mut r.root_font,
+            next,
+            crate::viewport::SOURCE,
+            |r, _, mut readers| {
+                if was == r.accessibility_text_size() {
+                    readers.clear();
+                }
+                if let Some(AppSize::Px(_)) = r.root_font.app {
+                    return r.recommit(readers, "root font size");
+                }
+                let previous = r.kernel.root_font_size();
+                if !r
+                    .kernel
+                    .set_root_font_size(root as f32)
+                    .map_err(RunnerError::Kernel)?
+                {
+                    return r.recommit(readers, "root font size");
+                }
+                let result = r.commit_again(readers, "root font size");
+                if result.is_err() {
+                    let _ = r.kernel.set_root_font_size(previous);
+                }
+                result.map(Some)
+            },
+        )
     }
 
     /// Whether the person's text size is one of the accessibility sizes, as
     /// UIKit's `isAccessibilityCategory` says (AX1 to AX5, a body of 28 or
-    /// more): only where the platform's own views change at them, in the
-    /// UIKit column (iOS, and tvOS, visionOS and watchOS, which share it); false
-    /// elsewhere, and on the web, which has no such fact. The host's size
-    /// as last told, or primed before boot.
+    /// more), or Android's reported large-text range (LLP 1039 D10).
+    /// UIKit uses the host's size as last told, or primed before boot;
+    /// Android reports its system preference independently of the root font.
     pub(super) fn accessibility_text_size(&self) -> bool {
         use exact_kernel::style::metrics::{column, Column};
         let host = self
             .root_font
             .told
             .unwrap_or_else(|| self.host_root_font_size());
-        column() == Column::Ios && host >= 28.0
+        self.viewport.preferences.accessibility_text_size
+            || (column() == Column::Ios && host >= 28.0)
     }
 
     /// Say whether Bold Text is on (LLP 1115.000 D12.3): the person's
@@ -239,8 +214,8 @@ impl<D: DataSource> Runner<D> {
     /// Set the display's scale, which a hairline (`-exact-hairline`) is one
     /// device pixel of: the host's fact, told as the root font size is and
     /// again when the window moves to another display. Hairlines and borders
-    /// snapped by the host relayout in one commit. Without those, or for the
-    /// same scale, it commits nothing; future lengths resolve against it.
+    /// snapped by the host and viewport readers update in one commit. Without
+    /// either, or for the same scale, it commits nothing.
     /// A scale that is not finite and positive is journaled and refused,
     /// changing nothing.
     pub fn set_display_scale(&mut self, scale: f64) -> Result<Option<CommitReceipt>, RunnerError> {
@@ -251,19 +226,31 @@ impl<D: DataSource> Runner<D> {
             ));
             return Err(RunnerError::Kernel(LayoutError::InvalidDisplayScale.into()));
         }
-        let previous = self.kernel.display_scale();
-        let changed = self
-            .kernel
-            .set_display_scale(scale as f32)
-            .map_err(RunnerError::Kernel)?;
-        if !changed || !self.kernel.has_display_lengths() {
-            return Ok(None);
-        }
-        let result = self.commit_again(Vec::new(), "display scale");
-        if result.is_err() {
-            let _ = self.kernel.set_display_scale(previous);
-        }
-        result.map(Some)
+        let viewport = crate::Viewport {
+            device_pixel_ratio: Some(scale),
+            ..self.viewport
+        };
+        self.replace_fact(
+            |r| &mut r.viewport,
+            viewport,
+            crate::viewport::SOURCE,
+            |r, _, readers| {
+                let previous = r.kernel.reported_display_scale();
+                let changed = r
+                    .kernel
+                    .set_display_scale(scale as f32)
+                    .map_err(RunnerError::Kernel)?;
+                let result = if changed && r.kernel.has_display_lengths() {
+                    r.commit_again(readers, "display scale").map(Some)
+                } else {
+                    r.recommit(readers, "display scale")
+                };
+                if result.is_err() {
+                    let _ = r.kernel.restore_display_scale_report(previous);
+                }
+                result
+            },
+        )
     }
 
     /// The app's own size set aside for the host's (a development host
@@ -315,7 +302,7 @@ impl<D: DataSource> Runner<D> {
                     if i > 0 {
                         said.push_str(", ");
                     }
-                    crate::agent::untyped_json(a, &mut said);
+                    crate::json::untyped_json(a, &mut said);
                 }
                 self.log(format!("setRootFontSize({said}) refused: the root font size is a number of px above 0, a percentage of the host's above 0 (\"125%\"), or \"medium\""));
                 return false;

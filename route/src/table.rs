@@ -9,7 +9,8 @@
 
 use crate::location::decode;
 use crate::{
-    canonical, encode_uri_component, CheckError, Destination, Match, Params, PathError, Table,
+    canonical, encode_uri_component, CheckError, Destination, ExternalEntry, ExternalPolicy, Match,
+    Params, PathError, Table,
 };
 
 impl Table {
@@ -30,8 +31,10 @@ impl Table {
     }
 
     /// D2's static checks. Parameter identifiers use the ASCII subset
-    /// `[A-Za-z_$][A-Za-z0-9_$]*`; literals may contain Unicode and spaces. Malformed parent links use route-parent-param;
-    /// an empty table uses route-pattern; an unmatched boot location uses route-root.
+    /// `[A-Za-z_$][A-Za-z0-9_$]*`; literals may contain Unicode and spaces,
+    /// though a pattern may not end in a space. Malformed parent links use
+    /// route-parent-param; an empty table uses route-pattern; an unmatched
+    /// boot location uses route-root.
     pub fn check(&self) -> Result<(), CheckError> {
         let reject = |code: &str, route, message: String| CheckError {
             code: code.into(),
@@ -79,6 +82,16 @@ impl Table {
                 }
                 notfound = true;
             } else {
+                // Refuse a pattern that ends in a space: a browser and the
+                // router trim the spaces at a location's end (location.rs
+                // `clean`), so no location is spelled as it is
+                if route.pattern.ends_with(' ') {
+                    return Err(reject(
+                        "route-pattern",
+                        i,
+                        format!("the pattern of `{}` ends in a space, which a browser and the router trim from the end of every location, so no location is spelled as it is: end it without the space (and without its segment, if the space was all of it), or write the space as `%20`", route.name),
+                    ));
+                }
                 let normalized = canonical(&route.pattern);
                 let segments: Vec<String> = segments(&normalized)
                     .into_iter()
@@ -94,6 +107,8 @@ impl Table {
                 patterns.push(segments);
             }
             let own = names_in(&route.pattern);
+            let own_canonical = canonical(&route.pattern);
+            let own_segs = segments(&own_canonical);
             let mut seen = vec![i];
             let mut parent = route.parent;
             while let Some(p) = parent {
@@ -104,10 +119,13 @@ impl Table {
                         format!("invalid or cyclic parent of {}", route.name),
                     ));
                 };
+                let anc_canonical = canonical(&ancestor.pattern);
+                let anc_segs = segments(&anc_canonical);
                 if ancestor.notfound
-                    || names_in(&ancestor.pattern)
-                        .iter()
-                        .any(|name| !own.contains(name))
+                    || (!is_structural_prefix(&anc_segs, &own_segs)
+                        && names_in(&ancestor.pattern)
+                            .iter()
+                            .any(|name| !own.contains(name)))
                 {
                     return Err(reject(
                         "route-parent-param",
@@ -135,7 +153,74 @@ impl Table {
                 "the first tab's root must be `/`, or declare `notfound`".into(),
             ));
         }
+        let check_fallback = |at: usize, fb: usize| -> Result<(), CheckError> {
+            let Some(target) = self.routes.get(fb) else {
+                return Err(reject(
+                    "route-pattern",
+                    at,
+                    "external fallback refers to an unknown route".into(),
+                ));
+            };
+            if target.notfound || !names_in(&target.pattern).is_empty() {
+                return Err(reject(
+                    "route-pattern",
+                    at,
+                    format!("external fallback `{}` needs a literal path", target.name),
+                ));
+            }
+            if target.external != ExternalPolicy::Link {
+                return Err(reject(
+                    "route-pattern",
+                    at,
+                    format!(
+                        "external fallback `{}` must admit external entry (`external=link`)",
+                        target.name
+                    ),
+                ));
+            }
+            Ok(())
+        };
+        if let Some(fb) = self.external_fallback {
+            check_fallback(0, fb)?;
+        }
+        for (i, route) in self.routes.iter().enumerate() {
+            if let Some(fb) = route.external_fallback {
+                check_fallback(i, fb)?;
+            }
+        }
         Ok(())
+    }
+
+    /// Check whether an external entry (universal link, custom scheme, push tap,
+    /// shortcut, or external launch URL) to `location` is admitted, redirected
+    /// to a declared fallback route, or refused (LLP 1038 D8).
+    pub fn check_external(&self, location: &str) -> ExternalEntry {
+        let url = canonical(location);
+        let Some((index, _)) = self.match_index(&url) else {
+            if self.external == ExternalPolicy::Link {
+                return ExternalEntry::Admit;
+            }
+            if let Some(fb) = self.external_fallback.and_then(|i| self.routes.get(i)) {
+                return ExternalEntry::Redirect {
+                    route: None,
+                    fallback: canonical(&fb.pattern),
+                };
+            }
+            return ExternalEntry::Refuse { route: None };
+        };
+        let route = &self.routes[index];
+        if route.external == ExternalPolicy::Link {
+            return ExternalEntry::Admit;
+        }
+        if let Some(fb) = route.external_fallback.and_then(|i| self.routes.get(i)) {
+            return ExternalEntry::Redirect {
+                route: Some(route.name.clone()),
+                fallback: canonical(&fb.pattern),
+            };
+        }
+        ExternalEntry::Refuse {
+            route: Some(route.name.clone()),
+        }
     }
 
     /// Match only declared patterns: a fallback never makes a literal valid.
@@ -269,8 +354,11 @@ impl Table {
     }
 
     /// The declared root-to-leaf chain without ids, or empty on no match.
-    /// Only the leaf carries the incoming query. Notfound belongs to the first
-    /// tab and carries the unmatched location verbatim in canonical form.
+    /// Only the leaf carries the incoming query. Tables with explicit `tab`
+    /// rows keep the tab root beneath every route (and `notfound`); untabbed
+    /// tables follow indentation alone so flat unindented siblings launch as
+    /// `[route]`. An ancestor whose formatted location an earlier route matches
+    /// is left out, so every entry's url matches back to its own screen.
     pub fn chain(&self, location: &str) -> Vec<Destination> {
         let url = canonical(location);
         let Some((index, params)) = self.match_index(&url) else {
@@ -279,53 +367,77 @@ impl Table {
         let Some(root) = self.root_for(index) else {
             return Vec::new();
         };
+        let has_tabs = self.routes.iter().any(|r| r.tab);
         let tab = self.routes[root].name.clone();
         let mut indices = vec![index];
-        if !self.routes[index].notfound {
-            let mut parent = self.routes[index].parent;
-            while *indices.last().unwrap_or(&root) != root {
-                let Some(p) = parent else {
-                    break;
-                };
-                if indices.contains(&p) {
-                    return Vec::new();
-                }
-                let Some(route) = self.routes.get(p) else {
-                    return Vec::new();
-                };
-                indices.push(p);
-                parent = route.parent;
+        let mut parent = self.routes[index].parent;
+        while *indices.last().unwrap_or(&root) != root {
+            let Some(p) = parent else {
+                break;
+            };
+            if indices.contains(&p) {
+                return Vec::new();
             }
+            let Some(route) = self.routes.get(p) else {
+                return Vec::new();
+            };
+            indices.push(p);
+            parent = route.parent;
         }
-        if !indices.contains(&root) {
+        if has_tabs && !indices.contains(&root) {
             indices.push(root);
         }
         indices.reverse();
+        let leaf_canonical =
+            (!self.routes[index].notfound).then(|| canonical(&self.routes[index].pattern));
+        let leaf_segs = leaf_canonical.as_deref().map(segments);
+        let url_parts = segments(url.split('?').next().unwrap_or(&url));
         indices
             .into_iter()
-            .map(|i| {
+            .filter_map(|i| {
                 let route = &self.routes[i];
+                let anc_canonical = canonical(&route.pattern);
+                let anc_segs = segments(&anc_canonical);
+                let positional = i != index
+                    && leaf_segs
+                        .as_deref()
+                        .is_some_and(|leaf| is_structural_prefix(&anc_segs, leaf));
+                let mut own = self.empty_params();
+                let mut values: Vec<String> = Vec::new();
+                for (j, segment) in anc_segs.iter().enumerate() {
+                    let Some(name) = segment.strip_prefix(':') else {
+                        continue;
+                    };
+                    let value = if positional {
+                        decode(url_parts[j], false)
+                    } else {
+                        params.get(name).cloned().unwrap_or_default()
+                    };
+                    own.insert(name.into(), value.clone());
+                    values.push(value);
+                }
                 let entry_url = if i == index {
                     url.clone()
                 } else {
-                    let values: Vec<&str> = names_in(&route.pattern)
-                        .iter()
-                        .map(|name| params.get(name).map(String::as_str).unwrap_or(""))
-                        .collect();
-                    canonical(&self.path(&route.name, &values).unwrap_or_default())
-                };
-                let mut own = self.empty_params();
-                for name in names_in(&route.pattern) {
-                    if let Some(value) = params.get(name) {
-                        own.insert(name.into(), value.clone());
+                    let refs: Vec<&str> = values.iter().map(String::as_str).collect();
+                    let entry_url = canonical(&self.path(&route.name, &refs).unwrap_or_default());
+                    // An earlier route that overlaps this ancestor in part
+                    // (`/item/new` before `/item/:item`) names its location,
+                    // so the ancestor has none of its own and is left out.
+                    if self
+                        .match_pattern_index(&entry_url)
+                        .is_none_or(|(m, _)| m != i)
+                    {
+                        return None;
                     }
-                }
-                Destination {
+                    entry_url
+                };
+                Some(Destination {
                     name: route.name.clone(),
                     url: entry_url,
                     tab: tab.clone(),
                     params: own,
-                }
+                })
             })
             .collect()
     }
@@ -391,6 +503,19 @@ fn segments(path: &str) -> Vec<&str> {
     } else {
         path.strip_prefix('/').unwrap_or(path).split('/').collect()
     }
+}
+
+/// Whether `ancestor` is a structural prefix of `descendant` (LLP 1156.008.000 D3):
+/// each ancestor segment matches positionally by literal equality or parameter slot.
+fn is_structural_prefix(ancestor: &[&str], descendant: &[&str]) -> bool {
+    ancestor.len() <= descendant.len()
+        && ancestor.iter().zip(descendant).all(|(a, b)| {
+            if a.starts_with(':') {
+                b.starts_with(':')
+            } else {
+                a == b
+            }
+        })
 }
 
 /// Whether `item` is new to `seen`, adding it. A table's names, a pattern's

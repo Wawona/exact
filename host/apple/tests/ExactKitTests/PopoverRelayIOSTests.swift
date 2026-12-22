@@ -94,10 +94,11 @@ final class PopoverRelayIOSTests: XCTestCase {
         var doubled: [UInt32] = [], contexts: [UInt32] = [], pointers: [String] = []
         p.onDblclick = { doubled.append($0) }
         p.onContextmenu = { contexts.append($0) }
-        p.onPointer = { id, kind, _ in pointers.append("\(id) \(kind == .down ? "down" : "up")") }
+        p.onPointer = { id, kind, _ in pointers.append("\(id) \(kind)") }
         p.onPanSample = nil
+        root.handlers.insert("pointercancel")
         for target in [root, popover] {
-            if target === popover { popover.handlers = ["pointerdown", "pointerup", "dblclick", "contextmenu"] }
+            if target === popover { popover.handlers = root.handlers }
             for event in ["dblclick", "contextmenu"] {
                 target.props["disabled"] = event == "contextmenu" ? "true" : nil
                 let reply = agent.tap(["id": 3, event: true])
@@ -105,15 +106,19 @@ final class PopoverRelayIOSTests: XCTestCase {
                 XCTAssertEqual(reply["tapped"] as? Int, Int(target.id), "\(reply)")
             }
             target.props.removeValue(forKey: "disabled")
-            let down = try XCTUnwrap(agent.recognizedPan("down", ["id": 3]))
-            XCTAssertNil(down["error"], "\(down)")
-            XCTAssertTrue(agent.panContact?.pointer?.node === target)
-            _ = agent.recognizedPan("cancel", [:])
+            // A contact that lifts ends in `pointerup`, a cancelled one in `pointercancel`.
+            for end in ["up", "cancel"] {
+                let down = try XCTUnwrap(agent.recognizedPan("down", ["id": 3]))
+                XCTAssertNil(down["error"], "\(down)")
+                XCTAssertTrue(agent.panContact?.pointer?.node === target)
+                XCTAssertNil(agent.recognizedPan(end, [:])?["error"])
+            }
         }
         XCTAssertEqual(doubled, [1, 2])
         XCTAssertEqual(contexts, [1, 2])
-        // The popover's down and up bubble to its authored parent, as a finger's do (`pointerParent`).
-        XCTAssertEqual(pointers, ["1 down", "1 up", "2 down", "1 down", "2 up", "1 up"])
+        // The popover's down and each end bubble to its authored parent, as a finger's do (`pointerParent`).
+        XCTAssertEqual(pointers, ["1 down", "1 up", "1 down", "1 cancel",
+                                  "2 down", "1 down", "2 up", "1 up", "2 down", "1 down", "2 cancel", "1 cancel"])
     }
 
     func testDisabledLinkRefusesInvocationButKeepsItsContextMenu() throws {
@@ -217,13 +222,13 @@ final class PopoverRelayIOSTests: XCTestCase {
         XCTAssertTrue(p.menus.isOpen(popover))
     }
 
-    /// An authored parent that scrolls holds the popover's place in Exact's
-    /// `ScrollView`, which is no step: the press reaches the node, as the agent's does.
+    /// An authored parent that scrolls holds the popover's place in its
+    /// `ScrollView`'s content view, which is no step: the press reaches the node, as the agent's does.
     func testABubbledPressReachesAnAuthoredParentThatScrolls() throws {
         let session = page(rootStyle: ["overflow_y": "auto"]), p = session.presenter, agent = Agent(session: session)
         let root = try XCTUnwrap(p.views[1]), popover = try XCTUnwrap(p.views[2]), row = try XCTUnwrap(p.views[3])
         let scroll = try XCTUnwrap(root.scroll)
-        XCTAssertTrue(p.listenerParent(of: popover) === scroll, "the popover's authored place is in the scroller")
+        XCTAssertTrue(p.listenerParent(of: popover) === scroll.content, "the popover's authored place is in the scroller's content")
         root.handlers = ["press"]
         var presses: [UInt32] = []
         p.onPress = { presses.append($0) }
@@ -578,6 +583,51 @@ final class PopoverRelayIOSTests: XCTestCase {
         p.menus.reset()
         XCTAssertNil(reopened.relay, "reset drops each entry too")
         XCTAssertTrue(popover.superview === root)
+    }
+
+    /// Reopening an already-open popover from inside a nested popover must not overwrite
+    /// its `agentOpen` entry or form an ancestor cycle, and `drop(_:)` removes its entry
+    /// before recursing so a cycle can never overflow the stack.
+    func testReopeningAnOpenManualPopoverFromInsideANestedPopoverCannotFormACycle() throws {
+        let p = page().presenter
+        p.menus.reset()
+        p.apply(wireBatch([
+            ["op": "create", "id": 10, "kind": "view", "props": ["id": "a", "popover": "manual"]],
+            ["op": "create", "id": 11, "kind": "button", "props": ["id": "open-b", "popovertarget": "b"]],
+            ["op": "create", "id": 20, "kind": "view", "props": ["id": "b", "popover": "manual"]],
+            ["op": "create", "id": 21, "kind": "view", "props": ["id": "ctx-a", "contextPopover": "a"]],
+            ["op": "children", "id": 10, "ids": [11]],
+            ["op": "children", "id": 20, "ids": [21]],
+            ["op": "children", "id": 1, "ids": [10, 20]],
+            ["op": "frame", "id": 10, "x": 10, "y": 10, "w": 180, "h": 120],
+            ["op": "frame", "id": 11, "x": 10, "y": 10, "w": 80, "h": 40],
+            ["op": "frame", "id": 20, "x": 10, "y": 150, "w": 180, "h": 120],
+            ["op": "frame", "id": 21, "x": 10, "y": 10, "w": 80, "h": 40],
+        ]))
+        let popA = try XCTUnwrap(p.views[10]), popB = try XCTUnwrap(p.views[20]), ctxA = try XCTUnwrap(p.views[21])
+        p.menus.agentShow(popA, named: "a", from: nil)
+        p.menus.agentShow(popB, named: "b", from: 11)
+        XCTAssertNil(p.menus.agentOpen["a"]?.ancestor)
+        XCTAssertEqual(p.menus.agentOpen["b"]?.ancestor, "a")
+        let originalLayer = try XCTUnwrap(p.menus.agentOpen["a"]?.layer)
+
+        p.menus.agentShow(popA, named: "a", from: 21, context: true)
+        if ExactEnv.agentPaints { XCTAssertFalse(p.menus.agentContext(ctxA)) }
+        XCTAssertNil(p.menus.agentOpen["a"]?.ancestor, "reopening must not overwrite ancestor into a cycle")
+        XCTAssertTrue(p.menus.agentOpen["a"]?.layer === originalLayer, "reopening must not orphan the open layer")
+
+        p.menus.drop("a")
+        XCTAssertFalse(p.menus.isOpen(popA))
+        XCTAssertFalse(p.menus.isOpen(popB))
+        XCTAssertTrue(p.menus.agentOpen.isEmpty)
+
+        // Direct cycle guard in `drop(_:)`: removing before recursing breaks any 2-cycle.
+        p.menus.agentOpen = [
+            "a": MenuHost.Lifted(source: 21, popover: popA, order: 1, ancestor: "b", context: true, substitutesMenu: false, presenter: p),
+            "b": MenuHost.Lifted(source: 11, popover: popB, order: 2, ancestor: "a", context: false, substitutesMenu: false, presenter: p),
+        ]
+        p.menus.drop("a")
+        XCTAssertTrue(p.menus.agentOpen.isEmpty)
     }
 }
 private final class PressCanvasProbe: CanvasInput {

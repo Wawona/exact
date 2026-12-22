@@ -52,6 +52,190 @@ impl Drop for App {
 }
 
 #[test]
+fn repeated_type_assign_refusals_leave_room_for_later_errors() {
+    let app = App::new("repeated-type-assign");
+    app.write(
+        "part.contract",
+        "component Part\n  state n = 0\n  action go\n    n = \"oops\"\n  view\n    button \"Go\" press=go\n",
+    );
+    let entry = app.write(
+        "app.contract",
+        &format!(
+            "use Part from \"./part.contract\"\ncomponent App\n  view\n    column\n{}      box widht=10\n",
+            "      Part()\n".repeat(23)
+        ),
+    );
+    let errors = contract::compile_path_all(&entry, false).err().unwrap();
+    assert_eq!(
+        errors
+            .iter()
+            .map(|e| (e.id.as_str(), e.message.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("type-assign", "`n` is `number`, cannot assign `string`"),
+            (
+                "lower-unknown-attr",
+                "`box` has no attribute `widht`; did you mean `width`?"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn an_unknown_command_is_checked_in_its_authored_scope() {
+    let app = App::new("authored-command-scope");
+    let entry = app.write(
+        "app.contract",
+        "component App\n  state n = 0\n  action begin\n    n = 1\n  view\n    Part()\ncomponent Part\n  state n = 0\n  action go\n    begin()\n  view\n    button \"Go\" press=go\n",
+    );
+    let errors = contract::compile_path_all(&entry, false).err().unwrap();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].id, "type-unknown-command");
+    assert!(
+        errors[0]
+            .message
+            .starts_with("`begin` is an action of `App`, not in `Part`'s scope"),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn conditional_action_bindings_name_the_callers_file_and_binding() {
+    let app = App::new("conditional-action-binding");
+    let caller = "use Child from \"./child.contract\"\ncomponent Caller\n  state n = 0\n  state flag = true\n  action a\n    n = 1\n  action b\n    n = 2\n  view\n    Child(tap=flag ? a : b)\n";
+    for handler in ["tap", "tap()"] {
+        for provided in [false, true] {
+            let section = if provided { "inject" } else { "props" };
+            app.write(
+                "child.contract",
+                &format!("component Child\n  {section}\n    tap: action\n  view\n    button \"go\" press={handler}\n"),
+            );
+            let caller = if provided {
+                caller.replace(
+                    "  view\n    Child(tap=flag ? a : b)",
+                    "  provide\n    tap = flag ? a : b\n  view\n    Child()",
+                )
+            } else {
+                caller.to_owned()
+            };
+            for imported in [false, true] {
+                let path = app
+                    .write("caller.contract", &caller)
+                    .canonicalize()
+                    .unwrap();
+                let entry = if imported {
+                    app.write(
+                        "app.contract",
+                        "use Caller from \"./caller.contract\"\ncomponent App\n  view\n    Caller()\n",
+                    )
+                } else {
+                    path.clone()
+                };
+                let errors = contract::compile_path_all(&entry, false).err().unwrap();
+                assert_eq!(errors.len(), 1, "{errors:?}");
+                let error = &errors[0];
+                let (id, col) = if provided {
+                    ("type-action-provide-shape", 5)
+                } else {
+                    ("type-action-prop-shape", 11)
+                };
+                assert_eq!(error.id, id, "{error}");
+                assert_eq!(error.file.as_deref(), Some(path.as_path()), "{error}");
+                assert_eq!(
+                    (error.span.line, error.span.col, error.span.end_col),
+                    (10, col, col + 3),
+                    "{error}"
+                );
+            }
+        }
+    }
+}
+
+type ExpectedLocation<'a> = (&'a str, (&'a str, u32, u32, u32));
+
+fn assert_locations(entry: &std::path::Path, expected: &[ExpectedLocation<'_>]) {
+    let errors = contract::compile_path_all(entry, false)
+        .err()
+        .expect("the fixture should report an error");
+    let mut found: Vec<_> = errors
+        .iter()
+        .map(|e| {
+            let file = e
+                .file
+                .as_deref()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap();
+            (
+                file,
+                (e.id.as_str(), e.span.line, e.span.col, e.span.end_col),
+            )
+        })
+        .collect();
+    found.sort();
+    assert_eq!(found, expected, "{}", entry.display());
+}
+
+#[test]
+fn a_forwarded_prop_names_its_supplier_and_keeps_the_consumers_own_error() {
+    let app = App::new("forwarded-name");
+    let root = app.write(
+        "app.contract",
+        "use Frame from \"./frame.contract\"\ncomponent App\n  view\n    Frame()\n",
+    );
+    app.write(
+        "forward.contract",
+        "use Inspector from \"./inspector.contract\"\ncomponent Forward\n  props\n    value: string\n  view\n    Inspector(title=value)\n",
+    );
+    app.write(
+        "inspector.contract",
+        "component Inspector\n  props\n    title: string\n  view\n    if title\n      text title\n",
+    );
+    for (state, caller) in [
+        (
+            "state label =",
+            Some(("syntax-expected-expression", 3, 16, 16)),
+        ),
+        ("state other = 1", Some(("type-unknown-name", 5, 19, 24))),
+        ("state label = \"ok\"", None),
+    ] {
+        app.write(
+            "frame.contract",
+            &format!("use Forward from \"./forward.contract\"\ncomponent Frame\n  {state}\n  view\n    Forward(value=label)\n"),
+        );
+        let mut expected: Vec<_> = caller
+            .into_iter()
+            .map(|at| ("frame.contract", at))
+            .collect();
+        expected.push(("inspector.contract", ("type-condition", 5, 8, 13)));
+        assert_locations(&root, &expected);
+    }
+}
+
+#[test]
+fn an_invalid_provider_reports_its_own_file_at_root_and_below_a_shell() {
+    let app = App::new("provided-name");
+    let shell = app.write(
+        "app.contract",
+        "use Frame from \"./frame.contract\"\ncomponent App\n  view\n    Frame()\n",
+    );
+    let frame = app.write("frame.contract", "use Inspector from \"./inspector.contract\"\ncomponent Frame\n  provide\n    accent = 1\n    title = missing\n  view\n    Inspector()\n");
+    app.write("inspector.contract", "component Inspector\n  inject\n    accent: string\n    title: string\n  view\n    if title\n      text title\n");
+    for entry in [&shell, &frame] {
+        assert_locations(
+            entry,
+            &[
+                ("frame.contract", ("type-provide", 4, 5, 11)),
+                ("frame.contract", ("type-unknown-name", 5, 13, 20)),
+                ("inspector.contract", ("type-condition", 6, 8, 13)),
+            ],
+        );
+    }
+}
+
+#[test]
 fn imported_type_analyze_and_lower_errors_keep_the_offending_token_range() {
     let app = App::new("passes");
     for (source, pass, token) in [
@@ -91,12 +275,58 @@ fn imported_lexer_parser_and_import_errors_name_their_own_file() {
     );
     app.refuse("component Row\n  view\n    text )\n", "syntax", ")");
     app.refuse("component Row\n  view\n    text `é ${}`\n", "syntax", "}");
+    app.refuse(
+        "component Row\n  view\n    text `é ${   }`\n",
+        "syntax",
+        "}",
+    );
     app.refuse("component Row\n  view\n    text `é ${@}`\n", "syntax", "@");
+    app.refuse(
+        "component Row\n  view\n    text `é ${   @ }`\n",
+        "syntax",
+        "@",
+    );
+    app.refuse(
+        "component Row\n  view\n    text `é ${   ) }`\n",
+        "syntax",
+        ")",
+    );
     app.refuse(
         "use Missing from \"./missing.contract\"\ncomponent Row\n  view\n    text \"row\"\n",
         "use",
         "use",
     );
+}
+
+#[test]
+fn spaces_around_template_expressions_leave_the_plan_unchanged() {
+    let source =
+        |body: &str| format!("component App\n  state a = 1\n  view\n    column\n      {body}\n");
+    for (spaced, compact) in [
+        ("text `${ a }`", "text `${a}`"),
+        ("text `${ a}`", "text `${a}`"),
+        ("text `${a }`", "text `${a}`"),
+        ("text `${   a   }`", "text `${a}`"),
+        ("text `x ${ a + 1 } y`", "text `x ${a + 1} y`"),
+        (
+            r#"text `${ a > 0 ? "pos" : "neg" }`"#,
+            r#"text `${a > 0 ? "pos" : "neg"}`"#,
+        ),
+        ("column testId=`row-${ a }`", "column testId=`row-${a}`"),
+        ("text `é ${ a } ${ a + 1 }`", "text `é ${a} ${a + 1}`"),
+        ("text `${ `nested ${ a }` }`", "text `${`nested ${a}`}`"),
+        (
+            r#"text `${ match some(a) { case some(n) => n, case none => 0 } }`"#,
+            r#"text `${match some(a) { case some(n) => n, case none => 0 }}`"#,
+        ),
+    ] {
+        let plan = contract::compile(&source(spaced)).unwrap_or_else(|e| panic!("{spaced}: {e}"));
+        assert_eq!(
+            plan.encode(),
+            contract::compile(&source(compact)).unwrap().encode(),
+            "{spaced}"
+        );
+    }
 }
 
 #[test]
@@ -113,6 +343,8 @@ fn transitive_imports_and_repeated_template_interpolations_keep_byte_columns() {
     for line in [
         "    text `é ${1} xx ${missingName}`",
         "    text `é ${`nested ${missingName}`}`",
+        "    text `é ${ 1 } xx ${   missingName }`",
+        "    text `é ${ `nested ${   missingName }` }`",
     ] {
         let row = app
             .write(
@@ -226,6 +458,40 @@ fn diamonds_reuse_files_without_losing_name_checks_or_accepting_cycles() {
         error.file.as_deref(),
         Some(app.0.join("row.contract").canonicalize().unwrap().as_path())
     );
+}
+
+#[test]
+fn distinct_snapshot_diagnostics_from_shared_components_keep_their_files() {
+    let app = App::new("shared-snapshot-refusals");
+    let part = app
+        .write(
+            "part.contract",
+            "component Part\n  view\n    button \"Copied\"\n",
+        )
+        .canonicalize()
+        .unwrap();
+    app.write("app.contract", "use Part from \"./part.contract\"\nshape Props\n  title: string\ncomponent App\n  view\n    text \"App\"\ncomponent Card\n  props\n    title: string\n  view\n    Part()\n");
+    let widgets: Vec<_> = ["first", "second"]
+        .into_iter()
+        .map(|kind| {
+            serde_json::json!({
+                "kind": kind, "component": "Card", "props": "Props", "families": ["systemSmall"],
+                "refresh": kind, "preview": { "title": kind }
+            })
+        })
+        .collect();
+    app.write(
+        "app.json",
+        &serde_json::json!({"app": {"id": "test.snapshot", "name": "Test"}, "widgets": widgets})
+            .to_string(),
+    );
+    let manifest = contract::Manifest::read(&app.0).unwrap();
+    let errors = contract::snapshot::compile_entries(&app.0, &manifest).unwrap_err();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let error = &errors[0];
+    assert_eq!(error.id, "snapshot-tag");
+    assert_eq!(error.file.as_deref(), Some(part.as_path()));
+    assert_eq!((error.span.line, error.span.col), (3, 5));
 }
 
 #[test]

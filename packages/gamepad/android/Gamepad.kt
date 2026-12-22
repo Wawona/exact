@@ -88,7 +88,8 @@ class GamepadModule(context: ExtensionContext) : ExactExtension(context) {
         main.post {
             instances.add(this)
             told = context.pads.list().map { (i, d) -> i to d.id }
-            context.pads.list().forEach { (_, d) -> hatch?.invoke(d.id) }
+            // A pad connected before the module came is named on its disconnect as one that came after is.
+            context.pads.list().forEach { (i, d) -> shape(i, d, false); hatch?.invoke(d.id) }
             context.pads.watch(this) { padsChanged() }
         }
     }
@@ -154,8 +155,9 @@ class GamepadModule(context: ExtensionContext) : ExactExtension(context) {
     override fun later(name: String, args: JSONObject, reply: (JSONObject) -> Unit) {
         main.post {
             fun refuse(code: String) = reply(JSONObject().put("error", code))
-            // A send without `index` is for the pad in use when it arrives (D2).
-            val index = if (args.isNull("index")) context.pads.current else args.optDouble("index").toInt()
+            // A send without `index` is for the pad in use when it arrives (D2). An index that is not a whole number
+            // names no pad: `toInt` would truncate 0.5 to pad 0.
+            val index = if (args.isNull("index")) context.pads.current else args.optDouble("index").let { i -> i.toInt().takeIf { it.toDouble() == i } }
             val device = context.pads.list().firstOrNull { it.first == index }?.second
             when (name) {
                 "getGamepads" -> {
@@ -217,7 +219,8 @@ class GamepadModule(context: ExtensionContext) : ExactExtension(context) {
     /** As the other hosts' recorders write a magnitude: 1 and 0.5. */
     private fun number(x: Double) = if (x == Math.floor(x)) x.toLong().toString() else x.toString()
 
-    private fun amplitude(m: Double) = (m * 255).toInt().coerceIn(0, 255)
+    /** A positive magnitude's amplitude: `createOneShot` refuses 0, so one below 1/255 is the weakest, 1. */
+    private fun amplitude(m: Double) = (m * 255).toInt().coerceIn(1, 255)
 
     private fun vibrate(pad: PadDevice, strong: Double, weak: Double, ms: Long) {
         if (ms <= 0) return

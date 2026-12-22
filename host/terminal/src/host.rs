@@ -103,6 +103,8 @@ impl Key {
 pub enum After {
     /// Repaint if anything changed.
     Continue,
+    /// Restore the terminal and stop until continued.
+    Suspend,
     /// Leave.
     Quit,
 }
@@ -134,6 +136,7 @@ enum ById {
     /// `openURL(url, "id")`: `change` there hears whether the URL was
     /// handed to the system's opener.
     Opened(String, bool),
+    PictureInPictureRefused(String),
 }
 
 impl ById {
@@ -144,6 +147,7 @@ impl ById {
             | ById::Focus(id)
             | ById::IntoView(id, _)
             | ById::ScrollBy(id, _)
+            | ById::PictureInPictureRefused(id)
             | ById::Opened(id, _) => id,
         }
     }
@@ -160,11 +164,53 @@ pub enum Mode {
     Inline,
 }
 
+/// How a command line starts the host (LLP 1101.003 D3, D6).
+pub(crate) struct Start {
+    /// The person's place and wall clock (interactive and print mode), not
+    /// the agent's fixed ones (a headless drive).
+    pub person: bool,
+    /// The directory a relative `image` source is read beneath.
+    pub assets: Option<std::path::PathBuf>,
+    /// The launch location.
+    pub location: String,
+    /// The `update` media feature: `none` in print mode.
+    pub update: exact_runner::Update,
+    /// The interactive loop's: a person types here, so their acts are marked and the budget of
+    /// geometry corrections runs from the boot (`act.rs`).
+    pub marked: bool,
+}
+
+impl Default for Start {
+    fn default() -> Start {
+        Start {
+            person: false,
+            assets: None,
+            location: "/".into(),
+            update: exact_runner::Update::Fast,
+            marked: false,
+        }
+    }
+}
+
+/// What one step of the loop did: whether it committed, and the runner's
+/// refusal if one stopped it (LLP 1101.003 D2, D8).
+#[derive(Debug, Default)]
+pub struct Pass {
+    /// Something committed, so the frame changed.
+    pub committed: bool,
+    /// The runner refused an announcement, a timer or an action.
+    pub error: Option<RunnerError>,
+}
+
 /// One runner, one grid.
 pub struct Host<D: DataSource> {
     idle_timer_retry: bool,
     pub(crate) runner: Runner<D>,
     input_clock: Option<std::time::Instant>,
+    /// A person's act is being made (`act.rs`): each dispatch carries its mark.
+    pub(crate) act: bool,
+    /// An act's end that has not landed, set when it does: the facts are compared then.
+    pub(crate) ending: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub(crate) cols: usize,
     pub(crate) rows: usize,
     /// How the app occupies the terminal.
@@ -180,6 +226,7 @@ pub struct Host<D: DataSource> {
     /// Open dialogs and popovers, bottom to top, with the focus each took
     /// and whether it was opened modally (`show-modal`) or as a popover.
     pub(crate) layers: Vec<(ViewId, Option<ViewId>, bool)>,
+    pub(crate) popovers: crate::top_layer::State,
     /// The appearance `light-dark()` resolves by.
     pub dark: bool,
     painted: Option<Painted>,
@@ -227,7 +274,7 @@ impl<D: DataSource> Host<D> {
         cols: usize,
         rows: usize,
     ) -> Result<Host<D>, String> {
-        Self::boot_with_clock(plan, data, mode, cols, rows, false)
+        Self::boot_with_clock(plan, data, mode, cols, rows, Start::default())
     }
 
     pub(crate) fn boot_with_clock(
@@ -236,7 +283,7 @@ impl<D: DataSource> Host<D> {
         mode: Mode,
         cols: usize,
         rows: usize,
-        interactive: bool,
+        start: Start,
     ) -> Result<Host<D>, String> {
         exact_kernel::style::link_segments();
         exact_kernel::timeline::link();
@@ -264,10 +311,13 @@ impl<D: DataSource> Host<D> {
             ..kernel.env().clone()
         };
         kernel.set_env(env).map_err(|e| format!("{e:?}"))?;
-        let viewport = Viewport::sized(cols as f64 * COLUMN as f64, rows as f64 * ROW as f64);
-        let (launch, notes) = crate::zone::launch(interactive, |key| std::env::var(key).ok());
+        let marked = start.marked;
+        let mut viewport = Viewport::sized(cols as f64 * COLUMN as f64, rows as f64 * ROW as f64);
+        viewport.preferences.update = start.update;
+        let (launch, notes) = crate::zone::launch(start.person, |key| std::env::var(key).ok())?;
+        let location = start.location.as_str();
         let mut runner = exact_runner::time::launching_with(launch, ||
-            Runner::boot(plan, data, kernel, viewport, "/")).map_err(|e| match e {
+            exact_runner::page::Platform::Terminal.boot(|| Runner::boot(plan, data, kernel, viewport, location))).map_err(|e| match e {
                 // The data module answered another declaration than the
                 // screen's: most often a binary older than the shapes.
                 RunnerError::Shape { resource, why } => format!(
@@ -285,6 +335,8 @@ impl<D: DataSource> Host<D> {
             runner,
             idle_timer_retry: false,
             input_clock: None,
+            act: false,
+            ending: None,
             cols,
             rows,
             mode,
@@ -295,12 +347,13 @@ impl<D: DataSource> Host<D> {
             collections: crate::collection::Collections::default(),
             press_point: None,
             layers: Vec::new(),
+            popovers: Default::default(),
             dark: true,
             painted: None,
             generation: 0,
             quit: false,
             prevented: false,
-            images: crate::image::Images::default(),
+            images: crate::image::Images::new(start.assets),
             presented: crate::pointer::Presented::default(),
             requests: crate::requests::Requests::default(),
             outbound: Vec::new(),
@@ -311,6 +364,9 @@ impl<D: DataSource> Host<D> {
             read_at: 0,
             arm: true,
         };
+        if marked {
+            host.mark_inputs();
+        }
         host.after_commit();
         Ok(host)
     }
@@ -334,19 +390,26 @@ impl<D: DataSource> Host<D> {
     /// thread (LLP 1016.002): the loop then calls [`Host::announced`].
     pub fn listen(&mut self, waker: Arc<dyn Fn() + Send + Sync>) {
         self.requests.listen(waker.clone());
+        self.images.listen(waker.clone());
         self.runner.listen(waker);
     }
 
     /// Apply what the data module announced: the watching resources are
     /// asked again.
-    pub fn announced(&mut self) {
+    pub fn announced(&mut self) -> Pass {
+        let pictures = self.land_images();
         let landed = self.land_requests();
-        let (receipts, _) = self.runner.apply_announced();
-        if landed || !receipts.is_empty() {
+        let (receipts, error) = self.runner.apply_announced();
+        let committed = landed || !receipts.is_empty();
+        if committed {
             self.after_commit();
         } else {
             // (what a landing asked with no commit, a background round's next request, still goes out)
             self.run_requests();
+        }
+        Pass {
+            committed: committed || pictures,
+            error,
         }
     }
 
@@ -385,6 +448,8 @@ impl<D: DataSource> Host<D> {
         self.after_commit_inner();
         self.collections.settling = settling;
         self.settle_collections();
+        // An image's `load` or `error` is the image's, not the person's
+        self.outside_act(Self::deliver_image_events);
         if !settling {
             let live = self.runner.kernel().live_count().max(64);
             if live <= self.trim_at / 2 {
@@ -409,6 +474,13 @@ impl<D: DataSource> Host<D> {
         };
         for root in self.runner.roots() {
             let _ = self.runner.kernel_mut().compute_layout(root, offer);
+        }
+        // Answer the geometry facts from the layout (LLP 1123 D6), laying out again after each
+        // commit their answers make; the runner ends a chain of them at its bound, so this ends
+        while self.refreshed_geometry() {
+            for root in self.runner.roots() {
+                let _ = self.runner.kernel_mut().compute_layout(root, offer);
+            }
         }
         let t_layout = t0.elapsed();
         let mut layer_ops = Vec::new();
@@ -442,12 +514,41 @@ impl<D: DataSource> Host<D> {
                         .unwrap_or(0.0);
                     layer_ops.push(ById::ScrollBy(id, y as f32));
                 }
+                (
+                    name @ ("setBounds"
+                    | "setAspectRatio"
+                    | "setWindowAlwaysOnTop"
+                    | "setWindowIgnoreMouseEvents"
+                    | "setWindowOpacity"),
+                    _,
+                ) => self.runner.log(format!(
+                    "{name} refused: the terminal has no application window"
+                )),
+                (name @ ("requestFullscreen" | "exitFullscreen"), None) => self
+                    .runner
+                    .log(format!("{name} refused: this host has no window")),
+                ("panel", _) => self
+                    .runner
+                    .log("panel unsupported: the terminal has no application window"),
+                ("requestPictureInPicture", Some(id)) => {
+                    layer_ops.push(ById::PictureInPictureRefused(id));
+                }
                 ("preventDefault", _) => self.prevented = true,
                 ("openURL", Some(url)) => {
                     let opened = self.open_url(&url);
                     if let Some(id) = command.args.get(1).filter(|v| v.is_str()) {
                         layer_ops.push(ById::Opened(id.text().to_string(), opened));
                     }
+                }
+                ("showFile", _) => {
+                    let req = exact_runner::show_file::ShowFile::from_args(&command.args);
+                    let _ = exact_runner::show_file::arm(
+                        &mut self.runner,
+                        req,
+                        command.source,
+                        false,
+                        false,
+                    );
                 }
                 _ => {}
             }
@@ -494,6 +595,11 @@ impl<D: DataSource> Host<D> {
                 _ => self.find(|n| n.props.str(PropId::Id) == Some(op.id())),
             };
             let Some(node) = named else {
+                if let ById::PictureInPictureRefused(id) = op {
+                    self.runner.log(format!(
+                        "requestPictureInPicture \"{id}\" refused: no live node with that id"
+                    ));
+                }
                 continue;
             };
             match op {
@@ -503,6 +609,22 @@ impl<D: DataSource> Host<D> {
                 ById::Focus(_) => self.focus(Some(node)),
                 ById::IntoView(_, block) => self.reveal_to(node, &block),
                 ById::ScrollBy(_, y) => self.scroll_node_by(node, y),
+                ById::PictureInPictureRefused(id) => {
+                    let reason = "picture in picture is unavailable on terminal";
+                    self.runner.log(format!(
+                        "requestPictureInPicture \"{id}\" refused: {reason}"
+                    ));
+                    if self
+                        .runner
+                        .handlers_of(node)
+                        .contains(&EventKind::Pictureinpictureerror)
+                    {
+                        self.dispatch(
+                            node,
+                            Event::Media(EventKind::Pictureinpictureerror, reason.into()),
+                        );
+                    }
+                }
                 ById::Opened(_, opened) => {
                     let answer = if opened { "opened" } else { "failed" };
                     self.dispatch(node, Event::Change(ControlValue::Text(answer.into())));
@@ -518,6 +640,19 @@ impl<D: DataSource> Host<D> {
                 t0.elapsed() - t_focus,
                 self.runner.kernel().live_count()
             ));
+        }
+    }
+
+    /// Deliver the geometry facts the last layout changed: whether a commit answered them.
+    pub(crate) fn refreshed_geometry(&mut self) -> bool {
+        match self.runner.refresh_geometry() {
+            Ok(receipt) => receipt.is_some(),
+            Err(error) => {
+                crate::term::diagnostic(format_args!(
+                    "terminal geometry: the commit that answered the geometry facts again failed, so they keep their last answers: {error:?}"
+                ));
+                false
+            }
         }
     }
 
@@ -538,7 +673,7 @@ impl<D: DataSource> Host<D> {
         self.after_commit();
     }
 
-    fn scene(&self) -> Scene<'_> {
+    pub(crate) fn scene(&self) -> Scene<'_> {
         Scene {
             kernel: self.runner.kernel(),
             focus: self.focus,
@@ -549,7 +684,7 @@ impl<D: DataSource> Host<D> {
             layers: self.layers.iter().map(|(id, ..)| *id).collect(),
             images: &self.images,
             center: self.mode == Mode::Fullscreen,
-            env: self.runner.kernel().env(),
+            origins: &self.popovers.origins,
             // A disabled or inert box is still hit, and swallows the press
             // (`handler`), so nothing beneath it takes it either.
             presses: Box::new(|id| self.runner.handlers_of(id).contains(&EventKind::Press)),
@@ -559,6 +694,7 @@ impl<D: DataSource> Host<D> {
     /// The current full-screen frame, painted once per change.
     pub fn frame(&mut self) -> &Painted {
         if self.painted.is_none() {
+            self.sync_top_layer();
             let _roles = self.runner.bind_roles(); // Its own (LLP 1121 stage 5).
             let roots = self.runner.roots();
             let painted = paint(&self.scene(), &roots, self.cols, self.rows, 0);
@@ -677,27 +813,41 @@ impl<D: DataSource> Host<D> {
         self.runner.set_live_clock(Some(Box::new(sample)));
     }
 
-    /// Run due timers before an external input chooses its target. Internal
-    /// key, press, blur and focus dispatches stay in the same input turn.
+    /// Run due timers before an external input chooses its target, as the timers' own work,
+    /// not the input's act. Internal key, press, blur and focus dispatches stay in the same
+    /// input turn.
     pub(crate) fn advance_for_input(&mut self) {
-        let now = self.input_clock.map_or(self.runner.now_ms(), |start| {
-            start.elapsed().as_secs_f64() * 1000.0
-        });
-        self.tick(now);
+        let now = self.input_now();
+        self.outside_act(|host| drop(host.tick(now)));
     }
 
-    /// Advance the app's clock: timers fire.
-    pub fn tick(&mut self, now_ms: f64) {
+    /// The loop's clock now, else the app's.
+    pub(crate) fn input_now(&self) -> f64 {
+        self.input_clock.map_or(self.runner.now_ms(), |start| {
+            start.elapsed().as_secs_f64() * 1000.0
+        })
+    }
+
+    /// Advance the app's clock: timers fire. A refusal stops it.
+    pub fn tick(&mut self, now_ms: f64) -> Pass {
         let kinds = exact_runner::WaitKinds::FRAME
             .union(exact_runner::WaitKinds::UPDATE)
             .union(exact_runner::WaitKinds::SCROLLEND);
+        let mut pass = Pass::default();
         loop {
             let batch = self.runner.release_waits(kinds, now_ms);
             if !batch.advanced.receipts.is_empty() {
                 self.after_commit();
+                pass.committed = true;
+            }
+            // An act's end that due work held lands in a tick
+            self.ended_act();
+            if let Some(error) = batch.advanced.error {
+                pass.error = Some(error);
+                return pass;
             }
             if !batch.continuing {
-                break;
+                return pass;
             }
         }
     }
@@ -719,6 +869,7 @@ impl<D: DataSource> Host<D> {
                 self.after_commit();
                 self.idle_timer_retry = self.runner.waits().idle.held;
             }
+            self.ended_act();
         }
     }
 
@@ -735,7 +886,7 @@ impl<D: DataSource> Host<D> {
     /// Dispatch, then lay out. Whether a handler prevented the default is
     /// `prevented`, from the commands the dispatch emitted.
     pub(crate) fn dispatch(&mut self, view: ViewId, event: Event) {
-        let _ = self.runner.dispatch(view, event);
+        let _ = self.runner.dispatch(view, event.acted(self.act));
         self.after_commit();
     }
 
@@ -824,7 +975,7 @@ impl<D: DataSource> Host<D> {
     pub(crate) fn value(&self, id: ViewId) -> String {
         self.kernel()
             .node(id)
-            .and_then(|n| n.props.str(PropId::Value).map(str::to_string))
+            .map(|n| exact_kernel::control::bound_field_value(n.props).into_owned())
             .unwrap_or_default()
     }
 
@@ -898,6 +1049,13 @@ impl<D: DataSource> Host<D> {
                 self.dispatch(old, Event::Blur);
             }
         }
+        // The blur's commit may have focused something (`focus()`, a
+        // dialog's autofocus), or made the target ineligible: that stands.
+        if self.focus.is_some() || to.is_some_and(|id| !self.input_eligible(id)) {
+            self.changed();
+            self.settle_collections();
+            return;
+        }
         self.focus = to;
         if let Some(new) = to {
             self.caret = self.value(new).graphemes(true).count();
@@ -947,7 +1105,6 @@ impl<D: DataSource> Host<D> {
     /// least move that shows it (`nearest`).
     pub(crate) fn reveal_to(&mut self, id: ViewId, block: &str) {
         let kernel = self.runner.kernel();
-        let env = kernel.env();
         let Some(target) = kernel.node(id).map(|n| n.frame) else {
             return;
         };
@@ -962,7 +1119,7 @@ impl<D: DataSource> Host<D> {
         while let Some(p) = at {
             let Some(n) = kernel.node(p) else { break };
             if Self::is_scroller(&n) {
-                let [bt, _, bb, _] = n.style.border_widths_in(&env);
+                let [bt, _, bb, _] = n.style.border_widths_in(&kernel.env_of(n.id));
                 let top = n.frame.y + bt;
                 let height = n.frame.height - bt - bb;
                 let reach = (n.content.1 - height).max(0.0);
@@ -976,13 +1133,19 @@ impl<D: DataSource> Host<D> {
                     _ if y + target.height > offset + height => y + target.height - height,
                     _ => offset,
                 };
-                changes.push((p, next.clamp(0.0, reach)));
+                changes.push((p, next.clamp(0.0, reach), reach));
             }
             at = n.parent.filter(|_| !blocked(p));
         }
-        for (view, offset) in changes {
-            if self.scroll.get(&view).copied().unwrap_or(0.0) != offset {
+        for (view, offset, reach) in changes {
+            let stored = self.scroll.get(&view).copied().unwrap_or(0.0);
+            if stored != offset {
                 self.collection_scrolled(view);
+                // Compared within the range the scroller has now, as a scroll's is
+                let from = stored.clamp(0.0, reach);
+                if from != offset {
+                    self.collection_moved(view, from);
+                }
                 self.scroll.insert(view, offset);
             }
         }
@@ -993,7 +1156,6 @@ impl<D: DataSource> Host<D> {
     /// Keep a `scrollFollowEnd` scroller at its end while it was there.
     fn follow_ends(&mut self) {
         let kernel = self.runner.kernel();
-        let env = kernel.env();
         let mut stack: Vec<ViewId> = self.runner.roots();
         let mut ends = Vec::new();
         while let Some(id) = stack.pop() {
@@ -1002,7 +1164,7 @@ impl<D: DataSource> Host<D> {
                 && n.props.bool(PropId::ScrollFollowEnd) == Some(true)
                 && n.props.bool(PropId::Virtualized) != Some(true)
             {
-                let [bt, _, bb, _] = n.style.border_widths_in(&env);
+                let [bt, _, bb, _] = n.style.border_widths_in(&kernel.env_of(n.id));
                 let reach = (n.content.1 - (n.frame.height - bt - bb)).max(0.0);
                 ends.push((id, reach));
             }
@@ -1025,7 +1187,7 @@ impl<D: DataSource> Host<D> {
         self.press_with(id, true);
     }
 
-    /// Follow a link as Exact's hosts do (LLP 1038 §7, `host/linux`'s
+    /// Follow a link as Exact's hosts do (LLP 1038 §7, `host/painted`'s
     /// `presenter/links.rs`): a path naming one of the app's routes is a
     /// `navigate` on its navigation root; an `http`, `https`, `mailto` or
     /// `tel` URL leaves the app; anything else goes nowhere.
@@ -1037,7 +1199,8 @@ impl<D: DataSource> Host<D> {
                 self.runner.handlers_of(*r).contains(&EventKind::Navigate)
                     && kernel.node(*r).is_some()
             }) {
-                self.dispatch(root, Event::Navigate(href.to_string()));
+                // The work a followed link starts is not the person's (LLP 1123 D6)
+                self.outside_act(|host| host.dispatch(root, Event::Navigate(href.to_string())));
             }
             return;
         }
@@ -1048,9 +1211,10 @@ impl<D: DataSource> Host<D> {
     /// system to open (the web's one allowlist); anything else is refused.
     /// Whether it was handed on.
     pub(crate) fn open_url(&mut self, url: &str) -> bool {
-        let allowed = ["http://", "https://", "mailto:", "tel:"]
-            .iter()
-            .any(|p| url.len() > p.len() && url[..p.len()].eq_ignore_ascii_case(p));
+        // Bytes, not a `str` slice, which panics off a character boundary.
+        let allowed = ["http://", "https://", "mailto:", "tel:"].iter().any(|p| {
+            url.len() > p.len() && url.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes())
+        });
         let handed = allowed && !url.chars().any(|c| c.is_control() || c.is_whitespace());
         if handed {
             self.outbound.push(url.to_string());
@@ -1090,12 +1254,10 @@ impl<D: DataSource> Host<D> {
             } else if take && self.layers.is_empty() {
                 self.focus(None);
             }
-            let (x, y) = self.press_point.unwrap_or_default();
-            let mouse = exact_runner::MouseEvent {
-                client_x: x.into(),
-                client_y: y.into(),
-                ..Default::default()
-            };
+            let mouse = exact_runner::MouseEvent::from_point(
+                self.press_point.map(|(x, y)| (x.into(), y.into())),
+                Default::default(),
+            );
             self.dispatch(target, Event::pressed(mouse));
         }
         if let Some(key) = key {
@@ -1124,7 +1286,10 @@ impl<D: DataSource> Host<D> {
             return;
         };
         match (invocation.action, self.open_mode(layer)) {
-            (Action::Show | Action::Toggle, None) => self.open_layer(layer, false),
+            (Action::Show | Action::Toggle, None) => {
+                self.popovers.remember(layer, key);
+                self.open_layer(layer, false);
+            }
             (Action::ShowModal, None) => self.open_layer(layer, true),
             (Action::Hide | Action::Toggle, Some(false)) | (Action::Close, Some(true)) => {
                 self.close_layer(layer)
@@ -1154,6 +1319,9 @@ impl<D: DataSource> Host<D> {
     /// descendant focused, the focus it took remembered.
     pub fn open_layer(&mut self, layer: ViewId, modal: bool) {
         self.layers.push((layer, self.focus, modal));
+        if self.runner.kernel_mut().measure_dialog(layer, true) {
+            self.layout_popover_blocks();
+        }
         self.sync_top_layer();
         // Its controls are born now, unseen, even when it was open before:
         // a key read before a frame shows them cannot reach them (LLP
@@ -1217,6 +1385,11 @@ impl<D: DataSource> Host<D> {
             return;
         };
         let (_, restore, _) = self.layers.remove(at);
+        if !self.layers.iter().any(|(id, ..)| *id == layer)
+            && self.runner.kernel_mut().measure_dialog(layer, false)
+        {
+            self.layout_popover_blocks();
+        }
         self.sync_top_layer();
         self.presented.stale = true;
         self.focus = None;
@@ -1236,45 +1409,6 @@ impl<D: DataSource> Host<D> {
     /// Whether a dialog or popover is open.
     pub fn has_layer(&self) -> bool {
         !self.layers.is_empty()
-    }
-
-    /// The open layers, told to the runner. A popover in the viewport's
-    /// block (stage 14 B) is where it paints, not at its frame: by its
-    /// block's rectangle in the grid, which `frame` and `elementFromPoint`
-    /// map it through; any other layer is at its frame, as before.
-    fn sync_top_layer(&mut self) {
-        let open: Vec<ViewId> = self.layers.iter().map(|(id, ..)| *id).collect();
-        let frames = {
-            let scene = self.scene();
-            let kernel = scene.kernel;
-            let shown = |&id: &ViewId| {
-                let used = kernel.host_block_size(id)?;
-                let (dx, dy) = crate::paint::placement(&scene, id, self.cols, self.rows, 0.0);
-                Some((
-                    id,
-                    [-dx as f64, -dy as f64, used.0 as f64, used.1 as f64],
-                    None,
-                ))
-            };
-            let placed: Vec<_> = open.iter().filter_map(shown).collect();
-            let at_frame = |&id: &ViewId| {
-                let f = kernel.node(id)?.frame;
-                let rect = [f.x as f64, f.y as f64, f.width as f64, f.height as f64];
-                Some(
-                    placed
-                        .iter()
-                        .find(|p| p.0 == id)
-                        .copied()
-                        .unwrap_or((id, rect, None)),
-                )
-            };
-            (!placed.is_empty()).then(|| open.iter().filter_map(at_frame).collect::<Vec<_>>())
-        };
-        let Some(frames) = frames else {
-            self.runner.top_layer(&open);
-            return;
-        };
-        self.runner.top_layer_frames(&frames, None);
     }
 
     /// The node an agent names by `testId`.

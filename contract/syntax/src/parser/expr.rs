@@ -3,6 +3,7 @@
 //! calls, `some`, inline `match`), with the depth each node is built at.
 
 use super::*;
+use std::sync::Arc;
 
 /// How deeply expressions may nest in the source (parentheses, prefix
 /// operators, arguments, branches), and how deep one expression's tree may
@@ -15,6 +16,13 @@ const MAX_NESTING: u32 = 64;
 const MAX_TREE_DEPTH: usize = 100;
 
 impl Parser {
+    pub(super) fn state_literal(&mut self) -> R<Expr> {
+        // Stop before a binary operator: `in 0 -2 2` is three literals.
+        let mut value = self.unary()?;
+        check_state_literal(&mut value)?;
+        Ok(value)
+    }
+
     pub(super) fn expr(&mut self) -> R<Expr> {
         self.nest()?;
         let e = self.ternary();
@@ -134,13 +142,14 @@ impl Parser {
             let span = left.span();
             self.built(depth.max(self.last), span)?;
             depth = self.last;
-            left = Expr::Binary(op, Box::new(left), Box::new(right), span);
+            left = Expr::Binary(op, left.into(), right.into(), span);
         }
         self.last = depth;
         Ok(left)
     }
 
     pub(super) fn unary(&mut self) -> R<Expr> {
+        self.refuse_update_operator()?;
         let op = if self.at_punct("-") {
             UnOp::Neg
         } else if self.at_punct("!") || self.at_ident("not") {
@@ -160,8 +169,11 @@ impl Parser {
     pub(super) fn postfix(&mut self) -> R<Expr> {
         let mut e = self.primary()?;
         loop {
-            // `xs[i]`, `s[0]`: the web's bracket indexing, directly after its value.
             let (last, next) = (self.tokens[self.pos - 1].span, self.peek().span);
+            if next.line == last.line {
+                self.refuse_update_operator()?;
+            }
+            // `xs[i]`, `s[0]`: the web's bracket indexing, directly after its value.
             if self.at_punct("[") && next.line == last.line && next.col == last.end_col {
                 return self.err(
                     "syntax-refused-idiom",
@@ -208,10 +220,33 @@ impl Parser {
                 self.methods.push((field.clone(), span, self.in_block));
                 Expr::Call(field, vec![e], span)
             } else {
-                Expr::Member(Box::new(e), field, span)
+                Expr::Member(Arc::new(e), field, span)
             };
         }
         Ok(e)
+    }
+
+    // Only expression positions distinguish updates from CSS's dashed names.
+    // Keep the signs separate in the lexer for `color-profile --brand`.
+    fn refuse_update_operator(&self) -> R<()> {
+        let first = self.peek();
+        let Some(second) = self.tokens.get(self.pos + 1) else {
+            return Ok(());
+        };
+        if let (TokenKind::Punct(sign @ ("-" | "+")), TokenKind::Punct(other)) =
+            (&first.kind, &second.kind)
+        {
+            if sign == other
+                && first.span.line == second.span.line
+                && first.span.end_col == second.span.col
+            {
+                return self.err(
+                    "syntax-refused-idiom",
+                    format!("Contract has no `{sign}{sign}`: write `n {sign} 1`, or `n = n {sign} 1` in an action; for double negation write `-(-n)` or `- -n`"),
+                );
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn primary(&mut self) -> R<Expr> {
@@ -297,6 +332,9 @@ impl Parser {
                     let subject = self.expr()?;
                     let below = self.last;
                     self.expect_punct("{")?;
+                    if self.at_value_case() {
+                        return self.value_match(subject, below, span);
+                    }
                     self.expect_word("case")?;
                     self.case_word("some")?;
                     self.expect_punct("(")?;
@@ -350,6 +388,11 @@ impl Parser {
                 // `press={() => add()}`: a JSX handler.
                 let hint = if matches!(other, TokenKind::Punct("{")) {
                     "; Contract has no `{…}`: a handler names an action (`press=add`, `press=add(item)`) and a value is written directly (`width=10`)"
+                } else if matches!(other, TokenKind::Newline)
+                    && self.pos.checked_sub(2).is_some_and(|i| matches!(&self.tokens[i].kind, TokenKind::Punct(p) if *p != "="))
+                {
+                    // `n > 1 ?` with the rest on the next line; a value missing after `=` is not told to wrap.
+                    "; an expression continues on the next line only inside parentheses: wrap the whole expression in parentheses, as in `derive label = (done ?\n    \"Done\" : \"Open\")`"
                 } else {
                     ""
                 };
@@ -451,9 +494,12 @@ impl Parser {
                 parts.push(TemplatePart::Text(std::mem::take(&mut text)));
             }
             let inner = &after[..end];
+            // Leading spaces in an expression fragment are not file indentation.
+            let leading = inner.len() - inner.trim_start_matches(' ').len();
+            let inner = &inner[leading..];
             // `raw` starts after the backtick. Keep byte offsets through Unicode
             // prefixes, repeated interpolations, and recursively nested templates.
-            let col = span.col + 1 + (raw.len() - after.len()) as u32;
+            let col = span.col + 1 + (raw.len() - after.len() + leading) as u32;
             let mut tokens = Lexer::tokenize_at(
                 inner,
                 Span {
@@ -461,6 +507,25 @@ impl Parser {
                     ..Span::point(span.line, col)
                 },
             )?;
+            // `//` starts a comment only outside a string or template, so a
+            // fragment the lexer stopped short of its end at one is refused,
+            // not read without the text after it.
+            let lexed = tokens
+                .iter()
+                .rev()
+                .find(|t| !matches!(t.kind, TokenKind::Newline | TokenKind::Eof))
+                .map_or(col, |t| t.span.end_col);
+            let rest = &inner[(lexed - col) as usize..];
+            if !rest.trim().is_empty() {
+                return Err(SyntaxError {
+                    id: "syntax-template-expr",
+                    message: "`//` in `${…}` is not a comment: a comment starts only outside a string or template".into(),
+                    span: Span {
+                        source_id: span.source_id,
+                        ..Span::point(span.line, lexed + (rest.len() - rest.trim_start().len()) as u32)
+                    },
+                });
+            }
             // A template fragment ends at its closing brace, not the next file
             // line. In particular, `${}` must report that brace's position.
             tokens.last_mut().unwrap().span = Span {
@@ -492,5 +557,57 @@ impl Parser {
         }
         self.built(deepest, span)?;
         Ok(Expr::Template(parts, span))
+    }
+}
+
+fn check_state_literal(value: &mut Expr) -> R<()> {
+    match value {
+        Expr::Number(..) | Expr::Str(..) | Expr::Bool(..) | Expr::None(..) => Ok(()),
+        Expr::Unary(UnOp::Neg, inner, span) if matches!(inner.as_ref(), Expr::Number(..)) => {
+            let Expr::Number(n, _) = inner.as_ref() else {
+                unreachable!()
+            };
+            *value = Expr::Number(-n, *span);
+            Ok(())
+        }
+        Expr::Template(parts, span) if parts.iter().all(|p| matches!(p, TemplatePart::Text(_))) => {
+            let text = parts
+                .iter()
+                .map(|p| match p {
+                    TemplatePart::Text(text) => text.as_str(),
+                    _ => unreachable!(),
+                })
+                .collect();
+            *value = Expr::Str(text, *span);
+            Ok(())
+        }
+        Expr::Some(inner, _) => check_state_literal(inner),
+        Expr::List(items, _) => items.iter_mut().try_for_each(check_state_literal),
+        Expr::Call(_, fields, _) => {
+            let mut names = std::collections::BTreeSet::new();
+            for field in fields {
+                let Expr::NamedArg(name, value, span) = field else {
+                    return Err(state_literal_error(field.span()));
+                };
+                if !names.insert(name.clone()) {
+                    return Err(SyntaxError {
+                        id: "syntax-expected-step",
+                        message: format!("`expect state`: field `{name}` is given twice"),
+                        span: *span,
+                    });
+                }
+                check_state_literal(value)?;
+            }
+            Ok(())
+        }
+        _ => Err(state_literal_error(value.span())),
+    }
+}
+
+fn state_literal_error(span: Span) -> SyntaxError {
+    SyntaxError {
+        id: "syntax-expected-step",
+        message: "`expect state` compares a literal or `state <path>`; literals are numbers, strings, bools, `none`, `some(literal)`, lists, or shapes with literal fields".into(),
+        span,
     }
 }

@@ -3,7 +3,7 @@
 //! relative` lowering adds where a box is one on every host. Split from
 //! `tags.rs`, whose attribute table it reads.
 use crate::tags::{attr, AttrTarget, Tag};
-use exact_kernel::{NodeType, StyleId};
+use exact_kernel::{NodeType, PositionType, StyleId, StyleValue};
 
 /// The rows that make a box the containing block of its absolutely
 /// positioned descendants on some host, whatever its `position` (LLP 1074
@@ -15,10 +15,10 @@ use exact_kernel::{NodeType, StyleId};
 ///   and scrolled by it. CSS does not make a clipping box a containing block;
 ///   this is the declared deviation.
 /// - The transforms, `filter` and `backdrop-filter`: CSS's own rule.
-/// - Motion (an animation, a transition, a press scale, a timeline): the
+/// - Motion (an animation, a transition, a press transform, a timeline): the
 ///   browser makes the box a containing block while a transform runs, so it
 ///   is one at rest too.
-pub const CONTAINS_ABSOLUTE: [StyleId; 16] = [
+pub const CONTAINS_ABSOLUTE: [StyleId; 17] = [
     StyleId::OverflowX,
     StyleId::OverflowY,
     StyleId::Translate,
@@ -32,6 +32,7 @@ pub const CONTAINS_ABSOLUTE: [StyleId; 16] = [
     StyleId::LayoutTransition,
     StyleId::ExitAnimation,
     StyleId::PressScale,
+    StyleId::PressTranslate,
     StyleId::DragTimeline,
     StyleId::AnimationTimeline,
     // CSS: `perspective` makes a containing block too (LLP 1077 D8).
@@ -90,10 +91,19 @@ pub(crate) fn positioned(
             "`position: static` on a box that clips, scrolls, transforms or animates: such a box is the containing block of its absolutely positioned descendants on every host, so it is `relative`; remove `position`",
             a.span,
         ),
+        // The row diagnoses unknown literals. Clearing the row is valid there,
+        // but would leave this containing block static.
+        Some(a)
+            if matches!(&a.value, Expr::Str(v, _)
+                if PositionType::from_name(v).is_none()
+                    && !StyleValue::text_unsets(v, StyleId::PositionType)) =>
+        {
+            Ok(None)
+        }
         // A bound position is fine when every value it can take is positioned.
         Some(a) if !always_positioned(&a.value) => crate::err(
             "lower-attr-value",
-            "a bound `position` on a box that clips, scrolls, transforms or animates: such a box is the containing block of its absolutely positioned descendants on every host, so every value its position can take must be `relative`, `absolute` or `sticky`",
+            "a bound `position` on a box that clips, scrolls, transforms or animates: such a box is the containing block of its absolutely positioned descendants on every host, so every value its position can take must be `relative`, `absolute`, `sticky` or `fixed`",
             a.span,
         ),
         Some(_) => Ok(None),
@@ -142,7 +152,7 @@ pub(crate) fn positioned(
 fn always_positioned(value: &contract_syntax::Expr) -> bool {
     use contract_syntax::Expr;
     match value {
-        Expr::Str(v, _) => v == "relative" || v == "absolute" || v == "sticky",
+        Expr::Str(v, _) => matches!(v.as_str(), "relative" | "absolute" | "sticky" | "fixed"),
         Expr::Ternary(_, a, b, _) => always_positioned(a) && always_positioned(b),
         _ => false,
     }

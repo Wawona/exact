@@ -1,6 +1,7 @@
 //! LLP 1017 P4c: per-instance state, proven on the runner — a row's state
 //! follows its key, a use's own state is its own, and neither leaks.
 
+use crate::source::{boxed, Read, Source};
 use exact_kernel::{Kernel, PropValue};
 use exact_plan::builder::PlanBuilder;
 use exact_plan::{SlotsId, TypeKind, Value};
@@ -70,13 +71,13 @@ fn derived_row_state_in_action_props_uses_resolved_types_and_child_spans() {
         let plan = contract::compile(&source).unwrap();
         let mut r = Runner::boot(
             exact_plan::Plan::decode(&plan.encode()).unwrap(),
-            Profile::default(),
+            boxed(Profile::default()),
             Kernel::with_monospace(),
             Default::default(),
             "/",
         )
         .unwrap();
-        let view = |r: &Runner<Profile>, id: &str| {
+        let view = |r: &Runner<Source>, id: &str| {
             r.kernel()
                 .node_by_key(r.kernel().find_by_test_id(id)[0])
                 .unwrap()
@@ -90,7 +91,7 @@ fn derived_row_state_in_action_props_uses_resolved_types_and_child_spans() {
         .unwrap();
         r.dispatch(view(&r, "save-profile"), Event::Press).unwrap();
         assert_eq!(
-            r.data_ref().saved,
+            r.source_ref::<Profile>().saved,
             [Value::str("Alice"), Value::str("Edited Alice")]
         );
     }
@@ -125,7 +126,7 @@ fn derived_row_state_in_action_props_uses_resolved_types_and_child_spans() {
     );
 }
 
-fn text_of(r: &Runner<Stations>, id: &str) -> String {
+fn text_of(r: &Runner<Source>, id: &str) -> String {
     let k = r.kernel();
     let key = k.find_by_test_id(id)[0];
     k.node_by_key(key)
@@ -139,19 +140,82 @@ fn text_of(r: &Runner<Stations>, id: &str) -> String {
         .unwrap()
 }
 
-fn view_of(r: &Runner<Stations>, id: &str) -> u32 {
+fn view_of(r: &Runner<Source>, id: &str) -> u32 {
     let k = r.kernel();
     let key = k.find_by_test_id(id)[0];
     k.node_by_key(key).unwrap().id
 }
 
 #[test]
+fn inserting_another_component_keeps_the_draft_with_its_owner() {
+    let source = r#"component App
+  view
+    main
+      Editor()
+component Editor
+  state note = ""
+  action write
+    note = "Piranesi"
+  view
+    column
+      button "Write" press=write testId="write"
+      text note testId="draft"
+component Other
+  state note = "Unrelated"
+  view
+    text note testId="other"
+"#;
+    let mut runner = Runner::boot(
+        contract::compile(source).unwrap(),
+        boxed(Stations),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    runner
+        .dispatch(view_of(&runner, "write"), Event::Press)
+        .unwrap();
+    let after = source.replace("      Editor()", "      Other()\n      Editor()");
+    let runner = Runner::boot_carrying(
+        contract::compile(&after).unwrap(),
+        boxed(Stations),
+        Kernel::with_monospace(),
+        &runner.carry(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    assert_eq!(
+        (text_of(&runner, "draft"), text_of(&runner, "other")),
+        ("Piranesi".into(), "Unrelated".into())
+    );
+}
+
+#[test]
 fn a_use_owns_its_state_and_a_row_owns_its_own_which_follows_its_key() {
     let plan = contract::compile(&corpus("instance.contract")).unwrap();
-    let plan = contract::bake(plan, Stations).unwrap();
+    let plan = contract::bake(plan, boxed(Stations)).unwrap();
+    let slot = |base: &str| {
+        plan.slots
+            .iter()
+            .map(|row| plan.str(row.name))
+            .find(|name| name.starts_with(base))
+            .unwrap()
+            .to_owned()
+    };
+    let first_count = slot("n#");
+    let hot = slot("hot#");
+    let set_hot = plan
+        .actions
+        .iter()
+        .map(|row| plan.str(row.name))
+        .find(|name| name.starts_with("setHot#"))
+        .unwrap()
+        .to_owned();
     let mut r = Runner::boot(
         plan,
-        Stations,
+        boxed(Stations),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -165,8 +229,8 @@ fn a_use_owns_its_state_and_a_row_owns_its_own_which_follows_its_key() {
     assert_eq!(text_of(&r, "count-text-a"), "a 2 4");
     assert_eq!(text_of(&r, "count-text-b"), "b 0 0");
     // A singleton's state is a root slot by its lifted name; carried by name.
-    assert_eq!(r.slot("n#1"), Some(&Value::Number(2.0)));
-    assert!(r.carry().slots.iter().any(|(n, _)| n == "n#1"));
+    assert_eq!(r.slot(&first_count), Some(&Value::Number(2.0)));
+    assert!(r.carry().slots.iter().any(|(n, _)| n == &first_count));
     // Rows: `label` initialized from the row item, then hover one while the
     // other is untouched.
     let mv = view_of(&r, "station-mv");
@@ -174,8 +238,8 @@ fn a_use_owns_its_state_and_a_row_owns_its_own_which_follows_its_key() {
     assert_eq!(text_of(&r, "name-mv"), "Mountain View !");
     assert_eq!(text_of(&r, "name-pa"), "Palo Alto");
     // A row slot is the row's: not a root slot, not carried.
-    assert_eq!(r.slot("hot#3"), None);
-    assert!(!r.carry().slots.iter().any(|(n, _)| n == "hot#3"));
+    assert_eq!(r.slot(&hot), None);
+    assert!(!r.carry().slots.iter().any(|(n, _)| n == &hot));
     // Reorder: the state followed the key.
     r.act("flip", vec![]).unwrap();
     assert_eq!(r.slot("order"), Some(&Value::str("desc")));
@@ -188,57 +252,155 @@ fn a_use_owns_its_state_and_a_row_owns_its_own_which_follows_its_key() {
     assert_eq!(text_of(&r, "name-pa"), "Palo Alto !");
     // A row action run with no row has nothing to write: a typed refusal,
     // and the kernel untouched.
-    assert!(r.act("setHot#3", vec![Value::Bool(true)]).is_err());
+    assert!(r.act(&set_hot, vec![Value::Bool(true)]).is_err());
     assert_eq!(text_of(&r, "name-mv"), "Mountain View");
 }
 
 #[test]
-fn a_child_may_not_own_a_resource() {
-    let src = "shape S\n  id: string\ncomponent A\n  view\n    Row()\ncomponent Row\n  resource s = s() as shape S\n  view\n    text s.id\n";
-    let e = contract::compile(src).unwrap_err();
+fn a_child_owns_its_resource_except_where_data_sizes_its_uses() {
+    // One use, outside every region: one instance and one request
+    // (LLP 1035.005.004 D1).
+    let one = "shape S\n  id: string\ncomponent A\n  view\n    Row()\ncomponent Row\n  resource s = s() as shape S\n  view\n    text s.id\n";
+    contract::compile(one).unwrap_or_else(|e| panic!("{e}"));
+    // Under a `for` over data, the rows would ask a count of requests no
+    // line states.
+    let rows = "shape S\n  id: string\ncomponent A\n  state ids = [\"a\"]\n  view\n    for id in ids key=id\n      Row()\ncomponent Row\n  resource s = s() as shape S\n  view\n    text s.id\n";
+    let e = contract::compile(rows).unwrap_err();
     assert_eq!(e.id, "type-child-resource");
-    // It states the rule and names the root (chess #3).
-    assert_eq!(e.message, "only the root, the root file's first component (`A`), may declare a `resource`, `mutation`, or `task`; `Row` is a child, which may own state, derives, and actions. Move this declaration into `A` and pass what `Row` needs as props; or, if `Row` is the app, move it above `A`");
+    assert_eq!(e.span.line, 7);
+    assert_eq!(e.message, "`Row` declares `resource s`, and this use is under a `for` over data (line 6): each row would ask `s` on its own, with nothing here saying how many. A component that owns requests is used where its instances are tabs, screens or `if` arms. For one request per row, declare it in `A` over the list, `resource rowS = s(x) for x in … key=…`, and pass each row its answer as a prop (docs/contract-for-agents.md, \"A feature's requests\")");
+    // Through a wrapper component, and as a slot fill that the slot's
+    // component repeats, the use is still a row's.
+    let wrapped = rows.replace(
+        "      Row()\n",
+        "      Wrap()\ncomponent Wrap\n  view\n    Row()\n",
+    );
+    let e = contract::compile(&wrapped).unwrap_err();
+    assert!(
+        e.message.starts_with(
+            "`Row` declares `resource s`, and this use is under a `for` over data (line 6)"
+        ),
+        "{e}"
+    );
+    let filled = "shape S\n  id: string\ncomponent A\n  view\n    Card()\n      Row()\ncomponent Card\n  slot\n  state ids = [\"a\"]\n  view\n    column\n      for id in ids key=id\n        children\ncomponent Row\n  resource s = s() as shape S\n  view\n    text s.id\n";
+    let e = contract::compile(filled).unwrap_err();
+    assert!(
+        e.message.starts_with(
+            "`Row` declares `resource s`, and this use is under a `for` over data (line 12)"
+        ),
+        "{e}"
+    );
+    // The repair it names compiles.
+    let fixed = "shape S\n  id: string\ncomponent A\n  state ids = [\"a\"]\n  resource rowS = s(x) for x in ids key=x as shape S\n  view\n    column\n      for r in rowS key=r.id\n        Row(s=r)\ncomponent Row\n  props\n    s: S\n  view\n    text s.id\n";
+    contract::compile(fixed).unwrap_or_else(|e| panic!("{e}"));
+    // A child's own resource over a list is refused at its declaration.
+    let listed = "shape S\n  id: string\ncomponent A\n  view\n    Row()\ncomponent Row\n  state ids = [\"a\"]\n  resource s = s(x) for x in ids key=x as shape S\n  view\n    text \"x\"\n";
+    let e = contract::compile(listed).unwrap_err();
+    assert_eq!(e.id, "type-child-resource");
+    assert_eq!(e.message, "only the root, the root file's first component (`A`), may declare a resource over a list (`resource s = s(…) for …`, one request per element). Declare it in `A` (`resource rowS = s(…) for …`) and pass its answers down to `Row` as a prop (docs/contract-for-agents.md, \"A feature's requests\")");
 }
 
 #[test]
-fn a_childs_task_is_moved_to_the_root_keyed_on_what_opens_it() {
-    // The euxy port: "scroll the selected icon into view when the sheet
-    // opens" is the root's gated task, keyed on the route.
-    let src = "component A\n  view\n    Sheet()\ncomponent Sheet\n  state n = 0\n  task reveal mount\n    after(1, bump)\n  action bump\n    n = n + 1\n  view\n    text \"x\"\n";
+fn a_childs_state_may_not_start_from_its_own_request() {
+    let src = "shape S\n  id: string\ncomponent A\n  view\n    Row()\ncomponent Row\n  resource s = s() as shape S\n  derive id = s.id\n  state first = id\n  view\n    text first\n";
     let e = contract::compile(src).unwrap_err();
-    assert_eq!(e.id, "type-child-resource");
+    assert_eq!(e.id, "type-state-reads-request");
     assert!(
-        e.message.starts_with(
-            "only the root, the root file's first component (`A`), may declare a `task`"
-        ) && e.message.contains(
-            "`task reveal when top(nav).name == \"icons\" key=top(nav).id` with `after(1, reveal)`"
-        ),
+        e.message
+            .starts_with("`state first` in `Row` reads `id`, which reads a resource"),
         "{}",
         e.message
     );
-    // The repair it names compiles, in the root.
-    let fixed = "routes nav\n  home \"/\"\n  icons \"/icons\"\ncomponent A\n  state n = 0\n  task reveal when top(nav).name == \"icons\" key=top(nav).id\n    after(1, reveal)\n  action reveal\n    n = n + 1\n  view\n    text \"x\"\n";
-    contract::compile(fixed).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// A child's state may not start from a prop that reads a request of a
+/// component around it in the same region arm, or, like it, outside every
+/// region: their states start together, before the requests (LLP
+/// 1035.005.004 D2). One in an `if` of its own is another instance, and the
+/// root's requests are asked before any child's state.
+#[test]
+fn a_childs_state_may_not_start_from_a_request_it_starts_with() {
+    let app = |use_: &str, own: &str, grand: &str, value: &str| {
+        format!("component A\n  state on = true\n  view\n    column\n{use_}\ncomponent Row\n  {own}\n  view\n    column\n{grand}\ncomponent Between\n  props\n    value: {value}\n  view\n    column\n      Field(value=value)\ncomponent Field\n  props\n    value: {value}\n  state first = value\n  view\n    text (first == value ? \"same\" : \"changed\")\n")
+    };
+    let (resource, mutation) = (
+        "resource s = s() as shape string\n  derive shown = s",
+        "mutation s as shape string\n  derive shown = s\n  action send\n    send s = s()",
+    );
+    let held = [
+        "      Field(value=s)\n",
+        "      Field(value=shown)\n",
+        "      Between(value=s)\n",
+    ];
+    for use_ in ["      Row()\n", "      if on\n        Row()\n"] {
+        for (held, (own, value, kind, seen)) in held.into_iter().flat_map(|h| {
+            [
+                (h, (resource, "string", "resource", "its placeholder")),
+                (h, (mutation, "option<string>", "mutation", "`none`")),
+            ]
+        }) {
+            let e = contract::compile(&app(use_, own, held, value)).unwrap_err();
+            assert_eq!(e.id, "type-state-reads-request", "{e}");
+            assert!(
+                e.message.starts_with(&format!(
+                    "`state first` in `Field` starts from a prop that reads the {kind} `s` of `Row`:"
+                )) && e.message.contains(seen),
+                "{}",
+                e.message
+            );
+        }
+        // In a region of its own, it is another instance.
+        let waits = "      if not pending(s)\n        Field(value=shown)\n";
+        contract::compile(&app(use_, resource, waits, "string")).unwrap_or_else(|e| panic!("{e}"));
+    }
+    let root = "component A\n  resource s = s() as shape string\n  view\n    Field(value=s)\ncomponent Field\n  props\n    value: string\n  state first = value\n  view\n    text first\n";
+    contract::compile(root).unwrap_or_else(|e| panic!("{e}"));
 }
 
 #[test]
-fn a_childs_timer_is_moved_to_the_root_with_its_state_and_action_props() {
-    // The euxy port: a capsule charged by a press-and-hold `every(16)`.
-    let src = "component A\n  view\n    Capsule()\ncomponent Capsule\n  state charge = 0\n  state holding = false\n  task charging when holding\n    every(16, step)\n  action step\n    charge = charge + 2\n  action hold(on: bool)\n    holding = on\n  view\n    button pointerdown=hold(true) pointerup=hold(false)\n      text `${charge}`\n";
-    let e = contract::compile(src).unwrap_err();
+fn a_child_owns_its_mutation_except_where_data_sizes_its_uses() {
+    // In a screen: each instance sends on its own, and its `then` names its
+    // own action, which takes its captured props (LLP 1035.005.004 D6).
+    let screen = "routes nav\n  list \"/\"\n  book \"/book/:id\"\ncomponent A\n  state shown = \"\"\n  action show(s: string)\n    shown = s\n  view\n    column\n      for e in stack(nav) key=e.id\n        if e.name == \"book\"\n          Composer(id=e.params.id, done=show)\ncomponent Composer\n  props\n    id: string\n    done: action\n  mutation sent as shape string then ended\n  action send\n    send sent = save(id)\n  action ended\n    done(id)\n  view\n    button press=send\n      text (pending(sent) ? \"…\" : \"Send\")\n";
+    let plan = contract::compile(screen).unwrap_or_else(|e| panic!("{e}"));
+    let m = &plan.mutations[0];
+    let owner = m.owner.expect("the arm's");
+    assert_eq!(plan.slots[m.slot.0 as usize].owner, Some(owner));
+    assert_eq!(m.then_args.len, 1, "the captured `id`");
+    // Outside every region it is the root's, its slot late.
+    let one = "component A\n  view\n    Composer()\ncomponent Composer\n  mutation sent as shape string\n  action send\n    send sent = save()\n  view\n    button press=send\n      text \"Send\"\n";
+    let plan = contract::compile(one).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(plan.mutations[0].owner, None);
+    assert!(plan.slots[plan.mutations[0].slot.0 as usize].late);
+    // Under a `for` over data, each row would send on its own.
+    let rows = "component A\n  state ids = [\"a\"]\n  view\n    for id in ids key=id\n      Composer()\ncomponent Composer\n  mutation sent as shape string\n  view\n    text \"x\"\n";
+    let e = contract::compile(rows).unwrap_err();
     assert_eq!(e.id, "type-child-resource");
-    for part in [
-        "`task charging when holding` with `every(16, step)`",
-        "`Capsule(charge=charge, down=hold(true), up=hold(false))`",
-        "`pointerdown=down pointerup=up`",
-        "docs/recipes/timer-in-a-component.md",
-    ] {
-        assert!(e.message.contains(part), "{part}: {}", e.message);
-    }
-    // The repair it names compiles.
-    let fixed = "component A\n  state charge = 0\n  state holding = false\n  task charging when holding\n    every(16, step)\n  action step\n    charge = charge + 2\n  action hold(on: bool)\n    holding = on\n  view\n    Capsule(charge=charge, down=hold(true), up=hold(false))\ncomponent Capsule\n  props\n    charge: number\n    down: action\n    up: action\n  view\n    button pointerdown=down pointerup=up\n      text `${charge}`\n";
-    contract::compile(fixed).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(e.message, "`Composer` declares `mutation sent`, and this use is under a `for` over data (line 4): each row would send `sent` and run its `then` on its own. A component that owns requests is used where its instances are tabs, screens or `if` arms. Declare the mutation in `A` (`mutation composerSent as shape …`) and pass each row an action that sends it (docs/contract-for-agents.md, \"A feature's requests\")");
+    // Its `refreshes` names its own component's resources only.
+    let theirs = "shape S\n  id: string\ncomponent A\n  resource s = s() as shape S\n  view\n    Composer()\ncomponent Composer\n  mutation sent as shape string refreshes s\n  view\n    text \"x\"\n";
+    let e = contract::compile(theirs).unwrap_err();
+    assert_eq!(e.id, "type-refreshes-not-resource", "{e}");
+}
+
+#[test]
+fn a_child_owns_a_task_in_its_instance() {
+    let src = "component App\n  state shown = true\n  view\n    column\n      if shown\n        Counter(step=2)\ncomponent Counter\n  props\n    step: number\n  state n = 0\n  task tick mount\n    every(10, bump)\n  action bump\n    n = n + step\n  view\n    text `${n}`\n";
+    let plan = contract::compile(src).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(plan.timers.len(), 1);
+    assert!(plan.timers[0].owner.is_some());
+    assert_eq!(plan.timers[0].args.len, 1);
+    let rows = src
+        .replace("  state shown = true", "  state shown = [1, 2]")
+        .replace("if shown", "for i in shown key=i");
+    let error = contract::compile(&rows).unwrap_err();
+    assert_eq!(error.id, "type-child-resource");
+    assert!(error.message.contains("task tick"), "{error}");
+    let virtualized = src.replace("    column", "    list virtualized=true height=100");
+    assert_eq!(
+        contract::compile(&virtualized).unwrap_err().id,
+        "type-child-resource"
+    );
 }
 
 #[test]
@@ -247,7 +409,7 @@ fn child_derives_resolve_in_either_order_without_capturing_the_parent() {
     let plan = contract::compile(src).unwrap();
     let r = Runner::boot(
         plan,
-        Stations,
+        boxed(Stations),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -261,6 +423,50 @@ fn child_derives_resolve_in_either_order_without_capturing_the_parent() {
         contract::compile(cycle).unwrap_err().id,
         "type-derive-cycle"
     );
+}
+
+#[test]
+fn view_binders_do_not_capture_child_derives() {
+    let component = r#"component Child
+  state item = "state"
+  state index = 9
+  state items = ["a", "b"]
+  state option = some("bound")
+  derive label = `${item}!${index}`
+  action change
+    item = "next"
+    index = 10
+  view
+    column
+      text label testId="outside"
+      for item, index in items key=item
+        text label testId=`in-${item}-${index}`
+      match option
+        case some(item)
+          text label testId=`match-${item}`
+        case none
+          text label testId="none"
+      for label in items key=label
+        text label testId=`direct-${label}`
+      button "Change" press=change testId="change"
+"#;
+    for prefix in ["", "component App\n  view\n    Child()\n"] {
+        let mut r = Runner::boot(
+            contract::compile(&format!("{prefix}{component}")).unwrap(),
+            boxed(Stations),
+            Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        for expected in ["state!9", "next!10"] {
+            let ids = ["outside", "in-a-0", "in-b-1", "match-bound"];
+            assert_eq!(ids.map(|id| text_of(&r, id)), [expected; 4], "{prefix}");
+            assert_eq!(text_of(&r, "direct-a"), "a");
+            assert_eq!(text_of(&r, "direct-b"), "b");
+            r.dispatch(view_of(&r, "change"), Event::Press).unwrap();
+        }
+    }
 }
 
 #[test]
@@ -293,7 +499,7 @@ fn a_row_initializer_must_conform_before_the_row_is_published() {
 
     let error = Runner::boot(
         malformed,
-        Stations,
+        boxed(Stations),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -309,7 +515,7 @@ fn an_action_parameter_shadows_a_same_named_child_prop() {
     let plan = contract::compile(src).unwrap();
     let mut r = Runner::boot(
         plan,
-        Stations,
+        boxed(Stations),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -324,10 +530,10 @@ fn an_action_parameter_shadows_a_same_named_child_prop() {
 fn nested_row_actions_use_lexical_items_even_when_a_root_name_collides() {
     let src = "shape Station\n  id: string\n  name: string\ncomponent App\n  state item = \"root collision\"\n  state visible = true\n  resource stations = stations(\"asc\") as shape Station[]\n  view\n    column\n      for outer in stations key=outer.id\n        for item in stations key=item.id\n          if visible\n            ScopedRow(outer=outer, item=item)\ncomponent ScopedRow\n  props\n    outer: Station\n    item: Station\n  state selected = item.name\n  state result = \"\"\n  action choose\n    result = `${outer.name}/${item.name}`\n  view\n    column\n      text selected testId=`selected-${outer.id}-${item.id}`\n      button \"choose\" press=choose testId=`choose-${outer.id}-${item.id}`\n      text result testId=`result-${outer.id}-${item.id}`\n";
     let plan = contract::compile(src).unwrap();
-    let plan = contract::bake(plan, Stations).unwrap();
+    let plan = contract::bake(plan, boxed(Stations)).unwrap();
     let mut r = Runner::boot(
         plan,
-        Stations,
+        boxed(Stations),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -387,7 +593,7 @@ fn numeric_keys_keep_identity_and_listener_catalog_follows_topology() {
     let plan = contract::compile(source).unwrap();
     let mut runner = Runner::boot(
         plan,
-        Keys,
+        boxed(Keys),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -442,13 +648,13 @@ fn targeted_tree_is_the_same_live_subtree_and_keeps_first_preorder_matching() {
 "#;
     let mut runner = Runner::boot(
         contract::compile(source).unwrap(),
-        Stations,
+        boxed(Stations),
         Kernel::with_monospace(),
         Default::default(),
         "/",
     )
     .unwrap();
-    let ask = |runner: &Runner<Stations>, target: serde_json::Value| -> serde_json::Value {
+    let ask = |runner: &Runner<Source>, target: serde_json::Value| -> serde_json::Value {
         serde_json::from_str(&exact_runner::agent::handle(
             runner,
             &serde_json::json!({"op":"tree", "target":target}).to_string(),
@@ -560,12 +766,12 @@ fn targeted_tree_uses_current_attachment_and_root_order() {
     use exact_kernel::{NodeType, Op, PropId};
     let mut runner = Runner::boot(
         contract::compile("component App\n  view\n    column testId=\"root\"\n      column testId=\"branch\"\n        text \"leaf\" testId=\"leaf\"\n").unwrap(),
-        Stations,
+        boxed(Stations),
         Kernel::with_monospace(),
         Default::default(),
         "/",
     ).unwrap();
-    let ask = |runner: &Runner<Stations>, target: serde_json::Value| -> serde_json::Value {
+    let ask = |runner: &Runner<Source>, target: serde_json::Value| -> serde_json::Value {
         let response: serde_json::Value = serde_json::from_str(&exact_runner::agent::handle(
             runner,
             &serde_json::json!({"op":"tree", "target":target}).to_string(),
@@ -611,7 +817,7 @@ fn targeted_tree_uses_current_attachment_and_root_order() {
         ask(&runner, "leaf".into())["roots"],
         serde_json::json!([leaf])
     );
-    let matches = |runner: &Runner<Stations>| {
+    let matches = |runner: &Runner<Source>| {
         assert_eq!(
             runner.kernel().find_first_by_test_id("leaf"),
             runner.kernel().find_by_test_id("leaf").first().copied()
@@ -708,7 +914,7 @@ component Child
 "#;
     let mut r = Runner::boot(
         contract::compile(src).unwrap(),
-        Stations,
+        boxed(Stations),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -741,7 +947,7 @@ fn a_row_owned_state_reaches_the_rows_of_the_uses_own_each() {
         let src = format!("shape Station\n  id: string\n  name: string\ncomponent App\n  resource stations = stations(\"asc\") as shape Station[]\n  view\n    column\n      for outer in stations key=outer.id\n        Rows(outer=outer, items=stations)\ncomponent Rows\n  props\n    outer: Station\n    items: Station[]\n  state on = false\n  action flip\n    on = not on\n  view\n    column\n      button \"flip\" press=flip testId=`flip-${{outer.id}}`\n      {list}\n        for item in items key=item.id\n          text (on ? \"on\" : \"off\") height=40 testId=`row-${{outer.id}}-${{item.id}}`\n");
         let mut r = Runner::boot(
             contract::compile(&src).unwrap(),
-            Stations,
+            boxed(Stations),
             Kernel::with_monospace(),
             Default::default(),
             "/",

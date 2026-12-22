@@ -2,9 +2,32 @@ import { MalformedOperation, inputJSON } from './agent-keys.mjs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { renderAx } from './agent-ax.mjs';
+import { dragNote } from './agent-drag-out.mjs';
 import { decodePng, encodePng, shrink } from './png.mjs';
+
+export const NO_FINITE_RECT = 'the host has no finite rectangle for this node (it may be behind the eye of a `perspective`)';
+
+function boxCoords(b) {
+  if (!b || typeof b !== 'object') return null;
+  return Array.isArray(b) ? (b.length === 4 ? b : null) : [b.x, b.y, b.w, b.h];
+}
+
+function hasUnavailableCoord(b) {
+  return boxCoords(b)?.some(v => v === null || (typeof v === 'number' && !Number.isFinite(v))) === true;
+}
+
+/** Read a node's box (`{x, y, w, h}` or `[x, y, w, h]`) from a host reply. Returns `b` when all four
+ *  coordinates are finite numbers, else null; when `id` is supplied and any coordinate is `null` or non-finite,
+ *  throws naming `#${id}` and `NO_FINITE_RECT`. */
+export function readBox(b, id = null) {
+  const coords = boxCoords(b);
+  if (coords && coords.every(Number.isFinite)) return b;
+  if (id != null && coords?.some(v => v === null || (typeof v === 'number' && !Number.isFinite(v)))) throw new Error(`#${id}: ${NO_FINITE_RECT}`);
+  return null;
+}
 
 /** Film's bounds (LLP 1012.001.000 D2): a drive's pictures, not a recording, decoded in memory at once. */
 export const FILM_FRAMES = 240, FILM_PIXELS = 64e6;
@@ -18,12 +41,18 @@ export function worldFile(path) {
 
 /** A capture's pixels, decoded once, at the drive's `--scale`: shrunk by area from the capture's own pixels a point, never enlarged. */
 export function scaledScreenshot(r, scale, host) {
-  const png = decodePng(readFileSync(r.screenshot)), drawn = r.scale ?? png.width / r.w, said = Math.round(drawn * 100) / 100;
+  const png = decodePng(readFileSync(r.screenshot), { preserveColor: scale !== undefined });
   if (scale === undefined) return { image: png, shrunk: false };
+  const drawn = r.scale ?? png.width / r.w, said = Math.round(drawn * 100) / 100;
   if (!Number.isFinite(drawn)) throw new Error(`--scale: the ${host} capture did not say its size in points`);
-  if (scale > drawn + 1e-3) throw new Error(`--scale ${scale}: this ${host} capture is ${said} pixel${said === 1 ? '' : 's'} a point; a screenshot is never enlarged`);
-  if (drawn - scale <= 1e-3) return { image: png, shrunk: false };
-  return { image: shrink(png, Math.max(1, Math.round(png.width * scale / drawn)), Math.max(1, Math.round(png.height * scale / drawn))), shrunk: true };
+  const screen = r.captureSpace === 'screen';
+  const width = Math.max(1, Math.round(screen ? r.w * scale : png.width * scale / drawn));
+  const height = Math.max(1, Math.round(screen ? r.h * scale : png.height * scale / drawn));
+  const enlarges = screen ? width > png.width || height > png.height : scale > drawn + 1e-3;
+  if (enlarges) throw new Error(`--scale ${scale}: this ${host} capture is ${said} pixel${said === 1 ? '' : 's'} a point; a screenshot is never enlarged`);
+  const sameSize = screen ? width === png.width && height === png.height : drawn - scale <= 1e-3;
+  if (sameSize) return { image: png, shrunk: false };
+  return { image: shrink(png, width, height), shrunk: true };
 }
 
 const sourceLocation = value => value && typeof value.file === 'string' && value.file.length > 0
@@ -145,7 +174,7 @@ export function sourceMapReaders(locators) {
 export function identifyResources(reply, maps) {
   const digest = reply.planDigest, map = maps?.get(digest);
   for (const [name, row] of Object.entries(reply.resourceStatus ?? {})) {
-    const at = map?.resources?.[name];
+    const at = map?.resources?.[name.replace(/\[\d+\]$/, '')];
     const valid = sourceLocation(at);
     row.declaration = valid
       ? {status:'compatible', digest, file:at.file, line:at.line, col:at.col, end_col:at.end_col, component:at.component}
@@ -157,7 +186,7 @@ export function identifyResources(reply, maps) {
 /** LLP 1104 D2 / 1035.002 D3: list reasons only when geometry and tree
  * describe the same settlement; a target read already owns its identity. */
 export function identifyLayoutNodes(layout, tree, maps) {
-  const same = layout.epoch === tree.epoch && layout.incarnation === tree.incarnation;
+  const same = layout.generation === tree.generation && layout.epoch === tree.epoch && layout.incarnation === tree.incarnation;
   const by = new Map(tree.nodes.map(n => [n.id, n]));
   for (const node of layout.nodes) {
     const record = by.get(node.id);
@@ -204,18 +233,20 @@ const TABLE_ELEMENTS = /^(table|caption|thead|tbody|tfoot|tr|th|td|dl|dt|dd)$/;
  * `scripts/fixtures/transcript.txt` pins it. A part in [brackets] appears
  * only when its field is present (not null); strings are JSON-quoted.
  *
- *   tree    epoch E · incarnation I · clock C ms · N nodes
+ *   tree    generation G · epoch E · incarnation I · clock C ms · N nodes
  *           {"  " × depth}{Type}#{id} [<{element}>, a table's or a description list's] [{testId}] hatch="…" "{text}" value="…" label="…" checked=true|false [focused] [hidden]|[inactive] ({handlers, comma-separated})
  *           `[hidden]` under a route the host does not show (inactive too), `[inactive]` under one only a sheet covers
  *           an iframe adds url="…" loading=true|false, a partitioned one partition="…", one that
- *           reported a navigation at="…" title="…" (LLP 1020.002 §10), and `[guest]` outline lines
+ *           reported a navigation at="…" title="…" (LLP 1020.002 §10), and `[guest]` outline lines; a node whose drag
+ *           carries something adds what it carries (`drag{image/jpeg assets/apple/1016.jpg as "Mount Fuji.jpg",
+ *           text/plain "Mount Fuji"}`, LLP 1094.000 D10, D14)
  *   layout  viewport W×H [· safe-area T R B L · keyboard K, when any is not 0] [· status bar light-content|dark-content (#id), iOS] · clock C ms
  *           #{id} [{testId}] {Type} {x},{y} {w}×{h} scroll {sx},{sy} of {rx},{ry} [port {x},{y} {w}×{h}] [overscroll {ox},{oy}]
  *   logs    "(N earlier lines dropped by the journal ring)" when dropped > 0; the journal lines as they are;
  *           the host's lines indented two spaces; on an iOS simulator, the newest crash report of the build
  *           on that simulator since the last `logs` (its path, how it ended, the crashing thread's top
  *           frames); "(nothing new)" when there is nothing
- *   state   [epoch E · incarnation I · clock C ms], then one line per other section: `{name} {JSON on one line}`;
+ *   state   [generation G · epoch E · incarnation I · clock C ms], then one line per other section: `{name} {JSON on one line}`;
  *           an app's state (a reply with `slots`) without its empty sections (`emptySection`), a world's whole;
  *           over STATE_CAP its small sections and the others' sizes instead (`stateCap`)
  *   tap, type  [ERROR {error} · ]tapped|typed #{id} "{target}" [· at X,Y, a contact's phase or a drag] · delivery D · epoch E
@@ -244,21 +275,22 @@ export function render(op, r, how = {}) {
     case 'screenshot': return r?.compare ? r.text : renderLine(op, r); // `compare`: the comparison with a reference (agent-compare.mjs)
     case 'tree': {
       const entities = Array.isArray(r.entities) ? r.entities : r.nodes?.some((n) => n.components) ? r.nodes : null;
-      if (entities) return [`epoch ${r.epoch} · incarnation ${r.incarnation} · clock ${r.clock} ms · tick ${r.tick} · ${entities.length} entities`, ...entities.map((e) => `${'  '.repeat(e.depth ?? 0)}${e.name ?? ''}#${e.id} (${(e.components ?? []).join(', ')})${e.tags?.length ? ' ' + e.tags.join(' ') : ''}`), ...(r.truncated ? ['(truncated)'] : [])].join('\n');
-      const lines = [`epoch ${r.epoch} · incarnation ${r.incarnation} · clock ${r.clock} ms · ${r.nodes.length} nodes`];
+      if (entities) return [`${r.generation != null ? `generation ${r.generation} · ` : ''}epoch ${r.epoch} · incarnation ${r.incarnation} · clock ${r.clock} ms · tick ${r.tick} · ${entities.length} entities`, ...entities.map((e) => `${'  '.repeat(e.depth ?? 0)}${e.name ?? ''}#${e.id} (${(e.components ?? []).join(', ')})${e.tags?.length ? ' ' + e.tags.join(' ') : ''}`), ...(r.truncated ? ['(truncated)'] : [])].join('\n');
+      const lines = [`${r.generation != null ? `generation ${r.generation} · ` : ''}epoch ${r.epoch} · incarnation ${r.incarnation} · clock ${r.clock} ms · ${r.nodes.length} nodes`];
       const rootDepth = r.nodes[0]?.depth ?? 0;
       for (const n of r.nodes) {
         const depth = Math.max(0, n.depth - rootDepth);
         const p = n.props ?? {};
-        lines.push(`${'  '.repeat(depth)}${n.type}#${n.id}${TABLE_ELEMENTS.test(p.semanticTag ?? '') ? ` <${p.semanticTag}>` : ''}${p.testId != null ? ` [${p.testId}]` : ''}${p.hatch != null ? ` hatch=${q(p.hatch)}` : ''}${p.text != null ? ` ${q(p.text)}` : ''}${p.value != null ? ` value=${q(p.value)}` : ''}${p.accessibilityLabel != null ? ` label=${q(p.accessibilityLabel)}` : ''}${p.checked != null ? ` checked=${p.checked}` : ''}${n.focused ? " [focused]" : ""}${n.hidden ? " [hidden]" : n.inactive ? " [inactive]" : ""}${n.unshown ? " [not in the iOS bar: hidden in the app]" : ""}${n.world ? ` world{${n.world.name}} · ${n.world.entities} entities · tick ${n.world.tick}` : ""}${n.status != null ? ` status ${q(n.status)}` : ""}${n.handlers?.length ? ` (${n.handlers.join(', ')})` : ''}${n.url != null ? ` url=${q(n.url)} loading=${n.loading}` : ''}${n.partition != null ? ` partition=${q(n.partition)}` : ''}${n.navigation ? ` at=${q(n.navigation.url)} title=${q(n.navigation.title)}` : ''}${pictureInPictureNote(n.pictureInPicture)}`);
+        lines.push(`${'  '.repeat(depth)}${n.type}#${n.id}${TABLE_ELEMENTS.test(p.semanticTag ?? '') ? ` <${p.semanticTag}>` : ''}${p.testId != null ? ` [${p.testId}]` : ''}${p.hatch != null ? ` hatch=${q(p.hatch)}` : ''}${p.text != null ? ` ${q(p.text)}` : ''}${p.value != null ? ` value=${q(p.value)}` : ''}${p.accessibilityLabel != null ? ` label=${q(p.accessibilityLabel)}` : ''}${p.checked != null ? ` checked=${p.checked}` : ''}${n.focused ? " [focused]" : ""}${n.hidden ? " [hidden]" : n.inactive ? " [inactive]" : ""}${n.unshown ? " [not in the iOS bar: hidden in the app]" : ""}${n.world ? ` world{${n.world.name}} · ${n.world.entities} entities · tick ${n.world.tick}` : ""}${n.status != null ? ` status ${q(n.status)}` : ""}${n.handlers?.length ? ` (${n.handlers.join(', ')})` : ''}${n.url != null ? ` url=${q(n.url)} loading=${n.loading}` : ''}${n.partition != null ? ` partition=${q(n.partition)}` : ''}${n.navigation ? ` at=${q(n.navigation.url)} title=${q(n.navigation.title)}` : ''}${pictureInPictureNote(n.pictureInPicture)}${dragNote(n)}`);
         for (const g of n.guest ?? []) lines.push(`${'  '.repeat(depth + g.depth + 1)}[guest] ${g.tag}${g.id != null ? `#${g.id}` : ''}${g.testId != null ? ` [${g.testId}]` : ''}${g.text != null ? ` ${q(g.text)}` : ''}`);
       }
       return lines.join('\n');
     }
     case 'layout': {
+      const why = typeof r.nonFinite?.reason === 'string' && r.nonFinite.reason ? r.nonFinite.reason : '';
       if (r.entity) {
         const e = r.entity, b = e.screen, p = e.world?.position;
-        return `#${e.id ?? ''} ${e.name ?? ''}${p ? ` world ${Array.isArray(p) ? p.join(',') : [p.x, p.y, p.z].join(',')}` : ''}${b && ['x','y','w','h'].every(k => Number.isFinite(b[k])) ? ` · screen ${b.x},${b.y} ${b.w}×${b.h}` : ' · screen unavailable'}${e.depth != null ? ` · depth ${e.depth}` : ''}${e.visible ? ` · inFrustum ${!!e.visible.inFrustum} · behindCamera ${!!e.visible.behindCamera}` : ''}`;
+        return `#${e.id ?? ''} ${e.name ?? ''}${p ? ` world ${Array.isArray(p) ? p.join(',') : [p.x, p.y, p.z].join(',')}` : ''}${readBox(b) ? ` · screen ${b.x},${b.y} ${b.w}×${b.h}` : ` · screen unavailable${why && hasUnavailableCoord(b) ? ` (${why})` : ''}`}${e.depth != null ? ` · depth ${e.depth}` : ''}${e.visible ? ` · inFrustum ${!!e.visible.inFrustum} · behindCamera ${!!e.visible.behindCamera}` : ''}`;
       }
       if (r.agreement) return renderAgreement(r.agreement);
       if (!r.viewport) return q(r);
@@ -270,13 +302,14 @@ export function render(op, r, how = {}) {
       // `overscroll` is how far a scroller sits past its own ends — a stretched rubber band, which the offset
       // alone cannot distinguish from an ordinary scroll position. Printed only when there is one.
       const past = (n) => (n.ox != null || n.oy != null ? ` overscroll ${n.ox ?? 0},${n.oy ?? 0}` : '');
-      // The status bar's style Exact asks for (LLP 1105 D7, iOS), when it is not the default.
-      const bar = r.statusBar && r.statusBar.style !== 'default' ? ` · status bar ${r.statusBar.style} (#${r.statusBar.source})` : '';
+      // The status bar's style Exact asks for (LLP 1105 D7, iOS), when it is not the default, and the system bars' hiding.
+      const bar = (r.statusBar && r.statusBar.style !== 'default' ? ` · status bar ${r.statusBar.style} (#${r.statusBar.source})` : '')
+        + (r.statusBar?.hidden ? ` · system bars hidden (#${r.statusBar.hiddenSource})` : '');
       // The title-bar area beside the window's controls, where the host defines it.
       const titlebar = e && e['titlebar-area-width'] != null ? ` · titlebar-area ${e['titlebar-area-x']},${e['titlebar-area-y']} ${e['titlebar-area-width']}×${e['titlebar-area-height']}` : '';
-      const lines = [`viewport ${r.viewport.w}×${r.viewport.h}${past(r.viewport)}${env}${titlebar}${fold}${bar} · clock ${r.clock} ms`].concat((r.nodes ?? []).map((n) => `#${n.id}${n.testId != null ? ` [${n.testId}]` : ''}${n.type != null ? ` ${n.type}` : ''}${n.bare_reason ? ` · bare: \`${n.bare_reason}\`` : ''} ${n.native?.placement === 'window' ? `${n.native.view} · system-owned geometry` : `${n.x},${n.y} ${n.w}×${n.h}${n.sx != null ? ` scroll ${n.sx},${n.sy}${rangeAndPort(n)}` : ''}${past(n)}`}`));
+      const lines = [`viewport ${r.viewport.w}×${r.viewport.h}${past(r.viewport)}${env}${titlebar}${fold}${bar} · clock ${r.clock} ms`].concat((r.nodes ?? []).map((n) => `#${n.id}${n.testId != null ? ` [${n.testId}]` : ''}${n.type != null ? ` ${n.type}` : ''}${n.bare_reason ? ` · bare: \`${n.bare_reason}\`` : ''} ${n.native?.placement === 'window' ? `${n.native.view} · system-owned geometry` : readBox(n) ? `${n.x},${n.y} ${n.w}×${n.h}${n.sx != null ? ` scroll ${n.sx},${n.sy}${rangeAndPort(n, why)}` : ''}${past(n)}` : `unavailable${why && hasUnavailableCoord(n) ? ` (${why})` : ''}`}`));
       lines.splice(1, 0, ...scaledLines(r));
-      if (r.node) lines.push(...renderNode(r.node));
+      if (r.node) lines.push(...renderNode(r.node, why));
       return lines.join('\n');
     }
     case 'logs':
@@ -284,10 +317,11 @@ export function render(op, r, how = {}) {
     case 'state': {
       if (!r || typeof r !== 'object') return q(r);
       if (Array.isArray(r)) return stateCap(q(r), r, how);
-      if (r.draws || r.visible || r.look) return renderLook(r);
+      // Routed by what was asked: a world's `perf` has a `draws` (the last frame's count) and a `look` too.
+      if (how.look) return renderLook(r);
       // One line a section: pretty-printing cost an app's state more than half again its JSON (Caltrain, 2026-10-09).
-      const { epoch, incarnation, clock, ...rest } = r, app = 'slots' in r;
-      const head = [epoch != null && `epoch ${epoch}`, incarnation != null && `incarnation ${incarnation}`, clock != null && `clock ${clock} ms`].filter(Boolean).join(' · ');
+      const { generation, epoch, incarnation, clock, ...rest } = r, app = 'slots' in r;
+      const head = [generation != null && `generation ${generation}`, epoch != null && `epoch ${epoch}`, incarnation != null && `incarnation ${incarnation}`, clock != null && `clock ${clock} ms`].filter(Boolean).join(' · ');
       const sections = Object.entries(rest).filter(([, v]) => !(app && emptySection(v)));
       return stateCap([head, ...sections.map(([k, v]) => `${k} ${q(v)}`)].filter(Boolean).join('\n'), r, how, head, sections);
     }
@@ -300,7 +334,7 @@ export function render(op, r, how = {}) {
       if (!r || typeof r !== 'object') return q(r);
       // `carrier` and `mode` are the drive's own (its host, its timing): the JSON keeps them. So does a press's `at`, a
       // point only a hit-test diagnosis reads; a contact's phase and a drag answer with where the finger is, so theirs shows.
-      const { tapped, typed, target, phase, delivery, epoch, incarnation, clock, at, carrier, mode, error, landError, answered, ticket, ...rest } = r, id = tapped ?? typed;
+      const { tapped, typed, target, phase, delivery, generation, epoch, incarnation, clock, at, carrier, mode, error, landError, answered, ticket, ...rest } = r, id = tapped ?? typed;
       // An input that did not happen (a failure, a form the carrier cannot deliver) never reads in the past tense, and a
       // failure says so first; a phase names itself (`tap down`), held or not.
       // A held request's answer (`tap @3 cancel`) was given: `answered @3 "cancel"`.
@@ -308,7 +342,7 @@ export function render(op, r, how = {}) {
       const head = `${error != null ? `ERROR ${error} · ` : ''}${verb}${ticket != null ? ` @${ticket}` : ''}${answered != null ? ` ${q(answered)}` : ''}${id != null ? ` #${id}` : ''}${target != null ? ` ${q(target)}` : ''}`;
       const where = (phase != null || r.drag != null) && at != null ? (Array.isArray(at) ? `at ${at.join(',')}` : `at=${q(at)}`) : null;
       // Delivered, but what it started did not land (`landed`): said next to the verb, which stays `tapped`.
-      return [head, landError != null && `landing failed: ${landError}`, where, delivery != null && `delivery ${delivery}`, epoch != null && `epoch ${epoch}`, incarnation != null && incarnation !== 1 && `incarnation ${incarnation}`, clock != null && `clock ${clock} ms`,
+      return [head, landError != null && `landing failed: ${landError}`, where, delivery != null && `delivery ${delivery}`, generation != null && `generation ${generation}`, epoch != null && `epoch ${epoch}`, incarnation != null && incarnation !== 1 && `incarnation ${incarnation}`, clock != null && `clock ${clock} ms`,
         ...Object.entries(rest).map(([k, v]) => `${k}=${q(v)}`)].filter(Boolean).join(' · ');
     }
     default:
@@ -321,11 +355,14 @@ export function render(op, r, how = {}) {
  * it settled, `screenshot` with its file and size. */
 function renderLine(op, r) {
   if (!r || typeof r !== 'object' || Array.isArray(r)) return JSON.stringify(r);
-  const { epoch, incarnation, clock, carrier, mode, ...rest } = r;
+  const { generation, epoch, incarnation, clock, carrier, mode, ...rest } = r;
   const lead = [op];
   if (op === 'clock') {
     if (clock != null) lead[0] = `clock ${clock} ms`;
     if ('settled' in rest) { lead.push(rest.settled ? 'settled' : `NOT settled${rest.reason != null ? ` (${rest.reason})` : ''}`); delete rest.settled; delete rest.reason; }
+  } else if (op === 'session' && typeof rest.session === 'string') {
+    lead[0] = `session ${rest.session}`;
+    delete rest.session;
   } else if (op === 'screenshot' && typeof rest.screenshot === 'string') {
     lead[0] = `screenshot ${rest.screenshot}`;
     if (rest.w != null && rest.h != null) lead.push(`${rest.w}×${rest.h}`);
@@ -336,7 +373,7 @@ function renderLine(op, r) {
   const notes = op === 'screenshot' ? ['paintedNote', 'chromeNote', 'unshownNote', 'note'].filter((k) => typeof rest[k] === 'string').map((k) => {
     const said = rest[k]; delete rest[k]; return `\n  NOTE: ${said}`;
   }) : [];
-  return [...lead, epoch != null && `epoch ${epoch}`, incarnation != null && incarnation !== 1 && `incarnation ${incarnation}`, op !== 'clock' && clock != null && `clock ${clock} ms`,
+  return [...lead, generation != null && `generation ${generation}`, epoch != null && `epoch ${epoch}`, incarnation != null && incarnation !== 1 && `incarnation ${incarnation}`, op !== 'clock' && clock != null && `clock ${clock} ms`,
     ...Object.entries(rest).map(([k, v]) => `${k}=${JSON.stringify(v)}`)].filter(Boolean).join(' · ') + notes.join('');
 }
 
@@ -378,9 +415,9 @@ export function emptySection(v) {
   return v === null || (typeof v === 'object' && (Array.isArray(v) ? !v.length : !Object.keys(v).length));
 }
 
-function rangeAndPort(scroller) {
+function rangeAndPort(scroller, why = '') {
   const range = scroller.rx != null ? ` of ${scroller.rx},${scroller.ry}` : '', p = scroller.port;
-  return range + (p ? ` port ${p[0]},${p[1]} ${p[2]}×${p[3]}` : '');
+  return range + (readBox(p) ? ` port ${p[0]},${p[1]} ${p[2]}×${p[3]}` : p ? ` port unavailable${why && hasUnavailableCoord(p) ? ` (${why})` : ''}` : '');
 }
 
 /**
@@ -390,18 +427,17 @@ function rangeAndPort(scroller) {
  * part appears only when the host reported it — a space a host cannot
  * observe is absent, never a zero.
  *
- *   node #{id} [{testId}] {Type} · site {n} · instance {keys} · epoch E · incarnation I
+ *   node #{id} [{testId}] {Type} · site {n} · instance {keys} · generation G · epoch E · incarnation I
  *     {row} = {value} ({authored | inherited from #id | initial}[, applied {…}])
- *     space viewport X,Y W×H · frame X,Y W×H (kernel, in the parent) · window X,Y W×H · screen X,Y W×H · scale S
+ *     space viewport X,Y W×H · frame X,Y W×H (kernel, in the parent or containing block) · window X,Y W×H · screen X,Y W×H · scale S
  *     scroll [viewport | #id] sx,sy of rx,ry · … (outermost first)   clip #id overflow|clip-path · …
  *     visible hidden=… inert=… inViewport=… clipped=…       native key=value …
  *     browser {row}="{the browser's computed value}" …      (the web's oracle beside the kernel's answer)
  */
-function renderNode(n) {
+function renderNode(n, why = '') {
   const q = JSON.stringify;
-  const box = (b) => (b ? `${b.x},${b.y} ${b.w}×${b.h}` : '—');
   const instance = (n.instance ?? []).map((i) => (i.key !== undefined ? q(i.key) : `arm ${i.arm}`)).join(' / ');
-  const out = [`node #${n.id}${n.testId != null ? ` [${n.testId}]` : ''} ${n.type}${n.site != null ? ` · site ${n.site}` : ''}${instance ? ` · instance ${instance}` : ''} · epoch ${n.epoch} · incarnation ${n.incarnation}`];
+  const out = [`node #${n.id}${n.testId != null ? ` [${n.testId}]` : ''} ${n.type}${n.site != null ? ` · site ${n.site}` : ''}${instance ? ` · instance ${instance}` : ''} ${n.generation != null ? `· generation ${n.generation} ` : ''}· epoch ${n.epoch} · incarnation ${n.incarnation}`];
   if (n.bare_reason) out.push(`  bare: \`${n.bare_reason}\``);
   const source = n.sourceMap;
   if (source?.status === 'compatible') {
@@ -421,19 +457,20 @@ function renderNode(n) {
   // @ref LLP 1043.000 §3 D6 — painted fragments retain logical byte ranges.
   for (const f of n.fragments ?? n.flow?.fragments ?? []) out.push(`  fragment bytes ${f.start}..${f.end} · band ${f.band ?? f.line} · ${f.x},${f.y} ${f.width}×${f.height ?? n.flow?.line_height} (leaf content box)`);
   // @ref LLP 1093 D12 — a box a multi-column flow breaks, and a container's columns.
-  for (const f of n.column_fragments ?? []) out.push(`  column fragment ${f.x},${f.y} ${f.w}×${f.h}${f.lines ? ` · lines ${f.lines[0]}..${f.lines[1]}` : ''}`);
-  for (const c of n.columns ?? []) out.push(`  column ${c.x},${c.y} ${c.w}×${c.h}${c.holds ? '' : ' · holds nothing'}`);
+  for (const f of n.column_fragments ?? []) out.push(`  column fragment ${box(f, why)}${f.lines ? ` · lines ${f.lines[0]}..${f.lines[1]}` : ''}`);
+  for (const c of n.columns ?? []) out.push(`  column ${box(c, why)}${c.holds ? '' : ' · holds nothing'}`);
   if (n.fragment_skipped) out.push(`  kept whole in its column: ${n.fragment_skipped}`);
   const sp = n.space ?? {};
-  out.push(`  space viewport ${box(sp.viewport)}${n.frame ? ` · frame ${box(n.frame)} (kernel, in the parent)` : ''}${sp.window ? ` · window ${box(sp.window)}` : ''}${sp.screen ? ` · screen ${box(sp.screen)}` : ''}${sp.capture?.scale != null ? ` · scale ${sp.capture.scale}` : ''}`);
-  if (n.scroll?.length) out.push(`  scroll ${n.scroll.map((c) => `${c.id != null ? `#${c.id}` : 'viewport'} ${c.sx},${c.sy}${rangeAndPort(c)}`).join(' · ')}`);
+  const spaceWhy = why && [sp.viewport, n.frame, sp.window, sp.screen].some((b) => b && !readBox(b) && hasUnavailableCoord(b)) ? ` · unavailable: ${why}` : '';
+  out.push(`  space viewport ${box(sp.viewport)}${n.frame ? ` · frame ${box(n.frame)} (kernel, in the parent or containing block)` : ''}${sp.window ? ` · window ${box(sp.window)}` : ''}${sp.screen ? ` · screen ${box(sp.screen)}` : ''}${sp.capture?.scale != null ? ` · scale ${sp.capture.scale}` : ''}${spaceWhy}`);
+  if (n.scroll?.length) out.push(`  scroll ${n.scroll.map((c) => `${c.id != null ? `#${c.id}` : 'viewport'} ${c.sx},${c.sy}${rangeAndPort(c, why)}`).join(' · ')}`);
   if (n.clip?.length) out.push(`  clip ${n.clip.map((c) => `#${c.id} ${c.kind}`).join(' · ')}`);
   if (n.visible) out.push(`  visible ${sorted(n.visible).map(([k, v]) => `${k}=${v}`).join(' ')}`);
   if (n.native) out.push(`  native ${sorted(n.native).filter(([k]) => k !== 'subviews').map(([k, v]) => `${k}=${typeof v === 'string' ? v : q(v)}`).join(' ')}`);
   if (n.browser) out.push(`  browser ${sorted(n.browser).map(([k, v]) => `${k}=${q(v)}`).join(' ')}`);
-  // A pressed paint, on the page's images, which the computed opacity and background don't show (LLP 1061 D7).
-  if (n.press_shown) out.push(`  press shows opacity=${n.press_shown.opacity} background=${q(n.press_shown.backgroundColor)} color=${q(n.press_shown.color)} (paint ${n.press_shown.paint})`);
-  if (n.native?.subviews) out.push(...renderSubviews(n.native.subviews));
+  // A pressed paint, which the computed opacity and background don't show where it is on the page's images (LLP 1061 D7).
+  if (n.press_shown) out.push(`  press shows opacity=${n.press_shown.opacity} background=${q(n.press_shown.backgroundColor)} color=${q(n.press_shown.color)}`);
+  if (n.native?.subviews) out.push(...renderSubviews(n.native.subviews, why));
   return out;
 }
 
@@ -458,13 +495,25 @@ export async function partTap({ s, host, touch }, target, opts = {}) {
   if (!['web', 'macos', 'ios'].includes(host) || (host === 'ios' && touch === 'agent')) {
     return { tapped: node.id, part: name, delivery: 'unsupported', reason: host === 'ios' ? 'a part takes a real touch: open the simulator with --touch platform' : `the ${host} host has no real pointer carrier for a part` };
   }
+  // A drag from outside lands on a view, which a part's landing check does not read: refused before anything is aimed
+  const brought = ['drop', 'dragenter', 'dragleave'].find((k) => opts[k] !== undefined);
+  if (brought) throw new MalformedOperation(`${brought}: ${target} is a part, which takes a pointer; aim the drag at the view that holds it, ${of}`);
   const aim = await s.op({ op: 'tap', id: node.id, part: name, aim: true });
   if (aim.error) throw new Error(aim.error);
   // One real click at the aimed point (`clicks 1 at x y`, the mouse form that takes a point on any node); a touch on iOS.
-  await s.tap(of, { ...opts, ...(host === 'ios' ? {} : { clicks: 1 }), at: aim.aimed.at });
+  // A drag starts at the aimed point (unless `from` is explicit) and forwards its drag/during reply fields.
+  const inner = await s.tap(of, opts.drag
+    ? { ...opts, drag: { ...opts.drag, ...(opts.drag.from === undefined ? { from: aim.aimed.at } : {}) } }
+    : { ...opts, ...(host === 'ios' ? {} : { clicks: 1 }), at: aim.aimed.at });
+  if (inner?.delivery === 'unsupported') return { ...inner, target, part: name };
   const landed = await s.op({ op: 'tap', id: node.id, part: name, landed: aim.aimed.token });
   if (landed.error) throw new Error(landed.error);
-  return { ...landed, target, at: aim.aimed.at };
+  const carried = opts.drag ? {
+    ...(inner?.drag ? { drag: inner.drag } : {}), ...(inner?.lifted ? { lifted: inner.lifted } : {}),
+    ...(inner?.during ? { during: inner.during } : {}), ...(inner?.scrolled ? { scrolled: inner.scrolled } : {}),
+    ...(inner?.note ? { note: inner.note } : {}),
+  } : {};
+  return { ...carried, ...landed, target, at: aim.aimed.at };
 }
 
 /** Where each app session's scroll track was last read to (`perf frames track`), per driver and session label (a
@@ -500,9 +549,9 @@ export async function readTrack(s, cursor = trackCursors.get(s)) {
 export async function perfOp(s, args, line, step) {
   if (args[0] === 'frames') {
     if (args[1] === 'health') {
-      const source = ['app', 'scroll'].includes(args[2]) ? args[2] : undefined;
+      const source = ['app', 'scroll', 'window'].includes(args[2]) ? args[2] : undefined;
       const end = source ? 3 : 2;
-      if (args.length !== end && args[end] !== 'during') throw new MalformedOperation('perf frames health [app|scroll] [during "<op>" …]');
+      if (args.length !== end && args[end] !== 'during') throw new MalformedOperation('perf frames health [app|scroll|window] [during "<op>" …]');
       const read = cursor => s.op({ op: 'perf', frames: true, health: true, ...(source ? { source } : {}), ...(cursor ? { cursor } : {}) });
       let before;
       try { before = await read(); }
@@ -520,7 +569,7 @@ export async function perfOp(s, args, line, step) {
       return read(before.cursor);
     }
     if (args[1] === 'report') {
-      if (args.length > 3 || (args[2] !== undefined && !['app', 'scroll'].includes(args[2]))) throw new MalformedOperation('perf frames report [app|scroll]');
+      if (args.length > 3 || (args[2] !== undefined && !['app', 'scroll', 'window'].includes(args[2]))) throw new MalformedOperation('perf frames report [app|scroll|window]');
       return s.op({ op: 'perf', frames: true, report: true, ...(args[2] ? { source: args[2] } : {}) });
     }
     if (args[1] === 'track') {
@@ -557,22 +606,47 @@ export async function perfOp(s, args, line, step) {
           (action !== 'start' && args.length !== 3) || !Number.isInteger(durationMs) || durationMs < 1 || durationMs > 120000) {
         throw new MalformedOperation('perf frames capture start [1–120000 ms] | stop | clear');
       }
-      return s.op({ op: 'perf', frames: true, capture: action, ...(action === 'start' ? { durationMs } : {}) });
+      const reply = await s.op({ op: 'perf', frames: true, capture: action, ...(action === 'start' ? { durationMs } : {}) });
+      // Android's lease lends the display the clock; once it is returned, the driver's goes on from where it stands.
+      if (s.host === 'android' && Number.isFinite(reply.clock)) s.now = reply.clock;
+      return reply;
     }
     const at = word => { const i = args.indexOf(word); return i < 0 ? undefined : Number(args[i + 1]); };
     const live = at('live'), late = at('late');
     if (live !== undefined && !(Number.isInteger(live) && live > 0 && live <= 120000)) throw new MalformedOperation('perf frames live <ms>: a whole number of milliseconds, 1–120000');
-    if (live !== undefined && ['ios', 'host-ios', 'macos', 'host'].includes(s.host)) {
+    if (live !== undefined && ['ios', 'tvos', 'host-ios', 'macos', 'host'].includes(s.host)) {
       if (live > 30000 || late !== undefined || args.length !== 3 || args[1] !== 'live') throw new MalformedOperation('perf frames live <1–30000 ms> on Apple; use report for hitch detail');
-      const before = await s.op({ op: 'perf', frames: true, health: true });
-      if (before.error || !before.available) return before;
-      if (before.capture?.agentLeaseRemainingMs > 0) throw new MalformedOperation('a live frame capture is already active; read health or stop that capture first');
+      const current = await s.op({ op: 'perf', frames: true, health: true });
+      if (current.error) return current;
+      if (current.capture?.agentLeaseRemainingMs > 0) throw new MalformedOperation('a live frame capture is already active; read health or stop that capture first');
+      // The lease starts an on-demand collector in a new generation, so the baseline is read once it holds.
       const capture = await s.op({ op: 'perf', frames: true, capture: 'start', durationMs: live + 5000 });
       if (!capture.capture) return capture;
       try {
+        const before = await s.op({ op: 'perf', frames: true, health: true });
+        if (before.error || !before.available) return before;
         await new Promise(resolve => setTimeout(resolve, live));
         return await s.op({ op: 'perf', frames: true, health: true, cursor: before.cursor });
       } finally { await s.op({ op: 'perf', frames: true, capture: 'stop' }); }
+    }
+    if (live !== undefined && s.host === 'android') {
+      // Android's capture lease lends the display the clock (LLP 1079.000 §7.1), so the window's frames are real ones:
+      // the baseline is read once it is lent, and the lease ends with the window, giving the driver its clock back.
+      if (live > 30000 || late !== undefined || args.length !== 3 || args[1] !== 'live') throw new MalformedOperation('perf frames live <1–30000 ms> on Android; use report for hitch detail');
+      const capture = await s.op({ op: 'perf', frames: true, capture: 'start', durationMs: live + 5000 });
+      if (!capture.capture) return capture;
+      try {
+        // Both sources over the same window: Exact's turns, and the window's frames beside them.
+        const read = (source, cursor) => s.op({ op: 'perf', frames: true, health: true, source, ...(cursor ? { cursor } : {}) });
+        const before = await read('app'), window = await read('window');
+        if (before.error || !before.available) return before;
+        await new Promise(resolve => setTimeout(resolve, live));
+        const after = await read('app', before.cursor);
+        return window.cursor ? { ...after, windowFrames: await read('window', window.cursor) } : after;
+      } finally {
+        const stopped = await s.op({ op: 'perf', frames: true, capture: 'stop' });
+        if (Number.isFinite(stopped.clock)) s.now = stopped.clock;
+      }
     }
     return s.perf(null, { frames: true, late, ...(live !== undefined ? { live } : {}) });
   }
@@ -597,25 +671,37 @@ export async function perfOp(s, args, line, step) {
   const before = await s.perf(target);
   for (const op of ops) await step(op);
   if (target?.startsWith('world:')) {
-    const after = await s.perf(target, {spanSince: before.spanTicks});
+    const after = await s.perf(target, {spanSince: {incarnation: before.incarnation, generation: before.generation, ticks: before.spanTicks}});
+    if (after.incarnation !== before.incarnation) throw Error('perf world: world incarnation changed (remount, restart or restore); no difference is defined');
+    if (after.generation !== before.generation) throw Error('perf world: recording generation changed; no difference is defined');
     if (after.tick < before.tick || after.restarted !== before.restarted) throw Error('perf world: world restarted between reads');
-    return {...after, from:{tick:before.tick}};
+    return {...after, from:{tick:before.tick, incarnation:before.incarnation, generation:before.generation, spanTicks:before.spanTicks}};
   }
   return perfDelta(before, await s.perf(target));
 }
 
+// Session-wide work counters omitted by both hosts while still zero
+// (runner/src/perf.rs, host/web-js/perf.js).
+const ZERO_OMITTED_WORK = new Set([
+  'timersPrecise', 'timersFrame', 'timersUpdate', 'timersScrollend', 'timersIdle', 'timersCap', 'frameTasks',
+]);
+
 /** Two `perf` reads' difference, site by site. Refused by name when they
  * describe different runs: another plan, another incarnation, or counters
- * that went backwards (a runner that restarted in place). */
-export function perfDelta(a, b) {
+ * that went backwards (a runner that restarted in place). A first read that
+ * was partial is refused too, unless `partial`: then the difference covers
+ * the sites both reads list and says `truncated`, and its resource asks and
+ * session work, which no bound of the read touches, are whole. */
+export function perfDelta(a, b, { partial = false } = {}) {
   if (!a.plan || !b.plan) throw Error('perf: a read names no plan; no difference is defined');
   // A bounded first read leaves sites out: their whole lifetime would read as new work.
-  if (a.truncated) throw Error(`perf: the first read was partial (${a.walked} walked); name a narrower target`);
+  if (a.truncated && !partial) throw Error(`perf: the first read was partial (${a.walked} walked); name a narrower target`);
   if (a.plan !== b.plan) throw Error(`perf: the plan changed between the reads (${a.plan?.slice(0, 12)} → ${b.plan?.slice(0, 12)}); no difference is defined`);
+  if (a.generation !== b.generation) throw Error(`perf: generation ${a.generation} → ${b.generation} between the reads; no difference is defined`);
   if (a.incarnation !== b.incarnation) throw Error(`perf: incarnation ${a.incarnation} → ${b.incarnation} between the reads; no difference is defined`);
   if (b.seq < a.seq) throw Error(`perf: seq went back (${a.seq} → ${b.seq}): the runner restarted between the reads`);
-  const before = new Map(a.sites.map(x => [x.site, x]));
-  const sites = b.sites.map(x => {
+  const before = new Map(a.sites.map(x => [x.site, x])), covered = x => !a.truncated || before.has(x.site);
+  const sites = b.sites.filter(covered).map(x => {
     const was = before.get(x.site), d = { ...x };
     for (const k of COUNTERS.slice(1)) if (typeof x[k] === 'number') {
       d[k] = x[k] - (was?.[k] ?? 0);
@@ -625,7 +711,7 @@ export function perfDelta(a, b) {
   });
   // Handlers by site and event (LLP 1142 D6); one that ran only between the reads is all new.
   const ran = new Map((a.handlers ?? []).map(h => [`${h.site} ${h.event}`, h]));
-  const handlers = (b.handlers ?? []).map(h => {
+  const handlers = (b.handlers ?? []).filter(covered).map(h => {
     const was = ran.get(`${h.site} ${h.event}`);
     return { ...h, dispatched: h.dispatched - (was?.dispatched ?? 0), committed: h.committed - (was?.committed ?? 0) };
   }).filter(h => h.dispatched > 0);
@@ -633,24 +719,51 @@ export function perfDelta(a, b) {
   for (const key of ['work', 'hostWork']) {
     if (!b[key]) continue;
     const before = a[key], after = b[key];
+    // Drop a host-work difference either read did not count, keeping the sites' work, rather than report its zeros
+    if (before?.measured === false || after.measured === false) {
+      counted[key] = { ...after, counts: undefined, unmeasured: `not counted at the ${before?.measured === false ? 'first' : 'second'} read, so no difference is given; a build launched with EXACT_SAMPLE_FRAMES=0 counts no host work, so relaunch without it to see it` };
+      continue;
+    }
+    // Drop one whose counting stopped and started again between the reads, keeping the sites' work, as above
+    if (before && before.since === after.since && before.interval !== after.interval) {
+      counted[key] = { ...after, counts: undefined, unmeasured: 'its counting stopped and started again between the reads, so no difference is given' };
+      continue;
+    }
     if (!before || before.since !== after.since || before.scope !== after.scope || before.timebase !== after.timebase)
       throw Error(`perf: ${key} measurement coverage changed between reads; no difference is defined`);
     const counts = {};
     for (const [name, value] of Object.entries(after.counts ?? {})) {
-      if (typeof before.counts?.[name] !== 'number') throw Error(`perf: ${key}.${name} was not measured in the first read`);
-      counts[name] = value - before.counts[name];
+      const zeroOmitted = key === 'work' && ZERO_OMITTED_WORK.has(name);
+      if (typeof before.counts?.[name] !== 'number') {
+        if (!zeroOmitted) throw Error(`perf: ${key}.${name} was not measured in the first read`);
+      }
+      counts[name] = value - (before.counts?.[name] ?? 0);
       if (counts[name] < 0) throw Error(`perf: ${key}.${name} went backwards; counters restarted`);
+    }
+    for (const [name, value] of Object.entries(before.counts ?? {})) {
+      if (value > 0 && typeof after.counts?.[name] !== 'number') {
+        if (key === 'work' && ZERO_OMITTED_WORK.has(name))
+          throw Error(`perf: ${key}.${name} went backwards; counters restarted`);
+        throw Error(`perf: ${key}.${name} was not measured in the second read`);
+      }
     }
     counted[key] = {...after, counts};
   }
   // Each resource's asks between the reads (LLP 1146 D3); a host that counts none has no `resources`.
-  const asked = new Map((a.resources ?? []).map(r => [r.name, r.asked]));
-  const resources = b.resources?.map(r => ({ ...r, asked: r.asked - (asked.get(r.name) ?? 0) })).filter(r => r.asked > 0);
-  return { ...b, ...counted, sites, handlers, ...(resources ? { resources } : {}), from: { seq: a.seq, clock: a.clock } };
+  // Rows of one key, a name two instances own with no member key, are counted together in each read.
+  const rows = read => { const by = new Map(); for (const r of read.resources ?? []) { const k = r.member ?? r.name, was = by.get(k); by.set(k, was ? { ...was, asked: was.asked + r.asked } : r); } return by; };
+  const asked = rows(a);
+  const resources = b.resources && [...rows(b)].map(([k, r]) => ({ ...r, asked: r.asked - (asked.get(k)?.asked ?? 0) })).filter(r => r.asked > 0);
+  // `walked`: the truncated read's, which is the one a refusal names (agent-test.mjs `perfExpectation`).
+  return { ...b, ...counted, sites, handlers, ...(resources ? { resources } : {}), truncated: !!(a.truncated || b.truncated), walked: a.truncated ? a.walked : b.walked, from: { seq: a.seq, clock: a.clock } };
 }
 
 function renderHatchPerf(r) {
-  const ms = v => `${Math.round(v * 100) / 100} ms`;
+  const ms = v => {
+    if (typeof v !== 'number' || !Number.isFinite(v)) return 'unavailable';
+    const scaled = v * 100;
+    return `${Number.isFinite(scaled) ? Math.round(scaled) / 100 : v} ms`;
+  };
   const lines = [`perf hatches: seq ${r.seq}${r.from ? ` (from ${r.from.seq})` : ''}, plan ${r.plan?.slice(0, 12) ?? 'unknown'}${r.measuring ? '' : '; not measuring (a production build collects nothing)'}${r.truncated ? '; truncated' : ''}`];
   for (const [name, h] of Object.entries(r.hatches)) lines.push(`  ${name}: ${h.calls} calls, ${ms(h.ms)}, worst ${ms(h.worst)}`);
   for (const c of r.calls) if (c.site != null) lines.push(`    ${c.hatch} site ${c.site} ${c.moment}: ${c.calls} calls, ${ms(c.ms)}`);
@@ -668,8 +781,13 @@ export function hatchDelta(a, b) {
   if (!a.plan || !b.plan) throw Error('perf hatches: a read names no plan; no difference is defined');
   if (a.truncated) throw Error('perf hatches: the first read was partial; no difference is defined');
   if (a.plan !== b.plan) throw Error(`perf hatches: the plan changed between the reads (${a.plan?.slice(0, 12)} → ${b.plan?.slice(0, 12)}); no difference is defined`);
+  if (a.generation !== b.generation) throw Error(`perf hatches: generation ${a.generation} → ${b.generation} between the reads; no difference is defined`);
   if (a.incarnation !== b.incarnation) throw Error(`perf hatches: incarnation ${a.incarnation} → ${b.incarnation} between the reads; no difference is defined`);
-  const less = (x, was, keys) => { const d = { ...x }; for (const k of keys) if (typeof x[k] === 'number') d[k] = x[k] - (was?.[k] ?? 0); return d; };
+  const less = (x, was, keys) => {
+    const d = { ...x };
+    for (const k of keys) if (typeof x[k] === 'number') d[k] = was?.[k] === null ? null : x[k] - (was?.[k] ?? 0);
+    return d;
+  };
   const key = c => `${c.hatch}\n${c.site ?? ''}\n${c.moment}`, before = new Map(a.calls.map(c => [key(c), c]));
   const calls = b.calls.map(c => less(c, before.get(key(c)), ['calls', 'ms']));
   const hatches = Object.fromEntries(Object.entries(b.hatches).map(([name, h]) => [name, less(h, a.hatches[name], ['calls', 'ms'])]));
@@ -717,7 +835,7 @@ export function renderPerf(r) {
   if (r.format === 'exact.frame-health.metrics/2') return renderFrameHealthMetrics(r);
   if (r.format === 'exact.frame-health/2') return renderFrameHealthReport(r);
   if (typeof r.capture === 'boolean') return `frame capture ${r.capture ? 'armed' : 'paused'}${r.reason ? `: ${r.reason}` : ''}${r.agentLeaseRemainingMs ? ` · agent lease ${r.agentLeaseRemainingMs} ms` : ''}`;
-  if (r.spans) return [`${r.target} · tick ${r.from ? r.from.tick + '..' : ''}${r.tick} · exclusive ms${r.tickMs ? ` · tick p50 ${r.tickMs.p50} p95 ${r.tickMs.p95} mean ${r.tickMs.mean}` : ''}`,
+  if (r.spans) return [`${r.target} · tick ${r.from ? r.from.tick + '..' : ''}${r.tick} · world incarnation ${r.incarnation} · recording generation ${r.generation} · exclusive ms${r.tickMs ? ` · tick p50 ${r.tickMs.p50} p95 ${r.tickMs.p95} mean ${r.tickMs.mean}` : ''}`,
     ...r.spans.map(s => `  ${s.name} at ${s.at}: p50 ${s.p50} p95 ${s.p95} max ${s.max} perTick ${s.perTick} (${s.count} ticks)`)].join('\n');
   if (r.calls && r.hatches) return renderHatchPerf(r);
   if (r.streamTiming) return renderStreamTiming(r.streamTiming);
@@ -736,7 +854,13 @@ export function renderPerf(r) {
     }
     for (const w of r.world ?? []) {
       const g = n => n == null ? '—' : `${Math.round(n * 100) / 100} ms`, ms = x => x ? `p50 ${g(x.p50)} p95 ${g(x.p95)} p99 ${g(x.p99)} mean ${g(x.mean)}` : '—';
-      out.push(`  world ${w.canvas}: frame ${ms(w.perf.frameMs)} · tick ${ms(w.perf.tickMs)} · feed ${ms(w.perf.feedMs)} · encode ${ms(w.perf.encodeMs)}`);
+      let row = `  world ${w.canvas}: frame ${ms(w.perf.frameMs)} · tick ${ms(w.perf.tickMs)} · feed ${ms(w.perf.feedMs)} · encode ${ms(w.perf.encodeMs)}${w.perf.pipelineMs ? ` · pipelines ${ms(w.perf.pipelineMs)}` : ''}`;
+      if (w.renderHooks) {
+        const { cpuMs, frame } = w.renderHooks;
+        const max = (ring, unit = '') => ring?.count > 0 && ring.max != null ? `${ring.max}${unit}` : '—';
+        row += ` · hooks prepare ${ms(cpuMs?.prepare?.count ? cpuMs.prepare : null)} · draws max ${max(frame?.draws)} · triangles max ${max(frame?.triangles)} · upload max ${max(frame?.uploadBytes, ' B')} · ticks/frame max ${max(w.perf.ticksPerFrame)}`;
+      }
+      out.push(row);
     }
     for (const l of r.late ?? []) out.push(`  t=${l.t} late: ${l.missed} missed (${l.interval} ms)${l.overrun ? ` · committed ${l.overrun} ms late` : ''} · seq ${l.seq ? l.seq.join('..') : '—'}${l.apply != null ? ` · apply ${l.apply}` : ''}${l.layout != null ? ` · layout ${l.layout}` : ''}${l.loaf ? ` · loaf script ${l.loaf.script}${l.loaf.styleLayout != null ? ` style+layout ${l.loaf.styleLayout}` : ''}` : ''}${l.phases ? ` · ${[...l.phases].sort((a, b) => b.ms - a.ms).map(p => `${p.phase} ${p.ms}`).join(' ')} unattributed ${l.unattributed}` : ''}`);
     return out.join('\n');
@@ -758,7 +882,7 @@ export function renderPerf(r) {
         ? `\n    each ${h.event} event changed the tree, and each was a runner turn the main thread waited on`
         : ''));
   return [`${r.target ?? 'every root'} — seq ${span(r.from?.seq, r.seq)} · clock ${span(r.from?.clock, r.clock)} ms · incarnation ${r.incarnation}${r.truncated ? ` · partial: ${r.walked} walked` : ''}${unmapped ? ` · source unavailable: ${unmapped.source?.reason ?? 'no development source map'}` : ''}`,
-    pad(head), ...rows.map(pad), ...(handlers.length ? ['handlers', ...handlers] : []), ...(r.resources?.length ? ['resources asked', ...r.resources.map(x => `  ${x.name}: ${x.asked}`)] : []), ...['work', 'hostWork'].filter(k => r[k]).map(k => `${k} (${r[k].scope}, since ${r[k].since ?? 'unmeasured'} ${r[k].timebase}): ${Object.entries(r[k].counts ?? {}).map(([n,v]) => `${n}=${v}`).join(' ')}`)].join('\n');
+    pad(head), ...rows.map(pad), ...(handlers.length ? ['handlers', ...handlers] : []), ...(r.resources?.length ? ['resources asked', ...r.resources.map(x => `  ${x.name}: ${x.asked}`)] : []), ...['work', 'hostWork'].filter(k => r[k]).map(k => r[k].unmeasured ? `${k}: ${r[k].unmeasured}` : r[k].measured === false && r[k].since == null ? `${k}: no host work measured` : `${k}${r[k].measured === false ? ' (counting stopped; totals until then)' : ''} (${r[k].scope}, since ${r[k].since ?? 'unmeasured'} ${r[k].timebase}): ${Object.entries(r[k].counts ?? {}).map(([n,v]) => `${n}=${v}`).join(' ')}`)].join('\n');
 }
 
 /** `bun scripts/agent.mjs trace <file>` (LLP 1079 D5): a person's session
@@ -834,8 +958,12 @@ export async function pidTrace(pid, dest, run = spawnSync, timeout = 10000) {
     if (container.status !== 0) throw new Error(`trace --pid ${pid}: ${container.stderr.trim() || 'simctl get_app_container failed'}`);
     dir = resolve(container.stdout.trim(), 'tmp');
   } else {
-    // A Mac app here is unsandboxed: its temporary directory is this user's.
-    dir = run('getconf', ['DARWIN_USER_TEMP_DIR'], { encoding: 'utf8' }).stdout?.trim();
+    // A sandboxed app's temporary directory is its container's (`mac --sandbox`, LLP 1030.005 D4); another's, this user's.
+    const app = exe.match(/^(.*?\.app)\/Contents\/MacOS\//)?.[1];
+    const signed = app ? run('codesign', ['-d', '--entitlements', '-', '--xml', app], { encoding: 'utf8' }).stdout ?? '' : '';
+    const id = /<key>com\.apple\.security\.app-sandbox<\/key>\s*<true\/>/.test(signed)
+      && run('plutil', ['-extract', 'CFBundleIdentifier', 'raw', resolve(app, 'Contents/Info.plist')], { encoding: 'utf8' }).stdout?.trim();
+    dir = id ? resolve(homedir(), 'Library/Containers', id, 'Data/tmp') : run('getconf', ['DARWIN_USER_TEMP_DIR'], { encoding: 'utf8' }).stdout?.trim();
   }
   const ready = resolve(dir, `exact-trace-${pid}.ready`), started = Date.parse(ps('lstart'));
   if (!existsSync(ready) || (Number.isFinite(started) && statSync(ready).mtimeMs < started - 1000)) {
@@ -858,12 +986,12 @@ export async function pidTrace(pid, dest, run = spawnSync, timeout = 10000) {
 
 /** The trace a phone's dev menu saved last (`ExactSession.latestTrace`,
  * `tmp/trace-latest.json` in the app's container), copied into the app's
- * `target/traces/` (LLP 1079 D5): from a simulator's container, which
+ * `.exact/traces/` (LLP 1079 D5) from a simulator's container, which
  * devicectl cannot copy, else off the phone as its screenshots are. */
 export function phoneTrace(ph, a, run = spawnSync) {
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const file = resolve(a.target, 'traces', `trace-${String(ph.name ?? ph.udid).replace(/[^\w.-]/g, '_')}-${stamp}.json`);
-  mkdirSync(resolve(a.target, 'traces'), { recursive: true });
+  const file = resolve(a.dir, '.exact', 'traces', `trace-${String(ph.name ?? ph.udid).replace(/[^\w.-]/g, '_')}-${stamp}.json`);
+  mkdirSync(dirname(file), { recursive: true });
   const unsaved = `no trace saved in ${a.id} on ${ph.name ?? ph.udid}: Save Trace in its dev menu first (four fingers tapped once)`;
   const container = run('xcrun', ['simctl', 'get_app_container', ph.udid, a.id, 'data'], { encoding: 'utf8' });
   // simctl's 148: no simulator by that id, so a phone. A simulator it knows
@@ -898,6 +1026,10 @@ export function renderTrace(t) {
   const digest = t.perf?.plan ?? t.plan;
   if (t.perf?.sites?.some(x => x.source?.status !== 'compatible') && typeof digest === 'string') {
     out.push(`source · no map here fits plan ${digest.slice(0, 12)}: pass --plan a build of it (a plan, its map, or a directory such as that checkout's target/)${hb.commit ? `; the host was built from ${hb.commit.slice(0, 12)}${hb.machine ? ` on ${hb.machine}` : ''}` : ''}`);
+  }
+  if (t.observation) {
+    const o = t.observation;
+    out.push(`observation · ${o.clockMode} clock · ${o.scheduling} scheduling · store ${o.store} · substitutions: ${(o.substitutions ?? []).join(', ') || 'none'} · reads: ${Object.entries(o.reads ?? {}).map(([name, read]) => `${name} ${read.class}`).join(', ')}`);
   }
   if (t.proxies) out.push(`proxies · ${Object.entries(t.proxies).map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(', ') : v}`).join(' · ')}`);
   if (t.frames?.lifetime) {
@@ -948,7 +1080,8 @@ export function renderTrace(t) {
 /** Quantiles are bounds from finalized populations; frame rates from callbacks never certify presentation. */
 export function renderFrameHealthMetrics(report) {
   if (report.error) return `frame health unavailable: ${report.error} · ${report.reason ?? 'read a fresh baseline'}`;
-  if (Buffer.byteLength(JSON.stringify(report), 'utf8') > 4000) throw new Error('Frame health metrics exceed the 4 KB limit. Request a fresh snapshot with a matching Exact reader.');
+  // Each source's reply has its own budget: Android's live window carries the window's frames beside it.
+  if (Buffer.byteLength(JSON.stringify({ ...report, windowFrames: undefined }), 'utf8') > 4000) throw new Error('Frame health metrics exceed the 4 KB limit. Request a fresh snapshot with a matching Exact reader.');
   const frames = report.frames ?? {}, work = report.work ?? {}, window = report.window ?? {};
   const bounds = value => Array.isArray(value) && value.length === 2 ? `${(Number(value[0]) / 1e6).toFixed(2)}–${value[1] == null ? '∞' : (Number(value[1]) / 1e6).toFixed(2)} ms` : 'unknown';
   const { policy, cadence, target, contentLatency } = report.assessments ?? {};
@@ -965,10 +1098,18 @@ export function renderFrameHealthMetrics(report) {
     `generation ${window.generation ?? '?'} · ${window.kind ?? '?'} · intervals finalized ${window.intervalFromNs ?? '?'}..${window.intervalThroughNs ?? '?'} ns · work finalized ${window.workFromNs ?? '?'}..${window.workThroughNs ?? '?'} ns`,
     `callbacks ${frames.callbacks ?? '?'} · held ${frames.held ?? '?'} · frame intervals ${frames.intervals ?? '?'} · ${frames.perSecond == null ? 'rate unknown' : `${frames.perSecond.toFixed(2)} FPS`} · missed ${frames.missedFrames ?? '?'} of ${frames.requestedSlots ?? '?'} requested slots`,
     `frame time median ${bounds(frames.medianBoundsNs)} · p99 ${bounds(frames.p99BoundsNs)} · pacing changes ${frames.pacingChanges ?? '?'} · schedule changes ${frames.cadenceChanges ?? '?'}`,
-    `work records ${work.records ?? '?'} · late ${work.late ?? `unknown${work.latenessUnknown ? ` (${work.latenessUnknown})` : ''}`} · in flight ${work.pending ?? '?'}, overdue ${work.overdue ?? 'unknown'} · median ${bounds(work.medianBoundsNs)} · p99 ${bounds(work.p99BoundsNs)} · maximum ${bounds(work.maximumBoundsNs)}`,
-    `coverage ${JSON.stringify(report.coverage ?? {})}`,
-    'Bounds include the lower value and exclude the upper value. A frame is a callback that started frame work, timed from the display link; presentation, Core Animation commits, input latency and GPU execution remain unmeasured, so a proxy pass covers callbacks and Exact\'s own work only.'].join('\n');
+    `work records ${work.records ?? '?'} · late ${work.late ?? `unknown${work.latenessUnknown ? ` (${work.latenessUnknown})` : ''}`} · in flight ${work.pending ?? '?'}, overdue ${work.overdue ?? 'unknown'}${work.lost > 0 ? `, lost ${work.lost}` : ''} · median ${bounds(work.medianBoundsNs)} · p99 ${bounds(work.p99BoundsNs)} · maximum ${bounds(work.maximumBoundsNs)}`,
+    `coverage ${JSON.stringify(report.coverage ?? {})}${report.droppedReports > 0 ? ` · ${report.droppedReports} reports lost before they were read` : ''}`,
+    `Bounds include the lower value and exclude the upper value. ${FRAME_SOURCES[report.source] ?? FRAME_SOURCES.apple}`,
+    ...(report.windowFrames ? ['', renderFrameHealthMetrics(report.windowFrames)] : [])].join('\n');
 }
+
+/** What a frame is, and what stays unmeasured, by source (LLP 1079.000 §6.1, §6.2). */
+const FRAME_SOURCES = {
+  apple: 'A frame is a callback that started frame work, timed from the display link; presentation, Core Animation commits, input latency and GPU execution remain unmeasured, so a proxy pass covers callbacks and Exact\'s own work only.',
+  'exact-app-choreographer': 'A frame is a Choreographer turn on exact2\'s thread, timed from its vsync until the main thread ingested what it published; presentation, RenderThread, input latency and GPU execution remain unmeasured, so a proxy pass covers turns and Exact\'s own work only.',
+  'android-frame-metrics': 'A frame is one the window drew, from its intended vsync for its FrameMetrics total duration, against its deadline; the window says nothing when it idles, so frame times and cadence are unknown, and presentation and SurfaceViews remain unmeasured.',
+};
 
 /** Exact's frame clock's users, from bit 40 of a screen's row (`FrameClock.Order`) */
 const SCREEN_ASKERS = ["the session's clock", "a list's offset correction", 'a navigation reveal', 'the scroll pump', 'heavy leaves', 'a live SVG filter', 'a resize grip'];
@@ -984,7 +1125,7 @@ export function renderFrameHealthReport(report) {
   const expected = screen ? SCREEN_COLUMNS : ['sequence', 'capture', 'generation', 'age_us', 'flags', 'target_offset_us', 'period_us', 'requested_period_us', 'gap_us', 'callback_us',
     'before_gap_us', 'before_callback_us', 'after_offset_us', 'after_gap_us', 'after_callback_us',
     'owner_queued_offset_us', 'owner_began_offset_us', 'owner_finished_offset_us', 'main_landed_offset_us',
-    'apply_began_offset_us', 'apply_finished_offset_us', 'work_target_offset_us', 'operations'];
+    'apply_began_offset_us', 'apply_finished_offset_us', 'work_target_offset_us', 'operations', 'frame_start_offset_us'];
   if (!Array.isArray(columns) || columns.length !== expected.length || !Array.isArray(hitches) || hitches.length > 16 ||
       Buffer.byteLength(JSON.stringify(report), 'utf8') > 4000 || new Set(columns).size !== columns.length) {
     throw new Error('Frame health report has an invalid structure or exceeds 4 KB. Export it again from Exact.');
@@ -997,6 +1138,13 @@ export function renderFrameHealthReport(report) {
   out.push(`build ${identity.build ?? 'unknown'}${identity.buildDirty ? ' (dirty)' : ''} · app build ${identity.appBuild ?? 'unknown'} · ${identity.buildKind ?? 'unknown build kind'} · ${identity.simulator === true ? 'simulator' : identity.simulator === false ? 'physical device' : 'unknown device type'}`,
     `${identity.device ?? 'unknown device'} · ${identity.os ?? 'unknown OS'} · display maximum ${identity.displayMaximumHz ?? '?'} Hz · live-agent parity ${report.scope?.liveAgentParity ?? 'unknown'}`);
   if (report.time?.clamped) out.push('Timing values were clamped; exact durations are unavailable beyond the integer range.');
+  // Every frame since the collector's reset, which the rows' late frames are a few of: bin bounds, null unmeasured
+  const core = report.coreSinceReload ?? {};
+  const bounds = value => Array.isArray(value) && value.length === 2 ? `${(Number(value[0]) / 1e6).toFixed(2)}–${value[1] == null ? '∞' : (Number(value[1]) / 1e6).toFixed(2)} ms` : 'unknown';
+  const spread = b => b ? `median ${bounds(b.median)}, p99 ${bounds(b.p99)}, maximum ${bounds(b.maximum)}` : 'unmeasured';
+  out.push(`since reset: ${core.callbacks ?? '?'} ${screen ? 'updates' : 'callbacks'} · ${screen ? '' : `frame intervals ${core.frameIntervals ?? '?'} · missed ${core.missedFrames ?? 'unknown'} · `}late ${core.lateFrames ?? 'unknown'}`,
+    `  ${screen ? '' : `frame time ${spread(core.frameTimeBoundsNs)} · `}work ${spread(core.workBoundsNs)}`);
+  if (report.otherSources?.length) out.push(`other sources: ${report.otherSources.map(s => `${s.source} (${s.retainedEvents ?? '?'} retained)`).join(', ')} · ${report.selection ?? 'one source per report'}`);
   const ms = value => value == null ? 'unknown' : `${(value / 1e3).toFixed(3)} ms`;
   for (const row of hitches) {
     if (!Array.isArray(row) || row.length !== columns.length || row.slice(0, 3).some(value => typeof value !== 'string' || !/^\d{1,20}$/.test(value)) ||
@@ -1012,7 +1160,8 @@ export function renderFrameHealthReport(report) {
     const bit = number => Math.floor(event.flags / 2 ** number) % 2 === 1;
     const workload = bit(23) ? ['motion', 'spatial', 'canvas', 'frame tasks', 'fill pending', 'tick pending', 'hatch frames'].filter((_, index) => bit(index + 16)).join(', ') || 'none at observation' : 'unknown';
     const thermal = ['nominal', 'fair', 'serious', 'critical'][Math.floor(event.flags / 2 ** 32) % 4];
-    const reasons = [event.flags & 1 ? 'callback gap' : null, event.flags & 2 ? 'callback target overrun' : null, event.flags & 4 ? 'tick apply target overrun' : null].filter(Boolean);
+    const reasons = [event.flags & 1 ? 'callback gap' : null, event.flags & 2 ? 'callback target overrun' : null,
+      event.flags & 4 ? 'tick apply target overrun' : null, event.flags & 128 ? 'frame work target overrun' : null].filter(Boolean);
     if (screen) {
       const next = event.flags & 8 ? `next update's effective start ${ms(event.after_offset_us)} after this one's, work ${ms(event.after_callback_us)}` : 'next update unseen';
       const rest = event.exact_us == null || event.card_us == null ? null : Math.max(0, event.callback_us - event.exact_us - event.card_us);
@@ -1020,6 +1169,11 @@ export function renderFrameHealthReport(report) {
         `  work ${ms(event.callback_us)} · deadline ${ms(Math.abs(event.target_offset_us))} ${event.target_offset_us < 0 ? 'before' : 'after'} its work's effective start, the commit less its work · previous update's work ${ms(event.before_callback_us || null)} · ${next}`,
         `  of its work: Exact's host phases ${ms(event.exact_us)} · the card's ${ms(event.card_us)} · the rest ${ms(rest)} · nodes laid out ${event.layouts ?? 'unknown'} · the main thread also waited ${ms(event.waited_us)} in the update`,
         `  workload ${workload} · asked by ${SCREEN_ASKERS.filter((_, index) => bit(index + 40)).join(', ') || 'none of Exact\'s frame clock (UIKit or the system)'} · thermal ${thermal} · low power ${bit(34)}${bit(36) ? ' · card dragged' : ''}`);
+      continue;
+    }
+    if (event.flags & 128) {
+      out.push(`#${event.sequence} / capture ${event.capture} / generation ${event.generation} · ${ms(event.age_us)} ago · ${reasons.join(', ')}`,
+        `  work ${ms(clamped || event.frame_start_offset_us == null ? null : -event.frame_start_offset_us)} · budget ${ms(elapsed('target_offset_us', 'frame_start_offset_us'))} · finished ${ms(clamped || event.target_offset_us == null ? null : -event.target_offset_us)} past deadline`);
       continue;
     }
     out.push(`#${event.sequence} / capture ${event.capture} / generation ${event.generation} · ${ms(event.age_us)} ago · ${reasons.join(', ') || 'timing event'}`,
@@ -1033,7 +1187,9 @@ export function renderFrameHealthReport(report) {
   return out.join('\n');
 }
 
-const box = (b) => (b ? `${b.x},${b.y} ${b.w}×${b.h}` : '—');
+function box(b, why = '') {
+  return readBox(b) ? `${b.x},${b.y} ${b.w}×${b.h}` : b ? `unavailable${why && hasUnavailableCoord(b) ? ` (${why})` : ''}` : '—';
+}
 
 /**
  * `layout <target> native` (LLP 1080.001 D1, D6): the views and flat-leaf
@@ -1044,20 +1200,20 @@ const box = (b) => (b ? `${b.x},${b.y} ${b.w}×${b.h}` : '—');
  *     view {Class} #{node} | {role} [of #{owner}] [hidden] [alpha A] [inert] [masks] [z Z] [transform …] X,Y W×H [· opaque platform, N children]
  *     layer {Class} {role} #{leaf} … path X,Y W×H [detached] [hidden]
  */
-function renderSubviews(s) {
+function renderSubviews(s, why = '') {
   if (s.unavailable) return [`  subviews unavailable: ${s.unavailable}`];
   const out = [`  subviews ${s.root} · ${s.count} entries, depth ${s.depth}${s.truncated?.length ? ` · truncated ${s.truncated.join(', ')}` : ''}`];
   for (const e of s.entries ?? []) {
     const pad = '    ' + '  '.repeat(e.depth);
     if (e.kind === 'layer') {
-      out.push(`${pad}layer ${e.class} ${e.role} ${e.leaves.map((id) => `#${id}`).join(' ')}${e.leafCount > e.leaves.length ? ` (+${e.leafCount - e.leaves.length})` : ''} path ${box(e.path)}${e.path?.empty ? ' (empty)' : ''}${e.attached ? '' : ' [detached]'}${e.hidden ? ' [hidden]' : ''}`);
+      out.push(`${pad}layer ${e.class} ${e.role} ${e.leaves.map((id) => `#${id}`).join(' ')}${e.leafCount > e.leaves.length ? ` (+${e.leafCount - e.leaves.length})` : ''} path ${box(e.path, why)}${e.path?.empty ? ' (empty)' : ''}${e.attached ? '' : ' [detached]'}${e.hidden ? ' [hidden]' : ''}`);
       continue;
     }
     const who = e.node != null ? `#${e.node}` : `${e.role}${e.owner != null ? ` of #${e.owner}` : ''}`;
     const l = e.layer ?? {};
     const flags = [e.hidden && '[hidden]', e.alpha !== 1 && `[alpha ${e.alpha}]`, e.interactive === false && '[inert]', l.masksToBounds && '[masks]',
       l.zPosition && `[z ${l.zPosition}]`, l.transform != null && `[transform ${Array.isArray(l.transform) ? l.transform.join(',') : l.transform}]`].filter(Boolean);
-    out.push(`${pad}view ${e.class} ${who}${flags.length ? ' ' + flags.join(' ') : ''} ${box(e.frame)}${e.opaque ? ` · opaque ${e.opaque}, ${e.children} children` : ''}`);
+    out.push(`${pad}view ${e.class} ${who}${flags.length ? ' ' + flags.join(' ') : ''} ${box(e.frame, why)}${e.opaque ? ` · opaque ${e.opaque}, ${e.children} children` : ''}`);
   }
   return out;
 }
@@ -1090,6 +1246,9 @@ function renderAgreement(a) {
   return out.join('\n');
 }
 
+/** The second words of `state` that read a world's look frame. */
+export const LOOK_READS = ['draws', 'visible', 'look'];
+
 /** The `state` op's words (LLP 1116.007 D3.9). `state` is the whole record; `state <target>` a world's own (a game's
  * `world:*` or `world:entity`: its entities; `state <canvas> input` its world's input); a name that is a state, derive or resource, or a field of the record
  * (`mediaSession`), reads that, down a dotted path (`groceries.0.done`) as an authored `expect state` does. Any other
@@ -1097,7 +1256,7 @@ function renderAgreement(a) {
  * or text (a sequencer's `transport` bar and the record's `transport`). */
 export async function stateOp(s, args) {
   // `state <canvas> draws`, `state <canvas>:<entity> visible` and `state <canvas> look` are a world's look frame (LLP 1127.000 D1, D4).
-  const look = ['draws', 'visible', 'look'].includes(args[1]) ? { [args[1]]: true, world: true } : {};
+  const look = LOOK_READS.includes(args[1]) ? { [args[1]]: true, world: true } : {};
   const page = { ...look, ...(args[1] === 'events' ? {world:true, events:true, ...(args[2] ? {event_type:args[2]} : {})} : {}), ...(args.includes('from') ? { from: Number(args[args.indexOf('from') + 1]) } : {}), ...(args.includes('limit') ? { limit: Number(args[args.indexOf('limit') + 1]) } : {}), ...(args.includes('resources') ? { resources: true } : {}) };
   const read = (target) => s.state(target, args[1] === 'under' ? args[2] : undefined, args[1] === 'pose', args[1] === 'busy', page);
   if (args[0] == null) return read();
@@ -1152,7 +1311,7 @@ export async function tapRefusal(session, target, error) {
   if (error.transport || error.malformed) return error; // App state cannot explain malformed input or a failed transport.
   // What covers a target may leave on one of the app's timers, which the agent's frozen clock never reaches (a boot
   // overlay's `after(900, …)`, euxy FRICTION 9): the tasks still waiting, and the step that runs them.
-  if (/covers its middle/.test(error.message ?? '')) try {
+  if (/covers (?:its middle|the requested point)/.test(error.message ?? '')) try {
     const r = await session.state(), now = r?.clock;
     const due = Object.entries(r?.tasks ?? {}).filter(([, at]) => Number.isFinite(at) && at > now).sort((a, b) => a[1] - b[1]);
     if (Number.isFinite(now) && due.length) {
@@ -1316,4 +1475,13 @@ export async function lookPicture(s, path, target, view = {}) {
   const { tick, hash, w, h, look, bounds } = reply, from = Object.fromEntries(Object.entries(view).filter(([k]) => k !== 'resolution'));
   // `bounds`: the scene's centre and radius an orbit or plan view was drawn within.
   return { screenshot: resolve(path), w, h, tick, hash, canvas: at.id, look, ...(bounds ? { bounds } : {}), ...(Object.keys(from).length ? { view: from } : {}) };
+}
+
+/** A presented box, including a layout-only node read from its logical layout. */
+export async function layoutBox(s, id, layout) {
+  const box = layout.nodes.find(n => n.id === id);
+  if (box) return box;
+  if (!['ios', 'host-ios'].includes(s.host)) return undefined;
+  const node = (await s.layout(id)).node;
+  return node?.native?.layoutOnly === true ? node.space?.viewport : undefined;
 }

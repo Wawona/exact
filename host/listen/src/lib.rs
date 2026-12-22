@@ -30,6 +30,9 @@ use std::time::{Duration, Instant};
 /// Bytes a connection may hold unwritten (D3).
 pub const SEND_BYTES: usize = 1 << 20;
 
+/// How often a listener with no directory to watch looks at its path.
+const REWATCH_MS: i32 = 100;
+
 /// What to listen on, and how (D1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -275,8 +278,16 @@ impl Loop {
             hold::Start::Wait => {
                 self.emit(Event::Standing("waiting"));
             }
-            hold::Start::Bind => self.bind(false),
-            hold::Start::TakeOver => self.bind(true),
+            hold::Start::Bind => {
+                if !self.bind(false) {
+                    self.emit(Event::Standing("waiting"));
+                }
+            }
+            hold::Start::TakeOver => {
+                if !self.bind(true) {
+                    self.emit(Event::Standing("waiting"));
+                }
+            }
         }
         while !self.stopped && !signal.stop.load(Ordering::SeqCst) {
             self.turn();
@@ -286,9 +297,18 @@ impl Loop {
 
     /// Bind as the process's holder (`over` the one it displaced): the
     /// first `listening`, or `holding` once it has listened before. A first
-    /// bind that fails ends it.
-    fn bind(&mut self, over: bool) {
-        match bind::publish(&self.config.path, self.config.takeover, over) {
+    /// bind that fails ends it. Returns `false` without publishing if another
+    /// listener in the process already took over the hold.
+    fn bind(&mut self, over: bool) -> bool {
+        let Some(hold) = self.hold.as_ref() else {
+            return false;
+        };
+        let Some(result) = hold.publish_if_holding(&self.shared.signal, || {
+            bind::publish(&self.config.path, self.config.takeover, over)
+        }) else {
+            return false;
+        };
+        match result {
             Ok(bound) => {
                 let took_over = bound.took_over;
                 self.bound = Some(bound);
@@ -314,11 +334,14 @@ impl Loop {
             // Held again only when the path is free: otherwise it stays displaced.
             Err(_) => {}
         }
+        true
     }
 
     /// No new connections: a newer listener holds the address.
     fn displace(&mut self) {
-        if self.bound.take().is_some() {
+        if let Some(bound) = self.bound.take() {
+            bind::forget(&self.config.path, bound.identity);
+            drop(bound);
             self.emit(Event::Standing("displaced"));
         }
     }
@@ -326,26 +349,67 @@ impl Loop {
     /// The directory changed: when this listener holds the address in the
     /// process, see whether its path is still its socket.
     fn look(&mut self) {
-        if !self.hold.as_ref().is_some_and(hold::Hold::holding) {
-            return;
+        enum Action {
+            None,
+            Displace,
+            EmitDisplaced,
+            Bind,
         }
-        let now = bind::identity(&self.config.path);
-        match &self.bound {
-            Some(bound) if now == Some(bound.identity) => {}
-            // Removed under it: bound again where it can be.
-            Some(_) if now.is_none() => {
-                self.bound = None;
-                if let Ok(bound) = bind::publish(&self.config.path, false, false) {
-                    self.bound = Some(bound);
-                } else {
-                    self.emit(Event::Standing("displaced"));
-                }
+        let Some(hold) = self.hold.as_ref() else {
+            return;
+        };
+        let path = &self.config.path;
+        let bound_slot = &mut self.bound;
+        let ever_bound = self.ever_bound;
+        let action = hold.with_publish(|| {
+            if !hold.holding() {
+                return Action::None;
             }
-            // Another process took it over.
-            Some(_) => self.displace(),
-            // That process let go: take it back while it is free.
-            None if now.is_none() && self.ever_bound => self.bind(false),
-            None => {}
+            let now = bind::identity(path);
+            match bound_slot {
+                Some(bound) if now == Some(bound.identity) => Action::None,
+                // Removed under it: bound again where it can be.
+                Some(bound) if now.is_none() => {
+                    bind::forget(path, bound.identity);
+                    *bound_slot = None;
+                    if let Ok(bound) = bind::publish(path, false, false) {
+                        *bound_slot = Some(bound);
+                        Action::None
+                    } else {
+                        Action::EmitDisplaced
+                    }
+                }
+                // Another process took it over.
+                Some(_) => Action::Displace,
+                // That process let go: take it back while it is free.
+                None if now.is_none() && ever_bound => Action::Bind,
+                None => Action::None,
+            }
+        });
+        match action {
+            Action::None => {}
+            Action::Displace => self.displace(),
+            Action::EmitDisplaced => {
+                self.emit(Event::Standing("displaced"));
+            }
+            Action::Bind => {
+                self.bind(false);
+            }
+        }
+    }
+
+    /// The watched directory is no longer the path's (renamed or removed),
+    /// or there was none: look at the path, which may bind it again and so
+    /// make its directory, then watch the directory now there and look
+    /// again for what changed before that watch began. With none to watch,
+    /// the loop comes back here on a timer.
+    fn rewatch(&mut self) {
+        self.watch = None;
+        self.look();
+        let dir = (self.config.path.parent()).unwrap_or(std::path::Path::new("/"));
+        self.watch = watch::Watch::new(dir).ok();
+        if self.watch.is_some() {
+            self.look();
         }
     }
 
@@ -385,12 +449,20 @@ impl Loop {
         }
         let now = Instant::now();
         let soonest = self.conns.values().filter_map(|c| c.deadline).min();
-        let timeout = soonest.map_or(-1, |d| {
+        let mut timeout = soonest.map_or(-1, |d| {
             d.saturating_duration_since(now)
                 .as_millis()
                 .min(i32::MAX as u128) as i32
                 + 1
         });
+        let unwatched = !watched && self.ever_bound;
+        if unwatched {
+            timeout = if timeout < 0 {
+                REWATCH_MS
+            } else {
+                timeout.min(REWATCH_MS)
+            };
+        }
         // SAFETY: `fds` is a live array of its own length.
         let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
         if n < 0 {
@@ -408,20 +480,31 @@ impl Loop {
         }
         at += 1;
         let signal = self.shared.signal.clone();
-        if signal.displaced.swap(false, Ordering::SeqCst) {
+        let displaced = signal.displaced.swap(false, Ordering::SeqCst);
+        let acquire = signal.acquire.swap(false, Ordering::SeqCst);
+        if displaced {
             self.displace();
         }
-        if signal.acquire.swap(false, Ordering::SeqCst) {
-            self.bind(false);
+        if displaced || acquire {
+            if self.hold.as_ref().is_some_and(hold::Hold::holding) {
+                if self.bound.is_none() {
+                    self.bind(false);
+                }
+            } else {
+                self.displace();
+            }
         }
         if watched {
             if fds[at].revents != 0 {
-                if let Some(watch) = &self.watch {
-                    watch.drain();
+                if self.watch.as_ref().is_some_and(watch::Watch::drain) {
+                    self.rewatch();
+                } else {
+                    self.look();
                 }
-                self.look();
             }
             at += 1;
+        } else if unwatched {
+            self.rewatch();
         }
         if let Some(fd) = listening {
             if fds[at].revents != 0
@@ -541,7 +624,9 @@ impl Loop {
                 return false;
             };
             let Some(at) = conn.input.iter().position(|b| *b == b'\n') else {
-                if conn.input.len() > self.config.max_line {
+                // A last `\r` may be the start of the terminator, not the line.
+                let crlf = usize::from(conn.input.last() == Some(&b'\r'));
+                if conn.input.len() > self.config.max_line.saturating_add(crlf) {
                     self.end(id, "overflow");
                     return false;
                 }
@@ -618,7 +703,11 @@ impl Loop {
         }
         self.shared.out.lock().unwrap().clear();
         if let Some(bound) = self.bound.take() {
-            bind::unpublish(&self.config.path, bound.identity);
+            if let Some(hold) = &self.hold {
+                hold.with_publish(|| bind::unpublish(&self.config.path, bound.identity));
+            } else {
+                bind::unpublish(&self.config.path, bound.identity);
+            }
         }
         self.watch = None;
         if let Some(hold) = self.hold.take() {
@@ -629,3 +718,30 @@ impl Loop {
 
 #[cfg(test)]
 mod tests;
+
+/// A test's directory, removed when dropped, so a test that fails or panics
+/// leaves nothing in the system temp directory.
+#[cfg(test)]
+pub(crate) struct TempDir(pub(crate) std::path::PathBuf);
+
+#[cfg(test)]
+impl std::ops::Deref for TempDir {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl AsRef<std::path::Path> for TempDir {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}

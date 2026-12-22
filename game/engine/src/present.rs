@@ -210,6 +210,30 @@ impl<'w> Present<'w> {
         assert!(!C::PRESENTATION, "insert_each reads simulation components");
         self.world.present_each::<C, P>(&mut derive);
     }
+    /// Supply the content of a cosmetic model: an undeclared `.model` that a
+    /// `Mesh` names only for its look (a table theme, a dice skin), generated
+    /// when it is picked rather than in setup. Call it for each name a `Mesh`
+    /// shows, at every present. `build` runs only when the name is not resident:
+    /// the first time, and again after it retired. Its textures are requested
+    /// like a generated model's; it draws once they arrive.
+    ///
+    /// It is presentation residency, never simulation state: it is not declared,
+    /// has no save identity and is not hashed, so `World::model(name)` stays
+    /// `None` and load order never reaches a tick. It retires, freeing its CPU
+    /// and GPU memory, when no `Mesh` shows it and the renderer no longer draws
+    /// it. It survives a rebuild and a restore, and the present that follows
+    /// either registers again what the new world shows. A name is immutable
+    /// while registered (its build does not run), and may take new content once
+    /// it retired. A declared, generated or delivered model's name is refused.
+    /// The closure, rather than a `Model`, spares a present that runs at every
+    /// boundary from building and hashing a resident model each time.
+    pub fn cosmetic_model(
+        &mut self,
+        name: &str,
+        build: impl FnOnce() -> crate::asset::Model,
+    ) -> Result<(), String> {
+        self.world.cosmetic_model(name, build)
+    }
     /// Change a presentation component written earlier in this present.
     #[track_caller]
     pub fn get_mut<C: PresentationComponent>(&self, target: impl Target) -> Option<RefMut<'_, C>> {
@@ -263,7 +287,7 @@ mod tests {
                 },
                 "spawned an entity",
             ),
-            (|w| emitter::step(w), "queried `Emitter` mutably"),
+            (|w| emitter::step(w), "stepped emitters"),
         ];
         for (change, named) in cases {
             let mut w = World::new(60, 1);
@@ -287,5 +311,138 @@ mod tests {
             let again = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.emit("retry")));
             assert!(again.is_err(), "{named}: a retry still panics");
         }
+    }
+
+    #[test]
+    fn publish_record_honors_presenting_guard_and_presented_precedence() {
+        #[derive(Default, Data)]
+        struct Hud {
+            zeta: u32,
+            alpha: u32,
+        }
+        #[derive(Default, Data)]
+        struct Empty {}
+        #[derive(Default, Data)]
+        struct WithPresentedAfterAlpha {
+            alpha: u32,
+            presented: bool,
+        }
+        #[derive(Default, Data)]
+        struct WithPresentedBeforeZeta {
+            zeta: u32,
+            presented: bool,
+        }
+
+        let w = World::new(60, 1);
+        let hud = Hud { zeta: 1, alpha: 2 };
+        w.publish_record(&hud);
+        w.presenting.set(true);
+
+        // Even an unchanged record panics with the lexicographically smallest key.
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            w.publish_record(&hud);
+        }))
+        .unwrap_err();
+        let message = caught.downcast_ref::<String>().unwrap();
+        assert!(
+            message.contains("Game::present changed simulation state")
+                && message.contains("published `alpha`"),
+            "{message}"
+        );
+        assert!(w.presenting.get());
+
+        // Empty records publish no keys and do not trip the guard.
+        w.publish_record(&Empty {});
+
+        // Lexicographical key order decides whether `presented` or `sim_writes` fires first.
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            w.publish_record(&WithPresentedAfterAlpha::default());
+        }))
+        .unwrap_err();
+        let message = caught.downcast_ref::<String>().unwrap();
+        assert!(
+            message.contains("Game::present changed simulation state")
+                && message.contains("published `alpha`"),
+            "{message}"
+        );
+
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            w.publish_record(&WithPresentedBeforeZeta::default());
+        }))
+        .unwrap_err();
+        let message = caught.downcast_ref::<String>().unwrap();
+        assert!(
+            message.contains("`presented` is the host's field"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn unchanged_presentation_rows_keep_revisions_and_membership_idle() {
+        #[derive(Default, Component)]
+        struct Weight(f32);
+        #[derive(Default, Presentation)]
+        struct Shade(f32);
+
+        struct Bench;
+        impl Game for Bench {
+            const ID: &'static str = "bench";
+            type Args = ();
+            const HZ: u32 = 60;
+            fn setup(w: &mut World, _: &()) {
+                w.spawn_named("a", Weight(0.5));
+                w.spawn_named("b", Weight(1.0));
+            }
+            fn tick(_: &mut World, _: &Input, _: &()) {}
+            fn present(p: &mut Present<'_>, _: &()) {
+                // Previous present rows are never visible while presenting.
+                assert!(!p.has::<Shade>(p.named("a").unwrap()));
+                p.insert_each::<Weight, Shade>(|_, _, w| (w.0 > 0.0).then_some(Shade(w.0)));
+            }
+        }
+
+        let mut sim = Sim::<Bench>::new(()).unwrap();
+        let a = sim.world().named("a").unwrap();
+        let b = sim.world().named("b").unwrap();
+        assert_eq!(sim.world().get::<Shade>(a).unwrap().0, 0.5);
+        assert_eq!(sim.world().get::<Shade>(b).unwrap().0, 1.0);
+        let rev0 = sim.world().revision::<Shade>();
+        let mem0 = sim.world().membership::<Shade>();
+        let gen0 = sim
+            .world()
+            .pages::<Shade>()
+            .iter()
+            .next()
+            .unwrap()
+            .generation;
+
+        // Resting ticks re-derive identical Shade values: revisions stay idle.
+        sim.run(100.0);
+        assert_eq!(sim.world().revision::<Shade>(), rev0);
+        assert_eq!(sim.world().membership::<Shade>(), mem0);
+        assert_eq!(
+            sim.world()
+                .pages::<Shade>()
+                .iter()
+                .next()
+                .unwrap()
+                .generation,
+            gen0
+        );
+
+        // Changing a derived value advances revision and page generation, not membership.
+        sim.world_mut().require_mut::<Weight>(a).0 = 0.75;
+        sim.run(20.0);
+        let rev1 = sim.world().revision::<Shade>();
+        assert!(rev1 > rev0);
+        assert_eq!(sim.world().membership::<Shade>(), mem0);
+        assert_eq!(sim.world().get::<Shade>(a).unwrap().0, 0.75);
+
+        // Omitting a previously present row drops it and advances revision and membership.
+        sim.world_mut().require_mut::<Weight>(b).0 = 0.0;
+        sim.run(20.0);
+        assert!(sim.world().revision::<Shade>() > rev1);
+        assert!(sim.world().membership::<Shade>() > mem0);
+        assert!(sim.world().get::<Shade>(b).is_none());
     }
 }

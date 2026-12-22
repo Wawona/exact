@@ -1,11 +1,10 @@
 # Recipe: theme: colours, light and dark, icons
 
-A role (`-exact-secondary-label`) follows light, dark and Increased Contrast with nothing
-written. A brand is `app.tamber` beside `app.contract`: tokens that a row names as it names a
-role.
+A role (`-exact-secondary-label`) follows light, dark and Increased Contrast. A brand
+defines its tokens in `app.forma` beside `app.contract`.
 
-```tamber
-tamber brand
+```forma
+forma brand
 
 theme
   AccentColor = light-dark(#c8102e, #ff453a)
@@ -41,24 +40,26 @@ component App
         text "Always dark"
 ```
 
-- **A role if the platform has one, a token if it is the brand** (`color="ink"`, or
-  `color="var(--ink)"`; `tamber import css tokens.css` writes a stylesheet's).
-  `contract vocab color` lists the roles. From data, a `fn` names the token:
-  `` fn tint(t: string): string = `type-${t}` ``.
-- **`light-dark(light, dark)`** gives a token both schemes. One colour on purpose (an ink on
-  the brand's fill, a ground under media) says `scheme=fixed`; an unmarked one is warned once,
-  at its line (`lower-colour-one-scheme`). A root `theme` block in `app.contract` cannot mark
-  it: move it to `app.tamber`.
-- **`AccentColor`** is the app's tint: filled buttons, a plain button's text, the focus ring.
-  A filled button's label stays white, so keep both sides at 3:1 under white: a pale dark
-  side is warned (`tamber-contrast`).
-- **Icons** are an `icons` block: `sf` is what Apple draws, `svg` (a one-colour file under
-  `assets/`) for the others. The web host every app has needs it (`tamber-icon-missing`); with
-  no SVG, write the role if there is one (`symbol:play-fill`, drawn everywhere), else `symbol:sf/<name>`, blank on the web. A row draws `image "symbol:icon.play"`,
-  coloured by `color` and sized by its font ([symbols](symbols.md)).
-- **The scheme:** `setScheme("light" | "dark" | "system")` sets the app's (in its action, and a
-  `mount` task for a kept one); `color-scheme`
-  fixes a subtree in one. Modes the person picks (Dim, Black) are axes ([tamber](tamber.md)).
-- **Check it:** `bun exact.mjs tamber check .` (`pair=` warns below 4.5:1); a drive or an
-  authored test says `prefer prefers-color-scheme dark` (then `light`) before an `expect` or
-  `screenshot`, or `check both` judges both schemes.
+- **Use a role if the platform has one, a token if it is the brand.**
+  `contract vocab color` lists the roles. A token can be `color="ink"` or
+  `color="var(--ink)"`.
+- **Import CSS.** `forma import css <file>` reads `:root` and
+  `prefers-color-scheme: dark`. Use `forma import shadcn` (`:root` + `.dark`) or
+  `forma import tailwind` (`@theme`) with the file and server URL; shadcn proposes
+  `shadcn.*` `light-dark()` pairs and offers role overrides apart
+  ([commands and mapping](../contract-for-agents.md#importing-a-shadcn-or-tailwind-theme)).
+- **`light-dark(light, dark)`** sets both schemes. A fixed colour says `scheme=fixed`
+  (unmarked warns `lower-colour-one-scheme`; a root `theme` cannot mark it).
+- **`AccentColor`** tints filled buttons, plain button text and focus rings. Keep
+  Neutral `--primary` as a token (`forma-contrast` warns 1.25:1 under white in dark
+  when a prominent button uses it as `AccentColor`). `--accent` is shadcn's hover
+  ground, not `AccentColor`: leave platform hover unsaid and use
+  `-exact-secondary-background` in `:hover` on an app-drawn row.
+- **Icons.** `app.forma`'s `icons` names `sf` (Apple) and `svg` under `assets/`
+  (the web needs SVG, `forma-icon-missing`). Prefer roles. An `sf/<name>` is blank on the web.
+  watchOS needs `sf`. Use `-exact-symbol-rendering="multicolor"` to keep colours.
+  `image "symbol:icon.play"` takes `color` and `font` ([symbols](symbols.md)).
+- **The scheme.** `setScheme("light" | "dark" | "system")` persists (`system` forgets
+  it). Use `color-scheme` to pin a subtree. Modes are axes ([a brand](forma.md)).
+- **Check it.** `bun exact.mjs forma check .` (`pair=` warns below 4.5:1). Drive with
+  `prefer prefers-color-scheme dark` (then `light`), or `check both`.

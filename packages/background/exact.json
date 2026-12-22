@@ -2,6 +2,7 @@
   "kind": "interface",
   "name": "@exact/background",
   "version": "1.0.0",
+  "start": "load",
   "grants": [
     "device.background-sync",
     "device.periodic-background-sync"
@@ -16,7 +17,7 @@
   "shapes": {
     "BackgroundSyncStatus": {
       "available": "bool",
-      "state": "enum<granted|denied|unknown>",
+      "state": "enum<unknown|granted|denied>",
       "periodic": "bool",
       "sync": "bool",
       "apple": "option<AppleBackgroundStatus>",

@@ -40,6 +40,7 @@ impl Listed {
 
     fn from_json(v: &Json) -> Option<Self> {
         Some(Listed {
+            registered_by: None,
             reference: v["ref"].as_u64()?,
             source: v["source"].as_str()?.to_owned(),
             fields: v["fields"].as_object()?.clone(),
@@ -170,7 +171,7 @@ impl<D: DataSource> Runner<D> {
     /// The agent clock reached `now_ms`: each entry of a list with a due
     /// time that is now due fires, once; a list another session changed is
     /// announced to this one's readers.
-    pub(in crate::runner) fn listed_due(&mut self, now_ms: f64) {
+    pub(in crate::runner::modules) fn listed_due_linked(&mut self, now_ms: f64) {
         let now = self.time.epoch_at_zero + now_ms;
         let mut lists: Vec<(String, Json)> = Vec::new();
         for row in &self.plan.modules {
@@ -250,6 +251,11 @@ impl<D: DataSource> Runner<D> {
         };
         let into = list["due"]["into"].as_str().unwrap_or_default().to_owned();
         let now = self.epoch();
+        let bound_target = self
+            .extensions
+            .bound
+            .contains(extension)
+            .then(|| self.host_target().to_owned());
         let done = self.with_list(extension, state, |entries| {
             let Some(at) = entries.iter().position(|e| e.reference == reference) else {
                 return (Err(format!("@{reference} is no listed entry")), false);
@@ -285,7 +291,13 @@ impl<D: DataSource> Runner<D> {
             }
             let e = &mut entries[at];
             if !does["after"].is_string() {
-                Self::set_fields(&mut e.fields, &does["set"], &Map::new(), now);
+                Self::set_fields(
+                    &mut e.fields,
+                    &does["set"],
+                    &Map::new(),
+                    now,
+                    bound_target.as_deref(),
+                );
                 return (Ok(()), true);
             }
             let after = does["after"]
@@ -357,6 +369,11 @@ impl<D: DataSource> Runner<D> {
             .unwrap_or_default()
             .to_owned();
         let now = self.epoch();
+        let bound_target = self
+            .extensions
+            .bound
+            .contains(&extension)
+            .then(|| self.host_target().to_owned());
         let given = args.as_object().cloned().unwrap_or_default();
         self.with_list(&extension, &state, |entries| {
             if let Some(e) = entries
@@ -373,7 +390,13 @@ impl<D: DataSource> Runner<D> {
                     e.fields.insert(into.clone(), ms(now + remaining));
                     e.fields.insert(left.into(), Json::Null);
                 }
-                Self::set_fields(&mut e.fields, &update["set"], &given, now);
+                Self::set_fields(
+                    &mut e.fields,
+                    &update["set"],
+                    &given,
+                    now,
+                    bound_target.as_deref(),
+                );
             }
             ((), true)
         });

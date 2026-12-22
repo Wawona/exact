@@ -1,15 +1,16 @@
 package dev.exact.canvas
 
+import android.os.Build
 import android.view.MotionEvent
 
 /**
  * The fingers of a touch past its first. The first finger is the touch exact2 hears ([Native.touch]): a press, a scroll,
  * or a GPU canvas's pointer. Each other finger goes to exact2 by its own pointer id ([Native.finger]), and the canvas
  * holding the touch takes it as a pointer of its own where it lands on that canvas, and keeps it after the first finger
- * lifts. Where no canvas holds the touch, a second finger cancels it, as it always has. A scroll that takes the touch
+ * lifts. A second finger can join a transform binding. A scroll that takes the touch
  * ([Scrolling]) cancels it in exact2, and exact2 then cancels every finger the canvas took.
  */
-internal class Fingers(private val view: ExactView) {
+internal class Fingers(private val view: ExactView, private val scrolling: Scrolling) {
     /** The first finger's pointer id while it is down, else -1. */
     private var first = -1
     /** The other fingers that are down, each at its last pixels (x's and y's bits): a move that moved none of them is
@@ -25,58 +26,144 @@ internal class Fingers(private val view: ExactView) {
      * it was only the other fingers'. */
     fun touch(e: MotionEvent): Int {
         index = 0
+        if (e.actionMasked == MotionEvent.ACTION_MOVE && down.isNotEmpty()) {
+            val primary = e.findPointerIndex(first)
+            for (h in 0 until e.historySize) {
+                for (i in 0 until e.pointerCount) {
+                    if (down.containsKey(e.getPointerId(i))) send(2, e, i, h)
+                }
+                if (primary >= 0) {
+                    // Historical samples during multi-touch never wait synchronously on the UI thread.
+                    view.forward(2, e.getHistoricalX(primary, h), e.getHistoricalY(primary, h),
+                        e.getToolType(primary), 0L, e.historyNanos(h), null, h)
+                }
+            }
+        }
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> return 0
             MotionEvent.ACTION_POINTER_DOWN -> {
                 val i = e.actionIndex
                 view.hold(null)
-                send(0, e.getPointerId(i), e.getX(i), e.getY(i))
+                send(0, e, i)
                 return -1
             }
             MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP -> {
                 val i = e.actionIndex
                 val id = e.getPointerId(i)
-                if (id != first) { if (down.containsKey(id)) send(1, id, e.getX(i), e.getY(i)); return -1 }
+                if (id != first) { if (down.containsKey(id)) send(1, e, i); return -1 }
                 // The first finger lifts, here or with the touch's last: its release, and the others go on.
+                for (other in 0 until e.pointerCount) {
+                    if (other != i && down.containsKey(e.getPointerId(other))) send(2, e, other)
+                }
                 first = -1; index = i
                 return 1
             }
             MotionEvent.ACTION_MOVE -> {
                 for (i in 0 until e.pointerCount) {
                     val id = e.getPointerId(i)
-                    if (id != first && down.containsKey(id)) send(2, id, e.getX(i), e.getY(i))
+                    if (id != first && down.containsKey(id)) send(2, e, i)
                 }
                 index = e.findPointerIndex(first)
                 return if (index < 0) -1 else 2
             }
             else -> {
-                // exact2 cancels the fingers it took with the touch.
-                down.clear()
-                index = e.findPointerIndex(first).coerceAtLeast(0); first = -1
+                // exact2 cancels the fingers it took with the touch, and those the cancel does not name where they
+                // were last.
+                for (i in 0 until e.pointerCount) if (down.containsKey(e.getPointerId(i))) send(3, e, i)
+                index = e.findPointerIndex(first).coerceAtLeast(0)
+                cancel(notify = true)
                 return 3
             }
         }
     }
 
-    /** The first finger's event [e] to exact2 as [action] ([ExactView.forward]). */
-    fun forward(e: MotionEvent, action: Int) = view.forward(action, e.getX(index), e.getY(index), e.getToolType(index), -1L)
+    /** The first finger's event [e] to exact2 as [action] ([ExactView.forward]), each at its own time. A move carries
+     * the samples Android batched into it since the last ([MotionEvent.getHistoricalX]): a drag's release velocity reads
+     * them (LLP 1057.001 §3), and a fast flick between two frames is mostly history. */
+    fun forward(e: MotionEvent, action: Int) {
+        val tool = e.getToolType(index)
+        val history = e.takeIf { (action == 1 || action == 2) && it.pointerCount == 1 && it.historySize > 0 }
+        view.forward(action, e.getX(index), e.getY(index), tool, -1L, e.sampleNanos(e.historySize), history)
+    }
 
     /** [e] to exact2 as [touch] splits it: how [Fields] replays a touch it held for a field that was not the one
      * under it. */
     fun relay(e: MotionEvent) { val action = touch(e); if (action >= 0) forward(e, action) }
 
-    private fun send(action: Int, id: Int, x: Float, y: Float) {
+    /** Forget the fingers past the first. With [notify], exact2 is told each is cancelled, where the touch's own cancel
+     * does not reach them (the first finger lifted, or the cancel does not name them), so no hold is left on them. */
+    fun cancel(notify: Boolean) {
+        if (down.isEmpty()) { first = -1; return }
+        if (notify && view.started) {
+            val o = view.owner
+            for ((id, at) in down) {
+                val x = Float.fromBits((at ushr 32).toInt())
+                val y = Float.fromBits(at.toInt())
+                val paired = scrolling.onPaired()
+                if (o == null) {
+                    Native.finger(3, id, x, y, 0, -1L, -1, Float.NaN, Float.NaN)
+                    scrolling.heard(null, paired)
+                    if (view.started) view.pump()
+                } else {
+                    if (o.finger(3, id, x, y, 0, -1L, -1, Float.NaN, Float.NaN, 0L, paired)) view.publish()
+                }
+            }
+        }
+        down.clear()
+        first = -1
+    }
+
+    private fun send(action: Int, e: MotionEvent, index: Int, history: Int = -1) {
+        val id = e.getPointerId(index)
+        fun x(i: Int) = if (history < 0) e.getX(i) else e.getHistoricalX(i, history)
+        fun y(i: Int) = if (history < 0) e.getY(i) else e.getHistoricalY(i, history)
+        val x = x(index); val y = y(index)
+        val tool = e.getToolType(index)
+        val time = e.sampleNanos(if (history >= 0) history else e.historySize)
         val at = (x.toRawBits().toLong() shl 32) or (y.toRawBits().toLong() and 0xffffffffL)
         when (action) {
             0 -> down[id] = at
             2 -> if (down.put(id, at) == at) return
             else -> down.remove(id)
         }
-        val o = view.owner
-        if (o == null) { Native.finger(action, id, x, y); if (view.started) view.pump(); return }
         if (!view.started) return
+        // Another finger down, where it is at this sample: the first, else one of the others once the first lifted, so
+        // that exact2 measures two fingers this sample moved as one move of both.
+        val primary = e.findPointerIndex(first)
+        val other = if (primary >= 0) primary else (0 until e.pointerCount).firstOrNull { it != index && down.containsKey(e.getPointerId(it)) } ?: -1
+        val peer = if (other < 0 || other == primary) -1 else e.getPointerId(other)
+        val px = if (other >= 0) x(other) else Float.NaN
+        val py = if (other >= 0) y(other) else Float.NaN
+        val o = view.owner
+        val paired = scrolling.onPaired(if (history >= 0) history else Int.MAX_VALUE)
+        if (o == null) {
+            Native.finger(action, id, x, y, tool, time, peer, px, py)
+            scrolling.heard(null, paired)
+            if (view.started) view.pump()
+            return
+        }
         if (action != 2) o.input()
         // A move waits for nothing: several fingers cost the main thread no frame time.
-        if (o.finger(action, id, x, y, if (action == 2) 0L else view.releaseWait)) view.publish()
+        if (o.finger(action, id, x, y, tool, time, peer, px, py, if (action == 2) 0L else view.releaseWait, paired)) view.publish()
+    }
+}
+
+internal fun MotionEvent.historyNanos(h: Int) =
+    if (Build.VERSION.SDK_INT >= 34) getHistoricalEventTimeNanos(h) else getHistoricalEventTime(h) * 1_000_000L
+
+/** When sample [h] was, as exact2 is told it: [h] below [MotionEvent.getHistorySize] is a batched one, else the
+ * event's own. */
+internal fun MotionEvent.sampleNanos(h: Int) = when {
+    h < historySize -> historyNanos(h)
+    Build.VERSION.SDK_INT >= 34 -> eventTimeNanos
+    else -> eventTime * 1_000_000L
+}
+
+/** Replay a single finger's batch as velocity samples on the thread that owns the presenter, before its current
+ * position, [each] after each. */
+internal fun MotionEvent.forwardHistory(tool: Int, each: ((Int) -> Unit)? = null) {
+    for (h in 0 until historySize) {
+        Native.touch(5, getHistoricalX(0, h), getHistoricalY(0, h), tool, historyNanos(h))
+        each?.invoke(h)
     }
 }

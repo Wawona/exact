@@ -1,11 +1,59 @@
 //! LLP 1075.003 §9.11: a route whose `navigationDetent` names `fit-content`
-//! carries its content's extent, which the sheet's detent reads. The extent
-//! follows the rows, not the box the sheet gives the route.
+//! carries a natural height for the detent alongside its scroll extent.
+//! The natural height follows the rows, not the box the sheet gives the route.
 
 use crate::host::{count, view, NoData};
 use exact_apple::Host;
 use exact_kernel::{HostCover, MonospaceMeasurer};
 use exact_runner::Event;
+
+#[test]
+fn a_scrolling_fit_content_route_measures_shrinkable_rows_alone() {
+    let plan = contract::compile(
+        r#"component Menu
+  state rows = [0, 1]
+  action more
+    rows = rows.concat([rows.length])
+  view
+    column width="100%" height="100%" position="relative"
+      column testId="sheet" navigationDetent="fit-content large" overflow-y="auto" position="absolute" inset=0 display="flex" flex-direction="column" padding=16
+        button testId="more" press=more height=44
+          text "More"
+        for i in rows key=i
+          row height=44
+"#,
+    )
+    .unwrap();
+    let (mut host, first) = Host::boot(
+        &plan.encode(),
+        NoData,
+        Box::new(MonospaceMeasurer::default()),
+        390.0,
+        100.0,
+    )
+    .unwrap();
+    let sheet = view(&host, "sheet");
+    let check = |batch: &str, natural: f64| {
+        let json: serde_json::Value = serde_json::from_str(batch).unwrap();
+        let content = json["ops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rfind(|op| op["op"] == "content" && op["id"] == sheet)
+            .expect("the route publishes its content");
+        assert_eq!(content["fitHeight"].as_f64(), Some(natural), "{batch}");
+        assert!(content["h"].as_f64().unwrap() < natural, "{batch}");
+    };
+    check(&first, 164.0);
+    check(&host.resize(390.0, 80.0), 164.0);
+    let grown = host.dispatch_at(view(&host, "more"), Event::Press, 0.0);
+    check(&grown, 208.0);
+    check(
+        &host.set_covers(&[(sheet, Some(HostCover::Edges([0.0, 0.0, 34.0, 0.0])))]),
+        208.0,
+    );
+    check(&host.resize(390.0, 120.0), 208.0);
+}
 
 /// The `content` ops for `id`, in order.
 fn heights(batch: &str, id: u32) -> Vec<f32> {
@@ -15,7 +63,7 @@ fn heights(batch: &str, id: u32) -> Vec<f32> {
         .map(|(at, _)| {
             let rest = &batch[at..];
             let h = &rest[rest.find("\"h\":").unwrap() + 4..];
-            h[..h.find('}').unwrap()].parse().unwrap()
+            h.split([',', '}']).next().unwrap().parse().unwrap()
         })
         .collect()
 }
@@ -101,8 +149,8 @@ fn an_empty_route_measures_its_padding_and_a_scrolling_one_its_scroll_extent() {
     );
     let scrolls = view(&host, "scrolls");
     let covered = host.set_covers(&[(scrolls, Some(HostCover::Edges([0.0, 0.0, 34.0, 0.0])))]);
-    // Its scroller needs the bottom cover in that extent; the sheet takes it
-    // off again (`ModalIOS.swift`), UIKit adding the band itself.
+    // Its scroller needs the bottom cover in that extent. The independent
+    // detent height leaves it out, since UIKit adds the band itself.
     assert_eq!(heights(&covered, scrolls), [16.0 + 500.0 + 16.0 + 34.0]);
     // One that only clips is measured as one that does not: no cover.
     let clips = view(&host, "clips");
@@ -438,7 +486,7 @@ fn padding_bases_fields_and_widths_in_viewport_lengths_settle() {
       {}
         box width="100%" max-width="50vh" aspect-ratio=1
       {}
-        text "Twenty-six letters wrap at each width the route is given, so its height follows that width."
+        text "Twenty-six letters wrap at each width the route is given, so its height follows that width exactly."
 "##,
         route("padding", r#"padding-bottom="50vh""#),
         route("field", ""),
@@ -446,6 +494,16 @@ fn padding_bases_fields_and_widths_in_viewport_lengths_settle() {
         route("ratio", ""),
         route("own", r#"max-width="50vh" padding-left="10vh""#),
     );
+    // `own`'s text is four lines in the 305.6 points its padding leaves; in
+    // the route's 390 it would be three. It says no size, so their pitch is
+    // the platform's: UIKit's body leading in iOS's column, 21 points at the
+    // 16-point root (LLP 1115.000 D12.2), and the measurer's `normal` line,
+    // 1.2 em, in the Mac's, which the host says only for a macOS target.
+    let line = if cfg!(target_os = "macos") {
+        19.2
+    } else {
+        21.0
+    };
     settles_and_agrees(
         &src,
         &[
@@ -453,7 +511,7 @@ fn padding_bases_fields_and_widths_in_viewport_lengths_settle() {
             ("field", 844.0),
             ("floor", 100.0),
             ("ratio", 390.0),
-            ("own", 3.0 * 19.2),
+            ("own", 4.0 * line),
         ],
     );
 }
@@ -827,4 +885,50 @@ fn a_fitted_sheet_whose_scroller_takes_the_bottom_cover_keeps_its_extent() {
         heights(&inset, sheet).is_empty(),
         "the rows' height still: {inset}"
     );
+}
+
+#[test]
+fn anonymous_grid_text_publishes_its_width_position_and_signed_offset() {
+    let plan = contract::compile(r#"component App
+  state track = "50px"
+  action widen
+    track = "100px"
+  view
+    column
+      button testId="widen" press=widen
+        text "Widen"
+      text "XXXX XXXX" testId="wrapped" display="grid" width=100 height=100 line-height="20px" grid-template-columns=track justify-content="center" align-items="center"
+      text "X" testId="negative" display="grid" width=100 height=100 line-height="20px" grid-template-rows="10px" align-items="center"
+"#).unwrap();
+    let (mut host, first) = Host::boot(
+        &plan.encode(),
+        NoData,
+        Box::new(MonospaceMeasurer::default()),
+        400.,
+        600.,
+    )
+    .unwrap();
+    let values = |batch: &str, id: u32| {
+        let batch: serde_json::Value = serde_json::from_str(batch).unwrap();
+        let mut props = std::collections::BTreeMap::new();
+        for op in batch["ops"].as_array().unwrap() {
+            if op["op"] == "props" && op["id"] == id {
+                for (key, value) in op["set"].as_object().unwrap() {
+                    props.insert(key.clone(), value.as_str().unwrap().to_owned());
+                }
+            }
+        }
+        props
+    };
+    let wrapped = view(&host, "wrapped");
+    let props = values(&first, wrapped);
+    assert_eq!(props["textLeft"], "25");
+    assert_eq!(props["textWidth"], "50");
+    assert_eq!(props["textOffset"], "30");
+    assert_eq!(values(&first, view(&host, "negative"))["textOffset"], "-5");
+    let widened = host.dispatch_at(view(&host, "widen"), Event::Press, 0.);
+    let props = values(&widened, wrapped);
+    assert_eq!(props["textLeft"], "0");
+    assert_eq!(props["textWidth"], "100");
+    assert_eq!(props["textOffset"], "40");
 }

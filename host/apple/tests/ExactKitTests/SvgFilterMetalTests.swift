@@ -3,6 +3,8 @@ import IOSurface
 import Metal
 import XCTest
 @testable import ExactKit
+@testable import ExactEffects
+@testable import ExactSvg
 
 /// A live filter picture's Metal chain (LLP 1055.000 D14) against the Core
 /// Image chain, which the SVG smoke holds to Chrome: F3's CSS chain over a
@@ -63,6 +65,21 @@ class SvgFilterMetalTests: XCTestCase {
         } }
         let mean = sum / Double(w * h * 4)
         XCTAssertLessThan(mean, 1.5, "mean |Δ| \(mean)/255")
+    }
+
+    /// An offset or a drop shadow's offset longer than any texture (an SVG
+    /// `feOffset dx="-1e30"`) reads as a bounded whole-pixel step; converting
+    /// it unbounded trapped.
+    func testAnOffsetPastAnyTextureIsBounded() throws {
+        let sub: [Float] = [0, 0, 10, 10]
+        var program: [Float] = sub + [2]
+        program += [1, -1, -3] + sub + [0, -1e30, 1e30]
+        program += [6, 0, -3] + sub + [0, 1, 1, 1e30, 0, 0, 0, 0, 1]
+        let steps = try XCTUnwrap(SvgFilterMetal.steps(program, scale: 2))
+        guard steps.count == 2, case .offset(let dx, let dy) = steps[0], case .shadow(_, let sx, let sy, _) = steps[1] else {
+            return XCTFail("\(steps)")
+        }
+        XCTAssertEqual([dx, dy, sx, sy], [-0x100_0000, 0x100_0000, 0x100_0000, 0])
     }
 
     /// The boot's prewarm (its tiny chain on a background queue) racing a

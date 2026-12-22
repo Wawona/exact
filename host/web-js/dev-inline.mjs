@@ -1,5 +1,5 @@
 // Why a live proposal would not apply in place on the JS dev loop's pages
-// (LLP 1121 stage 6; tamber-server.mjs `proposeHere` makes such a one
+// (LLP 1121 stage 6; forma-server.mjs `proposeHere` makes such a one
 // `rebuild`): a token the pages write inline (a font-weight number, an SVG
 // attribute's) whose value moves. What can't be known yet is a rebuild too,
 // never live (theme2's ruling of 2026-10-23 10:01): with no design reader
@@ -22,3 +22,7 @@ export async function inlineWhy({ texts, file, ready, read, pages, same }) {
   const inline = next.tokens.find((t, i) => t.inline && t.name === from.tokens[i].name && !same(t, from.tokens[i]));
   return inline ? `\`${inline.name}\` is written inline on this page (${inline.writer ?? 'a font weight, an SVG attribute'})` : null;
 }
+
+export const same = (a, b) => a.value === b.value && a.slices.length === b.slices.length && a.slices.every((s, i) => s === b.slices[i]);
+export const sameShape = (from, next) => from && next && from.shape === next.shape && from.structure === next.structure && from.tokens.length === next.tokens.length
+    && next.tokens.every((t, i) => t.name === from.tokens[i].name && String(t.accent) === String(from.tokens[i].accent) && (!t.inline || same(t, from.tokens[i])));

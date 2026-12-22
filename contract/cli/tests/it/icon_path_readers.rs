@@ -120,17 +120,6 @@ const LINES: &[(&str, &str, &str)] = &[
     ("host/web-js/symbols.js", r#"const [, box, raw] = f, colon = raw.indexOf(":");"#, "iconForm: the rule's marker"),
     ("host/web-js/symbols.js", r#"if (rule !== "evenodd" || !d.trim() || d.includes(":")) return null;"#, "iconForm: a second colon is no icon"),
     ("host/web-js/dom.js", "set cssText(t) { this.map.clear(); for (const d of t.split(';')) { const i = d.indexOf(':'); if (i > 0) this.map.set(d.slice(0, i).trim(), d.slice(i + 1).trim()); } }", "the DOM shim's style declarations"),
-    ("host/web-js/rt.js", r#"if (typeof k + ":" + (Object.is(k, -0) ? 0 : k) !== r.k) break;"#, "a keyed list's key, type and value"),
-    ("host/web-js/rt.js", r#"k = typeof k + ":" + (Object.is(k, -0) ? 0 : k);"#, "a keyed list's key, type and value"),
-    ("host/web-js/rt.js", r#"if (next.has(k)) { const n = seen.get(k) ?? 1; seen.set(k, n + 1); k = "d" + n + ":" + k; journal.push(`each: repeated key ${k}`); }"#, "a repeated key's disambiguation"),
-    ("host/web/glue.js", r#"const need=`surface.${op.mode==="capture"?"read":"write"} ${op.name}`;"#, "the ternary in a canvas surface's grant (`\"read\":\"write\"` holds a colon literal's text)"),
-    ("host/web/navigation.js", "const namespace = at < 0 ? target.startsWith('/') ? '' : null : target.slice(0, at) + ':';", "a grant path's namespace (`pathTuple`)"),
-    ("host/web/navigation.js", "const namespace = at < 0 ? path.startsWith('/') ? '' : null : path.slice(0, at) + ':';", "a grant path's namespace (`grantPathParts`)"),
-    (
-        "host/web/navigation.js",
-        "const isWide = wide(), said = [isWide, viewParent(list) === nav && list.getAttribute(\"aria-orientation\"), ...[nav, list].map(el => el && [el.className, el.style.display, el.style.flexDirection, el.style.position, el.style.appearance].join(\"|\"))].join(\"/\"); if (placed.get(nav) !== said) { nav.removeAttribute(\"data-exact-sidebar\"); nav.toggleAttribute(\"data-exact-sidebar\", isWide && unsaidBar(nav, list)); placed.set(nav, said); }",
-        "the sidebar's placement key, its styles joined",
-    ),
 ];
 
 /// The tracked source files under `dir` (`git ls-files`), never what a build
@@ -260,11 +249,13 @@ fn readers(rel: &str, text: &str) -> (Vec<String>, Vec<usize>) {
     (found, seen)
 }
 
-/// JavaScript tests build fixtures of the form; the Rust scan excepts only
-/// this file (which builds the escape's fixtures).
+/// JavaScript tests, and the XCTest fixture builder, build fixtures of the
+/// form; the Rust scan excepts only this file (which builds the escape's
+/// fixtures).
 fn excepted(rel: &str) -> bool {
     let js = [".js", ".mjs", ".ts"].iter().any(|x| rel.ends_with(x));
     rel.ends_with("contract/cli/tests/it/icon_path_readers.rs")
+        || rel == "host/apple/xctest.mjs"
         || (js && (rel.contains("/tests/") || rel.contains(".test.")))
 }
 
@@ -483,7 +474,9 @@ fn the_scan_catches_each_bypass() {
     assert!(readers("x/b.js", "const [host, port] = url.split(':');")
         .0
         .is_empty());
-    let (found, seen) = readers("host/web/navigation.js", "// data-symbol\n  const namespace = at < 0 ? path.startsWith('/') ? '' : null : path.slice(0, at) + ':';\n");
+    let source = "// data-symbol\n  const [, box, raw] = f, colon = raw.indexOf(\":\");\n";
+    let (found, seen) = readers("host/web-js/symbols.js", source);
     assert!(found.is_empty(), "{found:?}");
-    assert_eq!(seen, vec![9]);
+    assert_eq!(seen, vec![1]);
+    assert!(!readers("x/a.js", source).0.is_empty());
 }

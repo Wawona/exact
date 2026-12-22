@@ -1,21 +1,23 @@
 // Firefox and WebKit carrier for scripts/agent.mjs. Chrome deliberately stays
-// in agent.mjs on its direct CDP pipe; importing Playwright is deferred until
+// in agent-web.mjs on its direct CDP pipe; importing Playwright is deferred until
 // one of these browsers is selected.
+import { pageStateLine, storedScript, substitutesScript, unbootedPage } from './agent-web.mjs';
 import { MalformedOperation, keyArguments } from './agent-keys.mjs';
 import { spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { agentPage, backLayer, builtSettingLines, chromium, launchFacts, listenOn, netOptions, refuseStale, staleError, warnStale, webChanges, withEpoch, withFaults } from './agent-launch.mjs';
+import { agentPage, faultSpec, backLayer, builtSettingLines, chromium, launchFacts, listenOn, netOptions, refuseStale, staleError, suiteBrowser, warnStale, webChanges, withEpoch, withFaults } from './agent-launch.mjs';
 import { deliverClipboard, pasteChord } from './agent-keys.mjs';
-import { pageAim } from './agent-aim.mjs';
-import { builtAppMatches, jsTargetBuild, serveBuildTree, serveStatic } from '../host/web/serve.mjs'; import { bootedGeneration, leaseGeneration } from '../host/web/generations.mjs';
+import { pageAim, pagePoint, pageOutside } from './agent-aim.mjs';
+import { builtAppMatches, jsTargetBuild, serveBuildTree, serveStatic } from '../host/web/serve.mjs'; import { buildBase, bootedGeneration, leaseGeneration } from '../host/web/generations.mjs';
 import { resolveApp, webBuildCommand, webDist as defaultWebDist } from './app.mjs';
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
-const INSTALL = `bunx playwright@${JSON.parse(readFileSync(resolve(ROOT, 'package.json'), 'utf8')).devDependencies['playwright-core']} install firefox webkit`;
+const PLAYWRIGHT = `bunx playwright@${JSON.parse(readFileSync(resolve(ROOT, 'package.json'), 'utf8')).devDependencies['playwright-core']}`;
+const INSTALL = `${PLAYWRIGHT} install firefox webkit`;
 const WORLD_LIMIT = 256 * 1024 * 1024;
 
 const FIREFOX_PREFS = {
@@ -28,20 +30,35 @@ const FIREFOX_PREFS = {
   'ui.prefersReducedTransparency': 0,
 };
 
+const systemLibraries = message => [...new Set([...message.matchAll(/\b(lib[\w.+-]+\.so(?:\.\d+)*)/g)].map(m => m[1]))];
+
 function unavailable(name, error) {
-  const message = String(error?.message ?? error);
-  const libraries = [...new Set([...message.matchAll(/\b(lib[\w.+-]+\.so(?:\.\d+)*)/g)].map(m => m[1]))];
+  const message = String(error?.message ?? error), libraries = systemLibraries(message);
   if (libraries.length) return new Error(`web carrier unavailable: ${name} missing system libraries: ${libraries.join(', ')}`);
   if (/Executable doesn't exist|download new browsers/i.test(message)) return new Error(`web carrier unavailable: ${name} not installed: ${INSTALL}`);
   return new Error(`web carrier unavailable: ${name}: ${message.replace(/\s+/g, ' ').trim()}`);
 }
 
 /** Why the engine `name` (chromium, firefox, webkit) cannot be driven here, or null: Chromium as agent-launch.mjs
- * `chromium` finds it, Firefox and WebKit as Playwright installs them. For tests to choose themselves (scripts/coverage.mjs). */
+ * `chromium` finds it; Firefox and WebKit as Playwright installs them and as they launch. That launch is the process's
+ * `suiteBrowser`, which the test then shares, and one that fails is tried again by the next call. For tests to choose
+ * themselves (scripts/coverage.mjs). */
 export async function browserMissing(name) {
   if (name === 'chromium') return chromium().unavailable;
-  const playwright = await import('playwright-core');
-  return existsSync(playwright[name].executablePath()) ? null : `${name} not installed: ${INSTALL}`;
+  const label = name === 'firefox' ? 'Firefox' : 'WebKit', executable = (await import('playwright-core'))[name].executablePath();
+  if (!existsSync(executable)) return `${label} is missing at ${executable}; install it with ${PLAYWRIGHT} install ${name}`;
+  try { await suiteBrowser(name, { timeout: 30_000 }); return null; }
+  catch (error) {
+    // Without the terminal colours of Playwright's call log
+    const message = String(error?.message ?? error).replace(/\x1b\[[\d;]*m/g, ''), libraries = systemLibraries(message);
+    if (libraries.length) return `${label} at ${executable} lacks system libraries ${libraries.join(', ')}; ${PLAYWRIGHT} install-deps ${name} installs them`;
+    // The browser's own error lines, its headless notice aside, else Playwright's first line
+    const said = new Set([...message.matchAll(/\[err\] (.+)/g)].map(m => m[1].trim().replace(/\.$/, '')).filter(line => !/running in headless mode/.test(line)));
+    // macOS 27 reserves Firefox's app-data folder for Mozilla's signed Firefox, and Playwright's needs it to exist
+    if (process.platform === 'darwin' && said.has('Could not find profile folder') && !existsSync(resolve(homedir(), 'Library/Application Support/Firefox')))
+      return `${label} does not launch: it needs ~/Library/Application Support/Firefox, which macOS 27 lets only Mozilla's signed Firefox create; fixing this Mac takes a person, who installs Firefox from https://www.mozilla.org/firefox/ and opens it once`;
+    return `${label} at ${executable} does not launch: ${[...said].join(' ') || message.split('\n')[0]}; ${PLAYWRIGHT} install --force ${name} reinstalls it`;
+  }
 }
 
 /** Launch once without an app so a conformance run reports an engine-level
@@ -68,10 +85,10 @@ async function assertDist(dist, app) {
 }
 
 async function files({ plan, pageURL, app, webDist, port, env }) {
-  const selected = resolveApp(app), dist = resolve(webDist ?? defaultWebDist());
+  const selected = resolveApp(app), dist = resolve(webDist ?? defaultWebDist(selected));
   if (!pageURL) {
     await assertDist(dist, selected);
-    const js = jsTargetBuild(dist), env = process.env.EXACT_APP_DIR || webDist || process.env.EXACT_WEB_DIST ? `EXACT_APP_DIR=${selected.dir} EXACT_WEB_DIST=${dist} ` : '';
+    const js = jsTargetBuild(dist), env = selected.outside || webDist || process.env.EXACT_WEB_DIST ? `EXACT_APP_DIR=${selected.dir} EXACT_WEB_DIST=${dist} ` : '';
     const command = webBuildCommand(selected, dist, js ? '' : ' --wasm', `${env}bun host/web/build.mjs ${selected.crate('web')}${js ? '' : ' --wasm'}`), changed = webChanges(dist, selected);
     refuseStale('web', resolve(dist, '.exact-build.json'), changed.app, command);
     warnStale('web', resolve(dist, '.exact-build.json'), changed.shared, `if they matter, run ${command}`);
@@ -80,14 +97,15 @@ async function files({ plan, pageURL, app, webDist, port, env }) {
   let served = dist, planBuild = null;
   if (js && plan) {
     planBuild = mkdtempSync(resolve(tmpdir(), 'exact-agent-plan-'));
-    const b = spawnSync(process.execPath, [resolve(ROOT, 'host/web-js/build.mjs'), selected.name, '--plan', resolve(plan), '--out', planBuild, '--render', 'none',
+    const b = spawnSync(process.execPath, [resolve(ROOT, 'host/web-js/build.mjs'), selected.name, '--resolved-app-id', selected.id, '--plan', resolve(plan), '--out', planBuild, '--render', 'none',
       ...(existsSync(resolve(dist, 'rust/wasm/app.module.wasm')) ? ['--data', dist] : [])], { cwd: ROOT, env: { ...process.env, EXACT_APP_DIR: selected.dir }, encoding: 'utf8', maxBuffer: 64 << 20 });
     if (b.status !== 0) { rmSync(planBuild, { recursive: true, force: true }); throw new Error(`--plan ${plan}: its JS build failed: ${(b.stderr ?? '').trim().split('\n').slice(-3).join(' ')}`); }
     served = planBuild;
   }
-  // The drive's build, leased while its server runs (host/web/generations.mjs; agent.mjs's carrier does the same).
+  // The drive's build, leased while its server runs (host/web/generations.mjs; agent-web.mjs's Chrome carrier does
+  // the same).
   const pinned = js ? await bootedGeneration(served) : null, release = pinned ? leaseGeneration(served, pinned) : () => {};
-  const server = createServer((req, res) => {
+  const server = createServer({ maxHeaderSize: 128 * 1024 }, (req, res) => {
     if (req.url === '/__plan' && plan) { res.writeHead(200, { 'content-type': 'application/octet-stream' }); res.end(readFileSync(plan)); return; }
     if (req.url === '/favicon.ico') { res.writeHead(204); res.end(); return; }
     if (js) return serveBuildTree(served, req, res, { pinned });
@@ -96,7 +114,7 @@ async function files({ plan, pageURL, app, webDist, port, env }) {
   server.once('close', release);
   // `--port`/EXACT_PORT (agent-launch.mjs `webPort`), else a free one.
   await listenOn(server, port ?? 0, '127.0.0.1', undefined, port != null, env);
-  return { js, server, planBuild, url: pageURL ?? `http://127.0.0.1:${server.address().port}/` };
+  return { js, server, planBuild, url: pageURL ?? `http://127.0.0.1:${server.address().port}${js ? buildBase(served) : "/"}` };
 }
 
 const init = `
@@ -111,11 +129,25 @@ const init = `
   });
 `;
 
-async function waitForBoot(page, why = 'the page never booted') {
-  try { await page.waitForFunction(() => document.getElementById('exact-root')?.dataset.bootMs != null, null, { timeout: 30000 }); }
-  catch { throw new Error(typeof why === 'function' ? why() : why); }
-  await page.evaluate(() => globalThis.exact.ready);
+/** The page's boot time once its runtime is ready. A page that has not booted and become ready within `timeout` fails
+ * with `what`, the wait's own error (a timeout, a closed target), the page's state and the last of its `lines`. */
+export async function waitForBoot(page, what = 'the page never booted', { lines = [], timeout = 30000 } = {}) {
+  // The first frame precedes the runtime's readiness, which a deferred module's fetch can hold: one limit covers both.
+  // `exact.ready` is a promise where something is awaited (the wasm host, a development JS build's agent clock), else `true`.
+  // No built page has its mark and an `exact` without `ready`: mount.js stamps the mark in the task where the entry assigns `ready`, the wasm host's `ready` is a getter from before its boot, and a rendered page's HTML holds no mark.
+  try { await page.waitForFunction(() => document.getElementById('exact-root')?.dataset.bootMs != null && !!globalThis.exact && Promise.resolve(globalThis.exact.ready).then(() => true), null, { timeout }); }
+  catch (cause) {
+    // `waitForFunction` has a limit where `evaluate` has none: a page whose script never yields cannot hold the error back.
+    const state = await pageStateLine(page.waitForFunction(unbootedPage, null, { timeout: 1000 }).then(seen => seen.jsonValue()));
+    throw new Error([what, `wait: ${String(cause?.message ?? cause).split('\n')[0]}`, state, ...lines.slice(-20)].join('\n'), { cause });
+  }
   return Number(await page.locator('#exact-root').getAttribute('data-boot-ms'));
+}
+
+/** Keep Back and Forward entries when a reload changes launch parameters (LLP 1038 D7). */
+export async function reloadPlaywrightPage(page, destination) {
+  await page.evaluate(url => history.replaceState(history.state, '', url), destination);
+  await page.reload({ waitUntil: 'commit' });
 }
 
 // A key by its `key` name or its code, on every target (as scripts/agent.mjs `cdpKey`).
@@ -217,6 +249,19 @@ export function poolBrowsers() {
   };
 }
 
+/** Pass an agent request through Playwright's `page.evaluate`, preserving `__proto__` keys and non-JSON values on `req.faults`. */
+export async function evaluateAgentRequest(page, req) {
+  const faultEntries = req.faults && typeof req.faults === 'object' && !Array.isArray(req.faults)
+    ? Object.entries(req.faults)
+    : null;
+  return JSON.parse(await page.evaluate(
+    ([request, entries]) => globalThis.exact.agentSettled(
+      entries ? { ...request, faults: Object.fromEntries(entries) } : request,
+    ).then(JSON.stringify),
+    [faultEntries ? { ...req, faults: null } : req, faultEntries],
+  ));
+}
+
 /** Open Firefox or WebKit through Playwright. The page still owns Exact's
  * deterministic runner/motion clock; Playwright carries only browser IO. */
 export async function openPlaywrightWeb({ browser: name, plan, world, size, url: pageURL, app, webDist, onProcess, reuse, storage, facts: givenFacts, parity = '', port = null, env = process.env }) {
@@ -225,10 +270,8 @@ export async function openPlaywrightWeb({ browser: name, plan, world, size, url:
   if (reuse) await reuse.close(); // Chrome reuse is intentionally not crossed with another engine.
   const hosted = await files({ plan, pageURL, app, webDist, port, env });
   let browserServer, browser, context, page, poolKey;
-  // Only Chrome keeps a named store's profile between drives (agent.mjs `openWeb`); here it is this drive's own.
-  const hostLines = [...pageURL ? [] : builtSettingLines(resolve(webDist ?? defaultWebDist())), ...storage === undefined ? [] : [`${name}: --storage ${storage} is this drive's own profile, emptied when it ends; Chrome keeps a store between drives`]];
-  // Why a page never booted: its last 20 lines when the wait gave up, as a hangup's report (agent-wire.mjs).
-  const neverBooted = what => () => `${what}; ${hostLines.slice(-20).join('\n')}`;
+  // Only Chrome keeps a named store's profile between drives (agent-web.mjs `openWeb`); here it is this drive's own.
+  const hostLines = [...pageURL ? [] : builtSettingLines(resolve(webDist ?? defaultWebDist(resolveApp(app)))), ...storage === undefined ? [] : [`${name}: --storage ${storage} is this drive's own profile, emptied when it ends; Chrome keeps a store between drives`]];
   const closeFiles = () => {
     hosted.server.close();
     if (hosted.planBuild) rmSync(hosted.planBuild, { recursive: true, force: true });
@@ -246,7 +289,9 @@ export async function openPlaywrightWeb({ browser: name, plan, world, size, url:
       onProcess?.(browserServer.process());
       browser = await playwright[name].connect(browserServer.wsEndpoint());
     }
-    context = await browser.newContext({ ...net.context, viewport: { width: size[0], height: size[1] }, screen: { width: size[0], height: size[1] }, deviceScaleFactor: 1, hasTouch: false /* fine pointer and hover, as Chrome's oracle; input is the mouse's */, colorScheme: 'light', reducedMotion: 'no-preference', contrast: 'no-preference' });
+    // Firefox's Browser.setTimezoneOverride refuses Etc/UTC; pass UTC there.
+    const timezoneId = name === 'firefox' && facts.timeZone === 'Etc/UTC' ? 'UTC' : facts.timeZone;
+    context = await browser.newContext({ ...net.context, timezoneId, viewport: { width: size[0], height: size[1] }, screen: { width: size[0], height: size[1] }, deviceScaleFactor: 1, hasTouch: false /* fine pointer and hover, as Chrome's oracle; input is the mouse's */, colorScheme: 'light', reducedMotion: 'no-preference', contrast: 'no-preference' });
     page = await context.newPage();
   } catch (error) {
     await context?.close().catch(() => {});
@@ -269,9 +314,45 @@ export async function openPlaywrightWeb({ browser: name, plan, world, size, url:
       const encoded = worldFile(world).toString('base64');
       await page.addInitScript(value => { globalThis.exactWorldCarry = Uint8Array.from(atob(value), c => c.charCodeAt(0)); }, encoded);
     }
+    let faultScript, faultHeader = '';
+    const carryFaults = async route => {
+      const request = route.request(), url = new URL(request.url());
+      const carried = faultHeader && request.isNavigationRequest() && request.frame() === page.mainFrame()
+        && url.origin === new URL(hosted.url).origin && ['', '1'].includes(url.searchParams.get('agent')) && url.searchParams.get('failFetch') === '1';
+      const headers = { ...request.headers() };
+      delete headers['x-exact-faults'];
+      if (carried) headers['x-exact-faults'] = faultHeader;
+      // Fetch one hop so a redirect cannot forward the table to another origin.
+      if (carried) await route.fulfill({ response: await route.fetch({ headers, maxRedirects: 0 }) });
+      else await route.continue();
+    };
+    const installFaults = async spec => {
+      if (spec === undefined && faultScript) return;
+      spec = faultSpec(spec ?? '');
+      if (spec && !faultHeader) await page.route('**/*', carryFaults);
+      if (!spec && faultHeader) await page.unroute('**/*', carryFaults);
+      faultHeader = Buffer.from(spec).toString('base64');
+      await faultScript?.dispose();
+      faultScript = await page.addInitScript(({ spec, origin }) => {
+        if (window === window.top && location.origin === origin) globalThis.__exactLaunchFaults = spec;
+      }, { spec, origin: new URL(hosted.url).origin });
+    };
+    await installFaults(facts.failFetch);
     const address = agentPage(new URL(hosted.url), { facts, storage, env });
+    let substituteScript;
+    const installSubstitutes = async (values, restore = false) => {
+      await substituteScript?.dispose();
+      substituteScript = values && Object.keys(values).length ? await page.addInitScript(substitutesScript(values, address.origin, restore)) : undefined;
+    };
+    await installSubstitutes(facts.substitutes, facts.restoreSubstitutes);
+    const stored = storedScript(env, address.origin);
+    const seedScript = stored && await page.addInitScript(stored);
     await page.goto(address.href, { waitUntil: 'commit' });
-    let boot = await waitForBoot(page, neverBooted('the page never booted'));
+    let boot = await waitForBoot(page, 'the page never booted', { lines: hostLines });
+    if (seedScript) {
+      await seedScript.dispose();
+      if (await page.evaluate(() => !!globalThis.__exactSeedStored)) throw new Error('stored: the web build did not load the initial persisted state');
+    }
     if (await page.evaluate(() => matchMedia('(prefers-reduced-transparency: reduce)').matches)) throw new Error(`${name} cannot emulate the required prefers-reduced-transparency: no-preference launch fact`);
     if (plan && !hosted.js) {
       const carry = world ? worldFile(world).toString('base64') : null;
@@ -291,7 +372,8 @@ export async function openPlaywrightWeb({ browser: name, plan, world, size, url:
         await page.setViewportSize({ width: pair[0], height: pair[1] }); await frame();
         return { resized: pair, viewport: await page.evaluate(() => [innerWidth, innerHeight]), delivery: 'browser-viewport' };
       }
-      // The tab closed with its `beforeunload` run (agent.mjs's Chrome carrier): a prevented one's dialog answered "Stay".
+      // The tab closed with its `beforeunload` run (agent-web.mjs's Chrome carrier): a prevented one's dialog answered
+      // "Stay".
       if (req.op === 'tap' && req.close !== undefined) {
         if (Object.keys(req).some(k => !['op', 'close'].includes(k)) || req.close !== true) return { malformed: true, error: 'tap close takes no other input fields' };
         const asked = new Promise(ok => page.once('dialog', ok)), gone = new Promise(ok => page.once('close', () => ok(null)));
@@ -304,7 +386,7 @@ export async function openPlaywrightWeb({ browser: name, plan, world, size, url:
       }
       if (req.op === 'tap' && req.back !== undefined) { const r = await backLayer(req, { evaluate, escape: () => page.keyboard.press('Escape'), frame }); if (r) return r; } // an open dialog's Escape, else the page's Back (LLP 1116.006 D4)
       if (req.op === 'clock' && await page.evaluate(() => typeof ImageDecoder === 'undefined' && [...document.images].some(i => /\.(gif|webp)(?:[?#]|$)/i.test(i.currentSrc || i.src)))) throw new Error(`${name} clock refuses: this engine has no ImageDecoder, so an animated GIF/WebP would run on wall time`);
-      return JSON.parse(await page.evaluate(req => globalThis.exact.agentSettled(req).then(JSON.stringify), req));
+      return evaluateAgentRequest(page, req);
     };
     const ask = req => rawAsk(req).then(MalformedOperation.reply);
     const heldKeys = new Map();
@@ -323,13 +405,14 @@ export async function openPlaywrightWeb({ browser: name, plan, world, size, url:
       keyArguments(opts);
       const isWorld = await page.evaluate(id => globalThis.exact.gpu?.wantsInput(id) ?? false, id);
       if (isWorld) { const r = await ask({ op: 'focus', id, world: true }); if (r.error || !r.ok) throw new Error(r.error ?? `view ${id} could not take focus`); }
-      else await directFocus(id, requireFocus);
+      else if (requireFocus) await directFocus(id, true);
+      else await focus(id, false);
       const keys = chordKeys(opts.key), reply = phase => ({ typed: id, key: opts.key, ...(phase != null ? { phase } : {}), delivery: 'platform' });
       const up = async () => { for (const key of [...keys].reverse()) await page.keyboard.up(key); };
       const release = async () => { await up(); heldKeys.delete(opts.key); await frame(); return reply('up'); };
       try {
         for (const phase of opts.phase == null ? ['down', 'up'] : [opts.phase]) {
-          // A repeat presses the held key again, which Playwright reports as `repeat` (#140).
+          // A repeat presses the held key again, which Playwright reports as `repeat`.
           if (phase === 'down') { for (const key of opts.repeat ? keys.slice(-1) : keys) await page.keyboard.down(key); heldKeys.set(opts.key, keys); }
           else { await up(); heldKeys.delete(opts.key); }
         }
@@ -337,9 +420,11 @@ export async function openPlaywrightWeb({ browser: name, plan, world, size, url:
       } catch (error) { if (opts.phase === 'down') error.release = release; throw error; }
       return { ...reply(opts.phase), ...(opts.phase === 'down' ? { release } : {}) };
     };
+    let mouseAt = null;
+    const moveMouse = async (x, y) => { await page.mouse.move(x, y); mouseAt = [x, y]; };
     const pointer = playwrightPointer({
       name,
-      move: (x, y) => page.mouse.move(x, y),
+      move: moveMouse,
       down: () => page.mouse.down(),
       up: () => page.mouse.up(),
       wait: (ms) => page.waitForTimeout(ms),
@@ -347,18 +432,37 @@ export async function openPlaywrightWeb({ browser: name, plan, world, size, url:
     const carrier = {
       host: 'web', browser: name, phasedTouch: false, boot, hostLines, evaluate, launchFacts: facts,
       async gpuMs() { const ms = await page.locator('#exact-root').getAttribute('data-gpu-ms'); return ms == null ? null : Number(ms); },
+      installSubstitutes,
       /** A fresh document on this page: its origin's storage emptied, or `keep`ing it (a test's `reload`, mail F19). */
-      async reset({ keep = false, failFetch, epoch } = {}) {
+      async reset({ keep = false, failFetch, substitutes, epoch } = {}) {
         await pointer.release();
+        mouseAt = null;
         for (const keys of heldKeys.values()) for (const key of [...keys].reverse()) await page.keyboard.up(key).catch(() => {});
         heldKeys.clear();
-        await page.evaluate(async (keep) => { sessionStorage.clear(); if (keep) return; localStorage.clear(); await Promise.all((await indexedDB.databases?.() ?? []).map(x => x.name && new Promise(ok => { const r = indexedDB.deleteDatabase(x.name); r.onsuccess = r.onerror = r.onblocked = ok; }))); }, keep);
-        if (!keep) await context.clearCookies();
-        hostLines.length = 0; await page.goto(withEpoch(withFaults(keep ? page.url() : address.href, failFetch), epoch), { waitUntil: 'commit' }); this.boot = await waitForBoot(page, neverBooted('the reused page never booted'));
+        if (!keep) {
+          await page.evaluate(async () => {
+            sessionStorage.clear();
+            localStorage.clear();
+            await Promise.all((await indexedDB.databases?.() ?? []).map(({ name }) => name && new Promise(done => {
+              const request = indexedDB.deleteDatabase(name);
+              request.onsuccess = request.onerror = request.onblocked = done;
+            })));
+          });
+          await context.clearCookies();
+        }
+        const destination = withEpoch(withFaults(keep ? page.url() : address.href, failFetch), epoch);
+        if (!keep || substitutes !== undefined) await installSubstitutes(keep ? substitutes : facts.substitutes, keep || facts.restoreSubstitutes);
+        await installFaults(failFetch ?? (keep ? undefined : facts.failFetch ?? ''));
+        hostLines.length = 0;
+        if (keep) await reloadPlaywrightPage(page, destination);
+        // Firefox treats an unchanged fragment URL as same-document navigation.
+        else if (await page.goto(destination, { waitUntil: 'commit' }) === null) await page.reload({ waitUntil: 'commit' });
+        this.boot = await waitForBoot(page, 'the reused page never booted', { lines: hostLines });
       },
       ask,
       async reveal(id) { const r = await ask({ op: 'reveal', id }); if (r.scrolled) await frame(); return r; },
       async prefer(media, pageFacts, fold = {}, mode = {}) {
+        if (Object.hasOwn(pageFacts, 'safe-area')) throw new Error(`prefer safe-area: ${name} uses the device's insets; choose Chromium to set them`);
         const unsupported = Object.entries(media).find(([key, value]) => key === 'display-mode' || key === 'pointer' || key === 'hover' || (key === 'prefers-reduced-transparency' && value !== 'no-preference') || (key === 'prefers-contrast' && !['more', 'no-preference'].includes(value)));
         if (unsupported) throw new Error(`${name} prefer cannot emulate ${unsupported[0]} ${unsupported[1]} through Playwright`);
         if (pageFacts['display-scale'] != null && pageFacts['display-scale'] !== 1) throw new Error(`${name} prefer cannot set display-scale ${pageFacts['display-scale']}: a browser's scale is fixed when it launches, and Playwright's is 1 here`);
@@ -383,19 +487,22 @@ export async function openPlaywrightWeb({ browser: name, plan, world, size, url:
         // @ref LLP 1098 D10 — the handler the browser would call, through the media glue's `act`, as the
         // Chrome carrier delivers it: no box is needed (an `audio` without controls has none).
         if (kind === 'mediasession') { const r = await page.evaluate(([id, action, seconds]) => globalThis.exact?.mediaSession?.act(id, action, seconds) ?? { error: 'mediasession: this page publishes no media session (no media glue)' }, [id, opts.mediaSession, opts.seconds ?? null]); MalformedOperation.reply(r); if (r.error) throw new Error(r.error); await frame(); return r; }
+        if (kind === 'key' && (opts.phase != null || await page.evaluate(id => globalThis.exact.gpu?.wantsInput(id) || globalThis.exact.views.get(id)?.matches('button, a[href], [role="button"], [role="link"]') || false, id))) return browserKey(id, opts, true);
         const box = id == null ? null : (await ask({ op: 'layout' })).nodes.find(n => n.id === id);
         if (id != null && (!box || (box.w === 0 && box.h === 0))) throw new Error(`view ${id} has no box on screen`);
-        const point = ['contextmenu', 'press', 'clicks'].includes(kind) ? opts.at : null;
-        let x = box ? box.x + (point?.[0] ?? box.w / 2) : undefined, y = box ? box.y + (point?.[1] ?? box.h / 2) : undefined;
+        const point = ['contextmenu', 'press', 'clicks', 'wheel'].includes(kind) ? opts.at : null;
+        const line = box && !point && (['press', 'contextmenu', 'dblclick', 'auxclick', 'clicks', 'hover'].includes(kind) || kind === 'wheel' && opts.hover)
+          ? await page.evaluate(pagePoint, { id }) : null;
+        let x = line ? line[0] : box ? box.x + (point?.[0] ?? box.w / 2) : undefined, y = line ? line[1] : box ? box.y + (point?.[1] ?? box.h / 2) : undefined;
         if (kind === 'press' || kind === 'key' || kind === 'type') {
-          const request = kind === 'press' ? { op: 'tap', id, selector: opts.selector, x: opts.x, y: opts.y }
+          const request = kind === 'press' ? { op: 'tap', id, selector: opts.selector, x: opts.x, y: opts.y, at: opts.at }
             : { op: 'type', id, selector: opts.selector, ...(kind === 'key' ? { key: opts.key } : { text: opts.text }) };
           const guest = await ask(request);
           if (guest.guest === true || guest.handled === true) { if (guest.error) throw new Error(guest.error); await frame(); return { ...guest, at: [x, y] }; }
         }
-        if (kind === 'key' && (opts.phase != null || await page.evaluate(id => globalThis.exact.gpu?.wantsInput(id) || globalThis.exact.views.get(id)?.matches('button, a[href], [role="button"], [role="link"]') || false, id))) return browserKey(id, opts, true);
         if (id != null && ['press', 'contextmenu', 'dblclick'].includes(kind)) {
-          const why = await page.evaluate(({ id, x, y }) => { const view = globalThis.exact.views.get(id), el = globalThis.exact.backButton?.(view) ?? view, hit = (el?.getRootNode() ?? document).elementFromPoint(x, y); return !el ? null : !hit ? 'its middle is outside the viewport; scroll it into view first' : el === hit || el.contains(hit) || hit.contains(el) ? null : `${hit.dataset?.view ? `node #${hit.dataset.view}` : hit.tagName.toLowerCase()} covers its middle`; }, { id, x, y });
+          let why = await page.evaluate(({ id, x, y }) => { const view = globalThis.exact.views.get(id), el = globalThis.exact.backButton?.(view) ?? view, hit = (el?.getRootNode() ?? document).elementFromPoint(x, y); return !el ? null : !hit ? 'outside' : el === hit || el.contains(hit) || hit.contains(el) ? null : `${hit.dataset?.view ? `node #${hit.dataset.view}` : hit.tagName.toLowerCase()} covers its middle`; }, { id, x, y });
+          if (why === 'outside') why = await page.evaluate(pageOutside, { id });
           if (why) throw new Error(`tap #${id} at (${x}, ${y}): ${why}`);
         }
         // A plain press presses what it names (LLP 1012 §1): beside a control its middle holds, or refused (agent-aim.mjs).
@@ -405,7 +512,7 @@ export async function openPlaywrightWeb({ browser: name, plan, world, size, url:
           if (aim?.error) throw new Error(aim.error);
           if (aim?.at) { [x, y] = aim.at; avoided = aim.avoided; }
         }
-        let deliveredAt = [x, y];
+        let hovered;
         if (['down', 'move', 'hold', 'up', 'cancel'].includes(kind)) {
           const reply = await pointer(kind, { ...opts, id }, { x, y });
           if (kind !== 'hold') await frame();
@@ -438,9 +545,19 @@ export async function openPlaywrightWeb({ browser: name, plan, world, size, url:
           // A point outside the viewport reaches no element in either engine (no wheel event); Chrome's
           // compositor still scrolls the page by it, Firefox's nothing: the page is scrolled as Chrome's is.
           const outside = name === 'firefox' && await page.evaluate(([x, y]) => x < 0 || y < 0 || x >= innerWidth || y >= innerHeight, [x, y]);
-          if (outside) await page.evaluate(([dx, dy]) => { removeEventListener('wheel', globalThis.__exactAgentTakeWheel); scrollBy(dx, dy); }, opts.wheel);
-          else await withHeldKeys(page.keyboard, opts.modifiers, async () => { await page.mouse.move(x, y); await page.mouse.wheel(opts.wheel[0], opts.wheel[1]); });
-          deliveredAt = [x, y];
+          if (outside) {
+            // A requested hover still moves the pointer there first, as Chrome's carrier does, leaving what it was over.
+            if (opts.hover) { await moveMouse(x, y); hovered = [x, y]; await frame(); }
+            await page.evaluate(([dx, dy]) => { removeEventListener('wheel', globalThis.__exactAgentTakeWheel); scrollBy(dx, dy); }, opts.wheel);
+          }
+          else await withHeldKeys(page.keyboard, opts.modifiers, async () => {
+            // Keep the delivery point when hovering changes the target's box.
+            if (opts.hover || mouseAt?.[0] !== x || mouseAt?.[1] !== y) {
+              await moveMouse(x, y); hovered = [x, y];
+              if (opts.hover) await frame();
+            }
+            await page.mouse.wheel(opts.wheel[0], opts.wheel[1]);
+          });
           let same = 0, previous = '';
           for (let i = 0; i < 30 && same < 2; i++) {
             await page.evaluate(() => new Promise(requestAnimationFrame));
@@ -448,7 +565,7 @@ export async function openPlaywrightWeb({ browser: name, plan, world, size, url:
             same = current === previous ? same + 1 : 0; previous = current;
           }
         }
-        else if (kind === 'hover') await page.mouse.move(x, y);
+        else if (kind === 'hover') await moveMouse(x, y);
         else if (kind === 'contextmenu') await page.mouse.click(x, y, { button: 'right' });
         else if (kind === 'dblclick') await page.mouse.dblclick(x, y);
         // `clicks <n> at x y`, the mouse form a part's tap uses (agent-inspect.mjs `partTap`), as Chrome's carrier has it.
@@ -475,16 +592,29 @@ export async function openPlaywrightWeb({ browser: name, plan, world, size, url:
           });
         }
         else if (kind === 'pinch') throw new Error(`${name} pinch unsupported: Playwright cannot produce trusted phased touches; synthetic dispatchEvent input is not equal input`);
+        // Refuse a drag from outside the page, which Playwright cannot bring in as the browser's own, so a test of one fails here
+        else if (['drop', 'dragenter', 'dragleave'].includes(kind)) throw new Error(`${name} ${kind} unsupported: Playwright brings in no drag from outside the page; drive drops in chrome`);
+        if (['contextmenu', 'dblclick', 'clicks', 'press'].includes(kind)) mouseAt = [x, y];
         await frame();
-        return { at: kind === 'wheel' ? deliveredAt : [x, y], ...(avoided ? { avoided } : {}) };
+        return { at: [x, y], ...(hovered ? { hovered } : {}), ...(avoided ? { avoided } : {}) };
       },
       async screenshot(path, window = false, film = false) {
-        if (!film) await ask({ op: 'picture' }); // a transition under way is shown where it ends, unless filmed (LLP 1116.003 D8)
+        // A picture holds transitions at their end; a film follows the clock (LLP 1116.003 D8).
+        // The wasm target has no `picture`.
+        const readPicture = () => ask({ op: film ? 'tags' : 'picture' })
+          .then(r => r.error === 'unknown op: picture' && !film ? ask({ op: 'tags' }) : r);
+        const tags = await readPicture();
+        if (tags.error) throw new Error(tags.error);
         await frame();
         const pending = await page.evaluate(async () => { const on = i => { const b = i.getBoundingClientRect(); return b.bottom > 0 && b.right > 0 && b.top < innerHeight && b.left < innerWidth; }; const left = () => [...document.images].filter(i => !i.complete && on(i)); const end = performance.now() + 3000; while (left().length && performance.now() < end) await new Promise(r => setTimeout(r, 25)); await globalThis.exact.imageFrames?.(); return left().length; });
-        await frame(); await page.screenshot({ path, type: 'png' });
+        await frame();
+        const settled = await readPicture();
+        if (settled.error) throw new Error(settled.error);
+        const held = film ? 0 : Math.max(typeof tags.moving === 'number' ? tags.moving : 0, typeof settled.moving === 'number' ? settled.moving : 0);
+        await page.screenshot({ path, type: 'png' });
         const viewport = page.viewportSize();
-        return { screenshot: path, w: viewport.width, h: viewport.height, ...(pending ? { imagesPending: pending } : {}) };
+        const note = held > 0 ? `held ${held} finite animation${held === 1 ? '' : 's'} at end for this still screenshot (LLP 1116.003 D8); use \`screenshot <png> over <ms> every <ms>\` to capture mid-flight motion` : undefined;
+        return { screenshot: path, w: viewport.width, h: viewport.height, ...(pending ? { imagesPending: pending } : {}), ...(note ? { note } : {}) };
       },
       close,
     };

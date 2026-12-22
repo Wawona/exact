@@ -20,12 +20,15 @@ use crate::Outcome;
 use exact_plan::Value;
 
 /// The re-ask being committed: its resource, the re-asks its streak has made
-/// with it, and its arguments; and whether the reply being landed was refused
-/// by its own turn over its budget.
+/// with it, and its arguments; whether the reply being landed was refused
+/// by its own turn over its budget; and whether that reply answers the
+/// launch's own ask, which a refresh in its turn ends (`force_refresh`), as
+/// it ends a pending request's.
 #[derive(Default)]
 pub(super) struct Overrun {
     pub(super) reasking: Option<(usize, usize, Vec<Value>)>,
     pub(super) replied: bool,
+    pub(super) launch: bool,
 }
 
 /// How long after each refusal the resource is asked again: spaced, so a spike
@@ -82,11 +85,13 @@ impl<D: DataSource> Runner<D> {
         why: &str,
     ) {
         let target = Target::Resource(i);
-        if !forced
-            && (self.pending.iter()).any(|p| {
-                p.target == target && p.reask_at.is_some() && p.args == args && p.reasks == reasks
-            })
-        {
+        let standing = (self.pending.iter()).find(|p| {
+            p.target == target && p.reask_at.is_some() && p.args == args && p.reasks == reasks
+        });
+        if let Some(ticket) = standing.map(|p| p.ticket).filter(|_| !forced) {
+            // It reads what this commit changed too (LLP 1133.023 D7a).
+            self.note_kept(target, ticket);
+            self.finish_activation_wait(i);
             return;
         }
         let after = REASK_MS[reasks];
@@ -98,6 +103,8 @@ impl<D: DataSource> Runner<D> {
         self.next_ticket += 1;
         self.note_asked(target, ticket);
         self.pending.push(PendingReq {
+            completion: None,
+            module: self.data.module_identity(&source).map(|m| m.instance()),
             inspection_generation: self.inspected_request(i),
             refusal: None,
             refused: false,
@@ -105,26 +112,33 @@ impl<D: DataSource> Runner<D> {
             target,
             source,
             args,
+            asked_args: None,
             continuation: None,
             fetch: None,
             keepable: None,
             stream: None,
+            stream_url: None,
             upload: false,
             sent: false,
             grant: None,
-            ask_again: false,
+            ask_again: Default::default(),
             origin: self.writes.tick(),
             write: None,
             held: false,
             long_poll: false,
             replied: false,
+            fixture_opened: false,
+            stream_meta: None,
             reask_at: Some(at),
+            kept: None,
+            launch: self.launch.contains(&i),
             reasks,
             module_again: None,
             effects: false,
             replay_unsafe: false,
         });
         self.said_reask(i, why, after, reasks);
+        self.finish_activation_wait(i);
     }
 
     /// When a turn over its budget refused the ask, for its re-ask's delay: a
@@ -144,9 +158,9 @@ impl<D: DataSource> Runner<D> {
     }
 
     fn said_reask(&mut self, i: usize, why: &str, after: f64, reasks: usize) {
-        let name = self.plan.str(self.plan.resources[i].name).to_string();
+        let name = self.plan.str(self.resource_row(i).name).to_string();
         let line = lines::overrun_reask(&name, why, after, reasks + 1, REASK_MS.len());
-        self.log(line);
+        self.source_alert(line, true);
     }
 
     /// Request `ticket`'s reply was refused by its own turn over its budget
@@ -178,7 +192,9 @@ impl<D: DataSource> Runner<D> {
         else {
             return false;
         };
-        if self.pending[pos].replay_unsafe {
+        if self.pending[pos].replay_unsafe
+            || self.pending.iter().filter(|p| p.target == target).count() > 1
+        {
             return false;
         }
         let reasks = self.pending[pos].reasks;
@@ -241,13 +257,17 @@ impl<D: DataSource> Runner<D> {
             unreachable!("only a resource waits to be asked again")
         };
         let args = p.args.clone();
-        let (origin, id) = (self.ticket_origin(ticket), self.ticket_id(ticket));
-        let result = self.as_invocation(origin, id, |r| {
+        if p.launch {
+            self.launch.push(i);
+        }
+        let cause = self.ticket_cause(ticket);
+        let result = self.as_cause(cause, |r| {
             let before = r.overrun.reasking.replace((i, reasks + 1, args));
             let result = r.commit_again(vec![i], "a turn over its budget, asked again");
             r.overrun.reasking = before;
             result
         });
+        self.launch.clear();
         let refused = match &result {
             Err(e) => Some(Failure::of(e).message),
             // Stood without asking it (a source not ready): its forced ask
@@ -281,7 +301,7 @@ impl<D: DataSource> Runner<D> {
                 // The commit that fails it is what the host must see: the
                 // refusal is in the journal and in the failure's reason.
                 // (under its ask's origin and invocation, as each re-ask was)
-                let released = self.as_invocation(origin, id, |r| {
+                let released = self.as_cause(cause, |r| {
                     r.release_failed(ticket, Target::Resource(i), failure)
                 });
                 return released.map(|r| r.expect("release_failed commits"));
@@ -303,9 +323,9 @@ impl<D: DataSource> Runner<D> {
             .find(|p| p.ticket == ticket)
             .expect("a wait")
             .target;
-        let (origin, id) = (self.ticket_origin(ticket), self.ticket_id(ticket));
+        let cause = self.ticket_cause(ticket);
         match outcome {
-            Outcome::Failed { message, .. } => self.as_invocation(origin, id, |r| {
+            Outcome::Failed { message, .. } => self.as_cause(cause, |r| {
                 r.release_failed(ticket, target, Failure::error(message))
             }),
             _ => {

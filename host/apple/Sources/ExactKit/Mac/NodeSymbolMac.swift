@@ -23,13 +23,12 @@ extension NodeView {
         if symbolKey != key {
             symbolKey = key; loadGeneration += 1
             let generation = loadGeneration
-            // An icon with no SF Symbol draws its own path (D10, stage 9 A).
-            image = name.isEmpty ? iconPathImage(side: points) : symbolImage(name, SymbolMeasure.configuration(points: points, weight: weight))
+            image = name.isEmpty ? faceSymbol.flatMap { FaceSymbol.image($0, points: points) } : symbolImage(name, SymbolMeasure.configuration(points: points, weight: weight))
             symbolFound = image != nil; if points <= 0 { image = nil }
-            if name.isEmpty, props["symbolPath"] == nil, !source.hasPrefix("symbol:sf/"), source != "symbol:", symbolRefusal != source { symbolRefusal = source; presenter?.session?.log("image \(RasterRetry.withoutQuery(source)) refused: unknown symbol role") }
-            if !name.isEmpty || source.hasPrefix("symbol:sf/") || source == "symbol:" { symbolRefusal = nil }
+            if name.isEmpty, props["symbolPath"] == nil, props["symbolAsset"] == nil, !source.hasPrefix("symbol:sf/"), source != "symbol:", symbolRefusal != source { symbolRefusal = source; presenter?.session?.log("image \(sourceWithoutQuery(source)) refused: unknown symbol role") }
+            if !name.isEmpty || props["symbolAsset"] != nil || source.hasPrefix("symbol:sf/") || source == "symbol:" { symbolRefusal = nil }
             let clip = symbolClip ?? SymbolClip()
-            if symbolClip == nil { clip.wantsLayer = true; clip.layer?.masksToBounds = true; symbolClip = clip; addSubview(clip) }
+            if symbolClip == nil { clip.wantsLayer = true; clip.layer?.masksToBounds = true; symbolClip = clip; (clipBox ?? self).addSubview(clip) }
             // A template path is filled as its paths at the frame (stage 14 C1,
             // IconShapeMac.swift); an SF Symbol or a bitmap is an image view's.
             // One leaf in the clip: a source that changes kind swaps it.
@@ -45,9 +44,9 @@ extension NodeView {
                 showSymbol(image, on: leaf); leaf.setAccessibilityElement(false)
             }
             // The symbol's size when the kernel's measurer could not say
-            presenter?.queueIntrinsicSize(self, generation: generation, SymbolMeasure.size(name, points: points, weight: weight))
+            presenter?.queueIntrinsicSize(self, generation: generation, (props["symbolAsset"] != nil || props["symbolPath"] != nil) ? image?.size : SymbolMeasure.size(name, points: points, weight: weight))
         }
-        symbolView?.contentTintColor = symbolInk
+        symbolView?.contentTintColor = faceSymbol.map(FaceSymbol.isOriginal) == true ? nil : symbolInk
         symbolView?.symbolConfiguration = symbolConfiguration(SymbolMeasure.configuration(points: points, weight: weight))
         // A colour that comes or goes while its row is selected (TableInkMac.swift).
         symbolView?.cell?.backgroundStyle = symbolBackground(inEmphasizedRow)
@@ -61,21 +60,12 @@ extension NodeView {
         clip.frame = content
         if let shape = symbolShape { shape.frame = clip.bounds; placeIconShape(shape); maskSymbol(clip, content); return }
         guard let leaf = symbolView else { return }
-        leaf.frame = clip.bounds
-        switch style["object_fit"]?.string ?? "fill" {
-        // `fill` too: a symbol keeps its aspect, as an SVG does (NodeViewIOS `layoutSymbol`).
-        case "contain", "fill": leaf.imageScaling = .scaleProportionallyUpOrDown
-        case "none": leaf.imageScaling = .scaleNone
-        case "scale-down": leaf.imageScaling = .scaleProportionallyDown
-        case "cover":
-            let size = image?.size ?? .zero
-            if size.width > 0 && size.height > 0 {
-                let ratio = max(content.width / size.width, content.height / size.height)
-                leaf.frame = CGRect(x: (content.width - size.width * ratio) / 2, y: (content.height - size.height * ratio) / 2, width: size.width * ratio, height: size.height * ratio)
-            }
-            leaf.imageScaling = .scaleAxesIndependently
-        default: leaf.imageScaling = .scaleAxesIndependently
-        }
+        let fit = style["object_fit"]?.string ?? "fill"
+        let rect = IconPath.placed(natural: image?.size ?? .zero, fit: fit,
+                                   position: style["object_position"]?.array, in: clip.bounds)
+        // The clip has AppKit's bottom-left origin; CSS positions start at the top.
+        leaf.frame = CGRect(x: rect.minX, y: clip.bounds.height - rect.maxY, width: rect.width, height: rect.height)
+        leaf.imageScaling = .scaleProportionallyUpOrDown
         maskSymbol(clip, content)
     }
     /// The clip takes the border box's rounded corners.

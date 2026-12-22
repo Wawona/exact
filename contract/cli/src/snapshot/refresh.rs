@@ -18,7 +18,8 @@ pub fn entries(app: &Path) -> Result<BTreeMap<String, Entry>, String> {
 
 /// Check immediate refresh answers; pending and unavailable answers are checked
 /// by their source declarations. No host executes requests during this check.
-/// Epoch zero is the bake's unknown date, as on the app's data seam.
+/// Epoch zero is the bake's unknown date, as on the app's data seam, and a
+/// configured widget's refresh is asked with its defaults.
 pub fn check_refreshes(
     entries: &BTreeMap<String, Entry>,
     data: &mut impl DataSource,
@@ -32,7 +33,9 @@ pub fn check_refreshes(
         let name = plan.str(signature.name);
         data.bind(plan);
         let mut store = Store::new(data.grants(), []);
-        match data.answer(&mut store, name, &[Value::Number(0.0)]) {
+        let args = exact_runner::entry::refresh_args(plan, 0.0, None)
+            .map_err(|e| format!("widget {kind}: refresh `{name}`: {e}"))?;
+        match data.answer(&mut store, name, &args) {
             Ok(Answer::Now(value)) => {
                 if let Some(mismatch) = mismatch(plan, signature.ty, &value, "result") {
                     return Err(format!("widget {kind}: refresh `{name}` {mismatch}; repair the data module to match its declared source signature"));
@@ -74,15 +77,25 @@ pub fn bake_app(
     entries: &BTreeMap<String, Entry>,
     plan: Plan,
     data: impl DataSource,
-    mut refresh_data: impl DataSource,
+    refresh_data: impl DataSource,
 ) -> Result<Plan, BakeError> {
+    bake_app_with_warnings(entries, plan, data, refresh_data).map(|(plan, _)| plan)
+}
+
+/// Bake with an isolated refresh check and retain deferred-call warnings.
+pub fn bake_app_with_warnings(
+    entries: &BTreeMap<String, Entry>,
+    plan: Plan,
+    data: impl DataSource,
+    mut refresh_data: impl DataSource,
+) -> Result<(Plan, Vec<String>), BakeError> {
     check_refreshes(entries, &mut refresh_data).map_err(|message| BakeError::Lint {
         id: "snapshot-refresh",
         message,
         site: None,
     })?;
     drop(refresh_data);
-    crate::bake(plan, data)
+    crate::bake_with_warnings(plan, data)
 }
 
 fn mismatch(plan: &Plan, ty: TypesId, value: &Value, at: &str) -> Option<String> {
@@ -161,11 +174,15 @@ fn mismatch(plan: &Plan, ty: TypesId, value: &Value, at: &str) -> Option<String>
 /// This copy is not the app's shipped render plan.
 pub fn source_plan(entries: &BTreeMap<String, Entry>, plan: &Plan) -> Result<Plan, String> {
     let mut builder = PlanBuilder::from_plan(plan.clone());
+    // Each name's signature, and the widget that declared it when no app source did.
     let mut signatures = BTreeMap::new();
     for source in &plan.sources {
-        signatures.insert(plan.str(source.name).to_string(), signature(plan, source));
+        signatures.insert(
+            plan.str(source.name).to_string(),
+            (signature(plan, source), None),
+        );
     }
-    for entry in entries.values() {
+    for (kind, entry) in entries {
         let from = &entry.plan;
         let Some(refresh) = from.snapshot_refresh else {
             continue;
@@ -173,13 +190,16 @@ pub fn source_plan(entries: &BTreeMap<String, Entry>, plan: &Plan) -> Result<Pla
         let source = from.source(refresh);
         let name = from.str(source.name);
         let wanted = signature(from, source);
-        if let Some(existing) = signatures.get(name) {
+        if let Some((existing, widget)) = signatures.get(name) {
             if existing != &wanted {
-                return Err(format!("refresh `{name}` and the app declare different source signatures; make their parameters and result agree"));
+                return Err(match widget {
+                    Some(other) => format!("widgets `{other}` and `{kind}` share refresh `{name}` with different source signatures; a refresh receives its widget's configuration and returns its props, so give both the same `configuration` and props or name a refresh for each"),
+                    None => format!("refresh `{name}` and the app declare different source signatures; make their parameters and result agree (a configured widget's refresh takes the date, then its configuration)"),
+                });
             }
             continue;
         }
-        signatures.insert(name.into(), wanted);
+        signatures.insert(name.into(), (wanted, Some(kind)));
         let params: Vec<_> = source
             .params
             .iter()
@@ -196,18 +216,22 @@ pub fn source_plan(entries: &BTreeMap<String, Entry>, plan: &Plan) -> Result<Pla
 fn signature(plan: &Plan, source: &exact_plan::SourcesRow) -> String {
     fn shape(plan: &Plan, id: TypesId) -> String {
         let ty = plan.type_(id);
+        let mut fields: Vec<_> = ty
+            .fields
+            .iter()
+            .map(|id| {
+                let f = plan.field(id);
+                format!("{:?}:{}", plan.str(f.name), shape(plan, f.ty))
+            })
+            .collect();
+        if ty.kind == TypeKind::String {
+            fields.sort_unstable();
+        }
         format!(
             "{:?}({})[{}]",
             ty.kind,
             ty.elem.map(|id| shape(plan, id)).unwrap_or_default(),
-            ty.fields
-                .iter()
-                .map(|id| {
-                    let f = plan.field(id);
-                    format!("{:?}:{}", plan.str(f.name), shape(plan, f.ty))
-                })
-                .collect::<Vec<_>>()
-                .join(",")
+            fields.join(",")
         )
     }
     format!(
@@ -244,12 +268,267 @@ fn copy_type(builder: &mut PlanBuilder, from: &Plan, id: TypesId) -> TypesId {
                 builder.option(inner)
             }
         }
-        TypeKind::String if !ty.fields.is_empty() => builder.string_enum(
+        TypeKind::String if !ty.fields.is_empty() => builder.named_string_enum(
+            from.str(ty.name),
             &ty.fields
                 .iter()
                 .map(|id| from.str(from.field(id).name).to_owned())
                 .collect::<Vec<_>>(),
         ),
         primitive => builder.primitive(primitive),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::source_plan;
+    use crate::snapshot::compile_entries;
+    use crate::Manifest;
+    use std::path::PathBuf;
+
+    struct App(PathBuf);
+    impl App {
+        fn new(name: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "exact-snapshot-enum-{name}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            let push_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packages/push");
+            let push_dst = path.join("node_modules/@exact/push");
+            std::fs::create_dir_all(push_dst.parent().unwrap()).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(push_src.canonicalize().unwrap(), &push_dst).unwrap();
+            #[cfg(windows)]
+            std::os::windows::fs::symlink_dir(push_src.canonicalize().unwrap(), &push_dst).unwrap();
+            Self(path.canonicalize().unwrap())
+        }
+    }
+    impl Drop for App {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn widget_props_admit_reordered_enum_members_and_refuse_different_sets() {
+        let app = App::new("props-enum-order");
+        std::fs::write(
+            app.0.join("app.json"),
+            r#"{
+  "name": "App",
+  "app": { "id": "com.example.app", "name": "App" },
+  "widgets": [
+    {
+      "kind": "push-direct",
+      "component": "PushDirect",
+      "families": ["systemSmall"],
+      "props": "PushPermissionStatus",
+      "preview": { "available": true, "state": "granted" },
+      "refresh": "refreshDirect"
+    }
+  ]
+}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            app.0.join("app.contract"),
+            r#"use PushPermissionStatus from "@exact/push"
+
+component App
+  view
+    text "app"
+
+component PushDirect
+  props
+    available: bool
+    state: enum<"granted", "prompt", "denied", "unknown">
+  view
+    text `${available}:${state}`
+"#,
+        )
+        .unwrap();
+
+        let manifest = Manifest::read(&app.0).unwrap();
+        compile_entries(&app.0, &manifest)
+            .unwrap_or_else(|e| panic!("expected widget entry to compile: {e:?}"));
+
+        // A widget prop enum with a different member set is still refused with snapshot-entry.
+        std::fs::write(
+            app.0.join("app.contract"),
+            r#"use PushPermissionStatus from "@exact/push"
+
+component App
+  view
+    text "app"
+
+component PushDirect
+  props
+    available: bool
+    state: enum<"granted", "denied">
+  view
+    text `${available}:${state}`
+"#,
+        )
+        .unwrap();
+        let errors = compile_entries(&app.0, &manifest).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.id == "snapshot-entry"),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn shared_refresh_sorts_enum_members_and_preserves_record_field_order() {
+        let app = App::new("shared-refresh");
+        std::fs::write(
+            app.0.join("app.json"),
+            r#"{
+  "name": "App",
+  "app": { "id": "com.example.app", "name": "App" },
+  "widgets": [
+    {
+      "kind": "card-a",
+      "component": "CardA",
+      "families": ["systemSmall"],
+      "props": "CardAProps",
+      "preview": { "status": { "available": true, "state": "granted" }, "title": "A" },
+      "refresh": "refreshCard"
+    },
+    {
+      "kind": "card-b",
+      "component": "CardB",
+      "families": ["systemSmall"],
+      "props": "CardBProps",
+      "preview": { "status": { "available": true, "state": "granted" }, "title": "B" },
+      "refresh": "refreshCard"
+    }
+  ]
+}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            app.0.join("app.contract"),
+            r#"use PushPermissionStatus from "@exact/push"
+
+shape LegacyPushStatus
+  available: bool
+  state: enum<"granted", "prompt", "denied", "unknown">
+
+shape CardAProps
+  status: PushPermissionStatus
+  title: string
+
+shape CardBProps
+  status: LegacyPushStatus
+  title: string
+
+component App
+  view
+    text "app"
+
+component CardA
+  props
+    status: PushPermissionStatus
+    title: string
+  view
+    text `${title}:${status.state}`
+
+component CardB
+  props
+    status: LegacyPushStatus
+    title: string
+  view
+    text `${title}:${status.state}`
+"#,
+        )
+        .unwrap();
+
+        let manifest = Manifest::read(&app.0).unwrap();
+        let entries = compile_entries(&app.0, &manifest)
+            .unwrap_or_else(|e| panic!("expected widget entries to compile: {e:?}"));
+        let main = crate::compile_path(&app.0.join("app.contract")).unwrap();
+        source_plan(&entries, &main)
+            .unwrap_or_else(|e| panic!("expected shared refresh to match: {e}"));
+
+        // Swapping record field order in a shared refresh must still fail.
+        std::fs::write(
+            app.0.join("app.contract"),
+            r#"use PushPermissionStatus from "@exact/push"
+
+shape CardAProps
+  status: PushPermissionStatus
+  title: string
+
+shape CardBProps
+  title: string
+  status: PushPermissionStatus
+
+component App
+  view
+    text "app"
+
+component CardA
+  props
+    status: PushPermissionStatus
+    title: string
+  view
+    text `${title}:${status.state}`
+
+component CardB
+  props
+    title: string
+    status: PushPermissionStatus
+  view
+    text `${title}:${status.state}`
+"#,
+        )
+        .unwrap();
+        let swapped_entries = compile_entries(&app.0, &manifest).unwrap();
+        let swapped_main = crate::compile_path(&app.0.join("app.contract")).unwrap();
+        assert!(source_plan(&swapped_entries, &swapped_main).is_err());
+
+        // A different enum member set in a shared refresh must still fail.
+        std::fs::write(
+            app.0.join("app.contract"),
+            r#"use PushPermissionStatus from "@exact/push"
+
+shape NarrowPushStatus
+  available: bool
+  state: enum<"granted", "denied">
+
+shape CardAProps
+  status: PushPermissionStatus
+  title: string
+
+shape CardBProps
+  status: NarrowPushStatus
+  title: string
+
+component App
+  view
+    text "app"
+
+component CardA
+  props
+    status: PushPermissionStatus
+    title: string
+  view
+    text `${title}:${status.state}`
+
+component CardB
+  props
+    status: NarrowPushStatus
+    title: string
+  view
+    text `${title}:${status.state}`
+"#,
+        )
+        .unwrap();
+        let narrow_entries = compile_entries(&app.0, &manifest).unwrap();
+        let narrow_main = crate::compile_path(&app.0.join("app.contract")).unwrap();
+        assert!(source_plan(&narrow_entries, &narrow_main).is_err());
     }
 }

@@ -1,7 +1,33 @@
 //! LLP 1017 P7: `test` blocks parse to the agent's steps and print as JSON
 //! the driver reads (`scripts/agent.mjs --test`).
 
-use contract_syntax::{Expr, Step, TapForm};
+use contract_syntax::{Expr, StateOperand, Step, TapForm};
+
+#[test]
+fn a_test_answers_a_pending_presence_prompt() {
+    let answers = ["allow", "cancel", "fail", "lockout", "invalidated"];
+    let mut src = String::from("test \"unlock\" on ios, android\n  tap \"unlock\"\n");
+    for answer in answers {
+        src.push_str(&format!("  presence {answer}\n"));
+    }
+    let tests = contract::tests(&src).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&contract::tests_json(&tests)).unwrap();
+    for (i, answer) in answers.iter().enumerate() {
+        assert_eq!(
+            json[0]["steps"][i + 1],
+            serde_json::json!({"op": "presence", "answer": answer, "line": i + 3})
+        );
+    }
+    for answer in ["", "deny", "\"allow\"", "allow cancel"] {
+        let error = contract::tests(&format!("test \"t\"\n  presence {answer}\n")).unwrap_err();
+        assert!(error.message.contains("presence"), "{error:?}");
+        assert!(error.message.contains("invalidated"), "{error:?}");
+    }
+}
+
+mod drag;
+mod fetch;
+mod state;
 
 #[test]
 fn a_test_block_parses_to_the_eight_operations_and_expects() {
@@ -25,16 +51,16 @@ fn a_test_block_parses_to_the_eight_operations_and_expects() {
     let json = contract::tests_json(&tests);
     assert!(json.starts_with("[{\"name\":\"login\",\"steps\":[{\"op\":\"tap\",\"target\":\"title\",\"form\":\"press\",\"line\":2}"), "{json}");
     assert!(
-        json.contains("{\"op\":\"expect-state\",\"name\":\"attempt\",\"value\":1,\"line\":13}"),
+        json.contains("{\"op\":\"expect-state\",\"name\":\"attempt\",\"comparison\":\"equal\",\"value\":1,\"line\":13}"),
         "{json}"
     );
     assert!(
-        json.contains("{\"op\":\"expect-state\",\"name\":\"picked\",\"value\":null,\"line\":15}"),
+        json.contains("{\"op\":\"expect-state\",\"name\":\"picked\",\"comparison\":\"equal\",\"value\":null,\"line\":15}"),
         "{json}"
     );
     // `[]` is the empty list on the wire too, never `null`.
     assert!(
-        json.contains("{\"op\":\"expect-state\",\"name\":\"tags\",\"value\":[],\"line\":16}"),
+        json.contains("{\"op\":\"expect-state\",\"name\":\"tags\",\"comparison\":\"equal\",\"value\":[],\"line\":16}"),
         "{json}"
     );
     assert!(
@@ -43,6 +69,77 @@ fn a_test_block_parses_to_the_eight_operations_and_expects() {
         ),
         "{json}"
     );
+}
+
+#[test]
+fn a_test_drops_files_text_and_a_link() {
+    let src = "test \"drop\"\n  tap \"zone\" drop text \"Mount Fuji\" url \"https://example.com/fuji\"\n  tap \"zone\" drop file \"a.png\" file \"b.txt\"\n";
+    let tests = contract::tests(src).unwrap();
+    assert!(matches!(
+        &tests[0].steps[0],
+        Step::Tap { form: TapForm::Drop { files, items, text: Some(t), url: Some(u), refused: false }, .. }
+            if files.is_empty() && items.is_empty() && t == "Mount Fuji" && u == "https://example.com/fuji"
+    ));
+    let json = contract::tests_json(&tests);
+    assert!(
+        json.contains(r#"{"op":"tap","target":"zone","form":"drop","files":[],"text":"Mount Fuji","url":"https://example.com/fuji","line":2}"#),
+        "{json}"
+    );
+    assert!(
+        json.contains(r#""form":"drop","files":["a.png","b.txt"],"line":3"#),
+        "{json}"
+    );
+    let empty = contract::tests("test \"drop\"\n  tap \"zone\" drop\n").unwrap_err();
+    assert!(
+        format!("{empty:?}").contains("`drop` takes what the drag carries"),
+        "{empty:?}"
+    );
+}
+
+#[test]
+fn a_test_traverses_browser_history() {
+    let tests =
+        contract::tests("test \"history\"\n  tap \"root\" history -1\n  tap \"root\" history 2\n")
+            .unwrap();
+    assert!(matches!(
+        tests[0].steps[0],
+        Step::Tap {
+            form: TapForm::History(-1),
+            ..
+        }
+    ));
+    let json = contract::tests_json(&tests);
+    assert!(
+        json.contains(r#"{"op":"tap","target":"root","form":"history","history":-1,"line":2}"#),
+        "{json}"
+    );
+    assert!(
+        json.contains(r#""form":"history","history":2,"line":3"#),
+        "{json}"
+    );
+    for delta in [
+        "0",
+        "1.5",
+        "-0.5",
+        "2147483648",
+        "-2147483649",
+        "1e20",
+        "",
+        "back",
+    ] {
+        let e = contract::tests(&format!(
+            "test \"history\"\n  tap \"root\" history {delta}\n"
+        ))
+        .unwrap_err();
+        assert_eq!(e.id, "syntax-expected-step", "{delta}: {e}");
+        assert!(e.message.contains("history"), "{delta}: {e}");
+    }
+    for delta in [i32::MIN, i32::MAX] {
+        assert!(contract::tests(&format!(
+            "test \"history\"\n  tap \"root\" history {delta}\n"
+        ))
+        .is_ok());
+    }
 }
 
 #[test]
@@ -140,6 +237,19 @@ fn a_test_drags_a_card_to_another_list() {
 }
 
 #[test]
+fn a_test_opts_into_dragging_to_the_keyboard() {
+    let tests = contract::tests("test \"keyboard\"\n  tap \"transcript\" drag 0 300 hold 1000 into keyboard during \"state\"\n").unwrap();
+    let json = contract::tests_json(&tests);
+    assert!(json.contains("\"into\":\"keyboard\""), "{json}");
+    assert!(json.contains("\"during\":[\"state\"]"), "{json}");
+    for option in ["into screen", "into", "into keyboard into keyboard"] {
+        assert!(
+            contract::tests(&format!("test \"t\"\n  tap \"a\" drag 0 300 {option}\n")).is_err()
+        );
+    }
+}
+
+#[test]
 fn a_test_drags_and_opens_at_its_size() {
     // kanban F18, paint F5: a drag, as the driver's `tap … drag`, and the
     // viewport a test's session opens at, as its `--size`.
@@ -215,11 +325,11 @@ fn a_test_pinches_holds_a_key_and_indexes_state() {
     ));
     assert!(matches!(
         &t.steps[5],
-        Step::Drag { hold: Some(h), during, .. } if *h == 100.0 && during.as_slice() == ["clock +500"]
+        Step::Drag { hold: Some(h), during, .. } if *h == 100.0 && during.as_slice() == [contract_syntax::DuringOp::Read("clock +500".into())]
     ));
     assert!(matches!(
         &t.steps[6],
-        Step::ExpectState { name, value: Expr::Number(n, _), .. } if name == "items.0" && *n == -3.0
+        Step::ExpectState { name, value: StateOperand::Literal(Expr::Number(n, _)), .. } if name == "items.0" && *n == -3.0
     ));
     assert!(matches!(
         &t.steps[7],
@@ -253,14 +363,11 @@ fn a_test_pinches_holds_a_key_and_indexes_state() {
         "{json}"
     );
     assert!(
-        json.contains("{\"op\":\"expect-state\",\"name\":\"items.0\",\"value\":-3,\"line\":8}"),
+        json.contains("{\"op\":\"expect-state\",\"name\":\"items.0\",\"comparison\":\"equal\",\"value\":-3,\"line\":8}"),
         "{json}"
     );
     // `pinch` is not a leftover word on the line (stocks: syntax-expected-newline).
     let e = contract::tests("test \"t\"\n  tap \"chart\" pinch\n").unwrap_err();
-    assert_eq!(e.id, "syntax-expected-step");
-    let e = contract::tests("test \"t\"\n  tap \"a\" drag 1 0 during \"clock +1\" hold 10\n")
-        .unwrap_err();
     assert_eq!(e.id, "syntax-expected-step");
     let e = contract::tests("test \"t\"\n  tap \"a\" drag 1 0 during \"tap b\"\n").unwrap_err();
     assert_eq!(e.id, "syntax-expected-step");
@@ -273,8 +380,7 @@ fn a_test_pinches_holds_a_key_and_indexes_state() {
 #[test]
 fn a_test_wheels_back_toward_the_start() {
     // Excord on macOS: a drag selects text there, so its scroll is the agent's wheel.
-    let src =
-        "test \"scroll\"\n  tap \"transcript\" wheel 0 -2500\n  tap \"strip\" wheel -4.5 30\n";
+    let src = "test \"scroll\"\n  tap \"transcript\" wheel 0 -2500\n  tap \"strip\" wheel -4.5 30\n  scroll \"save\"\n";
     let tests = contract::tests(src).unwrap();
     let t = &tests[0];
     assert!(matches!(
@@ -292,10 +398,12 @@ fn a_test_wheels_back_toward_the_start() {
         ),
         "{json}"
     );
-    assert!(
-        json.contains("\"form\":\"wheel\",\"wheel\":[-4.5,30]"),
-        "{json}"
-    );
+    for step in [
+        r#""form":"wheel","wheel":[-4.5,30]"#,
+        r#"{"op":"scroll","target":"save","line":4}"#,
+    ] {
+        assert!(json.contains(step), "{json}");
+    }
     // Both deltas are required, and nothing follows them.
     let e = contract::tests("test \"t\"\n  tap \"a\" wheel 0\n").unwrap_err();
     assert_eq!(e.id, "syntax-expected-step");
@@ -558,7 +666,7 @@ fn a_test_double_clicks_scrolls_a_list_appends_reloads_and_reads_a_field() {
         "{\"op\":\"tap\",\"target\":\"timeline\",\"form\":\"into\",\"key\":\"s2981\",\"line\":5}",
         "{\"op\":\"type\",\"target\":\"reply\",\"text\":\"agree\",\"append\":true,\"line\":6}",
         "{\"op\":\"reload\",\"line\":7}",
-        "{\"op\":\"expect-state\",\"name\":\"feed.page.next\",\"value\":\"b\",\"line\":9}",
+        "{\"op\":\"expect-state\",\"name\":\"feed.page.next\",\"comparison\":\"equal\",\"value\":\"b\",\"line\":9}",
     ] {
         assert!(json.contains(want), "{want} in {json}");
     }
@@ -574,12 +682,12 @@ fn a_list_position_in_a_state_path_parses() {
     let tests = contract::tests("test \"t\"\n  expect state cards.0.id == \"a\"\n").unwrap();
     assert!(matches!(
         &tests[0].steps[0],
-        Step::ExpectState { name, value: Expr::Str(s, _), .. } if name == "cards.0.id" && s == "a"
+        Step::ExpectState { name, value: StateOperand::Literal(Expr::Str(s, _)), .. } if name == "cards.0.id" && s == "a"
     ));
     let json = contract::tests_json(&tests);
     assert!(
         json.contains(
-            "{\"op\":\"expect-state\",\"name\":\"cards.0.id\",\"value\":\"a\",\"line\":2}"
+            "{\"op\":\"expect-state\",\"name\":\"cards.0.id\",\"comparison\":\"equal\",\"value\":\"a\",\"line\":2}"
         ),
         "{json}"
     );
@@ -590,11 +698,11 @@ fn a_negative_number_is_an_expect_state_value() {
     let tests = contract::tests("test \"t\"\n  expect state offset == -1\n").unwrap();
     assert!(matches!(
         &tests[0].steps[0],
-        Step::ExpectState { value: contract_syntax::Expr::Number(n, _), .. } if *n == -1.0
+        Step::ExpectState { value: StateOperand::Literal(contract_syntax::Expr::Number(n, _)), .. } if *n == -1.0
     ));
     let json = contract::tests_json(&tests);
     assert!(
-        json.contains("{\"op\":\"expect-state\",\"name\":\"offset\",\"value\":-1,\"line\":2}"),
+        json.contains("{\"op\":\"expect-state\",\"name\":\"offset\",\"comparison\":\"equal\",\"value\":-1,\"line\":2}"),
         "{json}"
     );
 }
@@ -621,6 +729,16 @@ fn the_test_step_grammar_names_drag_to() {
         &tests[0].steps[0],
         Step::Drag { to: Some((to, Some((x, y)))), .. } if to == "b" && *x == 1.0 && *y == 2.0
     ));
+}
+
+#[test]
+fn drop_stream_lowers_as_a_step_at_its_line() {
+    let tests = contract::tests("test \"socket\"\n  drop stream \"ws://a/\"\n").unwrap();
+    let json = contract::tests_json(&tests);
+    assert!(json.contains(r#"{"op":"drop-stream","prefix":"ws://a/","line":2}"#));
+    assert!(contract::tests("drop stream \"x\"\ntest \"t\"\n  clock data\n").is_err());
+    assert!(contract::tests("test \"t\"\n  drop stream \"\"\n").is_err());
+    assert!(contract::tests("test \"t\"\n  drop stream \"x\" times 2\n").is_err());
 }
 
 #[test]
@@ -704,6 +822,61 @@ fn a_test_asserts_that_a_control_is_disabled_or_enabled() {
 }
 
 #[test]
+fn a_test_asserts_which_node_has_the_focus() {
+    let src = "test \"t\"\n  type \"picker\" key \"Escape\"\n  expect focused \"picker\"\n";
+    let tests = contract::tests(src).unwrap();
+    assert!(matches!(&tests[0].steps[1], Step::ExpectFocused { target, .. } if target == "picker"));
+    let json = contract::tests_json(&tests);
+    assert!(
+        json.contains("{\"op\":\"expect-focused\",\"target\":\"picker\",\"line\":3}"),
+        "{json}"
+    );
+    let e = contract::tests("test \"t\"\n  expect focus \"picker\"\n").unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("write `expect focused \"<testId>\"`"),
+        "{e}"
+    );
+    for src in [
+        "test \"t\"\n  expect focused picker\n",
+        "test \"t\"\n  expect focused\n",
+    ] {
+        let e = contract::tests(src).unwrap_err();
+        assert_eq!(e.span.line, 2, "{src}: {e}");
+    }
+}
+
+#[test]
+fn a_test_bounds_a_nodes_laid_out_width_or_height() {
+    let src = "test \"t\"\n  expect layout \"status-mark\" height <= 24\n  expect layout \"status-mark\" width >= 12.5\n  expect layout \"rule\" height == 1\n  expect layout \"icon\" centerY == layout \"label\" centerY within 0.5\n  expect layout \"off\" left <= -10\n";
+    let tests = contract::tests(src).unwrap();
+    let json = contract::tests_json(&tests);
+    for step in [
+        "{\"op\":\"expect-layout\",\"target\":\"status-mark\",\"dimension\":\"height\",\"comparison\":\"at-most\",\"value\":24,\"line\":2}",
+        "{\"op\":\"expect-layout\",\"target\":\"status-mark\",\"dimension\":\"width\",\"comparison\":\"at-least\",\"value\":12.5,\"line\":3}",
+        "{\"op\":\"expect-layout\",\"target\":\"rule\",\"dimension\":\"height\",\"comparison\":\"equal\",\"value\":1,\"line\":4}",
+        "{\"op\":\"expect-layout\",\"target\":\"icon\",\"dimension\":\"centerY\",\"comparison\":\"equal\",\"value\":{\"target\":\"label\",\"dimension\":\"centerY\"},\"tolerance\":0.5,\"line\":5}",
+    ] {
+        assert!(json.contains(step), "{step}\n{json}");
+    }
+    for (rest, says) in [
+        ("\"mark\" depth <= 24", "needs a size"),
+        ("\"mark\" height < 24", "takes `==`, `<=` or `>=`"),
+        ("\"mark\" height <= 24px", "in points, written bare"),
+        ("\"mark\" height <= -1", "a size of 0 or more"),
+        (
+            "\"mark\" right == layout \"label\" right within -1",
+            "tolerance must be nonnegative",
+        ),
+        ("mark height <= 24", "a testId"),
+    ] {
+        let e = contract::tests(&format!("test \"t\"\n  expect layout {rest}\n")).unwrap_err();
+        assert!(e.to_string().contains(says), "{rest}: {e}");
+        assert_eq!(e.span.line, 2, "{rest}: {e}");
+    }
+}
+
+#[test]
 fn a_test_writes_through_the_apps_server_as_another_person() {
     // LLP 1116.006 D8: method, a path under the server the app calls (or a
     // whole URL), a JSON body that may span lines, and the persona.
@@ -772,10 +945,36 @@ fn a_test_writes_through_the_apps_server_as_another_person() {
         ("test \"t\"\n  request POST \"/items\" {a: 1}\n", 2),
         ("test \"t\"\n  request POST \"/items\" {\"a\": x}\n", 2),
         ("test \"t\"\n  request POST \"/items\" as\n", 2),
-        ("test \"t\"\n  request POST \"/items\" \"body\"\n", 2),
+        ("test \"t\"\n  request POST \"/items\" - as bob\n", 2),
     ] {
         let e = contract::tests(src).unwrap_err();
         assert_eq!(e.span.line, line, "{src}: {e}");
+    }
+}
+
+/// A body is any JSON value, a scalar as well as an object or a list.
+#[test]
+fn a_request_body_may_be_a_json_scalar() {
+    for (written, body) in [
+        ("\"str\"", "\"str\""),
+        ("5", "5"),
+        ("-5", "-5"),
+        ("1.5", "1.5"),
+        ("true", "true"),
+        ("false", "false"),
+        ("null", "null"),
+    ] {
+        let src = format!("test \"r\"\n  request PATCH \"/x\" {written} as bob expect 409\n");
+        let tests = contract::tests(&src).unwrap_or_else(|e| panic!("{written}: {e}"));
+        assert!(
+            matches!(
+                &tests[0].steps[0],
+                Step::Request { body: Some(b), persona: Some(who), status: Some(409), .. }
+                    if b == body && who == "bob"
+            ),
+            "{written}: {:?}",
+            tests[0].steps[0]
+        );
     }
 }
 
@@ -826,14 +1025,84 @@ fn media_preferences_inherit_by_name_and_can_change_between_steps() {
     }
     assert!(contract::tests("test \"t\"\n  prefer hover none\n").is_ok());
     assert!(contract::tests("test \"t\"\n  prefer online false\n").is_ok());
+    let sized = contract::tests("prefer root-font-size \"24\"\ntest \"sized\"\n  expect tree has \"root\"\n  prefer root-font-size \"28px\"\n  reload\n").unwrap();
+    let sized: serde_json::Value = serde_json::from_str(&contract::tests_json(&sized)).unwrap();
+    assert_eq!(sized[0]["steps"][0]["name"], "root-font-size");
+    assert_eq!(sized[0]["steps"][0]["value"], "24");
+    assert_eq!(sized[0]["steps"][2]["value"], "28px");
     // The driver validates media names and values at the failing test's line.
     assert!(contract::tests("test \"t\"\n  prefer unknown banana\n").is_ok());
     assert!(contract::tests("test \"t\"\n  prefer prefers-color-scheme banana\n").is_ok());
+    // A module's permission, as a launch line or a step (#557).
+    let permission = contract::tests(
+        "prefer permission.notifications granted\n\ntest \"t\"\n  prefer permission.health.steps denied\n",
+    )
+    .unwrap();
+    let json: serde_json::Value = serde_json::from_str(&contract::tests_json(&permission)).unwrap();
+    assert_eq!(
+        json[0]["steps"][0],
+        serde_json::json!({"op":"prefer", "name":"permission.notifications", "value":"granted", "line":1})
+    );
+    assert_eq!(json[0]["steps"][1]["name"], "permission.health.steps");
     assert!(contract::tests("prefer midi.state granted\n").is_err());
     let midi =
         contract::tests("test \"midi\"\n  prefer midi.state granted midi.outputs \"synth\"\n")
             .unwrap();
     assert!(contract::tests_json(&midi).contains("prefer-midi"));
+}
+
+#[test]
+fn preference_aliases_share_launch_defaults_and_duplicate_detection() {
+    for (alias, canonical) in [
+        ("displayScale", "display-scale"),
+        ("color-scheme", "prefers-color-scheme"),
+        ("rootFontSize", "root-font-size"),
+        ("PREFER-ONLINE", "online"),
+        ("Segments", "segments"),
+        ("preferMode", "mode"),
+    ] {
+        for (inherited, own) in [(alias, canonical), (canonical, alias)] {
+            let source = format!(
+                "prefer {inherited} \"2\"\ntest \"override\"\n  prefer {own} \"1\"\n  expect tree has \"root\"\n"
+            );
+            let tests = contract::tests(&source).unwrap();
+            assert_eq!(tests[0].steps.len(), 2, "{source}");
+            assert!(
+                matches!(&tests[0].steps[0], Step::Prefer { name, value, .. }
+                if name == own && value == "1"),
+                "{source}"
+            );
+            for prefix in ["", "test \"duplicates\"\n  "] {
+                let indent = if prefix.is_empty() { "" } else { "  " };
+                let source =
+                    format!("{prefix}prefer {inherited} \"2\"\n{indent}prefer {own} \"1\"\n");
+                assert_eq!(
+                    contract::tests(&source).unwrap_err().id,
+                    "syntax-duplicate-declaration",
+                    "{source}"
+                );
+            }
+        }
+    }
+    for (first, second) in [
+        ("permission.notifications", "permission.Notifications"),
+        ("permission.health.steps", "permission.healthsteps"),
+        ("unknown-name", "unknownName"),
+        ("theme", "Theme"),
+        ("preferSegments", "segments"),
+    ] {
+        let source =
+            format!("prefer {first} granted\ntest \"distinct\"\n  prefer {second} denied\n");
+        assert_eq!(contract::tests(&source).unwrap()[0].steps.len(), 2);
+        let source =
+            format!("test \"distinct\"\n  prefer {first} granted\n  prefer {second} denied\n");
+        assert_eq!(contract::tests(&source).unwrap()[0].steps.len(), 2);
+        let source = format!("prefer {first} granted\nprefer {first} denied\n");
+        assert_eq!(
+            contract::tests(&source).unwrap_err().id,
+            "syntax-duplicate-declaration"
+        );
+    }
 }
 
 /// `clock held [<resource>…]` (LLP 1016.000 D9): the driver's `clock held`, real time with the clock frozen until each
@@ -896,16 +1165,16 @@ fn clock_until_state_takes_a_path_a_json_literal_and_a_bound() {
         ("clock until state g == 1 within 2.5", "whole milliseconds"),
         ("clock until state g == 1 within 0", "whole milliseconds"),
         (
-            "clock until state g == [] within 10",
-            "a string, a number, true, false or null",
+            "clock until state g == [[1]] within 10",
+            "a string, a number, true, false, null or a list of them",
         ),
         (
             "clock until state g == none within 10",
-            "a string, a number, true, false or null",
+            "a string, a number, true, false, null or a list of them",
         ),
         ("clock until state g within 10", "=="),
-        (huge.as_str(), "a string, a number"),
-        (positive.as_str(), "a string, a number"),
+        (huge.as_str(), "too large for a number"),
+        (positive.as_str(), "too large for a number"),
     ] {
         let e = contract::tests(&format!("test \"t\"\n  {bad}\n")).unwrap_err();
         assert!(format!("{e:?}").contains(says), "{bad}: {e:?}");
@@ -960,8 +1229,18 @@ fn a_perf_block_and_its_counts_parse_to_the_drivers_steps() {
 
 #[test]
 fn a_perf_block_refuses_the_wall_clock_and_counts_need_a_block() {
-    let e = contract::tests("test \"t\"\n  perf\n    clock +100 real\n").unwrap_err();
-    assert!(e.message.contains("wall clock"), "{e}");
+    for step in [
+        "fold 130",
+        "rotate landscapeLeft",
+        "clock +100 real",
+        "clock held",
+        "clock held board 5s",
+        "clock until state ready == true within 500",
+    ] {
+        let e = contract::tests(&format!("test \"t\"\n  perf\n    {step}\n")).unwrap_err();
+        assert!(e.message.contains("wall clock"), "{step}: {e}");
+        assert_eq!(e.span.line, 3, "{step}: {e}");
+    }
     let e = contract::tests("test \"t\"\n  expect perf query a == 1\n").unwrap_err();
     assert!(e.message.contains("`perf` block before it"), "{e}");
     let e = contract::tests("test \"t\"\n  perf\n    clock data\n  expect perf query a == 1.5\n")
@@ -970,4 +1249,236 @@ fn a_perf_block_refuses_the_wall_clock_and_counts_need_a_block() {
     let e = contract::tests("test \"t\"\n  perf\n    clock data\n  expect perf time a == 1\n")
         .unwrap_err();
     assert!(e.message.contains("counts `query"), "{e}");
+}
+
+/// LLP 1156.006.000 D5: `clock until state` takes a list of scalars, as JSON text for the driver.
+#[test]
+fn clock_until_state_takes_a_list_of_scalars() {
+    let tests = contract::tests(
+        "test \"lists\"\n  clock until state saved == [\"a\", 1, -2, false, null] within 10\n  clock until state saved == [] within 10\n",
+    )
+    .unwrap();
+    let json: serde_json::Value = serde_json::from_str(&contract::tests_json(&tests)).unwrap();
+    assert_eq!(
+        json[0]["steps"][0]["arg"],
+        "until state saved == [\"a\",1,-2,false,null] within 10"
+    );
+    assert_eq!(
+        json[0]["steps"][1]["arg"],
+        "until state saved == [] within 10"
+    );
+}
+
+#[test]
+fn state_expectations_accept_value_literals() {
+    let tests = contract::tests(
+        r#"test "two items are picked"
+  expect state picks == ["a", "b"]
+  expect state grid == [
+    [1, -2],
+    [3, 4,],
+    [],
+  ]
+  expect state empty == []
+  expect state picked == some(["a", "b"])
+  expect state row == Row(id="a", position=Point(x=1, y=-2))
+  expect state flags == [none, some(true), some(false)]
+  expect state label == `Hi`
+"#,
+    )
+    .unwrap();
+    let json: serde_json::Value = serde_json::from_str(&contract::tests_json(&tests)).unwrap();
+    let values: Vec<_> = json[0]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|step| step["value"].clone())
+        .collect();
+    assert_eq!(
+        values,
+        vec![
+            serde_json::json!(["a", "b"]),
+            serde_json::json!([[1, -2], [3, 4], []]),
+            serde_json::json!([]),
+            serde_json::json!(["a", "b"]),
+            serde_json::json!({"id": "a", "position": {"x": 1, "y": -2}}),
+            serde_json::json!([null, true, false]),
+            serde_json::json!("Hi"),
+        ]
+    );
+}
+
+#[test]
+fn state_steps_compare_numeric_bounds_and_literal_membership() {
+    use contract_syntax::StateComparison as C;
+    let tests = contract::tests("test \"bounds\"\n  expect state offset >= -2\n  expect state offset <= 2\n  expect state rows.0 in 0 -2 2\n  expect state choice in \"ready\" false none []\n").unwrap();
+    let steps = &tests[0].steps;
+    assert!(
+        matches!(&steps[0], Step::ExpectState { comparison: C::AtLeast, value: StateOperand::Literal(Expr::Number(n, _)), .. } if *n == -2.0)
+    );
+    assert!(matches!(
+        &steps[1],
+        Step::ExpectState {
+            comparison: C::AtMost,
+            ..
+        }
+    ));
+    assert!(
+        matches!(&steps[2], Step::ExpectState { comparison: C::In, value: StateOperand::Literal(Expr::List(values, _)), .. } if values.len() == 3)
+    );
+    let json: serde_json::Value = serde_json::from_str(&contract::tests_json(&tests)).unwrap();
+    assert_eq!(json[0]["steps"][0]["comparison"], "at-least");
+    assert_eq!(json[0]["steps"][2]["value"], serde_json::json!([0, -2, 2]));
+    assert_eq!(
+        json[0]["steps"][3]["value"],
+        serde_json::json!(["ready", false, null, []])
+    );
+    for line in [
+        "offset >= \"1\"",
+        "offset <= true",
+        "offset in",
+        "offset in 1 + 2",
+        "offset == computed",
+        "offset == [computed]",
+        "offset == [1 + 2]",
+        "offset == some(computed)",
+        "offset == some(1 + 2)",
+        "offset == Row(id=computed)",
+        "offset == Row(id=1, id=2)",
+        "offset == compute(1)",
+    ] {
+        assert!(
+            contract::tests(&format!("test \"bad\"\n  expect state {line}\n")).is_err(),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn state_relations_accept_inequality_and_paths() {
+    let source = r#"test "relations"
+  expect state a == 1
+  expect state a != 2
+  expect state a >= -1
+  expect state a <= 2
+  expect state a in 0 1
+  expect state a == state b
+  expect state a != state rows.0.id
+  expect state a >= state b
+  expect state a <= state b
+  expect state a in state choices
+  expect state record == state(id="one")
+"#;
+    let tests = contract::tests(source).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&contract::tests_json(&tests)).unwrap();
+    for (i, operator) in ["equal", "not-equal", "at-least", "at-most", "in"]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(&json[0]["steps"][i]["comparison"], operator);
+        assert_eq!(&json[0]["steps"][i + 5]["comparison"], operator);
+        assert!(json[0]["steps"][i].get("value").is_some());
+        assert!(json[0]["steps"][i + 5].get("value").is_none());
+    }
+    assert_eq!(json[0]["steps"][6]["state"], "rows.0.id");
+    assert_eq!(json[0]["steps"][9]["state"], "choices");
+    assert_eq!(
+        json[0]["steps"][10]["value"],
+        serde_json::json!({"id":"one"})
+    );
+    let formatted = contract_syntax::fmt::format(source).unwrap();
+    assert_eq!(
+        contract::tests_json(&contract::tests(&formatted).unwrap()),
+        contract::tests_json(&tests)
+    );
+    for operand in [
+        "state",
+        "state rows.",
+        "state rows.-1",
+        "state rows.1e1",
+        "state b + 1",
+        "state choices 1",
+    ] {
+        assert!(
+            contract::tests(&format!("test \"bad\"\n  expect state a == {operand}\n")).is_err(),
+            "{operand}"
+        );
+    }
+    let error = contract::tests("test \"bad\"\n  expect state pinned == locked\n").unwrap_err();
+    assert!(error.message.contains("`state <path>`"), "{error:?}");
+}
+
+#[test]
+fn state_relations_check_both_path_types_before_running() {
+    let path = format!("target/state-types-{}", std::process::id());
+    let dir = crate::scratch::Scratch::new(std::path::absolute(path).unwrap());
+    let app = dir.join("app.contract");
+    std::fs::write(
+        &app,
+        r#"shape Row
+  id: number
+component App
+  state n = 1
+  state word = "one"
+  state rows = [Row(id=1)]
+  state numbers = [1, 2]
+  state words = ["one"]
+  state picked = some(Row(id=1))
+  mutation saved as shape Row
+  mutation other as shape Row
+  mutation wordResult as shape string
+  derive doubled = n * 2
+  view
+    text "Relations"
+"#,
+    )
+    .unwrap();
+    let check = |line: &str| {
+        let source = format!("test \"relation\"\n  expect state {line}\n");
+        contract::resolve_test_states_path(&app, &mut contract::tests(&source).unwrap())
+    };
+    for line in [
+        "n == state doubled",
+        "n != state rows.0.id",
+        "n >= state doubled",
+        "n <= state rows.0.id",
+        "n in state numbers",
+        "rows == state rows",
+        "picked.id == state n",
+        "saved == state other",
+        "other != state saved",
+        "saved.id == state n",
+        "n == state other.id",
+    ] {
+        check(line).unwrap();
+    }
+    for (line, left, right) in [
+        ("n == state word", "number", "string"),
+        ("n != state word", "number", "string"),
+        ("n >= state word", "number", "string"),
+        ("word <= state n", "string", "number"),
+        ("n in state words", "number", "string[]"),
+        ("n in state n", "number", "number"),
+        ("saved == state wordResult", "option<Row>", "option<string>"),
+    ] {
+        let errors = check(line).unwrap_err();
+        assert_eq!(errors[0].id, "type-test-state");
+        assert_eq!(errors[0].span.line, 2);
+        for ty in [left, right] {
+            assert!(errors[0].message.contains(&format!("({ty})")), "{errors:?}");
+        }
+    }
+    let test = dir.join("app.test.contract");
+    std::fs::write(&test, "test \"invalid\"\n  expect state n != state word\n").unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_contract"))
+        .arg("test")
+        .arg(&test)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let diagnostic = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        diagnostic.contains("(number)") && diagnostic.contains("(string)"),
+        "{diagnostic}"
+    );
 }

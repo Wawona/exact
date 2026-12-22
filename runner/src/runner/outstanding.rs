@@ -18,7 +18,7 @@ pub const STARTUP_TIMER_WINDOW_MS: f64 = 1000.0;
 pub struct Outstanding {
     /// Requests in flight for resources showing no answer yet.
     pub requests: Vec<String>,
-    /// Streams for resources showing no answer, before their first message.
+    /// Streams for resources showing no answer, before their first value commits.
     pub streams: Vec<String>,
     /// Resources showing a placeholder until their source can answer.
     pub awaiting: Vec<String>,
@@ -56,7 +56,7 @@ impl Outstanding {
                 if i > 0 {
                     out.push(',');
                 }
-                crate::agent::quote(item, &mut out);
+                crate::json::quote(item, &mut out);
             }
             out.push(']');
         }
@@ -78,10 +78,11 @@ impl<D: DataSource> Runner<D> {
     /// What the app is still doing, as of the last commit.
     pub fn outstanding(&self) -> Outstanding {
         let mut out = Outstanding {
-            data_ready: self.data.ready(),
+            data_ready: self.data_source_ready(),
             poisoned: self.poisoned,
             ..Outstanding::default()
         };
+        let mut listed = vec![false; self.resources.len()];
         for p in &self.pending {
             if !p.in_flight() || self.device_holds.iter().any(|h| h.ticket == p.ticket) {
                 continue;
@@ -89,7 +90,10 @@ impl<D: DataSource> Runner<D> {
             let Target::Resource(i) = p.target else {
                 continue;
             };
-            if matches!(&self.resources[i], Some(s) if !s.placeholder) {
+            if matches!(&self.resources[i].state, Some(s) if !s.placeholder) {
+                continue;
+            }
+            if std::mem::replace(&mut listed[i], true) {
                 continue;
             }
             let name = self.target_name(p.target);
@@ -99,16 +103,17 @@ impl<D: DataSource> Runner<D> {
                 out.requests.push(name);
             }
         }
-        for i in 0..self.plan.resources.len() {
-            let name = || self.plan.str(self.plan.resources[i].name).to_string();
-            if matches!((&self.failed_args[i], &self.resources[i]), (Some(f), Some(s)) if f == &s.args)
+        for i in 0..self.resources.len() {
+            let name = || self.plan.str(self.resource_row(i).name).to_string();
+            if matches!((&self.resources[i].failed_args, &self.resources[i].state), (Some(f), Some(s)) if f == &s.args)
             {
                 out.failed.push(name());
-            } else if self.awaiting[i] {
+            } else if self.resources[i].awaiting {
                 out.awaiting.push(name());
             }
         }
-        for (t, row) in self.timers.iter().zip(&self.plan.timers) {
+        for (i, t) in self.timers.iter().enumerate() {
+            let row = self.timer_row(i);
             if row.once
                 && t.next_ms.is_finite()
                 && row.interval_ms as f64 <= STARTUP_TIMER_WINDOW_MS

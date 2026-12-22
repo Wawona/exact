@@ -12,19 +12,19 @@ pub(crate) fn face_json(
     rows: Option<&ButtonFaceStyle>,
     style: Option<&str>,
 ) -> String {
-    face_json_named(face, rows, style, None)
+    face_json_named(face, rows, style, None, None)
 }
 
-/// `face_json`, and the icon token's name as its author wrote it
-/// (`icon.reply`, `icon_path::icon_name`) as `symbolIcon` where the face's
-/// symbol is an svg-only icon's path: the agent's name for it (stage 9 A2).
+/// `face_json`, with the SVG icon's token name (`symbolIcon`) and the badge
+/// box's resolved style dictionary (`itemBadge.style`) when present.
 pub(crate) fn face_json_named(
     face: Option<&PressFace>,
     rows: Option<&ButtonFaceStyle>,
     style: Option<&str>,
     icon: Option<&str>,
+    badge_style: Option<&str>,
 ) -> String {
-    let quote = exact_runner::agent::quote;
+    let quote = exact_runner::json::quote;
     let button = face.is_some();
     let face = face.cloned().unwrap_or_default();
     let row = style.and_then(exact_kernel::generated::button_style);
@@ -43,10 +43,18 @@ pub(crate) fn face_json_named(
         Some(apple) => quote(apple, &mut json),
         None => json.push_str("null"),
     }
-    // @ref LLP 1121 D10 — an svg-only icon's path beside its "" name (stage
-    // 9 A2): the face draws it as a template image its control tints.
+    // SVG icons carry a template path or catalog source beside their empty SF name.
     crate::icon_path::push_json(face.symbol.as_deref(), &mut json);
-    if let Some(name) = icon.filter(|_| json.contains("\"symbolPath\"")) {
+    if json.contains("\"symbolAsset\"")
+        && rows.is_some_and(|r| {
+            r.symbol.symbol_rendering == exact_kernel::generated::SymbolRendering::Multicolor
+        })
+    {
+        json.push_str(",\"symbolMulticolor\":true");
+    }
+    if let Some(name) =
+        icon.filter(|_| json.contains("\"symbolPath\"") || json.contains("\"symbolAsset\""))
+    {
         json.push_str(",\"symbolIcon\":");
         quote(name, &mut json);
     }
@@ -57,6 +65,37 @@ pub(crate) fn face_json_named(
     match &face.label {
         Some(l) => quote(l, &mut json),
         None => json.push_str("null"),
+    }
+    // A tab's badge (LLP 1075.003 §9.9), its tab bar item's `badgeValue`.
+    if let Some(badge) = &face.badge {
+        json.push_str(",\"badge\":");
+        quote(badge, &mut json);
+    }
+    // Full tab/bar button badge metadata (dot or text + authored colors, #2489).
+    if let Some(item_badge) = &face.item_badge {
+        json.push_str(",\"itemBadge\":{\"text\":");
+        match &item_badge.text {
+            Some(t) => quote(t, &mut json),
+            None => json.push_str("null"),
+        }
+        json.push_str(",\"background\":");
+        crate::style::push_color_value(&mut json, item_badge.background);
+        if item_badge.accessibility_text != item_badge.text {
+            json.push_str(",\"accessibilityText\":");
+            match &item_badge.accessibility_text {
+                Some(t) => quote(t, &mut json),
+                None => json.push_str("null"),
+            }
+        }
+        if let Some(fg) = item_badge.foreground {
+            json.push_str(",\"foreground\":");
+            crate::style::push_color_value(&mut json, fg);
+        }
+        if let Some(s) = badge_style {
+            json.push_str(",\"style\":");
+            json.push_str(s);
+        }
+        json.push('}');
     }
     json.push_str(",\"image\":");
     if let Some(image) = &face.image {
@@ -100,6 +139,9 @@ pub(crate) fn face_json_named(
     json.push_str(",\"placement\":");
     quote(placement, &mut json);
     if let Some(rows) = rows {
+        if rows.mac_menu_row {
+            json.push_str(",\"macMenuRow\":true");
+        }
         json.push_str(",\"rows\":{");
         for (index, (name, value)) in [
             ("title", Some(&rows.title)),
@@ -147,6 +189,77 @@ pub(crate) fn face_json_named(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_menu_button_face_and_published_content_box_share_the_insets() {
+        let plan = contract::compile(
+            r#"component App
+  view
+    column
+      button popovertarget="menu" testId="open" "Open"
+      column id="menu" popover="auto" role="menu"
+        button height=40 padding-left=20 testId="row" "Cut"
+"#,
+        )
+        .unwrap();
+        let (host, boot) = crate::Host::boot(
+            &plan.encode(),
+            NoData,
+            Box::new(exact_kernel::MonospaceMeasurer::default()),
+            400.,
+            400.,
+        )
+        .unwrap();
+        let id = |host: &crate::Host<NoData>, name| {
+            let kernel = host.runner().kernel();
+            kernel
+                .node_by_key(kernel.find_by_test_id(name)[0])
+                .unwrap()
+                .id
+        };
+        let open = id(&host, "open");
+        let row = id(&host, "row");
+        let boot: serde_json::Value = serde_json::from_str(&boot).unwrap();
+        let published = |id| {
+            boot["ops"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|op| op["op"] == "fieldContent" && op["id"] == id)
+                .map(|op| op["padding"].clone())
+        };
+        assert_eq!(published(open), None);
+        assert_eq!(
+            published(row),
+            Some(serde_json::json!([null, 11, null, 20])),
+            "{boot}"
+        );
+        let kernel = host.runner().kernel();
+        for id in [open, row] {
+            let rows = kernel.button_face_style(id).unwrap();
+            let face: serde_json::Value = serde_json::from_str(&face_json(
+                kernel.press_face(id).as_ref(),
+                Some(&rows),
+                None,
+            ))
+            .unwrap();
+            let button = &face["rows"]["button"];
+            if id == row {
+                assert_eq!(face["macMenuRow"], true);
+                assert_eq!(button["padding_left"], 20.);
+                assert_eq!(button["padding_right"], 11.);
+                assert_eq!(
+                    button["written"],
+                    serde_json::json!(["height", "padding_left"])
+                );
+            } else {
+                assert!(face.get("macMenuRow").is_none());
+                assert!(button.get("padding_left").is_none());
+                assert!(button.get("padding_right").is_none());
+            }
+        }
+    }
+
     #[test]
     fn a_raster_size_report_refreshes_the_native_button_face() {
         let mut plan = contract::compile("component App\n  view\n    button appearance=\"auto\"\n      image \"symbol:sf/photo\"\n      text \"Photo\"\n").unwrap();
@@ -305,11 +418,14 @@ mod tests {
         )
         .unwrap();
         let mut env = host.runner().kernel().env();
-        extern "C" fn font(_: *mut std::ffi::c_void, _: u8) -> crate::control_text::CControlFont {
+        extern "C" fn font(
+            _: *mut std::ffi::c_void,
+            _: u8,
+            _: u16,
+        ) -> crate::control_text::CControlFont {
             crate::control_text::CControlFont {
                 family: std::ptr::null(),
                 family_len: 0,
-                family_id: 42,
                 size: 34.,
                 weight: 400,
                 italic: 0,
@@ -378,8 +494,14 @@ mod tests {
                 fits: true,
                 ..Default::default()
             };
-            serde_json::from_str(&face_json_named(Some(&face), None, None, Some("icon.tri")))
-                .unwrap()
+            serde_json::from_str(&face_json_named(
+                Some(&face),
+                None,
+                None,
+                Some("icon.tri"),
+                None,
+            ))
+            .unwrap()
         };
         assert_eq!(
             named("icon||0 0 24 24|M2 2 L22 2 L12 20 Z|icons/tri.svg")["symbolIcon"],
@@ -390,6 +512,36 @@ mod tests {
                 .get("symbolIcon")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_multicolour_file_face_keeps_its_rendering_mode() {
+        let mut face = PressFace {
+            symbol: Some("icon||10 20 40 20||two.svg".into()),
+            fits: true,
+            ..Default::default()
+        };
+        let plan = contract::compile("component App\n  view\n    button appearance=\"auto\" aria-label=\"Colours\"\n      image \"symbol:sf/heart\" -exact-symbol-rendering=\"multicolor\"\n").unwrap();
+        let (host, _) = crate::Host::boot(
+            &plan.encode(),
+            NoData,
+            Box::new(exact_kernel::MonospaceMeasurer::default()),
+            400.0,
+            800.0,
+        )
+        .unwrap();
+        let kernel = host.runner().kernel();
+        let rows = kernel.button_face_style(kernel.roots()[0]).unwrap();
+        let read = |face: &PressFace| -> serde_json::Value {
+            serde_json::from_str(&face_json(Some(face), Some(&rows), None)).unwrap()
+        };
+        let asset = read(&face);
+        assert_eq!(asset["symbolAsset"], "two.svg");
+        assert_eq!(asset["symbolMulticolor"], true);
+        assert_eq!(asset["raster"], false);
+        face.symbol = Some("icon|heart|10 20 40 20||two.svg".into());
+        assert_eq!(read(&face)["symbol"], "heart");
+        assert!(read(&face).get("symbolAsset").is_none());
     }
     /// LLP 1115.000 D15: the face says whether its author wrote a
     /// `buttonStyle`. A written name crosses with its row's columns; with
@@ -421,6 +573,59 @@ mod tests {
         assert_eq!(wrong["style"], "chunky");
         assert_eq!(wrong["ios"], "bordered");
         assert_eq!(wrong["known"], false);
+    }
+
+    #[test]
+    fn face_json_serializes_dot_and_string_item_badges() {
+        let dot = PressFace {
+            symbol: Some("sf/line.3.horizontal.decrease.circle".into()),
+            fits: true,
+            item_badge: Some(exact_kernel::ButtonBadge {
+                view: 0,
+                accessibility_text: None,
+                text: None,
+                background: exact_kernel::style::ColorValue::Fixed(exact_kernel::Color(
+                    0x007A_FFFF,
+                )),
+                foreground: None,
+            }),
+            ..Default::default()
+        };
+        let dot_json: serde_json::Value =
+            serde_json::from_str(&face_json(Some(&dot), None, None)).unwrap();
+        assert!(dot_json.get("badge").is_none());
+        assert!(dot_json["itemBadge"]["text"].is_null());
+        assert_eq!(
+            dot_json["itemBadge"]["background"],
+            serde_json::json!([0, 122, 255, 255])
+        );
+        assert!(dot_json["itemBadge"].get("foreground").is_none());
+
+        let counted = PressFace {
+            symbol: Some("sf/bell".into()),
+            fits: true,
+            badge: Some("100".into()),
+            item_badge: Some(exact_kernel::ButtonBadge {
+                view: 0,
+                accessibility_text: Some("100".into()),
+                text: Some("100".into()),
+                background: exact_kernel::style::ColorValue::Fixed(exact_kernel::Color(
+                    0xFF3B_30FF,
+                )),
+                foreground: Some(exact_kernel::style::ColorValue::Fixed(exact_kernel::Color(
+                    0xFFFF_FFFF,
+                ))),
+            }),
+            ..Default::default()
+        };
+        let count_json: serde_json::Value =
+            serde_json::from_str(&face_json(Some(&counted), None, None)).unwrap();
+        assert_eq!(count_json["badge"], "100");
+        assert_eq!(count_json["itemBadge"]["text"], "100");
+        assert_eq!(
+            count_json["itemBadge"]["foreground"],
+            serde_json::json!([255, 255, 255, 255])
+        );
     }
     struct NoData;
     impl exact_runner::DataSource for NoData {

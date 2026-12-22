@@ -41,7 +41,69 @@ const FIELDS: [&str; 3] = ["name", "email", "picture"];
 /// An identity request's refusal: the error, and why.
 type Refused = (&'static str, String);
 
+/// The Android identity words apply to an offered provider on both the bound and ticket paths.
+fn android_identity_words(words: &Json, mode: &str, context: &Json) -> Result<(), Refused> {
+    if words.is_null() {
+        return Ok(());
+    }
+    let Some(words) = words.as_object() else {
+        return Err(("TypeError", "android must be an object".into()));
+    };
+    for (word, value) in words {
+        if !matches!(
+            word.as_str(),
+            "autoSelectEnabled" | "filterByAuthorizedAccounts" | "requestVerifiedPhoneNumber"
+        ) {
+            return Err(("TypeError", format!("unknown android.{word}")));
+        }
+        if !value.is_boolean() {
+            return Err(("TypeError", format!("invalid type for android.{word}")));
+        }
+    }
+    if words
+        .get("requestVerifiedPhoneNumber")
+        .and_then(Json::as_bool)
+        == Some(true)
+    {
+        if mode != "passive" || context != "signup" {
+            return Err((
+                "NotSupportedError",
+                "requestVerifiedPhoneNumber requires passive signup".into(),
+            ));
+        }
+        if words
+            .get("filterByAuthorizedAccounts")
+            .and_then(Json::as_bool)
+            == Some(true)
+        {
+            return Err((
+                "TypeError",
+                "requestVerifiedPhoneNumber requires filterByAuthorizedAccounts false".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl<D: DataSource> Runner<D> {
+    /// Override the installed bundle or package identity used for
+    /// platform-scoped audiences without changing the baked product family
+    /// (`DataSource::app_id`, LLP 1211.001 D1).
+    pub fn set_install_id(&mut self, id: Option<String>) {
+        self.install_id = id.filter(|s| !s.is_empty());
+    }
+
+    /// The installed bundle or package identity when the host provides one;
+    /// otherwise the baked data-source identity.
+    pub fn install_id(&self) -> &str {
+        if self.data.app_id().is_empty() {
+            return "";
+        }
+        self.install_id
+            .as_deref()
+            .unwrap_or_else(|| self.data.app_id())
+    }
+
     /// Every member bound to `row`'s name: its option and its row.
     pub(super) fn members_of(&self, row: &ModulesRow) -> Vec<(String, ModulesRow)> {
         let owner = self.key(row);
@@ -67,6 +129,21 @@ impl<D: DataSource> Runner<D> {
         (sub["ceremony"]["options"].as_str()).is_none_or(|o| !args[o].is_null())
     }
 
+    /// A single member-only call goes whole to its package. A combined
+    /// ceremony remains the owner's (LLP 1133.014 D10 item 2).
+    pub(super) fn member_forward(
+        &self,
+        row: &ModulesRow,
+        args: &Json,
+    ) -> Option<(String, ModulesRow)> {
+        if self.owns_ceremony(&self.substitute(row), args) {
+            return None;
+        }
+        let mut members = self.members_in(row, args).into_iter();
+        let member = members.next()?;
+        members.next().is_none().then_some(member)
+    }
+
     /// The member answering `answer`, by its `answer` fields.
     pub(super) fn member_answering(
         &self,
@@ -85,7 +162,22 @@ impl<D: DataSource> Runner<D> {
     fn member_status(&self, member: &ModulesRow, sub: &Json) -> Json {
         (sub["status"].as_str())
             .and_then(|s| self.sibling(member, s))
-            .and_then(|s| self.value_of(&s))
+            .and_then(|s| {
+                if self.route(&s) != super::Route::Real {
+                    return self.value_of(&s);
+                }
+                // Entitlements and settings belong to the bound implementation,
+                // not the declaration's substitute for this target.
+                let sync = self.plan.str(s.sync);
+                if sync.is_empty() {
+                    return None;
+                }
+                let body =
+                    json!({ "extension": self.plan.str(s.extension), "sync": sync, "args": {} });
+                let answer =
+                    self.native_slot().hosted_call()?(&serde_json::to_vec(&body).ok()?).ok()?;
+                serde_json::from_slice(&answer).ok()
+            })
             .unwrap_or_default()
     }
 
@@ -97,6 +189,21 @@ impl<D: DataSource> Runner<D> {
         if args["mediation"] == "silent" {
             let why = "mediation \"silent\": no target can promise no UI (LLP 1133.014 D1)";
             return Some(json!({ "error": "NotSupportedError", "message": why }));
+        }
+        if self.route(row) != super::Route::Substitute && !self.owns_ceremony(&sub, args) {
+            let carried = self.members_in(row, args);
+            if carried.len() > 1 {
+                return Some(
+                    json!({ "error": "NotSupportedError", "message": "multiple members need the owner's combined ceremony" }),
+                );
+            }
+            for (option, member) in carried {
+                if self.route(&member) == super::Route::Substitute {
+                    return Some(
+                        json!({ "error": "NotSupportedError", "message": format!("{option}: no implementation bound for {}", self.plan.str(member.extension)) }),
+                    );
+                }
+            }
         }
         let members = self.members_of(row);
         let keys: Vec<String> = args
@@ -154,6 +261,18 @@ impl<D: DataSource> Runner<D> {
                 format!("{option}.mode is \"active\" or \"passive\", not {mode:?}"),
             ));
         }
+        if target() == "android"
+            && !request["context"].is_null()
+            && !matches!(
+                request["context"].as_str(),
+                Some("signin" | "signup" | "continue" | "use")
+            )
+        {
+            return Err((
+                "TypeError",
+                format!("{option}.context must be signin, signup, continue or use"),
+            ));
+        }
         if matches!(mediation, "silent" | "conditional") {
             return Err(unsupported(format!(
                 "mediation {mediation:?} beside {option}: no target can keep it"
@@ -176,7 +295,7 @@ impl<D: DataSource> Runner<D> {
                 target()
             )));
         }
-        let grants = self.data.grants();
+        let grants = self.module_grants();
         let granted = |line: &str, id: &str| {
             grants.lines().any(|l| {
                 let mut words = l.split_whitespace();
@@ -223,19 +342,29 @@ impl<D: DataSource> Runner<D> {
                     )));
                 };
                 if !fetches(grants, back) {
-                    return Err(("SecurityError", format!("grant-missing (web.redirectURI={back} is outside every `net.fetch` line)")));
+                    return Err((
+                        "SecurityError",
+                        format!(
+                            "grant-missing (web.redirectURI={back} is outside every `net.fetch` line)"
+                        ),
+                    ));
                 }
             }
             let can = &status["providers"][name];
             // Beside a passkey, a provider counts only where one sheet holds both (D1).
             let shares = !with_key || can["withPublicKey"] == true;
             match (mode, can[mode] == true && shares) {
-                (_, true) => kept += 1,
+                (_, true) => {
+                    if target() == "android" {
+                        android_identity_words(&provider["android"], mode, &request["context"])?;
+                    }
+                    kept += 1;
+                }
                 ("active", false) => {
                     return Err(unsupported(format!(
                         "{name} offers no active request on {}",
                         target()
-                    )))
+                    )));
                 }
                 // A passive request leaves out what this target cannot offer (D3).
                 _ => {}
@@ -287,7 +416,7 @@ impl<D: DataSource> Runner<D> {
                         let config = p["configURL"].as_str().unwrap_or_default();
                         let known = &sub["providers"][config];
                         let audience = match known["audience"][target()].as_str() {
-                            Some("app") => json!(self.data.app_id()),
+                            Some("app") => json!(self.install_id()),
                             Some(path) => at(p, path).cloned().unwrap_or(Json::Null),
                             None => Json::Null,
                         };
@@ -295,7 +424,7 @@ impl<D: DataSource> Runner<D> {
                             Json::Null => json!(FIELDS),
                             given => given.clone(),
                         };
-                        json!({
+                        let mut described = json!({
                             "provider": known["name"],
                             "configURL": config,
                             "clientId": p["clientId"],
@@ -306,7 +435,11 @@ impl<D: DataSource> Runner<D> {
                             "domainHint": p["domainHint"],
                             "token": if relay { "relay" } else { "native" },
                             "redirectURI": if relay { p["web"]["redirectURI"].clone() } else { Json::Null },
-                        })
+                        });
+                        if target() == "android" && !p["android"].is_null() {
+                            described["android"] = p["android"].clone();
+                        }
+                        described
                     })
                     .collect();
                 let described = json!({
@@ -386,4 +519,150 @@ fn fetches(grants: &str, url: &str) -> bool {
         let target = target.trim_end_matches('/');
         url == target || url.starts_with(&format!("{target}/"))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_android_identity_ticket_applies_the_platform_word_rules() {
+        for name in [
+            "autoSelectEnabled",
+            "filterByAuthorizedAccounts",
+            "requestVerifiedPhoneNumber",
+        ] {
+            for wrong in [json!("true"), Json::Null] {
+                let (error, message) =
+                    android_identity_words(&json!({name: wrong}), "passive", &Json::Null)
+                        .unwrap_err();
+                assert_eq!(error, "TypeError");
+                assert!(message.contains(name));
+            }
+        }
+        let mut words = json!({"requestVerifiedPhoneNumber": true});
+        for (mode, context) in [("passive", Json::Null), ("active", json!("signup"))] {
+            assert_eq!(
+                android_identity_words(&words, mode, &context)
+                    .unwrap_err()
+                    .0,
+                "NotSupportedError"
+            );
+        }
+        assert!(android_identity_words(&words, "passive", &json!("signup")).is_ok());
+        words["filterByAuthorizedAccounts"] = json!(true);
+        assert_eq!(
+            android_identity_words(&words, "passive", &json!("signup"))
+                .unwrap_err()
+                .0,
+            "TypeError"
+        );
+    }
+
+    #[test]
+    fn install_id_overrides_app_audience_without_changing_baked_family() {
+        use exact_kernel::{Kernel, NodeType};
+        use exact_plan::{builder::PlanBuilder, TypeKind, Value};
+
+        struct Named(&'static str);
+        impl DataSource for Named {
+            fn app_id(&self) -> &str {
+                self.0
+            }
+            fn query(&mut self, name: &str, _: &[Value]) -> Result<Value, crate::DataError> {
+                Err(crate::DataError::UnknownSource(name.into()))
+            }
+        }
+
+        let mut b = PlanBuilder::new(exact_kernel::SCHEMA_DIGEST, 1);
+        let string = b.primitive(TypeKind::String);
+        let owner_src = b.source("owner.get", &[], string);
+        b.module(
+            owner_src,
+            ("owner", "owner"),
+            "get",
+            true,
+            false,
+            "never",
+            "",
+            &json!({"takes": ["publicKey"], "ceremony": {"options": "publicKey"}}).to_string(),
+        );
+        let member_src = b.source("sign-in.identity", &[], string);
+        let audience_map = json!({
+            "ios": "app",
+            "macos": "app",
+            "android": "app",
+            "web": "app",
+            "linux": "app",
+            "windows": "app",
+        });
+        b.module(
+            member_src,
+            ("sign-in", "sign-in"),
+            "identity",
+            true,
+            false,
+            "never",
+            "",
+            &json!({
+                "memberOf": "owner.get",
+                "member": "identity",
+                "providers": {
+                    "https://appleid.apple.com": {
+                        "name": "apple",
+                        "audience": audience_map,
+                    }
+                }
+            })
+            .to_string(),
+        );
+        b.node(NodeType::View as u8, None, None, 0, &[], &[], None);
+        let mut plan = b.finish().unwrap();
+        plan.app_id = "com.owner.neutral".into();
+        let owner_row = plan.modules[0].clone();
+        let args = json!({
+            "identity": {
+                "mode": "active",
+                "providers": [{"configURL": "https://appleid.apple.com", "clientId": "c1", "params": {"nonce": "n1"}}]
+            }
+        });
+
+        let mut runner = Runner::boot(
+            plan.clone(),
+            Named("com.owner.neutral"),
+            Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        let ticket: std::collections::BTreeMap<_, _> =
+            runner.members_args(&owner_row, &args).into_iter().collect();
+        assert_eq!(
+            ticket["identity"]["providers"][0]["audience"],
+            "com.owner.neutral"
+        );
+
+        runner.set_install_id(Some("com.owner.joespizza".into()));
+        assert_eq!(runner.data_ref().app_id(), "com.owner.neutral");
+        assert_eq!(runner.install_id(), "com.owner.joespizza");
+        let ticket: std::collections::BTreeMap<_, _> =
+            runner.members_args(&owner_row, &args).into_iter().collect();
+        assert_eq!(
+            ticket["identity"]["providers"][0]["audience"],
+            "com.owner.joespizza"
+        );
+
+        // An empty data-source identity stays empty even with an override.
+        plan.app_id.clear();
+        let mut anon = Runner::boot(
+            plan,
+            Named(""),
+            Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        anon.set_install_id(Some("com.owner.joespizza".into()));
+        assert_eq!(anon.install_id(), "");
+    }
 }

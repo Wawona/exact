@@ -1,5 +1,7 @@
 //! @ref LLP 1133.024 D2, D3 — a received share is one location, and its
 //! files arrive by token after its text.
+use crate::scratch::Scratch;
+use crate::source::{boxed, Source};
 use exact_kernel::{Kernel, PropValue};
 use exact_runner::share_in::{self, Claims, Pending, PendingFile, ShareTarget, SharedFiles};
 use exact_runner::time::{launching_with, Launch};
@@ -31,7 +33,7 @@ component App
         text `${f.name} ${f.type} ${f.size} ${f.path}` testId="file"
 "#;
 
-fn text_of(r: &Runner<NoData>, id: &str) -> Vec<String> {
+fn text_of(r: &Runner<Source>, id: &str) -> Vec<String> {
     let k = r.kernel();
     k.find_by_test_id(id)
         .into_iter()
@@ -49,12 +51,12 @@ fn text_of(r: &Runner<NoData>, id: &str) -> Vec<String> {
         .collect()
 }
 
-fn boot(launch: Launch, location: &str) -> Runner<NoData> {
+fn boot(launch: Launch, location: &str) -> Runner<Source> {
     let plan = contract::compile(SOURCE).unwrap();
     launching_with(launch, || {
         Runner::boot(
             plan,
-            NoData,
+            boxed(NoData),
             Kernel::with_monospace(),
             Default::default(),
             location,
@@ -63,7 +65,7 @@ fn boot(launch: Launch, location: &str) -> Runner<NoData> {
     .unwrap()
 }
 
-fn navigate(r: &mut Runner<NoData>, location: &str) {
+fn navigate(r: &mut Runner<Source>, location: &str) {
     let root = r.kernel().roots()[0];
     r.dispatch(root, exact_runner::Event::Navigate(location.into()))
         .unwrap();
@@ -76,12 +78,14 @@ fn target() -> ShareTarget {
         text: Some("text".into()),
         url: Some("url".into()),
         files: vec![("files".into(), vec!["text/plain".into(), ".md".into()])],
+        claim_acknowledged: false,
     }
 }
 
 #[test]
 fn a_cold_share_shows_its_text_first_with_its_files_pending_then_they_land() {
-    let dir = std::env::temp_dir().join(format!("exact-share-{}", std::process::id()));
+    let dir =
+        Scratch::adopt(std::env::temp_dir().join(format!("exact-share-{}", std::process::id())));
     let inbox = dir.join("inbox");
     let shared = dir.join("shared");
     std::fs::create_dir_all(&inbox).unwrap();
@@ -106,7 +110,7 @@ fn a_cold_share_shows_its_text_first_with_its_files_pending_then_they_land() {
     let token = share_in::token(7.0, 0);
     assert_eq!(
         claimed.location,
-        format!("/share?text=hello%20there&files={token}")
+        format!("/share?text=hello+there&files={token}")
     );
     assert_eq!(
         claimed.line,
@@ -123,7 +127,7 @@ fn a_cold_share_shows_its_text_first_with_its_files_pending_then_they_land() {
     assert_eq!(text_of(&r, "counts"), ["0 2 1"]);
     // The copies land: the files answer under their stored names, never the sender's.
     for (token, files) in claimed.copy(&shared, true) {
-        r.set_shared(&token, files).unwrap();
+        r.set_shared([(token.as_str(), files)]).unwrap();
     }
     assert_eq!(text_of(&r, "counts"), ["2 0 1"]);
     let files = text_of(&r, "file");
@@ -161,12 +165,12 @@ fn a_cold_share_shows_its_text_first_with_its_files_pending_then_they_land() {
         format!("/share?files={}", share_in::token(7.0, 1))
     );
     for (token, files) in again.tokens.clone() {
-        r.set_shared(&token, files).unwrap();
+        r.set_shared([(token.as_str(), files)]).unwrap();
     }
     navigate(&mut r, &again.location);
     assert_eq!(text_of(&r, "counts"), ["0 1 0"]);
     for (token, files) in again.copy(&shared, false) {
-        r.set_shared(&token, files).unwrap();
+        r.set_shared([(token.as_str(), files)]).unwrap();
     }
     assert_eq!(
         text_of(&r, "file"),
@@ -190,14 +194,14 @@ fn a_warm_share_navigates_and_a_token_not_set_this_launch_answers_none() {
     // A token set while the route shows it is read at once, pending then landed.
     let token = share_in::token(1.0, 3);
     navigate(&mut r, &format!("/share?text=new&files={token}"));
-    r.set_shared(
-        &token,
+    r.set_shared([(
+        token.as_str(),
         SharedFiles {
             files: Vec::new(),
             dropped: 0,
             pending: 1,
         },
-    )
+    )])
     .unwrap();
     assert_eq!(text_of(&r, "counts"), ["0 1 0"]);
     let picked = Picked {
@@ -209,14 +213,14 @@ fn a_warm_share_navigates_and_a_token_not_set_this_launch_answers_none() {
         height: None,
         duration: None,
     };
-    r.set_shared(
-        &token,
+    r.set_shared([(
+        token.as_str(),
         SharedFiles {
             files: vec![picked],
             dropped: 0,
             pending: 0,
         },
-    )
+    )])
     .unwrap();
     assert_eq!(text_of(&r, "counts"), ["1 0 0"]);
     // A path outside app:/tmp/shared/ is refused and changes nothing.
@@ -230,7 +234,7 @@ fn a_warm_share_navigates_and_a_token_not_set_this_launch_answers_none() {
         height: None,
         duration: None,
     });
-    assert!(r.set_shared(&token, outside).unwrap().is_none());
+    assert!(r.set_shared([(token.as_str(), outside)]).unwrap().is_none());
     assert_eq!(text_of(&r, "counts"), ["1 0 0"]);
 }
 
@@ -274,9 +278,7 @@ fn the_manifest_and_the_inbox_record_read_as_the_rfc_writes_them() {
 
 #[test]
 fn the_bake_refuses_a_share_target_no_route_matches() {
-    let dir = std::env::temp_dir().join(format!("exact2-share-target-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = Scratch::new(format!("exact2-share-target-{}", std::process::id()));
     std::fs::write(dir.join("app.contract"), SOURCE).unwrap();
     let compile = |action: &str| {
         let manifest = format!(
@@ -298,5 +300,169 @@ fn the_bake_refuses_a_share_target_no_route_matches() {
         "{}",
         refused[0].1
     );
+    // expo/exact#413: the bake admits an action exactly when a share delivered
+    // there reaches the share route by the router's own match, under which a
+    // trailing `/` matches no pattern (the share would open `notfound`).
+    for action in [
+        "/share",
+        "/share?from=sheet",
+        "/share#top",
+        "/share/",
+        "/share//",
+        "//share",
+        "/share/x",
+    ] {
+        let shared = share_in::Incoming {
+            text: Some("hi".into()),
+            ..Default::default()
+        };
+        let at = share_in::location(
+            &ShareTarget {
+                action: action.into(),
+                text: Some("text".into()),
+                ..Default::default()
+            },
+            &shared,
+            |_| String::new(),
+        );
+        let delivered = text_of(&boot(Launch::NONE, &at), "text") == ["hi"];
+        assert_eq!(compile(action).is_ok(), delivered, "{action} as {at}");
+    }
+    let refused = compile("/share/").unwrap_err();
+    assert!(
+        refused[0]
+            .1
+            .ends_with("a path ending in `/` matches no route, so write `/share`"),
+        "{}",
+        refused[0].1
+    );
+    // `share_target.hosts` still requires a matching route.
+    for (action, ok) in [("/share", true), ("/inbox", false)] {
+        let manifest = format!(
+            r#"{{"app": {{"id": "dev.test.share", "name": "Share"}}, "share_target": {{"action": "{action}", "hosts": ["ios", "macos", "android"], "params": {{"text": "text"}}}}}}"#
+        );
+        std::fs::write(dir.join("app.json"), manifest).unwrap();
+        let res = contract::compile_path_all(&dir.join("app.contract"), false);
+        assert_eq!(res.is_ok(), ok, "{action}");
+    }
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+const ACK_SOURCE: &str = r#"routes nav
+  tab home "/"
+    share "/share"
+  notfound
+component App
+  derive here = top(nav)
+  derive files = sharedFiles(here, "files")
+  derive sid = shareId(here)
+  action follow(url: string)
+    nav = go(nav, url)
+  action back
+    nav = back(nav)
+  view
+    column navigationKey=`${here.id}` navigationBack="back" navigate=follow
+      text `${here.url}` testId="url"
+      text `${sid}` testId="sid"
+      text `${files.files.length} ${files.pending}` testId="counts"
+"#;
+
+#[test]
+fn acknowledged_share_id_binds_on_land_carries_across_reload_revokes_and_strips_forged_tokens() {
+    let dir = Scratch::adopt(
+        std::env::temp_dir().join(format!("exact-share-ack-{}", std::process::id())),
+    );
+    let inbox = dir.join("inbox");
+    let shared = dir.join("shared");
+    std::fs::create_dir_all(&inbox).unwrap();
+    std::fs::write(inbox.join("1.txt"), "payload").unwrap();
+
+    let ack_target = ShareTarget {
+        claim_acknowledged: true,
+        ..target()
+    };
+    let uuid = "550e8400-e29b-41d4-a716-446655440000";
+    let share = Pending {
+        text: Some("hi".into()),
+        files: vec![PendingFile {
+            source: inbox.join("1.txt"),
+            name: "1.txt".into(),
+            mime: Some("text/plain".into()),
+            member: Some("files".into()),
+            size: None,
+        }],
+        share_uuid: Some(uuid.into()),
+        ..Pending::default()
+    };
+
+    let mut claims = Claims::new(19.0);
+    let mut claimed = claims.claim(&ack_target, share);
+    let id_token = claimed.share_id_token.clone().expect("minted _exact_share");
+    assert!(claimed
+        .location
+        .contains(&format!("_exact_share={id_token}")));
+
+    // Cold boot: before attachments land, `shareId(here)` is empty while files are pending.
+    let plan = contract::compile(ACK_SOURCE).unwrap();
+    let launch = Launch {
+        shared: claimed.tokens.clone(),
+        share_id_tokens: vec![id_token.clone()],
+        claims: Some(claims),
+        ..Launch::NONE
+    };
+    let mut r = launching_with(launch, || {
+        Runner::boot(
+            plan.clone(),
+            boxed(NoData),
+            Kernel::with_monospace(),
+            Default::default(),
+            &claimed.location,
+        )
+    })
+    .unwrap();
+    assert_eq!(text_of(&r, "sid"), [""]);
+    assert_eq!(text_of(&r, "counts"), ["0 1"]);
+
+    // Land files and bind `shareId`: both become visible.
+    let file_tokens: Vec<String> = claimed.tokens.iter().map(|(t, _)| t.clone()).collect();
+    for (tok, files) in claimed.copy(&shared, false) {
+        r.set_shared([(tok.as_str(), files)]).unwrap();
+    }
+    exact_runner::share_ack::bind_id(&mut r, &id_token, uuid, &file_tokens).unwrap();
+    assert_eq!(text_of(&r, "sid"), [uuid]);
+    assert_eq!(text_of(&r, "counts"), ["1 0"]);
+
+    // Hot reload (`carry` + `boot_carrying`) preserves `shareId` and `sharedFiles`.
+    let carried = r.carry();
+    let mut reloaded = Runner::boot_carrying(
+        plan.clone(),
+        boxed(NoData),
+        Kernel::with_monospace(),
+        &carried,
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    assert_eq!(text_of(&reloaded, "sid"), [uuid]);
+    assert_eq!(text_of(&reloaded, "counts"), ["1 0"]);
+
+    // Revocation on acknowledgement clears both `shareId` and associated file tokens.
+    exact_runner::share_ack::revoke(&mut reloaded, uuid).unwrap();
+    assert_eq!(text_of(&reloaded, "sid"), [""]);
+    assert_eq!(text_of(&reloaded, "counts"), ["0 0"]);
+
+    // Forged `_exact_share` on launch or navigate is stripped from entry URL and returns `""`.
+    let mut forged = Runner::boot(
+        plan,
+        boxed(NoData),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/share?text=spoof&_exact_share=FORGED123456",
+    )
+    .unwrap();
+    assert_eq!(text_of(&forged, "url"), ["/share?text=spoof"]);
+    assert_eq!(text_of(&forged, "sid"), [""]);
+    navigate(&mut forged, "/share?text=warm&_exact_share=FORGED123456");
+    assert_eq!(text_of(&forged, "url"), ["/share?text=warm"]);
+    assert_eq!(text_of(&forged, "sid"), [""]);
 }

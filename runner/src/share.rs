@@ -9,8 +9,8 @@
 //! element as the host draws it now, which needs no grant, since nothing is
 //! written that the app can read.
 
-use crate::agent::{field_num, field_str, quote};
-use crate::save_file::{covered, plain_app_path};
+use crate::json::{field_num, field_str, quote};
+use crate::save_file::plain_app_path;
 use crate::{DataSource, Runner};
 use exact_kernel::ViewId;
 use exact_plan::Value;
@@ -147,8 +147,8 @@ impl Share {
             return Err("needs text=, url= or files=".into());
         }
         if let Some(url) = &self.url {
-            if !absolute_http(url) {
-                return Err("url is not an absolute http: or https: URL".into());
+            if let Some(why) = exact_plan::http_url_refusal(url) {
+                return Err(format!("url is not an absolute http: or https: URL: {why}"));
             }
         }
         Ok(self)
@@ -191,22 +191,6 @@ impl Share {
     }
 }
 
-/// `http://` or `https://` (any case) and a host: what `new URL` and
-/// `URL(string:)` both read as absolute, without a relative form to resolve.
-fn absolute_http(url: &str) -> bool {
-    let lower = url.get(..8).unwrap_or(url).to_ascii_lowercase();
-    let rest = if lower.starts_with("https://") {
-        &url[8..]
-    } else if lower.starts_with("http://") {
-        &url[7..]
-    } else {
-        return false;
-    };
-    !rest.is_empty()
-        && !rest.starts_with(['/', '?', '#'])
-        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
-}
-
 /// One `files=` entry against the running app and the host: an `#id` the
 /// view has, or an `app:/` file the `fs.read` grant covers.
 fn file<D: DataSource>(runner: &Runner<D>, entry: &str, reach: Reach) -> Result<File, String> {
@@ -227,9 +211,7 @@ fn file<D: DataSource>(runner: &Runner<D>, entry: &str, reach: Reach) -> Result<
             "{entry} is neither an app:/ file nor an element's #id"
         ));
     }
-    if !covered(runner.data_ref().grants(), "fs.read", entry) {
-        return Err(format!("{entry} is outside the app's fs.read grants"));
-    }
+    crate::transfer::app_file(runner, entry)?;
     if let Some(reason) = reach.files {
         return Err(reason.into());
     }
@@ -294,9 +276,9 @@ pub fn request<D: DataSource>(runner: &mut Runner<D>, json: &str) -> String {
     let source = field_num(json, "source")
         .filter(|n| *n >= 0.0 && *n <= u32::MAX as f64 && *n == n.trunc())
         .map(|n| n as ViewId);
-    let agent = crate::agent::field_bool(json, "agent");
-    let shown = agent && crate::agent::field_bool(json, "present");
-    let reach = if crate::agent::field_bool(json, "web") {
+    let agent = crate::json::field_bool(json, "agent");
+    let shown = agent && crate::json::field_bool(json, "present");
+    let reach = if crate::json::field_bool(json, "web") {
         Reach::WEB
     } else {
         Reach::APPLE
@@ -346,12 +328,14 @@ pub fn request<D: DataSource>(runner: &mut Runner<D>, json: &str) -> String {
 }
 
 /// The journal line an answered share hold leaves (D2, D6): `tap @t
-/// shared` is `share: shared`; `cancel` is `share: dismissed`.
-pub(crate) fn answered<D: DataSource>(runner: &mut Runner<D>, choice: &str) {
-    runner.log(if choice == "shared" {
-        "share: shared"
-    } else {
-        "share: dismissed"
+/// shared` is `share: shared`; `cancel` is `share: dismissed`, or `share:
+/// refused: <reason>` when the host that presents the hold failed to present
+/// or complete the share and says why (`refused`).
+pub(crate) fn answered<D: DataSource>(runner: &mut Runner<D>, choice: &str, refused: Option<&str>) {
+    runner.log(match (choice, refused) {
+        ("shared", _) => "share: shared".to_owned(),
+        (_, Some(reason)) => format!("share: refused: {reason}"),
+        _ => "share: dismissed".to_owned(),
     });
 }
 

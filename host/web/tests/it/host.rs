@@ -209,7 +209,7 @@ fn the_first_batch_creates_the_tree_with_css_from_the_rows() {
         "semantic tags become elements"
     );
     assert!(
-        batch.contains("font-size:24px;font-weight:700;"),
+        batch.contains("font-size:1.5em;font-weight:700;"),
         "CSS from the rows"
     );
     assert!(batch.contains("display:flex;") && batch.contains("flex-direction:column;"));
@@ -238,20 +238,20 @@ fn later_batches_carry_only_what_changed() {
     assert!(batch.contains("\"text\":"));
     assert!(!batch.contains("\"op\":\"create\""));
 
+    let home = view_with_test_id(&host, "home-screen");
     let change_station = view_with_test_id(&host, "change-station");
     let batch = host.dispatch(change_station, Event::Press);
-    assert!(
-        batch.contains("\"op\":\"destroy\""),
-        "the home screen's arm is torn down"
-    );
+    assert_eq!(view_with_test_id(&host, "home-screen"), home);
     assert!(batch.contains("\"data-testid\":\"stations-screen\""));
     assert!(batch.contains("\"tag\":\"input\""));
     assert!(batch.contains("\"handlers\":[\"input\",\"focus\",\"blur\",\"key\"]"));
     assert!(batch.contains("\"op\":\"children\",\"id\":"));
-    assert!(
-        !batch.contains("\"data-testid\":\"caltrain-main\""),
-        "the unchanged root is not re-sent"
-    );
+    let changes: serde_json::Value = serde_json::from_str(&batch).unwrap();
+    assert!(changes["ops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|op| { op["op"] != "create" || op["props"]["data-testid"] != "caltrain-main" }));
     assert!(batch.contains("\"error\":null"));
 
     let search = view_with_test_id(&host, "station-search");
@@ -291,7 +291,7 @@ fn a_transition_authored_in_contract_reaches_the_page_as_css() {
     let (mut host, batch) = Host::boot(&plan.encode(), NoData, Default::default(), "/").unwrap();
     assert!(batch.contains("opacity:1;"), "{batch}");
     assert!(
-        batch.contains("transition:opacity 0.25s ease-in-out 0s;"),
+        batch.contains("transition:opacity 0.25s ease-in-out 0s,translate 0s ease 0s;"),
         "the easing transition is CSS; the spring is the host's: {batch}"
     );
     let toggle = view_with_test_id_any(&host, "toggle");
@@ -822,9 +822,9 @@ fn editor_hints_and_picker_policy_reach_the_dom_and_update() {
   view
     column
       button "Toggle" press=toggle testId="toggle"
-      input emojiPicker=enabled autocapitalize=(enabled ? "words" : "none") autocorrect=(enabled ? "on" : "off") spellcheck=(enabled ? "true" : "false")
+      input emojiPicker=enabled autocapitalize=(enabled ? "words" : "none") autocorrect=(enabled ? "on" : "off") spellcheck=(enabled ? "true" : "false") writingsuggestions=(enabled ? "true" : "false")
       column contextTarget="source" contextMagnify=enabled
-      textarea autocapitalize=(enabled ? "characters" : "off") autocorrect=(enabled ? "on" : "off") spellcheck=(enabled ? "true" : "false")
+      textarea autocapitalize=(enabled ? "characters" : "off") autocorrect=(enabled ? "on" : "off") spellcheck=(enabled ? "true" : "false") writingsuggestions=(enabled ? "true" : "false")
 "#,
     )
     .unwrap();
@@ -835,24 +835,23 @@ fn editor_hints_and_picker_policy_reach_the_dom_and_update() {
         "/",
     )
     .unwrap();
-    assert!(initial.contains("\"autocapitalize\":\"none\""));
-    assert!(initial.contains("\"autocapitalize\":\"off\""));
-    assert_eq!(initial.matches("\"autocorrect\":\"off\"").count(), 2);
-    assert!(!initial.contains("data-autocapitalize"));
-    assert!(!initial.contains("data-autocorrect"));
-    assert_eq!(initial.matches("\"spellcheck\":\"false\"").count(), 2);
-    assert!(!initial.contains("data-spellcheck"));
-    assert!(initial.contains("\"emojiPicker\":\"false\""));
-    assert!(initial.contains("\"contextMagnify\":\"false\""));
-    assert!(!initial.contains("data-emojipicker"));
-    let id = view_with_test_id(&host, "toggle");
-    let changed = host.dispatch(id, Event::Press);
-    assert!(changed.contains("\"autocapitalize\":\"words\""));
-    assert!(changed.contains("\"autocapitalize\":\"characters\""));
-    assert_eq!(changed.matches("\"autocorrect\":\"on\"").count(), 2);
-    assert_eq!(changed.matches("\"spellcheck\":\"true\"").count(), 2);
-    assert!(changed.contains("\"emojiPicker\":\"true\""));
-    assert!(changed.contains("\"contextMagnify\":\"true\""));
+    let has = |s: &str, k: &str, v: &str, n| {
+        assert_eq!(s.matches(&format!("\"{k}\":\"{v}\"")).count(), n)
+    };
+    let check = |s: &str, c0, c1, b, corr| {
+        has(s, "autocapitalize", c0, 1);
+        has(s, "autocapitalize", c1, 1);
+        has(s, "emojiPicker", b, 1);
+        has(s, "contextMagnify", b, 1);
+        has(s, "autocorrect", corr, 2);
+        has(s, "spellcheck", b, 2);
+        has(s, "writingsuggestions", b, 2);
+    };
+    check(&initial, "none", "off", "false", "off");
+    assert!(!"data-autocapitalize data-autocorrect data-spellcheck data-writingsuggestions data-emojipicker"
+        .split(' ').any(|k| initial.contains(k)));
+    let changed = host.dispatch(view_with_test_id(&host, "toggle"), Event::Press);
+    check(&changed, "words", "characters", "true", "on");
 }
 
 #[test]

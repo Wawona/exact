@@ -234,19 +234,23 @@ fn a_binding_never_reaches_another_files_fn() {
 }
 
 #[test]
-fn a_computed_token_does_not_hide_the_literal_name_and_keywords_are_case_sensitive() {
+fn a_computed_token_does_not_hide_the_literal_name_and_keywords_match_in_any_case() {
+    // #49: a keyword in any case is the keyword, as `motion` reads it
+    // (CSS Values 4 §2.1); a name keeps its case.
     let dir = Dir::new("computed-token");
     dir.write(
         "ui.contract",
-        "keyframes pulse\n  to opacity=0\nkeyframes Linear\n  to opacity=0\ncomponent Card\n  props\n    ease: string\n  view\n    column\n      view animation=`1s ${ease} pulse`\n      view animation=\"Linear 1s\"\n",
+        "keyframes pulse\n  to opacity=0\nkeyframes Linear\n  to opacity=0\nkeyframes Spin\n  to opacity=0\ncomponent Card\n  props\n    ease: string\n  view\n    column\n      view animation=`1s ${ease} pulse`\n      view animation=\"Linear 1s\"\n      view animation=\"ease Linear 1s\"\n      view animation=\"Spin 1S EASE INFINITE\"\n",
     );
     let root = dir.write(
         "app.contract",
-        "use Card from \"./ui.contract\"\nkeyframes pulse\n  to opacity=1\nkeyframes Linear\n  to opacity=1\ncomponent App\n  view\n    Card(ease=\"linear\")\n",
+        "use Card from \"./ui.contract\"\nkeyframes pulse\n  to opacity=1\nkeyframes Linear\n  to opacity=1\nkeyframes Spin\n  to opacity=1\ncomponent App\n  view\n    Card(ease=\"linear\")\n",
     );
     let text = plan(&root);
     assert!(text.contains("pulse__ui"), "{text}");
-    assert!(text.contains("\"Linear__ui 1s\""), "{text}");
+    assert!(text.contains("\"Linear 1s\""), "{text}");
+    assert!(text.contains("\"ease Linear__ui 1s\""), "{text}");
+    assert!(text.contains("\"Spin__ui 1S EASE INFINITE\""), "{text}");
     assert!(!text.contains(" pulse\""), "{text}");
 }
 
@@ -328,6 +332,8 @@ fn compiler_intrinsics_are_never_another_files_names() {
 
 // Round 3 (Astra, Grok, 2026-10-05).
 
+use contract::{compile_for_comparison, ComparisonInput::Path as ComparisonPath};
+
 #[test]
 fn a_whole_attribute_call_resolves_as_the_type_checker_reads_it() {
     let dir = Dir::new("attr-call");
@@ -339,14 +345,26 @@ fn a_whole_attribute_call_resolves_as_the_type_checker_reads_it() {
         "app.contract",
         "use length, Card from \"./ui.contract\"\ncomponent App\n  state length = 0\n  view\n    column\n      Card()\n      view width=\"hi\".length height=10\n",
     );
+    let ordinary = contract::compile_path(&root).unwrap();
+    assert!(ordinary.nodes.iter().filter_map(|n| n.place).any(|id| {
+        let step = &ordinary.place_steps[id.0 as usize];
+        ordinary.str(step.name) == "text"
+            && step.outer.is_some_and(|outer| {
+                ordinary.str(ordinary.place_steps[outer.0 as usize].name) == "Card"
+            })
+    }));
     // The same program with the library's `fn` spelled apart: one plan.
     let flat = dir.write(
         "flat.contract",
         "fn seven(s: string): number = 7\ncomponent App\n  state length = 0\n  view\n    column\n      text \"c\"\n      view width=seven(\"hi\") height=10\n",
     );
     assert_eq!(
-        contract::compile_path(&root).unwrap().encode(),
-        contract::compile_path(&flat).unwrap().encode()
+        compile_for_comparison(ComparisonPath(&root))
+            .unwrap()
+            .encode(),
+        compile_for_comparison(ComparisonPath(&flat))
+            .unwrap()
+            .encode()
     );
 }
 
@@ -409,7 +427,7 @@ fn computed_easings_times_tabs_and_infinities_are_read_as_motion_reads_them() {
     let dir = Dir::new("round4-shorthand");
     dir.write(
         "ui.contract",
-        "keyframes linear\n  to opacity=0\nkeyframes pulse\n  to opacity=0\nkeyframes slide\n  to opacity=0\ncomponent Card\n  props\n    n: number\n  view\n    column\n      view animation=`steps(${n}, jump-end) linear 1s`\n      view animation=\"\tpulse 1s\"\n      view animation=\"inf slide\"\n",
+        "keyframes linear\n  to opacity=0\nkeyframes pulse\n  to opacity=0\nkeyframes slide\n  to opacity=0\ncomponent Card\n  props\n    n: number\n  view\n    column\n      view animation=`steps(${n}, jump-end) linear 1s`\n      view animation=\"\tpulse 1s\"\n      view animation=\"INFINITE slide\"\n",
     );
     let root = dir.write(
         "app.contract",
@@ -419,7 +437,9 @@ fn computed_easings_times_tabs_and_infinities_are_read_as_motion_reads_them() {
     assert!(text.contains("jump-end) linear__ui 1s"), "{text}");
     assert!(text.contains("pulse__ui 1s"), "{text}");
     assert!(!text.contains("pulse__uie"), "{text}");
-    assert!(text.contains("\"inf slide__ui\""), "{text}");
+    // A count in any case; `inf`, which Rust reads as a number and CSS does
+    // not, is no count, and `motion` refuses `inf slide` as two names.
+    assert!(text.contains("\"INFINITE slide__ui\""), "{text}");
 }
 
 #[test]
@@ -504,7 +524,7 @@ fn a_shorthand_motion_refuses_is_not_rewritten_into_one_it_plays() {
     // is checked where it lands; here the rewrite itself is what is tested.
     let root = dir.write(
         "app.contract",
-        "use Card from \"./ui.contract\"\nkeyframes infs\n  to opacity=1\ncomponent App\n  view\n    column\n      Card(a=\"x\")\n      view animation=\"1s 1s infs\"\n",
+        "use Card from \"./ui.contract\"\nkeyframes infs\n  to opacity=1\ncomponent App\n  view\n    column\n      Card(a=\"x\")\n      view animation=\"1s 1s 2s infs\"\n",
     );
     let e = contract::compile_path(&root).err();
     assert!(
@@ -632,9 +652,11 @@ fn a_component_argument_named_surface_is_a_call_like_any_other() {
         "use Card from \"./ui.contract\"\nfn val(): number = 1\ncomponent App\n  view\n    column\n      Card()\n      text `${val()}`\n",
     );
     // The same program with the library's `fn` spelled apart: one plan.
+    // `Card` stays, since a computed argument's row is named by its use's
+    // number, which counts the uses expanded before it.
     let flat = dir.write(
         "flat.contract",
-        "fn two(): number = 2\nfn val(): number = 1\ncomponent App\n  view\n    column\n      Label(surface=two())\n      text `${val()}`\ncomponent Label\n  props\n    surface: number\n  view\n    text `${surface}`\n",
+        "fn two(): number = 2\nfn val(): number = 1\ncomponent App\n  view\n    column\n      Card()\n      text `${val()}`\ncomponent Card\n  view\n    Label(surface=two())\ncomponent Label\n  props\n    surface: number\n  view\n    text `${surface}`\n",
     );
     assert_eq!(
         contract::compile_path(&root).unwrap().encode(),
@@ -1166,6 +1188,48 @@ fn a_bare_timeline_name_joins_the_missing_names() {
     let root = dir.write(
         "app.contract",
         "use Card from \"./ui.contract\"\nkeyframes p\n  to opacity=0\ncomponent App\n  view\n    column\n      Card()\n      view animation=\"p 1s\" animation-timeline=Pending\n",
+    );
+    let e = contract::compile_path(&root).unwrap_err();
+    assert_eq!(e.id, "contract-use-missing", "{e}");
+}
+
+#[test]
+fn resource_gate_respects_file_scope_aliases_and_isolation() {
+    let dir = Dir::new("resource-gate-scope");
+    // Colliding `fn ready` in `res.gate` binds to `panel.contract`'s `ready`,
+    // not `app.contract`'s.
+    dir.write(
+        "panel.contract",
+        "fn ready(x: string): bool = x == \"panel-only\"\ncomponent Panel\n  resource item = fetchItem() when ready(\"panel-only\") as shape string\n  view\n    text item\n",
+    );
+    let root = dir.write(
+        "app.contract",
+        "use Panel from \"./panel.contract\"\nfn ready(x: string): bool = x == \"app-only\"\ncomponent App\n  view\n    Panel()\n",
+    );
+    let text = plan(&root);
+    assert!(text.contains("\"panel-only\""), "{text}");
+    assert!(!text.contains("\"app-only\""), "{text}");
+
+    // `use ... as alias` is expanded inside `res.gate`.
+    dir.write(
+        "util.contract",
+        "fn check(x: string): bool = x == \"alias-ok\"\n",
+    );
+    dir.write(
+        "panel.contract",
+        "use check as ok from \"./util.contract\"\ncomponent Panel\n  resource item = fetchItem() when ok(\"alias-ok\") as shape string\n  view\n    text item\n",
+    );
+    let text = plan(&root);
+    assert!(text.contains("\"alias-ok\""), "{text}");
+
+    // Calling an unimported `fn` from `app.contract` inside `res.gate` is refused.
+    dir.write(
+        "panel.contract",
+        "component Panel\n  resource item = fetchItem() when appOnly(\"a\") as shape string\n  view\n    text item\n",
+    );
+    let root = dir.write(
+        "app.contract",
+        "use Panel from \"./panel.contract\"\nfn appOnly(x: string): bool = x != \"\"\ncomponent App\n  view\n    Panel()\n",
     );
     let e = contract::compile_path(&root).unwrap_err();
     assert_eq!(e.id, "contract-use-missing", "{e}");

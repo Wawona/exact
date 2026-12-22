@@ -4,10 +4,25 @@ use contract_syntax::{Attr, Expr, Span};
 use contract_types::{Scope, Ty};
 use exact_kernel::PropId;
 use exact_plan::{asm::Asm, BindingsRow};
+use std::sync::Arc;
+
+pub(crate) fn may_continue(value: &Expr) -> bool {
+    match value {
+        Expr::Str(s, _) => s == "continuesIfPossible",
+        Expr::Ternary(_, a, b, _)
+        | Expr::Match {
+            some: a, none: b, ..
+        } => may_continue(a) || may_continue(b),
+        _ => true,
+    }
+}
 
 pub(crate) fn check(name: &str, value: &Expr, span: Span) -> Result<(), LowerError> {
     if let Expr::Str(text, _) = value {
         let allowed: Option<&[&str]> = match name {
+            "audiovisualBackgroundPlaybackPolicy" => {
+                Some(&["automatic", "pauses", "continuesIfPossible"])
+            }
             "preload" => Some(&["", "none", "metadata", "auto"]),
             "crossorigin" => Some(&["", "anonymous", "use-credentials"]),
             _ => None,
@@ -25,6 +40,14 @@ pub(crate) fn check(name: &str, value: &Expr, span: Span) -> Result<(), LowerErr
                 .any(|token| !["nodownload", "nofullscreen", "noremoteplayback"].contains(&token))
         {
             return err("lower-attr-value", "unknown controlslist token", span);
+        }
+        // @ref LLP 1042.000 D2 — spelt as HLS spells a variant's RESOLUTION.
+        if name == "preferredMaximumResolution" && resolution(text).is_none() {
+            return err(
+                "lower-attr-value",
+                format!("`{name}` is `<width>x<height>` in pixels, each a whole number above 0, as `1920x1080`"),
+                span,
+            );
         }
     }
     if let Some(number) = numeric_literal(value) {
@@ -55,6 +78,19 @@ pub(crate) fn check(name: &str, value: &Expr, span: Span) -> Result<(), LowerErr
     Ok(())
 }
 
+/// `<width>x<height>`, each a decimal whole number above 0 (RFC 8216
+/// §4.3.4.2's decimal-resolution).
+fn resolution(text: &str) -> Option<(u32, u32)> {
+    let (w, h) = text.split_once('x')?;
+    let whole = |s: &str| {
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse::<u32>().ok())
+            .flatten()
+            .filter(|n| *n > 0)
+    };
+    Some((whole(w)?, whole(h)?))
+}
+
 /// HTML's `<audio>` (LLP 1042 §8): the media node a `video` is, marked so
 /// the web makes an `<audio>`; [`audio_rows`] gives it HTML's box.
 pub(crate) const AUDIO: crate::tags::Tag = crate::tags::Tag {
@@ -81,7 +117,7 @@ pub(crate) fn audio_rows(
     if let Some(a) = attrs.iter().find(|a| {
         matches!(
             a.name.as_str(),
-            "poster" | "playsinline" | "playbackVisibilityThreshold"
+            "poster" | "playsinline" | "playbackVisibilityThreshold" | "preferredMaximumResolution"
         )
     }) {
         return err(
@@ -166,6 +202,16 @@ const METADATA: [(&str, PropId); 4] = [
 /// element: `metadata=` only on `audio` and `video`, and an action or an
 /// offset only on one that claims the session with it.
 pub(crate) fn check_session(tag: &str, attrs: &[Attr]) -> Result<(), LowerError> {
+    if let Some(a) = attrs
+        .iter()
+        .find(|a| a.name == "audiovisualBackgroundPlaybackPolicy" && tag != "video")
+    {
+        return err(
+            "lower-attr-tag",
+            format!("`{}` belongs to a `video`", a.name),
+            a.span,
+        );
+    }
     let media = matches!(tag, "audio" | "video");
     let claims = attrs.iter().any(|a| a.name == "metadata");
     if let Some(a) = attrs
@@ -239,7 +285,7 @@ impl Lowerer<'_> {
                 })
             });
             let value = named
-                .unwrap_or_else(|| Expr::Member(Box::new(a.value.clone()), field.into(), a.span));
+                .unwrap_or_else(|| Expr::Member(Arc::new(a.value.clone()), field.into(), a.span));
             let (code, _) = self.typed_code(&value, scope, locals)?;
             bindings.push(crate::prop_row(prop, code, a.written));
         }

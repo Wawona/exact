@@ -3,6 +3,7 @@
 // launch. It runs once at the app delegate's init and receives journal events
 // in their own main-thread turn, never inside a draw, commit or apply. Its
 // heavier service, `lib<module>_service.dylib`, loads later when it asks.
+import CExact
 import Foundation
 import QuartzCore
 
@@ -139,6 +140,12 @@ public final class ExactLaunchContext {
         let identity = app["CFBundleIdentifier"] as? String ?? Bundle.main.bundleIdentifier ?? "app"
         crashDirectory = base.appendingPathComponent("exact/\(identity)/crashes", isDirectory: true).path
         try? FileManager.default.createDirectory(atPath: crashDirectory, withIntermediateDirectories: true)
+    }
+
+    /// From then on, a Rust panic first writes `{"message", "location"}` as JSON to `path`,
+    /// which a signal handler cannot read once the panic aborts. The first call in a process wins.
+    public func notePanics(at path: String) {
+        exact_note_panics(path)
     }
 
     /// Delivers every event so far, then each new one, in later main-thread turns.
@@ -292,24 +299,25 @@ extension ExactLaunch {
             let took = CACurrentMediaTime() - t
             total += took
             ExactJournal.shared.record("launchPart", ["module": part.module, "ms": took * 1000])
+            ExactEnv.stamp("launch part \(part.module)")
         }
         if total > Self.launchBudget {
             ExactJournal.shared.record("launchBudget", ["ms": total * 1000])
             fputs("exact: launch parts took \(String(format: "%.2f", total * 1000)) ms, over the \(Self.launchBudget * 1000) ms budget\n", stderr)
         }
+        // On iOS the time from here to `didFinishLaunching` is UIKit's.
+        ExactEnv.stamp("launch parts")
     }
 
     static let launchBudget = 0.0005
-
-    /// An input's event timestamp, from which the next navigation is timed.
-    public func input(at timestamp: TimeInterval) { NavigationMarks.shared.input(at: timestamp) }
 }
 
 /// App-reported events, errors and attributes, journaled for a module such as
 /// Observe. The module's service decides what to send.
 public enum ExactEvents {
-    /// Handles the contract's `observe`, `observeAttributes` and `observeError`
-    /// host commands. The compiler sends a record's fields as name, value pairs.
+    /// Handles the contract's `observe`, `observeAttributes`, `observeError` and
+    /// `observeFeedback` host commands. The compiler sends a record's fields as
+    /// name, value pairs.
     static func hostCommand(_ name: String, _ args: [Any]) {
         let pairs = { (from: Int) -> [String: Any] in
             var out: [String: Any] = [:]
@@ -321,6 +329,9 @@ public enum ExactEvents {
         switch name {
         case "observe": log(text(0, ""), attributes: pairs(2), severity: text(1, "info"))
         case "observeAttributes": setGlobalAttributes(pairs(0))
+        case "observeFeedback":
+            let number = { (i: Int) in args.count > i ? (args[i] as? NSNumber)?.doubleValue : nil }
+            reportFeedback(id: text(0, ""), message: text(1, ""), rating: number(2), min: number(3), max: number(4), attributes: pairs(5))
         default: reportError(type: text(1, "ContractError"), message: text(0, ""))
         }
     }
@@ -332,6 +343,14 @@ public enum ExactEvents {
         if let body { f["body"] = body }
         if let displayName { f["displayName"] = displayName }
         ExactJournal.shared.record("app.event", f)
+    }
+
+    /// User feedback (Observe's `reportFeedback`). A blank message is none, and a rating
+    /// without a scale is on 0 to 10.
+    public static func reportFeedback(id: String, message: String, rating: Double? = nil, min: Double? = nil, max: Double? = nil, attributes: [String: Any] = [:]) {
+        var f: [String: Any] = ["id": id, "message": message, "attributes": attributes]
+        for (key, value) in [("rating", rating), ("min", min), ("max", max)] { if let value { f[key] = value } }
+        ExactJournal.shared.record("app.feedback", f)
     }
 
     /// Attributes merged into every later metric and event; per-record keys win.

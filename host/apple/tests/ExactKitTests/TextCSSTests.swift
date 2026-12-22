@@ -8,6 +8,141 @@ import CExact
 final class TextCSSTests: XCTestCase {
     let engine = TextEngine(resolve: { _ in nil })
 
+    func testFontCacheIsBoundedAcrossContinuousSizesAndAxes() {
+        for axes in [false, true] {
+            let engine = TextEngine(resolve: { _ in nil })
+            var peak = 0
+            for i in 0..<1024 {
+                autoreleasepool {
+                    let font = engine.font(size: 14 + CGFloat(i) * 0.005,
+                                           weight: axes ? 301 + i % 397 : 400,
+                                           family: 0, italic: false,
+                                           stretch: axes ? 75 + CGFloat(i % 501) * 0.1 : 100)
+                    let line = CTLineCreateWithAttributedString(NSAttributedString(
+                        string: "Changing font size", attributes: [.font: font]))
+                    XCTAssertGreaterThan(CTLineGetTypographicBounds(line, nil, nil, nil), 0)
+                    peak = max(peak, engine.fonts.count)
+                }
+            }
+            XCTAssertLessThanOrEqual(peak, 256, "axes: \(axes)")
+        }
+    }
+
+    func testFontCacheBoundsDeclaredCascadesAndFeatureVariants() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../../../")
+        let data = try Data(contentsOf: root.appendingPathComponent("host/painted/tests/fonts/RobotoFlex-subset.ttf").standardized)
+        let descriptor = (CTFontManagerCreateFontDescriptorsFromData(data as CFData) as! [CTFontDescriptor])[0]
+        let face = RegisteredFace(family: "Flex", generic: nil, weights: 100...1000,
+                                  stretches: 25...151, italic: false, descriptor: descriptor)
+        let fallback = RegisteredFace(family: "system-ui", generic: 0, weight: 400,
+                                      italic: false, descriptor: descriptor)
+        for (family, numeric) in [(0, 1), (8, 0), (9, 0), (9, 1)] {
+            let engine = TextEngine(resolve: { _ in nil })
+            engine.catalog[8] = [face]
+            engine.catalog[9] = [face, fallback]
+            var peak = 0
+            for i in 0..<1024 {
+                autoreleasepool {
+                    let font = engine.font(size: 16, weight: 400, family: family, italic: false,
+                                           numeric: numeric, variations: [FontAxis(tag: 0x77676874, value: 300 + Float(i) * 0.1)])
+                    XCTAssertEqual(CTFontGetSize(font as CTFont), 16)
+                    peak = max(peak, engine.fonts.count)
+                }
+            }
+            XCTAssertLessThanOrEqual(peak, 256, "family: \(family), numeric: \(numeric)")
+        }
+    }
+
+    func testFontCacheBoundsPlatformControlVariants() {
+        let engine = TextEngine(resolve: { _ in nil })
+        let base = engine.font(size: 16, weight: 400, family: 0, italic: false)
+        let controlID: UInt16 = 9
+        engine.registerControlFont(base, family: controlID)
+        let family = Int(controlID)
+        for axes in [false, true] {
+            var peak = 0
+            for i in 0..<1024 {
+                autoreleasepool {
+                    let size = 14 + CGFloat(i) * 0.005
+                    let font = engine.font(size: size, weight: 400, family: family, italic: false,
+                                           stretch: axes ? 75 + CGFloat(i % 501) * 0.1 : 100)
+                    XCTAssertEqual(CTFontGetSize(font as CTFont), size, accuracy: 0.00001)
+                    peak = max(peak, engine.fonts.count)
+                }
+            }
+            XCTAssertLessThanOrEqual(peak, 256, "axes: \(axes)")
+        }
+        XCTAssertTrue(engine.font(size: 16, weight: 400, family: family, italic: false) === base)
+    }
+
+    func testTheControlFontUsesAuthoredWidth() {
+        let family = UInt16.max
+        let base = FieldChromeCache().body
+        engine.registerControlFont(base, family: family)
+        let weight = TextEngine.controlWeight(base)
+        let wdth: UInt32 = 0x77647468
+        func width(_ font: PlatformFont) -> Double {
+            let line = CTLineCreateWithAttributedString(NSAttributedString(string: "Handgloves", attributes: [.font: font]))
+            return CTLineGetTypographicBounds(line, nil, nil, nil)
+        }
+        for (stretch, axes) in [(CGFloat(75), []), (100, [FontAxis(tag: wdth, value: 75)])] {
+            let font = engine.font(size: base.pointSize, weight: weight, family: Int(family), italic: false,
+                                   stretch: stretch, variations: axes)
+            let drawn = CTFontCopyVariation(font as CTFont) as? [NSNumber: NSNumber]
+            XCTAssertEqual(drawn?[wdth as NSNumber]?.doubleValue, 75)
+            XCTAssertLessThan(width(font), width(base))
+        }
+    }
+
+    func testTheControlFontKeepsItsItalicWeight() throws {
+        let family = UInt16.max
+        let weights = Array(stride(from: 100, through: 900, by: 100)) + [550]
+        let bold = PlatformFont.boldSystemFont(ofSize: 17)
+        for (base, weights) in [(FieldChromeCache().body, weights), (bold, [300])] {
+            engine.registerControlFont(base, family: family)
+            for weight in weights {
+                let font = engine.font(size: 17, weight: weight, family: Int(family), italic: true)
+                let upright = engine.font(size: 17, weight: weight, family: Int(family), italic: false)
+                let detail = "Base \(base.fontName), weight \(weight), italic \(font.fontName), upright \(upright.fontName)"
+                let traits = CTFontGetSymbolicTraits(font as CTFont)
+                XCTAssertTrue(traits.contains(.traitItalic), detail)
+                let slantedWeight = try XCTUnwrap(TextEngine.cssWeight(of: font), detail)
+                let uprightWeight = try XCTUnwrap(TextEngine.cssWeight(of: upright), detail)
+                // The italic and upright faces can round the interpolated weight differently.
+                XCTAssertLessThanOrEqual(abs(slantedWeight - uprightWeight), weight.isMultiple(of: 100) ? 0 : 1, detail)
+                if weight == 300 { XCTAssertFalse(traits.contains(.traitBold), detail) }
+            }
+        }
+    }
+
+    func testFontCacheEvictionAndPressurePreserveLiveTextAndCheckpoints() {
+        let engine = TextEngine(resolve: { _ in nil })
+        let font = engine.font(size: 16, weight: 400, family: 0, italic: false, numeric: 1)
+        let line = CTLineCreateWithAttributedString(NSAttributedString(string: "0123456789", attributes: [.font: font]))
+        let width = CTLineGetTypographicBounds(line, nil, nil, nil)
+        let saved = engine.fonts
+        XCTAssertTrue(engine.font(size: 16, weight: 400, family: 0, italic: false, numeric: 1) === font)
+        XCTAssertEqual(engine.fonts.count, saved.count)
+        let checkpoint = engine.checkpoint()
+        for i in 0..<1024 {
+            autoreleasepool {
+                _ = engine.font(size: 20 + CGFloat(i) * 0.005, weight: 400, family: 0, italic: false)
+            }
+        }
+        XCTAssertFalse(engine.fonts.values.contains { $0 === font })
+        XCTAssertEqual(CTLineGetTypographicBounds(line, nil, nil, nil), width)
+        let rebuilt = engine.font(size: 16, weight: 400, family: 0, italic: false, numeric: 1)
+        XCTAssertTrue(CFEqual(font as CTFont, rebuilt as CTFont))
+        engine.install(nil)
+        XCTAssertTrue(engine.fonts.isEmpty)
+        engine.restore(checkpoint)
+        XCTAssertEqual(engine.fonts, saved)
+        engine.dropCold()
+        XCTAssertTrue(engine.fonts.isEmpty)
+        XCTAssertEqual(CTLineGetTypographicBounds(line, nil, nil, nil), width)
+        XCTAssertTrue(CFEqual(font as CTFont, engine.font(size: 16, weight: 400, family: 0, italic: false, numeric: 1) as CTFont))
+    }
+
     func testRuntimeInstalledFamiliesSelectTheirOwnFacesAndWidths() throws {
         guard !TextEngine.installedFaces("Arial").isEmpty,
               !TextEngine.installedFaces("Menlo").isEmpty else { throw missing("fonts", "Arial or Menlo unavailable") }
@@ -21,7 +156,7 @@ final class TextCSSTests: XCTestCase {
                 rows.withUnsafeMutableBufferPointer { buffer in
                     var catalog = ExactFontCatalog()
                     catalog.faces = UnsafePointer(buffer.baseAddress); catalog.count = buffer.count
-                    withUnsafePointer(to: &catalog) { engine.install($0) }
+                    engine.install(TextEngine.FontCatalog(catalog))
                 }
             }
         }
@@ -287,7 +422,7 @@ final class TextCSSTests: XCTestCase {
                 faces.withUnsafeMutableBufferPointer { rows in
                     var catalog = ExactFontCatalog()
                     catalog.faces = UnsafePointer(rows.baseAddress); catalog.count = rows.count
-                    withUnsafePointer(to: &catalog) { engine.install($0) }
+                    engine.install(TextEngine.FontCatalog(catalog))
                 }
             }
         }
@@ -299,13 +434,67 @@ final class TextCSSTests: XCTestCase {
         XCTAssertEqual(drawn(700), 600, "700 matches the 600 face, drawn at its declared weight")
     }
 
+    func testInlineOpticalSizingSurvivesEitherKeyOrder() throws {
+        let settings = #""font_variation_settings":[["opsz",20]]"#
+        let axis = FontAxis(tag: 0x6f70737a, value: 20)
+        let cases: [(String, [FontAxis])] = [
+            ("", []),
+            (#""font_optical_sizing":"auto""#, []),
+            (#""font_optical_sizing":"none""#, [.ownOpticalSize]),
+            (#""font_optical_sizing":"auto","# + settings, [axis]),
+            (#""font_optical_sizing":"none","# + settings, [.ownOpticalSize, axis]),
+            (settings + #", "font_optical_sizing":"none""#, [.ownOpticalSize, axis]),
+        ]
+        for fields in [#""op":"paragraph","id":1"#, #""id":1,"op":"paragraph""#] {
+            for (style, expected) in cases {
+                let wire = """
+                {"ops":[{\(fields),"runs":[{"id":2,"parent":1,"props":{"text":"text"},"style":{\(style)}}]}]}
+                """
+                let batch = Batch.decode(Data(wire.utf8))
+                XCTAssertNil(batch.error)
+                let inline = try XCTUnwrap(batch.ops.first?.runs.first)
+                XCTAssertEqual(inline.run(dark: false).variations, expected, wire)
+            }
+        }
+    }
+
+    func testInlineOpticalSizingPaintsAtTheMeasuredWidth() throws {
+        let parts = ["The quick ", "brown fox", " jumps over the lazy dog"]
+        let bytes = Array(parts.joined().utf8)
+        let measured = bytes.withUnsafeBufferPointer { text in
+            var run = ExactTextRun()
+            run.text = text.baseAddress; run.len = text.count
+            run.font_size = 12; run.font_weight = 400; run.font_stretch = 100
+            run.optical_sizing_none = 1
+            return withUnsafePointer(to: &run) { runs in
+                var request = ExactMeasureRequest()
+                request.runs = runs; request.count = 1; request.strut = runs.pointee; request.width = -1
+                return engine.measure(request).width
+            }
+        }
+        let runs = parts.enumerated().map { index, text in
+            """
+            {"id":\(index + 2),"parent":1,"paint":true,"props":{"text":"\(text)"},
+             "style":{"font_size":12,"font_optical_sizing":"none","text_color":\(index == 1 ? "[255,0,0,255]" : "[0,0,0,255]")}}
+            """
+        }.joined(separator: ",")
+        for fields in [#""op":"paragraph","id":1"#, #""id":1,"op":"paragraph""#] {
+            let batch = Batch.decode(Data("{\"ops\":[{\(fields),\"runs\":[\(runs)]}]}".utf8))
+            XCTAssertNil(batch.error)
+            let painted = try XCTUnwrap(batch.ops.first).runs.map { $0.run(dark: false) }
+            XCTAssertEqual(painted.count, parts.count)
+            let paragraph = engine.paragraph(spec(painted), width: .infinity)
+            XCTAssertEqual(Float(paragraph.width), measured, accuracy: 0.01, fields)
+        }
+    }
+
     /// LLP 1019 D9: `font-variation-settings` draws after the weight, the
     /// width and the size, each axis it names winning; `font-stretch` on a
     /// platform face is its `wdth`, as Chrome and WebKit set San Francisco's;
     /// `font-optical-sizing: none` leaves `opsz` to the face.
     func testFontVariationSettingsWinAndAPlatformFaceStretches() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../../../")
-        let flex = try Data(contentsOf: root.appendingPathComponent("host/linux/tests/fonts/RobotoFlex-subset.ttf").standardized)
+        let flex = try Data(contentsOf: root.appendingPathComponent("host/painted/tests/fonts/RobotoFlex-subset.ttf").standardized)
         let engine = TextEngine(resolve: { _ in nil }, read: { _ in flex })
         let family = Array("Flex".utf8), source = Array("flex.ttf".utf8)
         family.withUnsafeBufferPointer { f in
@@ -318,7 +507,7 @@ final class TextCSSTests: XCTestCase {
                 var catalog = ExactFontCatalog()
                 withUnsafePointer(to: &face) { row in
                     catalog.faces = row; catalog.count = 1
-                    withUnsafePointer(to: &catalog) { engine.install($0) }
+                    engine.install(TextEngine.FontCatalog(catalog))
                 }
             }
         }
@@ -351,7 +540,7 @@ final class TextCSSTests: XCTestCase {
     /// a range as its value nearest the request (CSS Fonts 4 §5.2).
     func testADeclaredRangeDrawsEachWeightAndWidthOnTheAxes() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../../../")
-        let flex = try Data(contentsOf: root.appendingPathComponent("host/linux/tests/fonts/RobotoFlex-subset.ttf").standardized)
+        let flex = try Data(contentsOf: root.appendingPathComponent("host/painted/tests/fonts/RobotoFlex-subset.ttf").standardized)
         let engine = TextEngine(resolve: { _ in nil }, read: { _ in flex })
         let family = Array("Flex".utf8), source = Array("flex.ttf".utf8)
         family.withUnsafeBufferPointer { f in
@@ -364,7 +553,7 @@ final class TextCSSTests: XCTestCase {
                 var catalog = ExactFontCatalog()
                 withUnsafePointer(to: &face) { row in
                     catalog.faces = row; catalog.count = 1
-                    withUnsafePointer(to: &catalog) { engine.install($0) }
+                    engine.install(TextEngine.FontCatalog(catalog))
                 }
             }
         }
@@ -451,7 +640,7 @@ final class TextCSSTests: XCTestCase {
             rows.withUnsafeMutableBufferPointer { buffer in
                 var catalog = ExactFontCatalog()
                 catalog.faces = UnsafePointer(buffer.baseAddress); catalog.count = buffer.count
-                withUnsafePointer(to: &catalog) { engine.install($0) }
+                engine.install(TextEngine.FontCatalog(catalog))
             }
         }
         // The kernel's FontVariantLigatures bits: 1 common-ligatures,

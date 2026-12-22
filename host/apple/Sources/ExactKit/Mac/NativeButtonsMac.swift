@@ -16,6 +16,31 @@ import AppKit
 /// its node's, offered where the node offers it (X84): a `contextPopover`.
 final class NativeButtonCellMac: NSButtonCell {
     private var owner: NodeView? { (controlView as? NativeButtonMac)?.owner }
+    var imagePadding: NSEdgeInsets?
+    var borderlessImage: Bool { !isBordered && imagePosition == .imageOnly && image != nil }
+    private func menuContent(_ rect: NSRect) -> NSRect? {
+        guard (controlView as? NativeButtonMac)?.written?.face.macMenuRow == true,
+              let p = owner?.kernelPadding, p.count == 4 else { return nil }
+        let top = p[0] ?? 0, right = p[1] ?? 0, bottom = p[2] ?? 0, left = p[3] ?? 0
+        return NSRect(x: rect.minX + left, y: rect.minY + (controlView?.isFlipped == false ? bottom : top),
+            width: max(0, rect.width - left - right), height: max(0, rect.height - top - bottom))
+    }
+    override func imageRect(forBounds rect: NSRect) -> NSRect {
+        if let content = menuContent(rect) { return super.imageRect(forBounds: content) }
+        guard borderlessImage, let p = imagePadding else { return super.imageRect(forBounds: rect) }
+        let content = NSRect(x: rect.minX + p.left, y: rect.minY + (controlView?.isFlipped == false ? p.bottom : p.top),
+            width: max(0, rect.width - p.left - p.right), height: max(0, rect.height - p.top - p.bottom))
+        return super.imageRect(forBounds: content)
+    }
+    // AppKit's borderless push cell supplies empty focus bounds and, for
+    // some symbols, no mask. Let AppKit ring the image's alpha instead.
+    override func focusRingMaskBounds(forFrame cellFrame: NSRect, in controlView: NSView) -> NSRect {
+        borderlessImage ? imageRect(forBounds: cellFrame) : super.focusRingMaskBounds(forFrame: cellFrame, in: controlView)
+    }
+    override func drawFocusRingMask(withFrame cellFrame: NSRect, in controlView: NSView) {
+        guard borderlessImage, let image else { super.drawFocusRingMask(withFrame: cellFrame, in: controlView); return }
+        drawImage(image, withFrame: imageRect(forBounds: cellFrame), in: controlView)
+    }
     /// AppKit's highlight while the mouse holds it, and a held press's beside it (HeldState.swift).
     override var isHighlighted: Bool {
         get { super.isHighlighted || owner?.holds("active") == true }
@@ -33,6 +58,11 @@ final class NativeButtonCellMac: NSButtonCell {
     /// LLP 1138), as UIKit's configuration's content insets place it; a
     /// bezel's title stays AppKit's, centred in its bezel.
     override func titleRect(forBounds rect: NSRect) -> NSRect {
+        if let content = menuContent(rect) {
+            let title = super.titleRect(forBounds: content)
+            // An AppKit button's own text inset is not part of a menu item's title rect.
+            return image == nil ? NSRect(x: content.minX, y: title.minY, width: content.width, height: title.height) : title
+        }
         guard !isBordered, let p = owner?.kernelPadding, p.count == 4 else { return super.titleRect(forBounds: rect) }
         let left = p[3] ?? 0, right = p[1] ?? 0
         guard left > 0 || right > 0 else { return super.titleRect(forBounds: rect) }
@@ -62,7 +92,11 @@ final class NativeButtonCellMac: NSButtonCell {
 final class NativeButtonMac: NSButton {
     override class var cellClass: AnyClass? { get { NativeButtonCellMac.self } set {} }
     weak var owner: NodeView?
-    override var focusRingMaskBounds: NSRect { uncovered(super.focusRingMaskBounds) }
+    override var focusRingMaskBounds: NSRect {
+        // NSButton bypasses its cell's focus bounds for borderless images.
+        guard let cell = cell as? NativeButtonCellMac, cell.borderlessImage else { return uncovered(super.focusRingMaskBounds) }
+        return uncovered(cell.focusRingMaskBounds(forFrame: bounds, in: self))
+    }
     override func accessibilityAttributeValue(_ attribute: NSAccessibility.Attribute) -> Any? {
         if attribute.rawValue == "AXEnabled", owner?.ariaUnavailable == true { return false }
         return super.accessibilityAttributeValue(attribute)
@@ -101,7 +135,8 @@ final class NativeButtonMac: NSButton {
         var accent: NSColor?
         var destructive: Bool
         var red: Bool
-        var enabled: Bool
+        /// The author's `disabled`, as written: none and `false` both leave the button enabled.
+        var disabled: String?
         var label: String?
         var testId: String?
         var selected: Bool
@@ -119,7 +154,7 @@ final class NativeButtonMac: NSButton {
             face.rows.subtitle["written"] = nil; theirs.rows.subtitle["written"] = nil
             face.rows.symbol["written"] = nil; theirs.rows.symbol["written"] = nil
             return face == theirs && accent == other.accent && destructive == other.destructive && red == other.red
-                && enabled == other.enabled && appearance == other.appearance
+                && disabled == other.disabled && appearance == other.appearance
         }
     }
     var written: Written?
@@ -179,8 +214,8 @@ final class NativeButtonMac: NSButton {
                 title.addAttribute(.foregroundColor, value: color, range: NSRange(location: 0, length: title.length))
                 attributedTitle = title
             }
-            if let color = ButtonConfigurationMac.color(rows.symbol["tint_color"], appearance: owner.effectiveAppearance, accent: written.accent), let base = image {
-                let path = written.face.symbol.map(FaceSymbol.isPath) == true
+            if written.face.symbol.map(FaceSymbol.isOriginal) != true, let color = ButtonConfigurationMac.color(rows.symbol["tint_color"], appearance: owner.effectiveAppearance, accent: written.accent), let base = image {
+                let path = written.face.symbol.map(FaceSymbol.isCustom) == true
                 let shown = path ? FaceSymbol.tinted(base, color)
                     : base.withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [color]))
                         ?? (base.isTemplate ? FaceSymbol.tinted(base, color) : nil)
@@ -242,8 +277,8 @@ final class NativeButtonMac: NSButton {
             return
         }
         if name == "Enter" { return }
-        // An authored radio group's arrows (Radios.swift, `ariaRadioKey`).
-        if owner.presenter?.controls.radioKey(owner, name, held: KeyCodes.held(event.modifierFlags)) == true { return }
+        // A painted radio group's or tablist's keys (RoleKeys.swift).
+        if owner.presenter?.controls.roleKey(owner, name, held: KeyCodes.held(event.modifierFlags)) == true { return }
         super.keyDown(with: event)
     }
     /// Return's press of a dialog's default button: AppKit's own click, its
@@ -259,7 +294,7 @@ final class NativeButtonMac: NSButton {
     /// presses Delete. The agent's window is never key, so its every click
     /// counts here as at a node (`NodeView.everyClickCounts`): without it a
     /// destructive button took no click from the driver at all.
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { NodeView.everyClickCounts || super.acceptsFirstMouse(for: event) }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { NodeView.countsFirstMouse(event) || super.acceptsFirstMouse(for: event) }
     // `pointerdown`/`pointerup` (LLP 1005 §Events): AppKit's tracking loop
     // takes the button's mouse events, so the node hears them here. The up
     // goes before the action the loop sends, DOM's order.
@@ -277,6 +312,7 @@ final class NativeButtonMac: NSButton {
         clicked = false
         tracked = event
         super.mouseDown(with: event)
+        owner?.holdPresenter?.mouseLayoutPan.trackingEnded(event)
         tracked = nil
         owner?.pointerReleased(nil)
         // The loop ends a click with the action; the second of two is then
@@ -295,9 +331,14 @@ final class NativeButtonMac: NSButton {
     private var heldContact = false
     private var cancelsHeldContact = false
     func beginHeldContact() { heldContact = true }
-    func cancelHeldContact() { if heldContact { cancelsHeldContact = true } }
+    func cancelHeldContact() { if heldContact || tracked != nil { cancelsHeldContact = true } }
     override func sendAction(_ action: Selector?, to target: Any?) -> Bool {
+        if let tracked { owner?.holdPresenter?.mouseLayoutPan.trackingEnded(tracked) }
+        // This guards cancellation, independent of re-entry. AppKit has no cancelled mouse-up.
         guard !cancelsHeldContact else { return false }
+        // A release AppKit tracked to its laid-out frame, where a move no longer shows the face, is no click, as one off
+        // the face is: neither its press nor its double click
+        if let release = trackedClick, let owner, !owner.pressInside(release.locationInWindow) { return false }
         clicked = true
         owner?.pointerReleased(nil)
         return super.sendAction(action, to: target)
@@ -306,11 +347,11 @@ final class NativeButtonMac: NSButton {
 
 extension NodeView {
     /// A `button appearance="auto"` (LLP 1069.011 D3).
-    var isNativeButton: Bool { kind == "control" && props["type"] == "button" }
+    package var isNativeButton: Bool { kind == "control" && props["type"] == "button" }
 
     /// Where a native control sits: the isolation container's content when
     /// the glass-group pass made one (D9), else the node.
-    var controlMount: NSView {
+    package var controlMount: NSView {
         if #available(macOS 26.0, *), let isolation = glassIsolation as? NSGlassEffectContainerView, let content = isolation.contentView {
             return content
         }
@@ -329,16 +370,20 @@ extension NodeView {
 
     /// D4: the button's action is what a custom button's click does, once.
     /// The target is this node or, without a handler, the nearest ancestor
-    /// with one whose box holds the click (refused at a disabled or inert
-    /// one), as iOS resolves it. The focus stays where it is, for a click,
-    /// for Space on the focused button and for Return's press of a default
-    /// button alike (LLP 1115.000 D7.1): the action's own `focus()` is what
-    /// moves it. Then `press` and the canvas's pointer return. `mouse`: the
+    /// with one, if its box holds the point the mouse was released at, or
+    /// the button's centre for a key or an assistive press, each where it
+    /// shows; a miss there, or a disabled or inert one, presses nothing, as
+    /// iOS resolves it. The focus stays where it is, for a click, for Space
+    /// on the focused button and for Return's press of a default button
+    /// alike (LLP 1115.000 D7.1): the action's own `focus()` is what moves
+    /// it. Then `press` and the canvas's pointer return. `mouse`: the
     /// mouse's press AppKit sent the action for, whose point the press
     /// carries (`Presenter.pressPoint`); a key's has none.
     func activateNative(mouse: NSEvent? = nil) {
         guard let presenter, !disabled, !inert else { return }
-        let click = convert(NSPoint(x: bounds.midX, y: bounds.midY), to: nil)
+        // Through the transforms that show a box elsewhere, as a layout transition moving it does, which AppKit's
+        // `convert` leaves out
+        let point = mouse?.locationInWindow ?? drawnPoint(NSPoint(x: bounds.midX, y: bounds.midY))
         var target: NodeView?, bubbled = false
         var path = PressPath()
         var at: NSView? = self
@@ -348,7 +393,9 @@ extension NodeView {
                 path.nodes.append(PressNode(node, bubbled: bubbled))
                 // Its own command is a press as its handler is (a close row in a dialog).
                 if node.pressable {
-                    if bubbled || node.bounds.contains(node.convert(click, from: nil)) { target = node }
+                    // Its own press is the action AppKit sent, whose release `sendAction` tested; an ancestor's by where
+                    // it shows, a release as a click is tested and a key's centre by the box alone, with no pointer's slop
+                    if bubbled || node === self || (mouse == nil ? node.bounds.contains(node.local(point)) : node.pressInside(point)) { target = node }
                     break
                 }
             }
@@ -378,13 +425,13 @@ extension NodeView {
     /// LLP 1121 D9).
     /// A field of the author's own (`appearance="none"`) is their box, and
     /// inherits as text does.
-    var fieldInk: NSColor {
+    package var fieldInk: NSColor {
         showsOwnTextColor || !isNativeTextControl ? color("text_color", SystemColor.canvasText) : ThemeRoles.color("FieldText", in: self, or: SystemColor.canvasText)
     }
 
     /// Whether the author wrote the style row `key` on this node (it is false of a value the node only
     /// inherits and of a row the compiler implied), as iOS reads it.
-    func wrote(_ key: String) -> Bool {
+    package func wrote(_ key: String) -> Bool {
         guard case .array(let rows)? = style["written"] else { return false }
         return rows.contains(.string(key))
     }
@@ -404,7 +451,9 @@ extension ControlHost {
     }
 
     /// Its look, face, accent, enabled state and accessibility, written only
-    /// when one of them changes.
+    /// when one of them changes. The enabled state is written only when the
+    /// author's `disabled` changes, so a hatch's `isEnabled` holds through a
+    /// redraw; a new button has none and is enabled.
     func configureNative(_ button: NativeButtonMac, _ owner: NodeView, accent: NSColor?) {
         defer { button.written?.active.present(on: owner, down: button.isEnabled && button.cell?.isHighlighted == true) }
         let face = self.face(owner.id)
@@ -415,7 +464,7 @@ extension ControlHost {
         let red = destructive && !owner.wrote("accent_color")
         let accent = red ? NSColor.systemRed : accent
         let written = NativeButtonMac.Written(
-            face: face, active: NativeButtonState(owner), accent: accent, destructive: destructive, red: red, enabled: !owner.disabled,
+            face: face, active: NativeButtonState(owner), accent: accent, destructive: destructive, red: red, disabled: owner.props["disabled"],
             label: owner.authoredLabel ?? face.title, testId: owner.props["testId"],
             selected: owner.props["accessibilitySelected"] == "true" || owner.checkedRole.map { $0.role == "radio" && $0.checked } == true,
             expanded: owner.props["accessibilityExpanded"],
@@ -429,10 +478,11 @@ extension ControlHost {
             presenter.session?.log("buttonStyle `\(face.style ?? "")` is not a button style; drawing bordered")
         }
         let redraw = button.written.map { !$0.draws(as: written) } ?? true
+        let disables = button.written?.disabled != written.disabled
         button.written = written
         if redraw {
             let (look, glass) = button.configureBase {
-                button.isEnabled = written.enabled
+                if disables { button.isEnabled = !owner.disabled }
                 return ButtonConfigurationMac.apply(face, to: button, appearance: owner.effectiveAppearance, accent: accent, destructive: destructive, red: red)
             }
             button.drawn = look
@@ -458,7 +508,7 @@ extension ControlHost {
         let face = button.written?.face ?? ButtonFace()
         let rows = ButtonConfigurationMac.observation(face, button: button)
         var standIns = rows.compactMapValues { ($0 as? [String: Any])?["standIn"] as? String }
-        let mapped = ButtonFace.drawn(face.macos)
+        let mapped = ButtonConfigurationMac.look(face)
         if mapped.standIn || mapped.name != button.drawn {
             standIns["buttonStyle"] = "AppKit draws \(button.drawn) for \(face.style ?? "")"
         }
@@ -469,7 +519,7 @@ extension ControlHost {
                 "symbol": FaceSymbol.observed(face.symbol, icon: face.symbolIcon) as Any, "enabled": button.isEnabled,
                 "rows": rows, "standIns": standIns, "imagePosition": button.imagePosition.rawValue,
                 "pointerEvents": button.written?.interactive == false ? "none" : "auto",
-                "size": [Agent.r2(button.frame.width), Agent.r2(button.frame.height)]]
+                "size": [InspectionValue.r2(button.frame.width), InspectionValue.r2(button.frame.height)]]
     }
 }
 extension Presenter {

@@ -78,30 +78,31 @@ fn refusal(id: &str, message: String, span: Span) -> CompileError {
     }
 }
 
-/// Whether one written length is a terminal length: a base scale name is,
-/// cells in the terminal's column (LLP 1121 stage 11 B2).
-fn cell_length(part: &str) -> bool {
+/// Whether one written length is a terminal length on `row`: a base scale
+/// name is, cells in the terminal's column (LLP 1121 stage 11 B2), and so is
+/// a size keyword the row takes (LLP 1001.001 D5): content sizes are whole
+/// cells.
+fn cell_length(part: &str, row: StyleId) -> bool {
     let part = part.trim();
-    matches!(
-        part,
-        "0" | "auto" | "none" | "min-content" | "max-content" | "fit-content"
-    ) || part.ends_with('%')
+    matches!(part, "0" | "auto" | "none")
+        || exact_kernel::SizeKeyword::parse(part).is_some_and(|k| row.admits_size_keyword(k))
+        || part.ends_with('%')
         || exact_kernel::style::cells::parse(part).is_some()
         || exact_kernel::style::scale::is_base(part)
 }
 
-/// The literal lengths in `value` that are not in cells.
-fn non_cells(value: &Expr, out: &mut Vec<String>) {
+/// The literal lengths in `value` that are not in cells on `row`.
+fn non_cells(value: &Expr, row: StyleId, out: &mut Vec<String>) {
     match value {
         Expr::Number(n, _) if *n != 0.0 => out.push(format!("{n}")),
         Expr::Str(text, _) => out.extend(
             text.split_whitespace()
-                .filter(|p| !cell_length(p))
+                .filter(|p| !cell_length(p, row))
                 .map(str::to_string),
         ),
         Expr::Ternary(_, yes, no, _) => {
-            non_cells(yes, out);
-            non_cells(no, out);
+            non_cells(yes, row, out);
+            non_cells(no, row, out);
         }
         _ => {}
     }
@@ -109,6 +110,26 @@ fn non_cells(value: &Expr, out: &mut Vec<String>) {
 
 fn check_attrs(tag: &str, attrs: &[contract_syntax::Attr], errors: &mut Vec<CompileError>) {
     for a in attrs {
+        if matches!(a.name.as_str(), "compositionstart" | "compositionend") {
+            let msg = format!(
+                "`{}` on `{tag}`: a terminal receives finished text with no IME composition",
+                a.name
+            );
+            errors.push(refusal("terminal-refused", msg, a.span));
+            continue;
+        }
+        if matches!(
+            contract_syntax::media::base_attr(&a.name),
+            "top" | "bottom" | "left" | "right" | "inset"
+        ) && matches!(&a.value, Expr::Str(v, _) if exact_kernel::position_try::anchor::names_anchor(v))
+        {
+            errors.push(refusal(
+                "terminal-anchor-inset",
+                "anchor() popover insets are not built for terminal entries".into(),
+                a.span,
+            ));
+            continue;
+        }
         let Some(AttrTarget::Styles(rows)) = attr_valued(&a.name, &a.value) else {
             continue;
         };
@@ -128,7 +149,7 @@ fn check_attrs(tag: &str, attrs: &[contract_syntax::Attr], errors: &mut Vec<Comp
                 }
                 Some(Admission::Cell) => {
                     let mut bad = Vec::new();
-                    non_cells(&a.value, &mut bad);
+                    non_cells(&a.value, *row, &mut bad);
                     if let Some(first) = bad.first() {
                         errors.push(refusal(
                             "terminal-length",
@@ -148,39 +169,21 @@ fn check_attrs(tag: &str, attrs: &[contract_syntax::Attr], errors: &mut Vec<Comp
 }
 
 fn walk(nodes: &[Node], errors: &mut Vec<CompileError>) {
-    for n in nodes {
-        match n {
-            Node::Element {
-                tag,
-                attrs,
-                children,
-                span,
-                ..
-            } => {
-                if let Some(why) = refused_tag(tag) {
-                    errors.push(refusal(
-                        "terminal-tag",
-                        format!("`{tag}` in a terminal entry: {why}"),
-                        *span,
-                    ));
-                }
-                check_attrs(tag, attrs, errors);
-                walk(children, errors);
-            }
-            Node::Use { children, .. } => walk(children, errors),
-            Node::When {
-                then, otherwise, ..
-            } => {
-                walk(then, errors);
-                walk(otherwise, errors);
-            }
-            Node::Each { body, .. } => walk(body, errors),
-            Node::Match { some, none, .. } => {
-                walk(&some.1, errors);
-                walk(none, errors);
-            }
-            Node::Children { .. } => {}
+    for n in Node::walk(nodes) {
+        let Node::Element {
+            tag, attrs, span, ..
+        } = n
+        else {
+            continue;
+        };
+        if let Some(why) = refused_tag(tag) {
+            errors.push(refusal(
+                "terminal-tag",
+                format!("`{tag}` in a terminal entry: {why}"),
+                *span,
+            ));
         }
+        check_attrs(tag, attrs, errors);
     }
 }
 
@@ -238,5 +241,32 @@ mod tests {
         }
         assert_eq!(admission(StyleId::PaddingTop), Some(Admission::Cell));
         assert_eq!(admission(StyleId::BoxShadow), None);
+    }
+
+    #[test]
+    fn anchor_inset_continues_checking_remaining_attributes() {
+        assert_eq!(
+            ids("component A\n  view\n    column\n      column popover=\"auto\" height=30 top=\"anchor(bottom)\"\n"),
+            ["terminal-length", "terminal-anchor-inset"]
+        );
+        assert_eq!(
+            ids("component A\n  view\n    column\n      column popover=\"auto\" top=\"anchor(bottom)\" height=30\n"),
+            ["terminal-anchor-inset", "terminal-length"]
+        );
+        assert_eq!(
+            ids("component A\n  view\n    column\n      column popover=\"auto\" left=\"1ch\" right=\"1ch\" top=\"anchor(bottom)\"\n"),
+            ["terminal-anchor-inset"]
+        );
+    }
+
+    #[test]
+    fn composition_events_are_refused_by_name() {
+        let src = "component A\n  action a(v: string)\n    let x = v\n  view\n    column\n      input value=\"\" compositionstart=a compositionend=a\n      textarea value=\"\" compositionstart=a compositionend=a\n";
+        let errs = check(&contract_syntax::parse(src).unwrap()).unwrap_err();
+        let names = ["compositionstart", "compositionend"].into_iter().cycle();
+        assert_eq!(errs.len(), 4);
+        for (e, n) in errs.iter().zip(names) {
+            assert!(e.id == "terminal-refused" && e.message.contains(n), "{e}");
+        }
     }
 }

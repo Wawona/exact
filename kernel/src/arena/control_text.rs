@@ -2,14 +2,32 @@
 use super::*;
 use crate::{Appearance, ControlFont, FieldKind};
 
-/// Contract has no word-spacing row. All its other UA typography rows stop.
-pub(crate) fn stopped_rows() -> StyleMask {
+/// A font's face: the rows that choose its family, size, weight, slant, width
+/// and axes. It stops whole at a native control (LLP 1104 D4) and at a
+/// readout a bar hosts (LLP 1141.004 D3). A font feature row
+/// (`font-variant-numeric`, `font-variant-ligatures`, `font-feature-settings`)
+/// is not among them: it applies in whatever face the text is drawn
+/// (LLP 1019 D13).
+pub(crate) fn face_rows() -> StyleMask {
     let mut rows = StyleMask::EMPTY;
     for id in [
         StyleId::FontFamily,
         StyleId::FontSize,
         StyleId::FontWeight,
         StyleId::FontStyle,
+        StyleId::FontStretch,
+        StyleId::FontVariationSettings,
+        StyleId::FontOpticalSizing,
+    ] {
+        rows.set(id);
+    }
+    rows
+}
+
+/// Contract has no word-spacing row. All its other UA typography rows stop.
+pub(crate) fn stopped_rows() -> StyleMask {
+    let mut rows = face_rows();
+    for id in [
         StyleId::LineHeight,
         StyleId::LetterSpacing,
         StyleId::TextTransform,
@@ -21,6 +39,13 @@ pub(crate) fn stopped_rows() -> StyleMask {
         rows.set(id);
     }
     rows
+}
+
+pub(super) fn start_rows() -> StyleMask {
+    stopped_rows()
+        .union(StyleMask::of(StyleId::WhiteSpace))
+        .union(StyleMask::of(StyleId::FontVariantLigatures))
+        .union(StyleMask::of(StyleId::FontVariantNumeric))
 }
 
 fn starting_style(font: &ControlFont) -> StyleProps {
@@ -74,31 +99,35 @@ static WEB_PROJECTED_BUTTON_START: std::sync::LazyLock<StyleProps> =
 
 /// The neutral look's sheet says more on a platform field or button than the
 /// reset does (LLP 1115.000 D4 part B; `host/web/neutral.css`), and what it
-/// says stops at the control as the reset's rows do: its text sits on a line
-/// of the look's height (1.25 of its size, so a control is 36 px in every
-/// engine), a field's ink is the design's `FieldText` whatever the page's
-/// `color` (LLP 1115 D4, LLP 1121 D9: the label's where the design doesn't
-/// override it; motion and press start from it, as the field paints it), and a
-/// button's title is the look's weight. Each is a row of the schema's
+/// says stops at the control as the reset's rows do: a field's text sits on a
+/// line of the look's height (1.25 of its size, so a field is 36 px in every
+/// engine) and a button's title on its font's own line, as UIKit lays out a
+/// label (the button's minimum height keeps it 36 px for the system font), a
+/// field's ink is the design's `FieldText` whatever the page's `color` (LLP
+/// 1115 D4, LLP 1121 D9: the label's where the design doesn't override it;
+/// motion and press start from it, as the field paints it), and a button's
+/// title is the look's weight. Each number is a row of the schema's
 /// `metrics`, so a kernel that lays the control out (a host that paints its
 /// own, D17) sizes the box the page draws. `[field, button, projected]`.
 static NEUTRAL_STARTS: std::sync::LazyLock<[StyleProps; 3]> = std::sync::LazyLock::new(|| {
     use crate::generated::{metric, MetricValue, METRICS};
-    let number = |index: usize| match METRICS[index].neutral {
+    let number = |index: usize| match METRICS[index].neutral() {
         MetricValue::Number(n) => n as f32,
         _ => unreachable!("the neutral look has this row"),
     };
-    let on_line = |mut start: StyleProps| {
-        start.line_height = crate::LineHeight::Number(number(metric::CONTROL_LINE_HEIGHT));
-        start.mask.set(StyleId::LineHeight);
-        start
-    };
-    let mut field = on_line(WEB_START.clone());
+    let mut field = WEB_START.clone();
+    field.line_height = crate::LineHeight::Number(f64::from(number(metric::CONTROL_LINE_HEIGHT)));
+    field.mask.set(StyleId::LineHeight);
     field.text_color =
         crate::ColorValue::Role(crate::style::roles::role("FieldText").expect("schema role"));
     field.mask.set(StyleId::TextColor);
     let titled = |start: &StyleProps| {
-        let mut start = on_line(start.clone());
+        let mut start = start.clone();
+        start.line_height = crate::LineHeight::Normal;
+        start.mask.set(StyleId::LineHeight);
+        // The web's button reset sets font-variant: normal.
+        start.mask.set(StyleId::FontVariantLigatures);
+        start.mask.set(StyleId::FontVariantNumeric);
         start.font_weight = number(metric::CONTROL_WEIGHT) as u16;
         start.mask.set(StyleId::FontWeight);
         start
@@ -223,5 +252,50 @@ impl NodeArena {
         self.is_native_text_control(slot)
             .then(|| self.field_content.get(&slot).copied())
             .flatten()
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::{ButtonFonts, ControlTextStyles, FontStyle};
+
+    #[test]
+    fn control_mask_matches_web_neutral_and_native_styles() {
+        let font = ControlFont {
+            family: "system-ui".into(),
+            family_id: 1,
+            size: 18.0,
+            weight: 600,
+            style: FontStyle::Normal,
+        };
+        let mut arena = NodeArena::new();
+        arena.set_env(Env {
+            control_text_styles: Some(ControlTextStyles {
+                field: font.clone(),
+                textarea: font.clone(),
+                button: font.clone(),
+            }),
+            button_fonts: Some(ButtonFonts {
+                mini: Some(font.clone()),
+                small: Some(font.clone()),
+                medium: Some(font.clone()),
+                large: Some(font),
+            }),
+            ..Env::default()
+        });
+        let built = [
+            &*WEB_START,
+            &*WEB_BUTTON_START,
+            &*WEB_PROJECTED_BUTTON_START,
+        ]
+        .into_iter()
+        .chain(NEUTRAL_STARTS.iter())
+        .chain(arena.control_styles.as_ref().unwrap().iter())
+        .fold(StyleMask::EMPTY, |mask, style| mask.union(style.mask));
+        assert_eq!(
+            start_rows().intersect(StyleMask::INHERITED),
+            built.intersect(StyleMask::INHERITED),
+        );
     }
 }
