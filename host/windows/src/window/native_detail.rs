@@ -363,6 +363,9 @@ fn queue_edited_notes<D: DataSource>(state: &Detail, presenter: &Presenter<D>) {
         if slot.hwnd.is_null() || slot.id == 0 {
             continue;
         }
+        if unsafe { GetFocus() } != slot.hwnd {
+            continue;
+        }
         let shown = window_text(slot.hwnd);
         let model = presenter
             .host()
