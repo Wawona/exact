@@ -24,6 +24,7 @@ use windows_sys::Win32::{
 
 const ICON: i32 = 20;
 
+#[derive(Clone, Copy)]
 pub(super) struct Images {
     pub list: HIMAGELIST,
     title: HFONT,

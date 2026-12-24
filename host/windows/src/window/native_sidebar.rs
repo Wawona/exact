@@ -14,34 +14,56 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT},
+    Graphics::Gdi::RedrawWindow,
     UI::{
         Controls::{
             HTREEITEM, NMHDR, NMTREEVIEWW, TVC_BYKEYBOARD, TVC_BYMOUSE, TVE_COLLAPSE, TVE_EXPAND,
             TVGN_CARET, TVGN_CHILD, TVGN_FIRSTVISIBLE, TVGN_NEXT, TVGN_PARENT, TVIF_CHILDREN,
             TVIF_HANDLE, TVIF_IMAGE, TVIF_PARAM, TVIF_SELECTEDIMAGE, TVIF_STATE, TVIF_TEXT,
-            TVINSERTSTRUCTW, TVIS_EXPANDED, TVITEMW, TVI_LAST, TVI_ROOT, TVM_DELETEITEM, TVM_EXPAND,
-            TVM_GETITEMW, TVM_GETNEXTITEM, TVM_INSERTITEMW, TVM_SELECTITEM, TVM_SETBKCOLOR,
-            TVM_SETIMAGELIST, TVM_SETTEXTCOLOR,
-            TVM_SETEXTENDEDSTYLE,
-            TVM_SETITEMHEIGHT, TVM_SETITEMW, TVN_ITEMEXPANDEDW, TVN_SELCHANGEDW, TVSIL_NORMAL,
+            TVINSERTSTRUCTW, TVIS_EXPANDED, TVITEMW, TVI_LAST, TVI_ROOT, TVM_DELETEITEM,
+            TVM_EXPAND, TVM_GETITEMW, TVM_GETNEXTITEM, TVM_INSERTITEMW, TVM_SELECTITEM,
+            TVM_SETBKCOLOR, TVM_SETEXTENDEDSTYLE, TVM_SETIMAGELIST, TVM_SETITEMHEIGHT,
+            TVM_SETITEMW, TVM_SETTEXTCOLOR, TVN_ITEMEXPANDEDW, TVN_SELCHANGEDW, TVSIL_NORMAL,
             TVS_EX_DOUBLEBUFFER, TVS_FULLROWSELECT, TVS_HASBUTTONS, TVS_INFOTIP, TVS_NOHSCROLL,
             TVS_SHOWSELALWAYS,
         },
+        Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT},
+        Shell::{DefSubclassProc, SetWindowSubclass},
         WindowsAndMessaging::{
             CreateWindowExW, DestroyWindow, GetClientRect, MoveWindow, SendMessageW, ShowWindow,
             SW_HIDE, SW_SHOW, WM_KEYDOWN, WS_CHILD, WS_CLIPSIBLINGS, WS_TABSTOP, WS_VISIBLE,
         },
-        Shell::{DefSubclassProc, SetWindowSubclass},
-        Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT},
     },
 };
 
 const TREE_ID: isize = 0xE803;
+const TVM_GETTOOLTIPS: u32 = 0x1100 + 25;
+const TTM_SETMAXTIPWIDTH: u32 = 0x0418;
+const TIP_MAX_WIDTH: isize = 360;
 
 thread_local! {
     static QUEUE: RefCell<Vec<ViewId>> = const { RefCell::new(Vec::new()) };
     static SYNCING: Cell<bool> = const { Cell::new(false) };
     static STATE: RefCell<Sidebar> = const { RefCell::new(Sidebar::empty()) };
+    static PAINT: RefCell<PaintState> = const { RefCell::new(PaintState::empty()) };
+}
+
+struct PaintState {
+    tree: HWND,
+    rows: Vec<PaintRow>,
+    images: Images,
+    dark: bool,
+}
+
+impl PaintState {
+    const fn empty() -> Self {
+        Self {
+            tree: null_mut(),
+            rows: Vec::new(),
+            images: Images::empty(),
+            dark: false,
+        }
+    }
 }
 
 /// One painted tree row. The draw module reads this by view id.
@@ -125,10 +147,10 @@ pub(super) fn sync<D: DataSource>(presenter: &mut Presenter<D>, scale: f64, dark
         .find(|row| row.machine && row.selected)
         .map(|row| row.id)
         .unwrap_or(0);
-    STATE.with(|state| {
+    let tree = STATE.with(|state| {
         let mut state = state.borrow_mut();
         if state.parent.is_null() {
-            return;
+            return null_mut();
         }
         native_sidebar_draw::ensure(&mut state.images, scale);
         SYNCING.set(true);
@@ -143,10 +165,7 @@ pub(super) fn sync<D: DataSource>(presenter: &mut Presenter<D>, scale: f64, dark
                         TVS_EX_DOUBLEBUFFER as usize,
                         TVS_EX_DOUBLEBUFFER as LPARAM,
                     );
-                    let tip = SendMessageW(state.tree, 0x1100 + 25, 0, 0) as HWND;
-                    if !tip.is_null() {
-                        SendMessageW(tip, 0x0418, 0, 360);
-                    }
+                    widen_tip(state.tree);
                 }
             }
             if !state.tree.is_null() && state.images.list != 0 {
@@ -162,12 +181,12 @@ pub(super) fn sync<D: DataSource>(presenter: &mut Presenter<D>, scale: f64, dark
         }
         if state.tree.is_null() {
             SYNCING.set(false);
-            return;
+            return null_mut();
         }
         if !place(state.parent, state.tree, rect, scale) {
             hide(state.tree);
             SYNCING.set(false);
-            return;
+            return null_mut();
         }
         state.groups = groups;
         state.rows = rows.iter().map(paint_row).collect();
@@ -193,7 +212,8 @@ pub(super) fn sync<D: DataSource>(presenter: &mut Presenter<D>, scale: f64, dark
         }
         apply_open(state.tree, &rows);
         let caret_alive = state.caret != 0 && find_item(state.tree, state.caret).is_some();
-        let tag_caret = caret_alive && !state.groups.contains(&state.caret) && state.caret != machine;
+        let tag_caret =
+            caret_alive && !state.groups.contains(&state.caret) && state.caret != machine;
         if machine != 0 && machine != state.machine && find_item(state.tree, machine).is_some() {
             state.caret = machine;
             select_id(state.tree, machine);
@@ -238,12 +258,30 @@ pub(super) fn sync<D: DataSource>(presenter: &mut Presenter<D>, scale: f64, dark
             state.held = held;
         }
         state.machine = machine;
+        PAINT.with(|paint| {
+            *paint.borrow_mut() = PaintState {
+                tree: state.tree,
+                rows: state.rows.clone(),
+                images: state.images,
+                dark: state.dark,
+            };
+        });
+        let tree = state.tree;
         unsafe {
-            ShowWindow(state.tree, SW_SHOW);
-            windows_sys::Win32::Graphics::Gdi::InvalidateRect(state.tree, null(), 1);
+            ShowWindow(tree, SW_SHOW);
+            widen_tip(tree);
         }
-        SYNCING.set(false);
+        tree
     });
+    // Paint after the sidebar borrow ends. Custom draw reads PAINT, so a
+    // RedrawWindow during sync can still draw the rows.
+    if !tree.is_null() {
+        unsafe {
+            // RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN.
+            RedrawWindow(tree, null(), null_mut(), 0x0001 | 0x0100 | 0x0080);
+        }
+    }
+    SYNCING.set(false);
 }
 
 /// Press the contract row named by a queued tree selection or group toggle.
@@ -268,20 +306,13 @@ pub(super) fn notify(lparam: LPARAM) -> Option<LRESULT> {
         return None;
     }
     let header = unsafe { &*(lparam as *const NMHDR) };
-    let tree = STATE.with(|state| {
-        state
-            .try_borrow()
-            .map(|state| state.tree)
-            .unwrap_or(null_mut())
-    });
+    let tree = PAINT.with(|paint| paint.borrow().tree);
     if tree.is_null() || header.hwndFrom != tree {
         return None;
     }
-    let drawn = STATE.with(|state| {
-        let Ok(state) = state.try_borrow() else {
-            return None;
-        };
-        native_sidebar_draw::notify(lparam, &state.rows, &state.images, state.dark)
+    let drawn = PAINT.with(|paint| {
+        let paint = paint.borrow();
+        native_sidebar_draw::notify(lparam, &paint.rows, &paint.images, paint.dark)
     });
     if drawn.is_some() {
         return drawn;
@@ -303,9 +334,10 @@ pub(super) fn notify(lparam: LPARAM) -> Option<LRESULT> {
                                 .find(|row| row.id == id && row.machine)
                                 .map(|row| row.title.clone());
                             let held_visible = state.held_title.is_empty()
-                                || state.rows.iter().any(|row| {
-                                    row.machine && row.title == state.held_title
-                                });
+                                || state
+                                    .rows
+                                    .iter()
+                                    .any(|row| row.machine && row.title == state.held_title);
                             if let Some(title) = machine_row {
                                 if held_visible {
                                     state.held = id;
@@ -684,7 +716,8 @@ fn find_item(tree: HWND, id: ViewId) -> Option<HTREEITEM> {
             item = child;
             continue;
         }
-        let mut next = unsafe { SendMessageW(tree, TVM_GETNEXTITEM, 1, item as LPARAM) as HTREEITEM };
+        let mut next =
+            unsafe { SendMessageW(tree, TVM_GETNEXTITEM, 1, item as LPARAM) as HTREEITEM };
         let mut current = item;
         while next == 0 && current != 0 {
             current = unsafe {
@@ -775,12 +808,7 @@ unsafe extern "system" fn tree_keys(
     _data: usize,
 ) -> LRESULT {
     if message == windows_sys::Win32::UI::WindowsAndMessaging::WM_ERASEBKGND {
-        let dark = STATE.with(|state| {
-            state
-                .try_borrow()
-                .map(|state| state.dark)
-                .unwrap_or(false)
-        });
+        let dark = STATE.with(|state| state.try_borrow().map(|state| state.dark).unwrap_or(false));
         let (back, _) = native_sidebar_draw::colors(dark);
         let mut rect = RECT {
             left: 0,
@@ -815,7 +843,12 @@ unsafe extern "system" fn tree_keys(
                 if expanded != want {
                     let action = if want { TVE_EXPAND } else { TVE_COLLAPSE };
                     SendMessageW(hwnd, TVM_EXPAND, action as usize, group_item as LPARAM);
-                    SendMessageW(hwnd, TVM_SELECTITEM, TVGN_CARET as usize, group_item as LPARAM);
+                    SendMessageW(
+                        hwnd,
+                        TVM_SELECTITEM,
+                        TVGN_CARET as usize,
+                        group_item as LPARAM,
+                    );
                     STATE.with(|state| {
                         if let Ok(mut state) = state.try_borrow_mut() {
                             state.caret = id;
@@ -875,6 +908,19 @@ pub(super) fn destroy() {
         native_sidebar_draw::destroy(&mut state.images);
         *state = Sidebar::empty();
     });
+    PAINT.with(|paint| *paint.borrow_mut() = PaintState::empty());
+}
+
+fn widen_tip(tree: HWND) {
+    if tree.is_null() {
+        return;
+    }
+    unsafe {
+        let tip = SendMessageW(tree, TVM_GETTOOLTIPS, 0, 0) as HWND;
+        if !tip.is_null() {
+            SendMessageW(tip, TTM_SETMAXTIPWIDTH, 0, TIP_MAX_WIDTH);
+        }
+    }
 }
 
 #[allow(dead_code)]
