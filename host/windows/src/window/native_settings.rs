@@ -160,6 +160,7 @@ pub(super) fn sync<D: DataSource>(presenter: &mut Presenter<D>, scale: f64, dark
             return;
         }
         ensure_fonts(&mut state, scale, dark);
+        state.dark = dark;
         SYNCING.set(true);
         place_nav(&mut state, presenter, nav, scale, dark);
         let display = state
@@ -425,7 +426,15 @@ fn place_nav<D: DataSource>(
     if state.nav.is_null() {
         state.nav = unsafe { create_nav(state.parent) };
         if !state.nav.is_null() {
-            unsafe { SetWindowSubclass(state.nav, Some(nav_keys), 1, 0) };
+            unsafe {
+                SetWindowSubclass(state.nav, Some(nav_keys), 1, 0);
+                SendMessageW(
+                    state.nav,
+                    windows_sys::Win32::UI::Controls::TVM_SETEXTENDEDSTYLE,
+                    windows_sys::Win32::UI::Controls::TVS_EX_DOUBLEBUFFER as usize,
+                    windows_sys::Win32::UI::Controls::TVS_EX_DOUBLEBUFFER as LPARAM,
+                );
+            }
         }
     }
     if state.nav.is_null() || !place(state.parent, state.nav, rect, scale) {
@@ -821,7 +830,16 @@ fn item_view(tree: HWND, item: HTREEITEM) -> Option<ViewId> {
 fn custom_draw(lparam: LPARAM) -> LRESULT {
     let draw = unsafe { &*(lparam as *const NMTVCUSTOMDRAW) };
     match draw.nmcd.dwDrawStage {
-        CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW as LRESULT,
+        CDDS_PREPAINT => {
+            let dark = STATE.with(|state| state.try_borrow().map(|state| state.dark).unwrap_or(false));
+            let (back, _, _) = palette(dark);
+            let brush = unsafe { CreateSolidBrush(back) };
+            unsafe {
+                FillRect(draw.nmcd.hdc, &draw.nmcd.rc, brush);
+                DeleteObject(brush);
+            }
+            CDRF_NOTIFYITEMDRAW as LRESULT
+        }
         CDDS_ITEMPREPAINT => {
             let dark =
                 STATE.with(|state| state.try_borrow().map(|state| state.dark).unwrap_or(false));
