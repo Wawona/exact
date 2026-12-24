@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use exact_plan::Value;
-use exact_runner::{DataError, DataSource};
+use exact_runner::{Answer, DataError, DataSource, Store};
 
 use profiles::ChromeMachine;
 use store::MachineTag;
@@ -149,6 +149,18 @@ impl DataSource for Wawona {
             }),
             other => Err(DataError::UnknownSource(other.into())),
         }
+    }
+
+    fn answer(
+        &mut self,
+        store: &mut Store,
+        source: &str,
+        args: &[Value],
+    ) -> Result<Answer, DataError> {
+        // The catalog lives in a JSON file, not Exact's key store. Mark the
+        // read so bake does not freeze this machine's catalog into the plan.
+        store.observe_external_read();
+        self.query(source, args).map(Answer::Now)
     }
 }
 

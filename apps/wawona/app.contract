@@ -527,7 +527,7 @@ component Wawona
                         else if browsingMachines
                           if isWindows
                             button press=toggleSidebar aria-label="Toggle sidebar" testId="toolbar-sidebar" flex-shrink=0
-                              text "Sidebar"
+                              image "symbol:menu"
                           h1 "Machines" flex=1
                           if not isWindows
                             input type="search" value=machineQuery input=searchMachines placeholder="Search" aria-label="Search machines" aria-keyshortcuts="Meta+f Control+f" title="Search machines" testId="machines-search" min-width=0
@@ -551,14 +551,14 @@ component Wawona
                               text tabLabel(enc) line-clamp=1
                     column role="tabpanel" id="client-panel-library" flex=1 min-height=0 display=(browsingMachines ? "flex" : "none") flex-direction="column" testId="wawona-client-panel-library"
                       if isWindows
-                        row flex=1 min-height=0 width="100%" testId="wawona-windows-machines"
+                        row flex=1 min-height=0 width="100%" overflow="hidden" testId="wawona-windows-machines"
                           if sidebarVisible or not isWide
-                            column width=(isWide ? "300px" : "100%") min-width=0 min-height=0 padding="8px 8px 8px 12px" display=((not isWide and selectedMachine != "") ? "none" : "flex") flex-direction="column" testId="wawona-windows-sidebar"
+                            column width=(isWide ? "280px" : "100%") min-width=0 min-height=0 overflow="hidden" padding="12px 8px 8px 12px" display=((not isWide and selectedMachine != "") ? "none" : "flex") flex-direction="column" gap=8 testId="wawona-windows-sidebar"
                               input type="search" value=machineQuery input=searchMachines placeholder="Search" aria-label="Search machines" aria-keyshortcuts="Control+f" title="Search machines" testId="machines-search" width="100%"
                               if machinesNotice != ""
                                 button press=clearMachinesNotice testId="machines-notice" aria-label="Dismiss notice"
                                   text machinesNotice color="-exact-secondary-label"
-                              scroll flex=1 min-height=0 testId="wawona-windows-sidebar-scroll"
+                              scroll flex=1 min-height=0 height="100%" testId="wawona-windows-sidebar-scroll"
                                 if taggedMachines.length == 0 and queryNorm == "" and tagFilter == ""
                                   column gap=8 padding=16 testId="machines-empty"
                                     text "No machines yet" color="-exact-label"
@@ -569,29 +569,22 @@ component Wawona
                                 if taggedMachines.length == 0 and (queryNorm != "" or tagFilter != "")
                                   text color="-exact-secondary-label" testId="machines-empty-search" padding=16 "No match."
                                 if pinnedMachines.length > 0
-                                  button press=togglePinnedOpen testId="section-pinned" aria-expanded=pinnedOpen
-                                    text "Pinned"
+                                  WindowsSidebarGroup(label="Pinned", open=pinnedOpen, press=togglePinnedOpen, testId="section-pinned")
                                   if pinnedOpen
                                     for m in pinnedMachines key=m.id
                                       WindowsMachineRow(id=m.id, name=m.name, subtitle=m.subtitle, icon=windowsMachineIcon(m.machineType), tag=m.tag, tagColor=tagHexOf(tags, m.tag), pinned=m.pinned, selected=(selectedMachine == m.id), running=machineHasClientTab(m.id, clientTabEncs), query=queryNorm, parts=highlightPartsOf(m.id, nameHighlights), select=selectMachine, aim=aimMachine)
                                 if unpinnedMachines.length > 0
-                                  button press=toggleMachinesOpen testId="section-machines" aria-expanded=machinesOpen
-                                    text "Machines"
+                                  WindowsSidebarGroup(label="Machines", open=machinesOpen, press=toggleMachinesOpen, testId="section-machines")
                                   if machinesOpen
                                     for m in unpinnedMachines key=m.id
                                       WindowsMachineRow(id=m.id, name=m.name, subtitle=m.subtitle, icon=windowsMachineIcon(m.machineType), tag=m.tag, tagColor=tagHexOf(tags, m.tag), pinned=m.pinned, selected=(selectedMachine == m.id), running=machineHasClientTab(m.id, clientTabEncs), query=queryNorm, parts=highlightPartsOf(m.id, nameHighlights), select=selectMachine, aim=aimMachine)
-                                button press=toggleTagsOpen testId="section-tags" aria-expanded=tagsOpen
-                                  text "Tags"
+                                WindowsSidebarGroup(label="Tags", open=tagsOpen, press=toggleTagsOpen, testId="section-tags")
                                 if tagsOpen
-                                  button press=clearTagFilter testId="tag-all" aria-selected=(tagFilter == "")
-                                    text "All Tags"
+                                  WindowsTagRow(label="All Tags", selected=(tagFilter == ""), press=clearTagFilter, testId="tag-all", color="")
                                   for t in tags key=t.id
-                                    button press=filterTag(t.name) testId=`tag-${t.id}` aria-selected=(tagFilter == t.name) aria-label=t.name width="100%"
-                                      row align-items="center" gap=8 width="100%"
-                                        box width=8 height=8 border-radius=4 background-color=`#${t.colorHex}` flex-shrink=0
-                                        text t.name
+                                    WindowsTagRow(label=t.name, selected=(tagFilter == t.name), press=filterTag(t.name), testId=`tag-${t.id}`, color=`#${t.colorHex}`)
                           if isWide or selectedMachine != ""
-                            column flex=1 min-width=0 min-height=0 display="flex" flex-direction="column" testId="wawona-windows-detail"
+                            column flex=1 min-width=0 min-height=0 overflow="hidden" display="flex" flex-direction="column" testId="wawona-windows-detail"
                               if selectedMachine == ""
                                 column flex=1 align-items="center" justify-content="center" gap=8 padding=24 testId="machines-detail-empty"
                                   text font="-exact-title3" "Select a machine"
@@ -600,8 +593,8 @@ component Wawona
                                 if not isWide
                                   button press=selectMachine("") testId="detail-back" aria-label="Back to machines"
                                     text "Machines"
-                                scroll flex=1 min-height=0 testId="wawona-windows-detail-scroll"
-                                  column gap=16 padding=20
+                                scroll flex=1 min-height=0 height="100%" testId="wawona-windows-detail-scroll"
+                                  column gap=16 padding=16
                                     row align-items="center" gap=12
                                       image (isWindows ? windowsMachineIcon(selectedType) : selectedIcon) width=32 height=32
                                       column flex=1 min-width=0 gap=4
@@ -1194,6 +1187,34 @@ component MatchName
         for p in parts key=p.i
           text flex-shrink=0 background-color=(p.hit ? "-exact-system-yellow" : "transparent") color="-exact-label" p.ch
 
+// Windows sidebar group header. Open state is the expanded disclosure.
+component WindowsSidebarGroup
+  props
+    label: string
+    open: bool
+    press: action
+    testId: string
+  view
+    button press=press testId=testId aria-label=label aria-expanded=open width="100%" appearance="none" padding="6px 8px" background-color=(open ? "transparent" : "-exact-fill")
+      row align-items="center" gap=8 width="100%"
+        image "symbol:forward-chevron" width=12 height=12 flex-shrink=0 aria-hidden=true
+        text font="-exact-headline" color=(open ? "-exact-label" : "-exact-secondary-label") label
+
+// Windows sidebar tag filter. Selected state matches the machine row fill.
+component WindowsTagRow
+  props
+    label: string
+    selected: bool
+    press: action
+    testId: string
+    color: string
+  view
+    button press=press testId=testId aria-label=label aria-selected=selected width="100%" appearance="none" padding="6px 8px" background-color=(selected ? "-exact-fill" : "transparent")
+      row align-items="center" gap=8 width="100%"
+        if color != ""
+          box width=8 height=8 border-radius=4 background-color=color flex-shrink=0
+        text label
+
 // Wide Machines sidebar row: promotes into host native sidebar (sourceList / rail).
 component WindowsMachineRow
   props
@@ -1211,7 +1232,7 @@ component WindowsMachineRow
     select: action
     aim: action
   view
-    button press=select(id) testId=`wwn.machines.row.${id}` aria-label=name aria-selected=selected aria-current=(selected ? "true" : "false") contextmenu=aim(id) contextPopover="machine-menu" width="100%" padding="8px 10px" background-color=(selected ? "-exact-fill" : "transparent")
+    button press=select(id) testId=`wwn.machines.row.${id}` aria-label=name aria-selected=selected aria-current=(selected ? "true" : "false") contextmenu=aim(id) contextPopover="machine-menu" width="100%" appearance="none" padding="8px 10px" background-color=(selected ? "-exact-fill" : "transparent")
       row width="100%" align-items="center" gap=10
         image icon width=20 height=20 flex-shrink=0
         column flex=1 min-width=0 gap=2
