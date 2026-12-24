@@ -922,6 +922,9 @@ fn custom_draw(lparam: LPARAM) -> LRESULT {
                     DT_SINGLELINE | DT_VCENTER,
                 );
             }
+            if !font.is_null() {
+                unsafe { SelectObject(draw.nmcd.hdc, font) };
+            }
             let mut label = wide(&title);
             let mut rc = draw.nmcd.rc;
             rc.left += 32;
