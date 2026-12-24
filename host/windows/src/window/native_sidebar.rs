@@ -20,7 +20,8 @@ use windows_sys::Win32::{
             TVGN_CARET, TVGN_CHILD, TVGN_FIRSTVISIBLE, TVGN_NEXT, TVGN_PARENT, TVIF_CHILDREN,
             TVIF_HANDLE, TVIF_IMAGE, TVIF_PARAM, TVIF_SELECTEDIMAGE, TVIF_STATE, TVIF_TEXT,
             TVINSERTSTRUCTW, TVIS_EXPANDED, TVITEMW, TVI_LAST, TVI_ROOT, TVM_DELETEITEM, TVM_EXPAND,
-            TVM_GETITEMW, TVM_GETNEXTITEM, TVM_INSERTITEMW, TVM_SELECTITEM, TVM_SETIMAGELIST,
+            TVM_GETITEMW, TVM_GETNEXTITEM, TVM_INSERTITEMW, TVM_SELECTITEM, TVM_SETBKCOLOR,
+            TVM_SETIMAGELIST, TVM_SETTEXTCOLOR,
             TVM_SETEXTENDEDSTYLE,
             TVM_SETITEMHEIGHT, TVM_SETITEMW, TVN_ITEMEXPANDEDW, TVN_SELCHANGEDW, TVSIL_NORMAL,
             TVS_EX_DOUBLEBUFFER, TVS_FULLROWSELECT, TVS_HASBUTTONS, TVS_INFOTIP, TVS_NOHSCROLL,
@@ -67,6 +68,8 @@ struct Sidebar {
     rows: Vec<PaintRow>,
     caret: ViewId,
     machine: ViewId,
+    held: ViewId,
+    held_title: String,
 }
 
 impl Sidebar {
@@ -81,6 +84,8 @@ impl Sidebar {
             rows: Vec::new(),
             caret: 0,
             machine: 0,
+            held: 0,
+            held_title: String::new(),
         }
     }
 }
@@ -163,7 +168,10 @@ pub(super) fn sync<D: DataSource>(presenter: &mut Presenter<D>, scale: f64, dark
         state.groups = groups;
         state.rows = rows.iter().map(paint_row).collect();
         state.dark = dark;
+        let (back, text) = native_sidebar_draw::colors(dark);
         unsafe {
+            SendMessageW(state.tree, TVM_SETBKCOLOR, 0, back as LPARAM);
+            SendMessageW(state.tree, TVM_SETTEXTCOLOR, 0, text as LPARAM);
             SendMessageW(
                 state.tree,
                 TVM_SETITEMHEIGHT,
@@ -208,6 +216,22 @@ pub(super) fn sync<D: DataSource>(presenter: &mut Presenter<D>, scale: f64, dark
             select_id(state.tree, machine);
         } else if rebuilt && caret_alive {
             select_id(state.tree, state.caret);
+        }
+        let held_now = rows
+            .iter()
+            .find(|row| row.machine && row.title == state.held_title)
+            .map(|row| row.id);
+        if state.held_title.is_empty() && machine != 0 {
+            if let Some(row) = rows.iter().find(|row| row.id == machine) {
+                state.held = machine;
+                state.held_title = row.title.clone();
+            }
+        } else if let Some(held) = held_now {
+            if machine != held {
+                QUEUE.with(|queue| queue.borrow_mut().push(held));
+                wake();
+            }
+            state.held = held;
         }
         state.machine = machine;
         unsafe {
@@ -269,6 +293,21 @@ pub(super) fn notify(lparam: LPARAM) -> Option<LRESULT> {
                     STATE.with(|state| {
                         if let Ok(mut state) = state.try_borrow_mut() {
                             state.caret = id;
+                            let machine_row = state
+                                .rows
+                                .iter()
+                                .find(|row| row.id == id && row.machine)
+                                .map(|row| row.title.clone());
+                            let held_visible = state.held_title.is_empty()
+                                || state.rows.iter().any(|row| {
+                                    row.machine && row.title == state.held_title
+                                });
+                            if let Some(title) = machine_row {
+                                if held_visible {
+                                    state.held = id;
+                                    state.held_title = title;
+                                }
+                            }
                         }
                     });
                     QUEUE.with(|queue| queue.borrow_mut().push(id));
@@ -337,18 +376,20 @@ fn collect<D: DataSource>(presenter: &Presenter<D>, scroll: ViewId) -> Vec<Row> 
             continue;
         }
         let texts = texts_of(presenter, node.id);
-        let title = if machine {
+        let subtitle = if machine {
+            texts.last().cloned().unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let title = if machine && texts.len() >= 2 {
+            texts[..texts.len() - 1].concat()
+        } else if machine {
             texts
                 .first()
                 .cloned()
                 .unwrap_or_else(|| row_label(presenter, node.id, test_id))
         } else {
             row_label(presenter, node.id, test_id)
-        };
-        let subtitle = if machine {
-            texts.get(1).cloned().unwrap_or_default()
-        } else {
-            String::new()
         };
         let icon = icon_of(presenter, node.id, &subtitle);
         let (tag_name, running) = marks_of(presenter, node.id);
@@ -729,6 +770,28 @@ unsafe extern "system" fn tree_keys(
     _id: usize,
     _data: usize,
 ) -> LRESULT {
+    if message == windows_sys::Win32::UI::WindowsAndMessaging::WM_ERASEBKGND {
+        let dark = STATE.with(|state| {
+            state
+                .try_borrow()
+                .map(|state| state.dark)
+                .unwrap_or(false)
+        });
+        let (back, _) = native_sidebar_draw::colors(dark);
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        unsafe {
+            GetClientRect(hwnd, &mut rect);
+            let brush = windows_sys::Win32::Graphics::Gdi::CreateSolidBrush(back);
+            windows_sys::Win32::Graphics::Gdi::FillRect(wparam as _, &rect, brush);
+            windows_sys::Win32::Graphics::Gdi::DeleteObject(brush);
+        }
+        return 1;
+    }
     if message == WM_KEYDOWN && (wparam == VK_LEFT as usize || wparam == VK_RIGHT as usize) {
         let mut item = SendMessageW(hwnd, TVM_GETNEXTITEM, TVGN_CARET as usize, 0) as HTREEITEM;
         if item == 0 {

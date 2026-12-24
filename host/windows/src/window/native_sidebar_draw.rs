@@ -85,6 +85,11 @@ pub(super) fn destroy(images: &mut Images) {
     *images = Images::empty();
 }
 
+pub(super) fn colors(dark: bool) -> (COLORREF, COLORREF) {
+    let (back, text, _, _, _) = palette(dark);
+    (back, text)
+}
+
 pub(super) fn notify(lparam: LPARAM, rows: &[PaintRow], images: &Images, dark: bool) -> Option<LRESULT> {
     if lparam == 0 {
         return None;
@@ -152,7 +157,14 @@ fn paint_row(draw: &NMTVCUSTOMDRAW, row: &PaintRow, images: &Images, dark: bool)
         );
     } else {
         if row.machine {
-            draw_icon(hdc, images, row.icon, x, rect.top + (rect.bottom - rect.top - ICON) / 2);
+            draw_icon(
+                hdc,
+                images,
+                row.icon,
+                x,
+                rect.top + (rect.bottom - rect.top - ICON) / 2,
+                title,
+            );
             x += 22;
         } else if row.tag_color != 0 {
             dot(hdc, x + 4, rect.top + (rect.bottom - rect.top) / 2, row.tag_color);
@@ -241,20 +253,15 @@ fn draw_chevron(
     );
 }
 
-fn draw_icon(hdc: HDC, images: &Images, index: i32, x: i32, y: i32) {
-    if images.list == 0 {
-        return;
-    }
-    unsafe {
-        windows_sys::Win32::UI::Controls::ImageList_Draw(
-            images.list,
-            index.clamp(0, 3),
-            hdc,
-            x,
-            y,
-            0,
-        );
-    }
+fn draw_icon(hdc: HDC, images: &Images, index: i32, x: i32, y: i32, color: COLORREF) {
+    let glyph = match index {
+        1 => "\u{E71B}",
+        2 => "\u{E7F4}",
+        3 => "\u{E8EC}",
+        _ => "\u{E80F}",
+    };
+    draw_text(hdc, images.glyph, glyph, x, y, x + ICON, y + ICON, color);
+    let _ = images.list;
 }
 
 fn dot(hdc: HDC, x: i32, y: i32, color: COLORREF) {
