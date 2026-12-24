@@ -612,7 +612,7 @@ component Wawona
                               if machinesNotice != ""
                                 button press=clearMachinesNotice testId="machines-notice" aria-label="Dismiss notice"
                                   text machinesNotice color="-exact-secondary-label"
-                              scroll flex=1 min-height=0 height="100%" overflow-x="hidden" testId="wawona-windows-sidebar-scroll"
+                              scroll flex=1 min-height=0 height="100%" overflow-x="hidden" align-items="stretch" testId="wawona-windows-sidebar-scroll"
                                 if taggedMachines.length == 0 and queryNorm == "" and tagFilter == ""
                                   column gap=8 padding=16 testId="machines-empty"
                                     text "No machines yet" color="-exact-label"
@@ -1251,7 +1251,11 @@ component WindowsSidebarGroup
     press: action
     testId: string
   view
-    button press=press testId=testId aria-label=label aria-expanded=open appearance="none" align-self="stretch" box-sizing="border-box" padding="4px 8px" text-align="start" background-color=(open ? "transparent" : "-exact-fill")
+    button press=press testId=testId aria-label=label aria-expanded=open appearance="none" width="100%" align-self="stretch" box-sizing="border-box" padding="4px 8px" border-radius=4 text-align="start" background-color=(open ? "transparent" : "-exact-fill")
+      :hover
+        background-color="-exact-quaternary-fill"
+      :focus-visible
+        background-color="-exact-quaternary-fill"
       row align-items="center" gap=8 width="100%" min-width=0
         image "symbol:forward-chevron" width=12 height=12 flex-shrink=0 aria-hidden=true transform=(open ? "rotate(90deg)" : "rotate(0deg)")
         text font="-exact-subheadline" color=(open ? "-exact-label" : "-exact-secondary-label") label
@@ -1265,11 +1269,16 @@ component WindowsTagRow
     testId: string
     color: string
   view
-    button press=press testId=testId aria-label=label aria-selected=selected appearance="none" align-self="stretch" box-sizing="border-box" padding="4px 8px" text-align="start" background-color=(selected ? "-exact-fill" : "transparent") border-width=1 border-style="solid" border-color=(selected ? "-exact-separator" : "transparent")
+    button press=press testId=testId role="listitem" aria-label=label aria-selected=selected appearance="none" width="100%" align-self="stretch" box-sizing="border-box" padding="4px 8px" border-radius=4 text-align="start" background-color=(selected ? "-exact-fill" : "transparent")
+      :hover
+        background-color="-exact-quaternary-fill"
+      :focus-visible
+        background-color="-exact-quaternary-fill"
       row align-items="center" gap=8 width="100%" min-width=0
-        if color != ""
-          box width=8 height=8 border-radius=4 background-color=color flex-shrink=0
-        text label
+        box width=8 height=8 flex-shrink=0
+          if color != ""
+            box width=8 height=8 border-radius=4 background-color=color
+        text label flex=1 min-width=0 line-clamp=1 text-align="start"
 
 // Wide Machines sidebar row: promotes into host native sidebar (sourceList / rail).
 component WindowsMachineRow
@@ -1288,16 +1297,21 @@ component WindowsMachineRow
     select: action
     aim: action
   view
-    button id=`wwn.machines.row.${id}` press=select(id) testId=`wwn.machines.row.${id}` aria-label=name aria-selected=selected aria-current=(selected ? "true" : "false") contextmenu=aim(id) contextPopover="machine-menu" appearance="none" align-self="stretch" box-sizing="border-box" padding="6px 8px" text-align="start" background-color=(selected ? "-exact-fill" : "transparent") border-width=1 border-style="solid" border-color=(selected ? "-exact-separator" : "transparent")
+    button id=`wwn.machines.row.${id}` press=select(id) testId=`wwn.machines.row.${id}` role="listitem" aria-label=name aria-selected=selected title=name contextmenu=aim(id) contextPopover="machine-menu" appearance="none" width="100%" align-self="stretch" box-sizing="border-box" padding="6px 8px" border-radius=4 text-align="start" background-color=(selected ? "-exact-fill" : "transparent")
+      :hover
+        background-color="-exact-quaternary-fill"
+      :focus-visible
+        background-color="-exact-quaternary-fill"
       row width="100%" align-items="center" gap=8 min-width=0
         image icon width=16 height=16 flex-shrink=0
         column flex=1 min-width=0 gap=1 align-items="flex-start"
           MatchName(name=name, query=query, parts=parts)
           text subtitle color="-exact-secondary-label" line-clamp=1 text-align="start"
-        if tag != ""
-          box width=8 height=8 border-radius=4 background-color=tagColor flex-shrink=0 aria-label=tag
-        if running
-          box width=8 height=8 border-radius=4 background-color="-exact-system-green" flex-shrink=0 aria-label="Running"
+        row width=16 flex-shrink=0 justify-content="flex-end" align-items="center" gap=4
+          if tag != ""
+            box width=8 height=8 border-radius=4 background-color=tagColor flex-shrink=0 aria-label=tag
+          if running
+            box width=8 height=8 border-radius=4 background-color="-exact-system-green" flex-shrink=0 aria-label="Running"
 
 component MachineSidebarRow
   props
