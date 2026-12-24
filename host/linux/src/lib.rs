@@ -58,6 +58,8 @@ mod window_tray_wire;
 use exact_painted::app::{print_baked_receipt, row_reuse_from_env, Config};
 use exact_painted::content_region::ContentRegionRegistration;
 use exact_painted::Composed;
+pub use exact_painted::app;
+pub use exact_painted::{OpenStore, Presenter};
 use exact_runner::DataSource;
 use std::time::Instant;
 

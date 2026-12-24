@@ -187,7 +187,7 @@ pub(super) fn run<D: DataSource + Default + 'static, const DEVELOPMENT: bool>(
     }
     let Some(open_store) = crate::delivery::opener(compat, composed.updates) else {
         return 1;
-    }
+    };
     let frame_limit = match std::env::var("EXACT_AGENT_WINDOW_FRAMES") {
         Ok(value) => match value.parse::<u64>() {
             Ok(count @ 1..=10_000) => Some(count),

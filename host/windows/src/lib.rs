@@ -16,6 +16,7 @@ mod caret;
 mod clicks;
 pub mod clipboard;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod delivery;
 mod desktop;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod displays;

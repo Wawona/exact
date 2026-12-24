@@ -3,7 +3,8 @@
 //! it selects, and this loop does what the Linux display loop does: it checks
 //! the stream's head two seconds after the first present, off the launch
 //! path, and drains a finished check, whose write posted the loop's wake.
-use exact_linux::{app::Config, OpenStore, Presenter};
+use exact_painted::app::Config;
+use exact_painted::{OpenStore, Presenter};
 use exact_runner::DataSource;
 use std::time::{Duration, Instant};
 

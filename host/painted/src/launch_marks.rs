@@ -5,7 +5,7 @@
 //! A suspend during startup therefore counts toward the numbers.
 //! DRM flip timestamps are `CLOCK_MONOTONIC` and are converted on read.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(unix, test))]
 use std::time::Duration;
 
 #[cfg(unix)]
@@ -47,14 +47,9 @@ fn monotonic_to_boottime(t: Duration) -> f64 {
     t.as_secs_f64() + (boottime() - clock(libc::CLOCK_MONOTONIC))
 }
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), any(target_os = "linux", test)))]
 fn monotonic_to_boottime(t: Duration) -> f64 {
     t.as_secs_f64()
-}
-
-#[cfg(not(unix))]
-fn process_start() -> Option<(f64, f64)> {
-    None
 }
 
 /// The process start in seconds since boot, and the tick length in ms.

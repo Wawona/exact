@@ -987,6 +987,9 @@ pub struct Composed {
     pub updates: Option<OpenStore>,
 }
 
+/// Opens an app's update store: see [`Composed::updates`].
+pub type OpenStore = fn(&str, &[u8], &std::path::Path) -> Result<Box<dyn Store>, String>;
+
 static ROW_REUSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether the runners this process boots rebind list rows to new items

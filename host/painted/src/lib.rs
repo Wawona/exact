@@ -175,7 +175,7 @@ pub fn set_event_waker(waker: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
     wake::install(waker);
 }
 
-pub use app::Composed;
+pub use app::{Composed, OpenStore};
 /// A dropped file a Flatpak sandbox's host checked off the interface's
 /// thread, its folder held (LLP 1094.001 D8).
 #[cfg(target_os = "linux")]

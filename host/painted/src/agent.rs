@@ -34,6 +34,18 @@ pub(crate) const HOST_NAME: &str = if cfg!(windows) {
     "Linux"
 };
 
+fn agent_host_name() -> &'static str {
+    if std::env::var_os("EXACT_AGENT_HOST").as_deref() == Some(std::ffi::OsStr::new("asteroid")) {
+        "AsteroidOS"
+    } else if cfg!(windows) {
+        "Windows"
+    } else if cfg!(target_os = "android") {
+        "Android"
+    } else {
+        "Linux"
+    }
+}
+
 pub(crate) fn refusal(subsystem: &str, message: &str) -> serde_json::Value {
     let host = if std::env::var_os("EXACT_AGENT_HOST").as_deref() == Some("asteroid".as_ref()) {
         "asteroid"
