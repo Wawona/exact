@@ -55,6 +55,10 @@ fn tag_color(hex: &str) -> String {
 }
 
 impl DataSource for Wawona {
+    fn app_id(&self) -> &str {
+        "com.aspauldingcode.wawona.exact"
+    }
+
     fn query(&mut self, source: &str, args: &[Value]) -> Result<Value, DataError> {
         match source {
             "machineProfiles" => Ok(with_catalog(|c| profiles::list_value(&c.machines))),
@@ -167,6 +171,11 @@ impl DataSource for Wawona {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_id_matches_the_manifest() {
+        assert_eq!(Wawona.app_id(), "com.aspauldingcode.wawona.exact");
+    }
 
     #[test]
     fn windows_empty_catalog_has_default_tags_when_store_missing() {
