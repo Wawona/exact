@@ -57,6 +57,7 @@ thread_local! {
     static SEARCH_HELD: Cell<bool> = const { Cell::new(false) };
     static DARK: Cell<bool> = const { Cell::new(false) };
     static SEARCH_BRUSH: Cell<isize> = const { Cell::new(0) };
+    static SEARCH_HWND: Cell<isize> = const { Cell::new(0) };
 }
 
 enum Notice {
@@ -120,6 +121,7 @@ pub(super) fn sync<D: DataSource>(presenter: &mut Presenter<D>, scale: f64) {
             unsafe { SetFocus(state.search) };
         }
         SEARCH_HELD.set(want_focus);
+        SEARCH_HWND.set(state.search as isize);
     });
     let dark = presenter.dark();
     DARK.set(dark);
@@ -281,6 +283,7 @@ fn place_search<D: DataSource>(
     };
     if state.search.is_null() {
         state.search = unsafe { create_search(state.parent, state.ui_font) };
+        SEARCH_HWND.set(state.search as isize);
     }
     if !place(state.parent, state.search, rect, scale) {
         hide(state.search);
@@ -542,7 +545,7 @@ unsafe extern "system" fn heard(
         }
         WM_CTLCOLOREDIT => {
             let edit = lparam as HWND;
-            let search = STATE.with(|state| state.borrow().search);
+            let search = SEARCH_HWND.get() as HWND;
             if !search.is_null() && edit == search {
                 return color_search(wparam);
             }
@@ -574,6 +577,7 @@ unsafe extern "system" fn heard(
             });
             GLYPH_FONT.set(null_mut());
             SEARCH_HELD.set(false);
+            SEARCH_HWND.set(0);
             super::native_sidebar::destroy();
             let brush = SEARCH_BRUSH.replace(0);
             if brush != 0 {
