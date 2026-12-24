@@ -3,6 +3,7 @@
 use contract::DataSource;
 
 fn main() {
+    exact_bake::link_windows_resources();
     contract::rerun_if_changed(std::path::Path::new("../app.contract"));
     println!("cargo:rerun-if-changed=build.rs");
     let plan = match contract::compile_path(std::path::Path::new("../app.contract")) {

@@ -29,6 +29,8 @@ mod file_dialog;
 mod file_drop;
 mod frames;
 mod lifecycle;
+#[allow(unsafe_code)]
+mod native_controls;
 mod presents;
 mod service;
 mod session_end;
@@ -808,6 +810,7 @@ impl<D: DataSource + Default + 'static> App<D> {
         let accessible_at = frame_started.elapsed().as_secs_f64() * 1000.;
         self.ime.sync(window, p);
         let ime_at = frame_started.elapsed().as_secs_f64() * 1000.;
+        native_controls::sync(p, self.scale);
         if let Some(target) = self.first_tap.take() {
             let keys = p.host().kernel().find_by_test_id(&target);
             if keys.len() != 1 {
@@ -1051,6 +1054,7 @@ impl<D: DataSource + Default + 'static> App<D> {
                             let _ = proxy.send_event(crate::accessibility::Event::Close);
                         });
                         lifecycle::window_commands(&mut p, &self.proxy);
+                        native_controls::install(hwnd, self.proxy.clone());
                     }
                 }
                 if self.dialogs.available() {
@@ -1411,6 +1415,13 @@ impl<D: DataSource + Default + 'static> App<D> {
         }
     }
     fn about_to_wait<const DEVELOPMENT: bool>(&mut self, events: &ActiveEventLoop) {
+        if let Some(presenter) = &mut self.presenter {
+            if native_controls::apply(presenter) {
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+        }
         self.serve_if_ready::<DEVELOPMENT>(events, true);
     }
 }
