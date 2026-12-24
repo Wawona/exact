@@ -135,6 +135,8 @@ pub mod role {
     pub const DIALOG: i32 = 34;
     /// A dialog requiring a response to an alert.
     pub const ALERT_DIALOG: i32 = 35;
+    /// A separator the reader can move (`role="separator"`).
+    pub const SPLITTER: i32 = 36;
 }
 
 /// A node's flags.
@@ -553,6 +555,8 @@ impl<D: DataSource> Presenter<D> {
             Some("switch") => (role::SWITCH, check),
             Some("radio" | "menuitemradio") => (role::RADIO, check),
             Some("tab") => (role::TAB, 0),
+            Some("listitem") => (role::LIST_ITEM, 0),
+            Some("option") => (role::OPTION, 0),
             Some("link") => (role::LINK, 0),
             Some("article" | "group") => (role::GROUP, 0),
             None | Some("button") if matches!(pressed, Some("true" | "false" | "mixed")) => {
@@ -581,11 +585,7 @@ impl<D: DataSource> Presenter<D> {
         let menu = node.props.str(PropId::ContextPopover);
         let opens = menu.is_some_and(|name| !name.is_empty())
             || (self.host.runner().handlers_of(node.id)).contains(&EventKind::Contextmenu);
-        if opens {
-            flag::LONG_CLICK
-        } else {
-            0
-        }
+        if opens { flag::LONG_CLICK } else { 0 }
     }
 
     /// A node a bar stands for, at `rect` in the bar at `frame`.
@@ -1369,10 +1369,11 @@ impl<D: DataSource> Presenter<D> {
         }
     }
 
-    /// A service's step up (`up`) or down of a drawn `slider` or
-    /// `spinbutton`, which only its author's keys move
+    /// A service's step up (`up`) or down of a drawn `slider`,
+    /// `spinbutton`, or `separator`, which only its author's keys move
     /// ([`Self::access_range_keys`]): ArrowUp or ArrowDown for a spin button
     /// (ARIA's keys for one) or an `aria-orientation="vertical"` slider.
+    /// A separator steps with ArrowLeft and ArrowRight.
     /// Whether it was such a node.
     pub(crate) fn access_step_range(&mut self, view: ViewId, up: bool, now_ms: f64) -> bool {
         let kernel = self.host.kernel();
@@ -1385,11 +1386,14 @@ impl<D: DataSource> Presenter<D> {
             return false;
         };
         let aria = node.props.str(PropId::AccessibilityRole);
-        if node.node_type == NodeType::Control || !matches!(aria, Some("slider" | "spinbutton")) {
+        if node.node_type == NodeType::Control
+            || !matches!(aria, Some("slider" | "spinbutton" | "separator"))
+        {
             return false;
         }
         let vertical = aria == Some("spinbutton")
-            || node.props.str(PropId::AccessibilityOrientation) == Some("vertical");
+            || (aria == Some("slider")
+                && node.props.str(PropId::AccessibilityOrientation) == Some("vertical"));
         self.access_range_keys(view, up, vertical, now_ms, |_| ());
         true
     }

@@ -2,8 +2,10 @@
 
 ## Scope
 
-Windows Machines sidebar rows only. Each group, tag, and machine row fills the sidebar width. Machine tag dots sit in a trailing slot so they share one right edge. Selected, hover, and keyboard focus use a rounded fill. A long machine name keeps its full text as the row title.
+Windows Machines sidebar rows fill the sidebar. Machine tag dots sit in a trailing slot. Selected, hover, and keyboard focus use a rounded fill. A long machine name stays the row title.
+
+Machine and tag rows are list items, so UI Automation exposes SelectionItem. A selected row keeps that pattern. Group headers still expand and collapse. The sidebar splitter is a named separator with a value, a Tab stop, and arrow keys that resize it.
 
 ## Left open
 
-UI Automation selection and the sidebar splitter, detail thumbnails, client tabs, tag management, crash-safe store writes, and a real session adapter.
+Detail thumbnails, client tabs, tag management, crash-safe store writes, and a real session adapter.

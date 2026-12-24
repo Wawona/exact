@@ -1,4 +1,4 @@
-use super::super::access::{flag, role, Node as Source, NodeRange};
+use super::super::access::{Node as Source, NodeRange, flag, role};
 use accesskit::{Action, ActionData, Live, Node, Rect, Role, Toggled};
 
 /// Map a 1-based ARIA heading level (`Props::heading`) onto AccessKit's
@@ -58,6 +58,7 @@ pub fn map_node(
         role::LIST_ITEM => Role::ListItem,
         role::DIALOG => Role::Dialog,
         role::ALERT_DIALOG => Role::AlertDialog,
+        role::SPLITTER => Role::Splitter,
         _ => Role::GenericContainer,
     };
     let mut node = Node::new(role);
@@ -104,7 +105,7 @@ pub fn map_node(
     }
     if flags & flag::SELECTED != 0 {
         node.set_selected(true);
-    } else if source.role == role::OPTION {
+    } else if matches!(source.role, role::OPTION | role::LIST_ITEM) {
         // Both UIA and AT-SPI expose selectable controls through this property.
         node.set_selected(false);
     }
@@ -361,6 +362,7 @@ mod tests {
             (role::OPTION, Role::ListBoxOption),
             (role::LIST, Role::List),
             (role::LIST_ITEM, Role::ListItem),
+            (role::SPLITTER, Role::Splitter),
         ] {
             let node = map_node(&source(from), (0., 0.), false, false, false);
             assert_eq!(node.role(), to, "role {from}");
@@ -391,6 +393,23 @@ mod tests {
         let option = map_node(&source, (0., 0.), false, false, false);
         assert_eq!(option.is_selected(), Some(false));
         assert!(option.supports_action(Action::Click));
+        source.role = role::LIST_ITEM;
+        source.flags = flag::CLICK;
+        let item = map_node(&source, (0., 0.), false, false, false);
+        assert_eq!(item.is_selected(), Some(false));
+        assert!(item.supports_action(Action::Click));
+        source.flags |= flag::SELECTED;
+        let chosen = map_node(&source, (0., 0.), false, false, false);
+        assert_eq!(chosen.is_selected(), Some(true));
+        assert!(chosen.supports_action(Action::Click));
+        source.role = role::SPLITTER;
+        source.flags = flag::RANGE | flag::FORWARD | flag::BACKWARD | flag::FOCUSABLE;
+        source.range = NodeRange::Value([180., 286., 244.]);
+        let split = map_node(&source, (0., 0.), false, false, false);
+        assert_eq!(split.role(), Role::Splitter);
+        assert_eq!(split.numeric_value(), Some(244.));
+        assert!(split.supports_action(Action::Increment));
+        assert!(split.supports_action(Action::Decrement));
         source.role = role::LIST_BOX;
         source.flags = flag::FORWARD;
         source.range = NodeRange::Scroll {

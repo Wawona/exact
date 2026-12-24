@@ -490,8 +490,40 @@ impl<D: DataSource> Presenter<D> {
                     {
                         scope.parent = parent;
                     }
-                }
-                if let Some(s) = scroller {
+                } else if aria == Some("separator")
+                    && (label.is_some()
+                        || number(node.props.str(PropId::AccessibilityValueNow)).is_some())
+                {
+                    // A named separator, or one with a value, is UI
+                    // Automation's splitter. Its value is the author's
+                    // aria-valuenow, and a step is the arrow key the author's
+                    // key handler already hears. It is the one node for this
+                    // box: a tabindex must not also publish a group under it.
+                    let name = label.clone().unwrap_or_default();
+                    let mut flags = 0;
+                    let mut range = [0.0; 3];
+                    if let Some(now) = number(node.props.str(PropId::AccessibilityValueNow)) {
+                        let min =
+                            number(node.props.str(PropId::AccessibilityValueMin)).unwrap_or(0.0);
+                        let max =
+                            number(node.props.str(PropId::AccessibilityValueMax)).unwrap_or(100.0);
+                        flags |= flag::RANGE;
+                        if now < max {
+                            flags |= flag::FORWARD;
+                        }
+                        if now > min {
+                            flags |= flag::BACKWARD;
+                        }
+                        range = [min, max, now];
+                    }
+                    if let Some(parent) =
+                        self.access_emit(b, &scope, &node, role::SPLITTER, flags, range, || {
+                            Some((name, String::new()))
+                        })
+                    {
+                        scope.parent = parent;
+                    }
+                } else if let Some(s) = scroller {
                     let (flags, range) = Self::access_scroll(&s);
                     let words = (
                         label.filter(|_| dialog.is_none()).unwrap_or_default(),

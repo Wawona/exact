@@ -1,6 +1,6 @@
 use super::*;
 use crate::presenter::PainterChoice;
-use ::accesskit::{ActionRequest, TextPosition, TextSelection};
+use accesskit::{ActionRequest, TextPosition, TextSelection};
 
 fn window(source: &str) -> Presenter<()> {
     let (p, warning) = Presenter::boot_with(
@@ -63,10 +63,12 @@ fn focus_click_and_caret_requests_address_the_published_controls() {
     assert_eq!(update(&mut tree, &mut p).unwrap().focus, save);
     tree.action(&mut p, request(Action::Click, save, None), 40.);
     let changed = update(&mut tree, &mut p).unwrap();
-    assert!(changed
-        .nodes
-        .iter()
-        .any(|(_, n)| n.label() == Some("Saved")));
+    assert!(
+        changed
+            .nodes
+            .iter()
+            .any(|(_, n)| n.label() == Some("Saved"))
+    );
     tree.action(&mut p, request(Action::Focus, field, None), 40.);
     assert_eq!(update(&mut tree, &mut p).unwrap().focus, field);
     let run = first
@@ -130,7 +132,7 @@ fn status_alert_and_explicit_live_settings_reach_both_desktop_adapters() {
     let frame = p.display_frame().unwrap();
     p.display_complete(&frame);
     let first = update(&mut WindowTree::default(), &mut p).unwrap();
-    use ::accesskit::Live;
+    use accesskit::Live;
     for (name, expected) in [
         ("Status", Some(Live::Polite)),
         ("Alert", Some(Live::Assertive)),
@@ -256,5 +258,79 @@ fn show_context_menu_request_dispatches_bare_contextmenu_without_pointer_state()
     assert_eq!(
         p.host().runner().slot("log"),
         Some(&exact_runner::Value::str("0,0@0,0|0:0:0|mouse#1|false"))
+    );
+}
+
+#[test]
+fn a_list_item_stays_selectable_and_a_splitter_steps_by_its_keys() {
+    let mut p = window(
+        r#"component App
+  state chosen = "Lab"
+  state width = 200
+  action pick
+    chosen = "Build"
+  action splitKey(k: string, e: KeyboardEvent)
+    if k == "ArrowRight"
+      width = width + 8
+      preventDefault()
+  view
+    column
+      button role="listitem" aria-label="Lab" aria-selected=(chosen == "Lab") press=pick
+        text "Lab"
+      button role="listitem" aria-label="Build" aria-selected=(chosen == "Build") press=pick
+        text "Build"
+      box role="separator" aria-label="Resize sidebar" aria-valuemin=180 aria-valuemax=320 aria-valuenow=width tabindex=0 key=splitKey width=6 height=40
+"#,
+    );
+    let mut tree = WindowTree::default();
+    let first = update(&mut tree, &mut p).unwrap();
+    let named = |name| {
+        first
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(name))
+            .unwrap()
+            .1
+            .clone()
+    };
+    let id = |name| {
+        first
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(name))
+            .unwrap()
+            .0
+    };
+    let lab = named("Lab");
+    let build = named("Build");
+    assert_eq!(lab.role(), Role::ListItem);
+    assert_eq!(lab.is_selected(), Some(true));
+    assert_eq!(build.is_selected(), Some(false));
+    assert!(build.supports_action(Action::Click));
+    let split = named("Resize sidebar");
+    assert_eq!(split.role(), Role::Splitter);
+    assert_eq!(split.numeric_value(), Some(200.));
+    assert!(split.supports_action(Action::Increment));
+    assert_eq!(
+        first
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.label() == Some("Resize sidebar"))
+            .count(),
+        1
+    );
+    tree.action(&mut p, request(Action::Click, id("Build"), None), 40.);
+    tree.action(
+        &mut p,
+        request(Action::Increment, id("Resize sidebar"), None),
+        40.,
+    );
+    assert_eq!(
+        p.host().runner().slot("chosen"),
+        Some(&exact_runner::Value::str("Build"))
+    );
+    assert_eq!(
+        p.host().runner().slot("width"),
+        Some(&exact_runner::Value::Number(208.))
     );
 }

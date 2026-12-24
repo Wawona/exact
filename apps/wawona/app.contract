@@ -300,6 +300,13 @@ component Wawona
       else
         tagsOpen = true
       preventDefault()
+  action splitKey(k: string, e: KeyboardEvent)
+    if k == "ArrowLeft"
+      resizeSidebar(-8, 0)
+      preventDefault()
+    else if k == "ArrowRight"
+      resizeSidebar(8, 0)
+      preventDefault()
   action togglePinnedOpen
     pinnedOpen = not pinnedOpen
   action toggleMachinesOpen
@@ -612,7 +619,7 @@ component Wawona
                               if machinesNotice != ""
                                 button press=clearMachinesNotice testId="machines-notice" aria-label="Dismiss notice"
                                   text machinesNotice color="-exact-secondary-label"
-                              scroll flex=1 min-height=0 height="100%" overflow-x="hidden" align-items="stretch" testId="wawona-windows-sidebar-scroll"
+                              scroll flex=1 min-height=0 height="100%" overflow-x="hidden" display="flex" flex-direction="column" align-items="stretch" testId="wawona-windows-sidebar-scroll"
                                 if taggedMachines.length == 0 and queryNorm == "" and tagFilter == ""
                                   column gap=8 padding=16 testId="machines-empty"
                                     text "No machines yet" color="-exact-label"
@@ -638,7 +645,7 @@ component Wawona
                                   for t in tags key=t.id
                                     WindowsTagRow(label=t.name, selected=(tagFilter == t.name), press=filterTag(t.name), testId=`tag-${t.id}`, color=`#${t.colorHex}`)
                           if isWide and sidebarVisible
-                            box testId="wawona-windows-split" role="separator" aria-label="Resize sidebar" aria-orientation="vertical" width=6 flex-shrink=0 align-self="stretch" pan=resizeSidebar touch-action="none" background-color="-exact-separator"
+                            box id="machines-split" testId="wawona-windows-split" role="separator" aria-label="Resize sidebar" aria-orientation="vertical" aria-valuemin=sidebarMin aria-valuemax=sidebarMax aria-valuenow=sidebarPx tabindex=0 key=splitKey width=6 flex-shrink=0 align-self="stretch" pan=resizeSidebar touch-action="none" background-color="-exact-separator"
                           if isWide or selectedMachine != ""
                             column flex=1 min-width=0 min-height=0 overflow="hidden" display="flex" flex-direction="column" testId="wawona-windows-detail"
                               if not selectionShown

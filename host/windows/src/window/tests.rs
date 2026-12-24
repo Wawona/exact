@@ -1,6 +1,8 @@
 use super::*;
 use winit::platform::windows::WindowAttributesExtWindows;
 
+#[path = "uia_tests.rs"]
+mod uia_tests;
 #[path = "wheel_tests.rs"]
 mod wheel_tests;
 
@@ -222,7 +224,7 @@ fn direct_window_blinks_without_a_softbuffer_surface() {
 #[allow(deprecated)]
 fn hiding_a_resident_window_releases_its_painter_and_preserves_its_canvas_and_editor() {
     use exact_painted::presenter::PainterChoice;
-    use exact_runner::{exact_canvas, DataError, Value};
+    use exact_runner::{DataError, Value, exact_canvas};
     use winit::platform::pump_events::EventLoopExtPumpEvents;
 
     #[derive(Default)]
@@ -333,7 +335,7 @@ fn hiding_a_resident_window_releases_its_painter_and_preserves_its_canvas_and_ed
         #[allow(unsafe_code)]
         let cloaked = || {
             use windows_sys::Win32::Graphics::Dwm::{
-                DwmGetWindowAttribute, DWMWA_CLOAKED, DWM_CLOAKED_APP,
+                DWM_CLOAKED_APP, DWMWA_CLOAKED, DwmGetWindowAttribute,
             };
             let mut flags = 0u32;
             let hr = unsafe {
@@ -399,7 +401,7 @@ fn hiding_a_resident_window_releases_its_painter_and_preserves_its_canvas_and_ed
 #[allow(deprecated)]
 fn a_shown_window_reveals_the_still_its_canvas_asked_for() {
     use exact_painted::presenter::PainterChoice;
-    use exact_runner::{exact_canvas, DataError, Value};
+    use exact_runner::{DataError, Value, exact_canvas};
     use winit::platform::pump_events::EventLoopExtPumpEvents;
 
     #[derive(Default)]
@@ -633,6 +635,7 @@ fn test_app<D: DataSource>(
     let started = Instant::now();
     App {
         service_causes: 0,
+        check: Default::default(),
         proxy,
         accessibility: None,
         name: "Frame scheduling regression".into(),
@@ -951,7 +954,7 @@ fn the_session_end_asks_beforeunload_then_ends_in_order(
 ) {
     use std::cell::RefCell;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SendMessageW, ENDSESSION_CLOSEAPP, ENDSESSION_CRITICAL, WM_ENDSESSION, WM_QUERYENDSESSION,
+        ENDSESSION_CLOSEAPP, ENDSESSION_CRITICAL, SendMessageW, WM_ENDSESSION, WM_QUERYENDSESSION,
     };
     let plan = contract::compile(
         "component App

@@ -76,7 +76,7 @@ impl<D: DataSource> Presenter<D> {
         let shown: BTreeMap<ViewId, PaintedBox> = boxes
             .iter()
             .filter(|b| b.rect.2 > 0. && b.rect.3 > 0. && !self.placement_hidden(b.id))
-            .map(|b| (b.id, *b))
+            .map(|b| (b.id, b.clone()))
             .collect();
         let mut items = Vec::new();
         let mut out: Vec<ViewId> = Vec::new();
