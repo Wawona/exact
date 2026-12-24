@@ -37,6 +37,8 @@ mod native_sidebar;
 mod native_sidebar_draw;
 #[allow(unsafe_code)]
 mod native_settings;
+#[allow(unsafe_code)]
+mod native_detail;
 mod presents;
 mod service;
 mod session_end;
@@ -304,6 +306,9 @@ pub(super) fn run<D: DataSource + Default + 'static, const DEVELOPMENT: bool>(
     // Winit keeps one hook; replacing it would lose composition completion on clicks.
     builder.with_msg_hook(move |message| {
         if native_settings::hook_tab(message) {
+            return true;
+        }
+        if native_detail::hook_tab(message) {
             return true;
         }
         if field_message(message) {

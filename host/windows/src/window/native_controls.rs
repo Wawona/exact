@@ -105,6 +105,7 @@ pub(super) fn install(window: isize, proxy: EventLoopProxy<crate::accessibility:
     STATE.with(|state| state.borrow_mut().parent = window);
     super::native_sidebar::install(window as isize);
     super::native_settings::install(window as isize);
+    super::native_detail::install(window as isize, WAKE.with(|wake| wake.borrow().clone()).unwrap());
 }
 
 /// Place the native controls on the latest layout, clipped to the window.
@@ -129,6 +130,7 @@ pub(super) fn sync<D: DataSource>(presenter: &mut Presenter<D>, scale: f64) {
     DARK.set(dark);
     super::native_sidebar::sync(presenter, scale, dark);
     super::native_settings::sync(presenter, scale, dark);
+    super::native_detail::sync(presenter, scale);
     say_store(presenter);
 }
 
@@ -149,7 +151,9 @@ fn say_store<D: DataSource>(presenter: &Presenter<D>) {
 
 /// Apply queued native edits and the Settings press by node id.
 pub(super) fn apply<D: DataSource>(presenter: &mut Presenter<D>) -> bool {
-    let sidebar = super::native_sidebar::apply(presenter) | super::native_settings::apply(presenter);
+    let sidebar = super::native_sidebar::apply(presenter)
+        | super::native_settings::apply(presenter)
+        | super::native_detail::apply(presenter);
     let notices = QUEUE.with(|queue| queue.borrow_mut().drain(..).collect::<Vec<_>>());
     if notices.is_empty() {
         return sidebar;
@@ -555,7 +559,9 @@ unsafe extern "system" fn heard(
             } else if id == SETTINGS_ID && code == BN_CLICKED {
                 QUEUE.with(|queue| queue.borrow_mut().push(Notice::Settings));
                 wake();
-            } else if super::native_settings::command(wparam, lparam) {
+            } else if super::native_settings::command(wparam, lparam)
+                || super::native_detail::command(wparam, lparam)
+            {
                 return 0;
             }
         }
@@ -568,7 +574,9 @@ unsafe extern "system" fn heard(
             }
         }
         windows_sys::Win32::UI::WindowsAndMessaging::WM_VSCROLL => {
-            if super::native_settings::vscroll(wparam, lparam) {
+            if super::native_settings::vscroll(wparam, lparam)
+                || super::native_detail::vscroll(wparam, lparam)
+            {
                 return 0;
             }
         }
@@ -616,6 +624,7 @@ unsafe extern "system" fn heard(
             SEARCH_HWND.set(0);
             super::native_sidebar::destroy();
             super::native_settings::destroy();
+            super::native_detail::destroy();
             let brush = SEARCH_BRUSH.replace(0);
             if brush != 0 {
                 DeleteObject(brush as _);

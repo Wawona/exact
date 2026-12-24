@@ -591,7 +591,7 @@ component Wawona
                             input type="search" value=machineQuery input=searchMachines placeholder="Search" aria-label="Search machines" aria-keyshortcuts="Meta+f Control+f" title="Search machines" testId="machines-search" min-width=0
                             button press=openSettings aria-label="Settings" aria-hidden=isWindows testId="toolbar-settings" flex-shrink=0
                               image "symbol:settings"
-                          button press=openAdd testId="machine-add" aria-label=(isWindows ? "Add machine" : "Pair remote") flex-shrink=0
+                          button press=openAdd testId="machine-add" aria-label=(isWindows ? "Add machine" : "Pair remote") flex-shrink=0 opacity=(isWindows ? 0 : 1) aria-hidden=isWindows min-width=(isWindows ? 72 : 0) min-height=(isWindows ? 28 : 0)
                             image "symbol:add"
                             text "Add"
                         else
@@ -654,32 +654,32 @@ component Wawona
                                 if not isWide
                                   button press=selectMachine("") testId="detail-back" aria-label="Back to machines"
                                     text "Machines"
-                                scroll flex=1 min-height=0 height="100%" overflow-x="hidden" testId="wawona-windows-detail-scroll"
-                                  column gap=12 padding=16 min-width=0 width="100%" box-sizing="border-box"
+                                scroll flex=1 min-height=0 height="100%" overflow-x="hidden" scrollbar-width="none" testId="wawona-windows-detail-scroll"
+                                  column gap=16 padding=20 min-width=0 width="100%" box-sizing="border-box"
                                     row align-items="center" gap=12 min-width=0
-                                      image (isWindows ? windowsMachineIcon(selectedType) : selectedIcon) width=24 height=24 flex-shrink=0
+                                      image (isWindows ? windowsMachineIcon(selectedType) : selectedIcon) width=32 height=32 flex-shrink=0
                                       column flex=1 min-width=0 gap=2 align-items="flex-start"
-                                        text font="-exact-headline" selectedName line-clamp=1
+                                        text font="-exact-title3" selectedName line-clamp=1
                                         text color="-exact-secondary-label" selectedSubtitle line-clamp=1
-                                      button press=togglePin(selectedMachine) testId="detail-pin" aria-label=(selectedPinned ? "Unpin" : "Pin")
+                                        text color="-exact-secondary-label" (isWindows ? "Start unavailable" : (selectedRunning ? "Running" : "Stopped"))
+                                      button press=togglePin(selectedMachine) testId="detail-pin" aria-label=(selectedPinned ? "Unpin" : "Pin") opacity=(isWindows ? 0 : 1) aria-hidden=isWindows min-width=(isWindows ? 72 : 0) min-height=(isWindows ? 28 : 0)
                                         text (selectedPinned ? "Unpin" : "Pin")
-                                      button press=editMachine(selectedMachine) testId="detail-edit" aria-label="Edit"
+                                      button press=editMachine(selectedMachine) testId="detail-edit" aria-label="Edit" opacity=(isWindows ? 0 : 1) aria-hidden=isWindows min-width=(isWindows ? 64 : 0) min-height=(isWindows ? 28 : 0)
                                         text "Edit"
                                     row gap=8 flex-wrap="wrap" testId="detail-actions"
-                                      button press=startMachine(selectedMachine) testId="wwn.machines.start" aria-label=(isWindows ? "Start unavailable" : "Start") buttonStyle="filled" disabled=isWindows
-                                        text "Start"
-                                      button press=focusMachine(selectedMachine) testId="wwn.machines.focus" aria-label="Focus" disabled=(not selectedRunning)
+                                      button press=startMachine(selectedMachine) testId="wwn.machines.start" aria-label=(isWindows ? "Start unavailable" : "Start") buttonStyle="filled" disabled=isWindows opacity=(isWindows ? 0 : 1) aria-hidden=isWindows min-width=(isWindows ? 140 : 0) min-height=(isWindows ? 28 : 0)
+                                        text (isWindows ? "Start unavailable" : "Start")
+                                      button press=focusMachine(selectedMachine) testId="wwn.machines.focus" aria-label="Focus" disabled=(not selectedRunning) opacity=(isWindows ? 0 : 1) aria-hidden=isWindows min-width=(isWindows ? 72 : 0) min-height=(isWindows ? 28 : 0)
                                         text "Focus"
-                                      button press=stopMachine(selectedMachine) testId="wwn.machines.stop" aria-label="Stop" disabled=(not selectedRunning)
+                                      button press=stopMachine(selectedMachine) testId="wwn.machines.stop" aria-label="Stop" disabled=(not selectedRunning) opacity=(isWindows ? 0 : 1) aria-hidden=isWindows min-width=(isWindows ? 72 : 0) min-height=(isWindows ? 28 : 0)
                                         text "Stop"
-                                      text color="-exact-secondary-label" (isWindows ? "Start unavailable" : (selectedRunning ? "Running" : "Stopped"))
                                     column gap=8
                                       text font="-exact-headline" "Tags"
                                       row gap=8 align-items="center"
                                         if selectedTag != ""
                                           box width=8 height=8 border-radius=4 background-color=tagHexOf(tags, selectedTag) flex-shrink=0
                                         text (selectedTag == "" ? "No tag" : selectedTag)
-                                        button press=editMachine(selectedMachine) testId="detail-manage-tags"
+                                        button press=editMachine(selectedMachine) testId="detail-manage-tags" opacity=(isWindows ? 0 : 1) aria-hidden=isWindows min-width=(isWindows ? 112 : 0) min-height=(isWindows ? 28 : 0)
                                           text "Manage tags"
                                     column gap=8 testId="detail-connection"
                                       text font="-exact-headline" "Connection"
@@ -693,20 +693,23 @@ component Wawona
                                       text font="-exact-headline" "Session preferences"
                                       row align-items="center" gap=12
                                         text "Open in" flex=1
-                                        select value=selectedOpenIn change=setSelectedOpenIn aria-label="Open in" testId="select-open-in"
+                                        select value=selectedOpenIn change=setSelectedOpenIn aria-label="Open in" testId="select-open-in" opacity=(isWindows ? 0 : 1) aria-hidden=isWindows min-width=(isWindows ? 140 : 0) min-height=(isWindows ? 28 : 0)
                                           option value="" "Default"
                                           option value="window" "Window"
                                           option value="tab" "Tab"
                                       row align-items="center" gap=12
                                         text "Decorations" flex=1
-                                        select value=selectedDecorations change=setSelectedDecorations aria-label="Decorations" testId="select-decorations"
+                                        select value=selectedDecorations change=setSelectedDecorations aria-label="Decorations" testId="select-decorations" opacity=(isWindows ? 0 : 1) aria-hidden=isWindows min-width=(isWindows ? 140 : 0) min-height=(isWindows ? 28 : 0)
                                           option value="default" "Default"
                                           option value="csd" "Client-side"
                                           option value="ssd" "Server-side"
                                       text color="-exact-secondary-label" `Decorations: ${decorationsLabel(selectedDecorations)}. Window chrome negotiation stays with the compositor.`
                                     column gap=8 testId="detail-notes"
                                       text font="-exact-headline" "Notes"
-                                      input id="input-notes" type="text" value=selectedNotes change=setSelectedNotes aria-label="Notes" testId="input-notes" min-width=0 align-self="stretch" box-sizing="border-box"
+                                      if isWindows
+                                        textarea id="input-notes" value=selectedNotes input=setSelectedNotes change=setSelectedNotes aria-label="Notes" testId="input-notes" min-width=0 min-height=88 align-self="stretch" box-sizing="border-box" opacity=0
+                                      else
+                                        input id="input-notes" type="text" value=selectedNotes change=setSelectedNotes aria-label="Notes" testId="input-notes" min-width=0 align-self="stretch" box-sizing="border-box"
                       else if isWide
                         list appearance="none" id=`content-${e.id}` flex=1 min-height=0 testId="wawona-machines-list" aria-label="Machines"
                           if machinesNotice != ""
@@ -821,7 +824,7 @@ component Wawona
                   // Done leads; title is a direct heading so hosts paint native chrome.
                   // Wear omits h1 (round truncates "Settings"); catalog is the identity.
                   header testId="wawona-settings-header" display="flex" align-items="center" gap=8
-                    button press=closeSettings testId="settings-close" aria-label="Close Settings"
+                    button press=closeSettings testId="settings-close" aria-label="Close Settings" opacity=(isWindows ? 0 : 1) aria-hidden=isWindows min-width=(isWindows ? 72 : 0) min-height=(isWindows ? 28 : 0)
                       text "Done"
                     if not isWearable
                       h1 "Settings" flex=1
@@ -834,7 +837,7 @@ component Wawona
                 else if e.name == "section"
                   header testId="wawona-settings-section-header" display="flex" align-items="center" gap=8
                     if isWearable
-                      button press=closeSettings testId="settings-section-close" aria-label="Close Settings"
+                      button press=closeSettings testId="settings-section-close" aria-label="Close Settings" opacity=(isWindows ? 0 : 1) aria-hidden=isWindows min-width=(isWindows ? 72 : 0) min-height=(isWindows ? 28 : 0)
                         text "Done"
                       text sectionTitle font="-exact-headline" color="-exact-label" role="heading" aria-level=1 flex=1 min-width=0 line-clamp=1
                     else
@@ -843,7 +846,7 @@ component Wawona
                           image "symbol:back"
                           text "Settings"
                       h1 (isWide ? "Settings" : sectionTitle) flex=1
-                      button press=closeSettings testId="settings-section-close" aria-label="Close Settings" color="AccentColor"
+                      button press=closeSettings testId="settings-section-close" aria-label="Close Settings" color="AccentColor" opacity=(isWindows ? 0 : 1) aria-hidden=isWindows min-width=(isWindows ? 72 : 0) min-height=(isWindows ? 28 : 0)
                         text "Done"
                   if isWindows and isWide
                     row flex=1 min-height=0 width="100%" overflow="hidden" testId="wawona-windows-settings"
