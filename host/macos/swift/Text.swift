@@ -454,8 +454,9 @@ private func macLineMetrics(_ line: CTLine, _ lineHeight: CGFloat?)
 {
   var (asc, desc, lead): (CGFloat, CGFloat, CGFloat) = (0, 0, 0)
   let width = CGFloat(CTLineGetTypographicBounds(line, &asc, &desc, &lead))
-  let height = lineHeight ?? ceil(asc + desc + lead)
-  return (width, height, asc + (lineHeight.map { ($0 - asc - desc) / 2 } ?? 0))
+  let natural = ceil(asc + desc + lead)
+  let height = lineHeight.map { max($0, natural) } ?? natural
+  return (width, height, asc + (lineHeight.map { max(0, $0 - asc - desc) / 2 } ?? 0))
 }
 
 // A single clamped line may use the whole offer for AppKit tightening.
@@ -501,7 +502,8 @@ func measureMacLabel(
 
 private func emptyMacMetrics(_ font: CTFont, _ lineHeight: CGFloat?) -> ExactSceneMetrics {
   let asc = CTFontGetAscent(font)
-  let h = Float(ceil(lineHeight ?? (asc + CTFontGetDescent(font) + CTFontGetLeading(font))))
+  let natural = asc + CTFontGetDescent(font) + CTFontGetLeading(font)
+  let h = Float(ceil(lineHeight.map { max($0, natural) } ?? natural))
   return ExactSceneMetrics(width: 0, height: h, baseline: clampBaseline(asc, height: h))
 }
 
@@ -813,9 +815,11 @@ final class SceneTextView: MacTextBase, MacTextRaster, MacBorderSurface, MacAcce
       func bitmap(_ right: CGFloat) -> CGContext? {
         let ctx = textBitmap(right, scale, colorSpace)
         if label.insetSize != .zero {
-          // Core Text gives us the entire unwrapped line. The bitmap counts up from the bottom.
+          // Core Text gives us the entire unwrapped line. Clip horizontally to content rect
+          // while keeping full vertical height so descenders are never sliced off.
           var clip = rect
-          clip.origin.y = bounds.height - rect.maxY
+          clip.origin.y = 0
+          clip.size.height = bounds.height
           ctx?.clip(to: clip)
         }
         return ctx

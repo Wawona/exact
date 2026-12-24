@@ -1097,7 +1097,32 @@ impl Session {
             }
 
             if mask & MASK_TEXT_STR != 0 {
-                push_row_str(&mut buf, self.snapshot.row::<Text>(id));
+                if item.node.kind == Kind::Select as u32 {
+                    let raw = self
+                        .snapshot
+                        .row::<Text>(id)
+                        .map(|(_, t)| t.as_str())
+                        .unwrap_or("");
+                    let caption = item.children.iter().find_map(|&child| {
+                        let opt_text = self
+                            .snapshot
+                            .row::<Text>(child)
+                            .map(|(_, t)| t.as_str())?;
+                        let opt_val = self
+                            .snapshot
+                            .row::<Label>(child)
+                            .map(|(_, l)| l.as_str())
+                            .unwrap_or(opt_text);
+                        (!opt_text.is_empty() && opt_val == raw).then_some(opt_text)
+                    });
+                    if let Some(c) = caption {
+                        push_str(&mut buf, c);
+                    } else {
+                        push_row_str(&mut buf, self.snapshot.row::<Text>(id));
+                    }
+                } else {
+                    push_row_str(&mut buf, self.snapshot.row::<Text>(id));
+                }
             }
 
             if mask & MASK_META_STR != 0 {
