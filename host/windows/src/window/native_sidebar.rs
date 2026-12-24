@@ -24,7 +24,7 @@ use windows_sys::Win32::{
             TVM_EXPAND, TVM_GETITEMW, TVM_GETNEXTITEM, TVM_INSERTITEMW, TVM_SELECTITEM,
             TVM_SETBKCOLOR, TVM_SETEXTENDEDSTYLE, TVM_SETIMAGELIST, TVM_SETITEMHEIGHT,
             TVM_SETITEMW, TVM_SETTEXTCOLOR, TVN_ITEMEXPANDEDW, TVN_SELCHANGEDW, TVSIL_NORMAL,
-            TVS_EX_DOUBLEBUFFER, TVS_FULLROWSELECT, TVS_HASBUTTONS, TVS_INFOTIP, TVS_NOHSCROLL,
+            TVS_EX_DOUBLEBUFFER, TVS_FULLROWSELECT, TVS_INFOTIP, TVS_NOHSCROLL,
             TVS_SHOWSELALWAYS,
         },
         Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT},
@@ -349,6 +349,16 @@ pub(super) fn notify(lparam: LPARAM) -> Option<LRESULT> {
                     QUEUE.with(|queue| queue.borrow_mut().push(id));
                     wake();
                 }
+            }
+        }
+        return Some(0);
+    }
+    if header.code == windows_sys::Win32::UI::Controls::NM_CLICK {
+        let item = unsafe { SendMessageW(tree, TVM_GETNEXTITEM, TVGN_CARET as usize, 0) } as HTREEITEM;
+        if let Some(id) = item_view(tree, item) {
+            if is_group(id) {
+                QUEUE.with(|queue| queue.borrow_mut().push(id));
+                wake();
             }
         }
         return Some(0);
@@ -874,7 +884,6 @@ unsafe fn create_tree(parent: HWND) -> HWND {
             | WS_VISIBLE
             | WS_TABSTOP
             | WS_CLIPSIBLINGS
-            | TVS_HASBUTTONS
             | TVS_SHOWSELALWAYS
             | TVS_FULLROWSELECT
             | TVS_NOHSCROLL

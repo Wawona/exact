@@ -613,7 +613,7 @@ component Wawona
                           if sidebarVisible or not isWide
                             column width=(isWide ? `${sidebarPx}px` : "100%") min-width=0 max-width=(isWide ? "28%" : "100%") min-height=0 overflow="hidden" padding="10px 8px 8px 10px" box-sizing="border-box" display=((not isWide and selectedMachine != "") ? "none" : "flex") flex-direction="column" gap=8 testId="wawona-windows-sidebar"
                               row align-items="center" gap=6 width="100%" min-width=0 overflow="hidden"
-                                input id="machines-search" type="search" value=machineQuery input=searchMachines placeholder="Search" aria-label="Search machines" title="Search machines" testId="machines-search" flex=1 min-width=0 width="100%" max-width="100%" box-sizing="border-box" opacity=0
+                                input id="machines-search" type="search" value=machineQuery input=searchMachines placeholder="Search machines" aria-label="Search machines" title="Search machines" testId="machines-search" flex=1 min-width=0 width="100%" max-width="100%" box-sizing="border-box" opacity=0
                               if machinesNotice != ""
                                 button press=clearMachinesNotice testId="machines-notice" aria-label="Dismiss notice"
                                   text machinesNotice color="-exact-secondary-label"
@@ -643,7 +643,7 @@ component Wawona
                                   for t in tags key=t.id
                                     WindowsTagRow(label=t.name, selected=(tagFilter == t.name), press=filterTag(t.name), testId=`tag-${t.id}`, color=`#${t.colorHex}`)
                           if isWide and sidebarVisible
-                            box id="machines-split" testId="wawona-windows-split" role="separator" aria-label="Resize sidebar" aria-orientation="vertical" aria-valuemin=sidebarMin aria-valuemax=sidebarMax aria-valuenow=sidebarPx tabindex=0 key=splitKey width=6 flex-shrink=0 align-self="stretch" pan=resizeSidebar touch-action="none" background-color="-exact-separator"
+                            box id="machines-split" testId="wawona-windows-split" role="separator" aria-label="Resize sidebar" aria-orientation="vertical" aria-valuemin=sidebarMin aria-valuemax=sidebarMax aria-valuenow=sidebarPx tabindex=0 key=splitKey width=1 flex-shrink=0 align-self="stretch" pan=resizeSidebar touch-action="none" background-color="-exact-separator"
                           if isWide or selectedMachine != ""
                             column flex=1 min-width=0 min-height=0 overflow="hidden" display="flex" flex-direction="column" testId="wawona-windows-detail"
                               if not selectionShown
@@ -683,12 +683,34 @@ component Wawona
                                           text "Manage tags"
                                     column gap=8 testId="detail-connection"
                                       text font="-exact-headline" "Connection"
-                                      text selectedConnection
-                                      text color="-exact-secondary-label" `${machineTypeLabel(selectedType)} · ${selectedKind} · ${selectedScope}`
+                                      if isWindows
+                                        row align-items="center" gap=12
+                                          text "Type" width=120
+                                          text selectedConnection
+                                        row align-items="center" gap=12
+                                          text "Kind" width=120
+                                          text selectedKind
+                                        row align-items="center" gap=12
+                                          text "Scope" width=120
+                                          text selectedScope
+                                      else
+                                        text selectedConnection
+                                        text color="-exact-secondary-label" `${machineTypeLabel(selectedType)} · ${selectedKind} · ${selectedScope}`
                                       if selectedHost != ""
-                                        text `Host ${selectedHost}`
-                                        text `User ${selectedUser}`
-                                        text `Port ${selectedPort}`
+                                        if isWindows
+                                          row align-items="center" gap=12
+                                            text "Host" width=120
+                                            text selectedHost
+                                          row align-items="center" gap=12
+                                            text "User" width=120
+                                            text selectedUser
+                                          row align-items="center" gap=12
+                                            text "Port" width=120
+                                            text selectedPort
+                                        else
+                                          text `Host ${selectedHost}`
+                                          text `User ${selectedUser}`
+                                          text `Port ${selectedPort}`
                                     column gap=8 testId="detail-session"
                                       text font="-exact-headline" "Session preferences"
                                       row align-items="center" gap=12
@@ -703,7 +725,8 @@ component Wawona
                                           option value="default" "Default"
                                           option value="csd" "Client-side"
                                           option value="ssd" "Server-side"
-                                      text color="-exact-secondary-label" `Decorations: ${decorationsLabel(selectedDecorations)}. Window chrome negotiation stays with the compositor.`
+                                      if not isWindows
+                                        text color="-exact-secondary-label" `Decorations: ${decorationsLabel(selectedDecorations)}. Window chrome negotiation stays with the compositor.`
                                     column gap=8 testId="detail-notes"
                                       text font="-exact-headline" "Notes"
                                       if isWindows

@@ -135,12 +135,18 @@ fn paint_row(draw: &NMTVCUSTOMDRAW, row: &PaintRow, images: &Images, dark: bool)
     let hot = draw.nmcd.uItemState & CDIS_HOT != 0;
     let (back, title, muted, select, hover) = palette(dark);
     let fill = if selected {
-        select
+        unsafe { windows_sys::Win32::Graphics::Gdi::GetSysColor(windows_sys::Win32::Graphics::Gdi::COLOR_HIGHLIGHT) }
     } else if hot {
         hover
     } else {
         back
     };
+    let title = if selected {
+        unsafe { windows_sys::Win32::Graphics::Gdi::GetSysColor(windows_sys::Win32::Graphics::Gdi::COLOR_HIGHLIGHTTEXT) }
+    } else {
+        title
+    };
+    let _ = select;
     unsafe {
         let brush = CreateSolidBrush(fill);
         FillRect(hdc, &rect, brush);
@@ -232,21 +238,9 @@ fn draw_chevron(
     color: COLORREF,
     images: &Images,
 ) {
-    let theme = unsafe { OpenThemeData(tree, windows_sys::w!("TREEVIEW")) };
-    if theme != 0 {
-        let glyph = RECT {
-            left: x,
-            top: top + (bottom - top - 16) / 2,
-            right: x + 16,
-            bottom: top + (bottom - top - 16) / 2 + 16,
-        };
-        let state = if open { GLPS_OPENED } else { GLPS_CLOSED };
-        unsafe {
-            DrawThemeBackground(theme, hdc, TVP_GLYPH, state, &glyph, null_mut());
-            CloseThemeData(theme);
-        }
-        return;
-    }
+    let _ = tree;
+    // Server 2022 Aero draws TVP_GLYPH as the legacy plus/minus box.
+    // Segoe MDL2 chevrons are the system icon font on this host.
     draw_text(
         hdc,
         images.glyph,
@@ -351,7 +345,7 @@ fn palette(dark: bool) -> (COLORREF, COLORREF, COLORREF, COLORREF, COLORREF) {
     } else if dark {
         (0x0020_2020, 0x00F0_F0F0, 0x00B0_B0B0, 0x003A_3A3A, 0x002C_2C2C)
     } else {
-        (0x00FF_FFFF, 0x001A_1A1A, 0x0066_6666, 0x00E8_E8E8, 0x00F3_F3F3)
+        (0x00F3_F3F3, 0x001A_1A1A, 0x0066_6666, 0x00D0_E8F8, 0x00E8_E8E8)
     }
 }
 

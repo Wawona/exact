@@ -49,7 +49,7 @@ thread_local! {
     static COM_READY: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Message font from the system, at least 14 px so native fields match search.
+/// Message font from the system. Scale keeps the same face on a high-DPI display.
 pub(super) fn ui_logfont(scale: f64) -> (LOGFONTW, i32) {
     let mut metrics = NONCLIENTMETRICSW {
         cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
@@ -70,10 +70,9 @@ pub(super) fn ui_logfont(scale: f64) -> (LOGFONTW, i32) {
         face.lfFaceName[..name.len()].copy_from_slice(&name);
         face.lfWeight = FW_NORMAL as i32;
     }
-    let floor = (14.0 * scale).round() as i32;
     let mut px = face.lfHeight.unsigned_abs() as i32;
-    if px < floor {
-        px = floor;
+    if scale > 1.0 {
+        px = ((px as f64) * scale).round() as i32;
     }
     face.lfHeight = -px.max(12);
     face.lfWeight = FW_NORMAL as i32;

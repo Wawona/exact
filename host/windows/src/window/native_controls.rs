@@ -45,8 +45,14 @@ use winit::event_loop::EventLoopProxy;
 
 const SEARCH_ID: isize = 0xE801;
 const SETTINGS_ID: isize = 0xE802;
+const CLEAR_ID: isize = 0xE804;
+const ADD_ID: isize = 0xE805;
+const TOGGLE_ID: isize = 0xE806;
 const EM_SETCUEBANNER: u32 = 0x1501;
 const SETTINGS_GLYPH: u16 = 0xE713;
+const CLEAR_GLYPH: u16 = 0xE711;
+const ADD_GLYPH: u16 = 0xE710;
+const MENU_GLYPH: u16 = 0xE700;
 const SUBCLASS_ID: usize = 0xE800;
 
 thread_local! {
@@ -66,12 +72,18 @@ enum Notice {
     Search(String),
     SearchFocus,
     Settings,
+    Add,
+    Toggle,
 }
 
 struct Controls {
     parent: HWND,
     search: HWND,
+    mag: HWND,
+    clear: HWND,
     settings: HWND,
+    add: HWND,
+    toggle: HWND,
     ui_font: HFONT,
     glyph_font: HFONT,
     font_px: i32,
@@ -82,7 +94,11 @@ impl Controls {
         Self {
             parent: null_mut(),
             search: null_mut(),
+            mag: null_mut(),
+            clear: null_mut(),
             settings: null_mut(),
+            add: null_mut(),
+            toggle: null_mut(),
             ui_font: null_mut(),
             glyph_font: null_mut(),
             font_px: 0,
@@ -123,6 +139,28 @@ pub(super) fn sync<D: DataSource>(presenter: &mut Presenter<D>, scale: f64) {
         ensure_fonts(&mut state, scale);
         place_search(&mut state, presenter, found.search, scale);
         place_settings(&mut state, found.settings, scale);
+        let parent = state.parent;
+        let glyph = state.glyph_font;
+        let add_rect = test_rect(presenter, "machine-add");
+        let toggle_rect = test_rect(presenter, "toolbar-sidebar");
+        place_glyph_button(
+            &mut state.add,
+            parent,
+            glyph,
+            ADD_ID,
+            add_rect,
+            scale,
+            "Add machine",
+        );
+        place_glyph_button(
+            &mut state.toggle,
+            parent,
+            glyph,
+            TOGGLE_ID,
+            toggle_rect,
+            scale,
+            "Toggle sidebar",
+        );
         let want_focus = found.search_focused && found.search.is_some();
         if want_focus && !SEARCH_HELD.get() && !state.search.is_null() {
             unsafe { SetFocus(state.search) };
@@ -178,11 +216,15 @@ pub(super) fn apply<D: DataSource>(presenter: &mut Presenter<D>) -> bool {
     let mut search_text = None;
     let mut search_focus = false;
     let mut settings = false;
+    let mut add = false;
+    let mut toggle = false;
     for notice in notices {
         match notice {
             Notice::Search(text) => search_text = Some(text),
             Notice::SearchFocus => search_focus = true,
             Notice::Settings => settings = true,
+            Notice::Add => add = true,
+            Notice::Toggle => toggle = true,
         }
     }
     let found = find_targets(presenter);
@@ -201,6 +243,18 @@ pub(super) fn apply<D: DataSource>(presenter: &mut Presenter<D>) -> bool {
     }
     if settings {
         if let Some((id, _)) = found.settings {
+            let _ = presenter.tap(id);
+            changed = true;
+        }
+    }
+    if add {
+        if let Some(id) = view_by_test_id(presenter, "machine-add") {
+            let _ = presenter.tap(id);
+            changed = true;
+        }
+    }
+    if toggle {
+        if let Some(id) = view_by_test_id(presenter, "toolbar-sidebar") {
             let _ = presenter.tap(id);
             changed = true;
         }
@@ -312,12 +366,14 @@ fn settings_face<D: DataSource>(presenter: &Presenter<D>, id: ViewId) -> bool {
 
 fn place_search<D: DataSource>(
     state: &mut Controls,
-    presenter: &Presenter<D>,
+    presenter: &mut Presenter<D>,
     target: Option<(ViewId, (f32, f32, f32, f32))>,
     scale: f64,
 ) {
     let Some((id, rect)) = target else {
         hide(state.search);
+        hide(state.mag);
+        hide(state.clear);
         SEARCH_HELD.set(false);
         return;
     };
@@ -325,8 +381,35 @@ fn place_search<D: DataSource>(
         state.search = unsafe { create_search(state.parent, state.ui_font) };
         SEARCH_HWND.set(state.search as isize);
     }
-    if !place(state.parent, state.search, rect, scale) {
+    if state.mag.is_null() {
+        state.mag = unsafe { create_mag(state.parent, state.glyph_font) };
+    }
+    if state.clear.is_null() {
+        state.clear = unsafe { create_glyph_button(state.parent, state.glyph_font, CLEAR_ID, "Clear search") };
+    }
+    let mag_w = 22.0;
+    let clear_w = 24.0;
+    let mut full = rect;
+    if let Some((_, side)) = sidebar_rect(presenter) {
+        full.2 = (side.0 + side.2 - rect.0 - 8.0).max(rect.2);
+    }
+    let search_rect = (
+        full.0 + mag_w,
+        full.1,
+        (full.2 - mag_w - clear_w).max(8.),
+        full.3,
+    );
+    let rect = full;
+    let _ = place(
+        state.parent,
+        state.mag,
+        (rect.0, rect.1, mag_w, rect.3),
+        scale,
+    );
+    if !place(state.parent, state.search, search_rect, scale) {
         hide(state.search);
+        hide(state.mag);
+        hide(state.clear);
         return;
     }
     let value = presenter
@@ -347,13 +430,73 @@ fn place_search<D: DataSource>(
         SendMessageW(state.search, WM_SETFONT, state.ui_font as usize, 1);
         let cue = wide(&placeholder);
         SendMessageW(state.search, EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
-        super::native_theme::set_name(state.search, &placeholder);
+        super::native_theme::set_name(state.search, "Search machines");
         if GetFocus() != state.search && window_text(state.search) != value {
             SYNCING.set(true);
             SetWindowTextW(state.search, wide(&value).as_ptr());
             SYNCING.set(false);
         }
         ShowWindow(state.search, SW_SHOW);
+        ShowWindow(state.mag, SW_SHOW);
+        if window_text(state.search).is_empty() {
+            ShowWindow(state.clear, SW_HIDE);
+        } else {
+            let _ = place(
+                state.parent,
+                state.clear,
+                (rect.0 + rect.2 - clear_w, rect.1, clear_w, rect.3),
+                scale,
+            );
+            ShowWindow(state.clear, SW_SHOW);
+        }
+    }
+}
+
+fn view_by_test_id<D: DataSource>(presenter: &Presenter<D>, name: &str) -> Option<ViewId> {
+    let key = *presenter.host().kernel().find_by_test_id(name).first()?;
+    presenter.host().kernel().node_by_key(key).map(|node| node.id)
+}
+
+fn sidebar_rect<D: DataSource>(
+    presenter: &mut Presenter<D>,
+) -> Option<(ViewId, (f32, f32, f32, f32))> {
+    let id = view_by_test_id(presenter, "wawona-windows-sidebar")?;
+    let rect = presenter.rect_of(id)?;
+    Some((id, rect))
+}
+
+fn test_rect<D: DataSource>(
+    presenter: &mut Presenter<D>,
+    name: &str,
+) -> Option<(f32, f32, f32, f32)> {
+    let id = view_by_test_id(presenter, name)?;
+    let rect = presenter.rect_of(id)?;
+    (rect.2 > 8. && rect.3 > 8.).then_some(rect)
+}
+
+fn place_glyph_button(
+    hwnd: &mut HWND,
+    parent: HWND,
+    font: HFONT,
+    id: isize,
+    rect: Option<(f32, f32, f32, f32)>,
+    scale: f64,
+    name: &str,
+) {
+    let Some(rect) = rect else {
+        hide(*hwnd);
+        return;
+    };
+    if hwnd.is_null() {
+        *hwnd = unsafe { create_glyph_button(parent, font, id, name) };
+    }
+    if !place(parent, *hwnd, rect, scale) {
+        hide(*hwnd);
+        return;
+    }
+    unsafe {
+        super::native_theme::set_name(*hwnd, name);
+        ShowWindow(*hwnd, SW_SHOW);
     }
 }
 
@@ -467,9 +610,56 @@ unsafe fn create_search(parent: HWND, font: HFONT) -> HWND {
     if !hwnd.is_null() {
         SendMessageW(hwnd, WM_SETFONT, font as usize, 1);
         SetWindowTheme(hwnd, windows_sys::w!("Explorer"), null());
-        let cue = wide("Search");
+        let cue = wide("Search machines");
         SendMessageW(hwnd, EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
+        super::native_theme::set_name(hwnd, "Search machines");
+    }
+    hwnd
+}
+
+unsafe fn create_mag(parent: HWND, font: HFONT) -> HWND {
+    let hwnd = CreateWindowExW(
+        0,
+        windows_sys::w!("STATIC"),
+        windows_sys::w!("\u{E721}"),
+        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+        0,
+        0,
+        0,
+        0,
+        parent,
+        null_mut(),
+        null_mut(),
+        null(),
+    );
+    if !hwnd.is_null() && !font.is_null() {
+        SendMessageW(hwnd, WM_SETFONT, font as usize, 1);
         super::native_theme::set_name(hwnd, "Search");
+    }
+    hwnd
+}
+
+unsafe fn create_glyph_button(parent: HWND, font: HFONT, id: isize, name: &str) -> HWND {
+    let wide = wide(name);
+    let hwnd = CreateWindowExW(
+        0,
+        windows_sys::w!("BUTTON"),
+        wide.as_ptr(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | BS_OWNERDRAW as u32,
+        0,
+        0,
+        0,
+        0,
+        parent,
+        id as _,
+        null_mut(),
+        null(),
+    );
+    if !hwnd.is_null() {
+        if !font.is_null() {
+            SendMessageW(hwnd, WM_SETFONT, font as usize, 1);
+        }
+        super::native_theme::set_name(hwnd, name);
     }
     hwnd
 }
@@ -580,6 +770,20 @@ unsafe extern "system" fn heard(
             } else if id == SETTINGS_ID && code == BN_CLICKED {
                 QUEUE.with(|queue| queue.borrow_mut().push(Notice::Settings));
                 wake();
+            } else if id == CLEAR_ID && code == BN_CLICKED {
+                let search = SEARCH_HWND.get() as HWND;
+                if !search.is_null() {
+                    SetWindowTextW(search, wide("").as_ptr());
+                    SetFocus(search);
+                }
+                QUEUE.with(|queue| queue.borrow_mut().push(Notice::Search(String::new())));
+                wake();
+            } else if id == ADD_ID && code == BN_CLICKED {
+                QUEUE.with(|queue| queue.borrow_mut().push(Notice::Add));
+                wake();
+            } else if id == TOGGLE_ID && code == BN_CLICKED {
+                QUEUE.with(|queue| queue.borrow_mut().push(Notice::Toggle));
+                wake();
             } else if super::native_settings::command(wparam, lparam)
                 || super::native_detail::command(wparam, lparam)
             {
@@ -607,6 +811,10 @@ unsafe extern "system" fn heard(
             if !search.is_null() && edit == search {
                 return super::native_theme::color_edit(wparam, DARK.get());
             }
+            let mag = STATE.with(|state| state.borrow().mag);
+            if !mag.is_null() && edit == mag {
+                return super::native_theme::color_edit(wparam, DARK.get());
+            }
             if super::native_detail::owns_edit(edit) {
                 return super::native_theme::color_edit(wparam, DARK.get());
             }
@@ -620,7 +828,19 @@ unsafe extern "system" fn heard(
         WM_DRAWITEM => {
             let item = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
             if item.CtlID as isize == SETTINGS_ID {
-                draw_settings(item);
+                draw_glyph(item, SETTINGS_GLYPH);
+                return 1;
+            }
+            if item.CtlID as isize == CLEAR_ID {
+                draw_glyph(item, CLEAR_GLYPH);
+                return 1;
+            }
+            if item.CtlID as isize == ADD_ID {
+                draw_glyph(item, ADD_GLYPH);
+                return 1;
+            }
+            if item.CtlID as isize == TOGGLE_ID {
+                draw_glyph(item, MENU_GLYPH);
                 return 1;
             }
             if super::native_detail::draw_item(item) {
@@ -634,8 +854,20 @@ unsafe extern "system" fn heard(
                 if !state.search.is_null() {
                     DestroyWindow(state.search);
                 }
+                if !state.mag.is_null() {
+                    DestroyWindow(state.mag);
+                }
+                if !state.clear.is_null() {
+                    DestroyWindow(state.clear);
+                }
                 if !state.settings.is_null() {
                     DestroyWindow(state.settings);
+                }
+                if !state.add.is_null() {
+                    DestroyWindow(state.add);
+                }
+                if !state.toggle.is_null() {
+                    DestroyWindow(state.toggle);
                 }
                 if !state.ui_font.is_null() {
                     DeleteObject(state.ui_font);
@@ -661,7 +893,7 @@ unsafe extern "system" fn heard(
     unsafe { DefSubclassProc(window, message, wparam, lparam) }
 }
 
-fn draw_settings(item: &DRAWITEMSTRUCT) {
+fn draw_glyph(item: &DRAWITEMSTRUCT, glyph_code: u16) {
     unsafe {
         let theme = OpenThemeData(item.hwndItem, windows_sys::w!("BUTTON"));
         let state = if item.itemState & ODS_DISABLED != 0 {
@@ -699,7 +931,7 @@ fn draw_settings(item: &DRAWITEMSTRUCT) {
         };
         SetTextColor(item.hDC, glyph_color);
         let mut rect = item.rcItem;
-        let glyph = [SETTINGS_GLYPH, 0];
+        let glyph = [glyph_code, 0];
         windows_sys::Win32::Graphics::Gdi::DrawTextW(
             item.hDC,
             glyph.as_ptr(),
