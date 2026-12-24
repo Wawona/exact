@@ -16,7 +16,7 @@ use windows::Win32::Foundation::HWND as WinHwnd;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
-use windows::Win32::UI::Accessibility::{IAccPropServices, PROPID_ACC_NAME};
+use windows::Win32::UI::Accessibility::{IAccPropServices, Name_Property_GUID, PROPID_ACC_NAME};
 use windows_sys::Win32::{
     Foundation::HWND,
     Graphics::{
@@ -144,6 +144,8 @@ pub(super) fn set_name(hwnd: HWND, name: &str) {
         COM_READY.set(true);
     }
     let wide = wide(name);
+    // SAFETY: hwnd is a live control owned by this process. The wide name stays
+    // alive for both annotation calls. COM is initialized on this UI thread.
     unsafe {
         let Ok(svc) = CoCreateInstance::<_, IAccPropServices>(
             &CLSID_ACC_PROP_SERVICES,
@@ -152,17 +154,19 @@ pub(super) fn set_name(hwnd: HWND, name: &str) {
         ) else {
             return;
         };
-        let _ = svc.SetHwndPropStr(
-            WinHwnd(hwnd),
-            0xFFFFFFFC,
-            0,
-            PROPID_ACC_NAME,
-            PCWSTR(wide.as_ptr()),
-        );
+        let hwnd = WinHwnd(hwnd);
+        let text = PCWSTR(wide.as_ptr());
+        let _ = svc.SetHwndPropStr(hwnd, 0xFFFFFFFC, 0, PROPID_ACC_NAME, text);
+        let _ = svc.SetHwndPropStr(hwnd, 0xFFFFFFFC, 0, Name_Property_GUID, text);
     }
 }
 
-pub(super) fn draw_button(item: &DRAWITEMSTRUCT, glyph: Option<u16>, font: HFONT, glyph_font: HFONT) {
+pub(super) fn draw_button(
+    item: &DRAWITEMSTRUCT,
+    glyph: Option<u16>,
+    font: HFONT,
+    glyph_font: HFONT,
+) {
     unsafe {
         let theme = OpenThemeData(item.hwndItem, windows_sys::w!("BUTTON"));
         let state = if item.itemState & ODS_DISABLED != 0 {
@@ -194,7 +198,11 @@ pub(super) fn draw_button(item: &DRAWITEMSTRUCT, glyph: Option<u16>, font: HFONT
             CloseThemeData(theme);
         }
         let disabled = item.itemState & ODS_DISABLED != 0;
-        let color = GetSysColor(if disabled { COLOR_GRAYTEXT } else { COLOR_BTNTEXT });
+        let color = GetSysColor(if disabled {
+            COLOR_GRAYTEXT
+        } else {
+            COLOR_BTNTEXT
+        });
         SetBkMode(item.hDC, TRANSPARENT as i32);
         SetTextColor(item.hDC, color);
         let text = window_text(item.hwndItem);
