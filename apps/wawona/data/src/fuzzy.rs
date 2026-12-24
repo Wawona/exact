@@ -59,10 +59,24 @@ pub(crate) fn fzf_score(pattern: &str, candidate: &str) -> Option<i32> {
 /// launch command / client when name/tags alone would miss).
 fn searchable_text(m: &ChromeMachine) -> String {
     format!(
-        "{} {} {} {} {} {}",
-        m.name, m.tag, m.subtitle, m.kind, m.scope, m.summary
+        "{} {} {} {} {} {} {} {} {} {}",
+        m.name,
+        m.tag,
+        m.subtitle,
+        m.kind,
+        m.scope,
+        m.summary,
+        m.notes,
+        m.host,
+        m.user,
+        m.machine_type
     )
     .to_lowercase()
+}
+
+#[cfg(test)]
+pub(crate) fn searchable_text_for_test(m: &ChromeMachine) -> String {
+    searchable_text(m)
 }
 
 fn query_terms(query: &str) -> Vec<String> {

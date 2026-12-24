@@ -17,10 +17,30 @@ type Machine = {
   running: boolean;
   pinned: boolean;
   tag: string;
+  notes: string;
+  host: string;
+  user: string;
+  port: string;
+  decorations: string;
+  openIn: string;
+  machineType: string;
 };
 
+function withChrome(m: Partial<Machine> & Pick<Machine, 'id' | 'name' | 'subtitle' | 'kind' | 'scope' | 'summary' | 'icon' | 'thumbnail' | 'running' | 'pinned' | 'tag'>): Machine {
+  return {
+    notes: m.notes ?? m.summary,
+    host: m.host ?? '',
+    user: m.user ?? '',
+    port: m.port ?? '22',
+    decorations: m.decorations ?? 'default',
+    openIn: m.openIn ?? '',
+    machineType: m.machineType ?? '',
+    ...m,
+  };
+}
+
 // Host-Wayland remotes (same seed as wawona-data profiles.rs).
-const seed: Machine[] = [
+const seed: Array<Partial<Machine> & Pick<Machine, 'id' | 'name' | 'subtitle' | 'kind' | 'scope' | 'summary' | 'icon' | 'thumbnail' | 'running' | 'pinned' | 'tag'>> = [
   {
     id: 'apple-container',
     name: 'Apple Container',
@@ -77,7 +97,7 @@ const seed: Machine[] = [
   },
 ];
 
-let profiles: Machine[] = seed.map((m) => ({ ...m }));
+let profiles: Machine[] = seed.map((m) => withChrome({ ...m }));
 
 function ack(name: string) {
   return { name };
@@ -151,7 +171,20 @@ type Storage = Parameters<Answer>[3];
 type Native = Parameters<Answer>[4];
 const sources = {
   machineProfiles() {
-    return profiles.map((m) => ({ ...m }));
+    return profiles.map((m) => withChrome({ ...m }));
+  },
+  machineTags() {
+    return [
+      { id: 'tag-work', name: 'Work', colorHex: '007AFF' },
+      { id: 'tag-personal', name: 'Personal', colorHex: '34C759' },
+      { id: 'tag-production', name: 'Production', colorHex: 'FF3B30' },
+    ];
+  },
+  machineTagCreate([name]: [string, string]) {
+    return ack(String(name));
+  },
+  machineTagAssign([id]: [string, string, string]) {
+    return ack(String(id));
   },
   machineProfilePut([
     id,
@@ -191,6 +224,13 @@ const sources = {
       running: Boolean(running),
       pinned: Boolean(pinned),
       tag: String(tag),
+      notes: String(summary),
+      host: '',
+      user: '',
+      port: '22',
+      decorations: 'default',
+      openIn: '',
+      machineType: '',
     };
     const i = profiles.findIndex((m) => m.id === row.id);
     if (i >= 0) profiles[i] = row;
@@ -216,6 +256,13 @@ const sources = {
     if (f === 'running') profiles[i] = { ...profiles[i], running: raw === 'true' };
     else if (f === 'pinned') profiles[i] = { ...profiles[i], pinned: raw === 'true' };
     else if (f === 'tag') profiles[i] = { ...profiles[i], tag: raw };
+    else if (f === 'notes') profiles[i] = { ...profiles[i], notes: raw };
+    else if (f === 'host') profiles[i] = { ...profiles[i], host: raw };
+    else if (f === 'user') profiles[i] = { ...profiles[i], user: raw };
+    else if (f === 'port') profiles[i] = { ...profiles[i], port: raw };
+    else if (f === 'decorations') profiles[i] = { ...profiles[i], decorations: raw };
+    else if (f === 'openIn') profiles[i] = { ...profiles[i], openIn: raw };
+    else if (f === 'machineType') profiles[i] = { ...profiles[i], machineType: raw };
     else throw new Error(`unknown patch field ${f}`);
     return ack(key);
   },

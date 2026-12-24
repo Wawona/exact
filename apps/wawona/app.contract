@@ -35,6 +35,18 @@ shape Machine
   running: bool
   pinned: bool
   tag: string
+  notes: string
+  host: string
+  user: string
+  port: string
+  decorations: string
+  openIn: string
+  machineType: string
+
+shape MachineTag
+  id: string
+  name: string
+  colorHex: string
 
 // Fuzzy search hit (wawona-data machineSearchHits). Higher score = better.
 shape SearchHit
@@ -61,9 +73,23 @@ fn highlightPartsOf(id: string, batch: NameHighlight[]): MatchPart[] = match fir
 fn machineNameOf(machines: Machine[], id: string): string = match first(machines.filter(m => m.id == id)) { case some(m) => m.name, case none => id }
 
 fn profileField(rows: Machine[], id: string, field: string): string = match first(rows.filter(m => m.id == id)) {
-  case some(m) => field == "name" ? m.name : field == "subtitle" ? m.subtitle : field == "summary" ? m.summary : field == "scope" ? m.scope : field == "tag" ? m.tag : "",
+  case some(m) => field == "name" ? m.name : field == "subtitle" ? m.subtitle : field == "summary" ? m.summary : field == "scope" ? m.scope : field == "tag" ? m.tag : field == "notes" ? m.notes : field == "host" ? m.host : field == "user" ? m.user : field == "port" ? m.port : field == "decorations" ? m.decorations : field == "openIn" ? m.openIn : field == "machineType" ? m.machineType : field == "kind" ? m.kind : field == "icon" ? m.icon : "",
   case none => ""
 }
+
+fn profilePinned(rows: Machine[], id: string): bool = match first(rows.filter(m => m.id == id)) { case some(m) => m.pinned, case none => false }
+
+fn profileFlag(rows: Machine[], id: string, field: string): bool = match first(rows.filter(m => m.id == id)) { case some(m) => field == "pinned" ? m.pinned : field == "running" ? m.running : false, case none => false }
+
+fn machineTypeLabel(t: string): string = t == "virtual_machine" ? "Virtual Machine" : t == "container" ? "Container" : t == "ssh_waypipe" or t == "ssh_terminal" ? "SSH" : t == "wasm" ? "Native Shell" : "Native Shell"
+
+fn decorationsLabel(v: string): string = v == "csd" ? "Client-side" : v == "ssd" ? "Server-side" : "Default"
+
+fn tagHexOf(tags: MachineTag[], name: string): string = match first(tags.filter(t => t.name == name)) { case some(t) => `#${t.colorHex}`, case none => "#8E8E93" }
+
+fn windowsMachineIcon(t: string): string = t == "container" ? "symbol:package" : t == "virtual_machine" ? "symbol:layers" : t == "ssh_waypipe" or t == "ssh_terminal" ? "symbol:link" : "symbol:home"
+
+fn connectionLine(m: Machine): string = m.machineType == "ssh_waypipe" or m.machineType == "ssh_terminal" or m.scope == "SSH" ? `${m.user == "" ? "user" : m.user}@${m.host == "" ? "host" : m.host}:${m.port == "" ? "22" : m.port}` : m.subtitle
 
 fn profileScopeForConnect(method: string): string = method == "helper" ? "HELPER" : method == "bridge" ? "BRIDGE" : method == "container" ? "CONTAINER" : method == "ssh" ? "SSH" : "REMOTE"
 
@@ -82,6 +108,7 @@ component Wawona
   resource page = exactPage() as shape Page
   // Machines store: rust wawona-data (Exact M3 / #67). Seed lives in profiles.rs.
   resource machines = machineProfiles() as shape Machine[] else empty()
+  resource tags = machineTags() as shape MachineTag[] else empty()
   mutation profileSaved as shape ProfileAck refreshes machines then afterProfileSaved
   // Display
   state colorOperations = true persist
@@ -137,6 +164,17 @@ component Wawona
   state draftPort = "22" persist
   state draftSummary = "" persist
   state draftTag = "" persist
+  state draftNotes = ""
+  state draftDecorations = "default"
+  state draftOpenIn = ""
+  state draftMachineType = "native"
+  state selectedMachine = "" persist
+  state tagFilter = ""
+  state sidebarVisible = true persist
+  state pinnedOpen = true persist
+  state machinesOpen = true persist
+  state tagsOpen = true persist
+  state draftNewTag = ""
 
   derive machineId = top(nav).params.id
   derive editorRouteId = match stack(nav).filter(e => e.name == "machine").at(-1) { case some(e) => e.params.id, case none => "" }
@@ -148,6 +186,8 @@ component Wawona
   derive isWearable = viewport.width <= 400 and viewport.height <= 450 and viewport.height <= viewport.width * 1.2
   // tvOS / Android TV: pointer is none. Keep focus stack Settings, not desktop split.
   derive isWide = viewport.width >= 700 and viewport.pointer != "none" and not isWearable
+  derive isWindows = page.platform == "windows"
+  derive windowsSplit = isWindows and isWide and sidebarVisible
   // cloudkit_sync: Apple only. Desktop / LockScreen: macOS and Android only.
   derive showCloudSync = page.platform == "ios" || page.platform == "macos" || page.platform == "tvos" || page.platform == "watchos"
   derive showDesktop = page.platform == "macos" || page.platform == "android"
@@ -162,6 +202,26 @@ component Wawona
   resource nameHighlights = matchNameHighlights(queryNorm) as shape NameHighlight[] else empty()
   derive matchedMachines = queryNorm == "" ? machines : machines.filter(m => fuzzyScoreOf(m.id, searchHits) >= 0)
   derive shownMachines = queryNorm == "" ? matchedMachines : sortBy(matchedMachines, m => fuzzyScoreOf(m.id, searchHits), "desc")
+  derive taggedMachines = tagFilter == "" ? shownMachines : shownMachines.filter(m => m.tag == tagFilter)
+  derive pinnedMachines = taggedMachines.filter(m => m.pinned)
+  derive unpinnedMachines = taggedMachines.filter(m => not m.pinned)
+  derive selectedRow = first(machines.filter(m => m.id == selectedMachine))
+  derive selectedName = match selectedRow { case some(m) => m.name, case none => "" }
+  derive selectedSubtitle = match selectedRow { case some(m) => m.subtitle, case none => "" }
+  derive selectedNotes = match selectedRow { case some(m) => m.notes == "" ? m.summary : m.notes, case none => "" }
+  derive selectedTag = match selectedRow { case some(m) => m.tag, case none => "" }
+  derive selectedPinned = match selectedRow { case some(m) => m.pinned, case none => false }
+  derive selectedRunning = selectedMachine != "" and machineHasClientTab(selectedMachine, clientTabEncs)
+  derive selectedDecorations = match selectedRow { case some(m) => m.decorations, case none => "default" }
+  derive selectedOpenIn = match selectedRow { case some(m) => m.openIn, case none => "" }
+  derive selectedType = match selectedRow { case some(m) => m.machineType, case none => "" }
+  derive selectedHost = match selectedRow { case some(m) => m.host, case none => "" }
+  derive selectedUser = match selectedRow { case some(m) => m.user, case none => "" }
+  derive selectedPort = match selectedRow { case some(m) => m.port, case none => "22" }
+  derive selectedKind = match selectedRow { case some(m) => m.kind, case none => "" }
+  derive selectedScope = match selectedRow { case some(m) => m.scope, case none => "" }
+  derive selectedIcon = match selectedRow { case some(m) => m.icon, case none => "symbol:desktopcomputer" }
+  derive selectedConnection = match selectedRow { case some(m) => connectionLine(m), case none => "" }
 
 
   action pickTab(name: string)
@@ -181,9 +241,67 @@ component Wawona
     draftPort = sshPort
     draftSummary = ""
     draftTag = ""
+    draftNotes = ""
+    draftHost = ""
+    draftUser = ""
+    draftPort = "22"
+    draftDecorations = "default"
+    draftOpenIn = ""
+    draftMachineType = "native"
     nav = open(nav, "/add")
+  action selectMachine(id: string)
+    selectedMachine = id
+    aimedMachine = id
   action openMachine(id: string)
-    startMachine(id)
+    if isWindows
+      selectMachine(id)
+    else
+      startMachine(id)
+  action toggleSidebar
+    sidebarVisible = not sidebarVisible
+  action togglePinnedOpen
+    pinnedOpen = not pinnedOpen
+  action toggleMachinesOpen
+    machinesOpen = not machinesOpen
+  action toggleTagsOpen
+    tagsOpen = not tagsOpen
+  action filterTag(name: string)
+    tagFilter = tagFilter == name ? "" : name
+  action clearTagFilter
+    tagFilter = ""
+  action togglePin(id: string)
+    send profileSaved = machineProfilePatch(id, "pinned", profilePinned(machines, id) ? "false" : "true")
+  action setSelectedDecorations(value: string)
+    if selectedMachine != ""
+      send profileSaved = machineProfilePatch(selectedMachine, "decorations", value)
+  action setSelectedOpenIn(value: string)
+    if selectedMachine != ""
+      send profileSaved = machineProfilePatch(selectedMachine, "openIn", value)
+  action setSelectedNotes(value: string)
+    if selectedMachine != ""
+      send profileSaved = machineProfilePatch(selectedMachine, "notes", value)
+  action setDraftNotes(v: string)
+    draftNotes = v
+  action setDraftNotesOrSummary(v: string)
+    if isWindows
+      draftNotes = v
+    else
+      draftSummary = v
+  action setDraftMachineType(v: string)
+    draftMachineType = v
+  action setDraftDecorations(v: string)
+    draftDecorations = v
+  action setDraftOpenIn(v: string)
+    draftOpenIn = v
+  action setDraftNewTag(v: string)
+    draftNewTag = v
+  action createTag
+    if draftNewTag.trim() != ""
+      send profileSaved = machineTagCreate(draftNewTag.trim(), "007AFF")
+      draftNewTag = ""
+  action assignAimedTag(tagId: string)
+    if aimedMachine != ""
+      send profileSaved = machineTagAssign(aimedMachine, tagId, "true")
   action aimMachine(id: string)
     aimedMachine = id
   action openClientTab(machineId: string, clientKey: string, label: string)
@@ -207,7 +325,12 @@ component Wawona
     if next.filter(t => tabMachineId(t) == tabMachineId(enc)).length == 0 and runningMachine == tabMachineId(enc)
       runningMachine = ""
   action startMachine(id: string)
-    openClientTab(id, "client", machineNameOf(machines, id))
+    aimedMachine = id
+    selectedMachine = id
+    if isWindows
+      machinesNotice = "Start needs the Windows compositor host. This Machines window does not launch a session yet."
+    else
+      openClientTab(id, "client", machineNameOf(machines, id))
   action focusMachine(id: string)
     let hits = clientTabEncs.filter(t => tabMachineId(t) == id)
     if hits.length > 0
@@ -216,19 +339,29 @@ component Wawona
       startMachine(id)
   action stopMachine(id: string)
     aimedMachine = id
-    let next = clientTabEncs.filter(t => tabMachineId(t) != id)
-    clientTabEncs = next
-    if tabMachineId(activeClientTab) == id or activeClientTab == ""
-      activeClientTab = match next.at(next.length - 1) { case some(v) => v, case none => "" }
-    if runningMachine == id
-      runningMachine = ""
-    machinesNotice = `Stopped ${id}.`
+    if isWindows
+      machinesNotice = "Stop is unavailable until a Windows compositor session is running."
+    else
+      let next = clientTabEncs.filter(t => tabMachineId(t) != id)
+      clientTabEncs = next
+      if tabMachineId(activeClientTab) == id or activeClientTab == ""
+        activeClientTab = match next.at(next.length - 1) { case some(v) => v, case none => "" }
+      if runningMachine == id
+        runningMachine = ""
+      machinesNotice = `Stopped ${id}.`
   action editMachine(id: string)
     aimedMachine = id
     editorId = id
     draftName = profileField(machines, id, "name")
     draftSummary = profileField(machines, id, "summary")
     draftTag = profileField(machines, id, "tag")
+    draftNotes = profileField(machines, id, "notes")
+    draftHost = profileField(machines, id, "host")
+    draftUser = profileField(machines, id, "user")
+    draftPort = profileField(machines, id, "port") == "" ? "22" : profileField(machines, id, "port")
+    draftDecorations = profileField(machines, id, "decorations") == "" ? "default" : profileField(machines, id, "decorations")
+    draftOpenIn = profileField(machines, id, "openIn")
+    draftMachineType = profileField(machines, id, "machineType") == "" ? "native" : profileField(machines, id, "machineType")
     let scope = profileField(machines, id, "scope")
     draftConnect = scope == "HELPER" ? "helper" : scope == "BRIDGE" ? "bridge" : scope == "CONTAINER" ? "container" : scope == "SSH" ? "ssh" : "helper"
     nav = open(nav, path("machine", id))
@@ -262,8 +395,14 @@ component Wawona
       let id = editorId != "" ? editorId : slugFromName(draftName)
       let sub = profileSubtitleForConnect(draftConnect)
       let scope = profileScopeForConnect(draftConnect)
-      let summary = draftSummary.trim() != "" ? draftSummary.trim() : `Paired remote over Wawona bridge (${scope}).`
-      send profileSaved = machineProfilePut(id, draftName.trim(), sub, "REMOTE", scope, summary, "symbol:link", "", false, false, draftTag.trim())
+      let summary = isWindows ? (draftNotes.trim() != "" ? draftNotes.trim() : draftName.trim()) : (draftSummary.trim() != "" ? draftSummary.trim() : `Paired remote over Wawona bridge (${scope}).`)
+      let pinned = editorId != "" and profilePinned(machines, editorId)
+      let running = editorId != "" and profileFlag(machines, editorId, "running")
+      let kind = isWindows ? (draftMachineType == "ssh_waypipe" or draftMachineType == "ssh_terminal" ? "REMOTE" : "LOCAL") : "REMOTE"
+      let winScope = draftMachineType == "virtual_machine" ? "VM" : draftMachineType == "container" ? "CONTAINER" : draftMachineType == "ssh_waypipe" or draftMachineType == "ssh_terminal" ? "SSH" : "NATIVE"
+      let winSub = draftMachineType == "virtual_machine" ? "Virtual Machine" : draftMachineType == "container" ? "Container" : draftMachineType == "ssh_waypipe" or draftMachineType == "ssh_terminal" ? (draftHost.trim() == "" ? "SSH" : `SSH · ${draftHost.trim()}`) : "Native Shell"
+      let winIcon = windowsMachineIcon(draftMachineType)
+      send profileSaved = machineProfilePut(id, draftName.trim(), isWindows ? winSub : sub, kind, isWindows ? winScope : scope, summary, isWindows ? winIcon : "symbol:link", "", running, pinned, draftTag.trim(), draftNotes.trim(), draftHost.trim(), draftUser.trim(), draftPort.trim() == "" ? "22" : draftPort.trim(), draftDecorations, draftOpenIn, isWindows ? draftMachineType : "")
       machinesNotice = editorId == "" ? `Paired ${draftName.trim()}.` : `Saved ${draftName.trim()}.`
   action afterProfileSaved
     if top(nav).name == "add" or top(nav).name == "machine"
@@ -386,11 +525,15 @@ component Wawona
                           button press=openSettings aria-label="Settings" testId="toolbar-settings"
                             image "symbol:settings"
                         else if browsingMachines
+                          if isWindows
+                            button press=toggleSidebar aria-label="Toggle sidebar" testId="toolbar-sidebar" flex-shrink=0
+                              text "Sidebar"
                           h1 "Machines" flex=1
-                          input type="search" value=machineQuery input=searchMachines placeholder="Search" aria-label="Search machines" aria-keyshortcuts="Meta+f Control+f" title="Search machines" testId="machines-search" min-width=0
+                          if not isWindows
+                            input type="search" value=machineQuery input=searchMachines placeholder="Search" aria-label="Search machines" aria-keyshortcuts="Meta+f Control+f" title="Search machines" testId="machines-search" min-width=0
                           button press=openSettings aria-label="Settings" testId="toolbar-settings" flex-shrink=0
                             image "symbol:settings"
-                          button press=openAdd testId="machine-add" aria-label="Pair remote" flex-shrink=0
+                          button press=openAdd testId="machine-add" aria-label=(isWindows ? "Add machine" : "Pair remote") flex-shrink=0
                             image "symbol:add"
                             text "Add"
                         else
@@ -407,7 +550,110 @@ component Wawona
                             button appearance="none" role="tab" aria-controls=`client-panel-${enc}` aria-selected=(activeClientTab == enc) press=selectClientTab(enc) contextmenu=closeClientTab(enc) testId=`client-tab-${tabMachineId(enc)}-${tabClientKey(enc)}`
                               text tabLabel(enc) line-clamp=1
                     column role="tabpanel" id="client-panel-library" flex=1 min-height=0 display=(browsingMachines ? "flex" : "none") flex-direction="column" testId="wawona-client-panel-library"
-                      if isWide
+                      if isWindows
+                        row flex=1 min-height=0 width="100%" testId="wawona-windows-machines"
+                          if sidebarVisible or not isWide
+                            column width=(isWide ? "300px" : "100%") min-width=0 min-height=0 padding="8px 8px 8px 12px" display=((not isWide and selectedMachine != "") ? "none" : "flex") flex-direction="column" testId="wawona-windows-sidebar"
+                              input type="search" value=machineQuery input=searchMachines placeholder="Search" aria-label="Search machines" aria-keyshortcuts="Control+f" title="Search machines" testId="machines-search" width="100%"
+                              if machinesNotice != ""
+                                button press=clearMachinesNotice testId="machines-notice" aria-label="Dismiss notice"
+                                  text machinesNotice color="-exact-secondary-label"
+                              scroll flex=1 min-height=0 testId="wawona-windows-sidebar-scroll"
+                                if taggedMachines.length == 0 and queryNorm == "" and tagFilter == ""
+                                  column gap=8 padding=16 testId="machines-empty"
+                                    text "No machines yet" color="-exact-label"
+                                    text "Add a Native Shell, Virtual Machine, or Container." color="-exact-secondary-label"
+                                    button press=openAdd testId="machines-empty-add" aria-label="Add machine"
+                                      image "symbol:add"
+                                      text "Add machine"
+                                if taggedMachines.length == 0 and (queryNorm != "" or tagFilter != "")
+                                  text color="-exact-secondary-label" testId="machines-empty-search" padding=16 "No match."
+                                if pinnedMachines.length > 0
+                                  button press=togglePinnedOpen testId="section-pinned" aria-expanded=pinnedOpen
+                                    text "Pinned"
+                                  if pinnedOpen
+                                    for m in pinnedMachines key=m.id
+                                      WindowsMachineRow(id=m.id, name=m.name, subtitle=m.subtitle, icon=windowsMachineIcon(m.machineType), tag=m.tag, tagColor=tagHexOf(tags, m.tag), pinned=m.pinned, selected=(selectedMachine == m.id), running=machineHasClientTab(m.id, clientTabEncs), query=queryNorm, parts=highlightPartsOf(m.id, nameHighlights), select=selectMachine, aim=aimMachine)
+                                if unpinnedMachines.length > 0
+                                  button press=toggleMachinesOpen testId="section-machines" aria-expanded=machinesOpen
+                                    text "Machines"
+                                  if machinesOpen
+                                    for m in unpinnedMachines key=m.id
+                                      WindowsMachineRow(id=m.id, name=m.name, subtitle=m.subtitle, icon=windowsMachineIcon(m.machineType), tag=m.tag, tagColor=tagHexOf(tags, m.tag), pinned=m.pinned, selected=(selectedMachine == m.id), running=machineHasClientTab(m.id, clientTabEncs), query=queryNorm, parts=highlightPartsOf(m.id, nameHighlights), select=selectMachine, aim=aimMachine)
+                                button press=toggleTagsOpen testId="section-tags" aria-expanded=tagsOpen
+                                  text "Tags"
+                                if tagsOpen
+                                  button press=clearTagFilter testId="tag-all" aria-selected=(tagFilter == "")
+                                    text "All Tags"
+                                  for t in tags key=t.id
+                                    button press=filterTag(t.name) testId=`tag-${t.id}` aria-selected=(tagFilter == t.name) aria-label=t.name width="100%"
+                                      row align-items="center" gap=8 width="100%"
+                                        box width=8 height=8 border-radius=4 background-color=`#${t.colorHex}` flex-shrink=0
+                                        text t.name
+                          if isWide or selectedMachine != ""
+                            column flex=1 min-width=0 min-height=0 display="flex" flex-direction="column" testId="wawona-windows-detail"
+                              if selectedMachine == ""
+                                column flex=1 align-items="center" justify-content="center" gap=8 padding=24 testId="machines-detail-empty"
+                                  text font="-exact-title3" "Select a machine"
+                                  text color="-exact-secondary-label" "Choose a machine in the sidebar to see connection, session preferences, and notes."
+                              else
+                                if not isWide
+                                  button press=selectMachine("") testId="detail-back" aria-label="Back to machines"
+                                    text "Machines"
+                                scroll flex=1 min-height=0 testId="wawona-windows-detail-scroll"
+                                  column gap=16 padding=20
+                                    row align-items="center" gap=12
+                                      image (isWindows ? windowsMachineIcon(selectedType) : selectedIcon) width=32 height=32
+                                      column flex=1 min-width=0 gap=4
+                                        text font="-exact-title2" selectedName
+                                        text color="-exact-secondary-label" selectedSubtitle
+                                      button press=togglePin(selectedMachine) testId="detail-pin" aria-label=(selectedPinned ? "Unpin" : "Pin")
+                                        text (selectedPinned ? "Unpin" : "Pin")
+                                      button press=editMachine(selectedMachine) testId="detail-edit" aria-label="Edit"
+                                        text "Edit"
+                                    row gap=8 flex-wrap="wrap" testId="detail-actions"
+                                      button press=startMachine(selectedMachine) testId="wwn.machines.start" aria-label="Start" buttonStyle="filled"
+                                        text "Start"
+                                      button press=focusMachine(selectedMachine) testId="wwn.machines.focus" aria-label="Focus" disabled=(not selectedRunning)
+                                        text "Focus"
+                                      button press=stopMachine(selectedMachine) testId="wwn.machines.stop" aria-label="Stop" disabled=(not selectedRunning)
+                                        text "Stop"
+                                      text color="-exact-secondary-label" (selectedRunning ? "Running" : "Stopped")
+                                    column gap=8
+                                      text font="-exact-headline" "Tags"
+                                      row gap=8 align-items="center"
+                                        if selectedTag != ""
+                                          box width=8 height=8 border-radius=4 background-color=tagHexOf(tags, selectedTag) flex-shrink=0
+                                        text (selectedTag == "" ? "No tag" : selectedTag)
+                                        button press=editMachine(selectedMachine) testId="detail-manage-tags"
+                                          text "Manage tags"
+                                    column gap=8 testId="detail-connection"
+                                      text font="-exact-headline" "Connection"
+                                      text selectedConnection
+                                      text color="-exact-secondary-label" `${machineTypeLabel(selectedType)} · ${selectedKind} · ${selectedScope}`
+                                      if selectedHost != ""
+                                        text `Host ${selectedHost}`
+                                        text `User ${selectedUser}`
+                                        text `Port ${selectedPort}`
+                                    column gap=8 testId="detail-session"
+                                      text font="-exact-headline" "Session preferences"
+                                      row align-items="center" gap=12
+                                        text "Open in" flex=1
+                                        select value=selectedOpenIn change=setSelectedOpenIn aria-label="Open in" testId="select-open-in"
+                                          option value="" "Default"
+                                          option value="window" "Window"
+                                          option value="tab" "Tab"
+                                      row align-items="center" gap=12
+                                        text "Decorations" flex=1
+                                        select value=selectedDecorations change=setSelectedDecorations aria-label="Decorations" testId="select-decorations"
+                                          option value="default" "Default"
+                                          option value="csd" "Client-side"
+                                          option value="ssd" "Server-side"
+                                      text color="-exact-secondary-label" `Decorations: ${decorationsLabel(selectedDecorations)}. Window chrome negotiation stays with the compositor.`
+                                    column gap=8 testId="detail-notes"
+                                      text font="-exact-headline" "Notes"
+                                      input type="text" value=selectedNotes change=setSelectedNotes aria-label="Notes" testId="input-notes" width="100%"
+                      else if isWide
                         list appearance="none" id=`content-${e.id}` flex=1 min-height=0 testId="wawona-machines-list" aria-label="Machines"
                           if machinesNotice != ""
                             button press=clearMachinesNotice testId="machines-notice" aria-label="Dismiss notice"
@@ -483,6 +729,8 @@ component Wawona
                         button press=startMachine(aimedMachine) popovertarget="machine-menu" popovertargetaction="hide" testId="menu-start"
                           image "symbol:play-fill"
                           text "Start"
+                      button press=togglePin(aimedMachine) popovertarget="machine-menu" popovertargetaction="hide" testId="menu-pin"
+                        text (profilePinned(machines, aimedMachine) ? "Unpin" : "Pin")
                       button press=editMachine(aimedMachine) popovertarget="machine-menu" popovertargetaction="hide" testId="menu-edit"
                         image "symbol:adjust"
                         text "Edit"
@@ -498,19 +746,19 @@ component Wawona
                     header display="flex" align-items="center" gap=8
                       button press=back testId="add-cancel" aria-label="Cancel"
                         image "symbol:close"
-                      h1 "Pair remote" flex=1
+                      h1 (isWindows ? "Add machine" : "Pair remote") flex=1
                       button press=saveProfile testId="add-save" aria-label="Save" disabled=(not canSaveProfile)
                         image "symbol:checkmark"
-                    MachineConnectForm(name=draftName, connect=draftConnect, bridgeSock=draftBridgeSock, host=draftHost, user=draftUser, port=draftPort, summary=draftSummary, tag=draftTag, hint=saveHint, setName=setDraftName, setConnect=setDraftConnect, setBridgeSock=setDraftBridgeSock, setHost=setDraftHost, setUser=setDraftUser, setPort=setDraftPort, setSummary=setDraftSummary, setTag=setDraftTag)
+                    MachineConnectForm(name=draftName, connect=draftConnect, bridgeSock=draftBridgeSock, host=draftHost, user=draftUser, port=draftPort, summary=draftSummary, tag=draftTag, hint=saveHint, windows=isWindows, machineType=draftMachineType, notes=draftNotes, decorations=draftDecorations, setName=setDraftName, setConnect=setDraftConnect, setBridgeSock=setDraftBridgeSock, setHost=setDraftHost, setUser=setDraftUser, setPort=setDraftPort, setSummary=setDraftSummary, setTag=setDraftTag, setMachineType=setDraftMachineType, setNotes=setDraftNotes, setNotesOrSummary=setDraftNotesOrSummary, setDecorations=setDraftDecorations)
                 else if e.name == "machine"
                   column testId="wawona-machine-detail" flex=1 min-height=0
                     header display="flex" align-items="center" gap=8
                       button press=back testId="edit-cancel" aria-label="Cancel"
                         image "symbol:close"
-                      h1 "Edit remote" flex=1
+                      h1 (isWindows ? "Edit machine" : "Edit remote") flex=1
                       button press=saveProfile testId="add-save-body" aria-label="Save" disabled=(not canSaveProfile)
                         image "symbol:checkmark"
-                    MachineConnectForm(name=draftName, connect=draftConnect, bridgeSock=draftBridgeSock, host=draftHost, user=draftUser, port=draftPort, summary=draftSummary, tag=draftTag, hint=saveHint, setName=setDraftName, setConnect=setDraftConnect, setBridgeSock=setDraftBridgeSock, setHost=setDraftHost, setUser=setDraftUser, setPort=setDraftPort, setSummary=setDraftSummary, setTag=setDraftTag)
+                    MachineConnectForm(name=draftName, connect=draftConnect, bridgeSock=draftBridgeSock, host=draftHost, user=draftUser, port=draftPort, summary=draftSummary, tag=draftTag, hint=saveHint, windows=isWindows, machineType=draftMachineType, notes=draftNotes, decorations=draftDecorations, setName=setDraftName, setConnect=setDraftConnect, setBridgeSock=setDraftBridgeSock, setHost=setDraftHost, setUser=setDraftUser, setPort=setDraftPort, setSummary=setDraftSummary, setTag=setDraftTag, setMachineType=setDraftMachineType, setNotes=setDraftNotes, setNotesOrSummary=setDraftNotesOrSummary, setDecorations=setDraftDecorations)
                     list appearance="auto" listStyle="inset-grouped"
                       section
                         button press=deleteMachine(editorRouteId) destructive=true testId="wwn.machines.delete-editor"
@@ -817,6 +1065,10 @@ component MachineConnectForm
     summary: string
     tag: string
     hint: string
+    windows: bool
+    machineType: string
+    notes: string
+    decorations: string
     setName: action
     setConnect: action
     setBridgeSock: action
@@ -825,6 +1077,10 @@ component MachineConnectForm
     setPort: action
     setSummary: action
     setTag: action
+    setMachineType: action
+    setNotes: action
+    setNotesOrSummary: action
+    setDecorations: action
   view
     scroll flex=1 min-height=0 testId="wawona-connect-form"
       list appearance="auto" listStyle="inset-grouped"
@@ -839,18 +1095,37 @@ component MachineConnectForm
             input type="text" value=tag change=setTag placeholder="Optional" aria-label="Tag" testId="input-pair-tag" flex=1 min-width=0
           footer
             text hint color="-exact-secondary-label"
-        section
-          header
-            text "Connect"
-          row box-sizing="border-box" align-items="center" min-height=44 padding="10px 16px" gap=12 testId="pair-method"
-            text "Method" flex-shrink=0 white-space="nowrap" color="-exact-label"
-            select value=connect change=setConnect aria-label="Connect method" testId="select-pair-method" flex=1 min-width=0
-              option value="helper" "Pairing helper (recommended)"
-              option value="container" "Apple Container"
-              option value="bridge" "Bridge socket"
-              option value="ssh" "SSH (advanced)"
-          footer
-            text connect == "container" ? "Apple Container runs Linux Wayland apps. Guest agent publishes the bridge socket; macOS tip presents toplevels." : "Wawona bridge carries Wayland guests. Prefer Apple Container on this Mac, or the pairing helper on a trusted Linux desktop."
+        if windows
+          section
+            header
+              text "Type"
+            row box-sizing="border-box" align-items="center" min-height=44 padding="10px 16px" gap=12 testId="pair-machine-type"
+              text "Machine" flex-shrink=0 white-space="nowrap" color="-exact-label"
+              select value=machineType change=setMachineType aria-label="Machine type" testId="select-pair-machine-type" flex=1 min-width=0
+                option value="native" "Native Shell"
+                option value="virtual_machine" "Virtual Machine"
+                option value="container" "Container"
+                option value="ssh_waypipe" "SSH Wayland"
+                option value="ssh_terminal" "SSH Terminal"
+            row box-sizing="border-box" align-items="center" min-height=44 padding="10px 16px" gap=12 testId="pair-decorations"
+              text "Decorations" flex-shrink=0 white-space="nowrap" color="-exact-label"
+              select value=decorations change=setDecorations aria-label="Decorations" testId="select-pair-decorations" flex=1 min-width=0
+                option value="default" "Default"
+                option value="csd" "Client-side"
+                option value="ssd" "Server-side"
+        else
+          section
+            header
+              text "Connect"
+            row box-sizing="border-box" align-items="center" min-height=44 padding="10px 16px" gap=12 testId="pair-method"
+              text "Method" flex-shrink=0 white-space="nowrap" color="-exact-label"
+              select value=connect change=setConnect aria-label="Connect method" testId="select-pair-method" flex=1 min-width=0
+                option value="helper" "Pairing helper (recommended)"
+                option value="container" "Apple Container"
+                option value="bridge" "Bridge socket"
+                option value="ssh" "SSH (advanced)"
+            footer
+              text connect == "container" ? "Apple Container runs Linux Wayland apps. Guest agent publishes the bridge socket; macOS tip presents toplevels." : "Wawona bridge carries Wayland guests. Prefer Apple Container on this Mac, or the pairing helper on a trusted Linux desktop."
         if connect == "bridge" or connect == "container"
           section
             header
@@ -858,7 +1133,7 @@ component MachineConnectForm
             row box-sizing="border-box" align-items="center" min-height=44 padding="10px 16px" gap=12 testId="pair-bridge-sock"
               text "Socket" flex-shrink=0 white-space="nowrap" color="-exact-label"
               input type="text" value=bridgeSock change=setBridgeSock aria-label="Bridge control socket" testId="input-pair-bridge-sock" flex=1 min-width=0
-        if connect == "ssh"
+        if connect == "ssh" or (windows and (machineType == "ssh_waypipe" or machineType == "ssh_terminal"))
           section
             header
               text "SSH"
@@ -876,7 +1151,7 @@ component MachineConnectForm
             text "Notes"
           row box-sizing="border-box" align-items="flex-start" min-height=88 padding="10px 16px" gap=12 testId="pair-summary"
             text "Summary" flex-shrink=0 white-space="nowrap" color="-exact-label"
-            input type="text" value=summary change=setSummary placeholder="Optional description" aria-label="Summary" testId="input-pair-summary" flex=1 min-width=0
+            input type="text" value=(windows ? notes : summary) change=setNotesOrSummary placeholder="Optional description" aria-label="Summary" testId="input-pair-summary" flex=1 min-width=0
 
 // One Settings switch row: title | platform switch (docs/settings.md row layout).
 component PrefSwitch
@@ -920,6 +1195,33 @@ component MatchName
           text flex-shrink=0 background-color=(p.hit ? "-exact-system-yellow" : "transparent") color="-exact-label" p.ch
 
 // Wide Machines sidebar row: promotes into host native sidebar (sourceList / rail).
+component WindowsMachineRow
+  props
+    id: string
+    name: string
+    subtitle: string
+    icon: string
+    tag: string
+    tagColor: string
+    pinned: bool
+    selected: bool
+    running: bool
+    query: string
+    parts: MatchPart[]
+    select: action
+    aim: action
+  view
+    button press=select(id) testId=`wwn.machines.row.${id}` aria-label=name aria-selected=selected aria-current=(selected ? "true" : "false") contextmenu=aim(id) contextPopover="machine-menu" width="100%" padding="8px 10px" background-color=(selected ? "-exact-fill" : "transparent")
+      row width="100%" align-items="center" gap=10
+        image icon width=20 height=20 flex-shrink=0
+        column flex=1 min-width=0 gap=2
+          MatchName(name=name, query=query, parts=parts)
+          text subtitle color="-exact-secondary-label" line-clamp=1
+        if tag != ""
+          box width=8 height=8 border-radius=4 background-color=tagColor flex-shrink=0 aria-label=tag
+        if running
+          box width=8 height=8 border-radius=4 background-color="-exact-system-green" flex-shrink=0 aria-label="Running"
+
 component MachineSidebarRow
   props
     id: string

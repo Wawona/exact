@@ -1,8 +1,8 @@
 //! Exact Machines chrome store (M3).
 //!
 //! Owns the Contract `Machine` list for product Exact hosts. Seed matches the
-//! Contract Machines grid (host-Wayland remotes). Quarantine Swift Codable stays
-//! SCHEMA_ADAPTER_ONLY until dual-run M8; this path is the #67 product owner.
+//! Contract Machines grid (host-Wayland remotes) on non-Windows hosts.
+//! Windows loads a persisted catalog and starts empty when none exists.
 
 use exact_plan::Value;
 use exact_runner::DataError;
@@ -21,6 +21,13 @@ pub(crate) struct ChromeMachine {
     pub running: bool,
     pub pinned: bool,
     pub tag: String,
+    pub notes: String,
+    pub host: String,
+    pub user: String,
+    pub port: String,
+    pub decorations: String,
+    pub open_in: String,
+    pub machine_type: String,
 }
 
 impl ChromeMachine {
@@ -37,65 +44,107 @@ impl ChromeMachine {
             Value::Bool(self.running),
             Value::Bool(self.pinned),
             Value::str(&self.tag),
+            Value::str(&self.notes),
+            Value::str(&self.host),
+            Value::str(&self.user),
+            Value::str(&self.port),
+            Value::str(&self.decorations),
+            Value::str(&self.open_in),
+            Value::str(&self.machine_type),
         ])
+    }
+}
+
+fn seeded(
+    id: &str,
+    name: &str,
+    subtitle: &str,
+    kind: &str,
+    scope: &str,
+    summary: &str,
+    icon: &str,
+    thumbnail: &str,
+    pinned: bool,
+    tag: &str,
+    machine_type: &str,
+) -> ChromeMachine {
+    ChromeMachine {
+        id: id.into(),
+        name: name.into(),
+        subtitle: subtitle.into(),
+        kind: kind.into(),
+        scope: scope.into(),
+        summary: summary.into(),
+        icon: icon.into(),
+        thumbnail: thumbnail.into(),
+        running: false,
+        pinned,
+        tag: tag.into(),
+        notes: summary.into(),
+        host: String::new(),
+        user: String::new(),
+        port: "22".into(),
+        decorations: "default".into(),
+        open_in: String::new(),
+        machine_type: machine_type.into(),
     }
 }
 
 /// Default catalog rows (paired remotes for host-Wayland).
 pub(crate) fn seed() -> Vec<ChromeMachine> {
     vec![
-        ChromeMachine {
-            id: "apple-container".into(),
-            name: "Apple Container".into(),
-            subtitle: "Apple Container · bridge".into(),
-            kind: "REMOTE".into(),
-            scope: "CONTAINER".into(),
-            summary: "Linux Wayland apps in Apple Container. Guest agent publishes the bridge socket; host presents toplevels.".into(),
-            icon: "symbol:shippingbox".into(),
-            thumbnail: "assets/thumbs/vm.png".into(),
-            running: false,
-            pinned: true,
-            tag: "Local".into(),
-        },
-        ChromeMachine {
-            id: "desk".into(),
-            name: "Desktop Linux".into(),
-            subtitle: "pairing helper · bridge".into(),
-            kind: "REMOTE".into(),
-            scope: "HELPER".into(),
-            summary: "Trusted Linux desktop runs the pairing helper. Wayland guests stream over Wawona bridge.".into(),
-            icon: "symbol:desktopcomputer".into(),
-            thumbnail: "assets/thumbs/native.png".into(),
-            running: false,
-            pinned: true,
-            tag: "Home".into(),
-        },
-        ChromeMachine {
-            id: "laptop".into(),
-            name: "Travel laptop".into(),
-            subtitle: "wawona-bridge · socket".into(),
-            kind: "REMOTE".into(),
-            scope: "BRIDGE".into(),
-            summary: "Direct bridge control socket on a remote host you already paired.".into(),
-            icon: "symbol:laptopcomputer".into(),
-            thumbnail: "assets/thumbs/vm.png".into(),
-            running: false,
-            pinned: false,
-            tag: "Work".into(),
-        },
-        ChromeMachine {
-            id: "lab".into(),
-            name: "Lab box".into(),
-            subtitle: "ssh · bridge advanced".into(),
-            kind: "REMOTE".into(),
-            scope: "SSH".into(),
-            summary: "Advanced: SSH reachability then bridge tunnel. Power users only.".into(),
-            icon: "symbol:link".into(),
-            thumbnail: "assets/thumbs/term.png".into(),
-            running: false,
-            pinned: false,
-            tag: "Remote".into(),
-        },
+        seeded(
+            "apple-container",
+            "Apple Container",
+            "Apple Container · bridge",
+            "REMOTE",
+            "CONTAINER",
+            "Linux Wayland apps in Apple Container. Guest agent publishes the bridge socket; host presents toplevels.",
+            "symbol:shippingbox",
+            "assets/thumbs/vm.png",
+            true,
+            "Local",
+            "container",
+        ),
+        seeded(
+            "desk",
+            "Desktop Linux",
+            "pairing helper · bridge",
+            "REMOTE",
+            "HELPER",
+            "Trusted Linux desktop runs the pairing helper. Wayland guests stream over Wawona bridge.",
+            "symbol:desktopcomputer",
+            "assets/thumbs/native.png",
+            true,
+            "Home",
+            "native",
+        ),
+        seeded(
+            "laptop",
+            "Travel laptop",
+            "wawona-bridge · socket",
+            "REMOTE",
+            "BRIDGE",
+            "Direct bridge control socket on a remote host you already paired.",
+            "symbol:laptopcomputer",
+            "assets/thumbs/vm.png",
+            false,
+            "Work",
+            "ssh_waypipe",
+        ),
+        seeded(
+            "lab",
+            "Lab box",
+            "ssh · bridge advanced",
+            "REMOTE",
+            "SSH",
+            "Advanced: SSH reachability then bridge tunnel. Power users only.",
+            "symbol:link",
+            "assets/thumbs/term.png",
+            false,
+            "Remote",
+            "ssh_terminal",
+        ),
     ]
 }
 
@@ -139,10 +188,20 @@ fn parse_bool_text(raw: &str) -> Result<bool, DataError> {
     }
 }
 
+fn optional_text(args: &[Value], index: usize) -> String {
+    args.get(index)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
 /// `machineProfilePut(id, name, subtitle, kind, scope, summary, icon, thumbnail, running, pinned, tag)`
+/// Optional trailing args: notes, host, user, port, decorations, openIn, machineType.
 pub(crate) fn put(profiles: &mut Vec<ChromeMachine>, args: &[Value]) -> Result<Value, DataError> {
+    let id = text(args, 0)?.to_string();
+    let existing = profiles.iter().find(|m| m.id == id).cloned();
     let machine = ChromeMachine {
-        id: text(args, 0)?.to_string(),
+        id: id.clone(),
         name: text(args, 1)?.to_string(),
         subtitle: text(args, 2)?.to_string(),
         kind: text(args, 3)?.to_string(),
@@ -153,13 +212,69 @@ pub(crate) fn put(profiles: &mut Vec<ChromeMachine>, args: &[Value]) -> Result<V
         running: flag(args, 8)?,
         pinned: flag(args, 9)?,
         tag: text(args, 10)?.to_string(),
+        notes: if args.len() > 11 {
+            optional_text(args, 11)
+        } else {
+            existing.as_ref().map(|m| m.notes.clone()).unwrap_or_default()
+        },
+        host: if args.len() > 12 {
+            optional_text(args, 12)
+        } else {
+            existing.as_ref().map(|m| m.host.clone()).unwrap_or_default()
+        },
+        user: if args.len() > 13 {
+            optional_text(args, 13)
+        } else {
+            existing.as_ref().map(|m| m.user.clone()).unwrap_or_default()
+        },
+        port: if args.len() > 14 {
+            let port = optional_text(args, 14);
+            if port.is_empty() {
+                "22".into()
+            } else {
+                port
+            }
+        } else {
+            existing
+                .as_ref()
+                .map(|m| m.port.clone())
+                .unwrap_or_else(|| "22".into())
+        },
+        decorations: if args.len() > 15 {
+            let value = optional_text(args, 15);
+            if value.is_empty() {
+                "default".into()
+            } else {
+                value
+            }
+        } else {
+            existing
+                .as_ref()
+                .map(|m| m.decorations.clone())
+                .unwrap_or_else(|| "default".into())
+        },
+        open_in: if args.len() > 16 {
+            optional_text(args, 16)
+        } else {
+            existing
+                .as_ref()
+                .map(|m| m.open_in.clone())
+                .unwrap_or_default()
+        },
+        machine_type: if args.len() > 17 {
+            optional_text(args, 17)
+        } else {
+            existing
+                .as_ref()
+                .map(|m| m.machine_type.clone())
+                .unwrap_or_default()
+        },
     };
     if machine.id.is_empty() || machine.name.trim().is_empty() {
         return Err(DataError::BadArguments(
             "machine id and name are required".into(),
         ));
     }
-    let id = machine.id.clone();
     if let Some(slot) = profiles.iter_mut().find(|m| m.id == id) {
         *slot = machine;
     } else {
@@ -178,7 +293,7 @@ pub(crate) fn delete(profiles: &mut Vec<ChromeMachine>, args: &[Value]) -> Resul
     Ok(ack(id))
 }
 
-/// `machineProfilePatch(id, field, value)` — field is pinned|running|tag; id `*` + running patches all.
+/// `machineProfilePatch(id, field, value)`
 pub(crate) fn patch(profiles: &mut Vec<ChromeMachine>, args: &[Value]) -> Result<Value, DataError> {
     let id = text(args, 0)?;
     let field = text(args, 1)?;
@@ -207,15 +322,99 @@ pub(crate) fn patch(profiles: &mut Vec<ChromeMachine>, args: &[Value]) -> Result
             m.pinned = on;
             Ok(ack(id))
         }
-        "tag" => {
+        "tag" | "notes" | "host" | "user" | "port" | "decorations" | "openIn" | "machineType"
+        | "name" | "subtitle" | "summary" | "kind" | "scope" | "icon" => {
             let Some(m) = profiles.iter_mut().find(|m| m.id == id) else {
                 return Err(DataError::BadArguments(format!("unknown machine {id}")));
             };
-            m.tag = value.to_string();
+            match field {
+                "tag" => m.tag = value.to_string(),
+                "notes" => m.notes = value.to_string(),
+                "host" => m.host = value.to_string(),
+                "user" => m.user = value.to_string(),
+                "port" => m.port = value.to_string(),
+                "decorations" => m.decorations = value.to_string(),
+                "openIn" => m.open_in = value.to_string(),
+                "machineType" => m.machine_type = value.to_string(),
+                "name" => m.name = value.to_string(),
+                "subtitle" => m.subtitle = value.to_string(),
+                "summary" => m.summary = value.to_string(),
+                "kind" => m.kind = value.to_string(),
+                "scope" => m.scope = value.to_string(),
+                "icon" => m.icon = value.to_string(),
+                _ => {}
+            }
             Ok(ack(id))
         }
         other => Err(DataError::BadArguments(format!(
             "unknown patch field {other}"
         ))),
+    }
+}
+
+pub(crate) fn tags_value(tags: &[crate::store::MachineTag]) -> Value {
+    Value::list(
+        tags.iter()
+            .map(|t| {
+                Value::record(vec![
+                    Value::str(&t.id),
+                    Value::str(&t.name),
+                    Value::str(&t.color_hex),
+                ])
+            })
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exact_plan::Value;
+
+    fn args(values: &[&str]) -> Vec<Value> {
+        values.iter().map(|v| Value::str(*v)).collect()
+    }
+
+    #[test]
+    fn put_then_patch_pin_and_decorations() {
+        let mut profiles = Vec::new();
+        let mut put_args = args(&[
+            "local-1",
+            "Lab shell",
+            "Native Shell",
+            "LOCAL",
+            "NATIVE",
+            "notes",
+            "symbol:desktopcomputer",
+            "",
+        ]);
+        put_args.push(Value::Bool(false));
+        put_args.push(Value::Bool(false));
+        put_args.push(Value::str("Work"));
+        put(&mut profiles, &put_args).unwrap();
+        patch(
+            &mut profiles,
+            &args(&["local-1", "pinned", "true"]),
+        )
+        .unwrap();
+        patch(
+            &mut profiles,
+            &args(&["local-1", "decorations", "ssd"]),
+        )
+        .unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert!(profiles[0].pinned);
+        assert_eq!(profiles[0].decorations, "ssd");
+        assert_eq!(profiles[0].name, "Lab shell");
+    }
+
+    #[test]
+    fn search_text_includes_host_and_notes() {
+        let mut m = seed()[3].clone();
+        m.host = "lab.example".into();
+        m.notes = "gpu box".into();
+        let hay = crate::fuzzy::searchable_text_for_test(&m);
+        assert!(hay.contains("lab.example"));
+        assert!(hay.contains("gpu box"));
     }
 }
