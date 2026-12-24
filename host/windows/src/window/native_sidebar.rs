@@ -21,13 +21,17 @@ use windows_sys::Win32::{
             TVIF_HANDLE, TVIF_IMAGE, TVIF_PARAM, TVIF_SELECTEDIMAGE, TVIF_STATE, TVIF_TEXT,
             TVINSERTSTRUCTW, TVIS_EXPANDED, TVITEMW, TVI_LAST, TVI_ROOT, TVM_DELETEITEM, TVM_EXPAND,
             TVM_GETITEMW, TVM_GETNEXTITEM, TVM_INSERTITEMW, TVM_SELECTITEM, TVM_SETIMAGELIST,
+            TVM_SETEXTENDEDSTYLE,
             TVM_SETITEMHEIGHT, TVM_SETITEMW, TVN_ITEMEXPANDEDW, TVN_SELCHANGEDW, TVSIL_NORMAL,
-            TVS_FULLROWSELECT, TVS_HASBUTTONS, TVS_INFOTIP, TVS_NOHSCROLL, TVS_SHOWSELALWAYS,
+            TVS_EX_DOUBLEBUFFER, TVS_FULLROWSELECT, TVS_HASBUTTONS, TVS_INFOTIP, TVS_NOHSCROLL,
+            TVS_SHOWSELALWAYS,
         },
         WindowsAndMessaging::{
             CreateWindowExW, DestroyWindow, GetClientRect, MoveWindow, SendMessageW, ShowWindow,
-            SW_HIDE, SW_SHOW, WS_CHILD, WS_CLIPSIBLINGS, WS_TABSTOP, WS_VISIBLE,
+            SW_HIDE, SW_SHOW, WM_KEYDOWN, WS_CHILD, WS_CLIPSIBLINGS, WS_TABSTOP, WS_VISIBLE,
         },
+        Shell::{DefSubclassProc, SetWindowSubclass},
+        Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT},
     },
 };
 
@@ -125,6 +129,17 @@ pub(super) fn sync<D: DataSource>(presenter: &mut Presenter<D>, scale: f64, dark
         SYNCING.set(true);
         if state.tree.is_null() {
             state.tree = unsafe { create_tree(state.parent) };
+            if !state.tree.is_null() {
+                unsafe {
+                    SetWindowSubclass(state.tree, Some(tree_keys), 1, 0);
+                    SendMessageW(
+                        state.tree,
+                        TVM_SETEXTENDEDSTYLE,
+                        TVS_EX_DOUBLEBUFFER as usize,
+                        TVS_EX_DOUBLEBUFFER as LPARAM,
+                    );
+                }
+            }
             if !state.tree.is_null() && state.images.list != 0 {
                 unsafe {
                     SendMessageW(
@@ -157,25 +172,48 @@ pub(super) fn sync<D: DataSource>(presenter: &mut Presenter<D>, scale: f64, dark
             )
         };
         let signature = signature(&rows);
-        if signature != state.signature {
+        let rebuilt = signature != state.signature;
+        if rebuilt {
             let first = first_visible(state.tree);
             rebuild(state.tree, &rows);
             state.signature = signature;
             restore_visible(state.tree, first);
         }
         apply_open(state.tree, &rows);
-        if machine != 0 && machine != state.machine {
-            state.machine = machine;
+        let caret_alive = state.caret != 0 && find_item(state.tree, state.caret).is_some();
+        let tag_caret = caret_alive && !state.groups.contains(&state.caret) && state.caret != machine;
+        if machine != 0 && machine != state.machine && find_item(state.tree, machine).is_some() {
             state.caret = machine;
             select_id(state.tree, machine);
-        } else if state.caret != 0 && find_item(state.tree, state.caret).is_some() {
-            // Keep the native caret. A tag choice must not jump back to the machine.
-        } else if machine != 0 {
+        } else if state.caret != 0 && state.groups.contains(&state.caret) && machine != 0 {
+            if let Some(item) = find_item(state.tree, state.caret) {
+                if item_expanded(state.tree, item) && find_item(state.tree, machine).is_some() {
+                    state.caret = machine;
+                    select_id(state.tree, machine);
+                }
+            }
+        } else if tag_caret {
+            if rebuilt {
+                select_id(state.tree, state.caret);
+            }
+        } else if state.caret != 0 && state.groups.contains(&state.caret) {
+            if rebuilt {
+                select_id(state.tree, state.caret);
+            }
+        } else if machine != 0
+            && find_item(state.tree, machine).is_some()
+            && machine_shown(state.tree, &rows, machine)
+        {
             state.caret = machine;
             select_id(state.tree, machine);
+        } else if rebuilt && caret_alive {
+            select_id(state.tree, state.caret);
         }
         state.machine = machine;
-        unsafe { ShowWindow(state.tree, SW_SHOW) };
+        unsafe {
+            ShowWindow(state.tree, SW_SHOW);
+            windows_sys::Win32::Graphics::Gdi::InvalidateRect(state.tree, null(), 1);
+        }
         SYNCING.set(false);
     });
 }
@@ -268,11 +306,10 @@ fn scrollport<D: DataSource>(
 
 fn collect<D: DataSource>(presenter: &Presenter<D>, scroll: ViewId) -> Vec<Row> {
     let mut rows = Vec::new();
-    let Ok(nodes) = presenter.host().kernel().rows(Some(scroll)) else {
-        return rows;
-    };
-    for node_row in nodes {
-        let Some(node) = presenter.host().kernel().node(node_row.id) else {
+    let mut ids = Vec::new();
+    gather_ids(presenter, scroll, &mut ids);
+    for id in ids {
+        let Some(node) = presenter.host().kernel().node(id) else {
             continue;
         };
         let Some(test_id) = node.props.str(PropId::TestId) else {
@@ -299,8 +336,15 @@ fn collect<D: DataSource>(presenter: &Presenter<D>, scroll: ViewId) -> Vec<Row> 
         if !group && !machine && !tag {
             continue;
         }
-        let title = row_label(presenter, node.id, test_id);
         let texts = texts_of(presenter, node.id);
+        let title = if machine {
+            texts
+                .first()
+                .cloned()
+                .unwrap_or_else(|| row_label(presenter, node.id, test_id))
+        } else {
+            row_label(presenter, node.id, test_id)
+        };
         let subtitle = if machine {
             texts.get(1).cloned().unwrap_or_default()
         } else {
@@ -329,6 +373,16 @@ fn collect<D: DataSource>(presenter: &Presenter<D>, scroll: ViewId) -> Vec<Row> 
         });
     }
     rows
+}
+
+fn gather_ids<D: DataSource>(presenter: &Presenter<D>, id: ViewId, out: &mut Vec<ViewId>) {
+    let Some(node) = presenter.host().kernel().node(id) else {
+        return;
+    };
+    out.push(id);
+    for child in node.children() {
+        gather_ids(presenter, child, out);
+    }
 }
 
 fn row_label<D: DataSource>(presenter: &Presenter<D>, id: ViewId, test_id: &str) -> String {
@@ -487,25 +541,36 @@ fn apply_open(tree: HWND, rows: &[Row]) {
         let Some(item) = find_item(tree, row.id) else {
             continue;
         };
-        let expanded = item_expanded(tree, item);
-        if expanded == row.open {
-            continue;
-        }
         let action = if row.open { TVE_EXPAND } else { TVE_COLLAPSE };
         unsafe { SendMessageW(tree, TVM_EXPAND, action as usize, item as LPARAM) };
     }
 }
 
+fn machine_shown(tree: HWND, rows: &[Row], machine: ViewId) -> bool {
+    let mut group = 0;
+    for row in rows {
+        if row.group {
+            group = row.id;
+        }
+        if row.id == machine {
+            let Some(item) = find_item(tree, group) else {
+                return true;
+            };
+            return item_expanded(tree, item);
+        }
+    }
+    true
+}
+
 fn item_expanded(tree: HWND, item: HTREEITEM) -> bool {
-    let state = unsafe {
-        SendMessageW(
-            tree,
-            windows_sys::Win32::UI::Controls::TVM_GETITEMSTATE,
-            item as usize,
-            TVIS_EXPANDED as LPARAM,
-        )
+    let mut info = TVITEMW {
+        mask: TVIF_HANDLE | TVIF_STATE,
+        stateMask: TVIS_EXPANDED,
+        hItem: item,
+        ..TVITEMW::default()
     };
-    state as u32 & TVIS_EXPANDED != 0
+    let ok = unsafe { SendMessageW(tree, TVM_GETITEMW, 0, &mut info as *mut _ as LPARAM) };
+    ok != 0 && info.state & TVIS_EXPANDED != 0
 }
 
 fn select_id(tree: HWND, id: ViewId) {
@@ -602,7 +667,8 @@ fn item_view(tree: HWND, item: HTREEITEM) -> Option<ViewId> {
         return None;
     }
     let mut info = TVITEMW {
-        mask: TVIF_PARAM | TVIF_HANDLE,
+        mask: TVIF_PARAM | TVIF_HANDLE | TVIF_STATE,
+        stateMask: TVIS_EXPANDED,
         hItem: item,
         ..TVITEMW::default()
     };
@@ -653,6 +719,50 @@ fn hide(hwnd: HWND) {
     if !hwnd.is_null() {
         unsafe { ShowWindow(hwnd, SW_HIDE) };
     }
+}
+
+unsafe extern "system" fn tree_keys(
+    hwnd: HWND,
+    message: u32,
+    wparam: usize,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    if message == WM_KEYDOWN && (wparam == VK_LEFT as usize || wparam == VK_RIGHT as usize) {
+        let mut item = SendMessageW(hwnd, TVM_GETNEXTITEM, TVGN_CARET as usize, 0) as HTREEITEM;
+        if item == 0 {
+            item = SendMessageW(hwnd, TVM_GETNEXTITEM, 0, 0) as HTREEITEM;
+        }
+        let mut group_item = item;
+        let mut id = item_view(hwnd, item);
+        if id.is_some_and(|id| !is_group(id)) {
+            group_item = SendMessageW(hwnd, TVM_GETNEXTITEM, TVGN_PARENT as usize, item as LPARAM)
+                as HTREEITEM;
+            id = item_view(hwnd, group_item);
+        }
+        if let Some(id) = id {
+            if is_group(id) {
+                let expanded = item_expanded(hwnd, group_item);
+                let want = wparam == VK_RIGHT as usize;
+                if expanded != want {
+                    let action = if want { TVE_EXPAND } else { TVE_COLLAPSE };
+                    SendMessageW(hwnd, TVM_EXPAND, action as usize, group_item as LPARAM);
+                    SendMessageW(hwnd, TVM_SELECTITEM, TVGN_CARET as usize, group_item as LPARAM);
+                    STATE.with(|state| {
+                        if let Ok(mut state) = state.try_borrow_mut() {
+                            state.caret = id;
+                        }
+                    });
+                    windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd, null(), 1);
+                    QUEUE.with(|queue| queue.borrow_mut().push(id));
+                    wake();
+                    return 0;
+                }
+            }
+        }
+    }
+    DefSubclassProc(hwnd, message, wparam, lparam)
 }
 
 unsafe fn create_tree(parent: HWND) -> HWND {

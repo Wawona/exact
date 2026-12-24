@@ -587,10 +587,13 @@ component Wawona
                             button press=toggleSidebar aria-label="Toggle sidebar" testId="toolbar-sidebar" flex-shrink=0
                               image "symbol:menu"
                           h1 "Machines" flex=1 font=(isWindows ? "-exact-title3" : "-exact-title1")
+                          if isWindows
+                            button press=openSettings aria-label="Settings" testId="toolbar-settings" flex-shrink=0 opacity=0
+                              image "symbol:settings"
                           if not isWindows
                             input type="search" value=machineQuery input=searchMachines placeholder="Search" aria-label="Search machines" aria-keyshortcuts="Meta+f Control+f" title="Search machines" testId="machines-search" min-width=0
-                          button press=openSettings aria-label="Settings" aria-hidden=isWindows testId="toolbar-settings" flex-shrink=0
-                            image "symbol:settings"
+                            button press=openSettings aria-label="Settings" aria-hidden=isWindows testId="toolbar-settings" flex-shrink=0
+                              image "symbol:settings"
                           button press=openAdd testId="machine-add" aria-label=(isWindows ? "Add machine" : "Pair remote") flex-shrink=0
                             image "symbol:add"
                             text "Add"
@@ -613,11 +616,11 @@ component Wawona
                           if sidebarVisible or not isWide
                             column width=(isWide ? `${sidebarPx}px` : "100%") min-width=0 max-width=(isWide ? "28%" : "100%") min-height=0 overflow="hidden" padding="10px 8px 8px 10px" box-sizing="border-box" display=((not isWide and selectedMachine != "") ? "none" : "flex") flex-direction="column" gap=8 testId="wawona-windows-sidebar"
                               row align-items="center" gap=6 width="100%" min-width=0 overflow="hidden"
-                                input id="machines-search" type="search" value=machineQuery input=searchMachines placeholder="Search" aria-label="Search machines" title="Search machines" testId="machines-search" flex=1 min-width=0 width="100%" max-width="100%" box-sizing="border-box" opacity=0 aria-hidden=true
+                                input id="machines-search" type="search" value=machineQuery input=searchMachines placeholder="Search" aria-label="Search machines" title="Search machines" testId="machines-search" flex=1 min-width=0 width="100%" max-width="100%" box-sizing="border-box" opacity=0
                               if machinesNotice != ""
                                 button press=clearMachinesNotice testId="machines-notice" aria-label="Dismiss notice"
                                   text machinesNotice color="-exact-secondary-label"
-                              scroll flex=1 min-height=0 height="100%" overflow-x="hidden" display="flex" flex-direction="column" align-items="stretch" testId="wawona-windows-sidebar-scroll" opacity=0 aria-hidden=true
+                              scroll flex=1 min-height=0 height="100%" overflow-x="hidden" display="flex" flex-direction="column" align-items="stretch" testId="wawona-windows-sidebar-scroll" opacity=0
                                 if taggedMachines.length == 0 and queryNorm == "" and tagFilter == ""
                                   column gap=8 padding=16 testId="machines-empty"
                                     text "No machines yet" color="-exact-label"
@@ -629,16 +632,16 @@ component Wawona
                                   text color="-exact-secondary-label" testId="machines-empty-search" padding=16 "No match."
                                 if pinnedMachines.length > 0
                                   WindowsSidebarGroup(label="Pinned", open=pinnedOpen, press=togglePinnedOpen, testId="section-pinned")
-                                  if pinnedOpen
+                                  column width="100%" aria-hidden=(not pinnedOpen)
                                     for m in pinnedMachines key=m.id
                                       WindowsMachineRow(id=m.id, name=m.name, subtitle=m.subtitle, icon=windowsMachineIcon(m.machineType), tag=m.tag, tagColor=tagHexOf(tags, m.tag), pinned=m.pinned, selected=(selectedMachine == m.id), running=machineHasClientTab(m.id, clientTabEncs), query=queryNorm, parts=highlightPartsOf(m.id, nameHighlights), select=selectMachine, aim=aimMachine)
                                 if unpinnedMachines.length > 0
                                   WindowsSidebarGroup(label="Machines", open=machinesOpen, press=toggleMachinesOpen, testId="section-machines")
-                                  if machinesOpen
+                                  column width="100%" aria-hidden=(not machinesOpen)
                                     for m in unpinnedMachines key=m.id
                                       WindowsMachineRow(id=m.id, name=m.name, subtitle=m.subtitle, icon=windowsMachineIcon(m.machineType), tag=m.tag, tagColor=tagHexOf(tags, m.tag), pinned=m.pinned, selected=(selectedMachine == m.id), running=machineHasClientTab(m.id, clientTabEncs), query=queryNorm, parts=highlightPartsOf(m.id, nameHighlights), select=selectMachine, aim=aimMachine)
                                 WindowsSidebarGroup(label="Tags", open=tagsOpen, press=toggleTagsOpen, testId="section-tags")
-                                if tagsOpen
+                                column width="100%" aria-hidden=(not tagsOpen)
                                   WindowsTagRow(label="All Tags", selected=(tagFilter == ""), press=clearTagFilter, testId="tag-all", color="")
                                   for t in tags key=t.id
                                     WindowsTagRow(label=t.name, selected=(tagFilter == t.name), press=filterTag(t.name), testId=`tag-${t.id}`, color=`#${t.colorHex}`)
@@ -1302,7 +1305,7 @@ component WindowsMachineRow
     select: action
     aim: action
   view
-    button id=`wwn.machines.row.${id}` press=select(id) testId=`wwn.machines.row.${id}` role="listitem" aria-label=name aria-selected=selected title=name contextmenu=aim(id) contextPopover="machine-menu" appearance="none" width="100%" align-self="stretch" box-sizing="border-box" padding="6px 8px" border-radius=4 text-align="start" background-color=(selected ? "-exact-fill" : "transparent")
+    button id=`wwn.machines.row.${id}` press=select(id) testId=`wwn.machines.row.${id}` role="listitem" aria-label=(subtitle == "" ? name : `${name}, ${subtitle}`) aria-selected=selected title=name contextmenu=aim(id) contextPopover="machine-menu" appearance="none" width="100%" align-self="stretch" box-sizing="border-box" padding="6px 8px" border-radius=4 text-align="start" background-color=(selected ? "-exact-fill" : "transparent")
       :hover
         background-color="-exact-quaternary-fill"
       :focus-visible

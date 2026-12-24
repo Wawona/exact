@@ -15,9 +15,10 @@ use windows_sys::Win32::{
         DT_VCENTER, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT, TRANSPARENT,
     },
     UI::Controls::{
-        ImageList_Add, ImageList_Create, ImageList_Destroy, CDDS_ITEMPREPAINT, CDDS_PREPAINT,
-        CDIS_FOCUS, CDIS_HOT, CDIS_SELECTED, CDRF_NOTIFYITEMDRAW, CDRF_SKIPDEFAULT, HIMAGELIST,
-        ILC_COLOR32, NMHDR, NMTVCUSTOMDRAW, NMTVGETINFOTIPW, NM_CUSTOMDRAW, TVN_GETINFOTIPW,
+        CloseThemeData, DrawThemeBackground, ImageList_Add, ImageList_Create, ImageList_Destroy,
+        OpenThemeData, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDIS_FOCUS, CDIS_HOT, CDIS_SELECTED,
+        CDRF_NOTIFYITEMDRAW, CDRF_SKIPDEFAULT, GLPS_CLOSED, GLPS_OPENED, HIMAGELIST, ILC_COLOR32,
+        NMHDR, NMTVCUSTOMDRAW, NMTVGETINFOTIPW, NM_CUSTOMDRAW, TVN_GETINFOTIPW, TVP_GLYPH,
     },
 };
 
@@ -137,16 +138,7 @@ fn paint_row(draw: &NMTVCUSTOMDRAW, row: &PaintRow, images: &Images, dark: bool)
     }
     let mut x = rect.left + 6 + draw.iLevel * 12;
     if row.group {
-        draw_text(
-            hdc,
-            images.glyph,
-            if row.open { "\u{E70D}" } else { "\u{E76C}" },
-            x,
-            rect.top,
-            x + 16,
-            rect.bottom,
-            title,
-        );
+        draw_chevron(draw.nmcd.hdr.hwndFrom, hdc, x, rect.top, rect.bottom, row.open, title, images);
         x += 18;
         draw_text(
             hdc,
@@ -210,6 +202,43 @@ fn paint_row(draw: &NMTVCUSTOMDRAW, row: &PaintRow, images: &Images, dark: bool)
             windows_sys::Win32::Graphics::Gdi::DrawFocusRect(hdc, &rect);
         }
     }
+}
+
+fn draw_chevron(
+    tree: HWND,
+    hdc: HDC,
+    x: i32,
+    top: i32,
+    bottom: i32,
+    open: bool,
+    color: COLORREF,
+    images: &Images,
+) {
+    let theme = unsafe { OpenThemeData(tree, windows_sys::w!("TREEVIEW")) };
+    if theme != 0 {
+        let glyph = RECT {
+            left: x,
+            top: top + (bottom - top - 16) / 2,
+            right: x + 16,
+            bottom: top + (bottom - top - 16) / 2 + 16,
+        };
+        let state = if open { GLPS_OPENED } else { GLPS_CLOSED };
+        unsafe {
+            DrawThemeBackground(theme, hdc, TVP_GLYPH, state, &glyph, null_mut());
+            CloseThemeData(theme);
+        }
+        return;
+    }
+    draw_text(
+        hdc,
+        images.glyph,
+        if open { "\u{E70D}" } else { "\u{E76C}" },
+        x,
+        top,
+        x + 16,
+        bottom,
+        color,
+    );
 }
 
 fn draw_icon(hdc: HDC, images: &Images, index: i32, x: i32, y: i32) {
