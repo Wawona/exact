@@ -613,7 +613,7 @@ component Wawona
                           if sidebarVisible or not isWide
                             column width=(isWide ? `${sidebarPx}px` : "100%") min-width=0 max-width=(isWide ? "28%" : "100%") min-height=0 overflow="hidden" padding="10px 8px 8px 10px" box-sizing="border-box" display=((not isWide and selectedMachine != "") ? "none" : "flex") flex-direction="column" gap=8 testId="wawona-windows-sidebar"
                               row align-items="center" gap=6 width="100%" min-width=0 overflow="hidden"
-                                input id="machines-search" type="search" value=machineQuery input=searchMachines placeholder="Search" aria-label="Search machines" title="Search machines" testId="machines-search" flex=1 min-width=0 width="100%" max-width="100%" box-sizing="border-box" opacity=0
+                                input id="machines-search" type="search" value=machineQuery input=searchMachines placeholder="Search" aria-label="Search machines" title="Search machines" testId="machines-search" flex=1 min-width=0 width="100%" max-width="100%" box-sizing="border-box" opacity=0 aria-hidden=true
                               if machinesNotice != ""
                                 button press=clearMachinesNotice testId="machines-notice" aria-label="Dismiss notice"
                                   text machinesNotice color="-exact-secondary-label"

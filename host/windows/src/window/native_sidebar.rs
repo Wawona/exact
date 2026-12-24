@@ -1,10 +1,10 @@
 //! Native Win32 tree for the Windows Machines sidebar.
 //!
 //! The contract keeps the machine rows, tag rows, and group headers. This
-//! module shows them in a `SysTreeView32`, with the tree's own scrollbar,
-//! selection, and expand buttons. A selection or a group toggle reaches the
-//! presenter by the row's view id.
+//! module shows them in a `SysTreeView32`. Row identity stays in the item
+//! `lParam`. A selection change updates item text and state in place.
 
+use super::native_sidebar_draw::{self, Images};
 use exact_kernel::{NodeType, PropId, ViewId};
 use exact_painted::Presenter;
 use exact_runner::DataSource;
@@ -13,22 +13,20 @@ use std::{
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, RECT},
-    Graphics::Gdi::{
-        CreateFontW, DeleteObject, CLEARTYPE_QUALITY, DEFAULT_CHARSET, FW_NORMAL, HFONT,
-    },
+    Foundation::{HWND, LPARAM, LRESULT, RECT},
     UI::{
         Controls::{
             HTREEITEM, NMHDR, NMTREEVIEWW, TVC_BYKEYBOARD, TVC_BYMOUSE, TVE_COLLAPSE, TVE_EXPAND,
-            TVGN_CARET, TVGN_CHILD, TVGN_NEXT, TVGN_PARENT, TVIF_CHILDREN, TVIF_HANDLE, TVIF_PARAM,
-            TVIF_TEXT, TVINSERTSTRUCTW, TVITEMW, TVI_LAST, TVI_ROOT, TVM_DELETEITEM, TVM_EXPAND,
-            TVM_GETITEMW, TVM_GETNEXTITEM, TVM_INSERTITEMW, TVM_SELECTITEM, TVM_SETBKCOLOR,
-            TVM_SETITEMHEIGHT, TVM_SETTEXTCOLOR, TVN_ITEMEXPANDINGW, TVN_SELCHANGEDW,
-            TVS_FULLROWSELECT, TVS_HASBUTTONS, TVS_NOHSCROLL, TVS_SHOWSELALWAYS,
+            TVGN_CARET, TVGN_CHILD, TVGN_FIRSTVISIBLE, TVGN_NEXT, TVGN_PARENT, TVIF_CHILDREN,
+            TVIF_HANDLE, TVIF_IMAGE, TVIF_PARAM, TVIF_SELECTEDIMAGE, TVIF_STATE, TVIF_TEXT,
+            TVINSERTSTRUCTW, TVIS_EXPANDED, TVITEMW, TVI_LAST, TVI_ROOT, TVM_DELETEITEM, TVM_EXPAND,
+            TVM_GETITEMW, TVM_GETNEXTITEM, TVM_INSERTITEMW, TVM_SELECTITEM, TVM_SETIMAGELIST,
+            TVM_SETITEMHEIGHT, TVM_SETITEMW, TVN_ITEMEXPANDEDW, TVN_SELCHANGEDW, TVSIL_NORMAL,
+            TVS_FULLROWSELECT, TVS_HASBUTTONS, TVS_INFOTIP, TVS_NOHSCROLL, TVS_SHOWSELALWAYS,
         },
         WindowsAndMessaging::{
             CreateWindowExW, DestroyWindow, GetClientRect, MoveWindow, SendMessageW, ShowWindow,
-            SW_HIDE, SW_SHOW, WM_SETFONT, WS_CHILD, WS_CLIPSIBLINGS, WS_TABSTOP, WS_VISIBLE,
+            SW_HIDE, SW_SHOW, WS_CHILD, WS_CLIPSIBLINGS, WS_TABSTOP, WS_VISIBLE,
         },
     },
 };
@@ -41,15 +39,30 @@ thread_local! {
     static STATE: RefCell<Sidebar> = const { RefCell::new(Sidebar::empty()) };
 }
 
+/// One painted tree row. The draw module reads this by view id.
+#[derive(Clone)]
+pub(super) struct PaintRow {
+    pub id: ViewId,
+    pub title: String,
+    pub subtitle: String,
+    pub group: bool,
+    pub machine: bool,
+    pub open: bool,
+    pub running: bool,
+    pub icon: i32,
+    pub tag_color: u32,
+}
+
 struct Sidebar {
     parent: HWND,
     tree: HWND,
-    font: HFONT,
-    font_px: i32,
+    images: Images,
     signature: String,
     dark: bool,
     groups: Vec<ViewId>,
+    rows: Vec<PaintRow>,
     caret: ViewId,
+    machine: ViewId,
 }
 
 impl Sidebar {
@@ -57,23 +70,28 @@ impl Sidebar {
         Self {
             parent: null_mut(),
             tree: null_mut(),
-            font: null_mut(),
-            font_px: 0,
+            images: Images::empty(),
             signature: String::new(),
             dark: false,
             groups: Vec::new(),
+            rows: Vec::new(),
             caret: 0,
+            machine: 0,
         }
     }
 }
 
 struct Row {
     id: ViewId,
-    label: String,
+    title: String,
+    subtitle: String,
     group: bool,
     machine: bool,
     open: bool,
     selected: bool,
+    running: bool,
+    icon: i32,
+    tag_color: u32,
 }
 
 /// Remember the app window that owns the tree.
@@ -93,15 +111,30 @@ pub(super) fn sync<D: DataSource>(presenter: &mut Presenter<D>, scale: f64, dark
         .filter(|row| row.group)
         .map(|row| row.id)
         .collect::<Vec<_>>();
+    let machine = rows
+        .iter()
+        .find(|row| row.machine && row.selected)
+        .map(|row| row.id)
+        .unwrap_or(0);
     STATE.with(|state| {
         let mut state = state.borrow_mut();
         if state.parent.is_null() {
             return;
         }
-        ensure_font(&mut state, scale);
+        native_sidebar_draw::ensure(&mut state.images, scale);
         SYNCING.set(true);
         if state.tree.is_null() {
-            state.tree = unsafe { create_tree(state.parent, state.font) };
+            state.tree = unsafe { create_tree(state.parent) };
+            if !state.tree.is_null() && state.images.list != 0 {
+                unsafe {
+                    SendMessageW(
+                        state.tree,
+                        TVM_SETIMAGELIST,
+                        TVSIL_NORMAL as usize,
+                        state.images.list as LPARAM,
+                    )
+                };
+            }
         }
         if state.tree.is_null() {
             SYNCING.set(false);
@@ -113,15 +146,35 @@ pub(super) fn sync<D: DataSource>(presenter: &mut Presenter<D>, scale: f64, dark
             return;
         }
         state.groups = groups;
-        paint_theme(&mut state, dark, scale);
+        state.rows = rows.iter().map(paint_row).collect();
+        state.dark = dark;
+        unsafe {
+            SendMessageW(
+                state.tree,
+                TVM_SETITEMHEIGHT,
+                (40.0 * scale).round().max(32.) as usize,
+                0,
+            )
+        };
         let signature = signature(&rows);
         if signature != state.signature {
+            let first = first_visible(state.tree);
             rebuild(state.tree, &rows);
             state.signature = signature;
-        } else {
-            expand_contract(state.tree, &rows);
+            restore_visible(state.tree, first);
         }
-        select_caret(state.tree, &rows, state.caret);
+        apply_open(state.tree, &rows);
+        if machine != 0 && machine != state.machine {
+            state.machine = machine;
+            state.caret = machine;
+            select_id(state.tree, machine);
+        } else if state.caret != 0 && find_item(state.tree, state.caret).is_some() {
+            // Keep the native caret. A tag choice must not jump back to the machine.
+        } else if machine != 0 {
+            state.caret = machine;
+            select_id(state.tree, machine);
+        }
+        state.machine = machine;
         unsafe { ShowWindow(state.tree, SW_SHOW) };
         SYNCING.set(false);
     });
@@ -144,9 +197,9 @@ pub(super) fn apply<D: DataSource>(presenter: &mut Presenter<D>) -> bool {
 }
 
 /// Hear tree notifications from the app window.
-pub(super) fn notify(lparam: LPARAM) -> bool {
-    if SYNCING.get() || lparam == 0 {
-        return false;
+pub(super) fn notify(lparam: LPARAM) -> Option<LRESULT> {
+    if lparam == 0 {
+        return None;
     }
     let header = unsafe { &*(lparam as *const NMHDR) };
     let tree = STATE.with(|state| {
@@ -156,38 +209,48 @@ pub(super) fn notify(lparam: LPARAM) -> bool {
             .unwrap_or(null_mut())
     });
     if tree.is_null() || header.hwndFrom != tree {
-        return false;
+        return None;
+    }
+    let drawn = STATE.with(|state| {
+        let Ok(state) = state.try_borrow() else {
+            return None;
+        };
+        native_sidebar_draw::notify(lparam, &state.rows, &state.images, state.dark)
+    });
+    if drawn.is_some() {
+        return drawn;
+    }
+    if SYNCING.get() {
+        return Some(0);
     }
     if header.code == TVN_SELCHANGEDW {
         let notice = unsafe { &*(lparam as *const NMTREEVIEWW) };
-        if notice.action != TVC_BYMOUSE && notice.action != TVC_BYKEYBOARD {
-            return true;
+        if notice.action == TVC_BYMOUSE || notice.action == TVC_BYKEYBOARD {
+            if let Some(id) = item_view(tree, notice.itemNew.hItem) {
+                if !is_group(id) {
+                    STATE.with(|state| {
+                        if let Ok(mut state) = state.try_borrow_mut() {
+                            state.caret = id;
+                        }
+                    });
+                    QUEUE.with(|queue| queue.borrow_mut().push(id));
+                    wake();
+                }
+            }
         }
-        if let Some(id) = item_view(tree, notice.itemNew.hItem) {
-            if !is_group(id) {
-                STATE.with(|state| {
-                    if let Ok(mut state) = state.try_borrow_mut() {
-                        state.caret = id;
-                    }
-                });
+        return Some(0);
+    }
+    if header.code == TVN_ITEMEXPANDEDW {
+        let notice = unsafe { &*(lparam as *const NMTREEVIEWW) };
+        if notice.action == TVC_BYMOUSE || notice.action == TVC_BYKEYBOARD {
+            if let Some(id) = item_view(tree, notice.itemNew.hItem) {
                 QUEUE.with(|queue| queue.borrow_mut().push(id));
                 wake();
             }
         }
-        return true;
+        return Some(0);
     }
-    if header.code == TVN_ITEMEXPANDINGW {
-        let notice = unsafe { &*(lparam as *const NMTREEVIEWW) };
-        if notice.action != TVC_BYMOUSE && notice.action != TVC_BYKEYBOARD {
-            return true;
-        }
-        if let Some(id) = item_view(tree, notice.itemNew.hItem) {
-            QUEUE.with(|queue| queue.borrow_mut().push(id));
-            wake();
-        }
-        return true;
-    }
-    false
+    None
 }
 
 fn scrollport<D: DataSource>(
@@ -218,11 +281,15 @@ fn collect<D: DataSource>(presenter: &Presenter<D>, scroll: ViewId) -> Vec<Row> 
         if test_id == "machines-empty-search" {
             rows.push(Row {
                 id: node.id,
-                label: "No match.".into(),
+                title: "No match.".into(),
+                subtitle: String::new(),
                 group: false,
                 machine: false,
                 open: false,
                 selected: false,
+                running: false,
+                icon: 0,
+                tag_color: 0,
             });
             continue;
         }
@@ -232,14 +299,33 @@ fn collect<D: DataSource>(presenter: &Presenter<D>, scroll: ViewId) -> Vec<Row> 
         if !group && !machine && !tag {
             continue;
         }
-        let label = row_label(presenter, node.id, test_id);
+        let title = row_label(presenter, node.id, test_id);
+        let texts = texts_of(presenter, node.id);
+        let subtitle = if machine {
+            texts.get(1).cloned().unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let icon = icon_of(presenter, node.id, &subtitle);
+        let (tag_name, running) = marks_of(presenter, node.id);
+        let tag_color = if tag {
+            color_for_tag(&title)
+        } else if machine {
+            color_for_tag(&tag_name)
+        } else {
+            0
+        };
         rows.push(Row {
             id: node.id,
-            label,
+            title,
+            subtitle,
             group,
             machine,
             open: node.props.bool(PropId::AccessibilityExpanded) == Some(true),
             selected: node.props.bool(PropId::AccessibilitySelected) == Some(true),
+            running,
+            icon,
+            tag_color,
         });
     }
     rows
@@ -255,10 +341,10 @@ fn row_label<D: DataSource>(presenter: &Presenter<D>, id: ViewId, test_id: &str)
     test_id.to_string()
 }
 
-fn subtitle<D: DataSource>(presenter: &Presenter<D>, id: ViewId) -> Option<String> {
+fn texts_of<D: DataSource>(presenter: &Presenter<D>, id: ViewId) -> Vec<String> {
     let mut texts = Vec::new();
     gather_text(presenter, id, &mut texts);
-    texts.into_iter().nth(1)
+    texts
 }
 
 fn gather_text<D: DataSource>(presenter: &Presenter<D>, id: ViewId, out: &mut Vec<String>) {
@@ -277,15 +363,106 @@ fn gather_text<D: DataSource>(presenter: &Presenter<D>, id: ViewId, out: &mut Ve
     }
 }
 
+fn icon_of<D: DataSource>(presenter: &Presenter<D>, id: ViewId, subtitle: &str) -> i32 {
+    if let Some(symbol) = image_of(presenter, id) {
+        return match symbol.as_str() {
+            "symbol:link" => 1,
+            "symbol:layers" | "symbol:package" => 2,
+            "symbol:home" => 0,
+            _ => 3,
+        };
+    }
+    if subtitle.starts_with("SSH") {
+        1
+    } else if subtitle.contains("Virtual") {
+        2
+    } else {
+        0
+    }
+}
+
+fn image_of<D: DataSource>(presenter: &Presenter<D>, id: ViewId) -> Option<String> {
+    let node = presenter.host().kernel().node(id)?;
+    if let Some(src) = node.props.str(PropId::ImageSource) {
+        return Some(src.to_string());
+    }
+    for child in node.children() {
+        if let Some(src) = image_of(presenter, child) {
+            return Some(src);
+        }
+    }
+    None
+}
+
+fn marks_of<D: DataSource>(presenter: &Presenter<D>, id: ViewId) -> (String, bool) {
+    let mut tag = String::new();
+    let mut running = false;
+    gather_marks(presenter, id, &mut tag, &mut running);
+    (tag, running)
+}
+
+fn gather_marks<D: DataSource>(
+    presenter: &Presenter<D>,
+    id: ViewId,
+    tag: &mut String,
+    running: &mut bool,
+) {
+    let Some(node) = presenter.host().kernel().node(id) else {
+        return;
+    };
+    if let Some(label) = node.props.str(PropId::AccessibilityLabel) {
+        if label == "Running" {
+            *running = true;
+        } else if tag.is_empty() && label != "Running" {
+            // Machine row labels are the machine name. Tag marks use the tag name.
+        }
+    }
+    if node.props.str(PropId::TestId).is_none() {
+        if let Some(label) = node.props.str(PropId::AccessibilityLabel) {
+            if label != "Running" {
+                *tag = label.to_string();
+            }
+        }
+    }
+    for child in node.children() {
+        gather_marks(presenter, child, tag, running);
+    }
+}
+
+fn color_for_tag(name: &str) -> u32 {
+    match name {
+        "Work" => 0x00FF_7A00,
+        "Personal" => 0x0059_C734,
+        "Production" => 0x0030_3BFF,
+        "" => 0,
+        _ => 0x0093_8E8E,
+    }
+}
+
+fn paint_row(row: &Row) -> PaintRow {
+    PaintRow {
+        id: row.id,
+        title: row.title.clone(),
+        subtitle: row.subtitle.clone(),
+        group: row.group,
+        machine: row.machine,
+        open: row.open,
+        running: row.running,
+        icon: row.icon,
+        tag_color: row.tag_color,
+    }
+}
+
 fn signature(rows: &[Row]) -> String {
     let mut out = String::new();
     for row in rows {
         out.push_str(&row.id.to_string());
         out.push('|');
-        out.push_str(&row.label);
+        out.push_str(&row.title);
         out.push('|');
-        out.push(if row.open { '1' } else { '0' });
-        out.push(if row.selected { '1' } else { '0' });
+        out.push_str(&row.subtitle);
+        out.push('|');
+        out.push_str(&row.icon.to_string());
         out.push('\n');
     }
     out
@@ -296,51 +473,82 @@ fn rebuild(tree: HWND, rows: &[Row]) {
         SendMessageW(tree, TVM_DELETEITEM, 0, TVI_ROOT as LPARAM);
     }
     let mut parent = TVI_ROOT;
-    let mut groups = Vec::new();
     for row in rows {
         let into = if row.group { TVI_ROOT } else { parent };
         let item = insert(tree, into, row);
         if row.group {
             parent = item;
-            groups.push((item, row.open));
         }
-    }
-    for (item, open) in groups {
-        let action = if open { TVE_EXPAND } else { TVE_COLLAPSE };
-        unsafe { SendMessageW(tree, TVM_EXPAND, action as usize, item as LPARAM) };
     }
 }
 
-fn expand_contract(tree: HWND, rows: &[Row]) {
+fn apply_open(tree: HWND, rows: &[Row]) {
     for row in rows.iter().filter(|row| row.group) {
         let Some(item) = find_item(tree, row.id) else {
             continue;
         };
+        let expanded = item_expanded(tree, item);
+        if expanded == row.open {
+            continue;
+        }
         let action = if row.open { TVE_EXPAND } else { TVE_COLLAPSE };
         unsafe { SendMessageW(tree, TVM_EXPAND, action as usize, item as LPARAM) };
     }
 }
 
-fn select_caret(tree: HWND, rows: &[Row], caret: ViewId) {
-    let chosen = rows
-        .iter()
-        .find(|row| row.id == caret && !row.group)
-        .or_else(|| rows.iter().find(|row| row.selected && row.machine))
-        .or_else(|| rows.iter().find(|row| row.selected && !row.group));
-    let Some(selected) = chosen else {
-        return;
+fn item_expanded(tree: HWND, item: HTREEITEM) -> bool {
+    let state = unsafe {
+        SendMessageW(
+            tree,
+            windows_sys::Win32::UI::Controls::TVM_GETITEMSTATE,
+            item as usize,
+            TVIS_EXPANDED as LPARAM,
+        )
     };
-    if let Some(item) = find_item(tree, selected.id) {
+    state as u32 & TVIS_EXPANDED != 0
+}
+
+fn select_id(tree: HWND, id: ViewId) {
+    if let Some(item) = find_item(tree, id) {
         unsafe { SendMessageW(tree, TVM_SELECTITEM, TVGN_CARET as usize, item as LPARAM) };
     }
 }
 
+fn first_visible(tree: HWND) -> Option<ViewId> {
+    let item =
+        unsafe { SendMessageW(tree, TVM_GETNEXTITEM, TVGN_FIRSTVISIBLE as usize, 0) as HTREEITEM };
+    item_view(tree, item)
+}
+
+fn restore_visible(tree: HWND, id: Option<ViewId>) {
+    let Some(id) = id else {
+        return;
+    };
+    if let Some(item) = find_item(tree, id) {
+        unsafe {
+            SendMessageW(
+                tree,
+                TVM_SELECTITEM,
+                TVGN_FIRSTVISIBLE as usize,
+                item as LPARAM,
+            )
+        };
+    }
+}
+
 fn insert(tree: HWND, parent: HTREEITEM, row: &Row) -> HTREEITEM {
-    let mut text = wide(&row.label);
+    let label = if row.subtitle.is_empty() {
+        row.title.clone()
+    } else {
+        format!("{}, {}", row.title, row.subtitle)
+    };
+    let mut text = wide(&label);
     let item = TVITEMW {
-        mask: TVIF_TEXT | TVIF_PARAM | TVIF_CHILDREN,
+        mask: TVIF_TEXT | TVIF_PARAM | TVIF_CHILDREN | TVIF_IMAGE | TVIF_SELECTEDIMAGE,
         pszText: text.as_mut_ptr(),
         cChildren: if row.group { 1 } else { 0 },
+        iImage: if row.machine { row.icon } else { -1 },
+        iSelectedImage: if row.machine { row.icon } else { -1 },
         lParam: row.id as LPARAM,
         ..TVITEMW::default()
     };
@@ -366,8 +574,7 @@ fn find_item(tree: HWND, id: ViewId) -> Option<HTREEITEM> {
             item = child;
             continue;
         }
-        let mut next =
-            unsafe { SendMessageW(tree, TVM_GETNEXTITEM, 1, item as LPARAM) as HTREEITEM };
+        let mut next = unsafe { SendMessageW(tree, TVM_GETNEXTITEM, 1, item as LPARAM) as HTREEITEM };
         let mut current = item;
         while next == 0 && current != 0 {
             current = unsafe {
@@ -412,73 +619,6 @@ fn is_group(id: ViewId) -> bool {
     })
 }
 
-fn paint_theme(state: &mut Sidebar, dark: bool, scale: f64) {
-    if state.tree.is_null() {
-        return;
-    }
-    let (back, text) = colors(dark);
-    unsafe {
-        SendMessageW(state.tree, TVM_SETBKCOLOR, 0, back as LPARAM);
-        SendMessageW(state.tree, TVM_SETTEXTCOLOR, 0, text as LPARAM);
-        SendMessageW(state.tree, WM_SETFONT, state.font as usize, 1);
-        SendMessageW(
-            state.tree,
-            TVM_SETITEMHEIGHT,
-            (22.0 * scale).round().max(18.) as usize,
-            0,
-        );
-    }
-    state.dark = dark;
-}
-
-fn colors(dark: bool) -> (u32, u32) {
-    if crate::appearance::contrast().is_some() {
-        unsafe {
-            (
-                windows_sys::Win32::Graphics::Gdi::GetSysColor(
-                    windows_sys::Win32::Graphics::Gdi::COLOR_WINDOW,
-                ),
-                windows_sys::Win32::Graphics::Gdi::GetSysColor(
-                    windows_sys::Win32::Graphics::Gdi::COLOR_WINDOWTEXT,
-                ),
-            )
-        }
-    } else if dark {
-        (0x0020_2020, 0x00F0_F0F0)
-    } else {
-        (0x00FF_FFFF, 0x0000_0000)
-    }
-}
-
-fn ensure_font(state: &mut Sidebar, scale: f64) {
-    let px = (14.0 * scale).round() as i32;
-    if !state.font.is_null() && state.font_px == px {
-        return;
-    }
-    if !state.font.is_null() {
-        unsafe { DeleteObject(state.font) };
-    }
-    state.font = unsafe {
-        CreateFontW(
-            -px.max(1),
-            0,
-            0,
-            0,
-            FW_NORMAL as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET as u32,
-            0,
-            0,
-            CLEARTYPE_QUALITY as u32,
-            0,
-            wide("Segoe UI").as_ptr(),
-        )
-    };
-    state.font_px = px;
-}
-
 fn place(parent: HWND, hwnd: HWND, rect: (f32, f32, f32, f32), scale: f64) -> bool {
     let mut x = (rect.0 as f64 * scale).round() as i32;
     let mut y = (rect.1 as f64 * scale).round() as i32;
@@ -515,8 +655,8 @@ fn hide(hwnd: HWND) {
     }
 }
 
-unsafe fn create_tree(parent: HWND, font: HFONT) -> HWND {
-    let hwnd = CreateWindowExW(
+unsafe fn create_tree(parent: HWND) -> HWND {
+    CreateWindowExW(
         0,
         windows_sys::w!("SysTreeView32"),
         windows_sys::w!("Machines"),
@@ -527,7 +667,8 @@ unsafe fn create_tree(parent: HWND, font: HFONT) -> HWND {
             | TVS_HASBUTTONS
             | TVS_SHOWSELALWAYS
             | TVS_FULLROWSELECT
-            | TVS_NOHSCROLL,
+            | TVS_NOHSCROLL
+            | TVS_INFOTIP,
         0,
         0,
         0,
@@ -536,11 +677,7 @@ unsafe fn create_tree(parent: HWND, font: HFONT) -> HWND {
         TREE_ID as _,
         null_mut(),
         null(),
-    );
-    if !hwnd.is_null() {
-        SendMessageW(hwnd, WM_SETFONT, font as usize, 1);
-    }
-    hwnd
+    )
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -558,9 +695,12 @@ pub(super) fn destroy() {
         if !state.tree.is_null() {
             unsafe { DestroyWindow(state.tree) };
         }
-        if !state.font.is_null() {
-            unsafe { DeleteObject(state.font) };
-        }
+        native_sidebar_draw::destroy(&mut state.images);
         *state = Sidebar::empty();
     });
+}
+
+#[allow(dead_code)]
+fn unused_item_set() {
+    let _ = (TVIF_STATE, TVM_SETITEMW);
 }

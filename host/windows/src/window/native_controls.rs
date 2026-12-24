@@ -539,8 +539,8 @@ unsafe extern "system" fn heard(
             }
         }
         WM_NOTIFY => {
-            if super::native_sidebar::notify(lparam) {
-                return 0;
+            if let Some(result) = super::native_sidebar::notify(lparam) {
+                return result;
             }
         }
         WM_CTLCOLOREDIT => {

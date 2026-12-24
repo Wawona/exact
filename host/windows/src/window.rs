@@ -33,6 +33,8 @@ mod lifecycle;
 mod native_controls;
 #[allow(unsafe_code)]
 mod native_sidebar;
+#[allow(unsafe_code)]
+mod native_sidebar_draw;
 mod presents;
 mod service;
 mod session_end;
