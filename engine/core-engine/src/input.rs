@@ -571,7 +571,7 @@ where
                                 session, &cmd, &target_id,
                             );
                         }
-                        #[cfg(not(exact_core_product))]
+                        #[cfg(any(not(exact_core_product), exact_android_canvas))]
                         if let Some(verdict) = self.dispatch_toggle_press(id, writes) {
                             return verdict;
                         }

@@ -266,7 +266,8 @@ fn link(sdk: &Sdk, app: &Path, dir: &Path, expected: &HybridExpectation) -> Resu
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('"', "&quot;");
-    let xml = hybrid_manifest(expected.min_sdk)
+    let wear = crate::hybrid_verify::app_config(app)?["host"]["android"]["wear"].as_bool() == Some(true);
+    let xml = hybrid_manifest_for_target(expected.min_sdk, wear)
         .replace("EXACT_PACKAGE", &expected.package)
         .replace("EXACT_APP_NAME", &label);
     write_manifest(dir, &xml)?;

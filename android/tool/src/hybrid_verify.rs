@@ -268,10 +268,32 @@ pub fn minimum_sdk(config: &serde_json::Value, world: bool) -> Result<u32> {
 }
 
 pub(crate) fn hybrid_manifest(min_sdk: u32) -> String {
-    include_str!("../../hybrid/app/src/main/AndroidManifest.xml").replace(
+    hybrid_manifest_for_target(min_sdk, false)
+}
+
+/// Generate the base hybrid AndroidManifest. When `wear` is enabled, declare
+/// Wear OS watch hardware, standalone metadata, and a dark watch theme.
+pub(crate) fn hybrid_manifest_for_target(min_sdk: u32, wear: bool) -> String {
+    let mut xml = include_str!("../../hybrid/app/src/main/AndroidManifest.xml").replace(
         r#"android:minSdkVersion="29""#,
         &format!(r#"android:minSdkVersion="{min_sdk}""#),
-    )
+    );
+    if wear {
+        xml = xml
+            .replace(
+                "    <application\n",
+                "    <uses-feature android:name=\"android.hardware.type.watch\" />\n    <application\n",
+            )
+            .replace(
+                r#"android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar""#,
+                r#"android:theme="@android:style/Theme.DeviceDefault.NoActionBar""#,
+            )
+            .replace(
+                "        <activity\n",
+                "        <meta-data android:name=\"com.google.android.wearable.standalone\" android:value=\"true\" />\n        <activity\n",
+            );
+    }
+    xml
 }
 
 /// Derive expected package ID and expected world non-circularly from `<app-dir>/app.json`,

@@ -103,6 +103,8 @@ pub struct HostFacts {
     pub activities_linked: bool,
     /// Only a subscribed host supplies this field. A baked page has focus.
     pub window_page: Option<Page>,
+    /// Optional runtime platform identifier override (for example `"wearos"` on Android watch devices).
+    pub platform_override: Option<&'static str>,
     /// Fixed before opening the route, including the root's initial tasks.
     #[cfg(any(exact_host_appkit, not(exact_core_product)))]
     pub window_name: Option<String>,
@@ -123,6 +125,7 @@ impl Default for HostFacts {
             delivery: DeliveryFacts::default(),
             activities_linked: false,
             window_page: None,
+            platform_override: None,
             #[cfg(any(exact_host_appkit, not(exact_core_product)))]
             window_name: None,
             activities_json: None,
@@ -248,6 +251,9 @@ pub fn project_page(plan: &Plan, row: &ResourcesRow, facts: &HostFacts) -> Optio
         Some(match name {
             "name" => Value::str(window_name),
             "canShare" if NATIVE_SHARE => Value::Bool(true),
+            "platform" if facts.platform_override.is_some() => {
+                Value::str(facts.platform_override.unwrap_or(""))
+            }
             "platform" if cfg!(target_os = "ios") => Value::str("ios"),
             "platform" if cfg!(target_os = "macos") => Value::str("macos"),
             "platform" if cfg!(target_os = "android") => Value::str("android"),

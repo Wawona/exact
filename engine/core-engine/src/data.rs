@@ -374,6 +374,23 @@ where
         })
     }
 
+    /// Set or clear an explicit runtime `page.platform` override (for example
+    /// `"wearos"` on Android watch devices). Returns `true` when the value changed.
+    pub fn set_host_platform(&mut self, platform: Option<&'static str>) -> bool {
+        let facts = self.host.facts.get_or_insert_with(Default::default);
+        if facts.platform_override == platform {
+            return false;
+        }
+        facts.platform_override = platform;
+        if let Some(session) = self.session.as_mut() {
+            let mut next = session.host_facts().cloned().unwrap_or_default();
+            next.platform_override = platform;
+            let _ = session.replace_host_facts(next);
+            self.view.status.changed(false);
+        }
+        true
+    }
+
     fn publish_window_page(&mut self, page: Page) -> Result<bool, ActionError> {
         let previous = self.window_sample();
         let current = previous.unwrap_or_default();

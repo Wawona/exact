@@ -85,6 +85,7 @@ members = [
     "fs",
     "grants",
     "host/svg-file",
+    "host/asteroid",
     "host/linux",
     "host/linux/api",
     "host/macos",

@@ -118,7 +118,8 @@ func measureStyledTextMac(
     }
     let composed = NSMutableAttributedString()
     var leadFont = NSFont.systemFont(ofSize: CGFloat(max(1, p.strut.size)))
-    let paragraphStyle = lineHeight.map(macParagraphStyle)
+    let firstFont = runBuf.first.map(runFont) ?? leadFont
+    let paragraphStyle = lineHeight.map { macParagraphStyle($0, font: firstFont) }
     for (idx, run) in runBuf.enumerated() {
       let font = runFont(run)
       if idx == 0 { leadFont = font }
@@ -294,9 +295,11 @@ private func macLineOverflows(_ line: CTLine, width: CGFloat, text: NSString) ->
     && macStableSingleLine(line, text: text)
 }
 
-private func macParagraphStyle(_ height: CGFloat) -> NSMutableParagraphStyle {
+private func macParagraphStyle(_ height: CGFloat, font: NSFont? = nil) -> NSMutableParagraphStyle {
   let style = NSMutableParagraphStyle()
-  (style.minimumLineHeight, style.maximumLineHeight) = (height, height)
+  let natural = font.map { ceil($0.ascender - $0.descender + $0.leading) } ?? 0
+  let safe = max(height, natural)
+  (style.minimumLineHeight, style.maximumLineHeight) = (safe, safe)
   return style
 }
 
@@ -304,9 +307,10 @@ private func macPreviewLineHeight(_ text: NSAttributedString, _ height: CGFloat?
   -> NSAttributedString
 {
   guard let height else { return text }
+  let font = text.length > 0 ? text.attribute(.font, at: 0, effectiveRange: nil) as? NSFont : nil
   let styled = NSMutableAttributedString(attributedString: text)
   styled.addAttribute(
-    .paragraphStyle, value: macParagraphStyle(height),
+    .paragraphStyle, value: macParagraphStyle(height, font: font),
     range: NSRange(location: 0, length: text.length))
   return styled
 }
@@ -665,7 +669,7 @@ final class SceneTextView: MacTextBase, MacTextRaster, MacBorderSurface, MacAcce
   private func makeAttributed(_ label: MacLabel, _ color: Any, dark: Bool? = nil)
     -> NSAttributedString
   {
-    let style = label.lineHeight.map(macParagraphStyle) ?? NSMutableParagraphStyle()
+    let style = label.lineHeight.map { macParagraphStyle($0, font: label.font) } ?? NSMutableParagraphStyle()
     style.alignment = label.alignment
     if label.clips { style.lineBreakMode = .byClipping }
     if label.runs.joined != nil, let styled = label.runs.attributed(style, color, dark ?? isDark) {

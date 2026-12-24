@@ -970,23 +970,45 @@ internal class ExactFieldHost(
             edit.setHintTextColor(hColor)
         }
         val bg = resolveFieldBackground(node, darkMode)
-        val rad = node.radiusTL * density
+        val hasAuthorBg = (node.bgColor ushr 24) != 0
+        val rad = if (node.radiusTL > 0f) node.radiusTL * density else if (!node.isFieldBare) 12f * density else 0f
         val bPx = if (node.borderTop > 0f && node.borderColorTop != 0) {
             (node.borderTop * density).roundToInt().coerceAtLeast(1)
+        } else if (!node.isFieldBare) {
+            (1f * density).roundToInt().coerceAtLeast(1)
         } else {
             0
         }
-        val bColor = if (bPx > 0) node.borderColorTop else 0
-        if (!binding.bgColorSet || binding.bgColor != bg || binding.radiusPx != rad || binding.borderPx != bPx || binding.borderColor != bColor) {
+        val bColor = if (node.borderTop > 0f && node.borderColorTop != 0) {
+            node.borderColorTop
+        } else if (bPx > 0) {
+            if (darkMode) 0xFF44474F.toInt() else 0xFFC4C6D0.toInt()
+        } else {
+            0
+        }
+        val effectiveBg = if (!node.isFieldBare && !darkMode && (bg == 0xFFE6E6EE.toInt() || bg == 0xFFEAEAF2.toInt() || bg == 0xFFE8E7F0.toInt() || ((bg ushr 24) == 0xFF && ((bg shr 16) and 0xFF) in 0xDC..0xF0 && ((bg shr 8) and 0xFF) in 0xDC..0xF0 && (bg and 0xFF) in 0xE2..0xF6))) {
+            0xFFFFFFFF.toInt()
+        } else {
+            bg
+        }
+        if (!binding.bgColorSet || binding.bgColor != effectiveBg || binding.radiusPx != rad || binding.borderPx != bPx || binding.borderColor != bColor) {
             binding.bgColorSet = true
-            binding.bgColor = bg
+            binding.bgColor = effectiveBg
             binding.radiusPx = rad
             binding.borderPx = bPx
             binding.borderColor = bColor
             edit.background = GradientDrawable().apply {
-                setColor(bg)
+                setColor(effectiveBg)
                 cornerRadius = rad
                 if (bPx > 0) setStroke(bPx, bColor)
+            }
+        }
+        val fieldHints = node.fieldHints
+        if (!node.isFieldBare && fieldHints == null) {
+            val hPad = (12f * density).roundToInt()
+            val vPad = (8f * density).roundToInt()
+            if (edit.paddingLeft == 0 && edit.paddingRight == 0) {
+                edit.setPadding(hPad, vPad, hPad, vPad)
             }
         }
     }
@@ -994,11 +1016,15 @@ internal class ExactFieldHost(
     private fun syncTextarea(binding: FieldBinding, node: SceneNode, density: Float) {
         val edit = binding.view
         val field = node.fieldHints
-        val left = ((field?.left ?: 0f) * density).roundToInt()
-        val top = ((field?.top ?: 0f) * density).roundToInt()
+        val minH = if (!node.isFieldBare) (12f * density).roundToInt() else 0
+        val minV = if (!node.isFieldBare) (10f * density).roundToInt() else 0
+        val left = maxOf(((field?.left ?: 0f) * density).roundToInt(), minH)
+        val top = maxOf(((field?.top ?: 0f) * density).roundToInt(), minV)
         // Round each pair once so two half-pixel edges cannot take a pixel from the text.
-        val right = if (field == null) 0 else ((field.left + field.right) * density).roundToInt() - left
-        val bottom = if (field == null) 0 else ((field.top + field.bottom) * density).roundToInt() - top
+        val rawRight = if (field == null) 0 else ((field.left + field.right) * density).roundToInt() - ((field.left) * density).roundToInt()
+        val rawBottom = if (field == null) 0 else ((field.top + field.bottom) * density).roundToInt() - ((field.top) * density).roundToInt()
+        val right = maxOf(rawRight, minH)
+        val bottom = maxOf(rawBottom, minV)
         if (edit.paddingLeft != left || edit.paddingTop != top ||
             edit.paddingRight != right || edit.paddingBottom != bottom
         ) {
@@ -1371,7 +1397,7 @@ internal class ExactFieldHost(
         internal fun resolveFieldBackground(node: SceneNode, darkMode: Boolean): Int = when {
             (node.bgColor ushr 24) != 0 -> node.bgColor
             node.isFieldBare -> Color.TRANSPARENT
-            else -> if (darkMode) 0xFF1E293B.toInt() else 0xFFF1F5F9.toInt()
+            else -> if (darkMode) 0xFF1A1C22.toInt() else 0xFFFFFFFF.toInt()
         }
 
         internal fun clampSelectionUtf16(text: CharSequence, offset: Int): Int {

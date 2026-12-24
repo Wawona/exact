@@ -393,7 +393,8 @@ pub fn stage_hybrid(plan: &exact_plan::Plan, app: &Path, out: &Path) -> Result<(
             xml: include_str!("native_views/window-extensions.xml").into(),
         });
     }
-    let base = crate::hybrid_verify::hybrid_manifest(min_sdk);
+    let wear = config["host"]["android"]["wear"].as_bool() == Some(true);
+    let base = crate::hybrid_verify::hybrid_manifest_for_target(min_sdk, wear);
     let mut manifest =
         exact_module_schema::android::assemble_android_manifest(&base, &contributions)?;
     if let Some((name, _)) = orientation {

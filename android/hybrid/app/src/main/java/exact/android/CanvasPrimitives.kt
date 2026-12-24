@@ -46,6 +46,9 @@ internal class CanvasPrimitives(
 
     fun isInvisibleLeaf(node: SceneNode, scene: SceneState): Boolean =
         node.kind == KIND_BOX &&
+            node.role != ROLE_SWITCH &&
+            node.role != ROLE_CHECKBOX &&
+            node.role != ROLE_COMBOBOX &&
             node.children.isEmpty() &&
             node.bgColor == 0 &&
             (!EXACT_GRADIENTS_ENABLED || !scene.gradients.hasGradient(node.id)) &&
@@ -86,6 +89,137 @@ internal class CanvasPrimitives(
     ) {
         val tint = if (node.hasTextColor) node.textColor else fallbackInk
         if ((tint ushr 24) != 0) symbols.draw(canvas, node.imageUrl, tint, wPx, hPx)
+    }
+
+    fun drawComboboxControl(
+        canvas: Canvas, scene: SceneState, node: SceneNode, wPx: Float, hPx: Float,
+        fallbackInk: Int, darkMode: Boolean,
+    ) {
+        val radius = 12f * density
+        val strokeW = (1f * density).coerceAtLeast(1f)
+        val inset = strokeW / 2f
+        tmpDstRect.set(inset, inset, (wPx - inset).coerceAtLeast(inset), (hPx - inset).coerceAtLeast(inset))
+        fillPaint.color = if ((node.bgColor ushr 24) != 0) node.bgColor else if (darkMode) 0xFF1A1C22.toInt() else 0xFFFFFFFF.toInt()
+        canvas.drawRoundRect(tmpDstRect, radius, radius, fillPaint)
+        strokePaint.strokeWidth = strokeW
+        strokePaint.color = if (darkMode) 0xFF44474F.toInt() else 0xFFC4C6D0.toInt()
+        canvas.drawRoundRect(tmpDstRect, radius, radius, strokePaint)
+
+        val sb = StringBuilder()
+        scene.descendantText(node, sb)
+        val rawLabel = when {
+            node.text.trim().isNotEmpty() -> node.text.trim()
+            sb.toString().trim().isNotEmpty() -> sb.toString().trim()
+            else -> node.label.trim()
+        }
+        val paint = measurer.drawPaintFor(node, fallbackInk)
+        val alpha = ((fallbackInk ushr 24) * (if (node.isDisabled) 0.38f else 1f)).roundToInt().coerceIn(0, 255)
+        paint.color = (alpha shl 24) or (fallbackInk and 0xFFFFFF)
+
+        val padH = 12f * density
+        val chevW = 6f * density
+        val chevH = 4f * density
+        val chevGap = 4f * density
+        val maxTextW = (wPx - padH * 2f - chevW - chevGap).coerceAtLeast(0f)
+        val midY = hPx / 2f
+        if (rawLabel.isNotEmpty() && maxTextW > 0f) {
+            val label = TextUtils.ellipsize(rawLabel, paint, maxTextW, TextUtils.TruncateAt.END).toString()
+            canvas.drawText(label, padH, midY - (paint.ascent() + paint.descent()) / 2f, paint)
+        }
+        val chevX = (wPx - padH - chevW).coerceAtLeast(padH)
+        val chevPath = Path().apply {
+            moveTo(chevX, midY - chevH / 2f)
+            lineTo(chevX + chevW, midY - chevH / 2f)
+            lineTo(chevX + chevW / 2f, midY + chevH / 2f)
+            close()
+        }
+        fillPaint.color = (alpha shl 24) or (fallbackInk and 0xFFFFFF)
+        canvas.drawPath(chevPath, fillPaint)
+    }
+
+    fun drawSwitchControl(
+        canvas: Canvas, node: SceneNode, wPx: Float, hPx: Float,
+        darkMode: Boolean,
+    ) {
+        val checked = node.isAxChecked
+        val trackW = minOf(wPx, 52f * density).coerceAtLeast(36f * density)
+        val trackH = minOf(hPx, 32f * density).coerceAtLeast(20f * density)
+        val left = (wPx - trackW) / 2f
+        val top = (hPx - trackH) / 2f
+        val radius = trackH / 2f
+        val alpha = if (node.isDisabled) 0x61 else 0xFF
+        fun withAlpha(argb: Int): Int = (alpha shl 24) or (argb and 0x00FFFFFF)
+
+        tmpDstRect.set(left, top, left + trackW, top + trackH)
+        if (checked) {
+            val accent = if ((node.bgColor ushr 24) != 0) node.bgColor else if (darkMode) 0xFFA8C7FA.toInt() else 0xFF3F5AA9.toInt()
+            fillPaint.color = withAlpha(accent)
+            canvas.drawRoundRect(tmpDstRect, radius, radius, fillPaint)
+        } else {
+            val trackFill = if (darkMode) 0xFF334155.toInt() else 0xFFE2E8F0.toInt()
+            val trackStroke = if (darkMode) 0xFF94A3B8.toInt() else 0xFF79747E.toInt()
+            fillPaint.color = withAlpha(trackFill)
+            canvas.drawRoundRect(tmpDstRect, radius, radius, fillPaint)
+            val strokeW = (1.5f * density).coerceAtLeast(1f)
+            strokePaint.strokeWidth = strokeW
+            strokePaint.color = withAlpha(trackStroke)
+            val inset = strokeW / 2f
+            tmpDstRect.set(left + inset, top + inset, left + trackW - inset, top + trackH - inset)
+            canvas.drawRoundRect(tmpDstRect, radius - inset, radius - inset, strokePaint)
+        }
+
+        val thumbR = if (checked) trackH * 0.37f else trackH * 0.27f
+        val pad = (trackH - thumbR * 2f) / 2f
+        val cx = if (checked) left + trackW - pad - thumbR else left + pad + thumbR
+        val cy = top + trackH / 2f
+        val thumbColor = when {
+            checked && darkMode -> 0xFF0B2E66.toInt()
+            checked -> 0xFFFFFFFF.toInt()
+            darkMode -> 0xFFE2E8F0.toInt()
+            else -> 0xFF79747E.toInt()
+        }
+        fillPaint.color = withAlpha(thumbColor)
+        canvas.drawCircle(cx, cy, thumbR, fillPaint)
+    }
+
+    fun drawCheckboxControl(
+        canvas: Canvas, node: SceneNode, wPx: Float, hPx: Float,
+        fallbackInk: Int, darkMode: Boolean,
+    ) {
+        val size = minOf(wPx, hPx, 20f * density).coerceAtLeast(14f * density)
+        val left = (wPx - size) / 2f
+        val top = (hPx - size) / 2f
+        val radius = 4f * density
+        val alpha = if (node.isDisabled) 0x61 else 0xFF
+        fun withAlpha(argb: Int): Int = (alpha shl 24) or (argb and 0x00FFFFFF)
+        tmpDstRect.set(left, top, left + size, top + size)
+        if (node.isAxChecked) {
+            val accent = if ((node.bgColor ushr 24) != 0) node.bgColor else if (darkMode) 0xFFA8C7FA.toInt() else 0xFF3F5AA9.toInt()
+            fillPaint.color = withAlpha(accent)
+            canvas.drawRoundRect(tmpDstRect, radius, radius, fillPaint)
+            val checkColor = if (darkMode) 0xFF0B2E66.toInt() else 0xFFFFFFFF.toInt()
+            strokePaint.strokeWidth = (2f * density).coerceAtLeast(1.5f)
+            strokePaint.color = withAlpha(checkColor)
+            val cap = strokePaint.strokeCap
+            val join = strokePaint.strokeJoin
+            strokePaint.strokeCap = Paint.Cap.ROUND
+            strokePaint.strokeJoin = Paint.Join.ROUND
+            val path = Path().apply {
+                moveTo(left + size * 0.24f, top + size * 0.52f)
+                lineTo(left + size * 0.43f, top + size * 0.72f)
+                lineTo(left + size * 0.78f, top + size * 0.30f)
+            }
+            canvas.drawPath(path, strokePaint)
+            strokePaint.strokeCap = cap
+            strokePaint.strokeJoin = join
+        } else {
+            val strokeW = (1.5f * density).coerceAtLeast(1f)
+            val inset = strokeW / 2f
+            strokePaint.strokeWidth = strokeW
+            strokePaint.color = withAlpha(fallbackInk)
+            tmpDstRect.set(left + inset, top + inset, left + size - inset, top + size - inset)
+            canvas.drawRoundRect(tmpDstRect, radius, radius, strokePaint)
+        }
     }
 
     fun drawButtonCaption(
