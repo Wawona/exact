@@ -57,6 +57,7 @@ thread_local! {
     static SEARCH_HELD: Cell<bool> = const { Cell::new(false) };
     static DARK: Cell<bool> = const { Cell::new(false) };
     static SEARCH_BRUSH: Cell<isize> = const { Cell::new(0) };
+    static JOURNAL_SEEN: Cell<usize> = const { Cell::new(0) };
     static SEARCH_HWND: Cell<isize> = const { Cell::new(0) };
 }
 
@@ -128,6 +129,22 @@ pub(super) fn sync<D: DataSource>(presenter: &mut Presenter<D>, scale: f64) {
     DARK.set(dark);
     super::native_sidebar::sync(presenter, scale, dark);
     super::native_settings::sync(presenter, scale, dark);
+    say_store(presenter);
+}
+
+fn say_store<D: DataSource>(presenter: &Presenter<D>) {
+    let runner = presenter.host().runner();
+    let lines = runner.journal().map(str::to_string).collect::<Vec<_>>();
+    let seen = JOURNAL_SEEN.get().min(lines.len());
+    for line in lines.iter().skip(seen) {
+        if line.contains("persisted state") || (line.contains("store ") && line.contains("failed")) {
+            eprintln!("exact: {line}");
+        }
+    }
+    JOURNAL_SEEN.set(lines.len());
+    for line in exact_painted::host::take_store_warnings(runner.data_ref().app_id()) {
+        eprintln!("exact: {line}");
+    }
 }
 
 /// Apply queued native edits and the Settings press by node id.

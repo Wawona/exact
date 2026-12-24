@@ -1,10 +1,10 @@
 //! Native Win32 Settings navigation and Display controls.
 //!
-//! The contract keeps the section buttons, the Display checkbox, and the
+//! The contract keeps the section buttons, the Display checkboxes, and the
 //! Display Backend select. This module shows a `SysTreeView32` for the
-//! sections, a `BUTTON` checkbox, a `COMBOBOX`, and a `SCROLLBAR` when the
-//! section content is taller than the pane. Identity stays on the contract
-//! view id.
+//! sections, a `BUTTON` checkbox for each Display switch, a `COMBOBOX`, and a
+//! `SCROLLBAR` when the section content is taller than the pane. Identity
+//! stays on the contract view id.
 
 use exact_kernel::{PropId, ViewId};
 use exact_painted::Presenter;
@@ -16,10 +16,10 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::Gdi::{
-        CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, InvalidateRect,
-        MapWindowPoints, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, DEFAULT_CHARSET,
-        DT_END_ELLIPSIS, DT_SINGLELINE, DT_VCENTER, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HFONT,
-        TRANSPARENT,
+        CreateFontIndirectW, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, FillRect,
+        InvalidateRect, MapWindowPoints, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
+        DEFAULT_CHARSET, DT_END_ELLIPSIS, DT_SINGLELINE, DT_VCENTER, FW_NORMAL, FW_SEMIBOLD,
+        HBRUSH, HFONT, LOGFONTW, TRANSPARENT,
     },
     UI::{
         Controls::{
@@ -33,20 +33,29 @@ use windows_sys::Win32::{
         Input::KeyboardAndMouse::{GetFocus, GetKeyState, SetFocus, VK_ESCAPE, VK_SHIFT, VK_TAB},
         Shell::{DefSubclassProc, SetWindowSubclass},
         WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, GetClientRect, GetParent, GetWindowLongW,
-            GetWindowRect, IsWindowVisible, MoveWindow, SendMessageW,
-            SetWindowLongW, SetWindowTextW, ShowWindow, BM_GETCHECK, BM_SETCHECK, BN_CLICKED,
-            BS_AUTOCHECKBOX, CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL,
-            CB_RESETCONTENT, CB_SETCURSEL, GWL_STYLE, MSG, SW_HIDE, SW_SHOW, WM_CTLCOLORBTN,
-            WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_KEYDOWN, WM_NOTIFY,
-            WM_SETFONT, WS_CHILD, WS_CLIPSIBLINGS, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+            CreateWindowExW, DestroyWindow, GetClientRect, GetParent, GetSystemMetrics,
+            GetWindowLongW, GetWindowRect, IsWindowVisible, MoveWindow, SendMessageW,
+            SetWindowLongW, SetWindowTextW, ShowWindow, SystemParametersInfoW, BM_GETCHECK,
+            BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, CBN_SELCHANGE, CBS_DROPDOWNLIST,
+            CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, GWL_STYLE, MSG,
+            NONCLIENTMETRICSW, SM_CXMENUCHECK, SM_CYMENUCHECK, SPI_GETNONCLIENTMETRICS, SW_HIDE,
+            SW_SHOW, WM_ERASEBKGND, WM_KEYDOWN, WM_NOTIFY, WM_SETFONT, WS_CHILD, WS_CLIPSIBLINGS,
+            WS_TABSTOP, WS_VISIBLE,
+            WS_VSCROLL,
         },
     },
 };
 
 const NAV_ID: isize = 0xE810;
-const CHECK_ID: isize = 0xE811;
+const CHECK_ID: isize = 0xE820;
 const COMBO_ID: isize = 0xE812;
+const DISPLAY_SWITCHES: [&str; 5] = [
+    "switch-colorOperations",
+    "switch-forceSsd",
+    "switch-respectSafeArea",
+    "switch-nestedCompositors",
+    "switch-multipleClients",
+];
 const SCROLL_ID: isize = 0xE813;
 const BST_CHECKED: usize = 1;
 const SB_CTL: i32 = 2;
@@ -83,7 +92,7 @@ thread_local! {
 
 enum Notice {
     Section(ViewId),
-    Check(bool),
+    Check(ViewId, bool),
     Combo(String),
     Scroll(ViewId, f32),
     Escape,
@@ -95,10 +104,16 @@ struct Row {
     selected: bool,
 }
 
+struct CheckSlot {
+    hwnd: HWND,
+    id: ViewId,
+    control: isize,
+}
+
 struct Settings {
     parent: HWND,
     nav: HWND,
-    check: HWND,
+    checks: Vec<CheckSlot>,
     combo: HWND,
     scroll: HWND,
     font: HFONT,
@@ -109,7 +124,6 @@ struct Settings {
     dark: bool,
     signature: String,
     rows: Vec<Row>,
-    check_id: ViewId,
     combo_id: ViewId,
     combo_values: Vec<String>,
     scroll_id: ViewId,
@@ -122,7 +136,7 @@ impl Settings {
         Self {
             parent: null_mut(),
             nav: null_mut(),
-            check: null_mut(),
+            checks: Vec::new(),
             combo: null_mut(),
             scroll: null_mut(),
             font: null_mut(),
@@ -133,7 +147,6 @@ impl Settings {
             dark: false,
             signature: String::new(),
             rows: Vec::new(),
-            check_id: 0,
             combo_id: 0,
             combo_values: Vec::new(),
             scroll_id: 0,
@@ -160,7 +173,9 @@ pub(super) fn hook_tab(message: *const std::ffi::c_void) -> bool {
         let Ok(state) = state.try_borrow() else {
             return false;
         };
-        [state.nav, state.check, state.combo].contains(&message.hwnd)
+        message.hwnd == state.nav
+            || message.hwnd == state.combo
+            || state.checks.iter().any(|slot| slot.hwnd == message.hwnd)
     });
     if !ours {
         return false;
@@ -172,7 +187,10 @@ pub(super) fn hook_tab(message: *const std::ffi::c_void) -> bool {
 /// Place the Settings controls on the latest layout.
 pub(super) fn sync<D: DataSource>(presenter: &mut Presenter<D>, scale: f64, dark: bool) {
     let nav = nav_port(presenter);
-    let check = control_rect(presenter, "switch-forceSsd");
+    let checks = DISPLAY_SWITCHES
+        .iter()
+        .filter_map(|test_id| control_rect(presenter, test_id))
+        .collect::<Vec<_>>();
     let combo = control_rect(presenter, "select-compositorBackend");
     let content = content_port(presenter);
     STATE.with(|state| {
@@ -188,10 +206,10 @@ pub(super) fn sync<D: DataSource>(presenter: &mut Presenter<D>, scale: f64, dark
             .rows
             .iter()
             .any(|row| row.title == "Display" && row.selected);
-        place_check(
+        place_checks(
             &mut state,
             presenter,
-            if display { check } else { None },
+            if display { checks.as_slice() } else { &[] },
             scale,
         );
         place_combo(
@@ -224,8 +242,7 @@ pub(super) fn apply<D: DataSource>(presenter: &mut Presenter<D>) -> bool {
                     changed = true;
                 }
             }
-            Notice::Check(on) => {
-                let id = STATE.with(|state| state.borrow().check_id);
+            Notice::Check(id, on) => {
                 if id != 0 {
                     let _ = presenter.set_control_value(id, if on { "true" } else { "false" });
                     changed = true;
@@ -263,20 +280,22 @@ pub(super) fn command(wparam: WPARAM, lparam: LPARAM) -> bool {
     }
     let code = ((wparam >> 16) & 0xffff) as u32;
     let id = (wparam & 0xffff) as isize;
-    if id == CHECK_ID && code == BN_CLICKED {
-        let checked = STATE.with(|state| {
+    if code == BN_CLICKED && (CHECK_ID..CHECK_ID + DISPLAY_SWITCHES.len() as isize).contains(&id) {
+        let notice = STATE.with(|state| {
             let Ok(state) = state.try_borrow() else {
-                return false;
+                return None;
             };
-            let hwnd = state.check;
-            if hwnd.is_null() {
-                false
-            } else {
-                unsafe { SendMessageW(hwnd, BM_GETCHECK, 0, 0) as usize == BST_CHECKED }
+            let slot = state.checks.iter().find(|slot| slot.control == id)?;
+            if slot.hwnd.is_null() || slot.id == 0 {
+                return None;
             }
+            let on = unsafe { SendMessageW(slot.hwnd, BM_GETCHECK, 0, 0) as usize == BST_CHECKED };
+            Some((slot.id, on))
         });
-        QUEUE.with(|queue| queue.borrow_mut().push(Notice::Check(checked)));
-        wake();
+        if let Some((view, on)) = notice {
+            QUEUE.with(|queue| queue.borrow_mut().push(Notice::Check(view, on)));
+            wake();
+        }
         return true;
     }
     if id == COMBO_ID && code == CBN_SELCHANGE {
@@ -381,29 +400,10 @@ pub(super) fn vscroll(wparam: WPARAM, lparam: LPARAM) -> bool {
     true
 }
 
-/// Color the native checkbox and combo for the current scheme.
+/// Leave checkbox and combo colors to the system theme.
 pub(super) fn ctl_color(message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
-    if message != WM_CTLCOLORBTN && message != WM_CTLCOLORSTATIC && message != WM_CTLCOLORLISTBOX {
-        return None;
-    }
-    let hwnd = lparam as HWND;
-    let Some((check, combo, dark, brush)) = STATE.with(|state| {
-        state
-            .try_borrow()
-            .ok()
-            .map(|state| (state.check, state.combo, state.dark, state.brush))
-    }) else {
-        return None;
-    };
-    if hwnd != check && hwnd != combo {
-        return None;
-    }
-    let (back, text) = colors(dark);
-    unsafe {
-        windows_sys::Win32::Graphics::Gdi::SetBkColor(wparam as _, back);
-        SetTextColor(wparam as _, text);
-    }
-    Some(brush as LRESULT)
+    let _ = (message, wparam, lparam);
+    None
 }
 
 /// Drop the Settings controls with the app window.
@@ -411,9 +411,14 @@ pub(super) fn destroy() {
     STATE.with(|state| {
         let mut state = state.borrow_mut();
         unsafe {
-            for hwnd in [state.nav, state.check, state.combo, state.scroll] {
+            for hwnd in [state.nav, state.combo, state.scroll] {
                 if !hwnd.is_null() {
                     DestroyWindow(hwnd);
+                }
+            }
+            for slot in &state.checks {
+                if !slot.hwnd.is_null() {
+                    DestroyWindow(slot.hwnd);
                 }
             }
             if !state.font.is_null() {
@@ -467,12 +472,8 @@ fn place_nav<D: DataSource>(
     unsafe {
         SendMessageW(state.nav, TVM_SETBKCOLOR, 0, back as LPARAM);
         SendMessageW(state.nav, TVM_SETTEXTCOLOR, 0, text as LPARAM);
-        SendMessageW(
-            state.nav,
-            TVM_SETITEMHEIGHT,
-            (36.0 * scale).round().max(28.) as usize,
-            0,
-        );
+        let row = (state.font_px + (16.0 * scale).round() as i32).max((32.0 * scale).round() as i32);
+        SendMessageW(state.nav, TVM_SETITEMHEIGHT, row as usize, 0);
         SendMessageW(state.nav, WM_SETFONT, state.font as usize, 1);
     }
     let signature = rows
@@ -495,50 +496,66 @@ fn place_nav<D: DataSource>(
     }
 }
 
-fn place_check<D: DataSource>(
+fn place_checks<D: DataSource>(
     state: &mut Settings,
     presenter: &Presenter<D>,
-    target: Option<(ViewId, (f32, f32, f32, f32))>,
+    targets: &[(ViewId, (f32, f32, f32, f32))],
     scale: f64,
 ) {
-    let Some((id, rect)) = target else {
-        hide(state.check);
-        state.check_id = 0;
-        return;
-    };
-    if state.check.is_null() {
-        state.check = unsafe { create_check(state.parent) };
+    while state.checks.len() < targets.len() {
+        let control = CHECK_ID + state.checks.len() as isize;
+        let hwnd = unsafe { create_check(state.parent, control) };
+        state.checks.push(CheckSlot {
+            hwnd,
+            id: 0,
+            control,
+        });
     }
-    let mut box_rect = rect;
-    let right = box_rect.0 + box_rect.2;
-    if box_rect.2 < 44. {
-        box_rect.2 = 44.;
-        box_rect.0 = right - 44.;
-    }
-    if box_rect.3 < 20. {
-        box_rect.3 = 20.;
-    }
-    if state.check.is_null() || !place(state.parent, state.check, box_rect, scale) {
-        hide(state.check);
-        return;
-    }
-    let on = presenter
-        .host()
-        .kernel()
-        .node(id)
-        .and_then(|node| node.props.bool(PropId::Checked))
-        .unwrap_or(false);
-    unsafe {
-        SendMessageW(state.check, WM_SETFONT, state.font as usize, 1);
-        SendMessageW(
-            state.check,
-            BM_SETCHECK,
-            if on { BST_CHECKED } else { 0 },
-            0,
+    for (index, slot) in state.checks.iter_mut().enumerate() {
+        let Some((id, rect)) = targets.get(index).copied() else {
+            hide(slot.hwnd);
+            slot.id = 0;
+            continue;
+        };
+        let box_w = unsafe { GetSystemMetrics(SM_CXMENUCHECK) }.max(13) as f32 / scale as f32;
+        let box_h = unsafe { GetSystemMetrics(SM_CYMENUCHECK) }.max(13) as f32 / scale as f32;
+        let box_rect = (
+            rect.0 + rect.2 - box_w,
+            rect.1 + ((rect.3 - box_h) * 0.5).max(0.),
+            box_w,
+            box_h.max(rect.3.min(box_h + 4.)),
         );
-        ShowWindow(state.check, SW_SHOW);
+        if slot.hwnd.is_null() || !place(state.parent, slot.hwnd, box_rect, scale) {
+            hide(slot.hwnd);
+            slot.id = 0;
+            continue;
+        }
+        let on = presenter
+            .host()
+            .kernel()
+            .node(id)
+            .and_then(|node| node.props.bool(PropId::Checked))
+            .unwrap_or(false);
+        let label = presenter
+            .host()
+            .kernel()
+            .node(id)
+            .and_then(|node| node.props.str(PropId::AccessibilityLabel))
+            .unwrap_or("");
+        let wide_label = wide(label);
+        unsafe {
+            SendMessageW(slot.hwnd, WM_SETFONT, state.font as usize, 1);
+            SetWindowTextW(slot.hwnd, wide_label.as_ptr());
+            SendMessageW(
+                slot.hwnd,
+                BM_SETCHECK,
+                if on { BST_CHECKED } else { 0 },
+                0,
+            );
+            ShowWindow(slot.hwnd, SW_SHOW);
+        }
+        slot.id = id;
     }
-    state.check_id = id;
 }
 
 fn place_combo<D: DataSource>(
@@ -593,8 +610,16 @@ fn place_combo<D: DataSource>(
     if let Some(index) = values.iter().position(|value| value == &current) {
         unsafe { SendMessageW(state.combo, CB_SETCURSEL, index, 0) };
     }
+    let label = presenter
+        .host()
+        .kernel()
+        .node(id)
+        .and_then(|node| node.props.str(PropId::AccessibilityLabel))
+        .unwrap_or("Display Backend");
+    let wide_label = wide(label);
     unsafe {
         SendMessageW(state.combo, WM_SETFONT, state.font as usize, 1);
+        SetWindowTextW(state.combo, wide_label.as_ptr());
         ShowWindow(state.combo, SW_SHOW);
     }
     state.combo_id = id;
@@ -903,7 +928,7 @@ fn custom_draw(lparam: LPARAM) -> LRESULT {
             let mut mark = wide(glyph);
             let mut icon = draw.nmcd.rc;
             icon.left += 8;
-            icon.right = icon.left + 20;
+            icon.right = icon.left + (state_font_px() + 6).max(20);
             let glyph_font = STATE.with(|state| {
                 state
                     .try_borrow()
@@ -927,7 +952,7 @@ fn custom_draw(lparam: LPARAM) -> LRESULT {
             }
             let mut label = wide(&title);
             let mut rc = draw.nmcd.rc;
-            rc.left += 32;
+            rc.left += (state_font_px() + 18).max(32);
             unsafe {
                 DrawTextW(
                     draw.nmcd.hdc,
@@ -1011,14 +1036,19 @@ fn focus_next(from: HWND) {
         let Ok(state) = state.try_borrow() else {
             return null_mut();
         };
-        let mut order = [null_mut(); 3];
+        let mut order = [null_mut(); 8];
         let mut count = 0;
-        for hwnd in [state.nav, state.check, state.combo] {
-            if !hwnd.is_null() && unsafe { IsWindowVisible(hwnd) } != 0 {
-                order[count] = hwnd;
-                count += 1;
+        let mut push = |hwnd: HWND, order: &mut [HWND; 8], count: &mut usize| {
+            if !hwnd.is_null() && unsafe { IsWindowVisible(hwnd) } != 0 && *count < order.len() {
+                order[*count] = hwnd;
+                *count += 1;
             }
+        };
+        push(state.nav, &mut order, &mut count);
+        for slot in &state.checks {
+            push(slot.hwnd, &mut order, &mut count);
         }
+        push(state.combo, &mut order, &mut count);
         if count == 0 {
             return null_mut();
         }
@@ -1035,7 +1065,7 @@ fn focus_next(from: HWND) {
 }
 
 fn ensure_fonts(state: &mut Settings, scale: f64, dark: bool) {
-    let px = (14.0 * scale).round() as i32;
+    let (message, px) = system_message_font(scale);
     if state.font_px != px || state.font.is_null() {
         unsafe {
             if !state.font.is_null() {
@@ -1048,8 +1078,16 @@ fn ensure_fonts(state: &mut Settings, scale: f64, dark: bool) {
                 DeleteObject(state.glyph);
             }
         }
-        state.font = unsafe { font(px, FW_NORMAL as i32, "Segoe UI") };
-        state.bold = unsafe { font(px, FW_SEMIBOLD as i32, "Segoe UI") };
+        state.font = unsafe { CreateFontIndirectW(&message) };
+        let mut bold = message;
+        bold.lfWeight = FW_SEMIBOLD as i32;
+        state.bold = unsafe { CreateFontIndirectW(&bold) };
+        if state.font.is_null() {
+            state.font = unsafe { font(px, FW_NORMAL as i32, "Segoe UI") };
+        }
+        if state.bold.is_null() {
+            state.bold = unsafe { font(px, FW_SEMIBOLD as i32, "Segoe UI") };
+        }
         state.glyph = unsafe { font(px, FW_NORMAL as i32, "Segoe MDL2 Assets") };
         state.font_px = px;
     }
@@ -1170,7 +1208,7 @@ unsafe fn create_nav(parent: HWND) -> HWND {
     )
 }
 
-unsafe fn create_check(parent: HWND) -> HWND {
+unsafe fn create_check(parent: HWND, control: isize) -> HWND {
     let hwnd = CreateWindowExW(
         0,
         windows_sys::w!("BUTTON"),
@@ -1181,7 +1219,7 @@ unsafe fn create_check(parent: HWND) -> HWND {
         0,
         0,
         parent,
-        CHECK_ID as _,
+        control as _,
         null_mut(),
         null(),
     );
@@ -1229,6 +1267,46 @@ unsafe fn create_scroll(parent: HWND) -> HWND {
         null_mut(),
         null(),
     )
+}
+
+fn state_font_px() -> i32 {
+    STATE.with(|state| {
+        state
+            .try_borrow()
+            .map(|state| state.font_px)
+            .unwrap_or(16)
+    })
+}
+
+fn system_message_font(scale: f64) -> (LOGFONTW, i32) {
+    let mut metrics = NONCLIENTMETRICSW {
+        cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
+        ..unsafe { std::mem::zeroed() }
+    };
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETNONCLIENTMETRICS,
+            metrics.cbSize,
+            &mut metrics as *mut _ as *mut _,
+            0,
+        )
+    };
+    let mut face = metrics.lfMessageFont;
+    if ok == 0 || face.lfFaceName[0] == 0 {
+        face = unsafe { std::mem::zeroed() };
+        let name = wide("Segoe UI");
+        face.lfFaceName[..name.len()].copy_from_slice(&name);
+        face.lfHeight = -((12.0 * scale).round() as i32).max(12);
+        face.lfWeight = FW_NORMAL as i32;
+    }
+    let px = face.lfHeight.unsigned_abs() as i32;
+    let px = if px < 12 { 12 } else { px };
+    if face.lfHeight < 0 {
+        face.lfHeight = -px;
+    } else {
+        face.lfHeight = px;
+    }
+    (face, px)
 }
 
 unsafe fn font(px: i32, weight: i32, face_name: &str) -> HFONT {

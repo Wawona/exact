@@ -826,7 +826,7 @@ component Wawona
                     if not isWearable
                       h1 "Settings" flex=1
                   if isWindows
-                    scroll id=`content-${e.id}` flex=1 min-height=0 overflow-y="hidden" scrollbar-width="none" testId="wawona-windows-settings-nav" opacity=0
+                    scroll id=`content-${e.id}` flex=1 min-height=0 overflow-y="hidden" scrollbar-width="none" testId="wawona-windows-settings-nav" opacity=0 aria-hidden=true
                       SettingsCatalogList(active="", open=openSection, wear=isWearable, native=true, cloudSync=showCloudSync, desktop=showDesktop)
                   else
                     scroll id=`content-${e.id}` flex=1 min-height=0 testId="wawona-settings"
@@ -847,7 +847,7 @@ component Wawona
                         text "Done"
                   if isWindows and isWide
                     row flex=1 min-height=0 width="100%" overflow="hidden" testId="wawona-windows-settings"
-                      scroll width="220px" min-width=180 max-width="32%" min-height=0 height="100%" overflow-x="hidden" overflow-y="hidden" scrollbar-width="none" testId="wawona-windows-settings-nav" opacity=0
+                      scroll width="220px" min-width=180 max-width="32%" min-height=0 height="100%" overflow-x="hidden" overflow-y="hidden" scrollbar-width="none" testId="wawona-windows-settings-nav" opacity=0 aria-hidden=true
                         SettingsCatalogList(active=sectionId, open=openSection, wear=false, native=true, cloudSync=showCloudSync, desktop=showDesktop)
                       scroll id=`content-${e.id}` flex=1 min-height=0 min-width=0 scrollbar-width="none" testId=`wawona-settings-${sectionId}`
                         SettingsSectionForm(sectionId=sectionId, windows=isWindows, colorOperations=colorOperations, setColorOperations=setColorOperations, forceSsd=forceSsd, setForceSsd=setForceSsd, respectSafeArea=respectSafeArea, setRespectSafeArea=setRespectSafeArea, compositorBackend=compositorBackend, setCompositorBackend=setCompositorBackend, nestedCompositors=nestedCompositors, setNestedCompositors=setNestedCompositors, multipleClients=multipleClients, setMultipleClients=setMultipleClients, touchInputType=touchInputType, setTouchInputType=setTouchInputType, showVirtualCursor=showVirtualCursor, setShowVirtualCursor=setShowVirtualCursor, touchPointerEmulation=touchPointerEmulation, setTouchPointerEmulation=setTouchPointerEmulation, touchpadMode=touchpadMode, setTouchpadMode=setTouchpadMode, swapCmdWithAlt=swapCmdWithAlt, setSwapCmdWithAlt=setSwapCmdWithAlt, universalClipboard=universalClipboard, setUniversalClipboard=setUniversalClipboard, shakeToClose=shakeToClose, setShakeToClose=setShakeToClose, swipeBackToClose=swipeBackToClose, setSwipeBackToClose=setSwipeBackToClose, sessionThumbnails=sessionThumbnails, setSessionThumbnails=setSessionThumbnails, rootlessWindows=rootlessWindows, setRootlessWindows=setRootlessWindows, iCloudSync=iCloudSync, setICloudSync=setICloudSync, iCloudDriveHome=iCloudDriveHome, setICloudDriveHome=setICloudDriveHome, desktopReplacement=desktopReplacement, setDesktopReplacement=setDesktopReplacement, openPrivacySettings=openPrivacySettings, openAtLogin=openAtLogin, setOpenAtLogin=setOpenAtLogin, menubarTray=menubarTray, setMenubarTray=setMenubarTray, openLaunchAgents=openLaunchAgents, checkForUpdates=checkForUpdates, setCheckForUpdates=setCheckForUpdates, checkForUpdatesNow=checkForUpdatesNow, guestRuntime=guestRuntime, setGuestRuntime=setGuestRuntime, bridgeControlSock=bridgeControlSock, setBridgeControlSock=setBridgeControlSock, sshEnabled=sshEnabled, setSshEnabled=setSshEnabled, sshHost=sshHost, setSshHost=setSshHost, sshUser=sshUser, setSshUser=setSshUser, sshPort=sshPort, setSshPort=setSshPort, sshAuthMethod=sshAuthMethod, setSshAuthMethod=setSshAuthMethod, logLevel=logLevel, setLogLevel=setLogLevel)
@@ -967,8 +967,6 @@ component SettingsCatalogList
             text "About" color="-exact-label"
           button press=open("dependencies") testId="settings-section-dependencies" aria-selected=(active == "dependencies") padding="10px 16px" width="100%"
             text "Dependencies" color="-exact-label"
-          footer
-            text "Order matches Rust settings_catalog (macOS dual-run)."
 
 // Pair / edit remote: connect method + optional bridge socket or SSH (advanced).
 component MachineConnectForm
@@ -1144,17 +1142,15 @@ component SettingsSectionForm
       section
         header
           text "Display"
-        PrefSwitch(id="colorOperations", title="Color Operations / HDR", on=colorOperations, set=setColorOperations, hide=false)
+        PrefSwitch(id="colorOperations", title="Color Operations / HDR", on=colorOperations, set=setColorOperations, hide=windows)
         PrefSwitch(id="forceSsd", title="Force Server-Side Decorations", on=forceSsd, set=setForceSsd, hide=windows)
-        PrefSwitch(id="respectSafeArea", title="Respect Safe Area", on=respectSafeArea, set=setRespectSafeArea, hide=false)
+        PrefSwitch(id="respectSafeArea", title="Respect Safe Area", on=respectSafeArea, set=setRespectSafeArea, hide=windows)
         PrefSelect(id="compositorBackend", title="Display Backend", value=compositorBackend, set=setCompositorBackend, hide=windows)
           option "Auto" value="auto"
           option "Wayland" value="wayland"
           option "DRM" value="drm"
-        PrefSwitch(id="nestedCompositors", title="Nested Compositors", on=nestedCompositors, set=setNestedCompositors, hide=false)
-        PrefSwitch(id="multipleClients", title="Multiple Clients", on=multipleClients, set=setMultipleClients, hide=false)
-        footer
-          text "No Advanced row. Nested compositors and Display Backend live here."
+        PrefSwitch(id="nestedCompositors", title="Nested Compositors", on=nestedCompositors, set=setNestedCompositors, hide=windows)
+        PrefSwitch(id="multipleClients", title="Multiple Clients", on=multipleClients, set=setMultipleClients, hide=windows)
     else if sectionId == "input"
       section
         header
@@ -1169,14 +1165,10 @@ component SettingsSectionForm
         PrefSwitch(id="universalClipboard", title="Universal Clipboard", on=universalClipboard, set=setUniversalClipboard, hide=false)
         PrefSwitch(id="shakeToClose", title="Shake to Exit Machine", on=shakeToClose, set=setShakeToClose, hide=false)
         PrefSwitch(id="swipeBackToClose", title="Swipe Back to Exit Machine", on=swipeBackToClose, set=setSwipeBackToClose, hide=false)
-        footer
-          text "Host keymap bridge. No layout picker."
     else if sectionId == "graphics"
       section
         header
           text "Graphics"
-        row padding=16
-          text color="-exact-secondary-label" "Forced: Vulkan ICD by OS (26+ KosmicKrisp, else MoltenVK). OpenGL via Zink→Vulkan. No user pickers."
         PrefSwitch(id="sessionThumbnails", title="Session Thumbnails", on=sessionThumbnails, set=setSessionThumbnails, hide=false)
         PrefSwitch(id="rootlessWindows", title="Rootless Mac Windows", on=rootlessWindows, set=setRootlessWindows, hide=false)
     else if sectionId == "environment"
@@ -1184,28 +1176,18 @@ component SettingsSectionForm
         header
           text "Env Vars"
         row padding=16
-          text color="-exact-secondary-label" "Environment variable inventory (New / Edit / Reset) wires through wawona-data in M3."
-        footer
-          text "Full table editor lands with the domain seam."
+          text color="-exact-secondary-label" "No environment variables."
     else if sectionId == "icloudSync"
       section
         header
           text "iCloud Sync"
         PrefSwitch(id="iCloudSync", title="iCloud Sync", on=iCloudSync, set=setICloudSync, hide=false)
         PrefSwitch(id="iCloudDriveHome", title="iCloud Drive HOME", on=iCloudDriveHome, set=setICloudDriveHome, hide=false)
-        row padding=16
-          text color="-exact-secondary-label" "Status / Sync Now need CloudKit transport (Swift WWNCloudSync)."
-        footer
-          text "Apple only. Hidden on Android / Linux / Windows when domain seam lands."
     else if sectionId == "desktop"
       section
         header
           text "Desktop"
         PrefSwitch(id="desktopReplacement", title="Enable Desktop Replacement", on=desktopReplacement, set=setDesktopReplacement, hide=false)
-        row padding=16
-          text color="-exact-secondary-label" "Replace now / Desktop Machine picker need Mode B host + SIP / IOMFB."
-        footer
-          text "macOS + Android planned. App Store iOS forbidden."
     else if sectionId == "permissions"
       section
         header
@@ -1230,8 +1212,6 @@ component SettingsSectionForm
         PrefSwitch(id="checkForUpdates", title="Check for Updates", on=checkForUpdates, set=setCheckForUpdates, hide=false)
         button press=checkForUpdatesNow testId="settings-permissions-check-updates" aria-label="Check Now"
           text "Check Now"
-        footer
-          text "Desktop rows gate through host_lifecycle. Apple-mobile store builds hide login / menubar / launchd."
     else if sectionId == "bridge"
       section
         header
@@ -1245,8 +1225,6 @@ component SettingsSectionForm
         row box-sizing="border-box" align-items="center" min-height=44 padding="10px 16px" gap=12 testId="pref-bridgeControlSock"
           text "Control Socket" flex=1
           input type="text" value=bridgeControlSock change=setBridgeControlSock aria-label="Control Socket" testId="input-bridgeControlSock" flex-shrink=0
-        footer
-          text "Own Wawona bridge protocol. Not waypipe-rs."
     else if sectionId == "ssh"
       section
         header
@@ -1273,16 +1251,12 @@ component SettingsSectionForm
           option "Warn" value="warn"
           option "Info" value="info"
           option "Debug" value="debug"
-        row padding=16
-          text color="-exact-secondary-label" "Exact Contract chrome · Wawona/Wawona#227 · dual-run until M8"
     else if sectionId == "dependencies"
       section
         header
           text "Dependencies"
         row padding=16
-          text color="-exact-secondary-label" "Dependencies detail ports with M3. Open product Settings for live slice status."
-        footer
-          text "Slice inventory stays product-side (cargo xtask deps)."
+          text color="-exact-secondary-label" "No dependency details."
     else
       section
         row padding=16
@@ -1298,7 +1272,7 @@ component PrefSwitch
   view
     row box-sizing="border-box" align-items="center" min-height=44 padding="10px 16px" gap=12 testId=`pref-${id}`
       text title flex=1 min-width=0 line-clamp=1 color="-exact-label"
-      input type="checkbox" switch checked=on change=set testId=`switch-${id}` aria-label=title margin=0 flex-shrink=0 opacity=(hide ? 0 : 1)
+      input type="checkbox" switch checked=on change=set testId=`switch-${id}` aria-label=title margin=0 flex-shrink=0 opacity=(hide ? 0 : 1) aria-hidden=hide
 
 component PrefSelect
   props
@@ -1311,7 +1285,7 @@ component PrefSelect
   view
     row box-sizing="border-box" align-items="center" min-height=44 padding="10px 16px" gap=12 testId=`pref-${id}`
       text title flex=1 min-width=0 line-clamp=1 color="-exact-label"
-      select value=value change=set aria-label=title testId=`select-${id}` flex-shrink=0 opacity=(hide ? 0 : 1)
+      select value=value change=set aria-label=title testId=`select-${id}` flex-shrink=0 opacity=(hide ? 0 : 1) aria-hidden=hide
         children
 
 // Fuzzy MatchName: pastel system-yellow on matched name characters
