@@ -103,6 +103,7 @@ pub(super) fn install(window: isize, proxy: EventLoopProxy<crate::accessibility:
     }
     STATE.with(|state| state.borrow_mut().parent = window);
     super::native_sidebar::install(window as isize);
+    super::native_settings::install(window as isize);
 }
 
 /// Place the native controls on the latest layout, clipped to the window.
@@ -126,11 +127,12 @@ pub(super) fn sync<D: DataSource>(presenter: &mut Presenter<D>, scale: f64) {
     let dark = presenter.dark();
     DARK.set(dark);
     super::native_sidebar::sync(presenter, scale, dark);
+    super::native_settings::sync(presenter, scale, dark);
 }
 
 /// Apply queued native edits and the Settings press by node id.
 pub(super) fn apply<D: DataSource>(presenter: &mut Presenter<D>) -> bool {
-    let sidebar = super::native_sidebar::apply(presenter);
+    let sidebar = super::native_sidebar::apply(presenter) | super::native_settings::apply(presenter);
     let notices = QUEUE.with(|queue| queue.borrow_mut().drain(..).collect::<Vec<_>>());
     if notices.is_empty() {
         return sidebar;
@@ -536,11 +538,21 @@ unsafe extern "system" fn heard(
             } else if id == SETTINGS_ID && code == BN_CLICKED {
                 QUEUE.with(|queue| queue.borrow_mut().push(Notice::Settings));
                 wake();
+            } else if super::native_settings::command(wparam, lparam) {
+                return 0;
             }
         }
         WM_NOTIFY => {
             if let Some(result) = super::native_sidebar::notify(lparam) {
                 return result;
+            }
+            if let Some(result) = super::native_settings::notify(lparam) {
+                return result;
+            }
+        }
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_VSCROLL => {
+            if super::native_settings::vscroll(wparam, lparam) {
+                return 0;
             }
         }
         WM_CTLCOLOREDIT => {
@@ -548,6 +560,13 @@ unsafe extern "system" fn heard(
             let search = SEARCH_HWND.get() as HWND;
             if !search.is_null() && edit == search {
                 return color_search(wparam);
+            }
+        }
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_CTLCOLORBTN
+        | windows_sys::Win32::UI::WindowsAndMessaging::WM_CTLCOLORSTATIC
+        | windows_sys::Win32::UI::WindowsAndMessaging::WM_CTLCOLORLISTBOX => {
+            if let Some(result) = super::native_settings::ctl_color(message, wparam, lparam) {
+                return result;
             }
         }
         WM_DRAWITEM => {
@@ -579,6 +598,7 @@ unsafe extern "system" fn heard(
             SEARCH_HELD.set(false);
             SEARCH_HWND.set(0);
             super::native_sidebar::destroy();
+            super::native_settings::destroy();
             let brush = SEARCH_BRUSH.replace(0);
             if brush != 0 {
                 DeleteObject(brush as _);

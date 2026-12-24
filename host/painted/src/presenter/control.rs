@@ -239,7 +239,7 @@ impl<D: DataSource> Presenter<D> {
     /// release (LLP 1069.001 D4, D9): HTML's `input` then `change`, each
     /// where the node hears it; the runner's refusal (a value no option
     /// has) is the error.
-    pub(crate) fn set_control_value(&mut self, id: ViewId, value: &str) -> Result<String, String> {
+    pub fn set_control_value(&mut self, id: ViewId, value: &str) -> Result<String, String> {
         let node = self.host.kernel().node(id).ok_or(format!("no view {id}"))?;
         if node.props.bool(PropId::Disabled) == Some(true) {
             return Err(format!("view {id} is disabled"));
