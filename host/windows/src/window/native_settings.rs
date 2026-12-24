@@ -100,6 +100,7 @@ struct Settings {
     scroll: HWND,
     font: HFONT,
     bold: HFONT,
+    glyph: HFONT,
     brush: HBRUSH,
     font_px: i32,
     dark: bool,
@@ -122,6 +123,7 @@ impl Settings {
             scroll: null_mut(),
             font: null_mut(),
             bold: null_mut(),
+            glyph: null_mut(),
             brush: null_mut(),
             font_px: 0,
             dark: false,
@@ -155,8 +157,12 @@ pub(super) fn sync<D: DataSource>(presenter: &mut Presenter<D>, scale: f64, dark
         ensure_fonts(&mut state, scale, dark);
         SYNCING.set(true);
         place_nav(&mut state, presenter, nav, scale, dark);
-        place_check(&mut state, presenter, check, scale);
-        place_combo(&mut state, presenter, combo, scale);
+        let display = state
+            .rows
+            .iter()
+            .any(|row| row.title == "Display" && row.selected);
+        place_check(&mut state, presenter, if display { check } else { None }, scale);
+        place_combo(&mut state, presenter, if display { combo } else { None }, scale);
         place_scroll(&mut state, presenter, content, scale);
         SYNCING.set(false);
     });
@@ -218,7 +224,10 @@ pub(super) fn command(wparam: WPARAM, lparam: LPARAM) -> bool {
     let id = (wparam & 0xffff) as isize;
     if id == CHECK_ID && code == BN_CLICKED {
         let checked = STATE.with(|state| {
-            let hwnd = state.borrow().check;
+            let Ok(state) = state.try_borrow() else {
+                return false;
+            };
+            let hwnd = state.check;
             if hwnd.is_null() {
                 false
             } else {
@@ -231,7 +240,9 @@ pub(super) fn command(wparam: WPARAM, lparam: LPARAM) -> bool {
     }
     if id == COMBO_ID && code == CBN_SELCHANGE {
         let value = STATE.with(|state| {
-            let state = state.borrow();
+            let Ok(state) = state.try_borrow() else {
+                return None;
+            };
             if state.combo.is_null() {
                 return None;
             }
@@ -280,10 +291,14 @@ pub(super) fn notify(lparam: LPARAM) -> Option<LRESULT> {
 /// Hear the native Settings scrollbar.
 pub(super) fn vscroll(wparam: WPARAM, lparam: LPARAM) -> bool {
     let bar = lparam as HWND;
-    let (scroll, id, rect) = STATE.with(|state| {
-        let state = state.borrow();
-        (state.scroll, state.scroll_id, state.scroll_rect)
-    });
+    let Some((scroll, id, rect)) = STATE.with(|state| {
+        state
+            .try_borrow()
+            .ok()
+            .map(|state| (state.scroll, state.scroll_id, state.scroll_rect))
+    }) else {
+        return false;
+    };
     if scroll.is_null() || bar != scroll || id == 0 {
         return false;
     }
@@ -321,10 +336,14 @@ pub(super) fn ctl_color(message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
         return None;
     }
     let hwnd = lparam as HWND;
-    let (check, combo, dark, brush) = STATE.with(|state| {
-        let state = state.borrow();
-        (state.check, state.combo, state.dark, state.brush)
-    });
+    let Some((check, combo, dark, brush)) = STATE.with(|state| {
+        state
+            .try_borrow()
+            .ok()
+            .map(|state| (state.check, state.combo, state.dark, state.brush))
+    }) else {
+        return None;
+    };
     if hwnd != check && hwnd != combo {
         return None;
     }
@@ -351,6 +370,9 @@ pub(super) fn destroy() {
             }
             if !state.bold.is_null() {
                 DeleteObject(state.bold);
+            }
+            if !state.glyph.is_null() {
+                DeleteObject(state.glyph);
             }
             if !state.brush.is_null() {
                 DeleteObject(state.brush);
@@ -571,7 +593,7 @@ fn content_port<D: DataSource>(
         let Some(test_id) = node.props.str(PropId::TestId) else {
             continue;
         };
-        if test_id.starts_with("wawona-settings-") {
+        if test_id.starts_with("wawona-settings-") && test_id != "wawona-settings-catalog" {
             let id = node.id;
             if let Some(rect) = presenter.rect_of(id) {
                 if rect.2 > 8. && rect.3 > 8. {
@@ -762,17 +784,12 @@ fn custom_draw(lparam: LPARAM) -> LRESULT {
                 SetBkMode(draw.nmcd.hdc, TRANSPARENT as i32);
                 SetTextColor(draw.nmcd.hdc, text);
             }
+            let id = draw.nmcd.lItemlParam as ViewId;
             let title = STATE.with(|state| {
                 state
                     .try_borrow()
                     .ok()
-                    .and_then(|state| {
-                        state
-                            .rows
-                            .iter()
-                            .find(|row| row.id == draw.nmcd.dwItemSpec as ViewId)
-                            .map(|row| row.title.clone())
-                    })
+                    .and_then(|state| state.rows.iter().find(|row| row.id == id).map(|row| row.title.clone()))
                     .unwrap_or_default()
             });
             let font = STATE.with(|state| {
@@ -784,9 +801,27 @@ fn custom_draw(lparam: LPARAM) -> LRESULT {
             if !font.is_null() {
                 unsafe { SelectObject(draw.nmcd.hdc, font) };
             }
+            let glyph = section_glyph(&title);
+            let mut mark = wide(glyph);
+            let mut icon = draw.nmcd.rc;
+            icon.left += 8;
+            icon.right = icon.left + 20;
+            let glyph_font = STATE.with(|state| state.try_borrow().map(|state| state.glyph).unwrap_or(null_mut()));
+            if !glyph_font.is_null() {
+                unsafe { SelectObject(draw.nmcd.hdc, glyph_font) };
+            }
+            unsafe {
+                DrawTextW(
+                    draw.nmcd.hdc,
+                    mark.as_mut_ptr(),
+                    -1,
+                    &mut icon,
+                    DT_SINGLELINE | DT_VCENTER,
+                );
+            }
             let mut label = wide(&title);
             let mut rc = draw.nmcd.rc;
-            rc.left += 12;
+            rc.left += 32;
             unsafe {
                 DrawTextW(
                     draw.nmcd.hdc,
@@ -850,9 +885,13 @@ fn ensure_fonts(state: &mut Settings, scale: f64, dark: bool) {
             if !state.bold.is_null() {
                 DeleteObject(state.bold);
             }
+            if !state.glyph.is_null() {
+                DeleteObject(state.glyph);
+            }
         }
-        state.font = unsafe { font(px, FW_NORMAL as i32) };
-        state.bold = unsafe { font(px, FW_SEMIBOLD as i32) };
+        state.font = unsafe { font(px, FW_NORMAL as i32, "Segoe UI") };
+        state.bold = unsafe { font(px, FW_SEMIBOLD as i32, "Segoe UI") };
+        state.glyph = unsafe { font(px, FW_NORMAL as i32, "Segoe MDL2 Assets") };
         state.font_px = px;
     }
     let (back, _) = colors(dark);
@@ -871,10 +910,19 @@ fn colors(dark: bool) -> (COLORREF, COLORREF) {
 }
 
 fn palette(dark: bool) -> (COLORREF, COLORREF, COLORREF) {
-    if dark {
-        (0x00202020, 0x00F3F3F3, 0x003A3A3A)
-    } else {
-        (0x00F3F3F3, 0x001A1A1A, 0x00E5E5E5)
+    super::native_sidebar_draw::settings_palette(dark)
+}
+
+fn section_glyph(title: &str) -> &'static str {
+    match title {
+        "Display" => "\u{E7F4}",
+        "Input" => "\u{E765}",
+        "Graphics" => "\u{E7F8}",
+        "Permissions" => "\u{E72E}",
+        "Bridge" => "\u{E71B}",
+        "SSH" => "\u{E8D7}",
+        "About" => "\u{E946}",
+        _ => "\u{E713}",
     }
 }
 
@@ -998,8 +1046,8 @@ unsafe fn create_scroll(parent: HWND) -> HWND {
     )
 }
 
-unsafe fn font(px: i32, weight: i32) -> HFONT {
-    let face = wide("Segoe UI");
+unsafe fn font(px: i32, weight: i32, face_name: &str) -> HFONT {
+    let face = wide(face_name);
     CreateFontW(
         px,
         0,

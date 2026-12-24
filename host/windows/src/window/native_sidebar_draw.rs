@@ -90,6 +90,11 @@ pub(super) fn colors(dark: bool) -> (COLORREF, COLORREF) {
     (back, text)
 }
 
+pub(super) fn settings_palette(dark: bool) -> (COLORREF, COLORREF, COLORREF) {
+    let (back, text, _, select, _) = palette(dark);
+    (back, text, select)
+}
+
 pub(super) fn notify(lparam: LPARAM, rows: &[PaintRow], images: &Images, dark: bool) -> Option<LRESULT> {
     if lparam == 0 {
         return None;
