@@ -228,6 +228,7 @@ component Wawona
   derive selectedScope = match selectedRow { case some(m) => m.scope, case none => "" }
   derive selectedIcon = match selectedRow { case some(m) => m.icon, case none => "symbol:desktopcomputer" }
   derive selectedConnection = match selectedRow { case some(m) => connectionLine(m), case none => "" }
+  derive selectionShown = selectedMachine != "" and taggedMachines.filter(m => m.id == selectedMachine).length > 0
 
 
   action pickTab(name: string)
@@ -278,7 +279,10 @@ component Wawona
       let at = ids.indexOf(selectedMachine)
       let next = k == "ArrowDown" ? min(ids.length - 1, (at < 0 ? -1 : at) + 1) : max(0, (at < 0 ? ids.length : at) - 1)
       if ids.length > 0
-        selectedMachine = match ids.at(next) { case some(id) => id, case none => selectedMachine }
+        let id = match ids.at(next) { case some(id) => id, case none => selectedMachine }
+        selectedMachine = id
+        aimedMachine = id
+        focus(`wwn.machines.row.${id}`)
       preventDefault()
     else if k == "ArrowLeft"
       if pinnedOpen
@@ -448,6 +452,16 @@ component Wawona
     machinesNotice = ""
   action searchMachines(v: string)
     machineQuery = v
+    let q = v.trim().toLowerCase()
+    if q != "" and selectedMachine != ""
+      let current = first(machines.filter(m => m.id == selectedMachine))
+      let currentText = match current { case some(m) => `${m.name} ${m.subtitle} ${m.host}`.toLowerCase(), case none => "" }
+      if currentText.indexOf(q) < 0
+        let hits = machines.filter(m => `${m.name} ${m.subtitle} ${m.host}`.toLowerCase().indexOf(q) >= 0)
+        if hits.length > 0
+          let id = match hits.at(0) { case some(m) => m.id, case none => selectedMachine }
+          selectedMachine = id
+          aimedMachine = id
   action clearMachineQuery
     machineQuery = ""
   action openSection(id: string)
@@ -627,7 +641,7 @@ component Wawona
                             box testId="wawona-windows-split" role="separator" aria-label="Resize sidebar" aria-orientation="vertical" width=6 flex-shrink=0 align-self="stretch" pan=resizeSidebar touch-action="none" background-color="-exact-separator"
                           if isWide or selectedMachine != ""
                             column flex=1 min-width=0 min-height=0 overflow="hidden" display="flex" flex-direction="column" testId="wawona-windows-detail"
-                              if selectedMachine == ""
+                              if not selectionShown
                                 column flex=1 align-items="center" justify-content="center" gap=8 padding=24 testId="machines-detail-empty"
                                   text font="-exact-title3" "Select a machine"
                                   text color="-exact-secondary-label" "Choose a machine in the sidebar to see connection, session preferences, and notes."
@@ -1274,7 +1288,7 @@ component WindowsMachineRow
     select: action
     aim: action
   view
-    button press=select(id) testId=`wwn.machines.row.${id}` aria-label=name aria-selected=selected aria-current=(selected ? "true" : "false") contextmenu=aim(id) contextPopover="machine-menu" appearance="none" align-self="stretch" box-sizing="border-box" padding="6px 8px" text-align="start" background-color=(selected ? "-exact-fill" : "transparent") border-width=1 border-style="solid" border-color=(selected ? "-exact-separator" : "transparent")
+    button id=`wwn.machines.row.${id}` press=select(id) testId=`wwn.machines.row.${id}` aria-label=name aria-selected=selected aria-current=(selected ? "true" : "false") contextmenu=aim(id) contextPopover="machine-menu" appearance="none" align-self="stretch" box-sizing="border-box" padding="6px 8px" text-align="start" background-color=(selected ? "-exact-fill" : "transparent") border-width=1 border-style="solid" border-color=(selected ? "-exact-separator" : "transparent")
       row width="100%" align-items="center" gap=8 min-width=0
         image icon width=16 height=16 flex-shrink=0
         column flex=1 min-width=0 gap=1 align-items="flex-start"
