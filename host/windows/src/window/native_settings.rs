@@ -49,13 +49,7 @@ use windows_sys::Win32::{
 const NAV_ID: isize = 0xE810;
 const CHECK_ID: isize = 0xE820;
 const COMBO_ID: isize = 0xE812;
-const DISPLAY_SWITCHES: [&str; 5] = [
-    "switch-colorOperations",
-    "switch-forceSsd",
-    "switch-respectSafeArea",
-    "switch-nestedCompositors",
-    "switch-multipleClients",
-];
+const MAX_CHECKS: usize = 12;
 const SCROLL_ID: isize = 0xE813;
 const BST_CHECKED: usize = 1;
 const SB_CTL: i32 = 2;
@@ -187,10 +181,7 @@ pub(super) fn hook_tab(message: *const std::ffi::c_void) -> bool {
 /// Place the Settings controls on the latest layout.
 pub(super) fn sync<D: DataSource>(presenter: &mut Presenter<D>, scale: f64, dark: bool) {
     let nav = nav_port(presenter);
-    let checks = DISPLAY_SWITCHES
-        .iter()
-        .filter_map(|test_id| control_rect(presenter, test_id))
-        .collect::<Vec<_>>();
+    let checks = visible_switches(presenter);
     let combo = control_rect(presenter, "select-compositorBackend");
     let content = content_port(presenter);
     STATE.with(|state| {
@@ -206,10 +197,11 @@ pub(super) fn sync<D: DataSource>(presenter: &mut Presenter<D>, scale: f64, dark
             .rows
             .iter()
             .any(|row| row.title == "Display" && row.selected);
+        let settings_open = content.is_some();
         place_checks(
             &mut state,
             presenter,
-            if display { checks.as_slice() } else { &[] },
+            if settings_open { checks.as_slice() } else { &[] },
             scale,
         );
         place_combo(
@@ -280,7 +272,7 @@ pub(super) fn command(wparam: WPARAM, lparam: LPARAM) -> bool {
     }
     let code = ((wparam >> 16) & 0xffff) as u32;
     let id = (wparam & 0xffff) as isize;
-    if code == BN_CLICKED && (CHECK_ID..CHECK_ID + DISPLAY_SWITCHES.len() as isize).contains(&id) {
+    if code == BN_CLICKED && (CHECK_ID..CHECK_ID + MAX_CHECKS as isize).contains(&id) {
         let notice = STATE.with(|state| {
             let Ok(state) = state.try_borrow() else {
                 return None;
@@ -576,8 +568,8 @@ fn place_combo<D: DataSource>(
     if box_rect.2 < 96. {
         box_rect.2 = 96.;
     }
-    if box_rect.3 < 24. {
-        box_rect.3 = 24.;
+    if box_rect.3 < 32. {
+        box_rect.3 = 32.;
     }
     if state.combo.is_null() || !place(state.parent, state.combo, box_rect, scale) {
         hide(state.combo);
@@ -621,6 +613,7 @@ fn place_combo<D: DataSource>(
         SendMessageW(state.combo, WM_SETFONT, state.font as usize, 1);
         SetWindowTextW(state.combo, wide_label.as_ptr());
         ShowWindow(state.combo, SW_SHOW);
+        super::native_theme::set_name(state.combo, label);
     }
     state.combo_id = id;
 }
@@ -692,6 +685,34 @@ fn content_port<D: DataSource>(
         }
     }
     None
+}
+
+fn visible_switches<D: DataSource>(
+    presenter: &mut Presenter<D>,
+) -> Vec<(ViewId, (f32, f32, f32, f32))> {
+    let mut found = Vec::new();
+    let mut ids = Vec::new();
+    let rows = presenter.host().kernel().rows(None).unwrap_or_default();
+    for row in rows {
+        let Some(node) = presenter.host().kernel().node(row.id) else {
+            continue;
+        };
+        let Some(test_id) = node.props.str(PropId::TestId) else {
+            continue;
+        };
+        if test_id.starts_with("switch-") {
+            ids.push(test_id.to_string());
+        }
+        if ids.len() == MAX_CHECKS {
+            break;
+        }
+    }
+    for test_id in ids {
+        if let Some(rect) = control_rect(presenter, &test_id) {
+            found.push(rect);
+        }
+    }
+    found
 }
 
 fn control_rect<D: DataSource>(
@@ -1065,7 +1086,7 @@ fn focus_next(from: HWND) {
 }
 
 fn ensure_fonts(state: &mut Settings, scale: f64, dark: bool) {
-    let (message, px) = system_message_font(scale);
+    let (message, px) = super::native_theme::ui_logfont(scale);
     if state.font_px != px || state.font.is_null() {
         unsafe {
             if !state.font.is_null() {
@@ -1312,7 +1333,7 @@ fn system_message_font(scale: f64) -> (LOGFONTW, i32) {
 unsafe fn font(px: i32, weight: i32, face_name: &str) -> HFONT {
     let face = wide(face_name);
     CreateFontW(
-        px,
+        -px.max(1),
         0,
         0,
         0,

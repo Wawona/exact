@@ -661,7 +661,7 @@ component Wawona
                                       column flex=1 min-width=0 gap=2 align-items="flex-start"
                                         text font="-exact-title3" selectedName line-clamp=1
                                         text color="-exact-secondary-label" selectedSubtitle line-clamp=1
-                                        text color="-exact-secondary-label" (isWindows ? "Start unavailable" : (selectedRunning ? "Running" : "Stopped"))
+                                        text color="-exact-secondary-label" (selectedRunning ? "Running" : "Stopped")
                                       button press=togglePin(selectedMachine) testId="detail-pin" aria-label=(selectedPinned ? "Unpin" : "Pin") opacity=(isWindows ? 0 : 1) aria-hidden=isWindows min-width=(isWindows ? 72 : 0) min-height=(isWindows ? 28 : 0)
                                         text (selectedPinned ? "Unpin" : "Pin")
                                       button press=editMachine(selectedMachine) testId="detail-edit" aria-label="Edit" opacity=(isWindows ? 0 : 1) aria-hidden=isWindows min-width=(isWindows ? 64 : 0) min-height=(isWindows ? 28 : 0)
@@ -1161,19 +1161,19 @@ component SettingsSectionForm
         PrefSelect(id="touchInputType", title="Touch Input Type", value=touchInputType, set=setTouchInputType, hide=false)
           option "Multi-Touch" value="multi-touch"
           option "Touchpad" value="touchpad"
-        PrefSwitch(id="showVirtualCursor", title="Show Virtual Cursor", on=showVirtualCursor, set=setShowVirtualCursor, hide=false)
-        PrefSwitch(id="touchPointerEmulation", title="Pointer Emulation for Touch", on=touchPointerEmulation, set=setTouchPointerEmulation, hide=false)
-        PrefSwitch(id="touchpadMode", title="Touchpad Mode", on=touchpadMode, set=setTouchpadMode, hide=false)
-        PrefSwitch(id="swapCmdWithAlt", title="Swap CMD with ALT", on=swapCmdWithAlt, set=setSwapCmdWithAlt, hide=false)
-        PrefSwitch(id="universalClipboard", title="Universal Clipboard", on=universalClipboard, set=setUniversalClipboard, hide=false)
-        PrefSwitch(id="shakeToClose", title="Shake to Exit Machine", on=shakeToClose, set=setShakeToClose, hide=false)
-        PrefSwitch(id="swipeBackToClose", title="Swipe Back to Exit Machine", on=swipeBackToClose, set=setSwipeBackToClose, hide=false)
+        PrefSwitch(id="showVirtualCursor", title="Show Virtual Cursor", on=showVirtualCursor, set=setShowVirtualCursor, hide=windows)
+        PrefSwitch(id="touchPointerEmulation", title="Pointer Emulation for Touch", on=touchPointerEmulation, set=setTouchPointerEmulation, hide=windows)
+        PrefSwitch(id="touchpadMode", title="Touchpad Mode", on=touchpadMode, set=setTouchpadMode, hide=windows)
+        PrefSwitch(id="swapCmdWithAlt", title="Swap CMD with ALT", on=swapCmdWithAlt, set=setSwapCmdWithAlt, hide=windows)
+        PrefSwitch(id="universalClipboard", title="Universal Clipboard", on=universalClipboard, set=setUniversalClipboard, hide=windows)
+        PrefSwitch(id="shakeToClose", title="Shake to Exit Machine", on=shakeToClose, set=setShakeToClose, hide=windows)
+        PrefSwitch(id="swipeBackToClose", title="Swipe Back to Exit Machine", on=swipeBackToClose, set=setSwipeBackToClose, hide=windows)
     else if sectionId == "graphics"
       section
         header
           text "Graphics"
-        PrefSwitch(id="sessionThumbnails", title="Session Thumbnails", on=sessionThumbnails, set=setSessionThumbnails, hide=false)
-        PrefSwitch(id="rootlessWindows", title="Rootless Mac Windows", on=rootlessWindows, set=setRootlessWindows, hide=false)
+        PrefSwitch(id="sessionThumbnails", title="Session Thumbnails", on=sessionThumbnails, set=setSessionThumbnails, hide=windows)
+        PrefSwitch(id="rootlessWindows", title="Rootless Mac Windows", on=rootlessWindows, set=setRootlessWindows, hide=windows)
     else if sectionId == "environment"
       section
         header

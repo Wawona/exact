@@ -130,7 +130,8 @@ pub(super) fn sync<D: DataSource>(presenter: &mut Presenter<D>, scale: f64) {
     DARK.set(dark);
     super::native_sidebar::sync(presenter, scale, dark);
     super::native_settings::sync(presenter, scale, dark);
-    super::native_detail::sync(presenter, scale);
+    super::native_detail::sync(presenter, scale, dark);
+    super::native_theme::apply_titlebar(STATE.with(|state| state.borrow().parent), dark);
     say_store(presenter);
 }
 
@@ -330,6 +331,7 @@ fn place_search<D: DataSource>(
         SendMessageW(state.search, WM_SETFONT, state.ui_font as usize, 1);
         let cue = wide(&placeholder);
         SendMessageW(state.search, EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
+        super::native_theme::set_name(state.search, &placeholder);
         if GetFocus() != state.search && window_text(state.search) != value {
             SYNCING.set(true);
             SetWindowTextW(state.search, wide(&value).as_ptr());
@@ -357,13 +359,15 @@ fn place_settings(
     }
     unsafe {
         SendMessageW(state.settings, WM_SETFONT, state.glyph_font as usize, 1);
+        super::native_theme::set_name(state.settings, "Settings");
         ShowWindow(state.settings, SW_SHOW);
     }
 }
 
 fn ensure_fonts(state: &mut Controls, scale: f64) {
-    let px = (14.0 * scale).round() as i32;
+    let (ui, px) = super::native_theme::ui_font(scale);
     if !state.ui_font.is_null() && state.font_px == px {
+        unsafe { DeleteObject(ui) };
         return;
     }
     unsafe {
@@ -374,15 +378,9 @@ fn ensure_fonts(state: &mut Controls, scale: f64) {
             DeleteObject(state.glyph_font);
         }
     }
-    state.ui_font = unsafe { font("Segoe UI", px) };
-    let glyph_px = (16.0 * scale).round() as i32;
-    let fluent = unsafe { font("Segoe Fluent Icons", glyph_px) };
-    if face_is(fluent, "Segoe Fluent Icons") {
-        state.glyph_font = fluent;
-    } else {
-        unsafe { DeleteObject(fluent) };
-        state.glyph_font = unsafe { font("Segoe MDL2 Assets", glyph_px) };
-    }
+    state.ui_font = ui;
+    let glyph_px = (18.0 * scale).round() as i32;
+    state.glyph_font = super::native_theme::glyph_font(glyph_px);
     state.font_px = px;
     GLYPH_FONT.set(state.glyph_font);
     if !state.search.is_null() {
@@ -449,6 +447,7 @@ unsafe fn create_search(parent: HWND, font: HFONT) -> HWND {
         SetWindowTheme(hwnd, windows_sys::w!("Explorer"), null());
         let cue = wide("Search");
         SendMessageW(hwnd, EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
+        super::native_theme::set_name(hwnd, "Search");
     }
     hwnd
 }
@@ -580,15 +579,17 @@ unsafe extern "system" fn heard(
                 return 0;
             }
         }
-        WM_CTLCOLOREDIT => {
+        WM_CTLCOLOREDIT | windows_sys::Win32::UI::WindowsAndMessaging::WM_CTLCOLORSTATIC => {
             let edit = lparam as HWND;
             let search = SEARCH_HWND.get() as HWND;
             if !search.is_null() && edit == search {
-                return color_search(wparam);
+                return super::native_theme::color_edit(wparam, DARK.get());
+            }
+            if super::native_detail::owns_edit(edit) {
+                return super::native_theme::color_edit(wparam, DARK.get());
             }
         }
         windows_sys::Win32::UI::WindowsAndMessaging::WM_CTLCOLORBTN
-        | windows_sys::Win32::UI::WindowsAndMessaging::WM_CTLCOLORSTATIC
         | windows_sys::Win32::UI::WindowsAndMessaging::WM_CTLCOLORLISTBOX => {
             if let Some(result) = super::native_settings::ctl_color(message, wparam, lparam) {
                 return result;
@@ -598,6 +599,9 @@ unsafe extern "system" fn heard(
             let item = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
             if item.CtlID as isize == SETTINGS_ID {
                 draw_settings(item);
+                return 1;
+            }
+            if super::native_detail::draw_item(item) {
                 return 1;
             }
         }

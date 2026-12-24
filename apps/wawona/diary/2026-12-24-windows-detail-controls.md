@@ -4,6 +4,8 @@
 
 Windows Machines detail uses native buttons, drop-down lists, and a multiline notes edit. Notes and session choices write through the machines store. Start stays unavailable.
 
+This pass shares visual-style helpers across the Windows host: the system message font with a 14 px floor, Segoe MDL2 glyphs for Add, Edit, Pin, and Settings, `WM_CTLCOLOREDIT` colors for Notes, and `IAccPropServices` names for Open in, Decorations, Notes, Search, and Settings. Input and Graphics switches hide the painted checkbox on Windows so the native checkbox can show.
+
 ## Left open
 
-Combo accessible names, dark system controls, sliders, toggles, and a session adapter.
+Server 2022 keeps Aero push buttons and combo boxes light in dark mode. WinUI 3 needs the Windows App SDK runtime, which this host does not load. Session Start stays disabled until an authenticated adapter is proven.

@@ -14,20 +14,22 @@ use std::{
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
-    Graphics::Gdi::{CreateFontIndirectW, DeleteObject, FW_NORMAL, HFONT, LOGFONTW},
+    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Graphics::Gdi::{DeleteObject, InvalidateRect, MapWindowPoints, RedrawWindow, HFONT},
     UI::{
-        Controls::SetWindowTheme,
-        Input::KeyboardAndMouse::{EnableWindow, GetFocus, GetKeyState, SetFocus, VK_SHIFT, VK_TAB},
+        Controls::{SetWindowTheme, DRAWITEMSTRUCT},
+        Input::KeyboardAndMouse::{
+            EnableWindow, GetFocus, GetKeyState, IsWindowEnabled, SetFocus, VK_SHIFT, VK_TAB,
+        },
         Shell::{DefSubclassProc, SetWindowSubclass},
         WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, GetClientRect, GetWindowTextLengthW, GetWindowTextW,
-            IsWindowVisible, MoveWindow, SendMessageW, SetWindowTextW, ShowWindow,
-            SystemParametersInfoW, BN_CLICKED, BS_PUSHBUTTON, CBN_SELCHANGE, CBS_DROPDOWNLIST,
-            CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, EN_CHANGE, ES_AUTOVSCROLL,
-            ES_MULTILINE, ES_WANTRETURN, MSG, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SW_HIDE,
-            SW_SHOW, WM_CHAR, WM_KEYDOWN, WM_SETFONT, WM_SETTEXT, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_TABSTOP,
-            WS_VISIBLE,
+            CreateWindowExW, DestroyWindow, GetClientRect, GetParent, GetWindowRect,
+            GetWindowTextLengthW, GetWindowTextW, IsWindowVisible, MoveWindow, SendMessageW,
+            SetWindowTextW, ShowWindow, BN_CLICKED,
+            BS_OWNERDRAW, CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL,
+            CB_RESETCONTENT, CB_SETCURSEL, CB_SETITEMHEIGHT, EN_CHANGE, ES_AUTOVSCROLL,
+            ES_MULTILINE, ES_WANTRETURN, MSG, SW_HIDE, SW_SHOW, WM_CHAR, WM_KEYDOWN, WM_SETFONT,
+            WM_SETTEXT, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_TABSTOP, WS_VISIBLE,
         },
     },
 };
@@ -68,6 +70,7 @@ thread_local! {
     static STATE: RefCell<Detail> = const { RefCell::new(Detail::empty()) };
     static QUEUE: RefCell<Vec<Notice>> = const { RefCell::new(Vec::new()) };
     static SYNCING: Cell<bool> = const { Cell::new(false) };
+    static REPAINT: Cell<bool> = const { Cell::new(false) };
     static WAKE: RefCell<Option<winit::event_loop::EventLoopProxy<crate::accessibility::Event>>> =
         const { RefCell::new(None) };
 }
@@ -103,7 +106,9 @@ struct Detail {
     scroll_rect: (f32, f32, f32, f32),
     scroll_pos: f32,
     font: HFONT,
+    glyph: HFONT,
     font_px: i32,
+    dark: bool,
 }
 
 impl Detail {
@@ -118,7 +123,9 @@ impl Detail {
             scroll_rect: (0., 0., 0., 0.),
             scroll_pos: 0.,
             font: null_mut(),
+            glyph: null_mut(),
             font_px: 0,
+            dark: false,
         }
     }
 }
@@ -159,7 +166,7 @@ pub(super) fn hook_tab(message: *const std::ffi::c_void) -> bool {
 }
 
 /// Place the detail controls on the latest layout.
-pub(super) fn sync<D: DataSource>(presenter: &mut Presenter<D>, scale: f64) {
+pub(super) fn sync<D: DataSource>(presenter: &mut Presenter<D>, scale: f64, dark: bool) {
     let buttons = find_buttons(presenter);
     let combos = find_combos(presenter);
     let edits = find_edits(presenter);
@@ -170,6 +177,7 @@ pub(super) fn sync<D: DataSource>(presenter: &mut Presenter<D>, scale: f64) {
             return;
         }
         ensure_font(&mut state, scale);
+        state.dark = dark;
         SYNCING.set(true);
         place_buttons(&mut state, &buttons, scale);
         place_combos(&mut state, presenter, &combos, scale);
@@ -178,6 +186,11 @@ pub(super) fn sync<D: DataSource>(presenter: &mut Presenter<D>, scale: f64) {
         place_scroll(&mut state, presenter, scroll, scale);
         SYNCING.set(false);
     });
+    if REPAINT.replace(false) {
+        presenter.repaint();
+        redraw_children();
+        wake();
+    }
 }
 
 /// Apply queued detail edits by view id.
@@ -353,6 +366,9 @@ pub(super) fn destroy() {
             if !state.font.is_null() {
                 DeleteObject(state.font);
             }
+            if !state.glyph.is_null() {
+                DeleteObject(state.glyph);
+            }
         }
         *state = Detail::empty();
     });
@@ -401,7 +417,10 @@ fn find_buttons<D: DataSource>(
             .kernel()
             .node(id)
             .is_some_and(|node| node.is_button_element());
-        if !is_button || settings_face(presenter, id) || under_test_id(presenter, id, "wawona-windows-sidebar")
+        if !is_button
+            || settings_face(presenter, id)
+            || under_test_id(presenter, id, "wawona-windows-sidebar")
+            || under_test_id(presenter, id, "wawona-windows-settings-nav")
         {
             continue;
         }
@@ -432,7 +451,12 @@ fn find_combos<D: DataSource>(
     let mut found = Vec::new();
     for id in ids(presenter) {
         let is_select = presenter.host().kernel().node(id).is_some_and(|node| {
-            node.node_type == NodeType::Control && node.props.str(PropId::Type) == Some("select")
+            node.node_type == NodeType::Control
+                && node.props.str(PropId::Type) == Some("select")
+                && matches!(
+                    node.props.str(PropId::TestId),
+                    Some("select-open-in" | "select-decorations")
+                )
         });
         if !is_select || under_settings(presenter, id) {
             continue;
@@ -461,6 +485,7 @@ fn find_edits<D: DataSource>(presenter: &mut Presenter<D>) -> Vec<(ViewId, (f32,
         let is_notes = presenter.host().kernel().node(id).is_some_and(|node| {
             node.node_type == NodeType::TextInput
                 && node.props.str(PropId::SemanticTag) == Some("textarea")
+                && node.props.str(PropId::TestId) == Some("input-notes")
         });
         if !is_notes {
             continue;
@@ -513,8 +538,8 @@ fn place_buttons(
         if box_rect.2 < 64. {
             box_rect.2 = 64.;
         }
-        if box_rect.3 < 28. {
-            box_rect.3 = 28.;
+        if box_rect.3 < 32. {
+            box_rect.3 = 32.;
         }
         if slot.hwnd.is_null() || !place(state.parent, slot.hwnd, box_rect, scale) {
             hide(slot.hwnd);
@@ -528,6 +553,7 @@ fn place_buttons(
             EnableWindow(slot.hwnd, if *disabled { 0 } else { 1 });
             ShowWindow(slot.hwnd, SW_SHOW);
         }
+        super::native_theme::set_name(slot.hwnd, label);
         slot.id = *id;
     }
 }
@@ -538,34 +564,50 @@ fn place_combos<D: DataSource>(
     targets: &[(ViewId, (f32, f32, f32, f32))],
     scale: f64,
 ) {
-    while state.combos.len() < targets.len() {
-        let control = COMBO_ID + state.combos.len() as isize;
-        let hwnd = unsafe { create_combo(state.parent, control) };
-        state.combos.push(ComboSlot {
-            hwnd,
-            id: 0,
-            control,
-            values: Vec::new(),
-            labels: Vec::new(),
-        });
-    }
-    for (index, slot) in state.combos.iter_mut().enumerate() {
-        let Some((id, rect)) = targets.get(index).copied() else {
+    for slot in &mut state.combos {
+        if slot.id != 0 && !targets.iter().any(|(id, _)| *id == slot.id) {
             hide(slot.hwnd);
             slot.id = 0;
+        }
+    }
+    for (id, rect) in targets.iter().copied() {
+        let index = state
+            .combos
+            .iter()
+            .position(|slot| slot.id == id)
+            .or_else(|| state.combos.iter().position(|slot| slot.id == 0));
+        let index = if let Some(index) = index {
+            index
+        } else if state.combos.len() < MAX_COMBOS {
+            let control = COMBO_ID + state.combos.len() as isize;
+            let hwnd = unsafe { create_combo(state.parent, control) };
+            state.combos.push(ComboSlot {
+                hwnd,
+                id: 0,
+                control,
+                values: Vec::new(),
+                labels: Vec::new(),
+            });
+            state.combos.len() - 1
+        } else {
             continue;
         };
+        let slot = &mut state.combos[index];
         let mut box_rect = rect;
         if box_rect.2 < 120. {
             box_rect.2 = 120.;
         }
-        if box_rect.3 < 28. {
-            box_rect.3 = 28.;
+        if box_rect.3 < 32. {
+            box_rect.3 = 32.;
         }
         if slot.hwnd.is_null() || !place(state.parent, slot.hwnd, box_rect, scale) {
             hide(slot.hwnd);
             slot.id = 0;
             continue;
+        }
+        unsafe {
+            SendMessageW(slot.hwnd, CB_SETITEMHEIGHT, usize::MAX, 26);
+            SendMessageW(slot.hwnd, CB_SETITEMHEIGHT, 0, 26);
         }
         let choices = presenter.host().kernel().select_choices(id);
         let values = choices.iter().map(|choice| choice.value.clone()).collect::<Vec<_>>();
@@ -589,10 +631,21 @@ fn place_combos<D: DataSource>(
         if let Some(index) = values.iter().position(|value| value == &current) {
             unsafe { SendMessageW(slot.hwnd, CB_SETCURSEL, index, 0) };
         }
+        let name = presenter
+            .host()
+            .kernel()
+            .node(id)
+            .and_then(|node| node.props.str(PropId::AccessibilityLabel))
+            .unwrap_or("")
+            .to_string();
         unsafe {
             SendMessageW(slot.hwnd, WM_SETFONT, state.font as usize, 1);
+            if !name.is_empty() {
+                SetWindowTextW(slot.hwnd, wide(&name).as_ptr());
+            }
             ShowWindow(slot.hwnd, SW_SHOW);
         }
+        super::native_theme::set_name(slot.hwnd, &name);
         slot.id = id;
     }
 }
@@ -635,14 +688,23 @@ fn place_edits<D: DataSource>(
             .unwrap_or("")
             .to_string();
         let focused = unsafe { GetFocus() } == slot.hwnd;
-        if !focused && window_text(slot.hwnd) != value {
+        let rebound = slot.id != 0 && slot.id != id;
+        if ((!focused || rebound) && window_text(slot.hwnd) != value) || rebound {
             let wide = wide(&value);
             unsafe { SetWindowTextW(slot.hwnd, wide.as_ptr()) };
         }
+        let name = presenter
+            .host()
+            .kernel()
+            .node(id)
+            .and_then(|node| node.props.str(PropId::AccessibilityLabel))
+            .unwrap_or("Notes")
+            .to_string();
         unsafe {
             SendMessageW(slot.hwnd, WM_SETFONT, state.font as usize, 1);
             ShowWindow(slot.hwnd, SW_SHOW);
         }
+        super::native_theme::set_name(slot.hwnd, &name);
         slot.id = id;
     }
 }
@@ -834,60 +896,153 @@ fn place(parent: HWND, hwnd: HWND, rect: (f32, f32, f32, f32), scale: f64) -> bo
         if w < 8 || h < 8 {
             return false;
         }
+        let mut current = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetWindowRect(hwnd, &mut current) != 0 {
+            let mut points = [
+                POINT {
+                    x: current.left,
+                    y: current.top,
+                },
+                POINT {
+                    x: current.right,
+                    y: current.bottom,
+                },
+            ];
+            MapWindowPoints(null_mut(), parent, points.as_mut_ptr(), 2);
+            if points[0].x != x
+                || points[0].y != y
+                || points[1].x - points[0].x != w
+                || points[1].y - points[0].y != h
+                || IsWindowVisible(hwnd) == 0
+            {
+                REPAINT.set(true);
+            }
+        }
+        invalidate_child(parent, hwnd);
         MoveWindow(hwnd, x, y, w, h, 1);
+        invalidate_child(parent, hwnd);
     }
     true
 }
 
 fn hide(hwnd: HWND) {
-    if !hwnd.is_null() {
-        unsafe { ShowWindow(hwnd, SW_HIDE) };
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        let parent = GetParent(hwnd);
+        if !parent.is_null() {
+            invalidate_child(parent, hwnd);
+        }
+        if IsWindowVisible(hwnd) != 0 {
+            REPAINT.set(true);
+        }
+        ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+fn redraw_children() {
+    STATE.with(|state| {
+        let Ok(state) = state.try_borrow() else {
+            return;
+        };
+        if state.parent.is_null() {
+            return;
+        }
+        unsafe {
+            RedrawWindow(state.parent, null(), null_mut(), 0x0001 | 0x0080 | 0x0100);
+            for slot in &state.buttons {
+                if !slot.hwnd.is_null() {
+                    RedrawWindow(slot.hwnd, null(), null_mut(), 0x0001 | 0x0100 | 0x0004);
+                }
+            }
+        }
+    });
+}
+
+fn invalidate_child(parent: HWND, hwnd: HWND) {
+    unsafe {
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return;
+        }
+        let mut points = [
+            POINT {
+                x: rect.left,
+                y: rect.top,
+            },
+            POINT {
+                x: rect.right,
+                y: rect.bottom,
+            },
+        ];
+        MapWindowPoints(null_mut(), parent, points.as_mut_ptr(), 2);
+        rect.left = points[0].x;
+        rect.top = points[0].y;
+        rect.right = points[1].x;
+        rect.bottom = points[1].y;
+        InvalidateRect(parent, &rect, 1);
     }
 }
 
 fn ensure_font(state: &mut Detail, scale: f64) {
-    let (face, px) = system_message_font(scale);
+    let (font, px) = super::native_theme::ui_font(scale);
     if !state.font.is_null() && state.font_px == px {
+        unsafe { DeleteObject(font) };
         return;
     }
     unsafe {
         if !state.font.is_null() {
             DeleteObject(state.font);
         }
-        state.font = CreateFontIndirectW(&face);
+        if !state.glyph.is_null() {
+            DeleteObject(state.glyph);
+        }
+        state.font = font;
+        state.glyph = super::native_theme::glyph_font((18.0 * scale).round() as i32);
     }
     state.font_px = px;
 }
 
-fn system_message_font(scale: f64) -> (LOGFONTW, i32) {
-    let mut metrics = NONCLIENTMETRICSW {
-        cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
-        ..unsafe { std::mem::zeroed() }
-    };
-    let ok = unsafe {
-        SystemParametersInfoW(
-            SPI_GETNONCLIENTMETRICS,
-            metrics.cbSize,
-            &mut metrics as *mut _ as *mut _,
-            0,
-        )
-    };
-    let mut face = metrics.lfMessageFont;
-    if ok == 0 || face.lfFaceName[0] == 0 {
-        face = unsafe { std::mem::zeroed() };
-        let name = wide("Segoe UI");
-        face.lfFaceName[..name.len()].copy_from_slice(&name);
-        face.lfHeight = -((12.0 * scale).round() as i32).max(12);
-        face.lfWeight = FW_NORMAL as i32;
+pub(super) fn owns_edit(hwnd: HWND) -> bool {
+    STATE.with(|state| {
+        state
+            .try_borrow()
+            .ok()
+            .is_some_and(|state| state.edits.iter().any(|slot| slot.hwnd == hwnd))
+    })
+}
+
+pub(super) fn draw_item(item: &DRAWITEMSTRUCT) -> bool {
+    let id = item.CtlID as isize;
+    if !(BUTTON_ID..BUTTON_ID + MAX_BUTTONS as isize).contains(&id) {
+        return false;
     }
-    let px = face.lfHeight.unsigned_abs() as i32;
-    let px = if px < 12 { 12 } else { px };
-    if face.lfHeight < 0 {
-        face.lfHeight = -px;
-    } else {
-        face.lfHeight = px;
-    }
-    (face, px)
+    let (font, glyph) = STATE.with(|state| {
+        state
+            .try_borrow()
+            .ok()
+            .map(|state| (state.font, state.glyph))
+            .unwrap_or((null_mut(), null_mut()))
+    });
+    let label = window_text(item.hwndItem);
+    super::native_theme::draw_button(
+        item,
+        super::native_theme::button_glyph(&label),
+        font,
+        glyph,
+    );
+    true
 }
 
 unsafe fn create_button(parent: HWND, control: isize) -> HWND {
@@ -895,7 +1050,7 @@ unsafe fn create_button(parent: HWND, control: isize) -> HWND {
         0,
         windows_sys::w!("BUTTON"),
         windows_sys::w!(""),
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | BS_PUSHBUTTON as u32,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | BS_OWNERDRAW as u32,
         0,
         0,
         0,
@@ -1042,7 +1197,10 @@ fn focus_next(from: HWND) {
             .chain(state.combos.iter().map(|slot| slot.hwnd))
             .chain(state.edits.iter().map(|slot| slot.hwnd))
         {
-            if !slot.is_null() && unsafe { IsWindowVisible(slot) } != 0 {
+            if !slot.is_null()
+                && unsafe { IsWindowVisible(slot) } != 0
+                && unsafe { IsWindowEnabled(slot) } != 0
+            {
                 order.push(slot);
             }
         }

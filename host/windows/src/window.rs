@@ -39,6 +39,8 @@ mod native_sidebar_draw;
 mod native_settings;
 #[allow(unsafe_code)]
 mod native_detail;
+#[allow(unsafe_code)]
+mod native_theme;
 mod presents;
 mod service;
 mod session_end;

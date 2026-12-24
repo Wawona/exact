@@ -143,6 +143,10 @@ pub(super) fn sync<D: DataSource>(presenter: &mut Presenter<D>, scale: f64, dark
                         TVS_EX_DOUBLEBUFFER as usize,
                         TVS_EX_DOUBLEBUFFER as LPARAM,
                     );
+                    let tip = SendMessageW(state.tree, 0x1100 + 25, 0, 0) as HWND;
+                    if !tip.is_null() {
+                        SendMessageW(tip, 0x0418, 0, 360);
+                    }
                 }
             }
             if !state.tree.is_null() && state.images.list != 0 {

@@ -85,6 +85,9 @@ impl Tooltip {
                 ptr::null_mut(),
                 ptr::null(),
             );
+            if !self.hwnd.is_null() {
+                SendMessageW(self.hwnd, TTM_SETMAXTIPWIDTH, 0, 360);
+            }
         }
         !self.hwnd.is_null()
     }
