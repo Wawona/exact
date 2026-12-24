@@ -31,6 +31,8 @@ mod frames;
 mod lifecycle;
 #[allow(unsafe_code)]
 mod native_controls;
+#[allow(unsafe_code)]
+mod native_sidebar;
 mod presents;
 mod service;
 mod session_end;

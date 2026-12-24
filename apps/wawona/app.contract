@@ -617,7 +617,7 @@ component Wawona
                               if machinesNotice != ""
                                 button press=clearMachinesNotice testId="machines-notice" aria-label="Dismiss notice"
                                   text machinesNotice color="-exact-secondary-label"
-                              scroll flex=1 min-height=0 height="100%" overflow-x="hidden" display="flex" flex-direction="column" align-items="stretch" testId="wawona-windows-sidebar-scroll"
+                              scroll flex=1 min-height=0 height="100%" overflow-x="hidden" display="flex" flex-direction="column" align-items="stretch" testId="wawona-windows-sidebar-scroll" opacity=0 aria-hidden=true
                                 if taggedMachines.length == 0 and queryNorm == "" and tagFilter == ""
                                   column gap=8 padding=16 testId="machines-empty"
                                     text "No machines yet" color="-exact-label"

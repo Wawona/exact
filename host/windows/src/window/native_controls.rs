@@ -17,15 +17,17 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::Gdi::{
-        CreateFontW, DeleteObject, GetStockObject, GetSysColor, SelectObject, SetBkMode,
-        SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_BTNTEXT, DEFAULT_CHARSET,
-        DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HFONT, OUT_DEFAULT_PRECIS, TRANSPARENT,
+        CreateFontW, CreateSolidBrush, DeleteObject, FillRect, GetStockObject, GetSysColor,
+        SelectObject, SetBkColor, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+        COLOR_BTNTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE,
+        FW_NORMAL, HFONT, OUT_DEFAULT_PRECIS, TRANSPARENT,
     },
     UI::{
         Controls::{
             CloseThemeData, DrawThemeBackground, InitCommonControlsEx, OpenThemeData,
-            SetWindowTheme, DRAWITEMSTRUCT, ICC_STANDARD_CLASSES, ICC_WIN95_CLASSES,
-            INITCOMMONCONTROLSEX, ODS_DISABLED, ODS_FOCUS, ODS_HOTLIGHT, ODS_SELECTED,
+            SetWindowTheme, DRAWITEMSTRUCT, ICC_STANDARD_CLASSES, ICC_TREEVIEW_CLASSES,
+            ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX, ODS_DISABLED, ODS_FOCUS, ODS_HOTLIGHT,
+            ODS_SELECTED,
         },
         Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus},
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
@@ -33,8 +35,8 @@ use windows_sys::Win32::{
             CreateWindowExW, DestroyWindow, GetClientRect, GetWindowLongW, GetWindowTextLengthW,
             GetWindowTextW, MoveWindow, SendMessageW, SetWindowLongW, SetWindowTextW, ShowWindow,
             BN_CLICKED, BS_OWNERDRAW, EN_CHANGE, EN_SETFOCUS, ES_AUTOHSCROLL, GWL_STYLE, SW_HIDE,
-            SW_SHOW, WM_COMMAND, WM_DRAWITEM, WM_NCDESTROY, WM_SETFONT, WS_CHILD, WS_CLIPCHILDREN,
-            WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_TABSTOP, WS_VISIBLE,
+            SW_SHOW, WM_COMMAND, WM_CTLCOLOREDIT, WM_DRAWITEM, WM_NCDESTROY, WM_NOTIFY, WM_SETFONT,
+            WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_TABSTOP, WS_VISIBLE,
         },
     },
 };
@@ -53,6 +55,8 @@ thread_local! {
     static WAKE: RefCell<Option<EventLoopProxy<crate::accessibility::Event>>> = const { RefCell::new(None) };
     static GLYPH_FONT: Cell<HFONT> = const { Cell::new(null_mut()) };
     static SEARCH_HELD: Cell<bool> = const { Cell::new(false) };
+    static DARK: Cell<bool> = const { Cell::new(false) };
+    static SEARCH_BRUSH: Cell<isize> = const { Cell::new(0) };
 }
 
 enum Notice {
@@ -90,13 +94,14 @@ pub(super) fn install(window: isize, proxy: EventLoopProxy<crate::accessibility:
     unsafe {
         InitCommonControlsEx(&INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES,
+            dwICC: ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES | ICC_TREEVIEW_CLASSES,
         });
         let style = GetWindowLongW(window, GWL_STYLE) as u32 | WS_CLIPCHILDREN;
         SetWindowLongW(window, GWL_STYLE, style as i32);
         SetWindowSubclass(window, Some(heard), SUBCLASS_ID, 0);
     }
     STATE.with(|state| state.borrow_mut().parent = window);
+    super::native_sidebar::install(window as isize);
 }
 
 /// Place the native controls on the latest layout, clipped to the window.
@@ -116,13 +121,17 @@ pub(super) fn sync<D: DataSource>(presenter: &mut Presenter<D>, scale: f64) {
         }
         SEARCH_HELD.set(want_focus);
     });
+    let dark = presenter.dark();
+    DARK.set(dark);
+    super::native_sidebar::sync(presenter, scale, dark);
 }
 
 /// Apply queued native edits and the Settings press by node id.
 pub(super) fn apply<D: DataSource>(presenter: &mut Presenter<D>) -> bool {
+    let sidebar = super::native_sidebar::apply(presenter);
     let notices = QUEUE.with(|queue| queue.borrow_mut().drain(..).collect::<Vec<_>>());
     if notices.is_empty() {
-        return false;
+        return sidebar;
     }
     let mut search_text = None;
     let mut search_focus = false;
@@ -154,7 +163,7 @@ pub(super) fn apply<D: DataSource>(presenter: &mut Presenter<D>) -> bool {
             changed = true;
         }
     }
-    changed
+    sidebar || changed
 }
 
 fn focus_view<D: DataSource>(presenter: &mut Presenter<D>, id: ViewId) {
@@ -526,6 +535,18 @@ unsafe extern "system" fn heard(
                 wake();
             }
         }
+        WM_NOTIFY => {
+            if super::native_sidebar::notify(lparam) {
+                return 0;
+            }
+        }
+        WM_CTLCOLOREDIT => {
+            let edit = lparam as HWND;
+            let search = STATE.with(|state| state.borrow().search);
+            if !search.is_null() && edit == search {
+                return color_search(wparam);
+            }
+        }
         WM_DRAWITEM => {
             let item = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
             if item.CtlID as isize == SETTINGS_ID {
@@ -553,6 +574,11 @@ unsafe extern "system" fn heard(
             });
             GLYPH_FONT.set(null_mut());
             SEARCH_HELD.set(false);
+            super::native_sidebar::destroy();
+            let brush = SEARCH_BRUSH.replace(0);
+            if brush != 0 {
+                DeleteObject(brush as _);
+            }
         },
         _ => {}
     }
@@ -571,7 +597,12 @@ fn draw_settings(item: &DRAWITEMSTRUCT) {
         } else {
             1
         };
-        if theme != 0 {
+        let dark = DARK.get() && crate::appearance::contrast().is_none();
+        if dark {
+            let brush = CreateSolidBrush(0x002D_2D2D);
+            FillRect(item.hDC, &item.rcItem, brush);
+            DeleteObject(brush);
+        } else if theme != 0 {
             DrawThemeBackground(theme, item.hDC, 1, state, &item.rcItem, null());
             CloseThemeData(theme);
         }
@@ -585,7 +616,12 @@ fn draw_settings(item: &DRAWITEMSTRUCT) {
             SelectObject(item.hDC, font)
         };
         SetBkMode(item.hDC, TRANSPARENT as i32);
-        SetTextColor(item.hDC, GetSysColor(COLOR_BTNTEXT));
+        let glyph_color = if dark {
+            0x00F0_F0F0
+        } else {
+            GetSysColor(COLOR_BTNTEXT)
+        };
+        SetTextColor(item.hDC, glyph_color);
         let mut rect = item.rcItem;
         let glyph = [SETTINGS_GLYPH, 0];
         windows_sys::Win32::Graphics::Gdi::DrawTextW(
@@ -607,6 +643,33 @@ fn draw_settings(item: &DRAWITEMSTRUCT) {
             windows_sys::Win32::Graphics::Gdi::DrawFocusRect(item.hDC, &focus);
         }
     }
+}
+
+fn color_search(hdc: WPARAM) -> LRESULT {
+    let high_contrast = crate::appearance::contrast().is_some();
+    let dark = DARK.get() && !high_contrast;
+    let (back, text) = if high_contrast {
+        unsafe { (GetSysColor(COLOR_WINDOW), GetSysColor(COLOR_WINDOWTEXT)) }
+    } else if dark {
+        (0x0020_2020, 0x00F0_F0F0)
+    } else {
+        unsafe { (GetSysColor(COLOR_WINDOW), GetSysColor(COLOR_WINDOWTEXT)) }
+    };
+    unsafe {
+        SetTextColor(hdc as _, text);
+        SetBkColor(hdc as _, back);
+    }
+    let brush = SEARCH_BRUSH.get();
+    if brush != 0 {
+        unsafe { DeleteObject(brush as _) };
+    }
+    let brush = unsafe { CreateSolidBrush(back) } as isize;
+    SEARCH_BRUSH.set(brush);
+    brush
+}
+
+pub(super) fn wake_sidebar() {
+    wake();
 }
 
 fn wake() {
