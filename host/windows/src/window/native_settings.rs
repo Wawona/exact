@@ -489,8 +489,10 @@ fn place_check<D: DataSource>(
         state.check = unsafe { create_check(state.parent) };
     }
     let mut box_rect = rect;
-    if box_rect.2 < 20. {
-        box_rect.2 = 20.;
+    let right = box_rect.0 + box_rect.2;
+    if box_rect.2 < 44. {
+        box_rect.2 = 44.;
+        box_rect.0 = right - 44.;
     }
     if box_rect.3 < 20. {
         box_rect.3 = 20.;
