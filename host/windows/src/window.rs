@@ -78,6 +78,7 @@ struct App<D: DataSource> {
     touches: crate::touch::Touches,
     scale: f64,
     refit_after_scale: bool,
+    resize_repaint: bool,
     next_frame: Instant,
     redraw_pending: bool,
     service_wake: Option<Instant>,
@@ -391,6 +392,7 @@ pub(super) fn run<D: DataSource + Default + 'static, const DEVELOPMENT: bool>(
         dialogs: Default::default(),
         desktop,
         refit_after_scale: false,
+        resize_repaint: false,
         closing: false,
         ended: false,
         keep_running: opening.keep_running,
@@ -833,6 +835,9 @@ impl<D: DataSource + Default + 'static> App<D> {
         }
         if repaint_owed || p.dirty() {
             p.repaint();
+        }
+        if std::mem::take(&mut self.resize_repaint) {
+            window.request_redraw();
         }
         if self.frame_limit.is_some_and(|limit| self.frames >= limit) {
             // Bounded measurements write their per-frame log after the timed run.

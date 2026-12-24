@@ -414,6 +414,9 @@ impl<D: DataSource + Default + 'static> App<D> {
             !self.focused,
         );
         if !self.minimized {
+            // The resize frame can keep the previous field border. One more
+            // frame paints the laid-out geometry.
+            self.resize_repaint = true;
             window.request_redraw();
         }
         self.sync_fullscreen(None, crate::fullscreen::UpdateSource::External);

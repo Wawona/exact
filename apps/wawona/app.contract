@@ -580,7 +580,7 @@ component Wawona
                       row display="flex" align-items="center" gap=8 width="100%"
                         if isWearable and browsingMachines
                           text "Machines" font="-exact-headline" color="-exact-label" role="heading" aria-level=1 testId="wear-machines-title" flex=1 min-width=0 line-clamp=1
-                          button press=openSettings aria-label="Settings" testId="toolbar-settings"
+                          button press=openSettings aria-label="Settings" aria-hidden=isWindows testId="toolbar-settings"
                             image "symbol:settings"
                         else if browsingMachines
                           if isWindows
@@ -589,7 +589,7 @@ component Wawona
                           h1 "Machines" flex=1 font=(isWindows ? "-exact-title3" : "-exact-title1")
                           if not isWindows
                             input type="search" value=machineQuery input=searchMachines placeholder="Search" aria-label="Search machines" aria-keyshortcuts="Meta+f Control+f" title="Search machines" testId="machines-search" min-width=0
-                          button press=openSettings aria-label="Settings" testId="toolbar-settings" flex-shrink=0
+                          button press=openSettings aria-label="Settings" aria-hidden=isWindows testId="toolbar-settings" flex-shrink=0
                             image "symbol:settings"
                           button press=openAdd testId="machine-add" aria-label=(isWindows ? "Add machine" : "Pair remote") flex-shrink=0
                             image "symbol:add"
@@ -598,7 +598,7 @@ component Wawona
                           h1 tabLabel(activeClientTab) flex=1 min-width=0 line-clamp=1
                           button press=closeClientTab(activeClientTab) testId="session-close-active" aria-label="Close session"
                             image "symbol:close"
-                          button press=openSettings aria-label="Settings" testId="toolbar-settings"
+                          button press=openSettings aria-label="Settings" aria-hidden=isWindows testId="toolbar-settings"
                             image "symbol:settings"
                       if not isWearable and clientTabEncs.length > 0
                         row role="tablist" testId="wwn.client.tabs" aria-label="Client sessions" width="100%"
@@ -612,10 +612,8 @@ component Wawona
                         row flex=1 min-height=0 width="100%" overflow="hidden" key=machinesKey testId="wawona-windows-machines"
                           if sidebarVisible or not isWide
                             column width=(isWide ? `${sidebarPx}px` : "100%") min-width=0 max-width=(isWide ? "28%" : "100%") min-height=0 overflow="hidden" padding="10px 8px 8px 10px" box-sizing="border-box" display=((not isWide and selectedMachine != "") ? "none" : "flex") flex-direction="column" gap=8 testId="wawona-windows-sidebar"
-                              row align-items="center" gap=6 width="100%" min-width=0
-                                input id="machines-search" type="search" value=machineQuery input=searchMachines placeholder="Search" aria-label="Search machines" title="Search machines" testId="machines-search" flex=1 min-width=0 box-sizing="border-box"
-                                button press=focusMachineSearch aria-label="Focus search" aria-keyshortcuts="Control+f" testId="machines-search-shortcut" flex-shrink=0
-                                  image "symbol:search"
+                              row align-items="center" gap=6 width="100%" min-width=0 overflow="hidden"
+                                input id="machines-search" type="search" value=machineQuery input=searchMachines placeholder="Search" aria-label="Search machines" title="Search machines" testId="machines-search" flex=1 min-width=0 width="100%" max-width="100%" box-sizing="border-box" opacity=0
                               if machinesNotice != ""
                                 button press=clearMachinesNotice testId="machines-notice" aria-label="Dismiss notice"
                                   text machinesNotice color="-exact-secondary-label"

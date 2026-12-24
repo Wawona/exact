@@ -2,11 +2,11 @@
 //!
 //! The contract stays host-independent. This module places a real `EDIT` on
 //! each shown `input type="search"` and a real `BUTTON` on each shown button
-//! whose face is `symbol:settings`. Typing and the button press stay in those
-//! controls, then reach the presenter as the same focus and key path a person
-//! uses on the painted field.
+//! whose face is `symbol:settings`. Edits and the button press reach the
+//! presenter by node id: focus, value, and press. The painted search stays in
+//! the tree for layout and is not shown beside the native field.
 
-use exact_kernel::{NodeType, PropId};
+use exact_kernel::{NodeType, PropId, ViewId};
 use exact_painted::Presenter;
 use exact_runner::DataSource;
 use std::{
@@ -15,11 +15,11 @@ use std::{
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+    Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::Gdi::{
-        CreateFontW, DeleteObject, GetStockObject, SelectObject, SetBkMode, SetTextColor,
-        CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE,
-        FW_NORMAL, HFONT, OUT_DEFAULT_PRECIS, TRANSPARENT,
+        CreateFontW, DeleteObject, GetStockObject, GetSysColor, SelectObject, SetBkMode,
+        SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_BTNTEXT, DEFAULT_CHARSET,
+        DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HFONT, OUT_DEFAULT_PRECIS, TRANSPARENT,
     },
     UI::{
         Controls::{
@@ -27,14 +27,14 @@ use windows_sys::Win32::{
             SetWindowTheme, DRAWITEMSTRUCT, ICC_STANDARD_CLASSES, ICC_WIN95_CLASSES,
             INITCOMMONCONTROLSEX, ODS_DISABLED, ODS_FOCUS, ODS_HOTLIGHT, ODS_SELECTED,
         },
-        Input::KeyboardAndMouse::EnableWindow,
+        Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus},
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, GetWindowLongW, GetWindowTextW, MoveWindow,
-            SendMessageW, SetWindowLongW, SetWindowTextW, ShowWindow, BN_CLICKED, BS_OWNERDRAW,
-            EN_CHANGE, EN_SETFOCUS, ES_AUTOHSCROLL, GWL_STYLE, SW_HIDE, SW_SHOW, WM_COMMAND,
-            WM_DRAWITEM, WM_NCDESTROY, WM_SETFONT, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-            WS_EX_CLIENTEDGE, WS_TABSTOP, WS_VISIBLE,
+            CreateWindowExW, DestroyWindow, GetClientRect, GetWindowLongW, GetWindowTextLengthW,
+            GetWindowTextW, MoveWindow, SendMessageW, SetWindowLongW, SetWindowTextW, ShowWindow,
+            BN_CLICKED, BS_OWNERDRAW, EN_CHANGE, EN_SETFOCUS, ES_AUTOHSCROLL, GWL_STYLE, SW_HIDE,
+            SW_SHOW, WM_COMMAND, WM_DRAWITEM, WM_NCDESTROY, WM_SETFONT, WS_CHILD, WS_CLIPCHILDREN,
+            WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_TABSTOP, WS_VISIBLE,
         },
     },
 };
@@ -51,6 +51,8 @@ thread_local! {
     static SYNCING: Cell<bool> = const { Cell::new(false) };
     static STATE: RefCell<Controls> = const { RefCell::new(Controls::empty()) };
     static WAKE: RefCell<Option<EventLoopProxy<crate::accessibility::Event>>> = const { RefCell::new(None) };
+    static GLYPH_FONT: Cell<HFONT> = const { Cell::new(null_mut()) };
+    static SEARCH_HELD: Cell<bool> = const { Cell::new(false) };
 }
 
 enum Notice {
@@ -63,13 +65,9 @@ struct Controls {
     parent: HWND,
     search: HWND,
     settings: HWND,
-    search_id: Option<exact_kernel::ViewId>,
-    settings_id: Option<exact_kernel::ViewId>,
-    search_box: (f32, f32, f32, f32),
-    settings_box: (f32, f32, f32, f32),
     ui_font: HFONT,
     glyph_font: HFONT,
-    glyph_face: &'static str,
+    font_px: i32,
 }
 
 impl Controls {
@@ -78,13 +76,9 @@ impl Controls {
             parent: null_mut(),
             search: null_mut(),
             settings: null_mut(),
-            search_id: None,
-            settings_id: None,
-            search_box: (0., 0., 0., 0.),
-            settings_box: (0., 0., 0., 0.),
             ui_font: null_mut(),
             glyph_font: null_mut(),
-            glyph_face: "",
+            font_px: 0,
         }
     }
 }
@@ -105,7 +99,7 @@ pub(super) fn install(window: isize, proxy: EventLoopProxy<crate::accessibility:
     STATE.with(|state| state.borrow_mut().parent = window);
 }
 
-/// Place the native controls on the latest painted boxes.
+/// Place the native controls on the latest layout, clipped to the window.
 pub(super) fn sync<D: DataSource>(presenter: &mut Presenter<D>, scale: f64) {
     let found = find_targets(presenter);
     STATE.with(|state| {
@@ -116,17 +110,15 @@ pub(super) fn sync<D: DataSource>(presenter: &mut Presenter<D>, scale: f64) {
         ensure_fonts(&mut state, scale);
         place_search(&mut state, presenter, found.search, scale);
         place_settings(&mut state, found.settings, scale);
-        if found.search_focused {
-            if !state.search.is_null() {
-                unsafe {
-                    windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(state.search);
-                };
-            }
+        let want_focus = found.search_focused && found.search.is_some();
+        if want_focus && !SEARCH_HELD.get() && !state.search.is_null() {
+            unsafe { SetFocus(state.search) };
         }
+        SEARCH_HELD.set(want_focus);
     });
 }
 
-/// Apply queued native edits and the Settings press.
+/// Apply queued native edits and the Settings press by node id.
 pub(super) fn apply<D: DataSource>(presenter: &mut Presenter<D>) -> bool {
     let notices = QUEUE.with(|queue| queue.borrow_mut().drain(..).collect::<Vec<_>>());
     if notices.is_empty() {
@@ -142,45 +134,39 @@ pub(super) fn apply<D: DataSource>(presenter: &mut Presenter<D>) -> bool {
             Notice::Settings => settings = true,
         }
     }
-    let notices = search_focus
-        .then_some(Notice::SearchFocus)
-        .into_iter()
-        .chain(search_text.map(Notice::Search))
-        .chain(settings.then_some(Notice::Settings));
-    let (search_id, settings_id, search_box, settings_box) = STATE.with(|state| {
-        let state = state.borrow();
-        (
-            state.search_id,
-            state.settings_id,
-            state.search_box,
-            state.settings_box,
-        )
-    });
+    let found = find_targets(presenter);
     let mut changed = false;
-    for notice in notices {
-        match notice {
-            Notice::SearchFocus => {
-                if search_id.is_some() {
-                    click(presenter, search_box);
-                    changed = true;
-                }
-            }
-            Notice::Search(text) => {
-                if search_id.is_some() {
-                    click(presenter, search_box);
-                    replace_search(presenter, &text);
-                    changed = true;
-                }
-            }
-            Notice::Settings => {
-                if settings_id.is_some() {
-                    click(presenter, settings_box);
-                    changed = true;
-                }
-            }
+    if search_focus {
+        if let Some((id, _)) = found.search {
+            focus_view(presenter, id);
+            changed = true;
+        }
+    }
+    if let Some(text) = search_text {
+        if let Some((id, _)) = found.search {
+            let _ = presenter.type_text(id, &text);
+            changed = true;
+        }
+    }
+    if settings {
+        if let Some((id, _)) = found.settings {
+            let _ = presenter.tap(id);
+            changed = true;
         }
     }
     changed
+}
+
+fn focus_view<D: DataSource>(presenter: &mut Presenter<D>, id: ViewId) {
+    let access = presenter
+        .access_told()
+        .iter()
+        .find(|node| node.view == id)
+        .map(|node| node.id);
+    if let Some(access) = access {
+        let now = presenter.host().now();
+        presenter.access_focus_node(access, now);
+    }
 }
 
 fn find_targets<D: DataSource>(presenter: &mut Presenter<D>) -> Found {
@@ -205,30 +191,63 @@ fn find_targets<D: DataSource>(presenter: &mut Presenter<D>) -> Found {
     }
     if let Some(id) = search {
         if let Some(rect) = presenter.rect_of(id) {
+            let rect = clip_to_ancestors(presenter, id, rect);
             if rect.2 > 1. && rect.3 > 1. {
-                found.search = Some((id, (rect.0, rect.1, rect.2, rect.3)));
+                found.search = Some((id, rect));
                 found.search_focused = focused == Some(id);
             }
         }
     }
     if let Some(id) = settings {
         if let Some(rect) = presenter.rect_of(id) {
+            let rect = clip_to_ancestors(presenter, id, rect);
             if rect.2 > 1. && rect.3 > 1. {
-                found.settings = Some((id, (rect.0, rect.1, rect.2, rect.3)));
+                found.settings = Some((id, rect));
             }
         }
     }
     found
 }
 
+fn clip_to_ancestors<D: DataSource>(
+    presenter: &mut Presenter<D>,
+    id: ViewId,
+    mut rect: (f32, f32, f32, f32),
+) -> (f32, f32, f32, f32) {
+    let mut parent = presenter
+        .host()
+        .kernel()
+        .node(id)
+        .and_then(|node| node.parent);
+    while let Some(parent_id) = parent {
+        if let Some(bound) = presenter.rect_of(parent_id) {
+            rect = intersect(rect, bound);
+        }
+        parent = presenter
+            .host()
+            .kernel()
+            .node(parent_id)
+            .and_then(|node| node.parent);
+    }
+    rect
+}
+
+fn intersect(rect: (f32, f32, f32, f32), bound: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+    let left = rect.0.max(bound.0);
+    let top = rect.1.max(bound.1);
+    let right = (rect.0 + rect.2).min(bound.0 + bound.2);
+    let bottom = (rect.1 + rect.3).min(bound.1 + bound.3);
+    (left, top, (right - left).max(0.), (bottom - top).max(0.))
+}
+
 #[derive(Default)]
 struct Found {
-    search: Option<(exact_kernel::ViewId, (f32, f32, f32, f32))>,
-    settings: Option<(exact_kernel::ViewId, (f32, f32, f32, f32))>,
+    search: Option<(ViewId, (f32, f32, f32, f32))>,
+    settings: Option<(ViewId, (f32, f32, f32, f32))>,
     search_focused: bool,
 }
 
-fn settings_face<D: DataSource>(presenter: &Presenter<D>, id: exact_kernel::ViewId) -> bool {
+fn settings_face<D: DataSource>(presenter: &Presenter<D>, id: ViewId) -> bool {
     let Some(node) = presenter.host().kernel().node(id) else {
         return false;
     };
@@ -243,20 +262,21 @@ fn settings_face<D: DataSource>(presenter: &Presenter<D>, id: exact_kernel::View
 fn place_search<D: DataSource>(
     state: &mut Controls,
     presenter: &Presenter<D>,
-    target: Option<(exact_kernel::ViewId, (f32, f32, f32, f32))>,
+    target: Option<(ViewId, (f32, f32, f32, f32))>,
     scale: f64,
 ) {
     let Some((id, rect)) = target else {
         hide(state.search);
-        state.search_id = None;
+        SEARCH_HELD.set(false);
         return;
     };
     if state.search.is_null() {
         state.search = unsafe { create_search(state.parent, state.ui_font) };
     }
-    state.search_id = Some(id);
-    state.search_box = rect;
-    place(state.search, rect, scale);
+    if !place(state.parent, state.search, rect, scale) {
+        hide(state.search);
+        return;
+    }
     let value = presenter
         .host()
         .kernel()
@@ -275,9 +295,7 @@ fn place_search<D: DataSource>(
         SendMessageW(state.search, WM_SETFONT, state.ui_font as usize, 1);
         let cue = wide(&placeholder);
         SendMessageW(state.search, EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
-        if windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() != state.search
-            && window_text(state.search) != value
-        {
+        if GetFocus() != state.search && window_text(state.search) != value {
             SYNCING.set(true);
             SetWindowTextW(state.search, wide(&value).as_ptr());
             SYNCING.set(false);
@@ -288,86 +306,86 @@ fn place_search<D: DataSource>(
 
 fn place_settings(
     state: &mut Controls,
-    target: Option<(exact_kernel::ViewId, (f32, f32, f32, f32))>,
+    target: Option<(ViewId, (f32, f32, f32, f32))>,
     scale: f64,
 ) {
-    let Some((id, rect)) = target else {
+    let Some((_, rect)) = target else {
         hide(state.settings);
-        state.settings_id = None;
         return;
     };
     if state.settings.is_null() {
         state.settings = unsafe { create_settings(state.parent, state.glyph_font) };
     }
-    state.settings_id = Some(id);
-    state.settings_box = rect;
-    place(state.settings, rect, scale);
-    unsafe { ShowWindow(state.settings, SW_SHOW) };
-}
-
-fn click<D: DataSource>(presenter: &mut Presenter<D>, rect: (f32, f32, f32, f32)) {
-    let x = rect.0 + rect.2 / 2.;
-    let y = rect.1 + rect.3 / 2.;
-    let now = presenter.host().now();
-    let _ = presenter.pointer_down(x, y, now);
-    let _ = presenter.pointer_up(x, y, now + 1.);
-}
-
-fn replace_search<D: DataSource>(presenter: &mut Presenter<D>, text: &str) {
-    let current = presenter
-        .focus()
-        .and_then(|id| presenter.host().kernel().node(id))
-        .and_then(|node| node.props.str(PropId::Value))
-        .unwrap_or("")
-        .to_string();
-    if current == text {
+    if !place(state.parent, state.settings, rect, scale) {
+        hide(state.settings);
         return;
     }
-    let now = presenter.host().now();
-    if let Some(suffix) = text.strip_prefix(&current) {
-        for (index, ch) in suffix.chars().enumerate() {
-            presenter.key(Some(ch), false, now + index as f64);
-        }
-        return;
-    }
-    for index in 0..current.chars().count() {
-        presenter.key(None, true, now + index as f64);
-    }
-    let start = now + current.chars().count() as f64 + 1.;
-    for (index, ch) in text.chars().enumerate() {
-        presenter.key(Some(ch), false, start + index as f64);
+    unsafe {
+        SendMessageW(state.settings, WM_SETFONT, state.glyph_font as usize, 1);
+        ShowWindow(state.settings, SW_SHOW);
     }
 }
 
 fn ensure_fonts(state: &mut Controls, scale: f64) {
-    if !state.ui_font.is_null() {
+    let px = (14.0 * scale).round() as i32;
+    if !state.ui_font.is_null() && state.font_px == px {
         return;
     }
-    let px = (14.0 * scale).round() as i32;
+    unsafe {
+        if !state.ui_font.is_null() {
+            DeleteObject(state.ui_font);
+        }
+        if !state.glyph_font.is_null() {
+            DeleteObject(state.glyph_font);
+        }
+    }
     state.ui_font = unsafe { font("Segoe UI", px) };
     let glyph_px = (16.0 * scale).round() as i32;
     let fluent = unsafe { font("Segoe Fluent Icons", glyph_px) };
     if face_is(fluent, "Segoe Fluent Icons") {
         state.glyph_font = fluent;
-        state.glyph_face = "Segoe Fluent Icons";
     } else {
         unsafe { DeleteObject(fluent) };
         state.glyph_font = unsafe { font("Segoe MDL2 Assets", glyph_px) };
-        state.glyph_face = "Segoe MDL2 Assets";
+    }
+    state.font_px = px;
+    GLYPH_FONT.set(state.glyph_font);
+    if !state.search.is_null() {
+        unsafe { SendMessageW(state.search, WM_SETFONT, state.ui_font as usize, 1) };
     }
 }
 
-fn place(hwnd: HWND, rect: (f32, f32, f32, f32), scale: f64) {
+fn place(parent: HWND, hwnd: HWND, rect: (f32, f32, f32, f32), scale: f64) -> bool {
     if hwnd.is_null() {
-        return;
+        return false;
     }
-    let x = (rect.0 as f64 * scale).round() as i32;
-    let y = (rect.1 as f64 * scale).round() as i32;
-    let w = (rect.2 as f64 * scale).round().max(1.) as i32;
-    let h = (rect.3 as f64 * scale).round().max(1.) as i32;
+    let mut x = (rect.0 as f64 * scale).round() as i32;
+    let mut y = (rect.1 as f64 * scale).round() as i32;
+    let mut w = (rect.2 as f64 * scale).round().max(1.) as i32;
+    let mut h = (rect.3 as f64 * scale).round().max(1.) as i32;
+    let mut client = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
     unsafe {
+        if GetClientRect(parent, &mut client) != 0 {
+            let left = x.max(client.left);
+            let top = y.max(client.top);
+            let right = (x + w).min(client.right);
+            let bottom = (y + h).min(client.bottom);
+            x = left;
+            y = top;
+            w = right - left;
+            h = bottom - top;
+        }
+        if w < 8 || h < 8 {
+            return false;
+        }
         MoveWindow(hwnd, x, y, w, h, 1);
     }
+    true
 }
 
 fn hide(hwnd: HWND) {
@@ -471,9 +489,13 @@ fn wide(text: &str) -> Vec<u16> {
 
 fn window_text(hwnd: HWND) -> String {
     unsafe {
-        let mut buf = [0u16; 512];
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; len as usize + 1];
         let count = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-        String::from_utf16_lossy(&buf[..count as usize])
+        String::from_utf16_lossy(&buf[..count.max(0) as usize])
     }
 }
 
@@ -529,6 +551,8 @@ unsafe extern "system" fn heard(
                 }
                 *state = Controls::empty();
             });
+            GLYPH_FONT.set(null_mut());
+            SEARCH_HELD.set(false);
         },
         _ => {}
     }
@@ -551,7 +575,7 @@ fn draw_settings(item: &DRAWITEMSTRUCT) {
             DrawThemeBackground(theme, item.hDC, 1, state, &item.rcItem, null());
             CloseThemeData(theme);
         }
-        let font = STATE.with(|state| state.borrow().glyph_font);
+        let font = GLYPH_FONT.get();
         let previous = if font.is_null() {
             SelectObject(
                 item.hDC,
@@ -561,7 +585,7 @@ fn draw_settings(item: &DRAWITEMSTRUCT) {
             SelectObject(item.hDC, font)
         };
         SetBkMode(item.hDC, TRANSPARENT as i32);
-        SetTextColor(item.hDC, 0x000000);
+        SetTextColor(item.hDC, GetSysColor(COLOR_BTNTEXT));
         let mut rect = item.rcItem;
         let glyph = [SETTINGS_GLYPH, 0];
         windows_sys::Win32::Graphics::Gdi::DrawTextW(
