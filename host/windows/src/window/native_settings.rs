@@ -114,6 +114,7 @@ struct Settings {
     combo_values: Vec<String>,
     scroll_id: ViewId,
     scroll_rect: (f32, f32, f32, f32),
+    scroll_pos: f32,
 }
 
 impl Settings {
@@ -137,6 +138,7 @@ impl Settings {
             combo_values: Vec::new(),
             scroll_id: 0,
             scroll_rect: (0., 0., 0., 0.),
+            scroll_pos: 0.,
         }
     }
 }
@@ -342,7 +344,12 @@ pub(super) fn vscroll(wparam: WPARAM, lparam: LPARAM) -> bool {
                 n_track_pos: 0,
             };
             unsafe { GetScrollInfo(scroll, SB_CTL, &mut info) };
-            let current = presenter_scroll_guess(id);
+            let current = STATE.with(|state| {
+                state
+                    .try_borrow()
+                    .map(|state| state.scroll_pos)
+                    .unwrap_or(0.)
+            });
             (info.n_track_pos as f32) - current
         }
         _ => return true,
@@ -602,6 +609,7 @@ fn place_scroll<D: DataSource>(
     }
     state.scroll_id = id;
     state.scroll_rect = rect;
+    state.scroll_pos = pos as f32;
 }
 
 fn nav_port<D: DataSource>(presenter: &mut Presenter<D>) -> Option<(ViewId, (f32, f32, f32, f32))> {
@@ -611,21 +619,19 @@ fn nav_port<D: DataSource>(presenter: &mut Presenter<D>) -> Option<(ViewId, (f32
 fn content_port<D: DataSource>(
     presenter: &mut Presenter<D>,
 ) -> Option<(ViewId, (f32, f32, f32, f32))> {
-    let rows = presenter.host().kernel().rows(None).unwrap_or_default();
-    for row in rows {
-        let Some(node) = presenter.host().kernel().node(row.id) else {
-            continue;
-        };
-        let Some(test_id) = node.props.str(PropId::TestId) else {
-            continue;
-        };
-        if test_id.starts_with("wawona-settings-") && test_id != "wawona-settings-catalog" {
-            let id = node.id;
-            if let Some(rect) = presenter.rect_of(id) {
-                if rect.2 > 8. && rect.3 > 8. {
-                    return Some((id, rect));
-                }
-            }
+    for section in [
+        "display",
+        "input",
+        "graphics",
+        "environment",
+        "permissions",
+        "bridge",
+        "ssh",
+        "about",
+        "dependencies",
+    ] {
+        if let Some(found) = find_rect(presenter, &format!("wawona-settings-{section}")) {
+            return Some(found);
         }
     }
     None
@@ -714,6 +720,10 @@ fn content_overflow<D: DataSource>(
     id: ViewId,
     rect: (f32, f32, f32, f32),
 ) -> f32 {
+    let under = presenter.scrollers_at(rect.0 + rect.2 * 0.5, rect.1 + 8.0);
+    if let Some(scroller) = under.chain.iter().find(|scroller| scroller.id == id) {
+        return scroller.max.1.max(0.);
+    }
     let mut ids = Vec::new();
     gather_ids_mut(presenter, id, &mut ids);
     let mut bottom = rect.1 + rect.3;
@@ -1144,10 +1154,6 @@ unsafe fn font(px: i32, weight: i32, face_name: &str) -> HFONT {
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
-}
-
-fn presenter_scroll_guess(_id: ViewId) -> f32 {
-    0.
 }
 
 fn wake() {

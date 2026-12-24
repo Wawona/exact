@@ -826,7 +826,7 @@ component Wawona
                     if not isWearable
                       h1 "Settings" flex=1
                   if isWindows
-                    scroll id=`content-${e.id}` flex=1 min-height=0 testId="wawona-windows-settings-nav" opacity=0
+                    scroll id=`content-${e.id}` flex=1 min-height=0 overflow-y="hidden" scrollbar-width="none" testId="wawona-windows-settings-nav" opacity=0
                       SettingsCatalogList(active="", open=openSection, wear=isWearable, native=true, cloudSync=showCloudSync, desktop=showDesktop)
                   else
                     scroll id=`content-${e.id}` flex=1 min-height=0 testId="wawona-settings"
@@ -847,9 +847,9 @@ component Wawona
                         text "Done"
                   if isWindows and isWide
                     row flex=1 min-height=0 width="100%" overflow="hidden" testId="wawona-windows-settings"
-                      scroll width="220px" min-width=180 max-width="32%" min-height=0 height="100%" overflow-x="hidden" testId="wawona-windows-settings-nav" opacity=0
+                      scroll width="220px" min-width=180 max-width="32%" min-height=0 height="100%" overflow-x="hidden" overflow-y="hidden" scrollbar-width="none" testId="wawona-windows-settings-nav" opacity=0
                         SettingsCatalogList(active=sectionId, open=openSection, wear=false, native=true, cloudSync=showCloudSync, desktop=showDesktop)
-                      scroll id=`content-${e.id}` flex=1 min-height=0 min-width=0 testId=`wawona-settings-${sectionId}`
+                      scroll id=`content-${e.id}` flex=1 min-height=0 min-width=0 scrollbar-width="none" testId=`wawona-settings-${sectionId}`
                         SettingsSectionForm(sectionId=sectionId, windows=isWindows, colorOperations=colorOperations, setColorOperations=setColorOperations, forceSsd=forceSsd, setForceSsd=setForceSsd, respectSafeArea=respectSafeArea, setRespectSafeArea=setRespectSafeArea, compositorBackend=compositorBackend, setCompositorBackend=setCompositorBackend, nestedCompositors=nestedCompositors, setNestedCompositors=setNestedCompositors, multipleClients=multipleClients, setMultipleClients=setMultipleClients, touchInputType=touchInputType, setTouchInputType=setTouchInputType, showVirtualCursor=showVirtualCursor, setShowVirtualCursor=setShowVirtualCursor, touchPointerEmulation=touchPointerEmulation, setTouchPointerEmulation=setTouchPointerEmulation, touchpadMode=touchpadMode, setTouchpadMode=setTouchpadMode, swapCmdWithAlt=swapCmdWithAlt, setSwapCmdWithAlt=setSwapCmdWithAlt, universalClipboard=universalClipboard, setUniversalClipboard=setUniversalClipboard, shakeToClose=shakeToClose, setShakeToClose=setShakeToClose, swipeBackToClose=swipeBackToClose, setSwipeBackToClose=setSwipeBackToClose, sessionThumbnails=sessionThumbnails, setSessionThumbnails=setSessionThumbnails, rootlessWindows=rootlessWindows, setRootlessWindows=setRootlessWindows, iCloudSync=iCloudSync, setICloudSync=setICloudSync, iCloudDriveHome=iCloudDriveHome, setICloudDriveHome=setICloudDriveHome, desktopReplacement=desktopReplacement, setDesktopReplacement=setDesktopReplacement, openPrivacySettings=openPrivacySettings, openAtLogin=openAtLogin, setOpenAtLogin=setOpenAtLogin, menubarTray=menubarTray, setMenubarTray=setMenubarTray, openLaunchAgents=openLaunchAgents, checkForUpdates=checkForUpdates, setCheckForUpdates=setCheckForUpdates, checkForUpdatesNow=checkForUpdatesNow, guestRuntime=guestRuntime, setGuestRuntime=setGuestRuntime, bridgeControlSock=bridgeControlSock, setBridgeControlSock=setBridgeControlSock, sshEnabled=sshEnabled, setSshEnabled=setSshEnabled, sshHost=sshHost, setSshHost=setSshHost, sshUser=sshUser, setSshUser=setSshUser, sshPort=sshPort, setSshPort=setSshPort, sshAuthMethod=sshAuthMethod, setSshAuthMethod=setSshAuthMethod, logLevel=logLevel, setLogLevel=setLogLevel)
                   else
                     if isWide
