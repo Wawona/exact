@@ -30,14 +30,14 @@ use windows_sys::Win32::{
             TVM_INSERTITEMW, TVM_SELECTITEM, TVM_SETBKCOLOR, TVM_SETITEMHEIGHT, TVM_SETTEXTCOLOR,
             TVN_SELCHANGEDW, TVS_FULLROWSELECT, TVS_NOHSCROLL, TVS_SHOWSELALWAYS,
         },
-        Input::KeyboardAndMouse::{GetFocus, SetFocus, VK_ESCAPE},
+        Input::KeyboardAndMouse::{GetFocus, GetKeyState, SetFocus, VK_ESCAPE, VK_SHIFT, VK_TAB},
         Shell::{DefSubclassProc, SetWindowSubclass},
         WindowsAndMessaging::{
             CreateWindowExW, DestroyWindow, GetClientRect, GetParent, GetWindowLongW,
             GetWindowRect, IsWindowVisible, MoveWindow, SendMessageW,
             SetWindowLongW, SetWindowTextW, ShowWindow, BM_GETCHECK, BM_SETCHECK, BN_CLICKED,
             BS_AUTOCHECKBOX, CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL,
-            CB_RESETCONTENT, CB_SETCURSEL, GWL_STYLE, SW_HIDE, SW_SHOW, WM_CTLCOLORBTN,
+            CB_RESETCONTENT, CB_SETCURSEL, GWL_STYLE, MSG, SW_HIDE, SW_SHOW, WM_CTLCOLORBTN,
             WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_KEYDOWN, WM_NOTIFY,
             WM_SETFONT, WS_CHILD, WS_CLIPSIBLINGS, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
         },
@@ -146,6 +146,27 @@ impl Settings {
 /// Remember the app window that owns the Settings controls.
 pub(super) fn install(parent: isize) {
     STATE.with(|state| state.borrow_mut().parent = parent as HWND);
+}
+
+/// Move Tab among the Settings controls before the window loop sees the key.
+pub(super) fn hook_tab(message: *const std::ffi::c_void) -> bool {
+    let Some(message) = (unsafe { message.cast::<MSG>().as_ref() }) else {
+        return false;
+    };
+    if message.message != WM_KEYDOWN || message.wParam != VK_TAB as usize {
+        return false;
+    }
+    let ours = STATE.with(|state| {
+        let Ok(state) = state.try_borrow() else {
+            return false;
+        };
+        [state.nav, state.check, state.combo].contains(&message.hwnd)
+    });
+    if !ours {
+        return false;
+    }
+    focus_next(message.hwnd);
+    true
 }
 
 /// Place the Settings controls on the latest layout.
@@ -954,7 +975,60 @@ unsafe extern "system" fn nav_keys(
         wake();
         return 0;
     }
+    if message == WM_KEYDOWN && wparam == VK_TAB as usize {
+        focus_next(hwnd);
+        return 0;
+    }
     DefSubclassProc(hwnd, message, wparam, lparam)
+}
+
+unsafe extern "system" fn control_keys(
+    hwnd: HWND,
+    message: u32,
+    wparam: usize,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    if message == WM_KEYDOWN && wparam == VK_ESCAPE as usize {
+        QUEUE.with(|queue| queue.borrow_mut().push(Notice::Escape));
+        wake();
+        return 0;
+    }
+    if message == WM_KEYDOWN && wparam == VK_TAB as usize {
+        focus_next(hwnd);
+        return 0;
+    }
+    DefSubclassProc(hwnd, message, wparam, lparam)
+}
+
+fn focus_next(from: HWND) {
+    let back = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
+    let next = STATE.with(|state| {
+        let Ok(state) = state.try_borrow() else {
+            return null_mut();
+        };
+        let mut order = [null_mut(); 3];
+        let mut count = 0;
+        for hwnd in [state.nav, state.check, state.combo] {
+            if !hwnd.is_null() && unsafe { IsWindowVisible(hwnd) } != 0 {
+                order[count] = hwnd;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return null_mut();
+        }
+        let index = order[..count]
+            .iter()
+            .position(|hwnd| *hwnd == from)
+            .unwrap_or(0);
+        let step = if back { count - 1 } else { 1 };
+        order[(index + step) % count]
+    });
+    if !next.is_null() {
+        unsafe { SetFocus(next) };
+    }
 }
 
 fn ensure_fonts(state: &mut Settings, scale: f64, dark: bool) {
@@ -1110,6 +1184,7 @@ unsafe fn create_check(parent: HWND) -> HWND {
     );
     if !hwnd.is_null() {
         SetWindowTheme(hwnd, windows_sys::w!("Explorer"), null());
+        unsafe { SetWindowSubclass(hwnd, Some(control_keys), 2, 0) };
     }
     hwnd
 }
@@ -1131,6 +1206,7 @@ unsafe fn create_combo(parent: HWND) -> HWND {
     );
     if !hwnd.is_null() {
         SetWindowTheme(hwnd, windows_sys::w!("Explorer"), null());
+        unsafe { SetWindowSubclass(hwnd, Some(control_keys), 2, 0) };
     }
     hwnd
 }

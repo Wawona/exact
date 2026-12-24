@@ -303,6 +303,9 @@ pub(super) fn run<D: DataSource + Default + 'static, const DEVELOPMENT: bool>(
     let ime_message = ime.message_hook();
     // Winit keeps one hook; replacing it would lose composition completion on clicks.
     builder.with_msg_hook(move |message| {
+        if native_settings::hook_tab(message) {
+            return true;
+        }
         if field_message(message) {
             return true;
         }
