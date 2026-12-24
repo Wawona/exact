@@ -33,10 +33,11 @@ use windows_sys::Win32::{
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
             CreateWindowExW, DestroyWindow, GetClientRect, GetWindowLongW, GetWindowTextLengthW,
-            GetWindowTextW, MoveWindow, SendMessageW, SetWindowLongW, SetWindowTextW, ShowWindow,
-            BN_CLICKED, BS_OWNERDRAW, EN_CHANGE, EN_SETFOCUS, ES_AUTOHSCROLL, GWL_STYLE, SW_HIDE,
-            SW_SHOW, WM_COMMAND, WM_CTLCOLOREDIT, WM_DRAWITEM, WM_NCDESTROY, WM_NOTIFY, WM_SETFONT,
-            WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_TABSTOP, WS_VISIBLE,
+            GetWindowTextW, IsWindowVisible, MoveWindow, SendMessageW, SetWindowLongW,
+            SetWindowTextW, ShowWindow, BN_CLICKED, BS_OWNERDRAW, EN_CHANGE, EN_SETFOCUS,
+            ES_AUTOHSCROLL, GWL_STYLE, SW_HIDE, SW_SHOW, WM_COMMAND, WM_CTLCOLOREDIT, WM_DRAWITEM,
+            WM_NCDESTROY, WM_NOTIFY, WM_SETFONT, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+            WS_EX_CLIENTEDGE, WS_TABSTOP, WS_VISIBLE,
         },
     },
 };
@@ -105,7 +106,10 @@ pub(super) fn install(window: isize, proxy: EventLoopProxy<crate::accessibility:
     STATE.with(|state| state.borrow_mut().parent = window);
     super::native_sidebar::install(window as isize);
     super::native_settings::install(window as isize);
-    super::native_detail::install(window as isize, WAKE.with(|wake| wake.borrow().clone()).unwrap());
+    super::native_detail::install(
+        window as isize,
+        WAKE.with(|wake| wake.borrow().clone()).unwrap(),
+    );
 }
 
 /// Place the native controls on the latest layout, clipped to the window.
@@ -126,6 +130,17 @@ pub(super) fn sync<D: DataSource>(presenter: &mut Presenter<D>, scale: f64) {
         SEARCH_HELD.set(want_focus);
         SEARCH_HWND.set(state.search as isize);
     });
+    let settings = STATE.with(|state| state.borrow().settings);
+    if !settings.is_null() && unsafe { IsWindowVisible(settings) } != 0 {
+        unsafe {
+            windows_sys::Win32::Graphics::Gdi::RedrawWindow(
+                settings,
+                null(),
+                null_mut(),
+                0x0001 | 0x0100,
+            );
+        }
+    }
     let dark = presenter.dark();
     DARK.set(dark);
     super::native_sidebar::sync(presenter, scale, dark);
@@ -140,7 +155,8 @@ fn say_store<D: DataSource>(presenter: &Presenter<D>) {
     let lines = runner.journal().map(str::to_string).collect::<Vec<_>>();
     let seen = JOURNAL_SEEN.get().min(lines.len());
     for line in lines.iter().skip(seen) {
-        if line.contains("persisted state") || (line.contains("store ") && line.contains("failed")) {
+        if line.contains("persisted state") || (line.contains("store ") && line.contains("failed"))
+        {
             eprintln!("exact: {line}");
         }
     }
@@ -361,6 +377,12 @@ fn place_settings(
         SendMessageW(state.settings, WM_SETFONT, state.glyph_font as usize, 1);
         super::native_theme::set_name(state.settings, "Settings");
         ShowWindow(state.settings, SW_SHOW);
+        windows_sys::Win32::Graphics::Gdi::RedrawWindow(
+            state.settings,
+            null(),
+            null_mut(),
+            0x0001 | 0x0100,
+        );
     }
 }
 

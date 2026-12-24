@@ -25,11 +25,11 @@ use windows_sys::Win32::{
         WindowsAndMessaging::{
             CreateWindowExW, DestroyWindow, GetClientRect, GetParent, GetWindowRect,
             GetWindowTextLengthW, GetWindowTextW, IsWindowVisible, MoveWindow, SendMessageW,
-            SetWindowTextW, ShowWindow, BN_CLICKED,
-            BS_OWNERDRAW, CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL,
-            CB_RESETCONTENT, CB_SETCURSEL, CB_SETITEMHEIGHT, EN_CHANGE, ES_AUTOVSCROLL,
-            ES_MULTILINE, ES_WANTRETURN, MSG, SW_HIDE, SW_SHOW, WM_CHAR, WM_KEYDOWN, WM_SETFONT,
-            WM_SETTEXT, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_TABSTOP, WS_VISIBLE,
+            SetWindowTextW, ShowWindow, BN_CLICKED, BS_OWNERDRAW, CBN_SELCHANGE, CBS_DROPDOWNLIST,
+            CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CB_SETITEMHEIGHT, EN_CHANGE,
+            ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, MSG, SW_HIDE, SW_SHOW, WM_CHAR,
+            WM_KEYDOWN, WM_SETFONT, WM_SETTEXT, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE,
+            WS_TABSTOP, WS_VISIBLE,
         },
     },
 };
@@ -71,6 +71,9 @@ thread_local! {
     static QUEUE: RefCell<Vec<Notice>> = const { RefCell::new(Vec::new()) };
     static SYNCING: Cell<bool> = const { Cell::new(false) };
     static REPAINT: Cell<bool> = const { Cell::new(false) };
+    static FONT: Cell<HFONT> = const { Cell::new(null_mut()) };
+    static GLYPH: Cell<HFONT> = const { Cell::new(null_mut()) };
+    static EDIT_HWNDS: Cell<[HWND; 4]> = const { Cell::new([null_mut(); 4]) };
     static WAKE: RefCell<Option<winit::event_loop::EventLoopProxy<crate::accessibility::Event>>> =
         const { RefCell::new(None) };
 }
@@ -188,9 +191,9 @@ pub(super) fn sync<D: DataSource>(presenter: &mut Presenter<D>, scale: f64, dark
     });
     if REPAINT.replace(false) {
         presenter.repaint();
-        redraw_children();
         wake();
     }
+    redraw_children();
 }
 
 /// Apply queued detail edits by view id.
@@ -370,6 +373,9 @@ pub(super) fn destroy() {
                 DeleteObject(state.glyph);
             }
         }
+        FONT.set(null_mut());
+        GLYPH.set(null_mut());
+        EDIT_HWNDS.set([null_mut(); 4]);
         *state = Detail::empty();
     });
 }
@@ -445,9 +451,7 @@ fn find_buttons<D: DataSource>(
     found
 }
 
-fn find_combos<D: DataSource>(
-    presenter: &mut Presenter<D>,
-) -> Vec<(ViewId, (f32, f32, f32, f32))> {
+fn find_combos<D: DataSource>(presenter: &mut Presenter<D>) -> Vec<(ViewId, (f32, f32, f32, f32))> {
     let mut found = Vec::new();
     for id in ids(presenter) {
         let is_select = presenter.host().kernel().node(id).is_some_and(|node| {
@@ -467,7 +471,11 @@ fn find_combos<D: DataSource>(
         if let Some((_, detail)) = find_scroll(presenter) {
             let cx = rect.0 + rect.2 * 0.5;
             let cy = rect.1 + rect.3 * 0.5;
-            if cx < detail.0 || cy < detail.1 || cx > detail.0 + detail.2 || cy > detail.1 + detail.3 {
+            if cx < detail.0
+                || cy < detail.1
+                || cx > detail.0 + detail.2
+                || cy > detail.1 + detail.3
+            {
                 continue;
             }
         }
@@ -552,6 +560,7 @@ fn place_buttons(
             SendMessageW(slot.hwnd, WM_SETFONT, state.font as usize, 1);
             EnableWindow(slot.hwnd, if *disabled { 0 } else { 1 });
             ShowWindow(slot.hwnd, SW_SHOW);
+            RedrawWindow(slot.hwnd, null(), null_mut(), 0x0001 | 0x0100);
         }
         super::native_theme::set_name(slot.hwnd, label);
         slot.id = *id;
@@ -610,8 +619,14 @@ fn place_combos<D: DataSource>(
             SendMessageW(slot.hwnd, CB_SETITEMHEIGHT, 0, 26);
         }
         let choices = presenter.host().kernel().select_choices(id);
-        let values = choices.iter().map(|choice| choice.value.clone()).collect::<Vec<_>>();
-        let labels = choices.iter().map(|choice| choice.label.clone()).collect::<Vec<_>>();
+        let values = choices
+            .iter()
+            .map(|choice| choice.value.clone())
+            .collect::<Vec<_>>();
+        let labels = choices
+            .iter()
+            .map(|choice| choice.label.clone())
+            .collect::<Vec<_>>();
         if slot.values != values || slot.labels != labels {
             unsafe { SendMessageW(slot.hwnd, CB_RESETCONTENT, 0, 0) };
             for label in &labels {
@@ -707,6 +722,11 @@ fn place_edits<D: DataSource>(
         super::native_theme::set_name(slot.hwnd, &name);
         slot.id = id;
     }
+    let mut hwnds = [null_mut(); 4];
+    for (index, slot) in state.edits.iter().enumerate().take(4) {
+        hwnds[index] = slot.hwnd;
+    }
+    EDIT_HWNDS.set(hwnds);
 }
 
 fn place_scroll<D: DataSource>(
@@ -826,7 +846,8 @@ fn under_settings<D: DataSource>(presenter: &Presenter<D>, id: ViewId) -> bool {
             break;
         };
         if let Some(test_id) = node.props.str(PropId::TestId) {
-            if test_id.starts_with("wawona-settings") || test_id.starts_with("wawona-windows-settings")
+            if test_id.starts_with("wawona-settings")
+                || test_id.starts_with("wawona-windows-settings")
             {
                 return true;
             }
@@ -914,14 +935,15 @@ fn place(parent: HWND, hwnd: HWND, rect: (f32, f32, f32, f32), scale: f64) -> bo
                 },
             ];
             MapWindowPoints(null_mut(), parent, points.as_mut_ptr(), 2);
-            if points[0].x != x
-                || points[0].y != y
-                || points[1].x - points[0].x != w
-                || points[1].y - points[0].y != h
-                || IsWindowVisible(hwnd) == 0
+            if points[0].x == x
+                && points[0].y == y
+                && points[1].x - points[0].x == w
+                && points[1].y - points[0].y == h
+                && IsWindowVisible(hwnd) != 0
             {
-                REPAINT.set(true);
+                return true;
             }
+            REPAINT.set(true);
         }
         invalidate_child(parent, hwnd);
         MoveWindow(hwnd, x, y, w, h, 1);
@@ -998,29 +1020,32 @@ fn invalidate_child(parent: HWND, hwnd: HWND) {
 fn ensure_font(state: &mut Detail, scale: f64) {
     let (font, px) = super::native_theme::ui_font(scale);
     if !state.font.is_null() && state.font_px == px {
+        FONT.set(state.font);
+        GLYPH.set(state.glyph);
         unsafe { DeleteObject(font) };
         return;
     }
+    let previous_font = state.font;
+    let previous_glyph = state.glyph;
+    let glyph = super::native_theme::glyph_font((18.0 * scale).round() as i32);
+    state.font = font;
+    state.glyph = glyph;
+    FONT.set(font);
+    GLYPH.set(glyph);
     unsafe {
-        if !state.font.is_null() {
-            DeleteObject(state.font);
+        if !previous_font.is_null() {
+            DeleteObject(previous_font);
         }
-        if !state.glyph.is_null() {
-            DeleteObject(state.glyph);
+        if !previous_glyph.is_null() {
+            DeleteObject(previous_glyph);
         }
-        state.font = font;
-        state.glyph = super::native_theme::glyph_font((18.0 * scale).round() as i32);
     }
     state.font_px = px;
+    REPAINT.set(true);
 }
 
 pub(super) fn owns_edit(hwnd: HWND) -> bool {
-    STATE.with(|state| {
-        state
-            .try_borrow()
-            .ok()
-            .is_some_and(|state| state.edits.iter().any(|slot| slot.hwnd == hwnd))
-    })
+    !hwnd.is_null() && EDIT_HWNDS.get().iter().any(|slot| *slot == hwnd)
 }
 
 pub(super) fn draw_item(item: &DRAWITEMSTRUCT) -> bool {
@@ -1028,20 +1053,10 @@ pub(super) fn draw_item(item: &DRAWITEMSTRUCT) -> bool {
     if !(BUTTON_ID..BUTTON_ID + MAX_BUTTONS as isize).contains(&id) {
         return false;
     }
-    let (font, glyph) = STATE.with(|state| {
-        state
-            .try_borrow()
-            .ok()
-            .map(|state| (state.font, state.glyph))
-            .unwrap_or((null_mut(), null_mut()))
-    });
+    let font = FONT.get();
+    let glyph = GLYPH.get();
     let label = window_text(item.hwndItem);
-    super::native_theme::draw_button(
-        item,
-        super::native_theme::button_glyph(&label),
-        font,
-        glyph,
-    );
+    super::native_theme::draw_button(item, super::native_theme::button_glyph(&label), font, glyph);
     true
 }
 
