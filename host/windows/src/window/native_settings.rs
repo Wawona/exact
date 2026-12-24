@@ -16,9 +16,10 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::Gdi::{
-        CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, SelectObject, SetBkMode,
-        SetTextColor, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DT_END_ELLIPSIS, DT_SINGLELINE, DT_VCENTER,
-        FW_NORMAL, FW_SEMIBOLD, HBRUSH, HFONT, TRANSPARENT,
+        CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, InvalidateRect,
+        MapWindowPoints, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, DEFAULT_CHARSET,
+        DT_END_ELLIPSIS, DT_SINGLELINE, DT_VCENTER, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HFONT,
+        TRANSPARENT,
     },
     UI::{
         Controls::{
@@ -32,12 +33,13 @@ use windows_sys::Win32::{
         Input::KeyboardAndMouse::{GetFocus, SetFocus, VK_ESCAPE},
         Shell::{DefSubclassProc, SetWindowSubclass},
         WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, GetClientRect, GetWindowLongW, MoveWindow, SendMessageW,
+            CreateWindowExW, DestroyWindow, GetClientRect, GetParent, GetWindowLongW,
+            GetWindowRect, IsWindowVisible, MoveWindow, SendMessageW,
             SetWindowLongW, SetWindowTextW, ShowWindow, BM_GETCHECK, BM_SETCHECK, BN_CLICKED,
-            BS_AUTOCHECKBOX, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL,
-            CBN_SELCHANGE, CBS_DROPDOWNLIST, GWL_STYLE, SW_HIDE, SW_SHOW, WM_CTLCOLORBTN,
-            WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_KEYDOWN, WM_NOTIFY, WM_SETFONT,
-            WS_CHILD, WS_CLIPSIBLINGS, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+            BS_AUTOCHECKBOX, CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL,
+            CB_RESETCONTENT, CB_SETCURSEL, GWL_STYLE, SW_HIDE, SW_SHOW, WM_CTLCOLORBTN,
+            WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_KEYDOWN, WM_NOTIFY,
+            WM_SETFONT, WS_CHILD, WS_CLIPSIBLINGS, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
         },
     },
 };
@@ -75,6 +77,7 @@ unsafe extern "system" {
 thread_local! {
     static QUEUE: RefCell<Vec<Notice>> = const { RefCell::new(Vec::new()) };
     static SYNCING: Cell<bool> = const { Cell::new(false) };
+    static REPAINT: Cell<bool> = const { Cell::new(false) };
     static STATE: RefCell<Settings> = const { RefCell::new(Settings::empty()) };
 }
 
@@ -161,11 +164,25 @@ pub(super) fn sync<D: DataSource>(presenter: &mut Presenter<D>, scale: f64, dark
             .rows
             .iter()
             .any(|row| row.title == "Display" && row.selected);
-        place_check(&mut state, presenter, if display { check } else { None }, scale);
-        place_combo(&mut state, presenter, if display { combo } else { None }, scale);
+        place_check(
+            &mut state,
+            presenter,
+            if display { check } else { None },
+            scale,
+        );
+        place_combo(
+            &mut state,
+            presenter,
+            if display { combo } else { None },
+            scale,
+        );
         place_scroll(&mut state, presenter, content, scale);
         SYNCING.set(false);
     });
+    if REPAINT.replace(false) {
+        presenter.repaint();
+        wake();
+    }
 }
 
 /// Apply queued Settings edits by view id.
@@ -265,7 +282,12 @@ pub(super) fn notify(lparam: LPARAM) -> Option<LRESULT> {
         return None;
     }
     let header = unsafe { &*(lparam as *const NMHDR) };
-    let nav = STATE.with(|state| state.try_borrow().map(|state| state.nav).unwrap_or(null_mut()));
+    let nav = STATE.with(|state| {
+        state
+            .try_borrow()
+            .map(|state| state.nav)
+            .unwrap_or(null_mut())
+    });
     if nav.is_null() || header.hwndFrom != nav {
         return None;
     }
@@ -506,8 +528,14 @@ fn place_combo<D: DataSource>(
         return;
     }
     let choices = presenter.host().kernel().select_choices(id);
-    let values = choices.iter().map(|choice| choice.value.clone()).collect::<Vec<_>>();
-    let labels = choices.iter().map(|choice| choice.label.clone()).collect::<Vec<_>>();
+    let values = choices
+        .iter()
+        .map(|choice| choice.value.clone())
+        .collect::<Vec<_>>();
+    let labels = choices
+        .iter()
+        .map(|choice| choice.label.clone())
+        .collect::<Vec<_>>();
     let current = presenter
         .host()
         .kernel()
@@ -576,9 +604,7 @@ fn place_scroll<D: DataSource>(
     state.scroll_rect = rect;
 }
 
-fn nav_port<D: DataSource>(
-    presenter: &mut Presenter<D>,
-) -> Option<(ViewId, (f32, f32, f32, f32))> {
+fn nav_port<D: DataSource>(presenter: &mut Presenter<D>) -> Option<(ViewId, (f32, f32, f32, f32))> {
     find_rect(presenter, "wawona-windows-settings-nav")
 }
 
@@ -634,7 +660,10 @@ fn collect<D: DataSource>(presenter: &Presenter<D>, scroll: ViewId) -> Vec<Row> 
         let Some(test_id) = node.props.str(PropId::TestId) else {
             continue;
         };
-        if !test_id.starts_with("settings-section-") || test_id == "settings-section-back" || test_id == "settings-section-close" {
+        if !test_id.starts_with("settings-section-")
+            || test_id == "settings-section-back"
+            || test_id == "settings-section-close"
+        {
             continue;
         }
         let title = texts_of(presenter, node.id)
@@ -703,7 +732,11 @@ fn gather_ids_mut<D: DataSource>(presenter: &Presenter<D>, id: ViewId, out: &mut
 fn button_id<D: DataSource>(presenter: &Presenter<D>, test_id: &str) -> Option<ViewId> {
     let keys = presenter.host().kernel().find_by_test_id(test_id);
     let key = *keys.first()?;
-    presenter.host().kernel().node_by_key(key).map(|node| node.id)
+    presenter
+        .host()
+        .kernel()
+        .node_by_key(key)
+        .map(|node| node.id)
 }
 
 fn rebuild(tree: HWND, rows: &[Row]) {
@@ -764,7 +797,14 @@ fn item_view(tree: HWND, item: HTREEITEM) -> Option<ViewId> {
         cChildren: 0,
         lParam: 0,
     };
-    let ok = unsafe { SendMessageW(tree, windows_sys::Win32::UI::Controls::TVM_GETITEMW, 0, &mut info as *mut _ as LPARAM) };
+    let ok = unsafe {
+        SendMessageW(
+            tree,
+            windows_sys::Win32::UI::Controls::TVM_GETITEMW,
+            0,
+            &mut info as *mut _ as LPARAM,
+        )
+    };
     (ok != 0).then_some(info.lParam as ViewId)
 }
 
@@ -773,7 +813,8 @@ fn custom_draw(lparam: LPARAM) -> LRESULT {
     match draw.nmcd.dwDrawStage {
         CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW as LRESULT,
         CDDS_ITEMPREPAINT => {
-            let dark = STATE.with(|state| state.try_borrow().map(|state| state.dark).unwrap_or(false));
+            let dark =
+                STATE.with(|state| state.try_borrow().map(|state| state.dark).unwrap_or(false));
             let (back, text, selected) = palette(dark);
             let selected_row = draw.nmcd.uItemState & CDIS_SELECTED != 0;
             let fill = if selected_row { selected } else { back };
@@ -789,7 +830,13 @@ fn custom_draw(lparam: LPARAM) -> LRESULT {
                 state
                     .try_borrow()
                     .ok()
-                    .and_then(|state| state.rows.iter().find(|row| row.id == id).map(|row| row.title.clone()))
+                    .and_then(|state| {
+                        state
+                            .rows
+                            .iter()
+                            .find(|row| row.id == id)
+                            .map(|row| row.title.clone())
+                    })
                     .unwrap_or_default()
             });
             let font = STATE.with(|state| {
@@ -806,7 +853,12 @@ fn custom_draw(lparam: LPARAM) -> LRESULT {
             let mut icon = draw.nmcd.rc;
             icon.left += 8;
             icon.right = icon.left + 20;
-            let glyph_font = STATE.with(|state| state.try_borrow().map(|state| state.glyph).unwrap_or(null_mut()));
+            let glyph_font = STATE.with(|state| {
+                state
+                    .try_borrow()
+                    .map(|state| state.glyph)
+                    .unwrap_or(null_mut())
+            });
             if !glyph_font.is_null() {
                 unsafe { SelectObject(draw.nmcd.hdc, glyph_font) };
             }
@@ -960,8 +1012,31 @@ fn place(parent: HWND, hwnd: HWND, rect: (f32, f32, f32, f32), scale: f64) -> bo
 }
 
 fn hide(hwnd: HWND) {
-    if !hwnd.is_null() {
-        unsafe { ShowWindow(hwnd, SW_HIDE) };
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        let was_visible = IsWindowVisible(hwnd);
+        let parent = GetParent(hwnd);
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        let mapped = if !parent.is_null() && GetWindowRect(hwnd, &mut rect) != 0 {
+            MapWindowPoints(null_mut(), parent, &mut rect as *mut RECT as *mut _, 2);
+            true
+        } else {
+            false
+        };
+        ShowWindow(hwnd, SW_HIDE);
+        if mapped {
+            InvalidateRect(parent, &rect, 1);
+        }
+        if was_visible != 0 {
+            REPAINT.set(true);
+        }
     }
 }
 
@@ -970,7 +1045,13 @@ unsafe fn create_nav(parent: HWND) -> HWND {
         0,
         windows_sys::w!("SysTreeView32"),
         windows_sys::w!("Settings"),
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | TVS_SHOWSELALWAYS | TVS_FULLROWSELECT | TVS_NOHSCROLL,
+        WS_CHILD
+            | WS_VISIBLE
+            | WS_TABSTOP
+            | WS_CLIPSIBLINGS
+            | TVS_SHOWSELALWAYS
+            | TVS_FULLROWSELECT
+            | TVS_NOHSCROLL,
         0,
         0,
         0,
@@ -1008,12 +1089,7 @@ unsafe fn create_combo(parent: HWND) -> HWND {
         0,
         windows_sys::w!("COMBOBOX"),
         windows_sys::w!(""),
-        WS_CHILD
-            | WS_VISIBLE
-            | WS_TABSTOP
-            | WS_CLIPSIBLINGS
-            | WS_VSCROLL
-            | CBS_DROPDOWNLIST as u32,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
         0,
         0,
         160,
@@ -1080,5 +1156,13 @@ fn wake() {
 
 #[allow(dead_code)]
 fn unused() {
-    let _ = (GetFocus, SetFocus, GetWindowLongW, SetWindowLongW, GWL_STYLE, SetWindowTextW, WM_NOTIFY);
+    let _ = (
+        GetFocus,
+        SetFocus,
+        GetWindowLongW,
+        SetWindowLongW,
+        GWL_STYLE,
+        SetWindowTextW,
+        WM_NOTIFY,
+    );
 }
