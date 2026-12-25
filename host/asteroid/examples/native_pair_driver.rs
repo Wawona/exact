@@ -32,6 +32,8 @@ fn platform_icon(s: &WatchSession<WatchBandCalls<()>>, control: u32) -> Result<O
     Ok(result)
 }
 fn scene(s: &mut WatchSession<WatchBandCalls<()>>, grid: bool, clock: &Instant) -> Result<(), String> {
+    let gestures=if grid { s.native_swipe_targets()? }else{Vec::new()};
+    let gestures=gestures.into_iter().map(|g|json!({"node":g.node,"generation":g.generation,"rect":[g.rect.x,g.rect.y,g.rect.w,g.rect.h]})).collect::<Vec<_>>();
     let wake_after = s.deadline().map(|due| (due-clock.elapsed().as_secs_f64()*1000.).max(1.).ceil() as u64);
     let (model, geometry, paint) = if grid {
         let (model, rects, paint) = s.stage_native_grid_with_paint()?;
@@ -85,7 +87,7 @@ fn scene(s: &mut WatchSession<WatchBandCalls<()>>, grid: bool, clock: &Instant) 
         "color": format!("#{:02x}{:06x}", rgba & 255, rgba >> 8)
     })).collect::<Vec<_>>();
     emit(
-        json!({"type":"scene","token":model.scene.token(),"route":model.route,"grid":grid,"rows":rows,"backgrounds":backgrounds,"wake_after_ms":wake_after}),
+        json!({"type":"scene","token":model.scene.token(),"route":model.route,"grid":grid,"rows":rows,"backgrounds":backgrounds,"gestures":gestures,"wake_after_ms":wake_after}),
     )
 }
 fn run() -> Result<(), String> {
@@ -164,6 +166,23 @@ fn run() -> Result<(), String> {
                 emit(json!({"type":"result","status":format!("{result:?}")}))?;
                 if result == NativeActionResult::Applied {
                     scene(&mut session, grid, &clock)?;
+                    awaiting_presentation=true;
+                }
+            }
+            Some("swipe") => {
+                let node=u32::try_from(v["node"].as_u64().ok_or("gesture node required")?).map_err(|_|"invalid gesture node")?;
+                let generation=u32::try_from(v["generation"].as_u64().ok_or("gesture generation required")?).map_err(|_|"invalid gesture generation")?;
+                let points=v["points"].as_array().ok_or("gesture points required")?;
+                if points.len()>128 { return Err("gesture wire limit exceeded".into()); }
+                let points=points.iter().map(|p|Ok::<_,String>(NativeSwipePoint{
+                    x:p["x"].as_f64().ok_or("invalid pointer x")?,
+                    y:p["y"].as_f64().ok_or("invalid pointer y")?,
+                    ms:p["ms"].as_f64().ok_or("invalid pointer time")?,
+                })).collect::<Result<Vec<_>,_>>()?;
+                let result=session.native_swipe(token,node,generation,&points)?;
+                emit(json!({"type":"gesture_result","status":format!("{result:?}")}))?;
+                if matches!(result,NativeActionResult::Applied|NativeActionResult::NoChange){
+                    scene(&mut session,grid,&clock)?;
                     awaiting_presentation=true;
                 }
             }

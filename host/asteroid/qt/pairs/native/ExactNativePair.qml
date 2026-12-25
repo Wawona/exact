@@ -54,9 +54,16 @@ Application {
         id: keypad
         ExactReferenceGrid {
             presentationToken: pairBridge.token
-            rows: pairBridge.rows
+            rowModel: pairBridge.rowModel
+            gestureModel: pairBridge.gestureModel
             backgrounds: pairBridge.backgrounds
             onPressRequested: (token,node,generation) => pairBridge.press(token,node,generation)
+            onSwipeBegin: (token,node,generation,x,y) => pairBridge.beginSwipe(token,node,generation,x,y)
+            onSwipeMove: (x,y) => pairBridge.sampleSwipe(x,y)
+            onSwipeEnd: (x,y) => pairBridge.endSwipe(x,y)
+            onSwipeCancel: () => pairBridge.cancelSwipe()
+            onContactBegin: pairBridge.contactBegin()
+            onContactEnd: pairBridge.contactEnd()
         }
     }
 }

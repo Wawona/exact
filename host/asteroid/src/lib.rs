@@ -11,6 +11,8 @@
 mod geometry;
 mod region;
 mod band_calls;
+mod swipe;
+pub use swipe::{NativeSwipePoint, NativeSwipeTarget};
 pub use band_calls::WatchBandCalls;
 
 pub mod qt;

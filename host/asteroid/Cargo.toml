@@ -13,8 +13,9 @@ bench = false
 
 [dependencies]
 exact-plan = { path = "../../plan" }
+exact-motion = { path = "../../motion" }
+serde_json = "1"
 exact-linux = { path = "../linux", features = ["native-actions"] }
 
 [dev-dependencies]
 contract = { path = "../../contract/cli" }
-serde_json = "1"

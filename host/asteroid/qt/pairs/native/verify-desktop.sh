@@ -67,6 +67,12 @@ python3 "$here/verify-driver-protocol.py" "$driver" "$here/../contracts/calculat
 "$runner" --exact-grid "$driver" "$here/../contracts/calculator.contract" "$work/captures/exact-calculator-after.png" 5 2 + 3 = 2>&1 | tee "$work/captures/exact-calculator-after.log"
 "$runner" --original-calculator "$work/original-calculator/src/main.qml" "$work/captures/original-calculator-edit.png" -7.2 7 . 5 '<' 2 'Toggle sign' 2>&1 | tee "$work/captures/original-calculator-edit.log"
 "$runner" --exact-grid "$driver" "$here/../contracts/calculator.contract" "$work/captures/exact-calculator-edit.png" -7.2 7 . 5 '<' 2 'Toggle sign' 2>&1 | tee "$work/captures/exact-calculator-edit.log"
+# Verify actual native pointer recognition through shared Motion. The center
+# tap must remain a normal action and not fire during either horizontal swipe.
+"$runner" --exact-grid "$driver" "$here/swipe-reference.contract" "$work/captures/exact-native-swipe-left.png" "1 / 0" swipe:left 2>&1 | tee "$work/captures/exact-native-swipe-left.log"
+"$runner" --exact-grid "$driver" "$here/swipe-reference.contract" "$work/captures/exact-native-swipe-return.png" "0 / 1" swipe:left swipe:right Tap 2>&1 | tee "$work/captures/exact-native-swipe-return.log"
+test "$(grep -c 'native shared swipe result "Applied"' "$work/captures/exact-native-swipe-left.log")" = 1
+test "$(grep -c 'native shared swipe result "Applied"' "$work/captures/exact-native-swipe-return.log")" = 2
 mkdir -p "$work/captures/stopwatch"
 "$work/pair-build/exact-asteroid-stock-stopwatch-probe" "$work/original-stopwatch/src/main.qml" "$work/captures/stopwatch" 2>&1 | tee "$work/captures/stopwatch/stock.log"
 "$runner" --exact-grid "$driver" "$here/../contracts/stopwatch.contract" "$work/captures/stopwatch/exact-stopwatch-initial.png" "00s 0" 2>&1 | tee "$work/captures/stopwatch/exact-initial.log"

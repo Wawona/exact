@@ -1,3 +1,5 @@
+#include <QAbstractListModel>
+#include <QElapsedTimer>
 #include <QGuiApplication>
 #include <QQuickView>
 #include <QQuickItem>
@@ -21,11 +23,41 @@
 
 // Internal reference transport, not the production Exact ABI. QML controls
 // are real; application state and action validation live in the Rust driver.
+// Keep mounted native controls alive across timer/readout refreshes when
+// shared node identities and kinds are unchanged. A real structural change
+// resets the model; value changes do not destroy an in-progress contact.
+class NativeRowModel final : public QAbstractListModel {
+public:
+    enum { RowData = Qt::UserRole+1 };
+    int rowCount(const QModelIndex &parent={}) const override { return parent.isValid()?0:entries.size(); }
+    QVariant data(const QModelIndex &index,int role) const override {
+        if(!index.isValid()||index.row()<0||index.row()>=entries.size()||role!=RowData)return {};
+        return entries.at(index.row());
+    }
+    QHash<int,QByteArray> roleNames() const override { return {{RowData,"rowData"}}; }
+    void replace(const QVariantList &next) {
+        bool same=entries.size()==next.size();
+        for(int i=0;same && i<entries.size();++i){
+            const auto a=entries.at(i).toMap(), b=next.at(i).toMap();
+            same=a.value("node")==b.value("node") && a.value("generation")==b.value("generation") && a.value("kind")==b.value("kind");
+        }
+        if(!same){beginResetModel();entries=next;endResetModel();return;}
+        for(int i=0;i<entries.size();++i)if(entries.at(i)!=next.at(i)){
+            entries[i]=next.at(i);
+            emit dataChanged(index(i),index(i),{RowData});
+        }
+    }
+private:
+    QVariantList entries;
+};
+
 class PairBridge : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString token READ token NOTIFY changed)
     Q_PROPERTY(QVariantList rows READ rows NOTIFY changed)
     Q_PROPERTY(QVariantList backgrounds READ backgrounds NOTIFY changed)
+    Q_PROPERTY(QAbstractItemModel* rowModel READ rowModel CONSTANT)
+    Q_PROPERTY(QAbstractItemModel* gestureModel READ gestureModel CONSTANT)
     Q_PROPERTY(bool grid READ grid NOTIFY changed)
 public:
     QProcess process;
@@ -33,25 +65,90 @@ public:
     PairBridge() {
         wakeTimer.setSingleShot(true);
         QObject::connect(&wakeTimer,&QTimer::timeout,this,[this]{
-            if(presentationAcknowledged()) send({{"type","wake"},{"token",currentToken}});
+            if(presentationAcknowledged() && !contactHeld && queuedAction.isEmpty()) {
+                wakeInFlight=true;
+                send({{"type","wake"},{"token",currentToken}});
+            }
         });
     }
-    bool presentationAcknowledged() const { return ready() && acknowledgedSerial==sceneSerial; }
+    bool presentationAcknowledged() const { return ready() && !wakeInFlight && !actionInFlight && acknowledgedSerial==sceneSerial; }
     QString token() const { return currentToken; }
     QVariantList rows() const { return currentRows; }
     QVariantList backgrounds() const { return currentBackgrounds; }
+    QAbstractItemModel* rowModel() { return &rowsStable; }
+    QAbstractItemModel* gestureModel() { return &gesturesStable; }
+    Q_INVOKABLE void contactBegin() { contactHeld=true; wakeTimer.stop(); }
+    Q_INVOKABLE void contactEnd() {
+        contactHeld=false;
+        if(wakeAfter>=0 && presentationAcknowledged() && queuedAction.isEmpty() && swipeToken.isEmpty())
+            wakeTimer.start(qMax(1,wakeAfter));
+    }
+    Q_INVOKABLE void beginSwipe(const QString &token,double node,double generation,double x,double y){
+        if(!presentationAcknowledged()||token!=currentToken)return;
+        contactHeld=true;
+        wakeTimer.stop();
+        swipeToken=token;swipeNode=node;swipeGeneration=generation;swipeSamples={};
+        swipeClock.start(); sampleSwipe(x,y);
+    }
+    Q_INVOKABLE void sampleSwipe(double x,double y){
+        if(swipeToken.isEmpty()||swipeSamples.size()>=127)return;
+        swipeSamples.append(QJsonObject{{"x",x},{"y",y},{"ms",double(swipeClock.nsecsElapsed())/1000000.}});
+    }
+    Q_INVOKABLE void endSwipe(double x,double y){
+        if(swipeToken.isEmpty())return;
+        swipeSamples.append(QJsonObject{{"x",x},{"y",y},{"ms",double(swipeClock.nsecsElapsed())/1000000.}});
+        if(swipeSamples.size()<3){cancelSwipe();return;}
+        const auto token=swipeToken; swipeToken.clear();contactHeld=false;
+        actionInFlight=true;
+        send({{"type","swipe"},{"token",token},{"node",swipeNode},{"generation",swipeGeneration},{"points",swipeSamples}});
+    }
+    Q_INVOKABLE void cancelSwipe(){
+        swipeToken.clear();swipeSamples={};contactEnd();
+    }
     bool grid() const { return currentGrid; }
     bool ready() const { return !currentToken.isEmpty(); }
     void send(const QJsonObject &v) {
         process.write(QJsonDocument(v).toJson(QJsonDocument::Compact) + "\n");
     }
-    Q_INVOKABLE void press(const QString &token, double node, double generation) {
+    QVariantMap actionIdentity(double node,double generation) const {
+        for(const auto &entry:currentRows){
+            const auto row=entry.toMap();
+            if(row.value("node").toDouble()==node && row.value("generation").toDouble()==generation
+                && row.value("enabled").toBool() && row.value("kind").toString()!="text")
+                return {{"node",row.value("node")},{"generation",row.value("generation")},
+                    {"kind",row.value("kind")},{"label",row.value("label")},{"rect",row.value("rect")}};
+        }
+        return {};
+    }
+    void submitAction(const QString &token,double node,double generation,QJsonObject request){
         wakeTimer.stop();
-        send({{"type","press"},{"token",token},{"node",node},{"generation",generation}});
+        if(token!=currentToken || !queuedAction.isEmpty()){
+            qCritical()<<"native action admission refused before transfer";QCoreApplication::exit(25);return;
+        }
+        queuedIdentity=actionIdentity(node,generation);
+        if(queuedIdentity.isEmpty()){qCritical()<<"native semantic action vanished";QCoreApplication::exit(25);return;}
+        queuedAction=request;
+        flushAction();
+    }
+    void flushAction(){
+        if(queuedAction.isEmpty()||!presentationAcknowledged())return;
+        auto request=queuedAction;
+        queuedAction={};
+        // A timer may have revised the caption since a physical contact began.
+        // Never retarget: require the exact same enabled native action identity,
+        // generation, role, accessible name and measured geometry.
+        if(queuedIdentity!=actionIdentity(request.value("node").toDouble(),request.value("generation").toDouble())){
+            qCritical()<<"native semantic action changed before acknowledgment";QCoreApplication::exit(25);return;
+        }
+        request["token"]=currentToken;
+        actionInFlight=true;
+        send(request);
+    }
+    Q_INVOKABLE void press(const QString &token, double node, double generation) {
+        submitAction(token,node,generation,{{"type","press"},{"node",node},{"generation",generation}});
     }
     Q_INVOKABLE void toggle(const QString &token, double node, double generation, bool checked) {
-        wakeTimer.stop();
-        send({{"type","toggle"},{"token",token},{"node",node},{"generation",generation},{"checked",checked}});
+        submitAction(token,node,generation,{{"type","toggle"},{"node",node},{"generation",generation},{"checked",checked}});
     }
     void acknowledge() {
         if (!ready() || sceneSerial == sentSerial) return;
@@ -65,9 +162,13 @@ public:
             const auto v=doc.object();
             if(v.value("type")=="scene") {
                 wakeTimer.stop();
+                wakeInFlight=false;
+                actionInFlight=false;
                 currentToken=v.value("token").toString();
                 wakeAfter=v.value("wake_after_ms").isDouble()?v.value("wake_after_ms").toInt():-1;
                 currentRows=v.value("rows").toArray().toVariantList();
+                rowsStable.replace(currentRows);
+                gesturesStable.replace(v.value("gestures").toArray().toVariantList());
                 currentBackgrounds=v.value("backgrounds").toArray().toVariantList();
                 currentGrid=v.value("grid").toBool();
                 ++sceneSerial;
@@ -76,8 +177,14 @@ public:
                 qCritical() << v.value("message").toString(); QCoreApplication::exit(5);
             } else if(v.value("type")=="acked") {
                 acknowledgedSerial=sceneSerial;
-                if(wakeAfter>=0) wakeTimer.start(qMax(1,wakeAfter));
+                const bool actionQueued=!queuedAction.isEmpty();
+                flushAction();
+                if(!actionQueued && wakeAfter>=0 && swipeToken.isEmpty() && !contactHeld) wakeTimer.start(qMax(1,wakeAfter));
                 emit acknowledged(v.value("token").toString());
+            } else if(v.value("type")=="gesture_result") {
+                const auto status=v.value("status").toString();
+                qInfo()<<"native shared swipe result"<<status;
+                if(status!="Applied" && status!="NoChange")QCoreApplication::exit(24);
             } else if(v.value("type")=="clock") {
                 qInfo()<<"native shared clock wake"<<v.value("monotonic_ms").toDouble();
             } else if(v.value("type")=="result") {
@@ -94,6 +201,14 @@ private:
     QString currentToken;
     quint64 sceneSerial=0, sentSerial=0, acknowledgedSerial=0;
     int wakeAfter=-1;
+    bool wakeInFlight=false, actionInFlight=false, contactHeld=false;
+    QJsonObject queuedAction;
+    QVariantMap queuedIdentity;
+    NativeRowModel rowsStable,gesturesStable;
+    QElapsedTimer swipeClock;
+    QString swipeToken;
+    double swipeNode=0,swipeGeneration=0;
+    QJsonArray swipeSamples;
     QVariantList currentRows, currentBackgrounds;
     bool currentGrid=false;
 };
@@ -278,6 +393,17 @@ int main(int argc,char **argv){
                 ++nextAction;
                 waiting=true;
                 QTimer::singleShot(ms,&app,[&]{waiting=false;driveExact();});
+                return;
+            }
+            if(label=="swipe:left"||label=="swipe:right"){
+                ++nextAction;
+                const bool left=label=="swipe:left";
+                const QPoint a(view.width()*(left?0.77:0.23),view.height()/2);
+                const QPoint b(view.width()*(left?0.23:0.77),view.height()/2);
+                QTest::mousePress(&view,Qt::LeftButton,Qt::NoModifier,a,20);
+                for(int i=1;i<=8;++i) QTest::mouseMove(&view,a+(b-a)*i/8,20);
+                QTest::mouseRelease(&view,Qt::LeftButton,Qt::NoModifier,b,20);
+                qInfo()<<"native synthetic pointer swipe"<<label<<a<<b;
                 return;
             }
             const bool keyboard=label.startsWith("keyboard:");
