@@ -38,6 +38,16 @@ internal object WearViewportTest {
                 }
             }
         }
+        // Native rotary scaling and clamping: sign, density, boundary and
+        // invalid events are independently covered without a fake MotionEvent.
+        check(rotaryWearOffset(100f, 300f, -1f, 48f, 2f) == 124f)
+        check(rotaryWearOffset(100f, 300f, 1f, 48f, 2f) == 76f)
+        check(rotaryWearOffset(290f, 300f, -2f, 48f, 2f) == 300f)
+        check(rotaryWearOffset(10f, 300f, 2f, 48f, 2f) == 0f)
+        check(rotaryWearOffset(0f, 300f, 1f, 48f, 2f) == null)
+        check(rotaryWearOffset(300f, 300f, -1f, 48f, 2f) == null)
+        check(rotaryWearOffset(100f, 300f, Float.NaN, 48f, 2f) == null)
+        check(rotaryWearOffset(100f, 300f, 1f, 48f, 0f) == null)
         check(runCatching { roundWearInset(true, 0f, 192f, 2f) }.isFailure)
         check(runCatching { roundWearInset(true, 192f, Float.NaN, 2f) }.isFailure)
         check(runCatching { roundWearInset(true, 192f, 192f, 0f) }.isFailure)
@@ -45,6 +55,6 @@ internal object WearViewportTest {
 
     @JvmStatic fun main(args: Array<String>) {
         run()
-        println("Wear viewport: 11 profile/invalid-input cases passed")
+        println("Wear viewport: 11 profile/invalid-input and 8 rotary cases passed")
     }
 }

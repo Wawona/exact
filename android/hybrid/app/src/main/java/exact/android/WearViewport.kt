@@ -29,3 +29,24 @@ internal fun roundWearInset(
     val diameter = maxOf(widthDp, heightDp).toDouble()
     return (ceil(diameter * (1.0 - 1.0 / kotlin.math.sqrt(2.0)) * 0.5 * density) / density).toFloat()
 }
+
+
+/** Android rotary events report AXIS_SCROLL in detents, scaled by the
+ * platform's vertical scroll factor in pixels. Convert to Exact's dp offset
+ * without a synthetic touch stream. Return null when the destination cannot
+ * move, so a containing native or Exact scroll owner can handle the event.
+ */
+internal fun rotaryWearOffset(
+    current: Float,
+    maximum: Float,
+    axisScroll: Float,
+    factorPx: Float,
+    density: Float,
+): Float? {
+    if (!current.isFinite() || !maximum.isFinite() || maximum < 0f ||
+        !axisScroll.isFinite() || !factorPx.isFinite() || factorPx <= 0f ||
+        !density.isFinite() || density <= 0f || axisScroll == 0f) return null
+    val next = (current.toDouble() - axisScroll.toDouble() * factorPx / density)
+        .coerceIn(0.0, maximum.toDouble()).toFloat()
+    return next.takeIf { it != current }
+}

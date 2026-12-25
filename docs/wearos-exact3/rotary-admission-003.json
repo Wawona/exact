@@ -1,0 +1,17 @@
+{
+  "schema": "exact-wear-native-input-checkpoint-v1",
+  "prior": "b69ec1fb7714ca097e1bbb22649b0ddf47b825ec",
+  "gate": "native rotary source adapter",
+  "changes": "SOURCE_ROTARY_ENCODER ACTION_SCROLL, native Android scaledVerticalScrollFactor, focused canvas only; real live vertical scene scroll chain, inner then outer; leave phone and native-child input unchanged; no synthetic touch",
+  "tests": {
+    "command": "kotlinc -jvm-target 17 -cp android-36/android.jar WearViewport.kt WearViewportTest.kt; java exact.android.WearViewportTest",
+    "exit": 0,
+    "geometry": 11,
+    "rotary": 8,
+    "jar_sha256": "53aa31af5fcb883158e2b14a75e569b2816256e930b84cd4a54b59ce0a33a009",
+    "scope": "actual helper/typecheck and JVM tests; full ExactCanvasView build and rotary event dispatch not yet run"
+  },
+  "native_runtime": "not-run",
+  "physical_device": "not-run",
+  "screenshot": "not-run"
+}

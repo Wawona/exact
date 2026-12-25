@@ -76,6 +76,16 @@ internal data class CanvasHitResult(
         return ExactCanvasView.pickScrollAxisLock(scene, ids, ids[0], dx, dy)
     }
 
+    /** A rotary event follows the focused visible viewport's scroll owners
+     * from inner to outer without inventing a touch position or gesture. */
+    fun verticalScrollOwners(scene: SceneState): Sequence<SceneNode> =
+        candidates.asSequence().mapNotNull { candidate ->
+            scene.nodes[candidate.id]?.takeIf { node ->
+                node.generation == candidate.generation && !node.inert &&
+                    node.canScrollY && (candidate.axes and ExactCanvasView.SCROLL_AXIS_Y) != 0
+            }
+        }
+
     fun gestureChain(): IntArray =
         if (gestures.isEmpty()) SceneNode.EMPTY_INTS else IntArray(gestures.size) { gestures[it] }
 
