@@ -58,9 +58,7 @@ remain open. Real stock LabeledActionButton pointer click changed Play to
 Pause through shared Rust. Real stock LabeledSwitch pointer click changed
 Alarm off to Alarm enabled. These are functional Exact cases, not original
 Music/Alarm Clock visual equivalents or real media/alarm providers.
-Unmodified original Calculator actual QML runs and shows its native number
-grid; current Exact native list projection cannot reproduce that grid.
-Report that as an open layout primitive, not parity.
+[Checkpoint 007](evidence/evidence-007.json) adds a deliberately bounded native grid projection using shared Rust layout rectangles and actual qml-asteroid Labels with Qt pointer actions. Both unmodified original and independent Exact Calculator verified `2 + 3 = 5` through real pointer clicks on a 240×240 square desktop profile; all four Exact actions returned Applied. Hello native capture is unchanged. Exact is a 4×4 grid; the original 5-column geometry, green readout, decimal, backspace and sign remain open. This is behavioral arithmetic proof, not visual parity.
 
 All captures are actual Qt scenegraph frames. No GPU FlatMesh, physical
 watch, round/flat-tire rendering, ARM SDK, watch launcher, sensor,

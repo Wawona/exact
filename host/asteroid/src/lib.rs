@@ -18,8 +18,8 @@ pub use region::{WatchInsets, WatchOcclusion, WatchRegion};
 pub use exact_linux::{
     After, Answer, Calls, Direction, Frame, Held, Host, Http, HttpAnswer, Key, Keyboard, Keys,
     Leave, NativeActionKind, NativeActionModel, NativeActionRequest, NativeActionResult,
-    NativeActionRow, NativeActionTarget, NativeSceneIdentity, NativeListItem, NativeListModel, Painted, Picture, Pictures, Rect,
-    Search, TOUCH_SLOP, Typed,
+    NativeActionRow, NativeActionTarget, NativeListItem, NativeListModel, NativeSceneIdentity,
+    Painted, Picture, Pictures, Rect, Search, Typed, TOUCH_SLOP,
 };
 
 /// Default headless viewport for AsteroidOS reference round displays.
@@ -89,7 +89,11 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
             region.viewport().size(),
             PLATFORM_ID,
         )?;
-        Ok(Self { host, region, pending_native_list: None })
+        Ok(Self {
+            host,
+            region,
+            pending_native_list: None,
+        })
     }
 
     /// Boot an explicitly safe-area-aware Contract. The host receives the
@@ -121,7 +125,11 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
                 insets.left as f32,
             ],
         )?;
-        let mut session = Self { host, region, pending_native_list: None };
+        let mut session = Self {
+            host,
+            region,
+            pending_native_list: None,
+        };
         session.frame_safe()?;
         Ok(session)
     }
@@ -133,7 +141,9 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
         region: WatchRegion,
         min_control_size: (u32, u32),
     ) -> Result<(), String> {
-        if self.pending_native_list.is_some() { return Err("native list frame pending".into()); }
+        if self.pending_native_list.is_some() {
+            return Err("native list frame pending".into());
+        }
         let insets = region
             .rectangular_content_insets(min_control_size.0, min_control_size.1)
             .ok_or("no content region admits the native control size")?;
@@ -153,7 +163,9 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
 
     /// Most recent shared plan frame (CPU reference, not native QML).
     pub fn frame(&mut self) -> Result<&Frame, String> {
-        if self.pending_native_list.is_some() { return Err("native list frame pending".into()); }
+        if self.pending_native_list.is_some() {
+            return Err("native list frame pending".into());
+        }
         self.host.frame()
     }
 
@@ -162,7 +174,9 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
     /// remains a separate visual gate. This is deliberately opt-in: unchanged
     /// rectangular demos can be captured as stress references without promotion.
     pub fn frame_safe(&mut self) -> Result<&Frame, String> {
-        if self.pending_native_list.is_some() { return Err("native list frame pending".into()); }
+        if self.pending_native_list.is_some() {
+            return Err("native list frame pending".into());
+        }
         self.host.frame()?;
         let painted = self.host.presented().ok_or("no reference frame")?;
         for control in &painted.controls {
@@ -215,40 +229,134 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
     /// shared reference geometry for interaction guards but do not deliver
     /// a CPU texture to QML. Native frame-swapped acknowledgement is required
     /// before control intent from this scene can be dispatched.
-    pub fn stage_native_list(&mut self) -> Result<NativeListModel,String> {
-        if self.pending_native_list.is_some() { return Err("native list frame already pending".into()); }
+    pub fn stage_native_list(&mut self) -> Result<NativeListModel, String> {
+        if self.pending_native_list.is_some() {
+            return Err("native list frame already pending".into());
+        }
         let model = self.host.project_native_list();
-        if model.items.iter().any(|item| matches!(item,NativeListItem::Unsupported{..} | NativeListItem::Action(NativeActionRow{kind: NativeActionKind::Unsupported{..},..}))) {
+        if model.items.iter().any(|item| {
+            matches!(
+                item,
+                NativeListItem::Unsupported { .. }
+                    | NativeListItem::Action(NativeActionRow {
+                        kind: NativeActionKind::Unsupported { .. },
+                        ..
+                    })
+            )
+        }) {
             return Err("unsupported native list content".into());
         }
         let staged = self.host.stage();
         self.host.hold_presentation();
-        self.pending_native_list = Some((model.scene,staged));
+        self.pending_native_list = Some((model.scene, staged));
         Ok(model)
+    }
+
+    /// Stage a finite, static grid of native command keys and passive labels.
+    /// Rectangles come from the actual shared layout walk, not a second UI
+    /// model. Refuse clipped, overlapping, inaccessible or unsupported cells.
+    pub fn stage_native_grid(&mut self) -> Result<(NativeListModel, Vec<Rect>), String> {
+        if self.pending_native_list.is_some() {
+            return Err("native grid frame already pending".into());
+        }
+        let model = self.host.project_native_list();
+        let mut boxes = std::collections::HashMap::new();
+        let staged = self.host.stage_with(|node, _, rect| {
+            boxes.insert(node, rect);
+            false
+        });
+        if !staged.scrollers.is_empty() {
+            return Err("native grid does not admit a scrolling layout".into());
+        }
+        let (width, height) = self.region.viewport().size();
+        let mut rects: Vec<Rect> = Vec::with_capacity(model.items.len());
+        for item in &model.items {
+            let (node, is_action) = match item {
+                NativeListItem::Text { node, .. } => (*node, false),
+                NativeListItem::Action(row) if matches!(row.kind, NativeActionKind::Command) => {
+                    (row.target.node, true)
+                }
+                _ => return Err("unsupported native grid content".into()),
+            };
+            let rect = *boxes.get(&node).ok_or("missing native layout cell")?;
+            if rect.is_empty()
+                || rect.x < 0
+                || rect.y < 0
+                || rect.x + rect.w > width as i32
+                || rect.y + rect.h > height as i32
+                || !self
+                    .region
+                    .safe_spans(rect.y as u32, (rect.y + rect.h) as u32, 0)
+                    .iter()
+                    .any(|s| s.left <= rect.x as u32 && s.right >= (rect.x + rect.w) as u32)
+            {
+                return Err(format!("native grid cell {node} outside safe region"));
+            }
+            if is_action
+                && (rect.w < 40
+                    || rect.h < 32
+                    || !staged.controls.iter().any(|control| {
+                        control.node == node
+                            && control.rect == rect
+                            && !control.pointer_ignored
+                            && control.rect.intersect(control.clip) == rect
+                    }))
+            {
+                return Err(format!("native grid key {node} is undersized or clipped"));
+            }
+            if rects
+                .iter()
+                .any(|previous| !rect.intersect(*previous).is_empty())
+            {
+                return Err(format!("native grid cell {node} overlaps earlier cell"));
+            }
+            rects.push(rect);
+        }
+        if !model
+            .items
+            .iter()
+            .any(|item| matches!(item, NativeListItem::Action(_)))
+        {
+            return Err("native grid requires command keys".into());
+        }
+        self.host.hold_presentation();
+        self.pending_native_list = Some((model.scene, staged));
+        Ok((model, rects))
     }
 
     /// Complete the native reference presentation only for its exact scene.
     /// Stale tokens leave the current pending native frame untouched.
-    pub fn acknowledge_native_list(&mut self, token: NativeSceneIdentity) -> Result<(),String> {
-        if !self.pending_native_list.as_ref().is_some_and(|(scene,_)|*scene==token) {
+    pub fn acknowledge_native_list(&mut self, token: NativeSceneIdentity) -> Result<(), String> {
+        if !self
+            .pending_native_list
+            .as_ref()
+            .is_some_and(|(scene, _)| *scene == token)
+        {
             return Err("stale native list presentation".into());
         }
-        let (_,staged) = self.pending_native_list.take().expect("validated pending native list");
+        let (_, staged) = self
+            .pending_native_list
+            .take()
+            .expect("validated pending native list");
         self.host.present(staged)
     }
 
     /// Lend the native host's monotonic millisecond clock exactly once.
-    pub fn lend_clock(&mut self, now_ms: Box<dyn FnMut() -> f64>) -> Result<(),String> {
+    pub fn lend_clock(&mut self, now_ms: Box<dyn FnMut() -> f64>) -> Result<(), String> {
         self.host.lend_clock(now_ms)
     }
 
     /// Next shared plan timer deadline, or None when the app needs no wake.
     /// The native host may sleep until this deadline rather than polling.
-    pub fn deadline(&mut self) -> Option<f64> { self.host.deadline() }
+    pub fn deadline(&mut self) -> Option<f64> {
+        self.host.deadline()
+    }
 
     /// Deliver a due shared plan timer from the host's clock.
-    pub fn wake(&mut self, now_ms:f64) -> Result<(),String> {
-        if !now_ms.is_finite() { return Err("nonfinite native clock".into()); }
+    pub fn wake(&mut self, now_ms: f64) -> Result<(), String> {
+        if !now_ms.is_finite() {
+            return Err("nonfinite native clock".into());
+        }
         self.host.wake(now_ms)
     }
 

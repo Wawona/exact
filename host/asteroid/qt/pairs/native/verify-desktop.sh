@@ -34,7 +34,7 @@ cmake --build "$work/toolkit-build" --parallel 2
 cmake --install "$work/toolkit-build"
 cmake -S "$here" -B "$work/pair-build" "${flags[@]}"
 cmake --build "$work/pair-build" --parallel 2
-(cd "$exact" && cargo +stable build --locked -p exact-asteroid --example native_pair_driver)
+(cd "$exact" && cargo +1.101.0 build --locked -p exact-asteroid --example native_pair_driver)
 export QML_IMPORT_PATH="$work/toolkit-prefix/lib/qml:$qt/qml"
 export QT_QPA_PLATFORM="offscreen:configfile=$here/offscreen-square.json"
 export QT_QUICK_BACKEND=software
@@ -47,7 +47,10 @@ driver="$exact/target/debug/examples/native_pair_driver"
 "$runner" --exact "$driver" "$here/../contracts/music.contract" "$work/captures/exact-music-after.png" Play
 "$runner" --exact "$driver" "$here/../contracts/alarm.contract" "$work/captures/exact-alarm-before.png"
 "$runner" --exact "$driver" "$here/../contracts/alarm.contract" "$work/captures/exact-alarm-after.png" "Alarm enabled"
-"$runner" --original "$work/original-calculator/src/main.qml" "$work/captures/original-calculator.png"
+"$runner" --original-calculator "$work/original-calculator/src/main.qml" "$work/captures/original-calculator-before.png" 0
+"$runner" --original-calculator "$work/original-calculator/src/main.qml" "$work/captures/original-calculator-after.png" 5 2 + 3 =
+"$runner" --exact-grid "$driver" "$here/../contracts/calculator.contract" "$work/captures/exact-calculator-before.png" 0
+"$runner" --exact-grid "$driver" "$here/../contracts/calculator.contract" "$work/captures/exact-calculator-after.png" 5 2 + 3 =
 sha256sum "$work/captures/"*.png
 # Do not assert byte equality across different font/renderer installations;
 # verify the actual captured pixels and native event/geometry logs independently.

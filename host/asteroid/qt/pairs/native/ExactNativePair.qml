@@ -15,15 +15,30 @@ Application {
     Label {
         anchors.centerIn: parent
         horizontalAlignment: Text.AlignHCenter
-        visible: pairBridge.rows.length === 1 && pairBridge.rows[0].kind === "text"
+        visible: !pairBridge.grid && pairBridge.rows.length === 1 && pairBridge.rows[0].kind === "text"
         text: visible ? pairBridge.rows[0].label : ""
     }
-    ExactReferenceList {
+    Loader {
         anchors.fill: parent
-        visible: !(pairBridge.rows.length === 1 && pairBridge.rows[0].kind === "text")
-        presentationToken: pairBridge.token
-        rows: pairBridge.rows
-        onPressRequested: (token,node,generation) => pairBridge.press(token,node,generation)
-        onToggleRequested: (token,node,generation,checked) => pairBridge.toggle(token,node,generation,checked)
+        active: pairBridge.rows.length > 0
+            && (pairBridge.grid || !(pairBridge.rows.length === 1 && pairBridge.rows[0].kind === "text"))
+        sourceComponent: pairBridge.grid ? keypad : list
+    }
+    Component {
+        id: list
+        ExactReferenceList {
+            presentationToken: pairBridge.token
+            rows: pairBridge.rows
+            onPressRequested: (token,node,generation) => pairBridge.press(token,node,generation)
+            onToggleRequested: (token,node,generation,checked) => pairBridge.toggle(token,node,generation,checked)
+        }
+    }
+    Component {
+        id: keypad
+        ExactReferenceGrid {
+            presentationToken: pairBridge.token
+            rows: pairBridge.rows
+            onPressRequested: (token,node,generation) => pairBridge.press(token,node,generation)
+        }
     }
 }

@@ -19,10 +19,12 @@ class PairBridge : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString token READ token NOTIFY changed)
     Q_PROPERTY(QVariantList rows READ rows NOTIFY changed)
+    Q_PROPERTY(bool grid READ grid NOTIFY changed)
 public:
     QProcess process;
     QString token() const { return currentToken; }
     QVariantList rows() const { return currentRows; }
+    bool grid() const { return currentGrid; }
     bool ready() const { return !currentToken.isEmpty(); }
     void send(const QJsonObject &v) {
         process.write(QJsonDocument(v).toJson(QJsonDocument::Compact) + "\n");
@@ -46,13 +48,16 @@ public:
             if(v.value("type")=="scene") {
                 currentToken=v.value("token").toString();
                 currentRows=v.value("rows").toArray().toVariantList();
+                currentGrid=v.value("grid").toBool();
                 emit changed();
             } else if(v.value("type")=="error") {
                 qCritical() << v.value("message").toString(); QCoreApplication::exit(5);
             } else if(v.value("type")=="acked") {
                 emit acknowledged(v.value("token").toString());
             } else if(v.value("type")=="result") {
-                qInfo() << "native pair result" << v.value("status").toString();
+                const auto status=v.value("status").toString();
+                qInfo() << "native pair result" << status;
+                if (status!="Applied") QCoreApplication::exit(13);
             }
         }
     }
@@ -62,16 +67,29 @@ signals:
 private:
     QString currentToken, sentToken;
     QVariantList currentRows;
+    bool currentGrid=false;
 };
 static QQuickItem *findVisualItem(QQuickItem *root,const QString &name) {
-    if(!root) return nullptr;
+    if(!root || !root->isVisible()) return nullptr;
     if(root->objectName()==name) return root;
     for(auto *child:root->childItems()){
         if(auto *found=findVisualItem(child,name))return found;
     }
     return nullptr;
 }
+// Inspect the independently fetched upstream calculator's actual key objects;
+// no upstream code or state is embedded in this runner.
+static QQuickItem *findOriginalKey(QQuickItem *root,const QString &operation) {
+    if (!root || !root->isVisible()) return nullptr;
+    if (root->property("operation").toString()==operation) return root;
+    for (auto *child:root->childItems())
+        if (auto *found=findOriginalKey(child,operation)) return found;
+    return nullptr;
+}
 int main(int argc,char **argv){
+    // This reference process serializes QML updates and software frame swaps
+    // on the GUI thread, so its presented revision cannot race a newer scene.
+    qputenv("QSG_RENDER_LOOP","basic");
     QGuiApplication app(argc,argv);
     const auto args=app.arguments();
     PairBridge bridge;
@@ -83,24 +101,48 @@ int main(int argc,char **argv){
     if(!screen){qCritical()<<"native desktop screen unavailable";return 11;}
     qInfo()<<"native screen"<<screen->size()<<screen->availableSize()<<"DPR"<<screen->devicePixelRatio()<<"DPI"<<screen->logicalDotsPerInch();
     if(screen->availableSize()!=QSize(240,240) || screen->devicePixelRatio()!=1.0){qCritical()<<"reference requires actual 240x240 screen at DPR 1";return 12;}
-    QString output, action;
-    bool original=false, pressed=false;
+    QString output, expected;
+    QStringList actions;
+    int nextAction=0;
+    bool original=false, originalCalculator=false, captureScheduled=false, originalActionPending=false;
+    bool grid=false;
     if(args.size()==4 && args[1]=="--original"){
         original=true;output=args[3];
         view.setSource(QUrl::fromLocalFile(args[2]));
-    } else if((args.size()==5 || args.size()==6) && args[1]=="--exact") {
+    } else if(args.size()>=5 && args[1]=="--original-calculator"){
+        original=true;originalCalculator=true;output=args[3];expected=args[4];
+        actions=args.mid(5);
+        view.setSource(QUrl::fromLocalFile(args[2]));
+    } else if(((args.size()==5 || args.size()==6) && args[1]=="--exact")
+              || (args.size()>=6 && args[1]=="--exact-grid")) {
         output=args[4];
-        if(args.size()==6) action=args[5];
+        grid=args[1]=="--exact-grid";
+        if(grid) { expected=args[5];actions=args.mid(6); }
+        else actions=args.mid(5);
         view.rootContext()->setContextProperty("pairBridge",&bridge);
         QObject::connect(&bridge.process,&QProcess::readyReadStandardOutput,&bridge,&PairBridge::receive);
         QObject::connect(&bridge.process,&QProcess::errorOccurred,&app,[&app]{app.exit(6);});
         QObject::connect(&bridge.process,&QProcess::finished,&app,[&app](int code){ if(code) app.exit(7);});
         bridge.process.setProcessChannelMode(QProcess::SeparateChannels);
-        bridge.process.start(args[2],{args[3],"240x240","square"});
+        QStringList driverArgs{args[3],"240x240","square"};
+        if(grid) driverArgs.append("grid");
+        bridge.process.start(args[2],driverArgs);
         view.setSource(QUrl(QStringLiteral("qrc:/pairs/native/ExactNativePair.qml")));
     } else return 1;
     if(view.status()!=QQuickView::Ready) return 2;
-    const auto capture=[&view,&output,&app]{
+    const auto capture=[&]{
+        if (!expected.isEmpty()) {
+            bool match=false;
+            if(originalCalculator)
+                match=view.rootObject()->property("displayText").toString()==expected;
+            else
+                for(const auto &item:bridge.rows()){
+                    const auto row=item.toMap();
+                    if(row.value("kind").toString()=="text" && row.value("label").toString()==expected) match=true;
+                }
+            if(!match){qCritical()<<"native result mismatch, expected"<<expected;app.exit(14);return;}
+            qInfo()<<"verified result"<<expected;
+        }
         if(view.rootObject()) qInfo()<<"capture root geometry"<<view.rootObject()->width()<<view.rootObject()->height()<<"children"<<view.rootObject()->childItems().size();
         const QImage image=view.grabWindow();
         bool distinct=false;
@@ -111,30 +153,52 @@ int main(int argc,char **argv){
         if(!distinct){qCritical()<<"uniform native frame refused";app.exit(10);return;}
         app.exit(image.save(output,"PNG")?0:3);
     };
+    const auto click=[&](QQuickItem *item,const QString &label) {
+        if (!item || !item->isVisible() || item->width()<=0 || item->height()<=0){
+            qCritical()<<"missing native target"<<label;app.exit(9);return;
+        }
+        const QPointF local=item->mapToScene(QPointF(item->width()/2,item->height()/2));
+        if(local.x()<0 || local.y()<0 || local.x()>=view.width() || local.y()>=view.height()){
+            qCritical()<<"native target outside viewport"<<label<<local;app.exit(15);return;
+        }
+        qInfo()<<"native pointer target"<<label<<local;
+        QTest::mouseClick(&view,Qt::LeftButton,Qt::NoModifier,local.toPoint(),20);
+    };
+    const auto scheduleCapture=[&]{
+        if(captureScheduled)return;
+        captureScheduled=true;
+        QTimer::singleShot(100,&app,capture);
+    };
     QObject::connect(&view,&QQuickView::frameSwapped,&app,[&]{
-        if(original) QTimer::singleShot(100,&app,capture);
-        else bridge.acknowledge();
+        if(!original){bridge.acknowledge();return;}
+        if(captureScheduled || originalActionPending)return;
+        if(nextAction<actions.size()){
+            originalActionPending=true;
+            const auto label=actions[nextAction++];
+            // The next input follows an actual frame from the previous input.
+            QTimer::singleShot(0,&app,[&,label]{
+                click(findOriginalKey(view.rootObject(),label),label);
+                originalActionPending=false;
+                view.update();
+            });
+        } else scheduleCapture();
     });
     QObject::connect(&bridge,&PairBridge::acknowledged,&app,[&](const QString &token){
         if(token!=bridge.token()) return;
-        if(!action.isEmpty() && !pressed){
-            pressed=true;
+        if(nextAction<actions.size()){
+            const auto label=actions[nextAction++];
             const auto rows=bridge.rows();
             QVariantMap chosen;
             for(const auto &candidate: rows){
                 const auto row=candidate.toMap();
-                if(row.value("label").toString()==action){chosen=row;break;}
+                if(row.value("kind").toString()!="text" && row.value("label").toString()==label){chosen=row;break;}
             }
             if(chosen.isEmpty()){app.exit(8);return;}
             const QString name=QStringLiteral("native-action-")+chosen.value("node").toString();
-            auto *item=findVisualItem(view.rootObject(),name);
-            if (!item || !item->isVisible() || item->width()<=0 || item->height()<=0){qCritical()<<"missing native target"<<name;app.exit(9);return;}
-            const QPointF local=item->mapToScene(QPointF(item->width()/2,item->height()/2));
-            qInfo()<<"native pointer target"<<name<<local;
-            QTest::mouseClick(&view,Qt::LeftButton,Qt::NoModifier,local.toPoint(),20);
+            click(findVisualItem(view.rootObject(),name),name);
             return;
         }
-        QTimer::singleShot(100,&app,capture);
+        scheduleCapture();
     });
     QTimer::singleShot(15000,&app,[&app]{app.exit(4);});
     view.show();
