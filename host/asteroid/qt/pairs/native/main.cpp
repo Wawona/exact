@@ -41,9 +41,9 @@ public:
         send({{"type","toggle"},{"token",token},{"node",node},{"generation",generation},{"checked",checked}});
     }
     void acknowledge() {
-        if (!ready() || currentToken == sentToken) return;
-        sentToken = currentToken;
-        send({{"type","ack"},{"token",sentToken}});
+        if (!ready() || sceneSerial == sentSerial) return;
+        sentSerial = sceneSerial;
+        send({{"type","ack"},{"token",currentToken}});
     }
     void receive() {
         while (process.canReadLine()) {
@@ -54,6 +54,7 @@ public:
                 currentToken=v.value("token").toString();
                 currentRows=v.value("rows").toArray().toVariantList();
                 currentGrid=v.value("grid").toBool();
+                ++sceneSerial;
                 emit changed();
             } else if(v.value("type")=="error") {
                 qCritical() << v.value("message").toString(); QCoreApplication::exit(5);
@@ -70,7 +71,8 @@ signals:
     void changed();
     void acknowledged(const QString &token);
 private:
-    QString currentToken, sentToken;
+    QString currentToken;
+    quint64 sceneSerial=0, sentSerial=0;
     QVariantList currentRows;
     bool currentGrid=false;
 };
@@ -146,6 +148,9 @@ int main(int argc,char **argv){
         if(grid) { expected=args[5];actions=args.mid(6); }
         else actions=args.mid(5);
         view.rootContext()->setContextProperty("pairBridge",&bridge);
+        // An applied action can stage the same scene token (e.g. clearing zero).
+        // Request a real frame for each staged presentation, not each distinct token.
+        QObject::connect(&bridge,&PairBridge::changed,&view,[&view]{ view.update(); });
         QObject::connect(&bridge.process,&QProcess::readyReadStandardOutput,&bridge,&PairBridge::receive);
         QObject::connect(&bridge.process,&QProcess::errorOccurred,&app,[&app]{app.exit(6);});
         QObject::connect(&bridge.process,&QProcess::finished,&app,[&app](int code){ if(code) app.exit(7);});
