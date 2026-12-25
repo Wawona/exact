@@ -18,3 +18,15 @@ Local build receipt, 2026-12-25: rustc 1.100.1, x86_64 Linux 6.18.64, stock Debi
 Native display check: stock Weston 14.0.2 loaded the headless Pixman renderer, then failed `fatal: failed to add socket: No such file or directory`; `weston-simple-shm` could not connect (134). Independent Python `socket.socket(AF_UNIX, SOCK_STREAM)` failed with `PermissionError: [Errno 1] Operation not permitted` even in the permitted command environment, before bind. Real native GUI, product Wayland client presentation and user interaction remain unverified. No screenshot is promoted to native evidence.
 
 Product SDK linking and the actual WaylandPresent provider need separate proof. Do not advance the product framework pin or public North Star ledger until actual product Contract admission and native host checks run.
+
+## Resumed hostless verification
+
+After shared storage was reclaimed, the same candidate source (`9f6b4a3c98b9657d68ecc862c90c2cfb75ec030e`) completed local testing with Rust 1.100.1:
+
+- `cargo test --locked -p exact-linux --test desktop current_item`: exit 0; 2 passed, 0 failed, 119 filtered (0.02s test execution; 6m 46s build). Verified all seven literal values and dynamic string/boolean metadata transition through a real headless Exact host.
+- `cargo test --locked -p exact-linux --test desktop`: exit 0; 121 passed, 0 failed, 0 ignored (0.98s test execution).
+- `git diff --check`: exit 0.
+
+Full local log SHA-256: `candidate-current-test.log` = `c3169e4da8a6c5678916a3853ca4f5fcde3d6abc27bd723cc14bfece10e01c5d`; `candidate-desktop-suite.log` = `6a7ca12f0d6bb90a11d8f4549b13d7f366267564d0f90bc7fdf3e9b503eea8a3`.
+
+Native GTK/AccessKit compilation and actual product admission remain separate pending gates. The Wawona product PR #258 adds a focused hosted candidate workflow (`a3fa5a425d2802c2ae9599da839f579ee3a31908`) without altering the product pin. No workflow run was observed yet; no native capture or North Star proof is claimed.
