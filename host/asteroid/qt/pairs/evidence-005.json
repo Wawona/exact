@@ -1,0 +1,830 @@
+{
+  "scope": "11 bounded clean-room functional reference cases, actual shared Rust CPU frames and native semantic event simulation; no native QML or upstream parity claim",
+  "source_rows": 43,
+  "required_distinct_app_control_sensor_pairs": 27,
+  "authored_verified_pairs": 11,
+  "planned_pairs": 16,
+  "shapes": 3,
+  "scripted_case_shape_combinations": 33,
+  "actual_cpu_frames": 66,
+  "watch_tests_passed": 16,
+  "linux_tests_passed": 22,
+  "explicit_capture_fixture_passed": 1,
+  "clock_tests": "timer decreases and stopwatch increases on lent clock; deadline disarmed when paused",
+  "native_qml_instances_executed": 0,
+  "native_original_instances_executed": 0,
+  "frames": [
+    {
+      "case": "alarm",
+      "shape": "flat-tire",
+      "state": "after-actions",
+      "file": "alarm-flat-tire-after-actions.png",
+      "size": [
+        320,
+        290
+      ],
+      "sha256": "f57ae7eaef52e6e59c765b2e354cd71cb1227587fa06341ca333f30961b5cc2d",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "alarm",
+      "shape": "flat-tire",
+      "state": "initial",
+      "file": "alarm-flat-tire-initial.png",
+      "size": [
+        320,
+        290
+      ],
+      "sha256": "f57ae7eaef52e6e59c765b2e354cd71cb1227587fa06341ca333f30961b5cc2d",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "alarm",
+      "shape": "round",
+      "state": "after-actions",
+      "file": "alarm-round-after-actions.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "109a3355f463fe2e7af1e751f5088f245387dcefa57d5e19424b6c017a94333f",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "alarm",
+      "shape": "round",
+      "state": "initial",
+      "file": "alarm-round-initial.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "109a3355f463fe2e7af1e751f5088f245387dcefa57d5e19424b6c017a94333f",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "alarm",
+      "shape": "square",
+      "state": "after-actions",
+      "file": "alarm-square-after-actions.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "113c3d02128fc6b6d059eb11cffd2a8202f475d4fd91f4d8e6e32255f9757529",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "alarm",
+      "shape": "square",
+      "state": "initial",
+      "file": "alarm-square-initial.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "113c3d02128fc6b6d059eb11cffd2a8202f475d4fd91f4d8e6e32255f9757529",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "calculator",
+      "shape": "flat-tire",
+      "state": "after-actions",
+      "file": "calculator-flat-tire-after-actions.png",
+      "size": [
+        320,
+        290
+      ],
+      "sha256": "b3458f4d6cef7f3cec578c3f7d9db0d21bc255f2c6f3d161dd7bfc3f5ab47614",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "calculator",
+      "shape": "flat-tire",
+      "state": "initial",
+      "file": "calculator-flat-tire-initial.png",
+      "size": [
+        320,
+        290
+      ],
+      "sha256": "b3458f4d6cef7f3cec578c3f7d9db0d21bc255f2c6f3d161dd7bfc3f5ab47614",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "calculator",
+      "shape": "round",
+      "state": "after-actions",
+      "file": "calculator-round-after-actions.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "9844ff2aae8f8ce85c90eacfaed56742eace016f52e00710e7b79b3fbd8d4913",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "calculator",
+      "shape": "round",
+      "state": "initial",
+      "file": "calculator-round-initial.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "9844ff2aae8f8ce85c90eacfaed56742eace016f52e00710e7b79b3fbd8d4913",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "calculator",
+      "shape": "square",
+      "state": "after-actions",
+      "file": "calculator-square-after-actions.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "09b2b1deebd8800fe726d616fcb5c268e4e5e6618cf33e9654658be5fc5d905b",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "calculator",
+      "shape": "square",
+      "state": "initial",
+      "file": "calculator-square-initial.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "09b2b1deebd8800fe726d616fcb5c268e4e5e6618cf33e9654658be5fc5d905b",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "calendar",
+      "shape": "flat-tire",
+      "state": "after-actions",
+      "file": "calendar-flat-tire-after-actions.png",
+      "size": [
+        320,
+        290
+      ],
+      "sha256": "7ff0b96c22eb9d895022b7a935e0d754e0da39301ae4076adfa655b5e386bf8d",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "calendar",
+      "shape": "flat-tire",
+      "state": "initial",
+      "file": "calendar-flat-tire-initial.png",
+      "size": [
+        320,
+        290
+      ],
+      "sha256": "7ff0b96c22eb9d895022b7a935e0d754e0da39301ae4076adfa655b5e386bf8d",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "calendar",
+      "shape": "round",
+      "state": "after-actions",
+      "file": "calendar-round-after-actions.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "fe4bf96658e019dd3f03e546e2a1d9d7092f32e1dccf2e1d0b7437838f3224ce",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "calendar",
+      "shape": "round",
+      "state": "initial",
+      "file": "calendar-round-initial.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "fe4bf96658e019dd3f03e546e2a1d9d7092f32e1dccf2e1d0b7437838f3224ce",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "calendar",
+      "shape": "square",
+      "state": "after-actions",
+      "file": "calendar-square-after-actions.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "58a46761f1569fb468126fa7b9f13e6933329d75fa216817cfd1967dc5543329",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "calendar",
+      "shape": "square",
+      "state": "initial",
+      "file": "calendar-square-initial.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "58a46761f1569fb468126fa7b9f13e6933329d75fa216817cfd1967dc5543329",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "flashlight",
+      "shape": "flat-tire",
+      "state": "after-actions",
+      "file": "flashlight-flat-tire-after-actions.png",
+      "size": [
+        320,
+        290
+      ],
+      "sha256": "ce49e9045656eb1d02d07f6092b1f798e2f42d8e07565098e8b24a8d4c966f6f",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "flashlight",
+      "shape": "flat-tire",
+      "state": "initial",
+      "file": "flashlight-flat-tire-initial.png",
+      "size": [
+        320,
+        290
+      ],
+      "sha256": "ce49e9045656eb1d02d07f6092b1f798e2f42d8e07565098e8b24a8d4c966f6f",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "flashlight",
+      "shape": "round",
+      "state": "after-actions",
+      "file": "flashlight-round-after-actions.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "df1dba128f6715fbc6b2dac6514c016bf423dad799a2441df6124cbec44e9c49",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "flashlight",
+      "shape": "round",
+      "state": "initial",
+      "file": "flashlight-round-initial.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "df1dba128f6715fbc6b2dac6514c016bf423dad799a2441df6124cbec44e9c49",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "flashlight",
+      "shape": "square",
+      "state": "after-actions",
+      "file": "flashlight-square-after-actions.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "9904dbd240192782a37ef6cbed9e8698456c3818ced0c27a5a1a28fb065e468e",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "flashlight",
+      "shape": "square",
+      "state": "initial",
+      "file": "flashlight-square-initial.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "9904dbd240192782a37ef6cbed9e8698456c3818ced0c27a5a1a28fb065e468e",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "hello",
+      "shape": "flat-tire",
+      "state": "after-actions",
+      "file": "hello-flat-tire-after-actions.png",
+      "size": [
+        320,
+        290
+      ],
+      "sha256": "982cdfbb5d4a82f235e8340b330f33fd288eca8c54718d48cda5cef8af83a834",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "hello",
+      "shape": "flat-tire",
+      "state": "initial",
+      "file": "hello-flat-tire-initial.png",
+      "size": [
+        320,
+        290
+      ],
+      "sha256": "982cdfbb5d4a82f235e8340b330f33fd288eca8c54718d48cda5cef8af83a834",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "hello",
+      "shape": "round",
+      "state": "after-actions",
+      "file": "hello-round-after-actions.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "7341b4f69aae342578028c4bca442b32136aa85484bcb9351398b8aab4082d73",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "hello",
+      "shape": "round",
+      "state": "initial",
+      "file": "hello-round-initial.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "7341b4f69aae342578028c4bca442b32136aa85484bcb9351398b8aab4082d73",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "hello",
+      "shape": "square",
+      "state": "after-actions",
+      "file": "hello-square-after-actions.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "48f6e4e7523f87c2c58d244f48cd61494eb486f66859033df1c69986b5af64ef",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "hello",
+      "shape": "square",
+      "state": "initial",
+      "file": "hello-square-initial.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "48f6e4e7523f87c2c58d244f48cd61494eb486f66859033df1c69986b5af64ef",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "music",
+      "shape": "flat-tire",
+      "state": "after-actions",
+      "file": "music-flat-tire-after-actions.png",
+      "size": [
+        320,
+        290
+      ],
+      "sha256": "4ed8fb711c84a66a2f20dd811d845acb4d662d4b784d145e205d462dcc9ad76e",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "music",
+      "shape": "flat-tire",
+      "state": "initial",
+      "file": "music-flat-tire-initial.png",
+      "size": [
+        320,
+        290
+      ],
+      "sha256": "23ff7b29f8db2f2e562fa2892bc8a0ff117a5426c0081bdc589e68fdbc273635",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "music",
+      "shape": "round",
+      "state": "after-actions",
+      "file": "music-round-after-actions.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "6a9a631a0e14edfc7324b156977bf416b1630f7a4ac89c4d82d407875e188bf5",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "music",
+      "shape": "round",
+      "state": "initial",
+      "file": "music-round-initial.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "5ec902b1bbbeeb00307b6d974d73a9c31fbe083c6b60b4e469540e642b100591",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "music",
+      "shape": "square",
+      "state": "after-actions",
+      "file": "music-square-after-actions.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "9a5a2788f1d65e54ee06d61911700d164a49a636eeb37aa78a33cd020d2520f8",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "music",
+      "shape": "square",
+      "state": "initial",
+      "file": "music-square-initial.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "2f11b75d0fded57c352b446c1ffcdd20fd2462dcf1c66ad7629f288cfc1735c5",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "settings",
+      "shape": "flat-tire",
+      "state": "after-actions",
+      "file": "settings-flat-tire-after-actions.png",
+      "size": [
+        320,
+        290
+      ],
+      "sha256": "c3f84278c6cfb73f44622eed62c94bae296f228181e73dc1a13c04911380d06d",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "settings",
+      "shape": "flat-tire",
+      "state": "initial",
+      "file": "settings-flat-tire-initial.png",
+      "size": [
+        320,
+        290
+      ],
+      "sha256": "e70795cee14879af65c6234a0f5f86000f1d98d87b55668e080a2aeda6d4b01b",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "settings",
+      "shape": "round",
+      "state": "after-actions",
+      "file": "settings-round-after-actions.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "204566f3a7f6994225fadc1fb5db14c00c153696751c2844ba053d464d7602a7",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "settings",
+      "shape": "round",
+      "state": "initial",
+      "file": "settings-round-initial.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "a156e683400ad3c73f128f8a066445a7918f5cd291c25872a17483f247fd84aa",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "settings",
+      "shape": "square",
+      "state": "after-actions",
+      "file": "settings-square-after-actions.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "daefc77173005f7423adf75e0c7fc9f04cec54927478bc7029d8b9e79d2e8c54",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "settings",
+      "shape": "square",
+      "state": "initial",
+      "file": "settings-square-initial.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "5a6b10b413b1bf2fb751337c65a605568523754265593f2cc594f449439ef3d9",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "stopwatch",
+      "shape": "flat-tire",
+      "state": "after-actions",
+      "file": "stopwatch-flat-tire-after-actions.png",
+      "size": [
+        320,
+        290
+      ],
+      "sha256": "a34e2a1c9267e4a08d923136020deaf9bf6cf0c7594558116000c8311c254c82",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "stopwatch",
+      "shape": "flat-tire",
+      "state": "initial",
+      "file": "stopwatch-flat-tire-initial.png",
+      "size": [
+        320,
+        290
+      ],
+      "sha256": "a34e2a1c9267e4a08d923136020deaf9bf6cf0c7594558116000c8311c254c82",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "stopwatch",
+      "shape": "round",
+      "state": "after-actions",
+      "file": "stopwatch-round-after-actions.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "ad3ffb18c968d9972ef7f3349d09c7bfe36389aca68530d79de494cbf24e6862",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "stopwatch",
+      "shape": "round",
+      "state": "initial",
+      "file": "stopwatch-round-initial.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "ad3ffb18c968d9972ef7f3349d09c7bfe36389aca68530d79de494cbf24e6862",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "stopwatch",
+      "shape": "square",
+      "state": "after-actions",
+      "file": "stopwatch-square-after-actions.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "f25c89ddb35ed68e77eb41d61210fdeb93ce591c188f002dba1ceae661cf3350",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "stopwatch",
+      "shape": "square",
+      "state": "initial",
+      "file": "stopwatch-square-initial.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "f25c89ddb35ed68e77eb41d61210fdeb93ce591c188f002dba1ceae661cf3350",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "timer",
+      "shape": "flat-tire",
+      "state": "after-actions",
+      "file": "timer-flat-tire-after-actions.png",
+      "size": [
+        320,
+        290
+      ],
+      "sha256": "dba058ebc7a96b2f074b0f34ad412c5ed8a9f5f864f8a6ef6dca788b8d98e3f8",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "timer",
+      "shape": "flat-tire",
+      "state": "initial",
+      "file": "timer-flat-tire-initial.png",
+      "size": [
+        320,
+        290
+      ],
+      "sha256": "dba058ebc7a96b2f074b0f34ad412c5ed8a9f5f864f8a6ef6dca788b8d98e3f8",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "timer",
+      "shape": "round",
+      "state": "after-actions",
+      "file": "timer-round-after-actions.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "82c28154dc9cf536f8a0c6fba7a9cb097278faf4e3ec4040bf018e1b8c4b4089",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "timer",
+      "shape": "round",
+      "state": "initial",
+      "file": "timer-round-initial.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "82c28154dc9cf536f8a0c6fba7a9cb097278faf4e3ec4040bf018e1b8c4b4089",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "timer",
+      "shape": "square",
+      "state": "after-actions",
+      "file": "timer-square-after-actions.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "cd1fc529d812207d40f815fee6d2590fab3145db9142c29eb40b6234312768e7",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "timer",
+      "shape": "square",
+      "state": "initial",
+      "file": "timer-square-initial.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "cd1fc529d812207d40f815fee6d2590fab3145db9142c29eb40b6234312768e7",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "weather",
+      "shape": "flat-tire",
+      "state": "after-actions",
+      "file": "weather-flat-tire-after-actions.png",
+      "size": [
+        320,
+        290
+      ],
+      "sha256": "481a660b3580b8a1449ae51bceb1f97aca7413b850a43f716cc0005b5f6fe3ec",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "weather",
+      "shape": "flat-tire",
+      "state": "initial",
+      "file": "weather-flat-tire-initial.png",
+      "size": [
+        320,
+        290
+      ],
+      "sha256": "d1d086d2d9a13005871aaab7887dae1f82b3c7239257d2294524c3d74e2192a7",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "weather",
+      "shape": "round",
+      "state": "after-actions",
+      "file": "weather-round-after-actions.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "bf3ffd6e6d3b4715dab48777144a2479bf8439369be169dc34cfdc38aa5d58d7",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "weather",
+      "shape": "round",
+      "state": "initial",
+      "file": "weather-round-initial.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "6656a3818742b85a86a1e00315538bd0b382cfefa48e353b3893e3de78e49dfa",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "weather",
+      "shape": "square",
+      "state": "after-actions",
+      "file": "weather-square-after-actions.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "9d8a52bd909be479182c1be658373ccc7d181e893d06c3d1aeb2b3ddfcf92ec3",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "weather",
+      "shape": "square",
+      "state": "initial",
+      "file": "weather-square-initial.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "d0a9578998974257f7908b1c5f88a0a646c81508f4d02b28894c6b88d507000d",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "weatherfetch",
+      "shape": "flat-tire",
+      "state": "after-actions",
+      "file": "weatherfetch-flat-tire-after-actions.png",
+      "size": [
+        320,
+        290
+      ],
+      "sha256": "55352a467cc15d7d09fa0a0c451163a50c85c6ef70409fa6e7a5f1a06ac9174b",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "weatherfetch",
+      "shape": "flat-tire",
+      "state": "initial",
+      "file": "weatherfetch-flat-tire-initial.png",
+      "size": [
+        320,
+        290
+      ],
+      "sha256": "82691cf0c62fae1d42c0c69f4f63a08387fc0041b962ece24a83c7ea23dcb494",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "weatherfetch",
+      "shape": "round",
+      "state": "after-actions",
+      "file": "weatherfetch-round-after-actions.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "14667ba2ddf5282d01f015ad86717cae235dfa92e9fc1662faef0a416231c63d",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "weatherfetch",
+      "shape": "round",
+      "state": "initial",
+      "file": "weatherfetch-round-initial.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "c30ece41546dfde2803409569b8e0c5886334214ea83f46cdd5a05d4997c84af",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "weatherfetch",
+      "shape": "square",
+      "state": "after-actions",
+      "file": "weatherfetch-square-after-actions.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "7cdce4f94822ef8127cfbae8cbea15026cc0ddd91624cd6d84a7fb19da59b138",
+      "scope": "actual shared Exact CPU reference; not QML"
+    },
+    {
+      "case": "weatherfetch",
+      "shape": "square",
+      "state": "initial",
+      "file": "weatherfetch-square-initial.png",
+      "size": [
+        240,
+        240
+      ],
+      "sha256": "241a7d92b92ed49b668c7eecf5bcd4bd691ff1669e248b8951852e9adc769cd6",
+      "scope": "actual shared Exact CPU reference; not QML"
+    }
+  ],
+  "contact_sheets": [
+    {
+      "file": "cpu-pairs-round.jpg",
+      "sha256": "e8e82e2f81e50c66d7d27c8a2d24b994b83b08046f7da2acbac4bbcaeebf81fd"
+    },
+    {
+      "file": "cpu-pairs-matrix-1.jpg",
+      "sha256": "c9c7ea437da57145de645dd0671cd3291a946623e12eed8159863c2d7757b7f9"
+    },
+    {
+      "file": "cpu-pairs-matrix-2.jpg",
+      "sha256": "5a0ed0ac0b7022c9482b185579723f6536ab165e58f4cba05a6332d03198fb2e"
+    }
+  ],
+  "qmlformat": {
+    "version": "6.10.0",
+    "source": "official PySide6-Essentials 6.10.0 PyPI wheel",
+    "grammar_only": "pass",
+    "native_import_and_toolkit_execution": "not_run"
+  }
+}

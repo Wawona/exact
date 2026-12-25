@@ -30,7 +30,7 @@ mod mount;
 #[cfg(feature = "native-actions")]
 mod native_actions;
 #[cfg(feature = "native-actions")]
-pub use native_actions::{NativeActionKind, NativeActionModel, NativeActionRequest, NativeActionResult, NativeActionRow, NativeActionTarget, NativeSceneIdentity};
+pub use native_actions::{NativeActionKind, NativeActionModel, NativeActionRequest, NativeActionResult, NativeActionRow, NativeActionTarget, NativeSceneIdentity, NativeListItem, NativeListModel};
 #[cfg(all(target_os = "linux", feature = "signed-live"))]
 pub(crate) use mount::Request;
 mod pointer;

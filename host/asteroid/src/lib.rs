@@ -18,7 +18,7 @@ pub use region::{WatchInsets, WatchOcclusion, WatchRegion};
 pub use exact_linux::{
     After, Answer, Calls, Direction, Frame, Held, Host, Http, HttpAnswer, Key, Keyboard, Keys,
     Leave, NativeActionKind, NativeActionModel, NativeActionRequest, NativeActionResult,
-    NativeActionRow, NativeActionTarget, NativeSceneIdentity, Painted, Picture, Pictures, Rect,
+    NativeActionRow, NativeActionTarget, NativeSceneIdentity, NativeListItem, NativeListModel, Painted, Picture, Pictures, Rect,
     Search, TOUCH_SLOP, Typed,
 };
 
@@ -56,6 +56,7 @@ pub fn configured_viewport() -> Result<WatchViewport, &'static str> {
 pub struct WatchSession<C: Calls = (), H: Http = ()> {
     host: Host<C, H>,
     region: WatchRegion,
+    pending_native_list: Option<(NativeSceneIdentity, Painted)>,
 }
 
 impl<C: Calls, H: Http> WatchSession<C, H> {
@@ -88,7 +89,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
             region.viewport().size(),
             PLATFORM_ID,
         )?;
-        Ok(Self { host, region })
+        Ok(Self { host, region, pending_native_list: None })
     }
 
     /// Boot an explicitly safe-area-aware Contract. The host receives the
@@ -120,7 +121,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
                 insets.left as f32,
             ],
         )?;
-        let mut session = Self { host, region };
+        let mut session = Self { host, region, pending_native_list: None };
         session.frame_safe()?;
         Ok(session)
     }
@@ -132,6 +133,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
         region: WatchRegion,
         min_control_size: (u32, u32),
     ) -> Result<(), String> {
+        if self.pending_native_list.is_some() { return Err("native list frame pending".into()); }
         let insets = region
             .rectangular_content_insets(min_control_size.0, min_control_size.1)
             .ok_or("no content region admits the native control size")?;
@@ -151,6 +153,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
 
     /// Most recent shared plan frame (CPU reference, not native QML).
     pub fn frame(&mut self) -> Result<&Frame, String> {
+        if self.pending_native_list.is_some() { return Err("native list frame pending".into()); }
         self.host.frame()
     }
 
@@ -159,6 +162,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
     /// remains a separate visual gate. This is deliberately opt-in: unchanged
     /// rectangular demos can be captured as stress references without promotion.
     pub fn frame_safe(&mut self) -> Result<&Frame, String> {
+        if self.pending_native_list.is_some() { return Err("native list frame pending".into()); }
         self.host.frame()?;
         let painted = self.host.presented().ok_or("no reference frame")?;
         for control in &painted.controls {
@@ -199,6 +203,53 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
     /// from the actual shared scene, not a duplicate product model.
     pub fn native_actions(&self) -> NativeActionModel {
         self.host.project_native_actions()
+    }
+
+    /// Ordered stock label/action projection for the paired-app native list
+    /// reference. No second app model or copied label state.
+    pub fn native_list(&self) -> NativeListModel {
+        self.host.project_native_list()
+    }
+
+    /// Stage a simple stock-list native presentation. Keep the existing
+    /// shared reference geometry for interaction guards but do not deliver
+    /// a CPU texture to QML. Native frame-swapped acknowledgement is required
+    /// before control intent from this scene can be dispatched.
+    pub fn stage_native_list(&mut self) -> Result<NativeListModel,String> {
+        if self.pending_native_list.is_some() { return Err("native list frame already pending".into()); }
+        let model = self.host.project_native_list();
+        if model.items.iter().any(|item| matches!(item,NativeListItem::Unsupported{..} | NativeListItem::Action(NativeActionRow{kind: NativeActionKind::Unsupported{..},..}))) {
+            return Err("unsupported native list content".into());
+        }
+        let staged = self.host.stage();
+        self.host.hold_presentation();
+        self.pending_native_list = Some((model.scene,staged));
+        Ok(model)
+    }
+
+    /// Complete the native reference presentation only for its exact scene.
+    /// Stale tokens leave the current pending native frame untouched.
+    pub fn acknowledge_native_list(&mut self, token: NativeSceneIdentity) -> Result<(),String> {
+        if !self.pending_native_list.as_ref().is_some_and(|(scene,_)|*scene==token) {
+            return Err("stale native list presentation".into());
+        }
+        let (_,staged) = self.pending_native_list.take().expect("validated pending native list");
+        self.host.present(staged)
+    }
+
+    /// Lend the native host's monotonic millisecond clock exactly once.
+    pub fn lend_clock(&mut self, now_ms: Box<dyn FnMut() -> f64>) -> Result<(),String> {
+        self.host.lend_clock(now_ms)
+    }
+
+    /// Next shared plan timer deadline, or None when the app needs no wake.
+    /// The native host may sleep until this deadline rather than polling.
+    pub fn deadline(&mut self) -> Option<f64> { self.host.deadline() }
+
+    /// Deliver a due shared plan timer from the host's clock.
+    pub fn wake(&mut self, now_ms:f64) -> Result<(),String> {
+        if !now_ms.is_finite() { return Err("nonfinite native clock".into()); }
+        self.host.wake(now_ms)
     }
 
     /// Forward typed native control intent after the shared frame has been
@@ -417,3 +468,6 @@ mod safe_layout_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod pairs;

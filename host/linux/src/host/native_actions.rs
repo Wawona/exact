@@ -72,6 +72,23 @@ pub struct NativeActionRow {
     pub kind: NativeActionKind,
 }
 
+/// Ordered native list presentation for simple watch-style reference apps.
+/// This is intentionally narrower than a complete native layout tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NativeListItem {
+    Text { node: u32, label: String },
+    Action(NativeActionRow),
+    Unsupported { node: u32, kind: &'static str },
+}
+
+/// A stock label/action list with the actual committed scene identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeListModel {
+    pub scene: NativeSceneIdentity,
+    pub route: String,
+    pub items: Vec<NativeListItem>,
+}
+
 /// A sparse action model, in shared scene structural order. It is not a
 /// complete layout tree and must not be treated as product admission when
 /// fields, other controls or native surfaces are unsupported.
@@ -203,6 +220,36 @@ where
             });
         }
         model
+    }
+
+    /// Project an ordered list of real passive text and native action
+    /// semantics. Control captions are represented once by the action itself.
+    /// Unknown visual surfaces are reported rather than silently flattened.
+    pub fn project_native_list(&self) -> NativeListModel {
+        let actions = self.project_native_actions();
+        let mut items = Vec::new();
+        let mut stack: Vec<_> = self.snapshot.roots().iter().rev().copied().collect();
+        while let Some(id) = stack.pop() {
+            let Some(item) = self.snapshot.item(id) else { continue; };
+            let authored = self.snapshot.row::<Authored>(id).map(|(r,_)|r.state).unwrap_or(0);
+            if self.inert(id) || authored & (state::HIDDEN | state::DISPLAYNONE) != 0 { continue; }
+            if let Some(action) = actions.rows.iter().find(|row| row.target.node == id) {
+                items.push(NativeListItem::Action(action.clone()));
+                continue;
+            }
+            if let Some((_, label)) = self.snapshot.row::<exact_scene::Text>(id) {
+                if !label.is_empty() { items.push(NativeListItem::Text { node:id,label:label.clone() });}
+                continue;
+            }
+            if let Some(kind)=Kind::of(item.node.kind) {
+                if self.companion.nodes.get(&id).is_some_and(|m|m.image_source.is_some()) || matches!(kind,Kind::Canvas|Kind::NativeView|Kind::Video|Kind::WebView) {
+                    items.push(NativeListItem::Unsupported {node:id,kind:kind.name()});
+                    continue;
+                }
+            }
+            stack.extend(item.children.iter().rev().copied());
+        }
+        NativeListModel {scene:actions.scene,route:actions.route,items}
     }
 
     /// A renderer must acknowledge the scene it actually displayed via
