@@ -644,6 +644,7 @@ fn worker_frames(
         drain_on_close: options.drain_on_close,
         system: Default::default(),
         entry: Default::default(),
+        settings: None,
         #[cfg(feature = "commands")]
         commands: options.commands.is_some(),
         #[cfg(feature = "commands")]
