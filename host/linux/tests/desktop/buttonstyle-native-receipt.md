@@ -18,7 +18,8 @@ mounts actual Contract controls beside independently constructed stock GTK
 buttons. It asserts the stock frame and suggested-action class equivalence,
 and when EXACT_LINUX_BUTTON_CAPTURE is set, captures the mapped GTK
 widget tree via GSK on a real display. The fixture was authored after the
-production compile and its test compilation/runtime are pending. It is
+production compile; test compilation has since passed (see below), while
+runtime remains pending. It is
 not part of the 123 hostless tests already passed.
 
 A hosted Weston headless-output run is required to execute the display
@@ -53,3 +54,34 @@ profile, and verify optional tag clear after a successful save and genuine
 relaunch. Check multiple hosts using the same behavior contract rather than
 creating a Linux-specific success stub. This gate remains open until actual
 product interactions and persisted data are verified.
+
+## Follow-up native test compilation and regression receipts
+
+Candidate source: `8fe5afddb6dfd8d171fc210c00f75fcaee6f0c53`.
+
+| Actual command | Result |
+| --- | --- |
+| `cargo test --locked -p exact-linux-api --features providers,script --lib vertical_chevrons_keep_stock_mapping_and_unmatched_roles_use_portable_paths` | Exit 0, 1/1 |
+| `cargo test --locked -p exact-linux --features root-settings --lib root_settings` | Exit 0, 5/5 |
+| `cargo check --locked -p exact-linux --features providers,script,wayland-desktop --tests` | Exit 0 after fixture repair, 5m10s; native lab and button checks compile |
+
+The first native test compile correctly caught two E0063 omissions in
+worker Channels test fixtures (row_program.rs and projection.rs). Both now
+explicitly select no persistent settings scope for these intentionally
+transient test workers. The production native --lib did not have this
+error. The repaired full native test compilation passed.
+
+Raw log SHA-256 values:
+- Linux symbol API: `8ccb72502dd5c4ca7ae29ba8776631dbe108232bfb70b0439a1e493433494cc1`
+- Root settings: `1ebe72b208479a46d5fe1da3d5e9b0e743c7fb34a2d48c254af289685e041b19`
+- Native tests first refused: `edea4b527cb6defc896f7ac5c2239c80891063f063db40432203ef0fb35fcdd7`
+- Native tests repaired: `c4bf57a073b9c08963147ee40d100d381cfc9f6736fce8ef599b33004dbe7ffc`
+
+Hosted native GTK/Weston runtime proof (not yet completed):
+https://github.com/Wawona/Wawona/actions/runs/51843751272
+
+The run uses the repaired immutable source and the shared product closeout
+`1d60412135635341837a82720fd02f6baad29656`. It reuses one native feature
+set for every native test. A prior run was canceled after discovering the
+fixture compile fault, rather than spending further runner time on a
+known refusal. Runtime and screenshot proof still depend on actual results.
