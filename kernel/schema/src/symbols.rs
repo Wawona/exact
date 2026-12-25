@@ -177,6 +177,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reorder_chevrons_have_distinct_vertical_native_roles() {
+        assert_eq!(apple_symbol_name("up-chevron"), "chevron.up");
+        assert_eq!(apple_symbol_name("down-chevron"), "chevron.down");
+        assert_ne!(symbol_path("up-chevron"), symbol_path("down-chevron"));
+        assert!(symbol_path("up-chevron").is_some());
+        assert!(symbol_path("down-chevron").is_some());
+    }
+
+    #[test]
     fn an_icon_and_a_roles_apple_name_have_paths() {
         let icon = "icon|bubble.left|0 -960 960 960|M0 0h1Z|icons/reply.svg";
         assert_eq!(apple_symbol_name(icon), "bubble.left");

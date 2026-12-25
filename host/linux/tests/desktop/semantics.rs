@@ -18,7 +18,7 @@ fn directory() -> Vec<Control> {
         box role="treeitem" aria-label="Express" aria-selected=true aria-expanded=false height=18
         box role="treeitem" aria-label="Local" aria-expanded=true height=18
         box role="treeitem" aria-label="Stop" height=18
-      input role="searchbox" aria-label="Station" height=38
+      input type="search" aria-label="Station" height=38
       progress role="meter" aria-label="Capacity" value="0.4" height=18
       box role="searchbox" aria-label="Search summary" height=18
       box role="meter" aria-label="Capacity summary" height=18
@@ -55,6 +55,13 @@ fn seeded_desktop_roles_keep_unpainted_parents_and_hidden_ancestors() {
     ] {
         assert_eq!(find(child).parent, Some(find(parent).target), "{child}");
     }
+    assert!(
+        find("Station")
+            .meta
+            .preferences
+            .as_ref()
+            .is_some_and(|p| p.search)
+    );
     assert_eq!(find("Routes").rect.x, 12);
     assert_eq!(find("Home").rect.x, 6);
     assert_eq!(find("Five").rect.x, 120);
@@ -113,6 +120,71 @@ fn seeded_desktop_roles_keep_native_control_semantics() {
             assert!(!widget.is_focusable());
         }
     }
+}
+
+#[gtk4::test]
+#[ignore = "requires a GTK display"]
+fn seeded_search_entry_has_native_icons_and_clear_action() {
+    use gtk4::EntryIconPosition::{Primary, Secondary};
+    let controls = directory();
+    let mut control = controls.into_iter().find(|c| c.name == "Station").unwrap();
+    assert!(control.meta.preferences.as_ref().is_some_and(|p| p.search));
+    let mut native = mount(&control);
+    let field = native.widget.clone().downcast::<gtk4::Entry>().unwrap();
+    assert_eq!(
+        field.icon_name(Primary).as_deref(),
+        Some("edit-find-symbolic")
+    );
+    assert!(field.icon_name(Secondary).is_none());
+    field.set_text("Seattle");
+    assert_eq!(
+        field.icon_name(Secondary).as_deref(),
+        Some("edit-clear-symbolic")
+    );
+    if let Some(path) = std::env::var_os("EXACT_LINUX_SEARCH_CAPTURE") {
+        let window = gtk4::Window::builder()
+            .title("Exact Linux native search fixture")
+            .default_width(340)
+            .default_height(42)
+            .child(&field)
+            .build();
+        window.present();
+        composition::wait_for_editor_frame(&window);
+        let snapshot = gtk4::Snapshot::new();
+        gtk4::WidgetPaintable::new(Some(&field)).snapshot(
+            &snapshot,
+            f64::from(field.width()),
+            f64::from(field.height()),
+        );
+        let node = snapshot.to_node().expect("mapped GTK search field");
+        let renderer = gtk4::gsk::Renderer::for_surface(&window.surface().unwrap()).unwrap();
+        renderer
+            .render_texture(&node, None)
+            .save_to_png(path)
+            .unwrap();
+        renderer.unrealize();
+        window.set_child(None::<&gtk4::Widget>);
+        window.close();
+    }
+    field.emit_by_name::<()>("icon-release", &[&Secondary]);
+    assert!(field.text().is_empty());
+    assert!(field.icon_name(Secondary).is_none());
+    field.set_text("Spokane");
+    control.title = "Spokane".into();
+    control.meta.preferences = Some(Box::new(exact_core_engine::FieldPreferences {
+        read_only: true,
+        search: true,
+        ..Default::default()
+    }));
+    native.apply(&control, 0, &mut Default::default());
+    assert!(!field.is_editable());
+    assert!(field.icon_name(Secondary).is_none());
+    field.emit_by_name::<()>("icon-release", &[&Secondary]);
+    assert_eq!(field.text(), "Spokane");
+    control.meta.secure = true;
+    native.apply(&control, 0, &mut Default::default());
+    assert!(field.icon_name(Primary).is_none());
+    assert!(field.icon_name(Secondary).is_none());
 }
 
 #[gtk4::test]

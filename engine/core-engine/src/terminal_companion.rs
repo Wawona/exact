@@ -16,6 +16,7 @@ use exact_plan::{EventKind, Value};
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FieldPreferences {
     pub autofocus: bool,
+    pub search: bool,
     pub autocorrect: Option<String>,
     pub spellcheck: Option<bool>,
     pub text_replacement: Option<bool>,
@@ -29,9 +30,10 @@ pub struct FieldPreferences {
     pub placeholder_colour: Option<[u32; 2]>,
 }
 
-fn preferences(row: &TextNode, colour: Option<[u32; 2]>) -> Option<Box<FieldPreferences>> {
+fn preferences(row: &TextNode, colour: Option<[u32; 2]>, search: bool) -> Option<Box<FieldPreferences>> {
     let prefs = FieldPreferences {
         autofocus: carried_bool(row, PropId::Autofocus),
+        search,
         autocorrect: carried_str(row, PropId::Autocorrect),
         spellcheck: carried_str(row, PropId::Spellcheck).and_then(|v| v.parse().ok()),
         text_replacement: row.properties.flag(PropId::TextReplacement as u16),
@@ -620,7 +622,8 @@ where
             };
             let frame = reader.host_frame(row);
             let paint = reader.paint(site.declaration, row, [frame[2], frame[3]]);
-            if preferences(row, paint.as_ref().and_then(|p| p.placeholder)) != prev.preferences
+            let search = carried::control_is(Some(&row.properties), self.view.sites.control(site), "search");
+            if preferences(row, paint.as_ref().and_then(|p| p.placeholder), search) != prev.preferences
                 || carried::markdown_in(row.properties.carried().as_deref()) != prev.markup_markdown
                 || navigation(row) != prev.navigation
                 || carried_str(row, PropId::HeadTitle) != prev.head_title
@@ -1181,8 +1184,9 @@ where
             meta.glass_tint = paint.as_ref().and_then(|p| p.glass_tint);
             meta.tint = paint.as_ref().and_then(|p| tint(row, p));
             let colour = paint.as_ref().and_then(|p| p.placeholder);
-            if carried || colour.is_some() {
-                meta.preferences = preferences(row, colour);
+            let search = carried::control_is(Some(&row.properties), site_info.and_then(|(_, site)| self.view.sites.control(site)), "search");
+            if carried || colour.is_some() || search {
+                meta.preferences = preferences(row, colour, search);
             }
             if let Some(opacity) = paint.and_then(|p| p.opacity) {
                 meta.opacity = opacity;

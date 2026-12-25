@@ -173,7 +173,8 @@ fn ordinary(
         if package.is_some() {
             return Err("Linux module calls cannot be combined with a Rust query worker".into());
         }
-        return Ok((providers::describe(root, plan, dev)?, None));
+        let module = root.join("app.ts").is_file().then(|| compile_script(map, plan, &[], release.is_some())).transpose()?;
+        return Ok((providers::describe(root, plan, dev, module)?, None));
     }
     if let Some(package) = package {
         if root.join("logic").exists() {
@@ -270,7 +271,7 @@ fn can_prelaunch(provider: api::Provider) -> bool {
 fn needs_verification(provider: api::Provider, extended_origin: bool) -> bool {
     use api::Provider::*;
     can_prelaunch(provider)
-        || matches!(provider.base(), Account | Providers | Documents)
+        || matches!(provider.base(), Account | Providers | ScriptProviders | Documents)
         || matches!(provider, OriginCommands | OriginScript)
         || (provider == Origin && extended_origin)
 }
@@ -285,7 +286,7 @@ fn stamp(
 ) -> Result<Product, String> {
     let provider = app.provider(plan);
     let drawing = provider == api::Provider::DrawingActivities;
-    let linked = drawing || provider == api::Provider::Providers;
+    let linked = drawing || api::providers::identity(app).is_some();
     let signed = updates.is_some();
     let host = if signed && !drawing {
         Some(probe_runner(
@@ -606,7 +607,7 @@ fn build_inner(r: &Request) -> Result<Outcome, String> {
         return Err("set a unique app id in app.json before making a Debian package".into());
     }
     let provider = app.provider(&plan);
-    let camera = provider == api::Provider::Providers && providers::camera(&r.cwd, &plan, &app)?;
+    let camera = api::providers::identity(&app).is_some() && providers::camera(&r.cwd, &plan, &app)?;
     let mut depends = debian_dependencies(&app, &plan, camera);
     if updates.is_some() {
         depends.push_str(", ca-certificates");
@@ -615,7 +616,7 @@ fn build_inner(r: &Request) -> Result<Outcome, String> {
         "target": "linux",
         "release": release,
         "profile": "direct",
-        "build_mode": if matches!(provider, api::Provider::Providers|api::Provider::DrawingActivities) {"local-cargo"} else {"local-stamp"},
+        "build_mode": if matches!(provider, api::Provider::Providers|api::Provider::ScriptProviders|api::Provider::DrawingActivities) {"local-cargo"} else {"local-stamp"},
         "signed": false,
         "permits_native_code_ota": false,
         "privacy_manifest": null,

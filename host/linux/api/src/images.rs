@@ -700,3 +700,26 @@ pub fn png_pixels(
     reader.finish().map_err(|e| e.to_string())?;
     Ok((reader.info().width, reader.info().height, pixels))
 }
+
+/// Prefer the GTK theme for these roles. Other portable symbols use their baked paths.
+pub fn symbol(source: &str) -> Option<&'static str> {
+    Some(match source.strip_prefix("symbol:")? {
+        "star-fill" => "starred-symbolic",
+        "alert" => "dialog-warning-symbolic",
+        "add" => "list-add-symbolic",
+        "remove" => "list-remove-symbolic",
+        "search" => "edit-find-symbolic",
+        "close" => "window-close-symbolic",
+        "back" => "go-previous-symbolic",
+        "forward" => "go-next-symbolic",
+        "up-chevron" => "go-up-symbolic",
+        "down-chevron" => "go-down-symbolic",
+        "delete" => "user-trash-symbolic",
+        "edit" => "document-edit-symbolic",
+        "save" => "document-save-symbolic",
+        "settings" => "emblem-system-symbolic",
+        "refresh" => "view-refresh-symbolic",
+        "home" => "go-home-symbolic",
+        _ => return None,
+    })
+}

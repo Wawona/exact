@@ -32,7 +32,9 @@ pub mod origin;
 pub use artwork::illustration;
 use exact_plan::{BindingKind, Plan};
 use exact_schema::{NodeType, PropId, StyleId};
-pub use images::{open_window, origin as http_origin, png, png_pixels, raster, Images, Raster};
+pub use images::{
+    open_window, origin as http_origin, png, png_pixels, raster, symbol, Images, Raster,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
@@ -77,6 +79,8 @@ pub struct Row {
 pub enum Payload {
     #[cfg(feature = "providers")]
     Providers([u8; 32]),
+    #[cfg(all(feature = "providers", feature = "script"))]
+    ProviderScript([u8; 32], Vec<u8>),
     #[cfg(feature = "activities")]
     Activities(Vec<activity::Placement>),
     #[cfg(feature = "activity-queries")]
@@ -102,6 +106,8 @@ pub enum Payload {
 pub enum Provider {
     #[cfg(feature = "providers")]
     Providers,
+    #[cfg(all(feature = "providers", feature = "script"))]
+    ScriptProviders,
     #[cfg(feature = "activities")]
     Activities,
     #[cfg(feature = "activity-queries")]
@@ -325,27 +331,6 @@ fn describe_inner(
     Ok(app)
 }
 
-/// Prefer the GTK theme for these roles. Other portable symbols use their baked paths.
-pub fn symbol(source: &str) -> Option<&'static str> {
-    Some(match source.strip_prefix("symbol:")? {
-        "star-fill" => "starred-symbolic",
-        "alert" => "dialog-warning-symbolic",
-        "add" => "list-add-symbolic",
-        "remove" => "list-remove-symbolic",
-        "search" => "edit-find-symbolic",
-        "close" => "window-close-symbolic",
-        "back" => "go-previous-symbolic",
-        "forward" => "go-next-symbolic",
-        "delete" => "user-trash-symbolic",
-        "edit" => "document-edit-symbolic",
-        "save" => "document-save-symbolic",
-        "settings" => "emblem-system-symbolic",
-        "refresh" => "view-refresh-symbolic",
-        "home" => "go-home-symbolic",
-        _ => return None,
-    })
-}
-
 /// The compiler expands path arguments. An argument must never select an authority.
 pub fn read_url(url: &str) -> bool {
     let Some((scheme, rest)) = url.split_once("://") else {
@@ -449,6 +434,17 @@ fn network(app: &App, plan: &Plan) -> Result<(), String> {
         {
             return Err("Linux needs GET or a JSON POST or PATCH over HTTPS or numeric loopback HTTP without custom headers".into());
         }
+    }
+    #[cfg(all(feature = "providers", feature = "script"))]
+    if matches!(app.payload, Some(Payload::ProviderScript(..))) {
+        let own =
+            exact_core_plan::app_source_names(plan).collect::<std::collections::BTreeSet<_>>();
+        sources.extend(
+            plan.sources
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| own.contains(plan.str(s.name)).then_some(i)),
+        );
     }
     if sources.len() != plan.sources.len() {
         return Err("Linux needs a declared URL for every remote source".into());
@@ -675,7 +671,7 @@ fn admit<const MOTION: bool, const DATA: bool>(app: &mut App, p: &Plan) -> Resul
         world.descriptor().admit(p)?;
     }
     #[cfg(feature = "providers")]
-    let linked = matches!(app.payload, Some(Payload::Providers(_)));
+    let linked = providers::identity(app).is_some();
     #[cfg(not(feature = "providers"))]
     let linked = false;
     if app.payload.is_some()
@@ -697,7 +693,7 @@ fn admit<const MOTION: bool, const DATA: bool>(app: &mut App, p: &Plan) -> Resul
         #[cfg(feature = "account")]
         Some(Payload::Account(_)) => account::links(p),
         #[cfg(feature = "providers")]
-        Some(Payload::Providers(_)) => providers::links(p),
+        _ if linked => providers::links(p),
         _ => desktop_links(),
     };
     let admission = links.admit(p)?;
@@ -1394,6 +1390,11 @@ pub fn encode(app: &App, plan: &Plan) -> Result<Vec<u8>, String> {
         Some(Payload::Providers(id)) => {
             body.extend_from_slice(id);
             body.extend_from_slice(&plan.encode());
+        }
+        #[cfg(all(feature = "providers", feature = "script"))]
+        Some(Payload::ProviderScript(id, module)) => {
+            body.extend_from_slice(id);
+            script::encode(&mut body, plan, module);
         }
         #[cfg(feature = "activities")]
         Some(Payload::Activities(entry)) => activity::encode(&mut body, entry, plan)?,

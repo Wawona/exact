@@ -187,6 +187,10 @@ impl Provider {
     }
 
     pub fn data_commands(self) -> bool {
+        #[cfg(all(feature = "providers", feature = "script"))]
+        if self == Self::ScriptProviders {
+            return true;
+        }
         matches!(
             self.base(),
             Self::LocalCommands | Self::ReadsCommands | Self::SendsCommands
@@ -225,6 +229,8 @@ impl Provider {
         let flavor = match self {
             #[cfg(feature = "providers")]
             Self::Providers => "rust-module-v2",
+            #[cfg(all(feature = "providers", feature = "script"))]
+            Self::ScriptProviders => "rust-module-script-v1",
             #[cfg(feature = "activities")]
             Self::Activities => "local-activities-v1",
             #[cfg(feature = "activity-queries")]
@@ -282,6 +288,8 @@ impl Provider {
         match self {
             #[cfg(feature = "providers")]
             Self::Providers => "exact-linux-provider",
+            #[cfg(all(feature = "providers", feature = "script"))]
+            Self::ScriptProviders => "exact-linux-provider",
             #[cfg(feature = "activities")]
             Self::Activities => "exact-linux-activities",
             #[cfg(feature = "activity-queries")]
@@ -341,11 +349,13 @@ impl App {
         match &self.payload {
             #[cfg(feature = "providers")]
             Some(Payload::Providers(_)) => return Provider::Providers,
+            #[cfg(all(feature = "providers", feature = "script"))]
+            Some(Payload::ProviderScript(..)) => return Provider::ScriptProviders,
             #[cfg(feature = "activities")]
             Some(Payload::Activities(_)) => return Provider::Activities,
             #[cfg(feature = "drawing-activities")]
             Some(Payload::ActivityQueries(_, r)) if r.drawing.is_some() => {
-                return Provider::DrawingActivities
+                return Provider::DrawingActivities;
             }
             #[cfg(feature = "activity-queries")]
             Some(Payload::ActivityQueries(..)) => return Provider::ActivityQueries,
@@ -359,11 +369,11 @@ impl App {
             Some(Payload::Queries(_)) => return live::provider(plan),
             #[cfg(feature = "script")]
             Some(Payload::Script(_)) => {
-                return MotionWindow::Script.presenter(interactions(plan, false).motion)
+                return MotionWindow::Script.presenter(interactions(plan, false).motion);
             }
             #[cfg(feature = "script")]
             Some(Payload::Documents(..)) => {
-                return MotionWindow::Documents.presenter(interactions(plan, false).motion)
+                return MotionWindow::Documents.presenter(interactions(plan, false).motion);
             }
             #[cfg(feature = "script")]
             Some(Payload::DeviceScript(..)) => return Provider::OriginScript,

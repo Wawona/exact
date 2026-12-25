@@ -1068,7 +1068,7 @@ impl Native {
             }
             Kind::Field => {
                 let field = Entry::new();
-                field.set_width_chars(1);
+                content::prepare_entry(&field);
                 let text = field
                     .delegate()
                     .and_downcast::<gtk4::Text>()
@@ -1404,7 +1404,7 @@ impl Native {
             graphic.apply(w, c.palette.dark);
         } else if let Some(field) = w.downcast_ref::<Entry>() {
             field.set_editable(field_state(field, c));
-            field.set_placeholder_text(c.meta.placeholder.as_deref());
+            content::configure_entry(field, c);
             field.set_visibility(!c.meta.secure);
             let (purpose, hints) = field_hints(&c.meta);
             field.set_input_purpose(purpose);

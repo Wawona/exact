@@ -26,6 +26,56 @@ pub(super) fn set_name(w: &gtk4::Accessible, name: &str) {
     unsafe { ffi::gtk_accessible_update_property_value(w.as_ptr(), 1, &mut label, value.as_ptr()) }
 }
 
+/// Use GTK's own entry icons for a search field, preserving its IME and edit
+/// pipeline. GTK toggles the clear icon from the actual edited value rather
+/// than from the last scene revision.
+pub(super) fn prepare_entry(field: &Entry) {
+    use gtk4::EntryIconPosition::{Primary, Secondary};
+    field.set_width_chars(1);
+    field.connect_icon_release(|field, position| {
+        if position == Secondary
+            && field.is_editable()
+            && field.is_sensitive()
+            && field.icon_name(Primary).as_deref() == Some("edit-find-symbolic")
+        {
+            field.set_text("");
+        }
+    });
+    field.connect_changed(|field| update_clear_icon(field));
+}
+
+pub(super) fn configure_entry(field: &Entry, c: &Control) {
+    use gtk4::EntryIconPosition::Primary;
+    field.set_placeholder_text(c.meta.placeholder.as_deref());
+    let search = (c.role == Role::Searchbox
+        || c.meta.preferences.as_ref().is_some_and(|p| p.search))
+        && !c.meta.secure;
+    let role = if search { Ar::SearchBox } else { Ar::TextBox };
+    if field.accessible_role() != role {
+        field.set_accessible_role(role);
+    }
+    let icon = search.then_some("edit-find-symbolic");
+    if field.icon_name(Primary).as_deref() != icon {
+        field.set_icon_from_icon_name(Primary, icon);
+        field.set_icon_activatable(Primary, false);
+    }
+    update_clear_icon(field);
+}
+
+fn update_clear_icon(field: &Entry) {
+    use gtk4::EntryIconPosition::{Primary, Secondary};
+    let show = field.icon_name(Primary).as_deref() == Some("edit-find-symbolic")
+        && field.is_editable()
+        && field.is_sensitive()
+        && !field.text().is_empty();
+    let icon = show.then_some("edit-clear-symbolic");
+    if field.icon_name(Secondary).as_deref() != icon {
+        field.set_icon_from_icon_name(Secondary, icon);
+        field.set_icon_activatable(Secondary, show);
+        field.set_icon_tooltip_text(Secondary, show.then_some("Clear search"));
+    }
+}
+
 // Clearing a selection releases PRIMARY on X11. A delayed loss of
 // ownership can then erase the restored selection. Move both ends to
 // the replacement before removing the original text.

@@ -102,3 +102,55 @@ pub(super) use account::AccountCalls;
 #[cfg(all(test, feature = "origin"))]
 #[path = "script_tests.rs"]
 mod tests;
+
+/// The package owns native operations; the script worker owns only declared
+/// app sources. Both retain the original capability and answer channels.
+#[cfg(feature = "providers")]
+pub(super) struct LinkedCalls {
+    native: crate::providers::Services,
+    script: Worker<false>,
+    sources: std::collections::BTreeSet<String>,
+}
+
+#[cfg(feature = "providers")]
+impl LinkedCalls {
+    pub(super) fn open(
+        plan: &Plan,
+        module: Vec<u8>,
+        native: crate::providers::Services,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            native,
+            script: Worker::verified(plan, module, &[])?,
+            sources: exact_core_plan::app_sources(plan).into_iter().collect(),
+        })
+    }
+}
+
+#[cfg(feature = "providers")]
+impl crate::Calls for LinkedCalls {
+    fn cancellable() -> bool {
+        true
+    }
+    fn cancel(&mut self, key: u64) {
+        crate::Calls::cancel(&mut self.native, key);
+    }
+    fn call(&mut self, source: &str, args: &[exact_plan::Value], answer: crate::Answer) {
+        if self.sources.contains(source) {
+            crate::Calls::call(&mut self.script, source, args, answer);
+        } else {
+            crate::Calls::call(&mut self.native, source, args, answer);
+        }
+    }
+    fn view_command(
+        &self,
+        name: &str,
+        args: &[exact_plan::Value],
+    ) -> Option<crate::providers::ViewCommand> {
+        crate::Calls::view_command(&self.native, name, args)
+    }
+    #[cfg(feature = "clipboard")]
+    fn write_text(&self, text: &str) {
+        crate::Calls::write_text(&self.native, text);
+    }
+}

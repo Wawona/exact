@@ -163,6 +163,8 @@ pub(super) fn package_for<const MOTION: bool>(
             }
             #[cfg(feature = "providers")]
             api::Provider::Providers => return Ok(Some((Package(bytes), false, entry))),
+            #[cfg(all(feature = "providers", feature = "script"))]
+            api::Provider::ScriptProviders => return Ok(Some((Package(bytes), false, entry))),
             _ => Package::read::<MOTION>(&bytes, provider, false, &entry).map(drop)?,
         }
         return Ok(None);

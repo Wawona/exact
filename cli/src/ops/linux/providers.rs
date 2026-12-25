@@ -63,7 +63,7 @@ impl Sources {
     fn verified(root: &Path, plan: &Plan, app: &api::App) -> Result<(Self, [u8; 32]), String> {
         let sources = Self::collect(root, plan)?;
         let input = sources.identity();
-        if !matches!(&app.payload, Some(api::Payload::Providers(id)) if *id == input) {
+        if api::providers::identity(app) != Some(input) {
             return Err("Linux provider inputs changed during the build".into());
         }
         Ok((sources, input))
@@ -79,7 +79,7 @@ impl Sources {
         digest.finalize().into()
     }
 
-    fn main(&mut self, data: &[u8]) {
+    fn main(&mut self, data: &[u8], scripted: bool) {
         let mut main = String::new();
         let mut packages = String::new();
         let mut views = String::new();
@@ -89,9 +89,14 @@ impl Sources {
             packages.push_str(&format!("{name}::package()?,\n"));
         }
         let digest: [u8; 32] = Sha256::digest(data).into();
+        let entry = if scripted {
+            "run_script_providers"
+        } else {
+            "run_providers"
+        };
         main.push_str(&format!(
             r#"fn main() -> Result<(), String> {{
-    exact_linux::desktop::run_providers(
+    exact_linux::desktop::{entry}(
         {digest:?},
         include_bytes!("release.json"),
         vec![{packages}],
@@ -137,11 +142,20 @@ pub fn package()->Result<Package,String>{
 }
 "#;
 
-pub(super) fn describe(root: &Path, plan: &Plan, dev: bool) -> Result<api::App, String> {
-    if root.join("app.ts").exists() || root.join("app.ibc").exists() {
-        return Err("Linux module packages cannot yet be combined with an app worker".into());
+pub(super) fn describe(
+    root: &Path,
+    plan: &Plan,
+    dev: bool,
+    module: Option<Vec<u8>>,
+) -> Result<api::App, String> {
+    if root.join("app.ibc").exists() {
+        return Err("Build Linux app workers from app.ts, not an existing app.ibc".into());
     }
-    api::providers::describe(root, plan, dev, Sources::collect(root, plan)?.identity())
+    let input = Sources::collect(root, plan)?.identity();
+    match module {
+        Some(bytes) => api::providers::describe_script(root, plan, dev, input, bytes),
+        None => api::providers::describe(root, plan, dev, input),
+    }
 }
 
 const MANIFEST: &str = r#"
@@ -247,6 +261,11 @@ pub(super) fn link(
     };
     let mut features = extra.to_owned();
     let mut lock = lock.to_owned();
+    let scripted = matches!(app.payload, Some(api::Payload::ProviderScript(..)));
+    if scripted {
+        features.push_str(r#"", "script"#);
+        lock = format!("script-{lock}");
+    }
     for (name, needed) in [("camera", sources.camera), ("clipboard", sources.clipboard)] {
         if needed {
             features.push_str(&format!(r#"", "{name}"#));
@@ -276,9 +295,13 @@ pub(super) fn link(
         hash.update(Sha256::digest(part));
     }
     let mut bound = app.clone();
-    bound.payload = Some(api::Payload::Providers(hash.finalize().into()));
+    let id = hash.finalize().into();
+    bound.payload = Some(match bound.payload.take() {
+        Some(api::Payload::ProviderScript(_, module)) => api::Payload::ProviderScript(id, module),
+        _ => api::Payload::Providers(id),
+    });
     let data = api::encode(&bound, plan)?;
-    sources.main(&data);
+    sources.main(&data, scripted);
     let tmp = tempfile::tempdir().map_err(io)?;
     let cwd = tmp.path();
     for (file, content) in &sources.files {
