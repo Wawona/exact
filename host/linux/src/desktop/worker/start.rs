@@ -90,6 +90,20 @@ pub(in crate::desktop) fn work_session<const MOTION: bool, H: Http>(
             }
         },
     );
+    let settings = match &channels.settings {
+        Some(scope) => scope.open(&plan)?,
+        None => None,
+    };
+    let start = (
+        start.0,
+        start.1,
+        move |engine: &mut exact_core_engine::CoreEngine| {
+            if let Some(store) = settings {
+                engine.set_root_settings(store);
+            }
+            (start.2)(engine);
+        },
+    );
     let mut interactions = Interactions {
         routed: plan.router.is_some(),
         reorder,

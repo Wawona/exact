@@ -52,6 +52,7 @@ exact-module-door = { path = "../../modules/door", optional = true }
 exact-module-schema = { path = "../../modules/schema", optional = true }
 exact-engine-origin = { path = "../../engine/origin", optional = true }
 sha2 = {version = "0.10", optional=true}
+exact-plan-observe = { path = "../../plan/observe", optional = true }
 exact-sdui-host = { path = "../../sdui/host", optional = true }
 exact-sdui-server = { path = "../../sdui/server", optional = true }
 exact-sdui-wire = { path = "../../sdui/wire", optional = true }
@@ -162,7 +163,8 @@ origin = ["desktop", "dep:exact-store-api", "dep:exact-engine-origin", "dep:exac
 wayland-routes = ["wayland-desktop"]
 wayland-fields = ["wayland-desktop"]
 wayland-desktop = ["desktop", "dep:accesskit", "dep:accesskit_unix", "dep:unicode-segmentation"]
-desktop = ["dep:memmap2", "dep:exact-image-api", "dep:exact-vector", "gtk4", "gtk4/v4_14", "dep:pangocairo", "dep:exact-linux-api"]
+root-settings = ["dep:exact-plan-observe", "dep:sha2", "rustix/process"]
+desktop = ["root-settings", "dep:memmap2", "dep:exact-image-api", "dep:exact-vector", "gtk4", "gtk4/v4_14", "dep:pangocairo", "dep:exact-linux-api"]
 http-tls = ["dep:ureq", "ureq/rustls", "ureq/platform-verifier"]
 loopback = ["dep:ureq"]
 loopback-post = ["loopback"]

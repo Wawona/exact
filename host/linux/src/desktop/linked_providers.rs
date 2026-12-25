@@ -95,6 +95,7 @@ fn run_linked_providers(
         editors,
         entry,
         dev,
+        settings: Some(crate::settings::Scope::new(app.id.clone(), dev)),
         ..Default::default()
     };
     match api::providers::transport(&app, &plan) {

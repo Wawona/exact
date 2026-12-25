@@ -50,6 +50,7 @@ pub(super) fn run(
         drain_on_close: options.drain_on_close,
         system: Default::default(),
         entry: options.entry,
+        settings: options.settings,
         #[cfg(feature = "commands")]
         commands: false,
         #[cfg(feature = "commands")]

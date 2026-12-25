@@ -845,6 +845,7 @@ struct Options {
     #[cfg(feature = "transfers")]
     photos: api::photos::Photos,
     entry: LaunchUrl,
+    settings: Option<crate::settings::Scope>,
     system_titlebar: bool,
     skip_theme_row: bool,
     #[cfg(feature = "signed-updates")]
@@ -914,6 +915,7 @@ impl Options {
         Self {
             entry,
             dev,
+            settings: Some(crate::settings::Scope::new(app.id.clone(), dev)),
             #[cfg(feature = "transfers")]
             photos: app.images.photos.clone(),
             system_titlebar: entry::system_titlebar(plan),
@@ -1123,6 +1125,7 @@ async fn session(
         drain_on_close: options.drain_on_close,
         system,
         entry: options.entry,
+        settings: options.settings,
         #[cfg(feature = "commands")]
         commands: commands.is_some(),
         #[cfg(feature = "commands")]

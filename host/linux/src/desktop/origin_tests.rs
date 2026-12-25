@@ -58,6 +58,7 @@ pub(in crate::desktop) fn channels(
         drain_on_close: true,
         system: Default::default(),
         entry,
+        settings: None,
         #[cfg(feature = "commands")]
         commands,
         #[cfg(feature = "commands")]

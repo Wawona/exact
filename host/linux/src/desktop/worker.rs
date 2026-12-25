@@ -775,6 +775,7 @@ pub(super) struct Channels {
     pub drain_on_close: bool,
     pub system: appearance::System,
     pub entry: LaunchUrl,
+    pub settings: Option<crate::settings::Scope>,
     #[cfg(feature = "commands")]
     pub commands: bool,
     #[cfg(feature = "commands")]
@@ -810,6 +811,7 @@ pub(super) fn drive<const MOTION: bool, B: Backend>(
         scale: _,
         drain_on_close,
         entry: _,
+        settings: _,
         mut system,
         input,
         events,
