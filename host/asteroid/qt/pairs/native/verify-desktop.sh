@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Reproducible native desktop reference gate, suitable for a prepared CI runner.
+# Requires verified archives from download-verified.py, Rust, CMake 3.31.6,
+# Ninja 1.11.1.4, system C/C++ compiler and actual Linux runtime libraries.
+set -euo pipefail
+test "$#" -eq 1 || { echo "usage: $0 /fresh/verified-sdk-work" >&2; exit 2; }
+work="$(realpath "$1")"
+here="$(cd "$(dirname "$0")" && pwd)"
+exact="$(cd "$here/../../../../.." && pwd)"
+qt="$work/qt-sdk"; dev="$work/debian-dev-prefix"
+test -f "$qt/lib/cmake/Qt6/Qt6Config.cmake"
+export LD_LIBRARY_PATH="$qt/lib:$qt"
+export PATH="$qt/bin:$dev/usr/bin:$PATH"
+export PKG_CONFIG_PATH="$dev/usr/lib/x86_64-linux-gnu/pkgconfig:$dev/usr/share/pkgconfig"
+export PKG_CONFIG_SYSROOT_DIR="$dev"
+fetch() {
+  local repo=$1 sha=$2 dest=$3
+  git init -q "$dest"
+  git -C "$dest" remote add origin "https://github.com/$repo.git"
+  git -C "$dest" fetch --depth 1 origin "$sha"
+  git -C "$dest" checkout --detach FETCH_HEAD
+  test "$(git -C "$dest" rev-parse HEAD)" = "$sha"
+}
+fetch KDE/extra-cmake-modules 7dd28cc56c339c3f8fb356f7c53c0e8f61433d81 "$work/ecm"
+fetch AsteroidOS/qml-asteroid 63bf89d77c8ab05a5296a32885f520256df65614 "$work/qml-asteroid"
+fetch AsteroidOS/asteroid-helloworld 5fd04b5d69ed8ca03c999bc05206f5307b7ba277 "$work/original-hello"
+fetch AsteroidOS/asteroid-calculator ca3241af839df6011b8e91d452cdef1e0c64fb98 "$work/original-calculator"
+cmake -S "$work/ecm" -B "$work/ecm-build" -DCMAKE_INSTALL_PREFIX="$work/ecm-prefix" -DBUILD_TESTING=OFF -DBUILD_HTML_DOCS=OFF -DBUILD_MAN_DOCS=OFF
+cmake --build "$work/ecm-build" --parallel 2
+cmake --install "$work/ecm-build"
+flags=(-G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_PREFIX_PATH=$qt;$work/ecm-prefix;$dev/usr" "-DOPENGL_INCLUDE_DIR=$dev/usr/include" -DOPENGL_gl_LIBRARY=/lib/x86_64-linux-gnu/libGL.so.1 -DOpenGL_GL_PREFERENCE=LEGACY)
+cmake -S "$work/qml-asteroid" -B "$work/toolkit-build" "${flags[@]}" "-DCMAKE_INSTALL_PREFIX=$work/toolkit-prefix" "-DQT_INSTALL_QML=$work/toolkit-prefix/qml" -DWITH_ASTEROIDAPP=OFF -DWITH_CMAKE_MODULES=OFF
+cmake --build "$work/toolkit-build" --parallel 2
+cmake --install "$work/toolkit-build"
+cmake -S "$here" -B "$work/pair-build" "${flags[@]}"
+cmake --build "$work/pair-build" --parallel 2
+(cd "$exact" && cargo +stable build --locked -p exact-asteroid --example native_pair_driver)
+export QML_IMPORT_PATH="$work/toolkit-prefix/lib/qml:$qt/qml"
+export QT_QPA_PLATFORM="offscreen:configfile=$here/offscreen-square.json"
+export QT_QUICK_BACKEND=software
+mkdir -p "$work/captures"
+runner="$work/pair-build/exact-asteroid-native-pair"
+driver="$exact/target/debug/examples/native_pair_driver"
+"$runner" --original "$work/original-hello/src/main.qml" "$work/captures/original-square-native.png"
+"$runner" --exact "$driver" "$here/hello.contract" "$work/captures/exact-square-native.png"
+"$runner" --exact "$driver" "$here/../contracts/music.contract" "$work/captures/exact-music-before.png"
+"$runner" --exact "$driver" "$here/../contracts/music.contract" "$work/captures/exact-music-after.png" Play
+"$runner" --exact "$driver" "$here/../contracts/alarm.contract" "$work/captures/exact-alarm-before.png"
+"$runner" --exact "$driver" "$here/../contracts/alarm.contract" "$work/captures/exact-alarm-after.png" "Alarm enabled"
+"$runner" --original "$work/original-calculator/src/main.qml" "$work/captures/original-calculator.png"
+sha256sum "$work/captures/"*.png
+# Do not assert byte equality across different font/renderer installations;
+# verify the actual captured pixels and native event/geometry logs independently.

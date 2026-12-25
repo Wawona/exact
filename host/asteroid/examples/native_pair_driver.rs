@@ -1,0 +1,64 @@
+//! Reference-only Qt runner protocol: real Contract, shared scene generation,
+//! presentation acknowledgement and typed events. No rendered CPU pixels cross
+//! the transport. Production toolkit linkage and native layout are separate.
+use exact_asteroid::*;
+use serde_json::{Value,json};
+use std::io::{self,BufRead,Write};
+
+fn emit(v:Value) -> Result<(),String> {
+    let mut out=io::stdout().lock();
+    writeln!(out,"{v}").and_then(|_|out.flush()).map_err(|e|e.to_string())
+}
+fn scene(s:&mut WatchSession)->Result<(),String>{
+    let model=s.stage_native_list()?;
+    let rows=model.items.into_iter().map(|item| match item {
+        NativeListItem::Text{node,label}=>Ok(json!({"kind":"text","node":node,"label":label})),
+        NativeListItem::Action(row)=>{
+            let (kind,checked)=match row.kind{
+                NativeActionKind::Navigation=>("navigation",None),
+                NativeActionKind::Command=>("command",None),
+                NativeActionKind::Toggle{checked}=>("toggle",Some(checked)),
+                NativeActionKind::Unsupported{kind}=>return Err(format!("unsupported {kind}")),
+            };
+            Ok(json!({"kind":kind,"node":row.target.node,"generation":row.target.generation,"label":row.label,"enabled":row.enabled,"checked":checked}))
+        },
+        NativeListItem::Unsupported{kind,..}=>Err(format!("unsupported {kind}")),
+    }).collect::<Result<Vec<_>,_>>()?;
+    emit(json!({"type":"scene","token":model.scene.token(),"route":model.route,"rows":rows}))
+}
+fn run()->Result<(),String>{
+    let mut args=std::env::args().skip(1);
+    let path=args.next().ok_or("Contract path required")?;
+    let size=args.next().ok_or("logical size required")?;
+    let shape=args.next().ok_or("explicit shape required")?;
+    if args.next().is_some(){return Err("unexpected argument".into());}
+    let source=std::fs::read_to_string(path).map_err(|e|e.to_string())?;
+    let plan=contract::compile(&source).map_err(|e|format!("{e:?}"))?;
+    let region=WatchRegion::unobstructed(WatchViewport::parse(&size,&shape).map_err(str::to_string)?);
+    let mut session=WatchSession::boot_safe(plan,"/",(),(),region,(40,32))?;
+    scene(&mut session)?;
+    for line in io::stdin().lock().lines(){
+        let line=line.map_err(|e|e.to_string())?;
+        if line.len()>65536{return Err("command exceeds reference wire bound".into());}
+        let v:Value=serde_json::from_str(&line).map_err(|e|e.to_string())?;
+        if v["type"]=="quit"{return Ok(());}
+        let token=NativeSceneIdentity::from_token(v["token"].as_str().ok_or("token required")?).ok_or("invalid scene token")?;
+        match v["type"].as_str(){
+            Some("ack")=>{
+                session.acknowledge_native_list(token)?;
+                emit(json!({"type":"acked","token":token.token()}))?;
+            },
+            Some("press"|"toggle")=>{
+                let node=u32::try_from(v["node"].as_u64().ok_or("node required")?).map_err(|_|"invalid node")?;
+                let generation=u32::try_from(v["generation"].as_u64().ok_or("generation required")?).map_err(|_|"invalid generation")?;
+                let request=if v["type"]=="press"{NativeActionRequest::Press}else{NativeActionRequest::SetToggle(v["checked"].as_bool().ok_or("checked required")?)};
+                let result=session.native_action(NativeActionTarget{scene:token,node,generation},request)?;
+                emit(json!({"type":"result","status":format!("{result:?}")}))?;
+                if result==NativeActionResult::Applied{scene(&mut session)?;}
+            },
+            _=>return Err("unknown command".into()),
+        }
+    }
+    Ok(())
+}
+fn main(){if let Err(e)=run(){let _=emit(json!({"type":"error","message":e}));std::process::exit(1)}}

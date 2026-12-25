@@ -1,0 +1,177 @@
+{
+  "scope": "actual native Qt 6.10 desktop software scenegraph + actual pinned qml-asteroid + exact Rust shared Contract. Not Android/ARM/watch runtime.",
+  "toolkit_native_build_steps": 110,
+  "native_runner_build": "pass",
+  "rust_driver_build": "pass",
+  "native_screen": {
+    "size": [
+      240,
+      240
+    ],
+    "available_size": [
+      240,
+      240
+    ],
+    "dpr": 1,
+    "logical_dpi": 96,
+    "DeviceSpecs_round": false,
+    "DeviceSpecs_flat_tire": 0
+  },
+  "limitations": [
+    "software scenegraph does not render FlatMesh gradient or visible switch glyph in this fixture",
+    "original calculator alone ran; Exact native grid missing; no equivalence claim",
+    "native app services, timers with native runner, ARM SDK/emulator/watch, round/flat-tire native shape and Wayland launcher integration unverified",
+    "initial default 800x800 offscreen screen cropped Hello label; corrected official offscreen config",
+    "initial uniform white frames rejected, not proof"
+  ],
+  "hello_pair": {
+    "source": "unmodified original QML vs independent Exact greeting Contract and stock centered native Label",
+    "sha256_equal": true,
+    "sha256": "0295c349ad3f151cfcb2634847991ad9382f07a26fc5bf232f9d2dc4a1239e3c"
+  },
+  "native_input": [
+    {
+      "case": "music functional reference, not original app",
+      "coordinate": [
+        120,
+        47.2
+      ],
+      "actual_event": "QTest window pointer click native LabeledActionButton after frameSwapped ack",
+      "result": "Applied",
+      "change": "Play -> Pause"
+    },
+    {
+      "case": "alarm functional reference, not original app",
+      "coordinate": [
+        120,
+        47.2
+      ],
+      "actual_event": "QTest window pointer click native LabeledSwitch after frameSwapped ack",
+      "result": "Applied",
+      "change": "Alarm off -> Alarm enabled"
+    }
+  ],
+  "artifacts": [
+    {
+      "file": "alarm-square-after.log",
+      "sha256": "d18273f08186c66d94344fdbada9d9afd5320ae36ec8af36fe4af0fa5ddaa275",
+      "bytes": 223
+    },
+    {
+      "file": "alarm-square-before.log",
+      "sha256": "a001906c488c33a3529b60634980a8f3b1757014014f5f646f2dee03167335ee",
+      "bytes": 136
+    },
+    {
+      "file": "calculator-original.log",
+      "sha256": "f9bd5ef3e67e0b3ce37b9c6e5131eda9df3de49bd61be8ee6e640c64f7c6e943",
+      "bytes": 141
+    },
+    {
+      "file": "exact-alarm-square-after.png",
+      "sha256": "b1738230d36169b9ab439f214370c29863748db877b96950b04c2aebd0286067",
+      "bytes": 4528,
+      "size": [
+        240,
+        240
+      ],
+      "distinct_rgb_colors": 246
+    },
+    {
+      "file": "exact-alarm-square-before.png",
+      "sha256": "40ffa75a18935efe31ee2a89c46f12497a8880a530f768d6264ff2680fd9ca66",
+      "bytes": 3889,
+      "size": [
+        240,
+        240
+      ],
+      "distinct_rgb_colors": 245
+    },
+    {
+      "file": "exact-music-square-after.png",
+      "sha256": "15b0adb7624696a798982695e4bab35ad8f90a3c1c3e89d696d3e863e893d39f",
+      "bytes": 2634,
+      "size": [
+        240,
+        240
+      ],
+      "distinct_rgb_colors": 204
+    },
+    {
+      "file": "exact-music-square-before.png",
+      "sha256": "8ee4c3d76a14cf84a805febab0a0a79291d2c97738c3ff5d0fc5c6e7ead353a2",
+      "bytes": 2466,
+      "size": [
+        240,
+        240
+      ],
+      "distinct_rgb_colors": 204
+    },
+    {
+      "file": "exact-square-native.png",
+      "sha256": "0295c349ad3f151cfcb2634847991ad9382f07a26fc5bf232f9d2dc4a1239e3c",
+      "bytes": 1975,
+      "size": [
+        240,
+        240
+      ],
+      "distinct_rgb_colors": 191
+    },
+    {
+      "file": "exact-square.log",
+      "sha256": "a001906c488c33a3529b60634980a8f3b1757014014f5f646f2dee03167335ee",
+      "bytes": 136
+    },
+    {
+      "file": "music-square-after.log",
+      "sha256": "d18273f08186c66d94344fdbada9d9afd5320ae36ec8af36fe4af0fa5ddaa275",
+      "bytes": 223
+    },
+    {
+      "file": "music-square-before.log",
+      "sha256": "a001906c488c33a3529b60634980a8f3b1757014014f5f646f2dee03167335ee",
+      "bytes": 136
+    },
+    {
+      "file": "native-hello-pair.jpg",
+      "sha256": "a3947fdec8d888be421ae258eef80a80f04192780cb9dd8c67ddb4010e418ec4",
+      "bytes": 33020
+    },
+    {
+      "file": "original-calculator-square.png",
+      "sha256": "cf0867dc5752bf47a47e43cfbec5fde47abd7dd56d261cddd5e86031fb643659",
+      "bytes": 6541,
+      "size": [
+        240,
+        240
+      ],
+      "distinct_rgb_colors": 348
+    },
+    {
+      "file": "original-native-checked.png",
+      "sha256": "8bca0d286093adf0663945124873bc7d8af6c8acba1a439fd16822c86c7523ff",
+      "bytes": 5121,
+      "size": [
+        240,
+        240
+      ],
+      "distinct_rgb_colors": 244,
+      "status": "failed default 800x800 desktop screen crops label; not accepted"
+    },
+    {
+      "file": "original-square-native.png",
+      "sha256": "0295c349ad3f151cfcb2634847991ad9382f07a26fc5bf232f9d2dc4a1239e3c",
+      "bytes": 1975,
+      "size": [
+        240,
+        240
+      ],
+      "distinct_rgb_colors": 191
+    },
+    {
+      "file": "original-square.log",
+      "sha256": "9e8cf29ff4a94f9cd940591f5e7c1858a2928b421df79a2c03aff1691eb00c98",
+      "bytes": 100
+    }
+  ]
+}

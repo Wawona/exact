@@ -16,3 +16,4 @@ exact-linux = { path = "../linux", features = ["native-actions"] }
 
 [dev-dependencies]
 contract = { path = "../../contract/cli" }
+serde_json = "1"

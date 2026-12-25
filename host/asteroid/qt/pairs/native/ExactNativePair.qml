@@ -1,0 +1,29 @@
+import QtQuick
+import org.asteroid.controls
+import org.asteroid.utils
+import ".."
+
+// Native Qt reference runner. Real plan model comes from the Rust driver.
+// No copied upstream app assets and no CPU texture.
+Application {
+    id: root
+    Component.onCompleted: console.info("native reference shape", DeviceSpecs.hasRoundScreen, DeviceSpecs.flatTireHeight)
+    centerColor: "#b04d1c"
+    outerColor: "#421c0a"
+    // The single-label reference mode uses the stock native centered Label.
+    // This lab mode does not yet project every shared layout box.
+    Label {
+        anchors.centerIn: parent
+        horizontalAlignment: Text.AlignHCenter
+        visible: pairBridge.rows.length === 1 && pairBridge.rows[0].kind === "text"
+        text: visible ? pairBridge.rows[0].label : ""
+    }
+    ExactReferenceList {
+        anchors.fill: parent
+        visible: !(pairBridge.rows.length === 1 && pairBridge.rows[0].kind === "text")
+        presentationToken: pairBridge.token
+        rows: pairBridge.rows
+        onPressRequested: (token,node,generation) => pairBridge.press(token,node,generation)
+        onToggleRequested: (token,node,generation,checked) => pairBridge.toggle(token,node,generation,checked)
+    }
+}

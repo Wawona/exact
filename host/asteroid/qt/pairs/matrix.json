@@ -110,6 +110,12 @@
           }
         ],
         "native_event_parity": "not verified against original QML device"
+      },
+      "desktop_native_reference": {
+        "original": "actual native QML rendered",
+        "exact": "actual Rust Contract native QML rendered",
+        "scope": "240x240 square desktop native software renderer, byte-identical label/geometry, missing FlatMesh",
+        "evidence": "native/evidence/evidence-006.json"
       }
     },
     {
@@ -657,6 +663,12 @@
           }
         ],
         "native_event_parity": "not verified against original QML device"
+      },
+      "desktop_native_reference": {
+        "original": "actual native QML rendered",
+        "exact": "native grid projection missing",
+        "scope": "240x240 square desktop native software renderer, no visual comparison",
+        "evidence": "native/evidence/evidence-006.json"
       }
     },
     {
@@ -894,6 +906,12 @@
           }
         ],
         "native_event_parity": "not verified against original QML device"
+      },
+      "desktop_native_reference": {
+        "original": "not run",
+        "exact": "actual native stock control input and updated Rust state frame",
+        "scope": "functional reference, not original app equivalence; no real provider",
+        "evidence": "native/evidence/evidence-006.json"
       }
     },
     {
@@ -1120,6 +1138,12 @@
           }
         ],
         "native_event_parity": "not verified against original QML device"
+      },
+      "desktop_native_reference": {
+        "original": "not run",
+        "exact": "actual native stock control input and updated Rust state frame",
+        "scope": "functional reference, not original app equivalence; no real provider",
+        "evidence": "native/evidence/evidence-006.json"
       }
     },
     {

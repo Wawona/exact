@@ -23,6 +23,7 @@ Flickable {
         Repeater {
             model: root.rows
             Loader {
+                id: rowLoader
                 required property var modelData
                 width: column.width
                 sourceComponent: modelData.kind === "text" ? plain
@@ -31,44 +32,47 @@ Flickable {
                     : modelData.kind === "toggle" ? toggle : unavailable
                 Component {
                     id: plain
-                    Label { width: parent.width; text: modelData.label; wrapMode: Text.WordWrap }
+                    Label { width: parent.width; text: rowLoader.modelData.label; wrapMode: Text.WordWrap }
                 }
                 Component {
                     id: navigation
                     ExactActionRow {
+                        objectName: "native-action-" + rowLoader.modelData.node
                         width: parent.width
                         presentationToken: root.presentationToken
-                        nodeId: modelData.node
-                        generation: modelData.generation
-                        title: modelData.label
-                        enabled: modelData.enabled
+                        nodeId: rowLoader.modelData.node
+                        generation: rowLoader.modelData.generation
+                        title: rowLoader.modelData.label
+                        enabled: rowLoader.modelData.enabled
                         onActivated: (token, node, generation) => root.pressRequested(token,node,generation)
                     }
                 }
                 Component {
                     id: command
                     ExactCommandRow {
+                        objectName: "native-action-" + rowLoader.modelData.node
                         width: parent.width
                         height: Dims.h(21)
                         presentationToken: root.presentationToken
-                        nodeId: modelData.node
-                        generation: modelData.generation
-                        text: modelData.label
-                        enabled: modelData.enabled
+                        nodeId: rowLoader.modelData.node
+                        generation: rowLoader.modelData.generation
+                        text: rowLoader.modelData.label
+                        enabled: rowLoader.modelData.enabled
                         onActivated: (token, node, generation) => root.pressRequested(token,node,generation)
                     }
                 }
                 Component {
                     id: toggle
                     ExactSwitchRow {
+                        objectName: "native-action-" + rowLoader.modelData.node
                         width: parent.width
                         height: Dims.h(21)
                         presentationToken: root.presentationToken
-                        nodeId: modelData.node
-                        generation: modelData.generation
-                        text: modelData.label
-                        enabled: modelData.enabled
-                        planChecked: modelData.checked
+                        nodeId: rowLoader.modelData.node
+                        generation: rowLoader.modelData.generation
+                        text: rowLoader.modelData.label
+                        enabled: rowLoader.modelData.enabled
+                        planChecked: rowLoader.modelData.checked
                         onRequested: (token, node, generation, checked) => root.toggleRequested(token,node,generation,checked)
                     }
                 }

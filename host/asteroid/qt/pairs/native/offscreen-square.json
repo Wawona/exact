@@ -1,0 +1,7 @@
+{
+  "synchronousWindowSystemEvents": false,
+  "windowFrameMargins": false,
+  "screens": [
+    {"name":"watch-square-reference","x":0,"y":0,"width":240,"height":240,"logicalDpi":96,"logicalBaseDpi":96,"dpr":1.0}
+  ]
+}

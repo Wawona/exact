@@ -79,3 +79,15 @@ parity and real native geometry are unverified.
 See `evidence-005.json`, `cpu-pairs-round.jpg`, both shape matrix contact
 sheets and `cpu-pairs-captures.zip`. No upstream screenshot is represented
 as an Exact screenshot. The remaining 16 required distinct pairs are planned.
+
+
+## Checkpoint 006 native desktop runtime
+
+The [native desktop gate](native/README.md) is now real: official Qt 6.10
+SDK and pinned upstream qml-asteroid compiled and installed, original Hello
+and actual Rust-driven native QML same-size Label frames are byte-identical,
+and stock action/switch pointer events produce updated native frames.
+See the [evidence](native/evidence/evidence-006.json). Software FlatMesh
+and switch glyphs remain missing, original Calculator grid is demonstrated
+but Exact native grid projection is not implemented. This is meaningful
+desktop-native proof, not ARM/watch or full original app visual parity.
