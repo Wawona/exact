@@ -1,0 +1,37 @@
+warning: unused variable: `presenter`
+   --> host/linux/api/src/live.rs:265:39
+    |
+265 |     pub(super) fn parse(bytes: &[u8], presenter: Provider) -> Result<(Self, &[u8]), String> {
+    |                                       ^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_presenter`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: `exact-linux-api` (lib) generated 1 warning (run `cargo fix --lib -p exact-linux-api` to apply 1 suggestion)
+warning: field `1` is never read
+   --> host/linux/src/desktop/worker/input.rs:173:20
+    |
+173 |     Submit(Target, u64),
+    |     ------         ^^^
+    |     |
+    |     field in this variant
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+help: consider changing the field to be of unit type to suppress this warning while preserving the field numbering, or remove the field
+    |
+173 -     Submit(Target, u64),
+173 +     Submit(Target, ()),
+    |
+
+warning: `exact-linux` (lib test) generated 1 warning
+    Finished `test` profile [unoptimized] target(s) in 0.34s
+     Running unittests src/lib.rs (target/debug/build/exact-linux/aedf504b4970a9b8/out/exact_linux-aedf504b4970a9b8)
+
+running 5 tests
+test settings::tests::root_settings_scope_refuses_misidentified_and_anonymous_plans ... ok
+test settings::tests::root_settings_refuse_symlinked_namespaces_and_do_not_follow_file_links ... ok
+test settings::tests::root_settings_reopen_and_scope_without_serializing_transient_state ... ok
+test settings::tests::root_settings_reject_corrupt_wrong_type_oversize_and_shared_files ... ok
+test settings::tests::root_settings_survive_real_host_reopen_and_preserve_previous_file_on_refusal ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 193 filtered out; finished in 0.02s
+

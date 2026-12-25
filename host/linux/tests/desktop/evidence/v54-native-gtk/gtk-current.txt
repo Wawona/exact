@@ -1,0 +1,35 @@
+warning: unused variable: `presenter`
+   --> host/linux/api/src/live.rs:265:39
+    |
+265 |     pub(super) fn parse(bytes: &[u8], presenter: Provider) -> Result<(Self, &[u8]), String> {
+    |                                       ^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_presenter`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: `exact-linux-api` (lib) generated 1 warning (run `cargo fix --lib -p exact-linux-api` to apply 1 suggestion)
+warning: field `1` is never read
+   --> host/linux/src/desktop/worker/input.rs:173:20
+    |
+173 |     Submit(Target, u64),
+    |     ------         ^^^
+    |     |
+    |     field in this variant
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+help: consider changing the field to be of unit type to suppress this warning while preserving the field numbering, or remove the field
+    |
+173 -     Submit(Target, u64),
+173 +     Submit(Target, ()),
+    |
+
+warning: `exact-linux` (lib test) generated 1 warning
+    Finished `test` profile [unoptimized] target(s) in 0.35s
+     Running unittests src/lib.rs (target/debug/build/exact-linux/aedf504b4970a9b8/out/exact_linux-aedf504b4970a9b8)
+
+running 1 test
+
+(process:14934): Gtk-WARNING **: 20:42:58.327: Unable to acquire session bus: Cannot autolaunch D-Bus without X11 $DISPLAY
+test desktop::native::tests::seeded_current_description_clears_the_same_native_control ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 197 filtered out; finished in 0.03s
+

@@ -1,0 +1,71 @@
+{
+  "schema": "native-gtk-lab-receipt-v1",
+  "exact": "8fe5afddb6dfd8d171fc210c00f75fcaee6f0c53",
+  "product": "1d60412135635341837a82720fd02f6baad29656",
+  "workflow": "18961d24b1dd1f91179797c7f9fdd6d3858602c7",
+  "run": "51843751272",
+  "artifact": {
+    "id": "17871742777",
+    "name": "exact-linux-native-gtk-candidate",
+    "size": 49003,
+    "sha256": "60ef47f61bd50bd2b020e976ce1ea2b283f99c59c52dd7be205dcc9d58c9cefe",
+    "verifiedMembers": 26
+  },
+  "platform": {
+    "profile": "GitHub-hosted Ubuntu Linux, Weston virtual output, actual GTK4 through Wayland",
+    "gtk": "4.14.5",
+    "adwaita": "1.5.0",
+    "rust": "1.100.1",
+    "physical": false,
+    "atspi": false
+  },
+  "gates": {
+    "nativeCompileLink": "pass",
+    "nativeButtonStates": "pass",
+    "nativeCurrentState": "pass",
+    "rootSettingsTests": "5 passed",
+    "directFallback": "1 passed",
+    "buttonReferenceLight": "1 passed",
+    "buttonReferenceDark": "1 passed",
+    "searchLight": "1 passed",
+    "searchDark": "1 passed",
+    "productOriginalCheck": "refusal, exit 1, host.linux.store unresolved",
+    "productDiagnosticCheck": "pass exit 0; diagnostic only with store flag false and four semantic vertical roles",
+    "productPackage": "blocked, E0432 missing actual WaylandPresent provider",
+    "productLaunch": "not run",
+    "waylandClientFrameInput": "not run"
+  },
+  "captures": [
+    {
+      "file": "native-button-comparison-dark.png",
+      "width": 936,
+      "height": 157,
+      "sha256": "0be2396d60608b5fd599148e5c09a518e9c89d4b4f6bdd2c7bc4e25bf3bed9c9"
+    },
+    {
+      "file": "native-button-comparison-light.png",
+      "width": 936,
+      "height": 157,
+      "sha256": "65b245fb995f2e7a41d43679596d07e0838f799fdb6603eda87623d439064b15"
+    },
+    {
+      "file": "native-search-dark.png",
+      "width": 942,
+      "height": 638,
+      "sha256": "9230c9780155eb4f7301560512181db3b5c8c6bfc8f3e39a3a74ef1e49700"
+    },
+    {
+      "file": "native-search-light.png",
+      "width": 942,
+      "height": 638,
+      "sha256": "a339242c1d1e3db6904c6905a143ee4c7f34c784f2214805c69e74247d68b049"
+    }
+  ],
+  "limitations": [
+    "GTK no D-Bus session; no external AT-SPI verification",
+    "Exact labels are larger than stock reference's; stock styling is not full visual parity",
+    "Search fixture stretches to kiosk output bounds; genuine magnifier and clear action but not premium search sidebar geometry",
+    "No physical desktop, product session, GPU import or actual client interaction claim",
+    "SHA256SUMS is the full original 26-member artifact manifest; this directory preserves a subset and original captures."
+  ]
+}
