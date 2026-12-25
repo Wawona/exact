@@ -25,3 +25,31 @@ A hosted Weston headless-output run is required to execute the display
 tests and obtain light/dark references. Local AF_UNIX socket creation
 returns EPERM before bind. No native display, screenshot, product package,
 product launch, client frame or hardware claim is made here.
+
+## North Star behavioral parity: durable save failure remains blocked
+
+This is a shared framework blocker, not a Linux-only appearance issue.
+`engine/core-plan/src/state/hooks.rs` declares `RootSettings::save` with no
+result. `state/settlement.rs` installs the accepted turn before invoking
+that method. The Linux preferences adapter can reject an actual file write
+while preserving the preceding file, but cannot report that failure to
+the accepted Contract action through this interface. The Wawona app.ts
+catalog operation can acknowledge its new encoded state before persistence
+has succeeded. This is a source-level durability risk, not a reproduced
+Linux product interaction.
+
+The verified Linux private-storage tests establish file integrity and
+reopen behavior, not failed-save navigation rollback or explicit optional
+field clearing in the product. The macOS closeout's failed-pipe and
+optional-tag receipts do not establish those Linux gates:
+https://github.com/Wawona/Wawona/blob/1d60412135635341837a82720fd02f6baad29656/docs/evidence/exact3-025/HANDOFF.md
+
+Next shared gate: an atomic durable transaction or typed durable operation
+with an explicit failure result before accepting the related catalog,
+override and navigation changes. Test deterministic injected write failure
+before and after staging, preserve the previous readable file, report the
+error without leaving the editor, cancel back to the previous committed
+profile, and verify optional tag clear after a successful save and genuine
+relaunch. Check multiple hosts using the same behavior contract rather than
+creating a Linux-specific success stub. This gate remains open until actual
+product interactions and persisted data are verified.
