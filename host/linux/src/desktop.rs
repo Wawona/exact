@@ -384,10 +384,17 @@ impl WindowState {
             ));
             self.card_background.apply(card, css);
             card.set_label(
-                (!modal.title.is_empty() && modal.material.is_none())
+                (!modal.route && !modal.title.is_empty() && modal.material.is_none())
                     .then_some(modal.title.as_str()),
             );
             card.update_property(&[Property::Modal(true), Property::Label(&modal.title)]);
+            // Route panes already describe their content bounds. Do not add dialog
+            // padding or a duplicate header around a Contract-authored route.
+            let margin = if modal.route { 0 } else { 12 };
+            dialog.content.set_margin_top(margin);
+            dialog.content.set_margin_bottom(margin);
+            dialog.content.set_margin_start(margin);
+            dialog.content.set_margin_end(margin);
             dialog.content.set_size_request(modal.rect.w, modal.rect.h);
         }
         let mut extent = (320, 360);

@@ -42,6 +42,11 @@ jobs:
           npm install --prefix "$tools" --ignore-scripts --no-audit --no-fund esbuild@0.28.2 typescript@7.0.2
           ln -s ../node_modules/@esbuild/linux-x64/bin/esbuild "$tools/bin/esbuild"
           EXACT_TS_TOOLS_DIR="$tools" cargo test --locked -p exact-cli --lib seeded_linux_native_view_keeps_its_checked_app_worker
+      - name: Verify Contract route and native modal projection
+        run: |
+          cargo test --locked -p exact-linux --test split
+          cargo test --locked -p exact-linux --test desktop seeded_route_presentation_admits_only_implemented_values
+          cargo test --locked -p exact-linux --features desktop --lib seeded_route_sheet_projects_native_modal_controls
       - name: Verify semantic search projection
         run: cargo test --locked -p exact-linux --features desktop --lib seeded_desktop_roles_keep_unpainted_parents_and_hidden_ancestors
       - name: Verify GTK search on Wayland and capture actual widget

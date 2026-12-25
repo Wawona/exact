@@ -202,3 +202,47 @@ fn split_menu_survives_a_fold_but_dismisses_with_its_visit() {
     check_layer(true, true);
     check_layer(true, false);
 }
+
+// An authored route sheet must retain a dimmed underlay and fence its input.
+// This uses the real Contract engine and Linux painter, not a mock route stack.
+#[test]
+fn route_modal_uses_shared_navigation_and_retires_on_escape() {
+    let source = include_str!("../route-modal.contract");
+    let mut d = Driver::launch(source, "/", 667);
+    let add = d.host.find("add").unwrap();
+    d.tap("add");
+    assert_eq!(d.host.url(), "/edit");
+    d.host.press(add).unwrap();
+    assert_eq!(d.host.url(), "/edit");
+    let cancel = d.host.find("cancel").unwrap();
+    assert!(d
+        .host
+        .presented()
+        .unwrap()
+        .controls
+        .iter()
+        .any(|c| c.node == cancel));
+    assert!(!d
+        .host
+        .presented()
+        .unwrap()
+        .controls
+        .iter()
+        .any(|c| c.node == add));
+    d.key("Escape");
+    assert_eq!(d.host.url(), "/");
+    assert!(d
+        .host
+        .presented()
+        .unwrap()
+        .controls
+        .iter()
+        .any(|c| c.node == add));
+    assert!(!d
+        .host
+        .presented()
+        .unwrap()
+        .controls
+        .iter()
+        .any(|c| c.node == cancel));
+}

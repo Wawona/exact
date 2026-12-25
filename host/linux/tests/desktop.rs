@@ -1474,3 +1474,15 @@ fn seeded_photograph_has_the_same_rotated_pixels_offline_and_online() {
     assert!(raster(b"unrecognized").is_err());
     assert!(raster(&vec![0; 8 * 1024 * 1024 + 1]).is_err());
 }
+
+#[test]
+fn seeded_route_presentation_admits_only_implemented_values() {
+    let (dir, _) = app("hello");
+    let source = include_str!("route-modal.contract");
+    let plan = contract::compile(source).unwrap();
+    assert!(describe(&dir, &plan, false).is_ok());
+    let unsupported =
+        contract::compile(&source.replace("navigationSplit=\"none\"", "navigationSplit=260"))
+            .unwrap();
+    assert!(describe(&dir, &unsupported, false).is_err());
+}

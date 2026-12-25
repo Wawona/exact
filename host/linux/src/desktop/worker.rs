@@ -81,6 +81,7 @@ fn material(palette: paint::Palette, meta: &exact_core_engine::TerminalNodeMeta)
 }
 
 pub(super) struct Modal {
+    pub route: bool,
     pub material: Option<u32>,
     pub radius: f32,
     pub title: String,
@@ -230,11 +231,15 @@ fn project<const MOTION: bool>(
         .filter(|row| row.kind == 2)
         .filter_map(|row| Some((row.node, row.tint?)))
         .collect::<HashMap<_, _>>();
-    let top = companion.open_modals.last().and_then(|id| {
-        companion.nodes.iter().find_map(|(&node, m)| {
-            (m.id.as_ref() == Some(id) || m.test_id.as_ref() == Some(id)).then_some(node)
+    let top = companion
+        .open_modals
+        .last()
+        .and_then(|id| {
+            companion.nodes.iter().find_map(|(&node, m)| {
+                (m.id.as_ref() == Some(id) || m.test_id.as_ref() == Some(id)).then_some(node)
+            })
         })
-    });
+        .or(host.nav.sheet);
     let mut dialog = None;
     let mut in_dialog = false;
     let mut controls = Vec::new();
@@ -289,10 +294,11 @@ fn project<const MOTION: bool>(
             .row::<Authored>(node)
             .map(|(r, _)| *r)
             .unwrap_or_default();
-        if meta.semantic_tag.as_deref() == Some("dialog") {
+        if host.nav.sheet == Some(node) || meta.semantic_tag.as_deref() == Some("dialog") {
             in_dialog = true;
             if top == Some(node) {
                 dialog = Some(Modal {
+                    route: host.nav.sheet == Some(node),
                     material: material(palette, &meta),
                     radius: scene
                         .row::<exact_scene::Paint>(node)
@@ -962,9 +968,15 @@ pub(super) fn drive<const MOTION: bool, B: Backend>(
             }
             let surface = host.surface();
             let scope = (
-                surface.nav.visit,
+                surface.nav.page_visit,
                 surface.nav.panels.clone(),
-                surface.view.companion.open_modals.last().cloned(),
+                (surface.nav.sheet.is_some() || !surface.view.companion.open_modals.is_empty())
+                    .then(|| {
+                        (
+                            surface.nav.sheet.map(|_| surface.nav.visit),
+                            surface.view.companion.open_modals.last().cloned(),
+                        )
+                    }),
                 #[cfg(all(feature = "commands", feature = "origin"))]
                 surface.collection_modal,
             );

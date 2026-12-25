@@ -798,7 +798,11 @@ where
                     after => Ok(after),
                 }
             }
-            Key::Named("Escape") if !self.companion.open_modals.is_empty() => return self.back(),
+            Key::Named("Escape")
+                if !self.companion.open_modals.is_empty() || self.navigation.sheet.is_some() =>
+            {
+                return self.back()
+            }
             Key::Named(_) => {}
         }
         Ok(self.after())

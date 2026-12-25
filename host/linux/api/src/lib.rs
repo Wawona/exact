@@ -1060,6 +1060,26 @@ fn admit<const MOTION: bool, const DATA: bool>(app: &mut App, p: &Plan) -> Resul
             BindingKind::Prop => {
                 use PropId::*;
                 let prop = PropId::from_wire(b.id).ok_or("unknown property")?;
+                if prop == NavigationPresentation || prop == NavigationSplit {
+                    // Linux uses the same retained route entries as the engine;
+                    // the GTK host presents a route sheet as a modal native container.
+                    // Keep split inference/other widths closed until a real host split
+                    // adapter has its own acceptance tests.
+                    if exact_core_plan::binding_closed_values(p, &b, |v| {
+                        let word = v.as_str()?;
+                        let supported = if prop == NavigationPresentation {
+                            matches!(word, "" | "modal" | "fullscreen")
+                        } else {
+                            matches!(word, "" | "none")
+                        };
+                        supported.then_some(())
+                    })
+                    .is_none()
+                    {
+                        return Err(format!("Linux does not support that {prop:?} value"));
+                    }
+                    continue;
+                }
                 if prop == InteractiveWidget {
                     if exact_core_plan::literal_value(p, &b)
                         .as_ref()

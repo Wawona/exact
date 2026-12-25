@@ -53,6 +53,8 @@ impl DialogSlot {
                     .build();
                 card.add_css_class("background");
                 self.root.add_overlay(&card);
+                self.root.set_measure_overlay(&card, false);
+                self.root.set_clip_overlay(&card, true);
                 // Menus and notices can already be above the page.
                 card.insert_after(&self.root, Some(page));
                 DialogWidgets {
