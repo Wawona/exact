@@ -735,16 +735,16 @@ mod symbol_tests {
         assert_eq!(symbol("symbol:chevron-down"), Some("go-down-symbolic"));
         assert_eq!(symbol("symbol:down-chevron"), Some("go-down-symbolic"));
         assert_eq!(symbol("symbol:pin"), Some("view-pin-symbolic"));
-        for role in ["pin-slash", "tag"] {
+        for role in ["pin-slash", "tag", "tags-all"] {
             // Do not substitute a positive pin or unrelated stock emblem for unpin/tag.
             assert!(symbol(&format!("symbol:{role}")).is_none());
             assert!(exact_schema::symbol_path(role).is_some());
         }
         let mut images = Images::default();
-        for role in ["pin-slash", "pin", "tag", "chevron-down"] {
+        for role in ["pin-slash", "pin", "tag", "tags-all", "chevron-down"] {
             images.require(&format!("symbol:{role}"), true).unwrap();
         }
-        for role in ["pin-slash", "tag"] {
+        for role in ["pin-slash", "tag", "tags-all"] {
             assert!(images.files.contains_key(&format!("symbol:{role}")), "{role}");
             assert!(!artwork::glyph(role).unwrap().is_empty(), "{role}");
         }

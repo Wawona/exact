@@ -360,3 +360,25 @@ fn seeded_current_description_clears_the_same_native_control() {
         gtk4::AccessibleProperty::Label
     ));
 }
+
+#[gtk4::test]
+#[ignore = "requires a GTK display"]
+fn seeded_native_button_looks_reset_stock_classes_without_inventing_pressed_state() {
+    use api::NativeButtonLook::*;
+    let button = Button::new();
+    content::set_button_look(&button, Prominent, false, false);
+    assert!(button.has_frame());
+    assert!(button.has_css_class("suggested-action"));
+    assert!(!gtk4::test_accessible_has_state(&button, gtk4::AccessibleState::Selected));
+    assert!(!gtk4::test_accessible_has_state(&button, gtk4::AccessibleState::Pressed));
+    content::set_button_look(&button, Flat, false, false);
+    assert!(!button.has_frame());
+    assert!(!button.has_css_class("suggested-action"));
+    content::set_button_look(&button, Default, false, false);
+    assert!(button.has_frame());
+    assert!(!button.has_css_class("suggested-action"));
+    content::set_button_look(&button, Prominent, false, true);
+    assert!(!button.has_css_class("suggested-action"));
+    content::set_button_look(&button, Default, true, false);
+    assert!(button.has_css_class("suggested-action"));
+}

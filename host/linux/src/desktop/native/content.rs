@@ -52,6 +52,22 @@ pub(super) fn set_description(
     *described = true;
 }
 
+// Keep native appearance independent of real pressed or selected state.
+pub(super) fn set_button_look(
+    button: &Button,
+    look: api::NativeButtonLook,
+    active: bool,
+    destructive: bool,
+) {
+    use api::NativeButtonLook::*;
+    button.set_has_frame(look != Flat);
+    if active || (look == Prominent && !destructive) {
+        button.add_css_class("suggested-action");
+    } else {
+        button.remove_css_class("suggested-action");
+    }
+}
+
 pub(super) fn label_value(name: &str) -> glib::Value {
     match name {
         "" => glib::Value::from_static_str(glib::gstr!("")),

@@ -186,7 +186,7 @@ mod tests {
         assert_eq!(crate::symbol_role("down-chevron"), Some("chevron-down"));
         assert_eq!(crate::symbol_role("chevron.down"), Some("chevron-down"));
         assert_eq!(symbol_path("down-chevron"), symbol_path("chevron-down"));
-        for (role, apple) in [("pin-slash", "pin.slash"), ("tag", "tag")] {
+        for (role, apple) in [("pin-slash", "pin.slash"), ("tag", "tag"), ("tags-all", "circlebadge.2")] {
             assert_eq!(apple_symbol_name(role), apple);
             assert!(symbol_path(role).is_some(), "{role}");
         }

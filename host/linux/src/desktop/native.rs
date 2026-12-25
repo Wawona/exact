@@ -1360,7 +1360,15 @@ impl Native {
             }
             _ => {}
         }
-        class("suggested-action", selected || checked || pressed);
+        let active = selected || checked || pressed;
+        if let Some(button) = w.downcast_ref::<Button>().filter(|_| c.kind == Kind::Button) {
+            let look = c.meta.button_style.as_deref()
+                .and_then(api::native_button_look)
+                .unwrap_or(api::NativeButtonLook::Default);
+            content::set_button_look(button, look, active, c.meta.destructive);
+        } else {
+            class("suggested-action", active);
+        }
         class("destructive-action", c.meta.destructive);
         #[cfg(feature = "commands")]
         if let (Some(picker), Some(field)) = (&self.picker, &c.picker) {

@@ -1087,6 +1087,16 @@ fn admit<const MOTION: bool, const DATA: bool>(app: &mut App, p: &Plan) -> Resul
                     }
                     continue;
                 }
+                if prop == ButtonStyle {
+                    if exact_core_plan::binding_closed_values(p, &b, |v| {
+                        native_button_look(v.as_str()?).map(|_| ())
+                    })
+                    .is_none()
+                    {
+                        return Err("Linux buttonStyle must resolve to a stock default, flat or prominent GTK button".into());
+                    }
+                    continue;
+                }
                 if prop == InteractiveWidget {
                     if exact_core_plan::literal_value(p, &b)
                         .as_ref()
@@ -1523,4 +1533,26 @@ fn validate_header<const MOTION: bool, const DATA: bool>(
     }
     admit::<MOTION, DATA>(&mut header.app, p)?;
     Ok(header.app)
+}
+
+/// The portable button vocabulary that maps to stock GTK without
+/// inventing a material or changing the control's accessibility state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeButtonLook {
+    Default,
+    Flat,
+    Prominent,
+}
+
+pub fn native_button_look(word: &str) -> Option<NativeButtonLook> {
+    use NativeButtonLook::*;
+    if word.is_empty() {
+        return Some(Default);
+    }
+    match exact_schema::button_style(word)?.look {
+        "ua" => Some(Default),
+        "text" => Some(Flat),
+        "fill" => Some(Prominent),
+        _ => None,
+    }
 }

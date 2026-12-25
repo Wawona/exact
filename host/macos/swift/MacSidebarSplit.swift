@@ -185,6 +185,114 @@ final class MacPrimaryTabs: NSObject {
   }
 }
 
+/// Non-interactive hover/focus tracking helper attached to sidebar section
+/// disclosure headers. Drives the existing single `SceneImageView` directly
+/// with native AppKit Finder paint (`chevron.down` / `chevron.right`, 11.0pt
+/// `.semibold`, measured against Finder's 2x Retina 20x11px / 72px solid
+/// chevron, template `.secondaryLabelColor`) with NO hidden glyph and NO
+/// overlay image view. Keeps the trailing slot reserved in every state and
+/// exposes `AXExpanded` on the full-width clickable header.
+@MainActor
+final class MacDisclosureHoverView: NSView {
+  weak var glyph: SceneImageView?
+  weak var header: NSView?
+  private var tracking: NSTrackingArea?
+  private(set) var isHovering = false
+  private(set) var isCollapsed = false
+
+  static let finderPointSize: CGFloat = 11.0
+  static let finderWeight: NSFont.Weight = .semibold
+
+  override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+  func configure(glyph: SceneImageView, header: NSView, collapsed: Bool) {
+    if let old = self.glyph, old !== glyph {
+      old.alphaValue = 1.0
+    }
+    self.glyph = glyph
+    self.header = header
+    self.isCollapsed = collapsed
+    glyph.setDisclosureSpec(
+      collapsed: collapsed,
+      pointSize: Self.finderPointSize,
+      weight: Self.finderWeight)
+    if let box = header as? SceneBoxView {
+      box.setAccessibilityExpanded(!collapsed)
+    } else {
+      header.setAccessibilityExpanded(!collapsed)
+    }
+    syncVisibility()
+  }
+
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    if window == nil {
+      isHovering = false
+    } else {
+      refreshHoverFromCursor()
+    }
+    syncVisibility()
+  }
+
+  override func updateTrackingAreas() {
+    super.updateTrackingAreas()
+    if let tracking { removeTrackingArea(tracking) }
+    let area = NSTrackingArea(
+      rect: bounds,
+      options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+      owner: self,
+      userInfo: nil)
+    addTrackingArea(area)
+    tracking = area
+    refreshHoverFromCursor()
+    syncVisibility()
+  }
+
+  private func refreshHoverFromCursor() {
+    guard let window else {
+      isHovering = false
+      return
+    }
+    let loc = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+    isHovering = bounds.contains(loc)
+  }
+
+  override func mouseEntered(with event: NSEvent) {
+    isHovering = true
+    syncVisibility()
+  }
+
+  override func mouseMoved(with event: NSEvent) {
+    let loc = convert(event.locationInWindow, from: nil)
+    let inside = bounds.contains(loc)
+    if inside != isHovering {
+      isHovering = inside
+      syncVisibility()
+    }
+  }
+
+  override func mouseExited(with event: NSEvent) {
+    isHovering = false
+    syncVisibility()
+  }
+
+  func syncVisibility() {
+    guard let glyph else { return }
+    let focused: Bool = {
+      guard let window, let header else { return false }
+      if window.firstResponder === header { return true }
+      if let view = window.firstResponder as? NSView {
+        return view.isDescendant(of: header)
+      }
+      return false
+    }()
+    let targetAlpha: CGFloat = (isHovering || focused) ? 1.0 : 0.0
+    if abs(glyph.alphaValue - targetAlpha) > 0.01 {
+      glyph.alphaValue = targetAlpha
+    }
+  }
+}
+
 /// Keeps the hosted sidebar subtree strictly fitted within the live
 /// `NSSplitViewItem` width (180-320pt) so search fields, rows, icons, and
 /// trailing badges never overflow past the divider or clip horizontally.
@@ -200,6 +308,66 @@ final class MacSidebarContainerView: NSView {
     let w = max(0, bounds.width)
     guard w > 1 else { return }
     fitSubtree(hosted, width: w, depth: 0)
+    attachDisclosureHover(hosted, depth: 0)
+  }
+
+  private static func disclosureTarget(for view: NSView) -> (SceneImageView, Bool)? {
+    func check(_ v: NSView) -> (SceneImageView, Bool)? {
+      if let scene = v as? SceneImageView {
+        let s = scene.symbolSource.hasPrefix("sf/")
+          ? String(scene.symbolSource.dropFirst(3))
+          : scene.symbolSource
+        if s == "chevron.down" { return (scene, false) }
+        if s == "chevron.forward" || s == "chevron.right" { return (scene, true) }
+      }
+      return nil
+    }
+    if let direct = check(view) { return direct }
+    for sub in view.subviews {
+      if let found = check(sub) { return found }
+    }
+    return nil
+  }
+
+  private func attachDisclosureHover(_ parent: NSView, depth: Int) {
+    guard depth < 14 else { return }
+    if let scroll = parent as? NSScrollView, let doc = scroll.documentView {
+      attachDisclosureHover(doc, depth: depth + 1)
+      return
+    }
+    // Detect compact section headers carrying a single trailing disclosure chevron.
+    if parent.bounds.width >= 120 && parent.bounds.height > 12 && parent.bounds.height <= 36 {
+      var existingTracker: MacDisclosureHoverView?
+      var trailingTarget: (SceneImageView, Bool)?
+      var foundMultiple = false
+      for child in parent.subviews {
+        if let tracker = child as? MacDisclosureHoverView {
+          existingTracker = tracker
+          continue
+        }
+        if child.bounds.width <= 18 && child.bounds.height <= 18
+          && child.frame.midX > parent.bounds.width * 0.65,
+          let found = Self.disclosureTarget(for: child)
+        {
+          if trailingTarget != nil { foundMultiple = true; break }
+          trailingTarget = found
+        }
+      }
+      if !foundMultiple, let (glyph, collapsed) = trailingTarget {
+        let tracker = existingTracker ?? {
+          let t = MacDisclosureHoverView(frame: parent.bounds)
+          t.autoresizingMask = [.width, .height]
+          parent.addSubview(t)
+          return t
+        }()
+        if tracker.frame != parent.bounds { tracker.frame = parent.bounds }
+        tracker.configure(glyph: glyph, header: parent, collapsed: collapsed)
+        return
+      }
+    }
+    for child in parent.subviews where !(child is MacDisclosureHoverView) {
+      attachDisclosureHover(child, depth: depth + 1)
+    }
   }
 
   private func fitSubtree(_ parent: NSView, width w: CGFloat, depth: Int) {

@@ -224,3 +224,44 @@ fn current_item_changes_without_visual_selection_or_stale_metadata() {
         host.press(home).unwrap();
     }
 }
+
+#[test]
+fn native_button_style_admits_only_closed_stock_looks() {
+    let dir = tempfile::tempdir().unwrap();
+    for word in ["plain", "borderless", "gray", "bordered", "filled", "bordered-prominent"] {
+        let source = format!("component App:\n  view:\n    button \"Commit\" buttonStyle=\"{word}\"\n");
+        let plan = contract::compile(&source).unwrap();
+        assert!(describe(dir.path(), &plan, false).is_ok(), "{word}");
+    }
+    for word in ["tinted", "bordered-tinted", "glass", "prominent-glass", "clear-glass", "prominent-clear-glass"] {
+        let source = format!("component App:\n  view:\n    button \"Commit\" buttonStyle=\"{word}\"\n");
+        let plan = contract::compile(&source).unwrap();
+        assert!(describe(dir.path(), &plan, false).err().unwrap().contains("stock"), "{word}");
+    }
+}
+
+#[test]
+fn native_button_style_changes_without_faking_selection() {
+    let source = r#"component App:
+  state prominent = true
+  action flip:
+    prominent = !prominent
+  view:
+    button "Commit" buttonStyle=(prominent ? "filled" : "plain") press=flip testId="commit"
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let plan = contract::compile(source).unwrap();
+    let info = describe(dir.path(), &plan, false).unwrap();
+    let (_, loaded) = decode(&encode(&info, &plan).unwrap()).unwrap();
+    let mut host: exact_linux::Host = exact_linux::Host::boot(loaded, "/", (), (), (460, 450)).unwrap();
+    for word in ["filled", "plain", "filled"] {
+        host.frame().unwrap();
+        let node = host.find("commit").unwrap();
+        let meta = &host.companion().nodes[&node];
+        assert_eq!(meta.button_style.as_deref(), Some(word));
+        assert!(!meta.toggle);
+        host.press(node).unwrap();
+    }
+    let unsupported = contract::compile(&source.replace("\"plain\"", "\"glass\"")).unwrap();
+    assert!(describe(dir.path(), &unsupported, false).is_err());
+}
