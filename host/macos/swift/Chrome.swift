@@ -83,8 +83,10 @@ final class MacToolbarHost: NSObject, NSToolbarDelegate, NSToolbarItemValidation
     }
     searchItem = search
     let next = toolbarDefaultItemIdentifiers(toolbar)
-    for index in keepStart..<(next.count - keptSearch) {
-      toolbar.insertItem(withItemIdentifier: next[index], at: index)
+    let limit = max(keepStart, next.count - keptSearch)
+    for index in keepStart..<limit {
+      let insertAt = min(index, toolbar.items.count)
+      toolbar.insertItem(withItemIdentifier: next[index], at: insertAt)
     }
   }
 
