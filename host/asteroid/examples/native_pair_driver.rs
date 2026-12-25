@@ -35,11 +35,11 @@ fn scene(s: &mut WatchSession<WatchBandCalls<()>>, grid: bool, clock: &Instant) 
     let gestures=if grid { s.native_swipe_targets()? }else{Vec::new()};
     let gestures=gestures.into_iter().map(|g|json!({"node":g.node,"generation":g.generation,"rect":[g.rect.x,g.rect.y,g.rect.w,g.rect.h]})).collect::<Vec<_>>();
     let wake_after = s.deadline().map(|due| (due-clock.elapsed().as_secs_f64()*1000.).max(1.).ceil() as u64);
-    let (model, geometry, paint) = if grid {
-        let (model, rects, paint) = s.stage_native_grid_with_paint()?;
-        (model, Some(rects), paint)
+    let (model, geometry, paint, captions) = if grid {
+        let (model, rects, paint, captions) = s.stage_native_grid_scene()?;
+        (model, Some(rects), paint, captions)
     } else {
-        (s.stage_native_list()?, None, Vec::new())
+        (s.stage_native_list()?, None, Vec::new(), Default::default())
     };
     let rows=model.items.into_iter().map(|item| match item {
         NativeListItem::Text{node,label}=>Ok(json!({"kind":"text","node":node,"label":label})),
@@ -80,6 +80,13 @@ fn scene(s: &mut WatchSession<WatchBandCalls<()>>, grid: bool, clock: &Instant) 
             row["alignment"] = json!(exact_linux::paint::label_alignment(s.host().snapshot(), node));
             row["font_size"] = json!(exact_linux::paint::label_font_size(s.host().snapshot(), node));
             row["icon"] = json!(platform_icon(s,node)?);
+            row["runs"] = json!(captions.get(&node).map(|runs| runs.iter().map(|run| {
+                let r=run.rect;
+                json!({"node":run.node,"text":run.text,
+                    "rect":[r.x-rect.x,r.y-rect.y,r.w,r.h],
+                    "font_size":run.font_size,"alignment":run.alignment,
+                    "ink":run.ink.map(|rgba|format!("#{:02x}{:06x}",rgba&255,rgba>>8))})
+            }).collect::<Vec<_>>()).unwrap_or_default());
         }
     }
     let backgrounds = paint.into_iter().map(|(rect, rgba)| json!({

@@ -154,11 +154,11 @@ fn check(case: &str, s: &mut PairSession) {
             text(s, "remaining", "60s");
         }
         "stopwatch" => {
-            text(s, "elapsed", "00s 0");
+            text(s, "elapsed", "00"); text(s, "elapsed-fraction", "0");
             press(s, "start");
             press(s, "stop");
             press(s, "reset");
-            text(s, "elapsed", "00s 0");
+            text(s, "elapsed", "00"); text(s, "elapsed-fraction", "0");
         }
         "music" => {
             text(s, "track", "Track 1");
@@ -276,7 +276,7 @@ fn timer_and_stopwatch_run_on_lent_clock_and_disarm_when_paused() {
     use std::{cell::Cell, rc::Rc};
     for (case, label, start_v, tick_v, stop) in [
         ("timer", "remaining", "60s", "59s", "pause"),
-        ("stopwatch", "elapsed", "00s 0", "00s 1", "stop"),
+        ("stopwatch", "elapsed-fraction", "0", "1", "stop"),
     ] {
         let source = CASES.iter().find(|(name, _)| *name == case).unwrap().1;
         let mut s = boot(source, regions()[0].1.clone()).unwrap();
@@ -310,21 +310,21 @@ fn stopwatch_uses_actual_monotonic_delta_and_disarms_when_paused() {
     time.set(due + 350.);
     s.wake(time.get()).unwrap();
     s.frame_safe().unwrap();
-    text(&s,"elapsed","00s 4");
+    text(&s,"elapsed","00"); text(&s,"elapsed-fraction","4");
     press(&mut s,"stop");
     assert!(s.host().find("reset").is_some());
     assert_eq!(s.deadline(),None);
     time.set(time.get()+1000.);
-    text(&s,"elapsed","00s 4");
+    text(&s,"elapsed","00"); text(&s,"elapsed-fraction","4");
     press(&mut s,"start");
     let resumed = s.deadline().unwrap();
     time.set(resumed + 50.);
     s.wake(time.get()).unwrap();
     s.frame_safe().unwrap();
-    text(&s,"elapsed","00s 6");
+    text(&s,"elapsed","00"); text(&s,"elapsed-fraction","6");
     press(&mut s,"stop");
     press(&mut s,"reset");
-    text(&s,"elapsed","00s 0");
+    text(&s,"elapsed","00"); text(&s,"elapsed-fraction","0");
 }
 
 #[test]
@@ -520,8 +520,15 @@ fn native_stopwatch_center_and_pause_only_reset_fit_each_watch_region() {
     for (profile,region) in calculator_regions() {
         let (width,height)=region.viewport().size();
         let mut s=boot(CASES[5].1,region).unwrap_or_else(|e|panic!("{profile}: {e}"));
-        let (model,rects)=s.stage_native_grid().unwrap_or_else(|e|panic!("{profile}: {e}"));
+        let (model,rects,_,runs)=s.stage_native_grid_scene().unwrap_or_else(|e|panic!("{profile}: {e}"));
         assert_eq!(model.items.len(),1);
+        let NativeListItem::Action(action)=&model.items[0] else {panic!("center readout is not one action")};
+        let pieces=&runs[&action.target.node];
+        assert_eq!(pieces.iter().map(|r|r.text.as_str()).collect::<Vec<_>>(),vec!["00","s","0"]);
+        assert!(pieces[0].font_size.unwrap()>pieces[2].font_size.unwrap());
+        assert!(pieces[2].font_size.unwrap()>pieces[1].font_size.unwrap());
+        assert_eq!(pieces[2].ink,Some(0xccccf3ff));
+        assert!(pieces.iter().all(|r|r.rect.intersect(rects[0])==r.rect));
         assert!((rects[0].x+rects[0].w/2-width as i32/2).abs()<=1);
         assert!((rects[0].y+rects[0].h/2-height as i32/2).abs()<=16);
         s.acknowledge_native_list(model.scene).unwrap();
@@ -536,7 +543,7 @@ fn native_stopwatch_center_and_pause_only_reset_fit_each_watch_region() {
         s.acknowledge_native_list(paused.scene).unwrap();
         grid_press(&mut s,"reset");
         assert!(s.host().find("reset").is_none());
-        text(&s,"elapsed","00s 0");
+        text(&s,"elapsed","00"); text(&s,"elapsed-fraction","0");
     }
 }
 

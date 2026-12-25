@@ -57,7 +57,7 @@ class PairBridge : public QObject {
     Q_PROPERTY(QVariantList rows READ rows NOTIFY changed)
     Q_PROPERTY(QVariantList backgrounds READ backgrounds NOTIFY changed)
     Q_PROPERTY(QAbstractItemModel* rowModel READ rowModel CONSTANT)
-    Q_PROPERTY(QAbstractItemModel* gestureModel READ gestureModel CONSTANT)
+    Q_PROPERTY(QVariantMap gesture READ gesture NOTIFY changed)
     Q_PROPERTY(bool grid READ grid NOTIFY changed)
 public:
     QProcess process;
@@ -76,7 +76,7 @@ public:
     QVariantList rows() const { return currentRows; }
     QVariantList backgrounds() const { return currentBackgrounds; }
     QAbstractItemModel* rowModel() { return &rowsStable; }
-    QAbstractItemModel* gestureModel() { return &gesturesStable; }
+    QVariantMap gesture() const { return currentGesture; }
     Q_INVOKABLE void contactBegin() { contactHeld=true; wakeTimer.stop(); }
     Q_INVOKABLE void contactEnd() {
         contactHeld=false;
@@ -168,7 +168,8 @@ public:
                 wakeAfter=v.value("wake_after_ms").isDouble()?v.value("wake_after_ms").toInt():-1;
                 currentRows=v.value("rows").toArray().toVariantList();
                 rowsStable.replace(currentRows);
-                gesturesStable.replace(v.value("gestures").toArray().toVariantList());
+                const auto gestures=v.value("gestures").toArray();
+                currentGesture=gestures.size()==1?gestures.at(0).toObject().toVariantMap():QVariantMap{};
                 currentBackgrounds=v.value("backgrounds").toArray().toVariantList();
                 currentGrid=v.value("grid").toBool();
                 ++sceneSerial;
@@ -204,7 +205,8 @@ private:
     bool wakeInFlight=false, actionInFlight=false, contactHeld=false;
     QJsonObject queuedAction;
     QVariantMap queuedIdentity;
-    NativeRowModel rowsStable,gesturesStable;
+    NativeRowModel rowsStable;
+    QVariantMap currentGesture;
     QElapsedTimer swipeClock;
     QString swipeToken;
     double swipeNode=0,swipeGeneration=0;

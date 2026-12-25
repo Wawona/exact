@@ -63,7 +63,7 @@ impl<C:Calls,H:Http> WatchSession<C,H>{
             }
             false
         });
-        if unsupported { Err("native reference does not yet admit this gesture program".into()) }
+        if unsupported || targets.len()>1 { Err("native reference does not yet admit this gesture composition".into()) }
         else { Ok(targets) }
     }
 

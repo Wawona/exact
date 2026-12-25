@@ -54,6 +54,21 @@ export QT_QUICK_BACKEND=software
 mkdir -p "$work/captures"
 runner="$work/pair-build/exact-asteroid-native-pair"
 driver="$exact/target/debug/examples/native_pair_driver"
+# Each proof gate completes or records its own failure. Compilation/SDK
+# setup still fails fast above. A gesture issue cannot hide independent
+# stopwatch or calculator evidence.
+set +e
+gate_status=0
+gate_receipt="$work/captures/gate-status.tsv"
+: > "$gate_receipt"
+run_gate() {
+  local name="$1"; shift
+  (set -e; "$@")
+  local result=$?
+  printf '%s\t%s\n' "$name" "$result" | tee -a "$gate_receipt"
+  if [ "$result" -ne 0 ]; then gate_status=1; fi
+}
+baseline_gate() {
 python3 "$here/verify-driver-protocol.py" "$driver" "$here/../contracts/calculator.contract" "$work/captures/driver-protocol.jsonl" | tee "$work/captures/driver-protocol.log"
 "$runner" --original "$work/original-hello/src/main.qml" "$work/captures/original-square-native.png"
 "$runner" --exact "$driver" "$here/hello.contract" "$work/captures/exact-square-native.png"
@@ -67,28 +82,48 @@ python3 "$here/verify-driver-protocol.py" "$driver" "$here/../contracts/calculat
 "$runner" --exact-grid "$driver" "$here/../contracts/calculator.contract" "$work/captures/exact-calculator-after.png" 5 2 + 3 = 2>&1 | tee "$work/captures/exact-calculator-after.log"
 "$runner" --original-calculator "$work/original-calculator/src/main.qml" "$work/captures/original-calculator-edit.png" -7.2 7 . 5 '<' 2 'Toggle sign' 2>&1 | tee "$work/captures/original-calculator-edit.log"
 "$runner" --exact-grid "$driver" "$here/../contracts/calculator.contract" "$work/captures/exact-calculator-edit.png" -7.2 7 . 5 '<' 2 'Toggle sign' 2>&1 | tee "$work/captures/exact-calculator-edit.log"
+}
+swipe_gate() {
 # Verify actual native pointer recognition through shared Motion. The center
 # tap must remain a normal action and not fire during either horizontal swipe.
 "$runner" --exact-grid "$driver" "$here/swipe-reference.contract" "$work/captures/exact-native-swipe-left.png" "1 / 0" swipe:left 2>&1 | tee "$work/captures/exact-native-swipe-left.log"
 "$runner" --exact-grid "$driver" "$here/swipe-reference.contract" "$work/captures/exact-native-swipe-return.png" "0 / 1" swipe:left swipe:right Tap 2>&1 | tee "$work/captures/exact-native-swipe-return.log"
 test "$(grep -c 'native shared swipe result "Applied"' "$work/captures/exact-native-swipe-left.log")" = 1
 test "$(grep -c 'native shared swipe result "Applied"' "$work/captures/exact-native-swipe-return.log")" = 2
+}
+stopwatch_gate() {
 mkdir -p "$work/captures/stopwatch"
 "$work/pair-build/exact-asteroid-stock-stopwatch-probe" "$work/original-stopwatch/src/main.qml" "$work/captures/stopwatch" 2>&1 | tee "$work/captures/stopwatch/stock.log"
-"$runner" --exact-grid "$driver" "$here/../contracts/stopwatch.contract" "$work/captures/stopwatch/exact-stopwatch-initial.png" "00s 0" 2>&1 | tee "$work/captures/stopwatch/exact-initial.log"
+"$runner" --exact-grid "$driver" "$here/../contracts/stopwatch.contract" "$work/captures/stopwatch/exact-stopwatch-initial.png" "00 s 0" 2>&1 | tee "$work/captures/stopwatch/exact-initial.log"
 "$runner" --exact-grid "$driver" "$here/../contracts/stopwatch.contract" "$work/captures/stopwatch/exact-stopwatch-running.png" "" Start wait:1200 2>&1 | tee "$work/captures/stopwatch/exact-running.log"
 "$runner" --exact-grid "$driver" "$here/../contracts/stopwatch.contract" "$work/captures/stopwatch/exact-stopwatch-paused.png" "" Start wait:1200 Stop 2>&1 | tee "$work/captures/stopwatch/exact-paused.log"
-"$runner" --exact-grid "$driver" "$here/../contracts/stopwatch.contract" "$work/captures/stopwatch/exact-stopwatch-reset.png" "00s 0" Start wait:1200 Stop Reset 2>&1 | tee "$work/captures/stopwatch/exact-reset.log"
+"$runner" --exact-grid "$driver" "$here/../contracts/stopwatch.contract" "$work/captures/stopwatch/exact-stopwatch-reset.png" "00 s 0" Start wait:1200 Stop Reset 2>&1 | tee "$work/captures/stopwatch/exact-reset.log"
 grep -q 'native shared clock wake' "$work/captures/stopwatch/exact-running.log"
 grep -q 'native shared clock wake' "$work/captures/stopwatch/exact-paused.log"
 grep -q 'native shared clock wake' "$work/captures/stopwatch/exact-reset.log"
 python3 "$here/verify-stopwatch.py" "$work/captures/stopwatch"
 sha256sum "$work/captures/stopwatch/"*.png | tee "$work/captures/stopwatch/sha256.txt"
-sha256sum "$work/captures/"*.png | tee "$work/captures/sha256.txt"
-# Do not assert byte equality across different font/renderer installations;
-# verify the actual captured pixels and native event/geometry logs independently.
-
-if [ "${EXACT_RUN_SHAPE_MATRIX:-0}" = 1 ]; then
+}
+stock_lap_gate() {
+  mkdir -p "$work/captures/stock-stopwatch-laps"
+  EXACT_STOCK_LAP_PROBE=1 "$work/pair-build/exact-asteroid-stock-stopwatch-probe" "$work/original-stopwatch/src/main.qml" "$work/captures/stock-stopwatch-laps" 2>&1 | tee "$work/captures/stock-stopwatch-laps/stock.log"
+  grep -q 'stock native lap records' "$work/captures/stock-stopwatch-laps/stock.log"
+}
+stopwatch_shapes_gate() {
   EXACT_STOPWATCH_SHAPE_OUTPUT="$work/captures/watch-stopwatch-shapes" python3 "$here/verify-stopwatch-shapes.py" "$work/pair-build/exact-asteroid-stock-stopwatch-probe" "$work/original-stopwatch/src/main.qml" "$runner" "$driver"
+}
+calculator_shapes_gate() {
   python3 "$here/verify-shapes.py" "$runner" "$driver" "$work/original-calculator/src/main.qml" "$work/captures/watch-shapes"
+}
+run_gate baseline baseline_gate
+run_gate native_swipe swipe_gate
+run_gate stopwatch stopwatch_gate
+run_gate stock_laps stock_lap_gate
+# Preserve independent calculator matrix even if one of the new stopwatch
+# or gesture gates fails. A nonzero gate still fails the overall job.
+if [ "${EXACT_RUN_SHAPE_MATRIX:-0}" = 1 ]; then
+  run_gate calculator_shapes calculator_shapes_gate
+  run_gate stopwatch_shapes stopwatch_shapes_gate
 fi
+sha256sum "$work/captures/"*.png | tee "$work/captures/sha256.txt"
+exit "$gate_status"

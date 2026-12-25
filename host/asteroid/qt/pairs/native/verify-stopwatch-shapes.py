@@ -18,7 +18,7 @@ out.mkdir(parents=True,exist_ok=True)
 profiles=json.loads((here/"watch-profiles.json").read_text())["profiles"]
 manifest={"schema":1,"scope":"actual pinned stock QML/controller + shared Exact Contract QML desktop, native pointer/clock states and diagnostic silhouettes, no physical watch/lap/GPU claim","profiles":[]}
 def sha(p): return hashlib.sha256(p.read_bytes()).hexdigest()
-cases=[("initial","00s 0",[]),("running","",["Start","wait:1200"]),("paused","",["Start","wait:1200","Stop"]),("reset","00s 0",["Start","wait:1200","Stop","Reset"])]
+cases=[("initial","00 s 0",[]),("running","",["Start","wait:1200"]),("paused","",["Start","wait:1200","Stop"]),("reset","00 s 0",["Start","wait:1200","Stop","Reset"])]
 for profile in profiles:
     directory=out/profile["id"]
     with native_profile(profile,directory) as env:

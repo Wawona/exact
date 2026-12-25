@@ -65,5 +65,33 @@ int main(int argc, char **argv) {
     QTest::mouseClick(&view,Qt::LeftButton,Qt::NoModifier,QPoint(size.width()/2,static_cast<int>(size.height()*0.78)),10);
     QTest::qWait(70);
     if (stopwatch->elapsed()!=-1 || !capture("stock-stopwatch-reset","zero")) return 10;
+    if(qEnvironmentVariableIntValue("EXACT_STOCK_LAP_PROBE")!=1)return 0;
+    // Separate stock-only navigation/recording baseline. Real pointer
+    // contacts drive the original ListView and stock lap-record control.
+    QTest::mouseClick(&view,Qt::LeftButton,Qt::NoModifier,center,10);
+    const auto swipe=[&](bool left){
+        const QPoint a(size.width()*(left?0.78:0.22),size.height()/2);
+        const QPoint b(size.width()*(left?0.22:0.78),size.height()/2);
+        QTest::mousePress(&view,Qt::LeftButton,Qt::NoModifier,a,20);
+        for(int i=1;i<=8;++i) QTest::mouseMove(&view,a+(b-a)*i/8,20);
+        QTest::mouseRelease(&view,Qt::LeftButton,Qt::NoModifier,b,20);
+        QTest::qWait(650);
+    };
+    swipe(true);
+    const QPoint lapControl(size.width()/2,static_cast<int>(size.height()*0.20));
+    QTest::mouseClick(&view,Qt::LeftButton,Qt::NoModifier,lapControl,10);
+    QTest::qWait(300);
+    QTest::mouseClick(&view,Qt::LeftButton,Qt::NoModifier,lapControl,10);
+    QTest::qWait(150);
+    const auto laps=stopwatch->laps();
+    if(laps.size()!=2 || laps[0].toLongLong()<=laps[1].toLongLong() || laps[1].toLongLong()<=0) {
+        qCritical()<<"stock native lap gesture/record failed"<<laps;return 11;
+    }
+    qInfo()<<"stock native lap records"<<laps[0].toLongLong()<<laps[1].toLongLong();
+    if(!capture("stock-stopwatch-laps","running"))return 12;
+    swipe(false);
+    QTest::mouseClick(&view,Qt::LeftButton,Qt::NoModifier,center,10);
+    QTest::qWait(80);
+    if(stopwatch->running()||stopwatch->laps()!=laps)return 13;
     return 0;
 }

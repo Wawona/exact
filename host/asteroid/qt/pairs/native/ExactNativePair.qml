@@ -55,7 +55,7 @@ Application {
         ExactReferenceGrid {
             presentationToken: pairBridge.token
             rowModel: pairBridge.rowModel
-            gestureModel: pairBridge.gestureModel
+            gesture: pairBridge.gesture
             backgrounds: pairBridge.backgrounds
             onPressRequested: (token,node,generation) => pairBridge.press(token,node,generation)
             onSwipeBegin: (token,node,generation,x,y) => pairBridge.beginSwipe(token,node,generation,x,y)

@@ -8,7 +8,7 @@ Item {
     id: root
     required property string presentationToken
     required property var rowModel
-    required property var gestureModel
+    required property var gesture
     required property var backgrounds
     signal pressRequested(string token, double node, double generation)
     signal swipeBegin(string token,double node,double generation,double x,double y)
@@ -94,9 +94,23 @@ Item {
                         visible: name.length > 0
                         opacity: button.enabled ? (button.pressed ? 0.6 : 1) : 0.4
                     }
+                    Repeater {
+                        model: cell.rowData.runs || []
+                        Label {
+                            required property var modelData
+                            x: modelData.rect[0]; y: modelData.rect[1]
+                            width: modelData.rect[2]; height: modelData.rect[3]
+                            text: modelData.text
+                            color: modelData.ink || "#ffffff"
+                            font.pixelSize: modelData.font_size || Dims.defaultFontSize
+                            horizontalAlignment: modelData.alignment === 2 ? Text.AlignHCenter : (modelData.alignment === 3 ? Text.AlignRight : Text.AlignLeft)
+                            verticalAlignment: Text.AlignVCenter
+                            Accessible.ignored: true
+                        }
+                    }
                     Label {
                         anchors.fill: parent
-                        visible: !cell.rowData.icon
+                        visible: !cell.rowData.icon && !(cell.rowData.runs && cell.rowData.runs.length)
                         text: cell.rowData.caption || cell.rowData.label
                         horizontalAlignment: cell.rowData.alignment === 2 ? Text.AlignHCenter : (cell.rowData.alignment === 3 ? Text.AlignRight : (cell.rowData.wide ? Text.AlignRight : Text.AlignHCenter))
                         verticalAlignment: Text.AlignVCenter
@@ -109,34 +123,31 @@ Item {
         }
     }
 
-    Repeater {
-        model: root.gestureModel
-        Item {
-            id: surface
-            required property var rowData
-            x: rowData.rect[0]; y: rowData.rect[1]
-            width: rowData.rect[2]; height: rowData.rect[3]
-            z: 100
-            DragHandler {
-                id: swipe
-                target: null
-                xAxis.enabled: true
-                yAxis.enabled: false
-                grabPermissions: PointerHandler.CanTakeOverFromItems | PointerHandler.CanTakeOverFromHandlersOfDifferentType
-                property bool tracking: false
-                onActiveChanged: {
-                    if (active) {
-                        tracking = true
-                        root.swipeBegin(root.presentationToken,surface.rowData.node,surface.rowData.generation,surface.x+centroid.pressPosition.x,surface.y+centroid.pressPosition.y)
-                        root.swipeMove(surface.x+centroid.position.x,surface.y+centroid.position.y)
-                    } else if (tracking) {
-                        tracking = false
-                        root.swipeEnd(surface.x+centroid.position.x,surface.y+centroid.position.y)
-                    }
+    // Passive native horizontal gesture handler is an ancestor of the
+    // actual child controls. A stationary tap still reaches its MouseArea.
+    DragHandler {
+        id: swipe
+        enabled: root.gesture && root.gesture.rect !== undefined
+        target: null
+        xAxis.enabled: true
+        yAxis.enabled: false
+        grabPermissions: PointerHandler.CanTakeOverFromItems | PointerHandler.CanTakeOverFromHandlersOfDifferentType
+        property bool tracking: false
+        onActiveChanged: {
+            if (active) {
+                const p=centroid.pressPosition
+                const r=root.gesture.rect
+                tracking=p.x>=r[0] && p.x<r[0]+r[2] && p.y>=r[1] && p.y<r[1]+r[3]
+                if (tracking) {
+                    root.swipeBegin(root.presentationToken,root.gesture.node,root.gesture.generation,p.x,p.y)
+                    root.swipeMove(centroid.position.x,centroid.position.y)
                 }
-                onActiveTranslationChanged: if (active && tracking) root.swipeMove(surface.x+centroid.position.x,surface.y+centroid.position.y)
-                onCanceled: { tracking = false; root.swipeCancel() }
+            } else if (tracking) {
+                tracking = false
+                root.swipeEnd(centroid.position.x,centroid.position.y)
             }
         }
+        onActiveTranslationChanged: if (active && tracking) root.swipeMove(centroid.position.x,centroid.position.y)
+        onCanceled: if (tracking) { tracking = false; root.swipeCancel() }
     }
 }

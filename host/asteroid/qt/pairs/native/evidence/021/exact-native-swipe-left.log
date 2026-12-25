@@ -1,0 +1,10 @@
+native screen QSize(240, 240) QSize(240, 240) DPR 1 DPI 96
+toolkit DeviceSpecs false 0 0.1 host layout shape "square"
+qml: native reference shape false 0
+native safe projected key rects 1 accessible button names 1
+native synthetic pointer swipe "swipe:left" QPoint(184,120) QPoint(55,120)
+native shared swipe result "Applied"
+native safe projected key rects 1 accessible button names 1
+verified result "1 / 0"
+native shared capture rows "[{\"alignment\":2,\"background\":\"#ff152815\",\"caption\":\"1 / 0\",\"checked\":null,\"enabled\":true,\"font_size\":28,\"generation\":1,\"icon\":null,\"kind\":\"command\",\"label\":\"Tap\",\"node\":2,\"rect\":[0,0,240,240],\"wide\":true}]"
+capture root geometry 240 240 children 8

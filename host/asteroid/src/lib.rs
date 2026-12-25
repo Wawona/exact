@@ -55,6 +55,24 @@ pub fn configured_viewport() -> Result<WatchViewport, &'static str> {
     }
 }
 
+/// One passive authored label inside a native action. Geometry is supplied
+/// by the shared layout walk; the native control retains one semantic action.
+#[derive(Clone, Debug)]
+pub struct NativeCaptionRun {
+    /// Shared stable label node.
+    pub node: u32,
+    /// Label's actual shared layout rectangle (absolute logical coordinates).
+    pub rect: Rect,
+    /// Authored text.
+    pub text: String,
+    /// Authored font size, or native toolkit default when absent.
+    pub font_size: Option<f32>,
+    /// Actual resolved text ink in RGBA order, if authored.
+    pub ink: Option<u32>,
+    /// Authored alignment, when present.
+    pub alignment: Option<u32>,
+}
+
 /// Actual Exact session using the reference CPU transport; native QML
 /// presentation is a separate, still-unlinked acceptance gate.
 pub struct WatchSession<C: Calls = (), H: Http = ()> {
@@ -283,6 +301,15 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
     /// Visual paint remains distinct from interaction hit targets.
     pub fn stage_native_grid_with_paint(&mut self)
         -> Result<(NativeListModel, Vec<Rect>, Vec<(Rect, u32)>), String> {
+        self.stage_native_grid_scene().map(|(model, rects, paint, _)| (model, rects, paint))
+    }
+
+    /// Stage native actions, background geometry and multi-label captions in
+    /// one shared layout walk. Single-label actions continue to use the
+    /// normal platform-native caption style.
+    pub fn stage_native_grid_scene(&mut self)
+        -> Result<(NativeListModel, Vec<Rect>, Vec<(Rect, u32)>,
+            std::collections::HashMap<u32, Vec<NativeCaptionRun>>), String> {
         if self.pending_native_list.is_some() {
             return Err("native grid frame already pending".into());
         }
@@ -348,6 +375,40 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
         {
             return Err("native grid requires command keys".into());
         }
+        let mut caption_runs = std::collections::HashMap::new();
+        let snapshot = self.host.snapshot();
+        for (item, owner_rect) in model.items.iter().zip(&rects) {
+            let NativeListItem::Action(action) = item else { continue };
+            let Some(owner) = snapshot.item(action.target.node) else { continue };
+            let mut stack = owner.children.iter().rev().copied().collect::<Vec<_>>();
+            let mut labels = Vec::new();
+            while let Some(node) = stack.pop() {
+                let Some(part) = snapshot.item(node) else { continue };
+                if !part.children.is_empty() {
+                    stack.extend(part.children.iter().rev().copied());
+                    continue;
+                }
+                let text = exact_linux::paint::label(snapshot, node);
+                if !text.is_empty() {
+                    labels.push((node, text));
+                }
+            }
+            if labels.len() < 2 { continue; }
+            let mut runs = Vec::with_capacity(labels.len());
+            for (node, text) in labels {
+                let rect = *boxes.get(&node).ok_or("missing shared caption geometry")?;
+                if rect.is_empty() || rect.intersect(*owner_rect) != rect {
+                    return Err(format!("composite native caption {node} outside its control"));
+                }
+                runs.push(NativeCaptionRun {
+                    node, rect, text,
+                    font_size: exact_linux::paint::label_font_size(snapshot,node),
+                    ink: self.host.palette_at(node).text_ink(snapshot,node),
+                    alignment: exact_linux::paint::label_alignment(snapshot,node),
+                });
+            }
+            caption_runs.insert(action.target.node, runs);
+        }
         let paint = visual_boxes.into_iter().filter_map(|(node, rect)| {
             if rect.is_empty() || model.items.iter().any(|item| match item {
                 NativeListItem::Text { node: id, .. } => *id == node,
@@ -360,7 +421,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
         }).collect();
         self.host.hold_presentation();
         self.pending_native_list = Some((model.scene, staged));
-        Ok((model, rects, paint))
+        Ok((model, rects, paint, caption_runs))
     }
 
     /// Complete the native reference presentation only for its exact scene.

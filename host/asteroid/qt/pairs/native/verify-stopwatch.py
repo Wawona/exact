@@ -19,8 +19,24 @@ for name in ("initial", "running", "paused", "reset"):
     encoded = line.split("native shared capture rows ", 1)[1].strip()
     rows = json.loads(json.loads(encoded))
     labels = {row["label"] for row in rows}
-    caption = next(row["caption"] for row in rows if row["label"] in {"Start","Stop"})
-    match = re.fullmatch(r"([0-9]+)s ([0-9])", caption)
+    action = next(row for row in rows if row["label"] in {"Start","Stop"})
+    caption = action["caption"]
+    runs=action["runs"]
+    assert len(runs)==3 and runs[1]["text"]=="s" and runs[2]["ink"]=="#ffccccf3", runs
+    assert runs[0]["font_size"]>runs[2]["font_size"]>runs[1]["font_size"], runs
+    frame=Image.open(directory/f"exact-stopwatch-{name}.png").convert("RGB")
+    origin_x,origin_y=map(int,action["rect"][:2])
+    glyph_heights=[]
+    for i,run in enumerate(runs):
+        x,y,w,h=map(int,run["rect"])
+        crop=frame.crop((origin_x+x,origin_y+y,origin_x+x+w,origin_y+y+h))
+        seen=[(px,py) for py in range(h) for px in range(w)
+              if ((lambda rgb: min(rgb)>170)(crop.getpixel((px,py))) if i<2
+                  else (lambda rgb: rgb[2]>150 and rgb[2]-rgb[0]>12 and rgb[0]>75)(crop.getpixel((px,py))))]
+        assert len(seen)>=8, (name,i,"native glyph missing from its shared caption box")
+        glyph_heights.append(max(p[1] for p in seen)-min(p[1] for p in seen)+1)
+    assert glyph_heights[0]>glyph_heights[2]>glyph_heights[1], (name,glyph_heights)
+    match = re.fullmatch(r"([0-9]+) s ([0-9])", caption)
     assert match, (name, caption)
     elapsed = int(match[1])*10+int(match[2])
     reset = next((row for row in rows if row["label"]=="Reset"),None)
@@ -39,6 +55,6 @@ for name in ("initial", "running", "paused", "reset"):
         assert 10 <= elapsed <= 25, (name,elapsed)
     if name != "initial":
         assert wakes >= 1, (name, wakes)
-    receipt["exact"].append({"state": name, "elapsed_tenths": elapsed, "actual_native_clock_wakes": wakes, "labels": sorted(labels), "caption":caption,"reset_icon":reset["icon"] if reset else None})
+    receipt["exact"].append({"state": name, "elapsed_tenths": elapsed, "actual_native_clock_wakes": wakes, "labels": sorted(labels), "caption":caption,"reset_icon":reset["icon"] if reset else None,"native_caption_glyph_heights":glyph_heights})
 (directory / "state-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
 print(receipt)
