@@ -1118,3 +1118,81 @@ fn seeded_bare_caption_shares_only_matching_runs_in_one_window() {
         assert_eq!(*attrs, text::attrs(row));
     }
 }
+
+/// Mount actual Contract controls beside independent stock GTK controls.
+#[gtk4::test]
+#[ignore = "requires a GTK display"]
+fn seeded_button_looks_match_stock_gtk_reference() {
+    let plan = contract::compile(
+        r#"component App:
+  view:
+    column:
+      button "Default" buttonStyle="bordered"
+      button "Flat" buttonStyle="plain"
+      button "Prominent" buttonStyle="bordered-prominent"
+"#,
+    )
+    .unwrap();
+    exact_linux_api::describe(tempfile::tempdir().unwrap().path(), &plan, false).unwrap();
+    let host = Host::boot(plan, "/", (), (), (360, 380)).unwrap();
+    let controls = replies(host, [Action::End]).remove(0).controls;
+    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+    root.set_margin_top(12);
+    root.set_margin_bottom(12);
+    root.set_margin_start(12);
+    root.set_margin_end(12);
+    let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+    header.set_homogeneous(true);
+    header.append(&gtk4::Label::new(Some("Exact Contract")));
+    header.append(&gtk4::Label::new(Some("Stock GTK")));
+    root.append(&header);
+    for (name, frame, suggested) in [
+        ("Default", true, false),
+        ("Flat", false, false),
+        ("Prominent", true, true),
+    ] {
+        let control = controls.iter().find(|c| c.name == name).unwrap();
+        let native = mount(control);
+        let actual = native.widget.clone().downcast::<gtk4::Button>().unwrap();
+        let stock = gtk4::Button::with_label(name);
+        stock.set_has_frame(frame);
+        if suggested {
+            stock.add_css_class("suggested-action");
+        }
+        assert_eq!(actual.has_frame(), stock.has_frame(), "{name}");
+        assert_eq!(
+            actual.has_css_class("suggested-action"),
+            stock.has_css_class("suggested-action"),
+            "{name}"
+        );
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+        row.set_homogeneous(true);
+        row.append(&actual);
+        row.append(&stock);
+        root.append(&row);
+    }
+    if let Some(path) = std::env::var_os("EXACT_LINUX_BUTTON_CAPTURE") {
+        let window = gtk4::Window::builder()
+            .title("Exact Linux and stock GTK button controls")
+            .default_width(420)
+            .default_height(210)
+            .child(&root)
+            .build();
+        window.present();
+        composition::wait_for_editor_frame(&window);
+        let snapshot = gtk4::Snapshot::new();
+        gtk4::WidgetPaintable::new(Some(&root)).snapshot(
+            &snapshot,
+            f64::from(root.width()),
+            f64::from(root.height()),
+        );
+        let node = snapshot.to_node().expect("mapped GTK comparison");
+        let renderer = gtk4::gsk::Renderer::for_surface(&window.surface().unwrap()).unwrap();
+        renderer
+            .render_texture(&node, None)
+            .save_to_png(path)
+            .unwrap();
+        renderer.unrealize();
+        window.close();
+    }
+}
