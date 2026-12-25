@@ -371,7 +371,15 @@ fn native_grid_retains_shared_key_geometry_and_validates_cells() {
         let wide = s.host().find("decimal").is_some();
         if shape == "square" {
             assert!(wide);
-            assert_eq!(rects[0], Rect::new(0, 0, 240, 60));
+            assert_eq!(
+                rects[0],
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 240,
+                    h: 60
+                }
+            );
             // Compare measured stock reference coordinates recorded in 007.
             for (index, x, y) in [(1, 22, 83), (13, 120, 174), (15, 218, 174)] {
                 let r = rects[index];

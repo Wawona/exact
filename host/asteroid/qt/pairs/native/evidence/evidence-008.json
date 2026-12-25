@@ -1,0 +1,70 @@
+{
+  "checkpoint": "008",
+  "prior_verified_native": "007",
+  "candidate_parent": "267889f336b2f1cd59dd4fc982c8dd89ce9bfe3a",
+  "north_star": "https://github.com/Wawona/Wawona/blob/2e624ed50819f959ce5890cb47c84105f776b25e/NORTH_STAR.md",
+  "scope": "Actual compiled Rust shared layout and action protocol, no new Qt rendering. Hosted workflow not observed running on Exact fork.",
+  "checks": [
+    {
+      "command": "CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 cargo +1.101.0 test --locked --offline -p exact-asteroid --lib",
+      "exit": 0,
+      "pass": 18,
+      "fail": 0,
+      "ignored_explicit_capture": 3,
+      "observed": "square stock readout and selected key center coordinates within 1 px of original 007; all round/square/flat-tire actions minimum 40\u00d732; stage/ack each action; decimal/backspace/sign and square\u2192round\u2192square state preservation"
+    },
+    {
+      "command": "CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 cargo +1.101.0 build --locked --offline -p exact-asteroid --example native_pair_driver",
+      "exit": 0
+    },
+    {
+      "command": "python3 host/asteroid/qt/pairs/native/verify-driver-protocol.py ./target/debug/examples/native_pair_driver host/asteroid/qt/pairs/contracts/calculator.contract protocol.jsonl",
+      "exit": 0,
+      "profiles": [
+        {
+          "size": "240x240",
+          "shape": "square",
+          "rows": 19,
+          "observed": "-7.2"
+        },
+        {
+          "size": "240x240",
+          "shape": "round",
+          "rows": 17,
+          "observed": "-7.2"
+        },
+        {
+          "size": "320x290",
+          "shape": "flat-tire:30",
+          "rows": 19,
+          "observed": "-7.2"
+        }
+      ],
+      "observed": "real Rust process; every acknowledged semantic key returns Applied; projected readout background #ff142919, accessible name Toggle sign, caption -7.2; no Qt frame proof"
+    }
+  ],
+  "artifacts": {
+    "008-driver-protocol.log": {
+      "sha256": "5492d8d078b94e4aedbccaaf1f32d2770d4dc11085b43b0e1e2a2fe0c37dcc38",
+      "bytes": 77
+    },
+    "008-driver-protocol.jsonl.gz": {
+      "sha256": "1253b3e4b6fb206e5a7b4c3da0bdd6a424d6414854743b95ecdc702c1df2b66b",
+      "bytes": 2055
+    },
+    "008-driver-build.log": {
+      "sha256": "5479937eaa356e957256e0516d8e4493f973c2f1a5a1c8d2a787923972e6ddde",
+      "bytes": 118
+    },
+    "008-rust-tests.log": {
+      "sha256": "b97c6399f994b9b453dc3fababcd97c5df102f3d02e40f98f6c00891e351614f",
+      "bytes": 2175
+    }
+  },
+  "limitations": [
+    "No new Qt native screenshots; previous 007 native square screenshots remain the only calculator native rendering/click proof",
+    "No physical watch, GPU shader, actual circular display or ARM SDK proof",
+    "Exact fork workflow published but no run currently observed; native original and Exact comparison job pending",
+    "Full arithmetic chained-operation semantics, previous operand display, native pressed animation and all demo parity not yet established"
+  ]
+}

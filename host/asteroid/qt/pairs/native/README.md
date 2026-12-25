@@ -68,15 +68,14 @@ full 43-source matrix and 11 bounded independent Contract cases. Remaining
 16 pairs, original/native counterpart states and visual/event comparison
 remain open.
 
-## Checkpoint 008 candidate: native stock geometry and adaptive editing
+## Checkpoint 008: stock geometry and adaptive editing
 
 The independent calculator Contract now selects a five-column stock-inspired
 key arrangement only when measured safe content is large enough; otherwise the
 compact keypad exposes a separate Edit row. It keeps digit, decimal,
 backspace, sign, pending operation and clear logic in the same shared Contract.
 The native projection reads actual scene captions and author-resolved background
-colors, preserving a separate accessible action name. No platform gate is
-promoted until tests and native captures are collected.
+colors, preserving a separate accessible action name. [Hostless receipts](evidence/evidence-008.json) record 18 tests passing and all three square, round and flat-tire driver protocols producing -7.2. Native visual/click proof for these changes is still pending; no platform gate is promoted.
 
 The hosted `asteroid-native-reference.yml` is intentionally limited to the
 actual 240×240 desktop Qt software profile. Its artifacts include logs and

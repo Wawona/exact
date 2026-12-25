@@ -43,6 +43,7 @@ export QT_QUICK_BACKEND=software
 mkdir -p "$work/captures"
 runner="$work/pair-build/exact-asteroid-native-pair"
 driver="$exact/target/debug/examples/native_pair_driver"
+python3 "$here/verify-driver-protocol.py" "$driver" "$here/../contracts/calculator.contract" "$work/captures/driver-protocol.jsonl" | tee "$work/captures/driver-protocol.log"
 "$runner" --original "$work/original-hello/src/main.qml" "$work/captures/original-square-native.png"
 "$runner" --exact "$driver" "$here/hello.contract" "$work/captures/exact-square-native.png"
 "$runner" --exact "$driver" "$here/../contracts/music.contract" "$work/captures/exact-music-before.png"
