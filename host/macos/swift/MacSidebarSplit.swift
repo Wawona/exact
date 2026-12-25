@@ -11,9 +11,9 @@ final class MacSidebarSplitController: NSSplitViewController {
   let detailItem: NSSplitViewItem
   private(set) var searchAccessory: NSSplitViewItemAccessoryViewController?
   private(set) var searchField: NSSearchField?
-  var onResize: ((CGFloat) -> Void)?
+  var onDividerResize: ((CGFloat, Bool) -> Void)?
 
-  init(sidebar: NSView, detail: NSView, minWidth: CGFloat = 190, maxWidth: CGFloat = 320) {
+  init(sidebar: NSView, detail: NSView, minWidth: CGFloat = 180, maxWidth: CGFloat = 320) {
     let sideVC = NSViewController()
     sideVC.view = sidebar
     let detailVC = NSViewController()
@@ -24,10 +24,12 @@ final class MacSidebarSplitController: NSSplitViewController {
     sidebarItem.collapseBehavior = .useConstraints
     sidebarItem.minimumThickness = minWidth
     sidebarItem.maximumThickness = maxWidth
-    sidebarItem.holdingPriority = .defaultLow
+    // Sidebar holds its user-chosen width during window resize while remaining
+    // freely draggable; detail absorbs window width changes (never locks win to min+max).
+    sidebarItem.holdingPriority = NSLayoutConstraint.Priority(260)
     detailItem = NSSplitViewItem(viewController: detailVC)
-    detailItem.minimumThickness = 420
-    detailItem.holdingPriority = .defaultHigh
+    detailItem.minimumThickness = 320
+    detailItem.holdingPriority = .defaultLow
     super.init(nibName: nil, bundle: nil)
     splitView.isVertical = true
     splitView.dividerStyle = .thin
@@ -37,8 +39,9 @@ final class MacSidebarSplitController: NSSplitViewController {
 
   override func splitViewDidResizeSubviews(_ notification: Notification) {
     super.splitViewDidResizeSubviews(notification)
-    guard let win = view.window else { return }
-    onResize?(win.contentLayoutRect.width)
+    guard view.window != nil else { return }
+    let w = sidebarItem.viewController.view.bounds.width
+    onDividerResize?(w, sidebarItem.isCollapsed)
   }
 
   @available(*, unavailable)
@@ -182,14 +185,71 @@ final class MacPrimaryTabs: NSObject {
   }
 }
 
-/// Promotes a wide Contract `role="navigation"` split sidebar column into a genuine
-/// AppKit `NSSplitViewController` sidebar (`NSSplitViewItem(sidebarWithViewController:)`,
+/// Keeps the hosted sidebar subtree strictly fitted within the live
+/// `NSSplitViewItem` width (180-320pt) so search fields, rows, icons, and
+/// trailing badges never overflow past the divider or clip horizontally.
+@MainActor
+final class MacSidebarContainerView: NSView {
+  weak var hosted: NSView?
+  var engineWidth: CGFloat = 216
+
+  override func layout() {
+    super.layout()
+    guard let hosted else { return }
+    hosted.clipsToBounds = true
+    let w = max(0, bounds.width)
+    guard w > 1 else { return }
+    fitSubtree(hosted, width: w, depth: 0)
+  }
+
+  private func fitSubtree(_ parent: NSView, width w: CGFloat, depth: Int) {
+    guard depth < 12 else { return }
+    for child in parent.subviews {
+      if let sf = child as? NSSearchField {
+        let inset: CGFloat = 10
+        let fw = max(0, w - inset * 2)
+        if abs(sf.frame.width - fw) > 0.5 || abs(sf.frame.origin.x - inset) > 0.5 {
+          sf.frame = NSRect(x: inset, y: sf.frame.origin.y, width: fw, height: sf.frame.height)
+        }
+        continue
+      }
+      if let scroll = child as? NSScrollView {
+        if scroll.frame.origin.x <= 1, abs(scroll.frame.width - w) > 0.5 {
+          scroll.frame = NSRect(x: 0, y: scroll.frame.origin.y, width: w, height: scroll.frame.height)
+        }
+        if let doc = scroll.documentView, abs(doc.frame.width - scroll.contentSize.width) > 0.5 {
+          doc.frame = NSRect(x: 0, y: doc.frame.origin.y, width: scroll.contentSize.width, height: doc.frame.height)
+        }
+        continue
+      }
+      let looksFullWidth =
+        child.frame.origin.x <= 1
+        && (child.frame.maxX > w + 0.5
+          || abs(child.frame.width - engineWidth) < 24
+          || abs(child.frame.width - w) > 0.5 && child.frame.width >= 150)
+      if looksFullWidth {
+        child.frame = NSRect(x: 0, y: child.frame.origin.y, width: w, height: child.frame.height)
+      }
+      if !(child is NSControl) {
+        child.clipsToBounds = true
+        fitSubtree(child, width: w, depth: depth + 1)
+      }
+    }
+  }
+}
+
+/// Promotes a wide Contract split sidebar column into a genuine AppKit
+/// `NSSplitViewController` sidebar (`NSSplitViewItem(sidebarWithViewController:)`,
 /// full-height Liquid Glass vibrancy behind the titlebar, `.toggleSidebar`, and
 /// `.sidebarTrackingSeparator`). Zero product-specific names.
 @MainActor
 final class MacWindowSplit {
+  private static let widthPrefKey = "Exact.sidebarPreferredWidth"
+  private static let minSidebarWidth: CGFloat = 180
+  private static let maxSidebarWidth: CGFloat = 320
+
   private(set) var controller: MacSidebarSplitController?
-  private let sidebarHost = NSView()
+  private let sidebarHost = MacSidebarContainerView()
   private let detailHost = NSView()
   private(set) var sidebarNodeId: UInt32?
   private(set) var detailNodeId: UInt32?
@@ -199,15 +259,13 @@ final class MacWindowSplit {
   private var sidebarPins: [NSLayoutConstraint] = []
   private var detailPins: [NSLayoutConstraint] = []
   private var detailLeading: NSLayoutConstraint?
-  private var activeSideWidth: CGFloat = 216
+  private var engineSideWidth: CGFloat = 216
+  private var preferredSidebarWidth: CGFloat = 216
+  private var lastUserCollapsed = false
   private var lastVisible = false
   private var pendingInstall = false
   private var isInstalling = false
-  private var lastWidthBandCompact: Bool?
-
-  /// Window width below which the sidebar auto-collapses natively so the
-  /// active detail pane keeps comfortable reading width (Finder/Mail/System Settings).
-  private static let compactThreshold: CGFloat = 820
+  private var dividerSettled = false
 
   var hasHostedSidebar: Bool { hostedSidebar != nil && lastVisible }
 
@@ -249,15 +307,24 @@ final class MacWindowSplit {
       }
       return
     }
-    guard !pendingInstall else { return }
-    if hostedSidebar !== sideView || controller?.sidebarItem.isCollapsed == true {
-      DispatchQueue.main.async { [weak self, weak host, weak win, weak sideView, weak detView] in
-        guard let self, let host, let win, let sideView, let detView, !host.retired else { return }
-        self.installAndAttach(
-          host: host, win: win, sideId: sideId, detId: detId,
-          sideView: sideView, detView: detView, sideWidth: sideWidth)
+    // Only re-attach when the sidebar view identity changes or we are returning
+    // from a non-split route. NEVER re-run just because the user collapsed the sidebar.
+    guard !pendingInstall, hostedSidebar !== sideView else { return }
+    pendingInstall = true
+    DispatchQueue.main.async { [weak self, weak host, weak win, weak sideView, weak detView] in
+      guard let self, let host, let win, let sideView, let detView, !host.retired else {
+        self?.pendingInstall = false
+        return
       }
+      self.pendingInstall = false
+      self.installAndAttach(
+        host: host, win: win, sideId: sideId, detId: detId,
+        sideView: sideView, detView: detView, sideWidth: sideWidth)
     }
+  }
+
+  private func clampedWidth(_ w: CGFloat) -> CGFloat {
+    max(Self.minSidebarWidth, min(Self.maxSidebarWidth, w))
   }
 
   private func installAndAttach(
@@ -267,28 +334,31 @@ final class MacWindowSplit {
     guard !isInstalling else { return }
     isInstalling = true
     defer { isInstalling = false }
+    let savedPref = UserDefaults.standard.double(forKey: Self.widthPrefKey)
+    if savedPref >= Double(Self.minSidebarWidth) && savedPref <= Double(Self.maxSidebarWidth) {
+      preferredSidebarWidth = CGFloat(savedPref)
+    } else {
+      preferredSidebarWidth = clampedWidth(sideWidth)
+    }
+    engineSideWidth = sideWidth
+    sidebarHost.engineWidth = sideWidth
     if controller == nil {
-      let visible = win.screen?.visibleFrame ?? NSScreen.main?.visibleFrame
-      let openSize = ExactWindow.openingRect.size
-      let targetSize: NSSize
-      if let visible {
-        targetSize = NSSize(
-          width: min(openSize.width, max(420, visible.width - 24)),
-          height: min(openSize.height, max(400, visible.height - 24)))
-      } else {
-        targetSize = openSize
-      }
-      let startCompact = targetSize.width < Self.compactThreshold
+      // Preserve the window's existing outer frame; never fight user resizing.
+      let existingSize = win.contentLayoutRect.size
+      let targetSize = NSSize(
+        width: max(420, existingSize.width),
+        height: max(400, existingSize.height))
       sidebarHost.wantsLayer = true
       sidebarHost.layer?.backgroundColor = nil
       detailHost.wantsLayer = true
       detailHost.clipsToBounds = true
       let ctrl = MacSidebarSplitController(
-        sidebar: sidebarHost, detail: detailHost, minWidth: 190, maxWidth: 300)
+        sidebar: sidebarHost, detail: detailHost,
+        minWidth: Self.minSidebarWidth, maxWidth: Self.maxSidebarWidth)
       host.removeFromSuperview()
       host.translatesAutoresizingMaskIntoConstraints = false
       detailHost.addSubview(host)
-      let leading = host.leadingAnchor.constraint(equalTo: detailHost.leadingAnchor, constant: -sideWidth)
+      let leading = host.leadingAnchor.constraint(equalTo: detailHost.leadingAnchor, constant: -engineSideWidth)
       detailLeading = leading
       detailPins = [
         leading,
@@ -297,12 +367,18 @@ final class MacWindowSplit {
         host.bottomAnchor.constraint(equalTo: detailHost.bottomAnchor),
       ]
       NSLayoutConstraint.activate(detailPins)
-      ctrl.onResize = { [weak self, weak host] width in
-        guard let self, let host, self.lastVisible else { return }
-        self.applyAdaptiveCollapse(windowWidth: width, host: host)
+      ctrl.onDividerResize = { [weak self] width, collapsed in
+        guard let self, self.dividerSettled, !self.isInstalling, self.lastVisible else { return }
+        if !collapsed && width >= Self.minSidebarWidth && width <= Self.maxSidebarWidth {
+          self.preferredSidebarWidth = width
+          UserDefaults.standard.set(Double(width), forKey: Self.widthPrefKey)
+        }
+        self.lastUserCollapsed = collapsed
+        self.sidebarHost.needsLayout = true
       }
       ctrl.view.autoresizingMask = [.width, .height]
       ctrl.view.frame = NSRect(origin: .zero, size: targetSize)
+      let frameBefore = win.frame
       win.contentViewController = ctrl
       if !win.styleMask.contains(.fullSizeContentView) {
         win.styleMask.insert(.fullSizeContentView)
@@ -311,46 +387,36 @@ final class MacWindowSplit {
       win.titleVisibility = .visible
       win.toolbarStyle = .unified
       win.contentMinSize = NSSize(width: 420, height: 400)
-      ctrl.sidebarItem.isCollapsed = startCompact
-      lastWidthBandCompact = startCompact
-      let desired = win.frameRect(forContentRect: NSRect(origin: .zero, size: targetSize))
-      let placed: NSRect
-      if let visible {
-        placed = NSRect(
-          x: visible.origin.x + (visible.width - desired.width) * 0.5,
-          y: visible.origin.y + (visible.height - desired.height) * 0.5,
-          width: desired.width,
-          height: desired.height)
+      win.setFrame(frameBefore, display: true)
+      ctrl.view.layoutSubtreeIfNeeded()
+      ctrl.splitView.adjustSubviews()
+      if existingSize.width < Self.minSidebarWidth + 320 {
+        ctrl.sidebarItem.isCollapsed = true
+        lastUserCollapsed = true
       } else {
-        let oldFrame = win.frame
-        placed = NSRect(
-          x: oldFrame.origin.x,
-          y: oldFrame.maxY - desired.height,
-          width: desired.width,
-          height: desired.height)
-      }
-      if !startCompact {
-        let initialSide = targetSize.width < 960 ? max(190, sideWidth - 16) : sideWidth
-        ctrl.splitView.setPosition(initialSide, ofDividerAt: 0)
-      }
-      win.setFrame(placed, display: true)
-      DispatchQueue.main.async { [weak self, weak win, weak ctrl, weak host] in
-        guard let self, let win, let ctrl, let host else { return }
-        ctrl.sidebarItem.isCollapsed = startCompact
-        self.lastWidthBandCompact = startCompact
-        win.setFrame(placed, display: true)
-        if !startCompact {
-          let initialSide = targetSize.width < 960 ? max(190, sideWidth - 16) : sideWidth
-          ctrl.splitView.setPosition(initialSide, ofDividerAt: 0)
-        }
-        syncMacToolbarForSplit(host)
+        ctrl.sidebarItem.isCollapsed = false
+        lastUserCollapsed = false
+        ctrl.splitView.setPosition(preferredSidebarWidth, ofDividerAt: 0)
       }
       controller = ctrl
+      DispatchQueue.main.async { [weak self, weak win, weak ctrl] in
+        guard let self, let win, let ctrl else { return }
+        // NSSplitViewController can clamp the window width during contentViewController
+        // installation (sidebar.max + detail.min). Restore the pre-install frame once.
+        if !self.dividerSettled && abs(win.frame.width - frameBefore.width) > 1 {
+          win.setFrame(frameBefore, display: true)
+        }
+        if !self.lastUserCollapsed {
+          ctrl.splitView.setPosition(self.preferredSidebarWidth, ofDividerAt: 0)
+        }
+        self.sidebarHost.needsLayout = true
+        self.sidebarHost.layoutSubtreeIfNeeded()
+        self.dividerSettled = true
+      }
     }
     guard let controller else { return }
-    activeSideWidth = sideWidth
-    if detailLeading?.constant != -sideWidth {
-      detailLeading?.constant = -sideWidth
+    if detailLeading?.constant != -engineSideWidth {
+      detailLeading?.constant = -engineSideWidth
     }
     if hostedSidebar !== sideView {
       restoreSidebar()
@@ -359,7 +425,9 @@ final class MacWindowSplit {
       sideView.translatesAutoresizingMaskIntoConstraints = false
       sideView.wantsLayer = true
       sideView.layer?.backgroundColor = nil
+      sideView.clipsToBounds = true
       sidebarHost.addSubview(sideView)
+      sidebarHost.hosted = sideView
       sidebarPins = [
         sideView.leadingAnchor.constraint(equalTo: sidebarHost.leadingAnchor),
         sideView.trailingAnchor.constraint(equalTo: sidebarHost.trailingAnchor),
@@ -369,26 +437,16 @@ final class MacWindowSplit {
       NSLayoutConstraint.activate(sidebarPins)
       hostedSidebar = sideView
       sidebarNodeId = sideId
+      sidebarHost.needsLayout = true
     }
     hostedDetail = detView
     detailNodeId = detId
+    let wasVisible = lastVisible
     lastVisible = true
-    applyAdaptiveCollapse(windowWidth: win.contentLayoutRect.width, host: host)
-    syncMacToolbarForSplit(host)
-  }
-
-  private func applyAdaptiveCollapse(windowWidth: CGFloat, host: SessionView) {
-    guard let controller, windowWidth > 100 else { return }
-    let compact = windowWidth < Self.compactThreshold
-    if compact != lastWidthBandCompact {
-      lastWidthBandCompact = compact
-      if compact && !controller.sidebarItem.isCollapsed {
-        controller.sidebarItem.isCollapsed = true
-      } else if !compact && controller.sidebarItem.isCollapsed {
-        controller.sidebarItem.isCollapsed = false
-        controller.splitView.setPosition(
-          windowWidth < 960 ? max(190, activeSideWidth - 16) : activeSideWidth,
-          ofDividerAt: 0)
+    if !wasVisible {
+      controller.sidebarItem.isCollapsed = lastUserCollapsed
+      if !lastUserCollapsed {
+        controller.splitView.setPosition(preferredSidebarWidth, ofDividerAt: 0)
       }
       syncMacToolbarForSplit(host)
     }
@@ -397,6 +455,7 @@ final class MacWindowSplit {
   private func restoreSidebar() {
     NSLayoutConstraint.deactivate(sidebarPins)
     sidebarPins.removeAll()
+    sidebarHost.hosted = nil
     if let side = hostedSidebar {
       side.removeFromSuperview()
       side.translatesAutoresizingMaskIntoConstraints = true
@@ -408,6 +467,10 @@ final class MacWindowSplit {
   }
 
   private func deactivate(_ host: SessionView) {
+    // Remember user's sidebar state & width without resizing the outer NSWindow.
+    if let controller, lastVisible {
+      lastUserCollapsed = controller.sidebarItem.isCollapsed
+    }
     restoreSidebar()
     hostedDetail = nil
     detailNodeId = nil

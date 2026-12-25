@@ -713,7 +713,8 @@ pub fn symbol(source: &str) -> Option<&'static str> {
         "back" => "go-previous-symbolic",
         "forward" => "go-next-symbolic",
         "up-chevron" => "go-up-symbolic",
-        "down-chevron" => "go-down-symbolic",
+        "down-chevron" | "chevron-down" => "go-down-symbolic",
+        "pin" => "view-pin-symbolic",
         "delete" => "user-trash-symbolic",
         "edit" => "document-edit-symbolic",
         "save" => "document-save-symbolic",
@@ -722,4 +723,32 @@ pub fn symbol(source: &str) -> Option<&'static str> {
         "home" => "go-home-symbolic",
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod symbol_tests {
+    use super::*;
+
+    #[test]
+    fn vertical_chevrons_keep_stock_mapping_and_unmatched_roles_use_portable_paths() {
+        assert_eq!(symbol("symbol:up-chevron"), Some("go-up-symbolic"));
+        assert_eq!(symbol("symbol:chevron-down"), Some("go-down-symbolic"));
+        assert_eq!(symbol("symbol:down-chevron"), Some("go-down-symbolic"));
+        assert_eq!(symbol("symbol:pin"), Some("view-pin-symbolic"));
+        for role in ["pin-slash", "tag"] {
+            // Do not substitute a positive pin or unrelated stock emblem for unpin/tag.
+            assert!(symbol(&format!("symbol:{role}")).is_none());
+            assert!(exact_schema::symbol_path(role).is_some());
+        }
+        let mut images = Images::default();
+        for role in ["pin-slash", "pin", "tag", "chevron-down"] {
+            images.require(&format!("symbol:{role}"), true).unwrap();
+        }
+        for role in ["pin-slash", "tag"] {
+            assert!(images.files.contains_key(&format!("symbol:{role}")), "{role}");
+            assert!(!artwork::glyph(role).unwrap().is_empty(), "{role}");
+        }
+        assert!(!images.files.contains_key("symbol:chevron-down"));
+        assert!(!images.files.contains_key("symbol:pin"));
+    }
 }

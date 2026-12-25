@@ -183,6 +183,13 @@ mod tests {
         assert_ne!(symbol_path("up-chevron"), symbol_path("down-chevron"));
         assert!(symbol_path("up-chevron").is_some());
         assert!(symbol_path("down-chevron").is_some());
+        assert_eq!(crate::symbol_role("down-chevron"), Some("chevron-down"));
+        assert_eq!(crate::symbol_role("chevron.down"), Some("chevron-down"));
+        assert_eq!(symbol_path("down-chevron"), symbol_path("chevron-down"));
+        for (role, apple) in [("pin-slash", "pin.slash"), ("tag", "tag")] {
+            assert_eq!(apple_symbol_name(role), apple);
+            assert!(symbol_path(role).is_some(), "{role}");
+        }
     }
 
     #[test]
