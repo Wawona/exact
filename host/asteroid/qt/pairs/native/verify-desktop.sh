@@ -34,7 +34,9 @@ cmake --build "$work/toolkit-build" --parallel 2
 cmake --install "$work/toolkit-build"
 cmake -S "$here" -B "$work/pair-build" "${flags[@]}"
 cmake --build "$work/pair-build" --parallel 2
-(cd "$exact" && cargo +1.101.0 build --locked -p exact-asteroid --example native_pair_driver)
+mkdir -p "$work/captures"
+(cd "$exact" && cargo +1.101.0 test --locked -p exact-asteroid --lib) 2>&1 | tee "$work/captures/rust-tests.log"
+(cd "$exact" && cargo +1.101.0 build --locked -p exact-asteroid --example native_pair_driver) 2>&1 | tee "$work/captures/rust-driver-build.log"
 export QML_IMPORT_PATH="$work/toolkit-prefix/lib/qml:$qt/qml"
 export QT_QPA_PLATFORM="offscreen:configfile=$here/offscreen-square.json"
 export QT_QUICK_BACKEND=software
@@ -47,10 +49,12 @@ driver="$exact/target/debug/examples/native_pair_driver"
 "$runner" --exact "$driver" "$here/../contracts/music.contract" "$work/captures/exact-music-after.png" Play
 "$runner" --exact "$driver" "$here/../contracts/alarm.contract" "$work/captures/exact-alarm-before.png"
 "$runner" --exact "$driver" "$here/../contracts/alarm.contract" "$work/captures/exact-alarm-after.png" "Alarm enabled"
-"$runner" --original-calculator "$work/original-calculator/src/main.qml" "$work/captures/original-calculator-before.png" 0
-"$runner" --original-calculator "$work/original-calculator/src/main.qml" "$work/captures/original-calculator-after.png" 5 2 + 3 =
-"$runner" --exact-grid "$driver" "$here/../contracts/calculator.contract" "$work/captures/exact-calculator-before.png" 0
-"$runner" --exact-grid "$driver" "$here/../contracts/calculator.contract" "$work/captures/exact-calculator-after.png" 5 2 + 3 =
-sha256sum "$work/captures/"*.png
+"$runner" --original-calculator "$work/original-calculator/src/main.qml" "$work/captures/original-calculator-before.png" 0 2>&1 | tee "$work/captures/original-calculator-before.log"
+"$runner" --original-calculator "$work/original-calculator/src/main.qml" "$work/captures/original-calculator-after.png" 5 2 + 3 = 2>&1 | tee "$work/captures/original-calculator-after.log"
+"$runner" --exact-grid "$driver" "$here/../contracts/calculator.contract" "$work/captures/exact-calculator-before.png" 0 2>&1 | tee "$work/captures/exact-calculator-before.log"
+"$runner" --exact-grid "$driver" "$here/../contracts/calculator.contract" "$work/captures/exact-calculator-after.png" 5 2 + 3 = 2>&1 | tee "$work/captures/exact-calculator-after.log"
+"$runner" --original-calculator "$work/original-calculator/src/main.qml" "$work/captures/original-calculator-edit.png" -7.2 7 . 5 '<' 2 'Toggle sign' 2>&1 | tee "$work/captures/original-calculator-edit.log"
+"$runner" --exact-grid "$driver" "$here/../contracts/calculator.contract" "$work/captures/exact-calculator-edit.png" -7.2 7 . 5 '<' 2 'Toggle sign' 2>&1 | tee "$work/captures/exact-calculator-edit.log"
+sha256sum "$work/captures/"*.png | tee "$work/captures/sha256.txt"
 # Do not assert byte equality across different font/renderer installations;
 # verify the actual captured pixels and native event/geometry logs independently.

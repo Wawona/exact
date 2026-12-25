@@ -67,3 +67,22 @@ is inferred. Earlier native CPU references remain separate, including the
 full 43-source matrix and 11 bounded independent Contract cases. Remaining
 16 pairs, original/native counterpart states and visual/event comparison
 remain open.
+
+## Checkpoint 008 candidate: native stock geometry and adaptive editing
+
+The independent calculator Contract now selects a five-column stock-inspired
+key arrangement only when measured safe content is large enough; otherwise the
+compact keypad exposes a separate Edit row. It keeps digit, decimal,
+backspace, sign, pending operation and clear logic in the same shared Contract.
+The native projection reads actual scene captions and author-resolved background
+colors, preserving a separate accessible action name. No platform gate is
+promoted until tests and native captures are collected.
+
+The hosted `asteroid-native-reference.yml` is intentionally limited to the
+actual 240×240 desktop Qt software profile. Its artifacts include logs and
+original/Exact initial, addition and decimal/backspace/sign states. The
+round and flat-tire CPU safety tests remain separate. Upstream DeviceSpecs
+reads `/etc/asteroid/machine.conf` (`Display/ROUND`, `Display/FLAT_TIRE`);
+a future isolated SDK/emulator comparison can set those actual profile facts,
+but a desktop offscreen rectangle or visually masked capture is not evidence
+of a physical watch. ARM, GPU, real touch, navigation and power are still open.

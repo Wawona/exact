@@ -138,7 +138,8 @@ int main(int argc,char **argv){
             else
                 for(const auto &item:bridge.rows()){
                     const auto row=item.toMap();
-                    if(row.value("kind").toString()=="text" && row.value("label").toString()==expected) match=true;
+                    if((row.value("kind").toString()=="text" && row.value("label").toString()==expected)
+                        || (grid && row.value("wide").toBool() && row.value("caption").toString()==expected)) match=true;
                 }
             if(!match){qCritical()<<"native result mismatch, expected"<<expected;app.exit(14);return;}
             qInfo()<<"verified result"<<expected;
@@ -177,7 +178,13 @@ int main(int argc,char **argv){
             const auto label=actions[nextAction++];
             // The next input follows an actual frame from the previous input.
             QTimer::singleShot(0,&app,[&,label]{
-                click(findOriginalKey(view.rootObject(),label),label);
+                if (label == "Toggle sign") {
+                    const QPoint point(view.width()/2, view.height()/8);
+                    qInfo()<<"native pointer target"<<label<<point;
+                    QTest::mouseClick(&view,Qt::LeftButton,Qt::NoModifier,point,20);
+                } else {
+                    click(findOriginalKey(view.rootObject(),label),label);
+                }
                 originalActionPending=false;
                 view.update();
             });

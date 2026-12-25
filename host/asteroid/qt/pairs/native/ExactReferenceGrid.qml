@@ -40,6 +40,7 @@ Item {
                     activeFocusOnTab: enabled
                     Accessible.role: Accessible.Button
                     Accessible.name: cell.modelData.label
+                    Accessible.description: cell.modelData.wide ? cell.modelData.caption || "" : ""
                     Accessible.focusable: enabled
                     Accessible.onPressAction: activate()
                     function activate() {
@@ -50,12 +51,25 @@ Item {
                     onClicked: activate()
                     Keys.onSpacePressed: activate()
                     Keys.onReturnPressed: activate()
+                    Rectangle {
+                        anchors.fill: parent
+                        color: cell.modelData.background || "transparent"
+                    }
+                    Rectangle {
+                        anchors.centerIn: parent
+                        width: Math.min(parent.width, parent.height)
+                        height: width
+                        radius: width / 2
+                        color: "#19381f"
+                        opacity: !cell.modelData.wide && button.pressed ? 0.70 : 0
+                    }
                     Label {
                         anchors.fill: parent
-                        text: cell.modelData.label
-                        horizontalAlignment: Text.AlignHCenter
+                        text: cell.modelData.caption || cell.modelData.label
+                        horizontalAlignment: cell.modelData.wide ? Text.AlignRight : Text.AlignHCenter
                         verticalAlignment: Text.AlignVCenter
-                        font.pixelSize: Math.min(Dims.defaultFontSize * 1.6, height * 0.78)
+                        font.pixelSize: cell.modelData.wide ? Math.min(Dims.defaultFontSize * 2.15, height * 0.64, (width - rightPadding) / Math.max(1, text.length) / 0.65) : Math.min(Dims.defaultFontSize * 1.75, height * 0.72, width / Math.max(1, text.length) / 0.65)
+                        rightPadding: cell.modelData.wide ? Dims.w(6.7) : 0
                         opacity: button.enabled ? (button.pressed ? 0.6 : 1) : 0.4
                     }
                 }

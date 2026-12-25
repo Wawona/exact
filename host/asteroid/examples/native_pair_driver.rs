@@ -2,7 +2,7 @@
 //! presentation acknowledgement and typed events. No rendered CPU pixels cross
 //! the transport. Production toolkit linkage and native layout are separate.
 use exact_asteroid::*;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
 
 fn emit(v: Value) -> Result<(), String> {
@@ -35,6 +35,25 @@ fn scene(s: &mut WatchSession, grid: bool) -> Result<(), String> {
     if let Some(geometry) = geometry {
         for (row, rect) in rows.iter_mut().zip(geometry) {
             row["rect"] = json!([rect.x, rect.y, rect.w, rect.h]);
+            let node = row["node"].as_u64().ok_or("grid node missing")? as u32;
+            // Keep native accessible name separate from the visible Contract text.
+            let caption = exact_linux::paint::label(s.host().snapshot(), node);
+            row["caption"] = json!(if caption.is_empty() {
+                row["label"].as_str().unwrap_or("").to_owned()
+            } else {
+                caption
+            });
+            if let Some(paint) = s
+                .host()
+                .palette_at(node)
+                .box_paint(s.host().snapshot(), node)
+            {
+                let rgba = paint.background_light;
+                row["background"] = json!(format!("#{:02x}{:06x}", rgba & 255, rgba >> 8));
+            }
+            // A full-width display/key has its own native compact typography.
+            // It remains a normal command with the measured shared rectangle.
+            row["wide"] = json!(rect.w >= rect.h * 3);
         }
     }
     emit(

@@ -83,10 +83,12 @@ fn target(session: &WatchSession, id: &str) -> NativeActionRow {
 // This synthetic acknowledgement exercises guards, not a QML frame swap.
 fn fixture_acknowledge(session: &mut WatchSession) {
     let model = session.stage_native_list().unwrap();
-    assert!(model
-        .items
-        .iter()
-        .all(|row| !matches!(row, NativeListItem::Unsupported { .. })));
+    assert!(
+        model
+            .items
+            .iter()
+            .all(|row| !matches!(row, NativeListItem::Unsupported { .. }))
+    );
     session.acknowledge_native_list(model.scene).unwrap();
 }
 fn dispatch(session: &mut WatchSession, id: &str, request: NativeActionRequest) {
@@ -102,6 +104,12 @@ fn dispatch(session: &mut WatchSession, id: &str, request: NativeActionRequest) 
 }
 fn press(session: &mut WatchSession, id: &str) {
     dispatch(session, id, NativeActionRequest::Press);
+}
+fn calculator_edit(session: &mut WatchSession, id: &str) {
+    if session.host().find(id).is_none() {
+        press(session, "edit");
+    }
+    press(session, id);
 }
 fn text(session: &WatchSession, id: &str, expected: &str) {
     assert_eq!(session.host().text(id).as_deref(), Some(expected), "{id}");
@@ -172,7 +180,7 @@ fn check(case: &str, s: &mut WatchSession) {
             press(s, "digit-3");
             press(s, "equals");
             text(s, "value", "5");
-            press(s, "clear");
+            calculator_edit(s, "clear");
             text(s, "value", "0");
         }
         "calendar" => {
@@ -219,10 +227,11 @@ fn reference_pairs_compile_reflow_and_accept_native_semantic_actions() {
                 "{name}/{shape}"
             );
             assert!(
-                s.native_list()
-                    .items
-                    .iter()
-                    .any(|row| matches!(row, NativeListItem::Text { .. })),
+                name == "calculator"
+                    || s.native_list()
+                        .items
+                        .iter()
+                        .any(|row| matches!(row, NativeListItem::Text { .. })),
                 "{name}/{shape}"
             );
             check(name, &mut s);
@@ -253,10 +262,11 @@ fn native_list_acknowledgement_gates_input_and_keeps_actual_order() {
         NativeActionResult::Applied
     );
     let next = s.stage_native_list().unwrap();
-    assert!(next
-        .items
-        .iter()
-        .any(|item| matches!(item,NativeListItem::Action(row) if row.label=="Pause")));
+    assert!(
+        next.items
+            .iter()
+            .any(|item| matches!(item,NativeListItem::Action(row) if row.label=="Pause"))
+    );
     s.acknowledge_native_list(next.scene).unwrap();
 }
 #[test]
@@ -304,10 +314,11 @@ fn capture_pairs() {
                         "{name}/{shape}"
                     );
                     assert!(
-                        s.native_list()
-                            .items
-                            .iter()
-                            .any(|row| matches!(row, NativeListItem::Text { .. })),
+                        name == "calculator"
+                            || s.native_list()
+                                .items
+                                .iter()
+                                .any(|row| matches!(row, NativeListItem::Text { .. })),
                         "{name}/{shape}"
                     );
                     check(name, &mut s);
@@ -328,6 +339,28 @@ fn capture_pairs() {
     }
 }
 
+fn grid_press(session: &mut WatchSession, id: &str) {
+    let (model, _) = session.stage_native_grid().unwrap();
+    session.acknowledge_native_list(model.scene).unwrap();
+    let row = target(session, id);
+    assert_eq!(
+        session
+            .native_action(row.target, NativeActionRequest::Press)
+            .unwrap(),
+        NativeActionResult::Applied,
+        "{id}"
+    );
+    let (model, _) = session.stage_native_grid().unwrap();
+    session.acknowledge_native_list(model.scene).unwrap();
+    session.frame_safe().unwrap();
+}
+fn grid_calculator_edit(session: &mut WatchSession, id: &str) {
+    if session.host().find(id).is_none() {
+        grid_press(session, "edit");
+    }
+    grid_press(session, id);
+}
+
 #[test]
 fn native_grid_retains_shared_key_geometry_and_validates_cells() {
     for (shape, region) in regions() {
@@ -335,21 +368,42 @@ fn native_grid_retains_shared_key_geometry_and_validates_cells() {
         let (model, rects) = s
             .stage_native_grid()
             .unwrap_or_else(|e| panic!("{shape}: {e}"));
-        assert_eq!(model.items.len(), 17);
-        assert_eq!(rects.len(), 17);
-        assert!(rects.iter().skip(1).all(|r| r.w >= 40 && r.h >= 32));
-        // Four columns and four distinct rows, rather than a flattened list.
-        for row in rects[1..].chunks_exact(4) {
-            assert!(row
-                .windows(2)
-                .all(|pair| pair[0].y == pair[1].y && pair[0].x + pair[0].w <= pair[1].x));
+        let wide = s.host().find("decimal").is_some();
+        if shape == "square" {
+            assert!(wide);
+            assert_eq!(rects[0], Rect::new(0, 0, 240, 60));
+            // Compare measured stock reference coordinates recorded in 007.
+            for (index, x, y) in [(1, 22, 83), (13, 120, 174), (15, 218, 174)] {
+                let r = rects[index];
+                assert!(
+                    (r.x + r.w / 2 - x).abs() <= 1 && (r.y + r.h / 2 - y).abs() <= 1,
+                    "{index}: {r:?}"
+                );
+            }
         }
-        assert!(rects[1..]
-            .chunks_exact(4)
-            .map(|row| row[0].y)
-            .collect::<Vec<_>>()
-            .windows(2)
-            .all(|ys| ys[0] < ys[1]));
+        if shape == "round" {
+            assert!(!wide);
+        }
+        assert_eq!(model.items.len(), if wide { 19 } else { 17 });
+        assert_eq!(rects.len(), model.items.len());
+        assert!(rects.iter().skip(1).all(|r| r.w >= 40 && r.h >= 32));
+        // Five columns in an ample safe viewport; a compact four-column
+        // keypad otherwise. Last row intentionally has two unused corners.
+        let columns = if wide { 5 } else { 4 };
+        for row in rects[1..].chunks_exact(columns) {
+            assert!(
+                row.windows(2)
+                    .all(|pair| pair[0].y == pair[1].y && pair[0].x + pair[0].w <= pair[1].x)
+            );
+        }
+        assert!(
+            rects[1..]
+                .chunks_exact(columns)
+                .map(|row| row[0].y)
+                .collect::<Vec<_>>()
+                .windows(2)
+                .all(|ys| ys[0] < ys[1])
+        );
         let target = target(&s, "digit-2");
         assert_eq!(
             s.native_action(target.target, NativeActionRequest::Press)
@@ -357,25 +411,37 @@ fn native_grid_retains_shared_key_geometry_and_validates_cells() {
             NativeActionResult::RejectedStale
         );
         s.acknowledge_native_list(model.scene).unwrap();
-        press(&mut s, "digit-8");
-        press(&mut s, "divide");
-        press(&mut s, "digit-2");
-        press(&mut s, "equals");
+        grid_press(&mut s, "digit-8");
+        grid_press(&mut s, "divide");
+        grid_press(&mut s, "digit-2");
+        grid_press(&mut s, "equals");
         text(&s, "value", "4");
-        press(&mut s, "multiply");
-        press(&mut s, "digit-3");
-        press(&mut s, "equals");
+        grid_press(&mut s, "multiply");
+        grid_press(&mut s, "digit-3");
+        grid_press(&mut s, "equals");
         text(&s, "value", "12");
-        press(&mut s, "subtract");
-        press(&mut s, "digit-9");
-        press(&mut s, "equals");
+        grid_press(&mut s, "subtract");
+        grid_press(&mut s, "digit-9");
+        grid_press(&mut s, "equals");
         text(&s, "value", "3");
-        press(&mut s, "divide");
-        press(&mut s, "digit-0");
-        press(&mut s, "equals");
+        grid_press(&mut s, "divide");
+        grid_press(&mut s, "digit-0");
+        grid_press(&mut s, "equals");
         text(&s, "value", "Error");
-        press(&mut s, "clear");
+        grid_calculator_edit(&mut s, "clear");
         text(&s, "value", "0");
+        grid_press(&mut s, "digit-7");
+        grid_calculator_edit(&mut s, "decimal");
+        grid_press(&mut s, "digit-5");
+        text(&s, "value", "7.5");
+        grid_calculator_edit(&mut s, "backspace");
+        grid_press(&mut s, "digit-2");
+        grid_press(&mut s, "sign");
+        text(&s, "value", "-7.2");
+        grid_press(&mut s, "add");
+        grid_press(&mut s, "digit-2");
+        grid_press(&mut s, "equals");
+        text(&s, "value", "-5.2");
     }
     let mut not_grid = boot(CASES[2].1, regions()[1].1.clone()).unwrap();
     assert!(not_grid.stage_native_grid().is_err());
@@ -383,4 +449,24 @@ fn native_grid_retains_shared_key_geometry_and_validates_cells() {
         not_grid.stage_native_list().is_ok(),
         "refusal must not leave a pending frame"
     );
+}
+
+#[test]
+fn calculator_profile_reflow_preserves_editable_number() {
+    let square = regions()[1].1.clone();
+    let round = regions()[0].1.clone();
+    let mut s = boot(CASES[7].1, square.clone()).unwrap();
+    grid_press(&mut s, "digit-7");
+    grid_calculator_edit(&mut s, "decimal");
+    grid_press(&mut s, "digit-5");
+    s.resize_safe(round, (40, 32)).unwrap();
+    assert!(s.host().find("edit").is_some());
+    text(&s, "value", "7.5");
+    grid_calculator_edit(&mut s, "backspace");
+    grid_press(&mut s, "digit-2");
+    s.resize_safe(square, (40, 32)).unwrap();
+    assert!(s.host().find("decimal").is_some());
+    text(&s, "value", "7.2");
+    let (model, _) = s.stage_native_grid().unwrap();
+    s.acknowledge_native_list(model.scene).unwrap();
 }
