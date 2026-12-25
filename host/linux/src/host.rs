@@ -17,7 +17,7 @@ pub use exact_core_engine::{ExactApp, TerminalNodeMeta};
 use exact_core_plan::{Links, StyleColumn};
 use exact_engine_api::{
     Acknowledgement, CallFailureKind, Deadlines, Engine, Event, FailureKind, Reply, ScrollMotion,
-    ScrollPosition, Verdict, Viewport,
+    ScrollPosition, Verdict, Viewport, SafeAreaInsets,
 };
 use exact_plan::{Plan, Value};
 use exact_scene::{flag, ClipRect, Kind, Snapshot};
@@ -367,6 +367,33 @@ impl<C: Calls, H: Http> Host<C, H> {
         )
     }
 
+    /// Boot the reference transport with the native safe-area measurement
+    /// installed before opening the first route, not after a frame is queued.
+    pub fn boot_on_platform_safe(
+        plan: Plan,
+        url: &str,
+        calls: C,
+        http: H,
+        size: (u32,u32),
+        identity: &'static str,
+        edges: [f32;4],
+    ) -> Result<Self,String> {
+        let mut result = Ok(());
+        let links = exact_core_link::dynamic_images(StyleColumn::Neutral);
+        let mut host = Self::start_measured(plan,(1,url,|engine| {
+            engine.set_host_platform(Some(identity));
+            let mut sample = engine.viewport_sample();
+            sample.safe_area = SafeAreaInsets { top:edges[0],right:edges[1],bottom:edges[2],left:edges[3] };
+            result = match engine.resize_with_sample(sample) {
+                Verdict::Accepted | Verdict::Idle => Ok(()),
+                verdict => Err(format!("initial viewport sample refused: {verdict:?}")),
+            };
+        }),calls,http,size,links,Box::new(font::Measurer))?;
+        result?;
+        host.settle()?;
+        Ok(host)
+    }
+
     /// Boot `plan` at `url` on a display of `size` pixels, with links that admit any plan.
     /// A product boots with its own ([`Host::boot_product`]).
     pub fn boot(
@@ -530,6 +557,37 @@ where
     /// The size the session is laid out at, in pixels.
     pub fn size(&self) -> (u32, u32) {
         self.size
+    }
+
+    /// Apply measured platform safe insets as one canonical viewport sample.
+    /// Existing hosts retain their ordinary rectangular resize path. Inputs are
+    /// physical top, right, bottom, left logical points, not a painted mask.
+    pub fn resize_with_safe_area(
+        &mut self,
+        size: (u32, u32),
+        edges: [f32; 4],
+    ) -> Result<(), String> {
+        let mut sample = self.engine.viewport_sample();
+        sample.width = size.0 as f32;
+        sample.height = size.1 as f32;
+        sample.safe_area = SafeAreaInsets {
+            top: edges[0],
+            right: edges[1],
+            bottom: edges[2],
+            left: edges[3],
+        };
+        sample.validate().map_err(str::to_string)?;
+        if self.size != size {
+            self.cancel_height()?;
+        }
+        match self.engine.resize_with_sample(sample) {
+            Verdict::Accepted | Verdict::Idle => {
+                self.size = size;
+                self.stale = true;
+                self.settle()
+            }
+            verdict => Err(format!("viewport sample refused: {verdict:?}")),
+        }
     }
 
     /// Lay the session out again for a display of `size` pixels.

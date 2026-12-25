@@ -91,9 +91,103 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
         Ok(Self { host, region })
     }
 
+    /// Boot an explicitly safe-area-aware Contract. The host receives the
+    /// actual viewport and conservative content insets before its first
+    /// presented frame. Contracts must consume the standard safe-area env
+    /// values; a rectangular reference app is not implicitly watch-compatible.
+    pub fn boot_safe(
+        plan: exact_linux::Plan,
+        url: &str,
+        calls: C,
+        http: H,
+        region: WatchRegion,
+        min_control_size: (u32, u32),
+    ) -> Result<Self, String> {
+        let insets = region
+            .rectangular_content_insets(min_control_size.0, min_control_size.1)
+            .ok_or("no content region admits the native control size")?;
+        let host = Host::boot_on_platform_safe(
+            plan,
+            url,
+            calls,
+            http,
+            region.viewport().size(),
+            PLATFORM_ID,
+            [
+                insets.top as f32,
+                insets.right as f32,
+                insets.bottom as f32,
+                insets.left as f32,
+            ],
+        )?;
+        let mut session = Self { host, region };
+        session.frame_safe()?;
+        Ok(session)
+    }
+
+    /// Update actual watch geometry and layout in place, preserving the
+    /// shared plan's state. Refuse if no usable safe rectangle exists.
+    pub fn resize_safe(
+        &mut self,
+        region: WatchRegion,
+        min_control_size: (u32, u32),
+    ) -> Result<(), String> {
+        let insets = region
+            .rectangular_content_insets(min_control_size.0, min_control_size.1)
+            .ok_or("no content region admits the native control size")?;
+        self.host.resize_with_safe_area(
+            region.viewport().size(),
+            [
+                insets.top as f32,
+                insets.right as f32,
+                insets.bottom as f32,
+                insets.left as f32,
+            ],
+        )?;
+        self.region = region;
+        self.frame_safe()?;
+        Ok(())
+    }
+
     /// Most recent shared plan frame (CPU reference, not native QML).
     pub fn frame(&mut self) -> Result<&Frame, String> {
         self.host.frame()
+    }
+
+    /// Present the shared CPU reference only if every visible hit target is
+    /// contained in the native touch-safe region. Passive text/vector fidelity
+    /// remains a separate visual gate. This is deliberately opt-in: unchanged
+    /// rectangular demos can be captured as stress references without promotion.
+    pub fn frame_safe(&mut self) -> Result<&Frame, String> {
+        self.host.frame()?;
+        let painted = self.host.presented().ok_or("no reference frame")?;
+        for control in &painted.controls {
+            if control.pointer_ignored {
+                continue;
+            }
+            let rect = control.rect.intersect(control.clip);
+            if rect.is_empty() {
+                continue;
+            }
+            let (w, h) = self.region.viewport().size();
+            if rect.x < 0 || rect.y < 0 || rect.x + rect.w > w as i32 || rect.y + rect.h > h as i32
+            {
+                return Err(format!("control {} outside watch bounds", control.node));
+            }
+            let safe = self
+                .region
+                .safe_spans(rect.y as u32, (rect.y + rect.h) as u32, 0);
+            if !safe
+                .iter()
+                .any(|span| span.left <= rect.x as u32 && span.right >= (rect.x + rect.w) as u32)
+            {
+                return Err(format!(
+                    "control {} outside native safe region",
+                    control.node
+                ));
+            }
+        }
+        Ok(&painted.frame)
     }
 
     /// Read the underlying shared session (e.g. for reference tree inspection).
@@ -156,5 +250,170 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
     /// Cancel active touch on native lifecycle interruption.
     pub fn touch_cancel(&mut self) {
         self.host.touch_cancel()
+    }
+}
+
+#[cfg(test)]
+mod safe_layout_tests {
+    use super::*;
+
+    // This fixture deliberately consumes the existing standard safe-area
+    // environment. Unchanged desktop demos remain separate stress tests.
+    const FIXTURE: &str = r##"component App:
+  state status = "Ready"
+  action activate:
+    status = "Connected"
+  view:
+    column width="100%" height="100%" box-sizing="border-box" padding-top="env(safe-area-inset-top)" padding-right="env(safe-area-inset-right)" padding-bottom="env(safe-area-inset-bottom)" padding-left="env(safe-area-inset-left)" background-color="#101820":
+      column gap=4 width="100%":
+        text status testId="status" color="#ffffff" font-size=14
+        button press=activate testId="activate" width="100%" height=38 background-color="#3276a8":
+          text "Connect" color="#ffffff"
+"##;
+
+    fn fixture_regions() -> Vec<(&'static str, WatchRegion)> {
+        vec![
+            ("round", WatchRegion::unobstructed(WatchViewport::default())),
+            (
+                "flat-tire",
+                WatchRegion::unobstructed(WatchViewport::parse("320x290", "flat-tire:30").unwrap()),
+            ),
+            (
+                "central-hole",
+                WatchRegion::new(
+                    WatchViewport::parse("320x320", "round").unwrap(),
+                    WatchInsets::default(),
+                    vec![WatchOcclusion::Circle {
+                        x: 160,
+                        y: 160,
+                        radius: 18,
+                    }],
+                )
+                .unwrap(),
+            ),
+            (
+                "square",
+                WatchRegion::unobstructed(WatchViewport::parse("240x240", "square").unwrap()),
+            ),
+        ]
+    }
+
+    fn check_control(session: &mut WatchSession) -> (f32, f32) {
+        session.frame_safe().unwrap();
+        let host = session.host();
+        let id = host.find("activate").unwrap();
+        let control = host
+            .presented()
+            .unwrap()
+            .controls
+            .iter()
+            .find(|c| c.node == id)
+            .unwrap();
+        let rect = control.rect;
+        assert!(rect.w >= 40 && rect.h >= 32, "control shrunk: {rect:?}");
+        for y in rect.y..rect.y + rect.h {
+            for x in rect.x..rect.x + rect.w {
+                assert!(
+                    session
+                        .region()
+                        .admits_app_touch(x as f64 + 0.5, y as f64 + 0.5),
+                    "unsafe hit target {rect:?} at {x},{y}"
+                );
+            }
+        }
+        ((rect.x + rect.w / 2) as f32, (rect.y + rect.h / 2) as f32)
+    }
+    #[test]
+    fn safe_contract_reflows_and_retains_state_across_shapes() {
+        let mut regions = fixture_regions().into_iter();
+        let (_, first) = regions.next().unwrap();
+        let mut session = WatchSession::boot_safe(
+            contract::compile(FIXTURE).unwrap(),
+            "/",
+            (),
+            (),
+            first,
+            (40, 32),
+        )
+        .unwrap();
+        let center = check_control(&mut session);
+        assert!(!session.touch_down(1, 0., 0.));
+        assert!(session.touch_down(2, center.0, center.1));
+        session.touch_up(2).unwrap();
+        session.frame().unwrap();
+        assert_eq!(session.host().text("status").as_deref(), Some("Connected"));
+        for (_, region) in regions {
+            session.resize_safe(region, (40, 32)).unwrap();
+            check_control(&mut session);
+            assert_eq!(session.host().text("status").as_deref(), Some("Connected"));
+        }
+    }
+
+    #[test]
+    fn unsafe_unadapted_contract_refuses_safe_boot() {
+        let source = r#"component App:
+  state count = 0
+  action add:
+    count = count + 1
+  view:
+    column width="100%" height="100%":
+      button press=add width="100%" height=40:
+        text count
+"#;
+        let result = WatchSession::boot_safe(
+            contract::compile(source).unwrap(),
+            "/",
+            (),
+            (),
+            WatchRegion::unobstructed(WatchViewport::default()),
+            (40, 32),
+        );
+        assert!(matches!(result, Err(e) if e.contains("outside native safe region")));
+    }
+
+    #[test]
+    fn all_rectangular_safe_contents_are_touch_safe_and_refuse_too_large_controls() {
+        for (_, region) in fixture_regions() {
+            let rect = region.rectangular_content_insets(40, 32).unwrap();
+            let (w, h) = region.viewport().size();
+            for y in rect.top..h - rect.bottom {
+                for x in rect.left..w - rect.right {
+                    assert!(region.admits_app_touch(f64::from(x) + 0.5, f64::from(y) + 0.5));
+                }
+            }
+            assert!(region.rectangular_content_insets(w + 1, h + 1).is_none());
+        }
+    }
+
+    #[test]
+    #[ignore = "actual CPU safe-layout reference captures; supply EXACT_WATCH_SAFE_OUTPUT"]
+    fn capture_safe_contract_reflow() {
+        use std::{fs, io::Write, path::PathBuf};
+        let out = PathBuf::from(std::env::var_os("EXACT_WATCH_SAFE_OUTPUT").unwrap());
+        fs::create_dir_all(&out).unwrap();
+        let plan = contract::compile(FIXTURE).unwrap();
+        let mut regions = fixture_regions().into_iter();
+        let (name, first) = regions.next().unwrap();
+        let mut session = WatchSession::boot_safe(plan, "/", (), (), first, (40, 32)).unwrap();
+        let center = check_control(&mut session);
+        assert!(session.touch_down(1, center.0, center.1));
+        session.touch_up(1).unwrap();
+        for (name, region) in [(name, session.region().clone())]
+            .into_iter()
+            .chain(regions)
+        {
+            session.resize_safe(region, (40, 32)).unwrap();
+            check_control(&mut session);
+            let frame = session.frame().unwrap();
+            let mut file = fs::File::create(out.join(format!("{name}.ppm"))).unwrap();
+            writeln!(file, "P6\n{} {}\n255", frame.width, frame.height).unwrap();
+            for y in 0..frame.height as i32 {
+                for x in 0..frame.width as i32 {
+                    let p = frame.pixel(x, y).unwrap();
+                    file.write_all(&[(p >> 16) as u8, (p >> 8) as u8, p as u8])
+                        .unwrap();
+                }
+            }
+        }
     }
 }

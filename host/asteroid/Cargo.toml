@@ -13,3 +13,6 @@ bench = false
 
 [dependencies]
 exact-linux = { path = "../linux", features = ["native-actions"] }
+
+[dev-dependencies]
+contract = { path = "../../contract/cli" }

@@ -185,6 +185,60 @@ impl WatchRegion {
             .collect()
     }
 
+    /// Conservative single safe rectangle for hosts whose layout environment
+    /// exposes four edge insets. A shape-adaptive native container can use
+    /// individual control_spans instead. Candidate bands derive from the
+    /// panel's corner geometry and measured occlusions, never aspect ratio.
+    /// Return None if the region cannot contain the requested control size.
+    pub fn rectangular_content_insets(
+        &self,
+        min_width: u32,
+        min_height: u32,
+    ) -> Option<WatchInsets> {
+        let (w, h) = self.viewport.size();
+        let radius = match self.viewport.shape() {
+            crate::WatchShape::Round { .. } => w as f64 / 2.0,
+            crate::WatchShape::Rectangle { radius } => f64::from(radius),
+        };
+        let corner = (radius * (1.0 - std::f64::consts::FRAC_1_SQRT_2)).ceil() as u32;
+        let base_top = self.insets.top.max(corner);
+        let bottom_corner = match self.viewport.shape() {
+            crate::WatchShape::Round { flat_tire } => corner.saturating_sub(flat_tire),
+            _ => corner,
+        };
+        let base_bottom = h.saturating_sub(self.insets.bottom.max(bottom_corner));
+        let mut boundaries = vec![base_top, base_bottom];
+        for o in &self.occlusions {
+            let (_, top, _, bottom) = o.bounds((w, h))?;
+            for edge in [top.saturating_sub(1), bottom.saturating_add(1)] {
+                if edge > base_top && edge < base_bottom {
+                    boundaries.push(edge);
+                }
+            }
+        }
+        boundaries.sort_unstable();
+        boundaries.dedup();
+        let mut best = None;
+        let mut best_area = 0_u64;
+        for (i, &top) in boundaries.iter().enumerate() {
+            for &bottom in &boundaries[i + 1..] {
+                for span in self.control_spans(top, bottom, 0, min_width, min_height) {
+                    let area = u64::from(span.right - span.left) * u64::from(bottom - top);
+                    if area > best_area {
+                        best_area = area;
+                        best = Some(WatchInsets {
+                            top,
+                            bottom: h - bottom,
+                            left: span.left,
+                            right: w - span.right,
+                        });
+                    }
+                }
+            }
+        }
+        best
+    }
+
     /// Conservative, possibly disjoint horizontal spans safe for a complete
     /// control band. A physical circular hole is conservatively subtracted
     /// using its bounding box across the vertical band; no control edge can

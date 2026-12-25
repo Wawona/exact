@@ -1882,6 +1882,7 @@ dependencies = [
 name = "exact-asteroid"
 version = "0.1.0"
 dependencies = [
+ "contract",
  "exact-linux",
 ]
 

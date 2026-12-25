@@ -209,3 +209,35 @@ masks; 12 actual CPU frames and 18 derived masked captures; and 70 matched CPU
 versus actual web DOM cases. The 10 watch-region tests plus one explicit mask
 fixture passed. Native AsteroidOS screenshot and interactive device gates
 remain open. See `evidence-003.json` and its individual manifests.
+
+
+## Shared safe-area reflow checkpoint
+
+`Host::boot_on_platform_safe` and `Host::resize_with_safe_area` opt into the
+existing atomic CoreEngine ViewportSample safe-area seam, with actual
+measurements before the initial route opens. Other hosts continue using the
+existing rectangular entry point. `WatchRegion::rectangular_content_insets`
+computes conservative safe content bounds from measured silhouette, reserved
+insets and hardware obstructions. It is not an optimal adaptive watch layout;
+native containers may eventually use the more precise per-band spans.
+
+`WatchSession::boot_safe` and `resize_safe` use that measurement. The
+explicit `frame_safe` gate checks painted visible hit targets against the
+native region and refuses unsafe ones. It is not proof that passive labels,
+icons, animations or presentation are correct. An unsafe adapted resize
+reports refusal; it is not a transactional rollback of the whole app.
+Existing rectangular demos continue to be recorded as reference-only.
+The differentiating test uses a real Contract which consumes standard
+`env(safe-area-inset-*)` values and receives an actual touch action. State
+retains Connected during round, flat-tire, central-hole and square reflows.
+A separate unadapted full-width round control is refused.
+
+```sh
+cargo test --locked -p exact-asteroid --lib
+EXACT_WATCH_SAFE_OUTPUT=/tmp/exact-watch-safe cargo test --locked -p exact-asteroid --lib capture_safe_contract_reflow -- --ignored --nocapture
+cargo test --locked -p exact-linux --lib --features native-actions
+```
+
+See `evidence-004.json`, `watch-safe-layout-comparison.jpg`, and the raw
+`watch-safe-layout-captures.zip`. Four genuine CPU renders and four synthetic
+physical-mask derivatives; no AsteroidOS native screenshots or support claim.
