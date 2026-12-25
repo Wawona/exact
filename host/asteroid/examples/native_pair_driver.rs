@@ -4,6 +4,7 @@
 use exact_asteroid::*;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
+use std::time::Instant;
 
 fn emit(v: Value) -> Result<(), String> {
     let mut out = io::stdout().lock();
@@ -11,7 +12,8 @@ fn emit(v: Value) -> Result<(), String> {
         .and_then(|_| out.flush())
         .map_err(|e| e.to_string())
 }
-fn scene(s: &mut WatchSession<WatchBandCalls<()>>, grid: bool) -> Result<(), String> {
+fn scene(s: &mut WatchSession<WatchBandCalls<()>>, grid: bool, clock: &Instant) -> Result<(), String> {
+    let wake_after = s.deadline().map(|due| (due-clock.elapsed().as_secs_f64()*1000.).max(1.).ceil() as u64);
     let (model, geometry, paint) = if grid {
         let (model, rects, paint) = s.stage_native_grid_with_paint()?;
         (model, Some(rects), paint)
@@ -62,7 +64,7 @@ fn scene(s: &mut WatchSession<WatchBandCalls<()>>, grid: bool) -> Result<(), Str
         "color": format!("#{:02x}{:06x}", rgba & 255, rgba >> 8)
     })).collect::<Vec<_>>();
     emit(
-        json!({"type":"scene","token":model.scene.token(),"route":model.route,"grid":grid,"rows":rows,"backgrounds":backgrounds}),
+        json!({"type":"scene","token":model.scene.token(),"route":model.route,"grid":grid,"rows":rows,"backgrounds":backgrounds,"wake_after_ms":wake_after}),
     )
 }
 fn run() -> Result<(), String> {
@@ -95,7 +97,11 @@ fn run() -> Result<(), String> {
         Err(_) => return Err("non-UTF8 native gesture boundary".into()),
     };
     let mut session = WatchSession::boot_banded(plan, "/", (), (), region, (40, 32))?;
-    scene(&mut session, grid)?;
+    let clock=Instant::now();
+    let native_clock=clock;
+    session.lend_clock(Box::new(move || native_clock.elapsed().as_secs_f64()*1000.))?;
+    scene(&mut session, grid, &clock)?;
+    let mut awaiting_presentation=true;
     for line in io::stdin().lock().lines() {
         let line = line.map_err(|e| e.to_string())?;
         if line.len() > 65536 {
@@ -110,6 +116,7 @@ fn run() -> Result<(), String> {
         match v["type"].as_str() {
             Some("ack") => {
                 session.acknowledge_native_list(token)?;
+                awaiting_presentation=false;
                 emit(json!({"type":"acked","token":token.token()}))?;
             }
             Some("press" | "toggle") => {
@@ -135,8 +142,19 @@ fn run() -> Result<(), String> {
                 )?;
                 emit(json!({"type":"result","status":format!("{result:?}")}))?;
                 if result == NativeActionResult::Applied {
-                    scene(&mut session, grid)?;
+                    scene(&mut session, grid, &clock)?;
+                    awaiting_presentation=true;
                 }
+            }
+            Some("wake") => {
+                if awaiting_presentation || session.native_actions().scene != token {
+                    return Err("native clock wake before exact frame acknowledgement".into());
+                }
+                let now = clock.elapsed().as_secs_f64()*1000.;
+                session.wake(now)?;
+                emit(json!({"type":"clock","monotonic_ms":now}))?;
+                scene(&mut session, grid, &clock)?;
+                awaiting_presentation=true;
             }
             _ => return Err("unknown command".into()),
         }

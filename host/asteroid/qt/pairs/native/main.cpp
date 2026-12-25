@@ -9,6 +9,7 @@
 #include <QPointingDevice>
 #include <QtMath>
 #include <memory>
+#include <functional>
 #include <QProcess>
 #include <QImage>
 #include <QTimer>
@@ -28,6 +29,14 @@ class PairBridge : public QObject {
     Q_PROPERTY(bool grid READ grid NOTIFY changed)
 public:
     QProcess process;
+    QTimer wakeTimer;
+    PairBridge() {
+        wakeTimer.setSingleShot(true);
+        QObject::connect(&wakeTimer,&QTimer::timeout,this,[this]{
+            if(presentationAcknowledged()) send({{"type","wake"},{"token",currentToken}});
+        });
+    }
+    bool presentationAcknowledged() const { return ready() && acknowledgedSerial==sceneSerial; }
     QString token() const { return currentToken; }
     QVariantList rows() const { return currentRows; }
     QVariantList backgrounds() const { return currentBackgrounds; }
@@ -37,9 +46,11 @@ public:
         process.write(QJsonDocument(v).toJson(QJsonDocument::Compact) + "\n");
     }
     Q_INVOKABLE void press(const QString &token, double node, double generation) {
+        wakeTimer.stop();
         send({{"type","press"},{"token",token},{"node",node},{"generation",generation}});
     }
     Q_INVOKABLE void toggle(const QString &token, double node, double generation, bool checked) {
+        wakeTimer.stop();
         send({{"type","toggle"},{"token",token},{"node",node},{"generation",generation},{"checked",checked}});
     }
     void acknowledge() {
@@ -53,7 +64,9 @@ public:
             const auto doc=QJsonDocument::fromJson(line);
             const auto v=doc.object();
             if(v.value("type")=="scene") {
+                wakeTimer.stop();
                 currentToken=v.value("token").toString();
+                wakeAfter=v.value("wake_after_ms").isDouble()?v.value("wake_after_ms").toInt():-1;
                 currentRows=v.value("rows").toArray().toVariantList();
                 currentBackgrounds=v.value("backgrounds").toArray().toVariantList();
                 currentGrid=v.value("grid").toBool();
@@ -62,7 +75,11 @@ public:
             } else if(v.value("type")=="error") {
                 qCritical() << v.value("message").toString(); QCoreApplication::exit(5);
             } else if(v.value("type")=="acked") {
+                acknowledgedSerial=sceneSerial;
+                if(wakeAfter>=0) wakeTimer.start(qMax(1,wakeAfter));
                 emit acknowledged(v.value("token").toString());
+            } else if(v.value("type")=="clock") {
+                qInfo()<<"native shared clock wake"<<v.value("monotonic_ms").toDouble();
             } else if(v.value("type")=="result") {
                 const auto status=v.value("status").toString();
                 qInfo() << "native pair result" << status;
@@ -75,7 +92,8 @@ signals:
     void acknowledged(const QString &token);
 private:
     QString currentToken;
-    quint64 sceneSerial=0, sentSerial=0;
+    quint64 sceneSerial=0, sentSerial=0, acknowledgedSerial=0;
+    int wakeAfter=-1;
     QVariantList currentRows, currentBackgrounds;
     bool currentGrid=false;
 };
@@ -147,7 +165,7 @@ int main(int argc,char **argv){
         original=true;originalCalculator=true;output=args[3];expected=args[4];
         actions=args.mid(5);
         view.setSource(QUrl::fromLocalFile(args[2]));
-    } else if(((args.size()==5 || args.size()==6) && args[1]=="--exact")
+    } else if((args.size()>=5 && args[1]=="--exact")
               || (args.size()>=6 && args[1]=="--exact-grid")) {
         output=args[4];
         grid=args[1]=="--exact-grid";
@@ -190,6 +208,7 @@ int main(int argc,char **argv){
             if(!match){qCritical()<<"native result mismatch, expected"<<expected;app.exit(14);return;}
             qInfo()<<"verified result"<<expected;
         }
+        if(!original) qInfo()<<"native shared capture rows"<<QJsonDocument(QJsonArray::fromVariantList(bridge.rows())).toJson(QJsonDocument::Compact);
         if(view.rootObject()) qInfo()<<"capture root geometry"<<view.rootObject()->width()<<view.rootObject()->height()<<"children"<<view.rootObject()->childItems().size();
         const QImage image=view.grabWindow();
         if(image.size()!=expectedScreen){qCritical()<<"unexpected captured physical size"<<image.size();app.exit(18);return;}
@@ -246,6 +265,47 @@ int main(int argc,char **argv){
             });
         } else scheduleCapture();
     });
+    bool waiting=false;
+    std::function<void()> driveExact;
+    driveExact=[&]{
+        if(waiting || captureScheduled || !bridge.presentationAcknowledged()) return;
+        if(nextAction<actions.size()){
+            auto label=actions[nextAction];
+            if(label.startsWith("wait:")){
+                bool ok=false;
+                const int ms=label.mid(5).toInt(&ok);
+                if(!ok || ms<0 || ms>5000){app.exit(23);return;}
+                ++nextAction;
+                waiting=true;
+                QTimer::singleShot(ms,&app,[&]{waiting=false;driveExact();});
+                return;
+            }
+            const bool keyboard=label.startsWith("keyboard:");
+            const bool touch=label.startsWith("touch:");
+            if(keyboard) label=label.mid(9);
+            if(touch) label=label.mid(6);
+            const auto rows=bridge.rows();
+            QVariantMap chosen;
+            for(const auto &candidate: rows){
+                const auto row=candidate.toMap();
+                if(row.value("kind").toString()!="text" && row.value("label").toString()==label){chosen=row;break;}
+            }
+            if(chosen.isEmpty() && (label=="." || label=="<" || label=="C")){
+                // Compact profile exposes the same shared semantic command on
+                // its Edit page; click the actually visible native navigator.
+                for(const auto &candidate:rows){const auto row=candidate.toMap();if(row.value("label").toString()=="Edit"){chosen=row;break;}}
+                if(chosen.isEmpty()){qCritical()<<"missing compact editor navigator"<<label;app.exit(8);return;}
+                const QString name=QStringLiteral("native-action-")+chosen.value("node").toString();
+                click(findVisualItem(view.rootObject(),name),"Edit");return;
+            }
+            if(chosen.isEmpty()){qCritical()<<"missing native semantic target"<<label;app.exit(8);return;}
+            ++nextAction;
+            const QString name=QStringLiteral("native-action-")+chosen.value("node").toString();
+            click(findVisualItem(view.rootObject(),name),label,keyboard,touch);
+            return;
+        }
+        scheduleCapture();
+    };
     QObject::connect(&bridge,&PairBridge::acknowledged,&app,[&](const QString &token){
         if(token!=bridge.token()) return;
         if(grid){
@@ -297,33 +357,7 @@ int main(int argc,char **argv){
             qInfo()<<"actual native BorderGestureArea reserved left/top"<<boundary<<"right/down receipts"<<2;
             reservationVerified=true;
         }
-        if(nextAction<actions.size()){
-            auto label=actions[nextAction];
-            const bool keyboard=label.startsWith("keyboard:");
-            const bool touch=label.startsWith("touch:");
-            if(keyboard) label=label.mid(9);
-            if(touch) label=label.mid(6);
-            const auto rows=bridge.rows();
-            QVariantMap chosen;
-            for(const auto &candidate: rows){
-                const auto row=candidate.toMap();
-                if(row.value("kind").toString()!="text" && row.value("label").toString()==label){chosen=row;break;}
-            }
-            if(chosen.isEmpty() && (label=="." || label=="<" || label=="C")){
-                // Compact profile exposes the same shared semantic command on
-                // its Edit page; click the actually visible native navigator.
-                for(const auto &candidate:rows){const auto row=candidate.toMap();if(row.value("label").toString()=="Edit"){chosen=row;break;}}
-                if(chosen.isEmpty()){qCritical()<<"missing compact editor navigator"<<label;app.exit(8);return;}
-                const QString name=QStringLiteral("native-action-")+chosen.value("node").toString();
-                click(findVisualItem(view.rootObject(),name),"Edit");return;
-            }
-            if(chosen.isEmpty()){qCritical()<<"missing native semantic target"<<label;app.exit(8);return;}
-            ++nextAction;
-            const QString name=QStringLiteral("native-action-")+chosen.value("node").toString();
-            click(findVisualItem(view.rootObject(),name),label,keyboard,touch);
-            return;
-        }
-        scheduleCapture();
+        driveExact();
     });
     QTimer::singleShot(30000,&app,[&app]{app.exit(4);});
     view.show();

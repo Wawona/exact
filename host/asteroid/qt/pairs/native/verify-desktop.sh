@@ -25,6 +25,17 @@ fetch KDE/extra-cmake-modules 7dd28cc56c339c3f8fb356f7c53c0e8f61433d81 "$work/ec
 fetch AsteroidOS/qml-asteroid 63bf89d77c8ab05a5296a32885f520256df65614 "$work/qml-asteroid"
 fetch AsteroidOS/asteroid-helloworld 5fd04b5d69ed8ca03c999bc05206f5307b7ba277 "$work/original-hello"
 fetch AsteroidOS/asteroid-calculator ca3241af839df6011b8e91d452cdef1e0c64fb98 "$work/original-calculator"
+fetch AsteroidOS/asteroid-stopwatch a07d0a6f30bd343c48b1554fdba606873e708c8a "$work/original-stopwatch"
+fetch AsteroidOS/asteroid-icons-ion 7941cd491296b79941cbdad0d4b72bd34810c5dc "$work/native-icons"
+# The pinned toolkit reads this absolute path. Only a disposable hosted
+# machine may install the genuine upstream SVGs, never a user's watch.
+if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
+  test ! -e /usr/share/icons/asteroid && test ! -L /usr/share/icons/asteroid
+  sudo install -d /usr/share/icons/asteroid
+  trap 'sudo rm -r -- /usr/share/icons/asteroid' EXIT
+  sudo install -m 644 "$work/native-icons/src/"*.svg /usr/share/icons/asteroid/
+fi
+test -s /usr/share/icons/asteroid/ios-refresh.svg
 cmake -S "$work/ecm" -B "$work/ecm-build" -DCMAKE_INSTALL_PREFIX="$work/ecm-prefix" -DBUILD_TESTING=OFF -DBUILD_HTML_DOCS=OFF -DBUILD_MAN_DOCS=OFF
 cmake --build "$work/ecm-build" --parallel 2
 cmake --install "$work/ecm-build"
@@ -32,7 +43,7 @@ flags=(-G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_PREFIX_PATH=$qt;$work/ecm-pr
 cmake -S "$work/qml-asteroid" -B "$work/toolkit-build" "${flags[@]}" "-DCMAKE_INSTALL_PREFIX=$work/toolkit-prefix" "-DQT_INSTALL_QML=$work/toolkit-prefix/qml" -DWITH_ASTEROIDAPP=OFF -DWITH_CMAKE_MODULES=OFF
 cmake --build "$work/toolkit-build" --parallel 2
 cmake --install "$work/toolkit-build"
-cmake -S "$here" -B "$work/pair-build" "${flags[@]}"
+cmake -S "$here" -B "$work/pair-build" "${flags[@]}" "-DEXACT_STOCK_STOPWATCH_SOURCE=$work/original-stopwatch/src"
 cmake --build "$work/pair-build" --parallel 2
 mkdir -p "$work/captures"
 (cd "$exact" && cargo +1.101.0 test --locked -p exact-asteroid --lib) 2>&1 | tee "$work/captures/rust-tests.log"
@@ -56,6 +67,17 @@ python3 "$here/verify-driver-protocol.py" "$driver" "$here/../contracts/calculat
 "$runner" --exact-grid "$driver" "$here/../contracts/calculator.contract" "$work/captures/exact-calculator-after.png" 5 2 + 3 = 2>&1 | tee "$work/captures/exact-calculator-after.log"
 "$runner" --original-calculator "$work/original-calculator/src/main.qml" "$work/captures/original-calculator-edit.png" -7.2 7 . 5 '<' 2 'Toggle sign' 2>&1 | tee "$work/captures/original-calculator-edit.log"
 "$runner" --exact-grid "$driver" "$here/../contracts/calculator.contract" "$work/captures/exact-calculator-edit.png" -7.2 7 . 5 '<' 2 'Toggle sign' 2>&1 | tee "$work/captures/exact-calculator-edit.log"
+mkdir -p "$work/captures/stopwatch"
+"$work/pair-build/exact-asteroid-stock-stopwatch-probe" "$work/original-stopwatch/src/main.qml" "$work/captures/stopwatch" 2>&1 | tee "$work/captures/stopwatch/stock.log"
+"$runner" --exact "$driver" "$here/../contracts/stopwatch.contract" "$work/captures/stopwatch/exact-stopwatch-initial.png" 2>&1 | tee "$work/captures/stopwatch/exact-initial.log"
+"$runner" --exact "$driver" "$here/../contracts/stopwatch.contract" "$work/captures/stopwatch/exact-stopwatch-running.png" Start wait:1200 2>&1 | tee "$work/captures/stopwatch/exact-running.log"
+"$runner" --exact "$driver" "$here/../contracts/stopwatch.contract" "$work/captures/stopwatch/exact-stopwatch-paused.png" Start wait:1200 Stop 2>&1 | tee "$work/captures/stopwatch/exact-paused.log"
+"$runner" --exact "$driver" "$here/../contracts/stopwatch.contract" "$work/captures/stopwatch/exact-stopwatch-reset.png" Start wait:1200 Stop Reset 2>&1 | tee "$work/captures/stopwatch/exact-reset.log"
+grep -q 'native shared clock wake' "$work/captures/stopwatch/exact-running.log"
+grep -q 'native shared clock wake' "$work/captures/stopwatch/exact-paused.log"
+grep -q 'native shared clock wake' "$work/captures/stopwatch/exact-reset.log"
+python3 "$here/verify-stopwatch.py" "$work/captures/stopwatch"
+sha256sum "$work/captures/stopwatch/"*.png | tee "$work/captures/stopwatch/sha256.txt"
 sha256sum "$work/captures/"*.png | tee "$work/captures/sha256.txt"
 # Do not assert byte equality across different font/renderer installations;
 # verify the actual captured pixels and native event/geometry logs independently.
