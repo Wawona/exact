@@ -1,0 +1,9 @@
+native screen QSize(240, 240) QSize(240, 240) DPR 1 DPI 96
+native pointer target "7" QPointF(71.04,82.8)
+native pointer target "." QPointF(71.04,219.6)
+native pointer target "5" QPointF(120,128.4)
+native pointer target "<" QPointF(168.96,219.6)
+native pointer target "2" QPointF(120,174)
+native pointer target "Toggle sign" QPoint(120,30)
+verified result "-7.2"
+capture root geometry 240 240 children 6

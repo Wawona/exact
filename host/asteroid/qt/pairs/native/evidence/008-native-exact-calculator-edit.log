@@ -1,0 +1,16 @@
+native screen QSize(240, 240) QSize(240, 240) DPR 1 DPI 96
+qml: native reference shape false 0
+native pointer target "native-action-55" QPointF(71,82.5)
+native pair result "Applied"
+native pointer target "native-action-15" QPointF(71,219.5)
+native pair result "Applied"
+native pointer target "native-action-43" QPointF(120,128.5)
+native pair result "Applied"
+native pointer target "native-action-19" QPointF(169,219.5)
+native pair result "Applied"
+native pointer target "native-action-29" QPointF(120,174)
+native pair result "Applied"
+native pointer target "native-action-2" QPointF(120,30)
+native pair result "Applied"
+verified result "-7.2"
+capture root geometry 240 240 children 7

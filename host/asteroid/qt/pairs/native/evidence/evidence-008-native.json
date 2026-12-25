@@ -1,0 +1,85 @@
+{
+  "checkpoint": "008-hosted-native",
+  "framework_head": "4b83c53b78d98fc3c2b45752813b17429ec03e38",
+  "wawona_workflow_head": "d431731f764859d0169829d6be8cf96230dbe138",
+  "workflow_run": 51818532156,
+  "job": 160199820218,
+  "artifact_id": 17861617991,
+  "artifact_digest": "sha256:72434af9f70387d620530f604ebb6d28593ebfd4f3cc4e27d298474e0461c186",
+  "result": "success",
+  "scope": "true desktop Qt QML original/Exact rendered and clicked at 240x240 DPR1 software scenegraph; no round/physical watch/ARM/GPU proof",
+  "artifacts": {
+    "008-native-exact-calculator-after.png": {
+      "sha256": "65302a6d7a4c95e93e74f729cec255dfeabe86a682ef29cc878f0b518bd0ccf7",
+      "size": [
+        240,
+        240
+      ],
+      "source": "actual Qt hosted native capture"
+    },
+    "008-native-exact-calculator-before.png": {
+      "sha256": "d7db300c3d06e0f0add29d16eeb27c0926b653c6f920fc6688010a1d94fb7c46",
+      "size": [
+        240,
+        240
+      ],
+      "source": "actual Qt hosted native capture"
+    },
+    "008-native-exact-calculator-edit.png": {
+      "sha256": "5d5d33c0bb16d1fe3f1d914f067e18b67479f2c3eedc679b750ce9ae4d65941a",
+      "size": [
+        240,
+        240
+      ],
+      "source": "actual Qt hosted native capture"
+    },
+    "008-native-original-calculator-after.png": {
+      "sha256": "ecaf5c5c2e23aadb74662eb69ac3e1216c61ccd83634ed1b6d4ca5f2c71d7a79",
+      "size": [
+        240,
+        240
+      ],
+      "source": "actual Qt hosted native capture"
+    },
+    "008-native-original-calculator-before.png": {
+      "sha256": "2651b72a8c9ad9c1aa9c0ca795358868b345ee1dd23d8925bc9c54466ca22d00",
+      "size": [
+        240,
+        240
+      ],
+      "source": "actual Qt hosted native capture"
+    },
+    "008-native-original-calculator-edit.png": {
+      "sha256": "33ee2dd070208d4b4a1dea9c3f3620e8b04f95310ab5c82d4e06c45f883a70b3",
+      "size": [
+        240,
+        240
+      ],
+      "source": "actual Qt hosted native capture"
+    },
+    "008-native-exact-calculator-after.log": {
+      "sha256": "edb75338f655439b2c51af094687e9785381f59ba7b15cf46aa1920b494eb7de",
+      "bytes": 506
+    },
+    "008-native-exact-calculator-before.log": {
+      "sha256": "2c7a2611a145f77fc9aa8528dee283b2c440b5ffa3afab3eb0ed8f98c9afa28b",
+      "bytes": 156
+    },
+    "008-native-exact-calculator-edit.log": {
+      "sha256": "b00bb7ab3bb8317984a52a3d4df40f21aa0f2a97d9ac7effb14f6d351ec562b1",
+      "bytes": 684
+    },
+    "008-native-original-calculator-after.log": {
+      "sha256": "cbfbc1eb867c779eab3b443cf421f12809f314e1d730ea318eb631699d63728e",
+      "bytes": 303
+    },
+    "008-native-original-calculator-before.log": {
+      "sha256": "e6f0a1d65322b7ac518bfd214e2e07015a2001b1c2652f64e7dc19ddb109ee67",
+      "bytes": 120
+    },
+    "008-native-original-calculator-edit.log": {
+      "sha256": "6fd13a1897e800645b1226b7b0b71ad6d21241c1fb55e2ca2308337df1a9a5ec",
+      "bytes": 403
+    }
+  }
+}
