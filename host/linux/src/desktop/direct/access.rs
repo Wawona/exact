@@ -271,6 +271,9 @@ impl Bridge {
                     Kind::Text => named(Role::Label, name),
                     _ => continue,
                 };
+                if let Some(description) = worker::current_description(&c.meta) {
+                    node.set_description(description);
+                }
                 if !c.enabled {
                     node.set_disabled();
                 }

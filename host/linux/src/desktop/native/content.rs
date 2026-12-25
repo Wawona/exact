@@ -11,6 +11,47 @@ pub(super) fn set_flags(w: &gtk4::Accessible, hidden: bool, busy: bool) {
     unsafe { ffi::gtk_accessible_update_state_value(w.as_ptr(), 2, keys.as_mut_ptr(), flags) }
 }
 
+// GTK 4.14 collapses distinct roles in its AT-SPI bridge. Preserve those
+// annotations when projecting the current item, then clear the authored
+// description on deselection so a recycled control cannot remain current.
+pub(super) fn set_description(
+    widget: &Widget,
+    role: Role,
+    name: &str,
+    meta: &exact_core_engine::TerminalNodeMeta,
+    described: &mut bool,
+) {
+    let role = match role {
+        Role::Region if name.trim().is_empty() => None,
+        Role::Columnheader => Some("column header"),
+        Role::Contentinfo => Some("content info"),
+        Role::Main
+        | Role::Navigation
+        | Role::Banner
+        | Role::Complementary
+        | Role::Code
+        | Role::Region
+        | Role::Feed => Some(role.name()),
+        _ => None,
+    };
+    match (role, worker::current_description(meta)) {
+        (Some(role), Some(current)) => {
+            widget.update_property(&[Property::Description(&format!("{role}. {current}"))]);
+        }
+        (Some(description), None) | (None, Some(description)) => {
+            widget.update_property(&[Property::Description(description)]);
+        }
+        (None, None) => {
+            if *described {
+                widget.reset_property(gtk4::AccessibleProperty::Description);
+            }
+            *described = false;
+            return;
+        }
+    }
+    *described = true;
+}
+
 pub(super) fn label_value(name: &str) -> glib::Value {
     match name {
         "" => glib::Value::from_static_str(glib::gstr!("")),

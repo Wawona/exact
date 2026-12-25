@@ -70,6 +70,22 @@ pub(super) struct Control {
     pub style: Option<exact_scene::TextStyle>,
 }
 
+// GTK and AccessKit do not expose an aria-current enum. Describe the
+// authored current item without changing selection, activation or focus.
+pub(super) fn current_description(
+    meta: &exact_core_engine::TerminalNodeMeta,
+) -> Option<&'static str> {
+    match meta.aria_current.as_deref() {
+        Some("page") => Some("Current page"),
+        Some("step") => Some("Current step"),
+        Some("location") => Some("Current location"),
+        Some("date") => Some("Current date"),
+        Some("time") => Some("Current time"),
+        None | Some("" | "false" | "undefined") => None,
+        Some(_) => Some("Current item"),
+    }
+}
+
 fn material(palette: paint::Palette, meta: &exact_core_engine::TerminalNodeMeta) -> Option<u32> {
     let base = match meta.background_material.as_deref()? {
         "glass" if palette.dark => 0x202024aa,

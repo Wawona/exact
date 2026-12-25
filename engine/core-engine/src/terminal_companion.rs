@@ -171,6 +171,7 @@ pub struct TerminalNodeMeta {
     pub object_fit: u32,
     pub semantic_tag: Option<String>,
     pub aria_keyshortcuts: Option<String>,
+    pub aria_current: Option<String>,
     pub secure: bool,
     pub role_log: bool,
     pub aria_busy: bool,
@@ -395,6 +396,7 @@ fn carried_metadata(row: &TextNode, meta: &mut TerminalNodeMeta) -> bool {
     meta.height_drag = carried_str(row, PropId::HeightDragFor).is_some();
     meta.head_title = carried_str(row, PropId::HeadTitle);
     meta.aria_keyshortcuts = carried_str(row, PropId::AccessibilityKeyShortcuts);
+    meta.aria_current = carried_str(row, PropId::AccessibilityCurrent);
     meta.negative_tab_index = negative_tab_index(row);
     meta.retain_focus = carried_bool(row, PropId::RetainFocus);
     meta.aria_busy = carried_bool(row, PropId::AccessibilityBusy);
@@ -628,6 +630,7 @@ where
                 || navigation(row) != prev.navigation
                 || carried_str(row, PropId::HeadTitle) != prev.head_title
                 || carried_str(row, PropId::AccessibilityKeyShortcuts) != prev.aria_keyshortcuts
+                || carried_str(row, PropId::AccessibilityCurrent) != prev.aria_current
                 // Advisory titles are read on demand by command presenters.
                 || carried_str(row, PropId::Title).is_some()
                 || carried_str(row, PropId::AccessibilityLive) != prev.live
