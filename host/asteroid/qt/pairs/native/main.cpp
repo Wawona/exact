@@ -270,6 +270,7 @@ int main(int argc,char **argv){
                 }
             }
             qInfo()<<"native safe projected key rects"<<actions<<"accessible button names"<<accessible;
+            if(accessible!=actions){qCritical()<<"native accessible buttons missing or misnamed";app.exit(20);return;}
         }
         if(reservationLab && !reservationVerified){
             const auto before=bridge.token();

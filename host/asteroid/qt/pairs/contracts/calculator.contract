@@ -3,7 +3,7 @@
 type Viewport = { width: number, height: number, safeAreaLeft: number, safeAreaRight: number, safeAreaTop: number, safeAreaBottom: number }
 type Key = { id: string, label: string }
 type Band = { top: number, bottom: number, left: number, right: number }
-type BandLayout = { curved: bool, bands: Band[] }
+type BandLayout = { curved: bool, round: bool, bands: Band[] }
 fn bandAt(bands: Band[], i: number) -> Band = match bands.at(i) { case some(b) => b, case none => Band(top=0, bottom=0, left=0, right=0) }
 fn keysAt(rows: Key[][], i: number) -> Key[] = match rows.at(i) { case some(r) => r.filter(k => k.label != ""), case none => [] }
 fn keyWidth(b: Band, middle: Band, i: number) -> number = i == 4 ? min((b.right - b.left - 4) / 3, (middle.right - middle.left - 8) / 5) : (b.right - b.left - 8) / 5
@@ -97,7 +97,7 @@ component App:
           row width="100%" height=`${crown.bottom - crown.top}px`:
             view width=`${crown.left}px` height="100%"
             button press=choose("sign", "") testId="sign" aria-label="Toggle sign" width=`${crown.right - crown.left}px` height="100%" appearance="none" background-color="transparent" border-width=0:
-              text display testId="value" color="#ffffff" font-size=34 width="100%" text-align="center"
+              text display testId="value" color="#ffffff" font-size=34 width="100%" text-align=(shapeLayout.round ? "center" : "right")
         for band, i in shapeLayout.bands key=i:
           if i > 0:
             view width="100%" height=`${band.top - bandAt(shapeLayout.bands, i - 1).bottom}px`

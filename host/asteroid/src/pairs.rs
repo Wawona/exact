@@ -494,6 +494,14 @@ fn calculator_profile_reflow_preserves_editable_number() {
     s.resize_safe(round, (40, 32)).unwrap();
     assert!(s.host().find("decimal").is_some());
     text(&s, "value", "7.5");
+    // Same logical dimensions, different physical silhouette. The layout
+    // source must invalidate even if the resource argument list is identical.
+    let (model, rects, backgrounds) = s.stage_native_grid_with_paint().unwrap();
+    assert!(rects[0].w < 240 && rects[0].y > 0);
+    assert_eq!(model.items.len(), 19);
+    assert!(backgrounds.iter().any(|(r, color)| r.x == 0 && r.y == 0
+        && r.w == 240 && r.h == rects[0].y + rects[0].h && *color == 0x142919ff));
+    s.acknowledge_native_list(model.scene).unwrap();
     grid_calculator_edit(&mut s, "backspace");
     grid_press(&mut s, "digit-2");
     s.resize_safe(square, (40, 32)).unwrap();

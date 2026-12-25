@@ -30,9 +30,10 @@ fn project(region: &WatchRegion, args: &[Value]) -> Result<Value, String> {
     let [Value::List(counts), width, height, gap] = args else { return Err("watchControlBands expects counts, minimum width, minimum height, gap".into()); };
     let counts = counts.iter().map(integer).collect::<Option<Vec<_>>>().ok_or("invalid row control count")?;
     let (w, h, gap) = (integer(width).ok_or("invalid control width")?, integer(height).ok_or("invalid control height")?, integer(gap).ok_or("invalid gap")?);
+    let round = matches!(region.viewport().shape(), WatchShape::Round { .. });
     let curved = match region.viewport().shape() { WatchShape::Round { .. } => true, WatchShape::Rectangle { radius } => radius != 0 };
     let bands = region.fit_ordered_control_bands(&counts, w, h, gap).unwrap_or_default();
-    Ok(Value::record(vec![Value::Bool(curved), Value::list(bands.into_iter().map(|b| Value::record(vec![
+    Ok(Value::record(vec![Value::Bool(curved), Value::Bool(round), Value::list(bands.into_iter().map(|b| Value::record(vec![
         number(b.top), number(b.bottom), number(b.span.left), number(b.span.right),
     ])).collect())]))
 }
