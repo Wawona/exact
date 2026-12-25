@@ -1,0 +1,1091 @@
+{
+  "exact_source_candidate": "8fe5afddb6dfd8d171fc210c00f75fcaee6f0c53",
+  "cli_sha256": "15bb561cb9a14d6c6897cb9248651c09c371bf423e70fa1d5306fa7654f15a7e",
+  "demos": 95,
+  "checked": 95,
+  "passed": 79,
+  "exit0_unclassified": 0,
+  "refused": 16,
+  "timeout": 0,
+  "note": "Linux check admission only; no build, launch, screenshot, input or frame claim",
+  "results": [
+    {
+      "source": "apps/apple-alerts/app.contract",
+      "source_sha256": "0be00bbd38e49510920236030de6d453fe1f161f5bcc99fdfcc5ba120bc90d34",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.053,
+      "output_sha256": "56f1199b1755929ab1667589955ee89f239d45897c17479783cc8ee07bf94ae0",
+      "warnings": 1,
+      "errors": []
+    },
+    {
+      "source": "apps/apple-appearance/app.contract",
+      "source_sha256": "a543485cedfbf13e0f17ef8b52b0d8e9b30c61f592870701cf4bfe6b16191814",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.064,
+      "output_sha256": "de6133936b06b3eaf8b876c0ac73a03312515112e44943f4cf3aa0066f7a3f83",
+      "warnings": 14,
+      "errors": []
+    },
+    {
+      "source": "apps/apple-fields/app.contract",
+      "source_sha256": "853814bc1cd422baf88f297e0cee0e12122f83966b53ac15bb438541e34aa5f8",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.038,
+      "output_sha256": "d6b58356a82f28a9b2364a3fd90926586d2b6e0a2616497ff44af4cbbc2fd5e1",
+      "warnings": 2,
+      "errors": []
+    },
+    {
+      "source": "apps/apple-gestures/app.contract",
+      "source_sha256": "cd06a00b8ca8766eb020547dfa39077f45cf8e16bf5a087aeee7cdff13580a5e",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.166,
+      "output_sha256": "99bdcc7da4d46eafeabebec99e9501b0fc7114c32755e3147ac92077fad66881",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/apple-images/app.contract",
+      "source_sha256": "7acd5a578ee66f981f4f78c9119328e07801e1839cf79f604442734846de2e08",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.043,
+      "output_sha256": "13b06e5548af250cfc7f5008eda95fefc5e6d367b1022c4505dc4b84e6004b98",
+      "warnings": 4,
+      "errors": []
+    },
+    {
+      "source": "apps/apple-list/app.contract",
+      "source_sha256": "51b329f80629a44048c6e0e33f7417eab8111db84e17b81449801015e83af808",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.042,
+      "output_sha256": "4004144ef51b5f09436961c7cca4b0ca974eedf21d24e689e141a537f6b5d13d",
+      "warnings": 2,
+      "errors": []
+    },
+    {
+      "source": "apps/apple-navigation/app.contract",
+      "source_sha256": "d329889346e46b78937c9080466e8a11fac9a6ab673f9307c6152b01b54f55fe",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.072,
+      "output_sha256": "62f4d897cd0433aa7b4731572ae8b72276fd65cd171f09c984407785878e7e9d",
+      "warnings": 10,
+      "errors": []
+    },
+    {
+      "source": "apps/apple-tabs/app.contract",
+      "source_sha256": "7c694b1af99e49523d2d1c2d100703e9ad23c5b469bf0f2425801860eea00f9a",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.042,
+      "output_sha256": "bad184da9683968c69179f4259618c3ceb8eaea044730fe6280de16ad9f23591",
+      "warnings": 4,
+      "errors": []
+    },
+    {
+      "source": "apps/apple-text/app.contract",
+      "source_sha256": "23b586e119e881e7ff47ab7bb8ebab6e2c3bbedd7eadd82a350d9496fbebd3fb",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.083,
+      "output_sha256": "b20b5df6e88662a1dd2c11d5c173a4120e11cd6c574b4f72355ba9f0c981bf41",
+      "warnings": 7,
+      "errors": []
+    },
+    {
+      "source": "apps/apple-vectors/app.contract",
+      "source_sha256": "c469bc155ea8636db90d8fba90d45318beb57a3d8d18f4f7ee769130a3458d61",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.048,
+      "output_sha256": "7bbd00aef288baa0ea7797a1e2d337295d0f99aa58cc1aa2b8401d4041507621",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/badge/app.contract",
+      "source_sha256": "9ea718df5ee41d46eadb563fe95bf8b12bcca939b182d12e99e89871303f12af",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.068,
+      "output_sha256": "2bb4ba974d90b24ea60f89039aa6c04a9a8d13206efc5e882e840ac614ffc99a",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/caltrain/app.contract",
+      "source_sha256": "cfb6ac407ee73d6bcb32a4f276a3a72aa6d26781a5be79c4ad985cf7bec603d0",
+      "exit": 1,
+      "status": "refused",
+      "verdict": "findings",
+      "seconds": 0.554,
+      "output_sha256": "cc63fafa0cd29f6caf7b3b9711b6d0883e8f3a10bcec6c4e6e8d6f96074826c8",
+      "warnings": 1,
+      "errors": [
+        "Activity service-alert requires push. Set its public HTTPS URL in host.linux.activityUpdates for a signed drawing release. Linux live Rust queries also need support for delivery commands"
+      ]
+    },
+    {
+      "source": "apps/chat/app.contract",
+      "source_sha256": "70922ac81dfcf3f1f9c82d833acdd714700808929222a33150b1bafb88f5db15",
+      "exit": 1,
+      "status": "refused",
+      "verdict": "findings",
+      "seconds": 0.988,
+      "output_sha256": "46e497237763930e90e4b36a0e86a73f376d4796e65dca823fbc427e6f2fdc7c",
+      "warnings": 7,
+      "errors": [
+        "app.ts [contract-ts-typecheck]: TypeScript type check failed:\napps/chat/app.ts(1,1) TS7053: Element implicitly has an 'any' type because expression of type '\"conversationText\"' can't be used to index type 'typeof import(\"apps/chat/app\")'.\n  Property 'conversationText' does not exist on type 'typeof import(\"apps/chat/app\")'.\napps/chat/app.ts(1,1) TS2339: Property 'conversationText' does not exist on type 'typeof import(\"apps/chat/app\")'.\napps/chat/app.ts(1,1) TS7053: Element implicitly has an 'any' type because expression of type '\"embeddedPicture\"' can't be used to index type 'typeof import(\"apps/chat/app\")'.\n  Property 'embeddedPicture' does not exist on type 'typeof import(\"apps/chat/app\")'.\napps/chat/app.ts(1,1) TS2339: Property 'embeddedPicture' does not exist on type 'typeof import(\"apps/chat/app\")'."
+      ]
+    },
+    {
+      "source": "apps/chronobounce/app.contract",
+      "source_sha256": "82aca636cb2c6ccbab38205c533b6b6fdcb076a3087d4f82ac951d392dd0dd80",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.071,
+      "output_sha256": "e5665ff629a479762dfa8cd0b6adf9f67257028f2cc6aa48bade5f06a1855eb0",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/duo-lab/app.contract",
+      "source_sha256": "9dfb9c765b12addc6c09cdbcefa8925778e11f04024fe143174b2ca10ef89bf4",
+      "exit": 1,
+      "status": "refused",
+      "verdict": "findings",
+      "seconds": 1.065,
+      "output_sha256": "be5934729fb5cd8f7113373bcd65ae4c15993495cc18a50432ac46e7fdff21c2",
+      "warnings": 44,
+      "errors": [
+        "unsupported Linux property RespectsSystemMinimumLayoutMargins"
+      ]
+    },
+    {
+      "source": "apps/fieldbook/app.contract",
+      "source_sha256": "59b1fd2a7b8b868c7883598fe7e3e2d535ac27517d38e959497bd598330beca3",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.989,
+      "output_sha256": "93b5ec9f2d8f5c5a0b957dde2b5558ee2210e3558c32a08cdb499bcd342f86e2",
+      "warnings": 1,
+      "errors": []
+    },
+    {
+      "source": "apps/files/app.contract",
+      "source_sha256": "e39bbcc66ad8ce0e5640b2c1c11b698382527b87f6c31db98ac05a0aa34ba236",
+      "exit": 1,
+      "status": "refused",
+      "verdict": "findings",
+      "seconds": 0.213,
+      "output_sha256": "32fd9beb156cde1f63df53520e20862c2dca1ad2401039c0144b1ab005dbdaa2",
+      "warnings": 25,
+      "errors": [
+        "Linux needs a declared data origin for dynamic image URLs"
+      ]
+    },
+    {
+      "source": "apps/forma-starter/app.contract",
+      "source_sha256": "d70eb4fefa73b5a6a11c855249c6e2b27a529304d0f711530b11b22ef5544dcc",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.053,
+      "output_sha256": "8f3c1f23874ca576b0a208b52cdb5b885f87ab7d78ce0f34f31548b8641e3368",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/frame/app.contract",
+      "source_sha256": "9f07f0577a9e355741f9744740e8e20db78c20cece646e69fc37d9db91b6b061",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.139,
+      "output_sha256": "8f2e6634a99058c477df51e0885413e9cc9c28dea54d00336292129e376949cf",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/hello/app.contract",
+      "source_sha256": "726d599c7d232fa18ea30b0467e8e5164ee0f93e98547bae6d1d2b4e2577afcf",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.038,
+      "output_sha256": "a7976632f1a784477a715b20314d3de5aca00ae9c59d8ac449d3a61a867a43b6",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/local-chat/app.contract",
+      "source_sha256": "0e4ec0bc1c6feef85e94c123fb267326bf1ed85c4eead27baf969f6a566e7902",
+      "exit": 1,
+      "status": "refused",
+      "verdict": "findings",
+      "seconds": 0.052,
+      "output_sha256": "7f538b6dd8d174159a3f59befc6f50c8e7d1d5a0b95d4ea916183e30b14f69b8",
+      "warnings": 0,
+      "errors": [
+        "[ndjson-post-target] Build ndjson_posts with the Windows local-stream host. This target accepts only single replies to POST."
+      ]
+    },
+    {
+      "source": "apps/navigation-forms/app.contract",
+      "source_sha256": "3a8a4536b9db442a5335fb9936151c6496f3b078cfc483a315d6fa4331a58a47",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.113,
+      "output_sha256": "b9904b08b4c9bb68e21385c72dc700ec5676cb72e7ff8e4e4b2ab2392812074d",
+      "warnings": 7,
+      "errors": []
+    },
+    {
+      "source": "apps/notes/app.contract",
+      "source_sha256": "da804d9bafd47694c0b4dbff579a5c0b95c4c389f475e7de3efff45b64b05d1e",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.081,
+      "output_sha256": "45d193e07414e84c84363848514d30b5e2884db5599fc53f422b74f507a3e251",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/notes/document/app.contract",
+      "source_sha256": "b1680235d04dbb6cd7a8b5eeb984c7d96ef46b2e08ce2aee00ac0cff49f32d8f",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.028,
+      "output_sha256": "1e03a1c9ee416ed7bd411941b7aa81082d9d1931f62196b58fc10c5005b0b212",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/notes/fixtures/local/app.contract",
+      "source_sha256": "dbfdbdccb139e2ce1c7b573374ea1e88e0ad43bcb131a51eb975db5c51e97372",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.05,
+      "output_sha256": "de6f552a06db5f321842dc121c0341a5fe233370351b5dbe7df989d3528b516d",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/notes/release/app.contract",
+      "source_sha256": "199a565638be4aa5ac12dc97097f3168a9d9e558c4c9bb5063a8773335245592",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.077,
+      "output_sha256": "f7b93dae132816a2751c76fa57e8f434b0b4e698fb5134afa00ea4363d3c25c5",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/plant-life/app.contract",
+      "source_sha256": "1f1c09c53b6d215b03bf8bc3f7ac2882f3c1fe8990e7e5a25e893c187e77b425",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.502,
+      "output_sha256": "ee01bab23cf202cca9c9c35fa62d46392aa97efa27b8371c1d0aa83a0ef0e6a8",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/player/app.contract",
+      "source_sha256": "3b44676adbe1392d9de825aa9c1bd59c64503e3d610ffa5a7d19b461eecadff2",
+      "exit": 1,
+      "status": "refused",
+      "verdict": "findings",
+      "seconds": 0.101,
+      "output_sha256": "47bfaa4b5523579c19c8cfc79f1b492a7b97002f3c1a0232e445a305015098fa",
+      "warnings": 29,
+      "errors": [
+        "Linux engine does not admit {\"command.fastSeek\": 5, \"command.saveFile\": 1, \"handlers.error-target\": 2, \"handlers.event.durationchange\": 2, \"handlers.event.ended\": 2, \"handlers.event.timeupdate\": 2, \"node.Audio\": 1}"
+      ]
+    },
+    {
+      "source": "apps/process-identity/app.contract",
+      "source_sha256": "d8d85cbb8f74e78be83a3de7f2362c9b33fd6e1cc25050a0d472201de75e6725",
+      "exit": 1,
+      "status": "refused",
+      "verdict": "findings",
+      "seconds": 0.045,
+      "output_sha256": "94f46643cc986d1831d040421e8f8085fab17a315809607fbddd33fd16769e22",
+      "warnings": 0,
+      "errors": [
+        "[contract-module-target-unsupported] /packages/0: Remove `local/diagnostics` for `linux` or choose a supported target. local/diagnostics needs a linux implementation under modules/diagnostics/linux/"
+      ]
+    },
+    {
+      "source": "apps/product-tabs/app.contract",
+      "source_sha256": "e7ed88b2ae28f4160e8aa047910b2fb652cc61288d483cca1e39a50d7cffd5c9",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.067,
+      "output_sha256": "e7660ded318a5f25b83846843f71d88061f8d8fd6884cfdbbecfc01a94c2abd9",
+      "warnings": 21,
+      "errors": []
+    },
+    {
+      "source": "apps/sdui-demo/app.contract",
+      "source_sha256": "069e75a85230adb2ad042939c8a2cbb4a030479104b070e88a4722de7119e7c8",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.189,
+      "output_sha256": "823c8ff1da65753e801b4324ec3d2d6c7ab50938a398c96cb7c856cd35ade6f5",
+      "warnings": 1,
+      "errors": []
+    },
+    {
+      "source": "apps/sheet/app.contract",
+      "source_sha256": "23c40925a505d655b2bc2c307d879b117b95f788e10bb6d3df2842380fa4b75a",
+      "exit": 1,
+      "status": "refused",
+      "verdict": "findings",
+      "seconds": 0.817,
+      "output_sha256": "d2bb228de87ee65ff3fde19dca44343b03481ba83c89b5425403ecb28c2dedc1",
+      "warnings": 30,
+      "errors": [
+        "app.ts [contract-ts-typecheck]: TypeScript type check failed:\napps/sheet/app.ts(1,1) TS7053: Element implicitly has an 'any' type because expression of type '\"tableText\"' can't be used to index type 'typeof import(\"apps/sheet/app\")'.\n  Property 'tableText' does not exist on type 'typeof import(\"apps/sheet/app\")'.\napps/sheet/app.ts(1,1) TS2339: Property 'tableText' does not exist on type 'typeof import(\"apps/sheet/app\")'."
+      ]
+    },
+    {
+      "source": "apps/shop/app.contract",
+      "source_sha256": "7e5488b020c5308f76c82f2d1893a29eafb44e9d031de7ca45a5dd2eca87c743",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.492,
+      "output_sha256": "3665ff5ca180c7f7730a3e747414a499e2cc0dfb1a7493f0e516f17c6a6ca303",
+      "warnings": 137,
+      "errors": []
+    },
+    {
+      "source": "apps/stocktake/app.contract",
+      "source_sha256": "e7efa97123a66ad12bb42cd292b9a60c19df271d702b30a40fb6bef4fa3f4025",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.105,
+      "output_sha256": "ab62af4bcf8585fc331dd97b95332aad8a786cad13952b96a9fb6db0c07e2929",
+      "warnings": 13,
+      "errors": []
+    },
+    {
+      "source": "apps/studio/app.contract",
+      "source_sha256": "4c6304b23ed67909d61fe03cee2923f9da627f40683abca878da5f90562434d7",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.051,
+      "output_sha256": "e098d083c224c7f23bd0e78b5a138a5b2b14d006cde3df1af3710189434a3ffa",
+      "warnings": 3,
+      "errors": []
+    },
+    {
+      "source": "apps/tier2-text/app.contract",
+      "source_sha256": "a7f8b9671bb72010fccc36fd42d067257f86b956aa93140336b3a1fa86807570",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.058,
+      "output_sha256": "91b4e8f0535cef63aae28bf6b0638a1421444fa9710bf0d6d044fdf4dbd7975a",
+      "warnings": 50,
+      "errors": []
+    },
+    {
+      "source": "apps/vector-swarm/app.contract",
+      "source_sha256": "cb52017eaaf0eb797675f133ad45cfb742da4ad9cc2be46d0259b5b2e36aaf00",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.043,
+      "output_sha256": "418168ffc126729d58c451aab9be2fc9e60cb5413d90d148520a29c1f000368a",
+      "warnings": 4,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/app.contract",
+      "source_sha256": "b9562a98420f0abfb2eaba516801faa553ab5fcf4993a28d02cd7dfffa29434d",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.114,
+      "output_sha256": "f1a76d26357418f8a631e3b79ec0a71b8c1aee247d127023311878d5fdafbe05",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/back-hint/app.contract",
+      "source_sha256": "9d33ac916cd2b77483f9dbdf8e05502b2abc76618a339e4abaf81f28c519b016",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.029,
+      "output_sha256": "30f390fe5298f5a72c6fe9b1b826fde3e954e961da976a822da24b94b5579340",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/clock/app.contract",
+      "source_sha256": "3f707bc51a6e1a9c8fbe5bb02c5fdfa175344b8909a5efb59da03bbf0fb89a23",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.058,
+      "output_sha256": "4325a18711b8d6e9dba3eb6a212ae96b821df99046e0c1c163e7a4f79c7586cb",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/counter/app.contract",
+      "source_sha256": "9acab7cc4aff516966784e079208832b57f56c9149a99d251553edb38aa3bc08",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.042,
+      "output_sha256": "8da92a6f161954bf6b4cad4283f79da727c2e772c62918db0e26f0ca716cf748",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/data/app.contract",
+      "source_sha256": "36456f6f8501c7160023c0e636f5eee50e3798ab434dd1caea54c9b8f4ec677f",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.525,
+      "output_sha256": "3762c534969321d3f341de1a62c0747165e4ec1585294c7161c3b044c6b2fee4",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/delivery-mount/app.contract",
+      "source_sha256": "4bd73ccf171d057b549e45de6b71f3ac0c843777f52dce8249be31a3e2d2089b",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.056,
+      "output_sha256": "c7220a20dcf1f858b4498ca45bb007f42315bcc683200709033b8ca5d186821a",
+      "warnings": 1,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/delivery-turn/app.contract",
+      "source_sha256": "4ced92e894f0d2917f6844851d16316cd257baff4b6ff3fdf108e714c123a94d",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.05,
+      "output_sha256": "7a2903b9f85f252d301f5538e2e4b83d53b569b550dda8f07cf556856ca173bb",
+      "warnings": 1,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/delivery-turn/startup/app.contract",
+      "source_sha256": "10dd964e8f19649b6397825a8586b7c56ea490b904c2b97c10e1b2ff35616532",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.265,
+      "output_sha256": "f113e6427efafa008a8c0b4966030a4bb0fb11db31260f903877174cce56cf86",
+      "warnings": 1,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/dialog-command/app.contract",
+      "source_sha256": "77a7ed1b99147491f5602aa54d834433f19adb0924b20f97d252aecc3571fbae",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.047,
+      "output_sha256": "1b166e7035ce9bed5e40bd080e34b20a66b41dd6c41e2bd10c0c071ce72dee81",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/draft/app.contract",
+      "source_sha256": "97a8aef6bbac81bc687967dcf3a389d22a4fbbb001bd9df8393656086cc62dad",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.072,
+      "output_sha256": "3f7c781bfe109d2c9aea9ec405fac563fdf41c56f82116d91d5ec62567840a21",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/dynamic-controls/app.contract",
+      "source_sha256": "bb517c4f1d2d8fce44d70c781be68a7860ecf8170c648d2f527f39017d3aeacd",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.035,
+      "output_sha256": "e8db56274da5917a0fd6c71b949826c34a72ce29cf90c19392a8fd6306739553",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/events/app.contract",
+      "source_sha256": "0ab1dce33dc1b41d82b71bc8fec1cda6b7eb63e8280c92cded6721cbbbeec07d",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.033,
+      "output_sha256": "ddee4dd3755447d8e9299a302ee940241bde1fabfe7975e77a96e0a804c51ae3",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/expr/app.contract",
+      "source_sha256": "c11277ebb7700a304921f567018c60f21c6243847df1850c7ff55b6af70bc1fb",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.06,
+      "output_sha256": "bf106d6f7da8672f62519cc8391b15e4d93e38cdea41d7b0becf1d081812ac52",
+      "warnings": 18,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/feed/app.contract",
+      "source_sha256": "adfc10c08a5439ec2c612709dab706ca4ccf9d3669dafc84704f84d9e5f109a7",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.062,
+      "output_sha256": "09f56a6b1d2163b09a90fc4a0efa049427f972ffa4562e24b1d3522ee262ce3c",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/finite-values/app.contract",
+      "source_sha256": "a72eba97b9ce6973db73e1f1f4e5074de9a5ced1e7ba1bb1fd8047e452e9665b",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.041,
+      "output_sha256": "2d5ec0d67380ff6c590362f96ffe54e309b23c0259802f04953480f484249069",
+      "warnings": 3,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/form/app.contract",
+      "source_sha256": "6311a9506d91d37c019ca7eeeb1d6a208ac5ca93433f155c2bbb073b2484c343",
+      "exit": 1,
+      "status": "refused",
+      "verdict": "findings",
+      "seconds": 0.041,
+      "output_sha256": "dd624d37b461cb4882b8971a2d14f756a9bc5207f00f632fd2eb125cd79168e2",
+      "warnings": 0,
+      "errors": [
+        "unsupported Linux property AccessibilityDescribedBy"
+      ]
+    },
+    {
+      "source": "apps/web-fixture/form/items/app.contract",
+      "source_sha256": "7d108f1c5c3c37a9aa859bc2bb20d21bcaf8974bf7997d6b612bdaa478c7f822",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.042,
+      "output_sha256": "1b9ad5103090880c7224974e4ae4683f9e5da4327349a3c6a2232e82cf8333a0",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/layout-defaults/app.contract",
+      "source_sha256": "846803f5cf97e79caf127bc7f54dcbe093a1659eb1fa943ce273634396e17e88",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.036,
+      "output_sha256": "3a1e11d7125db979ff017f03f7558f04b7ef190af40b67415dbf8c4b15e64cdc",
+      "warnings": 3,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/list-default/app.contract",
+      "source_sha256": "db2664876335c1b2bf0d45bb3eb25c730a14da1d11eb713b294f23405ead9cba",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.045,
+      "output_sha256": "4fd8f9301db1c0a10324d03e08a5792867d9ff1bda8a86f89fc8cce91eb65901",
+      "warnings": 2,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/list-window/app.contract",
+      "source_sha256": "794c90a9ce658811e43613bee84089d8bbdd74a56d3041a2bdaf28d359581b2d",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.049,
+      "output_sha256": "a9ceadf51cd1018dbc62a0318ad0c3cbd1373f6dddc374033ec77286fecde90c",
+      "warnings": 1,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/long-list/app.contract",
+      "source_sha256": "89b9c8159666e64ee2b83bd84ab38acab09712a0ece8aedc98a7a3510e3d0406",
+      "exit": 1,
+      "status": "refused",
+      "verdict": "findings",
+      "seconds": 0.072,
+      "output_sha256": "111185b6d91124018dfe3567c1f741127a3beaacdc4607f47f0cdaaeb54ba200",
+      "warnings": 6,
+      "errors": [
+        "Linux links must name an in-app path or an HTTPS address"
+      ]
+    },
+    {
+      "source": "apps/web-fixture/navigation-shell/app.contract",
+      "source_sha256": "7768c7425a0eed0e1f7d1f099aec1f0304dc198e4ec397feb4de49715959acbe",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.033,
+      "output_sha256": "44233ab3dc164e2def2407425da57574922555d7b0fce34274e2e3262b6d274f",
+      "warnings": 2,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/nodes/app.contract",
+      "source_sha256": "381a3d94447d9f43a707d50dd5df9d23585ff4120dc476507da3fc86b0b467b2",
+      "exit": 1,
+      "status": "refused",
+      "verdict": "findings",
+      "seconds": 0.026,
+      "output_sha256": "57633bd553ca8779449fd3ba5181e059840a0dd3fac60a3859e526f4f2669733",
+      "warnings": 0,
+      "errors": [
+        "unsupported Linux Image source \"/image.svg\""
+      ]
+    },
+    {
+      "source": "apps/web-fixture/pages/app.contract",
+      "source_sha256": "71e7c245e5df6c19a7fd144a4c7d6402d5d0c615484814655777b59026b7dbd8",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.062,
+      "output_sha256": "1a294af2703d10711227c6654d65b26a26ff7c555181dea04aa1e90096a3e7d9",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/products/app.contract",
+      "source_sha256": "44c701ece3b20c7c21978164bc0742837b8794488668d7e2a742ea76b5b82e4f",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.036,
+      "output_sha256": "a6d6ba2f1edf68daaa03a5dcb6fcd4e7a2c778797023ec2c4ee0134097d1abd9",
+      "warnings": 1,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/reach/app.contract",
+      "source_sha256": "0b2628a54039c2df5e3f36876d4acb30b1a62211af176fc41687ab7d81e8878f",
+      "exit": 1,
+      "status": "refused",
+      "verdict": "findings",
+      "seconds": 0.032,
+      "output_sha256": "c481b406221d414de71a919e93a19beed2da1dc63f3ae229cd3984a2abcf4854",
+      "warnings": 1,
+      "errors": [
+        "Linux needs GET or a JSON POST or PATCH over HTTPS or numeric loopback HTTP without custom headers"
+      ]
+    },
+    {
+      "source": "apps/web-fixture/refusals/app.contract",
+      "source_sha256": "9d451ddc1e253db8d67deca9bba8598e47ff6364e86f3f452daad9e78694acf3",
+      "exit": 1,
+      "status": "refused",
+      "verdict": "findings",
+      "seconds": 0.024,
+      "output_sha256": "b27d279091045500839d0f4e8da051333961a6bbbec3accb7ec7df35c385d6b0",
+      "warnings": 0,
+      "errors": [
+        "unsupported Linux Image source \"symbol:sf/flag.checkered\""
+      ]
+    },
+    {
+      "source": "apps/web-fixture/requests/app.contract",
+      "source_sha256": "d141da386a498c36630898ead098d841e77ec898d56c18f69a634889a3685acf",
+      "exit": 1,
+      "status": "refused",
+      "verdict": "findings",
+      "seconds": 0.056,
+      "output_sha256": "95500b048386c5e3c9d3b3aef494f0b898e8f9be78c5ed4c4c843499ca8ee463",
+      "warnings": 0,
+      "errors": [
+        "a Linux resource needs GET or a read-only GraphQL POST"
+      ]
+    },
+    {
+      "source": "apps/web-fixture/routed-items/app.contract",
+      "source_sha256": "25d929a86da195ad94d5c97e98d1ca4dfb3f9b044480a70f0fbce020f5b216b7",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.052,
+      "output_sha256": "4eca589ee3831aef1fc49eabc9939dca0dc56053e6f9e9ba5f60d165a4728cb7",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/routes/app.contract",
+      "source_sha256": "1f3e2fc19b9c34a21078115a99b01d2e5e2388e4d37d1ea39b8ec16307812843",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.041,
+      "output_sha256": "2fc0c99ef03097df165cc7dd52245b04b7ae31753bc15b969368d5f0a41f8d50",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/routes/appearance/app.contract",
+      "source_sha256": "c0f482f249ed3b5271cc602ad2dac9921558ca5994113e33a8e7bb9ca77d670b",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.063,
+      "output_sha256": "298a17f155581c9edbfee5b1aa1c14c7b410b046fd67d2abc4988646bc173897",
+      "warnings": 12,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/routes/gates/app.contract",
+      "source_sha256": "fd1bb8315bb6762406bc5f2ae971b5bc0fa2475c41ad61a20860dcc50a1e5eb2",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.029,
+      "output_sha256": "ecba2bc478b2c5bc6d6efa77a04704c0eee2c2b0db51359129c9c49bb95e15ac",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/routes/links/app.contract",
+      "source_sha256": "c88ab7112321dcfb9274082ff1a1376f1054959ba03e253a83ad8ad14aa84de5",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.041,
+      "output_sha256": "7fbcc61e1aed196a15d54aedaa1cf0138cce92ec58110959567b4759728aa557",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/routes/navigate/app.contract",
+      "source_sha256": "92757d9ef112085fbacd85d850a64a9b3600a6e5b20dc2ef8639b9202d5c90fb",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.035,
+      "output_sha256": "ef99c865e90867c32f0dbf7c3e4fa9b19a661b73f76d2cdef68b787e59c1ee17",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/saves/app.contract",
+      "source_sha256": "d0b56eac992e21ba294155086cb9f2519b1d4524075b60df5469ebaedabc7b45",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.16,
+      "output_sha256": "98c21833934357094a0f2eee9665ac8bc6c7448174fbe92881c897d6bd7e707d",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/shadow/app.contract",
+      "source_sha256": "01a368c2a489ad025d2b044d9a25f797236597661451b0092c415c85429c5f81",
+      "exit": 1,
+      "status": "refused",
+      "verdict": "findings",
+      "seconds": 0.038,
+      "output_sha256": "6393d706b800b858d4d0c4305f4c4ea92d832ae2e662d53015a65eab52b752e1",
+      "warnings": 0,
+      "errors": [
+        "unsupported Linux style BoxShadow"
+      ]
+    },
+    {
+      "source": "apps/web-fixture/sources/app.contract",
+      "source_sha256": "2f559c21611df44ceea0454ae2b6d281a39e3fafdeb24362cca4bc7c2d33d4a2",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.095,
+      "output_sha256": "9d07416ebb644e5c13f34d62464142fd33ece01bce795c37fa6204041ffe2033",
+      "warnings": 2,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/src3-constructors/app.contract",
+      "source_sha256": "34331e6f17f0e163a6ae8a68879ae739e3440938b9ba42669d9539e45e4de2ec",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.039,
+      "output_sha256": "ba6d44eafe87aa6e21c0ccfcf1eb6cff32a914fe7605c200f30000febff70aec",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/src3-items/app.contract",
+      "source_sha256": "38681320f332d75916cb02133471004b4072a68dd4336192da6d79f996b5d39e",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.053,
+      "output_sha256": "705ad6e37f1d5ac0b55dbf0d1f16b7e8fd638df4fb52d41ac1066f9e2bede674",
+      "warnings": 4,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/state-inputs/app.contract",
+      "source_sha256": "4a1c5850cc67b1f8dcdcb06bcd727224b7110bb2071d9048746661d77d749f58",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.04,
+      "output_sha256": "299b8e0f4e48097d0c3c244cdec1273a3902e013b2449b402b9ae5575de33515",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/static-blog/app.contract",
+      "source_sha256": "489c0767ef5eef1cd37baae95d2d03900d1798264777a7a551d9c674ce382551",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.091,
+      "output_sha256": "07a5a78c1bd478dc4c61e19a2ede0318dbe6360e7476fab8a1944b515237992b",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/tabs/app.contract",
+      "source_sha256": "9a0d23ee191833103320bbe1ac937a625931d68c25708cdc0d1688f21bf392cf",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.035,
+      "output_sha256": "4a63e9412703968377119dac07de86342bcd97156f5e8c69c11a4120bb9ca424",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/texts/app.contract",
+      "source_sha256": "06c4277947c94daa9b49737eb04eca031c569c3c3945d7f4c0d6b4aa9c367bf2",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.026,
+      "output_sha256": "fc8d1858bbed452c74de14a9c6d9ca479a31a6021ab50dc41dcad442708933cf",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/turn/app.contract",
+      "source_sha256": "f279d90e4a9ee056d390f279bd851332430b966e3a0b8c7ae21d1675081295ff",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.045,
+      "output_sha256": "c4e9266b25a340c1c4406db881548e882d959b3b5d315b8177769acd26232208",
+      "warnings": 2,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/turn-journey/app.contract",
+      "source_sha256": "f24a120561c2fcafae7f66f2818a10007d4ad4187525256287977cc78c8d5dd7",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.053,
+      "output_sha256": "5e065070f684adb6e782cdc8d3cfc5e30b37338e681f029f09b8cd0aa5341e88",
+      "warnings": 5,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/turn-shop/app.contract",
+      "source_sha256": "4757014d4ba0e8327d02cc504211457ed40b5be2821f19cb0b7417d46766ccc2",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.052,
+      "output_sha256": "94dc780823ecf0d789769e3103e30d3c7fc388a94b5d440fc8bb21f7450848f9",
+      "warnings": 2,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/turn-shop/back-members/app.contract",
+      "source_sha256": "fceb2bcd55f06eaf028a7d470d1e186cabdd3fa90492dc2fa3d5feffddd8f627",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.031,
+      "output_sha256": "b535109ead3751b644a72987aec6776339f76b424cdaa7a98d0181fb8042483a",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/turn-shop/push-retained/app.contract",
+      "source_sha256": "e0a13f9c790e9fd5e15fc2b19238cfd8c32c55feaa56fc146ac25c40901788ef",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.067,
+      "output_sha256": "820adce907f6f3ac3422f8c9546524ebb6c6603da33c1599759bc7febcf87b7b",
+      "warnings": 2,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/turn-startup/64/app.contract",
+      "source_sha256": "ecf6579e21bb46016f14bd03b576755ea4fa69ba28638a1dfbce0a8364528d23",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.085,
+      "output_sha256": "708b00ba5f74b2ece97421c209d5d2a02737b7e8288b5587850aa03f70520332",
+      "warnings": 2,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/turn-startup/8/app.contract",
+      "source_sha256": "1bc61ceaa98c1b6724088bcfb8f10f2d9c5177289cc6401f7e8b2a5aad686c84",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.067,
+      "output_sha256": "d21e1da2f3884b3a86b080b7bfa32998fea8c10536301afc9ff6cf631e4fcac6",
+      "warnings": 2,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/turn-startup/independent/app.contract",
+      "source_sha256": "03be9d9a242fb24599a651df113802e72c2fdff785090589f209ec00f56f28d3",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.046,
+      "output_sha256": "9eac3ac17cbe82f000bd9f4cc7a9bbc916fa06c579c2b4036ea6a14cff2793c7",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/turn-startup/owned-visit/app.contract",
+      "source_sha256": "29029c0fb9b774f372c4aa894d65ca721290410c6676661a4eca497c21045086",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.15,
+      "output_sha256": "aed2631681091a2c1efcfe010c653a2349b31a2ad0cc6b60c7c5019b3f8bf75b",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/turn-startup/slots/app.contract",
+      "source_sha256": "9e98527dc7fb1c02f50f3d47492303f4e27c40103f51f37188fccc3c0720b84c",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.137,
+      "output_sha256": "96e3f9b57caabb5595e71cc1062285a02573d7b55de8d2d4551cc7c51685310f",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/value-projections/app.contract",
+      "source_sha256": "724ba54dca49c43bf24b916019f0f0487e44273f88b37ebd0134abc66fe70168",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.03,
+      "output_sha256": "119db80fbcdf1ca1891d891b9540c502b7dabfc541d2a08ee495cf23ec10883e",
+      "warnings": 1,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/viewport-pointer/app.contract",
+      "source_sha256": "8576c9db433704f5d2312cf5403d8ebd6b1cc596d8985420c1fede84ebe82aed",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.062,
+      "output_sha256": "905d0dfbcff31329d2a76f8f18d2ee7e3872a2cae1273e1578ff8d9d42777350",
+      "warnings": 1,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/viewport-pointer/style/app.contract",
+      "source_sha256": "09d49f1701d03aa92804e089e9f64d9bdef4318896a80da8b28ee4bab3a612bc",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.03,
+      "output_sha256": "fc8ffbf0267a25c51a4229a2d804542edcf7d63d084cbd29866f12d40f56dafa",
+      "warnings": 1,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/words-beside-live/app.contract",
+      "source_sha256": "52eb2ca09d4f8f3737b21e85ae7d077c481934a71ad04b4d0098bf5467bee10c",
+      "exit": 0,
+      "status": "pass",
+      "verdict": "pass",
+      "seconds": 0.038,
+      "output_sha256": "388621f168a5034c8066b1a24343b30d16ae863f6f86f0584eb984f3259a8ee5",
+      "warnings": 0,
+      "errors": []
+    },
+    {
+      "source": "apps/web-fixture/wprops/app.contract",
+      "source_sha256": "3951225d98a190f393e5c2b0d1ed594deaad6f9c10413013df9d43eb859b881e",
+      "exit": 1,
+      "status": "refused",
+      "verdict": "findings",
+      "seconds": 0.066,
+      "output_sha256": "223ef8fe5dd5390cae31a1cd733824971256c2130ecb6696f132104aac35ed40",
+      "warnings": 0,
+      "errors": [
+        "unsupported Linux Image source \"/first.svg\""
+      ]
+    }
+  ],
+  "raw_inventory_sha256": "6b94c688fd3623583811ada935b1935935d4eb83f33f385b169370dec3ac2382"
+}
