@@ -276,16 +276,19 @@ class SceneBoxView: SceneLayerNode {
   }
 
   // Serve role, subrole, label and enabled state directly without AppKit attribute storage.
+  var axExpanded: Bool?
   override func accessibilityRole() -> NSAccessibility.Role? { axRole }
   override func accessibilitySubrole() -> NSAccessibility.Subrole? { assignedSubrole }
   override func accessibilityLabel() -> String? { axLabel.isEmpty ? nil : axLabel }
   override func isAccessibilityEnabled() -> Bool { axEnabled }
+  override func isAccessibilityExpanded() -> Bool { axExpanded ?? false }
   override func setAccessibilityRole(_ value: NSAccessibility.Role?) { axRole = value }
   override func setAccessibilitySubrole(_ value: NSAccessibility.Subrole?) {
     assignedSubrole = value
   }
   override func setAccessibilityLabel(_ value: String?) { axLabel = value ?? "" }
   override func setAccessibilityEnabled(_ value: Bool) { axEnabled = value }
+  override func setAccessibilityExpanded(_ value: Bool) { axExpanded = value }
 
   func syncAccessibility(
     role: NSAccessibility.Role, subrole: NSAccessibility.Subrole? = nil, label: String,

@@ -185,69 +185,43 @@ final class MacPrimaryTabs: NSObject {
   }
 }
 
-/// Non-interactive tracking overlay attached to sidebar section disclosure
-/// headers so the trailing chevron uses native AppKit Finder paint
-/// (`chevron.down` / `chevron.right`, template-tinted `.secondaryLabelColor`),
-/// stays hidden when idle (matching Finder), and appears on pointer hover or
-/// keyboard focus for BOTH expanded and collapsed groups without shifting
-/// layout or stealing clicks from the full header hit target.
+/// Non-interactive hover/focus tracking helper attached to sidebar section
+/// disclosure headers. Drives the existing single `SceneImageView` directly
+/// with native AppKit Finder paint (`chevron.down` / `chevron.right`, 11.0pt
+/// `.semibold`, measured against Finder's 2x Retina 20x11px / 72px solid
+/// chevron, template `.secondaryLabelColor`) with NO hidden glyph and NO
+/// overlay image view. Keeps the trailing slot reserved in every state and
+/// exposes `AXExpanded` on the full-width clickable header.
 @MainActor
 final class MacDisclosureHoverView: NSView {
-  weak var glyph: NSView?
+  weak var glyph: SceneImageView?
   weak var header: NSView?
-  private let chevronView = NSImageView()
   private var tracking: NSTrackingArea?
-  private var isHovering = false
-  private var isCollapsed = false
+  private(set) var isHovering = false
+  private(set) var isCollapsed = false
 
-  private static let symbolConfig = NSImage.SymbolConfiguration(pointSize: 9.5, weight: .bold)
-
-  override init(frame frameRect: NSRect) {
-    super.init(frame: frameRect)
-    chevronView.imageScaling = .scaleNone
-    chevronView.imageAlignment = .alignCenter
-    chevronView.contentTintColor = .secondaryLabelColor
-    chevronView.alphaValue = 0.0
-    addSubview(chevronView)
-  }
-
-  required init?(coder: NSCoder) {
-    fatalError("init(coder:) has not been implemented")
-  }
+  static let finderPointSize: CGFloat = 11.0
+  static let finderWeight: NSFont.Weight = .semibold
 
   override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-  func configure(glyph: NSView, header: NSView, collapsed: Bool) {
+  func configure(glyph: SceneImageView, header: NSView, collapsed: Bool) {
     if let old = self.glyph, old !== glyph {
       old.alphaValue = 1.0
     }
     self.glyph = glyph
     self.header = header
-    // Suppress the stretched contract SceneImageView so the native AppKit
-    // chevron owns painting exclusively.
-    glyph.alphaValue = 0.0
-    let name = collapsed ? "chevron.right" : "chevron.down"
-    if self.isCollapsed != collapsed || chevronView.image == nil {
-      self.isCollapsed = collapsed
-      if let img = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
-        .withSymbolConfiguration(Self.symbolConfig)
-      {
-        img.isTemplate = true
-        chevronView.image = img
-      }
+    self.isCollapsed = collapsed
+    glyph.setDisclosureSpec(
+      collapsed: collapsed,
+      pointSize: Self.finderPointSize,
+      weight: Self.finderWeight)
+    if let box = header as? SceneBoxView {
+      box.setAccessibilityExpanded(!collapsed)
+    } else {
+      header.setAccessibilityExpanded(!collapsed)
     }
-    layoutChevron()
     syncVisibility()
-  }
-
-  private func layoutChevron() {
-    guard let glyph else { return }
-    chevronView.frame = convert(glyph.bounds, from: glyph)
-  }
-
-  override func layout() {
-    super.layout()
-    layoutChevron()
   }
 
   override func viewDidMoveToWindow() {
@@ -303,10 +277,7 @@ final class MacDisclosureHoverView: NSView {
   }
 
   func syncVisibility() {
-    if let glyph {
-      if glyph.alphaValue != 0.0 { glyph.alphaValue = 0.0 }
-      layoutChevron()
-    }
+    guard let glyph else { return }
     let focused: Bool = {
       guard let window, let header else { return false }
       if window.firstResponder === header { return true }
@@ -316,8 +287,8 @@ final class MacDisclosureHoverView: NSView {
       return false
     }()
     let targetAlpha: CGFloat = (isHovering || focused) ? 1.0 : 0.0
-    if abs(chevronView.alphaValue - targetAlpha) > 0.01 {
-      chevronView.alphaValue = targetAlpha
+    if abs(glyph.alphaValue - targetAlpha) > 0.01 {
+      glyph.alphaValue = targetAlpha
     }
   }
 }
@@ -340,14 +311,14 @@ final class MacSidebarContainerView: NSView {
     attachDisclosureHover(hosted, depth: 0)
   }
 
-  private static func disclosureDirection(for view: NSView) -> Bool? {
-    func check(_ v: NSView) -> Bool? {
+  private static func disclosureTarget(for view: NSView) -> (SceneImageView, Bool)? {
+    func check(_ v: NSView) -> (SceneImageView, Bool)? {
       if let scene = v as? SceneImageView {
         let s = scene.symbolSource.hasPrefix("sf/")
           ? String(scene.symbolSource.dropFirst(3))
           : scene.symbolSource
-        if s == "chevron.down" { return false }
-        if s == "chevron.forward" || s == "chevron.right" { return true }
+        if s == "chevron.down" { return (scene, false) }
+        if s == "chevron.forward" || s == "chevron.right" { return (scene, true) }
       }
       return nil
     }
@@ -367,8 +338,7 @@ final class MacSidebarContainerView: NSView {
     // Detect compact section headers carrying a single trailing disclosure chevron.
     if parent.bounds.width >= 120 && parent.bounds.height > 12 && parent.bounds.height <= 36 {
       var existingTracker: MacDisclosureHoverView?
-      var trailingGlyph: NSView?
-      var trailingCollapsed = false
+      var trailingTarget: (SceneImageView, Bool)?
       var foundMultiple = false
       for child in parent.subviews {
         if let tracker = child as? MacDisclosureHoverView {
@@ -377,14 +347,13 @@ final class MacSidebarContainerView: NSView {
         }
         if child.bounds.width <= 18 && child.bounds.height <= 18
           && child.frame.midX > parent.bounds.width * 0.65,
-          let collapsed = Self.disclosureDirection(for: child)
+          let found = Self.disclosureTarget(for: child)
         {
-          if trailingGlyph != nil { foundMultiple = true; break }
-          trailingGlyph = child
-          trailingCollapsed = collapsed
+          if trailingTarget != nil { foundMultiple = true; break }
+          trailingTarget = found
         }
       }
-      if !foundMultiple, let glyph = trailingGlyph {
+      if !foundMultiple, let (glyph, collapsed) = trailingTarget {
         let tracker = existingTracker ?? {
           let t = MacDisclosureHoverView(frame: parent.bounds)
           t.autoresizingMask = [.width, .height]
@@ -392,7 +361,7 @@ final class MacSidebarContainerView: NSView {
           return t
         }()
         if tracker.frame != parent.bounds { tracker.frame = parent.bounds }
-        tracker.configure(glyph: glyph, header: parent, collapsed: trailingCollapsed)
+        tracker.configure(glyph: glyph, header: parent, collapsed: collapsed)
         return
       }
     }
