@@ -6,18 +6,24 @@ on:
       - '.github/workflows/wearos-native-admission.yml'
       - 'android/hybrid/**'
       - 'docs/wearos-exact3/**'
+  push:
+    branches: [ben/wearos-exact3-native]
+    paths:
+      - '.github/workflows/wearos-native-admission.yml'
+      - 'android/hybrid/**'
+      - 'docs/wearos-exact3/**'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: wear-native-${{ github.ref }}
+  group: wear-native-admission
   cancel-in-progress: true
 
 jobs:
   exact:
-    if: github.event_name == 'workflow_dispatch' || github.head_ref == 'ben/wearos-exact3-native'
+    if: github.event_name == 'workflow_dispatch' || github.head_ref == 'ben/wearos-exact3-native' || github.ref == 'refs/heads/ben/wearos-exact3-native'
     runs-on: ubuntu-24.04
     timeout-minutes: 65
     env:
@@ -135,7 +141,7 @@ jobs:
           if-no-files-found: warn
 
   stock:
-    if: github.event_name == 'workflow_dispatch' || github.head_ref == 'ben/wearos-exact3-native'
+    if: github.event_name == 'workflow_dispatch' || github.head_ref == 'ben/wearos-exact3-native' || github.ref == 'refs/heads/ben/wearos-exact3-native'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -171,34 +177,118 @@ jobs:
           grep -F "$image" dist/stock/sdk-list.txt || { echo 'Pinned Wear OS image unavailable' > dist/stock/capture-blocked.txt; exit 1; }
           "$sdkmanager" --install emulator platform-tools "$image"
           "$avdmanager" list device > dist/stock/devices.txt
-          device=$(sed -n 's/.*or "\([^"]*wear[^"]*\)".*/\1/p' dist/stock/devices.txt | head -1)
-          test -n "$device" || { echo 'No SDK-provided Wear device profile' > dist/stock/capture-blocked.txt; exit 1; }
-          printf 'no\n' | "$avdmanager" create avd --name stock-wear --package "$image" --device "$device"
-          "$ANDROID_HOME/emulator/emulator" -avd stock-wear -no-window -no-audio -no-snapshot -gpu swiftshader_indirect > dist/stock/emulator.log 2>&1 &
-          trap 'adb -s emulator-5554 emu kill || true' EXIT
-          export ANDROID_SERIAL=emulator-5554
-          timeout 180 adb wait-for-device
-          for n in $(seq 1 120); do
-            [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ] && break
-            sleep 2
+          mapfile -t devices < <(sed -n 's/.*or "\([^"]*wear[^"]*\)".*/\1/p' dist/stock/devices.txt | sort -u)
+          (("${#devices[@]}" > 0)) || { echo 'No SDK-provided Wear device profile' > dist/stock/capture-blocked.txt; exit 1; }
+          for device in "${devices[@]}"; do
+            case "$device" in *round*|*square*|*rect*) ;; *) continue ;; esac
+            out="dist/stock/$device"
+            mkdir -p "$out"
+            printf 'no\n' | "$avdmanager" create avd --force --name stock-wear --package "$image" --device "$device"
+            "$ANDROID_HOME/emulator/emulator" -avd stock-wear -no-window -no-audio -no-snapshot -gpu swiftshader_indirect > "$out/emulator.log" 2>&1 &
+            emulator_pid=$!
+            export ANDROID_SERIAL=emulator-5554
+            trap 'adb -s emulator-5554 emu kill || true; kill "$emulator_pid" 2>/dev/null || true' EXIT
+            timeout 180 adb wait-for-device
+            for n in $(seq 1 120); do
+              [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ] && break
+              sleep 2
+            done
+            test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1
+            adb shell pm list features | grep -q 'android.hardware.type.watch'
+            adb install -r dist/stock/compose-starter.apk
+            adb shell am start -W -n com.example.android.wearable.composestarter/.presentation.MainActivity | tee "$out/launch.txt"
+            grep -q 'Status: ok' "$out/launch.txt"
+            sleep 3
+            adb shell dumpsys activity activities > "$out/activity.txt"
+            grep -E 'ResumedActivity.*com.example.android.wearable.composestarter|topResumedActivity.*com.example.android.wearable.composestarter' "$out/activity.txt"
+            adb exec-out screencap -p > "$out/stock.png"
+            adb shell getprop ro.build.fingerprint > "$out/fingerprint.txt"
+            adb shell wm size > "$out/size.txt"
+            adb shell wm density > "$out/density.txt"
+            adb shell am get-config > "$out/config.txt"
+            adb shell settings get system font_scale > "$out/font-scale.txt"
+            sha256sum "$out/stock.png" >> dist/stock/sha256.txt
+            adb emu kill
+            wait "$emulator_pid" || true
+            trap - EXIT
+            "$avdmanager" delete avd --name stock-wear
           done
-          test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1
-          adb shell pm list features | grep -q 'android.hardware.type.watch'
-          adb install -r dist/stock/compose-starter.apk
-          adb shell am start -W -n com.example.android.wearable.composestarter/.presentation.MainActivity | tee dist/stock/launch.txt
-          grep -q 'Status: ok' dist/stock/launch.txt
-          sleep 3
-          adb shell dumpsys activity activities > dist/stock/activity.txt
-          grep -E 'ResumedActivity.*com.example.android.wearable.composestarter|topResumedActivity.*com.example.android.wearable.composestarter' dist/stock/activity.txt
-          adb exec-out screencap -p > dist/stock/stock.png
-          adb shell getprop ro.build.fingerprint > dist/stock/fingerprint.txt
-          adb shell wm size > dist/stock/size.txt
-          adb shell wm density > dist/stock/density.txt
-          adb shell am get-config > dist/stock/config.txt
-          sha256sum dist/stock/stock.png >> dist/stock/sha256.txt
+          test -n "$(find dist/stock -name stock.png -print -quit)" || { echo 'No SDK profile ID matched a known round/square/rectangular shape' > dist/stock/capture-blocked.txt; exit 1; }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
           name: stock-wear-material3-reference
           path: dist/stock/
+          if-no-files-found: warn
+
+  paired-arm64:
+    # The same ARM64 APK and unmodified stock example on the same ACTUAL
+    # emulator. This runner may lack nested KVM or an ARM64 Wear image; report
+    # that external blocker instead of using an incompatible x86 emulator.
+    needs: [exact, stock]
+    if: always() && needs.exact.result == 'success'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: exact-wear-native-admission
+          path: proof/exact
+      - uses: actions/download-artifact@v8
+        with:
+          name: stock-wear-material3-reference
+          path: proof/stock
+      - name: Require real ARM64 Wear emulator and capture paired originals
+        run: |
+          set -euo pipefail
+          mkdir -p dist/pairs
+          test -e /dev/kvm || { echo 'ARM64 runner has no KVM' > dist/pairs/blocked.txt; exit 1; }
+          sudo chmod 666 /dev/kvm
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          test -n "$sdk" && test -x "$sdk/cmdline-tools/latest/bin/sdkmanager" || { echo 'ARM64 Android SDK tools unavailable' > dist/pairs/blocked.txt; exit 1; }
+          sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          avdmanager="$sdk/cmdline-tools/latest/bin/avdmanager"
+          image='system-images;android-36;android-wear;arm64-v8a'
+          "$sdkmanager" --list > dist/pairs/sdk-list.txt
+          grep -F "$image" dist/pairs/sdk-list.txt || { echo 'Pinned ARM64 Wear image unavailable' > dist/pairs/blocked.txt; exit 1; }
+          "$sdkmanager" --install emulator platform-tools "$image"
+          export PATH="$sdk/platform-tools:$PATH"
+          "$sdk/emulator/emulator" -accel-check | tee dist/pairs/acceleration.txt
+          git init stock-pinned
+          git -C stock-pinned remote add origin https://github.com/android/wear-os-samples.git
+          git -C stock-pinned fetch --depth=1 origin 38242717a0b173bf7e1fd562e14277907056da91
+          git -C stock-pinned checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$(cat proof/exact/exact-commit.txt)"
+          "$avdmanager" list device > dist/pairs/devices.txt
+          mapfile -t devices < <(sed -n 's/.*or "\([^"]*wear[^"]*\)".*/\1/p' dist/pairs/devices.txt | sort -u)
+          for device in "${devices[@]}"; do
+            case "$device" in *round*|*square*|*rect*) ;; *) continue ;; esac
+            printf 'no\n' | "$avdmanager" create avd --force --name exact-wear --package "$image" --device "$device"
+            "$sdk/emulator/emulator" -avd exact-wear -no-window -no-audio -no-snapshot -gpu swiftshader_indirect > "dist/pairs/$device-emulator.log" 2>&1 &
+            emulator_pid=$!
+            export ANDROID_SERIAL=emulator-5554
+            trap 'adb -s emulator-5554 emu kill || true; kill "$emulator_pid" 2>/dev/null || true' EXIT
+            timeout 180 adb wait-for-device
+            for n in $(seq 1 120); do
+              [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ] && break
+              sleep 2
+            done
+            test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1
+            adb shell getprop ro.product.cpu.abilist | grep -q arm64-v8a
+            python3 docs/wearos-exact3/capture_pair.py --serial emulator-5554 --stock-source stock-pinned --stock-apk proof/stock/compose-starter.apk --exact-apk proof/exact/exact-hello-wear.apk --exact-component com.exact.hello/exact.android.ExactActivity --exact-commit "$(git rev-parse HEAD)" --exact-contract apps/hello/app.contract --out "dist/pairs/$device"
+            adb emu kill
+            wait "$emulator_pid" || true
+            trap - EXIT
+            "$avdmanager" delete avd --name exact-wear
+          done
+          test -n "$(find dist/pairs -name exact.png -print -quit)" || { echo 'No SDK profile ID matched a known watch shape' > dist/pairs/blocked.txt; exit 1; }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: paired-wear-native-emulator
+          path: dist/pairs/
           if-no-files-found: warn
