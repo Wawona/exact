@@ -67,6 +67,7 @@ pub use exact_core_engine::{AudioEvent, AudioTrack};
 #[cfg(feature = "range-text")]
 pub use exact_core_engine::{ReplacementSelection, TextReplacement};
 pub use frame::{Frame, Picture, Rect};
+pub use exact_plan::Plan;
 pub use host::{After, Calls, Host, Http, Keyboard, Leave, Pictures, Search, TOUCH_SLOP};
 pub use keys::{Held, Key, Keys};
 pub use paint::Painted;
