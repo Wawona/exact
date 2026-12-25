@@ -29,8 +29,10 @@ final class MacToolbarHost: NSObject, NSToolbarDelegate, NSToolbarItemValidation
   weak var host: SessionView?
   private(set) var toolbar: NSToolbar
   private var items: [ItemSpec] = []
+  private var trailingGroupSpecs: [ItemSpec] = []
   private(set) var searchItem: NSToolbarItem?
   private var showBackButton = false
+  var showSidebarToggle = false
   var confirmingField: (id: UInt32, generation: UInt32)?
   var back: (id: UInt32, enabled: Bool)? {
     didSet {
@@ -57,35 +59,64 @@ final class MacToolbarHost: NSObject, NSToolbarDelegate, NSToolbarItemValidation
   }
 
   /// Keep Back visible but disabled while the root withholds it.
-  func sync(items newItems: [ItemSpec], showBack: Bool, search: NSToolbarItem? = nil) {
+  func sync(
+    items newItems: [ItemSpec], showBack: Bool, search: NSToolbarItem? = nil,
+    showSidebar: Bool = false
+  ) {
     if let item = toolbar.items.first, item.itemIdentifier == Self.backId {
       item.isEnabled = validateToolbarItem(item)
     }
-    guard newItems != items || showBack != showBackButton || search !== searchItem else { return }
+    guard
+      newItems != items || showBack != showBackButton || search !== searchItem
+        || showSidebar != showSidebarToggle
+    else { return }
     items = newItems
     showBackButton = showBack
+    showSidebarToggle = showSidebar
+    let trailingIcons = newItems.filter { !$0.leading && $0.symbolName != nil }
+    trailingGroupSpecs = trailingIcons.count >= 2 ? trailingIcons : []
     // Leave the live field and its shared editor in the toolbar as actions change.
-    let start = showBack && toolbar.items.first?.itemIdentifier == Self.backId ? 1 : 0
     let keptSearch = search != nil && search === searchItem ? 1 : 0
-    while toolbar.items.count > start + keptSearch {
-      toolbar.removeItem(at: start)
+    let keepStart = (showBack && toolbar.items.first?.itemIdentifier == Self.backId) ? 1 : 0
+    while toolbar.items.count > keepStart + keptSearch {
+      toolbar.removeItem(at: keepStart)
     }
     searchItem = search
     let next = toolbarDefaultItemIdentifiers(toolbar)
-    for index in start..<(next.count - keptSearch) {
+    for index in keepStart..<(next.count - keptSearch) {
       toolbar.insertItem(withItemIdentifier: next[index], at: index)
     }
   }
 
   private var identifiers: [NSToolbarItem.Identifier] {
-    items.map { NSToolbarItem.Identifier($0.identifier) }
-      + (searchItem.map { [$0.itemIdentifier] } ?? [])
+    var out: [NSToolbarItem.Identifier] = []
+    if showSidebarToggle {
+      out.append(.flexibleSpace)
+      out.append(.toggleSidebar)
+      out.append(.sidebarTrackingSeparator)
+      out.append(.flexibleSpace)
+    }
+    let groupedIds = Set(trailingGroupSpecs.map(\.identifier))
+    var emittedGroup = false
+    for spec in items {
+      if groupedIds.contains(spec.identifier) {
+        if !emittedGroup {
+          out.append(Self.trailingGroupId)
+          emittedGroup = true
+        }
+      } else {
+        out.append(NSToolbarItem.Identifier(spec.identifier))
+      }
+    }
+    if let searchItem { out.append(searchItem.itemIdentifier) }
+    return out
   }
 
   private static let backId = NSToolbarItem.Identifier("exact.nav.back")
+  private static let trailingGroupId = NSToolbarItem.Identifier("exact.nav.trailing.group")
 
   func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-    [Self.backId] + identifiers
+    [Self.backId, .toggleSidebar, .sidebarTrackingSeparator, Self.trailingGroupId] + identifiers
   }
 
   func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -97,6 +128,32 @@ final class MacToolbarHost: NSObject, NSToolbarDelegate, NSToolbarItemValidation
     willBeInsertedIntoToolbar flag: Bool
   ) -> NSToolbarItem? {
     if itemIdentifier == searchItem?.itemIdentifier { return searchItem }
+    if itemIdentifier == Self.trailingGroupId, !trailingGroupSpecs.isEmpty {
+      let cfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
+      let images = trailingGroupSpecs.compactMap { spec -> NSImage? in
+        guard let name = spec.symbolName,
+          let img = NSImage(systemSymbolName: name, accessibilityDescription: spec.title)
+        else { return nil }
+        return img.withSymbolConfiguration(cfg) ?? img
+      }
+      guard images.count == trailingGroupSpecs.count else { return nil }
+      let group = NSToolbarItemGroup(
+        itemIdentifier: itemIdentifier, images: images, selectionMode: .momentary,
+        labels: [], target: self,
+        action: #selector(handleTrailingGroup(_:)))
+      group.controlRepresentation = .automatic
+      group.isBordered = true
+      group.isNavigational = false
+      for (idx, spec) in trailingGroupSpecs.enumerated() where group.subitems.indices.contains(idx)
+      {
+        let sub = group.subitems[idx]
+        sub.tag = Int(spec.nodeId)
+        sub.isEnabled = spec.enabled
+        sub.toolTip = spec.toolTip ?? spec.title
+        sub.label = spec.title
+      }
+      return group
+    }
     if itemIdentifier == Self.backId {
       let item = NSToolbarItem(itemIdentifier: itemIdentifier)
       item.label = "Back"
@@ -139,6 +196,17 @@ final class MacToolbarHost: NSObject, NSToolbarDelegate, NSToolbarItemValidation
       let item = sender as? NSToolbarItem, item === toolbar.items.first, item.isEnabled
     else { return }
     _ = host.performNavigationBack()
+  }
+
+  @objc private func handleTrailingGroup(_ sender: Any?) {
+    guard let host, !host.routeSheets.transitioning, macInputWindow(host)?.toolbar === toolbar,
+      let group = sender as? NSToolbarItemGroup
+    else { return }
+    let idx = group.selectedIndex
+    guard trailingGroupSpecs.indices.contains(idx) else { return }
+    let spec = trailingGroupSpecs[idx]
+    guard spec.enabled else { return }
+    _ = host.performAccessiblePress(spec.nodeId)
   }
 
   @objc private func handleItem(_ sender: AnyObject?) {

@@ -658,10 +658,15 @@ fn emit_field_and_tier2_links(selected: &SelectedPlan, swift: &mut String) {
     }
     let recipient = |source| optional(selected.recipient_fields, source);
     swift_sources!(swift; selected.field => [
-        r#"@MainActor func makeMacFieldView(_ id: UInt32, multiline: Bool, hints: MacFieldHints?, host: SessionView) -> (NSView, Bool) {
+        r#"@MainActor func makeMacFieldView(_ id: UInt32, multiline: Bool, hints: MacFieldHints?, host: SessionView, isSearch: Bool = false) -> (NSView, Bool) {
   if multiline { return SceneTextAreaScroll.mount(id, in: host) }
   if hints?.secure == 1 {
     let field = SceneSecureTextField(nodeId: id, frame: .zero)
+    field.host = host
+    return (field, false)
+  }
+  if isSearch {
+    let field = SceneSearchField(nodeId: id, frame: .zero)
     field.host = host
     return (field, false)
   }
@@ -671,8 +676,9 @@ fn emit_field_and_tier2_links(selected: &SelectedPlan, swift: &mut String) {
   field.host = host
   return (field, false)
 }
-func matchesMacFieldView(_ view: NSView, multiline: Bool, hints: MacFieldHints?) -> Bool {
+func matchesMacFieldView(_ view: NSView, multiline: Bool, hints: MacFieldHints?, isSearch: Bool = false) -> Bool {
   if multiline { return view is SceneTextAreaScroll }
+  if isSearch { return view is SceneSearchField }
 "#,
         recipient("  if hints?.multiple == 1 { return view is SceneRecipientField }\n"),
         r#"  return hints?.secure == 1 ? (view is SceneSecureTextField) : (view is SceneTextField)
@@ -705,6 +711,7 @@ func matchesMacFieldView(_ view: NSView, multiline: Bool, hints: MacFieldHints?)
     field.textColor = color
     field.applyPlaceholder(hints?.placeholder ?? "", colour: phColor, dark: dark)
     (field as? SceneTextField)?.fieldHints = hints
+    (field as? SceneSearchField)?.fieldHints = hints
 "#,
         recipient("    (field as? SceneRecipientField)?.configure(snapshot, hints: hints)\n"),
         r#"    if macFieldSettled(host, node) { draft.applyControlledValue(snapshot.text(id)) }
@@ -735,8 +742,8 @@ func matchesMacFieldView(_ view: NSView, multiline: Bool, hints: MacFieldHints?)
   return true
 }
 "#
-    ] else r#"@inline(__always) func makeMacFieldView(_ id: UInt32, multiline: Bool, hints: MacFieldHints?, host: SessionView) -> (NSView, Bool) { (SceneBoxView(nodeId: id, frame: .zero), false) }
-@inline(__always) func matchesMacFieldView(_ view: NSView, multiline: Bool, hints: MacFieldHints?) -> Bool { false }
+    ] else r#"@inline(__always) func makeMacFieldView(_ id: UInt32, multiline: Bool, hints: MacFieldHints?, host: SessionView, isSearch: Bool = false) -> (NSView, Bool) { (SceneBoxView(nodeId: id, frame: .zero), false) }
+@inline(__always) func matchesMacFieldView(_ view: NSView, multiline: Bool, hints: MacFieldHints?, isSearch: Bool = false) -> Bool { false }
 @inline(__always) func configureMacFieldView(
   _ view: NSView, _ id: UInt32, _ node: ExactSceneNode, _ snapshot: Snapshot, _ host: SessionView,
   _ disabled: Bool, _ inert: Bool, _ testId: String?, _ fonts: inout MacUpdateFonts

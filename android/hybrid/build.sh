@@ -1413,6 +1413,13 @@ fi
     cp dex/classes*.dex .
     zip -q -0 -u unsigned.apk classes*.dex
     zip -q -0 -u unsigned.apk lib/arm64-v8a/libexact_android.so
+    if [ -d "$app_dir/modules" ]; then
+        for jni_so in "$app_dir"/modules/*/android/jniLibs/arm64-v8a/*.so; do
+            [ -f "$jni_so" ] || continue
+            cp "$jni_so" "$stage/lib/arm64-v8a/$(basename "$jni_so")"
+            zip -q -0 -u unsigned.apk "lib/arm64-v8a/$(basename "$jni_so")"
+        done
+    fi
     if [ -f lib/arm64-v8a/libexact_surface.so ]; then
         zip -q -0 -u unsigned.apk lib/arm64-v8a/libexact_surface.so
     fi

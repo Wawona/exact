@@ -166,6 +166,9 @@ fn swift_imports(work: &Path) -> Vec<String> {
 
 fn frameworks(s: &SelectedPlan) -> Vec<String> {
     let mut names = vec!["AppKit", "CoreText", "QuartzCore", "Security"];
+    if s.form_controls && s.native_hints {
+        names.push("SwiftUI");
+    }
     names.extend(s.archive_plan.images.then_some("ImageIO"));
     names.extend(s.webview.then_some("WebKit"));
     names.extend((s.video || s.worlds).then_some("AVFoundation"));
@@ -204,6 +207,7 @@ fn host_sources(s: &SelectedPlan, work: &Path, calls: bool) -> Vec<PathBuf> {
         (s.form_controls && s.native_hints, "FormControls"),
         (shadow, "BoxShadow"),
         (chrome, "Chrome"),
+        (chrome, "MacSidebarSplit"),
         (s.field, "DragDrop"),
         (s.origin && s.account.is_none(), "OriginStartup"),
         (s.video, "VideoView"),

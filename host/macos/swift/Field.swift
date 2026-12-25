@@ -47,6 +47,11 @@ struct MacWritingSettings: Equatable {
   let edges = macFieldInsets(snapshot, node.node)
   let restoreNative: Bool
   if let field = view as? NSTextField {
+    if field is SceneSearchField {
+      if !field.isBezeled { field.isBezeled = true }
+      if field.drawsBackground { field.drawsBackground = false }
+      return
+    }
     restoreNative = !bare && !field.isBezeled
     if field.isBezeled == bare {
       field.isBezeled = !bare
@@ -238,6 +243,63 @@ final class SceneTextFieldCell: NSTextFieldCell, MacInsetCell {
     super.select(
       withFrame: contentRect(rect), in: controlView, editor: textObj, delegate: delegate,
       start: selStart, length: selLength)
+  }
+}
+
+final class SceneSearchField: NSSearchField, NSSearchFieldDelegate, MacBorderSurface, MacSingleLine {
+  var edgeLayers: MacBorderLayers?
+
+  override func layout() {
+    super.layout()
+    edgeLayers?.layout(self)
+  }
+
+  let nodeId: UInt32
+  let selectionWatch = MacFieldSelection()
+  weak var host: SessionView?
+  var writingValue = false
+  var leavingFocus = false
+  var pendingValue: String?
+  var lastAuthoredValue = ""
+  var changeOnly = false
+  var fieldHints: MacFieldHints? {
+    didSet {
+      MacWritingSettings(fieldHints).apply(
+        to: activeEditor, replacing: MacWritingSettings(oldValue))
+    }
+  }
+
+  init(nodeId: UInt32, frame: NSRect = .zero) {
+    self.nodeId = nodeId
+    super.init(frame: frame)
+    wantsLayer = true
+    isEditable = true
+    isSelectable = true
+    isBezeled = true
+    bezelStyle = .roundedBezel
+    drawsBackground = false
+    controlSize = .regular
+    focusRingType = .default
+    sendsWholeSearchString = false
+    sendsSearchStringImmediately = true
+    delegate = self
+  }
+
+  required init?(coder: NSCoder) { preconditionFailure("create SceneSearchField programmatically") }
+
+  override func becomeFirstResponder() -> Bool {
+    guard super.becomeFirstResponder() else { return false }
+    lineFocused()
+    return true
+  }
+
+  func controlTextDidBeginEditing(_ obj: Notification) {
+    host?.deliverFieldFocus(nodeId: nodeId, focused: true)
+  }
+  func controlTextDidChange(_ obj: Notification) { lineChanged() }
+  func controlTextDidEndEditing(_ obj: Notification) { lineEnded() }
+  func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
+    handleLineCommand(sel, in: textView)
   }
 }
 

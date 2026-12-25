@@ -668,11 +668,16 @@ extension SessionView {
         CGPoint(x: CGFloat(node.x) + abs.x, y: CGFloat(node.y) + abs.y), grid
       )
     }
+    syncMacWindowSplit(self, snapshot)
     var placedCount = 0
     for id in placementIds {
       guard let view = views[id], let node = snapshot.node(id) else { continue }
       placedCount += 1
       let extentDirty = whole || dialogsChanged || scrollExtentDirty.contains(id)
+      if macWindowSplitOwnsSidebar(self, view) {
+        updateAppScrollExtent(view, snapshot.scrollExtent(id), extentDirty: extentDirty)
+        continue
+      }
       if macosHasDialogs && isExternallyHostedAppDialog(self, id) {
         if let pane = routeOwners.pane(id, node.generation) {
           placeDialog(view, id, snapshot, pane)
@@ -976,13 +981,20 @@ extension SessionView {
     case .field:
       let multiline = (node.flags & SceneFlag.fieldMultiline) != 0
       let hints = multiline ? nil : snapshotFieldHints(snapshot, id)
+      let fh: ExactSceneFieldHints? = multiline ? nil : snapshot.row(id, .fieldhints)
+      let isSearch =
+        !multiline
+        && ((snapshot.row(id, .authored) as ExactSceneAuthored?)?.role == SceneRole.searchbox.rawValue
+          || fh?.keyboard == 7
+          || fh?.returnkey == 4)
       if let existing,
-        matchesMacFieldView(existing, multiline: multiline, hints: hints)
+        matchesMacFieldView(existing, multiline: multiline, hints: hints, isSearch: isSearch)
       {
         return (existing, false)
       }
       retireView(id)
-      let (field, reused) = makeMacFieldView(id, multiline: multiline, hints: hints, host: self)
+      let (field, reused) = makeMacFieldView(
+        id, multiline: multiline, hints: hints, host: self, isSearch: isSearch)
       return install(field, reused: reused)
     case .scroll:
       return reuse(isMacScrollView) { makeMacScrollView(id, host: self) }

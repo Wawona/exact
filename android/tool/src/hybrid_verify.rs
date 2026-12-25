@@ -819,6 +819,12 @@ pub(crate) fn verify_hybrid_with(
                     sizes.android_library = len;
                 }
             }
+            name if name.starts_with("lib/arm64-v8a/") && name.ends_with(".so") => {
+                item.require_stored("zip -0")?;
+                let _headers = elf(item.data)?;
+                sizes.resources += len;
+                continue;
+            }
             WORLD_NAME_ASSET => {
                 if item.method != 0 {
                     bail!("{WORLD_NAME_ASSET} must be stored uncompressed");
