@@ -1486,3 +1486,33 @@ fn seeded_route_presentation_admits_only_implemented_values() {
             .unwrap();
     assert!(describe(&dir, &unsupported, false).is_err());
 }
+
+#[test]
+fn seeded_grouped_switch_keeps_gtk_stock_size_not_the_mac_metric() {
+    let (dir, _) = app("hello");
+    let source = r#"
+component App
+  state enabled = true
+  view
+    list listStyle="inset-grouped"
+      section
+        row
+          text "Enabled"
+          input type="checkbox" switch checked=enabled aria-label="Enabled"
+"#;
+    let plan = contract::compile(source).unwrap();
+    assert!(plan
+        .bindings
+        .iter()
+        .any(|binding| exact_core_plan::implicit_control_size(&binding)));
+    assert!(describe(&dir, &plan, false).is_ok());
+    let authored = contract::compile(
+        r#"
+component App
+  view
+    button "Go" appearance="auto" -exact-control-size="small"
+"#,
+    )
+    .unwrap();
+    assert!(describe(&dir, &authored, false).is_err());
+}

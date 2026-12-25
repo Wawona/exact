@@ -920,6 +920,13 @@ fn admit<const MOTION: bool, const DATA: bool>(app: &mut App, p: &Plan) -> Resul
             BindingKind::Style => {
                 use StyleId::*;
                 let style = StyleId::from_bit(b.id.into()).ok_or("unknown style")?;
+                // Grouped switches carry a compiler-implied Mac sizing metric.
+                // The neutral column leaves that metric unset; GTK uses its own
+                // stock GtkSwitch size. Never admit an authored size override
+                // that the GTK presenter does not implement.
+                if exact_core_plan::implicit_control_size(&b) {
+                    continue;
+                }
                 if style == Transition && sheets.contains(&(index as u32)) {
                     continue;
                 }
