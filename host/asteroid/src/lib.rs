@@ -13,7 +13,7 @@ mod region;
 
 pub mod qt;
 pub use geometry::{SafeSpan, WatchShape, WatchViewport};
-pub use region::{WatchInsets, WatchOcclusion, WatchRegion};
+pub use region::{ControlBand, WatchInsets, WatchOcclusion, WatchRegion};
 
 pub use exact_linux::{
     After, Answer, Calls, Direction, Frame, Held, Host, Http, HttpAnswer, Key, Keyboard, Keys,

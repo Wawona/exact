@@ -16,6 +16,18 @@ pub struct WatchInsets {
     pub bottom: u32,
 }
 
+/// One ordered horizontal control band, entirely inside the application touch region.
+/// The visual background may extend past these bounds; controls may not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ControlBand {
+    /// Inclusive top logical pixel.
+    pub top: u32,
+    /// Exclusive bottom logical pixel.
+    pub bottom: u32,
+    /// Safe horizontal interval at every vertical coordinate of the band.
+    pub span: SafeSpan,
+}
+
 /// Explicit physical display obstruction. These are capabilities, not
 /// guesses based on device names or the aspect ratio.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -239,6 +251,65 @@ impl WatchRegion {
         best
     }
 
+    /// Fit an ordered sequence of rows to independently measured horizontal spans.
+    /// Each row receives enough room for its requested count of contiguous
+    /// minimum-width controls and an optional inter-control gap. Prefer the
+    /// largest common touch height, then the greatest summed safe width,
+    /// then a centered layout. No shape is inferred and no row is clipped.
+    /// This bounded reference solver is intended for small wearable grids,
+    /// not an arbitrary desktop layout or scroll container.
+    pub fn fit_ordered_control_bands(
+        &self,
+        counts: &[u32],
+        min_width: u32,
+        min_height: u32,
+        gap: u32,
+    ) -> Option<Vec<ControlBand>> {
+        let (w, h) = self.viewport.size();
+        if counts.is_empty() || counts.len() > 32 || w > 2048 || h > 2048
+            || min_width == 0 || min_height == 0 {
+            return None;
+        }
+        let required: Vec<u32> = counts.iter().map(|&count| {
+            count.checked_mul(min_width)?
+                .checked_add(count.checked_sub(1)?.checked_mul(gap)?)
+        }).collect::<Option<_>>()?;
+        let rows = counts.len() as u32;
+        let gaps = (rows - 1).checked_mul(gap)?;
+        let available = h.checked_sub(self.insets.top)?.checked_sub(self.insets.bottom)?;
+        let max_height = available.checked_sub(gaps)? / rows;
+        if max_height < min_height || required.iter().any(|&n| n > w) {
+            return None;
+        }
+        for height in (min_height..=max_height).rev() {
+            let total = height * rows + gaps;
+            let mut best: Option<(u32, u32, Vec<ControlBand>)> = None;
+            for start in self.insets.top..=h - self.insets.bottom - total {
+                let mut result = Vec::with_capacity(counts.len());
+                let mut width_sum = 0;
+                for (index, &needed) in required.iter().enumerate() {
+                    let top = start + index as u32 * (height + gap);
+                    let bottom = top + height;
+                    let Some(span) = self.safe_spans(top, bottom, 0).into_iter()
+                        .filter(|x| x.right - x.left >= needed)
+                        .max_by_key(|s| (s.right - s.left, u32::MAX - (s.left + s.right).abs_diff(w)))
+                    else { break; };
+                    width_sum += span.right - span.left;
+                    result.push(ControlBand { top, bottom, span });
+                }
+                if result.len() != counts.len() { continue; }
+                let center_distance = (2 * start + total).abs_diff(h);
+                if best.as_ref().is_none_or(|(sum, distance, _)| {
+                    width_sum > *sum || (width_sum == *sum && center_distance < *distance)
+                }) {
+                    best = Some((width_sum, center_distance, result));
+                }
+            }
+            if let Some((_, _, rows)) = best { return Some(rows); }
+        }
+        None
+    }
+
     /// Conservative, possibly disjoint horizontal spans safe for a complete
     /// control band. A physical circular hole is conservatively subtracted
     /// using its bounding box across the vertical band; no control edge can
@@ -425,6 +496,41 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn ordered_bands_preserve_stock_five_key_rows_on_small_round_display() {
+        for (_, region) in profiles().into_iter().take(4) {
+            let rows = region.fit_ordered_control_bands(&[1, 5, 5, 5, 3], 40, 32, 2)
+                .expect("five-key rows must fit these unblocked displays");
+            for (row, count) in rows.iter().zip([1, 5, 5, 5, 3]) {
+                assert!(row.span.right - row.span.left >= count * 40 + (count - 1) * 2);
+                assert!(row.bottom - row.top >= 32);
+                for y in row.top..row.bottom {
+                    for x in row.span.left..row.span.right {
+                        assert!(region.admits_app_touch(f64::from(x) + 0.5, f64::from(y) + 0.5));
+                    }
+                }
+            }
+            assert!(rows.windows(2).all(|p| p[0].bottom + 2 <= p[1].top));
+        }
+        let round = &profiles()[0].1;
+        let rows = round.fit_ordered_control_bands(&[1, 5, 5, 5, 3], 40, 32, 2).unwrap();
+        assert_ne!(rows[0].span, rows[2].span);
+        assert!(round.fit_ordered_control_bands(&[1, 6, 6, 6, 3], 40, 32, 2).is_none());
+    }
+
+    #[test]
+    fn ordered_bands_refuse_small_or_fully_reserved_touch_region() {
+        let tiny = WatchRegion::unobstructed(WatchViewport::parse("120x120", "round").unwrap());
+        assert!(tiny.fit_ordered_control_bands(&[1, 5, 5, 5, 3], 40, 32, 2).is_none());
+        let reserved = WatchRegion::new(
+            WatchViewport::parse("240x240", "round").unwrap(),
+            WatchInsets { left: 45, right: 45, top: 8, bottom: 8 },
+            vec![],
+        ).unwrap();
+        assert!(reserved.fit_ordered_control_bands(&[1, 5, 5, 5, 3], 40, 32, 2).is_none());
+        assert!(reserved.fit_ordered_control_bands(&[1, 3, 3], 40, 32, 2).is_some());
     }
 
     #[test]
