@@ -20,41 +20,46 @@ Application {
             id: rows
             width: parent.width
             ExactActionRow {
+                presentationToken: "reference-lab"
                 nodeId: 1
                 generation: 1
                 title: "Reference"
                 iconName: "ios-information-circle-outline"
-                onActivated: (node, revision) => console.info("native-row", node, revision)
+                onActivated: (presentation, node, generation) => console.info("native-row", presentation, node, generation)
             }
             ExactActionRow {
+                presentationToken: "reference-lab"
                 nodeId: 2
                 generation: 1
                 title: "Settings"
                 iconName: "ios-settings-outline"
-                onActivated: (node, revision) => console.info("native-row", node, revision)
+                onActivated: (presentation, node, generation) => console.info("native-row", presentation, node, generation)
             }
             ExactSwitchRow {
                 height: Dims.h(21)
+                presentationToken: "reference-lab"
                 nodeId: 4
                 generation: 1
                 text: "Reference toggle"
                 planChecked: false
-                onRequested: (node, revision, value) => console.info("native-toggle-request", node, revision, value)
+                onRequested: (presentation, node, generation, value) => console.info("native-toggle-request", presentation, node, generation, value)
             }
             ExactCommandRow {
                 height: Dims.h(21)
+                presentationToken: "reference-lab"
                 nodeId: 5
                 generation: 1
                 text: "Reference command"
                 icon: "ios-arrow-forward"
-                onActivated: (node, revision) => console.info("native-command", node, revision)
+                onActivated: (presentation, node, generation) => console.info("native-command", presentation, node, generation)
             }
             ExactActionRow {
+                presentationToken: "reference-lab"
                 nodeId: 3
                 generation: 1
                 title: "Return"
                 iconName: "ios-arrow-back"
-                onActivated: (node, revision) => console.info("native-row", node, revision)
+                onActivated: (presentation, node, generation) => console.info("native-row", presentation, node, generation)
             }
         }
     }

@@ -1,7 +1,7 @@
 # AsteroidOS native host bring-up
 
 This is an incremental Exact 3 host, not an AsteroidOS product release.
-The [Wawona North Star](https://github.com/Wawona/Wawona/blob/e4e8580027069e77a4d47c0eaff655d4d320cd15/NORTH_STAR.md)
+The [Wawona North Star](https://github.com/Wawona/Wawona/blob/ben/north-star/NORTH_STAR.md)
 requires native appearance and device-level evidence. The older Exact 2
 `platforms/matrix` checkpoint
 [`ca79a375`](https://github.com/Wawona/exact/tree/ca79a375356318afcd7a8e3ceeb7db81085aa9e0)
@@ -136,3 +136,67 @@ row is unbuilt and ungraded.
 See [official source inventory](source-audit.md) and [community reference audit](community-audit.md)
 for official/demo/third-party native UX, exact source pins, actual inspected
 upstream reference screenshots and concrete control mappings.
+
+
+## Shared control projection checkpoint
+
+The opt-in `native-actions` feature in the shared Linux session transport
+provides a sparse, toolkit-independent `NativeActionModel` read from Exact's
+actual scene. It classifies Navigation, Command, Toggle and explicitly
+Unsupported controls; no parallel product state. A native event carries
+the session/generation/revision token as a string (never a JavaScript
+u64 number), and the node ID and generation. The session rejects stale,
+pending, hidden, disabled, mismatched or unavailable targets; toggle intent
+uses the shared engine form-control transition and native back uses the
+existing shared route handler. Exact's existing presentation acknowledgement
+must correspond to the genuinely displayed native frame before dispatch.
+The current reference tests acknowledge actual CPU frames. Native QML
+renderer acknowledgement and complete tree/layout projection remain open.
+
+## Full Exact demo matrix (new North Star gate)
+
+All 40 pinned app roots and all 147 Contract files beneath `apps/` are
+inventoried and exercised by the separate `native_watch_demo_catalog`
+harness, including the nested app fixtures, terminal entrypoints, test
+sources and auxiliary modules. This intentionally records when a generic
+compile isn't appropriate for a specialized or imported source, rather
+than silently dropping it from the catalog.
+
+- 117 generic Contract compile passes, four terminal-specific compile passes.
+- 26 generic compile refusals; seven actual CPU boot failures.
+- 87 actual 240×240 CPU reference frames, of which three are uniform.
+  The remaining 23 successfully compiled auxiliary/specialized sources and
+  four terminal-specific sources were not launched as watch apps.
+- **No native QML visual or interaction case passed.** Every row is
+  explicitly blocked/unverified. The CPU references exhibit missing native
+  controls and severe small-screen layout issues; many are web/demo
+  fixtures, not finished watch applications. This is useful gap evidence,
+  not a visual grade.
+
+[Complete per-source matrix](exact-demo-matrix.json) |
+[All 87 real CPU frames and manifest (ZIP)](cpu-reference-captures.zip) |
+[Representative CPU reference overview](cpu-reference-overview.jpg) |
+[Checkpoint evidence](evidence-002.json)
+
+Reproduce with the repository's Rust toolchain once installed:
+```sh
+cargo test --locked -p exact-linux --lib --features native-actions
+cargo test --locked -p exact-asteroid --lib
+EXACT_WATCH_DEMO_OUTPUT=/absolute/fresh-output cargo test --locked -p exact-linux   --lib --features native-actions native_watch_demo_catalog -- --ignored --nocapture
+```
+
+Desktop SDK continuation: CMake 3.31.6, Ninja 1.11.1.4 and KDE ECM 6.10.0
+were installed in isolated cloud directories; ECM built/installed from the
+exact source pinned in evidence-002. The official Qt 6.10.0 Linux desktop
+metadata and four published archive SHA-256 companion files were retrieved.
+The standard aqtinstall 3.3.0 operation failed before download because its
+multiprocessing manager requires an AF_UNIX socket denied by this cloud
+environment. Ordinary direct archive transfers from download.qt.io then
+timed out at connection setup with zero archive bytes; no complete Qt C++
+SDK installed. Reattempt the verified archive URLs with ordinary download
+tools in a suitable environment, compare published hashes, then build the
+unchanged upstream qml-asteroid desktop target with CMake/ECM
+(WITH_ASTEROIDAPP=OFF, WITH_CMAKE_MODULES=OFF). Native icon/theme resources
+and actual display remain separate verified requirements. Do not permit a
+generic theme, neutral renderer, or CPU reference capture to close the
+native demo matrix gate.

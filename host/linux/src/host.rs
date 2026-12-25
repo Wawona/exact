@@ -27,6 +27,10 @@ use std::sync::Arc;
 mod follow;
 pub mod height;
 mod mount;
+#[cfg(feature = "native-actions")]
+mod native_actions;
+#[cfg(feature = "native-actions")]
+pub use native_actions::{NativeActionKind, NativeActionModel, NativeActionRequest, NativeActionResult, NativeActionRow, NativeActionTarget, NativeSceneIdentity};
 #[cfg(all(target_os = "linux", feature = "signed-live"))]
 pub(crate) use mount::Request;
 mod pointer;

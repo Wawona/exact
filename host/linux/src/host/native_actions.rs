@@ -1,0 +1,458 @@
+//! Native action projection from the shared scene and session, independently
+//! of any particular widget toolkit. Geometry and route presentation still
+//! belong to the full native scene host, not this sparse interaction model.
+
+use super::*;
+use exact_core_engine::forms::{ControlEdit, FormState};
+use exact_scene::{Authored, Role, state};
+
+/// Identity of the actual scene revision a native presentation represents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeSceneIdentity {
+    pub session: u64,
+    pub generation: u32,
+    pub revision: u64,
+}
+
+impl NativeSceneIdentity {
+    /// Lossless wire representation for QML/C++ (JavaScript numbers cannot
+    /// represent arbitrary u64 revisions or session identifiers).
+    pub fn token(self) -> String {
+        format!("{}:{}:{}", self.session, self.generation, self.revision)
+    }
+
+    /// Parse only the canonical unsigned integer wire form. This token
+    /// names a scene; it is not an authorization or authentication secret.
+    pub fn from_token(value: &str) -> Option<Self> {
+        let mut parts = value.split(':');
+        let mut next = || {
+            let part = parts.next()?;
+            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            part.parse::<u64>().ok()
+        };
+        let session = next()?;
+        let generation = u32::try_from(next()?).ok()?;
+        let revision = next()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        let identity = Self {
+            session,
+            generation,
+            revision,
+        };
+        (identity.token() == value).then_some(identity)
+    }
+}
+
+/// An interaction target bound to one scene revision and node incarnation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeActionTarget {
+    pub scene: NativeSceneIdentity,
+    pub node: u32,
+    pub generation: u32,
+}
+
+/// Supported stock action projections and explicitly unsupported controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeActionKind {
+    Navigation,
+    Command,
+    Toggle { checked: bool },
+    Unsupported { kind: &'static str },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeActionRow {
+    pub target: NativeActionTarget,
+    pub label: String,
+    pub enabled: bool,
+    pub kind: NativeActionKind,
+}
+
+/// A sparse action model, in shared scene structural order. It is not a
+/// complete layout tree and must not be treated as product admission when
+/// fields, other controls or native surfaces are unsupported.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeActionModel {
+    pub scene: NativeSceneIdentity,
+    pub route: String,
+    pub rows: Vec<NativeActionRow>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeActionRequest {
+    Press,
+    SetToggle(bool),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeActionResult {
+    Applied,
+    NoChange,
+    RejectedStale,
+    RejectedUnavailable,
+    RejectedKind,
+}
+
+impl<C: Calls, H: Http, const DATA: bool, const EDITS: bool, const ROUTES: bool, const SELECT: u32>
+    Host<C, H, DATA, EDITS, ROUTES, SELECT>
+where
+    CoreEngine<DATA, EDITS, ROUTES, SELECT>: DataPath,
+{
+    fn native_scene_identity(&self) -> NativeSceneIdentity {
+        let h = self.snapshot.header;
+        NativeSceneIdentity {
+            session: h.session,
+            generation: h.generation,
+            revision: h.revision,
+        }
+    }
+
+    /// Extract native action semantics without rendering a CPU texture or
+    /// manufacturing another application state tree. Hidden and inert
+    /// subtrees are skipped; unsupported interactive nodes remain explicit.
+    pub fn project_native_actions(&self) -> NativeActionModel {
+        let scene = self.native_scene_identity();
+        let mut model = NativeActionModel {
+            scene,
+            route: self.url(),
+            rows: Vec::new(),
+        };
+        let mut stack: Vec<_> = self.snapshot.roots().iter().rev().copied().collect();
+        while let Some(id) = stack.pop() {
+            let Some(item) = self.snapshot.item(id) else {
+                continue;
+            };
+            let authored = self
+                .snapshot
+                .row::<Authored>(id)
+                .map(|(r, _)| r.state)
+                .unwrap_or(0);
+            if self.inert(id) || authored & (state::HIDDEN | state::DISPLAYNONE) != 0 {
+                continue;
+            }
+            stack.extend(item.children.iter().rev().copied());
+            let Some(kind) = Kind::of(item.node.kind) else {
+                continue;
+            };
+            let role = self.snapshot.role(id);
+            let nav = role == Some(Role::Link)
+                || self
+                    .companion
+                    .nodes
+                    .get(&id)
+                    .is_some_and(|m| m.href.is_some());
+            let kind = match kind {
+                Kind::Checkbox | Kind::Switch => match self.engine.form_state(id) {
+                    Some(FormState::Toggle { checked, .. }) => NativeActionKind::Toggle { checked },
+                    _ => NativeActionKind::Unsupported { kind: kind.name() },
+                },
+                Kind::Button | Kind::Pressable => {
+                    if nav {
+                        NativeActionKind::Navigation
+                    } else {
+                        NativeActionKind::Command
+                    }
+                }
+                Kind::Field
+                | Kind::Radio
+                | Kind::Select
+                | Kind::Range
+                | Kind::File
+                | Kind::Date
+                | Kind::Time
+                | Kind::DateTimeLocal
+                | Kind::NativeView
+                | Kind::Canvas
+                | Kind::WebView
+                | Kind::Video => NativeActionKind::Unsupported { kind: kind.name() },
+                _ if nav => NativeActionKind::Navigation,
+                _ if self.pressable(id) => NativeActionKind::Command,
+                _ if item.node.flags & (flag::EDITABLE | flag::FOCUSABLE) != 0 => {
+                    NativeActionKind::Unsupported { kind: kind.name() }
+                }
+                _ => continue,
+            };
+            let label = self
+                .snapshot
+                .name(id)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    // Unsupported editors and secure controls must not leak their
+                    // incidental field contents through an action-only model.
+                    if matches!(kind, NativeActionKind::Unsupported { .. })
+                        || self.companion.nodes.get(&id).is_some_and(|m| m.secure)
+                    {
+                        String::new()
+                    } else {
+                        crate::paint::label(&self.snapshot, id)
+                    }
+                });
+            model.rows.push(NativeActionRow {
+                target: NativeActionTarget {
+                    scene,
+                    node: id,
+                    generation: item.node.generation,
+                },
+                label,
+                enabled: self.enabled(id),
+                kind,
+            });
+        }
+        model
+    }
+
+    /// A renderer must acknowledge the scene it actually displayed via
+    /// the existing Host presentation handshake. Pending revisions never
+    /// receive actions from a previous frame.
+    fn native_action_presented(&self, scene: NativeSceneIdentity) -> bool {
+        scene == self.native_scene_identity()
+            && self.presented.is_some()
+            && self.unshown.is_none()
+            && !self.awaiting_display
+    }
+
+    /// Dispatch stock control intent through the shared engine. The toolkit
+    /// cannot write a second preference state or invoke a retired node.
+    pub fn dispatch_native_action(
+        &mut self,
+        target: NativeActionTarget,
+        request: NativeActionRequest,
+    ) -> Result<NativeActionResult, String> {
+        use NativeActionResult::*;
+        if !self.native_action_presented(target.scene)
+            || self.live_generation(target.node) != Some(target.generation)
+        {
+            return Ok(RejectedStale);
+        }
+        let Some(row) = self
+            .project_native_actions()
+            .rows
+            .into_iter()
+            .find(|r| r.target == target)
+        else {
+            return Ok(RejectedUnavailable);
+        };
+        if !row.enabled {
+            return Ok(RejectedUnavailable);
+        }
+        match (row.kind, request) {
+            (
+                NativeActionKind::Command | NativeActionKind::Navigation,
+                NativeActionRequest::Press,
+            ) => {
+                self.press(target.node)?;
+                Ok(Applied)
+            }
+            (NativeActionKind::Toggle { checked }, NativeActionRequest::SetToggle(value)) => {
+                if checked == value {
+                    return Ok(NoChange);
+                }
+                if self.engine.edit_control(target.node, ControlEdit::Toggle)? {
+                    self.settle()?;
+                    Ok(Applied)
+                } else {
+                    Ok(RejectedUnavailable)
+                }
+            }
+            _ => Ok(RejectedKind),
+        }
+    }
+
+    /// Native back gesture enters the shared route/session handling only for
+    /// the displayed scene. Top-edge app close remains the launcher concern.
+    pub fn dispatch_native_back(
+        &mut self,
+        scene: NativeSceneIdentity,
+    ) -> Result<NativeActionResult, String> {
+        if !self.native_action_presented(scene) {
+            return Ok(NativeActionResult::RejectedStale);
+        }
+        self.key(Key::Back)?;
+        Ok(NativeActionResult::Applied)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn row(model: &NativeActionModel, label: &str) -> NativeActionRow {
+        model
+            .rows
+            .iter()
+            .find(|r| r.label == label)
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn wire_scene_identity_never_loses_u64_precision() {
+        let full = NativeSceneIdentity {
+            session: u64::MAX,
+            generation: u32::MAX,
+            revision: (1u64 << 53) + 1,
+        };
+        assert_eq!(NativeSceneIdentity::from_token(&full.token()), Some(full));
+        for invalid in [
+            "",
+            "1:2",
+            "1:2:3:4",
+            "01:2:3",
+            "1:4294967296:3",
+            "1:2:+3",
+            "1:2:18446744073709551616",
+        ] {
+            assert_eq!(NativeSceneIdentity::from_token(invalid), None);
+        }
+    }
+
+    #[test]
+    fn native_actions_are_plan_owned_generation_guarded_and_fail_closed() {
+        let source = r#"component App:
+  state shared = false
+  state updated = false
+  action toggle(next: bool):
+    shared = next
+  action start:
+    updated = true
+  view:
+    column:
+      button "Start" press=start testId="start"
+      button "Disabled" disabled=true press=start
+      button "Hidden" display="none" press=start
+      input type="checkbox" switch aria-label="Share" checked=shared change=toggle testId="toggle"
+      input aria-label="Host" value=""
+      text (updated ? "started" : "idle") testId="state"
+"#;
+        let mut host = Host::boot_on_platform(
+            contract::compile(source).unwrap(),
+            "/",
+            (),
+            (),
+            (240, 240),
+            "asteroidos",
+        )
+        .unwrap();
+        let pending = host.project_native_actions();
+        assert_eq!(
+            host.dispatch_native_action(row(&pending, "Start").target, NativeActionRequest::Press)
+                .unwrap(),
+            NativeActionResult::RejectedStale
+        );
+        host.frame().unwrap();
+        let first = host.project_native_actions();
+        assert_eq!(
+            row(&first, "Share").kind,
+            NativeActionKind::Toggle { checked: false }
+        );
+        assert_eq!(
+            row(&first, "Host").kind,
+            NativeActionKind::Unsupported { kind: "Field" }
+        );
+        assert_eq!(
+            host.dispatch_native_action(row(&first, "Disabled").target, NativeActionRequest::Press)
+                .unwrap(),
+            NativeActionResult::RejectedUnavailable
+        );
+        assert!(first.rows.iter().all(|r| r.label != "Hidden"));
+        let mut tampered = row(&first, "Start").target;
+        tampered.generation = tampered.generation.wrapping_add(1);
+        assert_eq!(
+            host.dispatch_native_action(tampered, NativeActionRequest::Press)
+                .unwrap(),
+            NativeActionResult::RejectedStale
+        );
+        let toggle = row(&first, "Share").target;
+        assert_eq!(
+            host.dispatch_native_action(toggle, NativeActionRequest::Press)
+                .unwrap(),
+            NativeActionResult::RejectedKind
+        );
+        assert_eq!(
+            host.dispatch_native_action(toggle, NativeActionRequest::SetToggle(true))
+                .unwrap(),
+            NativeActionResult::Applied
+        );
+        host.frame().unwrap();
+        let next = host.project_native_actions();
+        assert_eq!(
+            row(&next, "Share").kind,
+            NativeActionKind::Toggle { checked: true }
+        );
+        assert_eq!(
+            host.dispatch_native_action(toggle, NativeActionRequest::SetToggle(false))
+                .unwrap(),
+            NativeActionResult::RejectedStale
+        );
+        assert_eq!(
+            host.dispatch_native_action(
+                row(&next, "Share").target,
+                NativeActionRequest::SetToggle(true)
+            )
+            .unwrap(),
+            NativeActionResult::NoChange
+        );
+        assert_eq!(
+            host.dispatch_native_action(row(&next, "Start").target, NativeActionRequest::Press)
+                .unwrap(),
+            NativeActionResult::Applied
+        );
+        host.frame().unwrap();
+        assert_eq!(host.text("state").as_deref(), Some("started"));
+    }
+
+    #[test]
+    fn native_route_back_reuses_shared_navigation_and_rejects_retired_targets() {
+        let source = r#"routes nav:
+  home "/" Home:
+    detail "/detail" Detail
+component App:
+  view:
+    main width="100%" height="100%":
+      outlet
+component Home:
+  action open:
+    nav = push(nav, "/detail")
+  view:
+    button "Open" press=open
+component Detail:
+  view:
+    button "Detail"
+"#;
+        let mut host = Host::boot_on_platform(
+            contract::compile(source).unwrap(),
+            "/",
+            (),
+            (),
+            (240, 240),
+            "asteroidos",
+        )
+        .unwrap();
+        host.frame().unwrap();
+        let home = host.project_native_actions();
+        assert_eq!(
+            host.dispatch_native_action(row(&home, "Open").target, NativeActionRequest::Press)
+                .unwrap(),
+            NativeActionResult::Applied
+        );
+        host.frame().unwrap();
+        let detail = host.project_native_actions();
+        assert_eq!(detail.route, "/detail");
+        assert_eq!(
+            host.dispatch_native_back(home.scene).unwrap(),
+            NativeActionResult::RejectedStale
+        );
+        assert_eq!(
+            host.dispatch_native_back(detail.scene).unwrap(),
+            NativeActionResult::Applied
+        );
+        host.frame().unwrap();
+        assert_eq!(host.project_native_actions().route, "/");
+    }
+}
+
+#[cfg(test)]
+mod demo_matrix;

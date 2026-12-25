@@ -5,13 +5,14 @@ import org.asteroid.controls
 // consumes the event in the Rust session; this component keeps no app state.
 ListItem {
     id: row
+    required property string presentationToken
     required property double nodeId
     required property double generation
-    signal activated(double nodeId, double generation)
+    signal activated(string presentationToken, double nodeId, double generation)
 
     Accessible.role: Accessible.Button
     Accessible.focusable: row.enabled
     Accessible.name: row.title
-    Accessible.onPressAction: { if (row.enabled) row.activated(row.nodeId, row.generation) }
-    onClicked: activated(nodeId, generation)
+    Accessible.onPressAction: { if (row.enabled) row.activated(row.presentationToken, row.nodeId, row.generation) }
+    onClicked: activated(presentationToken, nodeId, generation)
 }

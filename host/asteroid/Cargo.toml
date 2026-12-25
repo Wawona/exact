@@ -12,4 +12,4 @@ crate-type = ["rlib"]
 bench = false
 
 [dependencies]
-exact-linux = { path = "../linux" }
+exact-linux = { path = "../linux", features = ["native-actions"] }

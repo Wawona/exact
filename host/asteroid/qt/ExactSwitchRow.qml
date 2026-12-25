@@ -6,12 +6,13 @@ import org.asteroid.controls
 // without emitting a user action, including initial mount and rejected writes.
 LabeledSwitch {
     id: row
+    required property string presentationToken
     required property double nodeId
     required property double generation
     required property bool planChecked
     property bool ready: false
     property bool synchronizing: false
-    signal requested(double nodeId, double generation, bool value)
+    signal requested(string presentationToken, double nodeId, double generation, bool value)
 
     function applyPlan() {
         synchronizing = true
@@ -30,7 +31,7 @@ LabeledSwitch {
         if (ready && !synchronizing && checked !== planChecked) {
             const desired = checked
             applyPlan()
-            requested(nodeId, generation, desired)
+            requested(presentationToken, nodeId, generation, desired)
         }
     }
 
@@ -39,6 +40,6 @@ LabeledSwitch {
     Accessible.name: row.text
     Accessible.checkable: true
     Accessible.checked: row.planChecked
-    Accessible.onPressAction: { if (row.enabled) row.requested(row.nodeId, row.generation, !row.planChecked) }
-    Accessible.onToggleAction: { if (row.enabled) row.requested(row.nodeId, row.generation, !row.planChecked) }
+    Accessible.onPressAction: { if (row.enabled) row.requested(row.presentationToken, row.nodeId, row.generation, !row.planChecked) }
+    Accessible.onToggleAction: { if (row.enabled) row.requested(row.presentationToken, row.nodeId, row.generation, !row.planChecked) }
 }

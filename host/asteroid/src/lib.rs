@@ -15,7 +15,9 @@ pub use geometry::{SafeSpan, WatchShape, WatchViewport};
 
 pub use exact_linux::{
     After, Answer, Calls, Direction, Frame, Held, Host, Http, HttpAnswer, Key, Keyboard, Keys,
-    Leave, Painted, Picture, Pictures, Rect, Search, TOUCH_SLOP, Typed,
+    Leave, NativeActionKind, NativeActionModel, NativeActionRequest, NativeActionResult,
+    NativeActionRow, NativeActionTarget, NativeSceneIdentity, Painted, Picture, Pictures, Rect,
+    Search, TOUCH_SLOP, Typed,
 };
 
 /// Default headless viewport for AsteroidOS reference round displays.
@@ -75,6 +77,30 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
     /// Read the underlying shared session (e.g. for reference tree inspection).
     pub fn host(&self) -> &Host<C, H> {
         &self.host
+    }
+
+    /// Project supported native actions and explicitly unsupported controls
+    /// from the actual shared scene, not a duplicate product model.
+    pub fn native_actions(&self) -> NativeActionModel {
+        self.host.project_native_actions()
+    }
+
+    /// Forward typed native control intent after the shared frame has been
+    /// presented. Stale, disabled and mismatched targets are rejected.
+    pub fn native_action(
+        &mut self,
+        target: NativeActionTarget,
+        request: NativeActionRequest,
+    ) -> Result<NativeActionResult, String> {
+        self.host.dispatch_native_action(target, request)
+    }
+
+    /// Forward the platform's back gesture to the shared route handler.
+    pub fn native_back(
+        &mut self,
+        scene: NativeSceneIdentity,
+    ) -> Result<NativeActionResult, String> {
+        self.host.dispatch_native_back(scene)
     }
 
     /// Begin touch only within the actual physical panel, not clipped corners.

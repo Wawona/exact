@@ -1,0 +1,2710 @@
+{
+  "app_roots": [
+    "apple-alerts",
+    "apple-appearance",
+    "apple-fields",
+    "apple-gestures",
+    "apple-images",
+    "apple-list",
+    "apple-navigation",
+    "apple-tabs",
+    "apple-text",
+    "apple-vectors",
+    "badge",
+    "caltrain",
+    "chat",
+    "chronobounce",
+    "duo-lab",
+    "fieldbook",
+    "files",
+    "forma-starter",
+    "forma-workload",
+    "frame",
+    "harness",
+    "hello",
+    "llp",
+    "local-chat",
+    "navigation-forms",
+    "notes",
+    "panel-monitor",
+    "plant-life",
+    "player",
+    "process-identity",
+    "product-tabs",
+    "sdui-demo",
+    "sheet",
+    "shop",
+    "stocktake",
+    "studio",
+    "tier2-text",
+    "vector-swarm",
+    "vim",
+    "web-fixture"
+  ],
+  "capture_scope": "real shared Exact CPU reference frames 240x240 only; no native QML, physical panel or interaction proof",
+  "catalog_scope": "every contract source beneath apps, including nested example fixtures and modules",
+  "complete": true,
+  "contract_rows": [
+    {
+      "compile": "pass",
+      "contract": "apps/apple-alerts/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__apple-alerts__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "af1dce4245455cbf315a67674b965184c333aba280203bcd8dc9862c3c41dc97",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 13,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [
+        "Field"
+      ],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/apple-appearance/app.contract",
+      "diagnostic": "\"implement missing format-7 constructs: {\\\"style.scroll_margin_left\\\": 1, \\\"style.scroll_padding_left\\\": 1, \\\"style.scroll_padding_right\\\": 1}\"",
+      "entry_kind": "app",
+      "headless_watch": "boot_failed",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/apple-fields/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__apple-fields__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "32edf1c854a0a8fdca945871c8951033a222f9b169911c94d9ad36b93ecff4ad",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 4,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [
+        "Field"
+      ],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/apple-gestures/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__apple-gestures__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "584641f53e575a7b40a18377671978f769e992e3d1cbcf93efdd50286e517566",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 5,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/apple-images/app.contract",
+      "diagnostic": "\"implement missing format-7 constructs: {\\\"handlers.event.error\\\": 1}\"",
+      "entry_kind": "app",
+      "headless_watch": "boot_failed",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/apple-list/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__apple-list__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "a44fdcf7a87084691f60ba7916aebe12d92c7327fb7e20a0f544ed50d4710427",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 2,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [
+        "Field"
+      ],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/apple-navigation/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__apple-navigation__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "a5f128f66b9aabf992b72e908ed4a1a97e4a4ba8c68c192f3540c96ad9851fdc",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 8,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/apple-tabs/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__apple-tabs__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "b6e99193764c1eac74db538cbbd81e4b498754835b29cad53881a865ca8757ab",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 5,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/apple-text/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__apple-text__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "c0430910fd0ae9ed162338d876e91bea6b9d6c74376f1cd48c75218bf577d899",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 1,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/apple-vectors/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__apple-vectors__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "3c4ff019cfb9bf2b41c9e41760ef82d4e1622ccce7436c556b7d9e68ebb4862d",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 4,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/badge/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__badge__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "4e1fc3903702bf6c4d26e781fd0774da8f365cc91db848fe0190d8f12d40440a",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 2,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [
+        "NativeView"
+      ],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "failed",
+      "contract": "apps/badge/modules/cropper/module.contract",
+      "diagnostic": "CompileError { pass: \"syntax\", id: \"syntax-expected-declaration\", message: \"expected `routes`, `font`, `sound`, `type`, `enum`, `data`, `style`, `decoration`, `atom`, `keyframes`, `timeline`, `color-profile`, `theme`, `fn`, `source`, `use`, `component`, or `members`, found `module`\", span: Span { line: 6, col: 1, end_col: 7, source_id: 0 }, file: Some(\"<checkout>/apps/badge/modules/cropper/module.contract\"), related: [] }",
+      "entry_kind": "auxiliary-source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "failed",
+      "contract": "apps/caltrain/activities.contract",
+      "diagnostic": "CompileError { pass: \"analyze\", id: \"analyze-root-props\", message: \"the root component (the first in the file) takes no props; if `DepartureActivity` is a helper, move it below the component the app starts from\", span: Span { line: 17, col: 1, end_col: 10, source_id: 0 }, file: Some(\"<checkout>/apps/caltrain/activities.contract\"), related: [] }",
+      "entry_kind": "activities",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/caltrain/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__caltrain__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "f43da0e1b534e3fdf9c2d58ff0eb738176700f8da91639c34558cdc63a924b22",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 11,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [
+        "Canvas"
+      ],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "failed",
+      "contract": "apps/caltrain/app.test.contract",
+      "diagnostic": "CompileError { pass: \"types\", id: \"analyze-no-component\", message: \"a file needs a component\", span: Span { line: 1, col: 1, end_col: 1, source_id: 0 }, file: Some(\"<checkout>/apps/caltrain/app.test.contract\"), related: [] }",
+      "entry_kind": "test-source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/caltrain/watch.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__caltrain__watch.png",
+        "scope": "headless_only_not_native",
+        "sha256": "69bb47b315943fa8094b1bc72b550c6341277deb3e8b7921eb13ffdb8bc670c5",
+        "uniform_frame": false
+      },
+      "entry_kind": "watch",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 1,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "failed",
+      "contract": "apps/caltrain/widget.contract",
+      "diagnostic": "CompileError { pass: \"analyze\", id: \"analyze-root-props\", message: \"the root component (the first in the file) takes no props\", span: Span { line: 24, col: 1, end_col: 10, source_id: 0 }, file: Some(\"<checkout>/apps/caltrain/widget.contract\"), related: [] }",
+      "entry_kind": "widget",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/chat/app.contract",
+      "diagnostic": "\"implement missing format-7 constructs: {\\\"command.copyText\\\": 1, \\\"command.saveFile\\\": 1}\"",
+      "entry_kind": "app",
+      "headless_watch": "boot_failed",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/chronobounce/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__chronobounce__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "52cf1ef4f48ab1c8ae73ba5782096b7bc33d9533ba07f6476da888833a474d6f",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 6,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [
+        "Canvas"
+      ],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/duo-lab/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__duo-lab__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "8f5fe3e48c5ebb66b1a15f1b98dd96233d8429b8ffd125449fbef88cb417e3a8",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 7,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "failed",
+      "contract": "apps/duo-lab/arrangement-view.contract",
+      "diagnostic": "CompileError { pass: \"analyze\", id: \"analyze-root-props\", message: \"the root component (the first in the file) takes no props; if `ArrangementView` is a helper, move it below the component the app starts from\", span: Span { line: 14, col: 1, end_col: 10, source_id: 0 }, file: Some(\"<checkout>/apps/duo-lab/arrangement-view.contract\"), related: [] }",
+      "entry_kind": "auxiliary-source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "failed",
+      "contract": "apps/duo-lab/arrangement.contract",
+      "diagnostic": "CompileError { pass: \"analyze\", id: \"analyze-root-props\", message: \"the root component (the first in the file) takes no props; if `ArrangementScreen` is a helper, move it below the component the app starts from\", span: Span { line: 10, col: 1, end_col: 10, source_id: 0 }, file: Some(\"<checkout>/apps/duo-lab/arrangement.contract\"), related: [] }",
+      "entry_kind": "auxiliary-source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "failed",
+      "contract": "apps/duo-lab/safe-areas.contract",
+      "diagnostic": "CompileError { pass: \"analyze\", id: \"analyze-root-props\", message: \"the root component (the first in the file) takes no props; if `EdgeChecks` is a helper, move it below the component the app starts from\", span: Span { line: 30, col: 1, end_col: 10, source_id: 0 }, file: Some(\"<checkout>/apps/duo-lab/safe-areas.contract\"), related: [] }",
+      "entry_kind": "auxiliary-source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "failed",
+      "contract": "apps/duo-lab/scroll-policies.contract",
+      "diagnostic": "CompileError { pass: \"analyze\", id: \"analyze-root-props\", message: \"the root component (the first in the file) takes no props; if `ScrollPolicies` is a helper, move it below the component the app starts from\", span: Span { line: 20, col: 1, end_col: 10, source_id: 0 }, file: Some(\"<checkout>/apps/duo-lab/scroll-policies.contract\"), related: [] }",
+      "entry_kind": "auxiliary-source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/fieldbook/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__fieldbook__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "28fbf6af8d552aac3700feb9d4caff905588df5a6d6b3cc434f9d78c6a3ab909",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 29,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [
+        "Field",
+        "Range"
+      ],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/files/app.contract",
+      "diagnostic": "\"implement missing format-7 constructs: {\\\"command.copyText\\\": 2}\"",
+      "entry_kind": "app",
+      "headless_watch": "boot_failed",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/forma-starter/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__forma-starter__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "c6050058a08dd129450706a260c82a89c02a279cc28c91939788f77807a66ce3",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 4,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/frame/app.contract",
+      "diagnostic": "\"implement missing format-7 constructs: {\\\"command.copyText\\\": 1}\"",
+      "entry_kind": "app",
+      "headless_watch": "boot_failed",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "failed",
+      "contract": "apps/frame/modules/camera/module.contract",
+      "diagnostic": "CompileError { pass: \"syntax\", id: \"syntax-expected-declaration\", message: \"expected `routes`, `font`, `sound`, `type`, `enum`, `data`, `style`, `decoration`, `atom`, `keyframes`, `timeline`, `color-profile`, `theme`, `fn`, `source`, `use`, `component`, or `members`, found `module`\", span: Span { line: 1, col: 1, end_col: 7, source_id: 0 }, file: Some(\"<checkout>/apps/frame/modules/camera/module.contract\"), related: [] }",
+      "entry_kind": "auxiliary-source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "contract": "apps/harness/terminal.contract",
+      "entry_kind": "terminal",
+      "headless_watch": "not_run_terminal_specific",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "terminal_compile": "pass"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/hello/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__hello__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "a0d656957088b7177258601b504922a2e1ed9357966dc61cfc74b19e5c1edb78",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 0,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "contract": "apps/llp/terminal.contract",
+      "entry_kind": "terminal",
+      "headless_watch": "not_run_terminal_specific",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "terminal_compile": "pass"
+    },
+    {
+      "compile": "failed",
+      "contract": "apps/local-chat/app.contract",
+      "diagnostic": "CompileError { pass: \"app\", id: \"ndjson-post-target\", message: \"Build ndjson_posts with the Windows local-stream host. This target accepts only single replies to POST.\", span: Span { line: 0, col: 0, end_col: 0, source_id: 0 }, file: Some(\"<checkout>/apps/local-chat/app.json\"), related: [] }",
+      "entry_kind": "app",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/navigation-forms/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__navigation-forms__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "c6d84571e200436c436cca9cdff0492b5ec4d12a82d48cdacdee579b1fdf4c1b",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 6,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "failed",
+      "contract": "apps/navigation-forms/app.test.contract",
+      "diagnostic": "CompileError { pass: \"types\", id: \"analyze-no-component\", message: \"a file needs a component\", span: Span { line: 1, col: 1, end_col: 1, source_id: 0 }, file: Some(\"<checkout>/apps/navigation-forms/app.test.contract\"), related: [] }",
+      "entry_kind": "test-source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/notes/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__notes__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "36be38250633cb5c6a107a11cec858fbb43daf14dc20af3d21f7a477a668083f",
+        "uniform_frame": true
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 1,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "failed",
+      "contract": "apps/notes/app.test.contract",
+      "diagnostic": "CompileError { pass: \"types\", id: \"analyze-no-component\", message: \"a file needs a component\", span: Span { line: 1, col: 1, end_col: 1, source_id: 0 }, file: Some(\"<checkout>/apps/notes/app.test.contract\"), related: [] }",
+      "entry_kind": "test-source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/notes/assistant.contract",
+      "entry_kind": "auxiliary-source",
+      "headless_watch": "not_run_auxiliary_or_specialized_source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/notes/document/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__notes__document__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "95f1fa6ffe894a30055377185151d1b12a685c58df81d01a83a5284ea49f8584",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 1,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [
+        "Field"
+      ],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/notes/document/search.contract",
+      "entry_kind": "auxiliary-source",
+      "headless_watch": "not_run_auxiliary_or_specialized_source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "failed",
+      "contract": "apps/notes/fixtures/local/app.contract",
+      "diagnostic": "CompileError { pass: \"lower\", id: \"lower-collection-port\", message: \"this target cannot open the origin collection `notes`\", span: Span { line: 11, col: 1, end_col: 11, source_id: 0 }, file: Some(\"<checkout>/apps/notes/fixtures/local/app.contract\"), related: [] }",
+      "entry_kind": "app",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "failed",
+      "contract": "apps/notes/release/app.contract",
+      "diagnostic": "CompileError { pass: \"lower\", id: \"lower-collection-port\", message: \"this target cannot open the origin collection `notes`\", span: Span { line: 36, col: 1, end_col: 11, source_id: 0 }, file: Some(\"<checkout>/apps/notes/release/app.contract\"), related: [] }",
+      "entry_kind": "app",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "contract": "apps/notes/terminal.contract",
+      "entry_kind": "terminal",
+      "headless_watch": "not_run_terminal_specific",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "terminal_compile": "pass"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/panel-monitor/panel.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__panel-monitor__panel.png",
+        "scope": "headless_only_not_native",
+        "sha256": "392e8ce9cdf6b3dbca6d0c1f5a1824dd6af66a894b69e6dd940c412c47a65d9f",
+        "uniform_frame": false
+      },
+      "entry_kind": "panel",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 6,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/plant-life/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__plant-life__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "3e01753bd8e0a1f2a4fdbbf53ed273c528cdc5dbf9fdd8e3d247a4843adca3e4",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 12,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [
+        "Canvas"
+      ],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/player/app.contract",
+      "diagnostic": "\"implement missing format-7 constructs: {\\\"command.fastSeek\\\": 5, \\\"command.saveFile\\\": 1, \\\"handlers.event.durationchange\\\": 2, \\\"handlers.event.ended\\\": 2, \\\"handlers.event.error\\\": 2, \\\"handlers.event.timeupdate\\\": 2, \\\"node.Audio\\\": 1}\"",
+      "entry_kind": "app",
+      "headless_watch": "boot_failed",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/player/review.contract",
+      "entry_kind": "auxiliary-source",
+      "headless_watch": "not_run_auxiliary_or_specialized_source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/process-identity/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__process-identity__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "d3451948fe59aa42fcc970b2b0a9e421d7cb7b9a2a762581787fc8b1aefb59e7",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 1,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "failed",
+      "contract": "apps/process-identity/modules/diagnostics/module.contract",
+      "diagnostic": "CompileError { pass: \"syntax\", id: \"syntax-expected-declaration\", message: \"expected `routes`, `font`, `sound`, `type`, `enum`, `data`, `style`, `decoration`, `atom`, `keyframes`, `timeline`, `color-profile`, `theme`, `fn`, `source`, `use`, `component`, or `members`, found `module`\", span: Span { line: 1, col: 1, end_col: 7, source_id: 0 }, file: Some(\"<checkout>/apps/process-identity/modules/diagnostics/module.contract\"), related: [] }",
+      "entry_kind": "auxiliary-source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/product-tabs/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__product-tabs__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "254a34bb8fac8b71f35d1cae5520691a0e0dba412d7022a57669d084896d0d7c",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 11,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/sdui-demo/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__sdui-demo__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "43ac316d970b1da73b88389aad5fb0fe1a5ee8151387a57faae1fc9cfb5513b6",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 6,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/sheet/app.contract",
+      "diagnostic": "\"implement missing format-7 constructs: {\\\"command.copyText\\\": 1, \\\"command.saveFile\\\": 1, \\\"command.setRangeText\\\": 1, \\\"handlers.event.beforeunload\\\": 1}\"",
+      "entry_kind": "app",
+      "headless_watch": "boot_failed",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/shop/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__shop__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "0c21ba1678ba41b51706a6d612a0634406442e53c0fa71861bb52c4c3df12b2c",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 5,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "failed",
+      "contract": "apps/shop/helpers.contract",
+      "diagnostic": "CompileError { pass: \"types\", id: \"analyze-no-component\", message: \"a file needs a component\", span: Span { line: 1, col: 1, end_col: 1, source_id: 0 }, file: Some(\"<checkout>/apps/shop/helpers.contract\"), related: [] }",
+      "entry_kind": "auxiliary-source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "failed",
+      "contract": "apps/shop/modules/item-code/module.contract",
+      "diagnostic": "CompileError { pass: \"syntax\", id: \"syntax-expected-declaration\", message: \"expected `routes`, `font`, `sound`, `type`, `enum`, `data`, `style`, `decoration`, `atom`, `keyframes`, `timeline`, `color-profile`, `theme`, `fn`, `source`, `use`, `component`, or `members`, found `module`\", span: Span { line: 1, col: 1, end_col: 7, source_id: 0 }, file: Some(\"<checkout>/apps/shop/modules/item-code/module.contract\"), related: [] }",
+      "entry_kind": "auxiliary-source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "failed",
+      "contract": "apps/shop/modules/item-entry/module.contract",
+      "diagnostic": "CompileError { pass: \"syntax\", id: \"syntax-expected-declaration\", message: \"expected `routes`, `font`, `sound`, `type`, `enum`, `data`, `style`, `decoration`, `atom`, `keyframes`, `timeline`, `color-profile`, `theme`, `fn`, `source`, `use`, `component`, or `members`, found `module`\", span: Span { line: 1, col: 1, end_col: 7, source_id: 0 }, file: Some(\"<checkout>/apps/shop/modules/item-entry/module.contract\"), related: [] }",
+      "entry_kind": "auxiliary-source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "failed",
+      "contract": "apps/shop/operations.contract",
+      "diagnostic": "CompileError { pass: \"types\", id: \"analyze-no-component\", message: \"a file needs a component\", span: Span { line: 1, col: 1, end_col: 1, source_id: 0 }, file: Some(\"<checkout>/apps/shop/operations.contract\"), related: [] }",
+      "entry_kind": "auxiliary-source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "failed",
+      "contract": "apps/shop/parts.contract",
+      "diagnostic": "CompileError { pass: \"analyze\", id: \"analyze-root-props\", message: \"the root component (the first in the file) takes no props; if `Icon` is a helper, move it below the component the app starts from\", span: Span { line: 30, col: 1, end_col: 10, source_id: 0 }, file: Some(\"<checkout>/apps/shop/parts.contract\"), related: [] }",
+      "entry_kind": "auxiliary-source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "failed",
+      "contract": "apps/shop/product.contract",
+      "diagnostic": "CompileError { pass: \"analyze\", id: \"analyze-root-props\", message: \"the root component (the first in the file) takes no props; if `ProductScreen` is a helper, move it below the component the app starts from\", span: Span { line: 10, col: 1, end_col: 10, source_id: 0 }, file: Some(\"<checkout>/apps/shop/product.contract\"), related: [] }",
+      "entry_kind": "auxiliary-source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "failed",
+      "contract": "apps/shop/shapes.contract",
+      "diagnostic": "CompileError { pass: \"types\", id: \"analyze-no-component\", message: \"a file needs a component\", span: Span { line: 1, col: 1, end_col: 1, source_id: 0 }, file: Some(\"<checkout>/apps/shop/shapes.contract\"), related: [] }",
+      "entry_kind": "auxiliary-source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/stocktake/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__stocktake__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "19f331baddec9e94918fb873a95ff9aeea5d19cf74337c42eb6349f371fb587d",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 6,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [
+        "Field",
+        "NativeView"
+      ],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "failed",
+      "contract": "apps/stocktake/modules/camera/module.contract",
+      "diagnostic": "CompileError { pass: \"syntax\", id: \"syntax-expected-declaration\", message: \"expected `routes`, `font`, `sound`, `type`, `enum`, `data`, `style`, `decoration`, `atom`, `keyframes`, `timeline`, `color-profile`, `theme`, `fn`, `source`, `use`, `component`, or `members`, found `module`\", span: Span { line: 1, col: 1, end_col: 7, source_id: 0 }, file: Some(\"<checkout>/apps/stocktake/modules/camera/module.contract\"), related: [] }",
+      "entry_kind": "auxiliary-source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "failed",
+      "contract": "apps/stocktake/modules/labels/module.contract",
+      "diagnostic": "CompileError { pass: \"syntax\", id: \"syntax-expected-declaration\", message: \"expected `routes`, `font`, `sound`, `type`, `enum`, `data`, `style`, `decoration`, `atom`, `keyframes`, `timeline`, `color-profile`, `theme`, `fn`, `source`, `use`, `component`, or `members`, found `module`\", span: Span { line: 1, col: 1, end_col: 7, source_id: 0 }, file: Some(\"<checkout>/apps/stocktake/modules/labels/module.contract\"), related: [] }",
+      "entry_kind": "auxiliary-source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "failed",
+      "contract": "apps/stocktake/modules/pasteboard/module.contract",
+      "diagnostic": "CompileError { pass: \"syntax\", id: \"syntax-expected-declaration\", message: \"expected `routes`, `font`, `sound`, `type`, `enum`, `data`, `style`, `decoration`, `atom`, `keyframes`, `timeline`, `color-profile`, `theme`, `fn`, `source`, `use`, `component`, or `members`, found `module`\", span: Span { line: 1, col: 1, end_col: 7, source_id: 0 }, file: Some(\"<checkout>/apps/stocktake/modules/pasteboard/module.contract\"), related: [] }",
+      "entry_kind": "auxiliary-source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "failed",
+      "contract": "apps/stocktake/modules/stock/module.contract",
+      "diagnostic": "CompileError { pass: \"syntax\", id: \"syntax-expected-declaration\", message: \"expected `routes`, `font`, `sound`, `type`, `enum`, `data`, `style`, `decoration`, `atom`, `keyframes`, `timeline`, `color-profile`, `theme`, `fn`, `source`, `use`, `component`, or `members`, found `module`\", span: Span { line: 8, col: 1, end_col: 7, source_id: 0 }, file: Some(\"<checkout>/apps/stocktake/modules/stock/module.contract\"), related: [] }",
+      "entry_kind": "auxiliary-source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/studio/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__studio__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "d5fabc994151b9849b6191a23750af26a2232b4c88a6ad4e79c126b80d6a589d",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 2,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [
+        "Field"
+      ],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/studio/whole.contract",
+      "entry_kind": "auxiliary-source",
+      "headless_watch": "not_run_auxiliary_or_specialized_source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/tier2-text/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__tier2-text__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "2bea667720025b975952018a10b032288ce3f8e7ab0dd801bedd707305e4f840",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 3,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/vector-swarm/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__vector-swarm__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "4151bb78f3365d85deac85c29e0daf96fa694bb4e8e17aae37695131cc1d05f0",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 5,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [
+        "Canvas"
+      ],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "contract": "apps/vim/terminal.contract",
+      "entry_kind": "terminal",
+      "headless_watch": "not_run_terminal_specific",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "terminal_compile": "pass"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "0ae271715d3799919de392ded5dc3e4dc5d14ace8e91df20cf526c271a23cf62",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 7,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/article.contract",
+      "entry_kind": "auxiliary-source",
+      "headless_watch": "not_run_auxiliary_or_specialized_source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/back-hint/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__back-hint__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "0951600eee9788194ac512f775972448d22b21c61a20676c54eebdfe94a37e0a",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 0,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/clock/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__clock__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "d4ec3263954f52534f747c629edd5235795049ba66afa3423af4fce2c64f65ad",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 2,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [
+        "Field"
+      ],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/counter/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__counter__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "2184dfef309ca509be0a5046f4518f787ae7dbadd302df9a7d18d3d84aba2846",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 0,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/counter/counter.contract",
+      "entry_kind": "auxiliary-source",
+      "headless_watch": "not_run_auxiliary_or_specialized_source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/data/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__data__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "3fe861aa03e062ba6a6c5f0d0e20ca15d2df49c5463aeea858da8a8dfad10a7e",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 1,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/delivery-mount/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__delivery-mount__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "bae9f8129c00ab672e2052737540346400ac341751ba8a95ce1d62648aaef7ae",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 6,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/delivery-turn/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__delivery-turn__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "b4db24fc9d84d240d839c7422250e34287fc9dab60bb578bec169447c8c5a367",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 4,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/delivery-turn/startup/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__delivery-turn__startup__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "41092a72d7319247b769a200441b6ed7d779462184631dc54010e95e0dcb4a76",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 4,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/dialog-command/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__dialog-command__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "8ae789c6c8b1adec5d47cc1460b05c508f11d042c9281eac5c047137213d9883",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 3,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/draft/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__draft__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "c21f891b53eb666c83ec67f57145f77f6c13be1f77e82c46e22c028d093f8480",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 6,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [
+        "Field"
+      ],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/dynamic-controls/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__dynamic-controls__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "26b6ae76507455a1528b6e901c5cf0cf3e5af233d5d6137ce8cdadb355197ad3",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 2,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/events/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__events__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "4b5da932074688f161a257b0b489f4ef45da37848cc44f926bf8396ebc82171d",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 10,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [
+        "Field"
+      ],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/events/paging.contract",
+      "entry_kind": "auxiliary-source",
+      "headless_watch": "not_run_auxiliary_or_specialized_source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/expr/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__expr__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "36be38250633cb5c6a107a11cec858fbb43daf14dc20af3d21f7a477a668083f",
+        "uniform_frame": true
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 0,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/feed/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__feed__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "75adcd23f3b61539c5a72f2592f2105c4264334cb7b558e24dc583edcf04c6f4",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 2,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/finite-values/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__finite-values__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "d19aacff8c7eeec20743b29371dc163661b73ba0aec47aad7d18fe4cf3749711",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 1,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/form/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__form__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "1207116c2f7c7b3df2c22169508f3feabe80224d7a98f2528a8699a3fbc85e6b",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 4,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [
+        "Field"
+      ],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/form/items/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__form__items__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "4d5602d9c1811af83e1293309c3594599aea7720dc462614ec4acfee923f656b",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 0,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/layout-defaults/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__layout-defaults__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "7a910f93ea018fd49d0c82276e5297b0ccfbc335e58eb5d0fa26d14dcaa1eef5",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 2,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [
+        "Field"
+      ],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/list-default/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__list-default__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "68ae665a93e8983cb4cb94bac085c508c2a7c5f299b7e0214a5661fe01205276",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 1,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/list-window/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__list-window__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "d00e8246f8794f0a98d92500e2d84a753a5a0f2d466de3aa04ec5aa324811343",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 6,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/long-list/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__long-list__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "70003c3522b5afc6ab2fd25de0be0c8e3fe77bd67a37ae0cbb23793b0da453ed",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 4,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [
+        "Field"
+      ],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/navigation-shell/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__navigation-shell__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "e62ab0f187e49b9421feb12cbc0fb4a911162e2b03316176bf89ae7fee5e7588",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 2,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/nodes/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__nodes__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "f192f1c3cf8034409828b9e25b86fe447db9a32f41cdcdbbe7a27260b5b8e294",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 2,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [
+        "Field"
+      ],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/nodes/live.contract",
+      "entry_kind": "auxiliary-source",
+      "headless_watch": "not_run_auxiliary_or_specialized_source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/pages/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__pages__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "36be38250633cb5c6a107a11cec858fbb43daf14dc20af3d21f7a477a668083f",
+        "uniform_frame": true
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 0,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/products/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__products__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "ea2777f571e877fe2772894a935adb12dbd8c43e61704062bc745ebaa3b3c92a",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 3,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/reach/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__reach__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "80fa3bce1ab8e29f430f846004c77caca9130947d3a2e2c26d95382f9bedb30e",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 0,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/refusals/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__refusals__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "bcfe4727791cc0863c2e8a6804afda4ffe30a3f591b6201d8a6f06d1d206f64a",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 1,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/requests/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__requests__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "7b1430af1225b5c53b0fb997e9b05ee645ef49e58a1380b3119484308bada7b2",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 1,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/requests/branches.contract",
+      "entry_kind": "auxiliary-source",
+      "headless_watch": "not_run_auxiliary_or_specialized_source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/requests/joined-handler-index.contract",
+      "entry_kind": "auxiliary-source",
+      "headless_watch": "not_run_auxiliary_or_specialized_source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/requests/joined-index.contract",
+      "entry_kind": "auxiliary-source",
+      "headless_watch": "not_run_auxiliary_or_specialized_source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/requests/resource.contract",
+      "entry_kind": "auxiliary-source",
+      "headless_watch": "not_run_auxiliary_or_specialized_source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/requests/reuse.contract",
+      "entry_kind": "auxiliary-source",
+      "headless_watch": "not_run_auxiliary_or_specialized_source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/requests/scalar.contract",
+      "entry_kind": "auxiliary-source",
+      "headless_watch": "not_run_auxiliary_or_specialized_source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/routed-items/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__routed-items__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "2b42e5c41594c22533dfdb10e24fdbe46ed8f7642fd774327392a4c973e327b2",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 2,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/routes/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__routes__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "9049b4ed3180724714c701f0d8f52fa31980f81448d1067f0269bcd2fb83ac28",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 8,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [
+        "Field"
+      ],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/routes/appearance/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__routes__appearance__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "53a6980005764bd6f9a07851fd5b9f63e174f134a682dd1d0d8f4d43daeaaf43",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 6,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/routes/gates/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__routes__gates__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "255a826cfadf93ae189365dddc4c82f5e583166203616fcb51e114ad33225dc5",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 4,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/routes/gates/boolean.contract",
+      "entry_kind": "auxiliary-source",
+      "headless_watch": "not_run_auxiliary_or_specialized_source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/routes/links/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__routes__links__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "bd93562aa3ceca1df00f08ccff4ff30644ef511121da7e5f823a3a824929a885",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 6,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/routes/navigate/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__routes__navigate__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "f04c81484c195f4c925df51778c98d0e3304e459cde450f8ddd9f236957e324d",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 0,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/saves/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__saves__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "94d9488c92167589ed1a163478c6fc9779208c4ea7fcfb131402c85b96e7c465",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 11,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [
+        "Field"
+      ],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/shadow/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__shadow__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "e4f010789acc305c0fcee402038fed8696e91750f0c30a893bda60623f121a6b",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 1,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/sources/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__sources__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "b58b8e8d70ddd6820eee5514c13cc0b73e4bb6b06fefecc10f97395a8b2197c1",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 0,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/src3-constructors/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__src3-constructors__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "109164373684570fb11e7951fb3b5388d6e013061f7f86a1d630fd2e87ecbeb4",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 1,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/src3-items/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__src3-items__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "320c14af868877b6254d7ef8aad50a5974ae7d5f140c866d1f00d8ac49c502f5",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 3,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/state-inputs/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__state-inputs__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "ce8df79796086770bb9a1de4002320a6fa0d59c626365cb8ae06e708b472bead",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 2,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/static-blog/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__static-blog__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "5dcdfc555312c3fa5ea45be003639c014c35daa1447792862ccbeb3a55cbfa10",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 2,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/tabs/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__tabs__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "2d7ea6fe5270a0d750985ce44ce6a389e43a189746c0c58ddb414dde1bac4017",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 6,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/texts/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__texts__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "3cb7a2a6281cdb951f61d193e2d00f1d33d8f99788024e673c491a96d2baf96b",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 1,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/turn/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__turn__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "edbb59edcb8319c819e6274d8be46f3532f40abd2ea4360b1520d541b9f72846",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 10,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/turn-journey/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__turn-journey__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "de3430cb09b8d9b419f6d7fe27fc2018e56a29989cd2524cbe065fed57c7ab0f",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 6,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [
+        "Field"
+      ],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/turn-shop/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__turn-shop__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "c2ed8876e582a778a37223276d149d278efaa2b8376f258df29d56ab698f6001",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 6,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/turn-shop/back-members/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__turn-shop__back-members__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "a3d7637b77beea0680dc7a24c719941bb51f82bda9bbfa580794943b507ee2ee",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 1,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/turn-shop/push-retained/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__turn-shop__push-retained__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "8103a56216887f9d8b0b6a1fe377774b22fd5bca7d8be67cf222d901d546a15b",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 17,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [
+        "Field"
+      ],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/turn-startup/64/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__turn-startup__64__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "10086602ca2c2be3e66b9a035fec2da59f836474141c28ad5038c68f9b67d80d",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 75,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/turn-startup/8/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__turn-startup__8__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "10086602ca2c2be3e66b9a035fec2da59f836474141c28ad5038c68f9b67d80d",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 19,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/turn-startup/independent/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__turn-startup__independent__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "96ac9e296ca845c0733133f886075616a14958651e809189df2057c6e93216e6",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 12,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/turn-startup/owned-visit/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__turn-startup__owned-visit__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "82ce17891f3cf97294119e1349ec11b91ed3dc71c86ebb09d2bf2ba947eaec1c",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 2,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/turn-startup/slots/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__turn-startup__slots__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "4ae3f11bd3d3c3fc85a1ed2861cf159617f963ec88a066963ac9f8068e32130b",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 3,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [
+        "Field"
+      ],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/value-projections/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__value-projections__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "acd0e94d5f997459e137fa44af59c9c2e0e1c54204bcc1196bdfca6d2a55417d",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 0,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/viewport-pointer/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__viewport-pointer__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "31b3a024b0856b4094c67ab09021531e11e5b3f43696fceac2c6af3b345c9296",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 0,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/viewport-pointer/style/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__viewport-pointer__style__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "71647d0df37d8004a8c4c73f2d423fe82c986d22b51bf65d6382b553180a8aea",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 0,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/words-beside-live/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__words-beside-live__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "b030cccc4de37435a3f0932105f4897d751359c79684c4e0c2f8fc6638e7e076",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 1,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/wprops/alerts.contract",
+      "entry_kind": "auxiliary-source",
+      "headless_watch": "not_run_auxiliary_or_specialized_source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/wprops/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__wprops__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "202fa2aef1807f098df20317d15999cb26d74b4d7759aa3b89a6c3bbf278402d",
+        "uniform_frame": false
+      },
+      "entry_kind": "app",
+      "headless_watch": "frame_presented_cpu_reference_only",
+      "native_action_rows": 4,
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image",
+      "route": "/",
+      "unsupported_action_kinds": [],
+      "viewport": [
+        240,
+        240
+      ]
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/wprops/images.contract",
+      "entry_kind": "auxiliary-source",
+      "headless_watch": "not_run_auxiliary_or_specialized_source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/wprops/navigation.contract",
+      "entry_kind": "auxiliary-source",
+      "headless_watch": "not_run_auxiliary_or_specialized_source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/wprops/nested.contract",
+      "entry_kind": "auxiliary-source",
+      "headless_watch": "not_run_auxiliary_or_specialized_source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/wprops/references.contract",
+      "entry_kind": "auxiliary-source",
+      "headless_watch": "not_run_auxiliary_or_specialized_source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/wprops/state.contract",
+      "entry_kind": "auxiliary-source",
+      "headless_watch": "not_run_auxiliary_or_specialized_source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/wprops/symbols-live.contract",
+      "entry_kind": "auxiliary-source",
+      "headless_watch": "not_run_auxiliary_or_specialized_source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    },
+    {
+      "compile": "pass",
+      "contract": "apps/web-fixture/wprops/tint.contract",
+      "entry_kind": "auxiliary-source",
+      "headless_watch": "not_run_auxiliary_or_specialized_source",
+      "native_interaction": "not_run",
+      "native_screenshot": null,
+      "native_support": "unverified",
+      "native_visual": "blocked_missing_native_toolkit_and_image"
+    }
+  ],
+  "expected_contracts": 147,
+  "framework_base": "0be9b7aa70e4313a5b7e77402a4897b6b3cb431f",
+  "schema": 1
+}
