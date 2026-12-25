@@ -107,3 +107,40 @@ non-hardware checks. The translucent silhouette image from each raw capture
 is only a diagnostic; it is not a substitute for pre-presentation geometry
 and input validation. The ARM watch SDK, actual QEMU target, launcher gestures,
 GPU shaders and physical battery/rendering proof remain separate gates.
+
+### Shape-aware control bands and native passive paint
+
+The measured watch region is separate from the visible physical silhouette.
+A Contract can ask its regular Rust data responder for `watchControlBands(counts,
+minimumWidth, minimumHeight, gap)`. The resulting record contains `curved`,
+`round` and ordered `bands` (top, bottom, left, right logical pixel bounds).
+Each band admits the specified count of full minimum-sized controls. Empty
+bands mean that arrangement is not possible; the author must select a smaller
+grid, a scrollable layout or a separate screen, never overlap clipped keys.
+`WatchSession::boot_banded` installs the responder and delegates other sources.
+A change of physical region explicitly refreshes the resource, including when
+the viewport dimensions do not change. This is an AsteroidOS reference seam,
+not a product-wide or web runtime admission claim.
+
+The calculator uses independent bands for curves and stock five-column
+geometry for unobstructed rectangular profiles; the last row has three
+buttons. The crown fill is an authored passive solid background and the sign
+button has its own safe hit rectangle. A native Qt renderer receives both from
+the shared scene, and uses the caption's authored alignment. It does not
+calculate calculator coordinates or draw a bitmap. The current passive paint
+projection covers opaque solid rectangles only, not arbitrary styling.
+
+The additional native gesture cases opt in to the toolkit's actual
+`BorderGestureArea` and explicitly enable the left/rightward and top/downward
+directions. They measure the toolkit boundary, pass those reserved strips to
+the Rust region, verify no app key intersects them, and use actual Qt pointer
+drag events to check both gesture receipts before checking a calculator key.
+This is a dedicated hosted Qt reference test of the configured gesture area,
+not a claim about system launcher routing or physical hardware. A nominal
+`DeviceSpecs.borderGestureWidth` alone does not reserve every edge.
+
+Evidence 009 preserves the first actual ten-shape screenshots, with separate
+diagnostic silhouette overlays. Evidence 010 records every one of 110 cases
+passing the prior rectangular-inset native comparison. New adaptive captures
+must be verified independently; old captures are never used to prove new
+layout behavior.
