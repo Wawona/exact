@@ -361,9 +361,24 @@ fn grid_calculator_edit(session: &mut WatchSession, id: &str) {
     grid_press(session, id);
 }
 
+fn calculator_regions() -> Vec<(&'static str, WatchRegion)> {
+    let mut all = regions().to_vec();
+    for (name, size, shape) in [
+        ("sdk-square-320", "320x320", "square"),
+        ("sdk-round-400", "400x400", "round"),
+        ("sdk-flat-20", "320x300", "flat-tire:20"),
+        ("sdk-flat-30", "360x330", "flat-tire:30"),
+        ("sdk-rectangle", "320x360", "rectangle"),
+        ("synthetic-rounded-rectangle", "320x360", "rounded:32"),
+    ] {
+        all.push((name, WatchRegion::unobstructed(WatchViewport::parse(size, shape).unwrap())));
+    }
+    all
+}
+
 #[test]
 fn native_grid_retains_shared_key_geometry_and_validates_cells() {
-    for (shape, region) in regions() {
+    for (shape, region) in calculator_regions() {
         let mut s = boot(CASES[7].1, region).unwrap();
         let (model, rects) = s
             .stage_native_grid()
@@ -436,6 +451,14 @@ fn native_grid_retains_shared_key_geometry_and_validates_cells() {
         grid_press(&mut s, "digit-0");
         grid_press(&mut s, "equals");
         text(&s, "value", "Error");
+        if !wide {
+            grid_press(&mut s, "edit");
+            let (edit_model, edit_rects) = s.stage_native_grid().unwrap();
+            assert_eq!(edit_model.items.len(), 5);
+            assert!(edit_rects[1..].iter().all(|r| r.w >= 80 && r.h >= 64));
+            s.acknowledge_native_list(edit_model.scene).unwrap();
+            grid_press(&mut s, "done");
+        }
         grid_calculator_edit(&mut s, "clear");
         text(&s, "value", "0");
         grid_press(&mut s, "digit-7");

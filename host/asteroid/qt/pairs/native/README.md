@@ -85,3 +85,25 @@ reads `/etc/asteroid/machine.conf` (`Display/ROUND`, `Display/FLAT_TIRE`);
 a future isolated SDK/emulator comparison can set those actual profile facts,
 but a desktop offscreen rectangle or visually masked capture is not evidence
 of a physical watch. ARM, GPU, real touch, navigation and power are still open.
+
+## Checkpoint 009 candidate: actual toolkit profile shape matrix
+
+`watch-profiles.json` inventories the 34 pinned SDK machine declarations,
+including round/non-round, 20/30px flat tires and differing gesture thresholds.
+Only the explicitly configured flags are asserted as SDK facts. The desktop
+QML screen sizes are lab profile dimensions; `rounded:32` cases are synthetic
+corner-radius stress tests, not native SDK radius or device claims.
+
+Set `EXACT_RUN_SHAPE_MATRIX=1` on the isolated GitHub-hosted reference runner
+with Pillow installed. `verify-shapes.py` creates the actual toolkit machine
+configuration in the ephemeral runner and refuses an existing configuration.
+It checks the real `DeviceSpecs` singleton, actual screen dimensions, and
+all Exact key rectangles against each acknowledged safe shared layout before
+input or capture. The compact editing page now has 2×2 large targets; the
+logical key sequence visits it for decimal, backspace and clear. Raw original
+and Exact screenshots are paired for initial, addition, decimal/sign and
+all-key states. Desktop keyboard and synthesized Qt touch are separate
+non-hardware checks. The translucent silhouette image from each raw capture
+is only a diagnostic; it is not a substitute for pre-presentation geometry
+and input validation. The ARM watch SDK, actual QEMU target, launcher gestures,
+GPU shaders and physical battery/rendering proof remain separate gates.

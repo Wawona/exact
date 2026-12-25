@@ -59,3 +59,7 @@ python3 "$here/verify-driver-protocol.py" "$driver" "$here/../contracts/calculat
 sha256sum "$work/captures/"*.png | tee "$work/captures/sha256.txt"
 # Do not assert byte equality across different font/renderer installations;
 # verify the actual captured pixels and native event/geometry logs independently.
+
+if [ "${EXACT_RUN_SHAPE_MATRIX:-0}" = 1 ]; then
+  python3 "$here/verify-shapes.py" "$runner" "$driver" "$work/original-calculator/src/main.qml" "$work/captures/watch-shapes"
+fi

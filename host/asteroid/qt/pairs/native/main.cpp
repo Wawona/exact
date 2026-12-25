@@ -4,6 +4,11 @@
 #include <QScreen>
 #include <QTest>
 #include <QQmlContext>
+#include <QQmlComponent>
+#include <QAccessible>
+#include <QPointingDevice>
+#include <QtMath>
+#include <memory>
 #include <QProcess>
 #include <QImage>
 #include <QTimer>
@@ -96,11 +101,32 @@ int main(int argc,char **argv){
     QQuickView view;
     view.setColor(Qt::black);
     view.setResizeMode(QQuickView::SizeRootObjectToView);
-    view.resize(240,240);
+    const QString sizeSpec=qEnvironmentVariable("EXACT_WATCH_REFERENCE_SIZE", "240x240");
+    const QString shapeSpec=qEnvironmentVariable("EXACT_WATCH_REFERENCE_SHAPE", "square");
+    const auto dimensions=sizeSpec.split('x');
+    bool widthOk=false,heightOk=false;
+    const QSize expectedScreen(dimensions.value(0).toInt(&widthOk), dimensions.value(1).toInt(&heightOk));
+    if(dimensions.size()!=2 || !widthOk || !heightOk || expectedScreen.width()<=0 || expectedScreen.height()<=0) return 12;
+    view.resize(expectedScreen);
     auto *screen=QGuiApplication::primaryScreen();
     if(!screen){qCritical()<<"native desktop screen unavailable";return 11;}
     qInfo()<<"native screen"<<screen->size()<<screen->availableSize()<<"DPR"<<screen->devicePixelRatio()<<"DPI"<<screen->logicalDotsPerInch();
-    if(screen->availableSize()!=QSize(240,240) || screen->devicePixelRatio()!=1.0){qCritical()<<"reference requires actual 240x240 screen at DPR 1";return 12;}
+    if(screen->availableSize()!=expectedScreen || screen->devicePixelRatio()!=1.0){qCritical()<<"reference screen does not match requested physical pixel dimensions/DPR"<<expectedScreen;return 12;}
+    // Query the real qml-asteroid singleton from the same QML engine, not a
+    // replacement or fabricated property. The hosted lab installs the pinned
+    // machine configuration only in its ephemeral runner.
+    QQmlComponent profile(view.engine());
+    profile.setData("import QtQml\nimport org.asteroid.utils\nQtObject { property bool roundDisplay: DeviceSpecs.hasRoundScreen; property int flatTire: DeviceSpecs.flatTireHeight; property real borderGestureWidth: DeviceSpecs.borderGestureWidth }", QUrl());
+    std::unique_ptr<QObject> facts(profile.create());
+    if(!facts){qCritical()<<profile.errors();return 16;}
+    const bool expectedRound=shapeSpec=="round" || shapeSpec.startsWith("flat-tire:");
+    const int expectedFlat=shapeSpec.startsWith("flat-tire:")?shapeSpec.section(':',1,1).toInt():0;
+    if(facts->property("roundDisplay").toBool()!=expectedRound || facts->property("flatTire").toInt()!=expectedFlat){
+        qCritical()<<"native toolkit device profile disagrees with the requested layout"<<shapeSpec;return 16;
+    }
+    qInfo()<<"toolkit DeviceSpecs"<<facts->property("roundDisplay").toBool()<<facts->property("flatTire").toInt()<<facts->property("borderGestureWidth").toDouble()<<"host layout shape"<<shapeSpec;
+    // Rounded corners are a separate explicit host capability; DeviceSpecs
+    // does not report their radius. The native raw frame remains unmasked.
     QString output, expected;
     QStringList actions;
     int nextAction=0;
@@ -124,7 +150,7 @@ int main(int argc,char **argv){
         QObject::connect(&bridge.process,&QProcess::errorOccurred,&app,[&app]{app.exit(6);});
         QObject::connect(&bridge.process,&QProcess::finished,&app,[&app](int code){ if(code) app.exit(7);});
         bridge.process.setProcessChannelMode(QProcess::SeparateChannels);
-        QStringList driverArgs{args[3],"240x240","square"};
+        QStringList driverArgs{args[3],sizeSpec,shapeSpec};
         if(grid) driverArgs.append("grid");
         bridge.process.start(args[2],driverArgs);
         view.setSource(QUrl(QStringLiteral("qrc:/pairs/native/ExactNativePair.qml")));
@@ -146,6 +172,7 @@ int main(int argc,char **argv){
         }
         if(view.rootObject()) qInfo()<<"capture root geometry"<<view.rootObject()->width()<<view.rootObject()->height()<<"children"<<view.rootObject()->childItems().size();
         const QImage image=view.grabWindow();
+        if(image.size()!=expectedScreen){qCritical()<<"unexpected captured physical size"<<image.size();app.exit(18);return;}
         bool distinct=false;
         if(!image.isNull()){
             const QRgb first=image.pixel(0,0);
@@ -154,7 +181,7 @@ int main(int argc,char **argv){
         if(!distinct){qCritical()<<"uniform native frame refused";app.exit(10);return;}
         app.exit(image.save(output,"PNG")?0:3);
     };
-    const auto click=[&](QQuickItem *item,const QString &label) {
+    const auto click=[&](QQuickItem *item,const QString &label,bool keyboard=false,bool touch=false) {
         if (!item || !item->isVisible() || item->width()<=0 || item->height()<=0){
             qCritical()<<"missing native target"<<label;app.exit(9);return;
         }
@@ -162,8 +189,17 @@ int main(int argc,char **argv){
         if(local.x()<0 || local.y()<0 || local.x()>=view.width() || local.y()>=view.height()){
             qCritical()<<"native target outside viewport"<<label<<local;app.exit(15);return;
         }
-        qInfo()<<"native pointer target"<<label<<local;
-        QTest::mouseClick(&view,Qt::LeftButton,Qt::NoModifier,local.toPoint(),20);
+        qInfo()<<"native target"<<label<<local<<"rect"<<item->mapRectToScene(QRectF(0,0,item->width(),item->height()));
+        if(keyboard){
+            item->forceActiveFocus(Qt::TabFocusReason);
+            if(!item->hasActiveFocus()){qCritical()<<"native keyboard focus refused"<<label;app.exit(19);return;}
+            QTest::keyClick(&view,Qt::Key_Return);qInfo()<<"native keyboard action"<<label;
+        } else if(touch){
+            static auto *device=QTest::createTouchDevice(QInputDevice::DeviceType::TouchScreen);
+            QTest::touchEvent(&view,device).press(0,local.toPoint(),&view);
+            QTest::touchEvent(&view,device).release(0,local.toPoint(),&view);
+            qInfo()<<"native synthetic touch action"<<label;
+        } else QTest::mouseClick(&view,Qt::LeftButton,Qt::NoModifier,local.toPoint(),20);
     };
     const auto scheduleCapture=[&]{
         if(captureScheduled)return;
@@ -192,22 +228,55 @@ int main(int argc,char **argv){
     });
     QObject::connect(&bridge,&PairBridge::acknowledged,&app,[&](const QString &token){
         if(token!=bridge.token()) return;
+        if(grid){
+            unsigned actions=0, accessible=0;
+            for(const auto &candidate:bridge.rows()){
+                const auto row=candidate.toMap();
+                if(row.value("kind").toString()=="text") continue;
+                const auto name=QStringLiteral("native-action-")+row.value("node").toString();
+                auto *item=findVisualItem(view.rootObject(),name);
+                const auto r=row.value("rect").toList();
+                if(!item || r.size()!=4){qCritical()<<"missing projected native key"<<name;app.exit(20);return;}
+                const auto native=item->mapRectToScene(QRectF(0,0,item->width(),item->height()));
+                if(qAbs(native.x()-r[0].toDouble())>0.1 || qAbs(native.y()-r[1].toDouble())>0.1 || qAbs(native.width()-r[2].toDouble())>0.1 || qAbs(native.height()-r[3].toDouble())>0.1 || native.width()<40 || native.height()<32){
+                    qCritical()<<"native key geometry differs from the safe shared scene"<<name<<native<<r;app.exit(20);return;
+                }
+                ++actions;
+                if(auto *iface=QAccessible::queryAccessibleInterface(item)){
+                    if(iface->role()==QAccessible::Button && iface->text(QAccessible::Name)==row.value("label").toString()) ++accessible;
+                }
+            }
+            qInfo()<<"native safe projected key rects"<<actions<<"accessible button names"<<accessible;
+        }
         if(nextAction<actions.size()){
-            const auto label=actions[nextAction++];
+            auto label=actions[nextAction];
+            const bool keyboard=label.startsWith("keyboard:");
+            const bool touch=label.startsWith("touch:");
+            if(keyboard) label=label.mid(9);
+            if(touch) label=label.mid(6);
             const auto rows=bridge.rows();
             QVariantMap chosen;
             for(const auto &candidate: rows){
                 const auto row=candidate.toMap();
                 if(row.value("kind").toString()!="text" && row.value("label").toString()==label){chosen=row;break;}
             }
-            if(chosen.isEmpty()){app.exit(8);return;}
+            if(chosen.isEmpty() && (label=="." || label=="<" || label=="C")){
+                // Compact profile exposes the same shared semantic command on
+                // its Edit page; click the actually visible native navigator.
+                for(const auto &candidate:rows){const auto row=candidate.toMap();if(row.value("label").toString()=="Edit"){chosen=row;break;}}
+                if(chosen.isEmpty()){qCritical()<<"missing compact editor navigator"<<label;app.exit(8);return;}
+                const QString name=QStringLiteral("native-action-")+chosen.value("node").toString();
+                click(findVisualItem(view.rootObject(),name),"Edit");return;
+            }
+            if(chosen.isEmpty()){qCritical()<<"missing native semantic target"<<label;app.exit(8);return;}
+            ++nextAction;
             const QString name=QStringLiteral("native-action-")+chosen.value("node").toString();
-            click(findVisualItem(view.rootObject(),name),name);
+            click(findVisualItem(view.rootObject(),name),label,keyboard,touch);
             return;
         }
         scheduleCapture();
     });
-    QTimer::singleShot(15000,&app,[&app]{app.exit(4);});
+    QTimer::singleShot(30000,&app,[&app]{app.exit(4);});
     view.show();
     int result=app.exec();
     if(bridge.process.state()!=QProcess::NotRunning){

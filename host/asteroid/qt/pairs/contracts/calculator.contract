@@ -19,12 +19,13 @@ component App:
   derive gap = wide ? safeW * 0.02 : 0
   derive readoutH = wide ? safeH * 0.25 : safeH * 0.2
   derive topGap = wide ? safeH * 0.01 : 0
-  derive rowH = (safeH - readoutH - topGap - 3 * gap) / 4
-  derive keyW = wide ? (safeW - 4 * gap) / 5 : safeW / 4
+  derive compactEditor = !wide && editing
+  derive rowH = (safeH - readoutH - topGap - 3 * gap) / (compactEditor ? 2 : 4)
+  derive keyW = wide ? (safeW - 4 * gap) / 5 : safeW / (compactEditor ? 2 : 4)
   derive display = error ? "Error" : draft
   derive wideRows = [[makeKey("divide", "÷"), digitKey(7), digitKey(8), digitKey(9), makeKey("subtract", "-")], [makeKey("multiply", "×"), digitKey(4), digitKey(5), digitKey(6), makeKey("add", "+")], [makeKey("clear", "C"), digitKey(1), digitKey(2), digitKey(3), makeKey("equals", "=")], [makeKey("blank-left", ""), makeKey("decimal", "."), digitKey(0), makeKey("backspace", "<"), makeKey("blank-right", "")]]
   derive narrowRows = [[digitKey(7), digitKey(8), digitKey(9), makeKey("divide", "÷")], [digitKey(4), digitKey(5), digitKey(6), makeKey("multiply", "×")], [digitKey(1), digitKey(2), digitKey(3), makeKey("subtract", "-")], [makeKey("edit", "Edit"), digitKey(0), makeKey("equals", "="), makeKey("add", "+")]]
-  derive editRows = [[makeKey("clear", "C"), makeKey("decimal", "."), makeKey("backspace", "<"), makeKey("done", "Done")]]
+  derive editRows = [[makeKey("clear", "C"), makeKey("decimal", ".")], [makeKey("backspace", "<"), makeKey("done", "Done")]]
   derive rows = wide ? wideRows : (editing ? editRows : narrowRows)
   action choose(id: string, label: string):
     if id.startsWith("digit-"):
