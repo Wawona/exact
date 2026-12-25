@@ -1,29 +1,55 @@
-// Original functional reference case; no upstream app source, icons or artwork copied.
+// Independently authored stock-style stopwatch reference. No upstream app code/assets.
+type Viewport = { width: number, height: number, safeAreaLeft: number, safeAreaRight: number, safeAreaTop: number, safeAreaBottom: number }
+fn two(n: number) -> string = n < 10 ? `0${n}` : `${n}`
+fn formatted(tenths: number) -> string = tenths >= 36000 ? `${floor(tenths / 36000)}h ${two(floor(tenths / 600) % 60)}m ${two(floor(tenths / 10) % 60)}s` : (tenths >= 600 ? `${two(floor(tenths / 600))}m ${two(floor(tenths / 10) % 60)}s ${tenths % 10}` : `${two(floor(tenths / 10))}s ${tenths % 10}`)
 component App:
-  state elapsed = 0
+  resource viewport = exactViewport() as shape Viewport
+  state baseMs = 0
+  state startedAt = 0
+  state shownMs = 0
+  state started = false
   state running = false
+  derive display = formatted(floor(shownMs / 100))
+  derive safeH = viewport.height - viewport.safeAreaTop - viewport.safeAreaBottom
+  derive safeW = viewport.width - viewport.safeAreaLeft - viewport.safeAreaRight
+  derive resetSize = max(40, min(64, safeH * 0.25))
+  derive displayHeight = min(safeH - resetSize, safeH * 0.5)
+  derive topSpace = (safeH - displayHeight) / 2
+  derive bottomSpace = max(0, safeH - topSpace - displayHeight - resetSize)
+  derive displayType = viewport.height * 0.25
   action start:
+    started = true
+    startedAt = performanceNow()
     running = true
   action stop:
+    let elapsedNow = baseMs + max(0, performanceNow() - startedAt)
+    baseMs = elapsedNow
+    shownMs = elapsedNow
     running = false
   action tick:
     if running:
-      elapsed = elapsed + 1
+      shownMs = baseMs + max(0, performanceNow() - startedAt)
   action reset:
     running = false
-    elapsed = 0
+    started = false
+    baseMs = 0
+    shownMs = 0
   task clock when running:
-    every(1000,tick)
+    every(100,tick)
   view:
-    column width="100%" height="100%" box-sizing="border-box" padding-top="env(safe-area-inset-top)" padding-right="env(safe-area-inset-right)" padding-bottom="env(safe-area-inset-bottom)" padding-left="env(safe-area-inset-left)" background-color="#141a23":
-      column width="100%" gap=4:
-        text `${elapsed}s` testId="elapsed" color="#ffffff" font-size=14
-        if running:
-          button press=stop testId="stop" width="100%" height=36:
-            text "Stop" color="#ffffff"
-        if !running:
-          button press=start testId="start" width="100%" height=36:
-            text "Start" color="#ffffff"
-        button  press=reset testId="reset" width="100%" height=36 background-color="#274052":
-          text "Reset" color="#ffffff"
-
+    column width="100%" height="100%" box-sizing="border-box" padding-top="env(safe-area-inset-top)" padding-right="env(safe-area-inset-right)" padding-bottom="env(safe-area-inset-bottom)" padding-left="env(safe-area-inset-left)" background-color="#000000":
+      if running:
+        button press=stop testId="stop" aria-label="Stop" width="100%" height="100%" appearance="none" border-width=0 background-color="transparent":
+          text display testId="elapsed" color="#ffffff" font-size=displayType width="100%" text-align="center"
+      elif !started:
+        button press=start testId="start" aria-label="Start" width="100%" height="100%" appearance="none" border-width=0 background-color="transparent":
+          text display testId="elapsed" color="#ffffff" font-size=displayType width="100%" text-align="center"
+      else:
+        view width="100%" height=`${topSpace}px`
+        button press=start testId="start" aria-label="Start" width="100%" height=`${displayHeight}px` appearance="none" border-width=0 background-color="transparent":
+          text display testId="elapsed" color="#ffffff" font-size=displayType width="100%" text-align="center"
+        view width="100%" height=`${bottomSpace}px`
+        row width="100%" height=`${resetSize}px`:
+          view width=`${(safeW - resetSize) / 2}px` height="100%"
+          button press=reset testId="reset" aria-label="Reset" width=`${resetSize}px` height="100%" appearance="none" border-width=0 background-color="transparent":
+            image "symbol:arrow.clockwise" width=36 height=36

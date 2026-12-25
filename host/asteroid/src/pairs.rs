@@ -154,11 +154,11 @@ fn check(case: &str, s: &mut PairSession) {
             text(s, "remaining", "60s");
         }
         "stopwatch" => {
-            text(s, "elapsed", "0s");
+            text(s, "elapsed", "00s 0");
             press(s, "start");
             press(s, "stop");
             press(s, "reset");
-            text(s, "elapsed", "0s");
+            text(s, "elapsed", "00s 0");
         }
         "music" => {
             text(s, "track", "Track 1");
@@ -275,7 +275,7 @@ fn timer_and_stopwatch_run_on_lent_clock_and_disarm_when_paused() {
     use std::{cell::Cell, rc::Rc};
     for (case, label, start_v, tick_v, stop) in [
         ("timer", "remaining", "60s", "59s", "pause"),
-        ("stopwatch", "elapsed", "0s", "1s", "stop"),
+        ("stopwatch", "elapsed", "00s 0", "00s 1", "stop"),
     ] {
         let source = CASES.iter().find(|(name, _)| *name == case).unwrap().1;
         let mut s = boot(source, regions()[0].1.clone()).unwrap();
@@ -296,6 +296,36 @@ fn timer_and_stopwatch_run_on_lent_clock_and_disarm_when_paused() {
         text(&s, label, start_v);
     }
 }
+#[test]
+fn stopwatch_uses_actual_monotonic_delta_and_disarms_when_paused() {
+    use std::{cell::Cell, rc::Rc};
+    let mut s = boot(CASES[5].1, regions()[0].1.clone()).unwrap();
+    let time = Rc::new(Cell::new(1000.));
+    let read = time.clone();
+    s.lend_clock(Box::new(move || read.get())).unwrap();
+    press(&mut s,"start");
+    assert!(s.host().find("reset").is_none());
+    let due = s.deadline().unwrap();
+    time.set(due + 350.);
+    s.wake(time.get()).unwrap();
+    s.frame_safe().unwrap();
+    text(&s,"elapsed","00s 4");
+    press(&mut s,"stop");
+    assert!(s.host().find("reset").is_some());
+    assert_eq!(s.deadline(),None);
+    time.set(time.get()+1000.);
+    text(&s,"elapsed","00s 4");
+    press(&mut s,"start");
+    let resumed = s.deadline().unwrap();
+    time.set(resumed + 50.);
+    s.wake(time.get()).unwrap();
+    s.frame_safe().unwrap();
+    text(&s,"elapsed","00s 6");
+    press(&mut s,"stop");
+    press(&mut s,"reset");
+    text(&s,"elapsed","00s 0");
+}
+
 #[test]
 #[ignore = "explicit genuine CPU capture, not native QML; supply EXACT_ASTEROID_PAIRS_OUTPUT"]
 fn capture_pairs() {

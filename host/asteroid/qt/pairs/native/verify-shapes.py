@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 from PIL import Image
+from shape_fixture import native_profile, geometry_mask
 
 if len(sys.argv) != 5:
     raise SystemExit("usage: verify-shapes.py NATIVE_RUNNER RUST_DRIVER ORIGINAL_QML CAPTURE_DIR")
@@ -32,21 +33,6 @@ out.mkdir(parents=True, exist_ok=True)
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
-def geometry_mask(size, shape):
-    w, h = size
-    round_display = shape == "round" or shape.startswith("flat-tire:")
-    radius = w / 2 if round_display else (int(shape.split(":")[1]) if shape.startswith("rounded:") else 0)
-    alpha = bytearray(w * h)
-    for y in range(h):
-        for x in range(w):
-            if round_display:
-                visible = (x + .5 - radius) ** 2 + (y + .5 - radius) ** 2 <= radius ** 2
-            else:
-                dx = max(radius - (x + .5), x + .5 - (w - radius), 0)
-                dy = max(radius - (y + .5), y + .5 - (h - radius), 0)
-                visible = dx * dx + dy * dy <= radius ** 2
-            alpha[y * w + x] = 255 if visible else 0
-    return Image.frombytes("L", (w, h), bytes(alpha))
 
 states = [
     ("initial", "0", []),
@@ -56,20 +42,10 @@ states = [
 ]
 
 manifest = {"schema": 1, "scope": "actual native desktop Qt QML with independently measured shared key rectangles; not actual watch/ARM/QEMU/GPU/power proof", "profiles": []}
-installed_machine = False
-try:
-    for p in profiles:
-        directory = out / p["id"]
-        directory.mkdir(exist_ok=True)
-        w, h = p["size"]
-        meta = p["toolkit"]
-        config = directory / "machine.conf"
-        config.write_text("[Display]\nROUND=" + str(meta["round"]).lower() + f"\nFLAT_TIRE={meta['flat_tire']}\nBORDER_GESTURE_WIDTH={meta['gesture_fraction']}\n")
-        subprocess.run(["sudo", "install", "-D", "-m", "644", str(config), str(machine)], check=True)
-        installed_machine = True
-        screen = directory / "offscreen.json"
-        screen.write_text(json.dumps({"synchronousWindowSystemEvents": False, "windowFrameMargins": False, "screens": [{"name": p["id"], "x": 0, "y": 0, "width": w, "height": h, "logicalDpi": 96, "logicalBaseDpi": 96, "dpr": 1.0}]}, indent=2))
-        env = dict(os.environ, QT_QPA_PLATFORM=f"offscreen:configfile={screen}", QT_QUICK_BACKEND="software", EXACT_WATCH_REFERENCE_SIZE=f"{w}x{h}", EXACT_WATCH_REFERENCE_SHAPE=p["shape"])
+for p in profiles:
+    directory = out / p["id"]
+    w, h = p["size"]
+    with native_profile(p, directory) as env:
         mask = geometry_mask((w, h), p["shape"])
         mask.save(directory / "physical-mask-diagnostic.png")
         row = {**p, "raw_native_scope": "Qt software scenegraph on desktop; actual toolkit profile values verified by runner", "physical_mask_diagnostic": {"sha256": sha(directory / "physical-mask-diagnostic.png"), "visible_pixels": mask.histogram()[255]}, "cases": []}
@@ -107,11 +83,6 @@ try:
             print(p["id"], prefix, "exit", code, flush=True)
         manifest["profiles"].append(row)
         (out / "manifest.json").write_text(json.dumps(manifest, indent=2)+"\n")
-        subprocess.run(["sudo", "rm", "--", str(machine)], check=True)
-        installed_machine = False
-finally:
-    if installed_machine:
-        subprocess.run(["sudo", "rm", "--", str(machine)], check=True)
 
 # Interactive Qt pointer + exact shared geometry and capture gates required.
 # Stock failures and desktop simulated keyboard/touch are recorded separately;

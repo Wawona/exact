@@ -75,12 +75,22 @@ Item {
                         color: "#19381f"
                         opacity: !cell.modelData.wide && button.pressed ? 0.70 : 0
                     }
+                    Icon {
+                        objectName: "native-icon-" + cell.modelData.node
+                        anchors.centerIn: parent
+                        width: Math.min(parent.width,parent.height)*0.76
+                        height: width
+                        name: cell.modelData.icon || ""
+                        visible: name.length > 0
+                        opacity: button.enabled ? (button.pressed ? 0.6 : 1) : 0.4
+                    }
                     Label {
                         anchors.fill: parent
+                        visible: !cell.modelData.icon
                         text: cell.modelData.caption || cell.modelData.label
                         horizontalAlignment: cell.modelData.alignment === 2 ? Text.AlignHCenter : (cell.modelData.alignment === 3 ? Text.AlignRight : (cell.modelData.wide ? Text.AlignRight : Text.AlignHCenter))
                         verticalAlignment: Text.AlignVCenter
-                        font.pixelSize: cell.modelData.wide ? Math.min(Dims.defaultFontSize * 2.15, (cell.modelData.alignment === 2 ? height * 0.95 : height * 0.64), (width - rightPadding) / Math.max(1, text.length) / 0.65) : Math.min(Dims.defaultFontSize * 1.75, height * 0.72, width / Math.max(1, text.length) / 0.65)
+                        font.pixelSize: cell.modelData.wide ? Math.min(Math.max(Dims.defaultFontSize * 2.15, cell.modelData.font_size || 0), (cell.modelData.alignment === 2 ? height * 0.95 : height * 0.64), (width - rightPadding) / Math.max(1, text.length) / 0.65) : Math.min(Dims.defaultFontSize * 1.75, height * 0.72, width / Math.max(1, text.length) / 0.65)
                         rightPadding: cell.modelData.wide && horizontalAlignment === Text.AlignRight ? Dims.w(6.7) : 0
                         opacity: button.enabled ? (button.pressed ? 0.6 : 1) : 0.4
                     }

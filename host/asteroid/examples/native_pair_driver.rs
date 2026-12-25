@@ -12,6 +12,25 @@ fn emit(v: Value) -> Result<(), String> {
         .and_then(|_| out.flush())
         .map_err(|e| e.to_string())
 }
+// Native platform symbol mapping: use actual Ion theme assets, never a
+// synthetic image or an app-specific button name.
+fn platform_icon(s: &WatchSession<WatchBandCalls<()>>, control: u32) -> Result<Option<&'static str>,String> {
+    let Some(item)=s.host().snapshot().item(control) else { return Ok(None) };
+    let mut result=None;
+    for &child in &item.children {
+        let Some(source)=s.host().companion().nodes.get(&child).and_then(|n|n.image_source.as_deref()) else { continue; };
+        let symbol=source.strip_prefix("symbol:").ok_or("unsupported native grid image")?;
+        let mapped=match symbol {
+            "arrow.clockwise" => "ios-refresh",
+            "play.fill" => "ios-play",
+            "pause.fill" => "ios-pause",
+            "stop.fill" => "ios-square",
+            _ => return Err(format!("no verified AsteroidOS native icon mapping for {symbol}")),
+        };
+        if result.replace(mapped).is_some() { return Err("multiple icons in native reference control".into()); }
+    }
+    Ok(result)
+}
 fn scene(s: &mut WatchSession<WatchBandCalls<()>>, grid: bool, clock: &Instant) -> Result<(), String> {
     let wake_after = s.deadline().map(|due| (due-clock.elapsed().as_secs_f64()*1000.).max(1.).ceil() as u64);
     let (model, geometry, paint) = if grid {
@@ -57,6 +76,8 @@ fn scene(s: &mut WatchSession<WatchBandCalls<()>>, grid: bool, clock: &Instant) 
             // It remains a normal command with the measured shared rectangle.
             row["wide"] = json!(rect.w >= rect.h * 3 || row["caption"] != row["label"]);
             row["alignment"] = json!(exact_linux::paint::label_alignment(s.host().snapshot(), node));
+            row["font_size"] = json!(exact_linux::paint::label_font_size(s.host().snapshot(), node));
+            row["icon"] = json!(platform_icon(s,node)?);
         }
     }
     let backgrounds = paint.into_iter().map(|(rect, rgba)| json!({

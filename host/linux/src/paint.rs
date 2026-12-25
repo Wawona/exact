@@ -1305,6 +1305,19 @@ pub fn label_alignment(snapshot: &Snapshot, control: u32) -> Option<u32> {
     }
     None
 }
+/// Font size of the first authored caption, for native label measurement.
+pub fn label_font_size(snapshot: &Snapshot, control: u32) -> Option<f32> {
+    let mut stack = vec![control];
+    while let Some(id) = stack.pop() {
+        if snapshot.row::<Text>(id).is_some() {
+            return snapshot.row::<Font>(id).map(|(font, _)| font.size);
+        }
+        if let Some(item) = snapshot.item(id) {
+            stack.extend(item.children.iter().rev().copied());
+        }
+    }
+    None
+}
 fn text_scale(snapshot: &Snapshot, id: u32) -> u32 {
     let size = snapshot.row::<Font>(id).map(|(font, _)| font.size);
     let size = size.or(snapshot.row::<Heading>(id).map(|(heading, _)| heading.size));

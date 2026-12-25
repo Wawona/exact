@@ -69,10 +69,10 @@ python3 "$here/verify-driver-protocol.py" "$driver" "$here/../contracts/calculat
 "$runner" --exact-grid "$driver" "$here/../contracts/calculator.contract" "$work/captures/exact-calculator-edit.png" -7.2 7 . 5 '<' 2 'Toggle sign' 2>&1 | tee "$work/captures/exact-calculator-edit.log"
 mkdir -p "$work/captures/stopwatch"
 "$work/pair-build/exact-asteroid-stock-stopwatch-probe" "$work/original-stopwatch/src/main.qml" "$work/captures/stopwatch" 2>&1 | tee "$work/captures/stopwatch/stock.log"
-"$runner" --exact "$driver" "$here/../contracts/stopwatch.contract" "$work/captures/stopwatch/exact-stopwatch-initial.png" 2>&1 | tee "$work/captures/stopwatch/exact-initial.log"
-"$runner" --exact "$driver" "$here/../contracts/stopwatch.contract" "$work/captures/stopwatch/exact-stopwatch-running.png" Start wait:1200 2>&1 | tee "$work/captures/stopwatch/exact-running.log"
-"$runner" --exact "$driver" "$here/../contracts/stopwatch.contract" "$work/captures/stopwatch/exact-stopwatch-paused.png" Start wait:1200 Stop 2>&1 | tee "$work/captures/stopwatch/exact-paused.log"
-"$runner" --exact "$driver" "$here/../contracts/stopwatch.contract" "$work/captures/stopwatch/exact-stopwatch-reset.png" Start wait:1200 Stop Reset 2>&1 | tee "$work/captures/stopwatch/exact-reset.log"
+"$runner" --exact-grid "$driver" "$here/../contracts/stopwatch.contract" "$work/captures/stopwatch/exact-stopwatch-initial.png" "00s 0" 2>&1 | tee "$work/captures/stopwatch/exact-initial.log"
+"$runner" --exact-grid "$driver" "$here/../contracts/stopwatch.contract" "$work/captures/stopwatch/exact-stopwatch-running.png" "" Start wait:1200 2>&1 | tee "$work/captures/stopwatch/exact-running.log"
+"$runner" --exact-grid "$driver" "$here/../contracts/stopwatch.contract" "$work/captures/stopwatch/exact-stopwatch-paused.png" "" Start wait:1200 Stop 2>&1 | tee "$work/captures/stopwatch/exact-paused.log"
+"$runner" --exact-grid "$driver" "$here/../contracts/stopwatch.contract" "$work/captures/stopwatch/exact-stopwatch-reset.png" "00s 0" Start wait:1200 Stop Reset 2>&1 | tee "$work/captures/stopwatch/exact-reset.log"
 grep -q 'native shared clock wake' "$work/captures/stopwatch/exact-running.log"
 grep -q 'native shared clock wake' "$work/captures/stopwatch/exact-paused.log"
 grep -q 'native shared clock wake' "$work/captures/stopwatch/exact-reset.log"
@@ -83,5 +83,6 @@ sha256sum "$work/captures/"*.png | tee "$work/captures/sha256.txt"
 # verify the actual captured pixels and native event/geometry logs independently.
 
 if [ "${EXACT_RUN_SHAPE_MATRIX:-0}" = 1 ]; then
+  EXACT_STOPWATCH_SHAPE_OUTPUT="$work/captures/watch-stopwatch-shapes" python3 "$here/verify-stopwatch-shapes.py" "$work/pair-build/exact-asteroid-stock-stopwatch-probe" "$work/original-stopwatch/src/main.qml" "$runner" "$driver"
   python3 "$here/verify-shapes.py" "$runner" "$driver" "$work/original-calculator/src/main.qml" "$work/captures/watch-shapes"
 fi
