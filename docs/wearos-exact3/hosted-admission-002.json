@@ -1,0 +1,22 @@
+{
+  "schema": "exact-wear-native-admission-v1",
+  "prior": "99b4d208b2016f14b0449868ce7e0562d7cbc62a",
+  "stock_reference": "38242717a0b173bf7e1fd562e14277907056da91",
+  "official_guidance": [
+    "https://developer.android.com/training/wearables/compose/migrate-to-material3",
+    "https://developer.android.com/training/wearables/compose/previews",
+    "https://developer.android.com/training/wearables/get-started/emulator"
+  ],
+  "scope": "Hosted proof path. Exact source builder ARM64 only; stock x86 emulator proof cannot be treated as a matched Exact pair.",
+  "validation": {
+    "workflow_yaml": "parsed",
+    "diff_check": "passed",
+    "workflow": "not-run",
+    "exact_apk": "not-run",
+    "stock_build": "not-run",
+    "native_capture": "not-run",
+    "physical_device": "not-run",
+    "material3_control_parity": "not-run",
+    "all_demo_runtime": "not-run"
+  }
+}
