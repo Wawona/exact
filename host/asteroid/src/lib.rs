@@ -9,9 +9,11 @@
 #![deny(missing_docs)]
 
 mod geometry;
+mod region;
 
 pub mod qt;
 pub use geometry::{SafeSpan, WatchShape, WatchViewport};
+pub use region::{WatchInsets, WatchOcclusion, WatchRegion};
 
 pub use exact_linux::{
     After, Answer, Calls, Direction, Frame, Held, Host, Http, HttpAnswer, Key, Keyboard, Keys,
@@ -53,7 +55,7 @@ pub fn configured_viewport() -> Result<WatchViewport, &'static str> {
 /// presentation is a separate, still-unlinked acceptance gate.
 pub struct WatchSession<C: Calls = (), H: Http = ()> {
     host: Host<C, H>,
-    viewport: WatchViewport,
+    region: WatchRegion,
 }
 
 impl<C: Calls, H: Http> WatchSession<C, H> {
@@ -65,8 +67,28 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
         http: H,
         viewport: WatchViewport,
     ) -> Result<Self, String> {
-        let host = Host::boot_on_platform(plan, url, calls, http, viewport.size(), PLATFORM_ID)?;
-        Ok(Self { host, viewport })
+        Self::boot_with_region(plan, url, calls, http, WatchRegion::unobstructed(viewport))
+    }
+
+    /// Boot from explicit native shape, hardware obstruction and system
+    /// inset metadata. The existing reference renderer is still rectangular;
+    /// the region governs input admission and gives a native safe layout seam.
+    pub fn boot_with_region(
+        plan: exact_linux::Plan,
+        url: &str,
+        calls: C,
+        http: H,
+        region: WatchRegion,
+    ) -> Result<Self, String> {
+        let host = Host::boot_on_platform(
+            plan,
+            url,
+            calls,
+            http,
+            region.viewport().size(),
+            PLATFORM_ID,
+        )?;
+        Ok(Self { host, region })
     }
 
     /// Most recent shared plan frame (CPU reference, not native QML).
@@ -103,9 +125,14 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
         self.host.dispatch_native_back(scene)
     }
 
+    /// Native device region for physical masking and conservative safe layout.
+    pub fn region(&self) -> &WatchRegion {
+        &self.region
+    }
+
     /// Begin touch only within the actual physical panel, not clipped corners.
     pub fn touch_down(&mut self, id: i32, x: f32, y: f32) -> bool {
-        if !self.viewport.contains(f64::from(x), f64::from(y)) {
+        if !self.region.admits_app_touch(f64::from(x), f64::from(y)) {
             return false;
         }
         self.host.touch_down(id, x, y);
@@ -114,6 +141,10 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
 
     /// Continue a touch, including drags that leave the visible panel.
     pub fn touch_move(&mut self, id: i32, x: f32, y: f32) -> Result<(), String> {
+        if !x.is_finite() || !y.is_finite() {
+            self.host.touch_cancel();
+            return Err("nonfinite touch movement".into());
+        }
         self.host.touch_move(id, x, y)
     }
 

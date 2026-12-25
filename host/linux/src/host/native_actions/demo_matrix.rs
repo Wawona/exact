@@ -190,3 +190,46 @@ fn native_watch_demo_catalog() {
         contracts.len()
     );
 }
+
+/// Actual same-source CPU reference frames at every synthetic watch mask
+/// dimension. This is a masking oracle, not a demonstration of native layout.
+#[test]
+#[ignore = "explicit CPU shape fixture output; supply EXACT_WATCH_DEMO_OUTPUT"]
+fn native_watch_shape_reference_frames() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let output = PathBuf::from(
+        std::env::var_os("EXACT_WATCH_DEMO_OUTPUT").expect("provide an explicit output directory"),
+    );
+    fs::create_dir_all(&output).unwrap();
+    let sizes = [(240, 240), (320, 290), (320, 360), (320, 320)];
+    let apps = [
+        "apple-gestures/app.contract",
+        "caltrain/watch.contract",
+        "stocktake/app.contract",
+    ];
+    let mut result = Vec::new();
+    for app in apps {
+        for size in sizes {
+            let plan = contract::compile_path(&root.join("apps").join(app)).unwrap();
+            let mut host = Host::boot_on_platform(plan, "/", (), (), size, "asteroidos").unwrap();
+            let frame = host.frame().unwrap().clone();
+            let name = format!(
+                "cpu-{}-{}x{}.png",
+                app.replace('/', "__").replace(".contract", ""),
+                size.0,
+                size.1
+            );
+            let (digest, uniform) = reference_png(&frame, &output.join(&name)).unwrap();
+            result.push(json!({"source":format!("apps/{app}"),"route":"/","viewport":[size.0,size.1],"file":name,"sha256":digest,"uniform_frame":uniform,"scope":"shared_cpu_reference_not_native"}));
+        }
+    }
+    fs::write(
+        output.join("shape-reference-frames.json"),
+        serde_json::to_vec_pretty(&result).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(result.len(), 12);
+}

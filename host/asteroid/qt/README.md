@@ -200,3 +200,12 @@ unchanged upstream qml-asteroid desktop target with CMake/ECM
 and actual display remain separate verified requirements. Do not permit a
 generic theme, neutral renderer, or CPU reference capture to close the
 native demo matrix gate.
+
+## Shape and supported-host reference checkpoint
+
+See [shape comparison](shape-comparison.md) for stock AsteroidOS, Android/Wear
+OS, and Apple watch geometry; independent physical visibility and touch-safe
+masks; 12 actual CPU frames and 18 derived masked captures; and 70 matched CPU
+versus actual web DOM cases. The 10 watch-region tests plus one explicit mask
+fixture passed. Native AsteroidOS screenshot and interactive device gates
+remain open. See `evidence-003.json` and its individual manifests.
