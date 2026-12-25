@@ -76,8 +76,8 @@ First package plan receipt SHA-256:
 First real build receipt SHA-256:
 `2513dae959220c0c920de93c1779e3489f9bc465a803af2a531d0d862336acf4`.
 
-A real package retry with the restored standalone SDK is pending.
-The Wawona Linux local/wawona-present provider still needs a genuine
+The real package retry with the restored standalone SDK reached generated
+native provider compilation. See the following receipt. The Wawona Linux local/wawona-present provider still needs a genuine
 generated native view implementation and reproducible compositor library
 link; the current status_message function is not a compositor.
 No native launch or client pixels are claimed.
@@ -98,3 +98,52 @@ durable-save limits are documented separately:
 [native receipt and North Star blocker](buttonstyle-native-receipt.md).
 Hosted native display proof is pending:
 https://github.com/Wawona/Wawona/actions/runs/51843751272
+
+## Real package retry: generated native provider is the current gate
+
+The actual canonical package build repeated with the verified standalone
+SDK lock and signed Debian GTK development sysroot. It compiled 213 package
+entries including the exact-linux host and the generated
+exact-linux-provider binary. The previous SDK lock failure is resolved.
+It returned exit 1 with exactly one Rust compilation error:
+
+```text
+error[E0432]: unresolved import super::super::implementation::WaylandPresent
+src/provider0/api.rs:9:9
+no WaylandPresent in provider0::implementation
+```
+
+Raw real SDK-backed package log SHA-256:
+`299e8e50e97959c9d8b035ee185fb0aa3f28ad4b6ee92fe27bb6bc6b185ae6cc`.
+The native API was separately generated using the compiled exact-module-schema
+library with the same actual Wawona module: SHA-256
+`c5326c5d6b38b56eb41004817e128bf2ff4fb1f3b4d68e282fd1ebfb68776f9e`.
+It requires WaylandPresent's new(Events), widget() -> gtk::Widget, and
+update(Props). The product's Linux implementation currently only exports
+status_message. Do not add a dummy view to suppress this real error.
+
+The next package checkpoint is a reproducible app-native library closure
+and genuine typed view connected to Wawona's actual Rust core and session
+lifecycle. Exact's provider staging removes arbitrary RUSTFLAGS and only
+links its checked SDK sources; a general explicit pinned native library
+input must be source-identified and packaged safely, not injected through
+unverified host lookup. Then demonstrate real client pixels, input and
+native toplevel/decorations on an actual Linux display.
+
+## Shared product override atomicity blocker
+
+The exact current shared v54 Wawona Contract assigns the persisted socket,
+host, port, user, touch, emulation, graphics, scale, launch and decoration
+override arrays before sending machineProfilePut in saveProfile. Its
+failure handler only sets machinesNotice. Source reference:
+https://github.com/Wawona/Wawona/blob/1d60412135635341837a82720fd02f6baad29656/apps/wawona-exact3/app.contract#L650-L680
+
+The deleteMachine action similarly removes profile-related state before
+machineProfileDelete acknowledges. These are source-level acceptance
+risks. Existing macOS closeout probes remain valid for the exact tested
+assertions; do not interpret them as all-override or disk-error proof.
+A distinct shared product checkpoint must stage a complete pending mutation
+and apply catalog, override and route changes only after successful reply,
+then use a genuine durability result rather than a pure encoded-state ack.
+Test failure preservation and successful persisted reopen for all relevant
+fields in the shared Contract; no Linux-only duplicate or weaker test.
