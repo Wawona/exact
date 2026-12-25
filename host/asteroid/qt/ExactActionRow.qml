@@ -10,7 +10,8 @@ ListItem {
     signal activated(double nodeId, double generation)
 
     Accessible.role: Accessible.Button
-    Accessible.name: title
-    Accessible.onPressAction: row.activated(nodeId, generation)
+    Accessible.focusable: row.enabled
+    Accessible.name: row.title
+    Accessible.onPressAction: { if (row.enabled) row.activated(row.nodeId, row.generation) }
     onClicked: activated(nodeId, generation)
 }

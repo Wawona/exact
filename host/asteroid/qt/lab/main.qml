@@ -33,6 +33,22 @@ Application {
                 iconName: "ios-settings-outline"
                 onActivated: (node, revision) => console.info("native-row", node, revision)
             }
+            ExactSwitchRow {
+                height: Dims.h(21)
+                nodeId: 4
+                generation: 1
+                text: "Reference toggle"
+                planChecked: false
+                onRequested: (node, revision, value) => console.info("native-toggle-request", node, revision, value)
+            }
+            ExactCommandRow {
+                height: Dims.h(21)
+                nodeId: 5
+                generation: 1
+                text: "Reference command"
+                icon: "ios-arrow-forward"
+                onActivated: (node, revision) => console.info("native-command", node, revision)
+            }
             ExactActionRow {
                 nodeId: 3
                 generation: 1

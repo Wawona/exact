@@ -23,10 +23,13 @@ entry point; a new Exact 3 product integration must replace it separately.
   The new `WatchSession` filters new touches in the headless transport and
   forwards movement, release and cancellation. Native QML input projection
   and clipping still need wiring.
-- `ExactActionRow.qml` is a reusable native qml-asteroid ListItem wrapper
-  emitting node identity and generation, including an accessibility action.
-  It does not own product state or duplicate navigation. The native bridge
-  must validate identifiers and stale generations before dispatch.
+- `ExactActionRow.qml` maps navigation to native ListItem, `ExactCommandRow.qml`
+  maps commands to LabeledActionButton with right-hand glyph, and
+  `ExactSwitchRow.qml` maps boolean preferences to LabeledSwitch with the
+  Rust plan as authoritative state. They emit node identity/generation and
+  accessibility actions (including toggle intent). The native bridge must
+  validate identifiers and stale generations before dispatch. No duplicate
+  application state or navigation. They are not yet built on a native image.
 - `lab/` is only a native reference fixture with a real Qt Quick window and
   official qml-asteroid controls. It deliberately contains no Wawona machine
   data, remote compositor, or simulated product controls. It emits only fixture
@@ -115,6 +118,14 @@ lifecycle. Do not globally install or modify system device metadata to run it.
    source/image/SDK SHAs, dimensions, scale, input capabilities, elapsed time,
    commands/status, memory/frame pacing and actual screenshots. No self-grade.
 
+The host Qt grammar check used an isolated, pinned wheel installation:
+`python3 -m pip install --target <private-dir> PySide6-Essentials==6.10.0 shiboken6==6.10.0`.
+Its real `PySide6/qmlformat` 6.10.0 accepted all four adapter and lab QML
+files. This is syntax validation only. Real `qmllint` cannot import
+`org.asteroid.controls` on this computer because the native C++ toolkit
+module is not installed; these wheels do not provide the complete Qt C++
+SDK. Do not substitute fake component definitions to make the lint pass.
+
 The actual Rust gates passed with rustc 1.101.0 (isolated stable toolchain;
 the repository's 1.100.1 pinned compiler was not installed): Exact watch
 crate 5 tests, shared Linux host 19 tests including the compiled Contract
@@ -122,5 +133,6 @@ first-frame platform identity regression. See [verification record](evidence-001
 These are separate from native Qt SDK/device acceptance. The native action
 row is unbuilt and ungraded.
 
-See [source inventory](source-audit.md) for all cloned in-scope official
-UI examples and observed native primitives.
+See [official source inventory](source-audit.md) and [community reference audit](community-audit.md)
+for official/demo/third-party native UX, exact source pins, actual inspected
+upstream reference screenshots and concrete control mappings.
