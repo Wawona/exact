@@ -80,8 +80,20 @@ fn run() -> Result<(), String> {
     }
     let source = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     let plan = contract::compile(&source).map_err(|e| format!("{e:?}"))?;
-    let region =
-        WatchRegion::unobstructed(WatchViewport::parse(&size, &shape).map_err(str::to_string)?);
+    let viewport = WatchViewport::parse(&size, &shape).map_err(str::to_string)?;
+    // In the independent gesture lab only, the native toolkit explicitly
+    // dedicates the left/top strips to right/down gestures. No launcher
+    // reservation is inferred solely from a device's nominal edge width.
+    let region = match std::env::var("EXACT_WATCH_LAB_GESTURE_BOUNDARY") {
+        Ok(value) => {
+            let boundary = value.parse::<u32>().map_err(|_| "invalid native gesture boundary")?;
+            WatchRegion::new(viewport, WatchInsets {
+                left: boundary, top: boundary, right: 0, bottom: 0
+            }, vec![]).map_err(str::to_string)?
+        }
+        Err(std::env::VarError::NotPresent) => WatchRegion::unobstructed(viewport),
+        Err(_) => return Err("non-UTF8 native gesture boundary".into()),
+    };
     let mut session = WatchSession::boot_banded(plan, "/", (), (), region, (40, 32))?;
     scene(&mut session, grid)?;
     for line in io::stdin().lock().lines() {

@@ -137,6 +137,9 @@ int main(int argc,char **argv){
     int nextAction=0;
     bool original=false, originalCalculator=false, captureScheduled=false, originalActionPending=false;
     bool grid=false;
+    const bool reservationLab=qEnvironmentVariableIntValue("EXACT_WATCH_LAB_GESTURES")==1;
+    bool reservationVerified=false;
+    const int boundary=qRound(expectedScreen.width()*facts->property("borderGestureWidth").toDouble());
     if(args.size()==4 && args[1]=="--original"){
         original=true;output=args[3];
         view.setSource(QUrl::fromLocalFile(args[2]));
@@ -158,12 +161,24 @@ int main(int argc,char **argv){
         QObject::connect(&bridge.process,&QProcess::errorOccurred,&app,[&app]{app.exit(6);});
         QObject::connect(&bridge.process,&QProcess::finished,&app,[&app](int code){ if(code) app.exit(7);});
         bridge.process.setProcessChannelMode(QProcess::SeparateChannels);
+        if(reservationLab){
+            if(!grid || boundary<=0){qCritical()<<"invalid gesture reference profile";return 21;}
+            auto processEnv=QProcessEnvironment::systemEnvironment();
+            processEnv.insert("EXACT_WATCH_LAB_GESTURE_BOUNDARY",QString::number(boundary));
+            bridge.process.setProcessEnvironment(processEnv);
+        }
         QStringList driverArgs{args[3],sizeSpec,shapeSpec};
         if(grid) driverArgs.append("grid");
         bridge.process.start(args[2],driverArgs);
         view.setSource(QUrl(QStringLiteral("qrc:/pairs/native/ExactNativePair.qml")));
     } else return 1;
     if(view.status()!=QQuickView::Ready) return 2;
+    if(reservationLab){
+        if(!view.rootObject()->setProperty("reserveGestures",true)
+            || view.rootObject()->property("nativeGestureBoundary").toInt()!=boundary){
+            qCritical()<<"actual toolkit reservation geometry mismatch";return 21;
+        }
+    }
     const auto capture=[&]{
         if (!expected.isEmpty()) {
             bool match=false;
@@ -255,6 +270,30 @@ int main(int argc,char **argv){
                 }
             }
             qInfo()<<"native safe projected key rects"<<actions<<"accessible button names"<<accessible;
+        }
+        if(reservationLab && !reservationVerified){
+            const auto before=bridge.token();
+            for(const auto &candidate:bridge.rows()){
+                const auto row=candidate.toMap();
+                const auto r=row.value("rect").toList();
+                if(row.value("kind").toString()!="text" && (r.size()!=4 || r[0].toInt()<boundary || r[1].toInt()<boundary)){
+                    qCritical()<<"app touch overlaps explicitly reserved native gesture strip";app.exit(22);return;
+                }
+            }
+            const QPoint left(boundary/2, view.height()/2), top(view.width()/2,boundary/2);
+            auto drag=[&](QPoint from,QPoint to,const QString &expected,int count){
+                QTest::mousePress(&view,Qt::LeftButton,Qt::NoModifier,from,10);
+                QTest::mouseMove(&view,to,10);
+                QTest::mouseRelease(&view,Qt::LeftButton,Qt::NoModifier,to,10);
+                return view.rootObject()->property("lastGesture").toString()==expected
+                    && view.rootObject()->property("gestureReceipts").toInt()==count;
+            };
+            if(!drag(left,left+QPoint(boundary,0),"right",1) || !drag(top,top+QPoint(0,boundary),"down",2)
+                || bridge.token()!=before){
+                qCritical()<<"native gesture routing failed or mutated shared scene";app.exit(22);return;
+            }
+            qInfo()<<"actual native BorderGestureArea reserved left/top"<<boundary<<"right/down receipts"<<2;
+            reservationVerified=true;
         }
         if(nextAction<actions.size()){
             auto label=actions[nextAction];

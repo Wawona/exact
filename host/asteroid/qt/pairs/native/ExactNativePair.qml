@@ -7,6 +7,23 @@ import ".."
 // No copied upstream app assets and no CPU texture.
 Application {
     id: root
+    property bool reserveGestures: false
+    property int gestureReceipts: 0
+    property string lastGesture: ""
+    property alias nativeGestureBoundary: gestureArea.boundary
+    BorderGestureArea {
+        id: gestureArea
+        anchors.fill: parent
+        z: 100
+        enabled: root.reserveGestures
+        visible: enabled
+        acceptsRight: enabled
+        acceptsDown: enabled
+        onGestureFinished: (gesture) => {
+            root.lastGesture = gesture
+            root.gestureReceipts += 1
+        }
+    }
     Component.onCompleted: console.info("native reference shape", DeviceSpecs.hasRoundScreen, DeviceSpecs.flatTireHeight)
     centerColor: "#b04d1c"
     outerColor: "#421c0a"

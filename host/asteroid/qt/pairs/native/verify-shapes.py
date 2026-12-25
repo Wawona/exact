@@ -75,6 +75,8 @@ try:
         row = {**p, "raw_native_scope": "Qt software scenegraph on desktop; actual toolkit profile values verified by runner", "physical_mask_diagnostic": {"sha256": sha(directory / "physical-mask-diagnostic.png"), "visible_pixels": mask.histogram()[255]}, "cases": []}
         cases = [(app, name, expected, actions) for name, expected, actions in states for app in ["original", "exact"]]
         cases += [("exact", "noop", "0", ["C", "C"]), ("exact", "keyboard", "7", ["keyboard:7"]), ("exact", "synthetic-touch", "7", ["touch:7"])]
+        if p["id"] in {"round-400", "flat-tire-30-wide-gesture"}:
+            cases.append(("exact", "reserved-gestures", "7", ["7"]))
         for app, name, expected, actions in cases:
             prefix = f"{app}-{name}"
             image = directory / f"{prefix}.native.png"
@@ -84,7 +86,8 @@ try:
             cpu_start = resource.getrusage(resource.RUSAGE_CHILDREN)
             with log.open("wb") as f:
                 try:
-                    result = subprocess.run(cmd, env=env, stdout=f, stderr=subprocess.STDOUT, timeout=40)
+                    case_env = env | ({"EXACT_WATCH_LAB_GESTURES": "1"} if name == "reserved-gestures" else {})
+                    result = subprocess.run(cmd, env=case_env, stdout=f, stderr=subprocess.STDOUT, timeout=40)
                     code = result.returncode
                 except subprocess.TimeoutExpired:
                     code = 124
@@ -113,6 +116,6 @@ finally:
 # Interactive Qt pointer + exact shared geometry and capture gates required.
 # Stock failures and desktop simulated keyboard/touch are recorded separately;
 # do not fabricate parity or hide unsupported input capabilities.
-failed = [(p["id"], c["state"], c["exit"]) for p in manifest["profiles"] for c in p["cases"] if c["app"] == "exact" and c["state"] in ({name for name, _, _ in states} | {"noop"}) and c["exit"] != 0]
+failed = [(p["id"], c["state"], c["exit"]) for p in manifest["profiles"] for c in p["cases"] if c["app"] == "exact" and c["state"] in ({name for name, _, _ in states} | {"noop", "reserved-gestures"}) and c["exit"] != 0]
 if failed:
     raise SystemExit(f"Exact native shape gates failed: {failed}")
