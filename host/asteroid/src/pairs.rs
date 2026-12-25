@@ -63,11 +63,12 @@ fn regions() -> [(&'static str, WatchRegion); 3] {
     ]
 }
 
-fn boot(source: &str, region: WatchRegion) -> Result<WatchSession, String> {
+type PairSession = WatchSession<WatchBandCalls<()>>;
+fn boot(source: &str, region: WatchRegion) -> Result<PairSession, String> {
     let plan = contract::compile(source).map_err(|e| format!("compile: {e:?}"))?;
-    WatchSession::boot_safe(plan, "/", (), (), region, (40, 32))
+    WatchSession::boot_banded(plan, "/", (), (), region, (40, 32))
 }
-fn target(session: &WatchSession, id: &str) -> NativeActionRow {
+fn target(session: &PairSession, id: &str) -> NativeActionRow {
     let node = session
         .host()
         .find(id)
@@ -81,7 +82,7 @@ fn target(session: &WatchSession, id: &str) -> NativeActionRow {
 }
 // Test the exact Rust-side native projection and acknowledgement boundary.
 // This synthetic acknowledgement exercises guards, not a QML frame swap.
-fn fixture_acknowledge(session: &mut WatchSession) {
+fn fixture_acknowledge(session: &mut PairSession) {
     let model = session.stage_native_list().unwrap();
     assert!(
         model
@@ -91,7 +92,7 @@ fn fixture_acknowledge(session: &mut WatchSession) {
     );
     session.acknowledge_native_list(model.scene).unwrap();
 }
-fn dispatch(session: &mut WatchSession, id: &str, request: NativeActionRequest) {
+fn dispatch(session: &mut PairSession, id: &str, request: NativeActionRequest) {
     fixture_acknowledge(session);
     let row = target(session, id);
     assert_eq!(
@@ -102,19 +103,19 @@ fn dispatch(session: &mut WatchSession, id: &str, request: NativeActionRequest) 
     fixture_acknowledge(session);
     session.frame_safe().unwrap();
 }
-fn press(session: &mut WatchSession, id: &str) {
+fn press(session: &mut PairSession, id: &str) {
     dispatch(session, id, NativeActionRequest::Press);
 }
-fn calculator_edit(session: &mut WatchSession, id: &str) {
+fn calculator_edit(session: &mut PairSession, id: &str) {
     if session.host().find(id).is_none() {
         press(session, "edit");
     }
     press(session, id);
 }
-fn text(session: &WatchSession, id: &str, expected: &str) {
+fn text(session: &PairSession, id: &str, expected: &str) {
     assert_eq!(session.host().text(id).as_deref(), Some(expected), "{id}");
 }
-fn check(case: &str, s: &mut WatchSession) {
+fn check(case: &str, s: &mut PairSession) {
     match case {
         "hello" => text(s, "greeting", "Hello, watch!"),
         "settings" => {
@@ -339,7 +340,7 @@ fn capture_pairs() {
     }
 }
 
-fn grid_press(session: &mut WatchSession, id: &str) {
+fn grid_press(session: &mut PairSession, id: &str) {
     let (model, _) = session.stage_native_grid().unwrap();
     session.acknowledge_native_list(model.scene).unwrap();
     let row = target(session, id);
@@ -354,7 +355,7 @@ fn grid_press(session: &mut WatchSession, id: &str) {
     session.acknowledge_native_list(model.scene).unwrap();
     session.frame_safe().unwrap();
 }
-fn grid_calculator_edit(session: &mut WatchSession, id: &str) {
+fn grid_calculator_edit(session: &mut PairSession, id: &str) {
     if session.host().find(id).is_none() {
         grid_press(session, "edit");
     }
@@ -405,7 +406,7 @@ fn native_grid_retains_shared_key_geometry_and_validates_cells() {
             }
         }
         if shape == "round" {
-            assert!(!wide);
+            assert!(wide);
         }
         assert_eq!(model.items.len(), if wide { 19 } else { 17 });
         assert_eq!(rects.len(), model.items.len());
@@ -491,7 +492,7 @@ fn calculator_profile_reflow_preserves_editable_number() {
     grid_calculator_edit(&mut s, "decimal");
     grid_press(&mut s, "digit-5");
     s.resize_safe(round, (40, 32)).unwrap();
-    assert!(s.host().find("edit").is_some());
+    assert!(s.host().find("decimal").is_some());
     text(&s, "value", "7.5");
     grid_calculator_edit(&mut s, "backspace");
     grid_press(&mut s, "digit-2");

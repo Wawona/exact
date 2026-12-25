@@ -9,7 +9,7 @@ if len(sys.argv) != 4:
 
 driver, src, output = sys.argv[1:]
 with Path(output).open("w") as log:
-    for profile, size, expected_rows in [("square", "240x240", 19), ("round", "240x240", 17), ("flat-tire:30", "320x290", 19)]:
+    for profile, size, expected_rows in [("square", "240x240", 19), ("round", "240x240", 19), ("flat-tire:30", "320x290", 19)]:
         with subprocess.Popen([driver, src, size, profile, "grid"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1) as proc:
             def receive():
                 row = json.loads(proc.stdout.readline())
@@ -24,7 +24,7 @@ with Path(output).open("w") as log:
 
             def caption(scene):
                 readout = next(r for r in scene["rows"] if r["label"] == "Toggle sign")
-                assert readout["background"] == "#ff142919", readout
+                assert readout.get("background") == "#ff142919" or any(b["color"] == "#ff142919" for b in scene["backgrounds"]), scene
                 assert readout["wide"]
                 return readout["caption"]
 

@@ -8,7 +8,19 @@ Item {
     id: root
     required property string presentationToken
     required property var rows
+    required property var backgrounds
     signal pressRequested(string token, double node, double generation)
+    Repeater {
+        model: root.backgrounds
+        Rectangle {
+            required property var modelData
+            x: modelData.rect[0]
+            y: modelData.rect[1]
+            width: modelData.rect[2]
+            height: modelData.rect[3]
+            color: modelData.color
+        }
+    }
     Repeater {
         model: root.rows
         Loader {
@@ -66,10 +78,10 @@ Item {
                     Label {
                         anchors.fill: parent
                         text: cell.modelData.caption || cell.modelData.label
-                        horizontalAlignment: cell.modelData.wide ? Text.AlignRight : Text.AlignHCenter
+                        horizontalAlignment: cell.modelData.alignment === 2 ? Text.AlignHCenter : (cell.modelData.alignment === 3 ? Text.AlignRight : (cell.modelData.wide ? Text.AlignRight : Text.AlignHCenter))
                         verticalAlignment: Text.AlignVCenter
-                        font.pixelSize: cell.modelData.wide ? Math.min(Dims.defaultFontSize * 2.15, height * 0.64, (width - rightPadding) / Math.max(1, text.length) / 0.65) : Math.min(Dims.defaultFontSize * 1.75, height * 0.72, width / Math.max(1, text.length) / 0.65)
-                        rightPadding: cell.modelData.wide ? Dims.w(6.7) : 0
+                        font.pixelSize: cell.modelData.wide ? Math.min(Dims.defaultFontSize * 2.15, (cell.modelData.alignment === 2 ? height * 0.95 : height * 0.64), (width - rightPadding) / Math.max(1, text.length) / 0.65) : Math.min(Dims.defaultFontSize * 1.75, height * 0.72, width / Math.max(1, text.length) / 0.65)
+                        rightPadding: cell.modelData.wide && horizontalAlignment === Text.AlignRight ? Dims.w(6.7) : 0
                         opacity: button.enabled ? (button.pressed ? 0.6 : 1) : 0.4
                     }
                 }

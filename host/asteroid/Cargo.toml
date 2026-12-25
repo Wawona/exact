@@ -12,6 +12,7 @@ crate-type = ["rlib"]
 bench = false
 
 [dependencies]
+exact-plan = { path = "../../plan" }
 exact-linux = { path = "../linux", features = ["native-actions"] }
 
 [dev-dependencies]

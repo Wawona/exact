@@ -24,11 +24,13 @@ class PairBridge : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString token READ token NOTIFY changed)
     Q_PROPERTY(QVariantList rows READ rows NOTIFY changed)
+    Q_PROPERTY(QVariantList backgrounds READ backgrounds NOTIFY changed)
     Q_PROPERTY(bool grid READ grid NOTIFY changed)
 public:
     QProcess process;
     QString token() const { return currentToken; }
     QVariantList rows() const { return currentRows; }
+    QVariantList backgrounds() const { return currentBackgrounds; }
     bool grid() const { return currentGrid; }
     bool ready() const { return !currentToken.isEmpty(); }
     void send(const QJsonObject &v) {
@@ -53,6 +55,7 @@ public:
             if(v.value("type")=="scene") {
                 currentToken=v.value("token").toString();
                 currentRows=v.value("rows").toArray().toVariantList();
+                currentBackgrounds=v.value("backgrounds").toArray().toVariantList();
                 currentGrid=v.value("grid").toBool();
                 ++sceneSerial;
                 emit changed();
@@ -73,7 +76,7 @@ signals:
 private:
     QString currentToken;
     quint64 sceneSerial=0, sentSerial=0;
-    QVariantList currentRows;
+    QVariantList currentRows, currentBackgrounds;
     bool currentGrid=false;
 };
 static QQuickItem *findVisualItem(QQuickItem *root,const QString &name) {

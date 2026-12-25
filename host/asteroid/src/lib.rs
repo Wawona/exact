@@ -10,6 +10,8 @@
 
 mod geometry;
 mod region;
+mod band_calls;
+pub use band_calls::WatchBandCalls;
 
 pub mod qt;
 pub use geometry::{SafeSpan, WatchShape, WatchViewport};
@@ -57,6 +59,7 @@ pub struct WatchSession<C: Calls = (), H: Http = ()> {
     host: Host<C, H>,
     region: WatchRegion,
     pending_native_list: Option<(NativeSceneIdentity, Painted)>,
+    band_region: Option<std::rc::Rc<std::cell::RefCell<WatchRegion>>>,
 }
 
 impl<C: Calls, H: Http> WatchSession<C, H> {
@@ -93,6 +96,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
             host,
             region,
             pending_native_list: None,
+            band_region: None,
         })
     }
 
@@ -129,8 +133,20 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
             host,
             region,
             pending_native_list: None,
+            band_region: None,
         };
         session.frame_safe()?;
+        Ok(session)
+    }
+
+    /// Boot a Contract whose Rust sources consume native control bands.
+    pub fn boot_banded(
+        plan: exact_linux::Plan, url: &str, calls: C, http: H,
+        region: WatchRegion, min_control_size: (u32, u32),
+    ) -> Result<WatchSession<WatchBandCalls<C>, H>, String> {
+        let shared = std::rc::Rc::new(std::cell::RefCell::new(region.clone()));
+        let mut session = WatchSession::boot_safe(plan, url, WatchBandCalls::new(calls, shared.clone()), http, region, min_control_size)?;
+        session.band_region = Some(shared);
         Ok(session)
     }
 
@@ -147,6 +163,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
         let insets = region
             .rectangular_content_insets(min_control_size.0, min_control_size.1)
             .ok_or("no content region admits the native control size")?;
+        if let Some(shared) = &self.band_region { *shared.borrow_mut() = region.clone(); }
         self.host.resize_with_safe_area(
             region.viewport().size(),
             [
@@ -157,6 +174,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
             ],
         )?;
         self.region = region;
+        if self.band_region.is_some() { self.host.refresh_native_sources(&["watchControlBands"])?; }
         self.frame_safe()?;
         Ok(())
     }
@@ -256,13 +274,22 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
     /// Rectangles come from the actual shared layout walk, not a second UI
     /// model. Refuse clipped, overlapping, inaccessible or unsupported cells.
     pub fn stage_native_grid(&mut self) -> Result<(NativeListModel, Vec<Rect>), String> {
+        self.stage_native_grid_with_paint().map(|(model, rects, _)| (model, rects))
+    }
+
+    /// Native grid geometry plus passive solid authored background rectangles.
+    /// Visual paint remains distinct from interaction hit targets.
+    pub fn stage_native_grid_with_paint(&mut self)
+        -> Result<(NativeListModel, Vec<Rect>, Vec<(Rect, u32)>), String> {
         if self.pending_native_list.is_some() {
             return Err("native grid frame already pending".into());
         }
         let model = self.host.project_native_list();
         let mut boxes = std::collections::HashMap::new();
+        let mut visual_boxes = Vec::new();
         let staged = self.host.stage_with(|node, _, rect| {
             boxes.insert(node, rect);
+            visual_boxes.push((node, rect));
             false
         });
         if !staged.scrollers.is_empty() {
@@ -319,9 +346,19 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
         {
             return Err("native grid requires command keys".into());
         }
+        let paint = visual_boxes.into_iter().filter_map(|(node, rect)| {
+            if rect.is_empty() || model.items.iter().any(|item| match item {
+                NativeListItem::Text { node: id, .. } => *id == node,
+                NativeListItem::Action(row) => row.target.node == node,
+                _ => false,
+            }) { return None; }
+            let background = self.host.palette_at(node)
+                .box_paint(self.host.snapshot(), node)?.background_light;
+            (background & 255 == 255).then_some((rect, background))
+        }).collect();
         self.host.hold_presentation();
         self.pending_native_list = Some((model.scene, staged));
-        Ok((model, rects))
+        Ok((model, rects, paint))
     }
 
     /// Complete the native reference presentation only for its exact scene.

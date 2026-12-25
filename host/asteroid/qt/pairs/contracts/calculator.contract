@@ -2,11 +2,17 @@
 // The same state and actions are used on rectangular and constrained profiles.
 type Viewport = { width: number, height: number, safeAreaLeft: number, safeAreaRight: number, safeAreaTop: number, safeAreaBottom: number }
 type Key = { id: string, label: string }
+type Band = { top: number, bottom: number, left: number, right: number }
+type BandLayout = { curved: bool, bands: Band[] }
+fn bandAt(bands: Band[], i: number) -> Band = match bands.at(i) { case some(b) => b, case none => Band(top=0, bottom=0, left=0, right=0) }
+fn keysAt(rows: Key[][], i: number) -> Key[] = match rows.at(i) { case some(r) => r.filter(k => k.label != ""), case none => [] }
+fn keyWidth(b: Band, middle: Band, i: number) -> number = i == 4 ? min((b.right - b.left - 4) / 3, (middle.right - middle.left - 8) / 5) : (b.right - b.left - 8) / 5
 fn parsed(draft: string) -> number = match parseNumber(draft.endsWith(".") ? draft.slice(0, -1) : draft) { case some(n) => n, case none => 0 }
 fn digitKey(n: number) -> Key = Key(id=`digit-${n}`, label=`${n}`)
 fn makeKey(id: string, label: string) -> Key = Key(id=id, label=label)
 component App:
   resource viewport = exactViewport() as shape Viewport
+  resource shapeLayout = watchControlBands([1, 5, 5, 5, 3], 40, 32, 2) as shape BandLayout else empty()
   state draft = "0"
   state stored = 0
   state operation = ""
@@ -15,7 +21,10 @@ component App:
   state editing = false
   derive safeW = viewport.width - viewport.safeAreaLeft - viewport.safeAreaRight
   derive safeH = viewport.height - viewport.safeAreaTop - viewport.safeAreaBottom
-  derive wide = safeW >= 220 && safeH >= 220
+  derive banded = shapeLayout.curved && shapeLayout.bands.length == 5
+  derive crown = bandAt(shapeLayout.bands, 0)
+  derive middleBand = bandAt(shapeLayout.bands, 2)
+  derive wide = banded || (safeW >= 220 && safeH >= 220)
   derive gap = wide ? safeW * 0.02 : 0
   derive readoutH = wide ? safeH * 0.25 : safeH * 0.2
   derive topGap = wide ? safeH * 0.01 : 0
@@ -81,20 +90,39 @@ component App:
       error = false
       fresh = false
   view:
-    column width="100%" height="100%" box-sizing="border-box" padding-top="env(safe-area-inset-top)" padding-right="env(safe-area-inset-right)" padding-bottom="env(safe-area-inset-bottom)" padding-left="env(safe-area-inset-left)" background-color="#000000":
-      button press=choose("sign", "") testId="sign" aria-label="Toggle sign" width="100%" height=`${readoutH}px` appearance="none" background-color="#142919" border-width=0:
-        text display testId="value" color="#ffffff" font-size=34 width="100%" text-align="right"
-      view width="100%" height=`${topGap}px`
-      column width="100%":
-        for row, i in rows key=i:
-          if i > 0 && wide:
-            view height=`${gap}px` width="100%"
-          row width="100%" height=`${rowH}px`:
-            for k, j in row key=k.id:
-              if j > 0 && wide:
-                view width=`${gap}px` height=`${rowH}px`
-              if k.label == "":
-                view width=`${keyW}px` height=`${rowH}px`
-              else:
-                button press=choose(k.id, k.label) width=`${keyW}px` height=`${rowH}px` testId=k.id appearance="none" background-color="transparent" border-width=0:
+    if banded:
+      column width="100%" height="100%" background-color="#000000":
+        column width="100%" height=`${crown.bottom}px` background-color="#142919":
+          view width="100%" height=`${crown.top}px`
+          row width="100%" height=`${crown.bottom - crown.top}px`:
+            view width=`${crown.left}px` height="100%"
+            button press=choose("sign", "") testId="sign" aria-label="Toggle sign" width=`${crown.right - crown.left}px` height="100%" appearance="none" background-color="transparent" border-width=0:
+              text display testId="value" color="#ffffff" font-size=34 width="100%" text-align="center"
+        for band, i in shapeLayout.bands key=i:
+          if i > 0:
+            view width="100%" height=`${band.top - bandAt(shapeLayout.bands, i - 1).bottom}px`
+            row width="100%" height=`${band.bottom - band.top}px`:
+              view width=`${i == 4 ? band.left + (band.right - band.left - 3 * keyWidth(band, middleBand, i) - 4) / 2 : band.left}px` height="100%"
+              for k, j in keysAt(wideRows, i - 1) key=k.id:
+                if j > 0:
+                  view width="2px" height="100%"
+                button press=choose(k.id, k.label) width=`${keyWidth(band, middleBand, i)}px` height="100%" testId=k.id appearance="none" background-color="transparent" border-width=0:
                   text k.label color="#ffffff" font-size=26
+    else:
+      column width="100%" height="100%" box-sizing="border-box" padding-top="env(safe-area-inset-top)" padding-right="env(safe-area-inset-right)" padding-bottom="env(safe-area-inset-bottom)" padding-left="env(safe-area-inset-left)" background-color="#000000":
+        button press=choose("sign", "") testId="sign" aria-label="Toggle sign" width="100%" height=`${readoutH}px` appearance="none" background-color="#142919" border-width=0:
+          text display testId="value" color="#ffffff" font-size=34 width="100%" text-align="right"
+        view width="100%" height=`${topGap}px`
+        column width="100%":
+          for row, i in rows key=i:
+            if i > 0 && wide:
+              view height=`${gap}px` width="100%"
+            row width="100%" height=`${rowH}px`:
+              for k, j in row key=k.id:
+                if j > 0 && wide:
+                  view width=`${gap}px` height=`${rowH}px`
+                if k.label == "":
+                  view width=`${keyW}px` height=`${rowH}px`
+                else:
+                  button press=choose(k.id, k.label) width=`${keyW}px` height=`${rowH}px` testId=k.id appearance="none" background-color="transparent" border-width=0:
+                    text k.label color="#ffffff" font-size=26

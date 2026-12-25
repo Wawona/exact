@@ -559,6 +559,16 @@ where
         self.size
     }
 
+    /// Refresh mounted native sources after a host capability changes.
+    #[cfg(feature = "native-actions")]
+    pub fn refresh_native_sources(&mut self, names: &[&str]) -> Result<(), String> {
+        if self.engine.refresh_terminal_sources(names)? {
+            self.stale = true;
+            self.settle()?;
+        }
+        Ok(())
+    }
+
     /// Apply measured platform safe insets as one canonical viewport sample.
     /// Existing hosts retain their ordinary rectangular resize path. Inputs are
     /// physical top, right, bottom, left logical points, not a painted mask.

@@ -38,6 +38,7 @@ Application {
         ExactReferenceGrid {
             presentationToken: pairBridge.token
             rows: pairBridge.rows
+            backgrounds: pairBridge.backgrounds
             onPressRequested: (token,node,generation) => pairBridge.press(token,node,generation)
         }
     }

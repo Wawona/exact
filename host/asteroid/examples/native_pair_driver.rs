@@ -11,12 +11,12 @@ fn emit(v: Value) -> Result<(), String> {
         .and_then(|_| out.flush())
         .map_err(|e| e.to_string())
 }
-fn scene(s: &mut WatchSession, grid: bool) -> Result<(), String> {
-    let (model, geometry) = if grid {
-        let (model, rects) = s.stage_native_grid()?;
-        (model, Some(rects))
+fn scene(s: &mut WatchSession<WatchBandCalls<()>>, grid: bool) -> Result<(), String> {
+    let (model, geometry, paint) = if grid {
+        let (model, rects, paint) = s.stage_native_grid_with_paint()?;
+        (model, Some(rects), paint)
     } else {
-        (s.stage_native_list()?, None)
+        (s.stage_native_list()?, None, Vec::new())
     };
     let rows=model.items.into_iter().map(|item| match item {
         NativeListItem::Text{node,label}=>Ok(json!({"kind":"text","node":node,"label":label})),
@@ -53,11 +53,16 @@ fn scene(s: &mut WatchSession, grid: bool) -> Result<(), String> {
             }
             // A full-width display/key has its own native compact typography.
             // It remains a normal command with the measured shared rectangle.
-            row["wide"] = json!(rect.w >= rect.h * 3);
+            row["wide"] = json!(rect.w >= rect.h * 3 || row["caption"] != row["label"]);
+            row["alignment"] = json!(exact_linux::paint::label_alignment(s.host().snapshot(), node));
         }
     }
+    let backgrounds = paint.into_iter().map(|(rect, rgba)| json!({
+        "rect": [rect.x, rect.y, rect.w, rect.h],
+        "color": format!("#{:02x}{:06x}", rgba & 255, rgba >> 8)
+    })).collect::<Vec<_>>();
     emit(
-        json!({"type":"scene","token":model.scene.token(),"route":model.route,"grid":grid,"rows":rows}),
+        json!({"type":"scene","token":model.scene.token(),"route":model.route,"grid":grid,"rows":rows,"backgrounds":backgrounds}),
     )
 }
 fn run() -> Result<(), String> {
@@ -77,7 +82,7 @@ fn run() -> Result<(), String> {
     let plan = contract::compile(&source).map_err(|e| format!("{e:?}"))?;
     let region =
         WatchRegion::unobstructed(WatchViewport::parse(&size, &shape).map_err(str::to_string)?);
-    let mut session = WatchSession::boot_safe(plan, "/", (), (), region, (40, 32))?;
+    let mut session = WatchSession::boot_banded(plan, "/", (), (), region, (40, 32))?;
     scene(&mut session, grid)?;
     for line in io::stdin().lock().lines() {
         let line = line.map_err(|e| e.to_string())?;
