@@ -15,7 +15,7 @@ pub use geometry::{SafeSpan, WatchShape, WatchViewport};
 
 pub use exact_linux::{
     After, Answer, Calls, Direction, Frame, Held, Host, Http, HttpAnswer, Key, Keyboard, Keys,
-    Leave, Painted, Picture, Pictures, Rect, Search, Typed, TOUCH_SLOP,
+    Leave, Painted, Picture, Pictures, Rect, Search, TOUCH_SLOP, Typed,
 };
 
 /// Default headless viewport for AsteroidOS reference round displays.
@@ -31,17 +31,21 @@ pub const PLATFORM_ID: &str = "asteroidos";
 /// the round 240x240 reference. Other dimensions require EXACT_WATCH_SHAPE;
 /// an invalid configuration fails before opening the session.
 pub fn configured_viewport() -> Result<WatchViewport, &'static str> {
-    match (std::env::var("EXACT_SIZE"), std::env::var("EXACT_WATCH_SHAPE")) {
+    match (
+        std::env::var("EXACT_SIZE"),
+        std::env::var("EXACT_WATCH_SHAPE"),
+    ) {
         (Ok(size), Ok(shape)) => WatchViewport::parse(&size, &shape),
-        (Err(std::env::VarError::NotPresent), Err(std::env::VarError::NotPresent)) =>
-            Ok(WatchViewport::default()),
-        (Err(std::env::VarError::NotPresent), Ok(shape)) =>
-            WatchViewport::parse("240x240", &shape),
-        (Ok(_), Err(std::env::VarError::NotPresent)) => Err("EXACT_WATCH_SHAPE is required with EXACT_SIZE"),
+        (Err(std::env::VarError::NotPresent), Err(std::env::VarError::NotPresent)) => {
+            Ok(WatchViewport::default())
+        }
+        (Err(std::env::VarError::NotPresent), Ok(shape)) => WatchViewport::parse("240x240", &shape),
+        (Ok(_), Err(std::env::VarError::NotPresent)) => {
+            Err("EXACT_WATCH_SHAPE is required with EXACT_SIZE")
+        }
         _ => Err("invalid non-UTF8 watch geometry"),
     }
 }
-
 
 /// Actual Exact session using the reference CPU transport; native QML
 /// presentation is a separate, still-unlinked acceptance gate.
@@ -53,7 +57,11 @@ pub struct WatchSession<C: Calls = (), H: Http = ()> {
 impl<C: Calls, H: Http> WatchSession<C, H> {
     /// Open the shared plan with AsteroidOS identity before its first revision.
     pub fn boot(
-        plan: exact_linux::Plan, url: &str, calls: C, http: H, viewport: WatchViewport,
+        plan: exact_linux::Plan,
+        url: &str,
+        calls: C,
+        http: H,
+        viewport: WatchViewport,
     ) -> Result<Self, String> {
         let host = Host::boot_on_platform(plan, url, calls, http, viewport.size(), PLATFORM_ID)?;
         Ok(Self { host, viewport })

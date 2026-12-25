@@ -55,7 +55,10 @@ and [qemux86 SDK installer](https://release.asteroidos.org/nightlies/sdk/oecore-
 Checked 2026-12-25 UTC: ARM HEAD HTTP 200, 1,901,287,456 bytes,
 Last-Modified 2026-10-30, ETag `6ae41983-71535820`. A 45-second download
 received 717,078,198 bytes and stopped with curl exit 28; the partial download
-was removed. No full checksum can be asserted. The documented qemux86 URL
+was removed. A second attempt with a 180-second overall budget failed
+at connection setup after 10.005 seconds (curl exit 28, zero bytes). All
+three companion probes (`.sha256`, `.sha256sum`, `.manifest`) returned HTTP
+404. No full checksum can be asserted. The documented qemux86 URL
 returned HTTP 404. Only 12 GB remained on the 20 GB workspace; no multi-hour
 Yocto source build was attempted.
 
@@ -112,9 +115,12 @@ lifecycle. Do not globally install or modify system device metadata to run it.
    source/image/SDK SHAs, dimensions, scale, input capabilities, elapsed time,
    commands/status, memory/frame pacing and actual screenshots. No self-grade.
 
-The actual `cargo check --locked -p exact-asteroid` and
-`cargo test --locked -p exact-asteroid --lib` gates are distinct from Qt
-SDK/device acceptance. The native action row is unbuilt and ungraded.
+The actual Rust gates passed with rustc 1.101.0 (isolated stable toolchain;
+the repository's 1.100.1 pinned compiler was not installed): Exact watch
+crate 5 tests, shared Linux host 19 tests including the compiled Contract
+first-frame platform identity regression. See [verification record](evidence-001.json).
+These are separate from native Qt SDK/device acceptance. The native action
+row is unbuilt and ungraded.
 
 See [source inventory](source-audit.md) for all cloned in-scope official
 UI examples and observed native primitives.

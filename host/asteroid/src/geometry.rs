@@ -57,7 +57,11 @@ impl WatchViewport {
             }
             _ => {}
         }
-        Ok(Self { width, height, shape })
+        Ok(Self {
+            width,
+            height,
+            shape,
+        })
     }
 
     /// Explicit override for headless harnesses. No size-based shape inference.
@@ -84,17 +88,26 @@ impl WatchViewport {
     }
 
     /// Physical logical-pixel dimensions.
-    pub fn size(self) -> (u32, u32) { (self.width, self.height) }
+    pub fn size(self) -> (u32, u32) {
+        (self.width, self.height)
+    }
 
     /// Physical silhouette.
-    pub fn shape(self) -> WatchShape { self.shape }
+    pub fn shape(self) -> WatchShape {
+        self.shape
+    }
 
     /// Whether a pointer coordinate is inside the visible panel.
     /// Call before resolving a new press; an active gesture can still end
     /// outside the silhouette. Nonfinite or off-panel coordinates are rejected.
     pub fn contains(self, x: f64, y: f64) -> bool {
-        if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0
-            || x >= f64::from(self.width) || y >= f64::from(self.height) {
+        if !x.is_finite()
+            || !y.is_finite()
+            || x < 0.0
+            || y < 0.0
+            || x >= f64::from(self.width)
+            || y >= f64::from(self.height)
+        {
             return false;
         }
         let inset = self.inset_at(y);
@@ -105,8 +118,12 @@ impl WatchViewport {
     /// vertical band [top, bottom). This keeps all four corners on-panel,
     /// rather than using the widest span at the vertical midpoint.
     pub fn safe_span(self, top: u32, bottom: u32, padding: u32) -> Option<SafeSpan> {
-        if top >= bottom || bottom > self.height { return None; }
-        let inset = self.inset_at(f64::from(top)).max(self.inset_at(f64::from(bottom)));
+        if top >= bottom || bottom > self.height {
+            return None;
+        }
+        let inset = self
+            .inset_at(f64::from(top))
+            .max(self.inset_at(f64::from(bottom)));
         let left = (inset.ceil() as u32).checked_add(padding)?;
         let right = self.width.checked_sub(left)?;
         (left < right).then_some(SafeSpan { left, right })
@@ -120,7 +137,12 @@ impl WatchViewport {
             }
             WatchShape::Rectangle { radius } => {
                 let radius = f64::from(radius);
-                (radius, (radius-y).max(y - (f64::from(self.height)-radius)).max(0.0))
+                (
+                    radius,
+                    (radius - y)
+                        .max(y - (f64::from(self.height) - radius))
+                        .max(0.0),
+                )
             }
         };
         radius - (radius * radius - dy * dy).max(0.0).sqrt()
@@ -157,15 +179,25 @@ mod tests {
         let sharp = WatchViewport::parse("320x360", "rectangle").unwrap();
         assert!(!rounded.contains(1.0, 1.0));
         assert!(sharp.contains(1.0, 1.0));
-        assert_eq!(rounded.safe_span(50, 80, 4), Some(SafeSpan { left: 4, right: 316 }));
+        assert_eq!(
+            rounded.safe_span(50, 80, 4),
+            Some(SafeSpan {
+                left: 4,
+                right: 316
+            })
+        );
     }
 
     #[test]
     fn rejects_bad_geometry_and_nonfinite_points() {
         for (size, shape) in [
-            ("0x0", "round"), ("240x320", "round"), ("240x320", "square"),
-            ("240x240", "flat-tire:30"), ("240x320", "rounded:121"),
-            ("240x240", "something"), ("4294967295x100", "rectangle")
+            ("0x0", "round"),
+            ("240x320", "round"),
+            ("240x320", "square"),
+            ("240x240", "flat-tire:30"),
+            ("240x320", "rounded:121"),
+            ("240x240", "something"),
+            ("4294967295x100", "rectangle"),
         ] {
             assert!(WatchViewport::parse(size, shape).is_err());
         }
@@ -178,8 +210,12 @@ mod tests {
 
     #[test]
     fn safe_spans_never_extend_out_of_the_panel() {
-        for (size, shape) in [("240x240", "round"), ("320x290", "flat-tire:30"),
-            ("320x360", "rounded:32"), ("240x240", "square")] {
+        for (size, shape) in [
+            ("240x240", "round"),
+            ("320x290", "flat-tire:30"),
+            ("320x360", "rounded:32"),
+            ("240x240", "square"),
+        ] {
             let v = WatchViewport::parse(size, shape).unwrap();
             for top in 0..v.height {
                 let bottom = (top + 32).min(v.height);

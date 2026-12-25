@@ -344,12 +344,22 @@ impl<C: Calls, H: Http> Host<C, H> {
 
     /// Boot the headless reference transport with an explicit native platform identity.
     pub fn boot_on_platform(
-        plan: Plan, url: &str, calls: C, http: H, size: (u32, u32), identity: &'static str,
+        plan: Plan,
+        url: &str,
+        calls: C,
+        http: H,
+        size: (u32, u32),
+        identity: &'static str,
     ) -> Result<Self, String> {
         Self::boot_measured_on_platform(
-            plan, url, calls, http, size,
+            plan,
+            url,
+            calls,
+            http,
+            size,
             exact_core_link::dynamic_images(StyleColumn::Neutral),
-            Box::new(font::Measurer), identity,
+            Box::new(font::Measurer),
+            identity,
         )
     }
 
@@ -419,8 +429,15 @@ where
         identity: &'static str,
     ) -> Result<Self, String> {
         let mut host = Self::start_measured(
-            plan, (1, url, |engine| { engine.set_host_platform(Some(identity)); }),
-            calls, http, size, links, platform,
+            plan,
+            (1, url, |engine| {
+                engine.set_host_platform(Some(identity));
+            }),
+            calls,
+            http,
+            size,
+            links,
+            platform,
         )?;
         host.settle()?;
         Ok(host)
