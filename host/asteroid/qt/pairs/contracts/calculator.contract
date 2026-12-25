@@ -6,13 +6,16 @@ type Band = { top: number, bottom: number, left: number, right: number }
 type BandLayout = { curved: bool, round: bool, bands: Band[] }
 fn bandAt(bands: Band[], i: number) -> Band = match bands.at(i) { case some(b) => b, case none => Band(top=0, bottom=0, left=0, right=0) }
 fn keysAt(rows: Key[][], i: number) -> Key[] = match rows.at(i) { case some(r) => r.filter(k => k.label != ""), case none => [] }
-fn keyWidth(b: Band, middle: Band, i: number) -> number = i == 4 ? min((b.right - b.left - 4) / 3, (middle.right - middle.left - 8) / 5) : (b.right - b.left - 8) / 5
+fn innerWidth(b: Band) -> number = b.right - b.left
+fn keyWidth(b: Band, central: number, i: number) -> number = i == 4 ? min((innerWidth(b) - 4) / 3, central) : central
 fn parsed(draft: string) -> number = match parseNumber(draft.endsWith(".") ? draft.slice(0, -1) : draft) { case some(n) => n, case none => 0 }
 fn digitKey(n: number) -> Key = Key(id=`digit-${n}`, label=`${n}`)
 fn makeKey(id: string, label: string) -> Key = Key(id=id, label=label)
 component App:
   resource viewport = exactViewport() as shape Viewport
-  resource shapeLayout = watchControlBands([1, 5, 5, 5, 3], 40, 32, 2) as shape BandLayout else empty()
+  resource minimumLayout = watchControlBands([1, 5, 5, 5, 3], 40, 32, 2) as shape BandLayout else empty()
+  resource preferredLayout = watchControlBands([1, 5, 5, 5, 3], max(40, floor(viewport.width * 0.16)), 32, 2) as shape BandLayout else empty()
+  derive shapeLayout = preferredLayout.bands.length == 5 ? preferredLayout : minimumLayout
   state draft = "0"
   state stored = 0
   state operation = ""
@@ -23,7 +26,7 @@ component App:
   derive safeH = viewport.height - viewport.safeAreaTop - viewport.safeAreaBottom
   derive banded = shapeLayout.curved && shapeLayout.bands.length == 5
   derive crown = bandAt(shapeLayout.bands, 0)
-  derive middleBand = bandAt(shapeLayout.bands, 2)
+  derive centralWidth = (min(innerWidth(bandAt(shapeLayout.bands, 1)), min(innerWidth(bandAt(shapeLayout.bands, 2)), innerWidth(bandAt(shapeLayout.bands, 3)))) - 8) / 5
   derive wide = banded || (safeW >= 220 && safeH >= 220)
   derive gap = wide ? safeW * 0.02 : 0
   derive readoutH = wide ? safeH * 0.25 : safeH * 0.2
@@ -103,11 +106,11 @@ component App:
             if i > 0:
               view width="100%" height=`${band.top - bandAt(shapeLayout.bands, i - 1).bottom}px`
               row width="100%" height=`${band.bottom - band.top}px`:
-                view width=`${i == 4 ? band.left + (band.right - band.left - 3 * keyWidth(band, middleBand, i) - 4) / 2 : band.left}px` height="100%"
+                view width=`${band.left + (innerWidth(band) - (i == 4 ? 3 : 5) * keyWidth(band, centralWidth, i) - (i == 4 ? 4 : 8)) / 2}px` height="100%"
                 for k, j in keysAt(wideRows, i - 1) key=k.id:
                   if j > 0:
                     view width="2px" height="100%"
-                  button press=choose(k.id, k.label) width=`${keyWidth(band, middleBand, i)}px` height="100%" testId=k.id appearance="none" background-color="transparent" border-width=0:
+                  button press=choose(k.id, k.label) width=`${keyWidth(band, centralWidth, i)}px` height="100%" testId=k.id appearance="none" background-color="transparent" border-width=0:
                     text k.label color="#ffffff" font-size=26
       else:
         column width="100%" height="100%" box-sizing="border-box" padding-top="env(safe-area-inset-top)" padding-right="env(safe-area-inset-right)" padding-bottom="env(safe-area-inset-bottom)" padding-left="env(safe-area-inset-left)" background-color="#000000":

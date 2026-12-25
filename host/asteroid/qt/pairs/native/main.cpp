@@ -173,11 +173,8 @@ int main(int argc,char **argv){
         view.setSource(QUrl(QStringLiteral("qrc:/pairs/native/ExactNativePair.qml")));
     } else return 1;
     if(view.status()!=QQuickView::Ready) return 2;
-    if(reservationLab){
-        if(!view.rootObject()->setProperty("reserveGestures",true)
-            || view.rootObject()->property("nativeGestureBoundary").toInt()!=boundary){
-            qCritical()<<"actual toolkit reservation geometry mismatch";return 21;
-        }
+    if(reservationLab && !view.rootObject()->setProperty("reserveGestures",true)){
+        qCritical()<<"could not enable native gesture reservation";return 21;
     }
     const auto capture=[&]{
         if (!expected.isEmpty()) {
@@ -273,6 +270,10 @@ int main(int argc,char **argv){
             if(accessible!=actions){qCritical()<<"native accessible buttons missing or misnamed";app.exit(20);return;}
         }
         if(reservationLab && !reservationVerified){
+            const auto actual=view.rootObject()->property("nativeGestureBoundary").toInt();
+            qInfo()<<"realized native toolkit gesture boundary"<<actual<<"expected"<<boundary
+                   <<"root geometry"<<view.rootObject()->width()<<view.rootObject()->height();
+            if(actual!=boundary){qCritical()<<"actual toolkit reservation geometry mismatch";app.exit(21);return;}
             const auto before=bridge.token();
             for(const auto &candidate:bridge.rows()){
                 const auto row=candidate.toMap();
