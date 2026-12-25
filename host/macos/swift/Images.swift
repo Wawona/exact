@@ -641,6 +641,7 @@ final class SceneImageView: SceneIdentifiedView, MacBorderSurface {
   private var layerGravity: CALayerContentsGravity = .resize
   private var loadingRaster = false, needsMeasurement = false
   private var source = "", axLabel = ""
+  var symbolSource: String { kind == 2 ? source : "" }
   private var kind: UInt32 = 0, fit: UInt32 = 0, imageGeneration: UInt32 = 0
   private var natural = CGSize.zero
   private(set) var currentImage: CGImage? {
