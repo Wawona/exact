@@ -30,3 +30,7 @@ After shared storage was reclaimed, the same candidate source (`9f6b4a3c98b9657d
 Full local log SHA-256: `candidate-current-test.log` = `c3169e4da8a6c5678916a3853ca4f5fcde3d6abc27bd723cc14bfece10e01c5d`; `candidate-desktop-suite.log` = `6a7ca12f0d6bb90a11d8f4549b13d7f366267564d0f90bc7fdf3e9b503eea8a3`.
 
 Native GTK/AccessKit compilation and actual product admission remain separate pending gates. The Wawona product PR #258 adds a focused hosted candidate workflow (`a3fa5a425d2802c2ae9599da839f579ee3a31908`) without altering the product pin. No workflow run was observed yet; no native capture or North Star proof is claimed.
+
+## Native host compilation
+
+Reconstituted the original signed Debian Trixie sysroot: all 470 package SHA-256 entries verified; `pkg-config` reports GTK 4.18.6 and libadwaita 1.7.6. `cargo check --locked -p exact-linux --features providers,script,wayland-desktop --lib` passed, exit 0, 5m 02s, two pre-existing dead-code warnings. This checks both the GTK and direct Wayland/AccessKit implementations against real toolkit headers and Rust bindings; it is not a native executable link/launch or assistive-client test. Local native display remains blocked by `AF_UNIX` socket creation. No actual product check or support claim advanced.
