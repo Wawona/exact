@@ -229,6 +229,7 @@ fn reference_pairs_compile_reflow_and_accept_native_semantic_actions() {
             );
             assert!(
                 name == "calculator"
+                    || (name == "stopwatch" && s.native_list().items.iter().any(|row| matches!(row, NativeListItem::Action(action) if action.label == "Start")))
                     || s.native_list()
                         .items
                         .iter()
@@ -346,6 +347,7 @@ fn capture_pairs() {
                     );
                     assert!(
                         name == "calculator"
+                            || (name == "stopwatch" && s.native_list().items.iter().any(|row| matches!(row, NativeListItem::Action(action) if action.label == "Start")))
                             || s.native_list()
                                 .items
                                 .iter()
@@ -511,6 +513,31 @@ fn native_grid_retains_shared_key_geometry_and_validates_cells() {
         not_grid.stage_native_list().is_ok(),
         "refusal must not leave a pending frame"
     );
+}
+
+#[test]
+fn native_stopwatch_center_and_pause_only_reset_fit_each_watch_region() {
+    for (profile,region) in calculator_regions() {
+        let (width,height)=region.viewport().size();
+        let mut s=boot(CASES[5].1,region).unwrap_or_else(|e|panic!("{profile}: {e}"));
+        let (model,rects)=s.stage_native_grid().unwrap_or_else(|e|panic!("{profile}: {e}"));
+        assert_eq!(model.items.len(),1);
+        assert!((rects[0].x+rects[0].w/2-width as i32/2).abs()<=1);
+        assert!((rects[0].y+rects[0].h/2-height as i32/2).abs()<=16);
+        s.acknowledge_native_list(model.scene).unwrap();
+        grid_press(&mut s,"start");
+        assert!(s.host().find("reset").is_none());
+        grid_press(&mut s,"stop");
+        assert!(s.host().find("reset").is_some());
+        let (paused,rects)=s.stage_native_grid().unwrap();
+        assert_eq!(paused.items.len(),2);
+        assert!(rects[0].y+rects[0].h<=rects[1].y);
+        assert!(rects[1].w>=40 && rects[1].h>=32);
+        s.acknowledge_native_list(paused.scene).unwrap();
+        grid_press(&mut s,"reset");
+        assert!(s.host().find("reset").is_none());
+        text(&s,"elapsed","00s 0");
+    }
 }
 
 #[test]
