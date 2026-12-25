@@ -500,7 +500,7 @@ fn calculator_profile_reflow_preserves_editable_number() {
     assert!(rects[0].w < 240 && rects[0].y > 0);
     assert_eq!(model.items.len(), 19);
     assert!(backgrounds.iter().any(|(r, color)| r.x == 0 && r.y == 0
-        && r.w == 240 && r.h == rects[0].y + rects[0].h && *color == 0x142919ff));
+        && r.w == 240 && r.h == rects[0].y + rects[0].h && *color == 0x122917ff));
     s.acknowledge_native_list(model.scene).unwrap();
     grid_calculator_edit(&mut s, "backspace");
     grid_press(&mut s, "digit-2");

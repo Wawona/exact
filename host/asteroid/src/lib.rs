@@ -15,7 +15,7 @@ pub use band_calls::WatchBandCalls;
 
 pub mod qt;
 pub use geometry::{SafeSpan, WatchShape, WatchViewport};
-pub use region::{ControlBand, WatchInsets, WatchOcclusion, WatchRegion};
+pub use region::{BandPreference, ControlBand, WatchInsets, WatchOcclusion, WatchRegion};
 
 pub use exact_linux::{
     After, Answer, Calls, Direction, Frame, Held, Host, Http, HttpAnswer, Key, Keyboard, Keys,
@@ -174,7 +174,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
             ],
         )?;
         self.region = region;
-        if self.band_region.is_some() { self.host.refresh_native_sources(&["watchControlBands"])?; }
+        if self.band_region.is_some() { self.host.refresh_native_sources(&["watchControlBands", "watchPreferredControlBands"])?; }
         self.frame_safe()?;
         Ok(())
     }

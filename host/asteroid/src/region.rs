@@ -28,6 +28,19 @@ pub struct ControlBand {
     pub span: SafeSpan,
 }
 
+/// An author's preferred vertical band and number of equal-sized controls.
+/// Preferred bounds may move to the nearest feasible region; controls will
+/// never be clipped or moved outside the watch's touch-safe silhouette.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BandPreference {
+    /// Number of full controls in this ordered row.
+    pub count: u32,
+    /// Preferred top logical pixel.
+    pub top: u32,
+    /// Preferred exclusive bottom logical pixel.
+    pub bottom: u32,
+}
+
 /// Explicit physical display obstruction. These are capabilities, not
 /// guesses based on device names or the aspect ratio.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -310,6 +323,85 @@ impl WatchRegion {
         None
     }
 
+    /// Fit authored ordered bands near their preferred positions and heights.
+    /// A bounded dynamic program minimizes total vertical displacement, with
+    /// widest safe spans as a tiebreaker. The row heights remain authored
+    /// (raised only to the explicit minimum); the physical region determines
+    /// feasibility. If no complete placement fits, return None rather than
+    /// sacrificing target size or overlapping a reserved gesture/occlusion.
+    pub fn fit_preferred_control_bands(
+        &self,
+        preferences: &[BandPreference],
+        min_width: u32,
+        min_height: u32,
+        horizontal_gap: u32,
+        vertical_gap: u32,
+    ) -> Option<Vec<ControlBand>> {
+        let (w, h) = self.viewport.size();
+        if preferences.is_empty() || preferences.len() > 32 || w > 2048 || h > 2048
+            || min_width == 0 || min_height == 0 { return None; }
+        #[derive(Clone, Copy)]
+        struct Choice {
+            cost: u32,
+            width: u32,
+            previous: Option<usize>,
+            band: ControlBand,
+        }
+        fn better(a: Choice, b: Choice) -> bool {
+            (a.cost, u32::MAX - a.width) < (b.cost, u32::MAX - b.width)
+        }
+        let mut layers: Vec<Vec<Option<Choice>>> = Vec::with_capacity(preferences.len());
+        for pref in preferences {
+            let height = pref.bottom.checked_sub(pref.top)?.max(min_height);
+            let needed = pref.count.checked_mul(min_width)?
+                .checked_add(pref.count.checked_sub(1)?.checked_mul(horizontal_gap)?)?;
+            if height > h || needed > w || pref.top > h { return None; }
+            let mut layer = vec![None; h as usize + 1];
+            let prior = layers.last();
+            let mut prior_cursor = 0;
+            let mut best_prior: Option<(usize, Choice)> = None;
+            for top in 0..=h-height {
+                if let Some(prior) = prior {
+                    while prior_cursor <= top as usize {
+                        if let Some(choice) = prior[prior_cursor] {
+                            if choice.band.bottom.checked_add(vertical_gap)? > top { break; }
+                            if best_prior.is_none_or(|(_, best)| better(choice, best)) {
+                                best_prior = Some((prior_cursor, choice));
+                            }
+                        } else if prior_cursor as u32 > top { break; }
+                        prior_cursor += 1;
+                    }
+                    if best_prior.is_none() { continue; }
+                }
+                let bottom = top + height;
+                let Some(span) = self.safe_spans(top, bottom, 0).into_iter()
+                    .filter(|s| s.right - s.left >= needed)
+                    .max_by_key(|s| (s.right - s.left, u32::MAX - (s.left + s.right).abs_diff(w)))
+                else { continue; };
+                let previous = best_prior.map(|(index, _)| index);
+                let (cost, width) = best_prior.map_or((0, 0), |(_, c)| (c.cost, c.width));
+                layer[top as usize] = Some(Choice {
+                    cost: cost + pref.top.abs_diff(top),
+                    width: width + span.right - span.left,
+                    previous,
+                    band: ControlBand { top, bottom, span },
+                });
+            }
+            if layer.iter().all(Option::is_none) { return None; }
+            layers.push(layer);
+        }
+        let (mut index, _) = layers.last()?.iter().enumerate().filter_map(|(i,c)| c.map(|c|(i,c)))
+            .min_by_key(|(_, c)| (c.cost, u32::MAX - c.width))?;
+        let mut result = Vec::with_capacity(layers.len());
+        for layer in layers.iter().rev() {
+            let choice = layer[index]?;
+            result.push(choice.band);
+            if let Some(previous) = choice.previous { index = previous; }
+        }
+        result.reverse();
+        Some(result)
+    }
+
     /// Conservative, possibly disjoint horizontal spans safe for a complete
     /// control band. A physical circular hole is conservatively subtracted
     /// using its bounding box across the vertical band; no control edge can
@@ -518,6 +610,40 @@ mod tests {
         let rows = round.fit_ordered_control_bands(&[1, 5, 5, 5, 3], 40, 32, 2).unwrap();
         assert_ne!(rows[0].span, rows[2].span);
         assert!(round.fit_ordered_control_bands(&[1, 6, 6, 6, 3], 40, 32, 2).is_none());
+    }
+
+    #[test]
+    fn preferred_bands_retain_measured_flat_tire_bottom_margin() {
+        let region = WatchRegion::unobstructed(WatchViewport::parse("320x300", "flat-tire:20").unwrap());
+        let preferred = [(1,15,69),(5,73,119),(5,125,172),(5,178,225),(3,231,278)]
+            .map(|(count,top,bottom)| BandPreference { count,top,bottom });
+        let result = region.fit_preferred_control_bands(&preferred,48,32,6,2).unwrap();
+        assert_eq!(result[4].bottom,278);
+        for (row,pref) in result.iter().zip(preferred) {
+            assert!(row.top.abs_diff(pref.top) <= 2);
+            for y in row.top..row.bottom {
+                for x in row.span.left..row.span.right {
+                    assert!(region.admits_app_touch(f64::from(x)+0.5, f64::from(y)+0.5));
+                }
+            }
+        }
+        assert!(result.windows(2).all(|p| p[0].bottom+2<=p[1].top));
+    }
+
+    #[test]
+    fn preferred_bands_adapt_near_small_round_stock_positions_without_small_keys() {
+        let region = WatchRegion::unobstructed(WatchViewport::default());
+        let preferred = [(1,12,56),(5,58,96),(5,101,138),(5,143,181),(3,186,223)]
+            .map(|(count,top,bottom)| BandPreference { count,top,bottom });
+        let result = region.fit_preferred_control_bands(&preferred,40,32,2,2).unwrap();
+        assert!(result[1].top.abs_diff(58)<=6);
+        assert!(result[4].bottom.abs_diff(223)<=6);
+        for (row,pref) in result.iter().zip(preferred) {
+            assert!(row.span.right-row.span.left >= pref.count*40+(pref.count-1)*2);
+            assert!(row.bottom-row.top>=32);
+        }
+        let reserved = WatchRegion::new(region.viewport(),WatchInsets { left:60,right:60,top:20,bottom:20 }, vec![]).unwrap();
+        assert!(reserved.fit_preferred_control_bands(&preferred,40,32,2,2).is_none());
     }
 
     #[test]

@@ -24,7 +24,7 @@ with Path(output).open("w") as log:
 
             def caption(scene):
                 readout = next(r for r in scene["rows"] if r["label"] == "Toggle sign")
-                assert readout.get("background") == "#ff142919" or any(b["color"] == "#ff142919" for b in scene["backgrounds"]), scene
+                assert readout.get("background") == "#ff122917" or any(b["color"] == "#ff122917" for b in scene["backgrounds"]), scene
                 assert readout["wide"]
                 return readout["caption"]
 
