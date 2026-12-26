@@ -105,7 +105,7 @@ fn seeded_symbol_foreground_resolves_actual_authored_accent_role() {
   view:
     column:
       image "symbol:add" testId="selected-icon" width=16 height=16 color="AccentColorText"
-      button appearance="none" press=advance:
+      button aria-label="Start" appearance="none" press=advance:
         image "symbol:play-fill" testId="start-icon" width=16 height=16 -exact-tint-color="AccentColorText"
 "#).unwrap();
     let mut host: crate::Host = crate::Host::boot(plan, "/", (), (), (320, 240)).unwrap();
