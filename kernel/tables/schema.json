@@ -5718,6 +5718,26 @@
       "history",
       "clock.arrow.circlepath",
       "M3.5 12a8.5 8.5 0 1 0 2.5-6L3.5 8.5M3.5 4v4.5H8M12 7.5V12l3 2"
+    ],
+    [
+      "chevron-down",
+      "chevron.down",
+      "m6 9 6 6 6-6"
+    ],
+    [
+      "pin-slash",
+      "pin.slash",
+      "M2 2l20 20M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h11M15 9.34V6h1a2 2 0 0 0 0-4H7.89"
+    ],
+    [
+      "tag",
+      "tag",
+      "M12 2H2v10l9.29 9.29a2.41 2.41 0 0 0 3.42 0l6.58-6.58a2.41 2.41 0 0 0 0-3.42Z M7 7h.01"
+    ],
+    [
+      "tags-all",
+      "circlebadge.2",
+      "M9 12a5 5 0 1 0 10 0 5 5 0 1 0-10 0ZM5 12a5 5 0 1 0 10 0 5 5 0 1 0-10 0Z"
     ]
   ],
   "symbolAliases": [

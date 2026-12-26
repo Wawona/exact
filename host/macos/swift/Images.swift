@@ -641,6 +641,29 @@ final class SceneImageView: SceneIdentifiedView, MacBorderSurface {
   private var layerGravity: CALayerContentsGravity = .resize
   private var loadingRaster = false, needsMeasurement = false
   private var source = "", axLabel = ""
+  var symbolSource: String { kind == 2 ? source : "" }
+  private struct DisclosureSpec: Equatable {
+    let collapsed: Bool
+    let pointSize: CGFloat
+    let weight: NSFont.Weight
+  }
+  private var disclosureSpec: DisclosureSpec?
+
+  /// Configures this symbol view directly as a native macOS disclosure chevron
+  /// (no hidden glyph and no overlay view). Preserves aspect ratio (`fit = 2`),
+  /// exact Finder point size/weight, and template `.secondaryLabelColor` tint.
+  func setDisclosureSpec(collapsed: Bool, pointSize: CGFloat, weight: NSFont.Weight) {
+    let next = DisclosureSpec(collapsed: collapsed, pointSize: pointSize, weight: weight)
+    guard disclosureSpec != next else { return }
+    disclosureSpec = next
+    requestedPointSize = pointSize
+    requestedWeight = weight
+    fit = 2
+    symbolDrawing = nil
+    if kind == 2 {
+      renderSymbol(source, tint: tintColor, hintSize: bounds.size)
+    }
+  }
   private var kind: UInt32 = 0, fit: UInt32 = 0, imageGeneration: UInt32 = 0
   private var natural = CGSize.zero
   private(set) var currentImage: CGImage? {
@@ -741,6 +764,7 @@ final class SceneImageView: SceneIdentifiedView, MacBorderSurface {
       (source, kind, fit) = ("", 0, 0)
     }
     (tintColor, symbolPaintConfiguration, symbolAppearance, onNatural) = (nil, nil, nil, nil)
+    disclosureSpec = nil
     (requestedPointSize, requestedWeight, axHidden) = (0, .regular, false)
     if !axLabel.isEmpty {
       axLabel = ""
@@ -885,9 +909,20 @@ final class SceneImageView: SceneIdentifiedView, MacBorderSurface {
   }
 
   private func drawSymbol(_ name: String, _ drawing: SymbolDrawing) {
-    let symbolName = name.hasPrefix("sf/") ? String(name.dropFirst(3)) : name
+    let symbolName: String
+    let effectivePointSize: CGFloat
+    let effectiveWeight: NSFont.Weight
+    if let spec = disclosureSpec {
+      symbolName = spec.collapsed ? "chevron.right" : "chevron.down"
+      effectivePointSize = spec.pointSize
+      effectiveWeight = spec.weight
+    } else {
+      symbolName = name.hasPrefix("sf/") ? String(name.dropFirst(3)) : name
+      effectivePointSize = drawing.pointSize
+      effectiveWeight = drawing.weight
+    }
     // Feeding the placed frame into AppKit's measurement can make the next frame grow.
-    var cfg = NSImage.SymbolConfiguration(pointSize: drawing.pointSize, weight: drawing.weight)
+    var cfg = NSImage.SymbolConfiguration(pointSize: effectivePointSize, weight: effectiveWeight)
     if let paint = drawing.paint { cfg = cfg.applying(paint) }
     guard
       let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: axLabel)?
@@ -901,7 +936,7 @@ final class SceneImageView: SceneIdentifiedView, MacBorderSurface {
     // Untinted template SF Symbols default to adaptive light/dark foreground ink instead of
     // hard black so they remain legible in dark mode (`Wave 3b Bug #6`).
     let effectiveTint =
-      drawing.tint
+      (disclosureSpec != nil ? NSColor.secondaryLabelColor : drawing.tint)
       ?? (drawing.appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         ? Self.darkSymbolInk : Self.lightSymbolInk)
     if let cg = symbolBitmap(
