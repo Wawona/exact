@@ -1,0 +1,75 @@
+To honour the JVM settings for this build a single-use Daemon process will be forked. For more on this, please refer to https://docs.gradle.org/9.4.1/userguide/gradle_daemon.html#sec:disabling_the_daemon in the Gradle documentation.
+Daemon will be stopped at the end of the build 
+Calculating task graph as configuration cache cannot be reused due to --write-verification-metadata
+
+> Configure project :
+w: file:///home/runner/work/Wawona/Wawona/wear-exact/android/gradle-sdk-packager/build.gradle.kts:71:14: 'fun srcDir(srcDir: Any): Any' is deprecated. Use `directories` mutable set instead.
+w: file:///home/runner/work/Wawona/Wawona/wear-exact/android/gradle-sdk-packager/build.gradle.kts:72:16: 'fun srcDir(srcDir: Any): Any' is deprecated. Use `directories` mutable set instead.
+w: file:///home/runner/work/Wawona/Wawona/wear-exact/android/gradle-sdk-packager/build.gradle.kts:73:17: 'fun srcDir(srcDir: Any): Any' is deprecated. Use `directories` mutable set instead.
+
+> Task :preBuild UP-TO-DATE
+> Task :preReleaseBuild UP-TO-DATE
+> Task :mergeReleaseJniLibFolders
+> Task :mergeReleaseNativeLibs
+> Task :mergeReleaseArtProfile
+
+> Task :stripReleaseDebugSymbols
+Unable to strip the following libraries, packaging them as they are: libandroidx.graphics.path.so. Run with --info option to learn more.
+
+> Task :extractReleaseNativeSymbolTables
+> Task :mergeReleaseNativeDebugMetadata NO-SOURCE
+> Task :expandReleaseL8ArtProfileWildcards
+> Task :generateReleaseResources
+> Task :checkReleaseDuplicateClasses
+> Task :packageReleaseResources
+> Task :processReleaseNavigationResources
+> Task :javaPreCompileRelease
+> Task :parseReleaseLocalResources
+> Task :checkReleaseAarMetadata
+> Task :mapReleaseSourceSetPaths
+> Task :generateReleaseRFile
+> Task :compileReleaseNavigationResources
+> Task :compileReleaseJavaWithJavac
+> Task :createReleaseCompatibleScreenManifests
+> Task :extractDeepLinksRelease
+> Task :mergeReleaseResources
+
+> Task :processReleaseMainManifest
+/home/runner/work/_temp/verified-sdk-input/AndroidManifest.xml:3:55-88 Warning:
+	android:extractNativeLibs should not be specified in this source AndroidManifest.xml file. See https://d.android.com/guide/topics/manifest/application-element#extractNativeLibs for more information.
+The AGP Upgrade Assistant can remove the attribute from the AndroidManifest.xml file and update the build file accordingly. See https://d.android.com/studio/build/agp-upgrade-assistant for more information.
+
+> Task :processReleaseManifest
+> Task :extractProguardFiles
+> Task :processReleaseJavaRes NO-SOURCE
+> Task :processReleaseManifestForPackage
+> Task :processReleaseResources
+> Task :mergeReleaseJavaResource
+> Task :mergeReleaseGeneratedProguardFiles
+> Task :mergeReleaseStartupProfile
+> Task :generateReleaseAssets UP-TO-DATE
+> Task :mergeReleaseAssets
+> Task :compressReleaseAssets
+> Task :expandReleaseArtProfileWildcards
+> Task :extractReleaseVersionControlInfo
+> Task :generateReleaseLintVitalReportModel
+> Task :lintVitalAnalyzeRelease
+> Task :lintVitalReportRelease
+> Task :lintVitalRelease
+> Task :optimizeReleaseResources
+> Task :collectReleaseDependencies
+> Task :sdkReleaseDependencyData
+> Task :writeReleaseAppMetadata
+> Task :writeReleaseSigningConfigVersions
+> Task :minifyReleaseWithR8
+> Task :l8DexDesugarLibRelease
+> Task :compileReleaseArtProfile
+> Task :packageRelease
+> Task :createReleaseApkListingFileRedirect
+> Task :assembleRelease
+Persisted dependency lock state for buildscript of root project 'exact-verified-sdk-packager'
+Persisted dependency lock state for root project 'exact-verified-sdk-packager'
+
+BUILD SUCCESSFUL in 1m 35s
+46 actionable tasks: 46 executed
+Consider enabling configuration cache to speed up this build: https://docs.gradle.org/9.4.1/userguide/configuration_cache_enabling.html

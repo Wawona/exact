@@ -1,0 +1,18 @@
+To honour the JVM settings for this build a single-use Daemon process will be forked. For more on this, please refer to https://docs.gradle.org/9.4.1/userguide/gradle_daemon.html#sec:disabling_the_daemon in the Gradle documentation.
+Daemon will be stopped at the end of the build 
+
+FAILURE: Build failed with an exception.
+
+* Where:
+Build file '/home/runner/work/Wawona/Wawona/wear-exact/android/gradle-sdk-packager/build.gradle.kts' line: 45
+
+* What went wrong:
+Missing or mismatched admitted SDK artifact: 079441c43fa3ff8ea7a02df3b12eec483c3e57583f832cfaff663750527c1421.aar
+
+* Try:
+> Run with --stacktrace option to get the stack trace.
+> Run with --info or --debug option to get more log output.
+> Run with --scan to get full insights from a Build Scan (powered by Develocity).
+> Get more help at https://help.gradle.org.
+
+BUILD FAILED in 5s

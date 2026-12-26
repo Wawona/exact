@@ -1,0 +1,7 @@
+# Wear Material 3 reference: Contract and raw Gradle SDK proof
+
+Exact source 2c861dc0032592f7a1815b5ab76aa377dc96c9c1; hosted Wawona proof workflow [51934979855](https://github.com/Wawona/Wawona/actions/runs/51934979855) job 160572364785 exit 0. Evidence [17907743984](https://github.com/Wawona/Wawona/actions/runs/51934979855/artifacts/17907743984) ZIP SHA-256 1d988973c34dcf2c3409da755c8543b0e4714e814984896f174d95ea094d3488 verified independently.
+
+Canonical command `cargo run --locked -p contract -- build apps/wear-material3-reference/app.contract --target android -o ../proof/app.plan --json` (host-dev profile in hosted run) emitted actual plan, SHA-256 41e97cf44af3ec0ba6d0eb9af12516c080e0493986d00df2f2eae016fdfc16db, admitted local/wear-material3 provider operation wear-material-screen. One colour-role warning remains; matched reference still uses explicit black in its Contract. Actual strict metadata unit 1/1 passed (131 filtered).
+
+Actual native tool `exact-android-tool export-gradle-sdk apps/wear-material3-reference local/wear-material3 /home/runner/work/_temp/sdk-raw` exported 77 rows. Admitted and exported digest lists byte-identical; all artifact source metadata and nine source SHA bindings recorded. This is source/plan/SDK-closure proof only. Native hybrid host package, application UI, matched stock/Exact interactions, real Wayland frames and physical device remain unverified.

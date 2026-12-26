@@ -1,0 +1,37 @@
+To honour the JVM settings for this build a single-use Daemon process will be forked. For more on this, please refer to https://docs.gradle.org/9.4.1/userguide/gradle_daemon.html#sec:disabling_the_daemon in the Gradle documentation.
+Daemon will be stopped at the end of the build 
+> Task :clean
+> Task :preBuild UP-TO-DATE
+> Task :preReleaseBuild UP-TO-DATE
+> Task :checkReleaseAarMetadata
+> Task :mergeReleaseJniLibFolders
+> Task :mergeReleaseNativeLibs NO-SOURCE
+> Task :stripReleaseDebugSymbols NO-SOURCE
+> Task :copyReleaseJniLibsProjectAndLocalJars
+> Task :extractDeepLinksForAarRelease UP-TO-DATE
+> Task :generateReleaseResources
+> Task :packageReleaseResources
+> Task :processReleaseNavigationResources
+> Task :generateReleaseAssets UP-TO-DATE
+> Task :mergeReleaseAssets
+> Task :javaPreCompileRelease
+> Task :prepareLintJarForPublish UP-TO-DATE
+> Task :prepareReleaseArtProfile UP-TO-DATE
+> Task :parseReleaseLocalResources
+> Task :processReleaseManifest
+> Task :writeReleaseAarMetadata
+> Task :generateReleaseRFile
+> Task :extractReleaseAnnotations
+> Task :compileReleaseKotlin
+> Task :compileReleaseJavaWithJavac NO-SOURCE
+> Task :mergeReleaseGeneratedProguardFiles UP-TO-DATE
+> Task :mergeReleaseConsumerProguardFiles UP-TO-DATE
+> Task :processReleaseJavaRes
+> Task :mergeReleaseJavaResource
+> Task :syncReleaseLibJars
+> Task :bundleReleaseAar
+> Task :exactMaterialRuntimeAudit
+
+BUILD SUCCESSFUL in 20s
+25 actionable tasks: 20 executed, 5 up-to-date
+Consider enabling configuration cache to speed up this build: https://docs.gradle.org/9.4.1/userguide/configuration_cache_enabling.html

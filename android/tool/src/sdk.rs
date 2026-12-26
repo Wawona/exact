@@ -1,4 +1,4 @@
-use crate::{Result, MIN_SDK};
+use crate::{AndroidAbi, Result, MIN_SDK};
 pub(super) use exact_toolchain_api::android_sdk::resolve_platform_jar;
 use exact_toolchain_api::android_sdk::NDK;
 use std::ffi::OsString;
@@ -58,16 +58,24 @@ impl Sdk {
                     .into(),
             );
         }
-        Self::resolve_with_platform(Some((workspace, needs_rust_src)), false)
+        Self::resolve_with_platform(Some((workspace, needs_rust_src)), false, AndroidAbi::Arm64)
     }
 
     pub fn for_verification(world_workspace: Option<&Path>) -> Result<Self> {
-        Self::resolve_with_platform(world_workspace.map(|path| (path, false)), true)
+        Self::for_verification_abi(world_workspace, AndroidAbi::Arm64)
+    }
+
+    pub fn for_verification_abi(world_workspace: Option<&Path>, abi: AndroidAbi) -> Result<Self> {
+        if world_workspace.is_some() && abi != AndroidAbi::Arm64 {
+            return Err("x86_64 world SDK verification is not yet supported".into());
+        }
+        Self::resolve_with_platform(world_workspace.map(|path| (path, false)), true, abi)
     }
 
     fn resolve_with_platform(
         source: Option<(&Path, bool)>,
         allow_newer_platform: bool,
+        abi: AndroidAbi,
     ) -> Result<Self> {
         let sdk = exact_toolchain_api::android_sdk::root()
             .ok_or("Android SDK is missing; set ANDROID_HOME to the SDK directory")?;
@@ -110,7 +118,7 @@ impl Sdk {
             apksigner: executable(tools.join("apksigner"), &build_tools)?,
             javac: executable(java_bin.join("javac"), jdk_fix)?,
             keytool: executable(java_bin.join("keytool"), jdk_fix)?,
-            clang: executable(ndk_bin.join(format!("{RUST_TARGET}{MIN_SDK}-clang")), &ndk)?,
+            clang: executable(ndk_bin.join(format!("{}{MIN_SDK}-clang", abi.rust_target())), &ndk)?,
             ar: executable(ndk_bin.join("llvm-ar"), &ndk)?,
             strip: executable(ndk_bin.join("llvm-strip"), &ndk)?,
             nm: executable(ndk_bin.join("llvm-nm"), &ndk)?,
