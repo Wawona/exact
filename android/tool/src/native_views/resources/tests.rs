@@ -74,3 +74,30 @@ fn gradle_preview_requires_complete_unique_resource_directory() {
     let missing = [entries[0], entries[2]];
     assert!(Receipt::gradle_preview(&crate::hybrid_fixture::build_zip(&missing,false), b"modules").is_err());
 }
+
+#[test]
+fn compiled_aapt_inline_drawable_is_narrow_and_bound() {
+    let valid = [
+        "res/drawable/$wear_m3c_check_animation__0.xml",
+        "res/drawable/$wear_m3c_open_on_phone_animation__25.xml",
+        "res/drawable-v24/$a__1.xml",
+    ];
+    for name in valid {
+        let mut receipt = Receipt::default();
+        receipt.record(&verify::Entry { name, data: b"xml", uncompressed_len: 3, method: 0 }).unwrap();
+        assert!(receipt.files.contains_key(name));
+    }
+    for name in [
+        "res/raw/$wear_m3c_check_animation__0.xml",
+        "res/drawable/$../escape__0.xml",
+        "res/drawable/$a__-1.xml",
+        "res/drawable/$a__.xml",
+        "res/drawable/$a__1.png",
+        "res/drawable/$A__1.xml",
+        "res/drawable/$$a__1.xml",
+        "res/drawable/$a__1.xml/other",
+        "res/drawable/$a__1.xml..",
+    ] {
+        assert!(Receipt::default().record(&verify::Entry { name, data: b"xml", uncompressed_len: 3, method: 0 }).is_err(), "{name}");
+    }
+}

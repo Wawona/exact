@@ -171,6 +171,327 @@ pub(crate) struct Receipt {
     files: BTreeMap<String, String>,
 }
 
+/// AAPT2 emits inline animated-vector drawable resources with an otherwise
+/// reserved '
+    /// Standard AGP processed-resources archives are an external input.
+    /// Unlike the internal AAPT preview, exhaust the central directory,
+    /// reject duplicate names and require the actual manifest and table.
+    pub(super) fn gradle_preview(bytes: &[u8], release: &[u8]) -> Result<Self> {
+        let invalid = "invalid Gradle processed Android resources";
+        let dir = verify::directory_in_range(bytes, 2, 512).ok_or(invalid)?;
+        let mut receipt = Self { modules: digest(release), ..Self::default() };
+        let mut names = std::collections::HashSet::new();
+        for item in dir.entries(bytes, None, invalid) {
+            let item = item?;
+            if !names.insert(item.name) {
+                bail!("duplicate Gradle preview entry {}", item.name);
+            }
+            if item.name != "AndroidManifest.xml" {
+                if item.name == "resources.arsc" && item.method != 0 {
+                    bail!("Gradle resource table must be stored uncompressed");
+                }
+                receipt.record(&item)?;
+            }
+        }
+        if !names.contains("AndroidManifest.xml") || !names.contains("resources.arsc") {
+            bail!("Gradle processed resources missing manifest or table");
+        }
+        Ok(receipt)
+    }
+
+    fn preview(bytes: &[u8], release: &[u8]) -> Result<Self> {
+        let invalid = "invalid compiled Android resources";
+        let dir = verify::directory_in_range(bytes, 2, 512).ok_or(invalid)?;
+        let mut receipt = Self {
+            modules: digest(release),
+            ..Self::default()
+        };
+        // The compiler preview reads the declared entries only.
+        for item in dir.entries(bytes, None, invalid).take(dir.count) {
+            let item = item?;
+            if item.name != "AndroidManifest.xml" {
+                receipt.record(&item)?;
+            }
+        }
+        Ok(receipt)
+    }
+
+    pub(crate) fn record(&mut self, item: &verify::Entry<'_>) -> Result<()> {
+        const EXTENSIONS: &[&str] = &[
+            "png", "jpg", "jpeg", "webp", "gif", "xml", "ttf", "otf", "json", "txt", "ogg", "wav",
+            "mp3",
+        ];
+        if item.name != "resources.arsc"
+            && !item.name.strip_prefix("res/").is_some_and(|rest| {
+                let Some((folder, file)) = rest.split_once('/') else {
+                    return false;
+                };
+                !folder.is_empty()
+                    && !file.is_empty()
+                    && !file.starts_with('.')
+                    && folder
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+'))
+                    && (file.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_'))
+                        || aapt_inline_drawable(folder, file))
+                    && file
+                        .rsplit('.')
+                        .next()
+                        .is_some_and(|ext| EXTENSIONS.contains(&ext))
+            })
+        {
+            bail!("unsupported Android APK resource {}", item.name);
+        }
+        let value = format!(
+            "{}:{}:{}",
+            item.method,
+            item.uncompressed_len,
+            digest(item.data)
+        );
+        self.files.insert(item.name.to_string(), value);
+        Ok(())
+    }
+
+    pub(crate) fn verify(mut self, manifest: Option<&[u8]>, modules: Option<&[u8]>) -> Result<()> {
+        let Some(bytes) = manifest else {
+            if self.files.len() > 1 {
+                return Err("Android library resources require ExactResources.json".into());
+            }
+            return Ok(());
+        };
+        self.modules = digest(modules.ok_or("resource inventory without Android providers")?);
+        let expected: Self =
+            serde_json::from_slice(bytes).map_err(|e| format!("ExactResources.json: {e}"))?;
+        if self != expected {
+            return Err("compiled Android resources disagree with ExactResources.json".into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;
+ prefix (e.g. $wear_m3c_check_animation__0.xml).
+/// Admit only this exact compiled drawable name shape; source resource names,
+/// other directories, traversal, multiple separators and arbitrary '
+    /// Standard AGP processed-resources archives are an external input.
+    /// Unlike the internal AAPT preview, exhaust the central directory,
+    /// reject duplicate names and require the actual manifest and table.
+    pub(super) fn gradle_preview(bytes: &[u8], release: &[u8]) -> Result<Self> {
+        let invalid = "invalid Gradle processed Android resources";
+        let dir = verify::directory_in_range(bytes, 2, 512).ok_or(invalid)?;
+        let mut receipt = Self { modules: digest(release), ..Self::default() };
+        let mut names = std::collections::HashSet::new();
+        for item in dir.entries(bytes, None, invalid) {
+            let item = item?;
+            if !names.insert(item.name) {
+                bail!("duplicate Gradle preview entry {}", item.name);
+            }
+            if item.name != "AndroidManifest.xml" {
+                if item.name == "resources.arsc" && item.method != 0 {
+                    bail!("Gradle resource table must be stored uncompressed");
+                }
+                receipt.record(&item)?;
+            }
+        }
+        if !names.contains("AndroidManifest.xml") || !names.contains("resources.arsc") {
+            bail!("Gradle processed resources missing manifest or table");
+        }
+        Ok(receipt)
+    }
+
+    fn preview(bytes: &[u8], release: &[u8]) -> Result<Self> {
+        let invalid = "invalid compiled Android resources";
+        let dir = verify::directory_in_range(bytes, 2, 512).ok_or(invalid)?;
+        let mut receipt = Self {
+            modules: digest(release),
+            ..Self::default()
+        };
+        // The compiler preview reads the declared entries only.
+        for item in dir.entries(bytes, None, invalid).take(dir.count) {
+            let item = item?;
+            if item.name != "AndroidManifest.xml" {
+                receipt.record(&item)?;
+            }
+        }
+        Ok(receipt)
+    }
+
+    pub(crate) fn record(&mut self, item: &verify::Entry<'_>) -> Result<()> {
+        const EXTENSIONS: &[&str] = &[
+            "png", "jpg", "jpeg", "webp", "gif", "xml", "ttf", "otf", "json", "txt", "ogg", "wav",
+            "mp3",
+        ];
+        if item.name != "resources.arsc"
+            && !item.name.strip_prefix("res/").is_some_and(|rest| {
+                let Some((folder, file)) = rest.split_once('/') else {
+                    return false;
+                };
+                !folder.is_empty()
+                    && !file.is_empty()
+                    && !file.starts_with('.')
+                    && folder
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+'))
+                    && file
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_'))
+                    && file
+                        .rsplit('.')
+                        .next()
+                        .is_some_and(|ext| EXTENSIONS.contains(&ext))
+            })
+        {
+            bail!("unsupported Android APK resource {}", item.name);
+        }
+        let value = format!(
+            "{}:{}:{}",
+            item.method,
+            item.uncompressed_len,
+            digest(item.data)
+        );
+        self.files.insert(item.name.to_string(), value);
+        Ok(())
+    }
+
+    pub(crate) fn verify(mut self, manifest: Option<&[u8]>, modules: Option<&[u8]>) -> Result<()> {
+        let Some(bytes) = manifest else {
+            if self.files.len() > 1 {
+                return Err("Android library resources require ExactResources.json".into());
+            }
+            return Ok(());
+        };
+        self.modules = digest(modules.ok_or("resource inventory without Android providers")?);
+        let expected: Self =
+            serde_json::from_slice(bytes).map_err(|e| format!("ExactResources.json: {e}"))?;
+        if self != expected {
+            return Err("compiled Android resources disagree with ExactResources.json".into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;
+ remain refused.
+fn aapt_inline_drawable(folder: &str, file: &str) -> bool {
+    if folder != "drawable" && !folder.starts_with("drawable-") {
+        return false;
+    }
+    let Some((base, index)) = file
+        .strip_prefix('
+    /// Standard AGP processed-resources archives are an external input.
+    /// Unlike the internal AAPT preview, exhaust the central directory,
+    /// reject duplicate names and require the actual manifest and table.
+    pub(super) fn gradle_preview(bytes: &[u8], release: &[u8]) -> Result<Self> {
+        let invalid = "invalid Gradle processed Android resources";
+        let dir = verify::directory_in_range(bytes, 2, 512).ok_or(invalid)?;
+        let mut receipt = Self { modules: digest(release), ..Self::default() };
+        let mut names = std::collections::HashSet::new();
+        for item in dir.entries(bytes, None, invalid) {
+            let item = item?;
+            if !names.insert(item.name) {
+                bail!("duplicate Gradle preview entry {}", item.name);
+            }
+            if item.name != "AndroidManifest.xml" {
+                if item.name == "resources.arsc" && item.method != 0 {
+                    bail!("Gradle resource table must be stored uncompressed");
+                }
+                receipt.record(&item)?;
+            }
+        }
+        if !names.contains("AndroidManifest.xml") || !names.contains("resources.arsc") {
+            bail!("Gradle processed resources missing manifest or table");
+        }
+        Ok(receipt)
+    }
+
+    fn preview(bytes: &[u8], release: &[u8]) -> Result<Self> {
+        let invalid = "invalid compiled Android resources";
+        let dir = verify::directory_in_range(bytes, 2, 512).ok_or(invalid)?;
+        let mut receipt = Self {
+            modules: digest(release),
+            ..Self::default()
+        };
+        // The compiler preview reads the declared entries only.
+        for item in dir.entries(bytes, None, invalid).take(dir.count) {
+            let item = item?;
+            if item.name != "AndroidManifest.xml" {
+                receipt.record(&item)?;
+            }
+        }
+        Ok(receipt)
+    }
+
+    pub(crate) fn record(&mut self, item: &verify::Entry<'_>) -> Result<()> {
+        const EXTENSIONS: &[&str] = &[
+            "png", "jpg", "jpeg", "webp", "gif", "xml", "ttf", "otf", "json", "txt", "ogg", "wav",
+            "mp3",
+        ];
+        if item.name != "resources.arsc"
+            && !item.name.strip_prefix("res/").is_some_and(|rest| {
+                let Some((folder, file)) = rest.split_once('/') else {
+                    return false;
+                };
+                !folder.is_empty()
+                    && !file.is_empty()
+                    && !file.starts_with('.')
+                    && folder
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+'))
+                    && file
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_'))
+                    && file
+                        .rsplit('.')
+                        .next()
+                        .is_some_and(|ext| EXTENSIONS.contains(&ext))
+            })
+        {
+            bail!("unsupported Android APK resource {}", item.name);
+        }
+        let value = format!(
+            "{}:{}:{}",
+            item.method,
+            item.uncompressed_len,
+            digest(item.data)
+        );
+        self.files.insert(item.name.to_string(), value);
+        Ok(())
+    }
+
+    pub(crate) fn verify(mut self, manifest: Option<&[u8]>, modules: Option<&[u8]>) -> Result<()> {
+        let Some(bytes) = manifest else {
+            if self.files.len() > 1 {
+                return Err("Android library resources require ExactResources.json".into());
+            }
+            return Ok(());
+        };
+        self.modules = digest(modules.ok_or("resource inventory without Android providers")?);
+        let expected: Self =
+            serde_json::from_slice(bytes).map_err(|e| format!("ExactResources.json: {e}"))?;
+        if self != expected {
+            return Err("compiled Android resources disagree with ExactResources.json".into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;
+)
+        .and_then(|name| name.strip_suffix(".xml"))
+        .and_then(|name| name.rsplit_once("__"))
+    else {
+        return false;
+    };
+    !base.is_empty()
+        && base.as_bytes()[0].is_ascii_lowercase()
+        && base.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && !index.is_empty()
+        && index.bytes().all(|b| b.is_ascii_digit())
+}
+
 impl Receipt {
     /// Standard AGP processed-resources archives are an external input.
     /// Unlike the internal AAPT preview, exhaust the central directory,
