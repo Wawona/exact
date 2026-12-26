@@ -60,6 +60,16 @@ jobs:
           $plan=(Resolve-Path evidence/reference.plan).Path
           Get-FileHash -Algorithm SHA256 $stock,$exact,$plan | ConvertTo-Json | Set-Content evidence/binaries.json
           ./labs/native-ui-ref/windows/capture.ps1 -Stock $stock -Exact $exact -Plan $plan -Output evidence
+      - name: Portable symbol registry regression
+        shell: pwsh
+        run: |
+          cargo test --locked -p exact-schema 2>&1 | Tee-Object evidence/schema-test.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Existing document outline navigation regression
+        shell: pwsh
+        run: |
+          cargo test --locked -p exact-windows-form --features apps,documents --bin exact-windows-form seeded_save_retries_a_locked_note_without_closing -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object evidence/document-outline-test.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Retain actual gate receipts
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

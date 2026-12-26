@@ -134,6 +134,7 @@ impl FormPlan {
         let mut fields = 0;
         let mut buttons = 0;
         let mut captions = BTreeSet::new();
+        let mut option_icons = BTreeSet::new();
         let mut computed_inputs = Vec::new();
         for node in plan.nodes.iter() {
             if node.node_type == NodeType::TextInput as u8 {
@@ -143,7 +144,11 @@ impl FormPlan {
                 .parent
                 .filter(|&p| plan.node(p).node_type == NodeType::Control as u8)
             {
-                if !captions.insert(parent) || !plain_caption(&plan, node) {
+                if role(&plan, plan.node(parent)) == Some("option") && option_icon(&plan, node) {
+                    if !option_icons.insert(parent) {
+                        return Err("give each native option at most one portable icon".into());
+                    }
+                } else if !captions.insert(parent) || !plain_caption(&plan, node) {
                     return Err("give each button one constant text caption".into());
                 }
             } else if node.node_type == NodeType::Control as u8 && !embedded {
@@ -194,8 +199,54 @@ fn plain_caption(plan: &Plan, node: NodesRow) -> bool {
             .is_some_and(|s| !s.trim().is_empty() && !s.contains(['\0', '\n', '\r']))
 }
 
+fn option_icon(plan: &Plan, node: NodesRow) -> bool {
+    if node.node_type != NodeType::Image as u8 || !node.handlers.is_empty() {
+        return false;
+    }
+    let mut source = false;
+    let mut hidden = false;
+    for id in node.bindings.iter() {
+        let b = plan.binding(id);
+        let code = plan.code(b.expr);
+        if b.kind == BindingKind::Style {
+            if (b.id == StyleId::Width as u16 || b.id == StyleId::Height as u16)
+                && exact_plan::is_literal(plan, code) { continue; }
+            return false;
+        }
+        if b.kind != BindingKind::Prop { return false; }
+        match PropId::from_wire(b.id) {
+            Some(PropId::ImageSource) => {
+                source = direct(code, Opcode::Str)
+                    .map(|i| plan.str(exact_plan::StrId(i)))
+                    .is_some_and(|s| matches!(s, "symbol:computer" | "symbol:network-computer"));
+            }
+            Some(PropId::AccessibilityElementsHidden) => {
+                hidden = code == [Opcode::Bool as u8, 1, Opcode::Return as u8];
+            }
+            _ => return false,
+        }
+    }
+    source && hidden
+}
+
+fn role(plan: &Plan, node: NodesRow) -> Option<&str> {
+    node.bindings.iter().find_map(|id| {
+        let b = plan.binding(id);
+        (b.kind == BindingKind::Prop && b.id == PropId::AccessibilityRole as u16)
+            .then(|| direct(plan.code(b.expr), Opcode::Str).map(|i| plan.str(exact_plan::StrId(i))))
+            .flatten()
+    })
+}
+
 fn button_action(plan: &Plan, node: NodesRow) -> Result<exact_plan::ActionsId, String> {
+    let option = role(plan, node) == Some("option");
+    let parent_list = exact_core_plan::enclosing_row(plan, &node)
+        .is_some_and(|p| role(plan, plan.node(p)) == Some("listbox"));
+    if option != parent_list {
+        return Err("use option buttons directly in an authored listbox".into());
+    }
     let mut button = false;
+    let mut selected = false;
     for id in node.bindings.iter() {
         let b = plan.binding(id);
         let code = plan.code(b.expr);
@@ -214,12 +265,13 @@ fn button_action(plan: &Plan, node: NodesRow) -> Result<exact_plan::ActionsId, S
         }
         match PropId::from_wire(b.id) {
             Some(PropId::Type) if literal == Some("button") => button = true,
-            Some(PropId::AccessibilityRole) if literal == Some("button") => (),
+            Some(PropId::AccessibilityRole) if literal == Some(if option { "option" } else { "button" }) => (),
+            Some(PropId::AccessibilitySelected) if option => selected = true,
             Some(PropId::Id | PropId::TestId) if literal.is_some() => (),
             _ => return Err("use a plain button with its caption as the accessible name".into()),
         }
     }
-    if !button || node.handlers.len != 1 {
+    if !button || node.handlers.len != 1 || (option && !selected) {
         return Err("use a button with one press action".into());
     }
     let handler = plan.handler(node.handlers.iter().next().unwrap());

@@ -1,4 +1,6 @@
 mod button;
+mod navigation;
+use navigation::NativeList;
 #[cfg(feature = "documents")]
 mod find;
 #[cfg(feature = "documents")]
@@ -17,7 +19,7 @@ use button::PushButton;
 use display::Rect;
 use exact_windows::field::{wheel_lines, Control, FieldHost};
 use exact_windows_editor::{tsf::Contrast, Edit};
-use exact_windows_form::{Button, Face, FormPlan, Page};
+use exact_windows_form::{Button, Face, FormPlan, NavigationList, Page};
 use std::{
     cell::{Cell, RefCell},
     ffi::c_void,
@@ -163,6 +165,7 @@ struct PaintReply {
     requested: bool,
     fields: Vec<Face>,
     buttons: Vec<Button>,
+    navigation: Vec<NavigationList>,
     revision: u64,
     view: Option<Viewport>,
 }
@@ -256,6 +259,7 @@ fn engine(
                     content_height: page.content_height,
                     fields: page.fields,
                     buttons: page.buttons,
+                    navigation: page.navigation,
                     revision: page.revision,
                     view: displayed,
                 })
@@ -293,6 +297,7 @@ fn engine(
 struct Children {
     fields: Vec<Rc<Control>>,
     buttons: Vec<Rc<PushButton>>,
+    navigation: Vec<Rc<NativeList>>,
     order: Vec<HWND>,
 }
 
@@ -619,6 +624,8 @@ impl Window {
             self.reveal_area(field.area.get(), None)?;
         } else if let Some(button) = self.children().buttons.iter().find(|b| b.hwnd == focus) {
             self.reveal_area(button.area.get(), None)?;
+        } else if let Some(list) = self.children().navigation.iter().find(|a| a.hwnd == focus) {
+            self.reveal_area(list.area.get(), None)?;
         }
         Ok(())
     }
@@ -683,7 +690,8 @@ impl Window {
                 .buttons
                 .iter()
                 .map(|b| b.id)
-                .ne(page.buttons.iter().map(|b| b.id));
+                .ne(page.buttons.iter().filter(|b| !page.navigation.iter().any(|n| n.owns(b.id))).map(|b| b.id))
+            || old.navigation.iter().map(|n| n.id).ne(page.navigation.iter().map(|n| n.id));
         let mut focus = None;
         if changed {
             let next = self.reconcile(&old, &page)?;
@@ -746,8 +754,11 @@ impl Window {
                 save::jump(field, at)?;
             }
         }
-        for (button, face) in children.buttons.iter().zip(page.buttons) {
-            button.install(view, &face, page.revision)?;
+        for (button, face) in children.buttons.iter().zip(page.buttons.iter().filter(|b| !page.navigation.iter().any(|n| n.owns(b.id)))) {
+            button.install(view, face, page.revision)?;
+        }
+        for (list, face) in children.navigation.iter().zip(&page.navigation) {
+            list.install(view, face, page.revision)?;
         }
         if changed {
             // Tab and accessibility follow sibling order, including an insertion
@@ -781,8 +792,20 @@ impl Window {
     unsafe fn reconcile(&self, old: &Children, page: &PaintReply) -> Result<Children> {
         let mut next = Children::default();
         let mut actions = page.buttons.iter().peekable();
-        for index in 0..page.fields.len() + page.buttons.len() {
+        let mut navigation = page.navigation.iter().peekable();
+        let controls = page.fields.len() + page.buttons.len();
+        for index in 0..=controls {
+            while let Some(face) = navigation.next_if(|n| n.index == index) {
+                let child = match old.navigation.iter().find(|a| a.id == face.id) {
+                    Some(a) => a.clone(),
+                    None => Rc::new(NativeList::new(self.hwnd, face)?),
+                };
+                next.order.push(child.hwnd);
+                next.navigation.push(child);
+            }
+            if index == controls { break; }
             if let Some(button) = actions.next_if(|b| b.index == index) {
+                if page.navigation.iter().any(|a| a.owns(button.id)) { continue; }
                 let child = match old.buttons.iter().find(|b| b.id == button.id) {
                     Some(b) => b.clone(),
                     None => Rc::new(PushButton::new(self.hwnd, button)?),
@@ -889,6 +912,7 @@ impl Window {
         if self.outline_message(msg, w, l)? {
             return Ok(LRESULT(0));
         }
+        if self.navigation_message(msg, l)? { return Ok(LRESULT(0)); }
         match msg {
             READY => self.install()?,
             SETTINGS_CHANGED => self.refresh_settings()?,
@@ -1179,7 +1203,7 @@ unsafe fn pump<T>(window: &Window, worker: &thread::JoinHandle<T>) -> Result<()>
                 })?;
                 continue;
             }
-        } else if window.button_key(&msg)? {
+        } else if window.navigation_key(&msg)? || window.button_key(&msg)? {
             continue;
         }
         if window.page_key(&msg)? || window.back_key(&msg)? {
