@@ -63,7 +63,11 @@ fn platform_icon<C: Calls>(s: &WatchSession<WatchBandCalls<C>>, control: u32) ->
 
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum Mode { List, Grid, Scroll, Adaptive }
-fn scene<C: Calls>(s: &mut WatchSession<WatchBandCalls<C>>, mode: Mode, clock: &Instant) -> Result<(), String> {
+#[cfg(all(feature="native-views",exact_native))]
+type ProviderRegistry=Option<NativeViewRegistry>;
+#[cfg(not(all(feature="native-views",exact_native)))]
+type ProviderRegistry=Option<()>;
+fn scene<C: Calls>(s: &mut WatchSession<WatchBandCalls<C>>, mode: Mode, clock: &Instant, registry:&mut ProviderRegistry) -> Result<(), String> {
     let effective=if mode==Mode::Adaptive {
         if s.host().native_scroll_count()>0 {Mode::Scroll}else{Mode::Grid}
     }else{mode};
@@ -76,10 +80,16 @@ fn scene<C: Calls>(s: &mut WatchSession<WatchBandCalls<C>>, mode: Mode, clock: &
     let wake_after = s.deadline().map(|due| (due-clock.elapsed().as_secs_f64()*1000.).max(1.).ceil() as u64);
     let (model, geometry, paint, captions, scroll) = match effective {
         Mode::Grid=>{
+            #[cfg(all(feature="native-views",exact_native))]
+            let (model,rects,paint,captions)=if let Some(r)=registry.as_mut(){s.stage_native_grid_with_views(r)?}else{s.stage_native_grid_scene()?};
+            #[cfg(not(all(feature="native-views",exact_native)))]
             let (model,rects,paint,captions)=s.stage_native_grid_scene()?;
             (model,Some(rects.into_iter().map(|r|(r,false)).collect::<Vec<_>>()),paint.into_iter().map(|(r,c)|(r,c,false)).collect::<Vec<_>>(),captions,None)
         }
         Mode::Scroll=>{
+            #[cfg(all(feature="native-views",exact_native))]
+            let scene=if let Some(r)=registry.as_mut(){s.stage_native_scroll_with_views(r)?}else{s.stage_native_scroll_scene()?};
+            #[cfg(not(all(feature="native-views",exact_native)))]
             let scene=s.stage_native_scroll_scene()?;
             let rects=scene.rows.iter().map(|r|(r.rect,r.scrolling)).collect::<Vec<_>>();
             let t=scene.target;
@@ -87,9 +97,14 @@ fn scene<C: Calls>(s: &mut WatchSession<WatchBandCalls<C>>, mode: Mode, clock: &
                 "rect":[t.port.x,t.port.y,t.port.w,t.port.h],"content_height":t.content_height,"offset":t.offset});
             (scene.model,Some(rects),scene.paint,scene.captions,Some(scroll))
         }
-        Mode::List=>(s.stage_native_list()?,None,Vec::new(),Default::default(),None),
+        Mode::List=>{
+            if registry.is_some(){return Err("native view provider requires grid or adaptive route".into());}
+            (s.stage_native_list()?,None,Vec::new(),Default::default(),None)
+        },
         Mode::Adaptive=>unreachable!("resolved adaptive mode"),
     };
+    #[cfg(all(feature="native-views",exact_native))]
+    let mounts=if let Some(r)=registry.as_ref(){r.pending_mounts(model.scene)?}else{Vec::new()};
     let rows=model.items.into_iter().map(|item| match item {
         NativeListItem::Text{node,label}=>Ok(json!({"kind":"text","node":node,"label":label})),
         NativeListItem::Action(row)=>{
@@ -97,7 +112,14 @@ fn scene<C: Calls>(s: &mut WatchSession<WatchBandCalls<C>>, mode: Mode, clock: &
                 NativeActionKind::Navigation=>("navigation",None),
                 NativeActionKind::Command=>("command",None),
                 NativeActionKind::Toggle{checked}=>("toggle",Some(checked)),
-                NativeActionKind::Unsupported{kind}=>return Err(format!("unsupported {kind}")),
+                NativeActionKind::Unsupported{kind}=>{
+                    #[cfg(all(feature="native-views",exact_native))]
+                    if let Some(mount)=mounts.iter().find(|m|m.binding.target==row.target){
+                        return Ok(json!({"kind":"native-view","node":row.target.node,"generation":row.target.generation,
+                            "label":row.label,"enabled":row.enabled,"package":mount.binding.package,"tag":mount.binding.tag,"props":mount.binding.props}));
+                    }
+                    return Err(format!("unsupported {kind}"));
+                },
             };
             Ok(json!({"kind":kind,"node":row.target.node,"generation":row.target.generation,"label":row.label,"enabled":row.enabled,"checked":checked}))
         },
@@ -108,6 +130,7 @@ fn scene<C: Calls>(s: &mut WatchSession<WatchBandCalls<C>>, mode: Mode, clock: &
         for (row, (rect, scrolling)) in rows.iter_mut().zip(geometry) {
             row["scrolling"]=json!(scrolling);
             row["rect"] = json!([rect.x, rect.y, rect.w, rect.h]);
+            if row["kind"]=="native-view"{continue;}
             let node = row["node"].as_u64().ok_or("grid node missing")? as u32;
             // Keep native accessible name separate from the visible Contract text.
             let caption = exact_asteroid::reference_paint::label(s.host().snapshot(), node);
@@ -162,7 +185,7 @@ fn scene<C: Calls>(s: &mut WatchSession<WatchBandCalls<C>>, mode: Mode, clock: &
         json!({"type":"scene","token":model.scene.token(),"route":model.route,"grid":grid,"rows":rows,"backgrounds":backgrounds,"gestures":gestures,"page_indicators":page_indicators,"scroll":scroll,"wake_after_ms":wake_after}),
     )
 }
-fn run<C:Calls>(calls:C) -> Result<(), String> {
+fn run<C:Calls>(calls:C,mut registry:ProviderRegistry) -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let path = args.next().ok_or("Contract path required")?;
     let size = args.next().ok_or("logical size required")?;
@@ -204,7 +227,7 @@ fn run<C:Calls>(calls:C) -> Result<(), String> {
     let clock=Instant::now();
     let native_clock=clock;
     session.lend_clock(Box::new(move || native_clock.elapsed().as_secs_f64()*1000.))?;
-    scene(&mut session, mode, &clock)?;
+    scene(&mut session, mode, &clock,&mut registry)?;
     let mut awaiting_presentation=true;
     for line in io::stdin().lock().lines() {
         let line = line.map_err(|e| e.to_string())?;
@@ -219,9 +242,28 @@ fn run<C:Calls>(calls:C) -> Result<(), String> {
             .ok_or("invalid scene token")?;
         match v["type"].as_str() {
             Some("ack") => {
+                #[cfg(all(feature="native-views",exact_native))]
+                if let Some(r)=registry.as_mut(){
+                    let mounted=v["mounts"].as_array().ok_or("missing native toolkit receipts")?.iter()
+                        .map(|v|Ok::<_,&str>((u32::try_from(v["node"].as_u64().ok_or("missing node")?).map_err(|_|"invalid node")?,
+                            u32::try_from(v["generation"].as_u64().ok_or("missing generation")?).map_err(|_|"invalid generation")?)))
+                        .collect::<Result<Vec<_>,_>>()?;
+                    session.acknowledge_native_views(r,token,&mounted)?;
+                }else{session.acknowledge_native_list(token)?;}
+                #[cfg(not(all(feature="native-views",exact_native)))]
                 session.acknowledge_native_list(token)?;
                 awaiting_presentation=false;
                 emit(json!({"type":"acked","token":token.token()}))?;
+            }
+            #[cfg(all(feature="native-views",exact_native))]
+            Some("view")=>{
+                let r=registry.as_ref().ok_or("native view registry unavailable")?;
+                let node=u32::try_from(v["node"].as_u64().ok_or("missing node")?).map_err(|_|"invalid node")?;
+                let generation=u32::try_from(v["generation"].as_u64().ok_or("missing generation")?).map_err(|_|"invalid generation")?;
+                let result=session.native_view_event(r,NativeActionTarget{scene:token,node,generation},
+                    v["event"].as_str().ok_or("missing event")?,v["args"].as_array().ok_or("missing args")?.clone())?;
+                emit(json!({"type":"result","status":format!("{result:?}")}))?;
+                if result==NativeActionResult::Applied{scene(&mut session,mode,&clock,&mut registry)?;awaiting_presentation=true;}
             }
             Some("press" | "toggle") => {
                 let node = u32::try_from(v["node"].as_u64().ok_or("node required")?)
@@ -246,7 +288,7 @@ fn run<C:Calls>(calls:C) -> Result<(), String> {
                 )?;
                 emit(json!({"type":"result","status":format!("{result:?}")}))?;
                 if result == NativeActionResult::Applied {
-                    scene(&mut session, mode, &clock)?;
+                    scene(&mut session, mode, &clock,&mut registry)?;
                     awaiting_presentation=true;
                 }
             }
@@ -263,7 +305,7 @@ fn run<C:Calls>(calls:C) -> Result<(), String> {
                 let result=session.native_swipe(token,node,generation,&points)?;
                 emit(json!({"type":"gesture_result","status":format!("{result:?}")}))?;
                 if matches!(result,NativeActionResult::Applied|NativeActionResult::NoChange){
-                    scene(&mut session,mode,&clock)?;
+                    scene(&mut session,mode,&clock,&mut registry)?;
                     awaiting_presentation=true;
                 }
             }
@@ -274,7 +316,7 @@ fn run<C:Calls>(calls:C) -> Result<(), String> {
                 let result=session.native_scroll(token,node,generation,offset)?;
                 emit(json!({"type":"scroll_result","status":format!("{result:?}"),"offset":offset}))?;
                 if matches!(result,NativeActionResult::Applied|NativeActionResult::NoChange){
-                    scene(&mut session,mode,&clock)?;
+                    scene(&mut session,mode,&clock,&mut registry)?;
                     awaiting_presentation=true;
                 }
             }
@@ -285,7 +327,7 @@ fn run<C:Calls>(calls:C) -> Result<(), String> {
                 let now = clock.elapsed().as_secs_f64()*1000.;
                 session.wake(now)?;
                 emit(json!({"type":"clock","monotonic_ms":now}))?;
-                scene(&mut session, mode, &clock)?;
+                scene(&mut session, mode, &clock,&mut registry)?;
                 awaiting_presentation=true;
             }
             _ => return Err("unknown command".into()),
@@ -296,12 +338,20 @@ fn run<C:Calls>(calls:C) -> Result<(), String> {
 /// Entry point for an independently linked application's real data-call
 /// provider. The reference runner keeps exactly the same native protocol.
 pub fn main_with_calls<C:Calls>(calls:C) {
-    if let Err(e) = run(calls) {
+    if let Err(e) = run(calls,None) {
         let _ = emit(json!({"type":"error","message":e}));
         std::process::exit(1)
     }
 }
 
+/// Explicit app-owned provider registration for the same adaptive protocol.
+#[cfg(all(feature="native-views",exact_native))]
+pub fn main_with_calls_and_native_views<C:Calls>(calls:C,registry:NativeViewRegistry){
+    if let Err(e)=run(calls,Some(registry)){
+        let _=emit(json!({"type":"error","message":e}));
+        std::process::exit(1)
+    }
+}
 fn main() {
     main_with_calls(())
 }

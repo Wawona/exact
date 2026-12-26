@@ -29,3 +29,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(exact_native)'] }
 [[example]]
 name = "native_view_driver"
 required-features = ["native-views"]
+
+[[example]]
+name = "native_adaptive_view_driver"
+required-features = ["native-views"]

@@ -41,7 +41,7 @@ public:
         bool same=entries.size()==next.size();
         for(int i=0;same && i<entries.size();++i){
             const auto a=entries.at(i).toMap(), b=next.at(i).toMap();
-            same=a.value("node")==b.value("node") && a.value("generation")==b.value("generation") && a.value("kind")==b.value("kind");
+            same=a.value("node")==b.value("node") && a.value("generation")==b.value("generation") && a.value("kind")==b.value("kind") && a.value("package")==b.value("package") && a.value("tag")==b.value("tag");
         }
         if(!same){beginResetModel();entries=next;endResetModel();return;}
         for(int i=0;i<entries.size();++i)if(entries.at(i)!=next.at(i)){
@@ -284,7 +284,7 @@ static QQuickItem *findOriginalKey(QQuickItem *root,const QString &operation) {
         if (auto *found=findOriginalKey(child,operation)) return found;
     return nullptr;
 }
-int main(int argc,char **argv){
+int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQmlEngine*)> &appFactories){
     // This reference process serializes QML updates and software frame swaps
     // on the GUI thread, so its presented revision cannot race a newer scene.
     qputenv("QSG_RENDER_LOOP","basic");
@@ -342,6 +342,8 @@ int main(int argc,char **argv){
         if(grid) { expected=args[5];actions=args.mid(6); }
         else actions=args.mid(5);
         view.rootContext()->setContextProperty("pairBridge",&bridge);
+        const auto factories=appFactories?appFactories(view.engine()):QVariantMap{};
+        view.rootContext()->setContextProperty("pairAppNativeViewFactories",factories);
         // An applied action can stage the same scene token (e.g. clearing zero).
         // Request a real frame for each staged presentation, not each distinct token.
         QObject::connect(&bridge,&PairBridge::changed,&view,[&view]{ view.update(); });
@@ -724,4 +726,7 @@ int main(int argc,char **argv){
     }
     return result;
 }
+#ifndef EXACT_NATIVE_PAIR_EMBEDDED
+int main(int argc,char **argv){return runExactNativePair(argc,argv,{});}
+#endif
 #include "main.moc"

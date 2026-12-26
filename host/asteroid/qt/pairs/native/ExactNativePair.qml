@@ -84,7 +84,7 @@ Application {
             pageIndicators: pairBridge.pageIndicators
             gesture: pairBridge.gesture
             backgrounds: pairBridge.backgrounds
-            nativeViewFactories: ({"local/watch:local-s5-watch-watch-status": nativeStatusProvider})
+            nativeViewFactories: Object.assign({"local/watch:local-s5-watch-watch-status": nativeStatusProvider}, pairAppNativeViewFactories)
             onPressRequested: (token,node,generation) => pairBridge.press(token,node,generation)
             onViewRequested: (token,node,generation,event,args) => pairBridge.nativeViewEvent(token,node,generation,event,args)
             onSwipeBegin: (token,node,generation,x,y) => pairBridge.beginSwipe(token,node,generation,x,y)
