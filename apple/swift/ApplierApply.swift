@@ -882,6 +882,7 @@ extension SessionView {
       worked("removed", id)
     }
     retireMotionHook(self, id)
+    displayNoneHidden.remove(id)
     let view = views.removeValue(forKey: id)
     #if REPORTS
       if view is UIScrollView { reports.retire(id) }
