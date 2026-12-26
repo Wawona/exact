@@ -6,6 +6,53 @@ use std::path::{Path, PathBuf};
 pub const TARGET_SDK: u32 = 36;
 pub const NDK: &str = "27.1.12297006";
 
+/// Native ABI selection, never an arbitrary compiler target. Existing APK
+/// consumers keep ARM64 unless the source hybrid builder explicitly opts in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AndroidAbi {
+    #[default]
+    Arm64,
+    X86_64,
+}
+impl AndroidAbi {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "arm64-v8a" => Ok(Self::Arm64),
+            "x86_64" => Ok(Self::X86_64),
+            _ => Err(format!("unsupported Android ABI {value:?}; use arm64-v8a or x86_64")),
+        }
+    }
+    pub const fn rust_target(self) -> &'static str {
+        match self { Self::Arm64 => "aarch64-linux-android", Self::X86_64 => "x86_64-linux-android" }
+    }
+    pub const fn elf_machine(self) -> u16 {
+        match self { Self::Arm64 => 183, Self::X86_64 => 62 }
+    }
+    pub const fn elf_arch(self) -> &'static str {
+        match self { Self::Arm64 => "AArch64", Self::X86_64 => "x86-64" }
+    }
+    pub const fn library_prefix(self) -> &'static str {
+        match self { Self::Arm64 => "lib/arm64-v8a/", Self::X86_64 => "lib/x86_64/" }
+    }
+    pub const fn hybrid_library(self) -> &'static str {
+        match self { Self::Arm64 => "lib/arm64-v8a/libexact_android.so", Self::X86_64 => "lib/x86_64/libexact_android.so" }
+    }
+    pub const fn surface_library(self) -> &'static str {
+        match self { Self::Arm64 => "lib/arm64-v8a/libexact_surface.so", Self::X86_64 => "lib/x86_64/libexact_surface.so" }
+    }
+}
+#[cfg(test)]
+#[test]
+fn native_abi_is_explicit_and_closed() {
+    assert_eq!(AndroidAbi::default(), AndroidAbi::Arm64);
+    assert_eq!(AndroidAbi::parse("x86_64").unwrap().elf_machine(), 62);
+    assert_eq!(AndroidAbi::Arm64.elf_machine(), 183);
+    assert_eq!(AndroidAbi::X86_64.rust_target(), "x86_64-linux-android");
+    assert!(AndroidAbi::parse("x86").is_err());
+    assert!(AndroidAbi::parse("aarch64-linux-android").is_err());
+    assert!(AndroidAbi::parse("../arm64-v8a").is_err());
+}
+
 fn versions(dir: PathBuf, prefix: &'static str) -> impl Iterator<Item = (Vec<u32>, PathBuf)> {
     fs::read_dir(dir)
         .into_iter()

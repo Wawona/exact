@@ -20,6 +20,7 @@ mod verify;
 mod world_table;
 
 use exact_toolchain_api::android_sdk::TARGET_SDK;
+pub use exact_toolchain_api::android_sdk::AndroidAbi;
 const PAGE: u64 = 16384;
 const LIBRARY: &str = "lib/arm64-v8a/libhello_android.so";
 const PLAN: &str = "assets/hello.plan";
