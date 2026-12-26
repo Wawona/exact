@@ -2,6 +2,8 @@
 mod libraries;
 mod workspace;
 
+const NATIVE_VIEW_RUSTFLAGS: &str = "--cfg exact_native --cfg exact_scene_admission";
+
 use exact_linux_api as api;
 use exact_module_schema::{codegen, local, Target};
 use exact_plan::Plan;
@@ -548,6 +550,7 @@ pub(super) fn link(
         features.as_bytes(),
         MANIFEST.as_bytes(),
         workspace::WRAPPER_BYTES,
+        if plan.views.is_empty() { b"" } else { NATIVE_VIEW_RUSTFLAGS.as_bytes() },
         b"provider-workspace-v2",
         &[release as u8, !plan.views.is_empty() as u8],
     ] {
@@ -601,7 +604,10 @@ pub(super) fn link(
             cargo.env("EXACT_LINUX_NATIVE_LIB_DIR", cwd.join("native"));
         }
         if !plan.views.is_empty() {
-            cargo.env("RUSTFLAGS", "--cfg exact_native");
+            // GTK consumes scene DocumentTitle and applies it to GtkWindow.
+            // Native provider compilation must admit the same scene metadata
+            // as the CLI rather than rejecting implemented semantics at verify.
+            cargo.env("RUSTFLAGS", NATIVE_VIEW_RUSTFLAGS);
         }
         let vendor = sdk.with_file_name("linux-vendor");
         if vendor.is_dir() {

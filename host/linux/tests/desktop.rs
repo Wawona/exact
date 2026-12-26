@@ -713,6 +713,30 @@ fn seeded_appearance_requires_spacing_and_live_pointer_state() {
         .any(|s| s.margin[3] == 6 * 64));
 }
 
+// The provider's actual native scene configuration must preserve authored
+// dynamic document titles, not merely admit the Head node in the CLI.
+#[test]
+fn seeded_native_provider_document_title_tracks_state() {
+    let source = r#"component App:
+  state title = "Machines"
+  action settings:
+    title = "Settings"
+  view:
+    column:
+      head title=title
+      button "Settings" press=settings testId="change"
+"#;
+    let plan = contract::compile(source).unwrap();
+    let mut host: exact_linux::Host = exact_linux::Host::boot_product(
+        plan, "/", (), (), (360, 240), exact_linux_api::desktop_links(),
+    ).unwrap();
+    host.frame().unwrap();
+    assert_eq!(host.title(), Some("Machines"));
+    host.press(host.find("change").unwrap()).unwrap();
+    host.frame().unwrap();
+    assert_eq!(host.title(), Some("Settings"));
+}
+
 #[test]
 fn seeded_document_tracks_title_and_same_route_links() {
     let (root, plan) = app("web-fixture");
