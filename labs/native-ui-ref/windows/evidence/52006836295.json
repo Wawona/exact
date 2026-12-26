@@ -1,0 +1,172 @@
+{
+  "schema_version": 1,
+  "exact_source_commit": "6c1071791d980a94c77f425a39d75445b0b87377",
+  "orchestration_commit": "eaa9255a198975e4aed87af0b7f98efca136ebf4",
+  "workflow_run": "https://github.com/Wawona/Wawona/actions/runs/52006836295",
+  "artifact": "https://github.com/Wawona/Wawona/actions/runs/52006836295/artifacts/17935726208",
+  "artifact_sha256": "4fb8305fd290bce14df310b55d71068599dc10bc0bb8fe2aa156879c7f21e683",
+  "all_hosted_steps": "pass",
+  "screenshot_hashes_verified": 8,
+  "receipt_file_sha256": "86a509c8df70712983877351ebbfef42dd0a5f5517e31728b223b4db40e5ef81",
+  "receipt": {
+    "scope": "native reference lab and Exact3 form fixture only; posted native messages, no physical input or Wawona launch",
+    "os": {
+      "Caption": "Microsoft Windows Server 2022 Datacenter",
+      "Version": "10.0.20348",
+      "BuildNumber": "20348"
+    },
+    "arch": "AMD64",
+    "session": 2,
+    "captures": [
+      {
+        "name": "stock-1024-initial",
+        "sample_colors": 58,
+        "height": 650,
+        "sha256": "0f35d953cb6145d70f1b38faffc67a0e866125c8a14136c89534e42ea77c55b3",
+        "client_height": 611,
+        "client_width": 1008,
+        "dpi": 96,
+        "width": 1024
+      },
+      {
+        "name": "stock-1024-remote",
+        "sample_colors": 60,
+        "height": 650,
+        "sha256": "bc2aad04cac039a43249b88aa6f34eca8cb040cae35e7da9bebf0b63eedc88ef",
+        "client_height": 611,
+        "client_width": 1008,
+        "dpi": 96,
+        "width": 1024
+      },
+      {
+        "name": "stock-1024-action",
+        "sample_colors": 60,
+        "height": 650,
+        "sha256": "1597c9b87b00aa4e888edcdcf4fe7fcaad79580c455f3bdcec9d48949257a3eb",
+        "client_height": 611,
+        "client_width": 1008,
+        "dpi": 96,
+        "width": 1024
+      },
+      {
+        "name": "stock-740-filtered",
+        "sample_colors": 53,
+        "height": 650,
+        "sha256": "d6491ecf9f8395171c8c3396578882ca0625a3e90d1e2382ba7a2afdc1e1c277",
+        "client_height": 611,
+        "client_width": 724,
+        "dpi": 96,
+        "width": 740
+      },
+      {
+        "name": "exact-1024-initial",
+        "sample_colors": 49,
+        "height": 650,
+        "sha256": "576d341e704fb0825bd1e8796e9159971fdc45b755c1d84177536ea3692706e5",
+        "client_height": 611,
+        "client_width": 1008,
+        "dpi": 96,
+        "width": 1024
+      },
+      {
+        "name": "exact-1024-remote",
+        "sample_colors": 45,
+        "height": 650,
+        "sha256": "363c789ceae29a05b2bb1723992b0aa83bceb3e298fef6795f1d8beadff5fa67",
+        "client_height": 611,
+        "client_width": 1008,
+        "dpi": 96,
+        "width": 1024
+      },
+      {
+        "name": "exact-1024-action",
+        "sample_colors": 49,
+        "height": 650,
+        "sha256": "aa6d15a4693a44f304f08decfdc7dfaf2d82014bee1e8512f8b972bc2d260b7c",
+        "client_height": 611,
+        "client_width": 1008,
+        "dpi": 96,
+        "width": 1024
+      },
+      {
+        "name": "exact-740-filtered",
+        "sample_colors": 38,
+        "height": 650,
+        "sha256": "2c0db792b72072aa7fc075aa3110600964dac2423976cc6198203c11060c30ca",
+        "client_height": 611,
+        "client_width": 724,
+        "dpi": 96,
+        "width": 740
+      }
+    ],
+    "controls": {
+      "exact": [
+        {
+          "text": "Search machines",
+          "class": "ExactField"
+        },
+        {
+          "text": "Local workspace",
+          "class": "Button"
+        },
+        {
+          "text": "Remote workspace",
+          "class": "Button"
+        },
+        {
+          "text": "Start",
+          "class": "Button"
+        }
+      ],
+      "stock": [
+        {
+          "text": "Machines",
+          "class": "Static"
+        },
+        {
+          "text": "",
+          "class": "Edit"
+        },
+        {
+          "text": "",
+          "class": "SysTreeView32"
+        },
+        {
+          "text": "Local workspace",
+          "class": "Static"
+        },
+        {
+          "text": "Connection",
+          "class": "Static"
+        },
+        {
+          "text": "Native shell",
+          "class": "Static"
+        },
+        {
+          "text": "Stopped",
+          "class": "Static"
+        },
+        {
+          "text": "Start",
+          "class": "Button"
+        }
+      ]
+    },
+    "interactions": {
+      "exact": {
+        "close": "exit0",
+        "filter": "one matching item",
+        "action_changed_pixels": 136,
+        "selection_changed_pixels": 681
+      },
+      "stock": {
+        "close": "exit0",
+        "filter": "one matching item",
+        "action_changed_pixels": 66,
+        "selection_changed_pixels": 591
+      }
+    },
+    "matched_geometry": true
+  }
+}

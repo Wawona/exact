@@ -1,6 +1,8 @@
 //! A new mount starts with its Contract value. Retained controls keep
 //! their live drafts across delayed frames and changes in reading order.
 mod admit;
+mod navigation;
+pub use navigation::{NavigationIcon, NavigationList, NavigationRow};
 #[cfg(feature = "documents")]
 mod document;
 #[cfg(test)]
@@ -64,6 +66,7 @@ pub struct Page {
     pub content_height: i32,
     pub fields: Vec<Face>,
     pub buttons: Vec<Button>,
+    pub navigation: Vec<NavigationList>,
     pub labels: Vec<Label>,
     pub revision: u64,
 }
@@ -507,7 +510,21 @@ impl Form {
                 );
             }
         }
+        let navigation = navigation::project(snap, &buttons, window, |node| {
+            match self.host.companion().nodes.get(&node)?.image_source.as_deref()? {
+                "symbol:computer" => Some(NavigationIcon::Computer),
+                "symbol:network-computer" => Some(NavigationIcon::NetworkComputer),
+                _ => None,
+            }
+        })?;
+        if navigation.iter().any(|list| fields.iter().any(|f| !f.area.intersect(list.area).is_empty())) {
+            return Err("native listboxes must not overlap fields".into());
+        }
+        if !navigation.is_empty() && !painted.scrollers.is_empty() {
+            return Err("put native listboxes in a fixed, non-scrolling form".into());
+        }
         Ok(Page {
+            navigation,
             content_height,
             painted,
             fields,
