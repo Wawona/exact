@@ -1449,9 +1449,19 @@ component App:
 
 #[test]
 fn document_accent_contrast_is_scoped_progressive_and_preserves_forced_colors() {
-    let css = super::document_sheet("");
-    assert!(css.contains("@supports (color:contrast-color(black))"));
-    assert!(css.contains("@media not (forced-colors:active)"));
-    assert!(css.contains(":where(#exact-root,#exact-root *){--exact-accent-auto-text:contrast-color(var(--exact-accent,AccentColor))}"));
-    assert!(css.contains("@media (forced-colors:active){#exact-root :where([role=tab][aria-selected=true]:not(:focus-visible)){outline:2px solid Highlight;"));
+    // Exercise the canonical published HTML, not only the stylesheet helper.
+    let html = crate::expr_tests::build(
+        r#"component App:
+  view:
+    column:
+      text "Selected" color="AccentColorText" background-color="AccentColor"
+"#,
+    )
+    .unwrap();
+    assert_eq!(html.matches("@supports (color:contrast-color(black))").count(), 1);
+    assert!(html.contains("@supports (color:color(from red xyz-d65 x y z)) and (opacity:sign(1))"));
+    assert!(html.contains("@media not (forced-colors:active)"));
+    assert!(html.contains(":where(body,body *){--exact-accent-auto-text:contrast-color(var(--exact-accent,AccentColor))}"));
+    assert!(html.contains("@media (forced-colors:active){body :where([role=tab][aria-selected=true]:not(:focus-visible)){outline:2px solid Highlight;"));
+    assert!(html.contains("--exact-accent-auto-text, AccentColorText"));
 }
