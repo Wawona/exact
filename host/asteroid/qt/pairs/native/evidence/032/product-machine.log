@@ -1,0 +1,38 @@
+native screen QSize(240, 240) QSize(240, 240) DPR 1 DPI 96
+toolkit DeviceSpecs false 0 0.1 host layout shape "square"
+qml: native reference shape false 0
+native stock toolkit foreground "#ffffff" shared appearance dark
+product data source machineProfiles -> ok
+
+product data source machineTags -> ok
+product data source checkProfile -> ok
+
+product data source sidebarSnapshot -> ok
+
+product data source machineSearchHits -> ok
+
+product data source matchNameHighlights -> ok
+
+native icon fits "ios-settings" QRectF(195,23 18x18)
+native caption fits "Apple Container" QRectF(26,70 188x18) content 128.766 19
+native caption fits "Apple Container · bridge" QRectF(26,88 188x18) content 134.141 13
+native caption fits "Desktop Linux" QRectF(26,124 188x18) content 114.125 19
+native caption fits "pairing helper · bridge" QRectF(26,142 188x18) content 122.453 13
+native caption fits "Travel laptop" QRectF(26,178 188x18) content 103.219 19
+native caption fits "wawona-bridge · socket" QRectF(26,196 188x18) content 131.313 13
+native caption fits "Lab box" QRectF(26,232 188x18) content 62.8594 19
+native caption fits "ssh · bridge advanced" QRectF(26,250 188x18) content 121.266 13
+native safe projected key rects 5 accessible button names 5
+native target "Start Apple Container" QPointF(120,88) rect QRectF(18,64 204x48)
+product data source machineProfiles -> ok
+
+product data source machineTags -> ok
+
+product data source sidebarSnapshot -> ok
+
+product data source machineSearchHits -> ok
+
+product data source matchNameHighlights -> ok
+
+native pair result "Applied"
+"unsupported native grid content"

@@ -1,0 +1,115 @@
+{
+  "checkpoint": "007",
+  "base": "966f948d62d5680ca03f49d8e1d1ac77d0cd84e7",
+  "north_star": "https://github.com/Wawona/Wawona/blob/2e624ed50819f959ce5890cb47c84105f776b25e/NORTH_STAR.md",
+  "sdk_lock": "../sdk-lock.json",
+  "device": {
+    "profile": "Linux x86_64 desktop Qt offscreen software scenegraph, not physical AsteroidOS",
+    "screen_px": [
+      240,
+      240
+    ],
+    "available_px": [
+      240,
+      240
+    ],
+    "dpr": 1,
+    "dpi": 96,
+    "round": false,
+    "flat_tire": 0
+  },
+  "verification": [
+    {
+      "command": "cargo +1.101.0 test --locked -p exact-asteroid --lib",
+      "exit": 0,
+      "passed": 17,
+      "ignored": 3,
+      "failed": 0
+    },
+    {
+      "command": "cargo +1.101.0 build --locked -p exact-asteroid --example native_pair_driver",
+      "exit": 0
+    },
+    {
+      "command": "exact-asteroid-native-pair --original-calculator <pinned original src/main.qml> <before.png> 0",
+      "expected": "0",
+      "observed": "0",
+      "exit": 0
+    },
+    {
+      "command": "exact-asteroid-native-pair --original-calculator <pinned original src/main.qml> <after.png> 5 2 + 3 =",
+      "expected": "5",
+      "observed": "5; real native pointer target for every key",
+      "exit": 0
+    },
+    {
+      "command": "exact-asteroid-native-pair --exact-grid native_pair_driver ../contracts/calculator.contract <before.png> 0",
+      "expected": "0",
+      "observed": "0",
+      "exit": 0
+    },
+    {
+      "command": "exact-asteroid-native-pair --exact-grid native_pair_driver ../contracts/calculator.contract <after.png> 5 2 + 3 =",
+      "expected": "5",
+      "observed": "5; 4 real QTest clicks with Rust Applied and native frame acknowledgement",
+      "exit": 0
+    },
+    {
+      "command": "exact-asteroid-native-pair --exact native_pair_driver hello.contract <regression.png>",
+      "expected": "same prior native Hello screenshot",
+      "observed": "SHA256 equals evidence-006 native Hello 0295c349ad3f151cfcb2634847991ad9382f07a26fc5bf232f9d2dc4a1239e3c",
+      "exit": 0
+    }
+  ],
+  "artifacts": {
+    "007-exact-calculator-before.log": {
+      "sha256": "2c7a2611a145f77fc9aa8528dee283b2c440b5ffa3afab3eb0ed8f98c9afa28b",
+      "bytes": 156
+    },
+    "007-exact-hello-regression.log": {
+      "sha256": "a001906c488c33a3529b60634980a8f3b1757014014f5f646f2dee03167335ee",
+      "bytes": 136
+    },
+    "007-original-calculator-before.png": {
+      "sha256": "8c4fbe742f2607e667f9510a3ab5c6cc2a6a13b65ad1f3c46a714be8bc97d6b7",
+      "bytes": 6524
+    },
+    "007-exact-calculator-before.png": {
+      "sha256": "9e4196e75ae4721360572a0c9a67f441326b369d212eaa0aa36b607401959217",
+      "bytes": 5735
+    },
+    "007-exact-calculator-after.log": {
+      "sha256": "2e08f626adf4679039af3ecb89e49cfa992fdb22a46ffb31e166720427428147",
+      "bytes": 501
+    },
+    "007-original-calculator-after.png": {
+      "sha256": "7a983f5965bf73634f2143f03eecdd28107e9bb79043f6380c1feb6aefb16c1b",
+      "bytes": 6368
+    },
+    "007-exact-calculator-after.png": {
+      "sha256": "d1fd50f6e2fe50f7772808005136c401296e2693ec3536d5bcaaf77ffe4ef655",
+      "bytes": 5660
+    },
+    "007-original-calculator-before.log": {
+      "sha256": "e6f0a1d65322b7ac518bfd214e2e07015a2001b1c2652f64e7dc19ddb109ee67",
+      "bytes": 120
+    },
+    "007-exact-hello-regression.png": {
+      "sha256": "0295c349ad3f151cfcb2634847991ad9382f07a26fc5bf232f9d2dc4a1239e3c",
+      "bytes": 1975
+    },
+    "007-original-calculator-after.log": {
+      "sha256": "cbfbc1eb867c779eab3b443cf421f12809f314e1d730ea318eb631699d63728e",
+      "bytes": 303
+    },
+    "007-rust-tests.log": {
+      "sha256": "b71316eb28c97b4bc41db9f5c546ddc876269dd2a67dcd30b03ec3e7ef4d4a1f"
+    }
+  },
+  "limitations": [
+    "Exact 4x4 grid is independent and bounded, not original 5-column layout; original green readout, decimal, backspace, sign and full behavior remain open",
+    "No GPU FlatMesh or physical round/flat-tire watch proof; no ARM SDK or product packaging; desktop pointer is not touch or physical hardware",
+    "No broad native demo or platform verification; 16 remaining bounded reference pairs, full original app states and visual parity remain open",
+    "Reproducible SDK lock and recipe retained; individual commands ran, consolidated clean-from-empty-cache replay not executed"
+  ]
+}

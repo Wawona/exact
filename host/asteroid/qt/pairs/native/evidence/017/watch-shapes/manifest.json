@@ -1,0 +1,3576 @@
+{
+  "schema": 1,
+  "scope": "actual native desktop Qt QML with independently measured shared key rectangles; not actual watch/ARM/QEMU/GPU/power proof",
+  "profiles": [
+    {
+      "id": "square-240",
+      "machine": null,
+      "size": [
+        240,
+        240
+      ],
+      "shape": "square",
+      "scope": "synthetic canonical desktop square profile from checkpoint 008",
+      "toolkit": {
+        "round": false,
+        "flat_tire": 0,
+        "gesture_fraction": 0.1
+      },
+      "raw_native_scope": "Qt software scenegraph on desktop; actual toolkit profile values verified by runner",
+      "physical_mask_diagnostic": {
+        "sha256": "a56b30804b1e4749065ccc95825fab038791fa9efb28fe63aaa56fe6ea5e8933",
+        "visible_pixels": 57600
+      },
+      "cases": [
+        {
+          "app": "original",
+          "state": "initial",
+          "expected": "0",
+          "actions": [],
+          "exit": 0,
+          "log_sha256": "9c652ca330514c7736ec16525d2f9bdb240961e37703c995c53091863b8f05c8",
+          "elapsed_ms": 164,
+          "child_cpu_ms": 36,
+          "raw_native_png": {
+            "file": "original-initial.native.png",
+            "sha256": "2651b72a8c9ad9c1aa9c0ca795358868b345ee1dd23d8925bc9c54466ca22d00",
+            "size": [
+              240,
+              240
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-initial.mask-diagnostic.png",
+            "sha256": "4d541f9d51a6380b854f341578dd8adb706da47dff10efe8d9a7c671551e354c",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "initial",
+          "expected": "0",
+          "actions": [],
+          "exit": 0,
+          "log_sha256": "73798c5eb9ffee2d736078f42ee4998158fc799eb4353ecec926e8ef3a01d46f",
+          "elapsed_ms": 164,
+          "child_cpu_ms": 70,
+          "raw_native_png": {
+            "file": "exact-initial.native.png",
+            "sha256": "130328e7887bd21cac2752ee8d486f4dc01c6b28f2f1d8eaa6f3d9d65a274702",
+            "size": [
+              240,
+              240
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-initial.mask-diagnostic.png",
+            "sha256": "4ea7f428bda2e074214c87712355954a2da8211e43197b5164ad35754ce9f662",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "original",
+          "state": "addition",
+          "expected": "5",
+          "actions": [
+            "2",
+            "+",
+            "3",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "2f8a0702e5060087b0629a5f81c965713e2d7fa6b27f301671e3e54796f2772f",
+          "elapsed_ms": 164,
+          "child_cpu_ms": 40,
+          "raw_native_png": {
+            "file": "original-addition.native.png",
+            "sha256": "77b35f4a19a98c088532b0c6faeac28f329e620439360a211ad691f3318109ea",
+            "size": [
+              240,
+              240
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-addition.mask-diagnostic.png",
+            "sha256": "623b2145bbcf7b9cd2f8fa24c960ed447462a146e8d1a5957c5b5888d981d933",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "addition",
+          "expected": "5",
+          "actions": [
+            "2",
+            "+",
+            "3",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "6c42cf145a0785b71a6dbd3bdf017602188882870edc60bbe6bcaaaefaec3f4b",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 92,
+          "raw_native_png": {
+            "file": "exact-addition.native.png",
+            "sha256": "251601235235f14f38d061443a965415d8c806e0e51c50c70f5d6db87185b92e",
+            "size": [
+              240,
+              240
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-addition.mask-diagnostic.png",
+            "sha256": "1494a27714231e0c7919788f36fcc97c9c890b631a3a4478aaa18ca80d93d0e3",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "original",
+          "state": "decimal-sign",
+          "expected": "-7.2",
+          "actions": [
+            "7",
+            ".",
+            "5",
+            "<",
+            "2",
+            "Toggle sign"
+          ],
+          "exit": 0,
+          "log_sha256": "e05c0848420e5b125bdcdb64303fcb9d45b4160fcfa986d7a834d077a704bbba",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 41,
+          "raw_native_png": {
+            "file": "original-decimal-sign.native.png",
+            "sha256": "33ee2dd070208d4b4a1dea9c3f3620e8b04f95310ab5c82d4e06c45f883a70b3",
+            "size": [
+              240,
+              240
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-decimal-sign.mask-diagnostic.png",
+            "sha256": "9f32c7dba64e30e921ef05099e119361629fe420b4c344568c459ab39c140cf3",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "decimal-sign",
+          "expected": "-7.2",
+          "actions": [
+            "7",
+            ".",
+            "5",
+            "<",
+            "2",
+            "Toggle sign"
+          ],
+          "exit": 0,
+          "log_sha256": "f14012560f6d59a03c77115a9414680a6046f23a8b2ff0bf8a2a6faf431023a6",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 103,
+          "raw_native_png": {
+            "file": "exact-decimal-sign.native.png",
+            "sha256": "b6fe708731aab9f1ef05a84ae3645581c6e49a78671d43c3713c2313bebbdc5a",
+            "size": [
+              240,
+              240
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-decimal-sign.mask-diagnostic.png",
+            "sha256": "81803c1567fead3266fbc2c24c21894ed3f158fb242345e30833fcccddec6b15",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "original",
+          "state": "all-keys",
+          "expected": "3",
+          "actions": [
+            "C",
+            "1",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+            "0",
+            "C",
+            "8",
+            "\u00f7",
+            "2",
+            "=",
+            "\u00d7",
+            "3",
+            "=",
+            "-",
+            "9",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "64695ab56fb21b8f932037abc70a834d5a76d5143906dc92e14102a68d5da14f",
+          "elapsed_ms": 265,
+          "child_cpu_ms": 50,
+          "raw_native_png": {
+            "file": "original-all-keys.native.png",
+            "sha256": "8003efcae6f228c37d7329d047344cee94bf942735ebeeeaeb498c3ee2a213f5",
+            "size": [
+              240,
+              240
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-all-keys.mask-diagnostic.png",
+            "sha256": "4889902646c35b715680a939cabc8544bf18d78fa54e71edca647d71cf835bd4",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "all-keys",
+          "expected": "3",
+          "actions": [
+            "C",
+            "1",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+            "0",
+            "C",
+            "8",
+            "\u00f7",
+            "2",
+            "=",
+            "\u00d7",
+            "3",
+            "=",
+            "-",
+            "9",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "67533560868dd5ff9f6c93cc3cdb3581e867bc7bf2a558601915ee9feb213907",
+          "elapsed_ms": 315,
+          "child_cpu_ms": 181,
+          "raw_native_png": {
+            "file": "exact-all-keys.native.png",
+            "sha256": "f5741084cc0f66a3ed6b36cd0a66cc6661117a68d2b0211f0ab1f41a9af04f88",
+            "size": [
+              240,
+              240
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-all-keys.mask-diagnostic.png",
+            "sha256": "ca4c349188771fa1fcd3f7d7e336936d64db32829a582e09dbb06c45a5c5f694",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "noop",
+          "expected": "0",
+          "actions": [
+            "C",
+            "C"
+          ],
+          "exit": 0,
+          "log_sha256": "56f56a3f37423d5278e528330c4f52e49b4de9055468d09d7878174274a3ba78",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 75,
+          "raw_native_png": {
+            "file": "exact-noop.native.png",
+            "sha256": "b70a40b7c75591554632357f9ae304d3550123752ef27a95e96c1021e67e3082",
+            "size": [
+              240,
+              240
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-noop.mask-diagnostic.png",
+            "sha256": "0eb89257c8b157274e52afeeee583a3c0a811e8ff31b08fa77e27272349ed803",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "keyboard",
+          "expected": "7",
+          "actions": [
+            "keyboard:7"
+          ],
+          "exit": 0,
+          "log_sha256": "3110c6c0838caefec5853445e41619bd59fd31e7055611a71288cf235cd7af1b",
+          "elapsed_ms": 164,
+          "child_cpu_ms": 74,
+          "raw_native_png": {
+            "file": "exact-keyboard.native.png",
+            "sha256": "c5254021df37d70f3a94159286935d72ff10a44926600183e4853275316208d1",
+            "size": [
+              240,
+              240
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-keyboard.mask-diagnostic.png",
+            "sha256": "ff90032725d355e7030dd3cc0e5df6d312aad88e3d6da06bbb158c939a35a8bc",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "synthetic-touch",
+          "expected": "7",
+          "actions": [
+            "touch:7"
+          ],
+          "exit": 0,
+          "log_sha256": "d9bb7de70d6eb197f098b4a53f18b6f2d614a0a724ae11d02d462891f5d74e02",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 73,
+          "raw_native_png": {
+            "file": "exact-synthetic-touch.native.png",
+            "sha256": "deea48057e357c2dd941b2445c30c14335a1d99017b7bd765560508f47236c5c",
+            "size": [
+              240,
+              240
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-synthetic-touch.mask-diagnostic.png",
+            "sha256": "3e907c17f9c6aeae6e9980b9ae0dc3ff2621e6cf2a5df709ec768f37c2cb4af9",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        }
+      ]
+    },
+    {
+      "id": "square-320",
+      "machine": "rinato",
+      "size": [
+        320,
+        320
+      ],
+      "shape": "square",
+      "scope": "SDK KMS mode 320x320 and ROUND=false; experimental port; no device run",
+      "toolkit": {
+        "round": false,
+        "flat_tire": 0,
+        "gesture_fraction": 0.1
+      },
+      "raw_native_scope": "Qt software scenegraph on desktop; actual toolkit profile values verified by runner",
+      "physical_mask_diagnostic": {
+        "sha256": "03e8b88f7448dc0d424cf393abe9625c8d45a4274979e16d7cfdbb08db058cdc",
+        "visible_pixels": 102400
+      },
+      "cases": [
+        {
+          "app": "original",
+          "state": "initial",
+          "expected": "0",
+          "actions": [],
+          "exit": 0,
+          "log_sha256": "7e7a9e4d669efc55951f25675176bafcdbdd0f09c185a9938023082bf6ce42cd",
+          "elapsed_ms": 164,
+          "child_cpu_ms": 37,
+          "raw_native_png": {
+            "file": "original-initial.native.png",
+            "sha256": "0496ac35c09286ea1f80b61e741d960c57e52f9afcfa8eebafddf1c77217ef1c",
+            "size": [
+              320,
+              320
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-initial.mask-diagnostic.png",
+            "sha256": "e68da527daf349e73b8cdfa1385824fbe656ab27206a250f74f79b784c65ec5a",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "initial",
+          "expected": "0",
+          "actions": [],
+          "exit": 0,
+          "log_sha256": "a5dd12ea99d325cc09b11202de8e2d653166d025a0623e59ba26e80e6f3efd5a",
+          "elapsed_ms": 164,
+          "child_cpu_ms": 72,
+          "raw_native_png": {
+            "file": "exact-initial.native.png",
+            "sha256": "19ddd7ff3203497ec0ea5a70e9c7148b74ebd2c72a4d959f4602f97c558a74dc",
+            "size": [
+              320,
+              320
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-initial.mask-diagnostic.png",
+            "sha256": "2776b22ec38dc7397392580167a291aa7e65628f82657f3bcb9b833a7c986990",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "original",
+          "state": "addition",
+          "expected": "5",
+          "actions": [
+            "2",
+            "+",
+            "3",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "5e50d8d2db87031cd482d9f78a1caeebc5c123e49ed525a278d887c2cf5b6522",
+          "elapsed_ms": 165,
+          "child_cpu_ms": 40,
+          "raw_native_png": {
+            "file": "original-addition.native.png",
+            "sha256": "04cd4722d178d653686a973a44ac07bc6d18b72272ff778ce5b0f6a5f2b78376",
+            "size": [
+              320,
+              320
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-addition.mask-diagnostic.png",
+            "sha256": "1aefeb276dbb1648bc75620f6ebf176a5c5c9d4d228f8e91151b7c1fe448a306",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "addition",
+          "expected": "5",
+          "actions": [
+            "2",
+            "+",
+            "3",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "3ffa9ca3515dcce932066623ba96e45a5ee969d9c72a85ff3452433afaa31143",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 99,
+          "raw_native_png": {
+            "file": "exact-addition.native.png",
+            "sha256": "b0122cf4a442b91c86d757b9059c84203ee01d2d2ad8c100a6de9c0142008fc1",
+            "size": [
+              320,
+              320
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-addition.mask-diagnostic.png",
+            "sha256": "cbdfc447ed179d50cf93b3e816211bc1fd4929f117f9ac4046baf53d218d2f3a",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "original",
+          "state": "decimal-sign",
+          "expected": "-7.2",
+          "actions": [
+            "7",
+            ".",
+            "5",
+            "<",
+            "2",
+            "Toggle sign"
+          ],
+          "exit": 0,
+          "log_sha256": "0b7beeff57f3c692e935e71975809913675b0fece065993a56bd70e1d969fbc3",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 42,
+          "raw_native_png": {
+            "file": "original-decimal-sign.native.png",
+            "sha256": "36d68642f108c967806b49094ffbb1716715690eae41f7380a83e4dbc90fef3b",
+            "size": [
+              320,
+              320
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-decimal-sign.mask-diagnostic.png",
+            "sha256": "5995290f6f30038da74345b75d55d654816e9b24e93b196b42e5276ab286991c",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "decimal-sign",
+          "expected": "-7.2",
+          "actions": [
+            "7",
+            ".",
+            "5",
+            "<",
+            "2",
+            "Toggle sign"
+          ],
+          "exit": 0,
+          "log_sha256": "c799fbb9e05b36885767a5f3cfa6d5cbc874f87f6feadeec3a4af58ae126fa0f",
+          "elapsed_ms": 215,
+          "child_cpu_ms": 111,
+          "raw_native_png": {
+            "file": "exact-decimal-sign.native.png",
+            "sha256": "d6cac33a44f8ba5538c9cd41bf97d8e7374c12d9e7dc2a6628641eabaf9debe4",
+            "size": [
+              320,
+              320
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-decimal-sign.mask-diagnostic.png",
+            "sha256": "19a0f497712a78e91c54d7ddcca5c17cc0fd3cf76b2d9278187324432f8a8ceb",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "original",
+          "state": "all-keys",
+          "expected": "3",
+          "actions": [
+            "C",
+            "1",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+            "0",
+            "C",
+            "8",
+            "\u00f7",
+            "2",
+            "=",
+            "\u00d7",
+            "3",
+            "=",
+            "-",
+            "9",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "b024e88903879b640b25ae06d775308356cf8271622a040a01ff2019449a9105",
+          "elapsed_ms": 265,
+          "child_cpu_ms": 51,
+          "raw_native_png": {
+            "file": "original-all-keys.native.png",
+            "sha256": "c24af1d6c838dc3b6d9e2b3d68503fa2aed4cf0bebbd93e423986bfa74400799",
+            "size": [
+              320,
+              320
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-all-keys.mask-diagnostic.png",
+            "sha256": "97f45744c0450677304bc160532476f18128a116499b01e68c233738a4dd5558",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "all-keys",
+          "expected": "3",
+          "actions": [
+            "C",
+            "1",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+            "0",
+            "C",
+            "8",
+            "\u00f7",
+            "2",
+            "=",
+            "\u00d7",
+            "3",
+            "=",
+            "-",
+            "9",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "cdd0852ae9469c09bea4168d5e7d8f0de39b680f0385da4f2290fcaa1c4a34bb",
+          "elapsed_ms": 314,
+          "child_cpu_ms": 203,
+          "raw_native_png": {
+            "file": "exact-all-keys.native.png",
+            "sha256": "b09e693f51d34d0e71e0d7feecc7fb5fdd2d4149d386615ade6c0c544800ef23",
+            "size": [
+              320,
+              320
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-all-keys.mask-diagnostic.png",
+            "sha256": "67065167933452f1e27e77766e7fd9cca637d8c4e0c7920c0536427bce790a2e",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "noop",
+          "expected": "0",
+          "actions": [
+            "C",
+            "C"
+          ],
+          "exit": 0,
+          "log_sha256": "923c31a0aeb024b9715a7b6deac477c9b2b0f647594066376b4e854ea7fd95e9",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 77,
+          "raw_native_png": {
+            "file": "exact-noop.native.png",
+            "sha256": "c24fe3ebbc7da5097c575ccc6af98414427640454372ecff08cd8d2b05ea351e",
+            "size": [
+              320,
+              320
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-noop.mask-diagnostic.png",
+            "sha256": "ab03b55750daad159b06f4205ffba81376a9c459a0757ac2654af839d15c9b27",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "keyboard",
+          "expected": "7",
+          "actions": [
+            "keyboard:7"
+          ],
+          "exit": 0,
+          "log_sha256": "f44b3f5e578d673a98e7247e3e1a7930b1963b3cf7f0a01ad78db9d8a2ca2651",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 79,
+          "raw_native_png": {
+            "file": "exact-keyboard.native.png",
+            "sha256": "d85403c002b7cf9d8a1ebdf3c9e6b69b8ed41ccf48bc5beb1d9b595a19a23d84",
+            "size": [
+              320,
+              320
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-keyboard.mask-diagnostic.png",
+            "sha256": "8585e5eb2064b49eadb8b525482a12226c979f67220b74f3f7a0a9916174e5c4",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "synthetic-touch",
+          "expected": "7",
+          "actions": [
+            "touch:7"
+          ],
+          "exit": 0,
+          "log_sha256": "da4143f57c6180bfa23073af6a1ebe94340aaefc45641667e2892f714131e958",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 78,
+          "raw_native_png": {
+            "file": "exact-synthetic-touch.native.png",
+            "sha256": "d85403c002b7cf9d8a1ebdf3c9e6b69b8ed41ccf48bc5beb1d9b595a19a23d84",
+            "size": [
+              320,
+              320
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-synthetic-touch.mask-diagnostic.png",
+            "sha256": "8585e5eb2064b49eadb8b525482a12226c979f67220b74f3f7a0a9916174e5c4",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        }
+      ]
+    },
+    {
+      "id": "round-240",
+      "machine": null,
+      "size": [
+        240,
+        240
+      ],
+      "shape": "round",
+      "scope": "synthetic constrained circular profile",
+      "toolkit": {
+        "round": true,
+        "flat_tire": 0,
+        "gesture_fraction": 0.1
+      },
+      "raw_native_scope": "Qt software scenegraph on desktop; actual toolkit profile values verified by runner",
+      "physical_mask_diagnostic": {
+        "sha256": "5d945cfcad98810677080cbb0f1a3e0ac4c4d7ba7935c6e0a1f1e7a7e9181129",
+        "visible_pixels": 45244
+      },
+      "cases": [
+        {
+          "app": "original",
+          "state": "initial",
+          "expected": "0",
+          "actions": [],
+          "exit": 0,
+          "log_sha256": "997fb01e0b99034927d2ca2617d6fbceb83a5a91bbc93042dfdaad6580835284",
+          "elapsed_ms": 164,
+          "child_cpu_ms": 34,
+          "raw_native_png": {
+            "file": "original-initial.native.png",
+            "sha256": "9206837c81579cec073cf253e015bde75755aa009d5076b0c407b03062fdaa50",
+            "size": [
+              240,
+              240
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-initial.mask-diagnostic.png",
+            "sha256": "5eb72385fe66e70a1ae24786d712025b9fb55e7b7acb1ff5f0e619764eb0995c",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "initial",
+          "expected": "0",
+          "actions": [],
+          "exit": 0,
+          "log_sha256": "139fe81556e288eb9af5dfd7d7aa938a0dea5d7d022159b1b834c1894f31b50b",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 82,
+          "raw_native_png": {
+            "file": "exact-initial.native.png",
+            "sha256": "5aaa984bf438332bd3b8b045016ed56460bc6cd69c40ac88d6bb69d85ad2cee6",
+            "size": [
+              240,
+              240
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-initial.mask-diagnostic.png",
+            "sha256": "c1388f96c8df933954e9e77e0d636249d381d7b644da5829b68aceb04b9fd050",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "original",
+          "state": "addition",
+          "expected": "5",
+          "actions": [
+            "2",
+            "+",
+            "3",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "a811272d9a6c19040331d67b63265399821cf3f3388a73d13832d5f1b8c2399a",
+          "elapsed_ms": 164,
+          "child_cpu_ms": 38,
+          "raw_native_png": {
+            "file": "original-addition.native.png",
+            "sha256": "265ae194bcf25a0d4c8ec33384b092f3c4ecdbb2709e63d9f48fa91bedf8bc8c",
+            "size": [
+              240,
+              240
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-addition.mask-diagnostic.png",
+            "sha256": "1c19b77e6fae1b0bd25c39628f40019fb850183c60a540c72787f3215caeb5be",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "addition",
+          "expected": "5",
+          "actions": [
+            "2",
+            "+",
+            "3",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "72be384fa9541f351c28bd50a49aff1fb714eab1093963530e053aafa21f346c",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 98,
+          "raw_native_png": {
+            "file": "exact-addition.native.png",
+            "sha256": "6299a8f69a0576f1bb19f759c83cda9774e756bac8da6aa7ccadb008555dbc5c",
+            "size": [
+              240,
+              240
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-addition.mask-diagnostic.png",
+            "sha256": "c8b9e64ce24b00fd5608d3b5de9a4d976637c63d344bf91317f5c015599944c8",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "original",
+          "state": "decimal-sign",
+          "expected": "-7.2",
+          "actions": [
+            "7",
+            ".",
+            "5",
+            "<",
+            "2",
+            "Toggle sign"
+          ],
+          "exit": 0,
+          "log_sha256": "4704d167532e8579ad23ef01b449930d385e2cf3a2db7836e1a3000419c0f142",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 39,
+          "raw_native_png": {
+            "file": "original-decimal-sign.native.png",
+            "sha256": "65b1b9884ff7f591a8cbe73db561d2e03a76ff083ef8cd4c1be74b02d558cd30",
+            "size": [
+              240,
+              240
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-decimal-sign.mask-diagnostic.png",
+            "sha256": "0c951b4a180b282541c1d114649654c86f2c77e79d8427b44d0b29af04cab5ab",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "decimal-sign",
+          "expected": "-7.2",
+          "actions": [
+            "7",
+            ".",
+            "5",
+            "<",
+            "2",
+            "Toggle sign"
+          ],
+          "exit": 0,
+          "log_sha256": "5dc3b0a177ba5182742ff39876a6786a5e9e875decbc17fb8f8a3473e3e61456",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 108,
+          "raw_native_png": {
+            "file": "exact-decimal-sign.native.png",
+            "sha256": "c68d1b041a596a98c5b12280aa764fb112f4778aede8a86ec8383be3a5b06e45",
+            "size": [
+              240,
+              240
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-decimal-sign.mask-diagnostic.png",
+            "sha256": "cb4e7885e937f7968bc85f9a8fc368aa4b9b33424a2283ad9f41310de01cdef4",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "original",
+          "state": "all-keys",
+          "expected": "3",
+          "actions": [
+            "C",
+            "1",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+            "0",
+            "C",
+            "8",
+            "\u00f7",
+            "2",
+            "=",
+            "\u00d7",
+            "3",
+            "=",
+            "-",
+            "9",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "2118e280858e32fbc903013b7c353258e23d6cf30072b74d71781ec0214802cb",
+          "elapsed_ms": 264,
+          "child_cpu_ms": 50,
+          "raw_native_png": {
+            "file": "original-all-keys.native.png",
+            "sha256": "c56728535646487988c062ae1567d3a11cd259ca8fa207d87100242cabe44d7a",
+            "size": [
+              240,
+              240
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-all-keys.mask-diagnostic.png",
+            "sha256": "689bb31f596fb2f8384125f0eb48111dae83f9fe434be6a1db02bc7a5812ff77",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "all-keys",
+          "expected": "3",
+          "actions": [
+            "C",
+            "1",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+            "0",
+            "C",
+            "8",
+            "\u00f7",
+            "2",
+            "=",
+            "\u00d7",
+            "3",
+            "=",
+            "-",
+            "9",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "8c2ce4e621dc0b86e3609d59217a86839b5b587f5be63bbba4489ee9120f8794",
+          "elapsed_ms": 315,
+          "child_cpu_ms": 189,
+          "raw_native_png": {
+            "file": "exact-all-keys.native.png",
+            "sha256": "d011fe47254f47c2463b1867456378bacbbd3e98e150c868641d4b7d09820ab7",
+            "size": [
+              240,
+              240
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-all-keys.mask-diagnostic.png",
+            "sha256": "885288bc2ef8b103aaa79e44f106c45322ef950f1919688735d0b8d5c336ba90",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "noop",
+          "expected": "0",
+          "actions": [
+            "C",
+            "C"
+          ],
+          "exit": 0,
+          "log_sha256": "7d0564e3661c6b45ff37da6cd36df48baba7b926dd1366cc1e2a2b1dcdd2d0e5",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 81,
+          "raw_native_png": {
+            "file": "exact-noop.native.png",
+            "sha256": "a386a73b05f5c3da196c02ef598351a533ed960e7c63c678f38134d390c04117",
+            "size": [
+              240,
+              240
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-noop.mask-diagnostic.png",
+            "sha256": "b69a642bb3b520d4ddd91943fc661d750309911937619cb2ccfa78730ff0ccd3",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "keyboard",
+          "expected": "7",
+          "actions": [
+            "keyboard:7"
+          ],
+          "exit": 0,
+          "log_sha256": "a4948543042a7f027c0bb9dce303cdcd3988eae58c2917b5f056619287682ecc",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 88,
+          "raw_native_png": {
+            "file": "exact-keyboard.native.png",
+            "sha256": "3a0837c54dc7e47bfdffe42bfb506bad83bda74a9cb04d4f43792064d368c40c",
+            "size": [
+              240,
+              240
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-keyboard.mask-diagnostic.png",
+            "sha256": "2c3780bd25b4d9f2f3bfeac825a9948587e7c526952058392f1dfa5ffd2336eb",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "synthetic-touch",
+          "expected": "7",
+          "actions": [
+            "touch:7"
+          ],
+          "exit": 0,
+          "log_sha256": "62221bc147cc43464cf132382f9bb5d5b95844a47fc5f928eed2cce1ea389c1b",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 83,
+          "raw_native_png": {
+            "file": "exact-synthetic-touch.native.png",
+            "sha256": "3a0837c54dc7e47bfdffe42bfb506bad83bda74a9cb04d4f43792064d368c40c",
+            "size": [
+              240,
+              240
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-synthetic-touch.mask-diagnostic.png",
+            "sha256": "2c3780bd25b4d9f2f3bfeac825a9948587e7c526952058392f1dfa5ffd2336eb",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        }
+      ]
+    },
+    {
+      "id": "round-400",
+      "machine": "sturgeon",
+      "size": [
+        400,
+        400
+      ],
+      "shape": "round",
+      "scope": "SDK round flag from sturgeon; 400x400 lab physical pixels, no measured device resolution claim",
+      "toolkit": {
+        "round": true,
+        "flat_tire": 0,
+        "gesture_fraction": 0.1
+      },
+      "raw_native_scope": "Qt software scenegraph on desktop; actual toolkit profile values verified by runner",
+      "physical_mask_diagnostic": {
+        "sha256": "e1b8cd76667604f4a92a3b3f1ed540361857f2e46f0c02a29c4497a00d0f9d4a",
+        "visible_pixels": 125676
+      },
+      "cases": [
+        {
+          "app": "original",
+          "state": "initial",
+          "expected": "0",
+          "actions": [],
+          "exit": 0,
+          "log_sha256": "e34647f52e0fef19e81f82270e1fc297d17b80dcdfe3cabd002cc0bb42b5cede",
+          "elapsed_ms": 164,
+          "child_cpu_ms": 39,
+          "raw_native_png": {
+            "file": "original-initial.native.png",
+            "sha256": "fdb9fdb4d4ba7ae095cda0766d8e5c1512165671c3052f19ea31d4403582e143",
+            "size": [
+              400,
+              400
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-initial.mask-diagnostic.png",
+            "sha256": "f9c2b3b411f6790075ea2bcf14a0299840c81c9c09525999c67a48d71a43f880",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "initial",
+          "expected": "0",
+          "actions": [],
+          "exit": 0,
+          "log_sha256": "c4fea488b04aa06844a49955145c3d9b32bb9fcf34e3253f40634151a6bf3602",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 85,
+          "raw_native_png": {
+            "file": "exact-initial.native.png",
+            "sha256": "c2924555aa870d9c80b473a447921208802bb30e7adbda7a92deec804ff885f4",
+            "size": [
+              400,
+              400
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-initial.mask-diagnostic.png",
+            "sha256": "bfa0c447ea08bad84aaecbc0ba1c06f78c8640ed310d69ec2975741b7f4f8b9a",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "original",
+          "state": "addition",
+          "expected": "5",
+          "actions": [
+            "2",
+            "+",
+            "3",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "90082b60932652d024cdf7cfd2d6aed0214265d1a8407d567df84a6027fb1800",
+          "elapsed_ms": 164,
+          "child_cpu_ms": 43,
+          "raw_native_png": {
+            "file": "original-addition.native.png",
+            "sha256": "ed415e4fa90a9c02c9db937089c7bf7f06d150cbeff6fd457894309a1e47810e",
+            "size": [
+              400,
+              400
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-addition.mask-diagnostic.png",
+            "sha256": "45879801f3e261c3ad4785960ca8f2e1a9e0929bd454cd1ae17a0004f1eb324a",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "addition",
+          "expected": "5",
+          "actions": [
+            "2",
+            "+",
+            "3",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "b6be275a80a08475be50e80c8eae47e3ba40f516510a72d69d566736924f91b2",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 111,
+          "raw_native_png": {
+            "file": "exact-addition.native.png",
+            "sha256": "36bcacbe33fc43e94b3542b4546267c26e146e1a8778be1231f98b57a34547d7",
+            "size": [
+              400,
+              400
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-addition.mask-diagnostic.png",
+            "sha256": "04bea0e5d4a92b0ede35fccd8b8e9204546f7b6e7a28a4eb5dac5153cecad564",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "original",
+          "state": "decimal-sign",
+          "expected": "-7.2",
+          "actions": [
+            "7",
+            ".",
+            "5",
+            "<",
+            "2",
+            "Toggle sign"
+          ],
+          "exit": 0,
+          "log_sha256": "7864ee681a130ad811a32c8b97b528126ebf7b11793eaa08dd1b67b6d2e9384d",
+          "elapsed_ms": 215,
+          "child_cpu_ms": 43,
+          "raw_native_png": {
+            "file": "original-decimal-sign.native.png",
+            "sha256": "d83275f99b98d0aa5fec96a02f85b024954689501cff37516110e86f28bdfbbc",
+            "size": [
+              400,
+              400
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-decimal-sign.mask-diagnostic.png",
+            "sha256": "905492020111e58d975835b12a0560f3ac500fac8fd34171c67e3ca72e6ddb80",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "decimal-sign",
+          "expected": "-7.2",
+          "actions": [
+            "7",
+            ".",
+            "5",
+            "<",
+            "2",
+            "Toggle sign"
+          ],
+          "exit": 0,
+          "log_sha256": "1a70ac3a7ebd7ced22a6758f125edc69d494c67518135a419dd75bb5987a5e9c",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 125,
+          "raw_native_png": {
+            "file": "exact-decimal-sign.native.png",
+            "sha256": "b4c7beef1c46a0c0b6811d6053f3fe461ecd3ed229343ffb4e687387db29a5dd",
+            "size": [
+              400,
+              400
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-decimal-sign.mask-diagnostic.png",
+            "sha256": "57ebb65c72d5d6b6d0a31250f41f9066eea26d3c2f7cc35b53705d07eebfa67a",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "original",
+          "state": "all-keys",
+          "expected": "3",
+          "actions": [
+            "C",
+            "1",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+            "0",
+            "C",
+            "8",
+            "\u00f7",
+            "2",
+            "=",
+            "\u00d7",
+            "3",
+            "=",
+            "-",
+            "9",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "8f81b5bfe199912c3daadd83b51843bc4abe1a5c12b726903395f82abdc32f30",
+          "elapsed_ms": 265,
+          "child_cpu_ms": 54,
+          "raw_native_png": {
+            "file": "original-all-keys.native.png",
+            "sha256": "a3a16e8a031260575058dccbf988736553fbe107d4890e139da8f04e94a40ba8",
+            "size": [
+              400,
+              400
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-all-keys.mask-diagnostic.png",
+            "sha256": "ed367d7a70c5244b650ce457bf1305a6d8bc237b96dac3496e1b99612b0f457e",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "all-keys",
+          "expected": "3",
+          "actions": [
+            "C",
+            "1",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+            "0",
+            "C",
+            "8",
+            "\u00f7",
+            "2",
+            "=",
+            "\u00d7",
+            "3",
+            "=",
+            "-",
+            "9",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "b3358e9bde7d17f9f56b74a4aff482c0f39fb931baef41f8390561066cbcc592",
+          "elapsed_ms": 365,
+          "child_cpu_ms": 228,
+          "raw_native_png": {
+            "file": "exact-all-keys.native.png",
+            "sha256": "2cac648c55505d5cb93adabf88a4f05d2f6a83976837eb1dc7583a936b1a4a58",
+            "size": [
+              400,
+              400
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-all-keys.mask-diagnostic.png",
+            "sha256": "22e4a88ec67fcc171f5cfaee179d9c3572ab4a885d7a2d338a68ba900e703a1b",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "noop",
+          "expected": "0",
+          "actions": [
+            "C",
+            "C"
+          ],
+          "exit": 0,
+          "log_sha256": "1347e68ee700a2166e1d627109271787e64348ee5e0bbaa99a3f0e73cc38690c",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 93,
+          "raw_native_png": {
+            "file": "exact-noop.native.png",
+            "sha256": "c2924555aa870d9c80b473a447921208802bb30e7adbda7a92deec804ff885f4",
+            "size": [
+              400,
+              400
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-noop.mask-diagnostic.png",
+            "sha256": "bfa0c447ea08bad84aaecbc0ba1c06f78c8640ed310d69ec2975741b7f4f8b9a",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "keyboard",
+          "expected": "7",
+          "actions": [
+            "keyboard:7"
+          ],
+          "exit": 0,
+          "log_sha256": "3c9ed60afbad3886e936289ca803c7f42e6000fe9e82448a50511af67ffed3dd",
+          "elapsed_ms": 215,
+          "child_cpu_ms": 94,
+          "raw_native_png": {
+            "file": "exact-keyboard.native.png",
+            "sha256": "93586c4af0e06e002ab5659968d7e3b2344e9355fbc3d7f061d9a33dff40975c",
+            "size": [
+              400,
+              400
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-keyboard.mask-diagnostic.png",
+            "sha256": "de43e30610986896ad237ddc9bac37a5f30410d71ec1e7f6954b816b0f4b1f25",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "synthetic-touch",
+          "expected": "7",
+          "actions": [
+            "touch:7"
+          ],
+          "exit": 0,
+          "log_sha256": "ecdb17e0fef162e3ff854150e46809143927ec4dc0ca3bcd443e0987d1263f5d",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 92,
+          "raw_native_png": {
+            "file": "exact-synthetic-touch.native.png",
+            "sha256": "7b0e3cb71f9d7c830204f0707f1529c0ce3951fb8a078dbe2aefbe274841e609",
+            "size": [
+              400,
+              400
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-synthetic-touch.mask-diagnostic.png",
+            "sha256": "4f9268ad1cff7b46364d161b360509557d019da42113fb53e0014576e09f1ffa",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "reserved-gestures",
+          "expected": "7",
+          "actions": [
+            "7"
+          ],
+          "exit": 0,
+          "log_sha256": "9965af3a38443608c1440203a1dfc90d4f1010dd7a7bd704d17489a6b1a33f5e",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 90,
+          "raw_native_png": {
+            "file": "exact-reserved-gestures.native.png",
+            "sha256": "3666e4e7b6b908e1c56611025ee3054c72531ac60837e68745fe02d5e109d403",
+            "size": [
+              400,
+              400
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-reserved-gestures.mask-diagnostic.png",
+            "sha256": "27850522887aa6a11384539d9f41de556449a03cc42f55fa2d366241e7914020",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        }
+      ]
+    },
+    {
+      "id": "flat-tire-20",
+      "machine": "medaka",
+      "size": [
+        320,
+        300
+      ],
+      "shape": "flat-tire:20",
+      "scope": "SDK round flag and FLAT_TIRE=20 from medaka/koi; lab physical pixels",
+      "toolkit": {
+        "round": true,
+        "flat_tire": 20,
+        "gesture_fraction": 0.1
+      },
+      "raw_native_scope": "Qt software scenegraph on desktop; actual toolkit profile values verified by runner",
+      "physical_mask_diagnostic": {
+        "sha256": "03b115182f6f685068d19f330ae6d2292a9870d8fe061a3cf0683d077f4c0ce3",
+        "visible_pixels": 78354
+      },
+      "cases": [
+        {
+          "app": "original",
+          "state": "initial",
+          "expected": "0",
+          "actions": [],
+          "exit": 0,
+          "log_sha256": "c28f0af81e61466a6eeee0a8bb51a3a107e6754875d2d767a052f590675c08cf",
+          "elapsed_ms": 164,
+          "child_cpu_ms": 37,
+          "raw_native_png": {
+            "file": "original-initial.native.png",
+            "sha256": "7bbf00553814e5ed8454355e1aebf7a390b3440b65d837595b95b7cf26587de8",
+            "size": [
+              320,
+              300
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-initial.mask-diagnostic.png",
+            "sha256": "459ba390dfe43e13336291079adef4563f19318f1e5af4dcf9ca71e6b1727f03",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "initial",
+          "expected": "0",
+          "actions": [],
+          "exit": 0,
+          "log_sha256": "d689f1e4f91470e3924f17118d8c254ce21bb1facc31937071824bf199ca4513",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 82,
+          "raw_native_png": {
+            "file": "exact-initial.native.png",
+            "sha256": "8c11cdad12a69c5e5e4d269fb10b9ee9574dc9222d10e37b18ad514de4dfc66a",
+            "size": [
+              320,
+              300
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-initial.mask-diagnostic.png",
+            "sha256": "7f52f0bf9ed6a7fab08f33cd078ec2e6ef3eb7ced5f9cf28bb5dec39ff52b7ae",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "original",
+          "state": "addition",
+          "expected": "5",
+          "actions": [
+            "2",
+            "+",
+            "3",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "c5c5abc0af69ad0189e71a17a9354ea62e4825b35ab376fbb443c5f00678256a",
+          "elapsed_ms": 164,
+          "child_cpu_ms": 40,
+          "raw_native_png": {
+            "file": "original-addition.native.png",
+            "sha256": "d7ae1b5eee28b74b759afa025270d31d935cbfc52ca2e36d91a24ab608fdafd9",
+            "size": [
+              320,
+              300
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-addition.mask-diagnostic.png",
+            "sha256": "a51829f1ad1c1602d7f71fc58e0e73feb224e244fa90993cd0d839e01671f4f4",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "addition",
+          "expected": "5",
+          "actions": [
+            "2",
+            "+",
+            "3",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "f2808b9e85a76ba3f182b1ce5cc99b4c56881492f6526b9e68f65f6c96aaa422",
+          "elapsed_ms": 215,
+          "child_cpu_ms": 106,
+          "raw_native_png": {
+            "file": "exact-addition.native.png",
+            "sha256": "5a51d67c58565209f3974e1a6697ce48c2d32534f71f030c344912a1d3402b73",
+            "size": [
+              320,
+              300
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-addition.mask-diagnostic.png",
+            "sha256": "d9b5c56ba5f23517a5ca75deb2719e7683e1218b677b540ca0ba80c5a4c006b1",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "original",
+          "state": "decimal-sign",
+          "expected": "-7.2",
+          "actions": [
+            "7",
+            ".",
+            "5",
+            "<",
+            "2",
+            "Toggle sign"
+          ],
+          "exit": 0,
+          "log_sha256": "d91909aa6e286b2831d61a921c195a974a3cff2d3c2a58a022419dfbd2b437b3",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 40,
+          "raw_native_png": {
+            "file": "original-decimal-sign.native.png",
+            "sha256": "60f9c2053ba2f16db20da352c70f6e63786c422dce9e8799f3eeee6ca3910c2a",
+            "size": [
+              320,
+              300
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-decimal-sign.mask-diagnostic.png",
+            "sha256": "8d3cfb2bbcc0f2ebee0532805b2eec68764659eb37ab474bed1a3c454d002270",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "decimal-sign",
+          "expected": "-7.2",
+          "actions": [
+            "7",
+            ".",
+            "5",
+            "<",
+            "2",
+            "Toggle sign"
+          ],
+          "exit": 0,
+          "log_sha256": "090738437d561ee4b029d381149471bc28c6be0135aa333142ab9762fbee8139",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 118,
+          "raw_native_png": {
+            "file": "exact-decimal-sign.native.png",
+            "sha256": "07bd45f7e353a3a1a2309b289be9f54963ae5ef3808cdbe00de920e3e2e8c2ea",
+            "size": [
+              320,
+              300
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-decimal-sign.mask-diagnostic.png",
+            "sha256": "cac757d4285188e0efb6e37a8913251f05ebbfd6b1e041b46a7db24f0104478f",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "original",
+          "state": "all-keys",
+          "expected": "3",
+          "actions": [
+            "C",
+            "1",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+            "0",
+            "C",
+            "8",
+            "\u00f7",
+            "2",
+            "=",
+            "\u00d7",
+            "3",
+            "=",
+            "-",
+            "9",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "94dfc2106b13e5557c0ea4175298993dc02448b5853d5a3296dd6aac61c835ca",
+          "elapsed_ms": 265,
+          "child_cpu_ms": 51,
+          "raw_native_png": {
+            "file": "original-all-keys.native.png",
+            "sha256": "2383e8c62c3d7f8df44988a1bb8f43755b8e099b1b27df69b9e0cc98d3c40274",
+            "size": [
+              320,
+              300
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-all-keys.mask-diagnostic.png",
+            "sha256": "41e5bc801e8f1876e422b8bb4bfa9675829e686e150818c2d69176cea79e8a9a",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "all-keys",
+          "expected": "3",
+          "actions": [
+            "C",
+            "1",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+            "0",
+            "C",
+            "8",
+            "\u00f7",
+            "2",
+            "=",
+            "\u00d7",
+            "3",
+            "=",
+            "-",
+            "9",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "be27b8d332ac9defe5e5695d108ef3616ac0fe2280ea5ae20aca72c71ac113f5",
+          "elapsed_ms": 365,
+          "child_cpu_ms": 207,
+          "raw_native_png": {
+            "file": "exact-all-keys.native.png",
+            "sha256": "280625b06f0264389714f32fa10297aa0d8cbbfdd49cfc4d600a8d45e5e9d02a",
+            "size": [
+              320,
+              300
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-all-keys.mask-diagnostic.png",
+            "sha256": "7bf0ce09d2ecd4f44c078b14b8299f3ae0c57890e2d5d689930c4906dfa76c42",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "noop",
+          "expected": "0",
+          "actions": [
+            "C",
+            "C"
+          ],
+          "exit": 0,
+          "log_sha256": "be066ca695d20b1308ad99c8826ab26465649a674681a84d22243c8800af6a96",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 88,
+          "raw_native_png": {
+            "file": "exact-noop.native.png",
+            "sha256": "8c11cdad12a69c5e5e4d269fb10b9ee9574dc9222d10e37b18ad514de4dfc66a",
+            "size": [
+              320,
+              300
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-noop.mask-diagnostic.png",
+            "sha256": "7f52f0bf9ed6a7fab08f33cd078ec2e6ef3eb7ced5f9cf28bb5dec39ff52b7ae",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "keyboard",
+          "expected": "7",
+          "actions": [
+            "keyboard:7"
+          ],
+          "exit": 0,
+          "log_sha256": "c4083aa2810602d076845aeaa9dfe843592746f170c22db51cb8ecc0f1473bda",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 88,
+          "raw_native_png": {
+            "file": "exact-keyboard.native.png",
+            "sha256": "ad90258ab051b942a29d9ddecfb0dcb2f8fb63a8047c62d189d6a12da96995b7",
+            "size": [
+              320,
+              300
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-keyboard.mask-diagnostic.png",
+            "sha256": "8be26bbfb6d8cb8e15ea13a17a1946cd7464b71a439c3ee418a6294163ac173a",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "synthetic-touch",
+          "expected": "7",
+          "actions": [
+            "touch:7"
+          ],
+          "exit": 0,
+          "log_sha256": "b81d9ae4c50f4c06c5cd9f2ae227e20643e72d621483f2a3776fb60a4e5f5ff1",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 88,
+          "raw_native_png": {
+            "file": "exact-synthetic-touch.native.png",
+            "sha256": "ad90258ab051b942a29d9ddecfb0dcb2f8fb63a8047c62d189d6a12da96995b7",
+            "size": [
+              320,
+              300
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-synthetic-touch.mask-diagnostic.png",
+            "sha256": "8be26bbfb6d8cb8e15ea13a17a1946cd7464b71a439c3ee418a6294163ac173a",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        }
+      ]
+    },
+    {
+      "id": "flat-tire-30",
+      "machine": "minnow",
+      "size": [
+        320,
+        290
+      ],
+      "shape": "flat-tire:30",
+      "scope": "SDK ROUND=true and FLAT_TIRE=30; experimental minnow; lab physical pixels",
+      "toolkit": {
+        "round": true,
+        "flat_tire": 30,
+        "gesture_fraction": 0.1
+      },
+      "raw_native_scope": "Qt software scenegraph on desktop; actual toolkit profile values verified by runner",
+      "physical_mask_diagnostic": {
+        "sha256": "ebaeab621970081d29e5f16b7f87e667985cb83704273ba35e4aa309a2624efe",
+        "visible_pixels": 76640
+      },
+      "cases": [
+        {
+          "app": "original",
+          "state": "initial",
+          "expected": "0",
+          "actions": [],
+          "exit": 0,
+          "log_sha256": "96308fe0048b96e2da3ea7aac435d558dc6eb9756de52c80c647e696ae711d05",
+          "elapsed_ms": 164,
+          "child_cpu_ms": 37,
+          "raw_native_png": {
+            "file": "original-initial.native.png",
+            "sha256": "8a85890c686d3797bf7ee0ce379a4e9786ea5c7c9af6e47b9bd4b2efa044cedc",
+            "size": [
+              320,
+              290
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-initial.mask-diagnostic.png",
+            "sha256": "95a73d917b2425239b46291de71ebad6aa200886f7036cfbf9d5cb1cc6950d28",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "initial",
+          "expected": "0",
+          "actions": [],
+          "exit": 0,
+          "log_sha256": "32e821462f129bd401d3faf737bb6384bcc07e3e162533dd50505a4bef73eea0",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 80,
+          "raw_native_png": {
+            "file": "exact-initial.native.png",
+            "sha256": "8296e436581d9d873bfda2b06ba014fb6ba0fbaf0d3e907e4257863912b95fdd",
+            "size": [
+              320,
+              290
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-initial.mask-diagnostic.png",
+            "sha256": "e4c4f5189bb1431771d035d3dc6c49cc80bce2d4ff8bac3edb754c263f42e41e",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "original",
+          "state": "addition",
+          "expected": "5",
+          "actions": [
+            "2",
+            "+",
+            "3",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "6fbcea7be6933f1b99842f5da05a1656fac5434b0484c166caffe4fec9a6366b",
+          "elapsed_ms": 164,
+          "child_cpu_ms": 40,
+          "raw_native_png": {
+            "file": "original-addition.native.png",
+            "sha256": "16282dfc1c26660fc672703e409f36220ec37431bf13eb139278cecb9c8e82d1",
+            "size": [
+              320,
+              290
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-addition.mask-diagnostic.png",
+            "sha256": "24b2515ebbc5865e4173a70772924d50ea4263a02b1f614e8dd3311e74ca1324",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "addition",
+          "expected": "5",
+          "actions": [
+            "2",
+            "+",
+            "3",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "1a334476f5442708cef4e0c3507ba29a4039136c3fd3733d02dbf82d2eb014f8",
+          "elapsed_ms": 215,
+          "child_cpu_ms": 105,
+          "raw_native_png": {
+            "file": "exact-addition.native.png",
+            "sha256": "3fe2397d9b2989d945714bc0f375ed68a72cb9236f76fe8b9a013d7ce0c0deec",
+            "size": [
+              320,
+              290
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-addition.mask-diagnostic.png",
+            "sha256": "9d424d903b7ed295f33a466d408f9e736628db553b0462f3bc25163e72bd4e9d",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "original",
+          "state": "decimal-sign",
+          "expected": "-7.2",
+          "actions": [
+            "7",
+            ".",
+            "5",
+            "<",
+            "2",
+            "Toggle sign"
+          ],
+          "exit": 0,
+          "log_sha256": "98905514153e7cb960470f210c0bd2264d3b18a1f05d717522d8c63f65541dd8",
+          "elapsed_ms": 215,
+          "child_cpu_ms": 41,
+          "raw_native_png": {
+            "file": "original-decimal-sign.native.png",
+            "sha256": "74786359702f464bc477755817adf798fdbfc007a6c08701a97ce4d232e58fc2",
+            "size": [
+              320,
+              290
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-decimal-sign.mask-diagnostic.png",
+            "sha256": "c8a3c0e80442fad28901ba557a856a00f11746c578c4dfc99343bda965c4de02",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "decimal-sign",
+          "expected": "-7.2",
+          "actions": [
+            "7",
+            ".",
+            "5",
+            "<",
+            "2",
+            "Toggle sign"
+          ],
+          "exit": 0,
+          "log_sha256": "50d209f7324f55daf26d664f4c6f40e76d5b5875ba6e955cd77b59d82f69a35c",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 117,
+          "raw_native_png": {
+            "file": "exact-decimal-sign.native.png",
+            "sha256": "1cc551ecb586fd2f5d3552565995206666449b535ab83536e2969be73540a270",
+            "size": [
+              320,
+              290
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-decimal-sign.mask-diagnostic.png",
+            "sha256": "b34f2e7c10acca7d37b284be20e4d3782438e31d156c36638824a259d33f804d",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "original",
+          "state": "all-keys",
+          "expected": "3",
+          "actions": [
+            "C",
+            "1",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+            "0",
+            "C",
+            "8",
+            "\u00f7",
+            "2",
+            "=",
+            "\u00d7",
+            "3",
+            "=",
+            "-",
+            "9",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "673e250cd02d8fcc1ea2caee2e467204383a2b0e4f4aa89c548fb74d56d926fd",
+          "elapsed_ms": 265,
+          "child_cpu_ms": 51,
+          "raw_native_png": {
+            "file": "original-all-keys.native.png",
+            "sha256": "f673c1ba0444d99fc63fa6732c0d2822d5544101c51d5470af9ef2edff776d0a",
+            "size": [
+              320,
+              290
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-all-keys.mask-diagnostic.png",
+            "sha256": "fd7a3895f4969cefa4b8843b9112a8019f591707dba7f23ff785df96b386a911",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "all-keys",
+          "expected": "3",
+          "actions": [
+            "C",
+            "1",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+            "0",
+            "C",
+            "8",
+            "\u00f7",
+            "2",
+            "=",
+            "\u00d7",
+            "3",
+            "=",
+            "-",
+            "9",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "8389affa3526ea19242f346c648b0b9cad27b77b670483a4b4e368e13f77e756",
+          "elapsed_ms": 315,
+          "child_cpu_ms": 203,
+          "raw_native_png": {
+            "file": "exact-all-keys.native.png",
+            "sha256": "aa5a8f1293c36b720b975dea8ace8435cb8473bc2b2fac725a107b271102a2eb",
+            "size": [
+              320,
+              290
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-all-keys.mask-diagnostic.png",
+            "sha256": "90591b18b29224d50e0f7ccf1586140fbf835a2d751afcfe19e783528417043a",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "noop",
+          "expected": "0",
+          "actions": [
+            "C",
+            "C"
+          ],
+          "exit": 0,
+          "log_sha256": "e59529ed58c21bd10764953ee724b0b48ea76b9c9c2bebdf5ff6d4623f81254f",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 87,
+          "raw_native_png": {
+            "file": "exact-noop.native.png",
+            "sha256": "accea8f25e32f93de6d0b53c5597fd1f6a134868c137d004f106091edc840f3b",
+            "size": [
+              320,
+              290
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-noop.mask-diagnostic.png",
+            "sha256": "b9e80adc99cc3bf63165644a55a95595a7fb6a646c87716165ba8b4a6388bd9f",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "keyboard",
+          "expected": "7",
+          "actions": [
+            "keyboard:7"
+          ],
+          "exit": 0,
+          "log_sha256": "bfd8005fc0a816a310192165792d5a8c020412a6590324097dbaa1754758775c",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 88,
+          "raw_native_png": {
+            "file": "exact-keyboard.native.png",
+            "sha256": "1781eebc6dbe417101ee2c1550d539280ae4e53f4d0d8e79e45c46fee7ee9982",
+            "size": [
+              320,
+              290
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-keyboard.mask-diagnostic.png",
+            "sha256": "0789f80cdab0dd74d441591de0215f44aff565ac4622101161ddcf7f8517e2ea",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "synthetic-touch",
+          "expected": "7",
+          "actions": [
+            "touch:7"
+          ],
+          "exit": 0,
+          "log_sha256": "7967e695214b7ef468c8e4f91574832c1e999fe47d866064a3bd39c0c5fbfa26",
+          "elapsed_ms": 215,
+          "child_cpu_ms": 90,
+          "raw_native_png": {
+            "file": "exact-synthetic-touch.native.png",
+            "sha256": "1781eebc6dbe417101ee2c1550d539280ae4e53f4d0d8e79e45c46fee7ee9982",
+            "size": [
+              320,
+              290
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-synthetic-touch.mask-diagnostic.png",
+            "sha256": "0789f80cdab0dd74d441591de0215f44aff565ac4622101161ddcf7f8517e2ea",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        }
+      ]
+    },
+    {
+      "id": "flat-tire-30-wide-gesture",
+      "machine": "smelt",
+      "size": [
+        360,
+        330
+      ],
+      "shape": "flat-tire:30",
+      "scope": "SDK ROUND=true, FLAT_TIRE=30 and BORDER_GESTURE_WIDTH=0.2; lab physical pixels",
+      "toolkit": {
+        "round": true,
+        "flat_tire": 30,
+        "gesture_fraction": 0.2
+      },
+      "raw_native_scope": "Qt software scenegraph on desktop; actual toolkit profile values verified by runner",
+      "physical_mask_diagnostic": {
+        "sha256": "0c3f3ec979d7c0c7bbffd160c1988185b4ecaf1b92a47f9e80b39056c1058ee1",
+        "visible_pixels": 97732
+      },
+      "cases": [
+        {
+          "app": "original",
+          "state": "initial",
+          "expected": "0",
+          "actions": [],
+          "exit": 0,
+          "log_sha256": "a1d0c7348c560d13926bfc6fcc1410b7e60edfc2ebe53d60861053b85ff240f7",
+          "elapsed_ms": 164,
+          "child_cpu_ms": 37,
+          "raw_native_png": {
+            "file": "original-initial.native.png",
+            "sha256": "26d491bf57a9aa05a3162ff96fe9dae517152630b7652cb0c8dee479b1f8cad5",
+            "size": [
+              360,
+              330
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-initial.mask-diagnostic.png",
+            "sha256": "87dbb60406c7dde2148c8804b9ee4d411e8154830ccbd492c73a9c74f59e2ba4",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "initial",
+          "expected": "0",
+          "actions": [],
+          "exit": 0,
+          "log_sha256": "9d2e9010cb0468f253507ceb0c0400f47716ea9c2fcd273a55ac92c6ff4a7eb4",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 82,
+          "raw_native_png": {
+            "file": "exact-initial.native.png",
+            "sha256": "179f7b528e60ba89bc9926593f1778e202406f25e9063f6c21ba261d94b795de",
+            "size": [
+              360,
+              330
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-initial.mask-diagnostic.png",
+            "sha256": "59b45aa39e307c5cd6c7f380c7ef001d6813e90287ed9e01c581bc3385302212",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "original",
+          "state": "addition",
+          "expected": "5",
+          "actions": [
+            "2",
+            "+",
+            "3",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "dba7f0dbcf1a21bf8ed561d027f41455a4102b237ae97b5250a25fcafd2f01fb",
+          "elapsed_ms": 164,
+          "child_cpu_ms": 41,
+          "raw_native_png": {
+            "file": "original-addition.native.png",
+            "sha256": "60e9fd4551c20e0ba71c1682130542db96a215ceee6e9364f453bca7cbb741d7",
+            "size": [
+              360,
+              330
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-addition.mask-diagnostic.png",
+            "sha256": "b8a9ad3cc53994f3ded5bce75dcc69558de2893db5e2edded142ef922a445f3e",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "addition",
+          "expected": "5",
+          "actions": [
+            "2",
+            "+",
+            "3",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "1886b3092a41db7577c1c45bcb7cf69635e77fdcb1d9bd58d640ae7573feae30",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 108,
+          "raw_native_png": {
+            "file": "exact-addition.native.png",
+            "sha256": "d7c707c1377b469881acd453fdb68403e6810a9f21b3e7b10d473945b75487ef",
+            "size": [
+              360,
+              330
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-addition.mask-diagnostic.png",
+            "sha256": "8d555a897ed447da405aff49a59ef9b33f7848e0408748e7a335d86d9563e891",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "original",
+          "state": "decimal-sign",
+          "expected": "-7.2",
+          "actions": [
+            "7",
+            ".",
+            "5",
+            "<",
+            "2",
+            "Toggle sign"
+          ],
+          "exit": 0,
+          "log_sha256": "72912bffa0fc01468a1f7972828e2b5e3266ddca59d5d02abc1e55fdecff0c5d",
+          "elapsed_ms": 215,
+          "child_cpu_ms": 42,
+          "raw_native_png": {
+            "file": "original-decimal-sign.native.png",
+            "sha256": "57190d3a73b29349a4ffab68f8bbb23331eb33f6aa2f65a0c3fd60d4e8872cdb",
+            "size": [
+              360,
+              330
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-decimal-sign.mask-diagnostic.png",
+            "sha256": "2471abe34d2ed3f7b372bb12a8a04c61328145ca8410edc1178262704e1118e5",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "decimal-sign",
+          "expected": "-7.2",
+          "actions": [
+            "7",
+            ".",
+            "5",
+            "<",
+            "2",
+            "Toggle sign"
+          ],
+          "exit": 0,
+          "log_sha256": "6be3351efd54d47cdfa99fc80a4eefdbdf975584a5168e9ea368c56aeba1bf69",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 119,
+          "raw_native_png": {
+            "file": "exact-decimal-sign.native.png",
+            "sha256": "715f749a6fa0c3e77bd6a1a9c261c55fbb37fb936b54ddfddfa6a93b6ad41555",
+            "size": [
+              360,
+              330
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-decimal-sign.mask-diagnostic.png",
+            "sha256": "e6c8a2aa82f3b047d6db775ebd6817abdcaf4b24fd0da894726c9980939dfcb3",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "original",
+          "state": "all-keys",
+          "expected": "3",
+          "actions": [
+            "C",
+            "1",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+            "0",
+            "C",
+            "8",
+            "\u00f7",
+            "2",
+            "=",
+            "\u00d7",
+            "3",
+            "=",
+            "-",
+            "9",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "cdc48b9a9387eb6486ebb2b7752d53555dcf8deacef983324c77cf350449bf30",
+          "elapsed_ms": 265,
+          "child_cpu_ms": 52,
+          "raw_native_png": {
+            "file": "original-all-keys.native.png",
+            "sha256": "3ca919760ddeaa85b4bb9726f08efc2a09449cc4c86be072e8d56f4249c77610",
+            "size": [
+              360,
+              330
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-all-keys.mask-diagnostic.png",
+            "sha256": "1389c76d93da45dee5a874c6401133cddb30c3e923f98c9d19e7037c0bb77924",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "all-keys",
+          "expected": "3",
+          "actions": [
+            "C",
+            "1",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+            "0",
+            "C",
+            "8",
+            "\u00f7",
+            "2",
+            "=",
+            "\u00d7",
+            "3",
+            "=",
+            "-",
+            "9",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "e24ef76fd4ec3fb4600f6257add9507078b0f0f8ef1b52f54490b0fe4822a2da",
+          "elapsed_ms": 365,
+          "child_cpu_ms": 219,
+          "raw_native_png": {
+            "file": "exact-all-keys.native.png",
+            "sha256": "2a3f51fb3d18c86bdf4b5dd748682d03d5b57535f008620a41ece0d1b5768f2b",
+            "size": [
+              360,
+              330
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-all-keys.mask-diagnostic.png",
+            "sha256": "0beaa4608e54d7b63263f3cb9c62b26c8dbc04cdb7240bc0686f6cac1527f1b6",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "noop",
+          "expected": "0",
+          "actions": [
+            "C",
+            "C"
+          ],
+          "exit": 0,
+          "log_sha256": "95afee96e60e00cdcfb118c43b92b2966a68356b76588125582311c9d912a20b",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 89,
+          "raw_native_png": {
+            "file": "exact-noop.native.png",
+            "sha256": "179f7b528e60ba89bc9926593f1778e202406f25e9063f6c21ba261d94b795de",
+            "size": [
+              360,
+              330
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-noop.mask-diagnostic.png",
+            "sha256": "59b45aa39e307c5cd6c7f380c7ef001d6813e90287ed9e01c581bc3385302212",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "keyboard",
+          "expected": "7",
+          "actions": [
+            "keyboard:7"
+          ],
+          "exit": 0,
+          "log_sha256": "9f189ccdc558b279283b4385bfc9a4dc3cae7f65e3e7bb53e72aa15fe76269ea",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 88,
+          "raw_native_png": {
+            "file": "exact-keyboard.native.png",
+            "sha256": "ddd9a612e44823cefd70421c8d19ccd43ba7b11a88d683ba4972a9fb9937dd0c",
+            "size": [
+              360,
+              330
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-keyboard.mask-diagnostic.png",
+            "sha256": "45dadeb6c38bc20e3dc63b4f4f68177eba033904cfbb3be49d611ed61640e2c4",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "synthetic-touch",
+          "expected": "7",
+          "actions": [
+            "touch:7"
+          ],
+          "exit": 0,
+          "log_sha256": "1e934c7eaa703273e7f443ba277aa3f373d62409a2099a0b5d85b43f498d3eb3",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 88,
+          "raw_native_png": {
+            "file": "exact-synthetic-touch.native.png",
+            "sha256": "ddd9a612e44823cefd70421c8d19ccd43ba7b11a88d683ba4972a9fb9937dd0c",
+            "size": [
+              360,
+              330
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-synthetic-touch.mask-diagnostic.png",
+            "sha256": "45dadeb6c38bc20e3dc63b4f4f68177eba033904cfbb3be49d611ed61640e2c4",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "reserved-gestures",
+          "expected": "7",
+          "actions": [
+            "7"
+          ],
+          "exit": 0,
+          "log_sha256": "e4bec22c5d6306c05ade5d0f656627e76571502d16ca7c1777a55159e810ed3e",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 85,
+          "raw_native_png": {
+            "file": "exact-reserved-gestures.native.png",
+            "sha256": "c0e945646a5016778a592c577d84edb477facaabde3935490f480b29eb175b5d",
+            "size": [
+              360,
+              330
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-reserved-gestures.mask-diagnostic.png",
+            "sha256": "89a03344cac44403ad2ca112496a1935e6a57937c67a3446018cfc1f638bff30",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        }
+      ]
+    },
+    {
+      "id": "rectangle",
+      "machine": "beluga",
+      "size": [
+        320,
+        360
+      ],
+      "shape": "rectangle",
+      "scope": "SDK no round field (non-round default); lab physical pixels. No SDK radius available.",
+      "toolkit": {
+        "round": false,
+        "flat_tire": 0,
+        "gesture_fraction": 0.1
+      },
+      "raw_native_scope": "Qt software scenegraph on desktop; actual toolkit profile values verified by runner",
+      "physical_mask_diagnostic": {
+        "sha256": "dac6897faab689f0d6d0814bfe72b2353d73f42eae351c3b0ad346edaf966e3a",
+        "visible_pixels": 115200
+      },
+      "cases": [
+        {
+          "app": "original",
+          "state": "initial",
+          "expected": "0",
+          "actions": [],
+          "exit": 0,
+          "log_sha256": "c00622cf1b811949a5253bc9d13275d8dc9996dd771ff93f2208259c8b4cc7a7",
+          "elapsed_ms": 164,
+          "child_cpu_ms": 37,
+          "raw_native_png": {
+            "file": "original-initial.native.png",
+            "sha256": "53d574f4d54d37663f240aaa1374eb8c30bd0cd024c1c86911ee537df68ac014",
+            "size": [
+              320,
+              360
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-initial.mask-diagnostic.png",
+            "sha256": "bab0b241e023cbd465af39d5d64cda46e9d31ab70be753c9bae36bfb13a31a7c",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "initial",
+          "expected": "0",
+          "actions": [],
+          "exit": 0,
+          "log_sha256": "1894bc383005581f04ea24e2717a08b238360e037b5b7e8a70f621d71ba81ff3",
+          "elapsed_ms": 164,
+          "child_cpu_ms": 72,
+          "raw_native_png": {
+            "file": "exact-initial.native.png",
+            "sha256": "933caa292bbf48389a278c611972850ff8a238bf6601ae09cace1a47e8d484c9",
+            "size": [
+              320,
+              360
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-initial.mask-diagnostic.png",
+            "sha256": "2fa3ab663c3a805e8a313d3eefc41cd22b7e25cb2fdf01a098b6f6608f827d04",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "original",
+          "state": "addition",
+          "expected": "5",
+          "actions": [
+            "2",
+            "+",
+            "3",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "ebd73f8cf7525a591113a46e5bbaefcbca8d349b7e1b75c1a7cfaf0778654f52",
+          "elapsed_ms": 164,
+          "child_cpu_ms": 39,
+          "raw_native_png": {
+            "file": "original-addition.native.png",
+            "sha256": "2be4e818ff6f14acf2d2543af3d258bb51795051d98a827a06bf8595bfe9a64a",
+            "size": [
+              320,
+              360
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-addition.mask-diagnostic.png",
+            "sha256": "3586c657c142644f315315d401a180ef22f51fa7d5d6ea47185229127827a8e6",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "addition",
+          "expected": "5",
+          "actions": [
+            "2",
+            "+",
+            "3",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "28adf8dec108280a2c132c35759ce86223fd0375ac8eac50818a74c4dd6e5338",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 96,
+          "raw_native_png": {
+            "file": "exact-addition.native.png",
+            "sha256": "448adfc3b2abed18343833d0b68d5bb868d4df6d0b5f0aaf5b73bc14106cb593",
+            "size": [
+              320,
+              360
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-addition.mask-diagnostic.png",
+            "sha256": "f131b8d4393037c1abfb16fd0c519c4b3e6d65660d2c16977a478bfafccffb30",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "original",
+          "state": "decimal-sign",
+          "expected": "-7.2",
+          "actions": [
+            "7",
+            ".",
+            "5",
+            "<",
+            "2",
+            "Toggle sign"
+          ],
+          "exit": 0,
+          "log_sha256": "86bfe8bdde9cc23465ab2f4b62e15c1bb685220ee08eddf69869d6965cbc693a",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 41,
+          "raw_native_png": {
+            "file": "original-decimal-sign.native.png",
+            "sha256": "db5f373f79e12080a0a1a9fc1f5d6faded93021bf27d9059709a78794bb7c4fa",
+            "size": [
+              320,
+              360
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-decimal-sign.mask-diagnostic.png",
+            "sha256": "af7f3be6f36924ad04ca63cfd9afd6d32d422878b143c9eb4dabc3ca01efe1ce",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "decimal-sign",
+          "expected": "-7.2",
+          "actions": [
+            "7",
+            ".",
+            "5",
+            "<",
+            "2",
+            "Toggle sign"
+          ],
+          "exit": 0,
+          "log_sha256": "13c0cfedf9c8333e3ffd4e1741840d39aeeb7daf55ba1dc130fc59e7a6ee7c99",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 108,
+          "raw_native_png": {
+            "file": "exact-decimal-sign.native.png",
+            "sha256": "06ed0bbeddb16bdd6010896ee3cc0b1f8cacafd39364c8f48c3aaaa3242fab6f",
+            "size": [
+              320,
+              360
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-decimal-sign.mask-diagnostic.png",
+            "sha256": "f17ff57f8e8ba9e92c2188e839adb7fe57a28b600c12fe1c3b153ddf7dcba89c",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "original",
+          "state": "all-keys",
+          "expected": "3",
+          "actions": [
+            "C",
+            "1",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+            "0",
+            "C",
+            "8",
+            "\u00f7",
+            "2",
+            "=",
+            "\u00d7",
+            "3",
+            "=",
+            "-",
+            "9",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "140477e74d161e33438a7602c5114872029d851b9208994f98bc61a1ddf6559c",
+          "elapsed_ms": 264,
+          "child_cpu_ms": 50,
+          "raw_native_png": {
+            "file": "original-all-keys.native.png",
+            "sha256": "525cb28b9814addfe0ce118c17da1e4b4ede9c2b69ebed7c70c6f1459d673e95",
+            "size": [
+              320,
+              360
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-all-keys.mask-diagnostic.png",
+            "sha256": "1fe1fe6ad6da5647c33c0424a0150d01b11274e5b0741a5139be8b015da4e339",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "all-keys",
+          "expected": "3",
+          "actions": [
+            "C",
+            "1",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+            "0",
+            "C",
+            "8",
+            "\u00f7",
+            "2",
+            "=",
+            "\u00d7",
+            "3",
+            "=",
+            "-",
+            "9",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "d780657aea914884fb1d0d424023025af204dccd78b549e2960b25625553ddf0",
+          "elapsed_ms": 314,
+          "child_cpu_ms": 203,
+          "raw_native_png": {
+            "file": "exact-all-keys.native.png",
+            "sha256": "34cda1b1f75220a0674eff3a74cb576e06c5b9671079e29eb134dc8938e3bf08",
+            "size": [
+              320,
+              360
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-all-keys.mask-diagnostic.png",
+            "sha256": "b9883dc4cdf30dc9708c3ccb5a2c6ad2bfbd9a5524153c2741f2f48101e37b7f",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "noop",
+          "expected": "0",
+          "actions": [
+            "C",
+            "C"
+          ],
+          "exit": 0,
+          "log_sha256": "e32b030e95e34e3062edae3c587467d57c790ba29e5e879b1730173d5ab3fabb",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 77,
+          "raw_native_png": {
+            "file": "exact-noop.native.png",
+            "sha256": "dafe541ba2ba7af91df016742739b2748af7185685d5762dd0f719495b76df1e",
+            "size": [
+              320,
+              360
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-noop.mask-diagnostic.png",
+            "sha256": "074162e6d0fe1db0d984c633e8722b02122f78efdad112186faa1f15f9e58d91",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "keyboard",
+          "expected": "7",
+          "actions": [
+            "keyboard:7"
+          ],
+          "exit": 0,
+          "log_sha256": "f0529f2c2e8fb46fbda64dda786fd0c627a1fd17fb6afc8136826fabd0957c30",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 77,
+          "raw_native_png": {
+            "file": "exact-keyboard.native.png",
+            "sha256": "9f11b3bb06747f9154efcdcfc824b8085f9925818d8f617a8f19ed7036b53c38",
+            "size": [
+              320,
+              360
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-keyboard.mask-diagnostic.png",
+            "sha256": "8f6ea8d8ffdfe82aa416263e616744ac7e11cad79ea7f6252709310860ccd594",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "synthetic-touch",
+          "expected": "7",
+          "actions": [
+            "touch:7"
+          ],
+          "exit": 0,
+          "log_sha256": "cdbc2c61b9456b9d64c718598a6b6585da80e9587b3e56e192af7a785cc0608b",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 79,
+          "raw_native_png": {
+            "file": "exact-synthetic-touch.native.png",
+            "sha256": "e46d528515da6e230a6453d56abfc0852b77eb56a60055bc18714fb87cedba53",
+            "size": [
+              320,
+              360
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-synthetic-touch.mask-diagnostic.png",
+            "sha256": "b6aac35059df5f7f42fb39dd55691ffddb0c66c55eac7a81ebf0cc35ed0bb7ab",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        }
+      ]
+    },
+    {
+      "id": "rounded-rectangle",
+      "machine": "beluga",
+      "size": [
+        320,
+        360
+      ],
+      "shape": "rounded:32",
+      "scope": "explicit synthetic 32px radius stress profile with same non-round toolkit setting; not SDK/device radius proof",
+      "toolkit": {
+        "round": false,
+        "flat_tire": 0,
+        "gesture_fraction": 0.1
+      },
+      "raw_native_scope": "Qt software scenegraph on desktop; actual toolkit profile values verified by runner",
+      "physical_mask_diagnostic": {
+        "sha256": "dd5df70caa667a279eed76c9a6ae89a1988705f61503d591e4773040078a06fb",
+        "visible_pixels": 114332
+      },
+      "cases": [
+        {
+          "app": "original",
+          "state": "initial",
+          "expected": "0",
+          "actions": [],
+          "exit": 0,
+          "log_sha256": "51f60f6816fbbcd90af08039db0644f2d568f90236d182f75243e77a0918556d",
+          "elapsed_ms": 164,
+          "child_cpu_ms": 37,
+          "raw_native_png": {
+            "file": "original-initial.native.png",
+            "sha256": "53d574f4d54d37663f240aaa1374eb8c30bd0cd024c1c86911ee537df68ac014",
+            "size": [
+              320,
+              360
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-initial.mask-diagnostic.png",
+            "sha256": "134fdb1b09f10afdfb865634bdddf9627679c0cf9e73dbabbccff1d7ffe6c0f5",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "initial",
+          "expected": "0",
+          "actions": [],
+          "exit": 0,
+          "log_sha256": "73aa2629f740c0ca48ccf5a8fe57a58360929c9d35e5324d0acbf041da4a22c7",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 88,
+          "raw_native_png": {
+            "file": "exact-initial.native.png",
+            "sha256": "9c9125ca2a29e9bdba9938868398af65f8e400e521ff5cf9b3eff15b0540cffb",
+            "size": [
+              320,
+              360
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-initial.mask-diagnostic.png",
+            "sha256": "49d6354f09ade60486fdc92c1c25cc2d401e785de61c8140b7ba93b5aed25c82",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "original",
+          "state": "addition",
+          "expected": "5",
+          "actions": [
+            "2",
+            "+",
+            "3",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "a8a9d0ca2c2d05bafae2065c9f7bfd34e4e3c47386381eee40b7c90246dd614e",
+          "elapsed_ms": 164,
+          "child_cpu_ms": 40,
+          "raw_native_png": {
+            "file": "original-addition.native.png",
+            "sha256": "2be4e818ff6f14acf2d2543af3d258bb51795051d98a827a06bf8595bfe9a64a",
+            "size": [
+              320,
+              360
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-addition.mask-diagnostic.png",
+            "sha256": "b5154f617077b91cc250ace1866b2817acb986d00970bef09b3053394b5650c2",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "addition",
+          "expected": "5",
+          "actions": [
+            "2",
+            "+",
+            "3",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "25f0a827f26498629b155dc3254c78e88b7fae2e781f61bfb46ee710843cc2d7",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 114,
+          "raw_native_png": {
+            "file": "exact-addition.native.png",
+            "sha256": "b37a7634d85299d623a2c80719aa2b135a68e45536f9d7d16eb8a4a785e9680a",
+            "size": [
+              320,
+              360
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-addition.mask-diagnostic.png",
+            "sha256": "84e461c21c6193f6c829ecd3b72b7f8adba43551abd2ae7d142d79163a529f18",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "original",
+          "state": "decimal-sign",
+          "expected": "-7.2",
+          "actions": [
+            "7",
+            ".",
+            "5",
+            "<",
+            "2",
+            "Toggle sign"
+          ],
+          "exit": 0,
+          "log_sha256": "22fb9f21a6a30bb1d4307a9e37d126e704faa434cb6740c14a1fa12d07b341f5",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 41,
+          "raw_native_png": {
+            "file": "original-decimal-sign.native.png",
+            "sha256": "db5f373f79e12080a0a1a9fc1f5d6faded93021bf27d9059709a78794bb7c4fa",
+            "size": [
+              320,
+              360
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-decimal-sign.mask-diagnostic.png",
+            "sha256": "15bb4f4907460a80ed7d37c0fca87a7687e44b87e0ec6018df9a891f1ceaeac2",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "decimal-sign",
+          "expected": "-7.2",
+          "actions": [
+            "7",
+            ".",
+            "5",
+            "<",
+            "2",
+            "Toggle sign"
+          ],
+          "exit": 0,
+          "log_sha256": "40b61fa96bb8de535d878ee0b3677cbf317a6afdb927f483e8342810ef804fb3",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 117,
+          "raw_native_png": {
+            "file": "exact-decimal-sign.native.png",
+            "sha256": "b5333b57369a21ae5dee009e55c787ee8333f8f0d603e26eb6f71d4b979f2be3",
+            "size": [
+              320,
+              360
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-decimal-sign.mask-diagnostic.png",
+            "sha256": "37234edb5786ebc930e6e4722e744cbe6cfdb0271dd569fa658e66ca9330e2a0",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "original",
+          "state": "all-keys",
+          "expected": "3",
+          "actions": [
+            "C",
+            "1",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+            "0",
+            "C",
+            "8",
+            "\u00f7",
+            "2",
+            "=",
+            "\u00d7",
+            "3",
+            "=",
+            "-",
+            "9",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "3c144220e2fda5154983e73575e0dfa5553d2af20304c71ac8f09f427cf5e623",
+          "elapsed_ms": 264,
+          "child_cpu_ms": 50,
+          "raw_native_png": {
+            "file": "original-all-keys.native.png",
+            "sha256": "525cb28b9814addfe0ce118c17da1e4b4ede9c2b69ebed7c70c6f1459d673e95",
+            "size": [
+              320,
+              360
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-all-keys.mask-diagnostic.png",
+            "sha256": "4165da9733621189035014c3260f62454f451844580a0766311aec2be0a264bf",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "all-keys",
+          "expected": "3",
+          "actions": [
+            "C",
+            "1",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+            "0",
+            "C",
+            "8",
+            "\u00f7",
+            "2",
+            "=",
+            "\u00d7",
+            "3",
+            "=",
+            "-",
+            "9",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "2246f6e8d070ad683a73e042b1b20ba81dc7cee72b7eb04d70c29778b62a3e24",
+          "elapsed_ms": 314,
+          "child_cpu_ms": 205,
+          "raw_native_png": {
+            "file": "exact-all-keys.native.png",
+            "sha256": "f7c274a8c69be19ec2080aff3b2a75c4c0f3af4c38b349dcec81b9a63077fff7",
+            "size": [
+              320,
+              360
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-all-keys.mask-diagnostic.png",
+            "sha256": "cc2bed1c886686c3812e4165c263a19e89e4f027f0ae492bed1507e176debfb5",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "noop",
+          "expected": "0",
+          "actions": [
+            "C",
+            "C"
+          ],
+          "exit": 0,
+          "log_sha256": "bb08fbdaf4b2eb76e8d763446ca662ed47fbf65661ed28de2a57631d90d122fb",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 85,
+          "raw_native_png": {
+            "file": "exact-noop.native.png",
+            "sha256": "a690d104456051a103b0439c019d5e8a1bfa0dbf5b2a03ec8a15c4b09f52ca55",
+            "size": [
+              320,
+              360
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-noop.mask-diagnostic.png",
+            "sha256": "0d72108ea9084ca214c5729805dd194af4ca441445c1291a6451813c50315f2c",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "keyboard",
+          "expected": "7",
+          "actions": [
+            "keyboard:7"
+          ],
+          "exit": 0,
+          "log_sha256": "6c275807dac23dde916170d66e58bf5758401d1f661e9e23487e2a7859ef5705",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 86,
+          "raw_native_png": {
+            "file": "exact-keyboard.native.png",
+            "sha256": "d0569bc265a3194e17e017307aa2d1bdfe0b34ad3d4fc1e50e02dc8e67045b70",
+            "size": [
+              320,
+              360
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-keyboard.mask-diagnostic.png",
+            "sha256": "3c2b3f372f514b424f02c87c9e7f6d05e0fd023ce77ee8200b9cf59e7debb8b9",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "synthetic-touch",
+          "expected": "7",
+          "actions": [
+            "touch:7"
+          ],
+          "exit": 0,
+          "log_sha256": "877878ebf2340af9076b0b47ac771b20d0a911671815ad9a9155ed3eb0d4b593",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 88,
+          "raw_native_png": {
+            "file": "exact-synthetic-touch.native.png",
+            "sha256": "d0569bc265a3194e17e017307aa2d1bdfe0b34ad3d4fc1e50e02dc8e67045b70",
+            "size": [
+              320,
+              360
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-synthetic-touch.mask-diagnostic.png",
+            "sha256": "3c2b3f372f514b424f02c87c9e7f6d05e0fd023ce77ee8200b9cf59e7debb8b9",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        }
+      ]
+    },
+    {
+      "id": "rounded-square",
+      "machine": null,
+      "size": [
+        320,
+        320
+      ],
+      "shape": "rounded:32",
+      "scope": "explicit synthetic 32px radius stress profile; no SDK radius claim",
+      "toolkit": {
+        "round": false,
+        "flat_tire": 0,
+        "gesture_fraction": 0.1
+      },
+      "raw_native_scope": "Qt software scenegraph on desktop; actual toolkit profile values verified by runner",
+      "physical_mask_diagnostic": {
+        "sha256": "74972c428079fa2c22dfac08032c959bf3a400768ec2a7bec589439f4f282a96",
+        "visible_pixels": 101532
+      },
+      "cases": [
+        {
+          "app": "original",
+          "state": "initial",
+          "expected": "0",
+          "actions": [],
+          "exit": 0,
+          "log_sha256": "c21ae0fd9134202a454d1682b844908929ef07675fb00e50b724a4c71d296d84",
+          "elapsed_ms": 164,
+          "child_cpu_ms": 36,
+          "raw_native_png": {
+            "file": "original-initial.native.png",
+            "sha256": "0496ac35c09286ea1f80b61e741d960c57e52f9afcfa8eebafddf1c77217ef1c",
+            "size": [
+              320,
+              320
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-initial.mask-diagnostic.png",
+            "sha256": "5b2f6fa2c91ffe92921460a2aa02b807a4547cace01e1401d072094c519fb065",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "initial",
+          "expected": "0",
+          "actions": [],
+          "exit": 0,
+          "log_sha256": "c75e97f52bd96fa5762ff2b5834de6d2e1fe99483d5ccdb16db427a5c0ad7ce0",
+          "elapsed_ms": 215,
+          "child_cpu_ms": 80,
+          "raw_native_png": {
+            "file": "exact-initial.native.png",
+            "sha256": "89936507477bae8cae57088f67f90d2580a42a99e2cc2a13629a4f2d8ed92335",
+            "size": [
+              320,
+              320
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-initial.mask-diagnostic.png",
+            "sha256": "f4ae11cc9a3333ed8af65f2ff203a2b01961e1b5429490cd90a6ace2e0f90d31",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "original",
+          "state": "addition",
+          "expected": "5",
+          "actions": [
+            "2",
+            "+",
+            "3",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "9e79c96ed39c74c0e1307c1c4e5dc398c9d7589ea2d8410d791e78c49a4593fe",
+          "elapsed_ms": 164,
+          "child_cpu_ms": 39,
+          "raw_native_png": {
+            "file": "original-addition.native.png",
+            "sha256": "d129e0dec4d7e8dfba0e0127d51e9f7c7fbf0827f413ab42188859b65bbf3c97",
+            "size": [
+              320,
+              320
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-addition.mask-diagnostic.png",
+            "sha256": "90e57e35be9d2e01f7dd6e08a486f2bdaec32ef2348d97e4e073e3d822b27ad8",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "addition",
+          "expected": "5",
+          "actions": [
+            "2",
+            "+",
+            "3",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "81f2a313e300eccd1d6b7991ee641befa95c27b6510d3acfcb665b138ce54d5a",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 104,
+          "raw_native_png": {
+            "file": "exact-addition.native.png",
+            "sha256": "797d0c252aaeb27c88f534d54c0e9edc5e64ef7197714a92f49e098a752766fc",
+            "size": [
+              320,
+              320
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-addition.mask-diagnostic.png",
+            "sha256": "4d1c0f21c15c3f1e5c795cc8ef5e24a0e877a673eb3fbe77bb090ed820c314fd",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "original",
+          "state": "decimal-sign",
+          "expected": "-7.2",
+          "actions": [
+            "7",
+            ".",
+            "5",
+            "<",
+            "2",
+            "Toggle sign"
+          ],
+          "exit": 0,
+          "log_sha256": "6df34d89280e0af55e46f0f22fb434a4252234c03fcca9162b07cd662f69be92",
+          "elapsed_ms": 215,
+          "child_cpu_ms": 42,
+          "raw_native_png": {
+            "file": "original-decimal-sign.native.png",
+            "sha256": "61ca7bf785700a186f3cdc176591a514db85686c66ca9ba5e18c130965922537",
+            "size": [
+              320,
+              320
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-decimal-sign.mask-diagnostic.png",
+            "sha256": "b1233f9bc5988c93832f8d4ab09be2c3a973975d397531ca28fae6105f79efe4",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "decimal-sign",
+          "expected": "-7.2",
+          "actions": [
+            "7",
+            ".",
+            "5",
+            "<",
+            "2",
+            "Toggle sign"
+          ],
+          "exit": 0,
+          "log_sha256": "c44e9b75b61c0a0ed1b241edb4b292eebfbac640a2fdc8e1f19944cf9d424ae3",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 117,
+          "raw_native_png": {
+            "file": "exact-decimal-sign.native.png",
+            "sha256": "f0b9fbbc85cbeebe87fd33846c42469192fc50f20bee67587ada72bd92c451fa",
+            "size": [
+              320,
+              320
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-decimal-sign.mask-diagnostic.png",
+            "sha256": "4da8ec1e8c217f53196580fd6166ca8a4bd1bbd203b08f4a76c1358907804e57",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "original",
+          "state": "all-keys",
+          "expected": "3",
+          "actions": [
+            "C",
+            "1",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+            "0",
+            "C",
+            "8",
+            "\u00f7",
+            "2",
+            "=",
+            "\u00d7",
+            "3",
+            "=",
+            "-",
+            "9",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "a04f9de5dfdbdbb6dcf62c5d6f478786a2cb4f56b5bb8075d62914cbf4208426",
+          "elapsed_ms": 265,
+          "child_cpu_ms": 50,
+          "raw_native_png": {
+            "file": "original-all-keys.native.png",
+            "sha256": "c24af1d6c838dc3b6d9e2b3d68503fa2aed4cf0bebbd93e423986bfa74400799",
+            "size": [
+              320,
+              320
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "original-all-keys.mask-diagnostic.png",
+            "sha256": "95e659b9f8e0fec4d134cb78981029638002e2bed9c9592511ed575eaf3589d3",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "all-keys",
+          "expected": "3",
+          "actions": [
+            "C",
+            "1",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+            "0",
+            "C",
+            "8",
+            "\u00f7",
+            "2",
+            "=",
+            "\u00d7",
+            "3",
+            "=",
+            "-",
+            "9",
+            "="
+          ],
+          "exit": 0,
+          "log_sha256": "78bdec2b0b01073efe747217388bbb807db7a911712ee5a54d4c2511eb0959fc",
+          "elapsed_ms": 315,
+          "child_cpu_ms": 212,
+          "raw_native_png": {
+            "file": "exact-all-keys.native.png",
+            "sha256": "53c79125901225ccc1b917acfe65fd53c29bfefdff3f9f22f3b42aa0dab442ae",
+            "size": [
+              320,
+              320
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-all-keys.mask-diagnostic.png",
+            "sha256": "c066efe7bee560b8478d7385dc1edc47c86fb115145b146961fdd86a2119e423",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "noop",
+          "expected": "0",
+          "actions": [
+            "C",
+            "C"
+          ],
+          "exit": 0,
+          "log_sha256": "6825801c07fe0eff109fd6c83b048b321935f1b0ca88fa9edaba679483988c66",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 87,
+          "raw_native_png": {
+            "file": "exact-noop.native.png",
+            "sha256": "89936507477bae8cae57088f67f90d2580a42a99e2cc2a13629a4f2d8ed92335",
+            "size": [
+              320,
+              320
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-noop.mask-diagnostic.png",
+            "sha256": "f4ae11cc9a3333ed8af65f2ff203a2b01961e1b5429490cd90a6ace2e0f90d31",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "keyboard",
+          "expected": "7",
+          "actions": [
+            "keyboard:7"
+          ],
+          "exit": 0,
+          "log_sha256": "0682a6022efa45adfbae66db1ff26a59f95657c42a8fbefa33ba391990c2eb8b",
+          "elapsed_ms": 214,
+          "child_cpu_ms": 89,
+          "raw_native_png": {
+            "file": "exact-keyboard.native.png",
+            "sha256": "85006dcbfb458c6fb5b836eb21f1a791419ed715039fd4a6fdf766dc7621bc2b",
+            "size": [
+              320,
+              320
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-keyboard.mask-diagnostic.png",
+            "sha256": "16670c98a9b3a955ed2a42184e106a386f58c988a0ce4747c1c9d8ff4a34d458",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        },
+        {
+          "app": "exact",
+          "state": "synthetic-touch",
+          "expected": "7",
+          "actions": [
+            "touch:7"
+          ],
+          "exit": 0,
+          "log_sha256": "40d6b49705ba51027fc1799346467ca1835b56a332244fbaa0453a905fce735c",
+          "elapsed_ms": 215,
+          "child_cpu_ms": 89,
+          "raw_native_png": {
+            "file": "exact-synthetic-touch.native.png",
+            "sha256": "85006dcbfb458c6fb5b836eb21f1a791419ed715039fd4a6fdf766dc7621bc2b",
+            "size": [
+              320,
+              320
+            ]
+          },
+          "silhouette_composite_diagnostic": {
+            "file": "exact-synthetic-touch.mask-diagnostic.png",
+            "sha256": "16670c98a9b3a955ed2a42184e106a386f58c988a0ce4747c1c9d8ff4a34d458",
+            "scope": "after-capture visibility overlay only; not a native clipping or layout test"
+          }
+        }
+      ]
+    }
+  ]
+}

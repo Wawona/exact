@@ -177,3 +177,29 @@ fn seeded_measured_seek_retires_when_the_reader_moves() {
     assert_eq!(host.offset(feed), 120.);
     assert!(host.aimed.is_empty());
 }
+
+// An AsteroidOS adapter must select its own Contract branch before the first
+// frame, rather than identify as the underlying Linux session transport.
+#[test]
+fn explicit_native_platform_is_present_before_first_frame() {
+    let source = r#"type Page = { platform: string }
+component App:
+  resource page = exactPage() as shape Page
+  view:
+    text page.platform testId="platform"
+"#;
+    let plan = contract::compile(source).unwrap();
+    let mut host: Host = Host::boot_measured_on_platform(
+        plan,
+        "/",
+        (),
+        (),
+        (240, 240),
+        exact_core_link::dynamic_images(StyleColumn::Neutral),
+        Box::new(crate::font::Measurer),
+        "asteroidos",
+    )
+    .unwrap();
+    host.frame().unwrap();
+    assert_eq!(host.text("platform").as_deref(), Some("asteroidos"));
+}

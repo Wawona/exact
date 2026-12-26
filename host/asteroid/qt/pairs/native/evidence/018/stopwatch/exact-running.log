@@ -1,0 +1,8 @@
+native screen QSize(240, 240) QSize(240, 240) DPR 1 DPI 96
+toolkit DeviceSpecs false 0 0.1 host layout shape "square"
+qml: native reference shape false 0
+native target "Start" QPointF(120,44.2) rect QRectF(0,19 240x50.4)
+native pair result "Applied"
+native shared clock wake 1030.38
+native shared capture rows "[{\"kind\":\"text\",\"label\":\"1s\",\"node\":3},{\"checked\":null,\"enabled\":true,\"generation\":1,\"kind\":\"command\",\"label\":\"Stop\",\"node\":8},{\"checked\":null,\"enabled\":true,\"generation\":1,\"kind\":\"command\",\"label\":\"Reset\",\"node\":4}]"
+capture root geometry 240 240 children 8

@@ -1,0 +1,48 @@
+native screen QSize(240, 240) QSize(240, 240) DPR 1 DPI 96
+toolkit DeviceSpecs false 0 0.1 host layout shape "square"
+qml: native reference shape false 0
+native stock toolkit foreground "#ffffff" shared appearance dark
+product data source machineProfiles -> ok
+
+product data source machineTags -> ok
+product data source checkProfile -> ok
+
+product data source sidebarSnapshot -> ok
+
+product data source machineSearchHits -> ok
+
+product data source matchNameHighlights -> ok
+
+native icon fits "ios-settings" QRectF(195,23 18x18)
+native caption fits "Apple Container" QRectF(26,70 188x18) content 121.656 18
+native caption fits "Apple Container · bridge" QRectF(26,88 188x18) content 134.141 13
+native caption fits "Desktop Linux" QRectF(26,124 188x18) content 106.953 18
+native caption fits "pairing helper · bridge" QRectF(26,142 188x18) content 122.453 13
+native caption fits "Travel laptop" QRectF(26,178 188x18) content 96.7344 18
+native caption fits "wawona-bridge · socket" QRectF(26,196 188x18) content 131.313 13
+native caption fits "Lab box" QRectF(26,232 188x18) content 58.9063 18
+native caption fits "ssh · bridge advanced" QRectF(26,250 188x18) content 121.266 13
+native safe projected key rects 5 accessible button names 5
+native target "Settings" QPointF(204,32) rect QRectF(184,12 40x40)
+product data source machineProfiles -> ok
+
+product data source machineTags -> ok
+
+product data source sidebarSnapshot -> ok
+product data source 
+machineSearchHits -> ok
+product data source matchNameHighlights
+ -> ok
+
+native pair result "Applied"
+native caption fits "Done" QRectF(28,23 48x18) content 39.4375 18
+native caption fits "Display" QRectF(22,75 196x18) content 55.25 18
+native caption fits "Input" QRectF(22,121 196x18) content 38.8125 18
+native caption fits "About" QRectF(22,167 196x18) content 44.3125 18
+native safe projected key rects 4 accessible button names 4
+native shared capture rows "[{\"alignment\":2,\"caption\":\"Done\",\"checked\":null,\"enabled\":true,\"font_size\":null,\"generation\":1,\"icon\":null,\"ink\":null,\"kind\":\"command\",\"label\":\"Close Settings\",\"node\":66,\"rect\":[16,12,72,40],\"runs\":[{\"alignment\":2,\"font_size\":16,\"ink\":\"#ff68a5fe\",\"node\":67,\"rect\":[12,11,48,18],\"text\":\"Done\"}],\"scrolling\":false,\"wide\":true},{\"alignment\":null,\"background\":\"#ff1e1e1e\",\"caption\":\"Display\",\"checked\":null,\"enabled\":true,\"font_size\":null,\"generation\":1,\"icon\":null,\"ink\":null,\"kind\":\"command\",\"label\":\"Display\",\"node\":60,\"radius\":12,\"rect\":[12,0,216,40],\"runs\":[{\"alignment\":null,\"font_size\":16,\"ink\":\"#ffffffff\",\"node\":65,\"rect\":[10,11,196,18],\"text\":\"Display\"}],\"scrolling\":true,\"wide\":true},{\"alignment\":null,\"background\":\"#ff1e1e1e\",\"caption\":\"Input\",\"checked\":null,\"enabled\":true,\"font_size\":null,\"generation\":1,\"icon\":null,\"ink\":null,\"kind\":\"command\",\"label\":\"Input\",\"node\":61,\"radius\":12,\"rect\":[12,46,216,40],\"runs\":[{\"alignment\":null,\"font_size\":16,\"ink\":\"#ffffffff\",\"node\":64,\"rect\":[10,11,196,18],\"text\":\"Input\"}],\"scrolling\":true,\"wide\":true},{\"alignment\":null,\"background\":\"#ff1e1e1e\",\"caption\":\"About\",\"checked\":null,\"enabled\":true,\"font_size\":null,\"generation\":1,\"icon\":null,\"ink\":null,\"kind\":\"command\",\"label\":\"About\",\"node\":62,\"radius\":12,\"rect\":[12,92,216,40],\"runs\":[{\"alignment\":null,\"font_size\":16,\"ink\":\"#ffffffff\",\"node\":63,\"rect\":[10,11,196,18],\"text\":\"About\"}],\"scrolling\":true,\"wide\":true}]"
+capture root geometry 240 240 children 9
+native visible caption contrast {"background":"#121212","contrast":7.495085943688742,"effective_foreground":"#68a5fe","foreground":"#ff68a5fe","ink_pixels":65,"kind":"command","owner":66,"text":"Done"}
+native visible caption contrast {"background":"#1e1e1e","contrast":16.671156653381075,"effective_foreground":"#ffffff","foreground":"#ffffffff","ink_pixels":81,"kind":"command","owner":60,"text":"Display"}
+native visible caption contrast {"background":"#1e1e1e","contrast":16.671156653381075,"effective_foreground":"#ffffff","foreground":"#ffffffff","ink_pixels":53,"kind":"command","owner":61,"text":"Input"}
+native visible caption contrast {"background":"#1e1e1e","contrast":16.671156653381075,"effective_foreground":"#ffffff","foreground":"#ffffffff","ink_pixels":74,"kind":"command","owner":62,"text":"About"}

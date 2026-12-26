@@ -1,0 +1,100 @@
+native screen QSize(240, 240) QSize(240, 240) DPR 1 DPI 96
+toolkit DeviceSpecs false 0 0.1 host layout shape "square"
+qml: native reference shape false 0
+native caption fits "00" QRectF(56,77 78x87) content 76.3438 70
+native caption fits "s" QRectF(134,77 21x39) content 16.1406 37
+native caption fits "0" QRectF(155,104 29x50) content 25.4375 47
+native page indicator 0 / 2 QRectF(114,231 12x5)
+native safe projected key rects 1 accessible button names 1
+native target "Start" QPointF(120,120) rect QRectF(0,0 240x240)
+native pair result "Applied"
+native caption fits "00" QRectF(56,77 78x87) content 76.3438 70
+native caption fits "s" QRectF(134,77 21x39) content 16.1406 37
+native caption fits "0" QRectF(155,104 29x50) content 25.4375 47
+native page indicator 0 / 2 QRectF(114,231 12x5)
+native safe projected key rects 1 accessible button names 1
+native shared clock wake 109.559
+native caption fits "00" QRectF(56,77 78x87) content 76.3438 70
+native caption fits "s" QRectF(134,77 21x39) content 16.1406 37
+native caption fits "1" QRectF(155,104 29x50) content 25.4375 47
+native page indicator 0 / 2 QRectF(114,231 12x5)
+native safe projected key rects 1 accessible button names 1
+native shared clock wake 213.933
+native caption fits "00" QRectF(56,77 78x87) content 76.3438 70
+native caption fits "s" QRectF(134,77 21x39) content 16.1406 37
+native caption fits "2" QRectF(155,104 29x50) content 25.4375 47
+native page indicator 0 / 2 QRectF(114,231 12x5)
+native safe projected key rects 1 accessible button names 1
+native shared clock wake 313.668
+native caption fits "00" QRectF(56,77 78x87) content 76.3438 70
+native caption fits "s" QRectF(134,77 21x39) content 16.1406 37
+native caption fits "3" QRectF(155,104 29x50) content 25.4375 47
+native page indicator 0 / 2 QRectF(114,231 12x5)
+native safe projected key rects 1 accessible button names 1
+native shared clock wake 414.219
+native caption fits "00" QRectF(56,77 78x87) content 76.3438 70
+native caption fits "s" QRectF(134,77 21x39) content 16.1406 37
+native caption fits "4" QRectF(155,104 29x50) content 25.4375 47
+native page indicator 0 / 2 QRectF(114,231 12x5)
+native safe projected key rects 1 accessible button names 1
+native shared clock wake 514.496
+native caption fits "00" QRectF(56,77 78x87) content 76.3438 70
+native caption fits "s" QRectF(134,77 21x39) content 16.1406 37
+native caption fits "5" QRectF(155,104 29x50) content 25.4375 47
+native page indicator 0 / 2 QRectF(114,231 12x5)
+native safe projected key rects 1 accessible button names 1
+native shared clock wake 613.897
+native caption fits "00" QRectF(56,77 78x87) content 76.3438 70
+native caption fits "s" QRectF(134,77 21x39) content 16.1406 37
+native caption fits "6" QRectF(155,104 29x50) content 25.4375 47
+native page indicator 0 / 2 QRectF(114,231 12x5)
+native safe projected key rects 1 accessible button names 1
+native shared clock wake 713.615
+native caption fits "00" QRectF(56,77 78x87) content 76.3438 70
+native caption fits "s" QRectF(134,77 21x39) content 16.1406 37
+native caption fits "7" QRectF(155,104 29x50) content 25.4375 47
+native page indicator 0 / 2 QRectF(114,231 12x5)
+native safe projected key rects 1 accessible button names 1
+native shared clock wake 814.102
+native caption fits "00" QRectF(56,77 78x87) content 76.3438 70
+native caption fits "s" QRectF(134,77 21x39) content 16.1406 37
+native caption fits "8" QRectF(155,104 29x50) content 25.4375 47
+native page indicator 0 / 2 QRectF(114,231 12x5)
+native safe projected key rects 1 accessible button names 1
+native synthetic pointer swipe "swipe:left" QPoint(184,120) QPoint(55,120)
+native shared swipe result "Applied"
+native page indicator 1 / 2 QRectF(114,231 12x5)
+native safe projected key rects 1 accessible button names 1
+native target "Record lap" QPointF(120,48) rect QRectF(0,0 240x96)
+native pair result "Applied"
+native page indicator 1 / 2 QRectF(114,231 12x5)
+native safe projected key rects 1 accessible button names 1
+native shared clock wake 910.478
+native page indicator 1 / 2 QRectF(114,231 12x5)
+native safe projected key rects 1 accessible button names 1
+native shared clock wake 1013.98
+native page indicator 1 / 2 QRectF(114,231 12x5)
+native safe projected key rects 1 accessible button names 1
+native shared clock wake 1114.49
+native page indicator 1 / 2 QRectF(114,231 12x5)
+native safe projected key rects 1 accessible button names 1
+native target "Record lap" QPointF(120,48) rect QRectF(0,0 240x96)
+native pair result "Applied"
+native page indicator 1 / 2 QRectF(114,231 12x5)
+native safe projected key rects 1 accessible button names 1
+native synthetic pointer swipe "swipe:right" QPoint(55,120) QPoint(184,120)
+native shared swipe result "Applied"
+native caption fits "01" QRectF(56,77 78x87) content 76.3438 70
+native caption fits "s" QRectF(134,77 21x39) content 16.1406 37
+native caption fits "1" QRectF(155,104 29x50) content 25.4375 47
+native page indicator 0 / 2 QRectF(114,231 12x5)
+native safe projected key rects 1 accessible button names 1
+native target "Stop" QPointF(120,120) rect QRectF(0,0 240x240)
+native pair result "Applied"
+native caption fits "01" QRectF(56,76 78x87) content 76.3438 70
+native caption fits "s" QRectF(134,76 21x39) content 16.1406 37
+native caption fits "1" QRectF(155,104 29x50) content 25.4375 47
+native icon fits "ios-refresh" QRectF(91,165 58x58)
+native safe projected key rects 2 accessible button names 2
+native shared capture rows "[{\"alignment\":2,\"caption\":\"01 s 1\",\"checked\":null,\"enabled\":true,\"font_size\":60,\"generation\":3,\"icon\":null,\"ink\":null,\"kind\":\"command\",\"label\":\"Start\",\"node\":65556,\"rect\":[0,76,240,88],\"runs\":[{\"alignment\":2,\"font_size\":60,\"ink\":\"#ffffffff\",\"node\":65564,\"rect\":[56,0,78,87],\"text\":\"01\"},{\"alignment\":2,\"font_size\":31.200000762939453,\"ink\":\"#ffffffff\",\"node\":65569,\"rect\":[134,0,21,39],\"text\":\"s\"},{\"alignment\":2,\"font_size\":39.599998474121094,\"ink\":\"#ffccccf3\",\"node\":65568,\"rect\":[155,28,29,50],\"text\":\"1\"}],\"scrolling\":false,\"wide\":true},{\"alignment\":null,\"caption\":\"Reset\",\"checked\":null,\"enabled\":true,\"font_size\":null,\"generation\":3,\"icon\":\"ios-refresh\",\"icon_rect\":[1,1,58,58],\"ink\":null,\"kind\":\"command\",\"label\":\"Reset\",\"node\":65560,\"rect\":[90,164,60,60],\"runs\":[],\"scrolling\":false,\"wide\":false}]"
+capture root geometry 240 240 children 8

@@ -1,0 +1,150 @@
+{
+  "scope": "pinned native SVG source availability; visual and interaction proof separate",
+  "stock_theme": "7941cd491296b79941cbdad0d4b72bd34810c5dc",
+  "mapped_roles": {
+    "activity": {
+      "stock_asset": "ios-analytics",
+      "sha256": "3e2c1e440a11c9bdad1a0a87475b9a246fc6285793fa57e3f2378401fd3154f5"
+    },
+    "add": {
+      "stock_asset": "ios-add",
+      "sha256": "6c7293168a125cc7ff637131c79753390dfba6e28fbfb6e222570e6898924e78"
+    },
+    "adjust": {
+      "stock_asset": "ios-options",
+      "sha256": "1c78d4f52c492f85df89965b0e4f9530500ed61659427c84afb6421776986426"
+    },
+    "back": {
+      "stock_asset": "ios-arrow-back",
+      "sha256": "806b31d1524936bdb55e728d5de20183255d26c9fe1988443124faeae3c08540"
+    },
+    "checkmark": {
+      "stock_asset": "ios-checkmark",
+      "sha256": "67b32fca1b37e9221366261888a8f9defb59eea311741bb2e8040b8020d95afb"
+    },
+    "chevron-down": {
+      "stock_asset": "ios-arrow-dropdown",
+      "sha256": "8f96498afe742e8491d5f19bb8e391656c85ddfd3e56cba3bdf86b572d37cb44"
+    },
+    "chevron-up": {
+      "stock_asset": "ios-arrow-dropup",
+      "sha256": "ee492aa342b7169da1209a0163c32fc95b77e319c8a04afaa1cd5eedc3815ef3"
+    },
+    "chooser": {
+      "stock_asset": "ios-arrow-dropdown",
+      "sha256": "8f96498afe742e8491d5f19bb8e391656c85ddfd3e56cba3bdf86b572d37cb44"
+    },
+    "circle": {
+      "stock_asset": "ios-radio-button-off",
+      "sha256": "5bee9e42a53671dd0c6c09b84bee0f665faaa722ee47a450dded9b15d1e43ff1"
+    },
+    "close": {
+      "stock_asset": "ios-close",
+      "sha256": "db1f0b6c3adc8f86a2a80f2f23d42c7b55ce24d5711c1a2a1e449dd75df24101"
+    },
+    "delete": {
+      "stock_asset": "ios-trash",
+      "sha256": "4255c765e8b32ddf02d699ef8e0804c74f899256fec5d3e86256c23979979227"
+    },
+    "desktopcomputer": {
+      "stock_asset": "ios-desktop",
+      "sha256": "2cde83ad6f50b81378dd3eb6a2bcaf533716fab724d608784600c7c20e64f8b8"
+    },
+    "download": {
+      "stock_asset": "ios-download",
+      "sha256": "d3ebe9dc9e2fd61979a34fcb8475c7689cd471f5f222520698dcf30ac21b7459"
+    },
+    "forward-chevron": {
+      "stock_asset": "ios-arrow-forward",
+      "sha256": "7f9b52913fa4fdd5876294fdfcd886671a90bf3ec774eed85042b69ff6b0165a"
+    },
+    "info": {
+      "stock_asset": "ios-information-circle",
+      "sha256": "ce6373376da590eab22e56e1f8759ec3ba40ddc8b91cf7713553897b493068fc"
+    },
+    "laptopcomputer": {
+      "stock_asset": "ios-laptop",
+      "sha256": "31774fe3261d491e8e1722b524bc832f138e5c5239315688124980d1acd37af4"
+    },
+    "layers": {
+      "stock_asset": "ios-albums",
+      "sha256": "18c367c42a4e96f5d0edf4e53f5ef1d50b9704df7bd7fd781f8ee6d1df8131a4"
+    },
+    "link": {
+      "stock_asset": "ios-link",
+      "sha256": "65e64e6726ac23b46f11d74785c73502f1558c6f6ab7874dcb91bba008232a47"
+    },
+    "list": {
+      "stock_asset": "ios-list",
+      "sha256": "f5111247123429792da7b38f1fcc7b83654c7b4b6b48ec5d0c34e281ee59336c"
+    },
+    "lock": {
+      "stock_asset": "ios-lock",
+      "sha256": "7e64680cfaebc64acb05d44ddc0f65a7dd1a933c1eb6dd6c54d0ffafc794e0ac"
+    },
+    "more": {
+      "stock_asset": "ios-more",
+      "sha256": "bf44af2e442d700011567d9f97e12167f6ca6b9b65ab8e4e584e655ebc054b2a"
+    },
+    "open-app": {
+      "stock_asset": "ios-open",
+      "sha256": "ed57f96482b0c0482afd7c523eabe83bc597e0619d55beb6f2a02807155b1608"
+    },
+    "package": {
+      "stock_asset": "ios-cube",
+      "sha256": "0a9d053e4d8eb868b08522aa7e8adf04aa83d27446a3ac8b79e304e9762c98cd"
+    },
+    "pencil": {
+      "stock_asset": "ios-create",
+      "sha256": "0dae9b576887ab712cdf5bd07506bf41f727c355ece4d4c2a9d01910df4cfe68"
+    },
+    "person": {
+      "stock_asset": "ios-person",
+      "sha256": "94a0389ee28b0552c2ab66f155cc5546828926f3adf6fcf845e23ab5f26ae6cd"
+    },
+    "pin": {
+      "stock_asset": "ios-pin",
+      "sha256": "f5f3c98a32875c3664378173fb555618d4473a75f7751a9952a9bd77148ed809"
+    },
+    "play-fill": {
+      "stock_asset": "ios-play",
+      "sha256": "6c6dc0667fc279a4d1407a48b30bb2d7415b294941f5974d2d5e5e3908c0366a"
+    },
+    "pause-fill": {
+      "stock_asset": "ios-pause",
+      "sha256": "7d643453ce7798d3dceaec1a2ba37ab3fe155c9df02b5ab7cbbbcc0f6e6f931f"
+    },
+    "refresh": {
+      "stock_asset": "ios-refresh",
+      "sha256": "48e32ec5ebb580f251cbfc14d8eb26425ad61b0434870d25c5755300c5ab618d"
+    },
+    "search": {
+      "stock_asset": "ios-search",
+      "sha256": "18dd7c28702de30976efaccbdd3555354d590f1ab2fb5b008e62c9d12bdfce81"
+    },
+    "settings": {
+      "stock_asset": "ios-settings",
+      "sha256": "9a32c2682c33d855ed72fad4de7864c7e674194813f2c03c4399dfa47a92fd03"
+    },
+    "shippingbox": {
+      "stock_asset": "ios-cube",
+      "sha256": "0a9d053e4d8eb868b08522aa7e8adf04aa83d27446a3ac8b79e304e9762c98cd"
+    },
+    "stop-fill": {
+      "stock_asset": "ios-square",
+      "sha256": "755a0206031d5f574da5bdad776e38a32ed683a9653f18a6a0327e08fdac3c3a"
+    },
+    "tag": {
+      "stock_asset": "ios-pricetag",
+      "sha256": "5542eca2e5a4fb57e22529c759d1f2a57b1bc80a5c0b2f3d4ae758a30c3e04f0"
+    },
+    "tags-all": {
+      "stock_asset": "ios-pricetags",
+      "sha256": "602db78eebeebedc1a7c072c3bb68edd56ccec8db00d8f7aae605497d6fae59a"
+    }
+  },
+  "unadmitted_roles": [
+    "pin-slash",
+    "hashtag"
+  ]
+}

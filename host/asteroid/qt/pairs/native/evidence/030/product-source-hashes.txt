@@ -1,0 +1,3 @@
+cc73a0aeddeb9ee4340d58ad1f8bb90397b03b64a2e6b06a769ff2f19d5d3ea7  /home/runner/work/Wawona/Wawona/product/apps/wawona-exact3/app.contract
+5fc7e011e27b6c28af83d1e929bf8b840ae2e2ef66e0afe0e4d879291c80d654  /home/runner/work/Wawona/Wawona/product/apps/wawona-exact3/data/src/lib.rs
+0d92627a8cc5b46780ec0bd19548155fb879f171920743bd24a9c133a8a06c4d  /home/runner/work/Wawona/Wawona/product/apps/wawona-exact3/modules/wawona-present/module.contract

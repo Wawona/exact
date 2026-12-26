@@ -1,0 +1,4095 @@
+{
+  "scope": "Actual Exact static web generated DOM initial-state comparison, not physical watch or native QML",
+  "chromium": "official Chrome for Testing headless-shell 151.0.7922.34",
+  "fixture_origin": "Intercepted secure HTTPS; no external requests",
+  "web_app_roots": 95,
+  "web_build_pass": 71,
+  "screenshots": 80,
+  "page_errors": 0,
+  "matched_cpu_web_240_pairs": 70,
+  "rows": [
+    {
+      "app": "apple-alerts",
+      "findings": [],
+      "index_exists": true,
+      "output": "apple-alerts",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "apple-alerts-240x240.png",
+          "sha256": "61bdf6ae5ec6370a5dc524a294694f69417d274ae274dc33babc2ef8fcd1fefd",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 94,
+            "buttons": 12,
+            "links": 0
+          },
+          "page_errors": []
+        },
+        {
+          "viewport": [
+            390,
+            844
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "apple-alerts-390x844.png",
+          "sha256": "6165654874f0316e7178270e778922f33e8210303ccbe5533a1e57fb2268dfc9",
+          "metrics": {
+            "innerWidth": 390,
+            "innerHeight": 844,
+            "scrollWidth": 390,
+            "scrollHeight": 844,
+            "textLength": 94,
+            "buttons": 12,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/apple-alerts/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__apple-alerts__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "af1dce4245455cbf315a67674b965184c333aba280203bcd8dc9862c3c41dc97",
+        "uniform_frame": false
+      },
+      "index_sha256": "288beba3fb9b66a79342c275274f1a0dcccdef0b49caaf44681a157015849c3a"
+    },
+    {
+      "app": "apple-appearance",
+      "findings": [],
+      "index_exists": true,
+      "output": "apple-appearance",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "apple-appearance-240x240.png",
+          "sha256": "567a0054d0fc416d4a227a8c63ea136b772be5182c56c01509d52da83ba7ab5b",
+          "metrics": {
+            "innerWidth": 300,
+            "innerHeight": 300,
+            "scrollWidth": 300,
+            "scrollHeight": 504,
+            "textLength": 180,
+            "buttons": 8,
+            "links": 0
+          },
+          "page_errors": []
+        },
+        {
+          "viewport": [
+            390,
+            844
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "apple-appearance-390x844.png",
+          "sha256": "68cfb4bc916244bf1e5cd46fdcae2b1249139f21f88014760be37202abdbf915",
+          "metrics": {
+            "innerWidth": 390,
+            "innerHeight": 844,
+            "scrollWidth": 390,
+            "scrollHeight": 844,
+            "textLength": 180,
+            "buttons": 8,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/apple-appearance/app.contract",
+      "cpu_reference": null,
+      "index_sha256": "5eb232d4614f5b7019c3f4af2fc1bb31618a136b4dfba8f4082809f296e4c944"
+    },
+    {
+      "app": "apple-fields",
+      "findings": [
+        {
+          "actual": "a literal ::placeholder style",
+          "class": "finding",
+          "consequences": [],
+          "doc": "web/REFERENCE.md#refusals",
+          "expected": "A route whose complete state settles at build time",
+          "fixes": [
+            {
+              "action": {
+                "argv": [
+                  "exact",
+                  "--static-web",
+                  "build",
+                  "APP",
+                  "--out",
+                  "DIRECTORY"
+                ],
+                "kind": "command"
+              },
+              "applicability": "none",
+              "title": "Remove the named requirement, or build this route with an emitter that supports active regions"
+            }
+          ],
+          "host_fact": {
+            "fact": "This emitter supports static elements, declared URL/resource snapshots, document links, scalar action parameters, text input and declared asynchronous list resources.",
+            "host": "web"
+          },
+          "id": "web.static-required",
+          "lost": "No site is published.",
+          "message": "Node 4 needs a literal ::placeholder style",
+          "range": {
+            "column": 7,
+            "end": 1140,
+            "file": "apple-fields/app.contract",
+            "line": 23,
+            "start": 970
+          },
+          "related": [],
+          "severity": "error"
+        }
+      ],
+      "index_exists": false,
+      "output": "apple-fields",
+      "web_build_exit": 1,
+      "contract": "apps/apple-fields/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__apple-fields__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "32edf1c854a0a8fdca945871c8951033a222f9b169911c94d9ad36b93ecff4ad",
+        "uniform_frame": false
+      }
+    },
+    {
+      "app": "apple-gestures",
+      "findings": [],
+      "index_exists": true,
+      "output": "apple-gestures",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "apple-gestures-240x240.png",
+          "sha256": "2755905aa3c2cd364d6a9cda464f13c135c1b502967340db68bc1ed4cf0a55ba",
+          "metrics": {
+            "innerWidth": 255,
+            "innerHeight": 255,
+            "scrollWidth": 255,
+            "scrollHeight": 784,
+            "textLength": 670,
+            "buttons": 5,
+            "links": 0
+          },
+          "page_errors": []
+        },
+        {
+          "viewport": [
+            390,
+            844
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "apple-gestures-390x844.png",
+          "sha256": "5d8950714eba0a7b5afda5257b1ed3d880c2d0f0fdaa12a4c70202c227272e81",
+          "metrics": {
+            "innerWidth": 390,
+            "innerHeight": 844,
+            "scrollWidth": 390,
+            "scrollHeight": 844,
+            "textLength": 670,
+            "buttons": 5,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/apple-gestures/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__apple-gestures__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "584641f53e575a7b40a18377671978f769e992e3d1cbcf93efdd50286e517566",
+        "uniform_frame": false
+      },
+      "index_sha256": "ace427342cf78c1732afc1a2bb4467c858145549161008de05a289841f68d3c7"
+    },
+    {
+      "app": "apple-images",
+      "findings": [
+        {
+          "actual": "node:9",
+          "class": "finding",
+          "consequences": [],
+          "doc": "web/REFERENCE.md#refusals",
+          "expected": null,
+          "fixes": [
+            {
+              "action": {
+                "argv": [
+                  "exact",
+                  "--static-web",
+                  "build",
+                  "APP",
+                  "--out",
+                  "DIRECTORY"
+                ],
+                "kind": "command"
+              },
+              "applicability": "none",
+              "title": "Remove the named requirement or add its web lowering"
+            }
+          ],
+          "host_fact": {
+            "fact": "This emitter supports static elements, declared URL/resource snapshots, document links, scalar action parameters, text input and declared asynchronous list resources.",
+            "host": "web"
+          },
+          "id": "web.static-required",
+          "lost": "No site is published.",
+          "message": "style tint_color on browser images needs a template image mask; use a symbol or inline SVG with currentColor",
+          "range": {
+            "column": 13,
+            "end": 1276,
+            "file": "apple-images/app.contract",
+            "line": 36,
+            "start": 869
+          },
+          "related": [],
+          "severity": "error"
+        }
+      ],
+      "index_exists": false,
+      "output": "apple-images",
+      "web_build_exit": 1,
+      "contract": "apps/apple-images/app.contract",
+      "cpu_reference": null
+    },
+    {
+      "app": "apple-list",
+      "findings": [],
+      "index_exists": true,
+      "output": "apple-list",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "apple-list-240x240.png",
+          "sha256": "74a131a186bcc3f3da1140287961df361e7e9d8e31395c96f77152e85444f978",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 24,
+            "buttons": 1,
+            "links": 0
+          },
+          "page_errors": []
+        },
+        {
+          "viewport": [
+            390,
+            844
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "apple-list-390x844.png",
+          "sha256": "020ba97b013a8473d86989d7e9c4c7d3eccbec260db798ae786ba0ba4b00af05",
+          "metrics": {
+            "innerWidth": 390,
+            "innerHeight": 844,
+            "scrollWidth": 390,
+            "scrollHeight": 844,
+            "textLength": 24,
+            "buttons": 1,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/apple-list/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__apple-list__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "a44fdcf7a87084691f60ba7916aebe12d92c7327fb7e20a0f544ed50d4710427",
+        "uniform_frame": false
+      },
+      "index_sha256": "ea711238093df3383198b7e860def2a7cd88e10961875d7e66a9578127d93b7b"
+    },
+    {
+      "app": "apple-navigation",
+      "findings": [
+        {
+          "actual": null,
+          "class": "finding",
+          "consequences": [],
+          "doc": "web/REFERENCE.md#refusals",
+          "expected": null,
+          "fixes": [
+            {
+              "action": {
+                "argv": [
+                  "exact",
+                  "--static-web",
+                  "build",
+                  "APP",
+                  "--out",
+                  "DIRECTORY"
+                ],
+                "kind": "command"
+              },
+              "applicability": "none",
+              "title": "Give the standalone document one constant viewport policy"
+            }
+          ],
+          "host_fact": {
+            "fact": "This emitter supports static elements, declared URL/resource snapshots, document links, scalar action parameters, text input and declared asynchronous list resources.",
+            "host": "web"
+          },
+          "id": "web.static-required",
+          "lost": "No site is published.",
+          "message": "viewport-fit needs constant document metadata",
+          "range": {
+            "column": 5,
+            "end": 4304,
+            "file": "apple-navigation/app.contract",
+            "line": 33,
+            "start": 685
+          },
+          "related": [],
+          "severity": "error"
+        }
+      ],
+      "index_exists": false,
+      "output": "apple-navigation",
+      "web_build_exit": 1,
+      "contract": "apps/apple-navigation/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__apple-navigation__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "a5f128f66b9aabf992b72e908ed4a1a97e4a4ba8c68c192f3540c96ad9851fdc",
+        "uniform_frame": false
+      }
+    },
+    {
+      "app": "apple-tabs",
+      "findings": [],
+      "index_exists": true,
+      "output": "apple-tabs",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "apple-tabs-240x240.png",
+          "sha256": "febb10d34412a511f402256de24b382d9be0ce7d448cf3a78d1b7eb3185ed346",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 32,
+            "buttons": 5,
+            "links": 0
+          },
+          "page_errors": []
+        },
+        {
+          "viewport": [
+            390,
+            844
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "apple-tabs-390x844.png",
+          "sha256": "50ca92bd184847a543ae9913ab57e9c3a1aa1bf556daf4dce3f23d450e6046cc",
+          "metrics": {
+            "innerWidth": 390,
+            "innerHeight": 844,
+            "scrollWidth": 390,
+            "scrollHeight": 844,
+            "textLength": 32,
+            "buttons": 5,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/apple-tabs/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__apple-tabs__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "b6e99193764c1eac74db538cbbd81e4b498754835b29cad53881a865ca8757ab",
+        "uniform_frame": false
+      },
+      "index_sha256": "c690a6a8ed03647c1ce4aa11c3b180d9850bd1c1786a6b5f615174f28f60c909"
+    },
+    {
+      "app": "apple-text",
+      "findings": [
+        {
+          "actual": null,
+          "class": "finding",
+          "consequences": [],
+          "doc": "web/REFERENCE.md#refusals",
+          "expected": null,
+          "fixes": [
+            {
+              "action": {
+                "argv": [
+                  "exact",
+                  "--static-web",
+                  "build",
+                  "APP",
+                  "--out",
+                  "DIRECTORY"
+                ],
+                "kind": "command"
+              },
+              "applicability": "none",
+              "title": "Declare a literal path with render=build"
+            }
+          ],
+          "host_fact": {
+            "fact": "This emitter supports static elements, declared URL/resource snapshots, document links, scalar action parameters, text input and declared asynchronous list resources.",
+            "host": "web"
+          },
+          "id": "web.static-required",
+          "lost": "No site is published.",
+          "message": "Route / needs request-time route enumeration",
+          "range": null,
+          "related": [],
+          "severity": "error"
+        }
+      ],
+      "index_exists": false,
+      "output": "apple-text",
+      "web_build_exit": 1,
+      "contract": "apps/apple-text/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__apple-text__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "c0430910fd0ae9ed162338d876e91bea6b9d6c74376f1cd48c75218bf577d899",
+        "uniform_frame": false
+      }
+    },
+    {
+      "app": "apple-vectors",
+      "findings": [],
+      "index_exists": true,
+      "output": "apple-vectors",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "apple-vectors-240x240.png",
+          "sha256": "eb08b6e41ab7c15155ef3eb1281c025999ba4c1e257cce25e34db9debd4a2c73",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 556,
+            "textLength": 73,
+            "buttons": 4,
+            "links": 0
+          },
+          "page_errors": []
+        },
+        {
+          "viewport": [
+            390,
+            844
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "apple-vectors-390x844.png",
+          "sha256": "424dccd698c61d54465d80bcfcb045be4155c987aa2c6e4d7a77ec3924c84488",
+          "metrics": {
+            "innerWidth": 390,
+            "innerHeight": 844,
+            "scrollWidth": 390,
+            "scrollHeight": 844,
+            "textLength": 73,
+            "buttons": 4,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/apple-vectors/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__apple-vectors__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "3c4ff019cfb9bf2b41c9e41760ef82d4e1622ccce7436c556b7d9e68ebb4862d",
+        "uniform_frame": false
+      },
+      "index_sha256": "de965f0aaf17596004721d04a23549866bd5b4f55f1c09b485f0a928cfad1afb"
+    },
+    {
+      "app": "badge",
+      "findings": [
+        {
+          "actual": "/packages/0",
+          "class": "finding",
+          "consequences": [],
+          "doc": "web/REFERENCE.md#refusals",
+          "expected": null,
+          "fixes": [
+            {
+              "action": {
+                "argv": [
+                  "exact",
+                  "--static-web",
+                  "build",
+                  "APP",
+                  "--out",
+                  "DIRECTORY"
+                ],
+                "kind": "command"
+              },
+              "applicability": "none",
+              "title": "Remove `local/cropper` for `web` or choose a supported target. local/cropper needs a web implementation under modules/cropper/web/"
+            }
+          ],
+          "host_fact": {
+            "fact": "This emitter supports static elements, declared URL/resource snapshots, document links, scalar action parameters, text input and declared asynchronous list resources.",
+            "host": "web"
+          },
+          "id": "contract-module-target-unsupported",
+          "lost": "No site is published.",
+          "message": "/packages/0: Remove `local/cropper` for `web` or choose a supported target. local/cropper needs a web implementation under modules/cropper/web/",
+          "range": {
+            "column": 1,
+            "end": 91,
+            "file": "app.json",
+            "line": 1,
+            "start": 0
+          },
+          "related": [],
+          "severity": "error"
+        }
+      ],
+      "index_exists": false,
+      "output": "badge",
+      "web_build_exit": 1,
+      "contract": "apps/badge/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__badge__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "4e1fc3903702bf6c4d26e781fd0774da8f365cc91db848fe0190d8f12d40440a",
+        "uniform_frame": false
+      }
+    },
+    {
+      "app": "caltrain",
+      "findings": [
+        {
+          "actual": null,
+          "class": "finding",
+          "consequences": [],
+          "doc": "web/REFERENCE.md#refusals",
+          "expected": null,
+          "fixes": [
+            {
+              "action": {
+                "argv": [
+                  "cargo",
+                  "build",
+                  "--release",
+                  "-p",
+                  "exact-web-bake"
+                ],
+                "kind": "command"
+              },
+              "applicability": "none",
+              "title": "Build exact-web-bake beside exact"
+            }
+          ],
+          "host_fact": null,
+          "id": "web.rust-bake-tool",
+          "lost": "No site is published.",
+          "message": "App source board: Cannot start exact-web-bake: No such file or directory (os error 2)",
+          "range": {
+            "column": 3,
+            "end": 6949,
+            "file": "caltrain/app.contract",
+            "line": 171,
+            "start": 6941
+          },
+          "related": [],
+          "severity": "error"
+        }
+      ],
+      "index_exists": false,
+      "output": "caltrain",
+      "web_build_exit": 1,
+      "contract": "apps/caltrain/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__caltrain__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "f43da0e1b534e3fdf9c2d58ff0eb738176700f8da91639c34558cdc63a924b22",
+        "uniform_frame": false
+      }
+    },
+    {
+      "app": "chat",
+      "findings": [
+        {
+          "actual": null,
+          "class": "finding",
+          "consequences": [],
+          "doc": "web/REFERENCE.md#refusals",
+          "expected": null,
+          "fixes": [
+            {
+              "action": {
+                "argv": [
+                  "exact",
+                  "--static-web",
+                  "build",
+                  "APP",
+                  "--out",
+                  "DIRECTORY"
+                ],
+                "kind": "command"
+              },
+              "applicability": "none",
+              "title": "Use a declared source or export a pure named function from app.ts"
+            }
+          ],
+          "host_fact": {
+            "fact": "This emitter supports static elements, declared URL/resource snapshots, document links, scalar action parameters, text input and declared asynchronous list resources.",
+            "host": "web"
+          },
+          "id": "web.static-required",
+          "lost": "No site is published.",
+          "message": "App source conversationText cannot be specialised: app.ts does not export `conversationText`",
+          "range": {
+            "column": 3,
+            "end": 959,
+            "file": "chat/app.contract",
+            "line": 40,
+            "start": 951
+          },
+          "related": [],
+          "severity": "error"
+        }
+      ],
+      "index_exists": false,
+      "output": "chat",
+      "web_build_exit": 1,
+      "contract": "apps/chat/app.contract",
+      "cpu_reference": null
+    },
+    {
+      "app": "chronobounce",
+      "findings": [],
+      "index_exists": true,
+      "output": "chronobounce",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "chronobounce-240x240.png",
+          "sha256": "e64971a06e45f2a555f2f434523c2edba5c97806db85a9fe2e70361daa221883",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 87,
+            "buttons": 5,
+            "links": 0
+          },
+          "page_errors": []
+        },
+        {
+          "viewport": [
+            390,
+            844
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "chronobounce-390x844.png",
+          "sha256": "2cfb5e5916e9c5c4aeb41556977497b9c9b0662561361fc2234e8a12a02a65cf",
+          "metrics": {
+            "innerWidth": 390,
+            "innerHeight": 844,
+            "scrollWidth": 390,
+            "scrollHeight": 844,
+            "textLength": 87,
+            "buttons": 5,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/chronobounce/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__chronobounce__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "52cf1ef4f48ab1c8ae73ba5782096b7bc33d9533ba07f6476da888833a474d6f",
+        "uniform_frame": false
+      },
+      "index_sha256": "e44d7143cba3be2f504c330f9caf81a936d16eb3b778c9e6681f9a3f5234c8c5"
+    },
+    {
+      "app": "duo-lab",
+      "findings": [
+        {
+          "actual": null,
+          "class": "finding",
+          "consequences": [],
+          "doc": "web/REFERENCE.md#refusals",
+          "expected": null,
+          "fixes": [
+            {
+              "action": {
+                "argv": [
+                  "cargo",
+                  "build",
+                  "--release",
+                  "-p",
+                  "exact-web-bake"
+                ],
+                "kind": "command"
+              },
+              "applicability": "none",
+              "title": "Build exact-web-bake beside exact"
+            }
+          ],
+          "host_fact": null,
+          "id": "web.rust-bake-tool",
+          "lost": "No site is published.",
+          "message": "App source document: Cannot start exact-web-bake: No such file or directory (os error 2)",
+          "range": {
+            "column": 3,
+            "end": 5863,
+            "file": "duo-lab/app.contract",
+            "line": 172,
+            "start": 5855
+          },
+          "related": [],
+          "severity": "error"
+        }
+      ],
+      "index_exists": false,
+      "output": "duo-lab",
+      "web_build_exit": 1,
+      "contract": "apps/duo-lab/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__duo-lab__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "8f5fe3e48c5ebb66b1a15f1b98dd96233d8429b8ffd125449fbef88cb417e3a8",
+        "uniform_frame": false
+      }
+    },
+    {
+      "app": "fieldbook",
+      "findings": [
+        {
+          "actual": null,
+          "class": "finding",
+          "consequences": [],
+          "doc": "web/REFERENCE.md#refusals",
+          "expected": null,
+          "fixes": [
+            {
+              "action": {
+                "argv": [
+                  "exact",
+                  "--static-web",
+                  "build",
+                  "APP",
+                  "--out",
+                  "DIRECTORY"
+                ],
+                "kind": "command"
+              },
+              "applicability": "none",
+              "title": "Use a declared source or export a pure named function from app.ts"
+            }
+          ],
+          "host_fact": {
+            "fact": "This emitter supports static elements, declared URL/resource snapshots, document links, scalar action parameters, text input and declared asynchronous list resources.",
+            "host": "web"
+          },
+          "id": "web.static-required",
+          "lost": "No site is published.",
+          "message": "App source checkpointDraft cannot be specialised: top-level mutable collection/object is forbidden in app.ts; wrap constant literals in Object.freeze(...) or construct them inside functions",
+          "range": null,
+          "related": [],
+          "severity": "error"
+        }
+      ],
+      "index_exists": false,
+      "output": "fieldbook",
+      "web_build_exit": 1,
+      "contract": "apps/fieldbook/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__fieldbook__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "28fbf6af8d552aac3700feb9d4caff905588df5a6d6b3cc434f9d78c6a3ab909",
+        "uniform_frame": false
+      }
+    },
+    {
+      "app": "files",
+      "findings": [
+        {
+          "actual": null,
+          "class": "finding",
+          "consequences": [],
+          "doc": "web/REFERENCE.md#refusals",
+          "expected": null,
+          "fixes": [
+            {
+              "action": {
+                "argv": [
+                  "exact",
+                  "--static-web",
+                  "build",
+                  "APP",
+                  "--out",
+                  "DIRECTORY"
+                ],
+                "kind": "command"
+              },
+              "applicability": "none",
+              "title": "Give this source fixed publication arguments without refresh or use a declared source"
+            }
+          ],
+          "host_fact": {
+            "fact": "This emitter supports static elements, declared URL/resource snapshots, document links, scalar action parameters, text input and declared asynchronous list resources.",
+            "host": "web"
+          },
+          "id": "web.static-required",
+          "lost": "No site is published.",
+          "message": "App source filePicture needs a carrier: no specialisable app.ts for this resource",
+          "range": {
+            "column": 3,
+            "end": 5708,
+            "file": "files/app.contract",
+            "line": 138,
+            "start": 5700
+          },
+          "related": [],
+          "severity": "error"
+        }
+      ],
+      "index_exists": false,
+      "output": "files",
+      "web_build_exit": 1,
+      "contract": "apps/files/app.contract",
+      "cpu_reference": null
+    },
+    {
+      "app": "forma-starter",
+      "findings": [],
+      "index_exists": true,
+      "output": "forma-starter",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "forma-starter-240x240.png",
+          "sha256": "b0b07421d07ada4c8b233ce3c549d8e959598c6c9f04984d036b4c9ff1def06c",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 250,
+            "textLength": 61,
+            "buttons": 4,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/forma-starter/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__forma-starter__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "c6050058a08dd129450706a260c82a89c02a279cc28c91939788f77807a66ce3",
+        "uniform_frame": false
+      },
+      "index_sha256": "499c3a565f8d82578fceede17a4d994ef3c3f160e0a15353c4767b0dd62b4d2f"
+    },
+    {
+      "app": "frame",
+      "findings": [
+        {
+          "actual": "/packages/0",
+          "class": "finding",
+          "consequences": [],
+          "doc": "web/REFERENCE.md#refusals",
+          "expected": null,
+          "fixes": [
+            {
+              "action": {
+                "argv": [
+                  "exact",
+                  "--static-web",
+                  "build",
+                  "APP",
+                  "--out",
+                  "DIRECTORY"
+                ],
+                "kind": "command"
+              },
+              "applicability": "none",
+              "title": "Remove `local/camera` for `web` or choose a supported target. local/camera needs a web implementation under modules/camera/web/"
+            }
+          ],
+          "host_fact": {
+            "fact": "This emitter supports static elements, declared URL/resource snapshots, document links, scalar action parameters, text input and declared asynchronous list resources.",
+            "host": "web"
+          },
+          "id": "contract-module-target-unsupported",
+          "lost": "No site is published.",
+          "message": "/packages/0: Remove `local/camera` for `web` or choose a supported target. local/camera needs a web implementation under modules/camera/web/",
+          "range": {
+            "column": 1,
+            "end": 508,
+            "file": "app.json",
+            "line": 1,
+            "start": 0
+          },
+          "related": [],
+          "severity": "error"
+        }
+      ],
+      "index_exists": false,
+      "output": "frame",
+      "web_build_exit": 1,
+      "contract": "apps/frame/app.contract",
+      "cpu_reference": null
+    },
+    {
+      "app": "hello",
+      "findings": [],
+      "index_exists": true,
+      "output": "hello",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "hello-240x240.png",
+          "sha256": "03ad95ce8d319d5a68c794a516265c2f55d1300869ec3c7d40e8452256cb5894",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 11,
+            "buttons": 0,
+            "links": 0
+          },
+          "page_errors": []
+        },
+        {
+          "viewport": [
+            390,
+            844
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "hello-390x844.png",
+          "sha256": "8b1c1972900a605cd394c9d0aae18ddeb6b1c2de61e4bee5280285498f618525",
+          "metrics": {
+            "innerWidth": 390,
+            "innerHeight": 844,
+            "scrollWidth": 390,
+            "scrollHeight": 844,
+            "textLength": 11,
+            "buttons": 0,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/hello/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__hello__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "a0d656957088b7177258601b504922a2e1ed9357966dc61cfc74b19e5c1edb78",
+        "uniform_frame": false
+      },
+      "index_sha256": "3c036366e12f6f78f9f9b7d940161b006b8efb406ac2208ddff809c272f11c09"
+    },
+    {
+      "app": "local-chat",
+      "findings": [
+        {
+          "actual": null,
+          "class": "finding",
+          "consequences": [],
+          "doc": "web/REFERENCE.md#refusals",
+          "expected": null,
+          "fixes": [
+            {
+              "action": {
+                "argv": [
+                  "exact",
+                  "--static-web",
+                  "build",
+                  "APP",
+                  "--out",
+                  "DIRECTORY"
+                ],
+                "kind": "command"
+              },
+              "applicability": "none",
+              "title": "Build ndjson_posts with the Windows local-stream host. This target accepts only single replies to POST."
+            }
+          ],
+          "host_fact": {
+            "fact": "This emitter supports static elements, declared URL/resource snapshots, document links, scalar action parameters, text input and declared asynchronous list resources.",
+            "host": "web"
+          },
+          "id": "ndjson-post-target",
+          "lost": "No site is published.",
+          "message": "Build ndjson_posts with the Windows local-stream host. This target accepts only single replies to POST.",
+          "range": {
+            "column": 1,
+            "end": 334,
+            "file": "app.json",
+            "line": 1,
+            "start": 0
+          },
+          "related": [],
+          "severity": "error"
+        }
+      ],
+      "index_exists": false,
+      "output": "local-chat",
+      "web_build_exit": 1,
+      "contract": "apps/local-chat/app.contract",
+      "cpu_reference": null
+    },
+    {
+      "app": "navigation-forms",
+      "findings": [],
+      "index_exists": true,
+      "output": "navigation-forms",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "navigation-forms-240x240.png",
+          "sha256": "be487ba19128ad31565a8dc002674c6e3dd520c70e685ce8062c59f289a9e26b",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 20,
+            "buttons": 6,
+            "links": 0
+          },
+          "page_errors": []
+        },
+        {
+          "viewport": [
+            390,
+            844
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "navigation-forms-390x844.png",
+          "sha256": "d2ea1495725abc0bae382ef89a73bdd9be80943e84699a071f7c49dbc27fa341",
+          "metrics": {
+            "innerWidth": 390,
+            "innerHeight": 844,
+            "scrollWidth": 390,
+            "scrollHeight": 844,
+            "textLength": 20,
+            "buttons": 6,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/navigation-forms/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__navigation-forms__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "c6d84571e200436c436cca9cdff0492b5ec4d12a82d48cdacdee579b1fdf4c1b",
+        "uniform_frame": false
+      },
+      "index_sha256": "3046eb5096e229045cd31b30ea51b4b9b49a1a875c120a775272fcdb3517cf39"
+    },
+    {
+      "app": "notes",
+      "findings": [],
+      "index_exists": true,
+      "output": "notes",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "notes-240x240.png",
+          "sha256": "239d56b0f9aafd40871e91020be7cc114e525a41e6e36e0c2a46166affe784ff",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 35,
+            "buttons": 1,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/notes/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__notes__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "36be38250633cb5c6a107a11cec858fbb43daf14dc20af3d21f7a477a668083f",
+        "uniform_frame": true
+      },
+      "index_sha256": "13ff07034ab0fa1335fba63fd8ddac99907587a228d3fe7f09654affa6a7e888"
+    },
+    {
+      "app": "notes/document",
+      "findings": [
+        {
+          "actual": null,
+          "class": "environment",
+          "consequences": [],
+          "doc": "web/REFERENCE.md#refusals",
+          "expected": null,
+          "fixes": [
+            {
+              "action": {
+                "argv": [
+                  "exact",
+                  "--static-web",
+                  "build",
+                  "APP",
+                  "--out",
+                  "DIRECTORY"
+                ],
+                "kind": "command"
+              },
+              "applicability": "none",
+              "title": "Provide the app manifest with its name"
+            }
+          ],
+          "host_fact": {
+            "fact": "This emitter supports static elements, declared URL/resource snapshots, document links, scalar action parameters, text input and declared asynchronous list resources.",
+            "host": "web"
+          },
+          "id": "web.environment",
+          "lost": "No site is published.",
+          "message": "Cannot read app.json",
+          "range": null,
+          "related": [],
+          "severity": "error"
+        }
+      ],
+      "index_exists": false,
+      "output": "notes__document",
+      "web_build_exit": 3,
+      "contract": "apps/notes/document/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__notes__document__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "95f1fa6ffe894a30055377185151d1b12a685c58df81d01a83a5284ea49f8584",
+        "uniform_frame": false
+      }
+    },
+    {
+      "app": "notes/fixtures/local",
+      "findings": [
+        {
+          "actual": null,
+          "class": "finding",
+          "consequences": [],
+          "doc": "web/REFERENCE.md#refusals",
+          "expected": null,
+          "fixes": [
+            {
+              "action": {
+                "argv": [
+                  "exact",
+                  "--static-web",
+                  "build",
+                  "APP",
+                  "--out",
+                  "DIRECTORY"
+                ],
+                "kind": "command"
+              },
+              "applicability": "none",
+              "title": "Repair the Contract source at the compiler's range"
+            }
+          ],
+          "host_fact": {
+            "fact": "This emitter supports static elements, declared URL/resource snapshots, document links, scalar action parameters, text input and declared asynchronous list resources.",
+            "host": "web"
+          },
+          "id": "web.input-invalid",
+          "lost": "No site is published.",
+          "message": "this target cannot open the origin collection `notes`",
+          "range": {
+            "column": 1,
+            "end": 324,
+            "file": "app.contract",
+            "line": 11,
+            "start": 314
+          },
+          "related": [],
+          "severity": "error"
+        }
+      ],
+      "index_exists": false,
+      "output": "notes__fixtures__local",
+      "web_build_exit": 1,
+      "contract": "apps/notes/fixtures/local/app.contract",
+      "cpu_reference": null
+    },
+    {
+      "app": "notes/release",
+      "findings": [
+        {
+          "actual": null,
+          "class": "finding",
+          "consequences": [],
+          "doc": "web/REFERENCE.md#refusals",
+          "expected": null,
+          "fixes": [
+            {
+              "action": {
+                "argv": [
+                  "exact",
+                  "--static-web",
+                  "build",
+                  "APP",
+                  "--out",
+                  "DIRECTORY"
+                ],
+                "kind": "command"
+              },
+              "applicability": "none",
+              "title": "Repair the Contract source at the compiler's range"
+            }
+          ],
+          "host_fact": {
+            "fact": "This emitter supports static elements, declared URL/resource snapshots, document links, scalar action parameters, text input and declared asynchronous list resources.",
+            "host": "web"
+          },
+          "id": "web.input-invalid",
+          "lost": "No site is published.",
+          "message": "this target cannot open the origin collection `notes`",
+          "range": {
+            "column": 1,
+            "end": 497,
+            "file": "app.contract",
+            "line": 36,
+            "start": 487
+          },
+          "related": [],
+          "severity": "error"
+        }
+      ],
+      "index_exists": false,
+      "output": "notes__release",
+      "web_build_exit": 1,
+      "contract": "apps/notes/release/app.contract",
+      "cpu_reference": null
+    },
+    {
+      "app": "plant-life",
+      "findings": [],
+      "index_exists": true,
+      "output": "plant-life",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "plant-life-240x240.png",
+          "sha256": "9a89755f6c60ab0acd207fc76d977459e7312d986a6cc5c0b946c0efbc4d564d",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 142,
+            "buttons": 11,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/plant-life/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__plant-life__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "3e01753bd8e0a1f2a4fdbbf53ed273c528cdc5dbf9fdd8e3d247a4843adca3e4",
+        "uniform_frame": false
+      },
+      "index_sha256": "f9c105c647a454a1a8878ce4bc55f8a439ec0ed926ea08f3802dbc54c5593d76"
+    },
+    {
+      "app": "player",
+      "findings": [
+        {
+          "actual": null,
+          "class": "finding",
+          "consequences": [],
+          "doc": "web/REFERENCE.md#refusals",
+          "expected": null,
+          "fixes": [
+            {
+              "action": {
+                "argv": [
+                  "exact",
+                  "--static-web",
+                  "build",
+                  "APP",
+                  "--out",
+                  "DIRECTORY"
+                ],
+                "kind": "command"
+              },
+              "applicability": "none",
+              "title": "Give this source fixed publication arguments without refresh or use a declared source"
+            }
+          ],
+          "host_fact": {
+            "fact": "This emitter supports static elements, declared URL/resource snapshots, document links, scalar action parameters, text input and declared asynchronous list resources.",
+            "host": "web"
+          },
+          "id": "web.static-required",
+          "lost": "No site is published.",
+          "message": "App source playlist needs a carrier: no specialisable app.ts for this resource",
+          "range": {
+            "column": 3,
+            "end": 1049,
+            "file": "player/app.contract",
+            "line": 48,
+            "start": 1041
+          },
+          "related": [],
+          "severity": "error"
+        }
+      ],
+      "index_exists": false,
+      "output": "player",
+      "web_build_exit": 1,
+      "contract": "apps/player/app.contract",
+      "cpu_reference": null
+    },
+    {
+      "app": "process-identity",
+      "findings": [
+        {
+          "actual": null,
+          "class": "finding",
+          "consequences": [],
+          "doc": "web/REFERENCE.md#refusals",
+          "expected": null,
+          "fixes": [
+            {
+              "action": {
+                "argv": [
+                  "exact",
+                  "--static-web",
+                  "build",
+                  "APP",
+                  "--out",
+                  "DIRECTORY"
+                ],
+                "kind": "command"
+              },
+              "applicability": "none",
+              "title": "Use a declared source or export a pure named function from app.ts"
+            }
+          ],
+          "host_fact": {
+            "fact": "This emitter supports static elements, declared URL/resource snapshots, document links, scalar action parameters, text input and declared asynchronous list resources.",
+            "host": "web"
+          },
+          "id": "web.static-required",
+          "lost": "No site is published.",
+          "message": "App source readHost cannot be specialised: missing bin/esbuild under /home/agent/.cache/exact/ts-tools/esbuild-0.28.2-tsc-7.0.2; set `EXACT_TS_TOOLS_DIR` to the TypeScript tools directory",
+          "range": {
+            "column": 3,
+            "end": 25,
+            "file": "process-identity/app.contract",
+            "line": 2,
+            "start": 17
+          },
+          "related": [],
+          "severity": "error"
+        }
+      ],
+      "index_exists": false,
+      "output": "process-identity",
+      "web_build_exit": 1,
+      "contract": "apps/process-identity/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__process-identity__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "d3451948fe59aa42fcc970b2b0a9e421d7cb7b9a2a762581787fc8b1aefb59e7",
+        "uniform_frame": false
+      }
+    },
+    {
+      "app": "product-tabs",
+      "findings": [
+        {
+          "actual": "prop `href` (binding:131)",
+          "class": "finding",
+          "consequences": [],
+          "doc": "web/REFERENCE.md#refusals",
+          "expected": null,
+          "fixes": [
+            {
+              "action": {
+                "argv": [
+                  "exact",
+                  "--static-web",
+                  "build",
+                  "APP",
+                  "--out",
+                  "DIRECTORY"
+                ],
+                "kind": "command"
+              },
+              "applicability": "none",
+              "title": "Remove the named requirement or add its web lowering"
+            }
+          ],
+          "host_fact": {
+            "fact": "This emitter supports static elements, declared URL/resource snapshots, document links, scalar action parameters, text input and declared asynchronous list resources.",
+            "host": "web"
+          },
+          "id": "web.static-required",
+          "lost": "No site is published.",
+          "message": "Unreachable link /returns",
+          "range": {
+            "column": 7,
+            "end": 2666,
+            "file": "product-tabs/app.contract",
+            "line": 58,
+            "start": 2580
+          },
+          "related": [],
+          "severity": "error"
+        }
+      ],
+      "index_exists": false,
+      "output": "product-tabs",
+      "web_build_exit": 1,
+      "contract": "apps/product-tabs/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__product-tabs__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "254a34bb8fac8b71f35d1cae5520691a0e0dba412d7022a57669d084896d0d7c",
+        "uniform_frame": false
+      }
+    },
+    {
+      "app": "sdui-demo",
+      "findings": [],
+      "index_exists": true,
+      "output": "sdui-demo",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "sdui-demo-240x240.png",
+          "sha256": "a0ee53442b62ebf1bc61bbee83b6e2072c0e46d89099ccaa14b6aa9065e700bb",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 322,
+            "buttons": 0,
+            "links": 6
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/sdui-demo/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__sdui-demo__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "43ac316d970b1da73b88389aad5fb0fe1a5ee8151387a57faae1fc9cfb5513b6",
+        "uniform_frame": false
+      },
+      "index_sha256": "0cf191152c250c2012f69621cca9f2b06596a2e542a2122c598a4c1801ec70d7"
+    },
+    {
+      "app": "sheet",
+      "findings": [
+        {
+          "actual": null,
+          "class": "finding",
+          "consequences": [],
+          "doc": "web/REFERENCE.md#refusals",
+          "expected": null,
+          "fixes": [
+            {
+              "action": {
+                "argv": [
+                  "exact",
+                  "--static-web",
+                  "build",
+                  "APP",
+                  "--out",
+                  "DIRECTORY"
+                ],
+                "kind": "command"
+              },
+              "applicability": "none",
+              "title": "Use a declared source or export a pure named function from app.ts"
+            }
+          ],
+          "host_fact": {
+            "fact": "This emitter supports static elements, declared URL/resource snapshots, document links, scalar action parameters, text input and declared asynchronous list resources.",
+            "host": "web"
+          },
+          "id": "web.static-required",
+          "lost": "No site is published.",
+          "message": "App source calculate cannot be specialised: top-level mutable collection/object is forbidden in app.ts; wrap constant literals in Object.freeze(...) or construct them inside functions",
+          "range": {
+            "column": 3,
+            "end": 3827,
+            "file": "sheet/app.contract",
+            "line": 132,
+            "start": 3819
+          },
+          "related": [],
+          "severity": "error"
+        }
+      ],
+      "index_exists": false,
+      "output": "sheet",
+      "web_build_exit": 1,
+      "contract": "apps/sheet/app.contract",
+      "cpu_reference": null
+    },
+    {
+      "app": "shop",
+      "findings": [
+        {
+          "actual": null,
+          "class": "finding",
+          "consequences": [],
+          "doc": "web/REFERENCE.md#refusals",
+          "expected": null,
+          "fixes": [
+            {
+              "action": {
+                "argv": [
+                  "exact",
+                  "--static-web",
+                  "build",
+                  "APP",
+                  "--out",
+                  "DIRECTORY"
+                ],
+                "kind": "command"
+              },
+              "applicability": "none",
+              "title": "Check the module declaration in app.json and its implementation in app.ts, modules/web or modules/packages"
+            }
+          ],
+          "host_fact": {
+            "fact": "This emitter supports static elements, declared URL/resource snapshots, document links, scalar action parameters, text input and declared asynchronous list resources.",
+            "host": "web"
+          },
+          "id": "web.input-invalid",
+          "lost": "No site is published.",
+          "message": "local/item-code: missing bin/esbuild under /home/agent/.cache/exact/ts-tools/esbuild-0.28.2-tsc-7.0.2; set `EXACT_TS_TOOLS_DIR` to the TypeScript tools directory",
+          "range": null,
+          "related": [],
+          "severity": "error"
+        }
+      ],
+      "index_exists": false,
+      "output": "shop",
+      "web_build_exit": 1,
+      "contract": "apps/shop/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__shop__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "0c21ba1678ba41b51706a6d612a0634406442e53c0fa71861bb52c4c3df12b2c",
+        "uniform_frame": false
+      }
+    },
+    {
+      "app": "stocktake",
+      "findings": [
+        {
+          "actual": null,
+          "class": "finding",
+          "consequences": [],
+          "doc": "web/REFERENCE.md#refusals",
+          "expected": null,
+          "fixes": [
+            {
+              "action": {
+                "argv": [
+                  "exact",
+                  "--static-web",
+                  "build",
+                  "APP",
+                  "--out",
+                  "DIRECTORY"
+                ],
+                "kind": "command"
+              },
+              "applicability": "none",
+              "title": "Check the module declaration in app.json and its implementation in app.ts, modules/web or modules/packages"
+            }
+          ],
+          "host_fact": {
+            "fact": "This emitter supports static elements, declared URL/resource snapshots, document links, scalar action parameters, text input and declared asynchronous list resources.",
+            "host": "web"
+          },
+          "id": "web.input-invalid",
+          "lost": "No site is published.",
+          "message": "local/camera: missing bin/esbuild under /home/agent/.cache/exact/ts-tools/esbuild-0.28.2-tsc-7.0.2; set `EXACT_TS_TOOLS_DIR` to the TypeScript tools directory",
+          "range": null,
+          "related": [],
+          "severity": "error"
+        }
+      ],
+      "index_exists": false,
+      "output": "stocktake",
+      "web_build_exit": 1,
+      "contract": "apps/stocktake/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__stocktake__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "19f331baddec9e94918fb873a95ff9aeea5d19cf74337c42eb6349f371fb587d",
+        "uniform_frame": false
+      }
+    },
+    {
+      "app": "studio",
+      "findings": [],
+      "index_exists": true,
+      "output": "studio",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "studio-240x240.png",
+          "sha256": "890a5dbcfd2ce62612b6226ae647954485118115287f399c21ddf71905a59f0a",
+          "metrics": {
+            "innerWidth": 340,
+            "innerHeight": 340,
+            "scrollWidth": 340,
+            "scrollHeight": 340,
+            "textLength": 25,
+            "buttons": 1,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/studio/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__studio__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "d5fabc994151b9849b6191a23750af26a2232b4c88a6ad4e79c126b80d6a589d",
+        "uniform_frame": false
+      },
+      "index_sha256": "8354d0fe1b46cb7b30e19fd2c516df0d672bddb191c272a2484b93873606bd7c"
+    },
+    {
+      "app": "tier2-text",
+      "findings": [
+        {
+          "actual": null,
+          "class": "environment",
+          "consequences": [],
+          "doc": "web/REFERENCE.md#refusals",
+          "expected": null,
+          "fixes": [
+            {
+              "action": {
+                "argv": [
+                  "exact",
+                  "--static-web",
+                  "build",
+                  "APP",
+                  "--out",
+                  "DIRECTORY"
+                ],
+                "kind": "command"
+              },
+              "applicability": "none",
+              "title": "Provide the app manifest with its name"
+            }
+          ],
+          "host_fact": {
+            "fact": "This emitter supports static elements, declared URL/resource snapshots, document links, scalar action parameters, text input and declared asynchronous list resources.",
+            "host": "web"
+          },
+          "id": "web.environment",
+          "lost": "No site is published.",
+          "message": "Cannot read app.json",
+          "range": null,
+          "related": [],
+          "severity": "error"
+        }
+      ],
+      "index_exists": false,
+      "output": "tier2-text",
+      "web_build_exit": 3,
+      "contract": "apps/tier2-text/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__tier2-text__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "2bea667720025b975952018a10b032288ce3f8e7ab0dd801bedd707305e4f840",
+        "uniform_frame": false
+      }
+    },
+    {
+      "app": "vector-swarm",
+      "findings": [],
+      "index_exists": true,
+      "output": "vector-swarm",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "vector-swarm-240x240.png",
+          "sha256": "06a5f6896ce47b828ce9d7c2b033488d125d13c5f3513c7fec697f554f21f58f",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 96,
+            "buttons": 4,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/vector-swarm/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__vector-swarm__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "4151bb78f3365d85deac85c29e0daf96fa694bb4e8e17aae37695131cc1d05f0",
+        "uniform_frame": false
+      },
+      "index_sha256": "2bd3ebe212313a012486c632063b29280325d1eeece286aa108fc10ca72b6fb0"
+    },
+    {
+      "app": "web-fixture",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture-240x240.png",
+          "sha256": "46ab89d3f1a9f2b371d51345c0a4d52b0f2f2f46b279b6bdb0817cd3bb840807",
+          "metrics": {
+            "innerWidth": 960,
+            "innerHeight": 960,
+            "scrollWidth": 960,
+            "scrollHeight": 960,
+            "textLength": 253,
+            "buttons": 0,
+            "links": 7
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "0ae271715d3799919de392ded5dc3e4dc5d14ace8e91df20cf526c271a23cf62",
+        "uniform_frame": false
+      },
+      "index_sha256": "5839b0380d67055a7d3b9a618bd449d69d82a19399add6632d5ac98318f1f9bc"
+    },
+    {
+      "app": "web-fixture/back-hint",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__back-hint",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__back-hint-240x240.png",
+          "sha256": "825542d5b81489e34a0cb7001c82c56f91f2e229ef2d8a5b05b9e91c96453b2e",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 15,
+            "buttons": 0,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/back-hint/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__back-hint__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "0951600eee9788194ac512f775972448d22b21c61a20676c54eebdfe94a37e0a",
+        "uniform_frame": false
+      },
+      "index_sha256": "d453a4330f0ca03ff0963b1e009567eb54b68634ce937cce2505d597e2003fc3"
+    },
+    {
+      "app": "web-fixture/clock",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__clock",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__clock-240x240.png",
+          "sha256": "944182fd45de4c103e22d4febeab0963f4320351f4dc5de92efd198d0f99cc73",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 52,
+            "buttons": 1,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/clock/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__clock__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "d4ec3263954f52534f747c629edd5235795049ba66afa3423af4fce2c64f65ad",
+        "uniform_frame": false
+      },
+      "index_sha256": "6551152af87ce0bef5aaa22cb607be3f88439ff444d72c50299acb217da4dd40"
+    },
+    {
+      "app": "web-fixture/counter",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__counter",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__counter-240x240.png",
+          "sha256": "fddf0e7362d5c26582f02d00212b9fb99a45ec3d5e4c967fabfd6e1bae4aa682",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 31,
+            "buttons": 0,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/counter/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__counter__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "2184dfef309ca509be0a5046f4518f787ae7dbadd302df9a7d18d3d84aba2846",
+        "uniform_frame": false
+      },
+      "index_sha256": "bc62d189eb7744ec9b743588ebad5c3212676c1e8489aabd95d0c3709d072fea"
+    },
+    {
+      "app": "web-fixture/data",
+      "findings": [
+        {
+          "actual": null,
+          "class": "finding",
+          "consequences": [],
+          "doc": "diag/REFERENCE.md#web.ts-check-skipped",
+          "expected": null,
+          "fixes": [],
+          "host_fact": null,
+          "id": "web.ts-check-skipped",
+          "lost": null,
+          "message": "TypeScript checking of app.ts and its Contract source signatures was skipped. missing bin/esbuild under /home/agent/.cache/exact/ts-tools/esbuild-0.28.2-tsc-7.0.2; set `EXACT_TS_TOOLS_DIR` to the TypeScript tools directory",
+          "range": null,
+          "related": [],
+          "severity": "warning"
+        }
+      ],
+      "index_exists": true,
+      "output": "web-fixture__data",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__data-240x240.png",
+          "sha256": "622c2d0f191aef44a720f41ec0ba31d92e6ab9fea0cf148c0a1633126ee69f6f",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 23,
+            "buttons": 0,
+            "links": 1
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/data/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__data__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "3fe861aa03e062ba6a6c5f0d0e20ca15d2df49c5463aeea858da8a8dfad10a7e",
+        "uniform_frame": false
+      },
+      "index_sha256": "c2b6ab8a2ecadf1b93ea3b3d709bed559333af237d1c31421fb756b04b6ed265"
+    },
+    {
+      "app": "web-fixture/delivery-mount",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__delivery-mount",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__delivery-mount-240x240.png",
+          "sha256": "bbccd622878da4ba87dabe3821f7a7191f1d5d81c70c5ae5739b68239ed98c51",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 252,
+            "textLength": 79,
+            "buttons": 5,
+            "links": 1
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/delivery-mount/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__delivery-mount__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "bae9f8129c00ab672e2052737540346400ac341751ba8a95ce1d62648aaef7ae",
+        "uniform_frame": false
+      },
+      "index_sha256": "daa1a7eef2dbb29a30555e4278ca8d48f2a7835f299260abc079e2f450dcaeff"
+    },
+    {
+      "app": "web-fixture/delivery-turn",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__delivery-turn",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__delivery-turn-240x240.png",
+          "sha256": "bc6542c290b2f8bfdc2fe69959eaa23c9960399c13a89395f870c4c1e82f8a8f",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 44,
+            "buttons": 3,
+            "links": 1
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/delivery-turn/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__delivery-turn__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "b4db24fc9d84d240d839c7422250e34287fc9dab60bb578bec169447c8c5a367",
+        "uniform_frame": false
+      },
+      "index_sha256": "fc1e8a8c3bf1dd14e56b66693cdc74a7b749d78a31e0257d9c65a4e9a84e24e3"
+    },
+    {
+      "app": "web-fixture/delivery-turn/startup",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__delivery-turn__startup",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__delivery-turn__startup-240x240.png",
+          "sha256": "228ae235b742c3f607a64f31a5d5ef94053560ba3f618e63897cc3676933881a",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 25,
+            "buttons": 3,
+            "links": 1
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/delivery-turn/startup/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__delivery-turn__startup__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "41092a72d7319247b769a200441b6ed7d779462184631dc54010e95e0dcb4a76",
+        "uniform_frame": false
+      },
+      "index_sha256": "fd2d39fa5c1adf09dd2ffbb36f04041642f9a118fd286fcd8708b234fda4d01f"
+    },
+    {
+      "app": "web-fixture/dialog-command",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__dialog-command",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__dialog-command-240x240.png",
+          "sha256": "75b44739819dd6da5aa570d1a87bf843db59cb31662c85a23f0c70679d734f2d",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 15,
+            "buttons": 3,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/dialog-command/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__dialog-command__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "8ae789c6c8b1adec5d47cc1460b05c508f11d042c9281eac5c047137213d9883",
+        "uniform_frame": false
+      },
+      "index_sha256": "c4ab450d317edf4788cff870785776214ded99bee616ef0ff633efe7c0a687a4"
+    },
+    {
+      "app": "web-fixture/draft",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__draft",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__draft-240x240.png",
+          "sha256": "e4ffcfdfc0b8066ffe645069ab10f2cf613d732442c3d07fd916067629cb4ad5",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 27,
+            "buttons": 2,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/draft/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__draft__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "c21f891b53eb666c83ec67f57145f77f6c13be1f77e82c46e22c028d093f8480",
+        "uniform_frame": false
+      },
+      "index_sha256": "17a3ded95b532f685890114957581330f17a368bf033f6e382abd3b716b45b9b"
+    },
+    {
+      "app": "web-fixture/dynamic-controls",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__dynamic-controls",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__dynamic-controls-240x240.png",
+          "sha256": "c606168c5be36b970200e8e8ec4cb6d9e32fcdc47e4898e791aef041c5faedce",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 12,
+            "buttons": 2,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/dynamic-controls/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__dynamic-controls__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "26b6ae76507455a1528b6e901c5cf0cf3e5af233d5d6137ce8cdadb355197ad3",
+        "uniform_frame": false
+      },
+      "index_sha256": "63333a444174c9923e084b904134cc1da66a5cffec6c965e6030835e1137cd21"
+    },
+    {
+      "app": "web-fixture/events",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__events",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__events-240x240.png",
+          "sha256": "8ce3708aa8ce53d7170a432a542ee970e020d09f3a5e4b6ac40b100aa138f59c",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 424,
+            "textLength": 23,
+            "buttons": 1,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/events/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__events__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "4b5da932074688f161a257b0b489f4ef45da37848cc44f926bf8396ebc82171d",
+        "uniform_frame": false
+      },
+      "index_sha256": "f9d86b7f694c12d8df50ff873ac9891eca187e9547de1811e02922fb7ba92fd7"
+    },
+    {
+      "app": "web-fixture/expr",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__expr",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__expr-240x240.png",
+          "sha256": "f97143357f1a176dd7dff734895638007d19ccb748a36679610bfbce596ef59f",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 0,
+            "buttons": 0,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/expr/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__expr__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "36be38250633cb5c6a107a11cec858fbb43daf14dc20af3d21f7a477a668083f",
+        "uniform_frame": true
+      },
+      "index_sha256": "78045cf254cc377736d85335262641d72347f9f9fe335260d54d577f4141771d"
+    },
+    {
+      "app": "web-fixture/feed",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__feed",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__feed-240x240.png",
+          "sha256": "11ef7787fc3eb1b8f9ffe37ef1c37f8b6793f54edfe0c6b5db70db0aa0ee7dad",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 49,
+            "buttons": 2,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/feed/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__feed__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "75adcd23f3b61539c5a72f2592f2105c4264334cb7b558e24dc583edcf04c6f4",
+        "uniform_frame": false
+      },
+      "index_sha256": "b3e3793bd3315a24fc24db5dcba32f1519daa3bb532917b5b7e3c5fccac394de"
+    },
+    {
+      "app": "web-fixture/finite-values",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__finite-values",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__finite-values-240x240.png",
+          "sha256": "d4809c7659602ac771e8cf496ef111df98738076b21850a921036eae1226f89e",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 10,
+            "buttons": 1,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/finite-values/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__finite-values__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "d19aacff8c7eeec20743b29371dc163661b73ba0aec47aad7d18fe4cf3749711",
+        "uniform_frame": false
+      },
+      "index_sha256": "447c1017d2fc8333d7c7395c1f857e43d0f50381f3f8ff2b6789e0fe4791816d"
+    },
+    {
+      "app": "web-fixture/form",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__form",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__form-240x240.png",
+          "sha256": "e605d9f526499da86d92bb20a4f6b29bf832f35389ed6ac9771af8a047212193",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 12,
+            "buttons": 1,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/form/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__form__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "1207116c2f7c7b3df2c22169508f3feabe80224d7a98f2528a8699a3fbc85e6b",
+        "uniform_frame": false
+      },
+      "index_sha256": "129fddc1a5cc2cd58876cd5092ad633e546f23bfc4a599810e991414ec21686d"
+    },
+    {
+      "app": "web-fixture/form/items",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__form__items",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__form__items-240x240.png",
+          "sha256": "110c0f2ba472eae9bb0b420674f724ab433037c39f9ac6713d380f8d302dda28",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 29,
+            "buttons": 0,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/form/items/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__form__items__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "4d5602d9c1811af83e1293309c3594599aea7720dc462614ec4acfee923f656b",
+        "uniform_frame": false
+      },
+      "index_sha256": "68c4585b0456652b52996466b6c18fdcff68384a91c3ef49a8b43c7c180c8acf"
+    },
+    {
+      "app": "web-fixture/layout-defaults",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__layout-defaults",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__layout-defaults-240x240.png",
+          "sha256": "7b23c8f12658bdcb5c5f77954cff99121762650e41a1b4dcfd36fe16db89498d",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 0,
+            "buttons": 0,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/layout-defaults/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__layout-defaults__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "7a910f93ea018fd49d0c82276e5297b0ccfbc335e58eb5d0fa26d14dcaa1eef5",
+        "uniform_frame": false
+      },
+      "index_sha256": "f8daee21c620105ad8446a6ca77b5880740e11e3cac08d28b4d52aed788379d6"
+    },
+    {
+      "app": "web-fixture/list-default",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__list-default",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__list-default-240x240.png",
+          "sha256": "dbc58e9977c0e1a1b70166de43b5f191ce6ff515b668cf6a138c31dea9ce9ac5",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 1,
+            "buttons": 1,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/list-default/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__list-default__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "68ae665a93e8983cb4cb94bac085c508c2a7c5f299b7e0214a5661fe01205276",
+        "uniform_frame": false
+      },
+      "index_sha256": "776933bc5a50064a252045fe586d62bf14b55b1919496f42906ed505f204dce2"
+    },
+    {
+      "app": "web-fixture/list-window",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__list-window",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__list-window-240x240.png",
+          "sha256": "b31735b293ba5499718941abbd0c3f3dd08835c3018410c25673c9e68464e489",
+          "metrics": {
+            "innerWidth": 343,
+            "innerHeight": 343,
+            "scrollWidth": 343,
+            "scrollHeight": 343,
+            "textLength": 33,
+            "buttons": 6,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/list-window/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__list-window__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "d00e8246f8794f0a98d92500e2d84a753a5a0f2d466de3aa04ec5aa324811343",
+        "uniform_frame": false
+      },
+      "index_sha256": "dfacbebb85ac0d5174fcda041b5db3b14e99692168bfe0898150dda190b6be6d"
+    },
+    {
+      "app": "web-fixture/long-list",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__long-list",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__long-list-240x240.png",
+          "sha256": "ffb0b5b50a38bfe5a620e78a31b6d9b28dcab222c9a5251d97c1f2476e6be38a",
+          "metrics": {
+            "innerWidth": 534,
+            "innerHeight": 534,
+            "scrollWidth": 534,
+            "scrollHeight": 534,
+            "textLength": 45,
+            "buttons": 2,
+            "links": 1
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/long-list/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__long-list__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "70003c3522b5afc6ab2fd25de0be0c8e3fe77bd67a37ae0cbb23793b0da453ed",
+        "uniform_frame": false
+      },
+      "index_sha256": "5cbaa1bb3a7f7a74dfa730d8d50f18de0dc8f70b95899225364b38753cdd5903"
+    },
+    {
+      "app": "web-fixture/navigation-shell",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__navigation-shell",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__navigation-shell-240x240.png",
+          "sha256": "a7152f74bd1828dafe2fa5e529d3bf63284fac0b7a1da1640ebf7a756b3d1482",
+          "metrics": {
+            "innerWidth": 320,
+            "innerHeight": 320,
+            "scrollWidth": 320,
+            "scrollHeight": 320,
+            "textLength": 14,
+            "buttons": 3,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/navigation-shell/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__navigation-shell__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "e62ab0f187e49b9421feb12cbc0fb4a911162e2b03316176bf89ae7fee5e7588",
+        "uniform_frame": false
+      },
+      "index_sha256": "a2c506341856c66cb7bde4e02b911559667211b65a18fd8d09c536df473b7f66"
+    },
+    {
+      "app": "web-fixture/nodes",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__nodes",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__nodes-240x240.png",
+          "sha256": "8ccc19225a6b3e3f46caeaf93205f4daf272f746bf722294dd42bc49b54c9c53",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 6,
+            "buttons": 1,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/nodes/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__nodes__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "f192f1c3cf8034409828b9e25b86fe447db9a32f41cdcdbbe7a27260b5b8e294",
+        "uniform_frame": false
+      },
+      "index_sha256": "f62d685579cbd18762d262f5d9ec587f7f6e1dc52a7bb0b45aa59bdb7b061763"
+    },
+    {
+      "app": "web-fixture/pages",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__pages",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__pages-240x240.png",
+          "sha256": "f97143357f1a176dd7dff734895638007d19ccb748a36679610bfbce596ef59f",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 0,
+            "buttons": 0,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/pages/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__pages__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "36be38250633cb5c6a107a11cec858fbb43daf14dc20af3d21f7a477a668083f",
+        "uniform_frame": true
+      },
+      "index_sha256": "b878f828c32b8642d73f61d18d156ab09d83c624cb65adffaeda9f647b8a1ac9"
+    },
+    {
+      "app": "web-fixture/products",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__products",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__products-240x240.png",
+          "sha256": "fda23992a4d68cdeed67af0cbc6b45792ad8432a12dbaf63fd41a9c53177ed32",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 114,
+            "buttons": 0,
+            "links": 3
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/products/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__products__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "ea2777f571e877fe2772894a935adb12dbd8c43e61704062bc745ebaa3b3c92a",
+        "uniform_frame": false
+      },
+      "index_sha256": "03a047b621f07c1f10bc69ee13b2a86620fd29be50777ccbe8eb3b419076d7b2"
+    },
+    {
+      "app": "web-fixture/reach",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__reach",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__reach-240x240.png",
+          "sha256": "69b10cae19e12a8bf9f99e6724ab050e442afe5f2b8b48ec73586bccf85e0631",
+          "metrics": {
+            "innerWidth": 320,
+            "innerHeight": 320,
+            "scrollWidth": 320,
+            "scrollHeight": 320,
+            "textLength": 14,
+            "buttons": 0,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/reach/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__reach__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "80fa3bce1ab8e29f430f846004c77caca9130947d3a2e2c26d95382f9bedb30e",
+        "uniform_frame": false
+      },
+      "index_sha256": "72809e4dbf238694d429260bcc92ff1e12cfe79fce4d0a1e8bc14bdfd32426b6"
+    },
+    {
+      "app": "web-fixture/refusals",
+      "findings": [
+        {
+          "actual": "handler:0",
+          "class": "finding",
+          "consequences": [],
+          "doc": "web/REFERENCE.md#refusals",
+          "expected": null,
+          "fixes": [
+            {
+              "action": {
+                "argv": [
+                  "exact",
+                  "--static-web",
+                  "build",
+                  "APP",
+                  "--out",
+                  "DIRECTORY"
+                ],
+                "kind": "command"
+              },
+              "applicability": "none",
+              "title": "Remove the named requirement or add its web lowering"
+            }
+          ],
+          "host_fact": {
+            "fact": "This emitter supports static elements, declared URL/resource snapshots, document links, scalar action parameters, text input and declared asynchronous list resources.",
+            "host": "web"
+          },
+          "id": "web.static-required",
+          "lost": "No site is published.",
+          "message": "browser Command focus needs one element id",
+          "range": {
+            "column": 5,
+            "end": 179,
+            "file": "refusals/app.contract",
+            "line": 7,
+            "start": 174
+          },
+          "related": [],
+          "severity": "error"
+        },
+        {
+          "actual": "prop `accessibilityControls` (binding:6)",
+          "class": "finding",
+          "consequences": [],
+          "doc": "web/REFERENCE.md#refusals",
+          "expected": null,
+          "fixes": [
+            {
+              "action": {
+                "argv": [
+                  "exact",
+                  "--static-web",
+                  "build",
+                  "APP",
+                  "--out",
+                  "DIRECTORY"
+                ],
+                "kind": "command"
+              },
+              "applicability": "none",
+              "title": "Remove the named requirement or add its web lowering"
+            }
+          ],
+          "host_fact": {
+            "fact": "This emitter supports static elements, declared URL/resource snapshots, document links, scalar action parameters, text input and declared asynchronous list resources.",
+            "host": "web"
+          },
+          "id": "web.static-required",
+          "lost": "No site is published.",
+          "message": "id reference \"absent\" from site Some(2) matches target sites []; give exactly one target in the same row or one unconditional target",
+          "range": {
+            "column": 9,
+            "end": 355,
+            "file": "refusals/app.contract",
+            "line": 13,
+            "start": 301
+          },
+          "related": [],
+          "severity": "error"
+        },
+        {
+          "actual": "prop `imageSource` (binding:2)",
+          "class": "finding",
+          "consequences": [],
+          "doc": "web/REFERENCE.md#refusals",
+          "expected": null,
+          "fixes": [
+            {
+              "action": {
+                "argv": [
+                  "exact",
+                  "--static-web",
+                  "build",
+                  "APP",
+                  "--out",
+                  "DIRECTORY"
+                ],
+                "kind": "command"
+              },
+              "applicability": "none",
+              "title": "Remove the named requirement or add its web lowering"
+            }
+          ],
+          "host_fact": {
+            "fact": "This emitter supports static elements, declared URL/resource snapshots, document links, scalar action parameters, text input and declared asynchronous list resources.",
+            "host": "web"
+          },
+          "id": "web.static-required",
+          "lost": "No site is published.",
+          "message": "imageSource symbol:sf/flag.checkered has no licensed portable web glyph; supply application SVG art or a browser image URL",
+          "range": {
+            "column": 7,
+            "end": 276,
+            "file": "refusals/app.contract",
+            "line": 11,
+            "start": 231
+          },
+          "related": [],
+          "severity": "error"
+        },
+        {
+          "actual": "handler:0",
+          "class": "finding",
+          "consequences": [],
+          "doc": "web/REFERENCE.md#refusals",
+          "expected": null,
+          "fixes": [
+            {
+              "action": {
+                "argv": [
+                  "exact",
+                  "--static-web",
+                  "build",
+                  "APP",
+                  "--out",
+                  "DIRECTORY"
+                ],
+                "kind": "command"
+              },
+              "applicability": "none",
+              "title": "Remove the named requirement or add its web lowering"
+            }
+          ],
+          "host_fact": {
+            "fact": "This emitter supports static elements, declared URL/resource snapshots, document links, scalar action parameters, text input and declared asynchronous list resources.",
+            "host": "web"
+          },
+          "id": "web.static-required",
+          "lost": "No site is published.",
+          "message": "resource standard function:Sin",
+          "range": {
+            "column": 7,
+            "end": 398,
+            "file": "refusals/app.contract",
+            "line": 15,
+            "start": 362
+          },
+          "related": [],
+          "severity": "error"
+        }
+      ],
+      "index_exists": false,
+      "output": "web-fixture__refusals",
+      "web_build_exit": 1,
+      "contract": "apps/web-fixture/refusals/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__refusals__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "bcfe4727791cc0863c2e8a6804afda4ffe30a3f591b6201d8a6f06d1d206f64a",
+        "uniform_frame": false
+      }
+    },
+    {
+      "app": "web-fixture/requests",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__requests",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__requests-240x240.png",
+          "sha256": "5a1022f9e3a420e9fda476c96010f5d8c565c19a073b9527e5b18c1470c8623a",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 34,
+            "buttons": 1,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/requests/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__requests__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "7b1430af1225b5c53b0fb997e9b05ee645ef49e58a1380b3119484308bada7b2",
+        "uniform_frame": false
+      },
+      "index_sha256": "117ff380bce655c4f494f8ee2e42349ab6ba6dab8ae4dc5da8c222d50d6986db"
+    },
+    {
+      "app": "web-fixture/routed-items",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__routed-items",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__routed-items-240x240.png",
+          "sha256": "f2506b37e18b3be78d9b95e3f91329a30f06db9dbb2893974c79c388c2eb964e",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 23,
+            "buttons": 2,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/routed-items/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__routed-items__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "2b42e5c41594c22533dfdb10e24fdbe46ed8f7642fd774327392a4c973e327b2",
+        "uniform_frame": false
+      },
+      "index_sha256": "ff2130b89b89815b853505208e5aec0076b52299a771b80781e297b1d26ca908"
+    },
+    {
+      "app": "web-fixture/routes",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__routes",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__routes-240x240.png",
+          "sha256": "5b38213e02e7c5ee9bb8a1740e76126e2644ee18a641c050d3b64284e29b317c",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 2062,
+            "textLength": 73,
+            "buttons": 7,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/routes/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__routes__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "9049b4ed3180724714c701f0d8f52fa31980f81448d1067f0269bcd2fb83ac28",
+        "uniform_frame": false
+      },
+      "index_sha256": "8b4ba38d9c4e9fde76107b9ead51c4b564cf9361f1eb30c1585a4f81965ec3b7"
+    },
+    {
+      "app": "web-fixture/routes/appearance",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__routes__appearance",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__routes__appearance-240x240.png",
+          "sha256": "567a0054d0fc416d4a227a8c63ea136b772be5182c56c01509d52da83ba7ab5b",
+          "metrics": {
+            "innerWidth": 300,
+            "innerHeight": 300,
+            "scrollWidth": 300,
+            "scrollHeight": 354,
+            "textLength": 102,
+            "buttons": 6,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/routes/appearance/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__routes__appearance__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "53a6980005764bd6f9a07851fd5b9f63e174f134a682dd1d0d8f4d43daeaaf43",
+        "uniform_frame": false
+      },
+      "index_sha256": "de47dfb9cca9e625fe995eed35735584dde77528e77e1fdc0dfa41baf2a00eaf"
+    },
+    {
+      "app": "web-fixture/routes/gates",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__routes__gates",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__routes__gates-240x240.png",
+          "sha256": "b8570c94b74ceb8915fa0f28532ab031129531b82344f2765d9c8e59913b06a1",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 56,
+            "buttons": 4,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/routes/gates/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__routes__gates__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "255a826cfadf93ae189365dddc4c82f5e583166203616fcb51e114ad33225dc5",
+        "uniform_frame": false
+      },
+      "index_sha256": "ff8a41a2b9e19db643344262b16d1a17129957631257f72a33a89979df00570b"
+    },
+    {
+      "app": "web-fixture/routes/links",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__routes__links",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__routes__links-240x240.png",
+          "sha256": "8541ab7f5f05e09235909a1dd65f9f08e6792de751911685e0e921b9a608d2ca",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 1960,
+            "textLength": 36,
+            "buttons": 1,
+            "links": 5
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/routes/links/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__routes__links__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "bd93562aa3ceca1df00f08ccff4ff30644ef511121da7e5f823a3a824929a885",
+        "uniform_frame": false
+      },
+      "index_sha256": "4c9c4bbd4b54d5ed9b54a640cc7346ec987d9123d68ed6e96c0e46b558b26dda"
+    },
+    {
+      "app": "web-fixture/routes/navigate",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__routes__navigate",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__routes__navigate-240x240.png",
+          "sha256": "66ce0a3115593e7323fe83ea91924bc340c5cba4c4ea6f91c424c51d65a994fe",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 3,
+            "buttons": 0,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/routes/navigate/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__routes__navigate__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "f04c81484c195f4c925df51778c98d0e3304e459cde450f8ddd9f236957e324d",
+        "uniform_frame": false
+      },
+      "index_sha256": "44c44795814f09342f7fc6c850896e7260f0cb78e47cbb76c3c61dd71198b1fe"
+    },
+    {
+      "app": "web-fixture/saves",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__saves",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__saves-240x240.png",
+          "sha256": "8e839bad7a2375f1c32117ca5fcb39a9ce1932d3196172f08ed422a597dd6e64",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 594,
+            "textLength": 205,
+            "buttons": 9,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/saves/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__saves__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "94d9488c92167589ed1a163478c6fc9779208c4ea7fcfb131402c85b96e7c465",
+        "uniform_frame": false
+      },
+      "index_sha256": "03a30801a0aa46717d8d159da927d93a9ae342454a119c7da1475421cce7d5a5"
+    },
+    {
+      "app": "web-fixture/shadow",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__shadow",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__shadow-240x240.png",
+          "sha256": "12364f9b592e4032eb9ba84af28e6577d63607001f19d28172f4476dc8df5b97",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 13,
+            "buttons": 1,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/shadow/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__shadow__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "e4f010789acc305c0fcee402038fed8696e91750f0c30a893bda60623f121a6b",
+        "uniform_frame": false
+      },
+      "index_sha256": "c978dc64c7a049cc6e519a43a698a6f41d8c9afc6a8219c36f02e6888ff7f005"
+    },
+    {
+      "app": "web-fixture/sources",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__sources",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__sources-240x240.png",
+          "sha256": "f2bb35cfbfe95ebad6020a79b02483e25f45f0baee56e0c699893c95397569f3",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 15,
+            "buttons": 0,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/sources/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__sources__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "b58b8e8d70ddd6820eee5514c13cc0b73e4bb6b06fefecc10f97395a8b2197c1",
+        "uniform_frame": false
+      },
+      "index_sha256": "55f57f445d2f54b1bbaea70696e5281bbabf567194da447abbe8480cba9ee972"
+    },
+    {
+      "app": "web-fixture/src3-constructors",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__src3-constructors",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__src3-constructors-240x240.png",
+          "sha256": "1600c4da9fae4ace35f4ec2a8d74ee77b04ffe6321d8cbf2d62e437bb8891d2d",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 21,
+            "buttons": 1,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/src3-constructors/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__src3-constructors__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "109164373684570fb11e7951fb3b5388d6e013061f7f86a1d630fd2e87ecbeb4",
+        "uniform_frame": false
+      },
+      "index_sha256": "48bb6e9f74e6cba71b035806cbdf21dc2d9e3c681639d01deb7e139083bd888a"
+    },
+    {
+      "app": "web-fixture/src3-items",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__src3-items",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__src3-items-240x240.png",
+          "sha256": "2d3a89b8f4f8fa09c6e45a436870d836547ae4beaf84f05ad0ddbb79444ff931",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 47,
+            "buttons": 3,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/src3-items/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__src3-items__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "320c14af868877b6254d7ef8aad50a5974ae7d5f140c866d1f00d8ac49c502f5",
+        "uniform_frame": false
+      },
+      "index_sha256": "8dad8927b2969782750417ae549575d5c90660997dd5502535e3477e7ce4380a"
+    },
+    {
+      "app": "web-fixture/state-inputs",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__state-inputs",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__state-inputs-240x240.png",
+          "sha256": "3af36cdbdfd45fc7de9698fff67d01057e0d3b60cc12a9def515e8079f0c3b44",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 21,
+            "buttons": 2,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/state-inputs/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__state-inputs__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "ce8df79796086770bb9a1de4002320a6fa0d59c626365cb8ae06e708b472bead",
+        "uniform_frame": false
+      },
+      "index_sha256": "dec9201b3847d615df2aefd6054471f79ff506a280807ab4a39394e6edb80ec0"
+    },
+    {
+      "app": "web-fixture/static-blog",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__static-blog",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__static-blog-240x240.png",
+          "sha256": "79aac03028acd51b0280c66e0f22dc985b7898a0ca6b84c6936cfbfeeeb7923a",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 49,
+            "buttons": 0,
+            "links": 2
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/static-blog/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__static-blog__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "5dcdfc555312c3fa5ea45be003639c014c35daa1447792862ccbeb3a55cbfa10",
+        "uniform_frame": false
+      },
+      "index_sha256": "18c4ef3ba2e9a2a6dbec4a0fef5915e6e7d5f46a1b81c2198dcfd5ed96efb1ab"
+    },
+    {
+      "app": "web-fixture/tabs",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__tabs",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__tabs-240x240.png",
+          "sha256": "40a40a91e4914d129dca23b0dd03b87c56ac765b13209927f97e387078e6f113",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 66,
+            "buttons": 6,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/tabs/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__tabs__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "2d7ea6fe5270a0d750985ce44ce6a389e43a189746c0c58ddb414dde1bac4017",
+        "uniform_frame": false
+      },
+      "index_sha256": "0f44f0616768fb5b83c80447a9d6a99ddccd48e7dd2a16d53e75a4a076dac6de"
+    },
+    {
+      "app": "web-fixture/texts",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__texts",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__texts-240x240.png",
+          "sha256": "72fa89cf0329514a9a0d42a7cbf9cdf47e1ef6a9a9da335d0dae1fc054cd4e07",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 11,
+            "buttons": 1,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/texts/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__texts__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "3cb7a2a6281cdb951f61d193e2d00f1d33d8f99788024e673c491a96d2baf96b",
+        "uniform_frame": false
+      },
+      "index_sha256": "2202f050de320412cb7e57917e9cde547d962d4b977c939674f52b36b3f4cecf"
+    },
+    {
+      "app": "web-fixture/turn",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__turn",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__turn-240x240.png",
+          "sha256": "8c3cbe89c1c755e6e25d3fa9881d4078c8a95b875ad81589651cfba410f08eea",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 558,
+            "textLength": 62,
+            "buttons": 9,
+            "links": 1
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/turn/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__turn__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "edbb59edcb8319c819e6274d8be46f3532f40abd2ea4360b1520d541b9f72846",
+        "uniform_frame": false
+      },
+      "index_sha256": "829d50f2697773dc46e2f315c11c13ba6062d16002475c41658dbff85f6757b7"
+    },
+    {
+      "app": "web-fixture/turn-journey",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__turn-journey",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__turn-journey-240x240.png",
+          "sha256": "bfbd7aa5963f15da55b47c0639686db287caa3a4733d1c0221806e5083b7cbec",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 59,
+            "buttons": 5,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/turn-journey/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__turn-journey__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "de3430cb09b8d9b419f6d7fe27fc2018e56a29989cd2524cbe065fed57c7ab0f",
+        "uniform_frame": false
+      },
+      "index_sha256": "b02e8eb7731a397276ce707803a8f0bced447e41b8b5e9045a899f94bef51c99"
+    },
+    {
+      "app": "web-fixture/turn-shop",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__turn-shop",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__turn-shop-240x240.png",
+          "sha256": "492b365ffb1445306ece91633d32cb1afade17a01d776aa6d2923e7530298681",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 54,
+            "buttons": 6,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/turn-shop/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__turn-shop__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "c2ed8876e582a778a37223276d149d278efaa2b8376f258df29d56ab698f6001",
+        "uniform_frame": false
+      },
+      "index_sha256": "614587d1ad1688732b9782ea19ea4d4aa262b7906d290f5eb4f6533c21ecc5df"
+    },
+    {
+      "app": "web-fixture/turn-shop/back-members",
+      "findings": [
+        {
+          "actual": null,
+          "class": "environment",
+          "consequences": [],
+          "doc": "web/REFERENCE.md#refusals",
+          "expected": null,
+          "fixes": [
+            {
+              "action": {
+                "argv": [
+                  "exact",
+                  "--static-web",
+                  "build",
+                  "APP",
+                  "--out",
+                  "DIRECTORY"
+                ],
+                "kind": "command"
+              },
+              "applicability": "none",
+              "title": "Provide the app manifest with its name"
+            }
+          ],
+          "host_fact": {
+            "fact": "This emitter supports static elements, declared URL/resource snapshots, document links, scalar action parameters, text input and declared asynchronous list resources.",
+            "host": "web"
+          },
+          "id": "web.environment",
+          "lost": "No site is published.",
+          "message": "Cannot read app.json",
+          "range": null,
+          "related": [],
+          "severity": "error"
+        }
+      ],
+      "index_exists": false,
+      "output": "web-fixture__turn-shop__back-members",
+      "web_build_exit": 3,
+      "contract": "apps/web-fixture/turn-shop/back-members/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__turn-shop__back-members__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "a3d7637b77beea0680dc7a24c719941bb51f82bda9bbfa580794943b507ee2ee",
+        "uniform_frame": false
+      }
+    },
+    {
+      "app": "web-fixture/turn-shop/push-retained",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__turn-shop__push-retained",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__turn-shop__push-retained-240x240.png",
+          "sha256": "1099a785379210002d2ac9996395481a956e917b0060eae10e4cc7254e3ccc81",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 476,
+            "textLength": 60,
+            "buttons": 9,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/turn-shop/push-retained/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__turn-shop__push-retained__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "8103a56216887f9d8b0b6a1fe377774b22fd5bca7d8be67cf222d901d546a15b",
+        "uniform_frame": false
+      },
+      "index_sha256": "b5a62cd4e453c2c6483451d3fe1ca06cad9a235a1ff5c9011448e4681112bf57"
+    },
+    {
+      "app": "web-fixture/turn-startup/64",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__turn-startup__64",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__turn-startup__64-240x240.png",
+          "sha256": "fe3abda924a25afb73939ed19da7cc18d906b4f3c26d0c953f0507916fe6e541",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 2378,
+            "textLength": 197,
+            "buttons": 74,
+            "links": 1
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/turn-startup/64/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__turn-startup__64__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "10086602ca2c2be3e66b9a035fec2da59f836474141c28ad5038c68f9b67d80d",
+        "uniform_frame": false
+      },
+      "index_sha256": "48e5d20910dcdb6e428724a4041e374621afb6fff12f993856f87cd9e328916c"
+    },
+    {
+      "app": "web-fixture/turn-startup/8",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__turn-startup__8",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__turn-startup__8-240x240.png",
+          "sha256": "fe3abda924a25afb73939ed19da7cc18d906b4f3c26d0c953f0507916fe6e541",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 810,
+            "textLength": 85,
+            "buttons": 18,
+            "links": 1
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/turn-startup/8/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__turn-startup__8__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "10086602ca2c2be3e66b9a035fec2da59f836474141c28ad5038c68f9b67d80d",
+        "uniform_frame": false
+      },
+      "index_sha256": "445a549ee83fd8fb9a8199b2bae061e23baecb77d2be48c9a03a54e4d8d5d895"
+    },
+    {
+      "app": "web-fixture/turn-startup/independent",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__turn-startup__independent",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__turn-startup__independent-240x240.png",
+          "sha256": "ba54986dfeb2c61deefc2a7993b8f421919abf704b6c6470498ff5098c4d889d",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 336,
+            "textLength": 69,
+            "buttons": 12,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/turn-startup/independent/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__turn-startup__independent__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "96ac9e296ca845c0733133f886075616a14958651e809189df2057c6e93216e6",
+        "uniform_frame": false
+      },
+      "index_sha256": "80f3896164d3cbab33aa8952428f55257c96d8d2f19bf117909f2c7469cd78a9"
+    },
+    {
+      "app": "web-fixture/turn-startup/owned-visit",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__turn-startup__owned-visit",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__turn-startup__owned-visit-240x240.png",
+          "sha256": "49ac1c090af6a30bfc4e309ff3d2859cf60e97eec9b06d7943895053aeae5b60",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 13,
+            "buttons": 2,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/turn-startup/owned-visit/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__turn-startup__owned-visit__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "82ce17891f3cf97294119e1349ec11b91ed3dc71c86ebb09d2bf2ba947eaec1c",
+        "uniform_frame": false
+      },
+      "index_sha256": "163f778a15f343fbc8f708d85fdf2692f352edcd7b7e69ccde15e45a67883b6b"
+    },
+    {
+      "app": "web-fixture/turn-startup/slots",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__turn-startup__slots",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__turn-startup__slots-240x240.png",
+          "sha256": "292b9b96b434c88b6372b093b1411ddec6e47bc590dc5e18ddc6428e3bf6bf73",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 25,
+            "buttons": 2,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/turn-startup/slots/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__turn-startup__slots__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "4ae3f11bd3d3c3fc85a1ed2861cf159617f963ec88a066963ac9f8068e32130b",
+        "uniform_frame": false
+      },
+      "index_sha256": "6be92ea3b40a38f9d360f836d52981e5e0c2bc9d2bdece5608f80670f95e94e2"
+    },
+    {
+      "app": "web-fixture/value-projections",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__value-projections",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__value-projections-240x240.png",
+          "sha256": "ac2cafa83035f7151a22d6fba9cb6715f6cfc2cd24783e32645950f9d61f0b55",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 13,
+            "buttons": 0,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/value-projections/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__value-projections__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "acd0e94d5f997459e137fa44af59c9c2e0e1c54204bcc1196bdfca6d2a55417d",
+        "uniform_frame": false
+      },
+      "index_sha256": "3f644b1b79c9a1a5bf18c23cb84da1c197b91640bc4a1dca3c29787206658da4"
+    },
+    {
+      "app": "web-fixture/viewport-pointer",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__viewport-pointer",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__viewport-pointer-240x240.png",
+          "sha256": "68025348dabcc3b875978a6abd742d967424f07859774848247b128783fcbb18",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 22,
+            "buttons": 0,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/viewport-pointer/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__viewport-pointer__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "31b3a024b0856b4094c67ab09021531e11e5b3f43696fceac2c6af3b345c9296",
+        "uniform_frame": false
+      },
+      "index_sha256": "74314a7f21a8a8dee39d2641b43fcc722bc9ad37b01cbc6004263a9905dfa5e5"
+    },
+    {
+      "app": "web-fixture/viewport-pointer/style",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__viewport-pointer__style",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__viewport-pointer__style-240x240.png",
+          "sha256": "3b9d0fb7579e3ad1558b9903bf0c54e95c86684a4e1a541c666a67b41de0394e",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 39,
+            "buttons": 0,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/viewport-pointer/style/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__viewport-pointer__style__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "71647d0df37d8004a8c4c73f2d423fe82c986d22b51bf65d6382b553180a8aea",
+        "uniform_frame": false
+      },
+      "index_sha256": "c2b977e99902f6d1dff8241b5cfacd660de38830c1aa8fdb87005458bf8db1ac"
+    },
+    {
+      "app": "web-fixture/words-beside-live",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__words-beside-live",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__words-beside-live-240x240.png",
+          "sha256": "52846ce75361dc91542bcfd8ab2853415e065db1acfbf31e6b99a3a5495b423a",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 240,
+            "textLength": 16,
+            "buttons": 0,
+            "links": 1
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/words-beside-live/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__words-beside-live__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "b030cccc4de37435a3f0932105f4897d751359c79684c4e0c2f8fc6638e7e076",
+        "uniform_frame": false
+      },
+      "index_sha256": "3c72b07c87aa31304fbe1288d8a41360c824d7191c8ce57cb949cde3bda37e1b"
+    },
+    {
+      "app": "web-fixture/wprops",
+      "findings": [],
+      "index_exists": true,
+      "output": "web-fixture__wprops",
+      "web_build_exit": 0,
+      "runtime": [
+        {
+          "viewport": [
+            240,
+            240
+          ],
+          "scope": "actual Chromium DOM; not native watch",
+          "file": "web-fixture__wprops-240x240.png",
+          "sha256": "8beb970f5e179b4725e90d69baab24eff2fc448c8dee14d295a51b9cb8a2a217",
+          "metrics": {
+            "innerWidth": 240,
+            "innerHeight": 240,
+            "scrollWidth": 240,
+            "scrollHeight": 606,
+            "textLength": 23,
+            "buttons": 4,
+            "links": 0
+          },
+          "page_errors": []
+        }
+      ],
+      "contract": "apps/web-fixture/wprops/app.contract",
+      "cpu_reference": {
+        "file": "cpu-reference-apps__web-fixture__wprops__app.png",
+        "scope": "headless_only_not_native",
+        "sha256": "202fa2aef1807f098df20317d15999cb26d74b4d7759aa3b89a6c3bbf278402d",
+        "uniform_frame": false
+      },
+      "index_sha256": "9ab2ddbf93faa970b95211fe8732b6cfb45d775e19761a741fc6de3ad4de1296"
+    }
+  ]
+}

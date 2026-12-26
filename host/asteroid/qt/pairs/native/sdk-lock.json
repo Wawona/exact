@@ -1,0 +1,175 @@
+{
+  "qt_version": "6.10.0",
+  "qt_version_package": "6.10.0-0-202510021201",
+  "qt_metadata_url": "https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/Updates.xml",
+  "qt_metadata_sha256": "0aea49a4f050c304ff7849167c1b5e52fdc646e161bc449424e166c5d4777d4d",
+  "qt_archives": [
+    {
+      "filename": "icu-linux-Rhel8.6-x86_64.7z",
+      "vendor_url": "https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/qt.qt6.6100.linux_gcc_64/6.10.0-0-202510021201icu-linux-Rhel8.6-x86_64.7z",
+      "vendor_sha1": "16a08126c28597fd75a17bfd25d9be41ca47455e",
+      "local_sha256": "a78ed7a00ce6062876c66860fb912dde2809586b7336ba09fed70783a49fab4b",
+      "bytes": 9660624,
+      "qt_advertised_mirrors": [
+        "https://ftp.fau.de/qtproject/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/qt.qt6.6100.linux_gcc_64/6.10.0-0-202510021201icu-linux-Rhel8.6-x86_64.7z",
+        "https://www.nic.funet.fi/pub/mirrors/download.qt-project.org/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/qt.qt6.6100.linux_gcc_64/6.10.0-0-202510021201icu-linux-Rhel8.6-x86_64.7z",
+        "https://mirrors.20i.com/pub/qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/qt.qt6.6100.linux_gcc_64/6.10.0-0-202510021201icu-linux-Rhel8.6-x86_64.7z"
+      ]
+    },
+    {
+      "filename": "qt5compat-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z",
+      "vendor_url": "https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/qt.qt6.6100.addons.qt5compat.linux_gcc_64/6.10.0-0-202510021201qt5compat-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z",
+      "vendor_sha1": "6e2d68dd7d91eab2c9a4b9969407cf4c383098ec",
+      "local_sha256": "66f37466f1d2adc1a88a3d940d00c100d09890803078a855b77618cfcc1be06d",
+      "bytes": 557829,
+      "qt_advertised_mirrors": [
+        "https://ftp.fau.de/qtproject/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/qt.qt6.6100.addons.qt5compat.linux_gcc_64/6.10.0-0-202510021201qt5compat-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z",
+        "https://www.nic.funet.fi/pub/mirrors/download.qt-project.org/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/qt.qt6.6100.addons.qt5compat.linux_gcc_64/6.10.0-0-202510021201qt5compat-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z",
+        "https://mirrors.20i.com/pub/qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/qt.qt6.6100.addons.qt5compat.linux_gcc_64/6.10.0-0-202510021201qt5compat-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z"
+      ]
+    },
+    {
+      "filename": "qtbase-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z",
+      "vendor_url": "https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/qt.qt6.6100.linux_gcc_64/6.10.0-0-202510021201qtbase-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z",
+      "vendor_sha1": "310e6d0029b7d74975c27d01f08e02da5fe51ee1",
+      "local_sha256": "590cd53446e2689e863761a6e63863bf7cfba5d42573009bce893da0ca9bae30",
+      "bytes": 25929592,
+      "qt_advertised_mirrors": [
+        "https://ftp.fau.de/qtproject/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/qt.qt6.6100.linux_gcc_64/6.10.0-0-202510021201qtbase-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z",
+        "https://www.nic.funet.fi/pub/mirrors/download.qt-project.org/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/qt.qt6.6100.linux_gcc_64/6.10.0-0-202510021201qtbase-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z",
+        "https://mirrors.20i.com/pub/qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/qt.qt6.6100.linux_gcc_64/6.10.0-0-202510021201qtbase-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z"
+      ]
+    },
+    {
+      "filename": "qtdeclarative-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z",
+      "vendor_url": "https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/qt.qt6.6100.linux_gcc_64/6.10.0-0-202510021201qtdeclarative-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z",
+      "vendor_sha1": "3678c41a88b800471deb7ffde58eaa6414a84b04",
+      "local_sha256": "979958b76dcf7a18c7ee38727579715533eeadebcb53799938b4d834d29791ac",
+      "bytes": 117273982,
+      "qt_advertised_mirrors": [
+        "https://ftp.fau.de/qtproject/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/qt.qt6.6100.linux_gcc_64/6.10.0-0-202510021201qtdeclarative-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z",
+        "https://www.nic.funet.fi/pub/mirrors/download.qt-project.org/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/qt.qt6.6100.linux_gcc_64/6.10.0-0-202510021201qtdeclarative-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z",
+        "https://mirrors.20i.com/pub/qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/qt.qt6.6100.linux_gcc_64/6.10.0-0-202510021201qtdeclarative-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z"
+      ]
+    },
+    {
+      "filename": "qtshadertools-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z",
+      "vendor_url": "https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/qt.qt6.6100.addons.qtshadertools.linux_gcc_64/6.10.0-0-202510021201qtshadertools-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z",
+      "vendor_sha1": "9ffd73241fe82f5f564de306e5bb500f3d434a71",
+      "local_sha256": "562d9d92e9d8c56c78507e9869b1c870d8a99b228c7c0f7c5223db5950dacbd9",
+      "bytes": 1593710,
+      "qt_advertised_mirrors": [
+        "https://ftp.fau.de/qtproject/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/qt.qt6.6100.addons.qtshadertools.linux_gcc_64/6.10.0-0-202510021201qtshadertools-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z",
+        "https://www.nic.funet.fi/pub/mirrors/download.qt-project.org/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/qt.qt6.6100.addons.qtshadertools.linux_gcc_64/6.10.0-0-202510021201qtshadertools-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z",
+        "https://mirrors.20i.com/pub/qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/qt.qt6.6100.addons.qtshadertools.linux_gcc_64/6.10.0-0-202510021201qtshadertools-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z"
+      ]
+    },
+    {
+      "filename": "qtsvg-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z",
+      "vendor_url": "https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/qt.qt6.6100.linux_gcc_64/6.10.0-0-202510021201qtsvg-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z",
+      "vendor_sha1": "2c1f5cb65748d628a27c5443f906559a9d2774cf",
+      "local_sha256": "799fa96b59a7879f3a10d0e52f1735d54f1c92a815dca301a776adfaf1f39174",
+      "bytes": 286864,
+      "qt_advertised_mirrors": [
+        "https://ftp.fau.de/qtproject/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/qt.qt6.6100.linux_gcc_64/6.10.0-0-202510021201qtsvg-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z",
+        "https://www.nic.funet.fi/pub/mirrors/download.qt-project.org/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/qt.qt6.6100.linux_gcc_64/6.10.0-0-202510021201qtsvg-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z",
+        "https://mirrors.20i.com/pub/qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/qt.qt6.6100.linux_gcc_64/6.10.0-0-202510021201qtsvg-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z"
+      ]
+    },
+    {
+      "filename": "qtvirtualkeyboard-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z",
+      "vendor_url": "https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/qt.qt6.6100.addons.qtvirtualkeyboard.linux_gcc_64/6.10.0-0-202510021201qtvirtualkeyboard-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z",
+      "vendor_sha1": "da5b856fa756f2cf331de68813c9b6d1d60156d1",
+      "local_sha256": "cd7612863dfd2cea65b3bec7902dd2374a00d44f782bc117029bc74aca09454a",
+      "bytes": 2290676,
+      "qt_advertised_mirrors": [
+        "https://ftp.fau.de/qtproject/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/qt.qt6.6100.addons.qtvirtualkeyboard.linux_gcc_64/6.10.0-0-202510021201qtvirtualkeyboard-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z",
+        "https://www.nic.funet.fi/pub/mirrors/download.qt-project.org/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/qt.qt6.6100.addons.qtvirtualkeyboard.linux_gcc_64/6.10.0-0-202510021201qtvirtualkeyboard-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z",
+        "https://mirrors.20i.com/pub/qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/qt.qt6.6100.addons.qtvirtualkeyboard.linux_gcc_64/6.10.0-0-202510021201qtvirtualkeyboard-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z"
+      ]
+    },
+    {
+      "filename": "qtwayland-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z",
+      "vendor_url": "https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/qt.qt6.6100.linux_gcc_64/6.10.0-0-202510021201qtwayland-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z",
+      "vendor_sha1": "1b02231e29f4b2a6fd7401ad5d0c29ccfb3e5766",
+      "local_sha256": "1e9db5749d2d9f3e9f47e4adc89a3bb7dc4baf4a3fb04e2350e95f28e97f201d",
+      "bytes": 125157,
+      "qt_advertised_mirrors": [
+        "https://ftp.fau.de/qtproject/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/qt.qt6.6100.linux_gcc_64/6.10.0-0-202510021201qtwayland-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z",
+        "https://www.nic.funet.fi/pub/mirrors/download.qt-project.org/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/qt.qt6.6100.linux_gcc_64/6.10.0-0-202510021201qtwayland-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z",
+        "https://mirrors.20i.com/pub/qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6100/qt6_6100/qt.qt6.6100.linux_gcc_64/6.10.0-0-202510021201qtwayland-Linux-RHEL_9_4-GCC-Linux-RHEL_9_4-X86_64.7z"
+      ]
+    }
+  ],
+  "debian_suite": "trixie amd64",
+  "debian_development_packages": [
+    {
+      "name": "libdrm-dev",
+      "version": "2.4.124-2",
+      "filename": "libdrm-dev_2.4.124-2_amd64.deb",
+      "official_url": "https://deb.debian.org/debian/pool/main/libd/libdrm/libdrm-dev_2.4.124-2_amd64.deb",
+      "sha256": "83b84b1207c4dda3d64ebad7725a7ad237c69c870668db3b01eabad1052f0dcb"
+    },
+    {
+      "name": "libegl-dev",
+      "version": "1.7.0-1+b2",
+      "filename": "libegl-dev_1.7.0-1+b2_amd64.deb",
+      "official_url": "https://deb.debian.org/debian/pool/main/libg/libglvnd/libegl-dev_1.7.0-1+b2_amd64.deb",
+      "sha256": "97fcfff08a5de0a510066d55260a30fbd3ccbd87da6c2f317e6efe17566b9f5a"
+    },
+    {
+      "name": "libgl-dev",
+      "version": "1.7.0-1+b2",
+      "filename": "libgl-dev_1.7.0-1+b2_amd64.deb",
+      "official_url": "https://deb.debian.org/debian/pool/main/libg/libglvnd/libgl-dev_1.7.0-1+b2_amd64.deb",
+      "sha256": "2c5044a44bc7cd7a196d554ca6ff78ae0358fbb98b7d2cce49176bdc6a816fe4"
+    },
+    {
+      "name": "libgles-dev",
+      "version": "1.7.0-1+b2",
+      "filename": "libgles-dev_1.7.0-1+b2_amd64.deb",
+      "official_url": "https://deb.debian.org/debian/pool/main/libg/libglvnd/libgles-dev_1.7.0-1+b2_amd64.deb",
+      "sha256": "87af52464cb40d54e78ecf2046db019bf1ab19a8bed7511ab282be623d1216de"
+    },
+    {
+      "name": "libxkbcommon-dev",
+      "version": "1.7.0-2",
+      "filename": "libxkbcommon-dev_1.7.0-2_amd64.deb",
+      "official_url": "https://deb.debian.org/debian/pool/main/libx/libxkbcommon/libxkbcommon-dev_1.7.0-2_amd64.deb",
+      "sha256": "b62327152ae59bec442c0d7ae893520a3a3a2381100c83332e4a3497157ce5ec"
+    },
+    {
+      "name": "libvulkan-dev",
+      "version": "1.4.309.0-1",
+      "filename": "libvulkan-dev_1.4.309.0-1_amd64.deb",
+      "official_url": "https://deb.debian.org/debian/pool/main/v/vulkan-loader/libvulkan-dev_1.4.309.0-1_amd64.deb",
+      "sha256": "8d329d465e16168afff58b1bd0dd6db46aac2cc3f56054a481b25a04e90b345a"
+    },
+    {
+      "name": "libwayland-bin",
+      "version": "1.23.1-3",
+      "filename": "libwayland-bin_1.23.1-3_amd64.deb",
+      "official_url": "https://deb.debian.org/debian/pool/main/w/wayland/libwayland-bin_1.23.1-3_amd64.deb",
+      "sha256": "9360776a0e973ae3cfb601aa6baa72b855f69109532ec06d5acb727ccc4e003b"
+    },
+    {
+      "name": "libwayland-dev",
+      "version": "1.23.1-3",
+      "filename": "libwayland-dev_1.23.1-3_amd64.deb",
+      "official_url": "https://deb.debian.org/debian/pool/main/w/wayland/libwayland-dev_1.23.1-3_amd64.deb",
+      "sha256": "66055b7df9a6c4b15fe0b52a42a76680bb4d0f4d1083800e7cd7ba26e59e68ed"
+    }
+  ],
+  "source_pins": {
+    "qml-asteroid": "63bf89d77c8ab05a5296a32885f520256df65614",
+    "ECM": "7dd28cc56c339c3f8fb356f7c53c0e8f61433d81",
+    "hello-original": "5fd04b5d69ed8ca03c999bc05206f5307b7ba277",
+    "calculator-original": "ca3241af839df6011b8e91d452cdef1e0c64fb98"
+  },
+  "build_tools": {
+    "cmake": "3.31.6",
+    "ninja": "1.11.1.4",
+    "py7zr": "1.1.4",
+    "rustc": "1.101.0"
+  }
+}

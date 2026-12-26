@@ -1,0 +1,16 @@
+e62c949bc51963c3f17ecb64e889b42478c481857914f25ce293112f3e1ea103  /home/runner/work/_temp/asteroid-sdk/captures/native-views/adaptive-remounted.png
+a861a752b29bd3168bda173a125487b10fa86c576035330ea273f7eb2a8d9f83  /home/runner/work/_temp/asteroid-sdk/captures/native-views/adaptive-retired.png
+5541fac30dabadb55ae78ee17e43765afef9dc973776c629918868848d57b230  /home/runner/work/_temp/asteroid-sdk/captures/native-views/changed.png
+9a2a23b0b2b14e1bf5bf3d73e3b93b4d359c37536ae82cdbabe245a30ccf408d  /home/runner/work/_temp/asteroid-sdk/captures/native-views/initial.png
+9e25d46d66391efccd11ed9f89d25b658da5caf07238fe9a9ffc944300de9c4e  /home/runner/work/_temp/asteroid-sdk/captures/native-views/remounted.png
+53920d004eb74e31c16afff7d100e3ed262e961a5115fe85ff3c806edeee8f78  /home/runner/work/_temp/asteroid-sdk/captures/native-views/retired.png
+848e08836ffa565c17212a2d7ba75a5379cb9e17d3f397365186bc8b24c53968  /home/runner/work/_temp/asteroid-sdk/captures/native-views/adaptive-remounted.log
+2db5f47b29ae2407af04144d137e60dfd1cc42c7a4d8a1a43c23e50c9cc70643  /home/runner/work/_temp/asteroid-sdk/captures/native-views/adaptive-retired.log
+7a7d94488d6be991f88ce1d9823ac6174f54761066bc81a6f13ef0d7f5ce76ad  /home/runner/work/_temp/asteroid-sdk/captures/native-views/changed.log
+d84846aa1880dff256f2b94b9d305f0f82149630e552b45cb1659ea52b4798a3  /home/runner/work/_temp/asteroid-sdk/captures/native-views/initial.log
+174f6fb972c38b9c0054b7e18562d5a45f4054b1b8a876f22389e976275c2c1f  /home/runner/work/_temp/asteroid-sdk/captures/native-views/remounted.log
+ecf8761ac0d34cea2c5f5ba5442db8201829e4a98cdf495c28b9664cd7701223  /home/runner/work/_temp/asteroid-sdk/captures/native-views/retired.log
+b4d01e03117dab5fd268babe4c22eff263518cfb1d5a647ec9b0d0e6d328a7bd  /home/runner/work/_temp/asteroid-sdk/captures/native-views/rust-adaptive-driver.log
+cfacc93cf4f9471a52f0c4fcdd75cd2cf98eb3af67304fe1bf57e59dafc32310  /home/runner/work/_temp/asteroid-sdk/captures/native-views/rust-view-driver.log
+d3849907a8b33f4b7c41417ea614071533422ada3d1cac15105b3cca30fc2c15  /home/runner/work/_temp/asteroid-sdk/captures/native-views/rust-view-tests.log
+03554160271157b39c51b78f91e835a1071b22564e5f49fbce9ac35680ee1f79  /home/runner/work/_temp/asteroid-sdk/captures/native-views/unregistered.log

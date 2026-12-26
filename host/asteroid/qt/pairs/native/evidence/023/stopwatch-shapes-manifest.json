@@ -1,0 +1,666 @@
+{
+  "schema": 1,
+  "scope": "actual pinned stock QML/controller + shared Exact Contract QML desktop, native pointer/clock states and diagnostic silhouettes, no physical watch/lap/GPU claim",
+  "profiles": [
+    {
+      "id": "square-240",
+      "machine": null,
+      "size": [
+        240,
+        240
+      ],
+      "shape": "square",
+      "scope": "synthetic canonical desktop square profile from checkpoint 008",
+      "toolkit": {
+        "round": false,
+        "flat_tire": 0,
+        "gesture_fraction": 0.1
+      },
+      "actual_state_receipt_sha256": "b96f1b290485240e399f0b0001749e93179af866a776d104e309f28fd9d8180b",
+      "captures": [
+        {
+          "app": "stock",
+          "state": "initial",
+          "native_sha256": "e00baac9211b06275c0af8a3917883666976d638bc3f553cc76bcfd37d676bd6",
+          "diagnostic_sha256": "9b1ad6aed79ff2f891aa3f52b896438a802a5950ec464d7250e5250496776a0c"
+        },
+        {
+          "app": "exact",
+          "state": "initial",
+          "native_sha256": "351a0ecdcc8780c612074736cc228fc3139f0fc17694519645f7faa21533cdb0",
+          "diagnostic_sha256": "9791f0a5a13d74b70197463a1e457b35d703f38ae0ab5b880e3defc87b2a8e7f"
+        },
+        {
+          "app": "stock",
+          "state": "running",
+          "native_sha256": "8566f3fdaf2912c3227e5a35591bac4328ee2452346acf6aff2cf1a6b1b1f931",
+          "diagnostic_sha256": "0c20a95e2846582b2b4c26ee01a10b2d486b80b066b43447c57f4ce86f3d8a64"
+        },
+        {
+          "app": "exact",
+          "state": "running",
+          "native_sha256": "ad81830cf18e5a6c0d80df2b3ec7c9105ccc60a57474c3c9d884e46de43f2724",
+          "diagnostic_sha256": "e2948ec50842a3c8f218460da4af918f42bf69a12d0466443eee7561b41dbd95"
+        },
+        {
+          "app": "stock",
+          "state": "paused",
+          "native_sha256": "984877c97408411665e5ad529f17e111db90f350d699fb9398576ec043dbef18",
+          "diagnostic_sha256": "0285b8cdd35255e6c2890ae251bf18989c679f3e2f3c4b94a646291f2350486e"
+        },
+        {
+          "app": "exact",
+          "state": "paused",
+          "native_sha256": "53024176a9b61549757ec6e897e8517697649c3796dc0b51bac879a2c514f759",
+          "diagnostic_sha256": "59a7b323d6475e2e4f67c0ccb562d9ccfd8f9e107a3d9d9d6dcdf248453db915"
+        },
+        {
+          "app": "stock",
+          "state": "reset",
+          "native_sha256": "5827485d127274d69d08a568d5f41776c402977a5d32959a45df730cbbeb6187",
+          "diagnostic_sha256": "88e7cea20c4f010e81de4713184f74a34345a575aeef2b1ce4223eed9577ff4d"
+        },
+        {
+          "app": "exact",
+          "state": "reset",
+          "native_sha256": "45da165d1f8238d56bea4aa50e05610a207314e2a19d75b221bdcd5b2e7ffbd7",
+          "diagnostic_sha256": "99801008418ba767cece5dd5da57ecaaa56372222c44385f0d554e838017e3ff"
+        }
+      ]
+    },
+    {
+      "id": "square-320",
+      "machine": "rinato",
+      "size": [
+        320,
+        320
+      ],
+      "shape": "square",
+      "scope": "SDK KMS mode 320x320 and ROUND=false; experimental port; no device run",
+      "toolkit": {
+        "round": false,
+        "flat_tire": 0,
+        "gesture_fraction": 0.1
+      },
+      "actual_state_receipt_sha256": "c22a941a200d4f86c5807f713c8bdece00446eb99d51d6c19fc14370db1b86e1",
+      "captures": [
+        {
+          "app": "stock",
+          "state": "initial",
+          "native_sha256": "66236f3c7ff1166e79abb872a67656659d525c38ac402825b092198982a0eb9e",
+          "diagnostic_sha256": "4e6a7fb55731de80ac3522e2cc732580be5402f9ac082e2ed9465272fc309683"
+        },
+        {
+          "app": "exact",
+          "state": "initial",
+          "native_sha256": "68d657109b33f756cf9f806374f6aa3ea2dfb4d431bb808750a41236472af772",
+          "diagnostic_sha256": "d45155b525a67be2107e164863e7a50911fae752e25ae7e71cddbd9144b39c63"
+        },
+        {
+          "app": "stock",
+          "state": "running",
+          "native_sha256": "cfbb43d6609f5357c6313d9f478cb2af91015896d15107518ec9c2ab6cfc2ab2",
+          "diagnostic_sha256": "ded56f183f154a35e28745361a805c3cb54b5458f00a98c913a19788b8bcb2df"
+        },
+        {
+          "app": "exact",
+          "state": "running",
+          "native_sha256": "c5443008a676f33b77d286ff331a7a395612b9bd1e9251a511f4fbae7f775bf3",
+          "diagnostic_sha256": "0f46111bcafce0b64b1a2f78ba1a9adf191acd3764add4936c40678b088f5f33"
+        },
+        {
+          "app": "stock",
+          "state": "paused",
+          "native_sha256": "8cb5dbd59839fd70e0c502782db95e935aa5a6eb3a0b52725dc80a9838c478ec",
+          "diagnostic_sha256": "4541a4d0e10ed78945b66628ca3deb34e3c67843b18b55a98e445d1eec3b553d"
+        },
+        {
+          "app": "exact",
+          "state": "paused",
+          "native_sha256": "5e7eaa6941073359f902e2c6d3655f806f2308adaacbd7553bd0b0380387a798",
+          "diagnostic_sha256": "dbe48acc356b845dd9eeba759d6762f0b37765a6d8943e1c4a9b08ea4073a913"
+        },
+        {
+          "app": "stock",
+          "state": "reset",
+          "native_sha256": "75dd6429da7573fdfa1e2bb342df168d86bbaee2acb915bedf5c79740e3d5d71",
+          "diagnostic_sha256": "0bbc4f873e9b14beb26844afb1462341d7b66c4a8e5c189faff2135df8eedadf"
+        },
+        {
+          "app": "exact",
+          "state": "reset",
+          "native_sha256": "69a07db9ddc7185e329d47330d06f64d43b2eebfc5324a88ed5325d8a911b503",
+          "diagnostic_sha256": "891be00ffec94db535f6f3b1c18cb31e8900b8a3f51b794dea4bf424b2fbccea"
+        }
+      ]
+    },
+    {
+      "id": "round-240",
+      "machine": null,
+      "size": [
+        240,
+        240
+      ],
+      "shape": "round",
+      "scope": "synthetic constrained circular profile",
+      "toolkit": {
+        "round": true,
+        "flat_tire": 0,
+        "gesture_fraction": 0.1
+      },
+      "actual_state_receipt_sha256": "0d5cbebd8d21a7fffc653ba2e51a8a8149a7faebab5f0b2352c8847173279d36",
+      "captures": [
+        {
+          "app": "stock",
+          "state": "initial",
+          "native_sha256": "e00baac9211b06275c0af8a3917883666976d638bc3f553cc76bcfd37d676bd6",
+          "diagnostic_sha256": "0c7e8f5843ddc6e943e8f4536483c0f184d3d269ad520905db20366a1810dc38"
+        },
+        {
+          "app": "exact",
+          "state": "initial",
+          "native_sha256": "351a0ecdcc8780c612074736cc228fc3139f0fc17694519645f7faa21533cdb0",
+          "diagnostic_sha256": "43f441bd32470e33155b142d05c01a41714f299a2be34fcd468d2b5aa26e1529"
+        },
+        {
+          "app": "stock",
+          "state": "running",
+          "native_sha256": "8566f3fdaf2912c3227e5a35591bac4328ee2452346acf6aff2cf1a6b1b1f931",
+          "diagnostic_sha256": "106b02f2aa0a68ad5c03ca64cdcce42fd084b97be204065e37776a0db65041bc"
+        },
+        {
+          "app": "exact",
+          "state": "running",
+          "native_sha256": "41bb163a5167f9a18dcac3d7d8d321104146d1f6c2b14de2e7d01fa8655aaeeb",
+          "diagnostic_sha256": "40fb76ec1c2807c629e5ec6c601a4db935aae9ff1a19b96616a6a1da90630c9f"
+        },
+        {
+          "app": "stock",
+          "state": "paused",
+          "native_sha256": "984877c97408411665e5ad529f17e111db90f350d699fb9398576ec043dbef18",
+          "diagnostic_sha256": "690d275f967f9c1dab62b60633abeb125fa60a28719d90db9e16f4235c7b4354"
+        },
+        {
+          "app": "exact",
+          "state": "paused",
+          "native_sha256": "525f2924b330cf15c7aa8dcd1eba7f1418f81eea353af4cc1320d974e064b818",
+          "diagnostic_sha256": "995970e6744338bd549b43004864adb21cef55ac5e6d489f64a5c1f7e77c906b"
+        },
+        {
+          "app": "stock",
+          "state": "reset",
+          "native_sha256": "5827485d127274d69d08a568d5f41776c402977a5d32959a45df730cbbeb6187",
+          "diagnostic_sha256": "d45580728961909b580dd68e7ec720dec9bbb9c850a86e31a2fe23fe596b72d3"
+        },
+        {
+          "app": "exact",
+          "state": "reset",
+          "native_sha256": "45da165d1f8238d56bea4aa50e05610a207314e2a19d75b221bdcd5b2e7ffbd7",
+          "diagnostic_sha256": "899dfec253ee8a478c6f16f2196c3899d2ad5bb3b0834066571ec4afbab64db4"
+        }
+      ]
+    },
+    {
+      "id": "round-400",
+      "machine": "sturgeon",
+      "size": [
+        400,
+        400
+      ],
+      "shape": "round",
+      "scope": "SDK round flag from sturgeon; 400x400 lab physical pixels, no measured device resolution claim",
+      "toolkit": {
+        "round": true,
+        "flat_tire": 0,
+        "gesture_fraction": 0.1
+      },
+      "actual_state_receipt_sha256": "0638a2521cdaa4b19bf29ff062509e179e11089715114afe5a9be4de3d1d2f6f",
+      "captures": [
+        {
+          "app": "stock",
+          "state": "initial",
+          "native_sha256": "02767c9de164478c82621511ede6ce811294dafa3c6cd00ffdd12a1525a33831",
+          "diagnostic_sha256": "9f7866253ba68b1d63b2b22c30caebcf6506a092f522f44160a878ea9e4e39f1"
+        },
+        {
+          "app": "exact",
+          "state": "initial",
+          "native_sha256": "202558c607e7b0174cc368cfa21a0a2896b66245d2689e51a37cefb65029e82b",
+          "diagnostic_sha256": "f5d7547ecb6573682df688f566a3fe65b11aa913305d21f18ef8ad8b1e22487d"
+        },
+        {
+          "app": "stock",
+          "state": "running",
+          "native_sha256": "2350f144710da14bca403044b42fd93628e995964efca3df2b7f9e755f5e8704",
+          "diagnostic_sha256": "43909496ef3586a22a9b0b90101a1967436b81ad0a030744d4e54625d027de53"
+        },
+        {
+          "app": "exact",
+          "state": "running",
+          "native_sha256": "9452af0b8dbac87115f4d8a61ec410acd790e52107a96d97d56498039bea4c40",
+          "diagnostic_sha256": "2b748c6b98815c123e3163f22f0deed8dfe55d72cb3d79b5d28292dbf57dbe7c"
+        },
+        {
+          "app": "stock",
+          "state": "paused",
+          "native_sha256": "a384a728dc5929bbc17ad460de6f67231460d3fbc64ddf9f7ffeef23092f4ac4",
+          "diagnostic_sha256": "bb7496b33559b6a128cf820c25d1c419bd1fef02b5e87e5be769f198f156ac9a"
+        },
+        {
+          "app": "exact",
+          "state": "paused",
+          "native_sha256": "ea0dba504eb68c10fc74deedb5c360fdef41a647354b27fd70c6a3730df5a5eb",
+          "diagnostic_sha256": "8bba5852f3a31ca858feb33f8e4c6f4e10fbbd2265b5875b9cce9ad73120dc37"
+        },
+        {
+          "app": "stock",
+          "state": "reset",
+          "native_sha256": "3b29806d86eace75f841711be2b2230d759da9003f14c28084160472d7653660",
+          "diagnostic_sha256": "e9aeb5865aa56bc90e5dd68b965fa7b325c339afcd53dc053ef8e3d6ece4af87"
+        },
+        {
+          "app": "exact",
+          "state": "reset",
+          "native_sha256": "e3f75fa73441179c631ee13876692194be9bab79ce1f3e51e4aa0e32e8edfcd9",
+          "diagnostic_sha256": "c3c917789f2973d0371b349d1db68192cd7e9cb5dfe8cb49511d151bd0b56c05"
+        }
+      ]
+    },
+    {
+      "id": "flat-tire-20",
+      "machine": "medaka",
+      "size": [
+        320,
+        300
+      ],
+      "shape": "flat-tire:20",
+      "scope": "SDK round flag and FLAT_TIRE=20 from medaka/koi; lab physical pixels",
+      "toolkit": {
+        "round": true,
+        "flat_tire": 20,
+        "gesture_fraction": 0.1
+      },
+      "actual_state_receipt_sha256": "08b148c8dc3c551db92b1cafa1c788fa4abf3c9d17b581b06456bfc39e65456e",
+      "captures": [
+        {
+          "app": "stock",
+          "state": "initial",
+          "native_sha256": "d85b7a8ab0b9f517d74f17445a19e1fb2c8dcad39a035b5438b38e3e5345f6b2",
+          "diagnostic_sha256": "7a8c0731e05690cd81ed0986a463717d2c1ec17965c339ecd576969c87abdae1"
+        },
+        {
+          "app": "exact",
+          "state": "initial",
+          "native_sha256": "3669acd84e0b14f7188eb386cf017070f15df91775195e7152199b6411cea24e",
+          "diagnostic_sha256": "3bca848c7052f6cd284cff64abfefb4e43f9d6274cb0a3c93d9c137297070cb3"
+        },
+        {
+          "app": "stock",
+          "state": "running",
+          "native_sha256": "b4af228d74f054856cfd3e104dbab98df62145a2b0ee735d57f1ffae5b100b6e",
+          "diagnostic_sha256": "3fa9b8b332590eb8f9362f9b7ecc47837c38b8d5630a133e301819ce9847bedd"
+        },
+        {
+          "app": "exact",
+          "state": "running",
+          "native_sha256": "5113f4c7cba7ac697317752258f88a84c8fcae5dc3735fd78e764be51219fa07",
+          "diagnostic_sha256": "b9a38c4a68fea3668f8d4b5a487206c039b13570c30b8e42912ebc9971627a0b"
+        },
+        {
+          "app": "stock",
+          "state": "paused",
+          "native_sha256": "7a19cfe31df8d19c29bebff7c464d0899313db134b4698178035387542779dcc",
+          "diagnostic_sha256": "842a0b3af63367f68b67f5d062ae25280507ad3d77d2503c7bb7148cc23d830c"
+        },
+        {
+          "app": "exact",
+          "state": "paused",
+          "native_sha256": "4210ae42aaa1d2c9865b2711e9b2128a812d747584bbbce40f529e0b09fa61f8",
+          "diagnostic_sha256": "94698f3269c754fcaaa8d48ff1526449651500b243e551e637fbccc2804d39d9"
+        },
+        {
+          "app": "stock",
+          "state": "reset",
+          "native_sha256": "fe3270d69f708e0de5ad03af3f76a2d49191e10c8449b445348ba9278855c9b9",
+          "diagnostic_sha256": "dee58fb80650dabde6b87810053d54e4db8b00a1f0707e5857a118cc52c19da1"
+        },
+        {
+          "app": "exact",
+          "state": "reset",
+          "native_sha256": "349ccca3ad501d7fc310e3eb4b0f4f7ad0079c8800eae8ffb3ce7be5e12c2df8",
+          "diagnostic_sha256": "9dd5156be1de5c05c335db900b277acb1f3f10e77f7d384be7fbe9243172d66f"
+        }
+      ]
+    },
+    {
+      "id": "flat-tire-30",
+      "machine": "minnow",
+      "size": [
+        320,
+        290
+      ],
+      "shape": "flat-tire:30",
+      "scope": "SDK ROUND=true and FLAT_TIRE=30; experimental minnow; lab physical pixels",
+      "toolkit": {
+        "round": true,
+        "flat_tire": 30,
+        "gesture_fraction": 0.1
+      },
+      "actual_state_receipt_sha256": "56d6c9c472a663361eff2363d42aa20206e338997d9b33da199ad87f194af456",
+      "captures": [
+        {
+          "app": "stock",
+          "state": "initial",
+          "native_sha256": "7866855b1a4a3437b959e480b6f94bc18673f376434360bdab39ee14b0929451",
+          "diagnostic_sha256": "c0531c1116fb094566b136f6da7411e4817869c3b8cbcb294d05e41ab8708a11"
+        },
+        {
+          "app": "exact",
+          "state": "initial",
+          "native_sha256": "a917c74cd3a20eca3e10b36b2364a90aed6da15be00fea7a85cd836e46191a4d",
+          "diagnostic_sha256": "70aab9da3411b9c46924fa2622ed0612a5d6b4027b0926038249782ea6e36ef3"
+        },
+        {
+          "app": "stock",
+          "state": "running",
+          "native_sha256": "5ad6cd66575e195c2aecf2e7ce710dabc5f1d6a1a2a1bedb2dfc5eed173497de",
+          "diagnostic_sha256": "5e99308d06f304282a1e9289dd064ce0293d30b715c7ed05a7712fd3396fbf7f"
+        },
+        {
+          "app": "exact",
+          "state": "running",
+          "native_sha256": "9d1e0d1444110f66841a0e343322110a6ada163932d5303f9d85a9e0d66df59f",
+          "diagnostic_sha256": "9c52a60ec29cbeb8e42a291ddfc72665dde5ca4559d6897ad12c5796129ee532"
+        },
+        {
+          "app": "stock",
+          "state": "paused",
+          "native_sha256": "e371a840b6bdc4f8705b81af8034d15f8f60547968c85f64b29169cd3f1c2f8a",
+          "diagnostic_sha256": "0ac95428a9b57d8af9ada16be34a2877fa51a35bbe10cc2d8efad29f80c96a7e"
+        },
+        {
+          "app": "exact",
+          "state": "paused",
+          "native_sha256": "ab12d2fc736d2967596901bf3879e1f2e891d70fb6a79f08dad135ca9e282210",
+          "diagnostic_sha256": "c93641695610f029da274c50b6b8937db00d18b665dd24768ef5cfbc1a053941"
+        },
+        {
+          "app": "stock",
+          "state": "reset",
+          "native_sha256": "12ff64a69d34dba8cac8c30851f54a0f97deb067dafef4add53379887223368a",
+          "diagnostic_sha256": "778b0ed1b1531d7746e27968545a422f3eb8af45959e6a276ce327946a930e85"
+        },
+        {
+          "app": "exact",
+          "state": "reset",
+          "native_sha256": "455bab40629da01e5a13667a6bb45122252957f7665bdd499a90d675790b6711",
+          "diagnostic_sha256": "9aae59dd8d7580b36d84e00ec50fb915f4871ddbdf57ef3ef9aae8dc1711d05c"
+        }
+      ]
+    },
+    {
+      "id": "flat-tire-30-wide-gesture",
+      "machine": "smelt",
+      "size": [
+        360,
+        330
+      ],
+      "shape": "flat-tire:30",
+      "scope": "SDK ROUND=true, FLAT_TIRE=30 and BORDER_GESTURE_WIDTH=0.2; lab physical pixels",
+      "toolkit": {
+        "round": true,
+        "flat_tire": 30,
+        "gesture_fraction": 0.2
+      },
+      "actual_state_receipt_sha256": "c661f36f6801dba2023067cb093d7515d6c8f0b887ce9e8f635635c1e1804322",
+      "captures": [
+        {
+          "app": "stock",
+          "state": "initial",
+          "native_sha256": "96871bd2fb520ebb79685a09fde7d659e429eef3e84c74bc742f09cbb908a27b",
+          "diagnostic_sha256": "76c9d3761bbfd0bec0f8755f08402ceedc4948c7a493885e4aaae0df8d716d7f"
+        },
+        {
+          "app": "exact",
+          "state": "initial",
+          "native_sha256": "98789868d96fb2f71d4932d1e9110c85e00a8bc50ba5b974225f3d27a4f1cdc0",
+          "diagnostic_sha256": "610e62b111a5944cbd52ce55bd51203bb52768dd97a1e5dc6df32c4edd2098eb"
+        },
+        {
+          "app": "stock",
+          "state": "running",
+          "native_sha256": "29b95ba7c4cd5cdf350d7bd625c040e7bcb2545305743dd287e8bf3f1bfd4621",
+          "diagnostic_sha256": "9c8956ec358754f66ac1af037ef02cb2df062627bc91f6f7d96fd75aaf48629a"
+        },
+        {
+          "app": "exact",
+          "state": "running",
+          "native_sha256": "8a61aa2216bb996f378c1c48ef535284115a5f33860ad2161ce5c2c15485fc8f",
+          "diagnostic_sha256": "36965c01b1aa55243d472e8efbd69d667275800a487b17ed361fba6d8eabd87f"
+        },
+        {
+          "app": "stock",
+          "state": "paused",
+          "native_sha256": "824391c681c6cb163b4ec2c251e21151534cc712aab91fd0a02a00f0ed788260",
+          "diagnostic_sha256": "9a376a2fea32cc666a8364ea611f9607ffba7ec20ad9b868776fe584a4161ebd"
+        },
+        {
+          "app": "exact",
+          "state": "paused",
+          "native_sha256": "b924e33aec71a925a8e13fa6544e468e0692629cb1aa6d4523665b4e855dd8c8",
+          "diagnostic_sha256": "92684748f2418bcaa3a3e5910ecfdf48691a8fe42ac60b070936ee2c90862ef8"
+        },
+        {
+          "app": "stock",
+          "state": "reset",
+          "native_sha256": "eed26b671aa685b1b1dfde3f377df07a362b9d9421aa8d9dedbbe0478a280659",
+          "diagnostic_sha256": "a1f7579b9d05c52c55c9bd0f5bd18a86fc9770c738ef26397b101d970a341f0a"
+        },
+        {
+          "app": "exact",
+          "state": "reset",
+          "native_sha256": "fc767be2df776976e6bcdd5c464286995c82518bbecc654bd30b8925aec091cd",
+          "diagnostic_sha256": "43b6f226262ea4d82c448d2cc80f62bf1e46c72832337b7e2dfa971aaa13bdf8"
+        }
+      ]
+    },
+    {
+      "id": "rectangle",
+      "machine": "beluga",
+      "size": [
+        320,
+        360
+      ],
+      "shape": "rectangle",
+      "scope": "SDK no round field (non-round default); lab physical pixels. No SDK radius available.",
+      "toolkit": {
+        "round": false,
+        "flat_tire": 0,
+        "gesture_fraction": 0.1
+      },
+      "actual_state_receipt_sha256": "017b49346ce51a8e54078b7015dba5b42496d9e22465575246d35f2972e30aa5",
+      "captures": [
+        {
+          "app": "stock",
+          "state": "initial",
+          "native_sha256": "67869ffaa77b8739aaee17fd53ad731e6f424c21c424ccd9a531a7e0fc7299b8",
+          "diagnostic_sha256": "52abcdd31614acc9547ccc1e55e26fdbc0122b0c14331b0246ec0e90a0d08ba6"
+        },
+        {
+          "app": "exact",
+          "state": "initial",
+          "native_sha256": "ea7812bf757f284ebbd9fce9b684acde04b92c18d10fbf2593f649bca47e3d1e",
+          "diagnostic_sha256": "abfaaace1f2f74396ee8a9f7b3566c5fb332ed219fe336af0cafac582ac0552e"
+        },
+        {
+          "app": "stock",
+          "state": "running",
+          "native_sha256": "63281a7faf1908362ba931346349464645d7d2736b0fa1fdd37c99374aaf4d5d",
+          "diagnostic_sha256": "e6d12e951faaad7e6dc9d22ef46c21f3ab4d3ebf930863ce46ef5967bbe695f8"
+        },
+        {
+          "app": "exact",
+          "state": "running",
+          "native_sha256": "4ab1d820858e58cb3252ed77790767aa94591672484754e957a706a2a7384d9e",
+          "diagnostic_sha256": "71afc4d4f2fb863f82853216205eb3aad0659669c2ef451d98ab6dd6eb4f7668"
+        },
+        {
+          "app": "stock",
+          "state": "paused",
+          "native_sha256": "eb7477862e41e2de515581d4931927f01d166a12b07822121a992da0ed99d5ad",
+          "diagnostic_sha256": "38faba72d56b1111624d8d86fb6618715def03c32b7cb4d32084be4d8e289381"
+        },
+        {
+          "app": "exact",
+          "state": "paused",
+          "native_sha256": "c758a8724929b7ac7cbda93d7084780aab0976e0163c5daeb0634369844afa11",
+          "diagnostic_sha256": "049466f91de4e70d6b2a7507ecc6d6e8c2fb94f49ed0176b2555d19128cf62e5"
+        },
+        {
+          "app": "stock",
+          "state": "reset",
+          "native_sha256": "324daced89a0455a253d3ffd4018b81e8c965d40fb7a8bf778ce71e6209fb289",
+          "diagnostic_sha256": "adff28b2c872da4e1f63a25dc8714f344025a84f59d136837568a8adaed415a8"
+        },
+        {
+          "app": "exact",
+          "state": "reset",
+          "native_sha256": "5a15b001ba9119932142ae722ccef104234a5f65dd425d8205fd34923f2276b8",
+          "diagnostic_sha256": "6c1be8a3b07e02b2046599ec398753eaa5c4ef5d2a2ed2b0964581bac142d646"
+        }
+      ]
+    },
+    {
+      "id": "rounded-rectangle",
+      "machine": "beluga",
+      "size": [
+        320,
+        360
+      ],
+      "shape": "rounded:32",
+      "scope": "explicit synthetic 32px radius stress profile with same non-round toolkit setting; not SDK/device radius proof",
+      "toolkit": {
+        "round": false,
+        "flat_tire": 0,
+        "gesture_fraction": 0.1
+      },
+      "actual_state_receipt_sha256": "3e07516f2bdc8f366f00888f706227ff439ae81b7c943bb5455b4745638fbde5",
+      "captures": [
+        {
+          "app": "stock",
+          "state": "initial",
+          "native_sha256": "67869ffaa77b8739aaee17fd53ad731e6f424c21c424ccd9a531a7e0fc7299b8",
+          "diagnostic_sha256": "dbffc5c9ffd9b3186ccf5996a16686984f86f4bb808730f8deece153624b4abc"
+        },
+        {
+          "app": "exact",
+          "state": "initial",
+          "native_sha256": "ea7812bf757f284ebbd9fce9b684acde04b92c18d10fbf2593f649bca47e3d1e",
+          "diagnostic_sha256": "b4c05944eb547320aa45b259eebed71a5a915a28ec5d1b0e5fc4093744cc1e6e"
+        },
+        {
+          "app": "stock",
+          "state": "running",
+          "native_sha256": "63281a7faf1908362ba931346349464645d7d2736b0fa1fdd37c99374aaf4d5d",
+          "diagnostic_sha256": "7ac90340ed8f09607df992895aa5f6f0dbb502ad7d633268d5e0d0d6dccd5e7f"
+        },
+        {
+          "app": "exact",
+          "state": "running",
+          "native_sha256": "cab3c0ba6e02c52a0093d2d31270b5ebadc57099abb02e671611599f6b4812cf",
+          "diagnostic_sha256": "5227483c611d2ed825b36e49e344390c7a411baf74fc155d8cc5407ce499a8b4"
+        },
+        {
+          "app": "stock",
+          "state": "paused",
+          "native_sha256": "eb7477862e41e2de515581d4931927f01d166a12b07822121a992da0ed99d5ad",
+          "diagnostic_sha256": "6135e684463686e4d21ab77a88bd0bac63787f26a3f7eea493089bc4a62ebddf"
+        },
+        {
+          "app": "exact",
+          "state": "paused",
+          "native_sha256": "dc51cd9656f2770c2e0be6460a36448727c29118b26e2b71256584f26ce96d67",
+          "diagnostic_sha256": "c7247f758ec87c8ec3d70ca7b1be32d8cfe6e7447f6853bca8cedbb9d0f1354e"
+        },
+        {
+          "app": "stock",
+          "state": "reset",
+          "native_sha256": "324daced89a0455a253d3ffd4018b81e8c965d40fb7a8bf778ce71e6209fb289",
+          "diagnostic_sha256": "11c4254a7babed0463415247b90c65b0fad29984dc709a81beea69ceb295bdbb"
+        },
+        {
+          "app": "exact",
+          "state": "reset",
+          "native_sha256": "5a15b001ba9119932142ae722ccef104234a5f65dd425d8205fd34923f2276b8",
+          "diagnostic_sha256": "66c310153f1fa7a1f3d8977e6d468cf9f272f3f4fa2fc12c972e0f8fa875a9a3"
+        }
+      ]
+    },
+    {
+      "id": "rounded-square",
+      "machine": null,
+      "size": [
+        320,
+        320
+      ],
+      "shape": "rounded:32",
+      "scope": "explicit synthetic 32px radius stress profile; no SDK radius claim",
+      "toolkit": {
+        "round": false,
+        "flat_tire": 0,
+        "gesture_fraction": 0.1
+      },
+      "actual_state_receipt_sha256": "f47394f67d85ebc6c6aea391b6d4f42e3960e6b83caae45c3c7305824b53b22b",
+      "captures": [
+        {
+          "app": "stock",
+          "state": "initial",
+          "native_sha256": "66236f3c7ff1166e79abb872a67656659d525c38ac402825b092198982a0eb9e",
+          "diagnostic_sha256": "d5403bdd1a9dd5fddf89b12a676869492f47a01305a6e34be37da2f43cd8bacf"
+        },
+        {
+          "app": "exact",
+          "state": "initial",
+          "native_sha256": "68d657109b33f756cf9f806374f6aa3ea2dfb4d431bb808750a41236472af772",
+          "diagnostic_sha256": "961c55f4f2fae009c4073ffe297f47c85a444d55bbe2bdb3a9da2fc57d9030e3"
+        },
+        {
+          "app": "stock",
+          "state": "running",
+          "native_sha256": "cfbb43d6609f5357c6313d9f478cb2af91015896d15107518ec9c2ab6cfc2ab2",
+          "diagnostic_sha256": "668366667a3934cfa1f97cd06525f41998b6c8ffa316339c05d68aad3b0f8a02"
+        },
+        {
+          "app": "exact",
+          "state": "running",
+          "native_sha256": "0c67bc05f72051d6652b712adffe207de93124d003ae918077f3834ff1bcb706",
+          "diagnostic_sha256": "043bbe22f69d8b6c88102e94f8b05cef5eaf9537954b28ecd59dfe086fdca66a"
+        },
+        {
+          "app": "stock",
+          "state": "paused",
+          "native_sha256": "8cb5dbd59839fd70e0c502782db95e935aa5a6eb3a0b52725dc80a9838c478ec",
+          "diagnostic_sha256": "19cd749e234f73c7c6e8c157602083f15d286fabb35e63ac09944d563e8b6350"
+        },
+        {
+          "app": "exact",
+          "state": "paused",
+          "native_sha256": "d1697f58fef595b05166c2ec1c978f956c1fe21ab41066f0d0be5857e6de01ad",
+          "diagnostic_sha256": "bc71a5aae4cdddc0c868f962ee0af60c6a4e7e886d226ed1e90b59696aa69b6b"
+        },
+        {
+          "app": "stock",
+          "state": "reset",
+          "native_sha256": "75dd6429da7573fdfa1e2bb342df168d86bbaee2acb915bedf5c79740e3d5d71",
+          "diagnostic_sha256": "fff8386c65ee5029d4cbc0a746c82d223318f394564e04dd84305778851f2ff3"
+        },
+        {
+          "app": "exact",
+          "state": "reset",
+          "native_sha256": "69a07db9ddc7185e329d47330d06f64d43b2eebfc5324a88ed5325d8a911b503",
+          "diagnostic_sha256": "38c76b220cab54e571dea3eafffb47c62ff211f923d5a105fa911c530917ab51"
+        }
+      ]
+    }
+  ]
+}

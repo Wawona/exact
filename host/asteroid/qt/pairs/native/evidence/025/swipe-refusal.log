@@ -1,0 +1,4 @@
+native screen QSize(240, 240) QSize(240, 240) DPR 1 DPI 96
+toolkit DeviceSpecs false 0 0.1 host layout shape "square"
+qml: native reference shape false 0
+"contract compile refused: CompileError { pass: \"bake\", id: \"bake-undeclared-data\", message: \"`data-page-indicator` is not declared: the app declares no data-* words (app.json `data`)\", span: Span { line: 17, col: 70, end_col: 89, source_id: 0 }, file: Some(\"/home/runner/work/Wawona/Wawona/exact/host/asteroid/qt/pairs/native/swipe-reference.contract\"), related: [] }"

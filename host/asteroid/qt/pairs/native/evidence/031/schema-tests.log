@@ -1,0 +1,72 @@
+    Updating crates.io index
+    Updating git repository `https://github.com/expo/ibex3`
+ Downloading crates ...
+  Downloaded block-buffer v0.10.4
+  Downloaded cfg-if v1.0.5
+  Downloaded cpufeatures v0.2.17
+  Downloaded crypto-common v0.1.7
+  Downloaded digest v0.10.7
+  Downloaded proc-macro2 v1.0.107
+  Downloaded version_check v0.9.5
+  Downloaded generic-array v0.14.7
+  Downloaded unicode-ident v1.0.27
+  Downloaded itoa v1.0.19
+  Downloaded zmij v1.0.23
+  Downloaded quote v1.0.47
+  Downloaded sha2 v0.10.9
+  Downloaded serde_core v1.0.230
+  Downloaded serde_derive v1.0.230
+  Downloaded serde v1.0.230
+  Downloaded memchr v2.8.4
+  Downloaded typenum v1.20.1
+  Downloaded serde_json v1.0.157
+  Downloaded syn v3.0.10
+   Compiling version_check v0.9.5
+   Compiling proc-macro2 v1.0.107
+   Compiling typenum v1.20.1
+   Compiling generic-array v0.14.7
+   Compiling unicode-ident v1.0.27
+   Compiling quote v1.0.47
+   Compiling serde_core v1.0.230
+   Compiling zmij v1.0.23
+   Compiling syn v3.0.10
+   Compiling crypto-common v0.1.7
+   Compiling block-buffer v0.10.4
+   Compiling serde_json v1.0.157
+   Compiling serde v1.0.230
+   Compiling digest v0.10.7
+   Compiling itoa v1.0.19
+   Compiling memchr v2.8.4
+   Compiling cfg-if v1.0.5
+   Compiling cpufeatures v0.2.17
+   Compiling sha2 v0.10.9
+   Compiling exact-num v0.1.0 (/home/runner/work/Wawona/Wawona/exact/num)
+   Compiling serde_derive v1.0.230
+   Compiling exact-schema v0.1.0 (/home/runner/work/Wawona/Wawona/exact/kernel/schema)
+    Finished `test` profile [unoptimized] target(s) in 28.01s
+     Running unittests src/lib.rs (target/debug/build/exact-schema/6994795739f1291e/out/exact_schema-6994795739f1291e)
+
+running 20 tests
+test bars::tests::header_link_does_not_leak_child_text_as_subtitle ... ok
+test bars::tests::header_link_with_back_id_yields_to_platform_back_when_pushed ... ok
+test bars::tests::header_link_wrapping_heading_preserves_heading_and_avoids_duplicate_item ... ok
+test bars::tests::header_places_leading_trailing_and_grouped_links_with_buttons ... ok
+test bars::tests::untitled_header_with_only_a_link_projects_as_trailing_item ... ok
+test confirmation::tests::an_alert_is_text_one_cancel_and_at_most_three_buttons ... ok
+test confirmation::tests::an_alerts_title_is_its_label_else_its_first_line ... ok
+test font_features::tests::a_repeated_tag_keeps_its_last_value_in_its_first_place ... ok
+test font_features::tests::parses_css_and_writes_it_back ... ok
+test font_features::tests::a_tag_is_read_and_written_as_a_css_string ... ok
+test font_features::tests::refuses_what_css_refuses_and_more_than_sixteen_features ... ok
+test font_variations::tests::a_repeated_tag_keeps_its_last_value_in_its_first_place ... ok
+test font_variations::tests::parses_css_and_writes_it_back ... ok
+test font_variations::tests::axis_tags_round_trip_as_css_strings ... ok
+test font_variations::tests::refuses_what_css_refuses_and_more_than_eight_axes ... ok
+test metrics::tests::only_style_rows_have_sheet_names ... ok
+test metrics::tests::schema_vocabulary_and_metrics_work_without_kernel_runtime ... ok
+test symbols::tests::an_icon_and_a_roles_apple_name_have_paths ... ok
+test symbols::tests::even_odd_icon_round_trips_and_rejects_malformed_markers ... ok
+test symbols::tests::semantic_vertical_chevrons_are_distinct_on_all_symbol_sets ... ok
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

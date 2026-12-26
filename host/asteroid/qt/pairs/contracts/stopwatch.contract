@@ -1,0 +1,126 @@
+// Independently authored stock-style stopwatch reference. No upstream app code/assets.
+type Viewport = { width: number, height: number, safeAreaLeft: number, safeAreaRight: number, safeAreaTop: number, safeAreaBottom: number }
+fn two(n: number) -> string = n < 10 ? `0${n}` : `${n}`
+type Lap = { id: number, totalMs: number, splitMs: number, deltaMs: number, compared: bool }
+fn splitText(ms: number) -> string = floor(ms / 60000) > 0 ? `${two(floor(ms / 60000))}:${two(floor(ms / 1000) % 60)}.${floor(ms / 100) % 10}` : `${two(floor(ms / 1000))}.${floor(ms / 100) % 10}s`
+fn differenceText(ms: number) -> string:
+  let magnitude = max(ms,-ms)
+  let sign = ms < 0 ? "-" : "+"
+  floor(magnitude / 60000) > 0 ? `${sign}${two(floor(magnitude / 60000))}:${two(floor(magnitude / 1000) % 60)}.${floor(magnitude / 100) % 10}` : `${sign}${two(floor(magnitude / 1000))}.${floor(magnitude / 100) % 10}`
+
+component App:
+  resource viewport = exactViewport() as shape Viewport
+  state baseMs = 0
+  state startedAt = 0
+  state shownMs = 0
+  state started = false
+  state running = false
+  state page = 0
+  state laps: Lap[] = []
+  derive lastLap = match laps.at(0) { case some(lap) => lap, case none => Lap(id=0,totalMs=0,splitMs=0,deltaMs=0,compared=false) }
+  derive currentSplit = max(0, shownMs - lastLap.totalMs)
+  derive nextDelta = currentSplit - lastLap.splitMs
+  derive lapCaption = laps.length >= 2 ? differenceText(nextDelta) : splitText(currentSplit)
+  derive lapInk = laps.length < 2 ? "#ccccf3" : (nextDelta <= 0 ? "#aaee44" : "#ff6644")
+  derive tenths = floor(shownMs / 100)
+  derive safeH = viewport.height - viewport.safeAreaTop - viewport.safeAreaBottom
+  derive safeW = viewport.width - viewport.safeAreaLeft - viewport.safeAreaRight
+  derive resetSize = max(40, min(64, safeH * 0.25))
+  derive resetCenter = min(viewport.height * 0.81 - viewport.safeAreaTop, safeH - resetSize / 2)
+  derive resetTop = max(0, resetCenter - resetSize / 2)
+  derive displayHeight = min(min(safeH - resetSize, safeH * 0.5), max(32, (resetTop - safeH / 2) * 2))
+  derive topSpace = (safeH - displayHeight) / 2
+  derive bottomSpace = max(0, resetTop - topSpace - displayHeight)
+  derive resetIconSize = min(resetSize, min(viewport.width, viewport.height) * 0.24)
+  derive displayType = min(viewport.height * 0.25, safeW * 0.40)
+  derive dotHeight = max(4, min(viewport.width,viewport.height) * 0.02)
+  derive dotWidth = dotHeight * 2.5
+  derive lapHeaderHeight = max(40, min(safeH * 0.40, viewport.height * 0.40))
+  derive lapRowHeight = max(32, min(52, viewport.height * 0.20))
+  derive lapType = min(24, max(13, min(viewport.width,viewport.height) * 0.075))
+  action showLaps:
+    page = 1
+  action showClock:
+    page = 0
+  action recordLap:
+    if running:
+      let total = baseMs + max(0, performanceNow() - startedAt)
+      let split = max(0, total - lastLap.totalMs)
+      let lap = Lap(id=laps.length + 1,totalMs=total,splitMs=split,deltaMs=split - lastLap.splitMs,compared=(laps.length > 0))
+      laps = [lap].concat(laps)
+      shownMs = total
+  action start:
+    started = true
+    startedAt = performanceNow()
+    running = true
+  action stop:
+    let elapsedNow = baseMs + max(0, performanceNow() - startedAt)
+    baseMs = elapsedNow
+    shownMs = elapsedNow
+    running = false
+  action tick:
+    if running:
+      shownMs = baseMs + max(0, performanceNow() - startedAt)
+  action reset:
+    running = false
+    started = false
+    baseMs = 0
+    shownMs = 0
+    laps = []
+    page = 0
+  task clock when running:
+    every(100,tick)
+  view:
+    column width="100%" height="100%" box-sizing="border-box" padding-top="env(safe-area-inset-top)" padding-right="env(safe-area-inset-right)" padding-bottom="env(safe-area-inset-bottom)" padding-left="env(safe-area-inset-left)" background-color="#000000" gesture="swipe(both, knee=40, commit=70, resistance=0.2)" swipeleft=showLaps swiperight=showClock:
+      if page == 1:
+        button press=recordLap testId="record-lap" aria-label="Record lap" disabled=!running width="100%" height=`${lapHeaderHeight}px` appearance="none" border-width=0 background-color="transparent":
+          text lapCaption color=lapInk font-size=(lapType * 1.5) width="100%" text-align="center"
+        scroll width="100%" flex=1 min-height=0:
+          row width="100%" height=`${lapRowHeight}px` align-items="center" gap=0:
+            text `L${laps.length + 1}` testId="lap-count" width="24%" height="100%" font-size=lapType color="#888888"
+            text splitText(currentSplit) width="46%" height="100%" font-size=(lapType * 1.1) color="#ffffff"
+            view width="30%" height="100%"
+          for lap in laps key=lap.id:
+            row width="100%" height=`${lapRowHeight}px` align-items="center" gap=0:
+              text `L${lap.id}` width="24%" height="100%" font-size=lapType color="#888888"
+              text splitText(lap.splitMs) width="46%" height="100%" font-size=(lapType * 1.1) color="#ffffff"
+              if lap.compared:
+                text differenceText(lap.deltaMs) width="30%" height="100%" font-size=lapType color=(lap.deltaMs <= 0 ? "#aaee44" : "#ff6644") text-align="right"
+              else:
+                view width="30%" height="100%"
+      elif running:
+        button press=stop testId="stop" aria-label="Stop" width="100%" height="100%" appearance="none" border-width=0 background-color="transparent":
+          Readout(tenths=tenths,size=displayType)
+      elif !started:
+        button press=start testId="start" aria-label="Start" width="100%" height="100%" appearance="none" border-width=0 background-color="transparent":
+          Readout(tenths=tenths,size=displayType)
+      else:
+        view width="100%" height=`${topSpace}px`
+        button press=start testId="start" aria-label="Start" width="100%" height=`${displayHeight}px` appearance="none" border-width=0 background-color="transparent":
+          Readout(tenths=tenths,size=min(displayType, (tenths >= 600 ? displayHeight / 1.65 : displayHeight / 1.45)))
+        view width="100%" height=`${bottomSpace}px`
+        row width="100%" height=`${resetSize}px`:
+          view width=`${(safeW - resetSize) / 2}px` height="100%"
+          button press=reset testId="reset" aria-label="Reset" width=`${resetSize}px` height="100%" appearance="none" border-width=0 background-color="transparent" display="flex" align-items="center" justify-content="center":
+            image "symbol:arrow.clockwise" width=resetIconSize height=resetIconSize
+      if page == 1 || running || !started:
+        view position="absolute" left=`${(viewport.width - dotWidth)/2}px` bottom=4 width=`${dotWidth}px` height=`${dotHeight}px` data-page-indicator="true" data-page-count="2" data-page-index=`${page}`
+
+// Native hosts receive independently laid out caption runs, not a rich-text
+// HTML blob. The same labels are real Contract content on other platforms.
+component Readout(tenths: number, size: number):
+  view:
+    column width="100%" height="100%" align-items="center" justify-content="center":
+      if tenths < 600:
+        row width="100%" height=`${size * 1.45}px` align-items="center" justify-content="center" gap=0:
+          text two(floor(tenths / 10)) testId="elapsed" color="#ffffff" font-size=size width=`${size * 1.30}px` height="100%" text-align="center"
+          column width=`${size * 0.36}px` height="100%" justify-content="flex-start":
+            text "s" testId="elapsed-unit" color="#ffffff" font-size=(size * 0.52) width="100%" height=`${size * 0.65}px` text-align="center"
+          column width=`${size * 0.48}px` height="100%" justify-content="center":
+            view width="100%" height=`${size * 0.30}px`
+            text `${tenths % 10}` testId="elapsed-fraction" color="#ccccf3" font-size=(size * 0.66) width="100%" height=`${size * 0.83}px` text-align="center"
+      else:
+        row width="100%" height=`${size}px` align-items="center" justify-content="center":
+          text (tenths >= 36000 ? `${floor(tenths / 36000)}` : two(floor(tenths / 600))) testId="elapsed" color="#ffffff" font-size=size text-align="center"
+          text (tenths >= 36000 ? "h" : "m") testId="elapsed-unit" color="#ffffff" font-size=(size * 0.52) text-align="center"
+        text (tenths >= 36000 ? `${two(floor(tenths / 600) % 60)}m ${two(floor(tenths / 10) % 60)}s` : `${two(floor(tenths / 10) % 60)}s ${tenths % 10}`) testId="elapsed-fraction" color="#ccccf3" font-size=(size * 0.56) text-align="center"

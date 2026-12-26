@@ -1,0 +1,301 @@
+{
+  "profiles": [
+    {
+      "profile": "round-240x240",
+      "width": "240",
+      "height": "240",
+      "visible_pixels": "45244",
+      "app_touch_pixels": "45244"
+    },
+    {
+      "profile": "square-240x240",
+      "width": "240",
+      "height": "240",
+      "visible_pixels": "57600",
+      "app_touch_pixels": "57600"
+    },
+    {
+      "profile": "flat-tire-320x290",
+      "width": "320",
+      "height": "290",
+      "visible_pixels": "76640",
+      "app_touch_pixels": "76640"
+    },
+    {
+      "profile": "rounded-320x360",
+      "width": "320",
+      "height": "360",
+      "visible_pixels": "114332",
+      "app_touch_pixels": "114332"
+    },
+    {
+      "profile": "synthetic-center-hole",
+      "width": "320",
+      "height": "320",
+      "visible_pixels": "79432",
+      "app_touch_pixels": "79432"
+    },
+    {
+      "profile": "synthetic-notch-and-system-insets",
+      "width": "320",
+      "height": "360",
+      "visible_pixels": "111532",
+      "app_touch_pixels": "95654"
+    }
+  ],
+  "captures": [
+    {
+      "source": "apps/apple-gestures/app.contract",
+      "viewport": [
+        240,
+        240
+      ],
+      "profile": "round-240x240",
+      "original_sha256": "584641f53e575a7b40a18377671978f769e992e3d1cbcf93efdd50286e517566",
+      "mask_sha256": "d65eb2d3ba27786393005f6b888e27f93489d9e9620f67bc238a662a09aa35f4",
+      "derived_sha256": "d3be58914b2b1d5795293acfab3edca3fdf68e127b4b0f36f3f3ed04bd07331a",
+      "file": "cpu-masked-apps__apple-gestures__app-round-240x240.png",
+      "visible_pixels_unchanged": true,
+      "scope": "real CPU reference + synthetic physical-mask overlay only"
+    },
+    {
+      "source": "apps/apple-gestures/app.contract",
+      "viewport": [
+        240,
+        240
+      ],
+      "profile": "square-240x240",
+      "original_sha256": "584641f53e575a7b40a18377671978f769e992e3d1cbcf93efdd50286e517566",
+      "mask_sha256": "168474926f2f4e913c980179f10463e8b23aa5e280de611b5195ba31348ad398",
+      "derived_sha256": "c0fa8827e3772608c562f1aed2e7023bad6562ba56653cf5002f197c34dc11b2",
+      "file": "cpu-masked-apps__apple-gestures__app-square-240x240.png",
+      "visible_pixels_unchanged": true,
+      "scope": "real CPU reference + synthetic physical-mask overlay only"
+    },
+    {
+      "source": "apps/apple-gestures/app.contract",
+      "viewport": [
+        320,
+        290
+      ],
+      "profile": "flat-tire-320x290",
+      "original_sha256": "736806fdec13afc9c1efde3eed79732a394b67e66f4ad3634f43a28c33499f07",
+      "mask_sha256": "b7f28fc109a095befa069d5cd02bed1ea1308f65b136fabd1e2acef45c5c7270",
+      "derived_sha256": "2b5f1c0ef57a75300be774d9e6c80a14d16ce7add9779958115a432797a40e49",
+      "file": "cpu-masked-apps__apple-gestures__app-flat-tire-320x290.png",
+      "visible_pixels_unchanged": true,
+      "scope": "real CPU reference + synthetic physical-mask overlay only"
+    },
+    {
+      "source": "apps/apple-gestures/app.contract",
+      "viewport": [
+        320,
+        360
+      ],
+      "profile": "rounded-320x360",
+      "original_sha256": "928af5ab1b91aa5d06c5bf1bffce0a40ef6a70e567e4d0dd48cf29b908a4e8ae",
+      "mask_sha256": "4c466a11f4618edcbd0f7562cd92eb3e8aaa03992e184be1d827da3aa973f88a",
+      "derived_sha256": "cd9d78fdca7c0a9fe85f1a1b3019367889563489eba422f3ba97ff48185bdf05",
+      "file": "cpu-masked-apps__apple-gestures__app-rounded-320x360.png",
+      "visible_pixels_unchanged": true,
+      "scope": "real CPU reference + synthetic physical-mask overlay only"
+    },
+    {
+      "source": "apps/apple-gestures/app.contract",
+      "viewport": [
+        320,
+        320
+      ],
+      "profile": "synthetic-center-hole",
+      "original_sha256": "d2f1316cdc4f981e59b5e535fb37802641a65d8cc68451a2eae3abc3176b0312",
+      "mask_sha256": "983d5d585dd64d2691e9430290aef4c5b5af54b4447e7d15ac034ead6ff48c0b",
+      "derived_sha256": "52ab16e84d7605c4b679461ec777314035f8c38b58c1ef7b5db74cf2664dfb66",
+      "file": "cpu-masked-apps__apple-gestures__app-synthetic-center-hole.png",
+      "visible_pixels_unchanged": true,
+      "scope": "real CPU reference + synthetic physical-mask overlay only"
+    },
+    {
+      "source": "apps/apple-gestures/app.contract",
+      "viewport": [
+        320,
+        360
+      ],
+      "profile": "synthetic-notch-and-system-insets",
+      "original_sha256": "928af5ab1b91aa5d06c5bf1bffce0a40ef6a70e567e4d0dd48cf29b908a4e8ae",
+      "mask_sha256": "5bf525955a8f68f80feb5a3122a93d83e1fe853138d40bfb177bc610d8a669d4",
+      "derived_sha256": "01ae876d769babca840ac7edf762d2b8dd40da55d5421de7a6cd0974614acd7a",
+      "file": "cpu-masked-apps__apple-gestures__app-synthetic-notch-and-system-insets.png",
+      "visible_pixels_unchanged": true,
+      "scope": "real CPU reference + synthetic physical-mask overlay only"
+    },
+    {
+      "source": "apps/caltrain/watch.contract",
+      "viewport": [
+        240,
+        240
+      ],
+      "profile": "round-240x240",
+      "original_sha256": "69bb47b315943fa8094b1bc72b550c6341277deb3e8b7921eb13ffdb8bc670c5",
+      "mask_sha256": "d65eb2d3ba27786393005f6b888e27f93489d9e9620f67bc238a662a09aa35f4",
+      "derived_sha256": "54102a57331507e18e86893ea82cd36afdf5d0c5f64a8e6381bd5df57b7ab0e1",
+      "file": "cpu-masked-apps__caltrain__watch-round-240x240.png",
+      "visible_pixels_unchanged": true,
+      "scope": "real CPU reference + synthetic physical-mask overlay only"
+    },
+    {
+      "source": "apps/caltrain/watch.contract",
+      "viewport": [
+        240,
+        240
+      ],
+      "profile": "square-240x240",
+      "original_sha256": "69bb47b315943fa8094b1bc72b550c6341277deb3e8b7921eb13ffdb8bc670c5",
+      "mask_sha256": "168474926f2f4e913c980179f10463e8b23aa5e280de611b5195ba31348ad398",
+      "derived_sha256": "22a05750a0c200cd22254d91147658491e8bee3a8bfa0618c9594c9ca9b45dd2",
+      "file": "cpu-masked-apps__caltrain__watch-square-240x240.png",
+      "visible_pixels_unchanged": true,
+      "scope": "real CPU reference + synthetic physical-mask overlay only"
+    },
+    {
+      "source": "apps/caltrain/watch.contract",
+      "viewport": [
+        320,
+        290
+      ],
+      "profile": "flat-tire-320x290",
+      "original_sha256": "7eb1e4a643232e6dc985b40d27be809888a55544964375f980b63b4630f67dbf",
+      "mask_sha256": "b7f28fc109a095befa069d5cd02bed1ea1308f65b136fabd1e2acef45c5c7270",
+      "derived_sha256": "85e745ea60212f0846ce905f9f4d0c07e77bae684123b28b792ab5285ae6aa78",
+      "file": "cpu-masked-apps__caltrain__watch-flat-tire-320x290.png",
+      "visible_pixels_unchanged": true,
+      "scope": "real CPU reference + synthetic physical-mask overlay only"
+    },
+    {
+      "source": "apps/caltrain/watch.contract",
+      "viewport": [
+        320,
+        360
+      ],
+      "profile": "rounded-320x360",
+      "original_sha256": "ec9520b1b7277bd7bf12ed2ab300315dc6667b46fa97c2fdd7b222ac41471438",
+      "mask_sha256": "4c466a11f4618edcbd0f7562cd92eb3e8aaa03992e184be1d827da3aa973f88a",
+      "derived_sha256": "10fa2a8e31b16ee8b58902f9e6f286f3b7fd9760267e27399696e02db84e64ac",
+      "file": "cpu-masked-apps__caltrain__watch-rounded-320x360.png",
+      "visible_pixels_unchanged": true,
+      "scope": "real CPU reference + synthetic physical-mask overlay only"
+    },
+    {
+      "source": "apps/caltrain/watch.contract",
+      "viewport": [
+        320,
+        320
+      ],
+      "profile": "synthetic-center-hole",
+      "original_sha256": "3524d0e60e8bc9d0d2c7c1e982e766cedc3d6a1dd8e55bef1ed4e2bdb4f4dcbc",
+      "mask_sha256": "983d5d585dd64d2691e9430290aef4c5b5af54b4447e7d15ac034ead6ff48c0b",
+      "derived_sha256": "4e0cc3ccdd9a0601d895d434fd668ba8279f89cfc14fbdc79ea23f5868f18160",
+      "file": "cpu-masked-apps__caltrain__watch-synthetic-center-hole.png",
+      "visible_pixels_unchanged": true,
+      "scope": "real CPU reference + synthetic physical-mask overlay only"
+    },
+    {
+      "source": "apps/caltrain/watch.contract",
+      "viewport": [
+        320,
+        360
+      ],
+      "profile": "synthetic-notch-and-system-insets",
+      "original_sha256": "ec9520b1b7277bd7bf12ed2ab300315dc6667b46fa97c2fdd7b222ac41471438",
+      "mask_sha256": "5bf525955a8f68f80feb5a3122a93d83e1fe853138d40bfb177bc610d8a669d4",
+      "derived_sha256": "b3ceb405bdd2732dedf2afcb82e4a601fb2a977cd0a7482a4c6812c46b9f4c1e",
+      "file": "cpu-masked-apps__caltrain__watch-synthetic-notch-and-system-insets.png",
+      "visible_pixels_unchanged": true,
+      "scope": "real CPU reference + synthetic physical-mask overlay only"
+    },
+    {
+      "source": "apps/stocktake/app.contract",
+      "viewport": [
+        240,
+        240
+      ],
+      "profile": "round-240x240",
+      "original_sha256": "19f331baddec9e94918fb873a95ff9aeea5d19cf74337c42eb6349f371fb587d",
+      "mask_sha256": "d65eb2d3ba27786393005f6b888e27f93489d9e9620f67bc238a662a09aa35f4",
+      "derived_sha256": "9fdd45ff08567e63ce556c153c29f30f761d24a621f4283664730034c363f213",
+      "file": "cpu-masked-apps__stocktake__app-round-240x240.png",
+      "visible_pixels_unchanged": true,
+      "scope": "real CPU reference + synthetic physical-mask overlay only"
+    },
+    {
+      "source": "apps/stocktake/app.contract",
+      "viewport": [
+        240,
+        240
+      ],
+      "profile": "square-240x240",
+      "original_sha256": "19f331baddec9e94918fb873a95ff9aeea5d19cf74337c42eb6349f371fb587d",
+      "mask_sha256": "168474926f2f4e913c980179f10463e8b23aa5e280de611b5195ba31348ad398",
+      "derived_sha256": "480570d5c18599d403abb6577fcd5d62c24649134973a0c8e640783ac3da2b59",
+      "file": "cpu-masked-apps__stocktake__app-square-240x240.png",
+      "visible_pixels_unchanged": true,
+      "scope": "real CPU reference + synthetic physical-mask overlay only"
+    },
+    {
+      "source": "apps/stocktake/app.contract",
+      "viewport": [
+        320,
+        290
+      ],
+      "profile": "flat-tire-320x290",
+      "original_sha256": "d59081503aeee7db08776730423f969600d36a975dae092ff7cd1fe51e05232b",
+      "mask_sha256": "b7f28fc109a095befa069d5cd02bed1ea1308f65b136fabd1e2acef45c5c7270",
+      "derived_sha256": "917915db4e3ba50fb5ebe6798a1902798141ae0ef7f35097d4a66ed990f3db06",
+      "file": "cpu-masked-apps__stocktake__app-flat-tire-320x290.png",
+      "visible_pixels_unchanged": true,
+      "scope": "real CPU reference + synthetic physical-mask overlay only"
+    },
+    {
+      "source": "apps/stocktake/app.contract",
+      "viewport": [
+        320,
+        360
+      ],
+      "profile": "rounded-320x360",
+      "original_sha256": "a6a7515427ff006277ddb0c80564d55e77a42dcfa1f681a0cf0b4ecc79677119",
+      "mask_sha256": "4c466a11f4618edcbd0f7562cd92eb3e8aaa03992e184be1d827da3aa973f88a",
+      "derived_sha256": "e66c74ca83057b985344553eb4244da3304d4c1caf7485eded0a79de599a89b0",
+      "file": "cpu-masked-apps__stocktake__app-rounded-320x360.png",
+      "visible_pixels_unchanged": true,
+      "scope": "real CPU reference + synthetic physical-mask overlay only"
+    },
+    {
+      "source": "apps/stocktake/app.contract",
+      "viewport": [
+        320,
+        320
+      ],
+      "profile": "synthetic-center-hole",
+      "original_sha256": "f55ac7f531c95c157dd41d2aeb4a797f35223e79b7c953d59cf6b09c80a03226",
+      "mask_sha256": "983d5d585dd64d2691e9430290aef4c5b5af54b4447e7d15ac034ead6ff48c0b",
+      "derived_sha256": "52219d34aa17b51beac29913b260de061bab1485f1821f4e4974847334ab73c4",
+      "file": "cpu-masked-apps__stocktake__app-synthetic-center-hole.png",
+      "visible_pixels_unchanged": true,
+      "scope": "real CPU reference + synthetic physical-mask overlay only"
+    },
+    {
+      "source": "apps/stocktake/app.contract",
+      "viewport": [
+        320,
+        360
+      ],
+      "profile": "synthetic-notch-and-system-insets",
+      "original_sha256": "a6a7515427ff006277ddb0c80564d55e77a42dcfa1f681a0cf0b4ecc79677119",
+      "mask_sha256": "5bf525955a8f68f80feb5a3122a93d83e1fe853138d40bfb177bc610d8a669d4",
+      "derived_sha256": "97cd2c5cfaa643065b4a13db75bc6ca6260f779ef3482232b99d4e9d14651543",
+      "file": "cpu-masked-apps__stocktake__app-synthetic-notch-and-system-insets.png",
+      "visible_pixels_unchanged": true,
+      "scope": "real CPU reference + synthetic physical-mask overlay only"
+    }
+  ],
+  "scope": "synthetic mask overlay, no native layout or device proof"
+}

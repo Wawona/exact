@@ -1,0 +1,12 @@
+// Original functional reference case; no upstream source or artwork copied.
+component App:
+  state lit = false
+  action toggle:
+    lit = !lit
+  view:
+    column width="100%" height="100%" box-sizing="border-box" padding-top="env(safe-area-inset-top)" padding-right="env(safe-area-inset-right)" padding-bottom="env(safe-area-inset-bottom)" padding-left="env(safe-area-inset-left)" background-color="#141a23":
+      column width="100%" gap=4:
+        text "Display light" color="#ffffff"
+        text (lit ? "Preview on" : "Preview off") testId="status" color="#ffffff"
+        button press=toggle width="100%" height=36 testId="toggle":
+          text (lit ? "Turn off" : "Turn on") color="#ffffff"

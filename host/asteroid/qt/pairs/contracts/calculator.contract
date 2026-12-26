@@ -1,0 +1,147 @@
+// Independent arithmetic reference, inspired by the stock watch keypad.
+// The same state and actions are used on rectangular and constrained profiles.
+type Viewport = { width: number, height: number, safeAreaLeft: number, safeAreaRight: number, safeAreaTop: number, safeAreaBottom: number }
+type Key = { id: string, label: string }
+type Band = { top: number, bottom: number, left: number, right: number }
+type BandLayout = { curved: bool, round: bool, bands: Band[] }
+type BandPreference = { count: number, top: number, bottom: number }
+fn prefer(count: number, top: number, bottom: number) -> BandPreference = BandPreference(count=count, top=floor(top+0.5), bottom=floor(bottom+0.5))
+fn bandAt(bands: Band[], i: number) -> Band = match bands.at(i) { case some(b) => b, case none => Band(top=0, bottom=0, left=0, right=0) }
+fn keysAt(rows: Key[][], i: number) -> Key[] = match rows.at(i) { case some(r) => r.filter(k => k.label != ""), case none => [] }
+fn innerWidth(b: Band) -> number = b.right - b.left
+fn keyWidth(b: Band, central: number, gap: number, i: number) -> number = i == 4 ? min((innerWidth(b) - 2 * gap) / 3, central) : central
+fn parsed(draft: string) -> number = match parseNumber(draft.endsWith(".") ? draft.slice(0, -1) : draft) { case some(n) => n, case none => 0 }
+fn digitKey(n: number) -> Key = Key(id=`digit-${n}`, label=`${n}`)
+fn makeKey(id: string, label: string) -> Key = Key(id=id, label=label)
+component App:
+  resource viewport = exactViewport() as shape Viewport
+  resource minimumLayout = watchControlBands([1, 5, 5, 5, 3], 40, 32, 2) as shape BandLayout else empty()
+  // Stock normalized reference metrics, independently measured on actual native Qt.
+  // The geometry source can displace preferred rows to protect full touch targets.
+  derive virtualHeight = minimumLayout.round ? viewport.width : viewport.height
+  derive stockContentHeight = viewport.height - (minimumLayout.round ? virtualHeight * 0.07 : 0)
+  derive stockCrown = stockContentHeight / 4
+  derive stockRowGap = viewport.width * 0.02
+  derive stockFirst = stockCrown + virtualHeight * 0.01
+  derive stockKeyHeight = (stockContentHeight - stockFirst - 3 * stockRowGap) / 4
+  derive stockKeyWidth = max(40, floor(viewport.width * (minimumLayout.round ? 0.152 : 0.184)))
+  derive preferredGap = max(2, min(floor(stockRowGap), floor((viewport.width * (minimumLayout.round ? 0.86 : 1) - 5 * stockKeyWidth) / 4)))
+  derive preferredRows = [prefer(1, stockCrown * 0.22, stockCrown), prefer(5, stockFirst, stockFirst + stockKeyHeight), prefer(5, stockFirst + stockKeyHeight + stockRowGap, stockFirst + 2 * stockKeyHeight + stockRowGap), prefer(5, stockFirst + 2 * (stockKeyHeight + stockRowGap), stockFirst + 3 * stockKeyHeight + 2 * stockRowGap), prefer(3, stockFirst + 3 * (stockKeyHeight + stockRowGap), stockContentHeight)]
+  resource preferredLayout = watchPreferredControlBands(preferredRows, stockKeyWidth, 32, preferredGap, 2) when !pending(minimumLayout) && !failed(minimumLayout) as shape BandLayout else empty()
+  derive usePreferred = preferredLayout.bands.length == 5
+  derive shapeLayout = usePreferred ? preferredLayout : minimumLayout
+  derive shapeGap = usePreferred ? preferredGap : 2
+  state draft = "0"
+  state stored = 0
+  state operation = ""
+  state fresh = false
+  state error = false
+  state editing = false
+  derive safeW = viewport.width - viewport.safeAreaLeft - viewport.safeAreaRight
+  derive safeH = viewport.height - viewport.safeAreaTop - viewport.safeAreaBottom
+  derive banded = shapeLayout.curved && shapeLayout.bands.length == 5
+  derive crown = bandAt(shapeLayout.bands, 0)
+  derive centralWidth = min(stockKeyWidth, (min(innerWidth(bandAt(shapeLayout.bands, 1)), min(innerWidth(bandAt(shapeLayout.bands, 2)), innerWidth(bandAt(shapeLayout.bands, 3)))) - 4 * shapeGap) / 5)
+  derive wide = banded || (safeW >= 220 && safeH >= 220)
+  derive gap = wide ? safeW * 0.02 : 0
+  derive readoutH = wide ? safeH * 0.25 : safeH * 0.2
+  derive topGap = wide ? safeH * 0.01 : 0
+  derive compactEditor = !wide && editing
+  derive rowH = (safeH - readoutH - topGap - 3 * gap) / (compactEditor ? 2 : 4)
+  derive keyW = wide ? (safeW - 4 * gap) / 5 : safeW / (compactEditor ? 2 : 4)
+  derive display = error ? "Error" : draft
+  derive wideRows = [[makeKey("divide", "÷"), digitKey(7), digitKey(8), digitKey(9), makeKey("subtract", "-")], [makeKey("multiply", "×"), digitKey(4), digitKey(5), digitKey(6), makeKey("add", "+")], [makeKey("clear", "C"), digitKey(1), digitKey(2), digitKey(3), makeKey("equals", "=")], [makeKey("blank-left", ""), makeKey("decimal", "."), digitKey(0), makeKey("backspace", "<"), makeKey("blank-right", "")]]
+  derive narrowRows = [[digitKey(7), digitKey(8), digitKey(9), makeKey("divide", "÷")], [digitKey(4), digitKey(5), digitKey(6), makeKey("multiply", "×")], [digitKey(1), digitKey(2), digitKey(3), makeKey("subtract", "-")], [makeKey("edit", "Edit"), digitKey(0), makeKey("equals", "="), makeKey("add", "+")]]
+  derive editRows = [[makeKey("clear", "C"), makeKey("decimal", ".")], [makeKey("backspace", "<"), makeKey("done", "Done")]]
+  derive rows = wide ? wideRows : (editing ? editRows : narrowRows)
+  action choose(id: string, label: string):
+    if id.startsWith("digit-"):
+      if error || fresh || draft == "0":
+        draft = label
+      elif draft == "-0":
+        draft = `-${label}`
+      elif draft.length < 14:
+        draft = `${draft}${label}`
+      fresh = false
+      error = false
+    elif id == "decimal":
+      if error || fresh:
+        draft = "0."
+      elif !draft.includes(".") && draft.length < 14:
+        draft = `${draft}.`
+      fresh = false
+      error = false
+      editing = false
+    elif id == "backspace":
+      let shorter = draft.slice(0, -1)
+      draft = error || fresh || shorter == "" || shorter == "-" ? "0" : shorter
+      fresh = false
+      error = false
+      editing = false
+    elif id == "clear":
+      draft = "0"
+      stored = 0
+      operation = ""
+      fresh = false
+      error = false
+      editing = false
+    elif id == "sign":
+      if !error:
+        draft = draft.startsWith("-") ? draft.slice(1) : `-${draft}`
+    elif id == "edit":
+      editing = true
+    elif id == "done":
+      editing = false
+    elif id == "equals":
+      let rhs = parsed(draft)
+      if operation == "divide" && rhs == 0:
+        error = true
+      else:
+        let result = operation == "add" ? stored + rhs : (operation == "subtract" ? stored - rhs : (operation == "multiply" ? stored * rhs : (operation == "divide" ? stored / rhs : rhs)))
+        draft = `${result}`
+      operation = ""
+      fresh = true
+    else:
+      stored = parsed(draft)
+      operation = id
+      draft = "0"
+      error = false
+      fresh = false
+  view:
+    column width="100%" height="100%":
+      if banded:
+        column width="100%" height="100%" background-color="#000000":
+          column width="100%" height=`${crown.bottom}px` background-color="#122917":
+            view width="100%" height=`${crown.top}px`
+            row width="100%" height=`${crown.bottom - crown.top}px`:
+              view width=`${crown.left}px` height="100%"
+              button press=choose("sign", "") testId="sign" aria-label="Toggle sign" width=`${crown.right - crown.left}px` height="100%" appearance="none" background-color="transparent" border-width=0:
+                text display testId="value" color="#ffffff" font-size=34 width="100%" text-align=(shapeLayout.round ? "center" : "right")
+          for band, i in shapeLayout.bands key=i:
+            if i > 0:
+              view width="100%" height=`${band.top - bandAt(shapeLayout.bands, i - 1).bottom}px`
+              row width="100%" height=`${band.bottom - band.top}px`:
+                view width=`${band.left + (innerWidth(band) - (i == 4 ? 3 : 5) * keyWidth(band, centralWidth, shapeGap, i) - (i == 4 ? 2 : 4) * shapeGap) / 2}px` height="100%"
+                for k, j in keysAt(wideRows, i - 1) key=k.id:
+                  if j > 0:
+                    view width=`${shapeGap}px` height="100%"
+                  button press=choose(k.id, k.label) width=`${keyWidth(band, centralWidth, shapeGap, i)}px` height="100%" testId=k.id appearance="none" background-color="transparent" border-width=0:
+                    text k.label color="#ffffff" font-size=26
+      else:
+        column width="100%" height="100%" box-sizing="border-box" padding-top="env(safe-area-inset-top)" padding-right="env(safe-area-inset-right)" padding-bottom="env(safe-area-inset-bottom)" padding-left="env(safe-area-inset-left)" background-color="#000000":
+          button press=choose("sign", "") testId="sign" aria-label="Toggle sign" width="100%" height=`${readoutH}px` appearance="none" background-color="#122917" border-width=0:
+            text display testId="value" color="#ffffff" font-size=34 width="100%" text-align="right"
+          view width="100%" height=`${topGap}px`
+          column width="100%":
+            for row, i in rows key=i:
+              if i > 0 && wide:
+                view height=`${gap}px` width="100%"
+              row width="100%" height=`${rowH}px`:
+                for k, j in row key=k.id:
+                  if j > 0 && wide:
+                    view width=`${gap}px` height=`${rowH}px`
+                  if k.label == "":
+                    view width=`${keyW}px` height=`${rowH}px`
+                  else:
+                    button press=choose(k.id, k.label) width=`${keyW}px` height=`${rowH}px` testId=k.id appearance="none" background-color="transparent" border-width=0:
+                      text k.label color="#ffffff" font-size=26

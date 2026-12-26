@@ -1,0 +1,45 @@
+{
+  "scope": "actual native Qt desktop stock controller and independent shared Rust stopwatch reference; native controls and timing, no physical watch/lap/visual parity claim",
+  "exact": [
+    {
+      "state": "initial",
+      "elapsed_seconds": 0,
+      "actual_native_clock_wakes": 0,
+      "labels": [
+        "0s",
+        "Reset",
+        "Start"
+      ]
+    },
+    {
+      "state": "running",
+      "elapsed_seconds": 1,
+      "actual_native_clock_wakes": 1,
+      "labels": [
+        "1s",
+        "Reset",
+        "Stop"
+      ]
+    },
+    {
+      "state": "paused",
+      "elapsed_seconds": 1,
+      "actual_native_clock_wakes": 1,
+      "labels": [
+        "1s",
+        "Reset",
+        "Start"
+      ]
+    },
+    {
+      "state": "reset",
+      "elapsed_seconds": 0,
+      "actual_native_clock_wakes": 1,
+      "labels": [
+        "0s",
+        "Reset",
+        "Start"
+      ]
+    }
+  ]
+}

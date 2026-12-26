@@ -1,0 +1,78 @@
+{
+  "scope": "actual CPU and supported web initial-state evidence; synthetic watch shape masks; no native AsteroidOS runtime claims",
+  "framework_base": "0be9b7aa70e4313a5b7e77402a4897b6b3cb431f",
+  "north_star": "https://github.com/Wawona/Wawona/blob/ben/north-star/NORTH_STAR.md",
+  "watch_region_tests_passed": 10,
+  "watch_region_mask_fixture_passed": 1,
+  "actual_cpu_shape_fixture_frames": 12,
+  "masked_cpu_frames": 18,
+  "supported_web_catalog_directories": 95,
+  "web_build_pass": 71,
+  "web_screenshots": 80,
+  "web_page_errors": 0,
+  "matched_cpu_web_pairs": 70,
+  "native_qml_screenshots": 0,
+  "native_qml_gate": "blocked; SDK/image not provisioned",
+  "artifacts": [
+    {
+      "file": "watch-region-mask-coverage.json",
+      "sha256": "8edfc5a938fa3f8ec21fd54f4ec90e34b5ee2a0b5d7c16abe982b2bf34c17af5",
+      "bytes": 2817
+    },
+    {
+      "file": "watch-region-mask-diagnostic.png",
+      "sha256": "f85349c3a894b60c7006ee6c5f7ac0c587c7a03e292261a21a31f92279278fe4",
+      "bytes": 49056
+    },
+    {
+      "file": "watch-mask-demo-overlay.json",
+      "sha256": "5f70229541b9d61c0b119c92ee4460e6cdce0b35785905cd9c2e98d7095774b2",
+      "bytes": 12260
+    },
+    {
+      "file": "watch-mask-demo-overlay.jpg",
+      "sha256": "b2701badeac47022fdd3b218140c3e1f0c8aafdaf806931e2789fb57b5f8479f",
+      "bytes": 131191
+    },
+    {
+      "file": "watch-shape-evidence.zip",
+      "sha256": "21fa28355edbecabf3bd9e66a988e037d2f3b35bfcf58bab4dfa7c6943f082ea",
+      "bytes": 103945
+    },
+    {
+      "file": "supported-web-matrix.json",
+      "sha256": "52fdc3af00bd9be836b140a014162ea1ce2160dce5b518eaa1601b3f2380a08c",
+      "bytes": 133528
+    },
+    {
+      "file": "supported-web-captures.zip",
+      "sha256": "28685fcf383eed09a65afb86aa1d8de2b5a2212711a98b750b68f06610787ffa",
+      "bytes": 506354
+    },
+    {
+      "file": "cpu-web-comparison-1.jpg",
+      "sha256": "f7706e92bdcce1ccf8556b86dcac14e20c6be16788aaa9a01212a4bf7b3664a2",
+      "bytes": 199896
+    },
+    {
+      "file": "cpu-web-comparison-2.jpg",
+      "sha256": "9a7fe7af5a681c035410033045ab010b524adc89c6932b5b8677ce841c03afd2",
+      "bytes": 149944
+    },
+    {
+      "file": "cpu-web-comparison-3.jpg",
+      "sha256": "e40881474fc1b2bf28c25122bec036d4a4b5a5ec9ace82e14cd272bb05834fc4",
+      "bytes": 152391
+    },
+    {
+      "file": "cpu-web-comparison-4.jpg",
+      "sha256": "f5195fa7fa8994f3d5c3d81dc4c3fe36a06fd5d784726d2f3f2c0220f82e2a7d",
+      "bytes": 166931
+    },
+    {
+      "file": "cpu-web-comparison-5.jpg",
+      "sha256": "0f43d73a9935322950ae2a8fd5f8d5dce738e43703dc5267b7a8e16580ca7db1",
+      "bytes": 110966
+    }
+  ]
+}

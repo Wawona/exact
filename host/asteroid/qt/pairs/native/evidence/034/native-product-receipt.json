@@ -1,0 +1,130 @@
+{
+  "scope": "actual pinned Wawona product Contract and real Rust DataSource; native Qt desktop admission only",
+  "visual_content": {
+    "status": "pass",
+    "scope": "actual visible native glyph pixels and contrast in product scroll capture",
+    "min_contrast": 4.5,
+    "min_ink_pixels": 4,
+    "visible_labels": [
+      {
+        "background": "#121212",
+        "contrast": 18.733663777597165,
+        "effective_foreground": "#ffffff",
+        "foreground": "#ffffffff",
+        "ink_pixels": 146,
+        "kind": "text",
+        "owner": 41,
+        "text": "Machines"
+      },
+      {
+        "background": "#1e1e1e",
+        "contrast": 16.671156653381075,
+        "effective_foreground": "#ffffff",
+        "foreground": "#ffffffff",
+        "ink_pixels": 168,
+        "kind": "command",
+        "owner": 44,
+        "text": "Apple Container"
+      },
+      {
+        "background": "#1e1e1e",
+        "contrast": 8.873522328704961,
+        "effective_foreground": "#bdbdbd",
+        "foreground": "#ffbdbdbd",
+        "ink_pixels": 69,
+        "kind": "command",
+        "owner": 44,
+        "text": "Apple Container \u00b7 bridge"
+      },
+      {
+        "background": "#1e1e1e",
+        "contrast": 16.671156653381075,
+        "effective_foreground": "#ffffff",
+        "foreground": "#ffffffff",
+        "ink_pixels": 153,
+        "kind": "command",
+        "owner": 45,
+        "text": "Desktop Linux"
+      },
+      {
+        "background": "#1e1e1e",
+        "contrast": 8.873522328704961,
+        "effective_foreground": "#bdbdbd",
+        "foreground": "#ffbdbdbd",
+        "ink_pixels": 31,
+        "kind": "command",
+        "owner": 45,
+        "text": "pairing helper \u00b7 bridge"
+      },
+      {
+        "background": "#1e1e1e",
+        "contrast": 16.671156653381075,
+        "effective_foreground": "#ffffff",
+        "foreground": "#ffffffff",
+        "ink_pixels": 139,
+        "kind": "command",
+        "owner": 46,
+        "text": "Travel laptop"
+      },
+      {
+        "background": "#1e1e1e",
+        "contrast": 8.873522328704961,
+        "effective_foreground": "#bdbdbd",
+        "foreground": "#ffbdbdbd",
+        "ink_pixels": 38,
+        "kind": "command",
+        "owner": 46,
+        "text": "wawona-bridge \u00b7 socket"
+      }
+    ],
+    "native_capture_sha256": "d33b39411f3a5ae0e04c08d30d5941bdedf29d2dfcca7a71ed92918281fcd49e"
+  },
+  "interactions": {
+    "settings": {
+      "exit": 26,
+      "actual_native_action_applied": true,
+      "expected_destination_control_in_capture": false,
+      "visible_labels": [],
+      "log_sha256": "2de1719f4e1fc3c0874770df6fc9dd15d42f5ebfb36c7d093c94ff5593171f04",
+      "native_capture_sha256": null
+    },
+    "settings-return": {
+      "exit": 26,
+      "actual_native_action_applied": false,
+      "expected_destination_control_in_capture": false,
+      "visible_labels": [],
+      "log_sha256": "202b7e549ae2bf4d620ad8f286fbca2f8bab593174a4fc5cf68c65e3f1819387",
+      "native_capture_sha256": null
+    },
+    "machine": {
+      "exit": 5,
+      "actual_native_action_applied": true,
+      "expected_destination_control_in_capture": false,
+      "visible_labels": [],
+      "log_sha256": "4d5297468d6df9b7a8275a59988ff960b4b568cbf4bb5f807a57e379a6b9ddca",
+      "native_capture_sha256": null
+    }
+  },
+  "product_head": "80091f5c187719399e5e13374ae2019a0e12facc",
+  "exact_head": "bf7fabd02ec5b159e7ec4c632420215542b1a624",
+  "gates": {
+    "grid": {
+      "exit": 5,
+      "log_sha256": "2e83cf690e190e8513cf408987570e356065a3862b867036462167159a6f5fbf",
+      "native_capture_sha256": null
+    },
+    "scroll": {
+      "exit": 0,
+      "log_sha256": "a8f4792542c24ef8a03ba7c9e433261180b7f29b9789c31350289d25b1895802",
+      "native_capture_sha256": "d33b39411f3a5ae0e04c08d30d5941bdedf29d2dfcca7a71ed92918281fcd49e"
+    },
+    "list": {
+      "exit": 0,
+      "log_sha256": "7becb3e77572e792e319509dfc8d8666a1f497d1575e28337a29ba5538654e94",
+      "native_capture_sha256": "ce887eabd4e1e16534e5527af414c711251e662bb327a117e876cb58853af33a"
+    }
+  },
+  "physical_watch": "not-run",
+  "wayland_frame": "not-run",
+  "transport": "not-run"
+}

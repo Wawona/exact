@@ -1,0 +1,146 @@
+{
+  "schema": 1,
+  "target": "asteroidos",
+  "framework_base": "0be9b7aa70e4313a5b7e77402a4897b6b3cb431f",
+  "initial_pr_source": "c0e1bd06b0b62597e905407012a305656e8bdcab",
+  "tested_source": "initial PR source plus corrected page-resource regression fixture and formatting",
+  "checked_at_utc": "2026-12-25T05:18:40Z",
+  "environment": {
+    "os": "Debian GNU/Linux 13",
+    "architecture": "x86_64",
+    "rustc": "1.101.0 (4fe83d837 2026-12-22)",
+    "repository_rust_pin_verified": false,
+    "local_qt_runtime": "6.8.2",
+    "qml_asteroid_source": "63bf89d77c8ab05a5296a32885f520256df65614",
+    "qml_asteroid_minimum_qt": "6.10.0",
+    "isolated_qt_parser": "PySide6-Essentials==6.10.0; shiboken6==6.10.0"
+  },
+  "checks": [
+    {
+      "command": "rustc +stable --edition=2024 --test host/asteroid/src/geometry.rs && geometry-tests",
+      "status": "pass",
+      "exit_code": 0,
+      "passed": 5,
+      "scope": "standalone geometry"
+    },
+    {
+      "command": "cargo +stable check --locked -p exact-asteroid",
+      "status": "pass",
+      "exit_code": 0,
+      "scope": "initial package checkpoint"
+    },
+    {
+      "command": "cargo +stable test --locked -p exact-asteroid --lib",
+      "status": "pass",
+      "exit_code": 0,
+      "passed": 5,
+      "scope": "actual crate and headless session compile; geometry unit tests"
+    },
+    {
+      "command": "cargo +stable test --locked -p exact-linux --lib explicit_native_platform_is_present_before_first_frame",
+      "status": "pass",
+      "exit_code": 0,
+      "passed": 1,
+      "scope": "compiled Contract and first Exact CPU frame; platform identity before opening route"
+    },
+    {
+      "command": "cargo +stable test --locked -p exact-linux --lib",
+      "status": "pass",
+      "exit_code": 0,
+      "passed": 19,
+      "scope": "shared host regressions (not native display tests)"
+    },
+    {
+      "command": "bash -n host/asteroid/qt/build-sdk.sh; invalid checksum test",
+      "status": "pass",
+      "exit_code": 0,
+      "scope": "hash mismatch refused before installation"
+    },
+    {
+      "command": "cmake -S host/asteroid/qt/lab -B native-lab-build",
+      "status": "blocked",
+      "exit_code": 127,
+      "reason": "cmake not found; installed Qt 6.8.2 also below required Qt 6.10"
+    },
+    {
+      "command": "qmlformat 6.10.0 <four adapter/lab QML files>",
+      "status": "pass",
+      "exit_code": 0,
+      "passed": 4,
+      "scope": "native Qt QML grammar parsing only; no module loading or run"
+    },
+    {
+      "command": "qmllint 6.10.0 --import error -W 0 ExactActionRow.qml",
+      "status": "blocked",
+      "exit_code": 255,
+      "reason": "real org.asteroid.controls QML module not installed; no fake module"
+    }
+  ],
+  "geometry_profiles": [
+    {
+      "shape": "round",
+      "width": 240,
+      "height": 240
+    },
+    {
+      "shape": "square",
+      "width": 240,
+      "height": 240
+    },
+    {
+      "shape": "flat-tire:30",
+      "width": 320,
+      "height": 290
+    },
+    {
+      "shape": "rounded:32",
+      "width": 320,
+      "height": 360
+    }
+  ],
+  "sdk": {
+    "arm_uri": "https://release.asteroidos.org/nightlies/sdk/oecore-meta-toolchain-qt6-x86_64-armv7vehf-neon-sturgeon-toolchain-nodistro.0.sh",
+    "arm_head_status": 200,
+    "arm_size_bytes": 1901287456,
+    "arm_etag": "6ae41983-71535820",
+    "arm_download_attempts": [
+      {
+        "exit_code": 28,
+        "received_bytes": 717078198,
+        "timeout_seconds": 45.003,
+        "partial_removed": true
+      },
+      {
+        "exit_code": 28,
+        "received_bytes": 0,
+        "connect_timeout_seconds": 10.005
+      }
+    ],
+    "arm_sha256": null,
+    "checksum_companion_http_status": {
+      ".sha256": 404,
+      ".sha256sum": 404,
+      ".manifest": 404
+    },
+    "qemux86_uri": "https://release.asteroidos.org/nightlies/sdk/oecore-meta-toolchain-qt6-x86_64-core2-32-qemux86-toolchain-nodistro.0.sh",
+    "qemux86_http_status": 404
+  },
+  "native_qml_build": "blocked",
+  "cross_compile": "not_run",
+  "native_launch": "not_run",
+  "real_device": "not_run",
+  "wawona_machines_settings": "not_run",
+  "wawona_wayland_bridge": "not_run",
+  "screenshots": [],
+  "visual_grade": null,
+  "support_status": "partial_reference_host",
+  "reference_sources": {
+    "official_repositories": 27,
+    "official_qml_files": 196,
+    "community_repositories": 16,
+    "community_qml_files": 170,
+    "duplicate_qmltester_revision": true,
+    "upstream_screenshot_references_inspected": 5,
+    "product_screenshots": 0
+  }
+}

@@ -1,0 +1,68 @@
+{
+  "profiles": [
+    {
+      "profile": "round-240x240",
+      "width": "240",
+      "height": "240",
+      "visible_pixels": "45244",
+      "app_touch_pixels": "45244",
+      "visible_mask_sha256": "d65eb2d3ba27786393005f6b888e27f93489d9e9620f67bc238a662a09aa35f4",
+      "app_touch_mask_sha256": "d65eb2d3ba27786393005f6b888e27f93489d9e9620f67bc238a662a09aa35f4",
+      "scope": "synthetic logical-pixel shape proof, not native device proof"
+    },
+    {
+      "profile": "square-240x240",
+      "width": "240",
+      "height": "240",
+      "visible_pixels": "57600",
+      "app_touch_pixels": "57600",
+      "visible_mask_sha256": "168474926f2f4e913c980179f10463e8b23aa5e280de611b5195ba31348ad398",
+      "app_touch_mask_sha256": "168474926f2f4e913c980179f10463e8b23aa5e280de611b5195ba31348ad398",
+      "scope": "synthetic logical-pixel shape proof, not native device proof"
+    },
+    {
+      "profile": "flat-tire-320x290",
+      "width": "320",
+      "height": "290",
+      "visible_pixels": "76640",
+      "app_touch_pixels": "76640",
+      "visible_mask_sha256": "b7f28fc109a095befa069d5cd02bed1ea1308f65b136fabd1e2acef45c5c7270",
+      "app_touch_mask_sha256": "b7f28fc109a095befa069d5cd02bed1ea1308f65b136fabd1e2acef45c5c7270",
+      "scope": "synthetic logical-pixel shape proof, not native device proof"
+    },
+    {
+      "profile": "rounded-320x360",
+      "width": "320",
+      "height": "360",
+      "visible_pixels": "114332",
+      "app_touch_pixels": "114332",
+      "visible_mask_sha256": "4c466a11f4618edcbd0f7562cd92eb3e8aaa03992e184be1d827da3aa973f88a",
+      "app_touch_mask_sha256": "4c466a11f4618edcbd0f7562cd92eb3e8aaa03992e184be1d827da3aa973f88a",
+      "scope": "synthetic logical-pixel shape proof, not native device proof"
+    },
+    {
+      "profile": "synthetic-center-hole",
+      "width": "320",
+      "height": "320",
+      "visible_pixels": "79432",
+      "app_touch_pixels": "79432",
+      "visible_mask_sha256": "983d5d585dd64d2691e9430290aef4c5b5af54b4447e7d15ac034ead6ff48c0b",
+      "app_touch_mask_sha256": "983d5d585dd64d2691e9430290aef4c5b5af54b4447e7d15ac034ead6ff48c0b",
+      "scope": "synthetic logical-pixel shape proof, not native device proof"
+    },
+    {
+      "profile": "synthetic-notch-and-system-insets",
+      "width": "320",
+      "height": "360",
+      "visible_pixels": "111532",
+      "app_touch_pixels": "95654",
+      "visible_mask_sha256": "5bf525955a8f68f80feb5a3122a93d83e1fe853138d40bfb177bc610d8a669d4",
+      "app_touch_mask_sha256": "40c4aa9d538a16424e495a8d347ed35e5196297c527127263921e0b5457383d9",
+      "scope": "synthetic logical-pixel shape proof, not native device proof"
+    }
+  ],
+  "geometry_tests_passed": 10,
+  "mask_generation_passed": 1,
+  "safe_bands_are_full_control_band_conservative": true,
+  "device_support_claim": false
+}

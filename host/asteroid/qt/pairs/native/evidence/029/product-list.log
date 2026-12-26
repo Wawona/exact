@@ -1,0 +1,26 @@
+native screen QSize(240, 240) QSize(240, 240) DPR 1 DPI 96
+toolkit DeviceSpecs false 0 0.1 host layout shape "square"
+qml: native reference shape false 0
+product data source machineProfiles -> ok
+product data source machineTags -> ok
+product data source checkProfile -> ok
+
+product data source sidebarSnapshot -> ok
+product data source 
+machineSearchHits -> ok
+
+product data source matchNameHighlights -> ok
+
+product data source machineProfiles -> ok
+
+product data source machineTags -> ok
+
+product data source sidebarSnapshot -> ok
+
+product data source machineSearchHits -> ok
+product data source matchNameHighlights
+ -> ok
+
+native shared clock wake 8.49882
+native shared capture rows "[{\"kind\":\"text\",\"label\":\"Machines\",\"node\":41},{\"checked\":null,\"enabled\":true,\"generation\":1,\"kind\":\"command\",\"label\":\"Settings\",\"node\":42},{\"checked\":null,\"enabled\":true,\"generation\":1,\"kind\":\"command\",\"label\":\"Start Apple Container\",\"node\":44},{\"checked\":null,\"enabled\":true,\"generation\":1,\"kind\":\"command\",\"label\":\"Start Desktop Linux\",\"node\":45},{\"checked\":null,\"enabled\":true,\"generation\":1,\"kind\":\"command\",\"label\":\"Start Travel laptop\",\"node\":46},{\"checked\":null,\"enabled\":true,\"generation\":1,\"kind\":\"command\",\"label\":\"Start Lab box\",\"node\":47},{\"checked\":null,\"enabled\":true,\"generation\":1,\"kind\":\"command\",\"label\":\"Start\",\"node\":23},{\"checked\":null,\"enabled\":true,\"generation\":1,\"kind\":\"command\",\"label\":\"Edit\",\"node\":24},{\"checked\":null,\"enabled\":true,\"generation\":1,\"kind\":\"command\",\"label\":\"Delete\",\"node\":25},{\"checked\":null,\"enabled\":false,\"generation\":1,\"kind\":\"command\",\"label\":\"Open Present\",\"node\":27},{\"checked\":null,\"enabled\":true,\"generation\":1,\"kind\":\"command\",\"label\":\"Cancel\",\"node\":28},{\"kind\":\"text\",\"label\":\"This removes the machine profile from Wawona.\",\"node\":4},{\"checked\":null,\"enabled\":true,\"generation\":1,\"kind\":\"command\",\"label\":\"Remove\",\"node\":5},{\"checked\":null,\"enabled\":true,\"generation\":1,\"kind\":\"command\",\"label\":\"Cancel\",\"node\":7}]"
+capture root geometry 240 240 children 8

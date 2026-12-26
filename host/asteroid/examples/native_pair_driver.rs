@@ -1,0 +1,357 @@
+//! Reference-only Qt runner protocol: real Contract, shared scene generation,
+//! presentation acknowledgement and typed events. No rendered CPU pixels cross
+//! the transport. Production toolkit linkage and native layout are separate.
+use exact_asteroid::*;
+use serde_json::{Value, json};
+use std::io::{self, BufRead, Write};
+use std::time::Instant;
+
+fn emit(v: Value) -> Result<(), String> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "{v}")
+        .and_then(|_| out.flush())
+        .map_err(|e| e.to_string())
+}
+// Native platform symbol mapping: use actual Ion theme assets, never a
+// synthetic image or an app-specific button name.
+// Snap both rectangles in one window coordinate system. Snapping a local
+// width independently from the owner's screen-space edges can add a pixel
+// when a half-pixel origin/extent rounds in opposite directions.
+fn relative_icon_rect(owner:(f32,f32,f32,f32), icon:(f32,f32,f32,f32)) -> Rect {
+    let outer=Rect::snap(owner.0,owner.1,owner.2,owner.3);
+    let inner=Rect::snap(icon.0,icon.1,icon.2,icon.3);
+    Rect{x:inner.x-outer.x,y:inner.y-outer.y,w:inner.w,h:inner.h}
+}
+
+#[cfg(test)]
+mod icon_geometry_tests {
+    use super::*;
+    #[test]
+    fn equal_fractional_edges_remain_equal_in_native_control_space() {
+        let owner=(131.75,202.5,56.5,56.5);
+        let snapped=Rect::snap(owner.0,owner.1,owner.2,owner.3);
+        let icon=relative_icon_rect(owner,owner);
+        assert_eq!(icon,Rect{x:0,y:0,w:snapped.w,h:snapped.h});
+        assert_ne!(Rect::snap(0.,0.,owner.2,owner.3).h,snapped.h);
+        let outside=relative_icon_rect(owner,(owner.0,owner.1-2.,owner.2,owner.3));
+        assert!(outside.y<0);
+    }
+}
+
+fn platform_icon<C: Calls>(s: &WatchSession<WatchBandCalls<C>>, control: u32) -> Result<Option<(&'static str, Rect)>,String> {
+    let snapshot=s.host().snapshot();
+    let Some(item)=snapshot.item(control) else { return Ok(None) };
+    let mut stack=item.children.iter().rev().copied().collect::<Vec<_>>();
+    let mut result=None;
+    while let Some(child)=stack.pop() {
+        if let Some(source)=s.host().companion().nodes.get(&child).and_then(|n|n.image_source.as_deref()) {
+            let symbol=source.strip_prefix("symbol:").ok_or("unsupported native grid image")?;
+            let mapped=exact_asteroid::qt::native_symbol(symbol)
+                .ok_or_else(||format!("no verified AsteroidOS native icon mapping for {symbol}"))?;
+            let owner=snapshot.window_frame(control).ok_or("missing native icon owner")?;
+            let icon=snapshot.window_frame(child).ok_or("missing native icon layout")?;
+            let rect=relative_icon_rect(owner,icon);
+            if rect.is_empty() || result.replace((mapped,rect)).is_some() {
+                return Err("empty or multiple icons in native reference control".into());
+            }
+        } else if let Some(item)=snapshot.item(child) {
+            stack.extend(item.children.iter().rev().copied());
+        }
+    }
+    Ok(result)
+}
+
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum Mode { List, Grid, Scroll, Adaptive }
+#[cfg(all(feature="native-views",exact_native))]
+type ProviderRegistry=Option<NativeViewRegistry>;
+#[cfg(not(all(feature="native-views",exact_native)))]
+type ProviderRegistry=Option<()>;
+fn scene<C: Calls>(s: &mut WatchSession<WatchBandCalls<C>>, mode: Mode, clock: &Instant, registry:&mut ProviderRegistry) -> Result<(), String> {
+    let effective=if mode==Mode::Adaptive {
+        if s.host().native_scroll_count()>0 {Mode::Scroll}else{Mode::Grid}
+    }else{mode};
+    let grid=effective!=Mode::List;
+    let gestures=if grid { s.native_swipe_targets()? }else{Vec::new()};
+    let page_indicators=if grid {s.native_page_indicators()?}else{Vec::new()};
+    let page_indicators=page_indicators.into_iter().map(|p|json!({"node":p.node,"count":p.count,"index":p.index,
+        "rect":[p.rect.x,p.rect.y,p.rect.w,p.rect.h]})).collect::<Vec<_>>();
+    let gestures=gestures.into_iter().map(|g|json!({"node":g.node,"generation":g.generation,"rect":[g.rect.x,g.rect.y,g.rect.w,g.rect.h]})).collect::<Vec<_>>();
+    let wake_after = s.deadline().map(|due| (due-clock.elapsed().as_secs_f64()*1000.).max(1.).ceil() as u64);
+    let (model, geometry, paint, captions, scroll) = match effective {
+        Mode::Grid=>{
+            #[cfg(all(feature="native-views",exact_native))]
+            let (model,rects,paint,captions)=if let Some(r)=registry.as_mut(){s.stage_native_grid_with_views(r)?}else{s.stage_native_grid_scene()?};
+            #[cfg(not(all(feature="native-views",exact_native)))]
+            let (model,rects,paint,captions)=s.stage_native_grid_scene()?;
+            (model,Some(rects.into_iter().map(|r|(r,false)).collect::<Vec<_>>()),paint.into_iter().map(|(r,c)|(r,c,false)).collect::<Vec<_>>(),captions,None)
+        }
+        Mode::Scroll=>{
+            #[cfg(all(feature="native-views",exact_native))]
+            let scene=if let Some(r)=registry.as_mut(){s.stage_native_scroll_with_views(r)?}else{s.stage_native_scroll_scene()?};
+            #[cfg(not(all(feature="native-views",exact_native)))]
+            let scene=s.stage_native_scroll_scene()?;
+            let rects=scene.rows.iter().map(|r|(r.rect,r.scrolling)).collect::<Vec<_>>();
+            let t=scene.target;
+            let scroll=json!({"node":t.node,"generation":t.generation,
+                "rect":[t.port.x,t.port.y,t.port.w,t.port.h],"content_height":t.content_height,"offset":t.offset});
+            (scene.model,Some(rects),scene.paint,scene.captions,Some(scroll))
+        }
+        Mode::List=>{
+            if registry.is_some(){return Err("native view provider requires grid or adaptive route".into());}
+            (s.stage_native_list()?,None,Vec::new(),Default::default(),None)
+        },
+        Mode::Adaptive=>unreachable!("resolved adaptive mode"),
+    };
+    #[cfg(all(feature="native-views",exact_native))]
+    let mounts=if let Some(r)=registry.as_ref(){r.pending_mounts(model.scene)?}else{Vec::new()};
+    let rows=model.items.into_iter().map(|item| match item {
+        NativeListItem::Text{node,label}=>Ok(json!({"kind":"text","node":node,"label":label})),
+        NativeListItem::Action(row)=>{
+            let (kind,checked)=match row.kind{
+                NativeActionKind::Navigation=>("navigation",None),
+                NativeActionKind::Command=>("command",None),
+                NativeActionKind::Toggle{checked}=>("toggle",Some(checked)),
+                NativeActionKind::Unsupported{kind}=>{
+                    #[cfg(all(feature="native-views",exact_native))]
+                    if let Some(mount)=mounts.iter().find(|m|m.binding.target==row.target){
+                        return Ok(json!({"kind":"native-view","node":row.target.node,"generation":row.target.generation,
+                            "label":row.label,"enabled":row.enabled,"package":mount.binding.package,"tag":mount.binding.tag,"props":mount.binding.props}));
+                    }
+                    return Err(format!("unsupported {kind}"));
+                },
+            };
+            Ok(json!({"kind":kind,"node":row.target.node,"generation":row.target.generation,"label":row.label,"enabled":row.enabled,"checked":checked}))
+        },
+        NativeListItem::Unsupported{kind,..}=>Err(format!("unsupported {kind}")),
+    }).collect::<Result<Vec<_>,_>>()?;
+    let mut rows = rows;
+    if let Some(geometry) = geometry {
+        for (row, (rect, scrolling)) in rows.iter_mut().zip(geometry) {
+            row["scrolling"]=json!(scrolling);
+            row["rect"] = json!([rect.x, rect.y, rect.w, rect.h]);
+            if row["kind"]=="native-view"{continue;}
+            let node = row["node"].as_u64().ok_or("grid node missing")? as u32;
+            // Keep native accessible name separate from the visible Contract text.
+            let caption = exact_asteroid::reference_paint::label(s.host().snapshot(), node);
+            row["caption"] = json!(if caption.is_empty() {
+                row["label"].as_str().unwrap_or("").to_owned()
+            } else {
+                caption
+            });
+            if let Some(paint) = s
+                .host()
+                .palette_at(node)
+                .box_paint(s.host().snapshot(), node)
+            {
+                let rgba = paint.background_light;
+                row["background"] = json!(format!("#{:02x}{:06x}", rgba & 255, rgba >> 8));
+                let corners=[paint.top_left_x,paint.top_left_y,paint.top_right_x,paint.top_right_y,
+                    paint.bottom_left_x,paint.bottom_left_y,paint.bottom_right_x,paint.bottom_right_y];
+                if corners.iter().all(|r|r.is_finite()&&(*r-corners[0]).abs()<0.01){
+                    row["radius"]=json!(corners[0].max(0.).min(rect.w.min(rect.h) as f32/2.));
+                }
+            }
+            // A full-width display/key has its own native compact typography.
+            // It remains a normal command with the measured shared rectangle.
+            row["wide"] = json!(rect.w >= rect.h * 3 || row["caption"] != row["label"]);
+            row["alignment"] = json!(exact_asteroid::reference_paint::label_alignment(s.host().snapshot(), node));
+            row["font_size"] = json!(exact_asteroid::reference_paint::label_font_size(s.host().snapshot(), node));
+            row["ink"]=json!(s.host().palette_at(node).text_ink(s.host().snapshot(),node)
+                .map(|rgba|format!("#{:02x}{:06x}",rgba&255,rgba>>8)));
+            if let Some((asset,r))=platform_icon(s,node)? {
+                if r.x<0 || r.y<0 || r.x+r.w>rect.w || r.y+r.h>rect.h {
+                    return Err(format!("authored native icon {r:?} exceeds its shared control {rect:?}"));
+                }
+                row["icon"]=json!(asset);
+                row["icon_rect"]=json!([r.x,r.y,r.w,r.h]);
+            }else{row["icon"]=json!(null);}
+
+            row["runs"] = json!(captions.get(&node).map(|runs| runs.iter().map(|run| {
+                let r=run.rect;
+                json!({"node":run.node,"text":run.text,
+                    "rect":[r.x-rect.x,r.y-rect.y,r.w,r.h],
+                    "font_size":run.font_size,"alignment":run.alignment,
+                    "ink":run.ink.map(|rgba|format!("#{:02x}{:06x}",rgba&255,rgba>>8))})
+            }).collect::<Vec<_>>()).unwrap_or_default());
+        }
+    }
+    let backgrounds = paint.into_iter().map(|(rect, rgba, scrolling)| json!({
+        "scrolling":scrolling,
+        "rect": [rect.x, rect.y, rect.w, rect.h],
+        "color": format!("#{:02x}{:06x}", rgba & 255, rgba >> 8)
+    })).collect::<Vec<_>>();
+    emit(
+        json!({"type":"scene","token":model.scene.token(),"route":model.route,"title":s.host().title(),"grid":grid,"rows":rows,"backgrounds":backgrounds,"gestures":gestures,"page_indicators":page_indicators,"scroll":scroll,"wake_after_ms":wake_after}),
+    )
+}
+fn run<C:Calls>(calls:C,mut registry:ProviderRegistry) -> Result<(), String> {
+    let mut args = std::env::args().skip(1);
+    let path = args.next().ok_or("Contract path required")?;
+    let size = args.next().ok_or("logical size required")?;
+    let shape = args.next().ok_or("explicit shape required")?;
+    let mode = match args.next().as_deref() {
+        None => Mode::List,
+        Some("grid") => Mode::Grid,
+        Some("scroll") => Mode::Scroll,
+        Some("adaptive") => Mode::Adaptive,
+        _ => return Err("unexpected argument".into()),
+    };
+    if args.next().is_some() {
+        return Err("unexpected argument".into());
+    }
+    let plan = contract::compile_path(std::path::Path::new(&path))
+        .map_err(|e| format!("contract compile refused: {e:?}"))?;
+    let viewport = WatchViewport::parse(&size, &shape).map_err(str::to_string)?;
+    // In the independent gesture lab only, the native toolkit explicitly
+    // dedicates the left/top strips to right/down gestures. No launcher
+    // reservation is inferred solely from a device's nominal edge width.
+    let region = match std::env::var("EXACT_WATCH_LAB_GESTURE_BOUNDARY") {
+        Ok(value) => {
+            let boundary = value.parse::<u32>().map_err(|_| "invalid native gesture boundary")?;
+            WatchRegion::new(viewport, WatchInsets {
+                left: boundary, top: boundary, right: 0, bottom: 0
+            }, vec![]).map_err(str::to_string)?
+        }
+        Err(std::env::VarError::NotPresent) => WatchRegion::unobstructed(viewport),
+        Err(_) => return Err("non-UTF8 native gesture boundary".into()),
+    };
+    let mut session = WatchSession::boot_banded(plan, "/", calls, (), region, (40, 32))
+        .map_err(|e| format!("shared watch boot refused: {e}"))?;
+    match std::env::var("EXACT_WATCH_NATIVE_APPEARANCE").as_deref(){
+        Ok("dark")=>session.set_native_dark(true)?,
+        Ok("light")=>session.set_native_dark(false)?,
+        Err(std::env::VarError::NotPresent)=>{}, // independent headless diagnostic only
+        _=>return Err("invalid native appearance".into()),
+    }
+    let clock=Instant::now();
+    let native_clock=clock;
+    session.lend_clock(Box::new(move || native_clock.elapsed().as_secs_f64()*1000.))?;
+    scene(&mut session, mode, &clock,&mut registry)?;
+    let mut awaiting_presentation=true;
+    for line in io::stdin().lock().lines() {
+        let line = line.map_err(|e| e.to_string())?;
+        if line.len() > 65536 {
+            return Err("command exceeds reference wire bound".into());
+        }
+        let v: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+        if v["type"] == "quit" {
+            return Ok(());
+        }
+        let token = NativeSceneIdentity::from_token(v["token"].as_str().ok_or("token required")?)
+            .ok_or("invalid scene token")?;
+        match v["type"].as_str() {
+            Some("ack") => {
+                #[cfg(all(feature="native-views",exact_native))]
+                if let Some(r)=registry.as_mut(){
+                    let mounted=v["mounts"].as_array().ok_or("missing native toolkit receipts")?.iter()
+                        .map(|v|Ok::<_,&str>((u32::try_from(v["node"].as_u64().ok_or("missing node")?).map_err(|_|"invalid node")?,
+                            u32::try_from(v["generation"].as_u64().ok_or("missing generation")?).map_err(|_|"invalid generation")?)))
+                        .collect::<Result<Vec<_>,_>>()?;
+                    session.acknowledge_native_views(r,token,&mounted)?;
+                }else{session.acknowledge_native_list(token)?;}
+                #[cfg(not(all(feature="native-views",exact_native)))]
+                session.acknowledge_native_list(token)?;
+                awaiting_presentation=false;
+                emit(json!({"type":"acked","token":token.token()}))?;
+            }
+            #[cfg(all(feature="native-views",exact_native))]
+            Some("view")=>{
+                let r=registry.as_ref().ok_or("native view registry unavailable")?;
+                let node=u32::try_from(v["node"].as_u64().ok_or("missing node")?).map_err(|_|"invalid node")?;
+                let generation=u32::try_from(v["generation"].as_u64().ok_or("missing generation")?).map_err(|_|"invalid generation")?;
+                let result=session.native_view_event(r,NativeActionTarget{scene:token,node,generation},
+                    v["event"].as_str().ok_or("missing event")?,v["args"].as_array().ok_or("missing args")?.clone())?;
+                emit(json!({"type":"result","status":format!("{result:?}")}))?;
+                if result==NativeActionResult::Applied{scene(&mut session,mode,&clock,&mut registry)?;awaiting_presentation=true;}
+            }
+            Some("press" | "toggle") => {
+                let node = u32::try_from(v["node"].as_u64().ok_or("node required")?)
+                    .map_err(|_| "invalid node")?;
+                let generation =
+                    u32::try_from(v["generation"].as_u64().ok_or("generation required")?)
+                        .map_err(|_| "invalid generation")?;
+                let request = if v["type"] == "press" {
+                    NativeActionRequest::Press
+                } else {
+                    NativeActionRequest::SetToggle(
+                        v["checked"].as_bool().ok_or("checked required")?,
+                    )
+                };
+                let result = session.native_action(
+                    NativeActionTarget {
+                        scene: token,
+                        node,
+                        generation,
+                    },
+                    request,
+                )?;
+                emit(json!({"type":"result","status":format!("{result:?}")}))?;
+                if result == NativeActionResult::Applied {
+                    scene(&mut session, mode, &clock,&mut registry)?;
+                    awaiting_presentation=true;
+                }
+            }
+            Some("swipe") => {
+                let node=u32::try_from(v["node"].as_u64().ok_or("gesture node required")?).map_err(|_|"invalid gesture node")?;
+                let generation=u32::try_from(v["generation"].as_u64().ok_or("gesture generation required")?).map_err(|_|"invalid gesture generation")?;
+                let points=v["points"].as_array().ok_or("gesture points required")?;
+                if points.len()>128 { return Err("gesture wire limit exceeded".into()); }
+                let points=points.iter().map(|p|Ok::<_,String>(NativeSwipePoint{
+                    x:p["x"].as_f64().ok_or("invalid pointer x")?,
+                    y:p["y"].as_f64().ok_or("invalid pointer y")?,
+                    ms:p["ms"].as_f64().ok_or("invalid pointer time")?,
+                })).collect::<Result<Vec<_>,_>>()?;
+                let result=session.native_swipe(token,node,generation,&points)?;
+                emit(json!({"type":"gesture_result","status":format!("{result:?}")}))?;
+                if matches!(result,NativeActionResult::Applied|NativeActionResult::NoChange){
+                    scene(&mut session,mode,&clock,&mut registry)?;
+                    awaiting_presentation=true;
+                }
+            }
+            Some("scroll") => {
+                let node=u32::try_from(v["node"].as_u64().ok_or("scroll node required")?).map_err(|_|"invalid scroll node")?;
+                let generation=u32::try_from(v["generation"].as_u64().ok_or("scroll generation required")?).map_err(|_|"invalid scroll generation")?;
+                let offset=v["offset"].as_f64().ok_or("scroll offset required")?;
+                let result=session.native_scroll(token,node,generation,offset)?;
+                emit(json!({"type":"scroll_result","status":format!("{result:?}"),"offset":offset}))?;
+                if matches!(result,NativeActionResult::Applied|NativeActionResult::NoChange){
+                    scene(&mut session,mode,&clock,&mut registry)?;
+                    awaiting_presentation=true;
+                }
+            }
+            Some("wake") => {
+                if awaiting_presentation || session.native_actions().scene != token {
+                    return Err("native clock wake before exact frame acknowledgement".into());
+                }
+                let now = clock.elapsed().as_secs_f64()*1000.;
+                session.wake(now)?;
+                emit(json!({"type":"clock","monotonic_ms":now}))?;
+                scene(&mut session, mode, &clock,&mut registry)?;
+                awaiting_presentation=true;
+            }
+            _ => return Err("unknown command".into()),
+        }
+    }
+    Ok(())
+}
+/// Entry point for an independently linked application's real data-call
+/// provider. The reference runner keeps exactly the same native protocol.
+pub fn main_with_calls<C:Calls>(calls:C) {
+    if let Err(e) = run(calls,None) {
+        let _ = emit(json!({"type":"error","message":e}));
+        std::process::exit(1)
+    }
+}
+
+/// Explicit app-owned provider registration for the same adaptive protocol.
+#[cfg(all(feature="native-views",exact_native))]
+pub fn main_with_calls_and_native_views<C:Calls>(calls:C,registry:NativeViewRegistry){
+    if let Err(e)=run(calls,Some(registry)){
+        let _=emit(json!({"type":"error","message":e}));
+        std::process::exit(1)
+    }
+}
+fn main() {
+    main_with_calls(())
+}

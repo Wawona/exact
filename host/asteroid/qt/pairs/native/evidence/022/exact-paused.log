@@ -1,0 +1,34 @@
+native screen QSize(240, 240) QSize(240, 240) DPR 1 DPI 96
+toolkit DeviceSpecs false 0 0.1 host layout shape "square"
+qml: native reference shape false 0
+native safe projected key rects 1 accessible button names 1
+native target "Start" QPointF(120,120) rect QRectF(0,0 240x240)
+native pair result "Applied"
+native safe projected key rects 1 accessible button names 1
+native shared clock wake 107.01
+native safe projected key rects 1 accessible button names 1
+native shared clock wake 210.595
+native safe projected key rects 1 accessible button names 1
+native shared clock wake 310.263
+native safe projected key rects 1 accessible button names 1
+native shared clock wake 410.849
+native safe projected key rects 1 accessible button names 1
+native shared clock wake 510.642
+native safe projected key rects 1 accessible button names 1
+native shared clock wake 606.986
+native safe projected key rects 1 accessible button names 1
+native shared clock wake 706.569
+native safe projected key rects 1 accessible button names 1
+native shared clock wake 811.045
+native safe projected key rects 1 accessible button names 1
+native shared clock wake 910.305
+native safe projected key rects 1 accessible button names 1
+native shared clock wake 1010.63
+native safe projected key rects 1 accessible button names 1
+native shared clock wake 1110.14
+native safe projected key rects 1 accessible button names 1
+native shared clock wake 1210.62
+native safe projected key rects 1 accessible button names 1
+native target "Stop" QPointF(120,120) rect QRectF(0,0 240x240)
+native pair result "Applied"
+"no verified AsteroidOS native icon mapping for refresh"

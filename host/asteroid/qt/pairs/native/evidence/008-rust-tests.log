@@ -1,0 +1,29 @@
+   Compiling exact-asteroid v0.1.0 (<repo>/host/asteroid)
+    Finished `test` profile [unoptimized] target(s) in 5.38s
+     Running unittests src/lib.rs (target/debug/build/exact-asteroid/bb6a870b13edda4a/out/exact_asteroid-bb6a870b13edda4a)
+
+running 21 tests
+test geometry::tests::flat_tire_keeps_virtual_circle_and_rejects_missing_area ... ok
+test geometry::tests::rejects_bad_geometry_and_nonfinite_points ... ok
+test geometry::tests::round_and_square_have_different_tap_boundaries ... ok
+test geometry::tests::rounded_rectangle_and_sharp_rectangle_differ ... ok
+test pairs::capture_pairs ... ignored, explicit genuine CPU capture, not native QML; supply EXACT_ASTEROID_PAIRS_OUTPUT
+test region::tests::generate_watch_shape_masks ... ignored, explicit shape mask fixture generation; supply EXACT_WATCH_MASK_OUTPUT
+test geometry::tests::safe_spans_never_extend_out_of_the_panel ... ok
+test region::tests::central_obstruction_splits_the_safe_control_band ... ok
+test region::tests::geometry_does_not_claim_a_tiny_control_is_accessible ... ok
+test region::tests::hardware_mask_and_system_reserved_touch_are_not_the_same ... ok
+test safe_layout_tests::capture_safe_contract_reflow ... ignored, actual CPU safe-layout reference captures; supply EXACT_WATCH_SAFE_OUTPUT
+test region::tests::validates_insets_and_obstructions ... ok
+test safe_layout_tests::unsafe_unadapted_contract_refuses_safe_boot ... ok
+test safe_layout_tests::all_rectangular_safe_contents_are_touch_safe_and_refuse_too_large_controls ... ok
+test pairs::native_list_acknowledgement_gates_input_and_keeps_actual_order ... ok
+test safe_layout_tests::safe_contract_reflows_and_retains_state_across_shapes ... ok
+test region::tests::full_control_bands_never_cross_physical_or_reserved_regions ... ok
+test pairs::timer_and_stopwatch_run_on_lent_clock_and_disarm_when_paused ... ok
+test pairs::calculator_profile_reflow_preserves_editable_number ... ok
+test pairs::native_grid_retains_shared_key_geometry_and_validates_cells ... ok
+test pairs::reference_pairs_compile_reflow_and_accept_native_semantic_actions ... ok
+
+test result: ok. 18 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 1.06s
+

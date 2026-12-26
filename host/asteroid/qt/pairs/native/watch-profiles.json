@@ -1,0 +1,523 @@
+{
+  "schema": 1,
+  "machine_source": "https://github.com/AsteroidOS/meta-smartwatch/tree/63f080c010180e82546ee2c1c9e88bc1c7953bf4",
+  "generation_recipe": "https://github.com/AsteroidOS/meta-asteroid/blob/dfa7d8588297c941f32fc532bc93c4b63a53f29b/recipes-asteroid/asteroid-machine-config/asteroid-machine-config_1.0.bb",
+  "toolkit_source": "https://github.com/AsteroidOS/qml-asteroid/blob/63bf89d77c8ab05a5296a32885f520256df65614/src/utils/src/devicespecs.cpp",
+  "note": "Machine config declarations specify round and missing bottom pixels, not physical resolution or rounded corner radii. Metadata classes are tested on desktop Qt QPA, not the actual watch. Gesture width is a toolkit swipe recognition threshold, not a guaranteed untouchable inset; no launcher gesture proof. Synthetic radii are explicitly separate.",
+  "machine_records": [
+    {
+      "machine": "anthias",
+      "source": "meta-anthias/conf/machine/anthias.conf",
+      "declared_fields": {},
+      "round": false,
+      "flat_tire": 0,
+      "gesture_fraction": 0.1,
+      "scope": "SDK settings defaults/facts only, not device display resolution or current support status"
+    },
+    {
+      "machine": "aurora",
+      "source": "meta-aurora/conf/machine/aurora.conf",
+      "declared_fields": {
+        "ROUND": "true"
+      },
+      "round": true,
+      "flat_tire": 0,
+      "gesture_fraction": 0.1,
+      "scope": "SDK settings defaults/facts only, not device display resolution or current support status"
+    },
+    {
+      "machine": "bass",
+      "source": "meta-bass/conf/machine/bass.conf",
+      "declared_fields": {
+        "ROUND": "true"
+      },
+      "round": true,
+      "flat_tire": 0,
+      "gesture_fraction": 0.1,
+      "scope": "SDK settings defaults/facts only, not device display resolution or current support status"
+    },
+    {
+      "machine": "beluga",
+      "source": "meta-beluga/conf/machine/beluga.conf",
+      "declared_fields": {},
+      "round": false,
+      "flat_tire": 0,
+      "gesture_fraction": 0.1,
+      "scope": "SDK settings defaults/facts only, not device display resolution or current support status"
+    },
+    {
+      "machine": "catfish",
+      "source": "meta-catfish/conf/machine/catfish.conf",
+      "declared_fields": {
+        "ROUND": "true"
+      },
+      "round": true,
+      "flat_tire": 0,
+      "gesture_fraction": 0.1,
+      "scope": "SDK settings defaults/facts only, not device display resolution or current support status"
+    },
+    {
+      "machine": "dory",
+      "source": "meta-dory/conf/machine/dory.conf",
+      "declared_fields": {},
+      "round": false,
+      "flat_tire": 0,
+      "gesture_fraction": 0.1,
+      "scope": "SDK settings defaults/facts only, not device display resolution or current support status"
+    },
+    {
+      "machine": "emulator-arm64",
+      "source": "meta-emulator/conf/machine/emulator-arm64.conf",
+      "declared_fields": {
+        "ROUND": "false"
+      },
+      "round": false,
+      "flat_tire": 0,
+      "gesture_fraction": 0.1,
+      "scope": "SDK settings defaults/facts only, not device display resolution or current support status"
+    },
+    {
+      "machine": "emulator",
+      "source": "meta-emulator/conf/machine/emulator.conf",
+      "declared_fields": {
+        "ROUND": "false"
+      },
+      "round": false,
+      "flat_tire": 0,
+      "gesture_fraction": 0.1,
+      "scope": "SDK settings defaults/facts only, not device display resolution or current support status"
+    },
+    {
+      "machine": "hoki",
+      "source": "meta-hoki/conf/machine/hoki.conf",
+      "declared_fields": {
+        "ROUND": "true"
+      },
+      "round": true,
+      "flat_tire": 0,
+      "gesture_fraction": 0.1,
+      "scope": "SDK settings defaults/facts only, not device display resolution or current support status"
+    },
+    {
+      "machine": "koi",
+      "source": "meta-koi/conf/machine/koi.conf",
+      "declared_fields": {
+        "ROUND": "true",
+        "FLAT_TIRE": "20"
+      },
+      "round": true,
+      "flat_tire": 20,
+      "gesture_fraction": 0.1,
+      "scope": "SDK settings defaults/facts only, not device display resolution or current support status"
+    },
+    {
+      "machine": "lenok",
+      "source": "meta-lenok/conf/machine/lenok.conf",
+      "declared_fields": {
+        "ROUND": "true"
+      },
+      "round": true,
+      "flat_tire": 0,
+      "gesture_fraction": 0.1,
+      "scope": "SDK settings defaults/facts only, not device display resolution or current support status"
+    },
+    {
+      "machine": "medaka",
+      "source": "meta-medaka/conf/machine/medaka.conf",
+      "declared_fields": {
+        "ROUND": "true",
+        "FLAT_TIRE": "20"
+      },
+      "round": true,
+      "flat_tire": 20,
+      "gesture_fraction": 0.1,
+      "scope": "SDK settings defaults/facts only, not device display resolution or current support status"
+    },
+    {
+      "machine": "minnow",
+      "source": "meta-minnow/conf/machine/minnow.conf",
+      "declared_fields": {
+        "FLAT_TIRE": "30",
+        "ROUND": "true",
+        "BORDER_GESTURE_WIDTH": "0.1"
+      },
+      "round": true,
+      "flat_tire": 30,
+      "gesture_fraction": 0.1,
+      "scope": "SDK settings defaults/facts only, not device display resolution or current support status"
+    },
+    {
+      "machine": "mooneye",
+      "source": "meta-mooneye/conf/machine/mooneye.conf",
+      "declared_fields": {
+        "ROUND": "true"
+      },
+      "round": true,
+      "flat_tire": 0,
+      "gesture_fraction": 0.1,
+      "scope": "SDK settings defaults/facts only, not device display resolution or current support status"
+    },
+    {
+      "machine": "harmony",
+      "source": "meta-mtk6580/conf/machine/harmony.conf",
+      "declared_fields": {
+        "ROUND": "true"
+      },
+      "round": true,
+      "flat_tire": 0,
+      "gesture_fraction": 0.1,
+      "scope": "SDK settings defaults/facts only, not device display resolution or current support status"
+    },
+    {
+      "machine": "inharmony",
+      "source": "meta-mtk6580/conf/machine/inharmony.conf",
+      "declared_fields": {
+        "ROUND": "true"
+      },
+      "round": true,
+      "flat_tire": 0,
+      "gesture_fraction": 0.1,
+      "scope": "SDK settings defaults/facts only, not device display resolution or current support status"
+    },
+    {
+      "machine": "narwhal",
+      "source": "meta-narwhal/conf/machine/narwhal.conf",
+      "declared_fields": {
+        "ROUND": "true"
+      },
+      "round": true,
+      "flat_tire": 0,
+      "gesture_fraction": 0.1,
+      "scope": "SDK settings defaults/facts only, not device display resolution or current support status"
+    },
+    {
+      "machine": "nemo",
+      "source": "meta-nemo/conf/machine/nemo.conf",
+      "declared_fields": {
+        "ROUND": "true"
+      },
+      "round": true,
+      "flat_tire": 0,
+      "gesture_fraction": 0.1,
+      "scope": "SDK settings defaults/facts only, not device display resolution or current support status"
+    },
+    {
+      "machine": "pike",
+      "source": "meta-pike/conf/machine/pike.conf",
+      "declared_fields": {},
+      "round": false,
+      "flat_tire": 0,
+      "gesture_fraction": 0.1,
+      "scope": "SDK settings defaults/facts only, not device display resolution or current support status"
+    },
+    {
+      "machine": "firefish",
+      "source": "meta-ray/conf/machine/firefish.conf",
+      "declared_fields": {
+        "ROUND": "true"
+      },
+      "round": true,
+      "flat_tire": 0,
+      "gesture_fraction": 0.1,
+      "scope": "SDK settings defaults/facts only, not device display resolution or current support status"
+    },
+    {
+      "machine": "ray",
+      "source": "meta-ray/conf/machine/ray.conf",
+      "declared_fields": {
+        "ROUND": "true"
+      },
+      "round": true,
+      "flat_tire": 0,
+      "gesture_fraction": 0.1,
+      "scope": "SDK settings defaults/facts only, not device display resolution or current support status"
+    },
+    {
+      "machine": "rinato",
+      "source": "meta-rinato/conf/machine/rinato.conf",
+      "declared_fields": {
+        "ROUND": "false"
+      },
+      "round": false,
+      "flat_tire": 0,
+      "gesture_fraction": 0.1,
+      "scope": "SDK settings defaults/facts only, not device display resolution or current support status"
+    },
+    {
+      "machine": "rubyfish",
+      "source": "meta-rubyfish/conf/machine/rubyfish.conf",
+      "declared_fields": {
+        "ROUND": "true"
+      },
+      "round": true,
+      "flat_tire": 0,
+      "gesture_fraction": 0.1,
+      "scope": "SDK settings defaults/facts only, not device display resolution or current support status"
+    },
+    {
+      "machine": "sawfish",
+      "source": "meta-sawfish/conf/machine/sawfish.conf",
+      "declared_fields": {
+        "ROUND": "true"
+      },
+      "round": true,
+      "flat_tire": 0,
+      "gesture_fraction": 0.1,
+      "scope": "SDK settings defaults/facts only, not device display resolution or current support status"
+    },
+    {
+      "machine": "skipjack",
+      "source": "meta-skipjack/conf/machine/skipjack.conf",
+      "declared_fields": {
+        "ROUND": "true"
+      },
+      "round": true,
+      "flat_tire": 0,
+      "gesture_fraction": 0.1,
+      "scope": "SDK settings defaults/facts only, not device display resolution or current support status"
+    },
+    {
+      "machine": "smelt",
+      "source": "meta-smelt/conf/machine/smelt.conf",
+      "declared_fields": {
+        "ROUND": "true",
+        "FLAT_TIRE": "30",
+        "BORDER_GESTURE_WIDTH": "0.2"
+      },
+      "round": true,
+      "flat_tire": 30,
+      "gesture_fraction": 0.2,
+      "scope": "SDK settings defaults/facts only, not device display resolution or current support status"
+    },
+    {
+      "machine": "sparrow-mainline",
+      "source": "meta-sparrow/conf/machine/sparrow-mainline.conf",
+      "declared_fields": {},
+      "round": false,
+      "flat_tire": 0,
+      "gesture_fraction": 0.1,
+      "scope": "SDK settings defaults/facts only, not device display resolution or current support status"
+    },
+    {
+      "machine": "sparrow",
+      "source": "meta-sparrow/conf/machine/sparrow.conf",
+      "declared_fields": {},
+      "round": false,
+      "flat_tire": 0,
+      "gesture_fraction": 0.1,
+      "scope": "SDK settings defaults/facts only, not device display resolution or current support status"
+    },
+    {
+      "machine": "sprat",
+      "source": "meta-sprat/conf/machine/sprat.conf",
+      "declared_fields": {},
+      "round": false,
+      "flat_tire": 0,
+      "gesture_fraction": 0.1,
+      "scope": "SDK settings defaults/facts only, not device display resolution or current support status"
+    },
+    {
+      "machine": "sturgeon",
+      "source": "meta-sturgeon/conf/machine/sturgeon.conf",
+      "declared_fields": {
+        "ROUND": "true"
+      },
+      "round": true,
+      "flat_tire": 0,
+      "gesture_fraction": 0.1,
+      "scope": "SDK settings defaults/facts only, not device display resolution or current support status"
+    },
+    {
+      "machine": "swift",
+      "source": "meta-swift/conf/machine/swift.conf",
+      "declared_fields": {
+        "ROUND": "true"
+      },
+      "round": true,
+      "flat_tire": 0,
+      "gesture_fraction": 0.1,
+      "scope": "SDK settings defaults/facts only, not device display resolution or current support status"
+    },
+    {
+      "machine": "tetra",
+      "source": "meta-tetra/conf/machine/tetra.conf",
+      "declared_fields": {},
+      "round": false,
+      "flat_tire": 0,
+      "gesture_fraction": 0.1,
+      "scope": "SDK settings defaults/facts only, not device display resolution or current support status"
+    },
+    {
+      "machine": "triggerfish",
+      "source": "meta-triggerfish/conf/machine/triggerfish.conf",
+      "declared_fields": {
+        "ROUND": "true"
+      },
+      "round": true,
+      "flat_tire": 0,
+      "gesture_fraction": 0.1,
+      "scope": "SDK settings defaults/facts only, not device display resolution or current support status"
+    },
+    {
+      "machine": "wren",
+      "source": "meta-wren/conf/machine/wren.conf",
+      "declared_fields": {},
+      "round": false,
+      "flat_tire": 0,
+      "gesture_fraction": 0.1,
+      "scope": "SDK settings defaults/facts only, not device display resolution or current support status"
+    }
+  ],
+  "profiles": [
+    {
+      "id": "square-240",
+      "machine": null,
+      "size": [
+        240,
+        240
+      ],
+      "shape": "square",
+      "scope": "synthetic canonical desktop square profile from checkpoint 008",
+      "toolkit": {
+        "round": false,
+        "flat_tire": 0,
+        "gesture_fraction": 0.1
+      }
+    },
+    {
+      "id": "square-320",
+      "machine": "rinato",
+      "size": [
+        320,
+        320
+      ],
+      "shape": "square",
+      "scope": "SDK KMS mode 320x320 and ROUND=false; experimental port; no device run",
+      "toolkit": {
+        "round": false,
+        "flat_tire": 0,
+        "gesture_fraction": 0.1
+      }
+    },
+    {
+      "id": "round-240",
+      "machine": null,
+      "size": [
+        240,
+        240
+      ],
+      "shape": "round",
+      "scope": "synthetic constrained circular profile",
+      "toolkit": {
+        "round": true,
+        "flat_tire": 0,
+        "gesture_fraction": 0.1
+      }
+    },
+    {
+      "id": "round-400",
+      "machine": "sturgeon",
+      "size": [
+        400,
+        400
+      ],
+      "shape": "round",
+      "scope": "SDK round flag from sturgeon; 400x400 lab physical pixels, no measured device resolution claim",
+      "toolkit": {
+        "round": true,
+        "flat_tire": 0,
+        "gesture_fraction": 0.1
+      }
+    },
+    {
+      "id": "flat-tire-20",
+      "machine": "medaka",
+      "size": [
+        320,
+        300
+      ],
+      "shape": "flat-tire:20",
+      "scope": "SDK round flag and FLAT_TIRE=20 from medaka/koi; lab physical pixels",
+      "toolkit": {
+        "round": true,
+        "flat_tire": 20,
+        "gesture_fraction": 0.1
+      }
+    },
+    {
+      "id": "flat-tire-30",
+      "machine": "minnow",
+      "size": [
+        320,
+        290
+      ],
+      "shape": "flat-tire:30",
+      "scope": "SDK ROUND=true and FLAT_TIRE=30; experimental minnow; lab physical pixels",
+      "toolkit": {
+        "round": true,
+        "flat_tire": 30,
+        "gesture_fraction": 0.1
+      }
+    },
+    {
+      "id": "flat-tire-30-wide-gesture",
+      "machine": "smelt",
+      "size": [
+        360,
+        330
+      ],
+      "shape": "flat-tire:30",
+      "scope": "SDK ROUND=true, FLAT_TIRE=30 and BORDER_GESTURE_WIDTH=0.2; lab physical pixels",
+      "toolkit": {
+        "round": true,
+        "flat_tire": 30,
+        "gesture_fraction": 0.2
+      }
+    },
+    {
+      "id": "rectangle",
+      "machine": "beluga",
+      "size": [
+        320,
+        360
+      ],
+      "shape": "rectangle",
+      "scope": "SDK no round field (non-round default); lab physical pixels. No SDK radius available.",
+      "toolkit": {
+        "round": false,
+        "flat_tire": 0,
+        "gesture_fraction": 0.1
+      }
+    },
+    {
+      "id": "rounded-rectangle",
+      "machine": "beluga",
+      "size": [
+        320,
+        360
+      ],
+      "shape": "rounded:32",
+      "scope": "explicit synthetic 32px radius stress profile with same non-round toolkit setting; not SDK/device radius proof",
+      "toolkit": {
+        "round": false,
+        "flat_tire": 0,
+        "gesture_fraction": 0.1
+      }
+    },
+    {
+      "id": "rounded-square",
+      "machine": null,
+      "size": [
+        320,
+        320
+      ],
+      "shape": "rounded:32",
+      "scope": "explicit synthetic 32px radius stress profile; no SDK radius claim",
+      "toolkit": {
+        "round": false,
+        "flat_tire": 0,
+        "gesture_fraction": 0.1
+      }
+    }
+  ]
+}
