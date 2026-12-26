@@ -1,0 +1,61 @@
+{
+  "scope": "actual shared Wawona candidate Contract, empty Calls, strict headless route only",
+  "exact": "bf7fabd02ec5b159e7ec4c632420215542b1a624",
+  "product": "80091f5c187719399e5e13374ae2019a0e12facc",
+  "profiles": [
+    {
+      "id": "flat-tire-20",
+      "sha256": "833729a6af6410bbc0b770a946fec6ab63165a80c54758898b5ced60b1a80467",
+      "exit": 0
+    },
+    {
+      "id": "flat-tire-30-wide-gesture",
+      "sha256": "d96b2add51d3b0a4e116c1d90776845b5f0d69df4969d4b370a08024d232655f",
+      "exit": 0
+    },
+    {
+      "id": "flat-tire-30",
+      "sha256": "053fdad241d6e4ae8537641da64d5e4ec627f217e59c94d980706f4ee8b313ae",
+      "exit": 0
+    },
+    {
+      "id": "rectangle",
+      "sha256": "2a6cafa188305134912fa97c5ba1655c98e62942176ce7639f84388966e557c6",
+      "exit": 0
+    },
+    {
+      "id": "round-240",
+      "sha256": "ac0b87be4e42d768897cbaa22baf1e8bd90c7587708c52862c2669d9940bd3c6",
+      "exit": 0
+    },
+    {
+      "id": "round-400",
+      "sha256": "8869130b37eff1e70ae90b68cf0a59ce8cb0d0c67638e78401099a979b113ad6",
+      "exit": 0
+    },
+    {
+      "id": "rounded-rectangle",
+      "sha256": "ddb7867a5d83547d72d6e6a342943158153cbab263638fb9575783e16fde9c1a",
+      "exit": 0
+    },
+    {
+      "id": "rounded-square",
+      "sha256": "0c9c2c44f961c222032dcd0532adac2c3ccc823aefa64858e19d5da37cd00962",
+      "exit": 0
+    },
+    {
+      "id": "square-240",
+      "sha256": "9e6188f1732341fa2ebc6c9a1555a3c68bb5763569b69c8d0cfe7d5165d2cb64",
+      "exit": 0
+    },
+    {
+      "id": "square-320",
+      "sha256": "cf5e3283bc572131be2221235a5526f68d3bc7dadbcce7eb6d3fb37b0d57549c",
+      "exit": 0
+    }
+  ],
+  "native_toolkit": "not-run",
+  "real_data_source": "not-run",
+  "physical_watch": "not-run",
+  "system_gesture_reservations": "not tested; shape geometry only; wide-gesture name is profile catalog ID, not launcher reservation proof"
+}
