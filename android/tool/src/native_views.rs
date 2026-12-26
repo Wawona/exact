@@ -2,7 +2,7 @@
 //! Kotlin checks the generated references against isolated provider sources.
 mod account;
 use crate::Result;
-use exact_module_schema::{local, BundleContribution, ModuleSchema, Target, TypeRef};
+use exact_module_schema::{BundleContribution, ModuleSchema, Target, TypeRef, local};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
@@ -86,7 +86,9 @@ fn codec(t: &TypeRef, value: Option<&str>, depth: usize) -> String {
 
 fn bindings(schema: &ModuleSchema, names: &BTreeSet<String>) -> Result<String> {
     let pkg = package(&schema.package_id)?;
-    let mut src = format!("package {pkg}\n\nimport exact.android.ExactModuleContext\nimport exact.android.ExactCommand\nimport exact.android.app.Arguments\nimport exact.android.app.Answer\n\n");
+    let mut src = format!(
+        "package {pkg}\n\nimport exact.android.ExactModuleContext\nimport exact.android.ExactCommand\nimport exact.android.app.Arguments\nimport exact.android.app.Answer\n\n"
+    );
     for shape in &schema.shapes {
         let name = &shape.name;
         let count = shape.fields.len();
@@ -128,7 +130,10 @@ fn bindings(schema: &ModuleSchema, names: &BTreeSet<String>) -> Result<String> {
                 stream.contract,
                 exact_module_schema::StreamContract::LatestValue { .. }
             );
-            command = Some(format!("{pkg}.`{name}`(context) {{ sample: {} ->\n            val out = Answer()\n            {encode}\n            emit(out.finish(), {latest})\n        }}", kotlin_type(&stream.item)?));
+            command = Some(format!(
+                "{pkg}.`{name}`(context) {{ sample: {} ->\n            val out = Answer()\n            {encode}\n            emit(out.finish(), {latest})\n        }}",
+                kotlin_type(&stream.item)?
+            ));
             (Vec::new(), stream.item.clone())
         } else if let Some((view, operation)) = name.split_once('.') {
             let cmd = schema
@@ -192,7 +197,7 @@ fn write(dir: &Path, name: &str, src: &str) -> Result<()> {
 }
 
 fn needs_window_extensions(plan: &exact_plan::Plan) -> bool {
-    use exact_plan::{bytecode::instructions, BindingKind, Opcode, StrId};
+    use exact_plan::{BindingKind, Opcode, StrId, bytecode::instructions};
 
     if !plan.route_splits.is_empty() {
         return true;
@@ -249,6 +254,28 @@ pub fn stage_android_native_views(
 
 /// Return the API used to admit providers so the remaining build steps use the same minimum.
 pub fn stage_hybrid(plan: &exact_plan::Plan, app: &Path, out: &Path) -> Result<(usize, u32)> {
+    stage_hybrid_impl(plan, app, out, false)
+}
+
+/// Generate reusable native provider sources and an **unmerged** manifest
+/// for a single view-only Gradle SDK module. This intentionally cannot be
+/// consumed by package-hybrid: no AndroidManifest.xml or release.kt exists.
+/// SDK admission, merged manifest permission admission, final resources
+/// and release marker must be verified on the actual AGP product separately.
+pub fn stage_gradle_provider_sources(
+    plan: &exact_plan::Plan,
+    app: &Path,
+    out: &Path,
+) -> Result<(usize, u32)> {
+    stage_hybrid_impl(plan, app, out, true)
+}
+
+fn stage_hybrid_impl(
+    plan: &exact_plan::Plan,
+    app: &Path,
+    out: &Path,
+    gradle_sources_only: bool,
+) -> Result<(usize, u32)> {
     let config = crate::hybrid_verify::app_config(app)?;
     let world = crate::world_table::parse_worlds_value(&config)?;
     let min_sdk = crate::hybrid_verify::minimum_sdk(&config, world.is_some())?;
@@ -269,6 +296,16 @@ pub fn stage_hybrid(plan: &exact_plan::Plan, app: &Path, out: &Path) -> Result<(
     let has_account = plan.account_call().is_some();
     let folds = needs_window_extensions(plan);
     let needs_activity = orientation.is_some() || open_url.is_some() || folds;
+    if gradle_sources_only
+        && (!has_views
+            || packages.len() != 1
+            || !has_local
+            || has_account
+            || needs_activity
+            || !routes.is_empty())
+    {
+        bail!("Gradle provider-source diagnostics require one local view-only module");
+    }
     if !has_account && !has_views && !has_local && routes.is_empty() && !needs_activity {
         return Ok((0, min_sdk));
     }
@@ -310,11 +347,38 @@ pub fn stage_hybrid(plan: &exact_plan::Plan, app: &Path, out: &Path) -> Result<(
             write(dir, &format!("provider_{idx}_{sources}.kt"), &src)?;
             sources += 1;
         }
-        let approved = match libraries.stage(&root, &module, dir, &mut schema, min_sdk) {
-            Ok(names) => names,
-            Err(error) => {
-                libraries.refusals.push(error);
-                continue;
+        let approved = if gradle_sources_only {
+            if schema.views.is_empty()
+                || !schema.operations.is_empty()
+                || !schema.published_values.is_empty()
+                || !schema.streams.is_empty()
+                || schema.views.iter().any(|view| !view.commands.is_empty())
+            {
+                bail!(
+                    "Gradle provider-source diagnostics admit no calls, streams or view commands"
+                );
+            }
+            let android = module.join("android");
+            let sdk = android.join("SDK");
+            let inputs = local::inputs(&root, id)?;
+            if !inputs.iter().any(|p| p.starts_with(&sdk))
+                || inputs.iter().any(|p| {
+                    p.parent() == Some(android.as_path())
+                        && p.extension().is_some_and(|ext| ext != "kt")
+                })
+            {
+                bail!(
+                    "Gradle provider-source diagnostics require an SDK and no direct runtime artifacts"
+                );
+            }
+            Vec::new()
+        } else {
+            match libraries.stage(&root, &module, dir, &mut schema, min_sdk) {
+                Ok(names) => names,
+                Err(error) => {
+                    libraries.refusals.push(error);
+                    continue;
+                }
             }
         };
         for op in schema
@@ -355,7 +419,9 @@ pub fn stage_hybrid(plan: &exact_plan::Plan, app: &Path, out: &Path) -> Result<(
             providers.push_str(&format!(
                 "        private val m{idx} = lazy<ExactModule> {{ {pkg}.exactModule(context) }}\n"
             ));
-            destroy.push_str(&format!("            if (m{idx}.isInitialized()) runCatching {{ m{idx}.value.destroy() }}\n"));
+            destroy.push_str(&format!(
+                "            if (m{idx}.isInitialized()) runCatching {{ m{idx}.value.destroy() }}\n"
+            ));
         }
         if !operations.is_empty() {
             let src = bindings(&schema, &operations)?;
@@ -372,13 +438,23 @@ pub fn stage_hybrid(plan: &exact_plan::Plan, app: &Path, out: &Path) -> Result<(
         return Err("A native view tag alone has no Android implementation. Import the view from local/<slug> and add its provider under modules/<slug>/android/".into());
     }
     if !views.is_empty() {
-        write(dir, "nv_entry.kt", &format!(
-            "{API}class GeneratedExactModuleEntry : ExactModuleEntry {{\n    override fun create(context: ExactModuleContext) = object : ExactModule(context) {{\n{providers}        override val views = mapOf(\n{views}        )\n        override fun destroy() {{\n{destroy}        }}\n    }}\n}}\n"
-        ))?;
+        write(
+            dir,
+            "nv_entry.kt",
+            &format!(
+                "{API}class GeneratedExactModuleEntry : ExactModuleEntry {{\n    override fun create(context: ExactModuleContext) = object : ExactModule(context) {{\n{providers}        override val views = mapOf(\n{views}        )\n        override fun destroy() {{\n{destroy}        }}\n    }}\n}}\n"
+            ),
+        )?;
     }
     if !calls.is_empty() {
         write(dir, "LocalValues.kt", include_str!("LocalValues.kt"))?;
-        write(dir, "calls.kt", &format!("{API}class GeneratedLocalCalls : ExactOperationEntry {{\n{account}    override fun presentation(packageId: String, operation: String): Set<String>? = when (\"$packageId/$operation\") {{\n{presentations}        else -> null\n    }}\n    override suspend fun invoke(context: ExactModuleContext, packageId: String, operation: String, arguments: ByteArray, command: ExactCommand): ByteArray = when (packageId) {{\n{calls}        else -> error(\"Unknown local package\")\n    }}\n}}\n"))?;
+        write(
+            dir,
+            "calls.kt",
+            &format!(
+                "{API}class GeneratedLocalCalls : ExactOperationEntry {{\n{account}    override fun presentation(packageId: String, operation: String): Set<String>? = when (\"$packageId/$operation\") {{\n{presentations}        else -> null\n    }}\n    override suspend fun invoke(context: ExactModuleContext, packageId: String, operation: String, arguments: ByteArray, command: ExactCommand): ByteArray = when (packageId) {{\n{calls}        else -> error(\"Unknown local package\")\n    }}\n}}\n"
+            ),
+        )?;
     }
     if has_local && views.is_empty() && calls.is_empty() {
         return Err("no supported Android call or view for the selected local package".into());
@@ -426,10 +502,26 @@ pub fn stage_hybrid(plan: &exact_plan::Plan, app: &Path, out: &Path) -> Result<(
         )?;
     }
     let manifest = protocol::stage(dir, manifest, &routes)?;
-    write(dir, "AndroidManifest.xml", &manifest)?;
+    if gradle_sources_only {
+        // The incomplete name deliberately cannot enter existing hybrid packager.
+        write(dir, "AndroidManifest.unmerged.xml", &manifest)?;
+    } else {
+        write(dir, "AndroidManifest.xml", &manifest)?;
+    }
     if has_local {
         let release = local::release(&root, plan, Target::Android)?
             .ok_or("missing release record for local Android providers")?;
+        if gradle_sources_only {
+            fs::write(dir.join("ExactModules.unlinked.json"), release)
+                .map_err(|e| e.to_string())?;
+            write(
+                dir,
+                "UNLINKED-GRADLE-PROVIDER",
+                "sources-only; SDK and merged manifest not admitted; product resources and marker not linked\n",
+            )?;
+            fs::rename(dir, out).map_err(|e| format!("cannot publish Android sources: {e}"))?;
+            return Ok((sources, min_sdk));
+        }
         let inventory = libraries.resources.link(dir, &release)?;
         let marker = release_class(&release, inventory.as_deref());
         write(
@@ -446,11 +538,17 @@ pub fn stage_hybrid(plan: &exact_plan::Plan, app: &Path, out: &Path) -> Result<(
 /// Bind a real, already-linked AGP processed-resources archive to the exact
 /// resolved plan/provider release. This does not admit an SDK manifest or APK.
 pub fn bind_gradle_resource_preview(
-    plan: &exact_plan::Plan, app: &Path, preview: &Path, out: &Path,
+    plan: &exact_plan::Plan,
+    app: &Path,
+    preview: &Path,
+    out: &Path,
 ) -> Result<()> {
     let root = app.canonicalize().map_err(|e| e.to_string())?;
-    let parent = out.parent().ok_or("Missing fresh output parent")?
-        .canonicalize().map_err(|e| e.to_string())?;
+    let parent = out
+        .parent()
+        .ok_or("Missing fresh output parent")?
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
     if parent.starts_with(&root) || out.symlink_metadata().is_ok() {
         bail!("Gradle resource binding requires a fresh output outside the app");
     }
@@ -461,9 +559,11 @@ pub fn bind_gradle_resource_preview(
         .map_err(|e| e.to_string())?;
     let tmp = tempfile::tempdir_in(&parent).map_err(|e| e.to_string())?;
     let marker = release_class(&release, Some(&inventory));
-    write(tmp.path(), "release.kt", &format!(
-        "package exact.android.app\n\ninternal class {marker}\n"
-    ))?;
+    write(
+        tmp.path(),
+        "release.kt",
+        &format!("package exact.android.app\n\ninternal class {marker}\n"),
+    )?;
     fs::write(tmp.path().join("ExactResources.json"), &inventory).map_err(|e| e.to_string())?;
     fs::write(tmp.path().join("ExactModules.json"), release).map_err(|e| e.to_string())?;
     fs::rename(tmp.path(), out).map_err(|e| format!("Publish Gradle resource binding: {e}"))?;
