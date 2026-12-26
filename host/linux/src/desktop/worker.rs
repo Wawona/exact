@@ -86,31 +86,43 @@ pub(super) fn current_description(
     }
 }
 
-// Semantic symbol colours must resolve against the native host's selected
-// palette, before a portable image row's fallback tint. Literal tints retain
-// their original light/dark pair when no authored scene role is present.
-fn symbol_role_ink(scene: &exact_scene::Snapshot, node: u32, palette: paint::Palette) -> Option<u32> {
-    scene.row::<exact_scene::ColourRoles>(node)
-        .and_then(|(roles, _)| palette.role(roles.text))
+// Media rows already carry the authoritative one-based semantic tint role
+// (also consumed by the Apple scene bridge). Do not assume text ColourRoles
+// exist on image nodes, or replace a native host accent with a fallback ink.
+fn symbol_role_ink(row: &exact_core_engine::ImageNodeRow, palette: paint::Palette) -> Option<u32> {
+    row.tint_role
+        .and_then(|role| exact_scene::ColourRole::of(role.into()))
+        .and_then(|role| palette.role(role))
 }
 
 #[cfg(all(test, exact_native))]
 #[test]
 fn seeded_symbol_foreground_resolves_actual_authored_accent_role() {
     let plan = contract::compile(r#"component App:
+  state n = 0
+  action advance:
+    n = n + 1
   view:
     column:
       image "symbol:add" testId="selected-icon" width=16 height=16 color="AccentColorText"
+      button appearance="none" press=advance:
+        image "symbol:play-fill" testId="start-icon" width=16 height=16 -exact-tint-color="AccentColorText"
 "#).unwrap();
     let mut host: crate::Host = crate::Host::boot(plan, "/", (), (), (320, 240)).unwrap();
     host.frame().unwrap();
-    let node = host.find("selected-icon").unwrap();
-    let palette = paint::Palette { accent: Some([0x066bdfff; 2]), ..Default::default() };
-    assert_eq!(host.snapshot().row::<exact_scene::ColourRoles>(node).unwrap().0.text,
-        exact_scene::ColourRole::AccentColorText);
-    let ink = symbol_role_ink(host.snapshot(), node, palette).unwrap();
-    assert_eq!(ink, palette.role(exact_scene::ColourRole::AccentColorText).unwrap());
-    assert_eq!(ink, 0xffffffff);
+    let (images, _) = host.engine().image_and_vector_rows().unwrap();
+    for id in ["selected-icon", "start-icon"] {
+        let node = host.find(id).unwrap();
+        let row = images.iter().find(|row| row.node == node).expect("actual authored image row");
+        assert_eq!(row.tint_role.and_then(|role| exact_scene::ColourRole::of(role.into())),
+            Some(exact_scene::ColourRole::AccentColorText));
+        let dark = paint::Palette { accent: Some([0x066bdfff; 2]), ..Default::default() };
+        let light = paint::Palette { accent: Some([0x71a6ffff; 2]), ..Default::default() };
+        assert_eq!(symbol_role_ink(row, dark), dark.role(exact_scene::ColourRole::AccentColorText));
+        assert_eq!(symbol_role_ink(row, light), light.role(exact_scene::ColourRole::AccentColorText));
+        assert_eq!(symbol_role_ink(row, dark), Some(0xffffffff));
+        assert_eq!(symbol_role_ink(row, light), Some(0x000000ff));
+    }
 }
 
 fn material(palette: paint::Palette, meta: &exact_core_engine::TerminalNodeMeta) -> Option<u32> {
@@ -270,10 +282,10 @@ fn project<const MOTION: bool>(
             api::check_dataset_for::<MOTION>(data, meta.has_gesture)?;
         }
     }
-    let symbol_ink = images
+    let symbol_rows = images
         .iter()
         .filter(|row| row.kind == 2)
-        .filter_map(|row| Some((row.node, row.tint?)))
+        .map(|row| (row.node, row))
         .collect::<HashMap<_, _>>();
     let top = companion
         .open_modals
@@ -649,11 +661,9 @@ fn project<const MOTION: bool>(
             .row::<exact_scene::Font>(style_node)
             .map(|(r, _)| r.size);
         let style_palette = palette.enter(companion, style_node);
-        let role_ink = (symbol.is_some() || graphic.is_some())
-            .then(|| symbol_role_ink(scene, style_node, style_palette)).flatten();
-        let ink = role_ink.or_else(|| symbol_ink
-            .get(&style_node)
-            .map(|pair| style_palette.pick(*pair)))
+        let ink = symbol_rows.get(&style_node)
+            .and_then(|row| symbol_role_ink(row, style_palette)
+                .or_else(|| row.tint.map(|pair| style_palette.pick(pair))))
             .or_else(|| style_palette.text_ink(scene, style_node))
             .or_else(|| palette.text_ink(scene, node));
         let style = scene
@@ -1100,7 +1110,7 @@ pub(super) fn drive<const MOTION: bool, B: Backend>(
                             item.node.height.round() as i32,
                         );
                         let scope = palette.at(scene, surface.view.companion, Some(row.node));
-                        let tint = symbol_role_ink(scene, row.node, scope)
+                        let tint = symbol_role_ink(row, scope)
                             .map(|ink| [ink; 2]).or(row.tint);
                         drawings.insert(row.node, vector::Graphic::symbol(record, tint, size));
                     }

@@ -104,11 +104,15 @@ fn set_content(button: &Button, item: &ActionItem) {
         button.set_label(&item.title);
     }
     button.set_tooltip_text(Some(&item.label));
+    // GTK 4.14 label children install LabelledBy, which takes precedence
+    // over an authored accessible name even after the child is replaced by
+    // an icon. Clear the stale relation (also for distinct text labels).
+    button.reset_relation(gtk4::AccessibleRelation::LabelledBy);
     button.update_property(&[Property::Label(&item.label)]);
 }
 
 pub(super) fn button(item: &ActionItem, input: Sender<Action>) -> Button {
-    let button = Button::with_label(&item.title);
+    let button = Button::new();
     set_content(&button, item);
     button.set_sensitive(item.enabled);
     let target = item.target;
@@ -196,6 +200,8 @@ mod tests {
         assert!(button.is_sensitive());
         assert_eq!(button.accessible_role(), gtk4::AccessibleRole::Button);
         assert_eq!(button.tooltip_text().as_deref(), Some("Add"));
+        assert!(gtk4::test_accessible_has_property(&button, gtk4::AccessibleProperty::Label));
+        assert!(!gtk4::test_accessible_has_relation(&button, gtk4::AccessibleRelation::LabelledBy));
         let theme = gtk4::IconTheme::for_display(&button.display());
         if theme.has_icon("list-add-symbolic") {
             assert_eq!(button.icon_name().as_deref(), Some("list-add-symbolic"));
@@ -204,6 +210,13 @@ mod tests {
         }
         button.emit_clicked();
         assert!(matches!(rx.try_recv().unwrap(), Action::Press(t) if t == target));
+        // A text fallback followed by the icon must not retain its old label child.
+        let text_item = ActionItem { symbol: "not-a-symbol".into(), ..item.clone() };
+        set_content(&button, &text_item);
+        assert_eq!(button.label().as_deref(), Some("Add"));
+        assert!(!gtk4::test_accessible_has_relation(&button, gtk4::AccessibleRelation::LabelledBy));
+        set_content(&button, &item);
+        assert!(!gtk4::test_accessible_has_relation(&button, gtk4::AccessibleRelation::LabelledBy));
         // Adwaita exposes the stock gear as emblem-system-symbolic. A missing
         // icon must fall back to the authored native title, not an image-missing glyph.
         let settings = ActionItem { title: "Settings".into(), label: "Settings".into(),
@@ -211,6 +224,8 @@ mod tests {
         let (settings_tx, _) = std::sync::mpsc::channel();
         let settings_button = super::button(&settings, settings_tx);
         assert_eq!(settings_button.tooltip_text().as_deref(), Some("Settings"));
+        assert!(gtk4::test_accessible_has_property(&settings_button, gtk4::AccessibleProperty::Label));
+        assert!(!gtk4::test_accessible_has_relation(&settings_button, gtk4::AccessibleRelation::LabelledBy));
         if theme.has_icon("emblem-system-symbolic") {
             assert_eq!(settings_button.icon_name().as_deref(), Some("emblem-system-symbolic"));
         } else {
