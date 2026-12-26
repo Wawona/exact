@@ -160,7 +160,11 @@ impl<C:Calls,H:Http> WatchSession<C,H>{
                         return Err(format!("native scroll caption {child} {caption:?} outside its control {rect:?} raw {raw:?} child {cr:?}"));
                     }
                     runs.push(NativeCaptionRun{node:child,rect:caption,text,
-                        font_size:exact_linux::paint::label_font_size(snapshot,child),
+                        // The default measured line is laid out with the shared host font.
+                        // A screen-relative toolkit default is appropriate only
+                        // when the toolkit owns the atomic label geometry.
+                        font_size:exact_linux::paint::label_font_size(snapshot,child)
+                            .or(if atomic_label{None}else{Some(exact_linux::font::SIZE)}),
                         ink:self.host.palette_at(child).text_ink(snapshot,child),
                         alignment:exact_linux::paint::label_alignment(snapshot,child).or(if atomic_label{Some(2)}else{None})});
                 }
@@ -418,26 +422,28 @@ mod tests{
     #[test]
     fn atomic_scroll_captions_follow_the_admitted_control_bounds() {
         let source=include_str!("../qt/pairs/native/scroll-reference.contract");
-        let mut session=WatchSession::boot_safe(contract::compile(source).unwrap(),"/",(),(),
-            WatchRegion::unobstructed(WatchViewport::parse("240x240","square").unwrap()),(40,32)).unwrap();
-        session.set_native_dark(true).unwrap();
-        let scene=session.stage_native_scroll_scene().unwrap();
-        let mut count=0;
-        for row in &scene.rows {
-            let NativeListItem::Action(owner)=&row.item else{continue};
-            let runs=&scene.captions[&owner.target.node];
-            assert_eq!(runs.len(),1);
-            assert!(!runs[0].rect.is_empty());
-            assert_eq!(runs[0].rect.intersect(row.rect),runs[0].rect,"{}",owner.label);
-            assert_eq!(runs[0].text,owner.label.trim_start_matches("Choose "));
-            eprintln!("admitted caption {}: owner {:?}, caption {:?}, font {:?}",
-                owner.label,row.rect,runs[0].rect,runs[0].font_size);
-            assert_eq!(runs[0].alignment,Some(2));
-            assert_eq!(runs[0].ink,Some(0xffffffff));
-            assert!(row.rect.w>=40 && row.rect.h>=32);
-            count+=1;
+        for size in ["240x240","320x320","360x360"] {
+            let mut session=WatchSession::boot_safe(contract::compile(source).unwrap(),"/",(),(),
+                WatchRegion::unobstructed(WatchViewport::parse(size,"square").unwrap()),(40,32)).unwrap();
+            session.set_native_dark(true).unwrap();
+            let scene=session.stage_native_scroll_scene().unwrap();
+            let mut count=0;
+            for row in &scene.rows {
+                let NativeListItem::Action(owner)=&row.item else{continue};
+                let runs=&scene.captions[&owner.target.node];
+                assert_eq!(runs.len(),1);
+                assert!(!runs[0].rect.is_empty());
+                assert_eq!(runs[0].rect.intersect(row.rect),runs[0].rect,"{}",owner.label);
+                assert_eq!(runs[0].text,owner.label.trim_start_matches("Choose "));
+                assert_eq!(runs[0].rect.h,18,"actual shared measured line");
+                assert_eq!(runs[0].alignment,Some(2));
+                assert_eq!(runs[0].font_size,Some(exact_linux::font::SIZE),
+                    "native default must match the shared measured line at {size}");
+                assert_eq!(runs[0].ink,Some(0xffffffff));
+                assert!(row.rect.w>=40 && row.rect.h>=32);
+                count+=1;
+            }
+            assert_eq!(count,10);
         }
-        assert_eq!(count,10);
     }
-
 }

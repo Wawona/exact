@@ -95,14 +95,15 @@ done
 # list. A refused root cannot be used to certify an action. Each interaction
 # starts a fresh seeded product session; no native Wayland transport is wired.
 root_scroll=$(awk -F '\t' '$1=="scroll"{print $2}' "$out/gates.tsv")
-for mode in settings machine; do
+for mode in settings settings-return machine; do
   if [ "$root_scroll" != 0 ]; then
     printf '%s\t%s\n' "$mode" "not-run-root-refused" >> "$out/interaction-gates.tsv"
     continue
   fi
-  target="Settings"
-  if [ "$mode" = machine ]; then target="Start Apple Container"; fi
-  "$runner" --exact-adaptive "$driver" "$stage/app.contract" "$out/product-$mode.png" "" "$target" >"$out/product-$mode.log" 2>&1
+  targets=("Settings")
+  if [ "$mode" = settings-return ]; then targets+=("Close Settings"); fi
+  if [ "$mode" = machine ]; then targets=("Start Apple Container"); fi
+  "$runner" --exact-adaptive "$driver" "$stage/app.contract" "$out/product-$mode.png" "" "${targets[@]}" >"$out/product-$mode.log" 2>&1
   printf '%s\t%s\n' "$mode" "$?" >> "$out/interaction-gates.tsv"
 done
 set -e
@@ -126,12 +127,17 @@ for row in (out/"interaction-gates.tsv").read_text().splitlines():
     log=out/f"product-{mode}.log"
     image=out/f"product-{mode}.png"
     trace=log.read_text()
-    target="Settings" if mode=="settings" else "Start Apple Container"
-    applied=f'native target "{target}"' in trace and 'native pair result "Applied"' in trace
-    expected="Close Settings" if mode=="settings" else "Close session"
+    targets=["Settings","Close Settings"] if mode=="settings-return" else [
+        "Settings" if mode=="settings" else "Start Apple Container"]
+    applied=all(f'native target "{target}"' in trace for target in targets) and trace.count('native pair result "Applied"')>=len(targets)
     captured=bool(int(code)==0 and image.is_file())
+    labels=[json.loads(line.split("native visible caption contrast ",1)[1]) for line in trace.splitlines()
+            if "native visible caption contrast " in line]
+    expected={"Done","Display","Input","About"} if mode=="settings" else {"Machines"} if mode=="settings-return" else {"Close session"}
+    visible={x["text"] for x in labels if x["contrast"]>=4.5 and x["ink_pixels"]>=4}
     interactions[mode]={"exit":int(code),"actual_native_action_applied":applied,
-        "expected_destination_control_in_capture":captured and expected in trace,
+        "expected_destination_control_in_capture":captured and expected.issubset(visible),
+        "visible_labels":labels,
         "log_sha256":hashlib.sha256(log.read_bytes()).hexdigest(),
         "native_capture_sha256":hashlib.sha256(image.read_bytes()).hexdigest() if captured else None}
 visual={"status":"not-run-root-refused","scope":"actual visible native glyph pixels and contrast in product scroll capture"}
