@@ -68,7 +68,11 @@ static void selected_rows(IUIAutomationElementArray* items, const wchar_t* prefi
     for(int i=0;i<n && i<16;i++){ComPtr<IUIAutomationElement> e;if(SUCCEEDED(items->GetElement(i,&e)))std::wcout<<L" ["<<name(e.Get())<<L"]";}
     std::wcout<<L"\n";
 }
-static int inspect(HWND h) {
+static int inspect(HWND h, const wchar_t* label=nullptr, const wchar_t* expected=nullptr, int expected_count=-1) {
+    const bool strict=label!=nullptr;
+    bool name_ok=false, selection_ok=false, items_ok=false;
+    int selected_item_count=0, selection_item_count=0;
+    bool selected_item_names=true;
     if(!IsWindow(h)) return 5;
     HRESULT hr=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
     if(FAILED(hr)) return 6;
@@ -85,10 +89,13 @@ static int inspect(HWND h) {
         else {
             int n=0;items->get_Length(&n);std::wcout<<L"native_stock_tree_elements="<<n<<L"\n";
             if(n<1||n>32) result=9;
+            const std::wstring expected_name=expected && std::wstring(expected)!=L"none" ? expected : L"";
+            const int expected_selected=expected_name.empty()?0:1;
             for(int i=0;i<n && i<32;i++) {
                 ComPtr<IUIAutomationElement> e;if(FAILED(items->GetElement(i,&e))) {result=10;break;}
                 CONTROLTYPEID type=0;e->get_CurrentControlType(&type);
                 std::wcout<<L"node "<<i<<L" class=["<<cls(e.Get())<<L"] name=["<<name(e.Get())<<L"] control_type="<<type<<L"\n";
+                if(i==0 && strict)name_ok=cls(e.Get())==L"SysListView32" && type==UIA_ListControlTypeId && name(e.Get())==label;
                 ComPtr<IUIAutomationSelectionPattern> selection;
                 hr=e->GetCurrentPatternAs(UIA_SelectionPatternId,IID_PPV_ARGS(&selection));
                 if(SUCCEEDED(hr)&&selection) {
@@ -96,10 +103,22 @@ static int inspect(HWND h) {
                     ComPtr<IUIAutomationElementArray> rows;HRESULT sel=selection->GetCurrentSelection(&rows);
                     std::wcout<<L"  SelectionPattern supported multi="<<multi<<L" hr="<<std::hex<<sel<<std::dec<<L"\n";
                     if(SUCCEEDED(sel)) selected_rows(rows.Get(),L"  standard_selected");
+                    if(i==0 && strict && SUCCEEDED(sel) && rows && !multi) {
+                        int count=-1;rows->get_Length(&count);
+                        selection_ok=count==expected_selected;
+                        if(count==1) {
+                            ComPtr<IUIAutomationElement> selected;
+                            selection_ok=selection_ok && SUCCEEDED(rows->GetElement(0,&selected)) && name(selected.Get())==expected_name;
+                        }
+                    }
                 } else std::wcout<<L"  SelectionPattern unsupported hr="<<std::hex<<hr<<std::dec<<L"\n";
                 ComPtr<IUIAutomationSelectionItemPattern> item;
                 if(SUCCEEDED(e->GetCurrentPatternAs(UIA_SelectionItemPatternId,IID_PPV_ARGS(&item)))&&item) {
-                    BOOL selected=FALSE;item->get_CurrentIsSelected(&selected);std::wcout<<L"  SelectionItem selected="<<selected<<L"\n";
+                    BOOL selected=FALSE;HRESULT itemHr=item->get_CurrentIsSelected(&selected);std::wcout<<L"  SelectionItem selected="<<selected<<L"\n";
+                    if(strict && SUCCEEDED(itemHr)) {
+                        selection_item_count++;
+                        if(selected) {selected_item_count++;selected_item_names &= name(e.Get())==expected_name;}
+                    }
                 }
                 ComPtr<IUIAutomationLegacyIAccessiblePattern> legacy;
                 if(SUCCEEDED(e->GetCurrentPatternAs(UIA_LegacyIAccessiblePatternId,IID_PPV_ARGS(&legacy)))&&legacy) {
@@ -107,12 +126,20 @@ static int inspect(HWND h) {
                     if(SUCCEEDED(sel)) selected_rows(rows.Get(),L"  legacy_selected");
                 }
             }
+            if(strict) {
+                items_ok=selection_item_count==expected_count && selected_item_count==expected_selected && selected_item_names;
+                std::wcout<<L"strict_native_name="<<name_ok<<L" strict_selection_pattern="<<selection_ok<<L" strict_selection_items="<<items_ok<<L"\n";
+                if(result==0 && !(name_ok&&selection_ok&&items_ok))result=11;
+            }
         }
     }
     }
     CoUninitialize();return result;
 }
 int wmain(int argc,wchar_t** argv) {
+    if(argc==6 && std::wstring(argv[1])==L"--assert") {
+        return inspect(reinterpret_cast<HWND>(_wcstoui64(argv[2],nullptr,10)),argv[3],argv[4],_wtoi(argv[5]));
+    }
     if(argc!=3)return 1;
     if(std::wstring(argv[1])==L"--serve")return serve(argv[2]);
     if(std::wstring(argv[1])==L"--inspect")return inspect(reinterpret_cast<HWND>(_wcstoui64(argv[2],nullptr,10)));

@@ -2,12 +2,11 @@ param(
   [Parameter(Mandatory=$true)][string]$Stock,
   [Parameter(Mandatory=$true)][string]$Exact,
   [Parameter(Mandatory=$true)][string]$Plan,
+  [Parameter(Mandatory=$true)][string]$UiaExecutable,
   [Parameter(Mandatory=$true)][string]$Output
 )
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.Drawing
-Add-Type -AssemblyName UIAutomationClient
-Add-Type -AssemblyName UIAutomationTypes
 Add-Type @'
 using System;
 using System.Text;
@@ -61,15 +60,19 @@ function Native-Selected([IntPtr]$list) {
 function Native-Count([IntPtr]$list) {
   return [WinRef]::Send($list,0x1004,[IntPtr]0,[IntPtr]0).ToInt64()
 }
-function UIA-Selected([IntPtr]$list,[string]$name) {
-  $el=[System.Windows.Automation.AutomationElement]::FromHandle($list)
-  if($el.Current.Name -ne 'Machine navigation') { throw 'Native list accessible name missing' }
-  $pattern=$el.GetCurrentPattern([System.Windows.Automation.SelectionPattern]::Pattern)
-  $selection=@($pattern.GetCurrentSelection())
-  if($selection.Count -ne 1 -or $selection[0].Current.Name -ne $name) {
-      throw "UIA selection is not '$name'"
-  }
-  if($pattern.Current.CanSelectMultiple) { throw 'UIA listbox must be single-selection' }
+$script:uiaChecks=@()
+function UIA-Selected([IntPtr]$list,[string]$name,[string]$phase) {
+  $expected=if($name){$name}else{'none'}
+  $count=Native-Count $list
+  $PSNativeCommandUseErrorActionPreference=$false
+  $result=&$UiaExecutable '--assert' ($list.ToInt64().ToString()) 'Machine navigation' $expected ($count.ToString()) 2>&1
+  $code=$LASTEXITCODE
+  $file=Join-Path $Output "uia-$phase.txt"
+  $result | Set-Content $file
+  $joined=$result -join "`n"
+  $script:uiaChecks+=@{phase=$phase;expected=$expected;native_row_count=$count;exit_code=$code;sha256=(Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant();strict=($code -eq 0);native_name=($joined -match 'strict_native_name=1');selection_pattern=($joined -match 'strict_selection_pattern=1');selection_items=($joined -match 'strict_selection_items=1')}
+  # Retain independent interaction and screenshot proof even if accessibility fails.
+  # The overall capture gate fails after all native checks have completed.
 }
 function Capture([IntPtr]$h,[string]$name,[int]$width,[bool]$resize=$true) {
   if($resize) {
@@ -127,7 +130,7 @@ foreach($variant in @('stock','exact')){
     $list=Child-Class $h 'SysListView32'
     if((Native-Count $list) -ne 2 -or (Native-Selected $list) -ne 0) {throw 'Native list did not mount selected local row'}
     if([WinRef]::Send($list,0x1002,[IntPtr]1,[IntPtr]0) -eq [IntPtr]::Zero) {throw 'Native small system icons were not installed'}
-    UIA-Selected $list 'Local workspace'
+    UIA-Selected $list 'Local workspace' 'initial'
     if(@([WinRef]::Children($h)|Where-Object{ [WinRef]::Class($_) -eq 'Button' -and [WinRef]::Text($_) -like '*workspace'}).Count -ne 0) {throw 'Hidden duplicate native row buttons'}
     # Real native control click/focus then keyboard selection, no pointer marshaling.
     [void][WinRef]::Send($list,0x201,[IntPtr]1,[IntPtr](12 -bor (9 -shl 16)))
@@ -136,7 +139,7 @@ foreach($variant in @('stock','exact')){
     [void][WinRef]::PostMessage($list,0x100,[IntPtr]40,[IntPtr]1)
     [void][WinRef]::PostMessage($list,0x101,[IntPtr]40,[IntPtr]1)
     [void](Wait-Value { (Native-Selected $list) -eq 1 } 'native arrow selection')
-    UIA-Selected $list 'Remote workspace' 
+    UIA-Selected $list 'Remote workspace' 'remote'
   }
   $receipt.captures+=Capture $h "$variant-1024-remote" 1024
   $changed=Changed-Pixels "$variant-1024-initial" "$variant-1024-remote"
@@ -160,7 +163,7 @@ foreach($variant in @('stock','exact')){
     [void](Wait-Value { [WinRef]::Focused($field) } 'Exact field focus')
     foreach($ch in 'remote'.ToCharArray()) {[void][WinRef]::PostMessage($field,0x102,[IntPtr][int]$ch,[IntPtr]1)}
     [void](Wait-Value { (Native-Count $list) -eq 1 -and (Native-Selected $list) -eq 0 } 'Exact native filter retains selected remote')
-    UIA-Selected $list 'Remote workspace' 
+    UIA-Selected $list 'Remote workspace' 'filtered'
   }
   $receipt.captures+=Capture $h "$variant-740-filtered" 740
   if($variant -eq 'exact') {
@@ -168,17 +171,18 @@ foreach($variant in @('stock','exact')){
     foreach($i in 1..6) { [void][WinRef]::PostMessage($field,0x102,[IntPtr]8,[IntPtr]1) }
     foreach($ch in 'local'.ToCharArray()) { [void][WinRef]::PostMessage($field,0x102,[IntPtr][int]$ch,[IntPtr]1) }
     [void](Wait-Value { (Native-Count $list) -eq 1 -and (Native-Selected $list) -eq -1 } 'hide selected remote without fallback selection')
+    UIA-Selected $list '' 'hidden'
     foreach($i in 1..5) { [void][WinRef]::PostMessage($field,0x102,[IntPtr]8,[IntPtr]1) }
     [void](Wait-Value { (Native-Count $list) -eq 2 -and (Native-Selected $list) -eq 1 } 'restore remote after clearing filter')
     if((Child-Class $h 'SysListView32') -ne $list) {throw 'Native list HWND did not survive filtering'}
-    UIA-Selected $list 'Remote workspace'
-    $receipt.native_navigation=@{stock_icons=$true; keyboard_arrow=$true; ui_automation_single_selection=$true; selection_restored=$true; same_hwnd=$true}
+    UIA-Selected $list 'Remote workspace' 'restored'
+    $receipt.native_navigation=@{stock_icons=$true; keyboard_arrow=$true; ui_automation_all_strict=(@($script:uiaChecks|Where-Object{!$_.strict}).Count -eq 0 -and $script:uiaChecks.Count -eq 5); selection_restored=$true; same_hwnd=$true}
   }
   $receipt.interactions[$variant]=@{selection_changed_pixels=$changed;action_changed_pixels=$action;filter='one matching item';close='pending'}
   [void][WinRef]::PostMessage($h,0x10,[IntPtr]0,[IntPtr]0)
   if(!$p.WaitForExit(10000) -or $p.ExitCode -ne 0){throw "Unclean $variant shutdown"}
   $receipt.interactions[$variant].close='exit0'
- }finally{if($p -and !$p.HasExited){Stop-Process -Id $p.Id -Force};$receipt|ConvertTo-Json -Depth 8|Set-Content (Join-Path $Output 'receipt.json')}
+ }finally{if($p -and !$p.HasExited){Stop-Process -Id $p.Id -Force};$receipt.uia_checks=$script:uiaChecks;$receipt|ConvertTo-Json -Depth 8|Set-Content (Join-Path $Output 'receipt.json')}
 }
 
 foreach($size in @(1024,740)){
@@ -190,4 +194,8 @@ foreach($size in @(1024,740)){
  }
 }
 $receipt.matched_geometry=$true
+$receipt.uia_checks=$script:uiaChecks
 $receipt|ConvertTo-Json -Depth 8|Set-Content (Join-Path $Output 'receipt.json')
+if($script:uiaChecks.Count -ne 5 -or @($script:uiaChecks|Where-Object{!$_.strict}).Count -ne 0) {
+    throw 'One or more strict native COM name/selection/SelectionItem gates failed; see per-phase receipts'
+}
