@@ -1,0 +1,12 @@
+native screen QSize(240, 240) QSize(240, 240) DPR 1 DPI 96
+toolkit DeviceSpecs false 0 0.1 host layout shape "square"
+qml: native reference shape false 0
+native stock toolkit foreground "#ffffff" shared appearance dark
+qml: native registered fixture mounted
+actual mounted native child "local-s5-watch-watch-status" QMap(("status", QVariant(QString, "Ready")))
+native safe projected key rects 1 accessible button names 1
+verified result "Ready"
+native shared capture rows "[{\"alignment\":2,\"font_size\":16,\"ink\":\"#ffffffff\",\"kind\":\"text\",\"label\":\"Ready\",\"node\":2,\"rect\":[0,0,240,26]},{\"enabled\":true,\"generation\":1,\"kind\":\"native-view\",\"label\":\"Native status\",\"node\":3,\"package\":\"local/watch\",\"props\":{\"status\":\"Ready\"},\"rect\":[0,26,240,60],\"tag\":\"local-s5-watch-watch-status\"},{\"caption\":\"Retire\",\"enabled\":true,\"generation\":1,\"kind\":\"command\",\"label\":\"Retire\",\"node\":4,\"rect\":[0,86,240,40]}]"
+capture root geometry 240 240 children 9
+native visible caption contrast {"background":"#000000","contrast":21,"effective_foreground":"#ffffff","foreground":"#ffffffff","ink_pixels":77,"kind":"text","owner":2,"text":"Ready"}
+qml: native registered fixture retired

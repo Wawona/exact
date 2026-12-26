@@ -1,0 +1,11 @@
+5541fac30dabadb55ae78ee17e43765afef9dc973776c629918868848d57b230  /home/runner/work/_temp/asteroid-sdk/captures/native-views/changed.png
+9a2a23b0b2b14e1bf5bf3d73e3b93b4d359c37536ae82cdbabe245a30ccf408d  /home/runner/work/_temp/asteroid-sdk/captures/native-views/initial.png
+5541fac30dabadb55ae78ee17e43765afef9dc973776c629918868848d57b230  /home/runner/work/_temp/asteroid-sdk/captures/native-views/remounted.png
+0eddb142cc3690af0e73e2f822da19a799d5f6193009fbbb05a1d1d0fa2b0f10  /home/runner/work/_temp/asteroid-sdk/captures/native-views/retired.png
+7a7d94488d6be991f88ce1d9823ac6174f54761066bc81a6f13ef0d7f5ce76ad  /home/runner/work/_temp/asteroid-sdk/captures/native-views/changed.log
+d84846aa1880dff256f2b94b9d305f0f82149630e552b45cb1659ea52b4798a3  /home/runner/work/_temp/asteroid-sdk/captures/native-views/initial.log
+174f6fb972c38b9c0054b7e18562d5a45f4054b1b8a876f22389e976275c2c1f  /home/runner/work/_temp/asteroid-sdk/captures/native-views/remounted.log
+ecf8761ac0d34cea2c5f5ba5442db8201829e4a98cdf495c28b9664cd7701223  /home/runner/work/_temp/asteroid-sdk/captures/native-views/retired.log
+ed07a7ffef84cd18716c8899fec1a213a3af013d0866130e6bb5cedd4f74782c  /home/runner/work/_temp/asteroid-sdk/captures/native-views/rust-view-driver.log
+415cb55532340f4135b9cad0cef7bb665a1c5a9f66ad04c82b33dc45c65d5a8f  /home/runner/work/_temp/asteroid-sdk/captures/native-views/rust-view-tests.log
+03554160271157b39c51b78f91e835a1071b22564e5f49fbce9ac35680ee1f79  /home/runner/work/_temp/asteroid-sdk/captures/native-views/unregistered.log
