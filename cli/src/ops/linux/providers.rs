@@ -245,13 +245,49 @@ fn seeded_sdk_replacement_cannot_reuse_the_previous_presenter_build() {
     assert_eq!(write(b"pub const REVISION: u8 = 1;"), first);
 }
 
+// A fresh leased cache has no Cargo-generated profile directory or tag.
+// Never ask Cargo to clean it merely because its first receipt is absent.
+// Conversely, an existing profile must be invalidated when the direct
+// receipt disappears; Cargo's own cache-tag refusal remains authoritative.
+fn recover_provider_receipt(
+    target: &Path,
+    dep_info: &Path,
+    release: bool,
+    manifest_path: &Path,
+    command: impl FnOnce() -> Result<Command, String>,
+) -> Result<(), String> {
+    if dep_info.is_file() {
+        return Ok(());
+    }
+    let profile = target.join(if release { "release" } else { "debug" });
+    match fs::symlink_metadata(&profile) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(metadata) if metadata.file_type().is_dir() => {}
+        Ok(_) => return Err("Linux provider cache profile is not a real directory".into()),
+        Err(e) => return Err(io(e)),
+    }
+    let cleaned = command()?
+        .args(["clean", "--manifest-path"])
+        .arg(manifest_path)
+        .args(["--frozen", "-p", "exact-linux-provider", "--target-dir"])
+        .arg(target)
+        .output()
+        .map_err(io)?;
+    if !cleaned.status.success() {
+        return Err(format!(
+            "Linux provider receipt recovery failed: {}",
+            String::from_utf8_lossy(&cleaned.stderr)
+        ));
+    }
+    Ok(())
+}
+
 /// Real Cargo/rustc exercise of staging, freshness and the strict input gate.
 #[cfg(target_os = "linux")]
 #[test]
 fn seeded_provider_incremental_compile_and_direct_input_closure() {
     let temp = tempfile::tempdir().unwrap();
-    let target = temp.path().join("target");
-    fs::create_dir(&target).unwrap();
+    let (target, _lease) = build_dir(temp.path(), [7; 32]).unwrap();
     let toolchain = include_bytes!("../../../../rust-toolchain.toml");
     let manifest = b"[workspace]\n[package]\nname=\"exact-linux-provider\"\nversion=\"0.1.0\"\nedition=\"2021\"\n";
     let lock = b"version=4\n[[package]]\nname=\"exact-linux-provider\"\nversion=\"0.1.0\"\n";
@@ -264,7 +300,9 @@ fn seeded_provider_incremental_compile_and_direct_input_closure() {
         let isolated = tempfile::tempdir().unwrap();
         fs::write(isolated.path().join("rust-toolchain.toml"), toolchain).unwrap();
         let start = std::time::Instant::now();
-        let result = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+        let command = || {
+            let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+            cmd
             .current_dir(isolated.path())
             .env_remove("RUSTFLAGS")
             .env_remove("CARGO_ENCODED_RUSTFLAGS")
@@ -273,7 +311,11 @@ fn seeded_provider_incremental_compile_and_direct_input_closure() {
             .env_remove("CARGO_BUILD_TARGET")
             .env_remove("RUSTUP_TOOLCHAIN")
             .env("RUSTC_WORKSPACE_WRAPPER", root.join(workspace::WRAPPER))
-            .env("EXACT_LINUX_DEP_INFO", &dep_info)
+            .env("EXACT_LINUX_DEP_INFO", &dep_info);
+            Ok(cmd)
+        };
+        recover_provider_receipt(&target, &dep_info, false, &root.join("Cargo.toml"), &command).unwrap();
+        let result = command().unwrap()
             .args(["build", "--manifest-path"])
             .arg(root.join("Cargo.toml"))
             .args(["--frozen", "--target-dir"])
@@ -306,12 +348,48 @@ fn seeded_provider_incremental_compile_and_direct_input_closure() {
     let (fresh, closure) = run(&sources, "noop-after-change");
     assert!(fresh);
     closure.unwrap();
+    fs::remove_file(target.join("provider-workspace-v2/inputs-debug.d")).unwrap();
+    let (fresh, closure) = run(&sources, "missing-receipt-recovery");
+    assert!(!fresh, "missing receipt must force compiler to rebuild");
+    closure.unwrap();
+    let (fresh, closure) = run(&sources, "noop-after-recovery");
+    assert!(fresh);
+    closure.unwrap();
     fs::write(target.join("unexpected-input"), "probe").unwrap();
     sources.files.insert("src/main.rs".into(),
         b"fn main(){println!(\"{}\",include_str!(\"../../unexpected-input\"));}".to_vec());
     let (fresh, closure) = run(&sources, "external-include");
     assert!(!fresh);
     assert!(closure.unwrap_err().contains("Unexpected input"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn seeded_provider_missing_receipt_refuses_existing_invalid_cache() {
+    let temp = tempfile::tempdir().unwrap();
+    let (target, _lease) = build_dir(temp.path(), [8; 32]).unwrap();
+    let sources = BTreeMap::from([("src/main.rs".into(), b"fn main() {}".to_vec())]);
+    let root = workspace::stage(
+        &target, &sources,
+        b"[workspace]\n[package]\nname=\"exact-linux-provider\"\nversion=\"0.1.0\"\nedition=\"2021\"\n".to_vec(),
+        b"version=4\n[[package]]\nname=\"exact-linux-provider\"\nversion=\"0.1.0\"\n".to_vec(),
+        include_bytes!("../../../../rust-toolchain.toml").to_vec(),
+    ).unwrap();
+    let isolated = tempfile::tempdir().unwrap();
+    fs::copy(root.join("rust-toolchain.toml"), isolated.path().join("rust-toolchain.toml")).unwrap();
+    fs::create_dir(target.join("debug")).unwrap();
+    let sentinel = target.join("debug/unrelated");
+    fs::write(&sentinel, b"must survive").unwrap();
+    let err = recover_provider_receipt(
+        &target, &root.join("inputs-debug.d"), false, &root.join("Cargo.toml"),
+        || {
+            let mut cargo = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+            cargo.current_dir(isolated.path()).env_remove("RUSTUP_TOOLCHAIN");
+            Ok(cargo)
+        }
+    ).unwrap_err();
+    assert!(err.contains("CACHEDIR.TAG"), "{err}");
+    assert_eq!(fs::read(sentinel).unwrap(), b"must survive");
 }
 
 /// Exercise the real root rustc linker, relocated bundle loader, and direct
@@ -508,22 +586,7 @@ pub(super) fn link(
         }
         Ok::<_, String>(cargo)
     };
-    // A removed direct receipt cannot silently admit a cached executable.
-    if !dep_info.is_file() {
-        let cleaned = command()?
-            .args(["clean", "--manifest-path"])
-            .arg(&manifest_path)
-            .args(["--frozen", "-p", "exact-linux-provider", "--target-dir"])
-            .arg(&target)
-            .output()
-            .map_err(io)?;
-        if !cleaned.status.success() {
-            return Err(format!(
-                "Linux provider receipt recovery failed: {}",
-                String::from_utf8_lossy(&cleaned.stderr)
-            ));
-        }
-    }
+    recover_provider_receipt(&target, &dep_info, release, &manifest_path, &command)?;
     let started = std::time::Instant::now();
     let mut cargo = command()?;
     cargo
