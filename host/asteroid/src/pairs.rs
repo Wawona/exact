@@ -620,3 +620,16 @@ fn stopwatch_laps_are_shared_elapsed_splits_and_native_page_state(){
     let action=target(&s,"record-lap");
     assert!(!action.enabled);
 }
+
+#[test]
+fn native_reference_contracts_compile_from_path_with_declared_page_metadata() {
+    let here=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("qt/pairs");
+    for (name, _) in CASES {
+        let path=here.join("contracts").join(format!("{name}.contract"));
+        contract::compile_path(&path).unwrap_or_else(|e|panic!("{path:?}: {e:?}"));
+    }
+    for name in ["swipe-reference.contract","scroll-reference.contract"]{
+        let path=here.join("native").join(name);
+        contract::compile_path(&path).unwrap_or_else(|e|panic!("{path:?}: {e:?}"));
+    }
+}
