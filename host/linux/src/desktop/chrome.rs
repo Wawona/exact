@@ -81,7 +81,7 @@ pub(super) fn read(surface: &backend::Surface<'_>, visit: u64) -> Vec<ActionItem
 fn stock_icon(symbol: &str) -> Option<&'static str> {
     match exact_schema::symbol_role(symbol)? {
         "add" => Some("list-add-symbolic"),
-        "settings" => Some("preferences-system-symbolic"),
+        "settings" => Some("emblem-system-symbolic"),
         "back" => Some("go-previous-symbolic"),
         "forward-chevron" => Some("go-next-symbolic"),
         "search" => Some("edit-find-symbolic"),
@@ -180,7 +180,7 @@ mod tests {
         assert!(fields("1:é4:plus3:Add").is_none());
         assert!(fields("2:é4:plus3:Addx").is_none());
         assert_eq!(stock_icon("plus"), Some("list-add-symbolic"));
-        assert_eq!(stock_icon("gearshape"), Some("preferences-system-symbolic"));
+        assert_eq!(stock_icon("gearshape"), Some("emblem-system-symbolic"));
     }
 
     #[gtk4::test]
@@ -204,5 +204,17 @@ mod tests {
         }
         button.emit_clicked();
         assert!(matches!(rx.try_recv().unwrap(), Action::Press(t) if t == target));
+        // Adwaita exposes the stock gear as emblem-system-symbolic. A missing
+        // icon must fall back to the authored native title, not an image-missing glyph.
+        let settings = ActionItem { title: "Settings".into(), label: "Settings".into(),
+            symbol: "settings".into(), ..item };
+        let (settings_tx, _) = std::sync::mpsc::channel();
+        let settings_button = super::button(&settings, settings_tx);
+        assert_eq!(settings_button.tooltip_text().as_deref(), Some("Settings"));
+        if theme.has_icon("emblem-system-symbolic") {
+            assert_eq!(settings_button.icon_name().as_deref(), Some("emblem-system-symbolic"));
+        } else {
+            assert_eq!(settings_button.label().as_deref(), Some("Settings"));
+        }
     }
 }
