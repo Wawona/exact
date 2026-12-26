@@ -1446,3 +1446,12 @@ component App:
         }
     }
 }
+
+#[test]
+fn document_accent_contrast_is_scoped_progressive_and_preserves_forced_colors() {
+    let css = super::document_sheet("");
+    assert!(css.contains("@supports (color:contrast-color(black))"));
+    assert!(css.contains("@media not (forced-colors:active)"));
+    assert!(css.contains(":where(#exact-root,#exact-root *){--exact-accent-auto-text:contrast-color(var(--exact-accent,AccentColor))}"));
+    assert!(css.contains("@media (forced-colors:active){#exact-root :where([role=tab][aria-selected=true]:not(:focus-visible)){outline:2px solid Highlight;"));
+}

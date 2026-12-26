@@ -68,7 +68,9 @@ pub fn role(text: &str) -> Option<u8> {
         return role_flat(name).filter(|&id| role_of(id).is_some_and(web_accent));
     }
     // The ink on the accent as the web writes it (`reference_css`).
-    if eq_ascii_no_ws(text, "var(--exact-accent-text,accentcolortext)") {
+    if eq_ascii_no_ws(text, "var(--exact-accent-text,accentcolortext)")
+        || eq_ascii_no_ws(text, "var(--exact-accent-text,var(--exact-accent-auto-text,accentcolortext))")
+    {
         return role_flat("AccentColorText");
     }
     role_flat(text)
@@ -817,10 +819,10 @@ pub fn reference_css(out: &mut String, c: ColorValue, mode: ColorText) {
                     out.push(')');
                 }
             } else if mode == ColorText::Css && r.name == "AccentColorText" {
-                // The ink on the accent is the web's filled button's: black or
-                // white by the accent's lightness (`neutral.css`), where the
-                // browser's keyword is white on any accent.
-                out.push_str("var(--exact-accent-text, AccentColorText)");
+                // Preserve an authored ink override. The web document sheet
+                // supplies a scoped native contrast-color() when supported;
+                // older and forced-colors browsers retain the system role.
+                out.push_str("var(--exact-accent-text, var(--exact-accent-auto-text, AccentColorText))");
             } else if is_css_system(r) {
                 out.push_str(r.name);
             } else {
@@ -1357,7 +1359,8 @@ mod tests {
         let ink = role("AccentColorText").unwrap();
         let mut css = String::new();
         reference_css(&mut css, ColorValue::Role(ink), ColorText::Css);
-        assert_eq!(css, "var(--exact-accent-text, AccentColorText)");
+        assert_eq!(css, "var(--exact-accent-text, var(--exact-accent-auto-text, AccentColorText))");
+        assert_eq!(role("var(--exact-accent-text, AccentColorText)"), Some(ink));
         assert_eq!(
             role(&css),
             Some(ink),
