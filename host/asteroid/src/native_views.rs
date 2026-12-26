@@ -125,4 +125,38 @@ mod tests {
         assert_ne!(session.native_view_event(&registry,shown,"changed",vec![serde_json::json!("Retired")]).unwrap(),NativeActionResult::Applied);
         assert_eq!(session.host().text("status").as_deref(),Some("Tapped"));
     }
+
+    #[test]
+    fn adaptive_scroll_retires_grid_provider_and_requires_empty_mount_receipts(){
+        let path=std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("qt/pairs/native/view-fixture/adaptive.contract");
+        let plan=contract::compile_path(&path).unwrap();
+        let tag=plan.str(plan.views[0].tag).to_owned();
+        let package=plan.str(plan.views[0].package).to_owned();
+        let mut session=WatchSession::boot_safe(plan,"/",(),(),
+            WatchRegion::unobstructed(WatchViewport::parse("240x240","square").unwrap()),(40,32)).unwrap();
+        let mut registry=NativeViewRegistry::default();
+        registry.register(&package,&tag).unwrap();
+        let (grid,_,_,_)=session.stage_native_grid_with_views(&mut registry).unwrap();
+        let mount=registry.pending_mounts(grid.scene).unwrap()[0].binding.target;
+        session.acknowledge_native_views(&mut registry,grid.scene,&[(mount.node,mount.generation)]).unwrap();
+        let action=|model:&crate::NativeListModel,label:&str| model.items.iter().find_map(|r|match r{
+            NativeListItem::Action(a) if a.label==label=>Some(a.target),_=>None
+        }).unwrap();
+        assert_eq!(session.native_action(action(&grid,"Retire"),NativeActionRequest::Press).unwrap(),NativeActionResult::Applied);
+        let scroll=session.stage_native_scroll_with_views(&mut registry).unwrap();
+        assert!(registry.pending_mounts(scroll.model.scene).unwrap().is_empty());
+        assert!(session.acknowledge_native_list(scroll.model.scene).is_err());
+        assert!(session.acknowledge_native_views(&mut registry,scroll.model.scene,&[(mount.node,mount.generation)]).is_err());
+        assert_eq!(session.native_view_event(&registry,mount,"changed",vec![serde_json::json!("Stale")]).unwrap(),NativeActionResult::RejectedStale);
+        session.acknowledge_native_views(&mut registry,scroll.model.scene,&[]).unwrap();
+        assert_ne!(session.native_view_event(&registry,mount,"changed",vec![serde_json::json!("Retired")]).unwrap(),NativeActionResult::Applied);
+        assert_eq!(session.native_action(action(&scroll.model,"Restore"),NativeActionRequest::Press).unwrap(),NativeActionResult::Applied);
+        let (grid,_,_,_)=session.stage_native_grid_with_views(&mut registry).unwrap();
+        let restored=registry.pending_mounts(grid.scene).unwrap()[0].binding.target;
+        session.acknowledge_native_views(&mut registry,grid.scene,&[(restored.node,restored.generation)]).unwrap();
+        assert_ne!(session.native_view_event(&registry,mount,"changed",vec![serde_json::json!("Old")]).unwrap(),NativeActionResult::Applied);
+        assert_eq!(session.native_view_event(&registry,restored,"changed",vec![serde_json::json!("Restored")]).unwrap(),NativeActionResult::Applied);
+        assert_eq!(session.host().text("status").as_deref(),Some("Restored"));
+    }
 }

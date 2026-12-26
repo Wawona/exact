@@ -64,6 +64,26 @@ impl<C:Calls,H:Http> WatchSession<C,H>{
     /// rows from the shared snapshot. Off-screen rows may be mounted but
     /// cannot dispatch until fully visible in an acknowledged safe frame.
     pub fn stage_native_scroll_scene(&mut self)->Result<NativeScrollScene,String>{
+        self.stage_native_scroll_internal(
+            #[cfg(all(feature = "native-views", exact_native))]
+            None
+        )
+    }
+
+    /// Stage a normal shared scroll scene under the native-child registry.
+    /// No embedded children are admitted in the scroll port yet. An empty
+    /// mount receipt retires previous-grid views rather than leaking their
+    /// authority when an adaptive route returns to its list.
+    #[cfg(all(feature = "native-views", exact_native))]
+    pub fn stage_native_scroll_with_views(&mut self, registry:&mut crate::NativeViewRegistry)
+        -> Result<NativeScrollScene,String>{
+        self.stage_native_scroll_internal(Some(registry))
+    }
+
+    fn stage_native_scroll_internal(&mut self,
+        #[cfg(all(feature = "native-views", exact_native))]
+        registry:Option<&mut crate::NativeViewRegistry>
+    )->Result<NativeScrollScene,String>{
         if self.pending_native_list.is_some(){return Err("native frame already pending".into());}
         let model=self.host.project_native_list();
         let mut visual=Vec::new();
@@ -195,6 +215,11 @@ impl<C:Calls,H:Http> WatchSession<C,H>{
                 Rect{x:r.x-port.port.x,y:r.y-port.port.y,w:r.w,h:r.h}.intersect(content_bounds)
             }else{shown};
             if !rect.is_empty(){paint.push((rect,color,scrolling));}
+        }
+        #[cfg(all(feature = "native-views", exact_native))]
+        if let Some(registry)=registry {
+            registry.stage(model.scene,Vec::new())?;
+            self.pending_native_view_receipts=true;
         }
         self.host.hold_presentation();
         self.pending_scroll_guard=Some(ScrollGuard{scene:model.scene,target,visible});
