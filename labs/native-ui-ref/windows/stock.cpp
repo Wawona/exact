@@ -81,10 +81,10 @@ static void rebuild() {
 static void layout(HWND hwnd) {
     RECT r{}; GetClientRect(hwnd, &r);
     auto s=[&](int v){return scale(hwnd,v);};
-    int left=s(240), x=left+s(20), content=std::max(s(160),r.right-x-s(20));
+    int left=s(240), x=left+s(20), content=std::max(s(160),static_cast<int>(r.right)-x-s(20));
     MoveWindow(sidebarTitle,s(12),s(12),left-s(24),s(24),TRUE);
     MoveWindow(searchBox,s(12),s(44),left-s(24),s(32),TRUE);
-    MoveWindow(tree,s(12),s(84),left-s(24),std::max(s(80),r.bottom-s(96)),TRUE);
+    MoveWindow(tree,s(12),s(84),left-s(24),std::max(s(80),static_cast<int>(r.bottom)-s(96)),TRUE);
     MoveWindow(detailTitle,x,s(20),content,s(34),TRUE);
     MoveWindow(connection,x,s(66),content,s(24),TRUE);
     MoveWindow(kind,x,s(102),content,s(24),TRUE);
@@ -101,7 +101,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         tree=child(hwnd,WC_TREEVIEWW,L"",WS_TABSTOP|TVS_HASBUTTONS|TVS_SHOWSELALWAYS|TVS_FULLROWSELECT,3,WS_EX_CLIENTEDGE);
         SetWindowTheme(tree,L"Explorer",nullptr);
         icons=ImageList_Create(scale(hwnd,16),scale(hwnd,16),ILC_COLOR32|ILC_MASK,2,2);
-        for (auto id : {SIID_COMPUTER,SIID_NETWORK}) {
+        for (auto id : {SIID_DESKTOPPC,SIID_SERVER}) {
             SHSTOCKICONINFO info{sizeof(info)};
             if (SUCCEEDED(SHGetStockIconInfo(id,SHGSI_ICON|SHGSI_SMALLICON,&info))) {
                 ImageList_AddIcon(icons,info.hIcon); DestroyIcon(info.hIcon);
