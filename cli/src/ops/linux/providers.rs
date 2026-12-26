@@ -245,10 +245,9 @@ fn seeded_sdk_replacement_cannot_reuse_the_previous_presenter_build() {
     assert_eq!(write(b"pub const REVISION: u8 = 1;"), first);
 }
 
-// A fresh leased cache has no Cargo-generated profile directory or tag.
-// Never ask Cargo to clean it merely because its first receipt is absent.
-// Conversely, an existing profile must be invalidated when the direct
-// receipt disappears; Cargo's own cache-tag refusal remains authoritative.
+// Source staging is leased by Exact. Build output lives in a dedicated,
+// initially absent subdirectory so Cargo itself owns and tags the cache.
+// Never manufacture a tag or clean an unrecognized existing directory.
 fn recover_provider_receipt(
     target: &Path,
     dep_info: &Path,
@@ -256,15 +255,29 @@ fn recover_provider_receipt(
     manifest_path: &Path,
     command: impl FnOnce() -> Result<Command, String>,
 ) -> Result<(), String> {
-    if dep_info.is_file() {
-        return Ok(());
+    match fs::symlink_metadata(target) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(metadata) if metadata.file_type().is_dir() => {}
+        Ok(_) => return Err("Linux provider cache is not a real directory".into()),
+        Err(e) => return Err(e.to_string()),
+    }
+    let tag = target.join("CACHEDIR.TAG");
+    let regular = fs::symlink_metadata(&tag).is_ok_and(|m| m.file_type().is_file());
+    let valid = regular && fs::read(&tag).is_ok_and(|b| {
+        b.starts_with(b"Signature: 8a477f597d28d172789f06886806bc55\n")
+    });
+    if !valid {
+        return Err("Linux provider cache missing or invalid CACHEDIR.TAG; refusing existing output".into());
     }
     let profile = target.join(if release { "release" } else { "debug" });
     match fs::symlink_metadata(&profile) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Ok(metadata) if metadata.file_type().is_dir() => {}
         Ok(_) => return Err("Linux provider cache profile is not a real directory".into()),
-        Err(e) => return Err(io(e)),
+        Err(e) => return Err(e.to_string()),
+    }
+    if dep_info.is_file() {
+        return Ok(());
     }
     let cleaned = command()?
         .args(["clean", "--manifest-path"])
@@ -272,7 +285,7 @@ fn recover_provider_receipt(
         .args(["--frozen", "-p", "exact-linux-provider", "--target-dir"])
         .arg(target)
         .output()
-        .map_err(io)?;
+        .map_err(|e| e.to_string())?;
     if !cleaned.status.success() {
         return Err(format!(
             "Linux provider receipt recovery failed: {}",
@@ -288,6 +301,7 @@ fn recover_provider_receipt(
 fn seeded_provider_incremental_compile_and_direct_input_closure() {
     let temp = tempfile::tempdir().unwrap();
     let (target, _lease) = build_dir(temp.path(), [7; 32]).unwrap();
+    let cargo_target = target.join("cargo-v1");
     let toolchain = include_bytes!("../../../../rust-toolchain.toml");
     let manifest = b"[workspace]\n[package]\nname=\"exact-linux-provider\"\nversion=\"0.1.0\"\nedition=\"2021\"\n";
     let lock = b"version=4\n[[package]]\nname=\"exact-linux-provider\"\nversion=\"0.1.0\"\n";
@@ -314,12 +328,12 @@ fn seeded_provider_incremental_compile_and_direct_input_closure() {
             .env("EXACT_LINUX_DEP_INFO", &dep_info);
             Ok(cmd)
         };
-        recover_provider_receipt(&target, &dep_info, false, &root.join("Cargo.toml"), &command).unwrap();
+        recover_provider_receipt(&cargo_target, &dep_info, false, &root.join("Cargo.toml"), &command).unwrap();
         let result = command().unwrap()
             .args(["build", "--manifest-path"])
             .arg(root.join("Cargo.toml"))
             .args(["--frozen", "--target-dir"])
-            .arg(&target)
+            .arg(&cargo_target)
             .arg("--message-format=json-render-diagnostics")
             .output().unwrap();
         assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
@@ -336,6 +350,7 @@ fn seeded_provider_incremental_compile_and_direct_input_closure() {
     let (fresh, closure) = run(&sources, "cold");
     assert!(!fresh);
     closure.unwrap();
+    assert!(cargo_target.join("CACHEDIR.TAG").is_file(), "Cargo must own its nested cache");
     let (fresh, closure) = run(&sources, "noop");
     assert!(fresh);
     closure.unwrap();
@@ -343,7 +358,7 @@ fn seeded_provider_incremental_compile_and_direct_input_closure() {
     let (fresh, closure) = run(&sources, "changed");
     assert!(!fresh);
     closure.unwrap();
-    let result = Command::new(target.join("debug/exact-linux-provider")).output().unwrap();
+    let result = Command::new(cargo_target.join("debug/exact-linux-provider")).output().unwrap();
     assert_eq!(result.stdout, b"two\n");
     let (fresh, closure) = run(&sources, "noop-after-change");
     assert!(fresh);
@@ -377,11 +392,12 @@ fn seeded_provider_missing_receipt_refuses_existing_invalid_cache() {
     ).unwrap();
     let isolated = tempfile::tempdir().unwrap();
     fs::copy(root.join("rust-toolchain.toml"), isolated.path().join("rust-toolchain.toml")).unwrap();
-    fs::create_dir(target.join("debug")).unwrap();
-    let sentinel = target.join("debug/unrelated");
+    let cargo_target = target.join("cargo-v1");
+    fs::create_dir_all(cargo_target.join("debug")).unwrap();
+    let sentinel = cargo_target.join("debug/unrelated");
     fs::write(&sentinel, b"must survive").unwrap();
     let err = recover_provider_receipt(
-        &target, &root.join("inputs-debug.d"), false, &root.join("Cargo.toml"),
+        &cargo_target, &root.join("inputs-debug.d"), false, &root.join("Cargo.toml"),
         || {
             let mut cargo = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
             cargo.current_dir(isolated.path()).env_remove("RUSTUP_TOOLCHAIN");
@@ -389,6 +405,20 @@ fn seeded_provider_missing_receipt_refuses_existing_invalid_cache() {
         }
     ).unwrap_err();
     assert!(err.contains("CACHEDIR.TAG"), "{err}");
+    assert_eq!(fs::read(&sentinel).unwrap(), b"must survive");
+    fs::write(cargo_target.join("CACHEDIR.TAG"), b"wrong").unwrap();
+    let err = recover_provider_receipt(
+        &cargo_target, &root.join("inputs-debug.d"), false, &root.join("Cargo.toml"),
+        || panic!("invalid tag must refuse before Cargo is invoked"),
+    ).unwrap_err();
+    assert!(err.contains("CACHEDIR.TAG"), "{err}");
+    let alias = target.join("cache-alias");
+    std::os::unix::fs::symlink(&cargo_target, &alias).unwrap();
+    let err = recover_provider_receipt(
+        &alias, &root.join("inputs-debug.d"), false, &root.join("Cargo.toml"),
+        || panic!("symlink cache must refuse before Cargo is invoked"),
+    ).unwrap_err();
+    assert!(err.contains("not a real directory"), "{err}");
     assert_eq!(fs::read(sentinel).unwrap(), b"must survive");
 }
 
@@ -586,14 +616,15 @@ pub(super) fn link(
         }
         Ok::<_, String>(cargo)
     };
-    recover_provider_receipt(&target, &dep_info, release, &manifest_path, &command)?;
+    let cargo_target = target.join("cargo-v1");
+    recover_provider_receipt(&cargo_target, &dep_info, release, &manifest_path, &command)?;
     let started = std::time::Instant::now();
     let mut cargo = command()?;
     cargo
         .args(["build", "--manifest-path"])
         .arg(&manifest_path)
         .args(["--frozen", "--target-dir"])
-        .arg(&target)
+        .arg(&cargo_target)
         .arg("--message-format=json-render-diagnostics");
     if release {
         cargo.arg("--release");
@@ -629,7 +660,7 @@ pub(super) fn link(
         );
     }
     let package_started = std::time::Instant::now();
-    let exe = target
+    let exe = cargo_target
         .join(if release { "release" } else { "debug" })
         .join("exact-linux-provider");
     fs::copy(exe, output.join("app")).map_err(io)?;
