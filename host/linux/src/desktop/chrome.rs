@@ -6,6 +6,7 @@ use super::{worker::{Action, Target}, *};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ActionItem {
     pub target: Target,
+    pub title: String,
     pub label: String,
     pub symbol: String,
     pub trailing: bool,
@@ -58,9 +59,11 @@ pub(super) fn read(surface: &backend::Surface<'_>, visit: u64) -> Vec<ActionItem
         let Some([title, symbol, label]) = fields(spec) else { continue };
         let label = if label.is_empty() { title } else { label };
         if label.is_empty() { continue; }
+        let title = if title.is_empty() { label } else { title };
         let target = Target { visit, node: row.node, generation: item.node.generation };
         actions.push(ActionItem {
             target,
+            title: title.into(),
             label: label.into(),
             symbol: symbol.into(),
             trailing: row.flags & 1 != 0,
@@ -97,15 +100,15 @@ fn set_content(button: &Button, item: &ActionItem) {
     });
     if let Some(icon) = icon {
         if button.icon_name().as_deref() != Some(icon) { button.set_icon_name(icon); }
-    } else if button.label().as_deref() != Some(item.label.as_str()) {
-        button.set_label(&item.label);
+    } else if button.label().as_deref() != Some(item.title.as_str()) {
+        button.set_label(&item.title);
     }
     button.set_tooltip_text(Some(&item.label));
     button.update_property(&[Property::Label(&item.label)]);
 }
 
 pub(super) fn button(item: &ActionItem, input: Sender<Action>) -> Button {
-    let button = Button::with_label(&item.label);
+    let button = Button::with_label(&item.title);
     set_content(&button, item);
     button.set_sensitive(item.enabled);
     let target = item.target;
@@ -130,7 +133,7 @@ impl Toolbar {
             .all(|(old, new)| old.target == new.target && old.trailing == new.trailing);
         if same_order {
             for ((old, new), button) in self.items.iter().zip(&items).zip(&self.buttons) {
-                if old.label != new.label || old.symbol != new.symbol {
+                if old.title != new.title || old.label != new.label || old.symbol != new.symbol {
                     set_content(button, new);
                 }
                 if old.enabled != new.enabled { button.set_sensitive(new.enabled); }
@@ -185,7 +188,7 @@ mod tests {
     fn seeded_toolbar_native_button_dispatches_its_exact_target() {
         let target = Target { visit: 9, node: 24, generation: 3 };
         let item = ActionItem {
-            target, label: "Add".into(), symbol: "plus".into(),
+            target, title: "Add".into(), label: "Add".into(), symbol: "plus".into(),
             trailing: true, ordinal: 0, enabled: true,
         };
         let (tx, rx) = std::sync::mpsc::channel();
