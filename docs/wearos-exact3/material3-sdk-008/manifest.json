@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "source": "b711adeb40af11af431795148f0554f0d0846cea",
+  "workflow_source": "190d1aa2e806cd6219326e393fc9f13cf9aaeb00",
+  "run": 51926361973,
+  "artifact_id": 17903582433,
+  "artifact_sha256": "619c1a9660b595c3f3a8388e68cb8c5f68c0dfed02047728a7d90b38104b129c",
+  "device_kind": "hosted-build-only",
+  "toolchain": {
+    "gradle": "9.4.1",
+    "android_compile_sdk": 36,
+    "android_gradle_plugin": "9.1.0",
+    "kotlin": "2.3.20",
+    "material3": "1.6.0",
+    "compose_bom": "2026.03.01"
+  },
+  "gates": {
+    "native_sdk_compile": {
+      "status": "verified",
+      "seconds": 83,
+      "aar_sha256": "ba3511ce24e277238fac183f85e628787586787d990121de68271ffc9e6d282a"
+    },
+    "strict_offline_clean_replay": {
+      "status": "verified",
+      "seconds": 20,
+      "aar_sha256": "ba3511ce24e277238fac183f85e628787586787d990121de68271ffc9e6d282a"
+    },
+    "dependency_integrity": {
+      "status": "verified",
+      "artifacts": 77,
+      "aar": 64,
+      "jar": 13,
+      "metadata_and_binary_sha256": 77
+    },
+    "exact_contract": "not-run",
+    "exact_apk": "not-run",
+    "app_launch": "not-run",
+    "matched_visual_and_interaction": "not-run",
+    "physical_device": "not-run"
+  },
+  "locks": {
+    "gradle.lockfile": "1eed80613f59b8057d2ed81e3ac3f0519ba32db0a4bcf8f0959ce97e474c8b04",
+    "verification-metadata.xml": "e85ce1d1ac89946ca8e5276d5624b9e5627fbd7e56a8e1602d18b64e667d4b91",
+    "wear-runtime.tsv": "466877c829bd994f2e29fcedd5cb726dce01bbbfa81b370305145d5bcaf736de"
+  },
+  "open_packaging_gates": {
+    "consumer_shrinker_rules": 45,
+    "baseline_profiles": 23,
+    "manifest_with_components": 4,
+    "native_dependency": "androidx.graphics.path JNI 4 ABIs; choose one",
+    "kotlin_runtime": "2.3.20; reconcile actual host classpath digest",
+    "policy": "Do not discard contributions or weaken existing typed manifest admission. Use real AGP merge and package verification with locked source closure."
+  }
+}

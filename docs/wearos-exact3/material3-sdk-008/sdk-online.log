@@ -1,0 +1,49 @@
+
+Welcome to Gradle 9.4.1!
+
+Here are the highlights of this release:
+ - Java 26 support
+ - Non-class-based JVM tests
+ - Enhanced console progress bar
+
+For more details see https://docs.gradle.org/9.4.1/release-notes.html
+
+To honour the JVM settings for this build a single-use Daemon process will be forked. For more on this, please refer to https://docs.gradle.org/9.4.1/userguide/gradle_daemon.html#sec:disabling_the_daemon in the Gradle documentation.
+Daemon will be stopped at the end of the build 
+Calculating task graph as configuration cache cannot be reused due to --write-verification-metadata
+> Task :preBuild UP-TO-DATE
+> Task :preReleaseBuild UP-TO-DATE
+> Task :checkReleaseAarMetadata
+> Task :mergeReleaseJniLibFolders
+> Task :mergeReleaseNativeLibs NO-SOURCE
+> Task :stripReleaseDebugSymbols NO-SOURCE
+> Task :extractDeepLinksForAarRelease
+> Task :copyReleaseJniLibsProjectAndLocalJars
+> Task :generateReleaseResources
+> Task :packageReleaseResources
+> Task :processReleaseNavigationResources
+> Task :generateReleaseAssets UP-TO-DATE
+> Task :mergeReleaseAssets
+> Task :javaPreCompileRelease
+> Task :prepareLintJarForPublish
+> Task :prepareReleaseArtProfile
+> Task :parseReleaseLocalResources
+> Task :processReleaseManifest
+> Task :generateReleaseRFile
+> Task :writeReleaseAarMetadata
+> Task :extractReleaseAnnotations
+> Task :compileReleaseKotlin
+> Task :compileReleaseJavaWithJavac NO-SOURCE
+> Task :mergeReleaseGeneratedProguardFiles
+> Task :mergeReleaseConsumerProguardFiles
+> Task :processReleaseJavaRes
+> Task :mergeReleaseJavaResource
+> Task :syncReleaseLibJars
+> Task :bundleReleaseAar
+> Task :exactMaterialRuntimeAudit
+Persisted dependency lock state for buildscript of root project 'exact-wear-material3'
+Persisted dependency lock state for root project 'exact-wear-material3'
+
+BUILD SUCCESSFUL in 1m 23s
+24 actionable tasks: 24 executed
+Consider enabling configuration cache to speed up this build: https://docs.gradle.org/9.4.1/userguide/configuration_cache_enabling.html
