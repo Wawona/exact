@@ -685,7 +685,7 @@ pub fn verify_gradle_reference_payload(apk: &Path, host: &Path) -> Result<()> {
             if item.data != expected.as_slice() { bail!("actual host asset mismatch {}", item.name); }
         } else if item.name == "resources.arsc" || item.name.starts_with("res/") {
             if item.name == "resources.arsc" { item.require_stored("AGP stored resource table")?; }
-            resources.record(&item)?;
+            resources.record_gradle_optimized(&item)?;
         } else if let Some(index) = dex_entry_index(item.name) {
             item.require_stored("AGP noCompress dex")?;
             dex_entries.push((index, item.data));

@@ -543,6 +543,38 @@ pub fn bind_gradle_resource_preview(
     preview: &Path,
     out: &Path,
 ) -> Result<()> {
+    bind_gradle_resources(plan, app, preview, out, None)
+}
+
+/// The actual optimizer runs after an ordinary AAPT2 preview. Bind its
+/// genuine signed candidate, while requiring the previous admitted resources
+/// and canonical plan/release to match and retain every compiled payload.
+pub fn bind_gradle_optimized_reference(
+    plan: &exact_plan::Plan,
+    raw_plan: &[u8],
+    app: &Path,
+    candidate: &Path,
+    prior_inventory: &Path,
+    out: &Path,
+) -> Result<()> {
+    let prior = fs::read(prior_inventory).map_err(|e| e.to_string())?;
+    bind_gradle_resources(plan, app, candidate, out, Some((raw_plan, prior.as_slice())))
+}
+
+pub fn verify_gradle_optimized_resource_dumps(
+    before: &Path, after: &Path, prior: &Path, optimized: &Path,
+) -> Result<()> {
+    let before = fs::read_to_string(before).map_err(|e| e.to_string())?;
+    let after = fs::read_to_string(after).map_err(|e| e.to_string())?;
+    let prior = fs::read(prior).map_err(|e| e.to_string())?;
+    let optimized = fs::read(optimized).map_err(|e| e.to_string())?;
+    resources::verify_optimized_resource_dumps(&before, &after, &prior, &optimized)
+}
+
+fn bind_gradle_resources(
+    plan: &exact_plan::Plan, app: &Path, preview: &Path, out: &Path,
+    optimized: Option<(&[u8], &[u8])>,
+) -> Result<()> {
     let root = app.canonicalize().map_err(|e| e.to_string())?;
     let parent = out
         .parent()
@@ -555,8 +587,12 @@ pub fn bind_gradle_resource_preview(
     let release = local::release(&root, plan, Target::Android)?
         .ok_or("Missing resolved Android provider release")?;
     let archive = fs::read(preview).map_err(|e| e.to_string())?;
-    let inventory = serde_json::to_vec(&resources::Receipt::gradle_preview(&archive, &release)?)
-        .map_err(|e| e.to_string())?;
+    let receipt = if let Some((plan, prior)) = optimized {
+        resources::Receipt::gradle_optimized_apk(&archive, &release, plan, prior)?
+    } else {
+        resources::Receipt::gradle_preview(&archive, &release)?
+    };
+    let inventory = serde_json::to_vec(&receipt).map_err(|e| e.to_string())?;
     let tmp = tempfile::tempdir_in(&parent).map_err(|e| e.to_string())?;
     let marker = release_class(&release, Some(&inventory));
     write(

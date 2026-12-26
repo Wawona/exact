@@ -193,7 +193,77 @@ fn aapt_inline_drawable(folder: &str, file: &str) -> bool {
         && index.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// AAPT2 optimize produces short flat resource names. The explicit
+/// optimized reference mode admits only the observed two-character alphabet
+/// and XML/PNG forms. Normal hybrid and unoptimized preview rules are unchanged.
+fn optimized_reference_name(name: &str) -> bool {
+    let Some(file) = name.strip_prefix("res/") else { return false; };
+    let base = file.strip_suffix(".9.png").or_else(|| file.strip_suffix(".png"))
+        .or_else(|| file.strip_suffix(".xml"));
+    base.is_some_and(|base| base.len() == 2 && base.bytes().all(|b|
+        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+}
+
 impl Receipt {
+    pub(crate) fn record_gradle_optimized(&mut self, item: &verify::Entry<'_>) -> Result<()> {
+        if optimized_reference_name(item.name) {
+            self.files.insert(item.name.to_owned(), format!("{}:{}:{}",
+                item.method, item.uncompressed_len, digest(item.data)));
+            Ok(())
+        } else {
+            self.record(item)
+        }
+    }
+
+    /// Bind only from an actual signed AGP candidate, with the exact old
+    /// release and preview receipt still present. The signature block is
+    /// structural; the caller also validates cryptographic signer/manifest.
+    pub(super) fn gradle_optimized_apk(
+        bytes: &[u8], release: &[u8], plan: &[u8], prior: &[u8],
+    ) -> Result<Self> {
+        let invalid = "invalid signed AGP optimized reference APK";
+        let dir = verify::directory_in_range(bytes, 4, 512).ok_or(invalid)?;
+        let block = dir.signature(bytes).ok_or(invalid)?;
+        let old: Self = serde_json::from_slice(prior).map_err(|e| e.to_string())?;
+        if old.modules != digest(release) { bail!("prior receipt module release mismatch"); }
+        let mut result = Self { modules: digest(release), ..Self::default() };
+        let mut names = std::collections::HashSet::new();
+        for item in dir.entries(bytes, Some((block, "AGP ZIP descriptors refused")), invalid) {
+            let item = item?;
+            if !names.insert(item.name) { bail!("duplicate actual AGP entry {}", item.name); }
+            match item.name {
+                "assets/app.plan" | "assets/ExactModules.json" | "assets/ExactResources.json" => {
+                    item.require_stored("AGP noCompress")?;
+                    let expected = match item.name {
+                        "assets/app.plan" => plan,
+                        "assets/ExactModules.json" => release,
+                        _ => prior,
+                    };
+                    if item.data != expected { bail!("actual AGP candidate binding input mismatch {}", item.name); }
+                }
+                "resources.arsc" => {
+                    item.require_stored("AGP stored table")?;
+                    result.record(&item)?;
+                }
+                name if name.starts_with("res/") => result.record_gradle_optimized(&item)?,
+                _ => {},
+            }
+        }
+        for required in ["AndroidManifest.xml", "resources.arsc", "assets/app.plan",
+            "assets/ExactModules.json", "assets/ExactResources.json"] {
+            if !names.contains(required) { bail!("actual AGP candidate missing {required}"); }
+        }
+        if !old.files.contains_key("resources.arsc") ||
+            result.files.len() != old.files.len() ||
+            resource_payload_multiset(&result) != resource_payload_multiset(&old) {
+            bail!("AGP optimization changed actual compiled resource payloads");
+        }
+        if !result.files.keys().any(|name| optimized_reference_name(name)) {
+            bail!("expected actual AAPT2 optimized reference resource paths");
+        }
+        Ok(result)
+    }
+
     /// Standard AGP processed-resources archives are an external input.
     /// Unlike the internal AAPT preview, exhaust the central directory,
     /// reject duplicate names and require the actual manifest and table.
@@ -287,6 +357,73 @@ impl Receipt {
             return Err("compiled Android resources disagree with ExactResources.json".into());
         }
         Ok(())
+    }
+}
+
+fn resource_payload_multiset(receipt: &Receipt) -> BTreeMap<&str, usize> {
+    let mut result = BTreeMap::new();
+    for (key, value) in &receipt.files {
+        if key.starts_with("res/") { *result.entry(value.as_str()).or_insert(0) += 1; }
+    }
+    result
+}
+
+/// Compare actual SDK resource-table dumps in the same AAPT2 version. Replace
+/// only known resource path names with their exact compressed payload tuple;
+/// preserve resource IDs, type/config and all non-file values verbatim.
+pub(super) fn verify_optimized_resource_dumps(
+    before: &str, after: &str, prior: &[u8], optimized: &[u8],
+) -> Result<()> {
+    let old: Receipt = serde_json::from_slice(prior).map_err(|e| e.to_string())?;
+    let new: Receipt = serde_json::from_slice(optimized).map_err(|e| e.to_string())?;
+    if old.modules != new.modules || resource_payload_multiset(&old) != resource_payload_multiset(&new) {
+        bail!("resource dump receipt payloads differ");
+    }
+    let normalize = |input: &str, receipt: &Receipt| {
+        let mut output = input.to_owned();
+        let mut names: Vec<_> = receipt.files.iter().filter(|(k,_)| k.starts_with("res/")).collect();
+        names.sort_by_key(|(k,_)| std::cmp::Reverse(k.len()));
+        for (name, value) in names { output = output.replace(name, &format!("<payload:{value}>")); }
+        output
+    };
+    if !before.contains("resource 0x") || !after.contains("resource 0x") ||
+        normalize(before, &old) != normalize(after, &new) {
+        bail!("AAPT2 optimized resource-table IDs/config/values differ");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod optimized_reference_tests {
+    use super::*;
+    #[test]
+    fn optimized_reference_names_are_narrow() {
+        for name in ["res/-5.xml","res/C_.9.png","res/01.xml","res/pY.png"] {
+            assert!(optimized_reference_name(name), "{name}");
+        }
+        for name in ["res/../xy.xml","res/aa/xy.xml","res/abc.xml","res/a.xml",
+            "res/xy.exe","res/xy.txt","res/$5.xml","res/xy.png/","res/..xml"] {
+            assert!(!optimized_reference_name(name), "{name}");
+        }
+    }
+    #[test]
+    fn optimized_dump_retains_id_and_payload_association() {
+        let old=Receipt { modules:"m".into(), files:BTreeMap::from([
+            ("res/drawable/icon.png".into(),"0:1:hash".into()),
+            ("resources.arsc".into(),"0:2:old".into()),
+        ]) };
+        let new=Receipt { modules:"m".into(), files:BTreeMap::from([
+            ("res/a1.png".into(),"0:1:hash".into()),
+            ("resources.arsc".into(),"0:2:new".into()),
+        ]) };
+        let a=serde_json::to_vec(&old).unwrap();
+        let b=serde_json::to_vec(&new).unwrap();
+        assert!(verify_optimized_resource_dumps(
+            "resource 0x7f000001\n  (file) res/drawable/icon.png",
+            "resource 0x7f000001\n  (file) res/a1.png",&a,&b).is_ok());
+        assert!(verify_optimized_resource_dumps(
+            "resource 0x7f000001\n  (file) res/drawable/icon.png",
+            "resource 0x7f000002\n  (file) res/a1.png",&a,&b).is_err());
     }
 }
 
