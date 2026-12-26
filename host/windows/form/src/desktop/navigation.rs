@@ -93,12 +93,12 @@ impl NativeList {
             Ok(())
         })();
         if let Err(error) = init {
-            let _ = ImageList_Destroy(images);
+            let _ = ImageList_Destroy(Some(images));
             return Err(error);
         }
         self.send(LVM_SETIMAGELIST, LVSIL_SMALL as usize, images.0 as isize);
         let old = self.images.replace(images);
-        if old != HIMAGELIST::default() { let _ = ImageList_Destroy(old); }
+        if old != HIMAGELIST::default() { let _ = ImageList_Destroy(Some(old)); }
         self.image_dpi.set(dpi);
         Ok(())
     }
@@ -185,7 +185,7 @@ impl Drop for NativeList {
             unsafe {
                 // The control borrows our image list, never transfers ownership.
                 self.send(LVM_SETIMAGELIST, LVSIL_SMALL as usize, 0);
-                let _ = ImageList_Destroy(images);
+                let _ = ImageList_Destroy(Some(images));
             }
         }
     }
