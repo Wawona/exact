@@ -52,6 +52,10 @@ require(input("artifacts").listFiles()?.sortedBy { it.name } == artifacts.sorted
 }
 
 android {
+    // Packaging consumes already compiled Kotlin/JVM artifacts and the one
+    // admitted stdlib. Avoid AGP injecting its unrelated default KGP/runtime.
+    // https://developer.android.com/build/migrate-to-built-in-kotlin
+    enableKotlin = false
     namespace = appId
     compileSdk = 36
     defaultConfig {

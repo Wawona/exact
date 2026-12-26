@@ -27,10 +27,12 @@
     },
     "dependency_integrity": {
       "status": "verified",
-      "artifacts": 77,
-      "aar": 64,
+      "resolved_rows": 77,
+      "unique_artifacts": 76,
+      "aar": 63,
       "jar": 13,
-      "metadata_and_binary_sha256": 77
+      "metadata_and_binary_sha256_rows": 77,
+      "duplicate": "androidx.core:core:1.18.0 byte-identical duplicate only"
     },
     "exact_contract": "not-run",
     "exact_apk": "not-run",
