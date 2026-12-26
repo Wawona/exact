@@ -1,0 +1,9 @@
+# Native GTK reference and reproducible provider SDK proof
+
+[Complete successful hosted run 51914877836](https://github.com/Wawona/Wawona/actions/runs/51914877836). Framework source e4424f728372d1dbe1b3348bbc0d356fa39eab45; Wawona orchestration 10b039c4b9d4704f686e8f72e22374a2c63e8777; actual shared product Contract source 1d60412135635341837a82720fd02f6baad29656.
+
+Native GTK 4.14.5 and libadwaita on Weston virtual Wayland output, both themes. Light and dark search pair use actual GtkSearchEntry: native minimum 85, natural 212; width requests 180,320,240 settle identically at 212,320,240. Both controls x0,y26, same width and height34, no search overflow. GTK search clear, native icon and accessibility, button classes, direct presenter, root settings 5 tests, provider staging 2, real compiler/closure 1 and native library 2 tests pass. Both themes capture real stock comparison. Visual inspection: search field and list closely match, but Exact text is selected while the stock field isn't. Buttons use matching native visual classes; Exact button text is visibly larger, so exact typography parity is still open. These are component fixtures, not a Wawona product screenshot or physical display.
+
+Actual Exact CLI built; source SDK materialized 50 links, 221 packages, verified root-lock closure; unchanged SDK reused. The original product check refused its manifest/roles; the explicitly diagnostic copy admitted. No real product package or launch asserted in this run.
+
+Artifact 17899722427, 67,400 bytes, SHA-256 5b8aa227646702dff6b12b4a665090bd8c6f75b5cc7461ac6f17bf88b2630134. Independently downloaded ZIP and verified every one of 31 extracted SHA256SUMS entries against the actual bytes. Selected raw logs and all four original PNGs committed here without modifications. The full raw archive includes all proof logs and product check outputs. No production pin promotion.
