@@ -663,15 +663,7 @@ extension SessionView {
     #endif
     for id in gates {
       guard let view = views[id], let n = snapshot.node(id) else { continue }
-      // Hide nodes whose own or ancestor authored state sets `displayNone`
-      // so reparented descendants never leak at (0, 0), and restore visibility
-      // on `true -> false` without clobbering unrelated hidden owners.
-      if hasDisplayNoneInChain(id, snapshot) {
-        displayNoneHidden.insert(id)
-        if !view.isHidden { view.isHidden = true }
-      } else if displayNoneHidden.remove(id) != nil, view.isHidden {
-        view.isHidden = false
-      }
+      applyDisplayNone(id, snapshot)
       if nativeSearchField(view) {
         applySearchGate(view, snapshot, n)
         continue
@@ -832,6 +824,23 @@ extension SessionView {
   #if !APPEARANCE
     func paintChildren(_ id: UInt32, in snapshot: Snapshot) -> [UInt32] { snapshot.children(id) }
   #endif
+  @inline(__always)
+  private func applyDisplayNone(_ id: UInt32, _ snapshot: Snapshot) {
+    let hidden = hasDisplayNoneInChain(id, snapshot)
+    if hidden {
+      displayNoneHidden.insert(id)
+      if let view = views[id], !view.isHidden { view.isHidden = true }
+      #if APPEARANCE
+        if let layer = layers[id], !layer.isHidden { layer.isHidden = true }
+      #endif
+    } else if displayNoneHidden.remove(id) != nil {
+      if let view = views[id], view.isHidden { view.isHidden = false }
+      #if APPEARANCE
+        if let layer = layers[id], layer.isHidden { layer.isHidden = false }
+      #endif
+    }
+  }
+
   @inline(__always)
   private func hasDisplayNoneInChain(_ id: UInt32, _ snapshot: Snapshot) -> Bool {
     var cur = Int64(id)
@@ -1067,15 +1076,8 @@ extension SessionView {
       bindButtonMenu(self, view, n)
       if !skipAccess { syncAccess(view, id, n, snapshot) }
     }
-    if let view = views[id] {
-      if hasDisplayNoneInChain(id, snapshot) {
-        displayNoneHidden.insert(id)
-        if !view.isHidden { view.isHidden = true }
-      } else if displayNoneHidden.remove(id) != nil, view.isHidden {
-        view.isHidden = false
-      }
-    }
     style(id)
+    applyDisplayNone(id, snapshot)
     if let label = views[id] as? UILabel { applyLabel(label, id) }
     applyForegroundBlur(self, id)
     controlFace(id)
