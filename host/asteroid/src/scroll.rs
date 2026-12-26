@@ -111,7 +111,7 @@ impl<C:Calls,H:Http> WatchSession<C,H>{
             }
             if scrolling {
                 if rect.x<0 || rect.y<0 || rect.x+rect.w>port.port.w || (rect.y+rect.h) as f32>port.content+1. {
-                    return Err(format!("native scroll row {node} beyond measured content"));
+                    return Err(format!("native scroll row {node} {rect:?} beyond measured content {content_bounds:?} port {:?}",port.port));
                 }
             }else if !self.safe_native_rect(rect) || !rect.intersect(port.port).is_empty(){
                 return Err(format!("fixed native scroll item {node} overlaps port or unsafe region"));
@@ -131,6 +131,7 @@ impl<C:Calls,H:Http> WatchSession<C,H>{
                 let mut stack=snapshot.item(node).ok_or("missing caption owner")?
                     .children.iter().rev().copied().collect::<Vec<_>>();
                 let mut runs=Vec::new();
+                let mut atomic=false;
                 while let Some(child)=stack.pop(){
                     let Some(part)=snapshot.item(child) else{continue};
                     if !self.host.native_caption_visible(child){continue;}
@@ -143,14 +144,25 @@ impl<C:Calls,H:Http> WatchSession<C,H>{
                     let (cx,cy,cw,ch)=snapshot.window_frame(child).ok_or("missing scroll caption geometry")?;
                     let cr=Rect::snap(cx,cy,cw,ch);
                     // Both edges snap on the same absolute pixel grid.
-                    let caption=Rect{x:rect.x+cr.x-raw.x,y:rect.y+cr.y-raw.y,w:cr.w,h:cr.h};
-                    if caption.is_empty()||caption.intersect(rect)!=caption{
-                        return Err(format!("native scroll caption {child} outside its control"));
+                    let mut caption=Rect{x:rect.x+cr.x-raw.x,y:rect.y+cr.y-raw.y,w:cr.w,h:cr.h};
+                    let atomic_label=cr.w==0&&cr.h==0;
+                    if atomic_label {
+                        // A plain atomic native control delegates its only label
+                        // to the toolkit; the core intentionally has no separate
+                        // text box. Its actual admitted owner is the label bounds.
+                        // Multiple labels never use this single-label fallback.
+                        caption=rect;
+                        atomic=true;
+                    }else if caption.is_empty()||caption.intersect(rect)!=caption{
+                        return Err(format!("native scroll caption {child} {caption:?} outside its control {rect:?} raw {raw:?} child {cr:?}"));
                     }
                     runs.push(NativeCaptionRun{node:child,rect:caption,text,
                         font_size:exact_linux::paint::label_font_size(snapshot,child),
                         ink:self.host.palette_at(child).text_ink(snapshot,child),
-                        alignment:exact_linux::paint::label_alignment(snapshot,child)});
+                        alignment:exact_linux::paint::label_alignment(snapshot,child).or(if atomic_label{Some(2)}else{None})});
+                }
+                if atomic&&runs.len()!=1{
+                    return Err(format!("native composite scroll control {node} needs actual authored caption layout"));
                 }
                 if !runs.is_empty(){captions.insert(node,runs);}
             }
@@ -359,7 +371,7 @@ mod tests{
 
     #[test]
     fn scroll_captions_preserve_native_theme_roles_and_actual_two_line_geometry(){
-        let source=r#"component App:
+        let source=r##"component App:
   state picked = false
   action choose:
     picked = true
@@ -367,12 +379,13 @@ mod tests{
     column width="100%" height="100%" box-sizing="border-box" padding-top="env(safe-area-inset-top)" padding-right="env(safe-area-inset-right)" padding-bottom="env(safe-area-inset-bottom)" padding-left="env(safe-area-inset-left)" background-color="-exact-grouped-background":
       text "Catalog" width="100%" height=30 color="-exact-label"
       scroll width="100%" flex=1 min-height=0:
-        button press=choose aria-label="Open profile" width="100%" height=54 padding="6px 8px" border-radius=10 background-color="-exact-secondary-grouped-background":
-          text "Profile name" font-size=16 height=20 color="-exact-label"
-          text "Connection type" font-size=12 height=18 color="-exact-secondary-label"
+        button press=choose aria-label="Open profile" width="100%" height=54 padding="6px 8px" box-sizing="border-box" display="flex" flex-direction="column" border-radius=10 background-color="-exact-secondary-grouped-background":
+          column width="100%" height=38:
+            text "Profile name" width="100%" font-size=16 height=20 color="-exact-label"
+            text "Connection type" width="100%" font-size=12 height=18 color="-exact-secondary-label"
         view width="100%" height=1 background-color="#ffffff"
         text (picked ? "Opened" : "Ready") testId="status" width="100%" height=25 color="-exact-label"
-"#;
+"##;
         let mut s=WatchSession::boot_safe(contract::compile(source).unwrap(),"/",(),(),
           WatchRegion::unobstructed(WatchViewport::parse("240x240","square").unwrap()),(40,32)).unwrap();
         let light=s.stage_native_scroll_scene().unwrap();
