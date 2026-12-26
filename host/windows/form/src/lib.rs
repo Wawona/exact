@@ -98,6 +98,7 @@ pub struct Form {
     fields: Vec<Mount>,
     buttons: Vec<(ButtonId, usize, u64)>,
     conditional: bool,
+    keyed_navigation: bool,
     mounted: Option<u64>,
     shown: Option<u64>,
     desired: ((u32, u32), f32),
@@ -135,6 +136,7 @@ impl FormPlan {
             fields: Vec::new(),
             buttons: Vec::new(),
             conditional,
+            keyed_navigation: self.keyed_navigation,
             mounted: None,
             shown: None,
             desired: (size, 1.),
@@ -524,8 +526,12 @@ impl Form {
                 );
             }
         }
-        let navigation = navigation::project(snap, &buttons, window, |node| {
-            match self
+        let navigation = navigation::project(
+            snap,
+            &buttons,
+            window,
+            self.keyed_navigation,
+            |node| match self
                 .host
                 .companion()
                 .nodes
@@ -536,8 +542,8 @@ impl Form {
                 "symbol:computer" => Some(NavigationIcon::Computer),
                 "symbol:network-computer" => Some(NavigationIcon::NetworkComputer),
                 _ => None,
-            }
-        })?;
+            },
+        )?;
         if navigation.iter().any(|list| {
             fields
                 .iter()

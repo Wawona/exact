@@ -36,6 +36,7 @@ pub(super) fn project(
     scene: &Snapshot,
     buttons: &[Button],
     window: Rect,
+    keyed_navigation: bool,
     image_source: impl Fn(u32) -> Option<NavigationIcon>,
 ) -> Result<Vec<NavigationList>, String> {
     let mut lists = Vec::new();
@@ -55,6 +56,7 @@ pub(super) fn project(
                     return Err("native listbox requires a visible, non-clipped rectangle".into());
                 }
                 let mut rows = Vec::new();
+                let mut captions = BTreeSet::new();
                 for &child in &item.children {
                     let row = scene.item(child).ok_or("listbox option missing")?;
                     if scene.role(child) != Some(Role::Option)
@@ -72,6 +74,19 @@ pub(super) fn project(
                         .ok_or("listbox option has no live press target")?;
                     if !owned.insert(child) || button.area.intersect(area) != button.area {
                         return Err("native listbox option is clipped or duplicated".into());
+                    }
+                    // Keyed scalar options have the same key and caption.
+                    // Do not project ambiguous duplicates or unsafe native UTF-16 names.
+                    if keyed_navigation
+                        && (!captions.insert(button.caption.as_str())
+                            || button.caption.trim().is_empty()
+                            || button.caption.contains(['\0', '\r', '\n'])
+                            || button.caption.encode_utf16().count() > 256)
+                    {
+                        return Err(
+                            "native keyed options require unique nonempty bounded string keys"
+                                .into(),
+                        );
                     }
                     let selected = scene
                         .row::<Authored>(child)

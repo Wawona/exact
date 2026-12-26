@@ -65,6 +65,7 @@ pub struct FormPlan {
     pub(super) fields: usize,
     pub(super) buttons: usize,
     pub(super) computed_inputs: Vec<String>,
+    pub(super) keyed_navigation: bool,
 }
 
 impl FormPlan {
@@ -95,16 +96,22 @@ impl FormPlan {
         if !plan.component_uses.is_empty() || !plan.surfaces.is_empty() {
             return Err("use a form without embedded components".into());
         }
+        let mut keyed_navigation = false;
         if !plan.regions.is_empty() {
             if !cfg!(feature = "apps") || !matches!(entry, Entry::App(_)) {
                 return Err("use a fixed form or enable apps for conditional regions".into());
             }
-            if plan
-                .regions
-                .iter()
-                .any(|r| r.kind != exact_plan::RegionKind::When)
-            {
-                return Err("form regions support only if and else".into());
+            for region in plan.regions.iter() {
+                match region.kind {
+                    exact_plan::RegionKind::When => (),
+                    exact_plan::RegionKind::Each if keyed_options(&plan, region) => {
+                        keyed_navigation = true;
+                    }
+                    _ => return Err(
+                        "form regions support only if/else and direct keyed string listbox options"
+                            .into(),
+                    ),
+                }
             }
         }
         let embedded = matches!(entry, Entry::Profile);
@@ -145,7 +152,9 @@ impl FormPlan {
                     if !option_icons.insert(parent) {
                         return Err("give each native option at most one portable icon".into());
                     }
-                } else if !captions.insert(parent) || !plain_caption(&plan, node) {
+                } else if !captions.insert(parent)
+                    || !plain_caption(&plan, node, keyed_option(&plan, plan.node(parent)))
+                {
                     return Err("give each button one constant text caption".into());
                 }
             } else if is_action(&plan, node) && !embedded {
@@ -179,11 +188,49 @@ impl FormPlan {
             fields,
             buttons,
             computed_inputs,
+            keyed_navigation,
         })
     }
 }
 
-fn plain_caption(plan: &Plan, node: NodesRow) -> bool {
+// First keyed carrier deliberately accepts scalar strings only. The
+// item, key, caption and press argument are one value; the shared engine
+// owns reconciliation, generations and argument binding. Rich records,
+// nested/repeated inputs and arbitrary Each regions remain refused.
+fn direct_item(code: &[u8]) -> bool {
+    code == [Opcode::LoadItem as u8, 0, 0, Opcode::Return as u8]
+}
+
+fn keyed_options(plan: &Plan, region: &exact_plan::RegionsRow) -> bool {
+    if region.kind != exact_plan::RegionKind::Each
+        || region.arm.is_some()
+        || region.arms.len != 1
+        || !direct_item(plan.code(region.key))
+        || !region
+            .parent
+            .is_some_and(|id| role(plan, plan.node(id)) == Some("listbox"))
+    {
+        return false;
+    }
+    let arm = region.arms.iter().next().unwrap();
+    if plan.regions.iter().any(|r| r.arm == Some(arm)) {
+        return false;
+    }
+    let mut roots = plan
+        .nodes
+        .iter()
+        .filter(|n| n.arm == Some(arm) && n.parent.is_none());
+    roots.next().is_some_and(|n| is_action(plan, n)) && roots.next().is_none()
+}
+
+fn keyed_option(plan: &Plan, node: NodesRow) -> bool {
+    node.parent.is_none()
+        && node
+            .arm
+            .is_some_and(|arm| keyed_options(plan, plan.region(plan.arm(arm).region)))
+}
+
+fn plain_caption(plan: &Plan, node: NodesRow, keyed: bool) -> bool {
     if node.node_type != NodeType::Text as u8 || !node.handlers.is_empty() || node.bindings.len != 1
     {
         return false;
@@ -191,9 +238,13 @@ fn plain_caption(plan: &Plan, node: NodesRow) -> bool {
     let b = plan.binding(node.bindings.iter().next().unwrap());
     b.kind == BindingKind::Prop
         && b.id == PropId::Text as u16
-        && direct(plan.code(b.expr), Opcode::Str)
-            .map(|i| plan.str(exact_plan::StrId(i)))
-            .is_some_and(|s| !s.trim().is_empty() && !s.contains(['\0', '\n', '\r']))
+        && if keyed {
+            direct_item(plan.code(b.expr))
+        } else {
+            direct(plan.code(b.expr), Opcode::Str)
+                .map(|i| plan.str(exact_plan::StrId(i)))
+                .is_some_and(|s| !s.trim().is_empty() && !s.contains(['\0', '\n', '\r']))
+        }
 }
 
 fn option_icon(plan: &Plan, node: NodesRow) -> bool {
@@ -291,11 +342,21 @@ fn button_action(plan: &Plan, node: NodesRow) -> Result<exact_plan::ActionsId, S
         return Err("use a button with one press action".into());
     }
     let handler = plan.handler(node.handlers.iter().next().unwrap());
-    if handler.event != EventKind::Press
-        || !handler.args.is_empty()
-        || plan.action(handler.action).params.len != 0
-    {
-        return Err("use a button press action without arguments".into());
+    let valid_args = if keyed_option(plan, node) {
+        handler.args.len == 1
+            && plan.action(handler.action).params.len == 1
+            && handler
+                .args
+                .iter()
+                .next()
+                .is_some_and(|id| direct_item(plan.code(plan.arg(id).expr)))
+    } else {
+        handler.args.is_empty() && plan.action(handler.action).params.len == 0
+    };
+    if handler.event != EventKind::Press || !valid_args {
+        return Err(
+            "use a button press action without arguments, or one keyed option item argument".into(),
+        );
     }
     Ok(handler.action)
 }
