@@ -91,6 +91,20 @@ for mode in grid scroll list; do
   code=$?
   printf '%s\t%s\n' "$mode" "$code" | tee -a "$out/gates.tsv"
 done
+# Real user interaction through the strict native presenter, not the diagnostic
+# list. A refused root cannot be used to certify an action. Each interaction
+# starts a fresh seeded product session; no native Wayland transport is wired.
+root_scroll=$(awk -F '\t' '$1=="scroll"{print $2}' "$out/gates.tsv")
+for mode in settings machine; do
+  if [ "$root_scroll" != 0 ]; then
+    printf '%s\t%s\n' "$mode" "not-run-root-refused" >> "$out/interaction-gates.tsv"
+    continue
+  fi
+  target="Settings"
+  if [ "$mode" = machine ]; then target="Start Apple Container"; fi
+  "$runner" --exact-adaptive "$driver" "$stage/app.contract" "$out/product-$mode.png" "" "$target" >"$out/product-$mode.log" 2>&1
+  printf '%s\t%s\n' "$mode" "$?" >> "$out/interaction-gates.tsv"
+done
 set -e
 python3 - "$out" <<'PY'
 import hashlib,json,sys
@@ -103,7 +117,25 @@ for row in (out/"gates.tsv").read_text().splitlines():
     log=out/f"product-{mode}.log"
     gates[mode]={"exit":int(code),"log_sha256":hashlib.sha256(log.read_bytes()).hexdigest(),
                  "native_capture_sha256":hashlib.sha256(image.read_bytes()).hexdigest() if image.is_file() and int(code)==0 else None}
+interactions={}
+for row in (out/"interaction-gates.tsv").read_text().splitlines():
+    mode,code=row.split("\t")
+    if code=="not-run-root-refused":
+        interactions[mode]={"status":code}
+        continue
+    log=out/f"product-{mode}.log"
+    image=out/f"product-{mode}.png"
+    trace=log.read_text()
+    target="Settings" if mode=="settings" else "Start Apple Container"
+    applied=f'native target "{target}"' in trace and 'native pair result "Applied"' in trace
+    expected="Close Settings" if mode=="settings" else "Close session"
+    captured=bool(int(code)==0 and image.is_file())
+    interactions[mode]={"exit":int(code),"actual_native_action_applied":applied,
+        "expected_destination_control_in_capture":captured and expected in trace,
+        "log_sha256":hashlib.sha256(log.read_bytes()).hexdigest(),
+        "native_capture_sha256":hashlib.sha256(image.read_bytes()).hexdigest() if captured else None}
 receipt={"scope":"actual pinned Wawona product Contract and real Rust DataSource; native Qt desktop admission only",
+         "interactions":interactions,
          "product_head":(out/"product-head.txt").read_text().strip(),
          "exact_head":(out/"exact-head.txt").read_text().strip(),
          "gates":gates,"physical_watch":"not-run","wayland_frame":"not-run","transport":"not-run"}

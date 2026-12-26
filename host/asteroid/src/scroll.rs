@@ -173,4 +173,107 @@ mod tests{
         assert_eq!(s.native_action(row,NativeActionRequest::Press).unwrap(),NativeActionResult::Applied);
         assert_eq!(s.host().text("selected").as_deref(),Some("9"));
     }
+    fn action(model:&NativeListModel,label:&str)->crate::NativeActionTarget {
+        model.items.iter().find_map(|item|match item {
+            NativeListItem::Action(row) if row.label==label=>Some(row.target),_=>None
+        }).unwrap_or_else(||panic!("missing native action {label}"))
+    }
+
+    #[test]
+    fn dormant_dialogs_are_not_projected_and_active_modal_owns_input() {
+        let source=r#"component App:
+  state selected = "none"
+  action confirm:
+    showModal("confirm")
+  action choose:
+    selected = "confirmed"
+  view:
+    column width="100%" height="100%" box-sizing="border-box" padding-top="env(safe-area-inset-top)" padding-right="env(safe-area-inset-right)" padding-bottom="env(safe-area-inset-bottom)" padding-left="env(safe-area-inset-left)":
+      button "Open confirm" press=confirm width="100%" height=40
+      text selected testId="selected" width="100%" height=20
+      scroll width="100%" flex=1 min-height=0:
+        button "Shell action" press=choose width="100%" height=40
+      dialog id="confirm" width=120 height=90:
+        text "Confirm?" width="100%" height=24
+        button "Confirm" press=choose commandfor="confirm" command="close" width="100%" height=40
+      dialog id="other" width=120 height=90:
+        button "Dormant action" press=choose width="100%" height=40
+"#;
+        let mut s=WatchSession::boot_safe(contract::compile(source).unwrap(),"/",(),(),
+            WatchRegion::unobstructed(WatchViewport::parse("240x240","square").unwrap()),(40,32)).unwrap();
+        let first=s.stage_native_scroll_scene().unwrap();
+        assert_eq!(s.host().native_scroll_count(),1);
+        assert_eq!(first.model.items.iter().filter(|i|matches!(i,NativeListItem::Action(_))).count(),2);
+        let opener=action(&first.model,"Open confirm");
+        let shell=action(&first.model,"Shell action");
+        let fake=crate::NativeActionTarget{scene:first.model.scene,node:s.host().snapshot().reading_order()
+            .into_iter().find(|&node|s.host().snapshot().name(node).as_deref()==Some("Dormant action")).unwrap(),generation:1};
+        s.acknowledge_native_list(first.model.scene).unwrap();
+        assert_ne!(s.native_action(fake,NativeActionRequest::Press).unwrap(),NativeActionResult::Applied);
+        assert_eq!(s.native_action(opener,NativeActionRequest::Press).unwrap(),NativeActionResult::Applied);
+        // Active modal has its own presented input surface, not the shell's scroll.
+        assert_eq!(s.host().native_scroll_count(),0);
+        assert!(s.stage_native_scroll_scene().is_err());
+        let modal=s.stage_native_list().unwrap();
+        let confirm=action(&modal,"Confirm");
+        assert_eq!(modal.items.iter().filter(|i|matches!(i,NativeListItem::Action(_))).count(),1);
+        s.acknowledge_native_list(modal.scene).unwrap();
+        assert_ne!(s.native_action(shell,NativeActionRequest::Press).unwrap(),NativeActionResult::Applied);
+        assert_eq!(s.native_action(confirm,NativeActionRequest::Press).unwrap(),NativeActionResult::Applied);
+        // A close and state write may queue successive revisions; acknowledge
+        // any intermediate displayed modal frame rather than bypass the handshake.
+        for _ in 0..3 {
+            if s.host().native_scroll_count()==1{break;}
+            let transition=s.stage_native_list().unwrap();
+            s.acknowledge_native_list(transition.scene).unwrap();
+        }
+        let restored=s.stage_native_scroll_scene().unwrap();
+        assert_eq!(restored.model.items.iter().filter(|i|matches!(i,NativeListItem::Action(_))).count(),2);
+        s.acknowledge_native_list(restored.model.scene).unwrap();
+        assert_eq!(s.host().text("selected").as_deref(),Some("confirmed"));
+    }
+
+    #[test]
+    fn genuine_visible_fixed_overlap_is_still_refused(){
+        let source=FIXTURE.replace("      scroll width=", "      button \"Overlap\" press=choose(0) position=\"absolute\" left=10 top=50 width=100 height=40\n      scroll width=");
+        let mut s=WatchSession::boot_safe(contract::compile(&source).unwrap(),"/",(),(),
+            WatchRegion::unobstructed(WatchViewport::parse("240x240","square").unwrap()),(40,32)).unwrap();
+        let error=s.stage_native_scroll_scene().unwrap_err();
+        assert!(error.contains("overlaps port"),"{error}");
+    }
+
+    #[test]
+    fn mounted_menu_actions_reappear_and_retired_menu_tokens_refuse(){
+        let source=r#"component App:
+  state status = "idle"
+  action select:
+    status = "selected"
+  view:
+    column width="100%" height="100%" box-sizing="border-box" padding-top="env(safe-area-inset-top)" padding-right="env(safe-area-inset-right)" padding-bottom="env(safe-area-inset-bottom)" padding-left="env(safe-area-inset-left)":
+      button "Open menu" popovertarget="menu" width="100%" height=40
+      text status testId="status" width="100%" height=24
+      column id="menu" popover="auto" role="menu" position="absolute" width=100:
+        button "Select item" press=select popovertarget="menu" popovertargetaction="hide" width="100%" height=40 testId="select"
+"#;
+        let mut s=WatchSession::boot_safe(contract::compile(source).unwrap(),"/",(),(),
+            WatchRegion::unobstructed(WatchViewport::parse("240x240","square").unwrap()),(40,32)).unwrap();
+        let closed=s.stage_native_list().unwrap();
+        assert_eq!(closed.items.iter().filter(|i|matches!(i,NativeListItem::Action(_))).count(),1);
+        let opener=action(&closed,"Open menu");
+        s.acknowledge_native_list(closed.scene).unwrap();
+        assert_eq!(s.native_action(opener,NativeActionRequest::Press).unwrap(),NativeActionResult::Applied);
+        let open=s.stage_native_list().unwrap();
+        let choice=action(&open,"Select item");
+        assert_ne!(open.scene,closed.scene);
+        s.acknowledge_native_list(open.scene).unwrap();
+        assert_eq!(s.native_action(opener,NativeActionRequest::Press).unwrap(),NativeActionResult::RejectedStale);
+        assert_eq!(s.native_action(choice,NativeActionRequest::Press).unwrap(),NativeActionResult::Applied);
+        let after=s.stage_native_list().unwrap();
+        s.acknowledge_native_list(after.scene).unwrap();
+        let final_model=s.native_list();
+        assert!(final_model.items.iter().all(|i|!matches!(i,NativeListItem::Action(a) if a.label=="Select item")));
+        assert_eq!(s.host().text("status").as_deref(),Some("selected"));
+        assert_ne!(s.native_action(choice,NativeActionRequest::Press).unwrap(),NativeActionResult::Applied);
+    }
+
 }

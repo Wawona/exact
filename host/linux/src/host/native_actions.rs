@@ -12,13 +12,15 @@ pub struct NativeSceneIdentity {
     pub session: u64,
     pub generation: u32,
     pub revision: u64,
+    /// Host-local menu stack incarnation; menus can change without a plan revision.
+    pub overlay_serial: u64,
 }
 
 impl NativeSceneIdentity {
     /// Lossless wire representation for QML/C++ (JavaScript numbers cannot
     /// represent arbitrary u64 revisions or session identifiers).
     pub fn token(self) -> String {
-        format!("{}:{}:{}", self.session, self.generation, self.revision)
+        format!("{}:{}:{}:{}", self.session, self.generation, self.revision, self.overlay_serial)
     }
 
     /// Parse only the canonical unsigned integer wire form. This token
@@ -35,6 +37,7 @@ impl NativeSceneIdentity {
         let session = next()?;
         let generation = u32::try_from(next()?).ok()?;
         let revision = next()?;
+        let overlay_serial = next()?;
         if parts.next().is_some() {
             return None;
         }
@@ -42,6 +45,7 @@ impl NativeSceneIdentity {
             session,
             generation,
             revision,
+            overlay_serial,
         };
         (identity.token() == value).then_some(identity)
     }
@@ -125,7 +129,37 @@ where
             session: h.session,
             generation: h.generation,
             revision: h.revision,
+            overlay_serial: self.menus.serial,
         }
+    }
+
+    // Match the actual painter's mounted overlay roots and its input ownership.
+    // Closed dialog/menu definitions stay in the scene for future activation,
+    // but are not part of the native presentation. The top modal owns the
+    // screen; menus are raised from the actual mounted host stack.
+    fn native_projection_stack(&self) -> Vec<(u32,bool)> {
+        let mut roots: Vec<_> = if self.companion.open_modals.is_empty() {
+            self.snapshot.roots().iter().map(|&id|(id,false)).collect()
+        } else {
+            crate::paint::open_dialogs(&self.companion).last()
+                .map(|id|vec![(id,true)]).unwrap_or_default()
+        };
+        roots.extend(self.menus.stack.iter().filter_map(|binding| {
+            self.companion.mounted(&self.snapshot,binding.root.node)
+                .map(|_|(binding.root.node,true))
+        }));
+        roots.reverse();
+        roots
+    }
+
+    fn native_projection_visible(&self,id:u32,raised_root:bool)->bool {
+        let overlay=self.companion.menu_root(id)
+            || self.companion.nodes.get(&id)
+                .is_some_and(|m|m.semantic_tag.as_deref()==Some("dialog"));
+        if overlay && !raised_root {return false;}
+        let authored=self.snapshot.row::<Authored>(id).map(|(r,_)|r.state).unwrap_or(0);
+        !self.inert(id) && self.companion.mounted(&self.snapshot,id).is_some()
+            && authored & (state::HIDDEN | state::DISPLAYNONE) == 0
     }
 
     /// Extract native action semantics without rendering a CPU texture or
@@ -138,20 +172,13 @@ where
             route: self.url(),
             rows: Vec::new(),
         };
-        let mut stack: Vec<_> = self.snapshot.roots().iter().rev().copied().collect();
-        while let Some(id) = stack.pop() {
+        let mut stack = self.native_projection_stack();
+        while let Some((id,raised_root)) = stack.pop() {
             let Some(item) = self.snapshot.item(id) else {
                 continue;
             };
-            let authored = self
-                .snapshot
-                .row::<Authored>(id)
-                .map(|(r, _)| r.state)
-                .unwrap_or(0);
-            if self.inert(id) || authored & (state::HIDDEN | state::DISPLAYNONE) != 0 {
-                continue;
-            }
-            stack.extend(item.children.iter().rev().copied());
+            if !self.native_projection_visible(id,raised_root) {continue;}
+            stack.extend(item.children.iter().rev().map(|&child|(child,false)));
             let Some(kind) = Kind::of(item.node.kind) else {
                 continue;
             };
@@ -228,11 +255,10 @@ where
     pub fn project_native_list(&self) -> NativeListModel {
         let actions = self.project_native_actions();
         let mut items = Vec::new();
-        let mut stack: Vec<_> = self.snapshot.roots().iter().rev().copied().collect();
-        while let Some(id) = stack.pop() {
+        let mut stack = self.native_projection_stack();
+        while let Some((id,raised_root)) = stack.pop() {
             let Some(item) = self.snapshot.item(id) else { continue; };
-            let authored = self.snapshot.row::<Authored>(id).map(|(r,_)|r.state).unwrap_or(0);
-            if self.inert(id) || authored & (state::HIDDEN | state::DISPLAYNONE) != 0 { continue; }
+            if !self.native_projection_visible(id,raised_root) {continue;}
             if let Some(action) = actions.rows.iter().find(|row| row.target.node == id) {
                 items.push(NativeListItem::Action(action.clone()));
                 continue;
@@ -247,7 +273,7 @@ where
                     continue;
                 }
             }
-            stack.extend(item.children.iter().rev().copied());
+            stack.extend(item.children.iter().rev().map(|&child|(child,false)));
         }
         NativeListModel {scene:actions.scene,route:actions.route,items}
     }
@@ -260,6 +286,7 @@ where
             && self.presented.is_some()
             && self.unshown.is_none()
             && !self.awaiting_display
+            && !self.stale
     }
 
     /// Dispatch stock control intent through the shared engine. The toolkit
@@ -312,7 +339,16 @@ where
     /// Count currently visible declared scroll ports, without rasterizing a
     /// second frame. Adaptive native presenters use this when routes change.
     pub fn native_scroll_count(&self)->usize {
-        self.snapshot.reading_order().into_iter().filter(|&node|self.port(node).is_some()).count()
+        let mut count=0;
+        let mut stack=self.native_projection_stack();
+        while let Some((id,raised_root))=stack.pop(){
+            if !self.native_projection_visible(id,raised_root){continue;}
+            if self.port(id).is_some(){count+=1;}
+            if let Some(item)=self.snapshot.item(id){
+                stack.extend(item.children.iter().rev().map(|&child|(child,false)));
+            }
+        }
+        count
     }
 
     /// Settle a real native vertical scroll offset against the acknowledged
@@ -370,12 +406,14 @@ mod tests {
             session: u64::MAX,
             generation: u32::MAX,
             revision: (1u64 << 53) + 1,
+            overlay_serial:u64::MAX,
         };
         assert_eq!(NativeSceneIdentity::from_token(&full.token()), Some(full));
         for invalid in [
             "",
             "1:2",
-            "1:2:3:4",
+            "1:2:3",
+            "1:2:3:4:5",
             "01:2:3",
             "1:4294967296:3",
             "1:2:+3",
