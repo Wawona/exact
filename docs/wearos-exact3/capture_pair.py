@@ -47,6 +47,35 @@ def has_visible_content(xml, package, expected):
                for node in visible_nodes(xml, package))
 
 
+def clickable_label_center(xml, package, label):
+    root = ET.fromstring(xml)
+    parents = {child: node for node in root.iter() for child in node}
+    def box(node):
+        values = [int(x) for x in re.findall(r"-?\d+", node.get("bounds", ""))]
+        return values if len(values) == 4 and values[2] > values[0] and values[3] > values[1] else None
+    matches = []
+    for node in root.iter("node"):
+        if (node.get("package") != package or words(node) != label or
+                node.get("visible-to-user", "true") == "false"):
+            continue
+        bounds = box(node)
+        if bounds is None:
+            continue
+        x, y = (bounds[0] + bounds[2]) // 2, (bounds[1] + bounds[3]) // 2
+        current = node
+        while current.get("package") == package:
+            owner = box(current)
+            if (owner and owner[0] <= x < owner[2] and owner[1] <= y < owner[3] and
+                    current.get("enabled") == "true" and current.get("clickable") == "true" and
+                    current.get("visible-to-user", "true") != "false"):
+                matches.append((x, y, bounds, owner))
+                break
+            current = parents.get(current)
+            if current is None:
+                break
+    return matches[0] if len(matches) == 1 else None
+
+
 def onboarding_progress(xml):
     return any(node.get("package") == "com.google.android.wearable.sysui"
                and node.get("resource-id", "").endswith("/starting_screen")
@@ -63,6 +92,7 @@ def main():
     p.add_argument("--exact-commit", required=True)
     p.add_argument("--exact-contract", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--matched-material", action="store_true", help="Exact Contract authors the same greeting/list flow")
     a = p.parse_args()
     if not re.fullmatch(r"emulator-\d+", a.serial):
         p.error("an explicit disposable emulator-PORT serial is required")
@@ -193,7 +223,7 @@ def main():
         # remains a blocked UI gate, not permission to dismiss or bypass it.
         for label, apk, component, expected in (
             ("stock", a.stock_apk, STOCK_COMPONENT, ("Hello, Android!", "From the Round world", "Show list")),
-            ("exact", a.exact_apk, a.exact_component, ("Hello world",)),
+            ("exact", a.exact_apk, a.exact_component, ("Show list",) if a.matched_material else ("Hello world",)),
         ):
             package = component.split("/")[0]
             result = {"component": component, "apk_sha256": sha(apk), "visible_app": False}
@@ -214,22 +244,27 @@ def main():
                 if not result["reported_resumed"]:
                     result["visible_app"] = False
                     result["blocked_reason"] = "Expected activity not reported resumed after capture"
-                if label == "stock" and result["visible_app"]:
-                    matches = [node for node in visible_nodes(after, package)
-                               if "Show list" in words(node) and node.get("clickable") == "true"]
-                    if len(matches) == 1:
-                        coords = [int(x) for x in re.findall(r"\d+", matches[0].get("bounds", ""))]
-                        if len(coords) == 4 and coords[2] > coords[0] and coords[3] > coords[1]:
-                            x = (coords[0] + coords[2]) // 2
-                            y = (coords[1] + coords[3]) // 2
-                            receipt["interactions"]["stock_show_list"] = {"input": "tap", "bounds": coords, "status": "attempted"}
-                            shell("input", "tap", str(x), str(y))
-                            action, _ = capture_visible("stock-list", package, ("Header", "Example Title", "Example Content"), 20)
-                            receipt["interactions"]["stock_show_list"].update(action)
-                            receipt["interactions"]["stock_show_list"]["status"] = "verified" if action["visible_app"] else "blocked"
-                    if "stock_show_list" not in receipt["interactions"]:
-                        receipt["interactions"]["stock_show_list"] = {"status": "not-run", "reason": "No unique visible clickable stock Show list node"}
-                if label == "exact":
+                if (label == "stock" or a.matched_material) and result["visible_app"]:
+                    target = clickable_label_center(after, package, "Show list")
+                    interaction = {"status": "not-run", "reason": "No unique visible enabled clickable label or ancestor"}
+                    receipt["interactions"][label + "_show_list"] = interaction
+                    if target is not None:
+                        x, y, bounds, owner = target
+                        interaction.update({"input": "tap", "bounds": bounds, "clickable_bounds": owner, "status": "attempted"})
+                        interaction.pop("reason")
+                        shell("input", "tap", str(x), str(y))
+                        action, list_xml = capture_visible(label + "-list", package, ("Header", "Example Title", "Example Content"), 25)
+                        interaction["capture"] = action
+                        interaction["status"] = ("verified" if action["visible_app"] and
+                            not has_visible_content(list_xml, package, ("Show list",)) else "blocked")
+                        if interaction["status"] == "verified":
+                            shell("input", "keyevent", "KEYCODE_BACK")
+                            back_result, _ = capture_visible(label + "-back", package, ("Show list",), 25)
+                            receipt["interactions"][label + "_back"] = {
+                                "input": "KEYCODE_BACK", "capture": back_result,
+                                "status": "verified" if back_result["visible_app"] else "blocked",
+                            }
+                if label == "exact" and not a.matched_material:
                     receipt["interactions"]["exact_hello"] = {"status": "not-applicable", "reason": "Pinned Hello Contract is static text only"}
             except (RuntimeError, subprocess.CalledProcessError, subprocess.TimeoutExpired, ET.ParseError) as error:
                 result["blocked_reason"] = str(error)
@@ -237,13 +272,19 @@ def main():
         both = all(receipt["captures"].get(label, {}).get("visible_app") for label in ("stock", "exact"))
         if both:
             both = (receipt["captures"]["stock"]["pixel_dimensions"] == receipt["captures"]["exact"]["pixel_dimensions"]
-                    and receipt["captures"]["stock"]["png_sha256"] != receipt["captures"]["exact"]["png_sha256"])
+                    and (a.matched_material or receipt["captures"]["stock"]["png_sha256"] != receipt["captures"]["exact"]["png_sha256"]))
         receipt["matched_app_capture"] = bool(both)
+        receipt["matched_material_navigation"] = bool(a.matched_material and both and all(
+            receipt["interactions"].get(label + suffix, {}).get("status") == "verified"
+            for label in ("stock", "exact") for suffix in ("_show_list", "_back")
+        ))
     finally:
         (a.out / "capture.json").write_text(json.dumps(receipt, indent=2) + "\n")
         print(a.out / "capture.json")
     if not receipt.get("matched_app_capture"):
         raise RuntimeError("Expected app foreground/pixel proof not established; inspect blocked capture receipts")
+    if a.matched_material and not receipt["matched_material_navigation"]:
+        raise RuntimeError("Matched Material3 list/back interaction proof not established")
 
 
 if __name__ == "__main__":
