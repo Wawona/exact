@@ -1,0 +1,41 @@
+{
+  "scope": "actual pinned Wawona product Contract and real Rust DataSource; native Qt desktop admission only",
+  "interactions": {
+    "settings": {
+      "exit": 5,
+      "actual_native_action_applied": true,
+      "expected_destination_control_in_capture": false,
+      "log_sha256": "fa935403b973a05c94ab3c35bb23d7e2032ad773c165541829c8d8c3712db9af",
+      "native_capture_sha256": null
+    },
+    "machine": {
+      "exit": 5,
+      "actual_native_action_applied": true,
+      "expected_destination_control_in_capture": false,
+      "log_sha256": "b36e809cb7b409f9f1d87c929d65670e49a7f50758472314f4a781db2b274b29",
+      "native_capture_sha256": null
+    }
+  },
+  "product_head": "dfc05771e769f4af1f7b0f3ed2f3b47f9a7b9158",
+  "exact_head": "9f771a71324f460f40912ed5bf1299e1932c9255",
+  "gates": {
+    "grid": {
+      "exit": 5,
+      "log_sha256": "db9cc1ed33cc3dc3e6884cde9e5f7fbeb6dc07ea7c576d1c6630a2b445f360ae",
+      "native_capture_sha256": null
+    },
+    "scroll": {
+      "exit": 0,
+      "log_sha256": "8a8132d416a8555c5e049cc26033ff1d60ea65174b27027f80cf3da90067df9e",
+      "native_capture_sha256": "f39106f7d89d3bce7dd3c19799d4572ed4b47aba2919507e7b03c9468b185126"
+    },
+    "list": {
+      "exit": 0,
+      "log_sha256": "b1966b20aec1a61aaf48acee087686354520b57bf1da11f108830908faaa0520",
+      "native_capture_sha256": "cde6f75fc4e174489ab557fd1e3d515c1a4f3b385bf07c009e2712aa965d588c"
+    }
+  },
+  "physical_watch": "not-run",
+  "wayland_frame": "not-run",
+  "transport": "not-run"
+}
