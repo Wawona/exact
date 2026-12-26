@@ -21,6 +21,7 @@ pub const NATIVE_SYMBOLS: &[(&str,&str)] = &[
     ("back","ios-arrow-back"),
     ("checkmark","ios-checkmark"),
     ("chevron-down","ios-arrow-dropdown"),
+    ("chevron-up","ios-arrow-dropup"),
     ("chooser","ios-arrow-dropdown"),
     ("circle","ios-radio-button-off"),
     ("close","ios-close"),
@@ -70,6 +71,9 @@ mod tests {
         }
         assert_eq!(native_symbol("refresh"),Some("ios-refresh"));
         assert_eq!(native_symbol("settings"),Some("ios-settings"));
+        assert_eq!(native_symbol("chevron-up"),Some("ios-arrow-dropup"));
+        assert_eq!(native_symbol("chevron-down"),Some("ios-arrow-dropdown"));
+        contract::compile("component App:\n  view:\n    row:\n      image \"symbol:chevron-up\"\n      image \"symbol:chevron-down\"\n").unwrap();
         // A plain pin doesn't mean unpin; a keypad isn't a hashtag.
         assert_eq!(native_symbol("pin-slash"),None);
         assert_eq!(native_symbol("hashtag"),None);
