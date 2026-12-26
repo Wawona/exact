@@ -130,7 +130,7 @@ impl<C:Calls,H:Http> WatchSession<C,H>{
             let raw=Rect::snap(x,y,w,h);
             let rect=if scrolling {Rect{x:raw.x-port.port.x,y:raw.y-port.port.y,w:raw.w,h:raw.h}} else {raw};
             if rect.is_empty() || (action && (rect.w<40 || rect.h<32)){
-                return Err(format!("native scroll item {node} undersized"));
+                return Err(format!("native scroll item {node} undersized: {rect:?}, action={action}, scrolling={scrolling}, item={item:?}, port={:?}",port.port));
             }
             if scrolling {
                 if rect.x<0 || rect.y<0 || rect.x+rect.w>port.port.w || (rect.y+rect.h) as f32>port.content+1. {
