@@ -122,8 +122,8 @@ host_tool() (
     exec cargo run --quiet --offline --manifest-path "$root/Cargo.toml" --profile host-dev \
         -p "$name" --bin "$name" -- "$@"
 )
-# Old installed ARM64 host packs do not implement the new query.
-if [ "$installed" = 1 ]; then
+# Keep the existing ARM64 entry point and old installed exports unchanged.
+if [ "$abi" = arm64-v8a ]; then
     rust_target=aarch64-linux-android
 else
     rust_target=$(host_tool exact-android-tool android-rust-target "$abi")
