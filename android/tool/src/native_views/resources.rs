@@ -172,6 +172,32 @@ pub(crate) struct Receipt {
 }
 
 impl Receipt {
+    /// Standard AGP processed-resources archives are an external input.
+    /// Unlike the internal AAPT preview, exhaust the central directory,
+    /// reject duplicate names and require the actual manifest and table.
+    pub(super) fn gradle_preview(bytes: &[u8], release: &[u8]) -> Result<Self> {
+        let invalid = "invalid Gradle processed Android resources";
+        let dir = verify::directory_in_range(bytes, 2, 512).ok_or(invalid)?;
+        let mut receipt = Self { modules: digest(release), ..Self::default() };
+        let mut names = std::collections::HashSet::new();
+        for item in dir.entries(bytes, None, invalid) {
+            let item = item?;
+            if !names.insert(item.name) {
+                bail!("duplicate Gradle preview entry {}", item.name);
+            }
+            if item.name != "AndroidManifest.xml" {
+                if item.name == "resources.arsc" && item.method != 0 {
+                    bail!("Gradle resource table must be stored uncompressed");
+                }
+                receipt.record(&item)?;
+            }
+        }
+        if !names.contains("AndroidManifest.xml") || !names.contains("resources.arsc") {
+            bail!("Gradle processed resources missing manifest or table");
+        }
+        Ok(receipt)
+    }
+
     fn preview(bytes: &[u8], release: &[u8]) -> Result<Self> {
         let invalid = "invalid compiled Android resources";
         let dir = verify::directory_in_range(bytes, 2, 512).ok_or(invalid)?;

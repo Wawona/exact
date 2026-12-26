@@ -443,6 +443,33 @@ pub fn stage_hybrid(plan: &exact_plan::Plan, app: &Path, out: &Path) -> Result<(
     Ok((sources, min_sdk))
 }
 
+/// Bind a real, already-linked AGP processed-resources archive to the exact
+/// resolved plan/provider release. This does not admit an SDK manifest or APK.
+pub fn bind_gradle_resource_preview(
+    plan: &exact_plan::Plan, app: &Path, preview: &Path, out: &Path,
+) -> Result<()> {
+    let root = app.canonicalize().map_err(|e| e.to_string())?;
+    let parent = out.parent().ok_or("Missing fresh output parent")?
+        .canonicalize().map_err(|e| e.to_string())?;
+    if parent.starts_with(&root) || out.symlink_metadata().is_ok() {
+        bail!("Gradle resource binding requires a fresh output outside the app");
+    }
+    let release = local::release(&root, plan, Target::Android)?
+        .ok_or("Missing resolved Android provider release")?;
+    let archive = fs::read(preview).map_err(|e| e.to_string())?;
+    let inventory = serde_json::to_vec(&resources::Receipt::gradle_preview(&archive, &release)?)
+        .map_err(|e| e.to_string())?;
+    let tmp = tempfile::tempdir_in(&parent).map_err(|e| e.to_string())?;
+    let marker = release_class(&release, Some(&inventory));
+    write(tmp.path(), "release.kt", &format!(
+        "package exact.android.app\n\ninternal class {marker}\n"
+    ))?;
+    fs::write(tmp.path().join("ExactResources.json"), &inventory).map_err(|e| e.to_string())?;
+    fs::write(tmp.path().join("ExactModules.json"), release).map_err(|e| e.to_string())?;
+    fs::rename(tmp.path(), out).map_err(|e| format!("Publish Gradle resource binding: {e}"))?;
+    Ok(())
+}
+
 // The APK must contain the carrier compiled for these native inputs, even when a
 // previous build used the same provider package and the same Kotlin entry names.
 const RELEASE_CLASS: &str = "ExactModuleRelease_";

@@ -76,7 +76,7 @@ pub use hybrid_verify::{
     check_hybrid_entries, minimum_sdk, parse_verify_hybrid_args, verify_hybrid_apk, HybridSizes,
     HybridVerifyOptions,
 };
-pub use native_views::{export_gradle_sdk, stage_android_native_views, stage_hybrid};
+pub use native_views::{bind_gradle_resource_preview, export_gradle_sdk, stage_android_native_views, stage_hybrid};
 pub use world_table::{
     generate_world_table, parse_app_worlds, world_stem, Baker, GeneratedWorldTable, WorldSpec,
 };
