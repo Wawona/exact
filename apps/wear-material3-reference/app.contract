@@ -1,0 +1,22 @@
+use wear-material-screen from "local/wear-material3"
+
+routes nav:
+  home "/":
+    list "/list"
+
+component WearReference:
+  action showList:
+    nav = push(nav, "/list")
+  action leaveList:
+    nav = back(nav)
+  action itemActivated(value: string):
+    lastAction = value
+  state lastAction = ""
+  view:
+    main navigationBack="back" navigationKey=`${top(nav).id}` viewport-fit="cover" position="absolute" inset=0 background-color="#000000":
+      for entry in stack(nav) key=entry.id:
+        column navigationKey=`${entry.id}` position="absolute" inset=0:
+          if entry.name == "home":
+            wear-material-screen mode="headline" headline="From the Round world,\nHello, Android!" actionLabel="Show list" action=showList width="100%" height="100%"
+          if entry.name == "list":
+            wear-material-screen mode="list" headline="Header" cardTitle="Example Title" cardBody="Example Content\nMore Lines\nAnd More" itemLabel="Example Button" selected=itemActivated width="100%" height="100%"

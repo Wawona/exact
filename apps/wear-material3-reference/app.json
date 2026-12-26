@@ -1,0 +1,8 @@
+{
+  "name": "Wear Material Reference",
+  "app": {"id": "dev.exact.wearmaterialreference", "name": "Wear Material Reference"},
+  "theme_color":"#000000",
+  "background_color":"#000000",
+  "packages":["local/wear-material3"],
+  "host":{"android":{"wear":true,"minSdkVersion":29}}
+}
