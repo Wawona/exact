@@ -577,3 +577,61 @@ component Detail:
 
 #[cfg(test)]
 mod demo_matrix;
+
+/// One app-declared native child. Props are shared plan values, not host UI state.
+#[cfg(all(feature = "native-view-actions", exact_native))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeViewBinding {
+    pub target: NativeActionTarget,
+    pub package: String,
+    pub tag: String,
+    pub props: std::collections::BTreeMap<String,String>,
+}
+
+#[cfg(all(feature = "native-view-actions", exact_native))]
+impl<C: Calls,H: Http> Host<C,H> {
+    /// Resolve a visible native child against the actual plan declaration and
+    /// current scene payload. No toolkit provider is inferred from this row.
+    pub fn native_view_binding(&self, target:NativeActionTarget)->Result<NativeViewBinding,String>{
+        if target.scene!=self.native_scene_identity() || self.live_generation(target.node)!=Some(target.generation)
+            || !self.native_projection_visible(target.node,false) {
+            return Err("native view target no longer mounted".into());
+        }
+        let item=self.snapshot.item(target.node).ok_or("missing native view")?;
+        if Kind::of(item.node.kind)!=Some(Kind::NativeView){return Err("target is not a native view".into());}
+        let (_,data)=self.snapshot.row::<exact_scene::NativeViewData>(target.node).ok_or("missing native view payload")?;
+        let (tag,props)=data.split_once('\0').ok_or("invalid native view payload")?;
+        let plan=self.engine.plan();
+        let mut declarations=plan.views.iter().filter(|row|plan.str(row.tag)==tag);
+        let declaration=declarations.next().ok_or("undeclared native view")?;
+        if declarations.next().is_some(){return Err("ambiguous native view declaration".into());}
+        let props=serde_json::from_str(props).map_err(|e|format!("invalid native view props: {e}"))?;
+        Ok(NativeViewBinding{target,package:plan.str(declaration.package).to_owned(),tag:tag.to_owned(),props})
+    }
+
+    /// Native child events only from the shown current incarnation.
+    /// Exact validates the app-declared event name and typed payload.
+    pub fn dispatch_native_view_event(&mut self,target:NativeActionTarget,name:&str,args:Vec<serde_json::Value>)
+        ->Result<NativeActionResult,String>{
+        use NativeActionResult::*;
+        if !self.native_action_presented(target.scene) || self.live_generation(target.node)!=Some(target.generation){
+            return Ok(RejectedStale);
+        }
+        if self.native_view_binding(target).is_err() || !self.enabled(target.node) {
+            return Ok(RejectedUnavailable);
+        }
+        if name.is_empty() || name.len()>128 || args.len()>16 {return Ok(RejectedKind);}
+        let value=serde_json::json!({"exact:event":name,"args":args}).to_string();
+        if value.len()>65536 {return Ok(RejectedKind);}
+        let target=exact_scene::Target::new(self.snapshot.header.revision,target.node,target.generation);
+        if self.engine.post(Event::Native{target,kind:exact_scene::NativeEvent::Message,request:0,value})!=Verdict::Queued {
+            return Ok(RejectedKind);
+        }
+        match self.engine.run() {
+            Verdict::Accepted=>{self.settle()?;Ok(Applied)},
+            Verdict::Dropped=>{self.settle()?;Ok(RejectedStale)},
+            Verdict::CommitRefused=>{self.settle()?;Ok(RejectedKind)},
+            other=>Err(format!("unexpected native view event verdict {other:?}")),
+        }
+    }
+}

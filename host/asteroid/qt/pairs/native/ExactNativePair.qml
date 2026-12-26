@@ -54,6 +54,26 @@ Application {
             onToggleRequested: (token,node,generation,checked) => pairBridge.toggle(token,node,generation,checked)
         }
     }
+    // Independent registered fixture provider only. The reusable grid does
+    // not know these app-specific controls or event semantics.
+    Component {
+        id: nativeStatusProvider
+        LabeledActionButton {
+            property var rowData: ({props:{},node:0,generation:0,label:""})
+            property string presentationToken
+            signal viewRequested(string token,double node,double generation,string event,var args)
+            objectName: "native-action-" + rowData.node
+            Component.onCompleted: console.info("native registered fixture mounted")
+            Component.onDestruction: console.info("native registered fixture retired")
+            text: rowData.props.status || ""
+            icon: "ios-play"
+            Accessible.role: Accessible.Button
+            Accessible.name: rowData.label
+            Accessible.focusable: true
+            Accessible.onPressAction: viewRequested(presentationToken,rowData.node,rowData.generation,"changed",["Tapped"])
+            onClicked: viewRequested(presentationToken,rowData.node,rowData.generation,"changed",["Tapped"])
+        }
+    }
     Component {
         id: keypad
         ExactReferenceGrid {
@@ -64,7 +84,9 @@ Application {
             pageIndicators: pairBridge.pageIndicators
             gesture: pairBridge.gesture
             backgrounds: pairBridge.backgrounds
+            nativeViewFactories: ({"local/watch:local-s5-watch-watch-status": nativeStatusProvider})
             onPressRequested: (token,node,generation) => pairBridge.press(token,node,generation)
+            onViewRequested: (token,node,generation,event,args) => pairBridge.nativeViewEvent(token,node,generation,event,args)
             onSwipeBegin: (token,node,generation,x,y) => pairBridge.beginSwipe(token,node,generation,x,y)
             onSwipeMove: (x,y) => pairBridge.sampleSwipe(x,y)
             onSwipeEnd: (x,y) => pairBridge.endSwipe(x,y)

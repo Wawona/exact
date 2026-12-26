@@ -182,10 +182,18 @@ public:
     Q_INVOKABLE void toggle(const QString &token, double node, double generation, bool checked) {
         submitAction(token,node,generation,{{"type","toggle"},{"node",node},{"generation",generation},{"checked",checked}});
     }
-    void acknowledge() {
+    Q_INVOKABLE void nativeViewEvent(const QString &token,double node,double generation,const QString &event,const QVariantList &args) {
+        if(!presentationAcknowledged() || token!=currentToken) return;
+        const auto identity=actionIdentity(node,generation);
+        if(identity.value("kind")!="native-view") return;
+        actionInFlight=true;
+        send({{"type","view"},{"token",token},{"node",node},{"generation",generation},
+              {"event",event},{"args",QJsonArray::fromVariantList(args)}});
+    }
+    void acknowledge(const QJsonArray &mounts={}) {
         if (!ready() || sceneSerial == sentSerial) return;
         sentSerial = sceneSerial;
-        send({{"type","ack"},{"token",currentToken}});
+        send({{"type","ack"},{"token",currentToken},{"mounts",mounts}});
     }
     void receive() {
         while (process.canReadLine()) {
@@ -478,7 +486,25 @@ int main(int argc,char **argv){
         QTimer::singleShot(100,&app,capture);
     };
     QObject::connect(&view,&QQuickView::frameSwapped,&app,[&]{
-        if(!original){bridge.acknowledge();return;}
+        if(!original){
+            QJsonArray mounts;
+            for(const auto &entry:bridge.rows()){
+                const auto row=entry.toMap();
+                if(row.value("kind").toString()!="native-view")continue;
+                auto *mount=findVisualItem(view.rootObject(),QStringLiteral("native-view-")+row.value("node").toString());
+                if(!mount || !mount->property("providerReady").toBool()){
+                    qCritical()<<"registered native child did not mount";app.exit(29);return;
+                }
+                const auto r=row.value("rect").toList();
+                const auto measured=mount->mapRectToScene(QRectF(0,0,mount->width(),mount->height()));
+                if(r.size()!=4 || qAbs(measured.x()-r[0].toDouble())>0.1 || qAbs(measured.y()-r[1].toDouble())>0.1
+                    || qAbs(measured.width()-r[2].toDouble())>0.1 || qAbs(measured.height()-r[3].toDouble())>0.1){
+                    qCritical()<<"native child geometry mismatch"<<measured<<r;app.exit(29);return;
+                }
+                mounts.append(QJsonObject{{"node",row.value("node").toInt()},{"generation",row.value("generation").toInt()}});
+            }
+            bridge.acknowledge(mounts);return;
+        }
         if(captureScheduled || originalActionPending)return;
         if(nextAction<actions.size()){
             originalActionPending=true;
@@ -575,6 +601,21 @@ int main(int argc,char **argv){
             for(const auto &candidate:bridge.rows()){
                 const auto row=candidate.toMap();
                 if(row.value("kind").toString()=="text") continue;
+                if(row.value("kind").toString()=="native-view"){
+                    // Fixture-specific verification stays here, outside the
+                    // reusable native provider admission and acknowledgement.
+                    if(row.value("tag").toString()!="local-s5-watch-watch-status")continue;
+                    auto *child=findVisualItem(view.rootObject(),QStringLiteral("native-action-")+row.value("node").toString());
+                    auto *iface=child?QAccessible::queryAccessibleInterface(child):nullptr;
+                    if(!iface || iface->role()!=QAccessible::Button || iface->text(QAccessible::Name)!=row.value("label").toString()){
+                        qCritical()<<"native fixture accessibility mismatch";app.exit(29);return;
+                    }
+                    if(child->property("text").toString()!=row.value("props").toMap().value("status").toString()){
+                        qCritical()<<"native fixture property did not update from shared plan";app.exit(29);return;
+                    }
+                    qInfo()<<"actual mounted native child"<<row.value("tag").toString()<<row.value("props").toMap();
+                    continue;
+                }
                 const auto name=QStringLiteral("native-action-")+row.value("node").toString();
                 auto *item=findVisualItem(view.rootObject(),name);
                 const auto r=row.value("rect").toList();

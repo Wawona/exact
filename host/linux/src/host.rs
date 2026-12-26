@@ -1616,3 +1616,6 @@ pub(crate) fn viewport(size: (u32, u32)) -> Viewport {
         font: font::SIZE,
     }
 }
+
+#[cfg(all(feature = "native-view-actions", exact_native))]
+pub use native_actions::NativeViewBinding;

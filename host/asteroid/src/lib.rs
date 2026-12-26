@@ -14,6 +14,10 @@ mod band_calls;
 mod swipe;
 mod scroll;
 mod pager;
+#[cfg(all(feature = "native-views", exact_native))]
+mod native_views;
+#[cfg(all(feature = "native-views", exact_native))]
+pub use native_views::{NativeViewRegistry,NativeViewMount};
 pub use pager::NativePageIndicator;
 pub use scroll::{NativeScrollRow, NativeScrollScene, NativeScrollTarget};
 pub use swipe::{NativeSwipePoint, NativeSwipeTarget};
@@ -86,6 +90,8 @@ pub struct WatchSession<C: Calls = (), H: Http = ()> {
     host: Host<C, H>,
     region: WatchRegion,
     pending_native_list: Option<(NativeSceneIdentity, Painted)>,
+    #[cfg(all(feature = "native-views", exact_native))]
+    pending_native_view_receipts: bool,
     pending_scroll_guard: Option<scroll::ScrollGuard>,
     presented_scroll_guard: Option<scroll::ScrollGuard>,
     band_region: Option<std::rc::Rc<std::cell::RefCell<WatchRegion>>>,
@@ -125,6 +131,8 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
             host,
             region,
             pending_native_list: None,
+            #[cfg(all(feature = "native-views", exact_native))]
+            pending_native_view_receipts: false,
             pending_scroll_guard: None,
             presented_scroll_guard: None,
             band_region: None,
@@ -164,6 +172,8 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
             host,
             region,
             pending_native_list: None,
+            #[cfg(all(feature = "native-views", exact_native))]
+            pending_native_view_receipts: false,
             pending_scroll_guard: None,
             presented_scroll_guard: None,
             band_region: None,
@@ -326,6 +336,25 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
     pub fn stage_native_grid_scene(&mut self)
         -> Result<(NativeListModel, Vec<Rect>, Vec<(Rect, u32)>,
             std::collections::HashMap<u32, Vec<NativeCaptionRun>>), String> {
+        self.stage_native_grid_internal(
+            #[cfg(all(feature = "native-views", exact_native))]
+            None)
+    }
+    /// Explicit configured native view provider admission. Unregistered
+    /// children remain refusals; actual toolkit mounted receipts are required.
+    #[cfg(all(feature = "native-views", exact_native))]
+    pub fn stage_native_grid_with_views(&mut self,registry:&mut NativeViewRegistry)
+        -> Result<(NativeListModel, Vec<Rect>, Vec<(Rect,u32)>,
+            std::collections::HashMap<u32,Vec<NativeCaptionRun>>),String>{
+        self.stage_native_grid_internal(Some(registry))
+    }
+    fn stage_native_grid_internal(&mut self,
+        #[cfg(all(feature = "native-views", exact_native))]
+        mut registry:Option<&mut NativeViewRegistry>)
+        -> Result<(NativeListModel, Vec<Rect>, Vec<(Rect,u32)>,
+            std::collections::HashMap<u32,Vec<NativeCaptionRun>>),String>{
+        #[cfg(all(feature = "native-views", exact_native))]
+        let mut mounts=Vec::new();
         if self.pending_native_list.is_some() {
             return Err("native grid frame already pending".into());
         }
@@ -347,6 +376,15 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
                 NativeListItem::Text { node, .. } => (*node, false),
                 NativeListItem::Action(row) if matches!(row.kind, NativeActionKind::Command) => {
                     (row.target.node, true)
+                }
+                #[cfg(all(feature = "native-views", exact_native))]
+                NativeListItem::Action(row) if registry.is_some() && matches!(row.kind,NativeActionKind::Unsupported{..}) => {
+                    let provider=registry.as_ref().ok_or("native view provider not registered")?;
+                    let binding=self.host.native_view_binding(row.target)?;
+                    if !provider.admits(&binding){return Err(format!("unregistered native view {}",binding.tag));}
+                    let rect=*boxes.get(&row.target.node).ok_or("missing native view layout")?;
+                    mounts.push(NativeViewMount{binding,rect});
+                    (row.target.node,false)
                 }
                 _ => return Err("unsupported native grid content".into()),
             };
@@ -442,6 +480,8 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
                 .box_paint(self.host.snapshot(), node)?.background_light;
             (background & 255 == 255).then_some((rect, background))
         }).collect();
+        #[cfg(all(feature = "native-views", exact_native))]
+        if let Some(registry)=registry.as_mut(){registry.stage(model.scene,mounts)?;self.pending_native_view_receipts=true;}
         self.host.hold_presentation();
         self.pending_scroll_guard = None;
         self.pending_native_list = Some((model.scene, staged));
@@ -451,6 +491,11 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
     /// Complete the native reference presentation only for its exact scene.
     /// Stale tokens leave the current pending native frame untouched.
     pub fn acknowledge_native_list(&mut self, token: NativeSceneIdentity) -> Result<(), String> {
+        #[cfg(all(feature = "native-views", exact_native))]
+        if self.pending_native_view_receipts{return Err("native view receipts required".into());}
+        self.finish_native_presentation(token)
+    }
+    fn finish_native_presentation(&mut self,token:NativeSceneIdentity)->Result<(),String>{
         if !self
             .pending_native_list
             .as_ref()
@@ -463,8 +508,28 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
             .take()
             .expect("validated pending native list");
         self.host.present(staged)?;
+        #[cfg(all(feature = "native-views", exact_native))]
+        {self.pending_native_view_receipts=false;}
         self.presented_scroll_guard=self.pending_scroll_guard.take();
         Ok(())
+    }
+
+    /// Acknowledge a native child scene only after each actual toolkit mount.
+    #[cfg(all(feature = "native-views", exact_native))]
+    pub fn acknowledge_native_views(&mut self,registry:&mut NativeViewRegistry,scene:NativeSceneIdentity,actual:&[(u32,u32)])->Result<(),String>{
+        if !self.pending_native_view_receipts{return Err("no native view frame pending".into());}
+        registry.validate_mounts(scene,actual)?;
+        self.finish_native_presentation(scene)?;
+        registry.acknowledge(scene,actual)
+    }
+
+    /// Deliver an app-owned native child event through the actual shown lease.
+    #[cfg(all(feature = "native-views", exact_native))]
+    pub fn native_view_event(&mut self,registry:&NativeViewRegistry,target:NativeActionTarget,name:&str,args:Vec<serde_json::Value>)->Result<NativeActionResult,String>{
+        if self.pending_native_list.is_some(){return Ok(NativeActionResult::RejectedStale);}
+        let verdict=registry.authorize(target);
+        if verdict!=NativeActionResult::Applied{return Ok(verdict);}
+        self.host.dispatch_native_view_event(target,name,args)
     }
 
     /// Apply the actual toolkit appearance before staging a native frame.

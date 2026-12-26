@@ -160,6 +160,34 @@ shader_gate() {
 if [ "${EXACT_RUN_NATIVE_SHADER:-0}" = 1 ]; then
   run_gate native_shader shader_gate
 fi
+native_view_gate() {
+  local target="$work/native-view-target"
+  local out="$work/captures/native-views"
+  mkdir -p "$out"
+  (cd "$exact" && RUSTFLAGS="--cfg exact_native" CARGO_TARGET_DIR="$target" cargo +1.101.0 test --locked -p exact-asteroid --features native-views --lib native_views::tests) 2>&1 | tee "$out/rust-view-tests.log"
+  (cd "$exact" && RUSTFLAGS="--cfg exact_native" CARGO_TARGET_DIR="$target" cargo +1.101.0 build --locked -p exact-asteroid --features native-views --example native_view_driver) 2>&1 | tee "$out/rust-view-driver.log"
+  local view_driver="$target/debug/examples/native_view_driver"
+  local fixture="$here/view-fixture/app.contract"
+  "$runner" --exact-grid "$view_driver" "$fixture" "$out/initial.png" Ready 2>&1 | tee "$out/initial.log"
+  "$runner" --exact-grid "$view_driver" "$fixture" "$out/changed.png" Tapped "Native status" 2>&1 | tee "$out/changed.log"
+  "$runner" --exact-grid "$view_driver" "$fixture" "$out/retired.png" Tapped "Native status" Retire 2>&1 | tee "$out/retired.log"
+  "$runner" --exact-grid "$view_driver" "$fixture" "$out/remounted.png" Tapped "Native status" Retire Restore 2>&1 | tee "$out/remounted.log"
+  test "$(grep -c 'native pair result "Applied"' "$out/changed.log")" = 1
+  test "$(grep -c 'native pair result "Applied"' "$out/retired.log")" = 2
+  test "$(grep -c 'native pair result "Applied"' "$out/remounted.log")" = 3
+  test "$(grep -c 'native registered fixture mounted' "$out/changed.log")" = 1
+  test "$(grep -c 'native registered fixture mounted' "$out/remounted.log")" = 2
+  grep -q 'native registered fixture retired' "$out/retired.log"
+  local refused=0
+  EXACT_VIEW_FIXTURE_DISABLE_PROVIDER=1 "$runner" --exact-grid "$view_driver" "$fixture" "$out/unregistered.png" Ready >"$out/unregistered.log" 2>&1 || refused=$?
+  test "$refused" = 5
+  test ! -f "$out/unregistered.png"
+  grep -q 'unregistered native view' "$out/unregistered.log"
+  sha256sum "$out/"*.png "$out/"*.log | tee "$out/sha256.txt"
+}
+if [ "${EXACT_RUN_NATIVE_VIEW:-0}" = 1 ]; then
+  run_gate native_view native_view_gate
+fi
 if [ -n "${EXACT_PRODUCT_SOURCE:-}" ]; then
   run_gate actual_product bash "$here/verify-wawona-product.sh" "$EXACT_PRODUCT_SOURCE" "$work/captures/actual-product" "$runner" square-240
 fi

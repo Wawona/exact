@@ -1,0 +1,4 @@
+module:
+  view watch-status:
+    prop status: string
+    event changed(value: string)

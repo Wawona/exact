@@ -19,3 +19,13 @@ exact-linux = { path = "../linux", features = ["native-actions"] }
 
 [dev-dependencies]
 contract = { path = "../../contract/cli" }
+
+[features]
+native-views = ["exact-linux/native-view-actions"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(exact_native)'] }
+
+[[example]]
+name = "native_view_driver"
+required-features = ["native-views"]

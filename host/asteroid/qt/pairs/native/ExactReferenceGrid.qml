@@ -13,7 +13,9 @@ Item {
     required property var pageIndicators
     required property var gesture
     required property var backgrounds
+    required property var nativeViewFactories
     signal pressRequested(string token, double node, double generation)
+    signal viewRequested(string token,double node,double generation,string event,var args)
     signal swipeBegin(string token,double node,double generation,double x,double y)
     signal swipeMove(double x,double y)
     signal swipeEnd(double x,double y)
@@ -43,7 +45,29 @@ Item {
             y: rowData.rect[1]
             width: rowData.rect[2]
             height: rowData.rect[3]
-            sourceComponent: rowData.kind === "text" ? readout : key
+            sourceComponent: rowData.kind === "text" ? readout : (rowData.kind === "native-view" ? provider : key)
+            Component {
+                id: provider
+                Item {
+                    id: mount
+                    objectName: "native-view-" + cell.rowData.node
+                    clip: true
+                    readonly property bool providerReady: fixture.status === Loader.Ready && fixture.item !== null
+                    Loader {
+                        id: fixture
+                        anchors.fill: parent
+                        sourceComponent: root.nativeViewFactories[cell.rowData.package + ":" + cell.rowData.tag] || null
+                    }
+                    Binding { target: fixture.item; property: "rowData"; value: cell.rowData; when: fixture.item !== null }
+                    Binding { target: fixture.item; property: "presentationToken"; value: root.presentationToken; when: fixture.item !== null }
+                    Connections {
+                        target: fixture.item
+                        function onViewRequested(token,node,generation,event,args) {
+                            root.viewRequested(token,node,generation,event,args)
+                        }
+                    }
+                }
+            }
             Component {
                 id: readout
                 Label {

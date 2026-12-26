@@ -74,3 +74,6 @@ pub use host::{NativeActionKind, NativeActionModel, NativeActionRequest, NativeA
 pub use keys::{Held, Key, Keys};
 pub use paint::Painted;
 pub use remote::Direction;
+
+#[cfg(all(feature = "native-view-actions", exact_native))]
+pub use host::NativeViewBinding;
