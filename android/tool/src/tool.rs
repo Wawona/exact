@@ -73,7 +73,7 @@ pub use game::{
 #[cfg(windows)]
 pub use hybrid_verify::{bundled_image, check_resource_plan, package_hybrid, package_hybrid_to};
 pub use hybrid_verify::{
-    check_hybrid_entries, minimum_sdk, parse_verify_hybrid_args, verify_hybrid_apk, HybridSizes,
+    check_hybrid_entries, minimum_sdk, parse_verify_hybrid_args, verify_hybrid_apk, verify_gradle_reference_payload, HybridSizes,
     HybridVerifyOptions,
 };
 pub use native_views::{bind_gradle_resource_preview, export_gradle_sdk, stage_gradle_provider_sources, stage_android_native_views, stage_hybrid};

@@ -660,6 +660,66 @@ fn hybrid_directory(apk: impl Read + Seek) -> Result<verify::Directory> {
     Ok(dir)
 }
 
+/// Targeted standard-AGP reference payload audit. Kept distinct from the
+/// existing strict custom hybrid packaging verifier. Cryptographic signature,
+/// final binary manifest and alignment are independently checked by SDK tools.
+pub fn verify_gradle_reference_payload(apk: &Path, host: &Path) -> Result<()> {
+    let bytes = fs::read(apk).map_err(|e| format!("read APK: {e}"))?;
+    let dir = hybrid_directory(Cursor::new(&bytes))?;
+    let block = dir.signature(&bytes).ok_or("missing APK signature block")?;
+    let mut resources = native_views::resources::Receipt::default();
+    let mut seen = HashSet::new();
+    let mut dex_entries = Vec::new();
+    let expected_assets: BTreeMap<_, _> = [HYBRID_PLAN, HYBRID_ADMISSION, MODULES, INVENTORY]
+        .into_iter().map(|name| fs::read(host.join(name))
+            .map(|bytes| (name, bytes)).map_err(|e| e.to_string()))
+        .collect::<Result<_>>()?;
+    let native_name = "lib/x86_64/libexact_android.so";
+    let sdk_native_name = "lib/x86_64/libandroidx.graphics.path.so";
+    let expected_native = fs::read(host.join(native_name)).map_err(|e| e.to_string())?;
+    for item in dir.entries(&bytes, Some((block, "AGP APK ZIP data descriptors refused")), INVALID_ZIP) {
+        let item = item?;
+        if !seen.insert(item.name) { bail!("duplicate AGP APK entry {}", item.name); }
+        if let Some(expected) = expected_assets.get(item.name) {
+            item.require_stored("AGP noCompress")?;
+            if item.data != expected.as_slice() { bail!("actual host asset mismatch {}", item.name); }
+        } else if item.name == "resources.arsc" || item.name.starts_with("res/") {
+            if item.name == "resources.arsc" { item.require_stored("AGP stored resource table")?; }
+            resources.record(&item)?;
+        } else if let Some(index) = dex_entry_index(item.name) {
+            item.require_stored("AGP noCompress dex")?;
+            dex_entries.push((index, item.data));
+        } else if item.name.starts_with("lib/") {
+            item.require_stored("AGP uncompressed native ELF")?;
+            if item.name != native_name && item.name != sdk_native_name {
+                bail!("unexpected AGP native member {}", item.name);
+            }
+            elf_for_abi(item.data, AndroidAbi::X86_64)?;
+            if item.name == native_name && item.data != expected_native.as_slice() { bail!("actual exported Exact ELF changed"); }
+        } else if item.name == "assets/dexopt/baseline.prof" || item.name == "assets/dexopt/baseline.profm" {
+            if item.data.is_empty() { bail!("empty actual AGP baseline profile"); }
+        }
+    }
+    for required in [HYBRID_PLAN, HYBRID_ADMISSION, MODULES, INVENTORY, "AndroidManifest.xml",
+        "resources.arsc", native_name, sdk_native_name,
+        "assets/dexopt/baseline.prof", "assets/dexopt/baseline.profm"] {
+        if !seen.contains(required) { bail!("missing actual AGP APK entry {required}"); }
+    }
+    resources.verify(Some(expected_assets[INVENTORY].as_slice()), Some(expected_assets[MODULES].as_slice()))?;
+    let plan = exact_plan::Plan::decode(&expected_assets[HYBRID_PLAN]).map_err(|e| e.to_string())?;
+    if !plan.package_extensions().into_values().any(|id| id == "local/wear-material3") {
+        bail!("reference native provider not present in actual Exact plan");
+    }
+    order_dex(&mut dex_entries)?;
+    let mut classes=HashSet::new();
+    for (_, dex) in dex_entries { game::collect_dex_classes(dex, &mut classes)?; }
+    native_views::check_release_class(&classes, Some(expected_assets[MODULES].as_slice()), Some(expected_assets[INVENTORY].as_slice()))?;
+    for class in [HYBRID_ACTIVITY, NATIVE_VIEW_ENTRY_CLASS, "exact.android.ExactApplication"] {
+        if !classes.contains(class) { bail!("missing required actual AGP DEX class {class}"); }
+    }
+    Ok(())
+}
+
 /// Verify a hybrid or embedded-world APK end to end using live SDK tools.
 pub fn verify_hybrid_apk(options: &HybridVerifyOptions) -> Result<HybridSizes> {
     let expected = resolve_expectations(options)?;

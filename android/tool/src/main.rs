@@ -5,7 +5,7 @@ use exact_android_tool::{
 use std::path::Path;
 use std::process::ExitCode;
 
-const USAGE: &str = "use exact-android-tool preflight, exact-android-tool package-hybrid <stage> <app-dir> (Windows), exact-android-tool build <hello|reference> <build-directory>, exact-android-tool game <build-directory>, exact-android-tool gen-world-table <app-dir> <out-dir>, exact-android-tool ibex-links <bytecode>, exact-android-tool gen-launch-exls <plan-file> <out-file>, exact-android-tool bake-vectors <plan-file> <out-file>, exact-android-tool stage-native-views <plan-file> <app-dir> <out-dir>, exact-android-tool export-gradle-sdk <app-dir> <local/package> <out-dir>, exact-android-tool stage-gradle-provider-sources <plan-file> <app-dir> <out-dir>, exact-android-tool bind-gradle-resources <plan-file> <app-dir> <processed-resources.ap_> <out-dir>, exact-android-tool check-hybrid-entries <apk>, or exact-android-tool verify-hybrid <apk> [--abi <arm64-v8a|x86_64>] [--app-dir <dir>] [--package <pkg>] [--expect-world <name> | --no-world] [--expect-native-views | --no-native-views] [--unstripped-android <so>] [--unstripped-surface <so>] [--allow-cleartext] [--expect-dynamic-colours]";
+const USAGE: &str = "use exact-android-tool preflight, exact-android-tool package-hybrid <stage> <app-dir> (Windows), exact-android-tool build <hello|reference> <build-directory>, exact-android-tool game <build-directory>, exact-android-tool gen-world-table <app-dir> <out-dir>, exact-android-tool ibex-links <bytecode>, exact-android-tool gen-launch-exls <plan-file> <out-file>, exact-android-tool bake-vectors <plan-file> <out-file>, exact-android-tool stage-native-views <plan-file> <app-dir> <out-dir>, exact-android-tool export-gradle-sdk <app-dir> <local/package> <out-dir>, exact-android-tool stage-gradle-provider-sources <plan-file> <app-dir> <out-dir>, exact-android-tool bind-gradle-resources <plan-file> <app-dir> <processed-resources.ap_> <out-dir>, exact-android-tool verify-gradle-reference-payload <apk> <canonical-host>, exact-android-tool check-hybrid-entries <apk>, or exact-android-tool verify-hybrid <apk> [--abi <arm64-v8a|x86_64>] [--app-dir <dir>] [--package <pkg>] [--expect-world <name> | --no-world] [--expect-native-views | --no-native-views] [--unstripped-android <so>] [--unstripped-surface <so>] [--allow-cleartext] [--expect-dynamic-colours]";
 
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -117,6 +117,10 @@ fn run() -> Result<()> {
             let stage = Path::new(stage);
             let sizes = exact_android_tool::package_hybrid(stage, Path::new(app))?;
             println!("{} {sizes:?}", stage.join("signed.apk").display());
+        }
+        [command, apk, host] if command == "verify-gradle-reference-payload" => {
+            exact_android_tool::verify_gradle_reference_payload(Path::new(apk), Path::new(host))?;
+            println!("actual_gradle_reference_bound_payload=verified");
         }
         [command, apk] if command == "check-hybrid-entries" => {
             exact_android_tool::check_hybrid_entries(Path::new(apk))?;

@@ -53,6 +53,36 @@ require(input("artifacts").listFiles()?.sortedBy { it.name } == artifacts.sorted
     "Unexpected SDK artifacts outside the admitted closure"
 }
 
+// Optional canonical host export is separate from the SDK dependency
+// closure. Bind all actual output bytes before allowing AGP consumption.
+val hostRoot = providers.gradleProperty("exactHostInput").orNull?.let { file(it).canonicalFile }
+val hostJars = hostRoot?.let { host ->
+    require(host.isDirectory && appId == "dev.exact.wearmaterialreference" && abi == "x86_64")
+    require(host.resolve("UNPACKAGED-HOST").readText().contains("package=not-run; runtime=not-run"))
+    require(host.resolve("required-sdk-artifacts.tsv").readBytes().contentEquals(input("artifacts.tsv").readBytes()))
+    val rows = host.resolve("sha256.txt").readLines().associate { line ->
+        val match = Regex("([a-f0-9]{64})  \\./([a-zA-Z0-9_./-]+)").matchEntire(line)
+            ?: error("Invalid host receipt row")
+        val path = match.groupValues[2]
+        require(path.split('/').all { it.isNotEmpty() && it != "." && it != ".." })
+        path to match.groupValues[1]
+    }
+    require(rows.size == host.resolve("sha256.txt").readLines().size)
+    val actual = host.walkTopDown().filter { it.isFile && it != host.resolve("sha256.txt") }
+        .map { it.relativeTo(host).invariantSeparatorsPath }.toSet()
+    require(actual == rows.keys)
+    for ((path, digest) in rows) {
+        val file = host.resolve(path)
+        require(file.isFile && !Files.isSymbolicLink(file.toPath()) && sha(file) == digest) {
+            "Canonical host output mismatch: $path"
+        }
+    }
+    require(setOf("app-classes.jar", "app-modules.jar", "assets/app.plan",
+        "assets/ExactModules.json", "assets/ExactResources.json",
+        "lib/x86_64/libexact_android.so").all { it in rows })
+    listOf(host.resolve("app-classes.jar"), host.resolve("app-modules.jar"))
+} ?: emptyList()
+
 android {
     // Packaging consumes already compiled Kotlin/JVM artifacts and the one
     // admitted stdlib. Avoid AGP injecting its unrelated default KGP/runtime.
@@ -73,6 +103,10 @@ android {
         java.srcDir(input("java"))
         assets.srcDir(input("assets"))
         jniLibs.srcDir(input("jniLibs"))
+        hostRoot?.let { host ->
+            assets.srcDir(host.resolve("assets"))
+            jniLibs.srcDir(host.resolve("lib"))
+        }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -85,8 +119,11 @@ android {
         proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), input("proguard-rules.pro"))
     }
     androidResources.noCompress += listOf("plan", "ibc", "bin", "exls", "json", "name", "shaders", "assets")
+    if (hostRoot != null) androidResources.noCompress += "dex"
     packaging {
         jniLibs.useLegacyPackaging = false
+        // The already-linked Exact native artifact must remain byte-identical.
+        if (hostRoot != null) jniLibs.keepDebugSymbols += "**/libexact_android.so"
         // Preserve license/notice contributions if multiple libraries carry one path.
         resources.merges += setOf("META-INF/AL2.0", "META-INF/LGPL2.1", "META-INF/LICENSE*", "META-INF/NOTICE*")
     }
@@ -94,6 +131,7 @@ android {
 dependencyLocking { lockAllConfigurations() }
 dependencies {
     implementation(files(artifacts))
+    if (hostJars.isNotEmpty()) implementation(files(hostJars))
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
 }
 
