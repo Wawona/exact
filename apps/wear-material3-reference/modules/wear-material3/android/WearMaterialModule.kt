@@ -17,7 +17,7 @@ private class WearMaterialInstance(
 ) : ExactNativeInstance(events) {
     private val screen = WearMaterialScreen(
         module.androidContext as? Activity ?: error("Wear material requires the active Android Activity"),
-        onAction = { events.event("action") },
+        onAction = { events.event("edgePressed") },
         onSelected = { events.event("selected", it) },
     )
     override val view: ExactNativeView get() = screen.view

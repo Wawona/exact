@@ -6,5 +6,5 @@ module:
     prop cardTitle: string = ""
     prop cardBody: string = ""
     prop itemLabel: string = ""
-    event action()
+    event edgePressed()
     event selected(value: string)
