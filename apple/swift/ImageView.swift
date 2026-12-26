@@ -242,8 +242,14 @@ final class SceneImageView: UIImageView {
     }
     if kind == 2, !source.isEmpty, changed || self.symbolFont != symbolFont {
       self.symbolFont = symbolFont
-      let configuration = symbolFont.map { UIImage.SymbolConfiguration(font: $0) }
+      let isDisclosureChevron =
+        source == "chevron.down" || source == "chevron.forward" || source == "chevron.right"
+      let configuration: UIImage.SymbolConfiguration? =
+        isDisclosureChevron
+        ? UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+        : symbolFont.map { UIImage.SymbolConfiguration(font: $0) }
       func symbol() -> UIImage? { UIImage(systemName: source, withConfiguration: configuration) }
+      if isDisclosureChevron { contentMode = .scaleAspectFit }
       #if VECTORS
         displayedImage = template(initialSize ?? bounds.size) ?? symbol()
       #else
