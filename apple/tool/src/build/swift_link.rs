@@ -967,6 +967,7 @@ fn link_and_finalize(
         &mut args,
     )?;
     sdui::link_if_selected(&root(), ctx.hooks.sdui, simulator, ctx.out, &mut args)?;
+    append_host_ios_link(ctx.app_dir, &mut args)?;
     args.push("-liconv".into());
     // LLP 1177.013: re-read on a new OS/device; withdraw below 15 ms paired saving,
     // above 5% unexplained first-commit image growth, or on changed byte/memory cost.
@@ -1183,6 +1184,43 @@ pub(super) fn entitle_simulator(
         return Ok(SimulatorEntitlements { dir: Some(dir) });
     }
     Ok(SimulatorEntitlements { dir: None })
+}
+
+fn append_host_ios_link(app_dir: &Path, args: &mut Vec<String>) -> Result<()> {
+    let manifest_path = app_dir.join("app.json");
+    if !manifest_path.is_file() {
+        return Ok(());
+    }
+    let raw = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("read {}: {e}", manifest_path.display()))?;
+    let json: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("parse {}: {e}", manifest_path.display()))?;
+    let Some(link_val) = json.pointer("/host/ios/link") else {
+        return Ok(());
+    };
+    let tokens = link_val
+        .as_array()
+        .ok_or("host.ios.link must be an array of linker flag strings")?;
+    if tokens.is_empty() {
+        return Ok(());
+    }
+    if let Ok(dirs) = std::env::var("EXACT_IOS_LIB_DIRS") {
+        for entry in dirs.split(':').filter(|s| !s.is_empty()) {
+            let dir = Path::new(entry);
+            reject_if!(!dir.is_dir() => "EXACT_IOS_LIB_DIRS entry is not a directory: {entry}");
+            args.extend(["-L".into(), entry.to_owned()]);
+        }
+    }
+    for token in tokens {
+        let s = token
+            .as_str()
+            .ok_or("host.ios.link entries must be strings")?;
+        reject_if!(s.is_empty() => "host.ios.link entry cannot be empty");
+        reject_if!(s.starts_with("/Users/") || s.contains("/nix/store/") =>
+            format!("host.ios.link must not contain workstation or nix-store paths: {s}").into());
+        args.push(s.to_owned());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

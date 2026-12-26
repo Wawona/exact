@@ -1775,6 +1775,15 @@
               "description": "iOS CFBundleVersion override (defaults to app.buildNumber, else \"1\").",
               "x-ios-impact": "stamp-plist"
             },
+            "link": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "description": "Extra linker and framework tokens passed to the final iOS Swift link for app-owned native modules. Library search directories come from EXACT_IOS_LIB_DIRS.",
+              "x-ios-impact": "native-binary"
+            },
             "deviceFamily": {
               "type": "array",
               "minItems": 1,

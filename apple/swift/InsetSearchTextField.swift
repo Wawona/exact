@@ -4,6 +4,30 @@ final class InsetSearchTextField: UISearchTextField, PaddedField {
   var contentInsets = UIEdgeInsets.zero
   private var insetting = false
 
+  override init(frame: CGRect) {
+    super.init(frame: frame)
+    ensureSearchAffordances()
+  }
+
+  required init?(coder: NSCoder) {
+    super.init(coder: coder)
+    ensureSearchAffordances()
+  }
+
+  private func ensureSearchAffordances() {
+    clearButtonMode = .whileEditing
+    if leftView == nil {
+      let config = UIImage.SymbolConfiguration(pointSize: 13, weight: .regular)
+      let icon = UIImageView(image: UIImage(systemName: "magnifyingglass", withConfiguration: config))
+      icon.tintColor = .secondaryLabel
+      icon.contentMode = .scaleAspectFit
+      icon.frame = CGRect(x: 0, y: 0, width: 18, height: 18)
+      icon.isAccessibilityElement = false
+      leftView = icon
+    }
+    leftViewMode = .always
+  }
+
   // UIKit asks for other rectangles while measuring one. Inset only the outer call.
   private func withContentBounds(_ bounds: CGRect, _ body: (CGRect) -> CGRect) -> CGRect {
     guard !insetting, contentInsets != .zero else { return body(bounds) }

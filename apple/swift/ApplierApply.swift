@@ -663,11 +663,20 @@ extension SessionView {
     #endif
     for id in gates {
       guard let view = views[id], let n = snapshot.node(id) else { continue }
-      // Never let a `display: none` container paint collapsed children at (0, 0) on UIKit.
-      if let authoredRow: ExactSceneAuthored = snapshot.row(id, .authored),
-        (authoredRow.state & SceneState.displayNone) != 0, !view.isHidden
-      {
-        view.isHidden = true
+      // Toggle `isHidden` strictly for nodes whose authored state sets `displayNone`
+      // so `true -> false -> true` transitions restore visibility without clobbering
+      // unrelated hidden owners.
+      let authoredDisplayNone: Bool = {
+        guard let authoredRow: ExactSceneAuthored = snapshot.row(id, .authored) else {
+          return false
+        }
+        return (authoredRow.state & SceneState.displayNone) != 0
+      }()
+      if authoredDisplayNone {
+        displayNoneHidden.insert(id)
+        if !view.isHidden { view.isHidden = true }
+      } else if displayNoneHidden.remove(id) != nil, view.isHidden {
+        view.isHidden = false
       }
       if nativeSearchField(view) {
         applySearchGate(view, snapshot, n)
@@ -1047,11 +1056,19 @@ extension SessionView {
       bindButtonMenu(self, view, n)
       if !skipAccess { syncAccess(view, id, n, snapshot) }
     }
-    if let view = views[id],
-      let authoredRow: ExactSceneAuthored = snapshot.row(id, .authored),
-      (authoredRow.state & SceneState.displayNone) != 0, !view.isHidden
-    {
-      view.isHidden = true
+    if let view = views[id] {
+      let authoredDisplayNone: Bool = {
+        guard let authoredRow: ExactSceneAuthored = snapshot.row(id, .authored) else {
+          return false
+        }
+        return (authoredRow.state & SceneState.displayNone) != 0
+      }()
+      if authoredDisplayNone {
+        displayNoneHidden.insert(id)
+        if !view.isHidden { view.isHidden = true }
+      } else if displayNoneHidden.remove(id) != nil, view.isHidden {
+        view.isHidden = false
+      }
     }
     style(id)
     if let label = views[id] as? UILabel { applyLabel(label, id) }
