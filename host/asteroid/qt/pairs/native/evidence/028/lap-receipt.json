@@ -1,0 +1,21 @@
+{
+  "scope": "actual desktop native Qt stopwatch laps, page switch, two split records and return; no physical watch",
+  "lap_labels": [
+    "-00.5",
+    "00.0s",
+    "00.3s",
+    "00.8s",
+    "L1",
+    "L2",
+    "L3",
+    "Record lap"
+  ],
+  "native_lap_taps": 2,
+  "native_swipe_return": true,
+  "sha256": {
+    "exact-stopwatch-laps.png": "77e6a1f651be72f7232f73d587db23fe82a9c6916e721a1a72c849ecc757ad5b",
+    "exact-stopwatch-return.png": "52ecdef2ae9c1a86258dc1e036bc8c04115b7207bdbe72753ef2610ae1be0ffa",
+    "exact-laps.log": "b9079e49a141a5fa80a3c266fda15cdf90694643f50f12ffc2575530a40c3b66",
+    "exact-return.log": "9b925e2d28ccea9537b46d0bc88d6a22a3bb5d246277200f29f602e1fbd37aa5"
+  }
+}

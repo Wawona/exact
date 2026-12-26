@@ -1,0 +1,27 @@
+{
+  "scope": "actual native Qt Quick software OpenGL via Mesa llvmpipe, not physical GPU/watch",
+  "sample_rect": [
+    12,
+    12,
+    228,
+    90
+  ],
+  "min_distinct_rgb_exclusive": 16,
+  "distinct_rgb": [
+    29,
+    29
+  ],
+  "rgb_mean_absolute_error": [
+    0.1256423611111111,
+    0.0559375,
+    0.0203125
+  ],
+  "different_pixels": 731,
+  "sha256": {
+    "stock-hello.png": "e790db99f5911338fa004872ef43bc3346133690e06e36b0879b9758dc12e6cb",
+    "exact-hello.png": "33ec45759773cd00cbcd7db09f9d7cd06ad53494bc5af7954178225d48ef8285",
+    "stock.log": "242d41a9113cf65bef6e139f659f0849b84817d3601535afba993b82365f3026",
+    "exact.log": "38f079ee367d5cff589543658ec52612ce5237f013cf41660775cf9cc00bc35f",
+    "glxinfo.log": "b658c563b55e773cf65c1f363b66cc00c7ac6fbbc9f501eaef1b1ba4788b08b7"
+  }
+}
