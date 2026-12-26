@@ -71,7 +71,10 @@ impl<C:Calls,H:Http> WatchSession<C,H>{
             visual.push((node,rect));
             false
         });
-        let [port]=staged.scrollers.as_slice() else{return Err("native scroll requires precisely one measured vertical port".into());};
+        let [port]=staged.scrollers.as_slice() else{
+            let ports=staged.scrollers.iter().map(|p|(p.node,p.port,p.content,p.offset)).collect::<Vec<_>>();
+            return Err(format!("native scroll requires precisely one measured vertical port, observed {ports:?}"));
+        };
         if !self.safe_native_rect(port.port) || !port.content.is_finite() || port.content<0.
             || !port.offset.is_finite() || port.offset<0. {
             return Err("native scroll port outside safe region or invalid extent".into());
@@ -410,6 +413,31 @@ mod tests{
         assert!(dark.paint.iter().any(|(r,color,scrolling)|*scrolling&&r.h==1&&*color==0xffffffff));
         s.acknowledge_native_list(dark.model.scene).unwrap();
         assert_eq!(s.native_action(target,NativeActionRequest::Press).unwrap(),NativeActionResult::Applied);
+    }
+
+    #[test]
+    fn atomic_scroll_captions_follow_the_admitted_control_bounds() {
+        let source=include_str!("../qt/pairs/native/scroll-reference.contract");
+        let mut session=WatchSession::boot_safe(contract::compile(source).unwrap(),"/",(),(),
+            WatchRegion::unobstructed(WatchViewport::parse("240x240","square").unwrap()),(40,32)).unwrap();
+        session.set_native_dark(true).unwrap();
+        let scene=session.stage_native_scroll_scene().unwrap();
+        let mut count=0;
+        for row in &scene.rows {
+            let NativeListItem::Action(owner)=&row.item else{continue};
+            let runs=&scene.captions[&owner.target.node];
+            assert_eq!(runs.len(),1);
+            assert!(!runs[0].rect.is_empty());
+            assert_eq!(runs[0].rect.intersect(row.rect),runs[0].rect,"{}",owner.label);
+            assert_eq!(runs[0].text,owner.label.trim_start_matches("Choose "));
+            eprintln!("admitted caption {}: owner {:?}, caption {:?}, font {:?}",
+                owner.label,row.rect,runs[0].rect,runs[0].font_size);
+            assert_eq!(runs[0].alignment,Some(2));
+            assert_eq!(runs[0].ink,Some(0xffffffff));
+            assert!(row.rect.w>=40 && row.rect.h>=32);
+            count+=1;
+        }
+        assert_eq!(count,10);
     }
 
 }

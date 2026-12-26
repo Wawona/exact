@@ -608,7 +608,13 @@ int main(int argc,char **argv){
                         || label->property("contentHeight").toDouble()>label->height()+1
                         || qAbs(label->width()-rr[2].toDouble())>0.1
                         || qAbs(label->height()-rr[3].toDouble())>0.1){
-                        qCritical()<<"native caption does not fit actual shared bounds"<<captionName;
+                        qCritical()<<"native caption does not fit actual shared bounds"<<captionName
+                            <<"text"<<run.value("text").toString()<<"expected"<<rr
+                            <<"item present"<<(label!=nullptr);
+                        if(label) qCritical()<<"native caption actual"
+                            <<label->mapRectToScene(QRectF(0,0,label->width(),label->height()))
+                            <<"content"<<label->property("contentWidth")<<label->property("contentHeight")
+                            <<"truncated"<<label->property("truncated")<<"font"<<label->property("font");
                         app.exit(26);return;
                     }
                     qInfo()<<"native caption fits"<<run.value("text").toString()

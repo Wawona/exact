@@ -115,7 +115,11 @@ Item {
                             // caption must instead fit the actual glyph bounds.
                             elide: Text.ElideNone
                             wrapMode: Text.NoWrap
-                            fontSizeMode: Text.HorizontalFit
+                            // Native font ascent/descent is not the same as
+                            // the shared logical font size. Fit both dimensions
+                            // (not just width) without shrinking below the
+                            // same legibility floor.
+                            fontSizeMode: Text.Fit
                             minimumPixelSize: Math.max(1, Math.floor((modelData.font_size || Dims.defaultFontSize) * 0.82))
                             clip: true
                             x: modelData.rect[0]; y: modelData.rect[1]
