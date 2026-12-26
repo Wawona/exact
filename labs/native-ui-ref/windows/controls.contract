@@ -1,0 +1,30 @@
+// Native-control comparison fixture. Not a Wawona product or a Wayland session.
+component WindowsReference:
+  state query = ""
+  state selected = "Local workspace"
+  state message = "Stopped"
+  action search(value: string):
+    query = value
+  action local():
+    selected = "Local workspace"
+    message = "Stopped"
+  action remote():
+    selected = "Remote workspace"
+    message = "Stopped"
+  action start():
+    message = "Requested"
+  view:
+    row width="100%" height="100%":
+      column width=240 flex-shrink=0 padding=12 gap=8 background-color="-exact-secondary-background":
+        text "Machines" font-weight=600 font-size=16 color="-exact-label" height=24
+        input value=query input=search placeholder="Search machines" aria-label="Search machines" testId="search" height=32
+        if query == "" || "local workspace".includes(query.toLowerCase()):
+          button "Local workspace" press=local height=32 width="100%" testId="local"
+        if query == "" || "remote workspace".includes(query.toLowerCase()):
+          button "Remote workspace" press=remote height=32 width="100%" testId="remote"
+      column flex=1 padding=20 gap=12:
+        text selected font-size=24 font-weight=600 color="-exact-label" height=34
+        text "Connection" font-size=16 font-weight=600 color="-exact-label"
+        text (selected == "Local workspace" ? "Native shell" : "SSH") color="-exact-label"
+        text message color="-exact-secondary-label" testId="status"
+        button "Start" press=start height=32 width=120 testId="start"
