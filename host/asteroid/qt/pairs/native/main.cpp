@@ -14,6 +14,8 @@
 #include <functional>
 #include <QProcess>
 #include <QImage>
+#include <QColor>
+#include <QHash>
 #include <QTimer>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -342,16 +344,24 @@ int main(int argc,char **argv){
         QObject::connect(&bridge.process,&QProcess::errorOccurred,&app,[&app]{app.exit(6);});
         QObject::connect(&bridge.process,&QProcess::finished,&app,[&app](int code){ if(code) app.exit(7);});
         bridge.process.setProcessChannelMode(QProcess::SeparateChannels);
+        view.setSource(QUrl(QStringLiteral("qrc:/pairs/native/ExactNativePair.qml")));
+        if(view.status()!=QQuickView::Ready||!view.rootObject())return 2;
+        const QColor stockForeground=view.rootObject()->property("stockForeground").value<QColor>();
+        if(!stockForeground.isValid()||stockForeground.alpha()!=255){
+            qCritical()<<"native toolkit appearance unavailable";return 22;
+        }
+        const bool darkAppearance=stockForeground.lightnessF()>0.5;
+        auto processEnv=QProcessEnvironment::systemEnvironment();
+        processEnv.insert("EXACT_WATCH_NATIVE_APPEARANCE",darkAppearance?"dark":"light");
+        qInfo()<<"native stock toolkit foreground"<<stockForeground.name()<<"shared appearance"<<(darkAppearance?"dark":"light");
         if(reservationLab){
             if(!grid || boundary<=0){qCritical()<<"invalid gesture reference profile";return 21;}
-            auto processEnv=QProcessEnvironment::systemEnvironment();
             processEnv.insert("EXACT_WATCH_LAB_GESTURE_BOUNDARY",QString::number(boundary));
-            bridge.process.setProcessEnvironment(processEnv);
         }
+        bridge.process.setProcessEnvironment(processEnv);
         QStringList driverArgs{args[3],sizeSpec,shapeSpec};
         if(grid) driverArgs.append(args[1]=="--exact-scroll"?"scroll":(args[1]=="--exact-adaptive"?"adaptive":"grid"));
         bridge.process.start(args[2],driverArgs);
-        view.setSource(QUrl(QStringLiteral("qrc:/pairs/native/ExactNativePair.qml")));
     } else return 1;
     if(view.status()!=QQuickView::Ready) return 2;
     if(reservationLab && !view.rootObject()->setProperty("reserveGestures",true)){
@@ -381,6 +391,65 @@ int main(int argc,char **argv){
             for(int y=0;y<image.height()&&!distinct;++y) for(int x=0;x<image.width();++x) if(image.pixel(x,y)!=first){distinct=true;break;}
         }
         if(!distinct){qCritical()<<"uniform native frame refused";app.exit(10);return;}
+        if(!original && grid){
+            const auto luminance=[](QColor color){
+                const auto channel=[](double c){return c<=0.04045?c/12.92:qPow((c+0.055)/1.055,2.4);};
+                return 0.2126*channel(color.redF())+0.7152*channel(color.greenF())+0.0722*channel(color.blueF());
+            };
+            const auto distance=[](QColor a,QColor b){
+                return qAbs(a.red()-b.red())+qAbs(a.green()-b.green())+qAbs(a.blue()-b.blue());
+            };
+            const auto probe=[&](QQuickItem *label,const QVariantMap &row){
+                if(!label||!label->isVisible())return;
+                const auto foreground=label->property("color").value<QColor>();
+                if(!foreground.isValid())return;
+                const auto area=label->mapRectToScene(QRectF(0,0,label->width(),label->height())).toAlignedRect();
+                QRect visible=image.rect();
+                if(row.value("scrolling").toBool()){
+                    const auto port=bridge.scrollPort().value("rect").toList();
+                    if(port.size()!=4)return;
+                    visible=visible.intersected(QRect(port[0].toInt(),port[1].toInt(),port[2].toInt(),port[3].toInt()));
+                }
+                if(area.isEmpty()||!visible.contains(area))return; // only fully exposed text
+                QHash<QRgb,int> histogram;
+                for(int y=area.top();y<=area.bottom();++y)for(int x=area.left();x<=area.right();++x)
+                    ++histogram[image.pixel(x,y)];
+                QColor dominant=foreground;
+                int largest=0;
+                for(auto it=histogram.cbegin();it!=histogram.cend();++it){
+                    if(it.value()>largest){largest=it.value();dominant=QColor::fromRgb(it.key());}
+                }
+                // Account for a semantic label's alpha instead of comparing
+                // uncomposited QColor channels to the bitmap.
+                const double alpha=foreground.alphaF()*label->opacity();
+                const auto mix=[&](double f,double b){return alpha*f+(1.-alpha)*b;};
+                const QColor effective=QColor::fromRgbF(mix(foreground.redF(),dominant.redF()),
+                    mix(foreground.greenF(),dominant.greenF()),mix(foreground.blueF(),dominant.blueF()));
+                int inkPixels=0;
+                for(auto it=histogram.cbegin();it!=histogram.cend();++it){
+                    const QColor pixel=QColor::fromRgb(it.key());
+                    if(distance(pixel,effective)<=48&&distance(pixel,dominant)>32)inkPixels+=it.value();
+                }
+                const double a=luminance(effective),b=luminance(dominant);
+                const double ratio=(qMax(a,b)+0.05)/(qMin(a,b)+0.05);
+                const auto record=QJsonObject{{"owner",row.value("node").toInt()},
+                    {"kind",row.value("kind").toString()},{"text",label->property("text").toString()},
+                    {"foreground",foreground.name(QColor::HexArgb)},{"effective_foreground",effective.name()},{"background",dominant.name()},
+                    {"contrast",ratio},{"ink_pixels",inkPixels}};
+                qInfo().noquote()<<"native visible caption contrast"<<QString::fromUtf8(QJsonDocument(record).toJson(QJsonDocument::Compact));
+            };
+            for(const auto &candidate:bridge.rows()){
+                const auto row=candidate.toMap();
+                if(row.value("kind").toString()=="text"){
+                    probe(findVisualItem(view.rootObject(),QStringLiteral("native-text-")+row.value("node").toString()),row);
+                }else{
+                    for(const auto &entry:row.value("runs").toList()){
+                        const auto run=entry.toMap();
+                        probe(findVisualItem(view.rootObject(),QStringLiteral("native-caption-")+run.value("node").toString()),row);
+                    }
+                }
+            }
+        }
         app.exit(image.save(output,"PNG")?0:3);
     };
     const auto click=[&](QQuickItem *item,const QString &label,bool keyboard=false,bool touch=false) {

@@ -24,7 +24,7 @@ Item {
     signal scrollMotionEnd()
     signal scrollRequested(string token,double node,double generation,double offset)
     Repeater {
-        model: root.backgrounds
+        model: root.backgrounds.filter(item=>!item.scrolling)
         Rectangle {
             required property var modelData
             x: modelData.rect[0]
@@ -47,6 +47,7 @@ Item {
             Component {
                 id: readout
                 Label {
+                    objectName: "native-text-" + cell.rowData.node
                     text: cell.rowData.label
                     color: cell.rowData.ink || "#ffffff"
                     horizontalAlignment: cell.rowData.alignment === 2 ? Text.AlignHCenter : (cell.rowData.alignment === 3 ? Text.AlignRight : Text.AlignLeft)
@@ -85,6 +86,7 @@ Item {
                     Rectangle {
                         anchors.fill: parent
                         color: cell.rowData.background || "transparent"
+                        radius: cell.rowData.radius || 0
                     }
                     Rectangle {
                         anchors.centerIn: parent
@@ -120,6 +122,7 @@ Item {
                             width: modelData.rect[2]; height: modelData.rect[3]
                             text: modelData.text
                             color: modelData.ink || "#ffffff"
+                            opacity: button.enabled ? (button.pressed ? 0.6 : 1) : 0.4
                             font.pixelSize: modelData.font_size || Dims.defaultFontSize
                             horizontalAlignment: modelData.alignment === 2 ? Text.AlignHCenter : (modelData.alignment === 3 ? Text.AlignRight : Text.AlignLeft)
                             verticalAlignment: Text.AlignVCenter
@@ -130,6 +133,7 @@ Item {
                         anchors.fill: parent
                         visible: !cell.rowData.icon && !(cell.rowData.runs && cell.rowData.runs.length)
                         text: cell.rowData.caption || cell.rowData.label
+                        color: cell.rowData.ink || "#ffffff"
                         horizontalAlignment: cell.rowData.alignment === 2 ? Text.AlignHCenter : (cell.rowData.alignment === 3 ? Text.AlignRight : (cell.rowData.wide ? Text.AlignRight : Text.AlignHCenter))
                         verticalAlignment: Text.AlignVCenter
                         font.pixelSize: cell.rowData.wide ? Math.min(Math.max(Dims.defaultFontSize * 2.15, cell.rowData.font_size || 0), (cell.rowData.alignment === 2 ? height * 0.95 : height * 0.64), (width - rightPadding) / Math.max(1, text.length) / 0.65) : Math.min(Dims.defaultFontSize * 1.75, height * 0.72, width / Math.max(1, text.length) / 0.65)
@@ -156,6 +160,15 @@ Item {
         clip: true
         flickableDirection: Flickable.VerticalFlick
         boundsBehavior: Flickable.StopAtBounds
+        Repeater {
+            model: root.backgrounds.filter(item=>item.scrolling)
+            Rectangle {
+                required property var modelData
+                x:modelData.rect[0];y:modelData.rect[1]
+                width:modelData.rect[2];height:modelData.rect[3]
+                color:modelData.color
+            }
+        }
         Repeater { model: root.scrollModel; delegate: nativeCell }
         function syncOffset() {
             if (visible && !moving && Math.abs(contentY-root.scrollPort.offset)>0.01)

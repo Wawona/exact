@@ -1,7 +1,7 @@
 //! Single vertical watch scroll-port admission. No duplicate native state:
 //! coordinates, content extent, visible targets and offset come from Exact.
 use crate::{Calls,Http,NativeActionKind,NativeActionResult,NativeListItem,NativeListModel,
-    NativeSceneIdentity,Rect,WatchSession};
+    NativeSceneIdentity,NativeCaptionRun,Rect,WatchSession};
 use std::collections::BTreeSet;
 
 /// Actual shared vertical scroll port and its measured content extent.
@@ -39,6 +39,10 @@ pub struct NativeScrollScene {
     pub target:NativeScrollTarget,
     /// Actual layout rows, including off-screen content.
     pub rows:Vec<NativeScrollRow>,
+    /// Authored descendant captions and their real shared row-local geometry.
+    pub captions:std::collections::HashMap<u32,Vec<NativeCaptionRun>>,
+    /// Opaque authored backdrop geometry, with scroll-content or screen coordinates.
+    pub paint:Vec<(Rect,u32,bool)>,
 }
 
 pub(crate) struct ScrollGuard {
@@ -62,7 +66,11 @@ impl<C:Calls,H:Http> WatchSession<C,H>{
     pub fn stage_native_scroll_scene(&mut self)->Result<NativeScrollScene,String>{
         if self.pending_native_list.is_some(){return Err("native frame already pending".into());}
         let model=self.host.project_native_list();
-        let staged=self.host.stage();
+        let mut visual=Vec::new();
+        let staged=self.host.stage_with(|node,_,rect|{
+            visual.push((node,rect));
+            false
+        });
         let [port]=staged.scrollers.as_slice() else{return Err("native scroll requires precisely one measured vertical port".into());};
         if !self.safe_native_rect(port.port) || !port.content.is_finite() || port.content<0.
             || !port.offset.is_finite() || port.offset<0. {
@@ -73,18 +81,28 @@ impl<C:Calls,H:Http> WatchSession<C,H>{
         let target=NativeScrollTarget{node:port.node,generation,port:port.port,content_height:port.content,offset:port.offset};
         let mut rows:Vec<NativeScrollRow>=Vec::new();
         let mut visible=BTreeSet::new();
+        let mut captions=std::collections::HashMap::new();
+        let in_port=|node:u32|{
+            let mut ancestor=snapshot.parent(node);
+            while let Some(id)=ancestor {
+                if id==port.node{return true;}
+                ancestor=snapshot.parent(id);
+            }
+            false
+        };
+        let model_nodes=model.items.iter().filter_map(|item|match item{
+            NativeListItem::Text{node,..}=>Some(*node),
+            NativeListItem::Action(a)=>Some(a.target.node),
+            _=>None
+        }).collect::<BTreeSet<_>>();
+        let content_bounds=Rect{x:0,y:0,w:port.port.w,h:port.content.ceil() as i32};
         for item in &model.items {
             let (node,action)=match item {
                 NativeListItem::Text{node,..}=>(*node,false),
                 NativeListItem::Action(row) if matches!(row.kind,NativeActionKind::Command)=>(row.target.node,true),
                 _=>return Err("unsupported native scroll item".into())
             };
-            let mut parent=snapshot.parent(node);
-            let mut scrolling=false;
-            while let Some(id)=parent {
-                if id==port.node{scrolling=true;break}
-                parent=snapshot.parent(id);
-            }
+            let scrolling=in_port(node);
             let (x,y,w,h)=snapshot.window_frame(node).ok_or("missing native scroll item layout")?;
             let raw=Rect::snap(x,y,w,h);
             let rect=if scrolling {Rect{x:raw.x-port.port.x,y:raw.y-port.port.y,w:raw.w,h:raw.h}} else {raw};
@@ -106,12 +124,63 @@ impl<C:Calls,H:Http> WatchSession<C,H>{
                 && self.safe_native_rect(control.rect)){
                 visible.insert(node);
             }
+            if action {
+                // A native command retains one accessible name/action, while
+                // independently authored passive text descendants keep their
+                // actual geometry, typography and resolved semantic ink.
+                let mut stack=snapshot.item(node).ok_or("missing caption owner")?
+                    .children.iter().rev().copied().collect::<Vec<_>>();
+                let mut runs=Vec::new();
+                while let Some(child)=stack.pop(){
+                    let Some(part)=snapshot.item(child) else{continue};
+                    if !self.host.native_caption_visible(child){continue;}
+                    if !part.children.is_empty(){
+                        stack.extend(part.children.iter().rev().copied());
+                        continue;
+                    }
+                    let text=exact_linux::paint::label(snapshot,child);
+                    if text.is_empty(){continue;}
+                    let (cx,cy,cw,ch)=snapshot.window_frame(child).ok_or("missing scroll caption geometry")?;
+                    let cr=Rect::snap(cx,cy,cw,ch);
+                    // Both edges snap on the same absolute pixel grid.
+                    let caption=Rect{x:rect.x+cr.x-raw.x,y:rect.y+cr.y-raw.y,w:cr.w,h:cr.h};
+                    if caption.is_empty()||caption.intersect(rect)!=caption{
+                        return Err(format!("native scroll caption {child} outside its control"));
+                    }
+                    runs.push(NativeCaptionRun{node:child,rect:caption,text,
+                        font_size:exact_linux::paint::label_font_size(snapshot,child),
+                        ink:self.host.palette_at(child).text_ink(snapshot,child),
+                        alignment:exact_linux::paint::label_alignment(snapshot,child)});
+                }
+                if !runs.is_empty(){captions.insert(node,runs);}
+            }
             rows.push(NativeScrollRow{item:item.clone(),rect,scrolling});
+        }
+        let mut paint=Vec::new();
+        for (node,shown) in visual {
+            if shown.is_empty()||model_nodes.contains(&node){continue;}
+            let mut ancestor=snapshot.parent(node);
+            let mut inside_row=false;
+            while let Some(id)=ancestor {
+                if model_nodes.contains(&id){inside_row=true;break}
+                ancestor=snapshot.parent(id);
+            }
+            if inside_row{continue;}
+            let Some(fill)=self.host.palette_at(node).box_paint(snapshot,node) else{continue};
+            let color=fill.background_light;
+            if color&255!=255{continue;}
+            let scrolling=in_port(node);
+            let rect=if scrolling{
+                let Some((x,y,w,h))=snapshot.window_frame(node) else{continue};
+                let r=Rect::snap(x,y,w,h);
+                Rect{x:r.x-port.port.x,y:r.y-port.port.y,w:r.w,h:r.h}.intersect(content_bounds)
+            }else{shown};
+            if !rect.is_empty(){paint.push((rect,color,scrolling));}
         }
         self.host.hold_presentation();
         self.pending_scroll_guard=Some(ScrollGuard{scene:model.scene,target,visible});
         self.pending_native_list=Some((model.scene,staged));
-        Ok(NativeScrollScene{model,target,rows})
+        Ok(NativeScrollScene{model,target,rows,captions,paint})
     }
 
     /// Deliver settled native vertical offset; an unacknowledged frame or
@@ -274,6 +343,60 @@ mod tests{
         assert!(final_model.items.iter().all(|i|!matches!(i,NativeListItem::Action(a) if a.label=="Select item")));
         assert_eq!(s.host().text("status").as_deref(),Some("selected"));
         assert_ne!(s.native_action(choice,NativeActionRequest::Press).unwrap(),NativeActionResult::Applied);
+    }
+
+    fn readable_contrast(a:u32,b:u32)->f32{
+        let l=|rgba:u32| {
+            let rgb=[rgba>>24,(rgba>>16)&255,(rgba>>8)&255].map(|c|{
+                let x=c as f32/255.;
+                if x<=0.04045{x/12.92}else{((x+0.055)/1.055).powf(2.4)}
+            });
+            0.2126*rgb[0]+0.7152*rgb[1]+0.0722*rgb[2]
+        };
+        let x=l(a);let y=l(b);
+        (x.max(y)+0.05)/(x.min(y)+0.05)
+    }
+
+    #[test]
+    fn scroll_captions_preserve_native_theme_roles_and_actual_two_line_geometry(){
+        let source=r#"component App:
+  state picked = false
+  action choose:
+    picked = true
+  view:
+    column width="100%" height="100%" box-sizing="border-box" padding-top="env(safe-area-inset-top)" padding-right="env(safe-area-inset-right)" padding-bottom="env(safe-area-inset-bottom)" padding-left="env(safe-area-inset-left)" background-color="-exact-grouped-background":
+      text "Catalog" width="100%" height=30 color="-exact-label"
+      scroll width="100%" flex=1 min-height=0:
+        button press=choose aria-label="Open profile" width="100%" height=54 padding="6px 8px" border-radius=10 background-color="-exact-secondary-grouped-background":
+          text "Profile name" font-size=16 height=20 color="-exact-label"
+          text "Connection type" font-size=12 height=18 color="-exact-secondary-label"
+        view width="100%" height=1 background-color="#ffffff"
+        text (picked ? "Opened" : "Ready") testId="status" width="100%" height=25 color="-exact-label"
+"#;
+        let mut s=WatchSession::boot_safe(contract::compile(source).unwrap(),"/",(),(),
+          WatchRegion::unobstructed(WatchViewport::parse("240x240","square").unwrap()),(40,32)).unwrap();
+        let light=s.stage_native_scroll_scene().unwrap();
+        let target=action(&light.model,"Open profile");
+        let old_ink=light.captions[&target.node][0].ink.unwrap();
+        s.acknowledge_native_list(light.model.scene).unwrap();
+        s.set_native_dark(true).unwrap();
+        let dark=s.stage_native_scroll_scene().unwrap();
+        let target=action(&dark.model,"Open profile");
+        let row=dark.rows.iter().find(|r|matches!(&r.item,NativeListItem::Action(a) if a.target.node==target.node)).unwrap();
+        let runs=&dark.captions[&target.node];
+        assert_eq!(runs.iter().map(|r|r.text.as_str()).collect::<Vec<_>>(),["Profile name","Connection type"]);
+        assert_eq!(runs[0].font_size,Some(16.));
+        assert_eq!(runs[1].font_size,Some(12.));
+        assert_eq!(runs[0].rect.intersect(row.rect),runs[0].rect);
+        assert_eq!(runs[1].rect.intersect(row.rect),runs[1].rect);
+        assert!(runs[0].rect.intersect(runs[1].rect).is_empty());
+        let fill=s.host().palette_at(target.node).box_paint(s.host().snapshot(),target.node).unwrap().background_light;
+        let ink=runs[0].ink.unwrap();let subtitle=runs[1].ink.unwrap();
+        assert_ne!(old_ink,ink);
+        assert!(readable_contrast(fill,ink)>=4.5 && readable_contrast(fill,subtitle)>=4.5);
+        assert!(dark.paint.iter().any(|(r,color,scrolling)|*scrolling&&r.h==1&&*color==0xffffffff));
+        s.acknowledge_native_list(dark.model.scene).unwrap();
+        assert_eq!(s.native_action(target,NativeActionRequest::Press).unwrap(),NativeActionResult::Applied);
     }
 
 }

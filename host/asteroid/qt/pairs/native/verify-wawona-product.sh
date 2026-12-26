@@ -134,7 +134,25 @@ for row in (out/"interaction-gates.tsv").read_text().splitlines():
         "expected_destination_control_in_capture":captured and expected in trace,
         "log_sha256":hashlib.sha256(log.read_bytes()).hexdigest(),
         "native_capture_sha256":hashlib.sha256(image.read_bytes()).hexdigest() if captured else None}
+visual={"status":"not-run-root-refused","scope":"actual visible native glyph pixels and contrast in product scroll capture"}
+if gates["scroll"]["exit"]==0:
+    trace=(out/"product-scroll.log").read_text()
+    prefix="native visible caption contrast "
+    labels=[json.loads(line.split(prefix,1)[1]) for line in trace.splitlines() if prefix in line]
+    # Actual visible Machine cells must have both shared authored text runs,
+    # not a generated placeholder. Require a readable title and two complete
+    # two-line rows, each actual native foreground against sampled background.
+    from collections import Counter
+    owners=Counter(x["owner"] for x in labels if x["kind"]=="command")
+    readable=lambda x:x["contrast"]>=4.5 and x["ink_pixels"]>=4
+    pass_content=(any(x["kind"]=="text" and x["text"]=="Machines" and readable(x) for x in labels)
+                  and sum(count>=2 for count in owners.values())>=2
+                  and all(readable(x) for x in labels))
+    visual={"status":"pass" if pass_content else "failed",
+            "scope":visual["scope"],"min_contrast":4.5,"min_ink_pixels":4,
+            "visible_labels":labels,"native_capture_sha256":gates["scroll"]["native_capture_sha256"]}
 receipt={"scope":"actual pinned Wawona product Contract and real Rust DataSource; native Qt desktop admission only",
+         "visual_content":visual,
          "interactions":interactions,
          "product_head":(out/"product-head.txt").read_text().strip(),
          "exact_head":(out/"exact-head.txt").read_text().strip(),

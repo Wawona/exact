@@ -7,6 +7,10 @@ import ".."
 // No copied upstream app assets and no CPU texture.
 Application {
     id: root
+    // Sample the resolved foreground of the real stock Label, not a Wawona
+    // color guess. Its appearance establishes the native surface contrast.
+    Label { id: stockAppearance; visible: false }
+    readonly property color stockForeground: stockAppearance.color
     property bool reserveGestures: false
     property int gestureReceipts: 0
     property string lastGesture: ""

@@ -162,6 +162,13 @@ where
             && authored & (state::HIDDEN | state::DISPLAYNONE) == 0
     }
 
+    /// A passive descendant must belong to the active native surface and not
+    /// be hidden or inert. Native composite controls use this same visibility
+    /// predicate for their captions.
+    pub fn native_caption_visible(&self,node:u32)->bool {
+        self.native_projection_visible(node,false)
+    }
+
     /// Extract native action semantics without rendering a CPU texture or
     /// manufacturing another application state tree. Hidden and inert
     /// subtrees are skipped; unsupported interactive nodes remain explicit.

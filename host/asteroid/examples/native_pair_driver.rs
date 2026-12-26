@@ -77,7 +77,7 @@ fn scene<C: Calls>(s: &mut WatchSession<WatchBandCalls<C>>, mode: Mode, clock: &
     let (model, geometry, paint, captions, scroll) = match effective {
         Mode::Grid=>{
             let (model,rects,paint,captions)=s.stage_native_grid_scene()?;
-            (model,Some(rects.into_iter().map(|r|(r,false)).collect::<Vec<_>>()),paint,captions,None)
+            (model,Some(rects.into_iter().map(|r|(r,false)).collect::<Vec<_>>()),paint.into_iter().map(|(r,c)|(r,c,false)).collect::<Vec<_>>(),captions,None)
         }
         Mode::Scroll=>{
             let scene=s.stage_native_scroll_scene()?;
@@ -85,7 +85,7 @@ fn scene<C: Calls>(s: &mut WatchSession<WatchBandCalls<C>>, mode: Mode, clock: &
             let t=scene.target;
             let scroll=json!({"node":t.node,"generation":t.generation,
                 "rect":[t.port.x,t.port.y,t.port.w,t.port.h],"content_height":t.content_height,"offset":t.offset});
-            (scene.model,Some(rects),Vec::new(),Default::default(),Some(scroll))
+            (scene.model,Some(rects),scene.paint,scene.captions,Some(scroll))
         }
         Mode::List=>(s.stage_native_list()?,None,Vec::new(),Default::default(),None),
         Mode::Adaptive=>unreachable!("resolved adaptive mode"),
@@ -123,6 +123,11 @@ fn scene<C: Calls>(s: &mut WatchSession<WatchBandCalls<C>>, mode: Mode, clock: &
             {
                 let rgba = paint.background_light;
                 row["background"] = json!(format!("#{:02x}{:06x}", rgba & 255, rgba >> 8));
+                let corners=[paint.top_left_x,paint.top_left_y,paint.top_right_x,paint.top_right_y,
+                    paint.bottom_left_x,paint.bottom_left_y,paint.bottom_right_x,paint.bottom_right_y];
+                if corners.iter().all(|r|r.is_finite()&&(*r-corners[0]).abs()<0.01){
+                    row["radius"]=json!(corners[0].max(0.).min(rect.w.min(rect.h) as f32/2.));
+                }
             }
             // A full-width display/key has its own native compact typography.
             // It remains a normal command with the measured shared rectangle.
@@ -148,7 +153,8 @@ fn scene<C: Calls>(s: &mut WatchSession<WatchBandCalls<C>>, mode: Mode, clock: &
             }).collect::<Vec<_>>()).unwrap_or_default());
         }
     }
-    let backgrounds = paint.into_iter().map(|(rect, rgba)| json!({
+    let backgrounds = paint.into_iter().map(|(rect, rgba, scrolling)| json!({
+        "scrolling":scrolling,
         "rect": [rect.x, rect.y, rect.w, rect.h],
         "color": format!("#{:02x}{:06x}", rgba & 255, rgba >> 8)
     })).collect::<Vec<_>>();
@@ -189,6 +195,12 @@ fn run<C:Calls>(calls:C) -> Result<(), String> {
     };
     let mut session = WatchSession::boot_banded(plan, "/", calls, (), region, (40, 32))
         .map_err(|e| format!("shared watch boot refused: {e}"))?;
+    match std::env::var("EXACT_WATCH_NATIVE_APPEARANCE").as_deref(){
+        Ok("dark")=>session.set_native_dark(true)?,
+        Ok("light")=>session.set_native_dark(false)?,
+        Err(std::env::VarError::NotPresent)=>{}, // independent headless diagnostic only
+        _=>return Err("invalid native appearance".into()),
+    }
     let clock=Instant::now();
     let native_clock=clock;
     session.lend_clock(Box::new(move || native_clock.elapsed().as_secs_f64()*1000.))?;

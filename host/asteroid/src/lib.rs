@@ -467,6 +467,14 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
         Ok(())
     }
 
+    /// Apply the actual toolkit appearance before staging a native frame.
+    /// The core palette resolves semantic text/fill roles for all apps.
+    pub fn set_native_dark(&mut self,dark:bool)->Result<(),String>{
+        if self.pending_native_list.is_some(){return Err("native frame already pending".into());}
+        self.host.set_dark(dark);
+        Ok(())
+    }
+
     /// Lend the native host's monotonic millisecond clock exactly once.
     pub fn lend_clock(&mut self, now_ms: Box<dyn FnMut() -> f64>) -> Result<(), String> {
         self.host.lend_clock(now_ms)
