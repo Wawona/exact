@@ -663,6 +663,12 @@ extension SessionView {
     #endif
     for id in gates {
       guard let view = views[id], let n = snapshot.node(id) else { continue }
+      // Never let a `display: none` container paint collapsed children at (0, 0) on UIKit.
+      if let authoredRow: ExactSceneAuthored = snapshot.row(id, .authored),
+        (authoredRow.state & SceneState.displayNone) != 0, !view.isHidden
+      {
+        view.isHidden = true
+      }
       if nativeSearchField(view) {
         applySearchGate(view, snapshot, n)
         continue
@@ -1040,6 +1046,12 @@ extension SessionView {
       bindLinkMenu(self, view, n)
       bindButtonMenu(self, view, n)
       if !skipAccess { syncAccess(view, id, n, snapshot) }
+    }
+    if let view = views[id],
+      let authoredRow: ExactSceneAuthored = snapshot.row(id, .authored),
+      (authoredRow.state & SceneState.displayNone) != 0, !view.isHidden
+    {
+      view.isHidden = true
     }
     style(id)
     if let label = views[id] as? UILabel { applyLabel(label, id) }
