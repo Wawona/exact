@@ -1,11 +1,11 @@
 use exact_android_tool::{
-    build, build_game, generate_world_table, parse_verify_hybrid_args, preflight, stage_hybrid,
+    build, build_game, export_gradle_sdk, generate_world_table, parse_verify_hybrid_args, preflight, stage_hybrid,
     verify_hybrid_apk, AndroidAbi, Baker, Product, Result,
 };
 use std::path::Path;
 use std::process::ExitCode;
 
-const USAGE: &str = "use exact-android-tool preflight, exact-android-tool package-hybrid <stage> <app-dir> (Windows), exact-android-tool build <hello|reference> <build-directory>, exact-android-tool game <build-directory>, exact-android-tool gen-world-table <app-dir> <out-dir>, exact-android-tool ibex-links <bytecode>, exact-android-tool gen-launch-exls <plan-file> <out-file>, exact-android-tool bake-vectors <plan-file> <out-file>, exact-android-tool stage-native-views <plan-file> <app-dir> <out-dir>, exact-android-tool check-hybrid-entries <apk>, or exact-android-tool verify-hybrid <apk> [--abi <arm64-v8a|x86_64>] [--app-dir <dir>] [--package <pkg>] [--expect-world <name> | --no-world] [--expect-native-views | --no-native-views] [--unstripped-android <so>] [--unstripped-surface <so>] [--allow-cleartext] [--expect-dynamic-colours]";
+const USAGE: &str = "use exact-android-tool preflight, exact-android-tool package-hybrid <stage> <app-dir> (Windows), exact-android-tool build <hello|reference> <build-directory>, exact-android-tool game <build-directory>, exact-android-tool gen-world-table <app-dir> <out-dir>, exact-android-tool ibex-links <bytecode>, exact-android-tool gen-launch-exls <plan-file> <out-file>, exact-android-tool bake-vectors <plan-file> <out-file>, exact-android-tool stage-native-views <plan-file> <app-dir> <out-dir>, exact-android-tool export-gradle-sdk <app-dir> <local/package> <out-dir>, exact-android-tool check-hybrid-entries <apk>, or exact-android-tool verify-hybrid <apk> [--abi <arm64-v8a|x86_64>] [--app-dir <dir>] [--package <pkg>] [--expect-world <name> | --no-world] [--expect-native-views | --no-native-views] [--unstripped-android <so>] [--unstripped-surface <so>] [--allow-cleartext] [--expect-dynamic-colours]";
 
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -83,6 +83,11 @@ fn run() -> Result<()> {
             std::fs::write(out_file, &baked)
                 .map_err(|e| format!("write vectors {}: {e}", Path::new(out_file).display()))?;
             println!("vectors_bytes={}", baked.len());
+        }
+        [command, app_dir, package, out] if command == "export-gradle-sdk" => {
+            let package = package.to_str().ok_or("Module package must be UTF-8")?;
+            let count = export_gradle_sdk(Path::new(app_dir), package, Path::new(out))?;
+            println!("exported_sdk_artifacts={count}");
         }
         [command, plan_file, app_dir, out_dir] if command == "stage-native-views" => {
             let bytes = std::fs::read(plan_file)

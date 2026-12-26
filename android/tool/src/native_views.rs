@@ -474,6 +474,8 @@ pub(crate) fn check_release_class(
 }
 
 mod gradle;
+mod gradle_assembly;
+pub use gradle_assembly::export_gradle_sdk;
 mod libraries;
 pub(crate) mod protocol;
 pub(crate) mod resources;
