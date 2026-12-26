@@ -4,9 +4,11 @@ import android.app.Activity
 import android.content.pm.PackageManager
 import android.view.View
 import android.view.ViewTreeObserver
+import android.widget.FrameLayout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Recomposer
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -14,6 +16,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.platform.createLifecycleAwareWindowRecomposer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleRegistry
@@ -76,7 +79,29 @@ class WearMaterialScreen(
     private val focusChanged = ViewTreeObserver.OnWindowFocusChangeListener { syncLifecycle() }
     private var observer: ViewTreeObserver? = null
 
-    val view = ComposeView(activity)
+    private val compositionView = ComposeView(activity)
+    private var recomposer: Recomposer? = null
+
+    // Plain platform Activities have no AndroidX owner on their content root.
+    // Establish an explicit native subtree parent before ComposeView attaches.
+    // The window-aware recomposer uses this subtree's lifecycle and is cancelled
+    // on detach; a later attach creates a fresh composition, preserving Contract state.
+    val view: FrameLayout = object : FrameLayout(activity) {
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            check(!closed && recomposer == null)
+            val parent = createLifecycleAwareWindowRecomposer(lifecycle = owner.lifecycle)
+            recomposer = parent
+            compositionView.setParentCompositionContext(parent)
+        }
+
+        override fun onDetachedFromWindow() {
+            super.onDetachedFromWindow()
+            compositionView.disposeComposition()
+            recomposer?.cancel()
+            recomposer = null
+        }
+    }
 
     private val attachment = object : View.OnAttachStateChangeListener {
         override fun onViewAttachedToWindow(v: View) {
@@ -85,7 +110,7 @@ class WearMaterialScreen(
         }
         override fun onViewDetachedFromWindow(v: View) {
             removeFocusListener()
-            syncLifecycle()
+            if (!closed) owner.registry.currentState = Lifecycle.State.CREATED
         }
     }
 
@@ -96,9 +121,12 @@ class WearMaterialScreen(
         view.setViewTreeLifecycleOwner(owner)
         view.setViewTreeSavedStateRegistryOwner(owner)
         view.setViewTreeViewModelStoreOwner(owner)
-        view.setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+        compositionView.setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindowOrReleasedFromPool)
+        view.addView(compositionView, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT,
+        ))
         view.addOnAttachStateChangeListener(attachment)
-        view.setContent {
+        compositionView.setContent {
             model?.let { current ->
                 WearNativeContent(current, onAction, onSelected)
             }
@@ -129,7 +157,9 @@ class WearMaterialScreen(
         closed = true
         removeFocusListener()
         view.removeOnAttachStateChangeListener(attachment)
-        view.disposeComposition()
+        compositionView.disposeComposition()
+        recomposer?.cancel()
+        recomposer = null
         owner.registry.currentState = Lifecycle.State.DESTROYED
         owner.viewModelStore.clear()
     }
