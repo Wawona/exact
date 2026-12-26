@@ -13,6 +13,7 @@ pub use script::run as run_script;
 pub mod activity;
 mod appearance;
 mod backend;
+mod chrome;
 #[cfg(feature = "camera")]
 pub mod camera;
 #[cfg(all(feature = "canvas-trial", exact_canvas_draw))]
@@ -198,6 +199,7 @@ struct WindowState {
     mounts: native::Mounts,
     return_to: Option<glib::WeakRef<Widget>>,
     back: Option<Button>,
+    toolbar: chrome::Toolbar,
     visit: Rc<Cell<Option<u64>>>,
     serial: Rc<Cell<u64>>,
     widgets: Widgets,
@@ -355,6 +357,7 @@ impl WindowState {
             }
             None => (),
         }
+        self.toolbar.sync(&self.window, frame.chrome, &self.input);
         self.visit.set(frame.back);
         if let Some(back) = &self.back {
             back.set_visible(frame.back.is_some());
@@ -1169,6 +1172,7 @@ async fn session(
         mounts: Default::default(),
         return_to: None,
         back,
+        toolbar: Default::default(),
         visit,
         serial: Rc::default(),
         widgets: HashMap::new(),

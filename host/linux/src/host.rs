@@ -954,7 +954,20 @@ where
     /// Press `node` as the frame shows it.
     pub fn press(&mut self, node: u32) -> Result<(), String> {
         let meta = self.companion.nodes.get(&node);
-        if !self.enabled(node) || self.inert(node) {
+        // The engine decides whether a native toolbar item can cross its own
+        // projected header cover. Never ignore arbitrary modal/route/inert cover.
+        let chrome = self.snapshot.item(node).is_some_and(|item| {
+            self.snapshot.row::<exact_scene::ChromeItem>(node).is_some_and(|(row, _)| {
+                !self.navigation.covered_except(&self.snapshot, node, Some(row.header))
+                    && !self.menus.hidden(&self.snapshot, &self.companion, node)
+            })
+                && matches!(exact_scene::Kind::of(item.node.kind), Some(exact_scene::Kind::Button | exact_scene::Kind::Pressable))
+                && self.snapshot.native_chrome_control_exposed(node)
+                && self.snapshot.accepts_target(&exact_scene::Target::new(
+                    self.snapshot.header.revision, node, item.node.generation,
+                ))
+        });
+        if !self.enabled(node) || (self.inert(node) && !chrome) {
             return Ok(());
         }
         if meta.is_some_and(|m| m.popover.is_some()) {

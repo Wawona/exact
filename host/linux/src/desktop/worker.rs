@@ -139,6 +139,7 @@ pub(super) struct Frame {
     #[cfg(feature = "commands")]
     pub epoch: u64,
     pub title: Option<String>,
+    pub chrome: Vec<chrome::ActionItem>,
     pub url: String,
     pub live: Vec<(Target, bool, String)>,
     // None retains the presented ground. One native-endian RGB24 word fills the viewport.
@@ -1138,6 +1139,7 @@ pub(super) fn drive<const MOTION: bool, B: Backend>(
                     parts,
                     url: surface.engine.url(),
                     title: surface.title(),
+                    chrome: chrome::read(&surface, active),
                     live: live.changes(&controls),
                     layers: layers::Stack::read(&surface, active),
                     background: if fills.is_empty() {
@@ -1434,7 +1436,8 @@ pub(super) fn drive<const MOTION: bool, B: Backend>(
                     activated = true;
                     continue;
                 }
-                Action::Press(t) if matches!(shown(*t), Some(Kind::Button | Kind::Pressable)) => {
+                Action::Press(t) if matches!(shown(*t), Some(Kind::Button | Kind::Pressable))
+                    || chrome::accepted(&surface, *t, active) => {
                     if input::intercept_press(&surface, *t, host) {
                         continue;
                     }

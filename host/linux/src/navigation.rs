@@ -196,8 +196,14 @@ impl Navigation {
     }
 
     pub fn covered(&self, scene: &Snapshot, node: u32) -> bool {
+        self.covered_except(scene, node, None)
+    }
+
+    // Only the native header root can be crossed by an admitted chrome
+    // action; every other covered route or opaque panel still blocks it.
+    pub fn covered_except(&self, scene: &Snapshot, node: u32, header: Option<u32>) -> bool {
         !self.hidden.is_empty()
             && std::iter::successors(Some(node), |&id| scene.parent(id))
-                .any(|id| self.hidden.contains(&id))
+                .any(|id| Some(id) != header && self.hidden.contains(&id))
     }
 }

@@ -191,6 +191,8 @@ pub(super) fn new_window(name: &str) -> gtk4::Window {
 // or dialog can need Back even if the first frame does not.
 pub(super) fn system_titlebar(plan: &exact_plan::Plan) -> bool {
     plan.router.is_none() && !may_show_dialog(plan)
+        && !plan.bindings.iter().any(|b| b.kind == exact_plan::BindingKind::Prop
+            && b.id == exact_core_plan::vocab::PropId::NavigationKey as u16)
 }
 
 pub(super) fn may_show_dialog(plan: &exact_plan::Plan) -> bool {

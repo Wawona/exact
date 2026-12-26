@@ -1309,3 +1309,36 @@ fn seeded_button_looks_match_stock_gtk_reference() {
         window.close();
     }
 }
+
+// Exercise the actual worker and engine with projected native actions.
+// A rebound or stale visit is refused; a valid press updates authored state;
+// the old action cannot repeat once it becomes disabled.
+#[cfg(exact_native)]
+#[test]
+fn seeded_native_toolbar_actions_respect_visit_generation_and_disabled_state() {
+    let plan = contract::compile(r#"component App:
+  state available = true
+  action add:
+    available = false
+  view:
+    main:
+      column navigationKey="1":
+        header:
+          text "Machines" role="heading" aria-level=1
+          button appearance="none" disabled=(!available) press=add testId="toolbar-add" aria-label="Add Machine":
+            image "symbol:add" width=20 height=20
+        text "Native product"
+"#).unwrap();
+    let host = Host::boot(plan, "/", (), (), (420, 280)).unwrap();
+    let add = target(&host, "toolbar-add");
+    let stale_generation = Target { generation: add.generation + 1, ..add };
+    let stale_visit = Target { visit: add.visit + 1, ..add };
+    let frames = replies(host, [Action::Press(stale_generation), Action::Press(stale_visit),
+        Action::Press(add), Action::Press(add), Action::End]);
+    let first = frames.first().unwrap().chrome.iter().find(|i| i.target.node == add.node).unwrap();
+    assert!(first.enabled);
+    assert_eq!(first.label, "Add Machine");
+    let final_item = frames.last().unwrap().chrome.iter().find(|i| i.target.node == add.node).unwrap();
+    assert!(!final_item.enabled, "the genuine action must run once then become disabled");
+}
+
