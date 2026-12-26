@@ -1,0 +1,15 @@
+native screen QSize(240, 240) QSize(240, 240) DPR 1 DPI 96
+toolkit DeviceSpecs false 0 0.1 host layout shape "square"
+qml: native reference shape false 0
+product data source machineProfiles -> ok
+product data source machineTags -> ok
+
+product data source checkProfile -> ok
+
+product data source sidebarSnapshot -> ok
+product data source 
+machineSearchHits -> ok
+
+product data source matchNameHighlights -> ok
+
+"fixed native scroll item 23 overlaps port or unsafe region"
