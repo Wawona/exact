@@ -105,17 +105,20 @@ fn seeded_symbol_foreground_resolves_actual_authored_accent_role() {
   view:
     column:
       image "symbol:add" testId="selected-icon" width=16 height=16 color="AccentColorText"
-      button aria-label="Start" appearance="none" press=advance:
-        image "symbol:play-fill" testId="start-icon" width=16 height=16 -exact-tint-color="AccentColorText"
+      button appearance="none" press=advance display="flex" align-items="center" gap=6 padding="7px 16px" border-radius=999 background-color="AccentColor":
+        image "symbol:play-fill" alt="" testId="start-icon" width=11 height=11 color="AccentColorText" -exact-tint-color="AccentColorText" flex-shrink=0
+        text color="AccentColorText" "Start Bridge"
+      button aria-label="Native start" buttonStyle="bordered-prominent" press=advance:
+        image "symbol:play-fill" testId="native-start-icon" width=16 height=16 -exact-tint-color="AccentColorText"
 "#).unwrap();
     let mut host: crate::Host = crate::Host::boot(plan, "/", (), (), (320, 240)).unwrap();
     host.frame().unwrap();
     let (images, _) = host.engine().image_and_vector_rows().unwrap();
-    for id in ["selected-icon", "start-icon"] {
+    for id in ["selected-icon", "start-icon", "native-start-icon"] {
         let node = host.find(id).unwrap();
         let row = images.iter().find(|row| row.node == node).expect("actual authored image row");
         assert_eq!(row.tint_role.and_then(|role| exact_scene::ColourRole::of(role.into())),
-            Some(exact_scene::ColourRole::AccentColorText));
+            Some(exact_scene::ColourRole::AccentColorText), "{id}: kind={} raw_role={:?} tint={:?}", row.kind, row.tint_role, row.tint);
         let dark = paint::Palette { accent: Some([0x066bdfff; 2]), ..Default::default() };
         let light = paint::Palette { accent: Some([0x71a6ffff; 2]), ..Default::default() };
         assert_eq!(symbol_role_ink(row, dark), dark.role(exact_scene::ColourRole::AccentColorText));
