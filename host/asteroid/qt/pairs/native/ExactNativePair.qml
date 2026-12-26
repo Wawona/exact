@@ -55,6 +55,9 @@ Application {
         ExactReferenceGrid {
             presentationToken: pairBridge.token
             rowModel: pairBridge.rowModel
+            scrollModel: pairBridge.scrollModel
+            scrollPort: pairBridge.scrollPort
+            pageIndicators: pairBridge.pageIndicators
             gesture: pairBridge.gesture
             backgrounds: pairBridge.backgrounds
             onPressRequested: (token,node,generation) => pairBridge.press(token,node,generation)
@@ -64,6 +67,9 @@ Application {
             onSwipeCancel: () => pairBridge.cancelSwipe()
             onContactBegin: pairBridge.contactBegin()
             onContactEnd: pairBridge.contactEnd()
+            onScrollMotionBegin: pairBridge.scrollMotionBegin()
+            onScrollMotionEnd: pairBridge.scrollMotionEnd()
+            onScrollRequested: (token,node,generation,offset) => pairBridge.settleScroll(token,node,generation,offset)
         }
     }
 }

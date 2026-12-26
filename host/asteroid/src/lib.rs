@@ -12,12 +12,19 @@ mod geometry;
 mod region;
 mod band_calls;
 mod swipe;
+mod scroll;
+mod pager;
+pub use pager::NativePageIndicator;
+pub use scroll::{NativeScrollRow, NativeScrollScene, NativeScrollTarget};
 pub use swipe::{NativeSwipePoint, NativeSwipeTarget};
 pub use band_calls::WatchBandCalls;
 
 pub mod qt;
 pub use geometry::{SafeSpan, WatchShape, WatchViewport};
 pub use region::{BandPreference, ControlBand, WatchInsets, WatchOcclusion, WatchRegion};
+
+/// Shared reference paint semantics used to project native Qt captions.
+pub use exact_linux::paint as reference_paint;
 
 pub use exact_linux::{
     After, Answer, Calls, Direction, Frame, Held, Host, Http, HttpAnswer, Key, Keyboard, Keys,
@@ -79,6 +86,8 @@ pub struct WatchSession<C: Calls = (), H: Http = ()> {
     host: Host<C, H>,
     region: WatchRegion,
     pending_native_list: Option<(NativeSceneIdentity, Painted)>,
+    pending_scroll_guard: Option<scroll::ScrollGuard>,
+    presented_scroll_guard: Option<scroll::ScrollGuard>,
     band_region: Option<std::rc::Rc<std::cell::RefCell<WatchRegion>>>,
 }
 
@@ -116,6 +125,8 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
             host,
             region,
             pending_native_list: None,
+            pending_scroll_guard: None,
+            presented_scroll_guard: None,
             band_region: None,
         })
     }
@@ -153,6 +164,8 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
             host,
             region,
             pending_native_list: None,
+            pending_scroll_guard: None,
+            presented_scroll_guard: None,
             band_region: None,
         };
         session.frame_safe()?;
@@ -204,6 +217,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
         if self.pending_native_list.is_some() {
             return Err("native list frame pending".into());
         }
+        self.presented_scroll_guard=None;
         self.host.frame()
     }
 
@@ -215,6 +229,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
         if self.pending_native_list.is_some() {
             return Err("native list frame pending".into());
         }
+        self.presented_scroll_guard=None;
         self.host.frame()?;
         let painted = self.host.presented().ok_or("no reference frame")?;
         for control in &painted.controls {
@@ -286,6 +301,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
         }
         let staged = self.host.stage();
         self.host.hold_presentation();
+        self.pending_scroll_guard = None;
         self.pending_native_list = Some((model.scene, staged));
         Ok(model)
     }
@@ -382,7 +398,9 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
             let Some(owner) = snapshot.item(action.target.node) else { continue };
             let mut stack = owner.children.iter().rev().copied().collect::<Vec<_>>();
             let mut labels = Vec::new();
+            let mut has_image=false;
             while let Some(node) = stack.pop() {
+                has_image |= self.host.companion().nodes.get(&node).is_some_and(|m|m.image_source.is_some());
                 let Some(part) = snapshot.item(node) else { continue };
                 if !part.children.is_empty() {
                     stack.extend(part.children.iter().rev().copied());
@@ -393,10 +411,15 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
                     labels.push((node, text));
                 }
             }
-            if labels.len() < 2 { continue; }
+            if labels.is_empty() || (labels.len()<2 && !has_image) { continue; }
             let mut runs = Vec::with_capacity(labels.len());
             for (node, text) in labels {
-                let rect = *boxes.get(&node).ok_or("missing shared caption geometry")?;
+                let rect = if let Some(r)=boxes.get(&node){*r}else{
+                    let (ox,oy,_,_)=snapshot.window_frame(action.target.node).ok_or("missing shared caption owner geometry")?;
+                    let (x,y,w,h)=snapshot.window_frame(node).ok_or("missing shared caption geometry")?;
+                    let local=Rect::snap(x-ox,y-oy,w,h);
+                    Rect{x:owner_rect.x+local.x,y:owner_rect.y+local.y,w:local.w,h:local.h}
+                };
                 if rect.is_empty() || rect.intersect(*owner_rect) != rect {
                     return Err(format!("composite native caption {node} outside its control"));
                 }
@@ -420,6 +443,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
             (background & 255 == 255).then_some((rect, background))
         }).collect();
         self.host.hold_presentation();
+        self.pending_scroll_guard = None;
         self.pending_native_list = Some((model.scene, staged));
         Ok((model, rects, paint, caption_runs))
     }
@@ -438,7 +462,9 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
             .pending_native_list
             .take()
             .expect("validated pending native list");
-        self.host.present(staged)
+        self.host.present(staged)?;
+        self.presented_scroll_guard=self.pending_scroll_guard.take();
+        Ok(())
     }
 
     /// Lend the native host's monotonic millisecond clock exactly once.
@@ -467,6 +493,12 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
         target: NativeActionTarget,
         request: NativeActionRequest,
     ) -> Result<NativeActionResult, String> {
+        if self.pending_native_list.is_some(){return Ok(NativeActionResult::RejectedStale);}
+        if let Some(guard)=&self.presented_scroll_guard {
+            if target.scene==guard.scene && !guard.visible.contains(&target.node) {
+                return Ok(NativeActionResult::RejectedUnavailable);
+            }
+        }
         self.host.dispatch_native_action(target, request)
     }
 

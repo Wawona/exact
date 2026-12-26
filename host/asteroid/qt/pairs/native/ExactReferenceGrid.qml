@@ -8,6 +8,9 @@ Item {
     id: root
     required property string presentationToken
     required property var rowModel
+    required property var scrollModel
+    required property var scrollPort
+    required property var pageIndicators
     required property var gesture
     required property var backgrounds
     signal pressRequested(string token, double node, double generation)
@@ -17,6 +20,9 @@ Item {
     signal swipeCancel()
     signal contactBegin()
     signal contactEnd()
+    signal scrollMotionBegin()
+    signal scrollMotionEnd()
+    signal scrollRequested(string token,double node,double generation,double offset)
     Repeater {
         model: root.backgrounds
         Rectangle {
@@ -28,8 +34,8 @@ Item {
             color: modelData.color
         }
     }
-    Repeater {
-        model: root.rowModel
+    Component {
+        id: nativeCell
         Loader {
             id: cell
             required property var rowData
@@ -42,10 +48,13 @@ Item {
                 id: readout
                 Label {
                     text: cell.rowData.label
-                    horizontalAlignment: Text.AlignRight
+                    color: cell.rowData.ink || "#ffffff"
+                    horizontalAlignment: cell.rowData.alignment === 2 ? Text.AlignHCenter : (cell.rowData.alignment === 3 ? Text.AlignRight : Text.AlignLeft)
                     verticalAlignment: Text.AlignVCenter
-                    font.pixelSize: Math.min(Dims.defaultFontSize * 1.5, height * 0.85)
-                    rightPadding: 5
+                    font.pixelSize: cell.rowData.font_size || Dims.defaultFontSize
+                    elide: Text.ElideNone
+                    fontSizeMode: Text.HorizontalFit
+                    minimumPixelSize: Math.max(1,Math.floor((cell.rowData.font_size || Dims.defaultFontSize)*0.82))
                     Accessible.role: Accessible.StaticText
                     Accessible.name: text
                 }
@@ -87,9 +96,10 @@ Item {
                     }
                     Icon {
                         objectName: "native-icon-" + cell.rowData.node
-                        anchors.centerIn: parent
-                        width: Math.min(parent.width,parent.height)*0.76
-                        height: width
+                        x: cell.rowData.icon_rect ? cell.rowData.icon_rect[0] : 0
+                        y: cell.rowData.icon_rect ? cell.rowData.icon_rect[1] : 0
+                        width: cell.rowData.icon_rect ? cell.rowData.icon_rect[2] : 0
+                        height: cell.rowData.icon_rect ? cell.rowData.icon_rect[3] : 0
                         name: cell.rowData.icon || ""
                         visible: name.length > 0
                         opacity: button.enabled ? (button.pressed ? 0.6 : 1) : 0.4
@@ -128,6 +138,49 @@ Item {
                     }
                 }
             }
+        }
+    }
+
+    Repeater { model: root.rowModel; delegate: nativeCell }
+    Flickable {
+        id: nativeScroll
+        objectName: "native-scroll-port"
+        visible: root.scrollPort && root.scrollPort.rect !== undefined
+        enabled: visible
+        x: visible ? root.scrollPort.rect[0] : 0
+        y: visible ? root.scrollPort.rect[1] : 0
+        width: visible ? root.scrollPort.rect[2] : 0
+        height: visible ? root.scrollPort.rect[3] : 0
+        contentWidth: width
+        contentHeight: visible ? root.scrollPort.content_height : 0
+        clip: true
+        flickableDirection: Flickable.VerticalFlick
+        boundsBehavior: Flickable.StopAtBounds
+        Repeater { model: root.scrollModel; delegate: nativeCell }
+        function syncOffset() {
+            if (visible && !moving && Math.abs(contentY-root.scrollPort.offset)>0.01)
+                contentY=root.scrollPort.offset
+        }
+        Component.onCompleted: syncOffset()
+        Connections { target:root; function onScrollPortChanged(){nativeScroll.syncOffset()} }
+        onMovementStarted: root.scrollMotionBegin()
+        onMovementEnded: {
+            if (visible)
+                root.scrollRequested(root.presentationToken,root.scrollPort.node,root.scrollPort.generation,contentY)
+            root.scrollMotionEnd()
+        }
+    }
+
+    Repeater {
+        model: root.pageIndicators
+        PageDot {
+            required property var modelData
+            objectName: "native-page-indicator-" + modelData.node
+            x:modelData.rect[0]; y:modelData.rect[1]
+            width:modelData.rect[2]; height:modelData.rect[3]
+            dotNumber:modelData.count
+            currentIndex:modelData.index
+            z: 10
         }
     }
 

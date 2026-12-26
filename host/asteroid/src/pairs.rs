@@ -574,3 +574,49 @@ fn calculator_profile_reflow_preserves_editable_number() {
     let (model, _) = s.stage_native_grid().unwrap();
     s.acknowledge_native_list(model.scene).unwrap();
 }
+
+#[test]
+fn stopwatch_laps_are_shared_elapsed_splits_and_native_page_state(){
+    use std::{cell::Cell,rc::Rc};
+    let mut s=boot(CASES[5].1,regions()[1].1.clone()).unwrap();
+    let clock=Rc::new(Cell::new(1000.));
+    let read=clock.clone();
+    s.lend_clock(Box::new(move||read.get())).unwrap();
+    grid_press(&mut s,"start");
+    let swipe_target=s.native_swipe_targets().unwrap()[0].clone();
+    let (scene,_)=s.stage_native_grid().unwrap();
+    s.acknowledge_native_list(scene.scene).unwrap();
+    let left=[NativeSwipePoint{x:185.,y:120.,ms:0.},NativeSwipePoint{x:120.,y:120.,ms:60.},NativeSwipePoint{x:45.,y:120.,ms:130.}];
+    assert_eq!(s.native_swipe(scene.scene,swipe_target.node,swipe_target.generation,&left).unwrap(),NativeActionResult::Applied);
+    assert_eq!(s.native_page_indicators().unwrap()[0].index,1);
+    for time in [1650.,1950.] {
+        clock.set(time);
+        s.wake(time).unwrap();
+        let first=s.stage_native_scroll_scene().unwrap();
+        s.acknowledge_native_list(first.model.scene).unwrap();
+        // Timer may have queued one newer revision while the prior frame was held.
+        let shown=s.stage_native_scroll_scene().unwrap();
+        s.acknowledge_native_list(shown.model.scene).unwrap();
+        let record=shown.model.items.iter().find_map(|item|match item {NativeListItem::Action(row) if row.label=="Record lap"=>Some(row),_=>None}).unwrap();
+        assert_eq!(s.native_action(record.target,NativeActionRequest::Press).unwrap(),NativeActionResult::Applied);
+    }
+    let shown=s.stage_native_scroll_scene().unwrap();
+    s.acknowledge_native_list(shown.model.scene).unwrap();
+    text(&s,"lap-count","L3");
+    let labels=shown.model.items.iter().filter_map(|item|match item{NativeListItem::Text{label,..}=>Some(label.as_str()),_=>None}).collect::<Vec<_>>();
+    assert!(labels.contains(&"00.6s")&&labels.contains(&"00.3s")&&labels.contains(&"-00.3"),"{labels:?}");
+    let swipe_target=s.native_swipe_targets().unwrap()[0].clone();
+    let right=[NativeSwipePoint{x:45.,y:120.,ms:0.},NativeSwipePoint{x:120.,y:120.,ms:60.},NativeSwipePoint{x:185.,y:120.,ms:130.}];
+    assert_eq!(s.native_swipe(shown.model.scene,swipe_target.node,swipe_target.generation,&right).unwrap(),NativeActionResult::Applied);
+    assert_eq!(s.native_page_indicators().unwrap()[0].index,0);
+    grid_press(&mut s,"stop"); grid_press(&mut s,"reset");
+    let swipe_target=s.native_swipe_targets().unwrap()[0].clone();
+    let (scene,_)=s.stage_native_grid().unwrap();
+    s.acknowledge_native_list(scene.scene).unwrap();
+    assert_eq!(s.native_swipe(scene.scene,swipe_target.node,swipe_target.generation,&left).unwrap(),NativeActionResult::Applied);
+    let cleared=s.stage_native_scroll_scene().unwrap();
+    s.acknowledge_native_list(cleared.model.scene).unwrap();
+    text(&s,"lap-count","L1");
+    let action=target(&s,"record-lap");
+    assert!(!action.enabled);
+}

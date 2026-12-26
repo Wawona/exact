@@ -14,27 +14,57 @@ fn emit(v: Value) -> Result<(), String> {
 }
 // Native platform symbol mapping: use actual Ion theme assets, never a
 // synthetic image or an app-specific button name.
-fn platform_icon<C: Calls>(s: &WatchSession<WatchBandCalls<C>>, control: u32) -> Result<Option<&'static str>,String> {
-    let Some(item)=s.host().snapshot().item(control) else { return Ok(None) };
+fn platform_icon<C: Calls>(s: &WatchSession<WatchBandCalls<C>>, control: u32) -> Result<Option<(&'static str, Rect)>,String> {
+    let snapshot=s.host().snapshot();
+    let Some(item)=snapshot.item(control) else { return Ok(None) };
+    let mut stack=item.children.iter().rev().copied().collect::<Vec<_>>();
     let mut result=None;
-    for &child in &item.children {
-        let Some(source)=s.host().companion().nodes.get(&child).and_then(|n|n.image_source.as_deref()) else { continue; };
-        let symbol=source.strip_prefix("symbol:").ok_or("unsupported native grid image")?;
-        let mapped=exact_asteroid::qt::native_symbol(symbol)
-            .ok_or_else(||format!("no verified AsteroidOS native icon mapping for {symbol}"))?;
-        if result.replace(mapped).is_some() { return Err("multiple icons in native reference control".into()); }
+    while let Some(child)=stack.pop() {
+        if let Some(source)=s.host().companion().nodes.get(&child).and_then(|n|n.image_source.as_deref()) {
+            let symbol=source.strip_prefix("symbol:").ok_or("unsupported native grid image")?;
+            let mapped=exact_asteroid::qt::native_symbol(symbol)
+                .ok_or_else(||format!("no verified AsteroidOS native icon mapping for {symbol}"))?;
+            let (ox,oy,_,_)=snapshot.window_frame(control).ok_or("missing native icon owner")?;
+            let (x,y,w,h)=snapshot.window_frame(child).ok_or("missing native icon layout")?;
+            let rect=Rect::snap(x-ox,y-oy,w,h);
+            if rect.is_empty() || result.replace((mapped,rect)).is_some() {
+                return Err("empty or multiple icons in native reference control".into());
+            }
+        } else if let Some(item)=snapshot.item(child) {
+            stack.extend(item.children.iter().rev().copied());
+        }
     }
     Ok(result)
 }
-fn scene<C: Calls>(s: &mut WatchSession<WatchBandCalls<C>>, grid: bool, clock: &Instant) -> Result<(), String> {
+
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum Mode { List, Grid, Scroll, Adaptive }
+fn scene<C: Calls>(s: &mut WatchSession<WatchBandCalls<C>>, mode: Mode, clock: &Instant) -> Result<(), String> {
+    let effective=if mode==Mode::Adaptive {
+        if s.host().native_scroll_count()>0 {Mode::Scroll}else{Mode::Grid}
+    }else{mode};
+    let grid=effective!=Mode::List;
     let gestures=if grid { s.native_swipe_targets()? }else{Vec::new()};
+    let page_indicators=if grid {s.native_page_indicators()?}else{Vec::new()};
+    let page_indicators=page_indicators.into_iter().map(|p|json!({"node":p.node,"count":p.count,"index":p.index,
+        "rect":[p.rect.x,p.rect.y,p.rect.w,p.rect.h]})).collect::<Vec<_>>();
     let gestures=gestures.into_iter().map(|g|json!({"node":g.node,"generation":g.generation,"rect":[g.rect.x,g.rect.y,g.rect.w,g.rect.h]})).collect::<Vec<_>>();
     let wake_after = s.deadline().map(|due| (due-clock.elapsed().as_secs_f64()*1000.).max(1.).ceil() as u64);
-    let (model, geometry, paint, captions) = if grid {
-        let (model, rects, paint, captions) = s.stage_native_grid_scene()?;
-        (model, Some(rects), paint, captions)
-    } else {
-        (s.stage_native_list()?, None, Vec::new(), Default::default())
+    let (model, geometry, paint, captions, scroll) = match effective {
+        Mode::Grid=>{
+            let (model,rects,paint,captions)=s.stage_native_grid_scene()?;
+            (model,Some(rects.into_iter().map(|r|(r,false)).collect::<Vec<_>>()),paint,captions,None)
+        }
+        Mode::Scroll=>{
+            let scene=s.stage_native_scroll_scene()?;
+            let rects=scene.rows.iter().map(|r|(r.rect,r.scrolling)).collect::<Vec<_>>();
+            let t=scene.target;
+            let scroll=json!({"node":t.node,"generation":t.generation,
+                "rect":[t.port.x,t.port.y,t.port.w,t.port.h],"content_height":t.content_height,"offset":t.offset});
+            (scene.model,Some(rects),Vec::new(),Default::default(),Some(scroll))
+        }
+        Mode::List=>(s.stage_native_list()?,None,Vec::new(),Default::default(),None),
+        Mode::Adaptive=>unreachable!("resolved adaptive mode"),
     };
     let rows=model.items.into_iter().map(|item| match item {
         NativeListItem::Text{node,label}=>Ok(json!({"kind":"text","node":node,"label":label})),
@@ -51,11 +81,12 @@ fn scene<C: Calls>(s: &mut WatchSession<WatchBandCalls<C>>, grid: bool, clock: &
     }).collect::<Result<Vec<_>,_>>()?;
     let mut rows = rows;
     if let Some(geometry) = geometry {
-        for (row, rect) in rows.iter_mut().zip(geometry) {
+        for (row, (rect, scrolling)) in rows.iter_mut().zip(geometry) {
+            row["scrolling"]=json!(scrolling);
             row["rect"] = json!([rect.x, rect.y, rect.w, rect.h]);
             let node = row["node"].as_u64().ok_or("grid node missing")? as u32;
             // Keep native accessible name separate from the visible Contract text.
-            let caption = exact_linux::paint::label(s.host().snapshot(), node);
+            let caption = exact_asteroid::reference_paint::label(s.host().snapshot(), node);
             row["caption"] = json!(if caption.is_empty() {
                 row["label"].as_str().unwrap_or("").to_owned()
             } else {
@@ -72,9 +103,18 @@ fn scene<C: Calls>(s: &mut WatchSession<WatchBandCalls<C>>, grid: bool, clock: &
             // A full-width display/key has its own native compact typography.
             // It remains a normal command with the measured shared rectangle.
             row["wide"] = json!(rect.w >= rect.h * 3 || row["caption"] != row["label"]);
-            row["alignment"] = json!(exact_linux::paint::label_alignment(s.host().snapshot(), node));
-            row["font_size"] = json!(exact_linux::paint::label_font_size(s.host().snapshot(), node));
-            row["icon"] = json!(platform_icon(s,node)?);
+            row["alignment"] = json!(exact_asteroid::reference_paint::label_alignment(s.host().snapshot(), node));
+            row["font_size"] = json!(exact_asteroid::reference_paint::label_font_size(s.host().snapshot(), node));
+            row["ink"]=json!(s.host().palette_at(node).text_ink(s.host().snapshot(),node)
+                .map(|rgba|format!("#{:02x}{:06x}",rgba&255,rgba>>8)));
+            if let Some((asset,r))=platform_icon(s,node)? {
+                if r.x<0 || r.y<0 || r.x+r.w>rect.w || r.y+r.h>rect.h {
+                    return Err("authored native icon exceeds its shared control".into());
+                }
+                row["icon"]=json!(asset);
+                row["icon_rect"]=json!([r.x,r.y,r.w,r.h]);
+            }else{row["icon"]=json!(null);}
+
             row["runs"] = json!(captions.get(&node).map(|runs| runs.iter().map(|run| {
                 let r=run.rect;
                 json!({"node":run.node,"text":run.text,
@@ -89,7 +129,7 @@ fn scene<C: Calls>(s: &mut WatchSession<WatchBandCalls<C>>, grid: bool, clock: &
         "color": format!("#{:02x}{:06x}", rgba & 255, rgba >> 8)
     })).collect::<Vec<_>>();
     emit(
-        json!({"type":"scene","token":model.scene.token(),"route":model.route,"grid":grid,"rows":rows,"backgrounds":backgrounds,"gestures":gestures,"wake_after_ms":wake_after}),
+        json!({"type":"scene","token":model.scene.token(),"route":model.route,"grid":grid,"rows":rows,"backgrounds":backgrounds,"gestures":gestures,"page_indicators":page_indicators,"scroll":scroll,"wake_after_ms":wake_after}),
     )
 }
 fn run<C:Calls>(calls:C) -> Result<(), String> {
@@ -97,9 +137,11 @@ fn run<C:Calls>(calls:C) -> Result<(), String> {
     let path = args.next().ok_or("Contract path required")?;
     let size = args.next().ok_or("logical size required")?;
     let shape = args.next().ok_or("explicit shape required")?;
-    let grid = match args.next().as_deref() {
-        None => false,
-        Some("grid") => true,
+    let mode = match args.next().as_deref() {
+        None => Mode::List,
+        Some("grid") => Mode::Grid,
+        Some("scroll") => Mode::Scroll,
+        Some("adaptive") => Mode::Adaptive,
         _ => return Err("unexpected argument".into()),
     };
     if args.next().is_some() {
@@ -126,7 +168,7 @@ fn run<C:Calls>(calls:C) -> Result<(), String> {
     let clock=Instant::now();
     let native_clock=clock;
     session.lend_clock(Box::new(move || native_clock.elapsed().as_secs_f64()*1000.))?;
-    scene(&mut session, grid, &clock)?;
+    scene(&mut session, mode, &clock)?;
     let mut awaiting_presentation=true;
     for line in io::stdin().lock().lines() {
         let line = line.map_err(|e| e.to_string())?;
@@ -168,7 +210,7 @@ fn run<C:Calls>(calls:C) -> Result<(), String> {
                 )?;
                 emit(json!({"type":"result","status":format!("{result:?}")}))?;
                 if result == NativeActionResult::Applied {
-                    scene(&mut session, grid, &clock)?;
+                    scene(&mut session, mode, &clock)?;
                     awaiting_presentation=true;
                 }
             }
@@ -185,7 +227,18 @@ fn run<C:Calls>(calls:C) -> Result<(), String> {
                 let result=session.native_swipe(token,node,generation,&points)?;
                 emit(json!({"type":"gesture_result","status":format!("{result:?}")}))?;
                 if matches!(result,NativeActionResult::Applied|NativeActionResult::NoChange){
-                    scene(&mut session,grid,&clock)?;
+                    scene(&mut session,mode,&clock)?;
+                    awaiting_presentation=true;
+                }
+            }
+            Some("scroll") => {
+                let node=u32::try_from(v["node"].as_u64().ok_or("scroll node required")?).map_err(|_|"invalid scroll node")?;
+                let generation=u32::try_from(v["generation"].as_u64().ok_or("scroll generation required")?).map_err(|_|"invalid scroll generation")?;
+                let offset=v["offset"].as_f64().ok_or("scroll offset required")?;
+                let result=session.native_scroll(token,node,generation,offset)?;
+                emit(json!({"type":"scroll_result","status":format!("{result:?}"),"offset":offset}))?;
+                if matches!(result,NativeActionResult::Applied|NativeActionResult::NoChange){
+                    scene(&mut session,mode,&clock)?;
                     awaiting_presentation=true;
                 }
             }
@@ -196,7 +249,7 @@ fn run<C:Calls>(calls:C) -> Result<(), String> {
                 let now = clock.elapsed().as_secs_f64()*1000.;
                 session.wake(now)?;
                 emit(json!({"type":"clock","monotonic_ms":now}))?;
-                scene(&mut session, grid, &clock)?;
+                scene(&mut session, mode, &clock)?;
                 awaiting_presentation=true;
             }
             _ => return Err("unknown command".into()),

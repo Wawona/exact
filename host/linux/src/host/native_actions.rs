@@ -309,6 +309,35 @@ where
         }
     }
 
+    /// Count currently visible declared scroll ports, without rasterizing a
+    /// second frame. Adaptive native presenters use this when routes change.
+    pub fn native_scroll_count(&self)->usize {
+        self.snapshot.reading_order().into_iter().filter(|&node|self.port(node).is_some()).count()
+    }
+
+    /// Settle a real native vertical scroll offset against the acknowledged
+    /// shared scene and actual admitted scroll port. The native presenter
+    /// owns kinetic motion; shared state/layout observes the final offset.
+    pub fn dispatch_native_scroll(
+        &mut self, scene:NativeSceneIdentity, node:u32, generation:u32, offset:f64,
+    )->Result<NativeActionResult,String>{
+        use NativeActionResult::*;
+        if !self.native_action_presented(scene) || self.live_generation(node)!=Some(generation){
+            return Ok(RejectedStale);
+        }
+        if !offset.is_finite() || offset<0. { return Ok(RejectedUnavailable); }
+        let Some(shown)=self.presented.as_ref().and_then(|f|f.scrollers.iter().find(|s|s.node==node)).copied() else{
+            return Ok(RejectedUnavailable);
+        };
+        let Some((_,most))=self.port(node) else{return Ok(RejectedUnavailable)};
+        if offset>f64::from(most)+0.5{return Ok(RejectedUnavailable);}
+        let wanted=(offset as f32).min(most);
+        if wanted==shown.offset {return Ok(NoChange);}
+        self.scroll_to(node,wanted,most);
+        self.settle()?;
+        Ok(Applied)
+    }
+
     /// Native back gesture enters the shared route/session handling only for
     /// the displayed scene. Top-edge app close remains the launcher concern.
     pub fn dispatch_native_back(

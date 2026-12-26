@@ -10,6 +10,14 @@ exact="$(cd "$here/../../../../.." && pwd)"
 qt="$work/qt-sdk"; dev="$work/debian-dev-prefix"
 test -f "$qt/lib/cmake/Qt6/Qt6Config.cmake"
 export LD_LIBRARY_PATH="$qt/lib:$qt"
+# ICU shipped by the checksum-locked vendor SDK may be nested outside
+# Qt's main lib directory. Resolve the actual archive content, never an
+# incompatible system ICU or a fabricated SONAME.
+icu_file="$(find "$qt" -name 'libicuuc.so.73*' -print -quit)"
+if [ -n "$icu_file" ]; then
+  icu_dir="$(dirname "$icu_file")"
+  export LD_LIBRARY_PATH="$icu_dir:$LD_LIBRARY_PATH"
+fi
 export PATH="$qt/bin:$dev/usr/bin:$PATH"
 export PKG_CONFIG_PATH="$dev/usr/lib/x86_64-linux-gnu/pkgconfig:$dev/usr/share/pkgconfig"
 export PKG_CONFIG_SYSROOT_DIR="$dev"
@@ -112,6 +120,12 @@ stock_lap_gate() {
   EXACT_STOCK_LAP_PROBE=1 "$work/pair-build/exact-asteroid-stock-stopwatch-probe" "$work/original-stopwatch/src/main.qml" "$work/captures/stock-stopwatch-laps" 2>&1 | tee "$work/captures/stock-stopwatch-laps/stock.log"
   grep -q 'stock native lap records' "$work/captures/stock-stopwatch-laps/stock.log"
 }
+native_laps_gate() {
+  mkdir -p "$work/captures/exact-stopwatch-laps"
+  "$runner" --exact-adaptive "$driver" "$here/../contracts/stopwatch.contract" "$work/captures/exact-stopwatch-laps/exact-stopwatch-laps.png" L3 Start wait:800 swipe:left "Record lap" wait:300 "Record lap" 2>&1 | tee "$work/captures/exact-stopwatch-laps/exact-laps.log"
+  "$runner" --exact-adaptive "$driver" "$here/../contracts/stopwatch.contract" "$work/captures/exact-stopwatch-laps/exact-stopwatch-return.png" "" Start wait:800 swipe:left "Record lap" wait:300 "Record lap" swipe:right Stop 2>&1 | tee "$work/captures/exact-stopwatch-laps/exact-return.log"
+  python3 "$here/verify-native-laps.py" "$work/captures/exact-stopwatch-laps"
+}
 stopwatch_shapes_gate() {
   EXACT_STOPWATCH_SHAPE_OUTPUT="$work/captures/watch-stopwatch-shapes" python3 "$here/verify-stopwatch-shapes.py" "$work/pair-build/exact-asteroid-stock-stopwatch-probe" "$work/original-stopwatch/src/main.qml" "$runner" "$driver"
 }
@@ -122,18 +136,25 @@ run_gate baseline baseline_gate
 run_gate native_swipe swipe_gate
 run_gate stopwatch stopwatch_gate
 run_gate stock_laps stock_lap_gate
+run_gate native_laps native_laps_gate
 # Preserve independent calculator matrix even if one of the new stopwatch
 # or gesture gates fails. A nonzero gate still fails the overall job.
 if [ "${EXACT_RUN_SHAPE_MATRIX:-0}" = 1 ]; then
   run_gate calculator_shapes calculator_shapes_gate
   run_gate stopwatch_shapes stopwatch_shapes_gate
+  run_gate native_scroll python3 "$here/verify-native-scroll.py" "$runner" "$driver" "$work/captures/watch-native-scroll"
 fi
 shader_gate() {
   mkdir -p "$work/captures/native-shader"
+  ulimit -c 0
+  ldd "$qt/plugins/platforms/libqxcb.so" | tee "$work/captures/native-shader/xcb-ldd.log"
+  if grep -q 'not found' "$work/captures/native-shader/xcb-ldd.log"; then
+    echo "actual Qt xcb runtime dependency unresolved" >&2; return 28
+  fi
   # Actual native Qt RHI OpenGL through llvmpipe in an isolated virtual desktop.
   xvfb-run -a -s "-screen 0 240x240x24 -dpi 96" env -u QT_QUICK_BACKEND QT_QPA_PLATFORM=xcb QSG_RHI_BACKEND=opengl LIBGL_ALWAYS_SOFTWARE=1 QSG_INFO=1 glxinfo -B 2>&1 | tee "$work/captures/native-shader/glxinfo.log"
-  xvfb-run -a -s "-screen 0 240x240x24 -dpi 96" env -u QT_QUICK_BACKEND QT_QPA_PLATFORM=xcb QSG_RHI_BACKEND=opengl LIBGL_ALWAYS_SOFTWARE=1 QSG_INFO=1 "$runner" --original "$work/original-hello/src/main.qml" "$work/captures/native-shader/stock-hello.png" 2>&1 | tee "$work/captures/native-shader/stock.log"
-  xvfb-run -a -s "-screen 0 240x240x24 -dpi 96" env -u QT_QUICK_BACKEND QT_QPA_PLATFORM=xcb QSG_RHI_BACKEND=opengl LIBGL_ALWAYS_SOFTWARE=1 QSG_INFO=1 "$runner" --exact "$driver" "$here/hello.contract" "$work/captures/native-shader/exact-hello.png" 2>&1 | tee "$work/captures/native-shader/exact.log"
+  xvfb-run -a -s "-screen 0 240x240x24 -dpi 96" env -u QT_QUICK_BACKEND QT_QPA_PLATFORM=xcb QSG_RHI_BACKEND=opengl LIBGL_ALWAYS_SOFTWARE=1 QSG_INFO=1 QT_DEBUG_PLUGINS=1 "$runner" --original "$work/original-hello/src/main.qml" "$work/captures/native-shader/stock-hello.png" 2>&1 | tee "$work/captures/native-shader/stock.log"
+  xvfb-run -a -s "-screen 0 240x240x24 -dpi 96" env -u QT_QUICK_BACKEND QT_QPA_PLATFORM=xcb QSG_RHI_BACKEND=opengl LIBGL_ALWAYS_SOFTWARE=1 QSG_INFO=1 QT_DEBUG_PLUGINS=1 "$runner" --exact "$driver" "$here/hello.contract" "$work/captures/native-shader/exact-hello.png" 2>&1 | tee "$work/captures/native-shader/exact.log"
   python3 "$here/verify-native-shader.py" "$work/captures/native-shader"
 }
 if [ "${EXACT_RUN_NATIVE_SHADER:-0}" = 1 ]; then

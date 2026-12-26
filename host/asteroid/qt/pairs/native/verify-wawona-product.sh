@@ -5,7 +5,8 @@
 # physical watch certification.
 set -euo pipefail
 test "$#" = 4 || { echo "usage: $0 REAL_PRODUCT_APP OUT EXACT_NATIVE_RUNNER WATCH_PROFILE" >&2; exit 2; }
-product="$(realpath "$1")"; out="$(realpath -m "$2")"; runner="$(realpath "$3")"; profile="$4"
+product="$(realpath "$1")"; out="$(realpath -m "$2")"; runner="$3"; profile="$4"
+if [ "$runner" != "-" ]; then runner="$(realpath "$runner")"; fi
 here="$(cd "$(dirname "$0")" && pwd)"
 exact="$(cd "$here/../../../../.." && pwd)"
 mkdir -p "$out"
@@ -53,20 +54,37 @@ impl Calls for ProductCalls {
 }
 fn main() { driver::main_with_calls(ProductCalls(wawona_data::Wawona::default())); }
 EOF
-export CARGO_TARGET_DIR="$exact/target"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$exact/target}"
 # Reuse the exact toolchain and already acquired dependency cache. The
 # generated standalone lock is kept as a reproducibility receipt.
 cp "$exact/Cargo.lock" "$drivercrate/Cargo.lock"
-cargo +1.101.0 build --manifest-path "$drivercrate/Cargo.toml" --offline 2>&1 | tee "$out/product-driver-build.log"
+if [ "${EXACT_USE_DIRECT_CARGO:-0}" = 1 ]; then
+  cargo build --manifest-path "$drivercrate/Cargo.toml" --offline 2>&1 | tee "$out/product-driver-build.log"
+else
+  cargo +1.101.0 build --manifest-path "$drivercrate/Cargo.toml" --offline 2>&1 | tee "$out/product-driver-build.log"
+fi
 cp "$drivercrate/Cargo.lock" "$out/product-driver-Cargo.lock"
-driver="$exact/target/debug/wawona-asteroid-native-product-probe"
+driver="$CARGO_TARGET_DIR/debug/wawona-asteroid-native-product-probe"
 sha256sum "$driver" > "$out/driver-sha256.txt"
+if [ "$runner" = "-" ]; then
+  # Headless local compile/admission only; no Qt screenshot or native claim.
+  set +e
+  for mode in grid scroll list; do
+    args=("$stage/app.contract" 240x240 square)
+    if [ "$mode" != list ]; then args+=("$mode"); fi
+    "$driver" "${args[@]}" </dev/null >"$out/product-$mode.protocol.jsonl" 2>"$out/product-$mode.log"
+    printf '%s\t%s\n' "$mode" "$?" | tee -a "$out/headless-gates.tsv"
+  done
+  exit 0
+fi
 # Strict shared geometry first; the limited native list reference may
 # demonstrate native data/control binding but is not full product layout.
 set +e
-for mode in grid list; do
+for mode in grid scroll list; do
   if [ "$mode" = grid ]; then
     "$runner" --exact-grid "$driver" "$stage/app.contract" "$out/product-grid.png" "" >"$out/product-grid.log" 2>&1
+  elif [ "$mode" = scroll ]; then
+    "$runner" --exact-scroll "$driver" "$stage/app.contract" "$out/product-scroll.png" "" >"$out/product-scroll.log" 2>&1
   else
     "$runner" --exact "$driver" "$stage/app.contract" "$out/product-list.png" >"$out/product-list.log" 2>&1
   fi
