@@ -141,6 +141,13 @@ fn inspect(
                 let id = direct(code, Opcode::Str).ok_or("use a constant field tag")?;
                 multiline = plan.str(exact_plan::StrId(id)) == "textarea";
             }
+            // Form-only semantic listbox carrier. The form's admission validates
+            // its direct option actions; the ordinary display path stays unchanged.
+            Some(AccessibilityRole)
+                if node.node_type == NodeType::View as u8
+                    && matches!(surface, Surface::Form(_))
+                    && direct(code, Opcode::Str)
+                        .is_some_and(|id| plan.str(exact_plan::StrId(id)) == "listbox") => {}
             Some(AccessibilityLabel | TestId | Id | SemanticTag | Maxlength)
                 if exact_plan::is_literal(plan, code) => {}
             Some(prop) => {
