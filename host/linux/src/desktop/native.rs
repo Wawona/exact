@@ -53,6 +53,8 @@ impl DialogSlot {
                     .build();
                 card.add_css_class("background");
                 self.root.add_overlay(&card);
+                self.root.set_measure_overlay(&card, false);
+                self.root.set_clip_overlay(&card, true);
                 // Menus and notices can already be above the page.
                 card.insert_after(&self.root, Some(page));
                 DialogWidgets {
@@ -346,6 +348,7 @@ pub(super) struct Native {
     role: Role,
     pressed_state: bool,
     expanded_state: bool,
+    described: bool,
     applying: LazyCell<Rc<Cell<bool>>>,
     edit: Option<Rc<FieldEdit>>,
     tint: Option<gtk4::CssProvider>,
@@ -1068,7 +1071,7 @@ impl Native {
             }
             Kind::Field => {
                 let field = Entry::new();
-                field.set_width_chars(1);
+                content::prepare_entry(&field);
                 let text = field
                     .delegate()
                     .and_downcast::<gtk4::Text>()
@@ -1195,6 +1198,7 @@ impl Native {
             role: c.role,
             pressed_state: false,
             expanded_state: false,
+            described: false,
             applying,
             edit,
             tint: None,
@@ -1326,25 +1330,7 @@ impl Native {
         let name = if use_title { &c.title } else { &c.name };
         let accessible = w.upcast_ref::<gtk4::Accessible>();
         content::set_flags(accessible, c.hidden, c.state & state::BUSY != 0);
-        // GTK 4.14 collapses several distinct roles in the AT-SPI bridge.
-        // Changing a region's name must not replace the editors it contains.
-        match c.role {
-            Role::Region if name.trim().is_empty() => {
-                w.reset_property(gtk4::AccessibleProperty::Description)
-            }
-            Role::Columnheader => w.update_property(&[Property::Description("column header")]),
-            Role::Contentinfo => w.update_property(&[Property::Description("content info")]),
-            Role::Main
-            | Role::Navigation
-            | Role::Banner
-            | Role::Complementary
-            | Role::Code
-            | Role::Region
-            | Role::Feed => {
-                w.update_property(&[Property::Description(c.role.name())]);
-            }
-            _ => {}
-        }
+        content::set_description(w, c.role, name, &c.meta, &mut self.described);
         let selected = c.state & state::SELECTED != 0;
         let checked = c.state & state::CHECKED != 0;
         let pressed = c.state & state::PRESSED != 0;
@@ -1374,7 +1360,15 @@ impl Native {
             }
             _ => {}
         }
-        class("suggested-action", selected || checked || pressed);
+        let active = selected || checked || pressed;
+        if let Some(button) = w.downcast_ref::<Button>().filter(|_| c.kind == Kind::Button) {
+            let look = c.meta.button_style.as_deref()
+                .and_then(api::native_button_look)
+                .unwrap_or(api::NativeButtonLook::Default);
+            content::set_button_look(button, look, active, c.meta.destructive);
+        } else {
+            class("suggested-action", active);
+        }
         class("destructive-action", c.meta.destructive);
         #[cfg(feature = "commands")]
         if let (Some(picker), Some(field)) = (&self.picker, &c.picker) {
@@ -1404,7 +1398,7 @@ impl Native {
             graphic.apply(w, c.palette.dark);
         } else if let Some(field) = w.downcast_ref::<Entry>() {
             field.set_editable(field_state(field, c));
-            field.set_placeholder_text(c.meta.placeholder.as_deref());
+            content::configure_entry(field, c);
             field.set_visibility(!c.meta.secure);
             let (purpose, hints) = field_hints(&c.meta);
             field.set_input_purpose(purpose);

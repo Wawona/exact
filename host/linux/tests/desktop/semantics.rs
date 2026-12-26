@@ -18,7 +18,7 @@ fn directory() -> Vec<Control> {
         box role="treeitem" aria-label="Express" aria-selected=true aria-expanded=false height=18
         box role="treeitem" aria-label="Local" aria-expanded=true height=18
         box role="treeitem" aria-label="Stop" height=18
-      input role="searchbox" aria-label="Station" height=38
+      input type="search" aria-label="Station" height=38
       progress role="meter" aria-label="Capacity" value="0.4" height=18
       box role="searchbox" aria-label="Search summary" height=18
       box role="meter" aria-label="Capacity summary" height=18
@@ -55,6 +55,13 @@ fn seeded_desktop_roles_keep_unpainted_parents_and_hidden_ancestors() {
     ] {
         assert_eq!(find(child).parent, Some(find(parent).target), "{child}");
     }
+    assert!(
+        find("Station")
+            .meta
+            .preferences
+            .as_ref()
+            .is_some_and(|p| p.search)
+    );
     assert_eq!(find("Routes").rect.x, 12);
     assert_eq!(find("Home").rect.x, 6);
     assert_eq!(find("Five").rect.x, 120);
@@ -113,6 +120,184 @@ fn seeded_desktop_roles_keep_native_control_semantics() {
             assert!(!widget.is_focusable());
         }
     }
+}
+
+#[gtk4::test]
+#[ignore = "requires a GTK display"]
+fn seeded_search_entry_has_native_icons_and_clear_action() {
+    use gtk4::EntryIconPosition::{Primary, Secondary};
+    let controls = directory();
+    let mut control = controls.into_iter().find(|c| c.name == "Station").unwrap();
+    assert!(control.meta.preferences.as_ref().is_some_and(|p| p.search));
+    let mut native = mount(&control);
+    let field = native.widget.clone().downcast::<gtk4::Entry>().unwrap();
+    assert_eq!(
+        field.icon_name(Primary).as_deref(),
+        Some("edit-find-symbolic")
+    );
+    assert!(field.icon_name(Secondary).is_none());
+    field.set_text("Seattle");
+    assert_eq!(
+        field.icon_name(Secondary).as_deref(),
+        Some("edit-clear-symbolic")
+    );
+    if let Some(path) = std::env::var_os("EXACT_LINUX_SEARCH_CAPTURE") {
+        // The ordinary directory fixture deliberately has a 336px authored
+        // allocation. For the sidebar reference, recompute actual Contract
+        // layout for each viewport rather than forcing that fixed widget.
+        let control_at = |width: i32| {
+            let plan = contract::compile(
+                r#"component Sidebar:
+  state query = "Seattle"
+  action change(next: string):
+    query = next
+  view:
+    input type="search" value=query input=change aria-label="Station" width="100%"
+"#,
+            ).unwrap();
+            exact_linux_api::describe(tempfile::tempdir().unwrap().path(), &plan, false).unwrap();
+            let host = Host::boot(plan, "/", (), (), (width as u32, 160)).unwrap();
+            replies(host, [Action::End]).remove(0).controls.into_iter()
+                .find(|c| c.name == "Station").unwrap()
+        };
+        let mut comparison = mount(&control_at(240));
+        let field = comparison.widget.clone().downcast::<gtk4::Entry>().unwrap();
+        let stock = gtk4::SearchEntry::new();
+        // Native GtkEditable width policy for a compact sidebar, not CSS.
+        stock.set_width_chars(1);
+        stock.set_text("Seattle");
+        stock.set_hexpand(true);
+        stock.set_vexpand(false);
+        stock.set_valign(gtk4::Align::Start);
+        field.set_hexpand(true);
+        field.set_vexpand(false);
+        field.set_valign(gtk4::Align::Start);
+        let sidebar = |heading: &str, search: &gtk4::Widget| {
+            let panel = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+            panel.set_halign(gtk4::Align::Start);
+            panel.set_valign(gtk4::Align::Start);
+            panel.set_width_request(240);
+            let heading = gtk4::Label::new(Some(heading));
+            heading.add_css_class("heading");
+            heading.set_halign(gtk4::Align::Start);
+            panel.append(&heading);
+            panel.append(search);
+            let list = gtk4::ListBox::new();
+            list.set_selection_mode(gtk4::SelectionMode::Single);
+            for name in ["Seattle", "Spokane", "Portland"] {
+                let row = gtk4::Label::new(Some(name));
+                row.set_xalign(0.0);
+                row.set_margin_start(8);
+                row.set_margin_end(8);
+                row.set_margin_top(6);
+                row.set_margin_bottom(6);
+                list.append(&row);
+            }
+            list.select_row(list.row_at_index(0).as_ref());
+            panel.append(&list);
+            panel
+        };
+        let actual_panel = sidebar("Exact Contract", &field.clone().upcast());
+        let reference_panel = sidebar("Stock GTK", &stock.clone().upcast());
+        let pair = gtk4::Box::new(gtk4::Orientation::Horizontal, 16);
+        pair.set_halign(gtk4::Align::Start);
+        pair.set_valign(gtk4::Align::Start);
+        pair.set_margin_start(12);
+        pair.set_margin_end(12);
+        pair.set_margin_top(12);
+        pair.set_margin_bottom(12);
+        pair.set_focusable(true);
+        pair.append(&actual_panel);
+        pair.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
+        pair.append(&reference_panel);
+        let window = gtk4::Window::builder()
+            .title("Exact Linux native search sidebar comparison")
+            .default_width(560)
+            .default_height(240)
+            .child(&pair)
+            .build();
+        window.present();
+        gtk4::prelude::GtkWindowExt::set_focus(&window, Some(&pair));
+        composition::wait_for_editor_frame(&window);
+        assert_eq!(stock.accessible_role(), gtk4::AccessibleRole::SearchBox);
+        assert_eq!(field.accessible_role(), gtk4::AccessibleRole::SearchBox);
+        let mut failures = Vec::new();
+        reference_panel.set_width_request(-1);
+        let (stock_minimum, stock_natural, _, _) = reference_panel.measure(gtk4::Orientation::Horizontal, -1);
+        assert!(stock_minimum > 0 && stock_natural >= stock_minimum);
+        eprintln!("stock sidebar min={stock_minimum} natural={stock_natural}");
+        for width in [180, 320, 240] {
+            let control = control_at(width);
+            comparison.apply(&control, 0, &mut Default::default());
+            actual_panel.set_width_request(width);
+            reference_panel.set_width_request(width);
+            composition::wait_for_editor_frame(&window);
+            let actual = field.compute_bounds(&actual_panel).unwrap();
+            let reference = stock.compute_bounds(&reference_panel).unwrap();
+            eprintln!(
+                "sidebar geometry requested={width} exact_panel={} actual={actual:?} stock_panel={} stock={reference:?}",
+                actual_panel.width(), reference_panel.width()
+            );
+            for (name, panel, bounds) in [
+                ("Exact", &actual_panel, actual),
+                ("Stock", &reference_panel, reference),
+            ] {
+                // A start-aligned GTK box uses its natural allocation when the
+                // available space permits. Compare with genuinely allocated stock
+                // width, not artificial size requests below its natural size.
+                let allocated = reference_panel.width();
+                if (panel.width() - allocated).abs() > 2 || panel.width() < stock_minimum
+                    || panel.width() < width {
+                    failures.push(format!("{name} sidebar {} vs stock allocation {allocated} (requested {width}, min {stock_minimum}, natural {stock_natural})", panel.width()));
+                }
+                if name == "Stock" && (allocated - width.max(stock_natural)).abs() > 2 {
+                    failures.push(format!("Stock sidebar {allocated} vs natural allocation {}", width.max(stock_natural)));
+                }
+                if bounds.x() < -1.0
+                    || bounds.x() + bounds.width() > panel.width() as f32 + 1.0
+                    || bounds.width() < (panel.width() - 24) as f32
+                    || !(24.0..=48.0).contains(&bounds.height())
+                {
+                    failures.push(format!("{name} search at {width}: {bounds:?}"));
+                }
+            }
+        }
+        let snapshot = gtk4::Snapshot::new();
+        gtk4::WidgetPaintable::new(Some(&pair)).snapshot(
+            &snapshot,
+            f64::from(pair.width()),
+            f64::from(pair.height()),
+        );
+        let node = snapshot.to_node().expect("mapped GTK search sidebar comparison");
+        let renderer = gtk4::gsk::Renderer::for_surface(&window.surface().unwrap()).unwrap();
+        renderer
+            .render_texture(&node, None)
+            .save_to_png(path)
+            .unwrap();
+        renderer.unrealize();
+        actual_panel.remove(&field);
+        window.close();
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+    field.emit_by_name::<()>("icon-release", &[&Secondary]);
+    assert!(field.text().is_empty());
+    assert!(field.icon_name(Secondary).is_none());
+    field.set_text("Spokane");
+    control.title = "Spokane".into();
+    control.meta.preferences = Some(Box::new(exact_core_engine::FieldPreferences {
+        read_only: true,
+        search: true,
+        ..Default::default()
+    }));
+    native.apply(&control, 0, &mut Default::default());
+    assert!(!field.is_editable());
+    assert!(field.icon_name(Secondary).is_none());
+    field.emit_by_name::<()>("icon-release", &[&Secondary]);
+    assert_eq!(field.text(), "Spokane");
+    control.meta.secure = true;
+    native.apply(&control, 0, &mut Default::default());
+    assert!(field.icon_name(Primary).is_none());
+    assert!(field.icon_name(Secondary).is_none());
 }
 
 #[gtk4::test]
@@ -1046,3 +1231,121 @@ fn seeded_bare_caption_shares_only_matching_runs_in_one_window() {
         assert_eq!(*attrs, text::attrs(row));
     }
 }
+
+/// Mount actual Contract controls beside independent stock GTK controls.
+#[gtk4::test]
+#[ignore = "requires a GTK display"]
+fn seeded_button_looks_match_stock_gtk_reference() {
+    let plan = contract::compile(
+        r#"component App:
+  view:
+    column:
+      button "Default" buttonStyle="bordered"
+      button "Flat" buttonStyle="plain"
+      button "Prominent" buttonStyle="bordered-prominent"
+"#,
+    )
+    .unwrap();
+    exact_linux_api::describe(tempfile::tempdir().unwrap().path(), &plan, false).unwrap();
+    let host = Host::boot(plan, "/", (), (), (360, 380)).unwrap();
+    let controls = replies(host, [Action::End]).remove(0).controls;
+    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+    root.set_margin_top(12);
+    root.set_margin_bottom(12);
+    root.set_margin_start(12);
+    root.set_margin_end(12);
+    let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+    header.set_homogeneous(true);
+    header.append(&gtk4::Label::new(Some("Exact Contract")));
+    header.append(&gtk4::Label::new(Some("Stock GTK")));
+    root.append(&header);
+    for (name, frame, suggested) in [
+        ("Default", true, false),
+        ("Flat", false, false),
+        ("Prominent", true, true),
+    ] {
+        let control = controls.iter().find(|c| c.name == name).unwrap();
+        let native = mount(control);
+        let actual = native.widget.clone().downcast::<gtk4::Button>().unwrap();
+        let stock = gtk4::Button::with_label(name);
+        stock.set_has_frame(frame);
+        if suggested {
+            stock.add_css_class("suggested-action");
+        }
+        assert_eq!(actual.has_frame(), stock.has_frame(), "{name}");
+        assert_eq!(
+            actual.has_css_class("suggested-action"),
+            stock.has_css_class("suggested-action"),
+            "{name}"
+        );
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+        row.set_homogeneous(true);
+        row.append(&actual);
+        row.append(&stock);
+        root.append(&row);
+    }
+    if let Some(path) = std::env::var_os("EXACT_LINUX_BUTTON_CAPTURE") {
+        let window = gtk4::Window::builder()
+            .title("Exact Linux and stock GTK button controls")
+            .default_width(420)
+            .default_height(210)
+            .child(&root)
+            .build();
+        window.present();
+        composition::wait_for_editor_frame(&window);
+        let snapshot = gtk4::Snapshot::new();
+        gtk4::WidgetPaintable::new(Some(&root)).snapshot(
+            &snapshot,
+            f64::from(root.width()),
+            f64::from(root.height()),
+        );
+        let node = snapshot.to_node().expect("mapped GTK comparison");
+        let renderer = gtk4::gsk::Renderer::for_surface(&window.surface().unwrap()).unwrap();
+        renderer
+            .render_texture(&node, None)
+            .save_to_png(path)
+            .unwrap();
+        renderer.unrealize();
+        window.close();
+    }
+}
+
+// Exercise the actual worker and engine with projected native actions.
+// A rebound or stale visit is refused; a valid press updates authored state;
+// the old action cannot repeat once it becomes disabled.
+#[cfg(exact_native)]
+#[test]
+fn seeded_native_toolbar_actions_respect_visit_generation_and_disabled_state() {
+    let plan = contract::compile(r#"component App:
+  state count = 0
+  action add:
+    count = count + 1
+  view:
+    main:
+      column navigationKey="1":
+        header:
+          text "Machines" role="heading" aria-level=1
+          button appearance="none" disabled=(count > 0) press=add testId="toolbar-add" aria-label="Add Machine":
+            image "symbol:add" width=20 height=20
+        text(`Native product ${count}`)
+"#).unwrap();
+    let host = Host::boot(plan, "/", (), (), (420, 280)).unwrap();
+    let add = target(&host, "toolbar-add");
+    let stale_generation = Target { generation: add.generation + 1, ..add };
+    let stale_visit = Target { visit: add.visit + 1, ..add };
+    let frames = replies(host, [
+        Action::Presented(1),
+        Action::Press(stale_generation), Action::Press(stale_visit),
+        Action::Press(add), Action::Presented(2), Action::Press(add), Action::End,
+    ]);
+    assert_eq!(frames.iter().filter(|frame| frame.activation).count(), 1,
+        "only the valid enabled native toolbar target may activate");
+    let first = frames.first().unwrap().chrome.iter().find(|i| i.target.node == add.node).unwrap();
+    assert!(first.enabled);
+    assert_eq!(first.label, "Add Machine");
+    let final_item = frames.last().unwrap().chrome.iter().find(|i| i.target.node == add.node).unwrap();
+    assert!(!final_item.enabled, "the genuine action must run once then become disabled");
+    assert!(frames.last().unwrap().controls.iter().any(|c| c.title == "Native product 1"),
+        "the authored action should mutate the actual engine exactly once");
+}
+

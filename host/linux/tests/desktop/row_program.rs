@@ -637,6 +637,7 @@ fn seeded_live_rows_publish_the_completed_action_first_and_drop_its_replay() {
                 drain_on_close: false,
                 system: Default::default(),
                 entry: Default::default(),
+                settings: None,
                 #[cfg(feature = "commands")]
                 commands: false,
                 #[cfg(feature = "commands")]

@@ -32,7 +32,9 @@ pub mod origin;
 pub use artwork::illustration;
 use exact_plan::{BindingKind, Plan};
 use exact_schema::{NodeType, PropId, StyleId};
-pub use images::{open_window, origin as http_origin, png, png_pixels, raster, Images, Raster};
+pub use images::{
+    open_window, origin as http_origin, png, png_pixels, raster, symbol, Images, Raster,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
@@ -77,6 +79,8 @@ pub struct Row {
 pub enum Payload {
     #[cfg(feature = "providers")]
     Providers([u8; 32]),
+    #[cfg(all(feature = "providers", feature = "script"))]
+    ProviderScript([u8; 32], Vec<u8>),
     #[cfg(feature = "activities")]
     Activities(Vec<activity::Placement>),
     #[cfg(feature = "activity-queries")]
@@ -102,6 +106,8 @@ pub enum Payload {
 pub enum Provider {
     #[cfg(feature = "providers")]
     Providers,
+    #[cfg(all(feature = "providers", feature = "script"))]
+    ScriptProviders,
     #[cfg(feature = "activities")]
     Activities,
     #[cfg(feature = "activity-queries")]
@@ -325,27 +331,6 @@ fn describe_inner(
     Ok(app)
 }
 
-/// Prefer the GTK theme for these roles. Other portable symbols use their baked paths.
-pub fn symbol(source: &str) -> Option<&'static str> {
-    Some(match source.strip_prefix("symbol:")? {
-        "star-fill" => "starred-symbolic",
-        "alert" => "dialog-warning-symbolic",
-        "add" => "list-add-symbolic",
-        "remove" => "list-remove-symbolic",
-        "search" => "edit-find-symbolic",
-        "close" => "window-close-symbolic",
-        "back" => "go-previous-symbolic",
-        "forward" => "go-next-symbolic",
-        "delete" => "user-trash-symbolic",
-        "edit" => "document-edit-symbolic",
-        "save" => "document-save-symbolic",
-        "settings" => "emblem-system-symbolic",
-        "refresh" => "view-refresh-symbolic",
-        "home" => "go-home-symbolic",
-        _ => return None,
-    })
-}
-
 /// The compiler expands path arguments. An argument must never select an authority.
 pub fn read_url(url: &str) -> bool {
     let Some((scheme, rest)) = url.split_once("://") else {
@@ -449,6 +434,17 @@ fn network(app: &App, plan: &Plan) -> Result<(), String> {
         {
             return Err("Linux needs GET or a JSON POST or PATCH over HTTPS or numeric loopback HTTP without custom headers".into());
         }
+    }
+    #[cfg(all(feature = "providers", feature = "script"))]
+    if matches!(app.payload, Some(Payload::ProviderScript(..))) {
+        let own =
+            exact_core_plan::app_source_names(plan).collect::<std::collections::BTreeSet<_>>();
+        sources.extend(
+            plan.sources
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| own.contains(plan.str(s.name)).then_some(i)),
+        );
     }
     if sources.len() != plan.sources.len() {
         return Err("Linux needs a declared URL for every remote source".into());
@@ -675,7 +671,7 @@ fn admit<const MOTION: bool, const DATA: bool>(app: &mut App, p: &Plan) -> Resul
         world.descriptor().admit(p)?;
     }
     #[cfg(feature = "providers")]
-    let linked = matches!(app.payload, Some(Payload::Providers(_)));
+    let linked = providers::identity(app).is_some();
     #[cfg(not(feature = "providers"))]
     let linked = false;
     if app.payload.is_some()
@@ -697,7 +693,7 @@ fn admit<const MOTION: bool, const DATA: bool>(app: &mut App, p: &Plan) -> Resul
         #[cfg(feature = "account")]
         Some(Payload::Account(_)) => account::links(p),
         #[cfg(feature = "providers")]
-        Some(Payload::Providers(_)) => providers::links(p),
+        _ if linked => providers::links(p),
         _ => desktop_links(),
     };
     let admission = links.admit(p)?;
@@ -924,6 +920,13 @@ fn admit<const MOTION: bool, const DATA: bool>(app: &mut App, p: &Plan) -> Resul
             BindingKind::Style => {
                 use StyleId::*;
                 let style = StyleId::from_bit(b.id.into()).ok_or("unknown style")?;
+                // Grouped switches carry a compiler-implied Mac sizing metric.
+                // The neutral column leaves that metric unset; GTK uses its own
+                // stock GtkSwitch size. Never admit an authored size override
+                // that the GTK presenter does not implement.
+                if exact_core_plan::implicit_control_size(&b) {
+                    continue;
+                }
                 if style == Transition && sheets.contains(&(index as u32)) {
                     continue;
                 }
@@ -1064,6 +1067,36 @@ fn admit<const MOTION: bool, const DATA: bool>(app: &mut App, p: &Plan) -> Resul
             BindingKind::Prop => {
                 use PropId::*;
                 let prop = PropId::from_wire(b.id).ok_or("unknown property")?;
+                if prop == NavigationPresentation || prop == NavigationSplit {
+                    // Linux uses the same retained route entries as the engine;
+                    // the GTK host presents a route sheet as a modal native container.
+                    // Keep split inference/other widths closed until a real host split
+                    // adapter has its own acceptance tests.
+                    if exact_core_plan::binding_closed_values(p, &b, |v| {
+                        let word = v.as_str()?;
+                        let supported = if prop == NavigationPresentation {
+                            matches!(word, "" | "modal" | "fullscreen")
+                        } else {
+                            matches!(word, "" | "none")
+                        };
+                        supported.then_some(())
+                    })
+                    .is_none()
+                    {
+                        return Err(format!("Linux does not support that {prop:?} value"));
+                    }
+                    continue;
+                }
+                if prop == ButtonStyle {
+                    if exact_core_plan::binding_closed_values(p, &b, |v| {
+                        native_button_look(v.as_str()?).map(|_| ())
+                    })
+                    .is_none()
+                    {
+                        return Err("Linux buttonStyle must resolve to a stock default, flat or prominent GTK button".into());
+                    }
+                    continue;
+                }
                 if prop == InteractiveWidget {
                     if exact_core_plan::literal_value(p, &b)
                         .as_ref()
@@ -1123,6 +1156,7 @@ fn admit<const MOTION: bool, const DATA: bool>(app: &mut App, p: &Plan) -> Resul
                         | Editable
                         | AccessibilityInvalid
                         | AccessibilityLabel
+                        | AccessibilityCurrent
                         | Disabled
                         | DisabledStyled
                         | TestId
@@ -1395,6 +1429,11 @@ pub fn encode(app: &App, plan: &Plan) -> Result<Vec<u8>, String> {
             body.extend_from_slice(id);
             body.extend_from_slice(&plan.encode());
         }
+        #[cfg(all(feature = "providers", feature = "script"))]
+        Some(Payload::ProviderScript(id, module)) => {
+            body.extend_from_slice(id);
+            script::encode(&mut body, plan, module);
+        }
         #[cfg(feature = "activities")]
         Some(Payload::Activities(entry)) => activity::encode(&mut body, entry, plan)?,
         #[cfg(feature = "activity-queries")]
@@ -1494,4 +1533,26 @@ fn validate_header<const MOTION: bool, const DATA: bool>(
     }
     admit::<MOTION, DATA>(&mut header.app, p)?;
     Ok(header.app)
+}
+
+/// The portable button vocabulary that maps to stock GTK without
+/// inventing a material or changing the control's accessibility state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeButtonLook {
+    Default,
+    Flat,
+    Prominent,
+}
+
+pub fn native_button_look(word: &str) -> Option<NativeButtonLook> {
+    use NativeButtonLook::*;
+    if word.is_empty() {
+        return Some(Default);
+    }
+    match exact_schema::button_style(word)?.look {
+        "ua" => Some(Default),
+        "text" => Some(Flat),
+        "fill" => Some(Prominent),
+        _ => None,
+    }
 }

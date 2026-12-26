@@ -1116,3 +1116,14 @@ fn emitted_type_references_reserve_their_host_names() {
         );
     }
 }
+
+#[test]
+fn seeded_linux_view_properties_preserve_typed_options() {
+    let schema = meter_schema("module:\n  view test-box:\n    prop Label: string?\n    prop visible: boolean?\n    prop scale: number?\n    prop required: string\n");
+    let linux = codegen::generate_linux(&schema).unwrap();
+    for (field, ty) in [("label", "String"), ("visible", "bool"), ("scale", "f64")] {
+        assert!(linux.contains(&format!("pub {field}: Option<{ty}>")), "{linux}");
+    }
+    assert!(linux.contains(r#"props.get("Label").map(|value| value.parse().map_err(|_| "invalid label")).transpose()?"#));
+    assert!(linux.contains(r#"props.get("required").ok_or("missing required")?"#));
+}
