@@ -109,11 +109,16 @@ fn seeded_symbol_foreground_resolves_actual_authored_accent_role() {
         image "symbol:play-fill" alt="" testId="start-icon" width=11 height=11 color="AccentColorText" -exact-tint-color="AccentColorText" flex-shrink=0
         text color="AccentColorText" "Start Bridge"
       button aria-label="Native start" buttonStyle="bordered-prominent" press=advance:
-        image "symbol:play-fill" testId="native-start-icon" width=16 height=16 -exact-tint-color="AccentColorText"
+        image "symbol:play-fill" testId="native-start-icon" font-size="-exact-title3" -exact-tint-color="AccentColorText"
 "#).unwrap();
     let mut host: crate::Host = crate::Host::boot(plan, "/", (), (), (320, 240)).unwrap();
     host.frame().unwrap();
     let (images, _) = host.engine().image_and_vector_rows().unwrap();
+    for id in ["selected-icon", "start-icon", "native-start-icon"] {
+        let node = host.find(id).unwrap();
+        let row = images.iter().find(|row| row.node == node).expect("actual authored image row");
+        eprintln!("{id}: node={} kind={} raw_role={:?} tint={:?}", row.node, row.kind, row.tint_role, row.tint);
+    }
     for id in ["selected-icon", "start-icon", "native-start-icon"] {
         let node = host.find(id).unwrap();
         let row = images.iter().find(|row| row.node == node).expect("actual authored image row");
