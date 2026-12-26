@@ -223,8 +223,9 @@ fn seeded_search_entry_has_native_icons_and_clear_action() {
         assert_eq!(field.accessible_role(), gtk4::AccessibleRole::SearchBox);
         let mut failures = Vec::new();
         reference_panel.set_width_request(-1);
-        let stock_minimum = reference_panel.measure(gtk4::Orientation::Horizontal, -1).0;
-        assert!(stock_minimum > 0);
+        let (stock_minimum, stock_natural, _, _) = reference_panel.measure(gtk4::Orientation::Horizontal, -1);
+        assert!(stock_minimum > 0 && stock_natural >= stock_minimum);
+        eprintln!("stock sidebar min={stock_minimum} natural={stock_natural}");
         for width in [180, 320, 240] {
             let control = control_at(width);
             comparison.apply(&control, 0, &mut Default::default());
@@ -241,10 +242,16 @@ fn seeded_search_entry_has_native_icons_and_clear_action() {
                 ("Exact", &actual_panel, actual),
                 ("Stock", &reference_panel, reference),
             ] {
-                // GTK must negotiate its stock intrinsic minimum rather than clip.
-                let negotiated = width.max(stock_minimum);
-                if (panel.width() - negotiated).abs() > 2 {
-                    failures.push(format!("{name} sidebar {} vs negotiated {negotiated} (requested {width}, stock minimum {stock_minimum})", panel.width()));
+                // A start-aligned GTK box uses its natural allocation when the
+                // available space permits. Compare with genuinely allocated stock
+                // width, not artificial size requests below its natural size.
+                let allocated = reference_panel.width();
+                if (panel.width() - allocated).abs() > 2 || panel.width() < stock_minimum
+                    || panel.width() < width {
+                    failures.push(format!("{name} sidebar {} vs stock allocation {allocated} (requested {width}, min {stock_minimum}, natural {stock_natural})", panel.width()));
+                }
+                if name == "Stock" && (allocated - width.max(stock_natural)).abs() > 2 {
+                    failures.push(format!("Stock sidebar {allocated} vs natural allocation {}", width.max(stock_natural)));
                 }
                 if bounds.x() < -1.0
                     || bounds.x() + bounds.width() > panel.width() as f32 + 1.0
