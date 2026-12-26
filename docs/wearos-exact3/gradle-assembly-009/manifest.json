@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "scope": "Native SDK-only Android APK assembly (fixture invokes actual Wear Compose provider, not Exact or Wawona runtime); no UI/physical claim",
+  "source": "44cb9339acc5f680064cadaceda6517107c9ec31",
+  "workflow_source": "4eb554e60d3a2ad1c61346acc78a1b5b65267e63",
+  "run": 51928516584,
+  "artifact": 17904851221,
+  "artifact_sha256": "bfc9d4a161b2dcacf2e59a9c920a7a134a83a87798e12ac1428ab97f32c8aa90",
+  "raw_input_artifacts": 77,
+  "apk": {
+    "size": 1921893,
+    "sha256": "566b6c9d6c4b644f361dc1c65f8a1b78830ee587b2975ac3b9ea41f58706e3d0",
+    "signature": "v3",
+    "alignment": "zipalign -P 16 verified",
+    "resources": 84,
+    "native": {
+      "name": "lib/x86_64/libandroidx.graphics.path.so",
+      "sha256": "4e56c996f13670e70082658de7880c4020eabf4f25e43387f88ed78a713fc9f0",
+      "elf_machine": 62,
+      "load_alignment": [
+        16384,
+        16384,
+        16384
+      ],
+      "stored": true
+    },
+    "profiles": {
+      "assets/dexopt/baseline.prof": "31be7208be8181a741acc6bb060ac25118d67359b66a54be2e25c516f74da853",
+      "assets/dexopt/baseline.profm": "65c97be333ce1abe26fc1d169a3e3bc70f664292a9789de48545f1d531944655"
+    }
+  },
+  "gates": {
+    "online_agp": {
+      "status": "verified",
+      "seconds": 95
+    },
+    "strict_offline_clean": {
+      "status": "verified",
+      "seconds": 60
+    },
+    "merged_manifest": "verified",
+    "jni": "verified",
+    "consumer_shrinker": "verified",
+    "baseline_profile": "verified",
+    "tampered_raw_dependency": "refused",
+    "exact_contract": "not-run",
+    "exact_app_package": "not-run",
+    "native_ui": "not-run"
+  },
+  "files": {
+    "assembler-gradle.lockfile": "eda8122da5ab96cc49be134e346d3cfd36f500c98c73ce57e21d1cf52afe56f3",
+    "assembler-verification.xml": "4c0a4f1cfe9ec8351ac3cd900fa747b8bca36acd519538a7846a2e28766f9c91",
+    "artifacts.tsv": "ebd57b96ec92157d14905c5f9511dd39a761ae54dc2c0b045feee61fea6daafb",
+    "merged-manifest.xml": "1396e156bb9f6bfb7ad0d7d114531e14259c2544c89d85f0f73be051ee1eb8f4",
+    "r8-merged-rules.txt": "3c640f070e187d3a92135796b286ca812e67f0496b5ba03942cea7532b37f9c1",
+    "manifest-merger-release-report.txt": "a0ca6e6d51d74d1a5dd38156878363235dc2d55616bb052a89ce276d88a92263",
+    "profile-members.txt": "8baa7275eca439a2dffbbf2035217c56d6540b2bd636b22cacd2b595e6e2d954",
+    "tampered.log": "6b40f176fd16bf246c91795e8acfc8b6a040a53cd2b5da713a1dcf04c4cb7538"
+  }
+}
