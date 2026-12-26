@@ -159,4 +159,24 @@ mod tests {
         assert_eq!(session.native_view_event(&registry,restored,"changed",vec![serde_json::json!("Restored")]).unwrap(),NativeActionResult::Applied);
         assert_eq!(session.host().text("status").as_deref(),Some("Restored"));
     }
+
+    // Native scene admission selects DocumentTitle instead of suppressing
+    // metadata from a shared multi-platform plan. Head is not a visible
+    // or actionable watch row.
+    #[cfg(exact_scene_admission)]
+    #[test]
+    fn native_scene_document_title_is_read_not_a_control(){
+        let plan=contract::compile(r#"component App:
+  view:
+    column width="100%" height="100%":
+      head title="Native document"
+      text "Body" width="100%" height=40
+"#).unwrap();
+        let mut session=WatchSession::boot_safe(plan,"/",(),(),
+            WatchRegion::unobstructed(WatchViewport::parse("240x240","square").unwrap()),(40,32)).unwrap();
+        assert_eq!(session.host().title(),Some("Native document"));
+        let model=session.stage_native_list().unwrap();
+        assert_eq!(model.items.len(),1);
+        assert!(matches!(&model.items[0],NativeListItem::Text{label,..} if label=="Body"));
+    }
 }

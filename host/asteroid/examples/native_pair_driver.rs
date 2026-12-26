@@ -182,7 +182,7 @@ fn scene<C: Calls>(s: &mut WatchSession<WatchBandCalls<C>>, mode: Mode, clock: &
         "color": format!("#{:02x}{:06x}", rgba & 255, rgba >> 8)
     })).collect::<Vec<_>>();
     emit(
-        json!({"type":"scene","token":model.scene.token(),"route":model.route,"grid":grid,"rows":rows,"backgrounds":backgrounds,"gestures":gestures,"page_indicators":page_indicators,"scroll":scroll,"wake_after_ms":wake_after}),
+        json!({"type":"scene","token":model.scene.token(),"route":model.route,"title":s.host().title(),"grid":grid,"rows":rows,"backgrounds":backgrounds,"gestures":gestures,"page_indicators":page_indicators,"scroll":scroll,"wake_after_ms":wake_after}),
     )
 }
 fn run<C:Calls>(calls:C,mut registry:ProviderRegistry) -> Result<(), String> {

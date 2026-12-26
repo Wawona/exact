@@ -24,7 +24,7 @@ contract = { path = "../../contract/cli" }
 native-views = ["exact-linux/native-view-actions"]
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(exact_native)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(exact_native)', 'cfg(exact_scene_admission)'] }
 
 [[example]]
 name = "native_view_driver"

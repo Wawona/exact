@@ -78,6 +78,7 @@ public:
     }
     bool presentationAcknowledged() const { return ready() && !wakeInFlight && !actionInFlight && acknowledgedSerial==sceneSerial; }
     QString token() const { return currentToken; }
+    QString documentTitle() const { return currentTitle; }
     QVariantList rows() const { return currentRows; }
     QVariantList backgrounds() const { return currentBackgrounds; }
     QAbstractItemModel* rowModel() { return &rowsStable; }
@@ -205,6 +206,7 @@ public:
                 wakeInFlight=false;
                 actionInFlight=false;
                 currentToken=v.value("token").toString();
+                currentTitle=v.value("title").toString();
                 wakeAfter=v.value("wake_after_ms").isDouble()?v.value("wake_after_ms").toInt():-1;
                 currentRows=v.value("rows").toArray().toVariantList();
                 QVariantList fixed, scrolling;
@@ -251,7 +253,7 @@ signals:
     void changed();
     void acknowledged(const QString &token);
 private:
-    QString currentToken;
+    QString currentToken, currentTitle;
     quint64 sceneSerial=0, sentSerial=0, acknowledgedSerial=0;
     int wakeAfter=-1;
     bool wakeInFlight=false, actionInFlight=false, contactHeld=false, scrollHeld=false;
@@ -598,6 +600,10 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
     };
     QObject::connect(&bridge,&PairBridge::acknowledged,&app,[&](const QString &token){
         if(token!=bridge.token()) return;
+        if(view.title()!=bridge.documentTitle()){
+            view.setTitle(bridge.documentTitle());
+            qInfo()<<"native document title"<<view.title();
+        }
         if(grid){
             unsigned actions=0, accessible=0;
             for(const auto &candidate:bridge.rows()){
