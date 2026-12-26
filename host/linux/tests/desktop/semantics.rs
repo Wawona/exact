@@ -1317,28 +1317,35 @@ fn seeded_button_looks_match_stock_gtk_reference() {
 #[test]
 fn seeded_native_toolbar_actions_respect_visit_generation_and_disabled_state() {
     let plan = contract::compile(r#"component App:
-  state available = true
+  state count = 0
   action add:
-    available = false
+    count = count + 1
   view:
     main:
       column navigationKey="1":
         header:
           text "Machines" role="heading" aria-level=1
-          button appearance="none" disabled=(!available) press=add testId="toolbar-add" aria-label="Add Machine":
+          button appearance="none" disabled=(count > 0) press=add testId="toolbar-add" aria-label="Add Machine":
             image "symbol:add" width=20 height=20
-        text "Native product"
+        text(`Native product ${count}`)
 "#).unwrap();
     let host = Host::boot(plan, "/", (), (), (420, 280)).unwrap();
     let add = target(&host, "toolbar-add");
     let stale_generation = Target { generation: add.generation + 1, ..add };
     let stale_visit = Target { visit: add.visit + 1, ..add };
-    let frames = replies(host, [Action::Press(stale_generation), Action::Press(stale_visit),
-        Action::Press(add), Action::Press(add), Action::End]);
+    let frames = replies(host, [
+        Action::Presented(1),
+        Action::Press(stale_generation), Action::Press(stale_visit),
+        Action::Press(add), Action::Presented(2), Action::Press(add), Action::End,
+    ]);
+    assert_eq!(frames.iter().filter(|frame| frame.activation).count(), 1,
+        "only the valid enabled native toolbar target may activate");
     let first = frames.first().unwrap().chrome.iter().find(|i| i.target.node == add.node).unwrap();
     assert!(first.enabled);
     assert_eq!(first.label, "Add Machine");
     let final_item = frames.last().unwrap().chrome.iter().find(|i| i.target.node == add.node).unwrap();
     assert!(!final_item.enabled, "the genuine action must run once then become disabled");
+    assert!(frames.last().unwrap().controls.iter().any(|c| c.title == "Native product 1"),
+        "the authored action should mutate the actual engine exactly once");
 }
 
