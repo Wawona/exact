@@ -663,16 +663,10 @@ extension SessionView {
     #endif
     for id in gates {
       guard let view = views[id], let n = snapshot.node(id) else { continue }
-      // Toggle `isHidden` strictly for nodes whose authored state sets `displayNone`
-      // so `true -> false -> true` transitions restore visibility without clobbering
-      // unrelated hidden owners.
-      let authoredDisplayNone: Bool = {
-        guard let authoredRow: ExactSceneAuthored = snapshot.row(id, .authored) else {
-          return false
-        }
-        return (authoredRow.state & SceneState.displayNone) != 0
-      }()
-      if authoredDisplayNone {
+      // Hide nodes whose own or ancestor authored state sets `displayNone`
+      // so reparented descendants never leak at (0, 0), and restore visibility
+      // on `true -> false` without clobbering unrelated hidden owners.
+      if hasDisplayNoneInChain(id, snapshot) {
         displayNoneHidden.insert(id)
         if !view.isHidden { view.isHidden = true }
       } else if displayNoneHidden.remove(id) != nil, view.isHidden {
@@ -838,6 +832,22 @@ extension SessionView {
   #if !APPEARANCE
     func paintChildren(_ id: UInt32, in snapshot: Snapshot) -> [UInt32] { snapshot.children(id) }
   #endif
+  @inline(__always)
+  private func hasDisplayNoneInChain(_ id: UInt32, _ snapshot: Snapshot) -> Bool {
+    var cur = Int64(id)
+    var hops = 0
+    while cur >= 0 && hops < 64 {
+      if let authored: ExactSceneAuthored = snapshot.row(UInt32(cur), .authored),
+        (authored.state & SceneState.displayNone) != 0
+      {
+        return true
+      }
+      cur = snapshot.parent(UInt32(cur))
+      hops += 1
+    }
+    return false
+  }
+
   func remove(_ id: UInt32) {
     prepareExitMotionHook(self, id)
     #if IMAGES
@@ -1058,13 +1068,7 @@ extension SessionView {
       if !skipAccess { syncAccess(view, id, n, snapshot) }
     }
     if let view = views[id] {
-      let authoredDisplayNone: Bool = {
-        guard let authoredRow: ExactSceneAuthored = snapshot.row(id, .authored) else {
-          return false
-        }
-        return (authoredRow.state & SceneState.displayNone) != 0
-      }()
-      if authoredDisplayNone {
+      if hasDisplayNoneInChain(id, snapshot) {
         displayNoneHidden.insert(id)
         if !view.isHidden { view.isHidden = true }
       } else if displayNoneHidden.remove(id) != nil, view.isHidden {

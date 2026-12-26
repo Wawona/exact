@@ -1013,6 +1013,7 @@ fn link_and_finalize(
         None => error,
     })?;
     sections.remove()?;
+    stage_ios_xkb(ctx.bundle)?;
     if let Some(path) = symbols_out {
         fs::rename(dsym_path(ctx.executable), path)
             .map_err(|e| format!("preserve device dSYM: {e}"))?;
@@ -1184,6 +1185,26 @@ pub(super) fn entitle_simulator(
         return Ok(SimulatorEntitlements { dir: Some(dir) });
     }
     Ok(SimulatorEntitlements { dir: None })
+}
+
+fn stage_ios_xkb(bundle: &Path) -> Result<()> {
+    let Ok(raw) = std::env::var("EXACT_IOS_XKB_DIR") else {
+        return Ok(());
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let src = Path::new(trimmed);
+    reject_if!(!src.is_dir() => "EXACT_IOS_XKB_DIR is not a directory: {trimmed}");
+    reject_if!(!src.join("rules").is_dir() => "EXACT_IOS_XKB_DIR lacks rules/: {trimmed}");
+    let dst = bundle.join("xkb");
+    if dst.exists() {
+        fs::remove_dir_all(&dst).map_err(|e| format!("remove old xkb dir: {e}"))?;
+    }
+    resident::copy_dir(src, &dst, false)
+        .map_err(|e| format!("copy xkb into bundle: {e}"))?;
+    Ok(())
 }
 
 fn append_host_ios_link(app_dir: &Path, args: &mut Vec<String>) -> Result<()> {
