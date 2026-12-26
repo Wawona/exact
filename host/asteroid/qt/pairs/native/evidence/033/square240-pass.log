@@ -1,0 +1,51 @@
+native screen QSize(240, 240) QSize(240, 240) DPR 1 DPI 96
+toolkit DeviceSpecs false 0 0.1 host layout shape "square"
+qml: native reference shape false 0
+native stock toolkit foreground "#ffffff" shared appearance dark
+native caption fits "0" QRectF(0,37 240x18) content 9.53125 18
+native caption fits "1" QRectF(0,77 240x18) content 9.53125 18
+native caption fits "2" QRectF(0,117 240x18) content 9.53125 18
+native caption fits "3" QRectF(0,157 240x18) content 9.53125 18
+native caption fits "4" QRectF(0,197 240x18) content 9.53125 18
+native caption fits "5" QRectF(0,237 240x18) content 9.53125 18
+native caption fits "6" QRectF(0,277 240x18) content 9.53125 18
+native caption fits "7" QRectF(0,317 240x18) content 9.53125 18
+native caption fits "8" QRectF(0,357 240x18) content 9.53125 18
+native caption fits "9" QRectF(0,397 240x18) content 9.53125 18
+native safe projected key rects 10 accessible button names 10
+actual native scroll drag QPoint(120,210) QPoint(120,60)
+native shared scroll result "Applied" offset 186
+native caption fits "0" QRectF(0,-149 240x18) content 9.53125 18
+native caption fits "1" QRectF(0,-109 240x18) content 9.53125 18
+native caption fits "2" QRectF(0,-69 240x18) content 9.53125 18
+native caption fits "3" QRectF(0,-29 240x18) content 9.53125 18
+native caption fits "4" QRectF(0,11 240x18) content 9.53125 18
+native caption fits "5" QRectF(0,51 240x18) content 9.53125 18
+native caption fits "6" QRectF(0,91 240x18) content 9.53125 18
+native caption fits "7" QRectF(0,131 240x18) content 9.53125 18
+native caption fits "8" QRectF(0,171 240x18) content 9.53125 18
+native caption fits "9" QRectF(0,211 240x18) content 9.53125 18
+native safe projected key rects 10 accessible button names 10
+native scroll reached bottom 186 maximum 186
+native target "Choose 9" QPointF(120,220) rect QRectF(0,200 240x40)
+native pair result "Applied"
+native caption fits "0" QRectF(0,-149 240x18) content 9.53125 18
+native caption fits "1" QRectF(0,-109 240x18) content 9.53125 18
+native caption fits "2" QRectF(0,-69 240x18) content 9.53125 18
+native caption fits "3" QRectF(0,-29 240x18) content 9.53125 18
+native caption fits "4" QRectF(0,11 240x18) content 9.53125 18
+native caption fits "5" QRectF(0,51 240x18) content 9.53125 18
+native caption fits "6" QRectF(0,91 240x18) content 9.53125 18
+native caption fits "7" QRectF(0,131 240x18) content 9.53125 18
+native caption fits "8" QRectF(0,171 240x18) content 9.53125 18
+native caption fits "9" QRectF(0,211 240x18) content 9.53125 18
+native safe projected key rects 10 accessible button names 10
+verified result "9"
+native shared capture rows "[{\"alignment\":2,\"caption\":\"9\",\"font_size\":null,\"icon\":null,\"ink\":\"#ffffffff\",\"kind\":\"text\",\"label\":\"9\",\"node\":2,\"rect\":[0,0,240,26],\"runs\":[],\"scrolling\":false,\"wide\":true},{\"alignment\":2,\"background\":\"#ff152815\",\"caption\":\"0\",\"checked\":null,\"enabled\":true,\"font_size\":null,\"generation\":1,\"icon\":null,\"ink\":null,\"kind\":\"command\",\"label\":\"Choose 0\",\"node\":4,\"radius\":0,\"rect\":[0,0,240,40],\"runs\":[{\"alignment\":2,\"font_size\":null,\"ink\":\"#ffffffff\",\"node\":23,\"rect\":[0,11,240,18],\"text\":\"0\"}],\"scrolling\":true,\"wide\":true},{\"alignment\":2,\"background\":\"#ff152815\",\"caption\":\"1\",\"checked\":null,\"enabled\":true,\"font_size\":null,\"generation\":1,\"icon\":null,\"ink\":null,\"kind\":\"command\",\"label\":\"Choose 1\",\"node\":5,\"radius\":0,\"rect\":[0,40,240,40],\"runs\":[{\"alignment\":2,\"font_size\":null,\"ink\":\"#ffffffff\",\"node\":22,\"rect\":[0,11,240,18],\"text\":\"1\"}],\"scrolling\":true,\"wide\":true},{\"alignment\":2,\"background\":\"#ff152815\",\"caption\":\"2\",\"checked\":null,\"enabled\":true,\"font_size\":null,\"generation\":1,\"icon\":null,\"ink\":null,\"kind\":\"command\",\"label\":\"Choose 2\",\"node\":6,\"radius\":0,\"rect\":[0,80,240,40],\"runs\":[{\"alignment\":2,\"font_size\":null,\"ink\":\"#ffffffff\",\"node\":21,\"rect\":[0,11,240,18],\"text\":\"2\"}],\"scrolling\":true,\"wide\":true},{\"alignment\":2,\"background\":\"#ff152815\",\"caption\":\"3\",\"checked\":null,\"enabled\":true,\"font_size\":null,\"generation\":1,\"icon\":null,\"ink\":null,\"kind\":\"command\",\"label\":\"Choose 3\",\"node\":7,\"radius\":0,\"rect\":[0,120,240,40],\"runs\":[{\"alignment\":2,\"font_size\":null,\"ink\":\"#ffffffff\",\"node\":20,\"rect\":[0,11,240,18],\"text\":\"3\"}],\"scrolling\":true,\"wide\":true},{\"alignment\":2,\"background\":\"#ff152815\",\"caption\":\"4\",\"checked\":null,\"enabled\":true,\"font_size\":null,\"generation\":1,\"icon\":null,\"ink\":null,\"kind\":\"command\",\"label\":\"Choose 4\",\"node\":8,\"radius\":0,\"rect\":[0,160,240,40],\"runs\":[{\"alignment\":2,\"font_size\":null,\"ink\":\"#ffffffff\",\"node\":19,\"rect\":[0,11,240,18],\"text\":\"4\"}],\"scrolling\":true,\"wide\":true},{\"alignment\":2,\"background\":\"#ff152815\",\"caption\":\"5\",\"checked\":null,\"enabled\":true,\"font_size\":null,\"generation\":1,\"icon\":null,\"ink\":null,\"kind\":\"command\",\"label\":\"Choose 5\",\"node\":9,\"radius\":0,\"rect\":[0,200,240,40],\"runs\":[{\"alignment\":2,\"font_size\":null,\"ink\":\"#ffffffff\",\"node\":18,\"rect\":[0,11,240,18],\"text\":\"5\"}],\"scrolling\":true,\"wide\":true},{\"alignment\":2,\"background\":\"#ff152815\",\"caption\":\"6\",\"checked\":null,\"enabled\":true,\"font_size\":null,\"generation\":1,\"icon\":null,\"ink\":null,\"kind\":\"command\",\"label\":\"Choose 6\",\"node\":10,\"radius\":0,\"rect\":[0,240,240,40],\"runs\":[{\"alignment\":2,\"font_size\":null,\"ink\":\"#ffffffff\",\"node\":17,\"rect\":[0,11,240,18],\"text\":\"6\"}],\"scrolling\":true,\"wide\":true},{\"alignment\":2,\"background\":\"#ff152815\",\"caption\":\"7\",\"checked\":null,\"enabled\":true,\"font_size\":null,\"generation\":1,\"icon\":null,\"ink\":null,\"kind\":\"command\",\"label\":\"Choose 7\",\"node\":11,\"radius\":0,\"rect\":[0,280,240,40],\"runs\":[{\"alignment\":2,\"font_size\":null,\"ink\":\"#ffffffff\",\"node\":16,\"rect\":[0,11,240,18],\"text\":\"7\"}],\"scrolling\":true,\"wide\":true},{\"alignment\":2,\"background\":\"#ff152815\",\"caption\":\"8\",\"checked\":null,\"enabled\":true,\"font_size\":null,\"generation\":1,\"icon\":null,\"ink\":null,\"kind\":\"command\",\"label\":\"Choose 8\",\"node\":12,\"radius\":0,\"rect\":[0,320,240,40],\"runs\":[{\"alignment\":2,\"font_size\":null,\"ink\":\"#ffffffff\",\"node\":15,\"rect\":[0,11,240,18],\"text\":\"8\"}],\"scrolling\":true,\"wide\":true},{\"alignment\":2,\"background\":\"#ff152815\",\"caption\":\"9\",\"checked\":null,\"enabled\":true,\"font_size\":null,\"generation\":1,\"icon\":null,\"ink\":null,\"kind\":\"command\",\"label\":\"Choose 9\",\"node\":13,\"radius\":0,\"rect\":[0,360,240,40],\"runs\":[{\"alignment\":2,\"font_size\":null,\"ink\":\"#ffffffff\",\"node\":14,\"rect\":[0,11,240,18],\"text\":\"9\"}],\"scrolling\":true,\"wide\":true}]"
+capture root geometry 240 240 children 9
+native visible caption contrast {"background":"#000000","contrast":21,"effective_foreground":"#ffffff","foreground":"#ffffffff","ink_pixels":25,"kind":"text","owner":2,"text":"9"}
+native visible caption contrast {"background":"#152815","contrast":15.599103261060028,"effective_foreground":"#ffffff","foreground":"#ffffffff","ink_pixels":20,"kind":"command","owner":9,"text":"5"}
+native visible caption contrast {"background":"#152815","contrast":15.599103261060028,"effective_foreground":"#ffffff","foreground":"#ffffffff","ink_pixels":13,"kind":"command","owner":10,"text":"6"}
+native visible caption contrast {"background":"#152815","contrast":15.599103261060028,"effective_foreground":"#ffffff","foreground":"#ffffffff","ink_pixels":13,"kind":"command","owner":11,"text":"7"}
+native visible caption contrast {"background":"#152815","contrast":15.599103261060028,"effective_foreground":"#ffffff","foreground":"#ffffffff","ink_pixels":15,"kind":"command","owner":12,"text":"8"}
+native visible caption contrast {"background":"#152815","contrast":15.599103261060028,"effective_foreground":"#ffffff","foreground":"#ffffffff","ink_pixels":18,"kind":"command","owner":13,"text":"9"}

@@ -1,0 +1,6 @@
+native screen QSize(320, 320) QSize(320, 320) DPR 1 DPI 96
+toolkit DeviceSpecs false 0 0.1 host layout shape "square"
+qml: native reference shape false 0
+native stock toolkit foreground "#ffffff" shared appearance dark
+native caption does not fit actual shared bounds "native-caption-23" text "0" expected QList(QVariant(qlonglong, 0), QVariant(qlonglong, 11), QVariant(qlonglong, 320), QVariant(qlonglong, 18)) item present true
+native caption actual QRectF(0,37 320x18) content QVariant(double, 11.4375) QVariant(double, 21) truncated QVariant(bool, false) font QVariant(QFont, QFont(Noto Sans,-1,22,5,400,0,0,0,0,0,0,0,0,0,0,1))
