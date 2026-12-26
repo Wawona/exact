@@ -14,6 +14,30 @@ fn emit(v: Value) -> Result<(), String> {
 }
 // Native platform symbol mapping: use actual Ion theme assets, never a
 // synthetic image or an app-specific button name.
+// Snap both rectangles in one window coordinate system. Snapping a local
+// width independently from the owner's screen-space edges can add a pixel
+// when a half-pixel origin/extent rounds in opposite directions.
+fn relative_icon_rect(owner:(f32,f32,f32,f32), icon:(f32,f32,f32,f32)) -> Rect {
+    let outer=Rect::snap(owner.0,owner.1,owner.2,owner.3);
+    let inner=Rect::snap(icon.0,icon.1,icon.2,icon.3);
+    Rect{x:inner.x-outer.x,y:inner.y-outer.y,w:inner.w,h:inner.h}
+}
+
+#[cfg(test)]
+mod icon_geometry_tests {
+    use super::*;
+    #[test]
+    fn equal_fractional_edges_remain_equal_in_native_control_space() {
+        let owner=(131.75,202.5,56.5,56.5);
+        let snapped=Rect::snap(owner.0,owner.1,owner.2,owner.3);
+        let icon=relative_icon_rect(owner,owner);
+        assert_eq!(icon,Rect{x:0,y:0,w:snapped.w,h:snapped.h});
+        assert_ne!(Rect::snap(0.,0.,owner.2,owner.3).h,snapped.h);
+        let outside=relative_icon_rect(owner,(owner.0,owner.1-2.,owner.2,owner.3));
+        assert!(outside.y<0);
+    }
+}
+
 fn platform_icon<C: Calls>(s: &WatchSession<WatchBandCalls<C>>, control: u32) -> Result<Option<(&'static str, Rect)>,String> {
     let snapshot=s.host().snapshot();
     let Some(item)=snapshot.item(control) else { return Ok(None) };
@@ -24,9 +48,9 @@ fn platform_icon<C: Calls>(s: &WatchSession<WatchBandCalls<C>>, control: u32) ->
             let symbol=source.strip_prefix("symbol:").ok_or("unsupported native grid image")?;
             let mapped=exact_asteroid::qt::native_symbol(symbol)
                 .ok_or_else(||format!("no verified AsteroidOS native icon mapping for {symbol}"))?;
-            let (ox,oy,_,_)=snapshot.window_frame(control).ok_or("missing native icon owner")?;
-            let (x,y,w,h)=snapshot.window_frame(child).ok_or("missing native icon layout")?;
-            let rect=Rect::snap(x-ox,y-oy,w,h);
+            let owner=snapshot.window_frame(control).ok_or("missing native icon owner")?;
+            let icon=snapshot.window_frame(child).ok_or("missing native icon layout")?;
+            let rect=relative_icon_rect(owner,icon);
             if rect.is_empty() || result.replace((mapped,rect)).is_some() {
                 return Err("empty or multiple icons in native reference control".into());
             }
@@ -109,7 +133,7 @@ fn scene<C: Calls>(s: &mut WatchSession<WatchBandCalls<C>>, mode: Mode, clock: &
                 .map(|rgba|format!("#{:02x}{:06x}",rgba&255,rgba>>8)));
             if let Some((asset,r))=platform_icon(s,node)? {
                 if r.x<0 || r.y<0 || r.x+r.w>rect.w || r.y+r.h>rect.h {
-                    return Err("authored native icon exceeds its shared control".into());
+                    return Err(format!("authored native icon {r:?} exceeds its shared control {rect:?}"));
                 }
                 row["icon"]=json!(asset);
                 row["icon_rect"]=json!([r.x,r.y,r.w,r.h]);
