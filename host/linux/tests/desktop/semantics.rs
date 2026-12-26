@@ -222,6 +222,9 @@ fn seeded_search_entry_has_native_icons_and_clear_action() {
         assert_eq!(stock.accessible_role(), gtk4::AccessibleRole::SearchBox);
         assert_eq!(field.accessible_role(), gtk4::AccessibleRole::SearchBox);
         let mut failures = Vec::new();
+        reference_panel.set_width_request(-1);
+        let stock_minimum = reference_panel.measure(gtk4::Orientation::Horizontal, -1).0;
+        assert!(stock_minimum > 0);
         for width in [180, 320, 240] {
             let control = control_at(width);
             comparison.apply(&control, 0, &mut Default::default());
@@ -238,12 +241,14 @@ fn seeded_search_entry_has_native_icons_and_clear_action() {
                 ("Exact", &actual_panel, actual),
                 ("Stock", &reference_panel, reference),
             ] {
-                if (panel.width() - width).abs() > 2 {
-                    failures.push(format!("{name} sidebar {} vs {width}", panel.width()));
+                // GTK must negotiate its stock intrinsic minimum rather than clip.
+                let negotiated = width.max(stock_minimum);
+                if (panel.width() - negotiated).abs() > 2 {
+                    failures.push(format!("{name} sidebar {} vs negotiated {negotiated} (requested {width}, stock minimum {stock_minimum})", panel.width()));
                 }
                 if bounds.x() < -1.0
                     || bounds.x() + bounds.width() > panel.width() as f32 + 1.0
-                    || bounds.width() < (width - 24) as f32
+                    || bounds.width() < (panel.width() - 24) as f32
                     || !(24.0..=48.0).contains(&bounds.height())
                 {
                     failures.push(format!("{name} search at {width}: {bounds:?}"));
