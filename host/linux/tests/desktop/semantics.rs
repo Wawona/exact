@@ -142,28 +142,110 @@ fn seeded_search_entry_has_native_icons_and_clear_action() {
         Some("edit-clear-symbolic")
     );
     if let Some(path) = std::env::var_os("EXACT_LINUX_SEARCH_CAPTURE") {
+        // A kiosk-managed window may fill the virtual output. Keep native
+        // search fields within two bounded sidebar columns instead.
+        let stock = gtk4::SearchEntry::new();
+        stock.set_text("Seattle");
+        stock.set_hexpand(true);
+        stock.set_vexpand(false);
+        stock.set_valign(gtk4::Align::Start);
+        field.set_hexpand(true);
+        field.set_vexpand(false);
+        field.set_valign(gtk4::Align::Start);
+        let sidebar = |heading: &str, search: &gtk4::Widget| {
+            let panel = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+            panel.set_halign(gtk4::Align::Start);
+            panel.set_valign(gtk4::Align::Start);
+            panel.set_width_request(240);
+            let heading = gtk4::Label::new(Some(heading));
+            heading.add_css_class("heading");
+            heading.set_halign(gtk4::Align::Start);
+            panel.append(&heading);
+            panel.append(search);
+            let list = gtk4::ListBox::new();
+            list.set_selection_mode(gtk4::SelectionMode::Single);
+            for name in ["Seattle", "Spokane", "Portland"] {
+                let row = gtk4::Label::new(Some(name));
+                row.set_xalign(0.0);
+                row.set_margin_start(8);
+                row.set_margin_end(8);
+                row.set_margin_top(6);
+                row.set_margin_bottom(6);
+                list.append(&row);
+            }
+            list.select_row(list.row_at_index(0).as_ref());
+            panel.append(&list);
+            panel
+        };
+        let actual_panel = sidebar("Exact Contract", &field.clone().upcast());
+        let reference_panel = sidebar("Stock GTK", &stock.clone().upcast());
+        let pair = gtk4::Box::new(gtk4::Orientation::Horizontal, 16);
+        pair.set_halign(gtk4::Align::Start);
+        pair.set_valign(gtk4::Align::Start);
+        pair.set_margin_start(12);
+        pair.set_margin_end(12);
+        pair.set_margin_top(12);
+        pair.set_margin_bottom(12);
+        pair.set_focusable(true);
+        pair.append(&actual_panel);
+        pair.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
+        pair.append(&reference_panel);
         let window = gtk4::Window::builder()
-            .title("Exact Linux native search fixture")
-            .default_width(340)
-            .default_height(42)
-            .child(&field)
+            .title("Exact Linux native search sidebar comparison")
+            .default_width(560)
+            .default_height(240)
+            .child(&pair)
             .build();
         window.present();
+        gtk4::prelude::GtkWindowExt::set_focus(&window, Some(&pair));
         composition::wait_for_editor_frame(&window);
+        assert_eq!(stock.accessible_role(), gtk4::AccessibleRole::SearchBox);
+        assert_eq!(field.accessible_role(), gtk4::AccessibleRole::SearchBox);
+        for width in [180, 320, 240] {
+            actual_panel.set_width_request(width);
+            reference_panel.set_width_request(width);
+            composition::wait_for_editor_frame(&window);
+            let actual = field.compute_bounds(&actual_panel).unwrap();
+            let reference = stock.compute_bounds(&reference_panel).unwrap();
+            eprintln!(
+                "sidebar geometry requested={width} exact_panel={} actual={actual:?} stock_panel={} stock={reference:?}",
+                actual_panel.width(), reference_panel.width()
+            );
+            for (name, panel, bounds) in [
+                ("Exact", &actual_panel, actual),
+                ("Stock", &reference_panel, reference),
+            ] {
+                assert!(
+                    (panel.width() - width).abs() <= 2,
+                    "{name} sidebar width {} does not match {width}",
+                    panel.width()
+                );
+                assert!(
+                    bounds.x() >= -1.0
+                        && bounds.x() + bounds.width() <= panel.width() as f32 + 1.0
+                        && bounds.width() >= (width - 24) as f32,
+                    "{name} search must stay inside sidebar width {width}: {bounds:?}"
+                );
+                assert!(
+                    (24.0..=48.0).contains(&bounds.height()),
+                    "{name} search height {bounds:?}"
+                );
+            }
+        }
         let snapshot = gtk4::Snapshot::new();
-        gtk4::WidgetPaintable::new(Some(&field)).snapshot(
+        gtk4::WidgetPaintable::new(Some(&pair)).snapshot(
             &snapshot,
-            f64::from(field.width()),
-            f64::from(field.height()),
+            f64::from(pair.width()),
+            f64::from(pair.height()),
         );
-        let node = snapshot.to_node().expect("mapped GTK search field");
+        let node = snapshot.to_node().expect("mapped GTK search sidebar comparison");
         let renderer = gtk4::gsk::Renderer::for_surface(&window.surface().unwrap()).unwrap();
         renderer
             .render_texture(&node, None)
             .save_to_png(path)
             .unwrap();
         renderer.unrealize();
-        window.set_child(None::<&gtk4::Widget>);
+        actual_panel.remove(&field);
         window.close();
     }
     field.emit_by_name::<()>("icon-release", &[&Secondary]);

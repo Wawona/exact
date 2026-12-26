@@ -1,4 +1,6 @@
 //! Build an app-specific Linux presenter from the installed SDK (LLP 1231.000 D29).
+mod workspace;
+
 use exact_linux_api as api;
 use exact_module_schema::{codegen, local, Target};
 use exact_plan::Plan;
@@ -235,6 +237,75 @@ fn seeded_sdk_replacement_cannot_reuse_the_previous_presenter_build() {
     assert_eq!(write(b"pub const REVISION: u8 = 1;"), first);
 }
 
+/// Real Cargo/rustc exercise of staging, freshness and the strict input gate.
+#[cfg(target_os = "linux")]
+#[test]
+fn seeded_provider_incremental_compile_and_direct_input_closure() {
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("target");
+    fs::create_dir(&target).unwrap();
+    let toolchain = include_bytes!("../../../../rust-toolchain.toml");
+    let manifest = b"[workspace]\n[package]\nname=\"exact-linux-provider\"\nversion=\"0.1.0\"\nedition=\"2021\"\n";
+    let lock = b"version=4\n[[package]]\nname=\"exact-linux-provider\"\nversion=\"0.1.0\"\n";
+    let mut sources = Sources::default();
+    let run = |sources: &Sources, label: &str| {
+        let root = workspace::stage(
+            &target, &sources.files, manifest.to_vec(), lock.to_vec(), toolchain.to_vec(),
+        ).unwrap();
+        let dep_info = root.join("inputs-debug.d");
+        let isolated = tempfile::tempdir().unwrap();
+        fs::write(isolated.path().join("rust-toolchain.toml"), toolchain).unwrap();
+        let start = std::time::Instant::now();
+        let result = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+            .current_dir(isolated.path())
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("CARGO_BUILD_TARGET")
+            .env_remove("RUSTUP_TOOLCHAIN")
+            .env("RUSTC_WORKSPACE_WRAPPER", root.join(workspace::WRAPPER))
+            .env("EXACT_LINUX_DEP_INFO", &dep_info)
+            .args(["build", "--manifest-path"])
+            .arg(root.join("Cargo.toml"))
+            .args(["--frozen", "--target-dir"])
+            .arg(&target)
+            .arg("--message-format=json-render-diagnostics")
+            .output().unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let fresh = String::from_utf8_lossy(&result.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|v| v["reason"] == "compiler-artifact"
+                && v["target"]["name"] == "exact-linux-provider")
+            .and_then(|v| v["fresh"].as_bool()).unwrap();
+        eprintln!("{label} cargo compile/link ms={} root_fresh={fresh}", start.elapsed().as_millis());
+        (fresh, sources.verify_inputs(&dep_info))
+    };
+    sources.files.insert("src/main.rs".into(), b"fn main(){println!(\"one\");}".to_vec());
+    let (fresh, closure) = run(&sources, "cold");
+    assert!(!fresh);
+    closure.unwrap();
+    let (fresh, closure) = run(&sources, "noop");
+    assert!(fresh);
+    closure.unwrap();
+    sources.files.insert("src/main.rs".into(), b"fn main(){println!(\"two\");}".to_vec());
+    let (fresh, closure) = run(&sources, "changed");
+    assert!(!fresh);
+    closure.unwrap();
+    let result = Command::new(target.join("debug/exact-linux-provider")).output().unwrap();
+    assert_eq!(result.stdout, b"two\n");
+    let (fresh, closure) = run(&sources, "noop-after-change");
+    assert!(fresh);
+    closure.unwrap();
+    fs::write(target.join("unexpected-input"), "probe").unwrap();
+    sources.files.insert("src/main.rs".into(),
+        b"fn main(){println!(\"{}\",include_str!(\"../../unexpected-input\"));}".to_vec());
+    let (fresh, closure) = run(&sources, "external-include");
+    assert!(!fresh);
+    assert!(closure.unwrap_err().contains("Unexpected input"));
+}
+
 pub(super) fn camera(root: &Path, plan: &Plan, app: &api::App) -> Result<bool, String> {
     let (sources, _) = Sources::verified(root, plan, app)?;
     Ok(sources.camera)
@@ -290,6 +361,8 @@ pub(super) fn link(
         &version,
         features.as_bytes(),
         MANIFEST.as_bytes(),
+        workspace::WRAPPER_BYTES,
+        b"provider-workspace-v2",
         &[release as u8, !plan.views.is_empty() as u8],
     ] {
         hash.update(Sha256::digest(part));
@@ -302,59 +375,121 @@ pub(super) fn link(
     });
     let data = api::encode(&bound, plan)?;
     sources.main(&data, scripted);
-    let tmp = tempfile::tempdir().map_err(io)?;
-    let cwd = tmp.path();
-    for (file, content) in &sources.files {
-        let path = cwd.join(file);
-        fs::create_dir_all(path.parent().unwrap()).map_err(io)?;
-        fs::write(path, content).map_err(io)?;
-    }
-    fs::write(cwd.join("Cargo.toml"), manifest).map_err(io)?;
-    fs::write(cwd.join("Cargo.lock"), lock).map_err(io)?;
-    fs::write(cwd.join("rust-toolchain.toml"), toolchain).map_err(io)?;
     let (target, _lease) = build_dir(root, version).map_err(io)?;
     let target = target.canonicalize().map_err(io)?;
-    let mut cargo = Command::new("cargo");
-    cargo
-        .current_dir(cwd)
-        .env_remove("RUSTFLAGS")
-        .env_remove("CARGO_ENCODED_RUSTFLAGS")
-        .env_remove("RUSTC_WRAPPER")
-        .env_remove("RUSTC_WORKSPACE_WRAPPER")
-        .env_remove("CARGO_BUILD_TARGET")
-        .env_remove("RUSTUP_TOOLCHAIN");
-    if !plan.views.is_empty() {
-        cargo.env("RUSTFLAGS", "--cfg exact_native");
-    }
-    let vendor = sdk.with_file_name("linux-vendor");
-    if vendor.is_dir() {
-        let path = toml::Value::String(vendor.to_str().ok_or("Linux SDK path needs UTF-8")?.into());
+    let cwd = workspace::stage(
+        &target,
+        &sources.files,
+        manifest.into_bytes(),
+        lock,
+        toolchain,
+    )
+    .map_err(io)?;
+    let dep_info = cwd.join(if release {
+        "inputs-release.d"
+    } else {
+        "inputs-debug.d"
+    });
+    // Stable manifest, but unchanged isolated Cargo configuration boundary.
+    let cargo_cwd = tempfile::tempdir().map_err(io)?;
+    fs::copy(
+        cwd.join("rust-toolchain.toml"),
+        cargo_cwd.path().join("rust-toolchain.toml"),
+    ).map_err(io)?;
+    let manifest_path = cwd.join("Cargo.toml");
+    let command = || {
+        let mut cargo = Command::new("cargo");
         cargo
-            .arg("--config")
-            .arg(r#"source.crates-io.replace-with="vendored""#)
-            .arg("--config")
-            .arg(format!("source.vendored.directory={path}"));
+            .current_dir(cargo_cwd.path())
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("CARGO_BUILD_TARGET")
+            .env_remove("RUSTUP_TOOLCHAIN")
+            .env("RUSTC_WORKSPACE_WRAPPER", cwd.join(workspace::WRAPPER))
+            .env("EXACT_LINUX_DEP_INFO", &dep_info);
+        if !plan.views.is_empty() {
+            cargo.env("RUSTFLAGS", "--cfg exact_native");
+        }
+        let vendor = sdk.with_file_name("linux-vendor");
+        if vendor.is_dir() {
+            let path = toml::Value::String(
+                vendor.to_str().ok_or("Linux vendor path needs UTF-8")?.into(),
+            );
+            cargo
+                .arg("--config")
+                .arg(r#"source.crates-io.replace-with="vendored""#)
+                .arg("--config")
+                .arg(format!("source.vendored.directory={path}"));
+        }
+        Ok::<_, String>(cargo)
+    };
+    // A removed direct receipt cannot silently admit a cached executable.
+    if !dep_info.is_file() {
+        let cleaned = command()?
+            .args(["clean", "--manifest-path"])
+            .arg(&manifest_path)
+            .args(["--frozen", "-p", "exact-linux-provider", "--target-dir"])
+            .arg(&target)
+            .output()
+            .map_err(io)?;
+        if !cleaned.status.success() {
+            return Err(format!(
+                "Linux provider receipt recovery failed: {}",
+                String::from_utf8_lossy(&cleaned.stderr)
+            ));
+        }
     }
+    let started = std::time::Instant::now();
+    let mut cargo = command()?;
     cargo
-        .args(["rustc", "--frozen", "--target-dir"])
-        .arg(&target);
+        .args(["build", "--manifest-path"])
+        .arg(&manifest_path)
+        .args(["--frozen", "--target-dir"])
+        .arg(&target)
+        .arg("--message-format=json-render-diagnostics");
     if release {
         cargo.arg("--release");
     }
-    let result = cargo
-        .args(["--", "--emit=dep-info=inputs.d"])
-        .output()
-        .map_err(io)?;
+    let result = cargo.output().map_err(io)?;
     if !result.status.success() {
         return Err(format!(
             "Linux module compilation failed: {}",
             String::from_utf8_lossy(&result.stderr)
         ));
     }
-    sources.verify_inputs(&cwd.join("inputs.d"))?;
+    // Preserve the direct rustc closure gate, not Cargo's transitive .d list.
+    sources.verify_inputs(&dep_info)?;
+    if std::env::var_os("EXACT_LINUX_BUILD_TRACE").is_some() {
+        let mut fresh = 0;
+        let mut rebuilt = 0;
+        let mut provider = None;
+        for event in String::from_utf8_lossy(&result.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|v| v["reason"] == "compiler-artifact")
+        {
+            if let Some(hit) = event["fresh"].as_bool() {
+                if hit { fresh += 1; } else { rebuilt += 1; }
+                if event["target"]["name"] == "exact-linux-provider" {
+                    provider = Some(hit);
+                }
+            }
+        }
+        eprintln!(
+            "Linux provider cargo compile/link ms={} fresh={fresh} rebuilt={rebuilt} root_fresh={provider:?}",
+            started.elapsed().as_millis()
+        );
+    }
+    let package_started = std::time::Instant::now();
     let exe = target
         .join(if release { "release" } else { "debug" })
         .join("exact-linux-provider");
     fs::copy(exe, output.join("app")).map_err(io)?;
-    fs::write(output.join("app.exact"), data).map_err(io)
+    fs::write(output.join("app.exact"), data).map_err(io)?;
+    if std::env::var_os("EXACT_LINUX_BUILD_TRACE").is_some() {
+        eprintln!("Linux provider package copy ms={}", package_started.elapsed().as_millis());
+    }
+    Ok(())
 }
