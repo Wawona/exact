@@ -164,7 +164,10 @@ impl Form {
         let mut buttons = Vec::new();
         for node in snap.reading_order() {
             let row = snap.item(node).unwrap().node;
-            if Kind::of(row.kind) == Some(Kind::Button) {
+            if Kind::of(row.kind) == Some(Kind::Button)
+                || (Kind::of(row.kind) == Some(Kind::Pressable)
+                    && snap.role(node) == Some(exact_scene::Role::Option))
+            {
                 let id = ButtonId {
                     session: header.session,
                     generation: row.generation,
@@ -387,16 +390,21 @@ impl Form {
         let mut mounts = self.fields.iter();
         let painted = self.host.stage_with(|node, kind, area| {
             match kind {
-                Kind::Button => buttons.push(Button {
-                    id: ButtonId {
-                        session: snap.header.session,
-                        generation: snap.item(node).unwrap().node.generation,
-                        node,
-                    },
-                    index: fields.len() + buttons.len(),
-                    area,
-                    caption: snap.name(node).unwrap_or_default(),
-                }),
+                Kind::Button | Kind::Pressable
+                    if kind == Kind::Button
+                        || snap.role(node) == Some(exact_scene::Role::Option) =>
+                {
+                    buttons.push(Button {
+                        id: ButtonId {
+                            session: snap.header.session,
+                            generation: snap.item(node).unwrap().node.generation,
+                            node,
+                        },
+                        index: fields.len() + buttons.len(),
+                        area,
+                        caption: snap.name(node).unwrap_or_default(),
+                    })
+                }
                 Kind::Field => {
                     let mount = mounts.next();
                     let mut face = Face::project(
@@ -411,6 +419,12 @@ impl Form {
                     fields.push(face);
                 }
                 Kind::Text => {
+                    if snap
+                        .parent(node)
+                        .is_some_and(|p| snap.role(p) == Some(exact_scene::Role::Option))
+                    {
+                        return true;
+                    }
                     if let Some((_, text)) = snap.row::<Text>(node) {
                         let size = snap.row::<Font>(node).map_or(16., |(f, _)| f.size);
                         let palette = self.host.palette_at(node);
@@ -511,13 +525,24 @@ impl Form {
             }
         }
         let navigation = navigation::project(snap, &buttons, window, |node| {
-            match self.host.companion().nodes.get(&node)?.image_source.as_deref()? {
+            match self
+                .host
+                .companion()
+                .nodes
+                .get(&node)?
+                .image_source
+                .as_deref()?
+            {
                 "symbol:computer" => Some(NavigationIcon::Computer),
                 "symbol:network-computer" => Some(NavigationIcon::NetworkComputer),
                 _ => None,
             }
         })?;
-        if navigation.iter().any(|list| fields.iter().any(|f| !f.area.intersect(list.area).is_empty())) {
+        if navigation.iter().any(|list| {
+            fields
+                .iter()
+                .any(|f| !f.area.intersect(list.area).is_empty())
+        }) {
             return Err("native listboxes must not overlap fields".into());
         }
         if !navigation.is_empty() && !painted.scrollers.is_empty() {

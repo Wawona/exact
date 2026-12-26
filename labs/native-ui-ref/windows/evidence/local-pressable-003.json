@@ -1,0 +1,39 @@
+{
+  "scope": "Linux-hosted compiled Exact form model, not Win32 interaction or screenshots",
+  "base": "25adf8d201f230af35f37d8a989fb27dd03e8a45",
+  "toolchain": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "command": "cargo +1.100.1 test --locked --offline -p exact-windows-form --features apps --test native_reference -- --nocapture",
+  "tests": 3,
+  "passed": 3,
+  "failed": 0,
+  "negative_inputs": [
+    "missing owning listbox",
+    "missing aria-selected",
+    "unsupported portable icon",
+    "icon not aria-hidden",
+    "ordinary button role instead of option",
+    "multiple selected rows at projection"
+  ],
+  "positive": [
+    "actual compiler lowered Pressable options and portable hidden Image children",
+    "initial selected identity and native-shape metadata",
+    "press remote action changes detail",
+    "filter retains remote identity",
+    "hide selected remote leaves no selected option",
+    "clear filter restores author-selected remote"
+  ],
+  "previous_hosted_failures": [
+    "https://github.com/Wawona/Wawona/actions/runs/52010422369",
+    "https://github.com/Wawona/Wawona/actions/runs/52011617500",
+    "https://github.com/Wawona/Wawona/actions/runs/52013548928"
+  ],
+  "source_sha256": {
+    "host/windows/form/src/admit.rs": "6f6d9d55dbb317560840cb89be8fc4dc5101736d4a04c2b51e1c22009603e77c",
+    "host/windows/form/src/desktop.rs": "4b35f9dfd144235509ff33402d661bd55eadbed3b833fe811d2bd36e23bd3f2f",
+    "host/windows/form/src/desktop/navigation.rs": "5379b232cf782ef2089417d5f85ec5a9a70aad099d91acda33949142b437d144",
+    "host/windows/form/src/lib.rs": "eacd7566922869fb57113e098f8f3d8806cc575547f90cd38aa5bdfcfa7e3136",
+    "host/windows/form/src/navigation.rs": "dac616185ec4db8fd39c7ffce15a35d24551b98f4006cd76b2f0e2ddc18ee432",
+    "host/windows/form/tests/native_reference.rs": "252cd2b9fcee7f222eec5269f1534154b52647cb7f92222e1663a259278c9474",
+    "labs/native-ui-ref/windows/controls.contract": "f9d416de81e2c02cc38dc356fb3706692a1d645c2da5f94195626499fc38ad86"
+  }
+}

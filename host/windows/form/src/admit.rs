@@ -140,10 +140,7 @@ impl FormPlan {
             if node.node_type == NodeType::TextInput as u8 {
                 fields += 1;
             }
-            if let Some(parent) = node
-                .parent
-                .filter(|&p| plan.node(p).node_type == NodeType::Control as u8)
-            {
+            if let Some(parent) = node.parent.filter(|&p| is_action(&plan, plan.node(p))) {
                 if role(&plan, plan.node(parent)) == Some("option") && option_icon(&plan, node) {
                     if !option_icons.insert(parent) {
                         return Err("give each native option at most one portable icon".into());
@@ -151,7 +148,7 @@ impl FormPlan {
                 } else if !captions.insert(parent) || !plain_caption(&plan, node) {
                     return Err("give each button one constant text caption".into());
                 }
-            } else if node.node_type == NodeType::Control as u8 && !embedded {
+            } else if is_action(&plan, node) && !embedded {
                 actions.insert(button_action(&plan, node)?);
                 buttons += 1;
             } else if let Some(slot) = field_slot(
@@ -210,10 +207,15 @@ fn option_icon(plan: &Plan, node: NodesRow) -> bool {
         let code = plan.code(b.expr);
         if b.kind == BindingKind::Style {
             if (b.id == StyleId::Width as u16 || b.id == StyleId::Height as u16)
-                && exact_plan::is_literal(plan, code) { continue; }
+                && exact_plan::is_literal(plan, code)
+            {
+                continue;
+            }
             return false;
         }
-        if b.kind != BindingKind::Prop { return false; }
+        if b.kind != BindingKind::Prop {
+            return false;
+        }
         match PropId::from_wire(b.id) {
             Some(PropId::ImageSource) => {
                 source = direct(code, Opcode::Str)
@@ -238,14 +240,22 @@ fn role(plan: &Plan, node: NodesRow) -> Option<&str> {
     })
 }
 
+fn is_action(plan: &Plan, node: NodesRow) -> bool {
+    node.node_type == NodeType::Control as u8
+        || (node.node_type == NodeType::Pressable as u8
+            && role(plan, node) == Some("option")
+            && exact_core_plan::enclosing_row(plan, &node)
+                .is_some_and(|id| role(plan, plan.node(id)) == Some("listbox")))
+}
+
 fn button_action(plan: &Plan, node: NodesRow) -> Result<exact_plan::ActionsId, String> {
     let option = role(plan, node) == Some("option");
     let parent_list = exact_core_plan::enclosing_row(plan, &node)
         .is_some_and(|p| role(plan, plan.node(p)) == Some("listbox"));
-    if option != parent_list {
+    if option != parent_list || (option && node.node_type != NodeType::Pressable as u8) {
         return Err("use option buttons directly in an authored listbox".into());
     }
-    let mut button = false;
+    let mut button = option && node.node_type == NodeType::Pressable as u8;
     let mut selected = false;
     for id in node.bindings.iter() {
         let b = plan.binding(id);
@@ -253,7 +263,9 @@ fn button_action(plan: &Plan, node: NodesRow) -> Result<exact_plan::ActionsId, S
         let literal = direct(code, Opcode::Str).map(|i| plan.str(exact_plan::StrId(i)));
         if b.kind == BindingKind::Style {
             let is = |style: StyleId| b.id == style as u16;
-            if (is(StyleId::Appearance) && literal == Some("auto"))
+            if (option && is(StyleId::TextAlign) && literal == Some("center"))
+                || (option && is(StyleId::Appearance) && literal == Some("none"))
+                || (!option && is(StyleId::Appearance) && literal == Some("auto"))
                 || (is(StyleId::Display) && literal == Some("flex"))
                 || (is(StyleId::BoxSizing) && literal == Some("border-box"))
                 || ((is(StyleId::Width) || is(StyleId::Height))
@@ -264,8 +276,12 @@ fn button_action(plan: &Plan, node: NodesRow) -> Result<exact_plan::ActionsId, S
             return Err("use a native button with constant dimensions and default styling".into());
         }
         match PropId::from_wire(b.id) {
-            Some(PropId::Type) if literal == Some("button") => button = true,
-            Some(PropId::AccessibilityRole) if literal == Some(if option { "option" } else { "button" }) => (),
+            Some(PropId::Type) if !option && literal == Some("button") => button = true,
+            Some(PropId::AccessibilityRole)
+                if literal == Some(if option { "option" } else { "button" }) =>
+            {
+                ()
+            }
             Some(PropId::AccessibilitySelected) if option => selected = true,
             Some(PropId::Id | PropId::TestId) if literal.is_some() => (),
             _ => return Err("use a plain button with its caption as the accessible name".into()),

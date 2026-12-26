@@ -686,12 +686,16 @@ impl Window {
             .iter()
             .map(|f| f.id)
             .ne(page.fields.iter().map(|f| f.field))
-            || old
+            || old.buttons.iter().map(|b| b.id).ne(page
                 .buttons
                 .iter()
-                .map(|b| b.id)
-                .ne(page.buttons.iter().filter(|b| !page.navigation.iter().any(|n| n.owns(b.id))).map(|b| b.id))
-            || old.navigation.iter().map(|n| n.id).ne(page.navigation.iter().map(|n| n.id));
+                .filter(|b| !page.navigation.iter().any(|n| n.owns(b.id)))
+                .map(|b| b.id))
+            || old
+                .navigation
+                .iter()
+                .map(|n| n.id)
+                .ne(page.navigation.iter().map(|n| n.id));
         let mut focus = None;
         if changed {
             let next = self.reconcile(&old, &page)?;
@@ -754,7 +758,11 @@ impl Window {
                 save::jump(field, at)?;
             }
         }
-        for (button, face) in children.buttons.iter().zip(page.buttons.iter().filter(|b| !page.navigation.iter().any(|n| n.owns(b.id)))) {
+        for (button, face) in children.buttons.iter().zip(
+            page.buttons
+                .iter()
+                .filter(|b| !page.navigation.iter().any(|n| n.owns(b.id))),
+        ) {
             button.install(view, face, page.revision)?;
         }
         for (list, face) in children.navigation.iter().zip(&page.navigation) {
@@ -803,9 +811,13 @@ impl Window {
                 next.order.push(child.hwnd);
                 next.navigation.push(child);
             }
-            if index == controls { break; }
+            if index == controls {
+                break;
+            }
             if let Some(button) = actions.next_if(|b| b.index == index) {
-                if page.navigation.iter().any(|a| a.owns(button.id)) { continue; }
+                if page.navigation.iter().any(|a| a.owns(button.id)) {
+                    continue;
+                }
                 let child = match old.buttons.iter().find(|b| b.id == button.id) {
                     Some(b) => b.clone(),
                     None => Rc::new(PushButton::new(self.hwnd, button)?),
@@ -912,7 +924,9 @@ impl Window {
         if self.outline_message(msg, w, l)? {
             return Ok(LRESULT(0));
         }
-        if self.navigation_message(msg, l)? { return Ok(LRESULT(0)); }
+        if self.navigation_message(msg, l)? {
+            return Ok(LRESULT(0));
+        }
         match msg {
             READY => self.install()?,
             SETTINGS_CHANGED => self.refresh_settings()?,

@@ -4,7 +4,10 @@ use exact_scene::{flag, state, Authored, Role, Snapshot};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NavigationIcon { Computer, NetworkComputer }
+pub enum NavigationIcon {
+    Computer,
+    NetworkComputer,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NavigationRow {
@@ -42,7 +45,9 @@ pub(super) fn project(
         let item = scene.item(node).ok_or("listbox scene item")?;
         match scene.role(node) {
             Some(Role::Listbox) => {
-                let label = scene.name(node).filter(|s| !s.trim().is_empty())
+                let label = scene
+                    .name(node)
+                    .filter(|s| !s.trim().is_empty())
                     .ok_or("native listbox requires an accessible label")?;
                 let (x, y, w, h) = scene.window_frame(node).ok_or("native listbox geometry")?;
                 let area = Rect::snap(x, y, w, h);
@@ -53,17 +58,23 @@ pub(super) fn project(
                 for &child in &item.children {
                     let row = scene.item(child).ok_or("listbox option missing")?;
                     if scene.role(child) != Some(Role::Option)
-                        || Kind::of(row.node.kind) != Some(Kind::Button)
+                        || !matches!(
+                            Kind::of(row.node.kind),
+                            Some(Kind::Button | Kind::Pressable)
+                        )
                         || row.node.flags & flag::DISABLED != 0
                     {
                         return Err("native listbox requires enabled direct option buttons".into());
                     }
-                    let button = buttons.iter().find(|b| b.id.node == child)
+                    let button = buttons
+                        .iter()
+                        .find(|b| b.id.node == child)
                         .ok_or("listbox option has no live press target")?;
                     if !owned.insert(child) || button.area.intersect(area) != button.area {
                         return Err("native listbox option is clipped or duplicated".into());
                     }
-                    let selected = scene.row::<Authored>(child)
+                    let selected = scene
+                        .row::<Authored>(child)
                         .is_some_and(|(a, _)| a.state & state::SELECTED != 0);
                     rows.push(NavigationRow {
                         id: button.id,
@@ -76,7 +87,11 @@ pub(super) fn project(
                     return Err("native listbox supports only one selected option".into());
                 }
                 lists.push(NavigationList {
-                    id: ButtonId { session: scene.header.session, generation: item.node.generation, node },
+                    id: ButtonId {
+                        session: scene.header.session,
+                        generation: item.node.generation,
+                        node,
+                    },
                     index,
                     area,
                     label,
@@ -88,14 +103,21 @@ pub(super) fn project(
             }
             _ => (),
         }
-        if matches!(Kind::of(item.node.kind), Some(Kind::Button | Kind::Field)) {
+        if matches!(Kind::of(item.node.kind), Some(Kind::Button | Kind::Field))
+            || (Kind::of(item.node.kind) == Some(Kind::Pressable)
+                && scene.role(node) == Some(Role::Option))
+        {
             index += 1;
         }
     }
     // Do not overlay unrelated controls or another list; no hidden duplicate press targets.
     for (i, list) in lists.iter().enumerate() {
-        if buttons.iter().any(|b| !list.owns(b.id) && !b.area.intersect(list.area).is_empty())
-            || lists[..i].iter().any(|other| !other.area.intersect(list.area).is_empty())
+        if buttons
+            .iter()
+            .any(|b| !list.owns(b.id) && !b.area.intersect(list.area).is_empty())
+            || lists[..i]
+                .iter()
+                .any(|other| !other.area.intersect(list.area).is_empty())
         {
             return Err("native listboxes must not overlap other controls".into());
         }
