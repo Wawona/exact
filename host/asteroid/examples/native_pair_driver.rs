@@ -14,24 +14,19 @@ fn emit(v: Value) -> Result<(), String> {
 }
 // Native platform symbol mapping: use actual Ion theme assets, never a
 // synthetic image or an app-specific button name.
-fn platform_icon(s: &WatchSession<WatchBandCalls<()>>, control: u32) -> Result<Option<&'static str>,String> {
+fn platform_icon<C: Calls>(s: &WatchSession<WatchBandCalls<C>>, control: u32) -> Result<Option<&'static str>,String> {
     let Some(item)=s.host().snapshot().item(control) else { return Ok(None) };
     let mut result=None;
     for &child in &item.children {
         let Some(source)=s.host().companion().nodes.get(&child).and_then(|n|n.image_source.as_deref()) else { continue; };
         let symbol=source.strip_prefix("symbol:").ok_or("unsupported native grid image")?;
-        let mapped=match symbol {
-            "refresh" | "arrow.clockwise" => "ios-refresh",
-            "play.fill" => "ios-play",
-            "pause.fill" => "ios-pause",
-            "stop.fill" => "ios-square",
-            _ => return Err(format!("no verified AsteroidOS native icon mapping for {symbol}")),
-        };
+        let mapped=exact_asteroid::qt::native_symbol(symbol)
+            .ok_or_else(||format!("no verified AsteroidOS native icon mapping for {symbol}"))?;
         if result.replace(mapped).is_some() { return Err("multiple icons in native reference control".into()); }
     }
     Ok(result)
 }
-fn scene(s: &mut WatchSession<WatchBandCalls<()>>, grid: bool, clock: &Instant) -> Result<(), String> {
+fn scene<C: Calls>(s: &mut WatchSession<WatchBandCalls<C>>, grid: bool, clock: &Instant) -> Result<(), String> {
     let gestures=if grid { s.native_swipe_targets()? }else{Vec::new()};
     let gestures=gestures.into_iter().map(|g|json!({"node":g.node,"generation":g.generation,"rect":[g.rect.x,g.rect.y,g.rect.w,g.rect.h]})).collect::<Vec<_>>();
     let wake_after = s.deadline().map(|due| (due-clock.elapsed().as_secs_f64()*1000.).max(1.).ceil() as u64);
@@ -97,7 +92,7 @@ fn scene(s: &mut WatchSession<WatchBandCalls<()>>, grid: bool, clock: &Instant) 
         json!({"type":"scene","token":model.scene.token(),"route":model.route,"grid":grid,"rows":rows,"backgrounds":backgrounds,"gestures":gestures,"wake_after_ms":wake_after}),
     )
 }
-fn run() -> Result<(), String> {
+fn run<C:Calls>(calls:C) -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let path = args.next().ok_or("Contract path required")?;
     let size = args.next().ok_or("logical size required")?;
@@ -126,7 +121,7 @@ fn run() -> Result<(), String> {
         Err(std::env::VarError::NotPresent) => WatchRegion::unobstructed(viewport),
         Err(_) => return Err("non-UTF8 native gesture boundary".into()),
     };
-    let mut session = WatchSession::boot_banded(plan, "/", (), (), region, (40, 32))
+    let mut session = WatchSession::boot_banded(plan, "/", calls, (), region, (40, 32))
         .map_err(|e| format!("shared watch boot refused: {e}"))?;
     let clock=Instant::now();
     let native_clock=clock;
@@ -209,9 +204,15 @@ fn run() -> Result<(), String> {
     }
     Ok(())
 }
-fn main() {
-    if let Err(e) = run() {
+/// Entry point for an independently linked application's real data-call
+/// provider. The reference runner keeps exactly the same native protocol.
+pub fn main_with_calls<C:Calls>(calls:C) {
+    if let Err(e) = run(calls) {
         let _ = emit(json!({"type":"error","message":e}));
         std::process::exit(1)
     }
+}
+
+fn main() {
+    main_with_calls(())
 }

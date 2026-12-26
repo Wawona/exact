@@ -293,6 +293,9 @@ int main(int argc,char **argv){
         // Request a real frame for each staged presentation, not each distinct token.
         QObject::connect(&bridge,&PairBridge::changed,&view,[&view]{ view.update(); });
         QObject::connect(&bridge.process,&QProcess::readyReadStandardOutput,&bridge,&PairBridge::receive);
+        QObject::connect(&bridge.process,&QProcess::readyReadStandardError,&app,[&bridge]{
+            qInfo().noquote()<<QString::fromUtf8(bridge.process.readAllStandardError());
+        });
         QObject::connect(&bridge.process,&QProcess::errorOccurred,&app,[&app]{app.exit(6);});
         QObject::connect(&bridge.process,&QProcess::finished,&app,[&app](int code){ if(code) app.exit(7);});
         bridge.process.setProcessChannelMode(QProcess::SeparateChannels);

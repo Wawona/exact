@@ -27,6 +27,9 @@ fetch AsteroidOS/asteroid-helloworld 5fd04b5d69ed8ca03c999bc05206f5307b7ba277 "$
 fetch AsteroidOS/asteroid-calculator ca3241af839df6011b8e91d452cdef1e0c64fb98 "$work/original-calculator"
 fetch AsteroidOS/asteroid-stopwatch a07d0a6f30bd343c48b1554fdba606873e708c8a "$work/original-stopwatch"
 fetch AsteroidOS/asteroid-icons-ion 7941cd491296b79941cbdad0d4b72bd34810c5dc "$work/native-icons"
+# Every semantic mapping must resolve to an actual pinned stock SVG.
+mkdir -p "$work/captures"
+python3 "$here/verify-native-icons.py" "$exact/host/asteroid/src/qt.rs" "$work/native-icons" "$work/captures/native-icons.json"
 # The pinned toolkit reads this absolute path. Only a disposable hosted
 # machine may install the genuine upstream SVGs, never a user's watch.
 if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
@@ -135,6 +138,9 @@ shader_gate() {
 }
 if [ "${EXACT_RUN_NATIVE_SHADER:-0}" = 1 ]; then
   run_gate native_shader shader_gate
+fi
+if [ -n "${EXACT_PRODUCT_SOURCE:-}" ]; then
+  run_gate actual_product bash "$here/verify-wawona-product.sh" "$EXACT_PRODUCT_SOURCE" "$work/captures/actual-product" "$runner" square-240
 fi
 if [ "${EXACT_RUN_NATIVE_DEMO_MATRIX:-0}" = 1 ]; then
   run_gate native_demo_catalog python3 "$here/verify-native-demo-catalog.py" "$runner" "$driver" "$work/captures/native-demo-catalog"
