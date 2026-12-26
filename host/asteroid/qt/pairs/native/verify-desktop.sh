@@ -96,7 +96,7 @@ mkdir -p "$work/captures/stopwatch"
 "$work/pair-build/exact-asteroid-stock-stopwatch-probe" "$work/original-stopwatch/src/main.qml" "$work/captures/stopwatch" 2>&1 | tee "$work/captures/stopwatch/stock.log"
 "$runner" --exact-grid "$driver" "$here/../contracts/stopwatch.contract" "$work/captures/stopwatch/exact-stopwatch-initial.png" "00 s 0" 2>&1 | tee "$work/captures/stopwatch/exact-initial.log"
 "$runner" --exact-grid "$driver" "$here/../contracts/stopwatch.contract" "$work/captures/stopwatch/exact-stopwatch-running.png" "" Start wait:1200 2>&1 | tee "$work/captures/stopwatch/exact-running.log"
-"$runner" --exact-grid "$driver" "$here/../contracts/stopwatch.contract" "$work/captures/stopwatch/exact-stopwatch-paused.png" "" Start wait:1200 Stop 2>&1 | tee "$work/captures/stopwatch/exact-paused.log"
+"$runner" --exact-grid "$driver" "$here/../contracts/stopwatch.contract" "$work/captures/stopwatch/exact-stopwatch-paused.png" "" Start wait:1200 Stop wait:300 2>&1 | tee "$work/captures/stopwatch/exact-paused.log"
 "$runner" --exact-grid "$driver" "$here/../contracts/stopwatch.contract" "$work/captures/stopwatch/exact-stopwatch-reset.png" "00 s 0" Start wait:1200 Stop Reset 2>&1 | tee "$work/captures/stopwatch/exact-reset.log"
 grep -q 'native shared clock wake' "$work/captures/stopwatch/exact-running.log"
 grep -q 'native shared clock wake' "$work/captures/stopwatch/exact-paused.log"
@@ -124,6 +124,20 @@ run_gate stock_laps stock_lap_gate
 if [ "${EXACT_RUN_SHAPE_MATRIX:-0}" = 1 ]; then
   run_gate calculator_shapes calculator_shapes_gate
   run_gate stopwatch_shapes stopwatch_shapes_gate
+fi
+shader_gate() {
+  mkdir -p "$work/captures/native-shader"
+  # Actual native Qt RHI OpenGL through llvmpipe in an isolated virtual desktop.
+  xvfb-run -a -s "-screen 0 240x240x24 -dpi 96" env -u QT_QUICK_BACKEND QT_QPA_PLATFORM=xcb QSG_RHI_BACKEND=opengl LIBGL_ALWAYS_SOFTWARE=1 QSG_INFO=1 glxinfo -B 2>&1 | tee "$work/captures/native-shader/glxinfo.log"
+  xvfb-run -a -s "-screen 0 240x240x24 -dpi 96" env -u QT_QUICK_BACKEND QT_QPA_PLATFORM=xcb QSG_RHI_BACKEND=opengl LIBGL_ALWAYS_SOFTWARE=1 QSG_INFO=1 "$runner" --original "$work/original-hello/src/main.qml" "$work/captures/native-shader/stock-hello.png" 2>&1 | tee "$work/captures/native-shader/stock.log"
+  xvfb-run -a -s "-screen 0 240x240x24 -dpi 96" env -u QT_QUICK_BACKEND QT_QPA_PLATFORM=xcb QSG_RHI_BACKEND=opengl LIBGL_ALWAYS_SOFTWARE=1 QSG_INFO=1 "$runner" --exact "$driver" "$here/hello.contract" "$work/captures/native-shader/exact-hello.png" 2>&1 | tee "$work/captures/native-shader/exact.log"
+  python3 "$here/verify-native-shader.py" "$work/captures/native-shader"
+}
+if [ "${EXACT_RUN_NATIVE_SHADER:-0}" = 1 ]; then
+  run_gate native_shader shader_gate
+fi
+if [ "${EXACT_RUN_NATIVE_DEMO_MATRIX:-0}" = 1 ]; then
+  run_gate native_demo_catalog python3 "$here/verify-native-demo-catalog.py" "$runner" "$driver" "$work/captures/native-demo-catalog"
 fi
 sha256sum "$work/captures/"*.png | tee "$work/captures/sha256.txt"
 exit "$gate_status"

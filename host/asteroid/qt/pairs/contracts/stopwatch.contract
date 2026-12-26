@@ -46,7 +46,7 @@ component App:
       else:
         view width="100%" height=`${topSpace}px`
         button press=start testId="start" aria-label="Start" width="100%" height=`${displayHeight}px` appearance="none" border-width=0 background-color="transparent":
-          Readout(tenths=tenths,size=displayType)
+          Readout(tenths=tenths,size=min(displayType, (tenths >= 600 ? displayHeight / 1.65 : displayHeight / 1.45)))
         view width="100%" height=`${bottomSpace}px`
         row width="100%" height=`${resetSize}px`:
           view width=`${(safeW - resetSize) / 2}px` height="100%"
@@ -59,12 +59,13 @@ component Readout(tenths: number, size: number):
   view:
     column width="100%" height="100%" align-items="center" justify-content="center":
       if tenths < 600:
-        row width="100%" height=`${size * 1.08}px` align-items="center" justify-content="center" gap=0:
-          text two(floor(tenths / 10)) testId="elapsed" color="#ffffff" font-size=size width=`${size * 1.22}px` height="100%" text-align="center"
+        row width="100%" height=`${size * 1.45}px` align-items="center" justify-content="center" gap=0:
+          text two(floor(tenths / 10)) testId="elapsed" color="#ffffff" font-size=size width=`${size * 1.30}px` height="100%" text-align="center"
           column width=`${size * 0.36}px` height="100%" justify-content="flex-start":
-            text "s" testId="elapsed-unit" color="#ffffff" font-size=(size * 0.52) width="100%" height=`${size * 0.56}px` text-align="center"
-          column width=`${size * 0.48}px` height="100%" justify-content="flex-end":
-            text `${tenths % 10}` testId="elapsed-fraction" color="#ccccf3" font-size=(size * 0.66) width="100%" height=`${size * 0.74}px` text-align="center"
+            text "s" testId="elapsed-unit" color="#ffffff" font-size=(size * 0.52) width="100%" height=`${size * 0.65}px` text-align="center"
+          column width=`${size * 0.48}px` height="100%" justify-content="center":
+            view width="100%" height=`${size * 0.30}px`
+            text `${tenths % 10}` testId="elapsed-fraction" color="#ccccf3" font-size=(size * 0.66) width="100%" height=`${size * 0.83}px` text-align="center"
       else:
         row width="100%" height=`${size}px` align-items="center" justify-content="center":
           text (tenths >= 36000 ? `${floor(tenths / 36000)}` : two(floor(tenths / 600))) testId="elapsed" color="#ffffff" font-size=size text-align="center"

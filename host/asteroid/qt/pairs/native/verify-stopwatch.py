@@ -55,6 +55,10 @@ for name in ("initial", "running", "paused", "reset"):
         assert 10 <= elapsed <= 25, (name,elapsed)
     if name != "initial":
         assert wakes >= 1, (name, wakes)
+    if name=="paused":
+        stopped=log.rsplit('native pair result "Applied"',1)[-1]
+        assert "native shared clock wake" not in stopped, "native paused stopwatch kept scheduling clock wake"
+
     receipt["exact"].append({"state": name, "elapsed_tenths": elapsed, "actual_native_clock_wakes": wakes, "labels": sorted(labels), "caption":caption,"reset_icon":reset["icon"] if reset else None,"native_caption_glyph_heights":glyph_heights})
 (directory / "state-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
 print(receipt)

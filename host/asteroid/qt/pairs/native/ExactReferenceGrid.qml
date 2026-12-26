@@ -98,6 +98,14 @@ Item {
                         model: cell.rowData.runs || []
                         Label {
                             required property var modelData
+                            objectName: "native-caption-" + modelData.node
+                            // Stock Label defaults to ElideRight. Exact's measured
+                            // caption must instead fit the actual glyph bounds.
+                            elide: Text.ElideNone
+                            wrapMode: Text.NoWrap
+                            fontSizeMode: Text.HorizontalFit
+                            minimumPixelSize: Math.max(1, Math.floor((modelData.font_size || Dims.defaultFontSize) * 0.82))
+                            clip: true
                             x: modelData.rect[0]; y: modelData.rect[1]
                             width: modelData.rect[2]; height: modelData.rect[3]
                             text: modelData.text

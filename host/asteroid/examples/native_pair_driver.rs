@@ -21,7 +21,7 @@ fn platform_icon(s: &WatchSession<WatchBandCalls<()>>, control: u32) -> Result<O
         let Some(source)=s.host().companion().nodes.get(&child).and_then(|n|n.image_source.as_deref()) else { continue; };
         let symbol=source.strip_prefix("symbol:").ok_or("unsupported native grid image")?;
         let mapped=match symbol {
-            "arrow.clockwise" => "ios-refresh",
+            "refresh" | "arrow.clockwise" => "ios-refresh",
             "play.fill" => "ios-play",
             "pause.fill" => "ios-pause",
             "stop.fill" => "ios-square",
@@ -110,8 +110,8 @@ fn run() -> Result<(), String> {
     if args.next().is_some() {
         return Err("unexpected argument".into());
     }
-    let source = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let plan = contract::compile(&source).map_err(|e| format!("{e:?}"))?;
+    let plan = contract::compile_path(std::path::Path::new(&path))
+        .map_err(|e| format!("contract compile refused: {e:?}"))?;
     let viewport = WatchViewport::parse(&size, &shape).map_err(str::to_string)?;
     // In the independent gesture lab only, the native toolkit explicitly
     // dedicates the left/top strips to right/down gestures. No launcher
@@ -126,7 +126,8 @@ fn run() -> Result<(), String> {
         Err(std::env::VarError::NotPresent) => WatchRegion::unobstructed(viewport),
         Err(_) => return Err("non-UTF8 native gesture boundary".into()),
     };
-    let mut session = WatchSession::boot_banded(plan, "/", (), (), region, (40, 32))?;
+    let mut session = WatchSession::boot_banded(plan, "/", (), (), region, (40, 32))
+        .map_err(|e| format!("shared watch boot refused: {e}"))?;
     let clock=Instant::now();
     let native_clock=clock;
     session.lend_clock(Box::new(move || native_clock.elapsed().as_secs_f64()*1000.))?;

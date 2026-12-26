@@ -449,6 +449,24 @@ int main(int argc,char **argv){
                 if(qAbs(native.x()-r[0].toDouble())>0.1 || qAbs(native.y()-r[1].toDouble())>0.1 || qAbs(native.width()-r[2].toDouble())>0.1 || qAbs(native.height()-r[3].toDouble())>0.1 || native.width()<40 || native.height()<32){
                     qCritical()<<"native key geometry differs from the safe shared scene"<<name<<native<<r;app.exit(20);return;
                 }
+                // Actual native glyph dimensions, not merely shared metadata.
+                for(const auto &entry:row.value("runs").toList()){
+                    const auto run=entry.toMap();
+                    const auto captionName=QStringLiteral("native-caption-")+run.value("node").toString();
+                    auto *label=findVisualItem(item,captionName);
+                    const auto rr=run.value("rect").toList();
+                    if(!label || rr.size()!=4 || label->property("truncated").toBool()
+                        || label->property("contentWidth").toDouble()>label->width()+1
+                        || label->property("contentHeight").toDouble()>label->height()+1
+                        || qAbs(label->width()-rr[2].toDouble())>0.1
+                        || qAbs(label->height()-rr[3].toDouble())>0.1){
+                        qCritical()<<"native caption does not fit actual shared bounds"<<captionName;
+                        app.exit(26);return;
+                    }
+                    qInfo()<<"native caption fits"<<run.value("text").toString()
+                        <<label->mapRectToScene(QRectF(0,0,label->width(),label->height()))
+                        <<"content"<<label->property("contentWidth").toDouble()<<label->property("contentHeight").toDouble();
+                }
                 ++actions;
                 if(auto *iface=QAccessible::queryAccessibleInterface(item)){
                     if(iface->role()==QAccessible::Button && iface->text(QAccessible::Name)==row.value("label").toString()) ++accessible;
