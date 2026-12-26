@@ -77,7 +77,12 @@ Item {
                     horizontalAlignment: cell.rowData.alignment === 2 ? Text.AlignHCenter : (cell.rowData.alignment === 3 ? Text.AlignRight : Text.AlignLeft)
                     verticalAlignment: Text.AlignVCenter
                     font.pixelSize: cell.rowData.font_size || Dims.defaultFontSize
-                    elide: Text.ElideNone
+                    // Stock wearable Label elides a one-line caption at its
+                    // actual native glyph boundary when it cannot fit above
+                    // the legibility floor. Keep the full accessible name.
+                    elide: Text.ElideRight
+                    wrapMode: Text.NoWrap
+                    clip: true
                     fontSizeMode: Text.HorizontalFit
                     minimumPixelSize: Math.max(1,Math.floor((cell.rowData.font_size || Dims.defaultFontSize)*0.82))
                     Accessible.role: Accessible.StaticText
