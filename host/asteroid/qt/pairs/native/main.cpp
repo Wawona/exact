@@ -542,19 +542,20 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
                 QTimer::singleShot(ms,&app,[&]{waiting=false;driveExact();});
                 return;
             }
-            if(label=="scroll:bottom"){
+            if(label=="scroll:bottom"||label=="scroll:top"){
+                const bool toBottom=label=="scroll:bottom";
                 const auto port=bridge.scrollPort(); const auto r=port.value("rect").toList();
                 if(r.size()!=4){qCritical()<<"no admitted native scroll port";app.exit(27);return;}
                 const double maximum=qMax(0.,port.value("content_height").toDouble()-r[3].toDouble());
                 const double offset=port.value("offset").toDouble();
-                if(offset>=maximum-1.){
+                if(toBottom ? offset>=maximum-1. : offset<=1.){
                     ++nextAction;scrollBottomAttempts=0;
-                    qInfo()<<"native scroll reached bottom"<<offset<<"maximum"<<maximum;
+                    qInfo()<<(toBottom?"native scroll reached bottom":"native scroll reached top")<<offset<<"maximum"<<maximum;
                     QTimer::singleShot(0,&app,[&]{driveExact();});return;
                 }
-                if(++scrollBottomAttempts>5){qCritical()<<"native kinetic scroll failed to reach bottom"<<offset<<maximum;app.exit(27);return;}
-                const QPoint a(r[0].toInt()+r[2].toInt()/2,r[1].toInt()+r[3].toInt()*0.86);
-                const QPoint b(a.x(),r[1].toInt()+r[3].toInt()*0.16);
+                if(++scrollBottomAttempts>5){qCritical()<<"native kinetic scroll failed to reach requested edge"<<offset<<maximum;app.exit(27);return;}
+                const QPoint a(r[0].toInt()+r[2].toInt()/2,r[1].toInt()+r[3].toInt()*(toBottom?0.86:0.16));
+                const QPoint b(a.x(),r[1].toInt()+r[3].toInt()*(toBottom?0.16:0.86));
                 QTest::mousePress(&view,Qt::LeftButton,Qt::NoModifier,a,10);
                 for(int i=1;i<=6;++i) QTest::mouseMove(&view,a+(b-a)*i/6,12);
                 QTest::mouseRelease(&view,Qt::LeftButton,Qt::NoModifier,b,10);
