@@ -19,6 +19,9 @@ out_apk=""
 abi="arm64-v8a"
 abi_seen=0
 play_input=""
+gradle_host_export=""
+gradle_sdk_input=""
+gradle_binding_input=""
 pkg=""
 app_name=""
 profile="web"
@@ -32,6 +35,9 @@ origin_set="0"
 while [ $# -gt 0 ]; do
     case "$1" in
         --play-input) play_input="$2"; shift 2 ;;
+        --gradle-host-export) gradle_host_export="$2"; shift 2 ;;
+        --gradle-sdk-input) gradle_sdk_input="$2"; shift 2 ;;
+        --gradle-binding-input) gradle_binding_input="$2"; shift 2 ;;
         --abi)
             [ "$abi_seen" = 0 ] || { echo "duplicate --abi" >&2; exit 2; }
             abi="${2-}"; abi_seen=1; shift 2 ;;
@@ -48,6 +54,21 @@ while [ $# -gt 0 ]; do
     esac
 done
 case "$abi" in arm64-v8a|x86_64) ;; *) echo "Unsupported Android ABI: $abi" >&2; exit 2 ;; esac
+if [ -n "$gradle_host_export$gradle_sdk_input$gradle_binding_input" ]; then
+    # Reference product diagnostics only: no signed APK, no normal hybrid
+    # admission bypass, no Play packaging/precompiled host.
+    [ -n "$gradle_host_export" ] && [ -d "$gradle_sdk_input" ] && [ -d "$gradle_binding_input" ] &&
+      [ "$abi:$use_core:$allow_cleartext:$origin_set" = "x86_64:1:0:0" ] &&
+      [ -z "$play_input" ] && [ "$(uname -s)" = Linux ] ||
+      { echo "Gradle host export requires explicit source x86_64 core and admitted SDK plus actual binding inputs" >&2; exit 2; }
+    [ ! -e "$gradle_host_export" ] && [ ! -L "$gradle_host_export" ] ||
+      { echo "Gradle host export requires fresh destination" >&2; exit 2; }
+    export_parent=$(CDPATH= cd -P -- "$(dirname -- "$gradle_host_export")" && pwd)
+    case "$export_parent/" in "$app_dir/"*) echo "Gradle host export must be outside app" >&2; exit 2 ;; esac
+    gradle_host_export="$export_parent/$(basename -- "$gradle_host_export")"
+    gradle_sdk_input=$(CDPATH= cd -P -- "$gradle_sdk_input" && pwd)
+    gradle_binding_input=$(CDPATH= cd -P -- "$gradle_binding_input" && pwd)
+fi
 if [ "$origin_set" = "1" ]; then
     if [ "$allow_cleartext" != "1" ]; then
         echo "--origin is a local-dev rewrite; pass it with --allow-cleartext" >&2
@@ -108,6 +129,9 @@ if [ -d "$root/android/hosts" ]; then
         echo "Use a source builder to prepare Play inputs or export a host." >&2
         exit 2
     fi
+fi
+if [ -n "$gradle_host_export" ] && { [ "$installed" = 1 ] || [ -n "$export_kit" ]; }; then
+    echo "Gradle host export requires source compiler" >&2; exit 2
 fi
 if [ "$abi" != arm64-v8a ] && { [ "$installed" = 1 ] || [ -n "$play_input$export_kit" ]; }; then
     echo "x86_64 requires the source hybrid builder, not a precompiled host or Play export" >&2
@@ -176,7 +200,8 @@ out_dir=$(CDPATH= cd -P -- "$out_dir" && pwd)
 out_apk="$out_dir/$(basename -- "$out_apk")"
 stage=$(mktemp -d "$out_dir/.exact-stage.XXXXXX")
 nv_stage=""
-trap 'rm -rf "$stage" ${nv_stage:+"$nv_stage"}' EXIT
+export_stage=""
+trap 'rm -rf "$stage" ${nv_stage:+"$nv_stage"} ${export_stage:+"$export_stage"}' EXIT
 mkdir -p "$stage/assets" "$stage/lib/$abi" "$stage/unstripped" "$stage/classes" "$stage/dex"
 
 # Fail-closed single-"world" app.json parsing + per-app world-table crate generation (LLP 1225.001 D2).
@@ -185,6 +210,9 @@ host_tool exact-android-tool \
 
 world_crate=$(awk -F= '$1=="world_package"{print $2}' "$stage/world-table.meta")
 world_game=$(awk -F= '$1=="world_stem"{print $2}' "$stage/world-table.meta")
+if [ -n "$gradle_host_export" ] && { [ -n "$world_game" ] || [ "$pkg" != dev.exact.wearmaterialreference ]; }; then
+    echo "Gradle host export currently only admits the exact Wear reference diagnostic" >&2; exit 2
+fi
 if [ "$abi" != arm64-v8a ] && [ -n "$world_game" ]; then
     echo "x86_64 world packages are not yet supported" >&2; exit 2
 fi
@@ -355,9 +383,25 @@ host_tool exact-android-tool \
 
 nv_stage=$(mktemp -d "${TMPDIR:-/tmp}/.exact-nv-stage.XXXXXX")
 nv_stage=$(CDPATH= cd -P -- "$nv_stage" && pwd)
-EXACT_AAPT2="$build_tools/aapt2" EXACT_ANDROID_JAR="$android_jar" EXACT_ANDROID_PACKAGE="$pkg" \
-    KOTLIN_STDLIB="$kotlin_stdlib" host_tool exact-android-tool \
-    stage-native-views "$stage/assets/app.plan" "$app_dir" "$nv_stage/src" > "$stage/providers.meta"
+if [ -n "$gradle_host_export" ]; then
+    host_tool exact-android-tool stage-gradle-provider-sources "$stage/assets/app.plan" "$app_dir" "$nv_stage/src" > "$stage/providers.meta"
+    test -s "$nv_stage/src/UNLINKED-GRADLE-PROVIDER"
+    cmp "$stage/assets/app.plan" "$gradle_binding_input/app.plan"
+    host_tool exact-android-tool bind-gradle-resources "$stage/assets/app.plan" "$app_dir" "$gradle_binding_input/processed-resources.ap_" "$nv_stage/bound"
+    cmp "$nv_stage/bound/ExactModules.json" "$nv_stage/src/ExactModules.unlinked.json"
+    for name in ExactModules.json ExactResources.json release.kt; do
+        cmp "$nv_stage/bound/$name" "$gradle_binding_input/$name"
+        cp "$nv_stage/bound/$name" "$nv_stage/src/$name"
+    done
+    "$sdk/cmdline-tools/latest/bin/apkanalyzer" manifest print "$gradle_binding_input/processed-resources.ap_" > "$nv_stage/merged-manifest.xml"
+    cmp "$nv_stage/merged-manifest.xml" "$gradle_binding_input/merged-manifest.xml"
+    java "$root/android/gradle-sdk-packager/tests/VerifyWearFixtureManifest.java" "$nv_stage/merged-manifest.xml" --exact-reference
+    java "$root/android/gradle-sdk-packager/tests/GradleProviderClasspath.java" "$gradle_sdk_input" "$nv_stage/src" "$kotlin_stdlib"
+else
+    EXACT_AAPT2="$build_tools/aapt2" EXACT_ANDROID_JAR="$android_jar" EXACT_ANDROID_PACKAGE="$pkg" \
+        KOTLIN_STDLIB="$kotlin_stdlib" host_tool exact-android-tool \
+        stage-native-views "$stage/assets/app.plan" "$app_dir" "$nv_stage/src" > "$stage/providers.meta"
+fi
 api_level=$(sed -n 's/^min_sdk=//p' "$stage/providers.meta")
 : "${api_level:?Update exact-android-tool to report the app minimum API}"
 clang="$ndk/toolchains/llvm/prebuilt/$ndk_host/bin/${rust_target}${api_level}-clang"
@@ -1284,6 +1328,24 @@ else
     if [ -d "$stage/app-module-classes" ]; then
         (cd "$stage/app-module-classes" && zip -q -r "$stage/app-modules.jar" .)
         has_app_modules_jar=1
+    fi
+    if [ -n "$gradle_host_export" ]; then
+        # Export actual compiled host and provider classes, assets and native
+        # library only. The full SDK AAR/JAR closure is not embedded here;
+        # AGP must still admit/merge it and re-verify the linked APK later.
+        [ "$has_native_views" = 1 ] && [ "$has_app_modules_jar" = 1 ] && [ -s "$stage/lib/$abi/libexact_android.so" ]
+        export_stage=$(mktemp -d "$export_parent/.exact-gradle-host.XXXXXX")
+        cp "$stage/app-classes.jar" "$stage/app-modules.jar" "$export_stage/"
+        cp -R "$stage/assets" "$stage/lib" "$export_stage/"
+        cp "$nv_stage/src/AndroidManifest.unmerged.xml" "$export_stage/"
+        cp "$nv_stage/merged-manifest.xml" "$export_stage/"
+        cp "$gradle_sdk_input/artifacts.tsv" "$export_stage/required-sdk-artifacts.tsv"
+        printf 'host-native-link=verified; host-Kotlin-compile=verified; provider-Kotlin-compile=verified; package=not-run; runtime=not-run\n' > "$export_stage/UNPACKAGED-HOST"
+        (cd "$export_stage" && find . -type f ! -name sha256.txt -print0 | sort -z | xargs -0 sha256sum > sha256.txt)
+        mv "$export_stage" "$gradle_host_export"
+        export_stage=""
+        echo "Canonical unsigned, unpackaged Gradle host inputs: $gradle_host_export"
+        exit 0
     fi
     if [ -f "$r8_jar" ]; then
         set -- --release --min-api "$api_level" --lib "$android_jar" \

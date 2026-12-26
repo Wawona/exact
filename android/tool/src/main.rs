@@ -93,7 +93,9 @@ fn run() -> Result<()> {
             let bytes = std::fs::read(plan_file).map_err(|e| format!("read plan: {e}"))?;
             let plan = exact_plan::Plan::decode(&bytes).map_err(|e| format!("decode plan: {e}"))?;
             let (count, min_sdk) = stage_gradle_provider_sources(&plan, Path::new(app_dir), Path::new(out_dir))?;
-            println!("unlinked_provider_sources={count}; min_sdk={min_sdk}; package=not-run");
+            println!("unlinked_provider_sources={count}");
+            println!("min_sdk={min_sdk}");
+            println!("package=not-run");
         }
         [command, plan_file, app_dir, preview, out_dir] if command == "bind-gradle-resources" => {
             let bytes = std::fs::read(plan_file).map_err(|e| format!("read plan: {e}"))?;
