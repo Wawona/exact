@@ -1006,21 +1006,35 @@ func refreshNavigationInsets(_ host: SessionView, route: UInt32? = nil) {
       th.back = nil
     }
     let toolbar: NSToolbar? = items.isEmpty && !showBack && search == nil ? nil : th.toolbar
-    th.sync(items: items, showBack: showBack, search: search)
+    let showSidebar = (win.contentViewController as? MacSidebarSplitController).map {
+      !$0.sidebarItem.isCollapsed || macWindowSplitHasHostedSidebar(host)
+    } ?? false
+    let effectiveBack = showBack && !showSidebar
+    th.sync(items: items, showBack: effectiveBack, search: search, showSidebar: showSidebar)
     let attached = win.toolbar === th.toolbar
     guard attached != (toolbar != nil) else { return }
     // AppKit sizes the window in points even when its content has zoomed bounds.
     let prevSize = win.contentView?.frame.size ?? .zero
-    if toolbar != nil, win is ExactWindow,
-      let options = Bundle.main.object(forInfoDictionaryKey: "ExactWindow") as? [String: Any],
-      options["compactToolbar"] as? Bool == true
-    {
-      win.toolbarStyle = .unifiedCompact
+    if toolbar != nil, win is ExactWindow {
+      let options = Bundle.main.object(forInfoDictionaryKey: "ExactWindow") as? [String: Any]
+      win.toolbarStyle = options?["compactToolbar"] as? Bool == true ? .unifiedCompact : .unified
+      if !win.styleMask.contains(.fullSizeContentView) {
+        win.styleMask.insert(.fullSizeContentView)
+      }
+      win.titlebarAppearsTransparent = true
+      win.titleVisibility = .visible
     }
     win.toolbar = toolbar
     if prevSize.width > 0 && prevSize.height > 0 {
       win.setContentSize(prevSize)
     }
+}
+@MainActor func syncMacToolbarForSplit(_ host: SessionView) {
+  guard let win = host.window, let snapshot = host.snapshot,
+    let th = host.toolbarHostStorage as? MacToolbarHost
+  else { return }
+  installMacToolbar(host, snapshot, win, th, th, host.routeRoots.toolbarRoutes,
+    host.routeRoots.showBack, host.routeRoots.backRoute)
 }
 "#,
         optional(selected.route_sheets && selected.captured.is_some() && !selected.origin, r#"@MainActor func syncRouteToolbars(_ host: SessionView, _ snapshot: Snapshot) {
@@ -1051,7 +1065,12 @@ func isAppToolbarChromeNode(_ snapshot: Snapshot, _ id: UInt32) -> Bool {
              @inline(__always) func macHeaderCovered(_: Snapshot, _: UInt32) -> Bool { false }\n\
              @inline(__always) func syncAppToolbarChrome(_ host: SessionView, _ snapshot: Snapshot, _ revision: Revision, whole: Bool, changed: Set<UInt32>, removed: [UInt32], reordered: Bool) {}\n\
              @inline(__always) func appToolbarBack(_ host: SessionView) -> (id: UInt32, enabled: Bool)? { nil }\n\
-             @inline(__always) func isAppToolbarChromeNode(_ snapshot: Snapshot, _ id: UInt32) -> Bool { false }\n");
+             @inline(__always) func isAppToolbarChromeNode(_ snapshot: Snapshot, _ id: UInt32) -> Bool { false }\n\
+             @inline(__always) func syncMacWindowSplit(_ host: SessionView, _ snapshot: Snapshot) {}\n\
+             @inline(__always) func macWindowSplitOwnsSidebar(_ host: SessionView, _ view: NSView) -> Bool { false }\n\
+             @inline(__always) func macWindowSplitOwnsDetail(_ host: SessionView, _ view: NSView) -> Bool { false }\n\
+             @inline(__always) func macWindowSplitHasHostedSidebar(_ host: SessionView) -> Bool { false }\n\
+             @inline(__always) func syncMacToolbarForSplit(_ host: SessionView) {}\n");
     swift_sources!(swift; selected.material && selected.native_hints && selected.field => [include_str!("../swift/FieldMaterials.swift")]
         else r#"struct MacFieldMaterials {
   @inline(__always) func compact(floor: Int) {}

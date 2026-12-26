@@ -352,6 +352,18 @@ impl Session {
         true
     }
 
+    /// Report whether this Android session is running on a Wear OS watch so
+    /// `page.platform` evaluates to `"wearos"` instead of `"android"`.
+    #[cfg(any(exact_page, not(exact_core_product)))]
+    pub fn set_platform_watch(&mut self, is_watch: bool, loader_now_ms: u64) -> bool {
+        let target = is_watch.then_some("wearos");
+        if !self.engine.set_host_platform(target) {
+            return false;
+        }
+        self.pump_loader(loader_now_ms);
+        true
+    }
+
     /// Navigate this window to `url` on its single-writer owner thread and pump loader state.
     pub fn open_url(&mut self, url: &str) -> bool {
         self.open_url_at(url, 0)

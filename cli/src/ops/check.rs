@@ -147,7 +147,7 @@ pub(super) fn configured(request: &Request, target: &str, stdin: bool) -> Option
         return None;
     }
     let manifest = contract::Manifest::read(path.parent()?).ok()?;
-    let mut hosts = ["ios", "macos", "android", "web", "linux"]
+    let mut hosts = ["ios", "macos", "android", "web", "linux", "windows", "asteroidos"]
         .into_iter()
         .filter(|&host| manifest.json["host"][host].is_object())
         .collect::<Vec<_>>();

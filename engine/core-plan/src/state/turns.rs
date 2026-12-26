@@ -434,6 +434,11 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
         self.data()?.host_facts()
     }
 
+    /// Replace host-owned facts held by the session's data book, when linked.
+    pub fn replace_host_facts(&mut self, facts: HostFacts) -> Option<HostFacts> {
+        self.state.as_mut()?.data.as_mut()?.replace_host_facts(facts)
+    }
+
     /// Change only the subscribed page rows. Large surface answers stay in place.
     pub fn set_window_page(
         &mut self,

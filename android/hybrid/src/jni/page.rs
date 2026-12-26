@@ -16,3 +16,18 @@ pub unsafe extern "C" fn Java_exact_android_PageNative_set(
     let session = &mut *(handle as *mut Session);
     u8::from(session.set_window_visibility(focused != 0, hidden != 0, now_ms.max(0) as u64))
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_exact_android_PageNative_setPlatform(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: JLong,
+    now_ms: JLong,
+    is_watch: JBoolean,
+) -> JBoolean {
+    if handle == 0 {
+        return 0;
+    }
+    let session = &mut *(handle as *mut Session);
+    u8::from(session.set_platform_watch(is_watch != 0, now_ms.max(0) as u64))
+}

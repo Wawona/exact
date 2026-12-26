@@ -166,6 +166,9 @@ fn swift_imports(work: &Path) -> Vec<String> {
 
 fn frameworks(s: &SelectedPlan) -> Vec<String> {
     let mut names = vec!["AppKit", "CoreText", "QuartzCore", "Security"];
+    if s.form_controls && s.native_hints {
+        names.push("SwiftUI");
+    }
     names.extend(s.archive_plan.images.then_some("ImageIO"));
     names.extend(s.webview.then_some("WebKit"));
     names.extend((s.video || s.worlds).then_some("AVFoundation"));
@@ -204,6 +207,7 @@ fn host_sources(s: &SelectedPlan, work: &Path, calls: bool) -> Vec<PathBuf> {
         (s.form_controls && s.native_hints, "FormControls"),
         (shadow, "BoxShadow"),
         (chrome, "Chrome"),
+        (chrome, "MacSidebarSplit"),
         (s.field, "DragDrop"),
         (s.origin && s.account.is_none(), "OriginStartup"),
         (s.video, "VideoView"),
@@ -878,6 +882,7 @@ fn build_compiled(
     }
     swift_args.extend(clipboard_links);
     swift_args.extend(package_links);
+    swift_args.extend(config.link.iter().cloned());
     swift_args.extend(path_args([clock_o, archive]));
     swift_args.extend(path_args(update_archive.into_iter().chain(world_archive)));
     swift_args.extend(strings(&["-o", stage_exec.to_str().unwrap()]));
@@ -912,6 +917,9 @@ fn build_compiled(
     };
 
     compiled.stage(app_dir, &contents_dir, &config, selected.vectors)?;
+    if !config.link.is_empty() {
+        bundle_linked_dylibs(&stage_exec, &contents_dir, &config.link)?;
+    }
     let delivery_json =
         crate::links::updates::record_host(delivery_json, &selected, (plan, &compiled.plan_bytes))?;
     apple_tool!("write Mac update manifest" =>
@@ -1253,6 +1261,196 @@ pub fn build_dev_generation_observing(
 /// `<cache_dir>/ExactDevHost.app`.
 pub fn build_or_stamp_dev_host(app_dir: &Path, cache_dir: &Path) -> Result<MacosProduct, String> {
     build_or_stamp_dev_host_generation(app_dir, cache_dir, None)
+}
+
+/// Copy non-system dylibs referenced by `exec` (resolving missing absolute
+/// install names against `-L<dir>` entries from `host.macos.link`) into
+/// `Contents/Frameworks/<stem>.framework/` bundles and rewrite install names to
+/// `@rpath/<stem>.framework/Versions/A/<stem>`. Keeping `.framework` bundles
+/// satisfies both `exact_apple_stamp::stamp::nested_code` and `codesign`.
+fn bundle_linked_dylibs(
+    exec: &Path,
+    contents_dir: &Path,
+    link_tokens: &[String],
+) -> Result<(), String> {
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    let mut iter = link_tokens.iter();
+    while let Some(tok) = iter.next() {
+        if let Some(rest) = tok.strip_prefix("-L") {
+            let dir = if rest.is_empty() {
+                iter.next().map(PathBuf::from)
+            } else {
+                Some(PathBuf::from(rest))
+            };
+            if let Some(d) = dir {
+                if d.is_dir() {
+                    search_dirs.push(d);
+                }
+            }
+        }
+    }
+
+    let read_deps = |path: &Path| -> Result<Vec<String>, String> {
+        let out = Command::new("/usr/bin/otool")
+            .args(["-L"])
+            .arg(path)
+            .output()
+            .map_err(|e| format!("otool -L {}: {e}", path.display()))?;
+        if !out.status.success() {
+            return Err(format!(
+                "otool -L {} failed: {}",
+                path.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut deps = Vec::new();
+        for line in text.lines().skip(1) {
+            if let Some(raw) = line.trim().split(" (").next() {
+                if !raw.is_empty()
+                    && !raw.starts_with("/System/")
+                    && !raw.starts_with("/usr/lib/")
+                    && !raw.starts_with("@rpath/")
+                    && !raw.starts_with("@executable_path/")
+                    && !raw.starts_with("@loader_path/")
+                {
+                    deps.push(raw.to_owned());
+                }
+            }
+        }
+        Ok(deps)
+    };
+
+    let resolve_dep = |dep: &str| -> Option<PathBuf> {
+        let direct = PathBuf::from(dep);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        let name = direct.file_name()?;
+        search_dirs
+            .iter()
+            .map(|d| d.join(name))
+            .find(|cand| cand.is_file())
+    };
+
+    let framework_stem = |name: &str| -> String {
+        let trimmed = name.strip_suffix(".dylib").unwrap_or(name);
+        trimmed
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    };
+
+    let write_framework_plist = |resources: &Path, stem: &str| -> Result<(), String> {
+        let bundle_id = format!("org.exact.embedded.{}", stem.replace('_', "-"));
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key>
+  <string>{stem}</string>
+  <key>CFBundleIdentifier</key>
+  <string>{bundle_id}</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>{stem}</string>
+  <key>CFBundlePackageType</key>
+  <string>FMWK</string>
+  <key>CFBundleShortVersionString</key>
+  <string>1.0</string>
+  <key>CFBundleVersion</key>
+  <string>1</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>12.0</string>
+</dict>
+</plist>
+"#
+        );
+        fs::write(resources.join("Info.plist"), plist).map_err(|e| e.to_string())
+    };
+
+    let frameworks_dir = contents_dir.join("Frameworks");
+    let mut queue = std::collections::VecDeque::new();
+    let mut visited = std::collections::BTreeSet::new();
+    queue.push_back(exec.to_path_buf());
+    visited.insert(exec.to_path_buf());
+
+    let mut copied_any = false;
+    while let Some(target) = queue.pop_front() {
+        let deps = read_deps(&target)?;
+        for dep in deps {
+            let Some(src) = resolve_dep(&dep) else {
+                continue;
+            };
+            let Some(name) = src.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let stem = framework_stem(name);
+            let target_stem = target.file_name().and_then(|n| n.to_str());
+            if target != exec && target_stem == Some(stem.as_str()) {
+                continue;
+            }
+            if !copied_any {
+                fs::create_dir_all(&frameworks_dir).map_err(|e| e.to_string())?;
+                copied_any = true;
+            }
+            let fw_dir = frameworks_dir.join(format!("{stem}.framework"));
+            let ver_a = fw_dir.join("Versions/A");
+            let dest = ver_a.join(&stem);
+            let rpath_ref = format!("@rpath/{stem}.framework/Versions/A/{stem}");
+            if !dest.exists() {
+                let resources = ver_a.join("Resources");
+                fs::create_dir_all(&resources).map_err(|e| e.to_string())?;
+                fs::copy(&src, &dest)
+                    .map_err(|e| format!("copy {} -> {}: {e}", src.display(), dest.display()))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{symlink, PermissionsExt};
+                    let mut perms = fs::metadata(&dest).map_err(|e| e.to_string())?.permissions();
+                    perms.set_mode(perms.mode() | 0o200);
+                    fs::set_permissions(&dest, perms).map_err(|e| e.to_string())?;
+                    symlink("A", fw_dir.join("Versions/Current")).map_err(|e| e.to_string())?;
+                    symlink(format!("Versions/Current/{stem}"), fw_dir.join(&stem))
+                        .map_err(|e| e.to_string())?;
+                    symlink("Versions/Current/Resources", fw_dir.join("Resources"))
+                        .map_err(|e| e.to_string())?;
+                }
+                write_framework_plist(&resources, &stem)?;
+                package::checked(
+                    Command::new("/usr/bin/install_name_tool")
+                        .args(["-id", &rpath_ref])
+                        .arg(&dest),
+                    "install_name_tool -id failed",
+                )?;
+            }
+            package::checked(
+                Command::new("/usr/bin/install_name_tool")
+                    .args(["-change", &dep, &rpath_ref])
+                    .arg(&target),
+                "install_name_tool -change failed",
+            )?;
+            if visited.insert(dest.clone()) {
+                queue.push_back(dest);
+            }
+        }
+    }
+
+    if copied_any {
+        // Ensure executable resolves @rpath against Contents/Frameworks/.
+        let _ = Command::new("/usr/bin/install_name_tool")
+            .args(["-add_rpath", "@executable_path/../Frameworks"])
+            .arg(exec)
+            .output();
+    }
+    Ok(())
 }
 
 /// Expose the underlying Cargo command line for unit tests verifying single-archive selection.

@@ -1306,17 +1306,35 @@ if [ -f "$nv_stage/src/AndroidManifest.xml" ]; then
     manifest="$nv_stage/src/AndroidManifest.xml"
 fi
 
-python3 - "$manifest" "$stage/AndroidManifest.xml" "$pkg" "$app_name" "$world_game" "$allow_cleartext" "$api_level" <<'PYEOF'
+python3 - "$manifest" "$stage/AndroidManifest.xml" "$pkg" "$app_name" "$world_game" "$allow_cleartext" "$api_level" "$app_dir/app.json" <<'PYEOF'
+import json
 from pathlib import Path
 import sys
 from xml.sax.saxutils import quoteattr
-source, output, package, label, game, cleartext, minimum = sys.argv[1:]
+source, output, package, label, game, cleartext, minimum, app_json = sys.argv[1:]
 xml = Path(source).read_text().replace('"EXACT_PACKAGE"', quoteattr(package))
 xml = xml.replace('android:minSdkVersion="29"', f'android:minSdkVersion="{minimum}"')
 if game:
     xml = xml.replace('<application', '<uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="true" />\n    <application', 1)
 if cleartext == '1':
     xml = xml.replace('<application', '<application android:usesCleartextTraffic="true"', 1)
+try:
+    wear = json.loads(Path(app_json).read_text()).get("host", {}).get("android", {}).get("wear") is True
+except Exception:
+    wear = False
+if wear:
+    if 'android.hardware.type.watch' not in xml:
+        xml = xml.replace('<application', '<uses-feature android:name="android.hardware.type.watch" />\n    <application', 1)
+    xml = xml.replace(
+        'android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar"',
+        'android:theme="@android:style/Theme.DeviceDefault.NoActionBar"',
+    )
+    if 'com.google.android.wearable.standalone' not in xml:
+        xml = xml.replace(
+            '<activity',
+            '<meta-data android:name="com.google.android.wearable.standalone" android:value="true" />\n        <activity',
+            1,
+        )
 Path(output).write_text(xml.replace('"EXACT_APP_NAME"', quoteattr(label)))
 PYEOF
 
@@ -1395,6 +1413,13 @@ fi
     cp dex/classes*.dex .
     zip -q -0 -u unsigned.apk classes*.dex
     zip -q -0 -u unsigned.apk lib/arm64-v8a/libexact_android.so
+    if [ -d "$app_dir/modules" ]; then
+        for jni_so in "$app_dir"/modules/*/android/jniLibs/arm64-v8a/*.so; do
+            [ -f "$jni_so" ] || continue
+            cp "$jni_so" "$stage/lib/arm64-v8a/$(basename "$jni_so")"
+            zip -q -0 -u unsigned.apk "lib/arm64-v8a/$(basename "$jni_so")"
+        done
+    fi
     if [ -f lib/arm64-v8a/libexact_surface.so ]; then
         zip -q -0 -u unsigned.apk lib/arm64-v8a/libexact_surface.so
     fi

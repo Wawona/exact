@@ -115,6 +115,9 @@ pub struct MacosAppConfig {
     /// Custom URL schemes declared via `protocol_handlers` in `app.json` (`CFBundleURLTypes`).
     #[serde(default)]
     pub url_schemes: Vec<String>,
+    /// Extra linker and framework tokens passed to the final macOS Swift link (`host.macos.link`).
+    #[serde(default)]
+    pub link: Vec<String>,
 }
 
 // A client_mode list uses the first recognized preference.
@@ -178,6 +181,9 @@ impl MacosAppConfig {
             .map(str::to_owned);
         let app = &value["app"];
         let macos = &value["host"]["macos"];
+        if config.rust_package.is_none() {
+            config.rust_package = macos["storePackage"].as_str().map(str::to_owned);
+        }
         let field = |key: &str| app.get(key).unwrap_or_else(|| &value[key]);
         let build_number = field("buildNumber");
         for (source, target) in [
@@ -238,6 +244,10 @@ impl MacosAppConfig {
             reject_if!(config.store_sources.is_empty() =>
                 "List the native sources or omit host.macos.storeSources");
         }
+        if let Some(tokens) = macos.get("link") {
+            config.link = Vec::<String>::deserialize(tokens)
+                .map_err(|e| format!("invalid host.macos.link: {e}"))?;
+        }
         if let Some(value) = macos.get("workspace") {
             config.workspace = Some(
                 WorkspaceConfig::deserialize(value)
@@ -276,6 +286,7 @@ impl MacosAppConfig {
             prewarm_reader: false,
             explicit_otp_autofill: true,
             url_schemes: Vec::new(),
+            link: Vec::new(),
         }
     }
 
@@ -299,6 +310,10 @@ impl MacosAppConfig {
                 || name.contains(char::is_whitespace)
                 || !seen.insert(name.as_str()) =>
                 "host.macos.storeSources requires store=true and distinct, nonempty names");
+        }
+        for token in &self.link {
+            reject_if!(token.is_empty() || token.contains('\0') =>
+                "host.macos.link tokens must be nonempty and contain no NUL bytes");
         }
         if let Some(workspace) = &self.workspace {
             workspace.validate()?;

@@ -979,7 +979,10 @@ class ExactCanvasView(
                 (nativeViewsEnabled && node.kind == KIND_NATIVE_VIEW))
         if (shouldPunch) {
             punchVideoShape(canvas, node, wPx, hPx)
-        } else if ((node.bgColor != 0 || (EXACT_GRADIENTS_ENABLED && scene.gradients.hasGradient(node.id))) && wPx > 0f && hPx > 0f && !isOccludedByOpaqueChild(node, hasRadius)) {
+        } else if (!(node.isEditable && !node.isFieldBare) &&
+            (node.bgColor != 0 || (EXACT_GRADIENTS_ENABLED && scene.gradients.hasGradient(node.id))) &&
+            wPx > 0f && hPx > 0f && !isOccludedByOpaqueChild(node, hasRadius)
+        ) {
             primitives.drawBackground(canvas, scene, node, wPx, hPx, hasRadius)
         }
 
@@ -997,7 +1000,13 @@ class ExactCanvasView(
         }
 
         if (node.kind == KIND_SVG && wPx > 0f && hPx > 0f) vectors.draw(canvas, node.id, wPx, hPx, density, ink(false), ink(true))
-        if (node.kind == KIND_BUTTON && wPx > 0f && hPx > 0f) {
+        if (node.role == ROLE_SWITCH && wPx > 0f && hPx > 0f) {
+            primitives.drawSwitchControl(canvas, node, wPx, hPx, isDarkMode)
+        } else if (node.role == ROLE_CHECKBOX && wPx > 0f && hPx > 0f) {
+            primitives.drawCheckboxControl(canvas, node, wPx, hPx, ink(), isDarkMode)
+        } else if (node.role == ROLE_COMBOBOX && wPx > 0f && hPx > 0f) {
+            primitives.drawComboboxControl(canvas, scene, node, wPx, hPx, ink(), isDarkMode)
+        } else if (node.kind == KIND_BUTTON && wPx > 0f && hPx > 0f) {
             primitives.drawButtonCaption(canvas, scene, node, wPx, hPx, symbols, ink())
         }
         if (node.kind == KIND_TEXT && wPx > 0f) {

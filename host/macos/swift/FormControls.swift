@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 func postMacControlValue(
   host: SessionView?, nodeId: UInt32, value: String, emitChange: Bool = true
@@ -99,6 +100,7 @@ class MacFormView: NSView, MacFormControl {
     } else if let view = self as? SceneSwitchView {
       let state: NSControl.StateValue = checked ? .on : .off
       if view.toggle.state != state { view.toggle.state = state }
+      view.applySectionTint(scope: macSectionAccentScope(snapshot, id))
     }
   }
 
@@ -204,24 +206,140 @@ final class SceneCheckboxView: MacFormView {
   @objc func toggled() { send(String(button.state == .on)) }
 }
 
+/// Walk ancestors for the nearest `ColourScope` with an explicit accent tint.
+/// Matches Exact 2 per-section switch tinting (`ControlKindsMac.swift:60-120`).
+private func macSectionAccentScope(_ snapshot: Snapshot, _ id: UInt32) -> (light: UInt32, dark: UInt32)? {
+  var current: UInt32? = id
+  while let node = current {
+    if let scope: ExactSceneColourScope = snapshot.row(node, .colourscope),
+      scope.accent != SceneScopeAccent.inherit.rawValue
+    {
+      return scope.accent == SceneScopeAccent.rgba.rawValue ? (scope.light, scope.dark) : nil
+    }
+    current = UInt32(exactly: snapshot.parent(node))
+  }
+  return nil
+}
+
+/// NSSwitch has no per-instance on-state tint. A SwiftUI switch adopts `.tint`,
+/// while the underlying NSSwitch remains the control the host reads, writes,
+/// and exposes to accessibility.
+@MainActor private final class SwitchTintModel: ObservableObject {
+  @Published var on = false
+  @Published var tint = Color.accentColor
+}
+
+private struct TintedSwitch: View {
+  @ObservedObject var model: SwitchTintModel
+  var flip: (Bool) -> Void
+  var body: some View {
+    Toggle("", isOn: Binding(get: { model.on }, set: { model.on = $0; flip($0) }))
+      .labelsHidden()
+      .toggleStyle(.switch)
+      .tint(model.tint)
+  }
+}
+
+final class MacTintedNSSwitch: NSSwitch {
+  fileprivate var hidesNativeFace = false
+  fileprivate var onStateDidChange: ((NSControl.StateValue) -> Void)?
+
+  override var state: NSControl.StateValue {
+    didSet { onStateDidChange?(state) }
+  }
+
+  override func draw(_ dirtyRect: NSRect) {
+    if !hidesNativeFace { super.draw(dirtyRect) }
+  }
+
+  override func mouseDown(with event: NSEvent) {
+    if !hidesNativeFace { super.mouseDown(with: event) }
+  }
+}
+
 final class SceneSwitchView: MacFormView {
-  let toggle = NSSwitch(frame: .zero)
+  let toggle = MacTintedNSSwitch(frame: .zero)
+  private let tintModel = SwitchTintModel()
+  private var tintHost: NSHostingView<TintedSwitch>?
+  private var sectionAccent: (light: UInt32, dark: UInt32)?
+  private var writingState = false
 
   init(nodeId: UInt32, frame: NSRect = .zero) {
     super.init(nodeId: nodeId, frame: frame, control: toggle, action: #selector(toggled))
+    toggle.onStateDidChange = { [weak self] state in
+      guard let self, !self.writingState else { return }
+      let isOn = state == .on
+      if self.tintModel.on != isOn { self.tintModel.on = isOn }
+    }
   }
 
   override var controlFrame: NSRect {
     let size = toggle.intrinsicContentSize
+    let x = bounds.width >= size.width ? (bounds.width - size.width) * 0.5 : (bounds.width - size.width)
     return NSRect(
-      x: max(0, (bounds.width - size.width) * 0.5),
+      x: x,
       y: max(0, (bounds.height - size.height) * 0.5),
       width: size.width, height: size.height)
+  }
+
+  override func layout() {
+    super.layout()
+    if let tintHost {
+      let f = controlFrame
+      if tintHost.frame != f { tintHost.frame = f }
+    }
+  }
+
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    refreshTintColor()
+  }
+
+  func applySectionTint(scope: (light: UInt32, dark: UInt32)?) {
+    sectionAccent = scope
+    guard scope != nil else {
+      toggle.hidesNativeFace = false
+      tintHost?.removeFromSuperview()
+      tintHost = nil
+      toggle.needsDisplay = true
+      return
+    }
+    refreshTintColor()
+    let isOn = toggle.state == .on
+    if tintModel.on != isOn { tintModel.on = isOn }
+    let face = TintedSwitch(model: tintModel) { [weak self] on in
+      guard let self, self.toggle.isEnabled else { return }
+      let next: NSControl.StateValue = on ? .on : .off
+      guard self.toggle.state != next else { return }
+      self.writingState = true
+      self.toggle.state = next
+      self.writingState = false
+      self.toggled()
+    }
+    if let tintHost {
+      tintHost.rootView = face
+      tintHost.frame = controlFrame
+    } else {
+      let host = NSHostingView(rootView: face)
+      host.setAccessibilityElement(false)
+      host.frame = controlFrame
+      addSubview(host)
+      tintHost = host
+    }
+    toggle.hidesNativeFace = true
+    toggle.needsDisplay = true
+  }
+
+  private func refreshTintColor() {
+    guard let scope = sectionAccent else { return }
+    let dark = macViewIsDark(self)
+    tintModel.tint = Color(nsColor: packedNSColor(dark ? scope.dark : scope.light))
   }
 
   override func resetForRecycle(newId: UInt32) {
     super.resetForRecycle(newId: newId)
     toggle.state = .off
+    applySectionTint(scope: nil)
   }
 
   @objc func toggled() { send(String(toggle.state == .on)) }

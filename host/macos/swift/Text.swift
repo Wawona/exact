@@ -118,7 +118,8 @@ func measureStyledTextMac(
     }
     let composed = NSMutableAttributedString()
     var leadFont = NSFont.systemFont(ofSize: CGFloat(max(1, p.strut.size)))
-    let paragraphStyle = lineHeight.map(macParagraphStyle)
+    let firstFont = runBuf.first.map(runFont) ?? leadFont
+    let paragraphStyle = lineHeight.map { macParagraphStyle($0, font: firstFont) }
     for (idx, run) in runBuf.enumerated() {
       let font = runFont(run)
       if idx == 0 { leadFont = font }
@@ -294,9 +295,11 @@ private func macLineOverflows(_ line: CTLine, width: CGFloat, text: NSString) ->
     && macStableSingleLine(line, text: text)
 }
 
-private func macParagraphStyle(_ height: CGFloat) -> NSMutableParagraphStyle {
+private func macParagraphStyle(_ height: CGFloat, font: NSFont? = nil) -> NSMutableParagraphStyle {
   let style = NSMutableParagraphStyle()
-  (style.minimumLineHeight, style.maximumLineHeight) = (height, height)
+  let natural = font.map { ceil($0.ascender - $0.descender + $0.leading) } ?? 0
+  let safe = max(height, natural)
+  (style.minimumLineHeight, style.maximumLineHeight) = (safe, safe)
   return style
 }
 
@@ -304,9 +307,10 @@ private func macPreviewLineHeight(_ text: NSAttributedString, _ height: CGFloat?
   -> NSAttributedString
 {
   guard let height else { return text }
+  let font = text.length > 0 ? text.attribute(.font, at: 0, effectiveRange: nil) as? NSFont : nil
   let styled = NSMutableAttributedString(attributedString: text)
   styled.addAttribute(
-    .paragraphStyle, value: macParagraphStyle(height),
+    .paragraphStyle, value: macParagraphStyle(height, font: font),
     range: NSRange(location: 0, length: text.length))
   return styled
 }
@@ -450,8 +454,9 @@ private func macLineMetrics(_ line: CTLine, _ lineHeight: CGFloat?)
 {
   var (asc, desc, lead): (CGFloat, CGFloat, CGFloat) = (0, 0, 0)
   let width = CGFloat(CTLineGetTypographicBounds(line, &asc, &desc, &lead))
-  let height = lineHeight ?? ceil(asc + desc + lead)
-  return (width, height, asc + (lineHeight.map { ($0 - asc - desc) / 2 } ?? 0))
+  let natural = ceil(asc + desc + lead)
+  let height = lineHeight.map { max($0, natural) } ?? natural
+  return (width, height, asc + (lineHeight.map { max(0, $0 - asc - desc) / 2 } ?? 0))
 }
 
 // A single clamped line may use the whole offer for AppKit tightening.
@@ -497,7 +502,8 @@ func measureMacLabel(
 
 private func emptyMacMetrics(_ font: CTFont, _ lineHeight: CGFloat?) -> ExactSceneMetrics {
   let asc = CTFontGetAscent(font)
-  let h = Float(ceil(lineHeight ?? (asc + CTFontGetDescent(font) + CTFontGetLeading(font))))
+  let natural = asc + CTFontGetDescent(font) + CTFontGetLeading(font)
+  let h = Float(ceil(lineHeight.map { max($0, natural) } ?? natural))
   return ExactSceneMetrics(width: 0, height: h, baseline: clampBaseline(asc, height: h))
 }
 
@@ -665,7 +671,7 @@ final class SceneTextView: MacTextBase, MacTextRaster, MacBorderSurface, MacAcce
   private func makeAttributed(_ label: MacLabel, _ color: Any, dark: Bool? = nil)
     -> NSAttributedString
   {
-    let style = label.lineHeight.map(macParagraphStyle) ?? NSMutableParagraphStyle()
+    let style = label.lineHeight.map { macParagraphStyle($0, font: label.font) } ?? NSMutableParagraphStyle()
     style.alignment = label.alignment
     if label.clips { style.lineBreakMode = .byClipping }
     if label.runs.joined != nil, let styled = label.runs.attributed(style, color, dark ?? isDark) {
@@ -809,9 +815,11 @@ final class SceneTextView: MacTextBase, MacTextRaster, MacBorderSurface, MacAcce
       func bitmap(_ right: CGFloat) -> CGContext? {
         let ctx = textBitmap(right, scale, colorSpace)
         if label.insetSize != .zero {
-          // Core Text gives us the entire unwrapped line. The bitmap counts up from the bottom.
+          // Core Text gives us the entire unwrapped line. Clip horizontally to content rect
+          // while keeping full vertical height so descenders are never sliced off.
           var clip = rect
-          clip.origin.y = bounds.height - rect.maxY
+          clip.origin.y = 0
+          clip.size.height = bounds.height
           ctx?.clip(to: clip)
         }
         return ctx

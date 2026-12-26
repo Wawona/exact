@@ -41,7 +41,7 @@ pub fn package_hybrid_to(
             "copy linked resources",
         )?;
     }
-    let from_host_jars = assemble(sdk, stage, dir, assets, plan, expected.min_sdk)?;
+    let from_host_jars = assemble(sdk, app, stage, dir, assets, plan, expected.min_sdk)?;
     if stage.is_some() {
         let apk = io(fs::read(dir.join("aligned.apk")), "read aligned APK")?;
         let archive = hybrid_directory(Cursor::new(&apk))?;
@@ -66,6 +66,7 @@ pub fn package_hybrid_to(
 /// Return whether D8 compiled the payload so verification can check unshrunk classes.
 fn assemble(
     sdk: &Sdk,
+    app: &Path,
     stage: Option<&Path>,
     dir: &Path,
     assets: Option<&Path>,
@@ -103,6 +104,7 @@ fn assemble(
     }
     let library = payload.join(HYBRID_LIB);
     crate::build::strip_library(sdk, &dir.join("host.so"), &library)?;
+    stage_module_jni_libs(app, &payload)?;
     // Windows AAPT2 -A writes backslashes in nested asset names. Package mode uses slashes.
     run(
         aapt()
@@ -117,6 +119,42 @@ fn assemble(
     check_hybrid_entries(&dir.join("unsigned.apk"))?;
     align(sdk, dir)?;
     Ok(from_host_jars)
+}
+
+/// Stage optional prebuilt arm64-v8a native libraries declared by local app modules
+/// under `modules/<slug>/android/jniLibs/arm64-v8a/*.so` into the APK payload.
+fn stage_module_jni_libs(app: &Path, payload: &Path) -> Result<()> {
+    let modules = app.join("modules");
+    let Ok(entries) = fs::read_dir(&modules) else {
+        return Ok(());
+    };
+    let dest = payload.join("lib/arm64-v8a");
+    for entry in entries.flatten() {
+        let jni_dir = entry.path().join("android/jniLibs/arm64-v8a");
+        let Ok(libs) = fs::read_dir(&jni_dir) else {
+            continue;
+        };
+        for lib in libs.flatten() {
+            let path = lib.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("so") {
+                continue;
+            }
+            let Some(name) = path.file_name() else {
+                continue;
+            };
+            io(fs::create_dir_all(&dest), "create module jniLibs dir")?;
+            let target = dest.join(name);
+            if target.exists() {
+                return Err(format!(
+                    "duplicate module native library {} from {}",
+                    name.to_string_lossy(),
+                    path.display()
+                ));
+            }
+            io(fs::copy(&path, &target), "stage module native library")?;
+        }
+    }
+    Ok(())
 }
 
 /// The native library and the DEX inputs must come from the same host.
@@ -266,7 +304,8 @@ fn link(sdk: &Sdk, app: &Path, dir: &Path, expected: &HybridExpectation) -> Resu
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('"', "&quot;");
-    let xml = hybrid_manifest(expected.min_sdk)
+    let wear = crate::hybrid_verify::app_config(app)?["host"]["android"]["wear"].as_bool() == Some(true);
+    let xml = hybrid_manifest_for_target(expected.min_sdk, wear)
         .replace("EXACT_PACKAGE", &expected.package)
         .replace("EXACT_APP_NAME", &label);
     write_manifest(dir, &xml)?;

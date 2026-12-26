@@ -154,7 +154,7 @@ impl<const DATA: bool, const EDITS: bool, const ROUTES: bool, const SELECT: u32>
 where
     Self: crate::DataPath,
 {
-    #[cfg(any(not(exact_core_product), exact_date_input))]
+    #[cfg(any(not(exact_core_product), exact_date_input, exact_android_canvas))]
     fn control_events(&self, id: SlotId, commit: bool) -> (bool, bool) {
         use EventKind::{Change, Input};
         let session = self.session.as_ref().expect("mounted target");
@@ -164,7 +164,7 @@ where
 
     /// Deliver `input` then `change` in one turn, preserving an accepted `input` commit if a
     /// trailing `change` refuses (so checkpoint reopen stays aligned with committed writes).
-    #[cfg(any(not(exact_core_product), exact_date_input))]
+    #[cfg(any(not(exact_core_product), exact_date_input, exact_android_canvas))]
     fn deliver_input_then_change(
         &mut self,
         id: SlotId,
@@ -565,12 +565,15 @@ where
     }
 
     /// A native switch sends input and change before its trailing press.
-    #[cfg(not(exact_core_product))]
+    /// On the Android canvas host, switches and checkboxes have no platform widget
+    /// emitting ControlChange, so a press directly flips the checked value.
+    #[cfg(any(not(exact_core_product), exact_android_canvas))]
     pub(super) fn dispatch_toggle_press(
         &mut self,
         id: SlotId,
         writes: &mut Vec<Write>,
     ) -> Option<Verdict> {
+        #[cfg(not(exact_android_canvas))]
         if !self.hostless_input() {
             return None;
         }

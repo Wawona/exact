@@ -1,0 +1,15 @@
+[package]
+name = "exact-asteroid"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "AsteroidOS wearable host wrapper over exact-linux (round 240x240 viewport; Qt6/QML presenter planned)"
+publish = false
+
+[lib]
+name = "exact_asteroid"
+crate-type = ["rlib"]
+bench = false
+
+[dependencies]
+exact-linux = { path = "../linux" }

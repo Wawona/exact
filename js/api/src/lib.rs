@@ -13,6 +13,12 @@ pub use execution_mode::{
     global_access, ExecutionMode, GlobalAccess, GlobalRule, SubtleCryptoGroup,
     EXECUTION_MODE_GLOBALS, SCRUBBED_WEB_WORKER_GLOBALS,
 };
+pub mod hermes;
+pub use hermes::{
+    hermes_target_pin, resolve_hermes_bundle_dir, HermesPinSupport, HermesTargetPin,
+    HERMES_DIR_ENV, HERMES_MIRROR_ENV, HERMES_OFFLINE_ENV, HERMES_PIN_TAG, HERMES_RELEASE_BASE,
+    HERMES_RELEASE_HOST, SUPPORTED_HERMES_TARGETS,
+};
 
 use exact_engine_api::{Call, CallFailure, CallFailureKind, Reply};
 use exact_js_value::Shape;

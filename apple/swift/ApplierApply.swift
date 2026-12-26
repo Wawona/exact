@@ -663,6 +663,7 @@ extension SessionView {
     #endif
     for id in gates {
       guard let view = views[id], let n = snapshot.node(id) else { continue }
+      applyDisplayNone(id, snapshot)
       if nativeSearchField(view) {
         applySearchGate(view, snapshot, n)
         continue
@@ -823,6 +824,39 @@ extension SessionView {
   #if !APPEARANCE
     func paintChildren(_ id: UInt32, in snapshot: Snapshot) -> [UInt32] { snapshot.children(id) }
   #endif
+  @inline(__always)
+  private func applyDisplayNone(_ id: UInt32, _ snapshot: Snapshot) {
+    let hidden = hasDisplayNoneInChain(id, snapshot)
+    if hidden {
+      displayNoneHidden.insert(id)
+      if let view = views[id], !view.isHidden { view.isHidden = true }
+      #if APPEARANCE
+        if let layer = layers[id], !layer.isHidden { layer.isHidden = true }
+      #endif
+    } else if displayNoneHidden.remove(id) != nil {
+      if let view = views[id], view.isHidden { view.isHidden = false }
+      #if APPEARANCE
+        if let layer = layers[id], layer.isHidden { layer.isHidden = false }
+      #endif
+    }
+  }
+
+  @inline(__always)
+  private func hasDisplayNoneInChain(_ id: UInt32, _ snapshot: Snapshot) -> Bool {
+    var cur = Int64(id)
+    var hops = 0
+    while cur >= 0 && hops < 64 {
+      if let authored: ExactSceneAuthored = snapshot.row(UInt32(cur), .authored),
+        (authored.state & SceneState.displayNone) != 0
+      {
+        return true
+      }
+      cur = snapshot.parent(UInt32(cur))
+      hops += 1
+    }
+    return false
+  }
+
   func remove(_ id: UInt32) {
     prepareExitMotionHook(self, id)
     #if IMAGES
@@ -867,6 +901,7 @@ extension SessionView {
       worked("removed", id)
     }
     retireMotionHook(self, id)
+    displayNoneHidden.remove(id)
     let view = views.removeValue(forKey: id)
     #if REPORTS
       if view is UIScrollView { reports.retire(id) }
@@ -1042,6 +1077,7 @@ extension SessionView {
       if !skipAccess { syncAccess(view, id, n, snapshot) }
     }
     style(id)
+    applyDisplayNone(id, snapshot)
     if let label = views[id] as? UILabel { applyLabel(label, id) }
     applyForegroundBlur(self, id)
     controlFace(id)
