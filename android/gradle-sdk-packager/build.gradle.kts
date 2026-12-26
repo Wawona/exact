@@ -1,3 +1,5 @@
+import java.io.IOException
+import java.util.zip.ZipFile
 import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.Properties
@@ -110,7 +112,7 @@ tasks.register("exactProcessedResourceArchive") {
         }.distinctBy { it.canonicalFile }
         val archives = files.filter { file ->
             try {
-                java.util.zip.ZipFile(file).use { zip ->
+                ZipFile(file).use { zip ->
                     val names = zip.entries().asSequence().map { it.name }.toList()
                     names.size == names.distinct().size &&
                         "AndroidManifest.xml" in names && "resources.arsc" in names &&
