@@ -1,0 +1,92 @@
+import java.nio.file.Files
+import java.security.MessageDigest
+import java.util.Properties
+
+plugins { id("com.android.application") version "9.1.0" }
+
+// This build accepts an already admitted, resolved SDK file closure. It does not
+// resolve arbitrary app library coordinates, rewrite AARs or discard contributions.
+val inputRoot = file(providers.gradleProperty("exactSdkInput").get()).canonicalFile
+require(inputRoot.isDirectory) { "exactSdkInput must be a prepared input directory" }
+fun input(name: String) = inputRoot.resolve(name)
+val properties = Properties().apply { input("app.properties").inputStream().use { load(it) } }
+val appId = properties.getProperty("applicationId")
+require(appId.matches(Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+")))
+val min = properties.getProperty("minSdk").toInt()
+val target = properties.getProperty("targetSdk").toInt()
+require(min in 29..36 && target in min..36)
+val abi = properties.getProperty("abi")
+require(abi in setOf("arm64-v8a", "x86_64")) { "Explicit single ABI is required" }
+
+fun sha(file: File): String {
+    val md = MessageDigest.getInstance("SHA-256")
+    file.inputStream().buffered().use { stream ->
+        val bytes = ByteArray(64 * 1024)
+        while (true) {
+            val n = stream.read(bytes)
+            if (n < 0) break
+            md.update(bytes, 0, n)
+        }
+    }
+    return md.digest().joinToString("") { "%02x".format(it) }
+}
+
+val artifactRows = input("artifacts.tsv").readLines().map { line ->
+    val parts = line.split('\t')
+    require(parts.size == 3 && parts[0].isNotBlank() &&
+        parts[1].matches(Regex("[0-9a-f]{64}")) && parts[2] in setOf("jar", "aar"))
+    Triple(parts[0], parts[1], parts[2])
+}
+require(artifactRows.isNotEmpty())
+require(artifactRows.map { it.first }.distinct().size == artifactRows.size) { "Duplicate module identity" }
+require(artifactRows.map { it.second to it.third }.distinct().size == artifactRows.size) { "Duplicate artifact bytes" }
+val artifacts = artifactRows.map { (_, digest, ext) ->
+    val file = input("artifacts/$digest.$ext")
+    require(file.isFile && !Files.isSymbolicLink(file.toPath()) && sha(file) == digest) {
+        "Missing or mismatched admitted SDK artifact: $digest.$ext"
+    }
+    file
+}
+require(input("artifacts").listFiles()?.sortedBy { it.name } == artifacts.sortedBy { it.name }) {
+    "Unexpected SDK artifacts outside the admitted closure"
+}
+
+android {
+    namespace = appId
+    compileSdk = 36
+    defaultConfig {
+        applicationId = appId
+        minSdk = min
+        targetSdk = target
+        versionCode = 1
+        versionName = "1"
+        ndk { abiFilters += abi }
+    }
+    sourceSets.getByName("main") {
+        manifest.srcFile(input("AndroidManifest.xml"))
+        java.srcDir(input("java"))
+        assets.srcDir(input("assets"))
+        jniLibs.srcDir(input("jniLibs"))
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+        isCoreLibraryDesugaringEnabled = true
+    }
+    buildTypes.getByName("release") {
+        isMinifyEnabled = true
+        isShrinkResources = false
+        proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), input("proguard-rules.pro"))
+    }
+    androidResources.noCompress += listOf("plan", "ibc", "bin", "exls", "json", "name", "shaders", "assets")
+    packaging {
+        jniLibs.useLegacyPackaging = false
+        // Preserve license/notice contributions if multiple libraries carry one path.
+        resources.merges += setOf("META-INF/AL2.0", "META-INF/LGPL2.1", "META-INF/LICENSE*", "META-INF/NOTICE*")
+    }
+}
+dependencyLocking { lockAllConfigurations() }
+dependencies {
+    implementation(files(artifacts))
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
+}
