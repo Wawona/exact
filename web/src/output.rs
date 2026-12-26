@@ -122,8 +122,26 @@ pub(crate) fn append_scheme(css: &mut String, scheme: &str) {
 
 const DOCUMENT_BASE_CSS: &str = "html{color-scheme:light dark;min-height:100%;background:light-dark(#f2f2f7,#000)}body{margin:0;min-height:100%;background:light-dark(#f2f2f7,#000);color:CanvasText;font:1rem system-ui,-apple-system,sans-serif}input,select,textarea,button{font:inherit;box-sizing:border-box}button{display:inline-flex;align-items:center;justify-content:center}textarea{resize:none;padding:8px 10px;border-radius:8px;border:1px solid color-mix(in srgb,currentColor 14%,transparent);background:transparent}input[type=text],input[type=search],select{padding:7px 10px;border-radius:8px;border:1px solid color-mix(in srgb,currentColor 14%,transparent);background:color-mix(in srgb,Canvas 94%,CanvasText 6%)}input[type=search]{border-radius:999px;padding:7px 14px;border-color:transparent;background:color-mix(in srgb,CanvasText 8%,transparent)}input[type=checkbox][switch],input[type=checkbox][role=switch]{appearance:none;-webkit-appearance:none;position:relative;width:44px;height:26px;border-radius:999px;background:color-mix(in srgb,CanvasText 22%,transparent);cursor:pointer;border:0;flex-shrink:0;vertical-align:middle}input[type=checkbox][switch]::before,input[type=checkbox][role=switch]::before{content:'';position:absolute;top:3px;left:3px;width:20px;height:20px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.22)}input[type=checkbox][switch]:checked,input[type=checkbox][role=switch]:checked{background:AccentColor}input[type=checkbox][switch]:checked::before,input[type=checkbox][role=switch]:checked::before{transform:translateX(18px)}h1[tabindex='-1']:focus,[role=heading][tabindex='-1']:focus,header[tabindex='-1']:focus,div[tabindex='-1']:focus,[data-route-frame]:focus,dialog:focus,dialog[tabindex='-1']:focus{outline:none}input[type=checkbox][switch]:focus-visible,input[type=checkbox][role=switch]:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:2px solid AccentColor;outline-offset:2px}@media (prefers-reduced-motion:no-preference){input[type=checkbox][switch],input[type=checkbox][switch]::before,input[type=checkbox][role=switch],input[type=checkbox][role=switch]::before{transition:background-color .16s ease,transform .16s ease}}";
 
+// Resolve the nearest accent natively, including authored accent scopes.
+// Relative CIE XYZ (where supported) chooses black/white using WCAG relative
+// luminance; contrast-color() takes precedence. Older engines lacking both
+// keep the existing system AccentColorText fallback. Explicit ink overrides
+// remain separate. Forced colors retain UA colors and semantic selection.
+// https://developer.chrome.com/docs/modern-web-guidance/guides/visual-design/contrast-color
+const DOCUMENT_ACCENT_CONTRAST_CSS: &str = concat!(
+    "@media not (forced-colors:active){",
+    "@supports (color:color(from red xyz-d65 x y z)) and (opacity:sign(1)){",
+    ":where(body,body *){--exact-accent-auto-text:color(from var(--exact-accent,AccentColor) xyz-d65 ",
+    "calc(max(0,sign(.17913 - y)) * .95047) max(0,sign(.17913 - y)) ",
+    "calc(max(0,sign(.17913 - y)) * 1.08883))}}",
+    "@supports (color:contrast-color(black)){",
+    ":where(body,body *){--exact-accent-auto-text:contrast-color(var(--exact-accent,AccentColor))}}}",
+    "@media (forced-colors:active){body :where([role=tab][aria-selected=true]:not(:focus-visible)){",
+    "outline:2px solid Highlight;outline-offset:-2px}}",
+);
+
 pub(crate) fn document_sheet(css: &str) -> String {
-    format!("{css}{DOCUMENT_BASE_CSS}")
+    format!("{css}{DOCUMENT_BASE_CSS}{DOCUMENT_ACCENT_CONTRAST_CSS}")
 }
 
 /// Hash the final script after CSS expansion. Keep its position and execution order.
@@ -173,7 +191,8 @@ pub(crate) fn open_document(
         page.html
             .split_at(page.html.len() - page.shape_data.len() - page.activation.len())
     };
-    let css = crate::sanitize::escape_inline_style(css);
+    let document_css = document_sheet(css);
+    let css = crate::sanitize::escape_inline_style(&document_css);
     let preconnect = &page.request_head.preconnect;
     let preloads: String = page
         .hero_preloads
@@ -205,7 +224,7 @@ pub(crate) fn open_document(
     } else {
         r#"<link rel="icon" href="data:,">"#
     };
-    let mut html = format!("<!doctype html><html lang=\"{}\"><head><meta charset=\"utf-8\"><title>{}</title><meta name=\"viewport\" content=\"width=device-width,initial-scale=1{viewport}\">{icon}{preconnect}{preloads}{order}<style{editable}>{css}{DOCUMENT_BASE_CSS}</style>{sizes}{metadata}{}{app_head}</head><body{mode}{root}>", escape(lang), escape(title), page.host_head);
+    let mut html = format!("<!doctype html><html lang=\"{}\"><head><meta charset=\"utf-8\"><title>{}</title><meta name=\"viewport\" content=\"width=device-width,initial-scale=1{viewport}\">{icon}{preconnect}{preloads}{order}<style{editable}>{css}</style>{sizes}{metadata}{}{app_head}</head><body{mode}{root}>", escape(lang), escape(title), page.host_head);
     // Leave room for the closing tags before retaining the document for assembly.
     html.reserve_exact(page.html.len() + launch.len() + DOCUMENT_END.len());
     html.push_str(markup);
