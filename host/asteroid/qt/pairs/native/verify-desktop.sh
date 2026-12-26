@@ -166,6 +166,7 @@ native_view_gate() {
   mkdir -p "$out"
   (cd "$exact" && RUSTFLAGS="--cfg exact_native" CARGO_TARGET_DIR="$target" cargo +1.101.0 test --locked -p exact-asteroid --features native-views --lib native_views::tests) 2>&1 | tee "$out/rust-view-tests.log"
   (cd "$exact" && RUSTFLAGS="--cfg exact_native" CARGO_TARGET_DIR="$target" cargo +1.101.0 build --locked -p exact-asteroid --features native-views --example native_view_driver) 2>&1 | tee "$out/rust-view-driver.log"
+  (cd "$exact" && RUSTFLAGS="--cfg exact_native" CARGO_TARGET_DIR="$target" cargo +1.101.0 build --locked -p exact-asteroid --features native-views --example native_adaptive_view_driver) 2>&1 | tee "$out/rust-adaptive-driver.log"
   local view_driver="$target/debug/examples/native_view_driver"
   local fixture="$here/view-fixture/app.contract"
   "$runner" --exact-grid "$view_driver" "$fixture" "$out/initial.png" Ready 2>&1 | tee "$out/initial.log"
@@ -183,6 +184,14 @@ native_view_gate() {
   test "$refused" = 5
   test ! -f "$out/unregistered.png"
   grep -q 'unregistered native view' "$out/unregistered.log"
+  local adaptive="$target/debug/examples/native_adaptive_view_driver"
+  local adaptive_fixture="$here/view-fixture/adaptive.contract"
+  "$runner" --exact-adaptive "$adaptive" "$adaptive_fixture" "$out/adaptive-retired.png" Tapped "Native status" Retire 2>&1 | tee "$out/adaptive-retired.log"
+  "$runner" --exact-adaptive "$adaptive" "$adaptive_fixture" "$out/adaptive-remounted.png" Tapped "Native status" Retire Restore 2>&1 | tee "$out/adaptive-remounted.log"
+  test "$(grep -c 'native pair result "Applied"' "$out/adaptive-retired.log")" = 2
+  test "$(grep -c 'native pair result "Applied"' "$out/adaptive-remounted.log")" = 3
+  test "$(grep -c 'native registered fixture mounted' "$out/adaptive-remounted.log")" = 2
+  grep -q 'native registered fixture retired' "$out/adaptive-retired.log"
   sha256sum "$out/"*.png "$out/"*.log | tee "$out/sha256.txt"
 }
 if [ "${EXACT_RUN_NATIVE_VIEW:-0}" = 1 ]; then
