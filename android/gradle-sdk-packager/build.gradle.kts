@@ -94,3 +94,36 @@ dependencies {
     implementation(files(artifacts))
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
 }
+
+// Resolve the actual AGP resource-link task output, not internal directory
+// naming conventions (which changed between AGP versions).
+tasks.register("exactProcessedResourceArchive") {
+    dependsOn("processReleaseResources")
+    val result = layout.buildDirectory.file("exact-resource-binding/processed-resources.ap_")
+    outputs.file(result)
+    outputs.upToDateWhen { false }
+    doLast {
+        val linkTask = tasks.getByName("processReleaseResources")
+        val files = linkTask.outputs.files.files.flatMap { path ->
+            if (path.isDirectory) path.walkTopDown().filter { it.isFile }.toList()
+            else listOf(path)
+        }.distinctBy { it.canonicalFile }
+        val archives = files.filter { file ->
+            try {
+                java.util.zip.ZipFile(file).use { zip ->
+                    val names = zip.entries().asSequence().map { it.name }.toList()
+                    names.size == names.distinct().size &&
+                        "AndroidManifest.xml" in names && "resources.arsc" in names &&
+                        names.all { it == "AndroidManifest.xml" || it == "resources.arsc" || it.startsWith("res/") }
+                }
+            } catch (_: java.io.IOException) { false }
+        }
+        require(archives.size == 1) {
+            "Expected one genuine AGP processed resource archive; found ${archives.size}; outputs=${files.map { it.relativeTo(projectDir) }}"
+        }
+        val target = result.get().asFile
+        target.parentFile.mkdirs()
+        archives.single().copyTo(target, overwrite = true)
+        println("exactProcessedResourceArchive=${target.relativeTo(projectDir)} sha256=${sha(target)}")
+    }
+}
