@@ -71,6 +71,9 @@ pub(super) fn collection(
     release: bool,
 ) -> Result<(api::App, exact_plan::Plan), String> {
     let root = map.compiled_app_root();
+    if providers::native_libraries_declared(root)? {
+        return Err("Linux native library inputs require an ordinary portable provider app, not a collection".into());
+    }
     if drawing::setting(root)?.is_some() {
         return Err("Linux drawings need an ordinary Contract app.".into());
     }
@@ -146,7 +149,17 @@ fn ordinary(
     use exact_static_web::rust_snapshot;
     let root = map.compiled_app_root();
     let package = rust_snapshot::package(root).map_err(|e| e.detail)?;
-    if let Some(drawing) = drawing::setting(root)? {
+    let native_libraries = providers::native_libraries_declared(root)?;
+    let drawing_setting = drawing::setting(root)?;
+    let local_provider = exact_core_plan::clipboard_writer_required(plan)
+        || plan.modules.iter().any(|m| plan.str(m.package).starts_with("local/"))
+        || plan.views.iter().any(|v| plan.str(v.package).starts_with("local/"));
+    if native_libraries && (release.is_some() || !local_provider
+        || drawing_setting.is_some() || api::services::sends(plan))
+    {
+        return Err("host.linux.nativeLibraries requires an ordinary portable native provider development build; release dependency closure is not verified".into());
+    }
+    if let Some(drawing) = drawing_setting {
         let name = package
             .as_deref()
             .ok_or("A Linux drawing needs rust.module.package.")?;
@@ -160,16 +173,7 @@ fn ordinary(
         let app = api::activity::product(root, plan, dev, package.as_deref(), release)?;
         return Ok((app, None));
     }
-    if exact_core_plan::clipboard_writer_required(plan)
-        || plan
-            .modules
-            .iter()
-            .any(|m| plan.str(m.package).starts_with("local/"))
-        || plan
-            .views
-            .iter()
-            .any(|v| plan.str(v.package).starts_with("local/"))
-    {
+    if local_provider {
         if package.is_some() {
             return Err("Linux module calls cannot be combined with a Rust query worker".into());
         }
@@ -353,10 +357,16 @@ fn stamp(
     let extended_origin = provider == api::Provider::Origin
         && (plan.router.is_some() || api::origin::field_actions(plan));
     if signed || needs_verification(provider, extended_origin) || api::field_groups(plan) {
-        let result = Command::new(dir.path().join("app"))
-            .arg("--verify")
-            .output()
-            .map_err(|e| e.to_string())?;
+        let mut verify = Command::new(dir.path().join("app"));
+        verify.arg("--verify");
+        if providers::native_libraries_declared(root)? {
+            // The actual portable bundle must resolve its own verified libraries,
+            // not an unrelated same-named library from the developer's shell.
+            verify.env_remove("LD_LIBRARY_PATH")
+                .env_remove("LD_PRELOAD")
+                .env_remove("LD_AUDIT");
+        }
+        let result = verify.output().map_err(|e| e.to_string())?;
         if !result.status.success() {
             return Err(format!(
                 "presenter verification failed. Check that the Linux presenter matches the CLI. {}",

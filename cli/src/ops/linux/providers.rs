@@ -1,4 +1,5 @@
 //! Build an app-specific Linux presenter from the installed SDK (LLP 1231.000 D29).
+mod libraries;
 mod workspace;
 
 use exact_linux_api as api;
@@ -17,6 +18,7 @@ struct Sources {
     camera: bool,
     clipboard: bool,
     files: BTreeMap<String, Vec<u8>>,
+    libraries: BTreeMap<String, Vec<u8>>,
     packages: Vec<String>,
 }
 
@@ -24,6 +26,7 @@ impl Sources {
     fn collect(root: &Path, plan: &Plan) -> Result<Self, String> {
         let mut out = Self {
             clipboard: exact_core_link::app_clipboard_writer(plan, &root.join("app.json"))?,
+            libraries: libraries::collect(root)?,
             ..Self::default()
         };
         let release = local::inspect(root, plan, Target::Linux)?;
@@ -77,6 +80,11 @@ impl Sources {
         for (path, data) in &self.files {
             digest.update(Sha256::digest(path.as_bytes()));
             digest.update(Sha256::digest(data));
+        }
+        for (name, bytes) in &self.libraries {
+            digest.update(b"native-linux-library-v1");
+            digest.update(Sha256::digest(name.as_bytes()));
+            digest.update(Sha256::digest(bytes));
         }
         digest.finalize().into()
     }
@@ -306,6 +314,73 @@ fn seeded_provider_incremental_compile_and_direct_input_closure() {
     assert!(closure.unwrap_err().contains("Unexpected input"));
 }
 
+/// Exercise the real root rustc linker, relocated bundle loader, and direct
+/// compiler input closure with a genuine C shared object (not a product core).
+#[cfg(target_os = "linux")]
+#[test]
+fn seeded_native_library_portable_bundle_resolves_only_staged_object() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = temp.path().join("app");
+    let target = temp.path().join("target");
+    let bundle = temp.path().join("bundle");
+    for path in [&app, &target, &bundle] { fs::create_dir(path).unwrap(); }
+    let c = app.join("probe.c");
+    let so = app.join("libexact_native_probe.so");
+    fs::write(&c, "int exact_native_probe(void) { return 9; }").unwrap();
+    assert!(Command::new("cc").args(["-shared", "-fPIC"]).arg(&c).arg("-o").arg(&so).status().unwrap().success());
+    let digest = format!("{:x}", Sha256::digest(&fs::read(&so).unwrap()));
+    fs::write(app.join("app.json"), serde_json::json!({
+        "host": {"linux": {"nativeLibraries": [{"file":"libexact_native_probe.so","sha256":digest}]}}
+    }).to_string()).unwrap();
+    let mut source = Sources::default();
+    source.files.insert("src/main.rs".into(), br#"
+        #[link(name="exact_native_probe")]
+        unsafe extern "C" { fn exact_native_probe() -> i32; }
+        fn main() { println!("{}", unsafe { exact_native_probe() }); }
+    "#.to_vec());
+    let without = source.identity();
+    source.libraries = libraries::collect(&app).unwrap();
+    assert_ne!(source.identity(), without);
+    let manifest = b"[workspace]\n[package]\nname=\"exact-linux-provider\"\nversion=\"0.1.0\"\nedition=\"2021\"\n";
+    let lock = b"version=4\n[[package]]\nname=\"exact-linux-provider\"\nversion=\"0.1.0\"\n";
+    let toolchain = include_bytes!("../../../../rust-toolchain.toml");
+    let stage = workspace::stage_with_libraries(&target, &source.files, &source.libraries,
+        manifest.to_vec(), lock.to_vec(), toolchain.to_vec()).unwrap();
+    let receipt = stage.join("inputs-debug.d");
+    let isolated = tempfile::tempdir().unwrap();
+    fs::write(isolated.path().join("rust-toolchain.toml"), toolchain).unwrap();
+    let built = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+        .current_dir(isolated.path())
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("CARGO_BUILD_TARGET")
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .env("RUSTC_WORKSPACE_WRAPPER", stage.join(workspace::WRAPPER))
+        .env("EXACT_LINUX_DEP_INFO", &receipt)
+        .env("EXACT_LINUX_NATIVE_LIB_DIR", stage.join("native"))
+        .args(["build", "--manifest-path"]).arg(stage.join("Cargo.toml"))
+        .args(["--frozen", "--target-dir"]).arg(&target)
+        .output().unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    source.verify_inputs(&receipt).unwrap();
+    fs::copy(target.join("debug/exact-linux-provider"), bundle.join("app")).unwrap();
+    libraries::install(&bundle, &source.libraries).unwrap();
+    let launch = || Command::new(bundle.join("app"))
+        .env_remove("LD_LIBRARY_PATH").env_remove("LD_PRELOAD").env_remove("LD_AUDIT")
+        .output().unwrap();
+    let success = launch();
+    assert!(success.status.success(), "{}", String::from_utf8_lossy(&success.stderr));
+    assert_eq!(success.stdout, b"9\n");
+    fs::remove_file(bundle.join("lib/libexact_native_probe.so")).unwrap();
+    assert!(!launch().status.success(), "must not resolve arbitrary source-directory library");
+}
+
+pub(super) fn native_libraries_declared(root: &Path) -> Result<bool, String> {
+    libraries::declared(root)
+}
+
 pub(super) fn camera(root: &Path, plan: &Plan, app: &api::App) -> Result<bool, String> {
     let (sources, _) = Sources::verified(root, plan, app)?;
     Ok(sources.camera)
@@ -319,6 +394,9 @@ pub(super) fn link(
     output: &Path,
 ) -> Result<(), String> {
     let (mut sources, input) = Sources::verified(root, plan, app)?;
+    if release && !sources.libraries.is_empty() {
+        return Err("App-owned Linux shared objects are portable development bundles only; release dependency closure is not verified".into());
+    }
     let sdk = std::env::current_exe()
         .map_err(|e| e.to_string())?
         .with_file_name("linux-sdk");
@@ -377,9 +455,10 @@ pub(super) fn link(
     sources.main(&data, scripted);
     let (target, _lease) = build_dir(root, version).map_err(io)?;
     let target = target.canonicalize().map_err(io)?;
-    let cwd = workspace::stage(
+    let cwd = workspace::stage_with_libraries(
         &target,
         &sources.files,
+        &sources.libraries,
         manifest.into_bytes(),
         lock,
         toolchain,
@@ -408,7 +487,11 @@ pub(super) fn link(
             .env_remove("CARGO_BUILD_TARGET")
             .env_remove("RUSTUP_TOOLCHAIN")
             .env("RUSTC_WORKSPACE_WRAPPER", cwd.join(workspace::WRAPPER))
-            .env("EXACT_LINUX_DEP_INFO", &dep_info);
+            .env("EXACT_LINUX_DEP_INFO", &dep_info)
+            .env_remove("EXACT_LINUX_NATIVE_LIB_DIR");
+        if !sources.libraries.is_empty() {
+            cargo.env("EXACT_LINUX_NATIVE_LIB_DIR", cwd.join("native"));
+        }
         if !plan.views.is_empty() {
             cargo.env("RUSTFLAGS", "--cfg exact_native");
         }
@@ -487,6 +570,7 @@ pub(super) fn link(
         .join(if release { "release" } else { "debug" })
         .join("exact-linux-provider");
     fs::copy(exe, output.join("app")).map_err(io)?;
+    libraries::install(output, &sources.libraries).map_err(io)?;
     fs::write(output.join("app.exact"), data).map_err(io)?;
     if std::env::var_os("EXACT_LINUX_BUILD_TRACE").is_some() {
         eprintln!("Linux provider package copy ms={}", package_started.elapsed().as_millis());

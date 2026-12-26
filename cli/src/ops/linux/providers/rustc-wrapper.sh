@@ -21,7 +21,11 @@ for arg in "$@"; do
         -Cextra-filename=*) suffix=${arg#-Cextra-filename=} ;;
     esac
 done
-"$rustc" "$@"
+if [ "$crate" = "exact_linux_provider" ] && [ -n "$out" ] && [ -n "${EXACT_LINUX_NATIVE_LIB_DIR:-}" ]; then
+    "$rustc" -L "native=$EXACT_LINUX_NATIVE_LIB_DIR" -C 'link-arg=-Wl,--disable-new-dtags,-rpath,$ORIGIN/lib' "$@"
+else
+    "$rustc" "$@"
+fi
 if [ "$crate" = "exact_linux_provider" ] && [ -n "$out" ]; then
     # Cargo receives normal dep-info; preserve the root compiler input set.
     receipt=${EXACT_LINUX_DEP_INFO:?missing direct provider dep-info output}

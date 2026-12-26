@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeMap,
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -52,7 +52,7 @@ fn provider_directory(path: &Path) -> bool {
 fn validate_and_prune(
     root: &Path,
     dir: &Path,
-    files: &BTreeMap<String, Vec<u8>>,
+    files: &BTreeMap<String, &[u8]>,
 ) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -60,9 +60,9 @@ fn validate_and_prune(
         let key = path.strip_prefix(root).map_err(io::Error::other)?;
         let kind = entry.file_type()?;
         if kind.is_dir() {
-            if key == Path::new("src") || provider_directory(key) {
+            if key == Path::new("src") || key == Path::new("native") || provider_directory(key) {
                 validate_and_prune(root, &path, files)?;
-                if provider_directory(key) && fs::read_dir(&path)?.next().is_none() {
+                if (provider_directory(key) || key == Path::new("native")) && fs::read_dir(&path)?.next().is_none() {
                     fs::remove_dir(&path)?;
                 }
                 continue;
@@ -74,7 +74,9 @@ fn validate_and_prune(
             {
                 continue;
             }
-            if was_provider_file(key) {
+            let obsolete_native = key.parent() == Some(Path::new("native"))
+                && key.file_name().and_then(|n| n.to_str()).is_some_and(super::libraries::valid_name);
+            if was_provider_file(key) || obsolete_native {
                 fs::remove_file(&path)?;
                 continue;
             }
@@ -90,8 +92,20 @@ fn validate_and_prune(
 fn write_changed(path: &Path, bytes: &[u8]) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_file() => {
-            if fs::read(path)? == bytes {
-                return Ok(false);
+            if m.len() == bytes.len() as u64 {
+                let mut file = fs::File::open(path)?;
+                let mut buffer = [0u8; 65536];
+                let mut equal = true;
+                for expected in bytes.chunks(buffer.len()) {
+                    let read = &mut buffer[..expected.len()];
+                    if file.read_exact(read).is_err() || read != expected {
+                        equal = false;
+                        break;
+                    }
+                }
+                if equal && file.read(&mut buffer[..1])? == 0 {
+                    return Ok(false);
+                }
             }
         }
         Ok(_) => return Err(io::Error::other("nonregular staged provider input")),
@@ -106,6 +120,7 @@ fn write_changed(path: &Path, bytes: &[u8]) -> io::Result<bool> {
 }
 
 /// Caller owns the enclosing native-cache workspace lease through publication.
+#[cfg(test)]
 pub(super) fn stage(
     target: &Path,
     sources: &BTreeMap<String, Vec<u8>>,
@@ -113,14 +128,32 @@ pub(super) fn stage(
     lock: Vec<u8>,
     toolchain: Vec<u8>,
 ) -> io::Result<PathBuf> {
+    stage_with_libraries(target, sources, &BTreeMap::new(), manifest, lock, toolchain)
+}
+
+pub(super) fn stage_with_libraries(
+    target: &Path,
+    sources: &BTreeMap<String, Vec<u8>>,
+    native: &BTreeMap<String, Vec<u8>>,
+    manifest: Vec<u8>,
+    lock: Vec<u8>,
+    toolchain: Vec<u8>,
+) -> io::Result<PathBuf> {
     let root = target.join("provider-workspace-v2");
     real_directory(&root)?;
-    let mut files = sources.clone();
+    let mut files: BTreeMap<String, &[u8]> = sources.iter()
+        .map(|(path, bytes)| (path.clone(), bytes.as_slice())).collect();
+    for (name, bytes) in native {
+        if !super::libraries::valid_name(name) {
+            return Err(io::Error::other("unsafe staged native library name"));
+        }
+        files.insert(format!("native/{name}"), bytes.as_slice());
+    }
     for (name, bytes) in [
-        ("Cargo.toml", manifest),
-        ("Cargo.lock", lock),
-        ("rust-toolchain.toml", toolchain),
-        (WRAPPER, WRAPPER_BYTES.to_vec()),
+        ("Cargo.toml", manifest.as_slice()),
+        ("Cargo.lock", lock.as_slice()),
+        ("rust-toolchain.toml", toolchain.as_slice()),
+        (WRAPPER, WRAPPER_BYTES),
     ] {
         files.insert(name.into(), bytes);
     }

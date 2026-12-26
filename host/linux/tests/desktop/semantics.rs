@@ -142,9 +142,29 @@ fn seeded_search_entry_has_native_icons_and_clear_action() {
         Some("edit-clear-symbolic")
     );
     if let Some(path) = std::env::var_os("EXACT_LINUX_SEARCH_CAPTURE") {
-        // A kiosk-managed window may fill the virtual output. Keep native
-        // search fields within two bounded sidebar columns instead.
+        // The ordinary directory fixture deliberately has a 336px authored
+        // allocation. For the sidebar reference, recompute actual Contract
+        // layout for each viewport rather than forcing that fixed widget.
+        let control_at = |width: i32| {
+            let plan = contract::compile(
+                r#"component Sidebar:
+  state query = "Seattle"
+  action change(next: string):
+    query = next
+  view:
+    input type="search" value=query input=change aria-label="Station" width="100%"
+"#,
+            ).unwrap();
+            exact_linux_api::describe(tempfile::tempdir().unwrap().path(), &plan, false).unwrap();
+            let host = Host::boot(plan, "/", (), (), (width as u32, 160)).unwrap();
+            replies(host, [Action::End]).remove(0).controls.into_iter()
+                .find(|c| c.name == "Station").unwrap()
+        };
+        let mut comparison = mount(&control_at(240));
+        let field = comparison.widget.clone().downcast::<gtk4::Entry>().unwrap();
         let stock = gtk4::SearchEntry::new();
+        // Native GtkEditable width policy for a compact sidebar, not CSS.
+        stock.set_width_chars(1);
         stock.set_text("Seattle");
         stock.set_hexpand(true);
         stock.set_vexpand(false);
@@ -201,7 +221,10 @@ fn seeded_search_entry_has_native_icons_and_clear_action() {
         composition::wait_for_editor_frame(&window);
         assert_eq!(stock.accessible_role(), gtk4::AccessibleRole::SearchBox);
         assert_eq!(field.accessible_role(), gtk4::AccessibleRole::SearchBox);
+        let mut failures = Vec::new();
         for width in [180, 320, 240] {
+            let control = control_at(width);
+            comparison.apply(&control, 0, &mut Default::default());
             actual_panel.set_width_request(width);
             reference_panel.set_width_request(width);
             composition::wait_for_editor_frame(&window);
@@ -215,21 +238,16 @@ fn seeded_search_entry_has_native_icons_and_clear_action() {
                 ("Exact", &actual_panel, actual),
                 ("Stock", &reference_panel, reference),
             ] {
-                assert!(
-                    (panel.width() - width).abs() <= 2,
-                    "{name} sidebar width {} does not match {width}",
-                    panel.width()
-                );
-                assert!(
-                    bounds.x() >= -1.0
-                        && bounds.x() + bounds.width() <= panel.width() as f32 + 1.0
-                        && bounds.width() >= (width - 24) as f32,
-                    "{name} search must stay inside sidebar width {width}: {bounds:?}"
-                );
-                assert!(
-                    (24.0..=48.0).contains(&bounds.height()),
-                    "{name} search height {bounds:?}"
-                );
+                if (panel.width() - width).abs() > 2 {
+                    failures.push(format!("{name} sidebar {} vs {width}", panel.width()));
+                }
+                if bounds.x() < -1.0
+                    || bounds.x() + bounds.width() > panel.width() as f32 + 1.0
+                    || bounds.width() < (width - 24) as f32
+                    || !(24.0..=48.0).contains(&bounds.height())
+                {
+                    failures.push(format!("{name} search at {width}: {bounds:?}"));
+                }
             }
         }
         let snapshot = gtk4::Snapshot::new();
@@ -247,6 +265,7 @@ fn seeded_search_entry_has_native_icons_and_clear_action() {
         renderer.unrealize();
         actual_panel.remove(&field);
         window.close();
+        assert!(failures.is_empty(), "{failures:?}");
     }
     field.emit_by_name::<()>("icon-release", &[&Secondary]);
     assert!(field.text().is_empty());
