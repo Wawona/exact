@@ -1,7 +1,13 @@
 //! A native list is a projection of authored scene options, never an owner of selection state.
 use super::{Button, ButtonId, Kind, Rect};
 use exact_scene::{flag, state, Authored, Role, Snapshot};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum KeyMode {
+    Scalar,
+    Record,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavigationIcon {
@@ -32,11 +38,47 @@ impl NavigationList {
     }
 }
 
+// Validate the current revision before projection AND dispatch. A data
+// change can make a formerly displayed collection ambiguous before the
+// next presentation; do not dispatch old events into that collection.
+pub(super) fn validate_keys<'a>(
+    scene: &Snapshot,
+    keyed: &BTreeMap<String, KeyMode>,
+    authored_id: impl Fn(u32) -> Option<&'a str>,
+) -> Result<(), String> {
+    if keyed.is_empty() {
+        return Ok(());
+    }
+    let safe = |s: &str| {
+        !s.trim().is_empty() && !s.contains(['\0', '\r', '\n']) && s.encode_utf16().count() <= 256
+    };
+    for node in scene.reading_order() {
+        if scene.role(node) != Some(Role::Listbox) {
+            continue;
+        }
+        let label = scene.name(node).ok_or("native listbox label missing")?;
+        let Some(mode) = keyed.get(&label) else {
+            continue;
+        };
+        let mut keys = BTreeSet::new();
+        for &child in &scene.item(node).ok_or("listbox scene item")?.children {
+            let caption = scene.name(child).ok_or("keyed option caption missing")?;
+            let key = match mode {
+                KeyMode::Scalar => caption.as_str(),
+                KeyMode::Record => authored_id(child).ok_or("keyed record option id is missing")?,
+            };
+            if !keys.insert(key.to_owned()) || !safe(key) || !safe(&caption) {
+                return Err("native keyed options require unique nonempty bounded keys and bounded captions".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn project(
     scene: &Snapshot,
     buttons: &[Button],
     window: Rect,
-    keyed_navigation: bool,
     image_source: impl Fn(u32) -> Option<NavigationIcon>,
 ) -> Result<Vec<NavigationList>, String> {
     let mut lists = Vec::new();
@@ -56,7 +98,6 @@ pub(super) fn project(
                     return Err("native listbox requires a visible, non-clipped rectangle".into());
                 }
                 let mut rows = Vec::new();
-                let mut captions = BTreeSet::new();
                 for &child in &item.children {
                     let row = scene.item(child).ok_or("listbox option missing")?;
                     if scene.role(child) != Some(Role::Option)
@@ -74,19 +115,6 @@ pub(super) fn project(
                         .ok_or("listbox option has no live press target")?;
                     if !owned.insert(child) || button.area.intersect(area) != button.area {
                         return Err("native listbox option is clipped or duplicated".into());
-                    }
-                    // Keyed scalar options have the same key and caption.
-                    // Do not project ambiguous duplicates or unsafe native UTF-16 names.
-                    if keyed_navigation
-                        && (!captions.insert(button.caption.as_str())
-                            || button.caption.trim().is_empty()
-                            || button.caption.contains(['\0', '\r', '\n'])
-                            || button.caption.encode_utf16().count() > 256)
-                    {
-                        return Err(
-                            "native keyed options require unique nonempty bounded string keys"
-                                .into(),
-                        );
                     }
                     let selected = scene
                         .row::<Authored>(child)

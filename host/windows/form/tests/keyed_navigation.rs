@@ -117,3 +117,147 @@ fn refuses_arbitrary_regions_dynamic_arguments_and_field_writes() {
         assert!(AppPlan::decode(&plan.encode(), "/").is_err(), "{source}");
     }
 }
+
+const RECORDS: &str = r#"type Choice = { id: string, title: string }
+component RecordNavigation:
+  state query = ""
+  state selected = "alpha"
+  state reversed = false
+  state renamed = false
+  derive alpha = Choice(id="alpha", title=(renamed ? "Distinct" : "Same"))
+  derive beta = Choice(id="beta", title="Same")
+  action search(value: string):
+    query = value
+  action choose(value: string):
+    selected = value
+  action reverse():
+    reversed = !reversed
+  action rename():
+    renamed = !renamed
+  view:
+    row width="100%" height="100%":
+      column width=240 flex-shrink=0 padding=12 gap=8:
+        input value=query input=search placeholder="Search" aria-label="Search" height=32
+        column role="listbox" aria-label="Records" height=150 width="100%":
+          for item in (reversed ? [beta, alpha] : [alpha, beta]).filter(x => x.title.toLowerCase().includes(query)) key=item.id:
+            button id=item.id appearance="none" role="option" aria-selected=(selected == item.id) press=choose(item.id) height=32 width="100%":
+              text item.title
+      column flex=1 padding=20 gap=12:
+        text selected height=32
+        button "Reverse" press=reverse height=32 width=120
+        button "Rename" press=rename height=32 width=120
+"#;
+
+#[test]
+fn record_keys_survive_duplicate_labels_rename_reorder_and_filter() {
+    let mut form = open(RECORDS);
+    let page = form.stage().unwrap();
+    let alpha = page.navigation[0].rows[0].id;
+    let beta = page.navigation[0].rows[1].id;
+    assert_ne!(alpha, beta);
+    assert_eq!(page.navigation[0].rows[0].caption, "Same");
+    assert_eq!(page.navigation[0].rows[1].caption, "Same");
+    let reverse = page
+        .buttons
+        .iter()
+        .find(|b| b.caption == "Reverse")
+        .unwrap()
+        .id;
+    let rename = page
+        .buttons
+        .iter()
+        .find(|b| b.caption == "Rename")
+        .unwrap()
+        .id;
+    let mut input = Document::new(page.fields[0].field, page.revision, "").unwrap();
+    let revision = page.revision;
+    form.present(page.painted).unwrap();
+    form.press(beta, revision).unwrap();
+    let selected = form.stage().unwrap();
+    assert!(selected.navigation[0].rows[1].selected);
+    assert!(selected.labels.iter().any(|l| l.text == "beta"));
+    let revision = selected.revision;
+    form.present(selected.painted).unwrap();
+    form.press(rename, revision).unwrap();
+    let renamed = form.stage().unwrap();
+    assert_eq!(renamed.navigation[0].rows[0].id, alpha);
+    assert_eq!(renamed.navigation[0].rows[0].caption, "Distinct");
+    assert_eq!(renamed.navigation[0].rows[1].id, beta);
+    assert!(renamed.navigation[0].rows[1].selected);
+    let revision = renamed.revision;
+    form.present(renamed.painted).unwrap();
+    form.press(reverse, revision).unwrap();
+    let reordered = form.stage().unwrap();
+    assert_eq!(reordered.navigation[0].rows[0].id, beta);
+    assert_eq!(reordered.navigation[0].rows[1].id, alpha);
+    let old_revision = reordered.revision;
+    form.present(reordered.painted).unwrap();
+    form.edit(input.replace(0..0, "distinct").unwrap().unwrap())
+        .unwrap();
+    let filtered = form.stage().unwrap();
+    assert_eq!(filtered.navigation[0].rows.len(), 1);
+    assert_eq!(filtered.navigation[0].rows[0].id, alpha);
+    form.present(filtered.painted).unwrap();
+    assert!(form.press(beta, old_revision).is_err());
+    form.edit(input.replace(0..8, "").unwrap().unwrap())
+        .unwrap();
+    let restored = form.stage().unwrap();
+    assert_eq!(restored.navigation[0].rows.len(), 2);
+    assert_eq!(restored.navigation[0].rows[1].id, alpha);
+    let new_beta = restored.navigation[0].rows[0].id;
+    assert_ne!(new_beta, beta);
+    assert!(restored.navigation[0].rows[0].selected);
+    let revision = restored.revision;
+    form.present(restored.painted).unwrap();
+    assert!(form.press(beta, old_revision).is_err());
+    form.press(alpha, revision).unwrap();
+    let page = form.stage().unwrap();
+    assert!(page.navigation[0].rows[1].selected);
+    assert!(page.labels.iter().any(|l| l.text == "alpha"));
+}
+
+#[test]
+fn record_keys_fail_closed_on_ambiguous_or_malformed_bindings() {
+    for source in [
+        RECORDS.replace("id=item.id ", ""),
+        RECORDS.replace("id=item.id ", "id=item.title "),
+        RECORDS.replace("key=item.id:", "key=item.title:"),
+        RECORDS.replace("press=choose(item.id)", "press=choose(item.title)"),
+        RECORDS.replace("text item.title", r#"text (item.title + "!")"#),
+        RECORDS.replace("selected = value", "query = value"),
+    ] {
+        let plan = contract::compile(&source).expect("lower record negative fixture");
+        assert!(AppPlan::decode(&plan.encode(), "/").is_err(), "{source}");
+    }
+    for source in [
+        RECORDS
+            .replace(r#"id="beta""#, r#"id="alpha""#)
+            .replace(r#"selected = "alpha""#, r#"selected = "none""#),
+        RECORDS.replace(r#"id="beta""#, r#"id="""#),
+    ] {
+        let form = open(&source);
+        assert!(form.stage().is_err(), "invalid key must not be projected");
+    }
+}
+
+#[test]
+fn newly_ambiguous_record_keys_refuse_held_frame_dispatch() {
+    let source = RECORDS.replace(
+        r#"id="beta", title="Same""#,
+        r#"id=(renamed ? "alpha" : "beta"), title="Same""#,
+    );
+    let mut form = open(&source);
+    let page = form.stage().unwrap();
+    let old_alpha = page.navigation[0].rows[0].id;
+    let rename = page
+        .buttons
+        .iter()
+        .find(|b| b.caption == "Rename")
+        .unwrap()
+        .id;
+    let old_revision = page.revision;
+    form.present(page.painted).unwrap();
+    form.press(rename, old_revision).unwrap();
+    assert!(form.stage().is_err());
+    assert!(form.press(old_alpha, old_revision).is_err());
+}

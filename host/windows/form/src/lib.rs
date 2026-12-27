@@ -98,7 +98,7 @@ pub struct Form {
     fields: Vec<Mount>,
     buttons: Vec<(ButtonId, usize, u64)>,
     conditional: bool,
-    keyed_navigation: bool,
+    keyed_navigation: std::collections::BTreeMap<String, navigation::KeyMode>,
     mounted: Option<u64>,
     shown: Option<u64>,
     desired: ((u32, u32), f32),
@@ -307,8 +307,15 @@ impl Form {
         if !self.accepts_button(id, displayed) {
             return Err("press requires a displayed button".into());
         }
+        self.validate_navigation_keys()?;
         self.host.press(id.node)?;
         self.refresh()
+    }
+
+    fn validate_navigation_keys(&self) -> Result<(), String> {
+        navigation::validate_keys(self.host.snapshot(), &self.keyed_navigation, |node| {
+            self.host.companion().nodes.get(&node)?.id.as_deref()
+        })
     }
 
     pub fn submit(&mut self, field: Field, displayed: u64, revision: u64) -> Result<(), String> {
@@ -383,6 +390,7 @@ impl Form {
     }
 
     pub fn stage(&self) -> Result<Page, String> {
+        self.validate_navigation_keys()?;
         #[cfg(windows)]
         self.measure.check()?;
         let snap = self.host.snapshot();
@@ -526,12 +534,8 @@ impl Form {
                 );
             }
         }
-        let navigation = navigation::project(
-            snap,
-            &buttons,
-            window,
-            self.keyed_navigation,
-            |node| match self
+        let navigation = navigation::project(snap, &buttons, window, |node| {
+            match self
                 .host
                 .companion()
                 .nodes
@@ -542,8 +546,8 @@ impl Form {
                 "symbol:computer" => Some(NavigationIcon::Computer),
                 "symbol:network-computer" => Some(NavigationIcon::NetworkComputer),
                 _ => None,
-            },
-        )?;
+            }
+        })?;
         if navigation.iter().any(|list| {
             fields
                 .iter()
