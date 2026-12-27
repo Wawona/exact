@@ -108,27 +108,53 @@ private final class BoundBackItem: ProjectedBarButton {
 extension UINavigationItem {
   // UIKit synthesizes another Back button if backAction stays set while a
   // custom item hides the system button. Keep the guard on the visible item.
-  var routeBackAction: UIAction? {
-    get { (leftBarButtonItem as? BoundBackItem)?.guardAction ?? backAction }
-    set {
-      if let bound = leftBarButtonItem as? BoundBackItem {
-        bound.guardAction = newValue
-      } else {
-        backAction = newValue
+  #if BACK_GUARDS
+    var routeBackAction: UIAction? {
+      get { (leftBarButtonItem as? BoundBackItem)?.guardAction ?? platformGuard }
+      set {
+        if let bound = leftBarButtonItem as? BoundBackItem {
+          bound.guardAction = newValue
+        } else {
+          platformGuard = newValue
+        }
       }
     }
-  }
+  #endif
 
   fileprivate func installLeadingItems(_ items: [UIBarButtonItem]) {
     let previous = leftBarButtonItem as? BoundBackItem
     let bound = items.first as? BoundBackItem
-    let action = routeBackAction
+    var leading = items
+    var action = previous?.guardAction
+    if #available(iOS 16, *) {
+      action = action ?? backAction
+      if bound != nil && backAction != nil { backAction = nil }
+    } else {
+      #if BACK_GUARDS
+        action = action ?? platformGuard
+        leading.removeAll { $0 is GuardBackButton }
+        if let button = leftBarButtonItem as? GuardBackButton {
+          if bound == nil {
+            // Keep the focused button when only its neighbors changed.
+            button.supplemented = !leading.isEmpty
+            leftBarButtonItems = [button] + leading
+            return
+          }
+          button.guardAction = nil
+        }
+      #endif
+    }
     bound?.guardAction = action
-    if bound != nil && backAction != nil { backAction = nil }
     hidesBackButton = bound != nil
-    leftItemsSupplementBackButton = bound == nil && !items.isEmpty
-    leftBarButtonItems = items.isEmpty ? nil : items
-    if previous != nil && bound == nil { backAction = action }
+    leftItemsSupplementBackButton = bound == nil && !leading.isEmpty
+    leftBarButtonItems = leading.isEmpty ? nil : leading
+    if #available(iOS 16, *) {
+      if previous != nil && bound == nil { backAction = action }
+    } else {
+      #if BACK_GUARDS
+        if bound == nil, let action { platformGuard = action }
+      #endif
+    }
     if previous !== bound { previous?.guardAction = nil }
   }
 }
@@ -626,7 +652,11 @@ extension SessionView {
           controller.navigationController?.topViewController === controller
         else { return }
         if let backAction = backButton.guardAction {
-          backAction.performWithSender(nil, target: nil)
+          if #available(iOS 16, *) {
+            backAction.performWithSender(nil, target: nil)
+          } else {
+            UIControl().sendAction(backAction)
+          }
         } else {
           controller.navigationController?.popViewController(animated: true)
         }
@@ -692,7 +722,18 @@ extension SessionView {
   private func notifyNavigationObservers(_ controller: UIViewController) {
     let item = controller.navigationItem
     let back = item.leftBarButtonItem as? BoundBackItem
+    #if BACK_GUARDS
+      let guarded = item.leftBarButtonItem as? GuardBackButton
+    #endif
     projectNativeNavigationItem(self, controller)
+    #if BACK_GUARDS
+      if let guarded, guarded.guardAction != nil {
+        item.hidesBackButton = true
+        let others = item.leftBarButtonItems?.filter { $0 !== guarded } ?? []
+        guarded.supplemented = !others.isEmpty
+        if item.leftBarButtonItem !== guarded { item.leftBarButtonItems = [guarded] + others }
+      }
+    #endif
     // A module menu must supplement system Back or follow the host's bound Back.
     if let back, var items = item.leftBarButtonItems, moveBackFirst(back, in: &items) {
       item.leftBarButtonItems = items
