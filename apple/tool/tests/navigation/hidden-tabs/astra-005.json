@@ -1,0 +1,55 @@
+{
+  "exact_host": "3f3541f419f6061d67e5f988291e70215fa776bd",
+  "xcode": "27.3 (27C47)",
+  "sdk": "27.3",
+  "source_hashes": {
+    "apple/swift/RowRecycle.swift": "ebd704268ed28d17d1e9d899529b097b258bdcdeabde9929904b029fd41f19bf",
+    "apple/swift/ApplierApply.swift": "bb0f6206c0cdf4926857d97374adfab186c2788b0d81cddc9b3711263278122d",
+    "apple/tool/tests/typography/recycled_label.rs": "e829ecdee448f56515f675005099aa71d6becb07d9fc9308d3fd10cae47fa6f0",
+    "apple/tool/tests/navigation/ReadoutApplierProbe.swift": "1e9f20df58e716e25230e1b63aa6d34410a3bda9b1acc1740582ff47c330b9f2",
+    "apple/tool/tests/navigation/hidden-tabs/visibility-layer.sh": "0ee10c34dbcfaca50186954aa388832093f9817b43a61de3f40d738508e05653",
+    "apple/tool/tests/navigation/hidden-tabs/compile-probes.sh": "2c749aa1e045f94df9dc31b320f414b673bcf2bf7be7a01d2e27f8fb8b9909bb"
+  },
+  "commands": [
+    {
+      "argv": [
+        "apple/tool/tests/navigation/hidden-tabs/visibility-layer.sh"
+      ],
+      "exit": 0,
+      "execution": "macOS CALayer with fixture snapshot and pool",
+      "stdout": "PASS depth=130, reveal, ancestor cycle, reparent, self-cycle, CALayer reuse"
+    },
+    {
+      "argv": [
+        "apple/tool/tests/navigation/hidden-tabs/compile-probes.sh",
+        "/tmp/astra005/compiled"
+      ],
+      "exit": 0,
+      "execution": "compile only",
+      "target": "arm64-apple-ios16.0-simulator"
+    }
+  ],
+  "simulator_compile_only": {
+    "readout-base": {
+      "sha256": "8b0141398d479dd60a319c9e5363bce1d25b1122d92b77db0a2f19142119e5ab",
+      "bytes": 904288
+    },
+    "readout-hidden": {
+      "sha256": "d4486c0add356176ae99cd94a7444c16fefb940d71b947f994913c60a42235de",
+      "bytes": 923264
+    },
+    "readout-status": {
+      "sha256": "f22e42f04d708844c2b9457a3f471795affdbfb6c99bcae7bfed82212fa42778",
+      "bytes": 950512
+    },
+    "recycled_label": {
+      "sha256": "e4640403d07a91adbb62cb4d674f531e32bb35f32a8d69a400d801525c6a8e4c",
+      "bytes": 694304
+    }
+  },
+  "limitations": [
+    "No ASTRA-005 runtime on a simulator or device.",
+    "Recycled label fixture compiled separately from the source list and flags in typography/recycled_label.rs.",
+    "Root navigation fixture compiler warning at ApplierApply.swift 438, constant false branch."
+  ]
+}
