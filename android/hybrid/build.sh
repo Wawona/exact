@@ -1,21 +1,23 @@
 #!/bin/sh
 set -eu
 
-# Build a release ARM64 Android APK for any Exact Contract app using the hybrid HWUI host.
-# Usage: ./android/hybrid/build.sh <app-dir> [--out <apk>] [--pkg <package>] [--name <label>] [--profile <web|release|host-dev>] [--core] [--tier2] [--back-to-first-tab] [--allow-cleartext] [--origin <from>=<to>]
+# Build a release single-ABI Android APK for any Exact Contract app using the hybrid HWUI host.
+# Usage: ./android/hybrid/build.sh <app-dir> [--abi <arm64-v8a|x86_64>] [--out <apk>] [--pkg <package>] [--name <label>] [--profile <web|release|host-dev>] [--core] [--tier2] [--back-to-first-tab] [--allow-cleartext] [--origin <from>=<to>]
 # `--origin` sends requests whose URL starts with <from> to <to> instead (a local replay server
 # reached through `adb reverse`). It is local-dev only: it needs `--allow-cleartext`, and the
 # verifier refuses the rewrite in a release APK. Without it the APK carries no rewrite.
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 if [ $# -lt 1 ]; then
-    echo "usage: $0 <app-dir> [--out <apk>] [--pkg <package>] [--name <label>] [--profile <web|release|host-dev>] [--core] [--tier2] [--back-to-first-tab] [--allow-cleartext] [--origin <from>=<to>]" >&2
+    echo "usage: $0 <app-dir> [--abi <arm64-v8a|x86_64>] [--out <apk>] [--pkg <package>] [--name <label>] [--profile <web|release|host-dev>] [--core] [--tier2] [--back-to-first-tab] [--allow-cleartext] [--origin <from>=<to>]" >&2
     exit 2
 fi
 
 app_dir=$(CDPATH= cd -- "$1" && pwd)
 shift
 out_apk=""
+abi="arm64-v8a"
+abi_seen=0
 play_input=""
 pkg=""
 app_name=""
@@ -30,6 +32,9 @@ origin_set="0"
 while [ $# -gt 0 ]; do
     case "$1" in
         --play-input) play_input="$2"; shift 2 ;;
+        --abi)
+            [ "$abi_seen" = 0 ] || { echo "duplicate --abi" >&2; exit 2; }
+            abi="${2-}"; abi_seen=1; shift 2 ;;
         --out) out_apk="$2"; shift 2 ;;
         --pkg) pkg="$2"; shift 2 ;;
         --name) app_name="$2"; shift 2 ;;
@@ -42,6 +47,7 @@ while [ $# -gt 0 ]; do
         *) echo "unknown flag: $1" >&2; exit 2 ;;
     esac
 done
+case "$abi" in arm64-v8a|x86_64) ;; *) echo "Unsupported Android ABI: $abi" >&2; exit 2 ;; esac
 if [ "$origin_set" = "1" ]; then
     if [ "$allow_cleartext" != "1" ]; then
         echo "--origin is a local-dev rewrite; pass it with --allow-cleartext" >&2
@@ -103,6 +109,10 @@ if [ -d "$root/android/hosts" ]; then
         exit 2
     fi
 fi
+if [ "$abi" != arm64-v8a ] && { [ "$installed" = 1 ] || [ -n "$play_input$export_kit" ]; }; then
+    echo "x86_64 requires the source hybrid builder, not a precompiled host or Play export" >&2
+    exit 2
+fi
 host_tool() (
     name=$1
     shift
@@ -112,6 +122,14 @@ host_tool() (
     exec cargo run --quiet --offline --manifest-path "$root/Cargo.toml" --profile host-dev \
         -p "$name" --bin "$name" -- "$@"
 )
+# Keep the existing ARM64 entry point and old installed exports unchanged.
+if [ "$abi" = arm64-v8a ]; then
+    rust_target=aarch64-linux-android
+else
+    rust_target=$(host_tool exact-android-tool android-rust-target "$abi")
+fi
+target_env=$(printf '%s' "$rust_target" | tr '-' '_')
+target_upper=$(printf '%s' "$target_env" | tr '[:lower:]' '[:upper:]')
 android_recipe() {
     # The version script's contents matter. Its absolute producer path does not.
     python3 -I - "$stage" "$1" "$links" "$profile" "$rustflags" "$cargo_feature_flags" "$api_level" <<'PYEOF'
@@ -148,7 +166,9 @@ select_android_library() (
     done
     return 1
 )
-out_apk="${out_apk:-$storage/$pkg.apk}"
+default_apk="$storage/$pkg.apk"
+[ "$abi" = arm64-v8a ] || default_apk="$storage/$pkg-$abi.apk"
+out_apk="${out_apk:-$default_apk}"
 
 out_dir=$(dirname -- "$out_apk")
 mkdir -p "$out_dir" "$storage"
@@ -157,7 +177,7 @@ out_apk="$out_dir/$(basename -- "$out_apk")"
 stage=$(mktemp -d "$out_dir/.exact-stage.XXXXXX")
 nv_stage=""
 trap 'rm -rf "$stage" ${nv_stage:+"$nv_stage"}' EXIT
-mkdir -p "$stage/assets" "$stage/lib/arm64-v8a" "$stage/unstripped" "$stage/classes" "$stage/dex"
+mkdir -p "$stage/assets" "$stage/lib/$abi" "$stage/unstripped" "$stage/classes" "$stage/dex"
 
 # Fail-closed single-"world" app.json parsing + per-app world-table crate generation (LLP 1225.001 D2).
 host_tool exact-android-tool \
@@ -165,6 +185,9 @@ host_tool exact-android-tool \
 
 world_crate=$(awk -F= '$1=="world_package"{print $2}' "$stage/world-table.meta")
 world_game=$(awk -F= '$1=="world_stem"{print $2}' "$stage/world-table.meta")
+if [ "$abi" != arm64-v8a ] && [ -n "$world_game" ]; then
+    echo "x86_64 world packages are not yet supported" >&2; exit 2
+fi
 if [ -n "$export_kit" ] && [ "$use_core:$world_game:$play_input:${CARGO_TARGET_DIR:-}" != "1:::" ]; then
     echo "Export a core APK without worlds or Cargo target directory overrides." >&2
     exit 2
@@ -298,7 +321,7 @@ require_build_tools() {
 }
 require_ndk() {
     [ -x "$clang" ] && return
-    echo "The Android NDK lacks aarch64-linux-android$api_level-clang. Set host.android.minSdkVersion to a supported API or install an NDK for API $api_level." >&2
+    echo "The Android NDK lacks ${rust_target}$api_level-clang. Set host.android.minSdkVersion to a supported API or install an NDK for API $api_level." >&2
     if [ "$api_level" -le 35 ]; then
         echo "Run sdkmanager 'ndk;27.1.12297006'" >&2
     fi
@@ -337,7 +360,7 @@ EXACT_AAPT2="$build_tools/aapt2" EXACT_ANDROID_JAR="$android_jar" EXACT_ANDROID_
     stage-native-views "$stage/assets/app.plan" "$app_dir" "$nv_stage/src" > "$stage/providers.meta"
 api_level=$(sed -n 's/^min_sdk=//p' "$stage/providers.meta")
 : "${api_level:?Update exact-android-tool to report the app minimum API}"
-clang="$ndk/toolchains/llvm/prebuilt/$ndk_host/bin/aarch64-linux-android${api_level}-clang"
+clang="$ndk/toolchains/llvm/prebuilt/$ndk_host/bin/${rust_target}${api_level}-clang"
 [ "$installed" = 1 ] || require_ndk
 if [ -f "$nv_stage/src/ExactModules.json" ]; then
     cp "$nv_stage/src/ExactModules.json" "$stage/assets/"
@@ -358,7 +381,7 @@ if [ -f "$nv_stage/src/nv_entry.kt" ]; then
     has_native_views=1
 fi
 
-echo "[2/6] Building libexact_android.so (aarch64-linux-android, profile=$profile)..."
+echo "[2/6] Building libexact_android.so ($rust_target, profile=$profile)..."
 # Decode the plan once. The answers follow the query order.
 host_tool exact-core-link \
     --has-images --has-clock --has-wall-clock --has-app-sources --has-video --has-video-controls --has-transforms --has-gradients --has-scroll-snap --has-layout-motion --has-list-reveals --has-field-commands --has-list-placement "--has-clipboard-writer=$app_dir/app.json" --has-hrefs --has-vectors --has-fonts \
@@ -704,6 +727,8 @@ fi
 sysroot=""
 if [ "$profile" = web ] && [ "$installed" = 0 ]; then sysroot=$(rustc --print sysroot 2>/dev/null || true); fi
 # All packages build and copy the same Cargo cdylib.
+# One source lock protects the shared generated core-links.rs include across ABI
+# builds; Cargo's explicit target triple separates native output/cache directories.
 android_lock="$root/target/android/android-target.lock"
 if [ "$installed" = 1 ]; then
     if ! select_android_library "$root/android/hosts/$key" "$stage/unstripped/libexact_android.so"; then
@@ -715,33 +740,33 @@ elif [ "$profile" = "web" ] && [ -n "$sysroot" ] && [ -d "$sysroot/lib/rustlib/s
     (
         # shellcheck disable=SC2086
         export RUSTC_BOOTSTRAP=1 \
-            CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$clang" \
-            CC_aarch64_linux_android="$clang" \
-            AR_aarch64_linux_android="$ar_bin" \
+            "CARGO_TARGET_${target_upper}_LINKER=$clang" \
+            "CC_${target_env}=$clang" \
+            "AR_${target_env}=$ar_bin" \
             RUSTFLAGS="$rustflags -Zunstable-options -C panic=immediate-abort"
         run_locked_cdylib_build "$android_lock" "$stage/unstripped/libexact_android.so" "$links" "$jni_map_file" \
             cargo build --manifest-path "$root/Cargo.toml" --profile "$profile" \
             --config "profile.${profile}.strip=false" -p exact-android $cargo_feature_flags \
-            --target aarch64-linux-android --message-format=json-render-diagnostics \
+            --target "$rust_target" --message-format=json-render-diagnostics \
             -Z build-std=std,panic_abort
     )
 else
     (
         # shellcheck disable=SC2086
-        export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$clang" \
-            CC_aarch64_linux_android="$clang" \
-            AR_aarch64_linux_android="$ar_bin" \
+        export "CARGO_TARGET_${target_upper}_LINKER=$clang" \
+            "CC_${target_env}=$clang" \
+            "AR_${target_env}=$ar_bin" \
             RUSTFLAGS="$rustflags"
         run_locked_cdylib_build "$android_lock" "$stage/unstripped/libexact_android.so" "$links" "$jni_map_file" \
             cargo build --manifest-path "$root/Cargo.toml" --profile "$profile" \
             --config "profile.${profile}.strip=false" -p exact-android $cargo_feature_flags \
-            --target aarch64-linux-android --message-format=json-render-diagnostics
+            --target "$rust_target" --message-format=json-render-diagnostics
     )
 fi
 if [ -x "$strip_bin" ]; then
-    "$strip_bin" --strip-all -o "$stage/lib/arm64-v8a/libexact_android.so" "$stage/unstripped/libexact_android.so"
+    "$strip_bin" --strip-all -o "$stage/lib/$abi/libexact_android.so" "$stage/unstripped/libexact_android.so"
 else
-    cp "$stage/unstripped/libexact_android.so" "$stage/lib/arm64-v8a/libexact_android.so"
+    cp "$stage/unstripped/libexact_android.so" "$stage/lib/$abi/libexact_android.so"
 fi
 
 if [ -n "$world_game" ]; then
@@ -751,21 +776,21 @@ if [ -n "$world_game" ]; then
     world_lock="$root/target/android/world-target-$pkg.lock"
     (
         export CARGO_TARGET_DIR="$root/target/android/world-target-$pkg"
-        export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$clang"
-        export CC_aarch64_linux_android="$clang"
+        export "CARGO_TARGET_${target_upper}_LINKER=$clang"
+        export "CC_${target_env}=$clang"
         export RUSTFLAGS="--cfg exact_baked_shaders -C link-arg=-Wl,-z,max-page-size=16384"
         run_locked_cdylib_build "$world_lock" "$stage/unstripped/libexact_surface.so" "" "" \
             cargo build --offline --manifest-path "$stage/world-table/Cargo.toml" \
-            --release --target aarch64-linux-android \
+            --release --target "$rust_target" \
             --message-format=json-render-diagnostics \
             --config "$root/toolchain/device/release.toml" \
             --config 'profile.release.overflow-checks=true' \
             --config 'profile.release.panic="unwind"'
     )
     if [ -x "$strip_bin" ]; then
-        "$strip_bin" --strip-all -o "$stage/lib/arm64-v8a/libexact_surface.so" "$stage/unstripped/libexact_surface.so"
+        "$strip_bin" --strip-all -o "$stage/lib/$abi/libexact_surface.so" "$stage/unstripped/libexact_surface.so"
     else
-        cp "$stage/unstripped/libexact_surface.so" "$stage/lib/arm64-v8a/libexact_surface.so"
+        cp "$stage/unstripped/libexact_surface.so" "$stage/lib/$abi/libexact_surface.so"
     fi
 fi
 
@@ -1412,16 +1437,26 @@ fi
     cd "$stage"
     cp dex/classes*.dex .
     zip -q -0 -u unsigned.apk classes*.dex
-    zip -q -0 -u unsigned.apk lib/arm64-v8a/libexact_android.so
+    zip -q -0 -u unsigned.apk "lib/$abi/libexact_android.so"
     if [ -d "$app_dir/modules" ]; then
-        for jni_so in "$app_dir"/modules/*/android/jniLibs/arm64-v8a/*.so; do
+        # Do not silently drop a module's ARM64 native payload in emulator packaging.
+        if [ "$abi" = x86_64 ]; then
+            for module in "$app_dir"/modules/*/android/jniLibs; do
+                [ -d "$module" ] || continue
+                for arm_lib in "$module"/arm64-v8a/*.so; do
+                    [ -f "$arm_lib" ] || continue
+                    [ -f "$module/$abi/$(basename "$arm_lib")" ] || { echo "Missing $abi module library $(basename "$arm_lib")" >&2; exit 2; }
+                done
+            done
+        fi
+        for jni_so in "$app_dir"/modules/*/android/jniLibs/"$abi"/*.so; do
             [ -f "$jni_so" ] || continue
-            cp "$jni_so" "$stage/lib/arm64-v8a/$(basename "$jni_so")"
-            zip -q -0 -u unsigned.apk "lib/arm64-v8a/$(basename "$jni_so")"
+            cp "$jni_so" "$stage/lib/$abi/$(basename "$jni_so")"
+            zip -q -0 -u unsigned.apk "lib/$abi/$(basename "$jni_so")"
         done
     fi
-    if [ -f lib/arm64-v8a/libexact_surface.so ]; then
-        zip -q -0 -u unsigned.apk lib/arm64-v8a/libexact_surface.so
+    if [ -f "lib/$abi/libexact_surface.so" ]; then
+        zip -q -0 -u unsigned.apk "lib/$abi/libexact_surface.so"
     fi
 )
 
@@ -1451,6 +1486,7 @@ set -- \
     verify-hybrid "$stage/signed.apk" \
     --app-dir "$app_dir" \
     --unstripped-android "$stage/unstripped/libexact_android.so"
+[ "$abi" = arm64-v8a ] || set -- "$@" --abi "$abi"
 if [ -n "$pkg_override" ]; then
     set -- "$@" --package "$pkg_override"
 fi
@@ -1485,4 +1521,4 @@ fi
 if [ -f "$stage/dex-key" ] && ! host_dex save; then
     echo "Published $out_apk without updating the host DEX cache." >&2
 fi
-ls -lh "$out_apk" "$stage/lib/arm64-v8a/"*.so "$stage/dex/classes.dex"
+ls -lh "$out_apk" "$stage/lib/$abi/"*.so "$stage/dex/classes.dex"

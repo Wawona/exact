@@ -88,6 +88,7 @@ fn align_hybrid_stores_only_selected_payloads_and_rejects_dex_gaps() {
     fs::write(resources.join(HYBRID_PLAN), bytes).unwrap();
     assert!(!assemble(
         &sdk,
+        &stage,
         Some(&stage),
         dir.path(),
         Some(&resources),

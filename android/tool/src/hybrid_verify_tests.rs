@@ -1477,3 +1477,48 @@ fn hybrid_entry_diagnostics() {
         "assets/launch.exls is empty (violates P9)"
     );
 }
+
+
+#[test]
+fn explicit_x86_64_hybrid_verifier_rejects_wrong_and_mixed_elf_abi() {
+    use crate::AndroidAbi;
+    let arm = elf(PAGE);
+    let mut x86 = arm.clone();
+    x86[18..20].copy_from_slice(&62u16.to_le_bytes());
+    let exp = HybridExpectation {
+        package: "com.exact.hello".into(), world: None, min_sdk: 29,
+        allow_cleartext: false,
+    };
+    let tools = MockTools::plain(&exp.package, false);
+    let dex = minimal_dex("Lexact/android/ExactActivity;");
+    let plan = minimal_plan_bytes();
+    let verify = |abi, lib: &str, bytes: &[u8], extra: Option<(&str, &[u8])>| {
+        let mut entries = vec![
+            ("AndroidManifest.xml", &b"manifest"[..], 0),
+            ("resources.arsc", &b"res"[..], 0),
+            ("classes.dex", dex.as_slice(), 0),
+            ("assets/app.plan", plan, 0),
+            (lib, bytes, 0),
+        ];
+        if let Some((path, content)) = extra { entries.push((path, content, 0)); }
+        let apk = build_zip(&entries, true);
+        verify_hybrid_with(&apk, &HybridVerifyOptions { abi, ..Default::default() }, &exp, &tools)
+    };
+    assert!(verify(AndroidAbi::Arm64, AndroidAbi::Arm64.hybrid_library(), &arm, None).is_ok());
+    assert!(verify(AndroidAbi::X86_64, AndroidAbi::X86_64.hybrid_library(), &x86, None).is_ok());
+    assert!(verify(AndroidAbi::X86_64, AndroidAbi::X86_64.hybrid_library(), &arm, None).unwrap_err().contains("ELF64 x86-64"));
+    assert!(verify(AndroidAbi::Arm64, AndroidAbi::Arm64.hybrid_library(), &x86, None).unwrap_err().contains("ELF64 AArch64"));
+    assert!(verify(AndroidAbi::X86_64, AndroidAbi::X86_64.hybrid_library(), &x86, Some(("lib/arm64-v8a/libextra.so", &arm))).unwrap_err().contains("mixed"));
+    assert!(verify(AndroidAbi::X86_64, AndroidAbi::X86_64.hybrid_library(), &x86, Some(("lib/x86_64/libextra.so", &arm))).unwrap_err().contains("ELF64 x86-64"));
+}
+
+#[test]
+fn hybrid_abi_cli_is_explicit_and_rejects_duplicates() {
+    use std::ffi::OsString;
+    use crate::{parse_verify_hybrid_args, AndroidAbi};
+    let parse = |args: &[&str]| parse_verify_hybrid_args(&args.iter().map(|s| OsString::from(*s)).collect::<Vec<_>>(), "usage");
+    assert_eq!(parse(&["app.apk"]).unwrap().abi, AndroidAbi::Arm64);
+    assert_eq!(parse(&["app.apk","--abi","x86_64"]).unwrap().abi, AndroidAbi::X86_64);
+    assert!(parse(&["app.apk","--abi","x86"]).is_err());
+    assert!(parse(&["app.apk","--abi","x86_64","--abi","arm64-v8a"]).is_err());
+}

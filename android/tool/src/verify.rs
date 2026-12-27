@@ -291,11 +291,16 @@ fn entry<'a>(bytes: &'a [u8], payload_end: usize, central: &'a [u8]) -> Option<(
 
 /// Return the checked program header table for callers that also need ELF notes.
 pub(crate) fn elf(bytes: &[u8]) -> Result<&[u8]> {
-    let invalid = "native library must be an ELF64 AArch64 shared object; rebuild with NDK clang";
+    elf_for_abi(bytes, crate::AndroidAbi::Arm64)
+}
+
+pub(crate) fn elf_for_abi(bytes: &[u8], abi: crate::AndroidAbi) -> Result<&[u8]> {
+    let message = format!("native library must be an ELF64 {} shared object; rebuild with NDK clang", abi.elf_arch());
+    let invalid = message.as_str();
     if bytes.len() < 64
         || !bytes.starts_with(b"\x7fELF\x02\x01\x01")
         || half(bytes, 16) != 3
-        || half(bytes, 18) != 183
+        || half(bytes, 18) != abi.elf_machine()
         || half(bytes, 54) != 56
     {
         return Err(invalid.into());
