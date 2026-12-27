@@ -408,6 +408,7 @@ final class SessionView: UIView {
   var session: UnsafeMutableRawPointer?
   var snapshot: Snapshot?
   var views: [UInt32: UIView] = [:]
+  var displayNoneHidden = Set<UInt32>()
   var controllers: [UInt64: UIViewController] = [:]
   var navigation: [UInt32: UINavigationController] = [:]
   var modals = ModalState()
@@ -500,6 +501,70 @@ final class SessionView: UIView {
   _: T, _: UInt32, _: UIView
 ) -> Bool { false }
 
+@MainActor
+func checkHiddenTabs(_ check: (Bool, String) -> Void) throws {
+  let host = SessionView(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+  let snapshot = Snapshot()
+  host.snapshot = snapshot
+  snapshot.roleMap = [2: .button]
+  let first = SceneRevision()
+  first.header = ExactSceneHeader(revision: 1, whole: 1, roots: 1)
+  first.children = [1]
+  first.nodes = [
+    ExactSceneNode(node: 1, kind: SceneKind.box.rawValue, width: 320, height: 44),
+    ExactSceneNode(
+      node: 2, kind: SceneKind.button.rawValue, flags: SceneFlag.pressable, width: 100, height: 44),
+  ]
+  first.nodeChildren = [1: [2]]
+  let hidden = ExactSceneAuthored(node: 1, role: 0, state: SceneState.displayNone)
+  first.roles = [hidden]
+  try host.apply(first)
+  guard let tab = host.views[2] else {
+    check(false, "tab fixture was never mounted")
+    return
+  }
+  check(tab.isHidden, "whole chrome projection revealed a hidden tab")
+  check(tab.hitTest(CGPoint(x: 5, y: 5), with: nil) == nil, "hidden tab accepted a hit")
+  #if ACCESSIBILITY_HIDDEN
+    check(tab.accessibilityElementsHidden, "hidden tab exposed accessibility descendants")
+  #endif
+
+  let cover = SceneRevision()
+  cover.header = ExactSceneHeader(revision: 2, whole: 0, roots: 1)
+  cover.children = [1]
+  cover.covered = [ExactSceneCovered(node: 2, whole: 1)]
+  try host.apply(cover)
+  let reveal = SceneRevision()
+  reveal.header = ExactSceneHeader(revision: 3, whole: 0, roots: 1)
+  reveal.children = [1]
+  reveal.removals = [ExactSceneRemoval(table: SceneTable.authored.rawValue, key: 1)]
+  try host.apply(reveal)
+  check(tab.isHidden, "removing display:none overrode chrome coverage")
+
+  let uncover = SceneRevision()
+  uncover.header = ExactSceneHeader(revision: 4, whole: 0, roots: 1)
+  uncover.children = [1]
+  uncover.removals = [ExactSceneRemoval(table: SceneTable.covered.rawValue, key: 2)]
+  try host.apply(uncover)
+  check(!tab.isHidden && host.views[2] === tab, "uncovered tab did not return in place")
+  check(tab.hitTest(CGPoint(x: 5, y: 5), with: nil) != nil, "visible tab rejected a hit")
+  #if ACCESSIBILITY_HIDDEN
+    check(!tab.accessibilityElementsHidden, "visible tab retained accessibility suppression")
+  #endif
+  let hide = SceneRevision()
+  hide.header = ExactSceneHeader(revision: 5, whole: 0, roots: 1)
+  hide.children = [1]
+  hide.roles = [hidden]
+  try host.apply(hide)
+  check(tab.isHidden, "authored-only update missed descendant")
+  let move = SceneRevision()
+  move.header = ExactSceneHeader(revision: 6, whole: 0, roots: 2)
+  move.children = [1, 2]
+  move.nodes = [first.nodes[0]]
+  try host.apply(move)
+  check(!tab.isHidden, "tab moved to root retained hidden ancestor")
+}
+
 @main
 @MainActor
 struct ReadoutApplierProbeMain {
@@ -507,6 +572,7 @@ struct ReadoutApplierProbeMain {
     var failures: [String] = []
     func check(_ ok: Bool, _ msg: String) { if !ok { failures.append(msg) } }
 
+    try! checkHiddenTabs(check)
     let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
     let host = SessionView(frame: window.bounds)
     window.addSubview(host)
