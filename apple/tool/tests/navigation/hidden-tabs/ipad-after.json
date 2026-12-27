@@ -1,0 +1,33 @@
+{
+  "source": "06b013b9cf4199c4bf07d71cda48b691993dbb5c",
+  "probe": "06b013b9cf4199c4bf07d71cda48b691993dbb5c",
+  "destination": {
+    "architecture": "arm64",
+    "deviceId": "6D1C1120-90BA-412D-AC0B-1B654F4AED0A",
+    "deviceName": "iPad Pro 11-inch (M5)",
+    "modelName": "iPad Pro 11-inch (M5)",
+    "osBuildNumber": "24B8117",
+    "osVersion": "27.2",
+    "platform": "iOS Simulator"
+  },
+  "build": "succeeded",
+  "resultBundle": "Test-WawonaProductUITests-2026.12.26_19-56-06--0800.xcresult",
+  "consoleSHA256": "6bf72d88b336e4b9538ae888d7d598459e16142d67ae46d5aa7d176ee7fb01c7",
+  "counts": {
+    "expectedFailures": 0,
+    "failed": 0,
+    "notRun": 0,
+    "passed": 1,
+    "skipped": 0,
+    "total": 1
+  },
+  "results": [
+    {
+      "displayName": "testTransitions()",
+      "errorMessages": [],
+      "identifier": "HiddenTabs/testTransitions()",
+      "state": "Passed",
+      "targetName": "WawonaProductUITests"
+    }
+  ]
+}
