@@ -84,7 +84,7 @@ fn menu_interaction_predicate_only_scans_when_a_provider_is_selected() {
             enable(&mut hooks, &plan);
             hooks.emit(&mut out);
             assert!(
-                out.contains("@MainActor func hasMenuInteraction(_ view: UIView) -> Bool { view.interactions.contains { $0 is UIContextMenuInteraction || $0 is UIEditMenuInteraction } }"),
+                out.contains(include_str!("../../../swift/MenuInteraction.swift")),
                 "{name} (tier2={tier2}):\n{out}"
             );
             let expected = if tier2 {
@@ -144,4 +144,22 @@ fn invoker_code_is_selected_independently_of_dialogs() {
             "{button}"
         );
     }
+}
+
+#[test]
+fn generated_menu_interaction_availability() {
+    let mut out = String::new();
+    swift_hooks::SwiftHooks {
+        native_views: true,
+        ..Default::default()
+    }
+    .emit(&mut out);
+    let start = out.find("@MainActor func hasMenuInteraction(").unwrap();
+    let hook = &out[start..];
+    let hook = &hook[..hook.find("\n}\n").unwrap() + 3];
+    assert!(hook.contains("interaction is UIContextMenuInteraction"));
+    assert!(hook.contains("if #available(iOS 16, *) { return interaction is UIEditMenuInteraction }"));
+    assert!(hook.contains("return interaction is UITextInteraction"));
+    // Isolate the emitted declaration for the SDK link probe.
+    println!("\n// BEGIN MENU PROBE\nimport UIKit\n{hook}// END MENU PROBE");
 }
