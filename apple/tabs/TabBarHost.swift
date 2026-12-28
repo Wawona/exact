@@ -740,6 +740,9 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
           if spec.isSearch && !searchAssigned {
             searchAssigned = true
             let st = UISearchTab { _ in vc }
+            #if os(iOS)
+              if #available(iOS 26.0, *) { st.automaticallyActivatesSearch = true }
+            #endif
             st.title = title
             st.image = img
             tab = st

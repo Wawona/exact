@@ -401,7 +401,8 @@ func prepareHeaderSearch(
     search.delegate = search.events
     controller.definesPresentationContext = true
     #if os(iOS)
-      // A tab-owned navigation item must keep its editor above the catalog.
+      // Keep catalog search above its list. A selected search tab can instead
+      // integrate its autofocus field with the system tab bar.
       // Automatic toolbar placement can put the field under the floating tabs.
       // Header binding precedes tab controller attachment on the first frame.
       if #available(iOS 26.0, *),
@@ -410,9 +411,16 @@ func prepareHeaderSearch(
           return bar?.outlet == entry.outlet
         })
       {
-        item.searchBarPlacementAllowsToolbarIntegration = false
+        let integrated = node.flags & SceneFlag.autofocus != 0 && scene.all.contains { id in
+          guard let tab: ExactSceneTabBarItem = scene.row(id, .tabbaritem),
+            tab.flags & 5 == 5,
+            let bar: ExactSceneTabBar = scene.row(tab.bar, .tabbar)
+          else { return false }
+          return bar.outlet == entry.outlet
+        }
+        item.searchBarPlacementAllowsToolbarIntegration = integrated
         item.searchBarPlacementAllowsExternalIntegration = false
-        item.preferredSearchBarPlacement = .stacked
+        item.preferredSearchBarPlacement = integrated ? .automatic : .stacked
       }
     #endif
     item.hidesSearchBarWhenScrolling = false
