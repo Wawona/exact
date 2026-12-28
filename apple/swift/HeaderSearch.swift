@@ -400,6 +400,15 @@ func prepareHeaderSearch(
     search.searchBar.delegate = search.events
     search.delegate = search.events
     controller.definesPresentationContext = true
+    #if os(iOS)
+      // A tab-owned navigation item must keep its editor above the catalog.
+      // Automatic toolbar placement can put the field under the floating tabs.
+      if #available(iOS 26.0, *), tabBarOwnsOutletHook(host, entry.outlet) {
+        item.searchBarPlacementAllowsToolbarIntegration = false
+        item.searchBarPlacementAllowsExternalIntegration = false
+        item.preferredSearchBarPlacement = .stacked
+      }
+    #endif
     item.hidesSearchBarWhenScrolling = false
     item.searchController = search
     let editor = search.searchBar.searchTextField

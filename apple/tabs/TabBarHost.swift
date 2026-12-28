@@ -622,7 +622,9 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
         mountTarget = parent
       } else if let existingNav = session.navigation[outlet],
         let navParent = existingNav.view.superview,
-        navParent !== tbc.view,
+        // A split introduces UIKit wrappers between the stack and the slot.
+        // Mounting the tab controller in any of its descendants forms a layer cycle.
+        !navParent.isDescendant(of: tbc.view),
         !slotControllers.contains(where: { $0.view === navParent })
       {
         mountTarget = navParent
