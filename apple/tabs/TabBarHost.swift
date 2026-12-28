@@ -368,7 +368,16 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
     if let session, releasedAccessory != 0, session.views[releasedAccessory] != nil {
       session.mount(releasedAccessory, ordering: true, framing: true)
     }
-    let restoreNav: (UINavigationController) -> Void = { nav in
+    // An identifier refresh can rebuild the tab controller during rotation.
+    // Restore each split once, without pulling out the primary or secondary.
+    var restored = Set<ObjectIdentifier>()
+    let restoreNav: (UINavigationController) -> Void = { column in
+      #if NAVIGATION
+        let nav = columnContainer(column)
+      #else
+        let nav = column
+      #endif
+      guard restored.insert(ObjectIdentifier(nav)).inserted else { return }
       Self.detachController(nav)
       guard let session else { return }
       if let owner = session.hostViewController() {
