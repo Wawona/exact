@@ -687,7 +687,8 @@ extension SessionView {
     var reveal = false
     if let entry, let snapshot {
       // UIKit reads the title and subtitle before attaching the controller.
-      let row = projectChromeTitle(destination, entry.node, in: snapshot, on: nav.navigationBar)
+      let row = projectChromeTitle(destination, entry.node, in: snapshot, on: nav.navigationBar,
+        expanded: splitColumnCount(entry.outlet) > 1)
       if !nav.viewControllers.isEmpty {
         bindChromeBackItem(destination, routeNode: entry.node, chrome: row)
       }
@@ -701,11 +702,12 @@ extension SessionView {
 
   @discardableResult
   func projectChromeTitle(
-    _ c: UIViewController, _ node: UInt32, in scene: Snapshot, on bar: UINavigationBar
+    _ c: UIViewController, _ node: UInt32, in scene: Snapshot, on bar: UINavigationBar,
+    expanded: Bool = false
   ) -> ExactSceneChrome? {
     let row = chrome(node)
     if !arrangementOwnsBar(self, c) {
-      c.navigationItem.largeTitleDisplayMode = row?.large == 1 ? .always : .never
+      c.navigationItem.largeTitleDisplayMode = !expanded && row?.large == 1 ? .always : .never
     }
     syncBlankLargeTitle(self, c, node)
     let key = ObjectIdentifier(c)
@@ -813,14 +815,17 @@ extension SessionView {
     if hidden && !pending && !nav.isNavigationBarHidden {
       nav.setNavigationBarHidden(true, animated: false)
     }
+    // A split already has a navigation row for each column. Keep the title
+    // in that row. Re-evaluate on collapse so the stack regains large titles.
+    let expanded = column && entries.first.map { splitColumnCount($0.outlet) > 1 } == true
     nav.navigationBar.prefersLargeTitles =
-      results != nil || entries.contains { chrome($0.node)?.large == 1 }
+      results != nil || (!expanded && entries.contains { chrome($0.node)?.large == 1 })
       || (nav.navigationBar.prefersLargeTitles && arrangementOwnsBar(self, nav))
     let zeroIsView = column && allowZeroScrollSeed()
     for entry in entries {
       guard let c = controllers[entry.visit] else { continue }
       if column { worked("chrome", entry.node) }
-      let r = projectChromeTitle(c, entry.node, in: s, on: nav.navigationBar)
+      let r = projectChromeTitle(c, entry.node, in: s, on: nav.navigationBar, expanded: expanded)
       #if os(iOS)
         // Extend opaque detail paint through the safe margins without widening
         // the document or moving interactive content under a sensor housing.
