@@ -421,6 +421,16 @@ func prepareHeaderSearch(
         item.searchBarPlacementAllowsToolbarIntegration = integrated
         item.searchBarPlacementAllowsExternalIntegration = false
         item.preferredSearchBarPlacement = integrated ? .automatic : .stacked
+      } else if #available(iOS 16.0, *), host.traitCollection.userInterfaceIdiom == .pad,
+        entry.column == 0, node.flags & SceneFlag.autofocus == 0,
+        scene.all.contains(where: { id in
+          let bar: ExactSceneTabBar? = scene.row(id, .tabbar)
+          return bar?.outlet == entry.outlet
+        })
+      {
+        // An inline field can keep its former full-width allocation when
+        // selection opens the second column, clipping the native Cancel action.
+        item.preferredSearchBarPlacement = .stacked
       }
     #endif
     item.hidesSearchBarWhenScrolling = false
