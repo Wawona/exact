@@ -91,6 +91,10 @@ authorized runtimes when available. Measure first useful content and chrome
 against stock native references at matching size, OS and appearance. Do not
 shrink input targets, remove features, or count compile-only receipts as
 runtime proof.
+Equivalent collection presentations share a native inset and row-width policy,
+full selection and hit-target geometry, icon/text alignment and semantic role
+identity. Measure rendered frames in matching host, size class, appearance and
+safe area; shaped screens use the same shape-aware envelope, not fixed widths.
 
 *Checked by:* seeded explorer schedules, each failure kept as a test; accessibility read from outside the process (LLP 1172.015 E4); review of per-OS visual and density receipts, including explicit unavailable runtimes.
 
