@@ -76,34 +76,45 @@ import UIKit
       stringBytes { exact_snapshot_side_text(scene.raw, SceneTable.entry.rawValue, visit, $0) }
     }
     if scroll != 0 {
-      for section in scene.children(scroll) {
-        for card in scene.children(section) {
-          for id in scene.children(card) {
-            guard let site: ExactSceneSite = scene.row(id, .site), site.grouped_edges & 1 != 0
-            else {
-              continue
-            }
-            cards.insert(card)
-            guard let href: ExactSceneHref = scene.row(id, .href), href.external == 0 else {
-              continue
-            }
-            if let path, !path.isEmpty,
-              path
-                == stringBytes({
-                  exact_snapshot_side_text(scene.raw, SceneTable.href.rawValue, UInt64(id), $0)
-                })
-            {
-              matches.append(id)
-            }
-            let children = scene.children(id)
-            if children.count > 1, let tail = children.last,
-              let child = scene.node(tail), groupedSymbol(scene, child),
-              host.currentImageSource(scene, tail) == "chevron.forward",
-              let arrow = host.views[tail], !arrow.isHidden || disclosures[tail] === arrow
-            {
-              arrows[tail] = arrow
-            }
+      // A catalog can put controls and a list inside the same scroll owner.
+      // Use the grouped row's parent, independent of intervening layout wrappers.
+      for id in scene.subtree([scroll]) {
+        guard let site: ExactSceneSite = scene.row(id, .site), site.grouped_edges & 1 != 0,
+          let card = UInt32(exactly: scene.parent(id))
+        else { continue }
+        let href: ExactSceneHref? = scene.row(id, .href)
+        let internalLink = href?.external == 0
+        let direct =
+          UInt32(exactly: scene.parent(card)).map {
+            scene.parent($0) == Int64(scroll)
+          } == true
+        #if ACCESSIBILITY
+          let selected = stateTraits(host.accessState(id)).contains(.selected)
+        #else
+          let selected = false
+        #endif
+        guard direct || internalLink || selected else { continue }
+        cards.insert(card)
+        if internalLink {
+          if let path, !path.isEmpty,
+            path
+              == stringBytes({
+                exact_snapshot_side_text(scene.raw, SceneTable.href.rawValue, UInt64(id), $0)
+              })
+          {
+            matches.append(id)
           }
+        } else if selected && destination != nil {
+          matches.append(id)
+        }
+        guard internalLink else { continue }
+        let children = scene.children(id)
+        if children.count > 1, let tail = children.last,
+          let child = scene.node(tail), groupedSymbol(scene, child),
+          host.currentImageSource(scene, tail) == "chevron.forward",
+          let arrow = host.views[tail], !arrow.isHidden || disclosures[tail] === arrow
+        {
+          arrows[tail] = arrow
         }
       }
     }

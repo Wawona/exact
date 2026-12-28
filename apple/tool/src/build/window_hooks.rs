@@ -908,11 +908,7 @@ impl super::SwiftHooks {
     }
 
     fn sidebar_lists(&self) -> bool {
-        self.grouped_rows
-            && self.owner.inspector
-            && self.window_host
-            && self.route_split
-            && self.chrome_badges
+        self.grouped_rows && self.window_host && self.route_split && self.chrome_badges
     }
 
     pub(crate) fn select_list_paint(
@@ -1146,3 +1142,21 @@ pub(crate) fn attach_effect_hosts(
 #[cfg(test)]
 #[path = "geometry_tests.rs"]
 mod geometry_tests;
+
+#[test]
+fn grouped_split_sidebar_does_not_require_an_inspector() {
+    let mut hooks = super::SwiftHooks {
+        grouped_rows: true,
+        route_split: true,
+        window_host: true,
+        chrome_badges: true,
+        ..Default::default()
+    };
+    assert!(!hooks.owner.inspector);
+    assert!(hooks.sidebar_lists());
+    hooks.route_split = false;
+    assert!(!hooks.sidebar_lists());
+    hooks.route_split = true;
+    hooks.grouped_rows = false;
+    assert!(!hooks.sidebar_lists());
+}
