@@ -1,0 +1,12 @@
+component Search:
+  state query = ""
+  action search(value: string):
+    query = value
+  action clear:
+    query = ""
+  view:
+    column gap=14 padding=6:
+      input type="search" value=query input=search aria-label="Search" height=44
+      text `Query: ${query}`
+      button press=clear disabled=(query == "") height=44:
+        text "Clear"

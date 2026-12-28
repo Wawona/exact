@@ -84,7 +84,13 @@ private struct WatchContent: View {
 
   @ViewBuilder
   private func control(_ item: WatchItem) -> some View {
-    if let target = item.target {
+    if let target = item.target, item.isField {
+      TextField(item.name, text: Binding(
+        get: { item.title },
+        set: { model.post(.text(target, $0)) }
+      ))
+      .disabled(!item.enabled)
+    } else if let target = item.target {
       Button {
         model.post(.press(target))
       } label: {

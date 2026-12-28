@@ -8,6 +8,7 @@ struct WatchSize: Equatable, Sendable {
 enum WatchEvent: Sendable {
   case size(WatchSize)
   case press(ExactSceneTarget)
+  case text(ExactSceneTarget, String)
   case shown(ExactSceneAcknowledgement)
 }
 
@@ -17,6 +18,7 @@ struct WatchItem: Identifiable, Sendable {
   let title, name: String
   let font: CGFloat
   let target: ExactSceneTarget?
+  let isField: Bool
   let enabled: Bool
   let hidden: Bool
 }
@@ -65,6 +67,8 @@ private final class Session {
   private let raw: UnsafeMutableRawPointer
   private let snapshot: UnsafeMutableRawPointer
   private var size: WatchSize
+  private var searches = Set<UInt32>()
+  private var buttons = Set<UInt32>()
 
   init(data: Data, size: WatchSize, measure: ExactMeasure) throws {
     guard
@@ -94,10 +98,17 @@ private final class Session {
       accepted = exact_session_resize(raw, next.width, next.height, next.font)
       size = next
     case .press(var target):
-      guard exact_snapshot_accepts_target(snapshot, target.node, target.generation) else {
+      guard buttons.contains(target.node), exact_snapshot_accepts_target(snapshot, target.node, target.generation) else {
         return nil
       }
       accepted = exact_session_press(raw, &target) && exact_session_run(raw)
+    case .text(var target, let value):
+      guard searches.contains(target.node), exact_snapshot_accepts_target(snapshot, target.node, target.generation) else { return nil }
+      accepted = value.utf8CString.withUnsafeBufferPointer { bytes in
+        bytes.baseAddress!.withMemoryRebound(to: UInt8.self, capacity: bytes.count) {
+          exact_session_text(raw, &target, $0, bytes.count - 1)
+        }
+      } && exact_session_run(raw)
     case .shown(var ack):
       accepted = exact_session_acknowledge(raw, &ack)
     }
@@ -121,12 +132,17 @@ private final class Session {
     var count = 0
     let all = exact_snapshot_all(snapshot, &count)
     let supported = [SceneTable.text, .font, .label].reduce(UInt64(0)) { $0 | (1 << $1.rawValue) }
+    let fieldHintsBit = UInt64(1) << SceneTable.fieldhints.rawValue
+    searches.removeAll()
+    self.buttons.removeAll()
+    var admittedSearches = Set<UInt32>()
     var origins: [UInt32: CGPoint] = [:]
     var buttons = Set<UInt32>()
     var items = [WatchItem]()
     for id in UnsafeBufferPointer(start: all, count: count) {
       let node = exact_snapshot_node(snapshot, id).pointee
-      guard exact_snapshot_node_table_mask(snapshot, id) & ~supported == 0 else {
+      let allowed = supported | (node.kind == SceneKind.field.rawValue ? fieldHintsBit : 0)
+      guard exact_snapshot_node_table_mask(snapshot, id) & ~allowed == 0 else {
         throw WatchRefusal("Use unstyled text and buttons in the watch trial (node \(id)).")
       }
       let parent = UInt32(exactly: exact_snapshot_parent(snapshot, id))
@@ -135,6 +151,7 @@ private final class Session {
       origins[id] = frame.origin
       let title: String
       let target: ExactSceneTarget?
+      var isField = false
       switch SceneKind(rawValue: node.kind) {
       case .box where node.flags & SceneFlag.pressable == 0:
         continue
@@ -152,18 +169,38 @@ private final class Session {
         else { throw WatchRefusal("Use one text child for watch button \(id).") }
         title = string { exact_snapshot_text(snapshot, child, $0) }
         target = ExactSceneTarget(revision: header.revision, node: id, generation: node.generation)
+      case .field:
+        // A generic editable node is not proof that a search field is safe to expose.
+        guard node.flags & SceneFlag.editable != 0,
+          node.flags & (SceneFlag.fieldReadonly | SceneFlag.fieldMultiline
+            | SceneFlag.fieldChange | SceneFlag.fieldSubmit | SceneFlag.fieldKey
+            | SceneFlag.fieldFocus | SceneFlag.fieldBlur) == 0,
+          (node.flags & SceneFlag.fieldPolicy == 0 || node.flags & SceneFlag.fieldInput != 0),
+          let rawHints = exact_snapshot_row(snapshot, UInt32(SceneTable.fieldhints.rawValue), UInt64(id))
+        else { throw WatchRefusal("Unsupported watch field policy (node \(id), flags \(node.flags), typed row \(exact_snapshot_row(snapshot, UInt32(SceneTable.fieldhints.rawValue), UInt64(id)) != nil)).") }
+        let hints = rawHints.assumingMemoryBound(to: ExactSceneFieldHints.self).pointee
+        guard hints.search == 1, hints.secure == 0, hints.multiple == 0,
+          hints.markdown == 0, hints.selection_change == 0, hints.content_sizing == 0,
+          hints.coloured == 0
+        else { throw WatchRefusal("Only nonsecure single-line search is supported (node \(id)).") }
+        admittedSearches.insert(id)
+        title = string { exact_snapshot_text(snapshot, id, $0) }
+        target = ExactSceneTarget(revision: header.revision, node: id, generation: node.generation)
+        isField = true
       default:
-        throw WatchRefusal("Unsupported watch node \(id). Use boxes, text and buttons.")
+        throw WatchRefusal("Unsupported watch node \(id) kind=\(node.kind) flags=\(node.flags) role=\(exact_snapshot_role(snapshot, id))")
       }
       let name = string { exact_snapshot_name(snapshot, id, $0) }
       let font = exact_snapshot_font(snapshot, id)?.pointee.size ?? size.font
       items.append(
         WatchItem(
           id: id, frame: frame, title: title, name: name,
-          font: CGFloat(font), target: target,
+          font: CGFloat(font), target: target, isField: isField,
           enabled: exact_snapshot_accepts_target(snapshot, id, node.generation),
           hidden: exact_snapshot_inert(snapshot, id)))
     }
+    searches = admittedSearches
+    self.buttons = buttons
     return WatchFrame(items: items, ack: ack)
   }
 }
