@@ -277,9 +277,14 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
                 let parent = reader.superview, reader.isDescendant(of: tbc.view),
                 let (owner, frame) = session.placement(chrome.scroll), owner === parent
               else { continue }
-              let edge = parent.convert(bar, from: tbc.view).minY
-              guard edge > frame.minY, edge < frame.maxY else { continue }
-              let height = edge - frame.minY
+              let occlusion = parent.convert(bar, from: tbc.view)
+              // Viewport scroll terms already include the covered bottom band.
+              // The sidebar can also extend its frame under the navigation bar
+              // after placement. Measure from its mounted origin exactly once.
+              let origin = reader.frame.minY
+              guard occlusion.minY > origin, frame.maxY > occlusion.minY else { continue }
+              let paid = min(occlusion.height, max(0, reader.contentInset.bottom))
+              let height = occlusion.minY + paid - origin
               if abs(reader.frame.height - height) > 0.5 {
                 reader.frame.size.height = height
               }
