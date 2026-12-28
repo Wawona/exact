@@ -30,12 +30,20 @@ private final class DetailSplit: UISplitViewController, UISplitViewControllerDel
 
   func share(_ primary: UINavigationController, frames: [CGRect]) -> Bool {
     guard adjacentSplitColumns(frames), let parent, let host,
-      sidebar === primary || (primary.parent === parent && primary.view.superview === host)
+      sidebar === primary
+        || (primary.parent === parent && primary.view.superview === view.superview)
     else {
       releaseSidebar()
       return false
     }
     let frame = frames[0].union(frames[1])
+    if phoneSplitFits(host) && host.traitCollection.horizontalSizeClass == .compact {
+      if traitOverrides.horizontalSizeClass != .regular {
+        traitOverrides.horizontalSizeClass = .regular
+      }
+    } else if traitOverrides.contains(UITraitHorizontalSizeClass.self) {
+      traitOverrides.remove(UITraitHorizontalSizeClass.self)
+    }
     if traitCollection.horizontalSizeClass != .regular {
       // UIKit can publish compact traits before it collapses or the columns resize.
       if sidebar === primary && (!isCollapsed || frame.width > host.bounds.width.rounded(.up)) {
@@ -59,7 +67,7 @@ private final class DetailSplit: UISplitViewController, UISplitViewControllerDel
       primary.willMove(toParent: nil)
       primary.view.removeFromSuperview()
       primary.removeFromParent()
-      preferredDisplayMode = .automatic
+      preferredDisplayMode = phoneSplitFits(host) ? .oneBesideSecondary : .automatic
       displayModeButtonVisibility = .automatic
       presentsWithGesture = true
       setViewController(primary, for: .primary)
@@ -78,7 +86,7 @@ private final class DetailSplit: UISplitViewController, UISplitViewControllerDel
     displayModeButtonVisibility = .never
     presentsWithGesture = false
     parent.addChild(primary)
-    host.addSubview(primary.view)
+    (view.superview ?? host).addSubview(primary.view)
     primary.didMove(toParent: parent)
   }
 
@@ -264,7 +272,7 @@ private func adjacentSplitColumns(_ frames: [CGRect]) -> Bool {
 @MainActor func emptyDetailFrames(
   _ host: SessionView, outlet: UInt32, searching: Bool, projected: () -> [CGRect]
 ) -> [CGRect]? {
-  let regular = host.traitCollection.horizontalSizeClass == .regular
+  let regular = host.traitCollection.horizontalSizeClass == .regular || phoneSplitFits(host)
   guard #available(iOS 26.0, *), regular || searching,
     let primary = host.navigation[outlet], primary.viewControllers.count == 1,
     let tag = primary.topViewController?.viewIfLoaded?.tag, let id = UInt32(exactly: tag),
@@ -388,3 +396,6 @@ private func refreshSidebar(
 
 private func refreshInspectorPaint(_: some UIView, _: UINavigationController, _: ExactSceneEntry?) {
 }
+
+// Inspector-only hosts can omit the authored split presenter.
+private func phoneSplitFits<T: UIView>(_ host: T) -> Bool { false }

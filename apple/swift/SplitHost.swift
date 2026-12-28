@@ -1,8 +1,22 @@
 import UIKit
 
+// Let an authored split project columns on a short phone screen only when
+// the unobscured width can accommodate two readable panes. The engine
+// still enforces the route's preferred and minimum pane geometry.
+@MainActor
+func phoneSplitFits(_ host: SessionView) -> Bool {
+  guard #available(iOS 26.0, *), host.traitCollection.userInterfaceIdiom == .phone,
+    host.traitCollection.verticalSizeClass == .compact,
+    host.bounds.width > host.bounds.height
+  else { return false }
+  let insets = host.safeAreaInsets
+  let pane = UIFontMetrics.default.scaledValue(for: 280, compatibleWith: host.traitCollection)
+  return host.bounds.width - insets.left - insets.right >= 2 * max(280, pane)
+}
+
 @MainActor
 func splitPreference(_ host: SessionView) -> UInt32 {
-  host.traitCollection.horizontalSizeClass == .compact ? 1 << 30 : 0
+  host.traitCollection.horizontalSizeClass == .compact && !phoneSplitFits(host) ? 1 << 30 : 0
 }
 
 /// Instance-owned adaptive multi-column split presenter (`LLP 1212.000` D2, `LLP 1212.003` D2; `P9`).
@@ -132,7 +146,7 @@ final class SplitHost {
       let primary = col == 0 ? view.navigation[outlet] : nil
       let nav =
         primary ?? self.nav(outlet: outlet, column: col)
-        ?? makeNav(makeNavController(outlet), in: view, frame: frame)
+        ?? makeNav(makeNavController(outlet), in: view, outlet: outlet, frame: frame)
       if primary == nil { columnNavs[key(outlet, col)] = nav }
       let visible = view.columnStack(stack, on: nav, column: col)
       guard nav.viewControllers != visible else { continue }
@@ -195,7 +209,7 @@ final class SplitHost {
       if secondary == nil {
         activeColumns[outlet] = [0, 1]
         let navigation = makeNav(
-          view.makeNavigationController(outlet: outlet), in: view, frame: frames[1])
+          view.makeNavigationController(outlet: outlet), in: view, outlet: outlet, frame: frames[1])
         columnNavs[key(outlet, 1)] = navigation
         showEmptyDetail(in: navigation)
       }
@@ -268,12 +282,14 @@ final class SplitHost {
   }
 
   private func makeNav(
-    _ nav: UINavigationController, in view: SessionView, frame: CGRect
+    _ nav: UINavigationController, in view: SessionView, outlet: UInt32, frame: CGRect
   ) -> UINavigationController {
     nav.delegate = view
     let host = makeColumnContainer(view, nav)
-    view.hostViewController()?.addChild(host)
-    view.addSubview(host.view)
+    let primary = view.navigation[outlet]
+    let slot = primary?.tabBarController == nil ? nil : primary?.parent
+    (slot ?? view.hostViewController())?.addChild(host)
+    (slot?.view ?? view).addSubview(host.view)
     host.view.frame = frame
     host.didMove(toParent: host.parent)
     if host !== nav { host.view.layoutIfNeeded() }
