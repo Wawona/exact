@@ -38,7 +38,10 @@ private final class DetailSplit: UISplitViewController, UISplitViewControllerDel
     }
     let frame = frames[0].union(frames[1])
     if phoneSplitFits(host) && host.traitCollection.horizontalSizeClass == .compact {
-      if traitOverrides.horizontalSizeClass != .regular {
+      // UIKit raises an exception when a trait with no override is read.
+      if !traitOverrides.contains(UITraitHorizontalSizeClass.self)
+        || traitOverrides.horizontalSizeClass != .regular
+      {
         traitOverrides.horizontalSizeClass = .regular
       }
     } else if traitOverrides.contains(UITraitHorizontalSizeClass.self) {

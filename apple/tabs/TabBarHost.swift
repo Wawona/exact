@@ -598,7 +598,7 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
   private func ensureTabController(
     tbc: UITabBarController, outlet: UInt32, on session: SessionView
   ) {
-    let mountTarget: UIView
+    var mountTarget: UIView
     var routeSibling: UIView?
     #if NAVIGATION
       // The adopted stack's superview is a UIKit slot, not its scene parent.
@@ -636,6 +636,17 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
       mountTarget = session
     #endif
 
+    // UIKit detaches inactive slots. An ancestor check against the tab bar
+    // alone misses their split wrappers until the next selection reattaches them.
+    if mountTarget.isDescendant(of: tbc.view)
+      || slotControllers.contains(where: { slot in
+        guard let root = slot.viewIfLoaded else { return false }
+        return mountTarget.isDescendant(of: root)
+      })
+    {
+      mountTarget = session
+      routeSibling = nil
+    }
     mountParent = mountTarget
     // The scene assigns a paint rank to the outlet. Its native replacement must share it.
     tbc.view.layer.zPosition = routeSibling?.layer.zPosition ?? 0
