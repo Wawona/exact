@@ -5738,6 +5738,16 @@
       "tags-all",
       "circlebadge.2",
       "M9 12a5 5 0 1 0 10 0 5 5 0 1 0-10 0ZM5 12a5 5 0 1 0 10 0 5 5 0 1 0-10 0Z"
+    ],
+    [
+      "display",
+      "display",
+      "M3 4h18a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1ZM8 20h8M12 17v3"
+    ],
+    [
+      "cpu",
+      "cpu",
+      "M7 7h10v10H7ZM10 10h4v4h-4ZM9 3v4M15 3v4M9 17v4M15 17v4M3 9h4M3 15h4M17 9h4M17 15h4"
     ]
   ],
   "symbolAliases": [
