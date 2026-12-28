@@ -264,8 +264,8 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
       session.layoutSplitColumns(outletNode)
       #if os(iOS) && NAV_CHROME
         // The scene sizes a route relative to the outlet. A split places its
-        // reader below the column's own navigation bar. Clip only the native
-        // viewport to the bottom tab edge, preserving the scrollable extent.
+        // reader below the column's own navigation bar. Reserve the bottom
+        // band once via the existing scroll terms, preserving document size.
         if !hidden, !tbc.tabBar.isHidden, tbc.view.window != nil,
           session.splitColumnCount(outletNode) > 1
         {
@@ -283,10 +283,16 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
               // after placement. Measure from its mounted origin exactly once.
               let origin = reader.frame.minY
               guard occlusion.minY > origin, frame.maxY > occlusion.minY else { continue }
-              let paid = min(occlusion.height, max(0, reader.contentInset.bottom))
-              let height = occlusion.minY + paid - origin
+              // The same obstruction moves between contentInset and UIKit's
+              // automatic adjustment when the reader touches the bottom edge.
+              // Never use either changing inset as input to its own frame.
+              let height = min(frame.maxY, occlusion.maxY) - origin
               if abs(reader.frame.height - height) > 0.5 {
+                let atTop = abs(reader.contentOffset.y + reader.adjustedContentInset.top) <= 0.5
                 reader.frame.size.height = height
+                if atTop && !reader.isTracking && !reader.isDragging && !reader.isDecelerating {
+                  reader.contentOffset.y = -reader.adjustedContentInset.top
+                }
               }
             }
           }
