@@ -621,9 +621,9 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
       // On a landscape cold launch UIKit has already adopted the primary
       // navigation stack. Its wrapper belongs to the split, not the screen
       // that owns the tab bar. Mount only in that screen's scene hierarchy.
-      let owner = session.hostViewController()
+      let screenOwner = session.hostViewController()
       let candidate = routeSibling?.superview ?? session.placement(outlet)?.0 ?? session
-      if candidate.isDescendant(of: session), session.hostViewController(for: candidate) === owner {
+      if candidate.isDescendant(of: session), session.hostViewController(for: candidate) === screenOwner {
         mountTarget = candidate
       } else {
         routeSibling = nil
