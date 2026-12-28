@@ -717,8 +717,12 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
     if structureChanged {
       // Detach adopted navigation controllers before replacing slotControllers so UIKit
       // never orphans them inside discarded slot view controllers.
-      if let nav = adoptedNav { Self.detachController(nav) }
-      for sec in adoptedSecondaryNavs { Self.detachController(sec) }
+      // A width change can rebuild tabs after the split already owns both columns.
+      // Leave its children intact. adoptOutletNav moves the whole split to the new slot.
+      for nav in [adoptedNav].compactMap({ $0 }) + adoptedSecondaryNavs
+      where slotControllers.contains(where: { $0 === nav.parent }) {
+        Self.detachController(nav)
+      }
       detachInactiveSlotNavs(except: adoptedNav)
       slotControllers = items.map { _ in
         let vc = UIViewController()
