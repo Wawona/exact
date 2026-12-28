@@ -618,18 +618,16 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
           at = scene.parent(UInt32(at))
         }
       }
-      if let parent = routeSibling?.superview {
-        mountTarget = parent
-      } else if let existingNav = session.navigation[outlet],
-        let navParent = existingNav.view.superview,
-        // A split introduces UIKit wrappers between the stack and the slot.
-        // Mounting the tab controller in any of its descendants forms a layer cycle.
-        !navParent.isDescendant(of: tbc.view),
-        !slotControllers.contains(where: { $0.view === navParent })
-      {
-        mountTarget = navParent
+      // On a landscape cold launch UIKit has already adopted the primary
+      // navigation stack. Its wrapper belongs to the split, not the screen
+      // that owns the tab bar. Mount only in that screen's scene hierarchy.
+      let owner = session.hostViewController()
+      let candidate = routeSibling?.superview ?? session.placement(outlet)?.0 ?? session
+      if candidate.isDescendant(of: session), session.hostViewController(for: candidate) === owner {
+        mountTarget = candidate
       } else {
-        mountTarget = session.placement(outlet)?.0 ?? session
+        routeSibling = nil
+        mountTarget = session
       }
     #else
       let _ = outlet
