@@ -245,6 +245,17 @@ extension SessionView: UINavigationControllerDelegate, UISheetPresentationContro
         if nav.topViewController == nil, hidesNavigationBar(self, group) {
           nav.isNavigationBarHidden = true
         }
+        #if NAV_CHROME
+          // Like a push, the first visible stack needs its title before UIKit
+          // lays out the navigation bar. Late binding can leave a blank large title.
+          if nav.topViewController == nil, !nav.isNavigationBarHidden,
+            let entry = group.last, let top = stack.last, controllers[entry.visit] === top,
+            chrome(entry.node)?.large == 1
+          {
+            nav.navigationBar.prefersLargeTitles = true
+            projectChromeTitle(top, entry.node, in: snapshot, on: nav.navigationBar)
+          }
+        #endif
         nav.setViewControllers(stack, animated: false)
       }
       nav.view.layoutIfNeeded()
