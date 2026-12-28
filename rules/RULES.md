@@ -96,6 +96,15 @@ full selection and hit-target geometry, icon/text alignment and semantic role
 identity. Measure rendered frames in matching host, size class, appearance and
 safe area; shaped screens use the same shape-aware envelope, not fixed widths.
 
+Wearable lists support edge-aware, scroll-driven row morphing in native styles
+appropriate to OS and actual screen geometry. Use the shared collection envelope;
+expand toward the center and narrow near edges without distorting text or losing
+input reachability. Host-native presentation and scroll state own the effect, not
+duplicated app logic. Retain reduced-motion/accessibility alternatives, stable
+identity, responsive input and bounded frame work. Measure geometry and real
+scrolling at center and edges, not just static masks; qualify native devices
+and Web diagnostic profiles separately.
+
 *Checked by:* seeded explorer schedules, each failure kept as a test; accessibility read from outside the process (LLP 1172.015 E4); review of per-OS visual and density receipts, including explicit unavailable runtimes.
 
 ## P17. General forms, one way to say each thing
