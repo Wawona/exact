@@ -279,6 +279,11 @@ private func adjacentSplitColumns(_ frames: [CGRect]) -> Bool {
     let entry = host.entryByNode[id], entry.outlet == outlet,
     host.routeSplitWidths()[entry.route] != nil
   else { return nil }
+  // A chromeless root has no sidebar to pair with an empty inspector.
+  // A selected detail still follows the engine's explicit column projection.
+  if let chrome: ExactSceneChrome = host.snapshot?.row(entry.node, .chrome), chrome.bar == 2 {
+    return nil
+  }
   let frames = projected()
   let adjacent = adjacentSplitColumns(frames)
   // The projection can disappear before collapse or return after expansion.
