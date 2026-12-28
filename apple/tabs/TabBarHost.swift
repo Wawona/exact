@@ -263,6 +263,13 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
       // A root with no selection can acquire an empty detail on rotation.
       session.layoutSplitColumns(outletNode)
       #if os(iOS) && NAV_CHROME
+        // On first presentation applyBar can run before the split has
+        // mounted its sidebar. Recheck the reader with its final origin.
+        if #available(iOS 26.0, *), session.splitColumnCount(outletNode) > 1 {
+          for entry in session.entryGroups()[outletNode] ?? [] where entry.column == 0 {
+            session.reconcileSplitTitle(entry)
+          }
+        }
         // The scene sizes a route relative to the outlet. A split places its
         // reader below the column's own navigation bar. Reserve the bottom
         // band once via the existing scroll terms, preserving document size.

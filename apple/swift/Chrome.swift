@@ -779,6 +779,26 @@ extension SessionView {
   private func scrollEnd(_ reader: UIScrollView) -> CGFloat {
     reader.contentSize.height + reader.adjustedContentInset.bottom - reader.bounds.height
   }
+  #if os(iOS)
+    // UIKit can host a large title in the top reader. A reader mounted
+    // below fixed controls would clip that title above its own bounds.
+    private func clipsLargeTitle(_ c: UIViewController, _ reader: UIScrollView) -> Bool {
+      guard #available(iOS 26.0, *), c.navigationItem.largeTitleDisplayMode == .always,
+        reader.clipsToBounds, let page = c.viewIfLoaded, reader.isDescendant(of: page)
+      else { return false }
+      return reader.convert(reader.bounds, to: page).minY > page.bounds.minY + 0.5
+    }
+
+    func reconcileSplitTitle(_ entry: ExactSceneEntry) {
+      guard #available(iOS 26.0, *), let c = controllers[entry.visit],
+        c.navigationController?.topViewController === c, !arrangementOwnsBar(self, c),
+        let reader = c.contentScrollView(for: .top), clipsLargeTitle(c, reader)
+      else { return }
+      c.setContentScrollView(nil, for: .top)
+      c.navigationController?.navigationBar.setNeedsLayout()
+    }
+  #endif
+
   func applyBar(
     _ nav: UINavigationController, _ entries: [ExactSceneEntry], _ s: Snapshot,
     column: Bool = false, deferHidden: (Bool) -> Bool = { _ in false }
@@ -817,16 +837,7 @@ extension SessionView {
       if !arrangementOwnsBar(self, c) {
         var reader = scroll ?? nativeRootScrollView(self, views[entry.node] ?? c.viewIfLoaded)
         #if os(iOS)
-          // UIKit can install its large title inside the top-edge scroll view.
-          // A clipped list below fixed controls cannot host that title. Leave
-          // scroll clipping intact and let the navigation bar own it instead.
-          if #available(iOS 26.0, *), c.navigationItem.largeTitleDisplayMode == .always,
-            let candidate = reader, candidate.clipsToBounds, let page = c.viewIfLoaded,
-            candidate.isDescendant(of: page),
-            candidate.convert(candidate.bounds, to: page).minY > page.bounds.minY + 0.5
-          {
-            reader = nil
-          }
+          if let readerView = reader, clipsLargeTitle(c, readerView) { reader = nil }
         #endif
         // When a fitting document first gains travel, UIKit can anchor its
         // old bottom to the new bottom. It was resting at the top as well.
