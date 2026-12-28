@@ -238,7 +238,7 @@ pub(crate) const fn disposition(id: PropId) -> Disposition {
         P::KeepMounted => Elsewhere("windowed rows retain requested keys"),
         P::IntersectMargin => Attribute("data-exact-intersect-margin", Printer::String, Target::Any),
         P::ReachMargin => List("data-exact-margin", Printer::String),
-        P::ButtonStyle => Inert("native button appearance is supplied by authored CSS on the web"),
+        P::ButtonStyle => Attribute("data-exact-button-style", Printer::String, Target::HtmlButton),
         P::Destructive => Attribute("data-destructive", Printer::Boolean, Target::HtmlButton),
         P::GroupedRowSeparator => GroupedRow(crate::grouped::ROW),
         P::ListStyle => Attribute(crate::grouped::LIST, Printer::String, Target::Any),
