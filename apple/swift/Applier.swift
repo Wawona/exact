@@ -756,6 +756,23 @@ final class SessionView: UIView {
         if view is UITabBar, let element { return element }
         node = view.superview
       }
+      // Integrated search places its native controls beside the tab bar.
+      // Route through the same published chrome as the accessibility tree.
+      func control(in view: UIView) -> UIControl? {
+        guard !view.isHidden, !view.accessibilityElementsHidden, view.alpha > 0.01,
+          view.window === window, view.bounds.contains(view.convert(point, from: self))
+        else { return nil }
+        if let item = view as? UIControl, item.isAccessibilityElement, item.isEnabled {
+          return item
+        }
+        for child in view.subviews.reversed() {
+          if let item = control(in: child) { return item }
+        }
+        return nil
+      }
+      for case let root as UIView in appendTabBarAccessibility(self, []).reversed() {
+        if let item = control(in: root) { return item }
+      }
       return super.accessibilityHitTest(point, event: event)
     }
   #endif

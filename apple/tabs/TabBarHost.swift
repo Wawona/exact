@@ -262,6 +262,31 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
     #if NAVIGATION
       // A root with no selection can acquire an empty detail on rotation.
       session.layoutSplitColumns(outletNode)
+      #if os(iOS) && NAV_CHROME
+        // The scene sizes a route relative to the outlet. A split places its
+        // reader below the column's own navigation bar. Clip only the native
+        // viewport to the bottom tab edge, preserving the scrollable extent.
+        if !hidden, !tbc.tabBar.isHidden, tbc.view.window != nil,
+          session.splitColumnCount(outletNode) > 1
+        {
+          let bar = tbc.tabBar.convert(tbc.tabBar.bounds, to: tbc.view)
+          if bar.width > bar.height, bar.midY > tbc.view.bounds.midY {
+            for entry in session.entryGroups()[outletNode] ?? [] {
+              guard let chrome = session.chrome(entry.node), chrome.mode != 2,
+                let reader = session.views[chrome.scroll] as? UIScrollView,
+                let parent = reader.superview, reader.isDescendant(of: tbc.view),
+                let (owner, frame) = session.placement(chrome.scroll), owner === parent
+              else { continue }
+              let edge = parent.convert(bar, from: tbc.view).minY
+              guard edge > frame.minY, edge < frame.maxY else { continue }
+              let height = edge - frame.minY
+              if abs(reader.frame.height - height) > 0.5 {
+                reader.frame.size.height = height
+              }
+            }
+          }
+        }
+      #endif
       if session.splitColumnCount(outletNode) <= 1, let nav = adoptedNav,
         let container = activeContainerController(in: tbc)
       {
@@ -341,25 +366,6 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
     let whole = target.bounds
     guard whole.width > 0, whole.height > 0 else { return nil }
     var topInset = max(0, safe.minY - whole.minY)
-    var bottomInset = max(0, whole.maxY - safe.maxY)
-    #if os(iOS) && NAVIGATION && NAV_CHROME
-      // The tab container knows the bottom obstruction but not the navigation
-      // bars inside a split. Measure both edges in the same coordinate space.
-      if multiColumn, !hidden, !tbc.tabBar.isHidden, target.window != nil {
-        let bar = tbc.tabBar.convert(tbc.tabBar.bounds, to: target)
-        if bar.width > bar.height, bar.midY > whole.midY, bar.minY < whole.maxY {
-          bottomInset = max(bottomInset, whole.maxY - bar.minY)
-          for nav in [adoptedNav].compactMap({ $0 }) + adoptedSecondaryNavs {
-            guard let page = nav.topViewController?.viewIfLoaded, page.window === target.window,
-              !nav.isNavigationBarHidden else { continue }
-            let region = page.convert(page.safeAreaLayoutGuide.layoutFrame, to: target)
-            if region.minY < bar.minY, region.intersects(whole) {
-              topInset = max(topInset, region.minY - whole.minY)
-            }
-          }
-        }
-      }
-    #endif
     #if NAVIGATION && NAV_CHROME
       if let entry = session.entryGroups()[outletNode]?.last,
         session.chrome(entry.node)?.mode == 2
@@ -371,7 +377,7 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
       by: UIEdgeInsets(
         top: topInset,
         left: max(0, safe.minX - whole.minX),
-        bottom: bottomInset,
+        bottom: max(0, whole.maxY - safe.maxY),
         right: max(0, whole.maxX - safe.maxX)))
   }
 
