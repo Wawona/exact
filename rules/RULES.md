@@ -78,7 +78,21 @@ Lists of fields, inputs, ops and admission rows are generated from one table. Ed
 
 Behaviour is verified outside the process, with real input, on presented frames, against a network that delays, reorders, fails and drops, on the oldest supported device.
 
-*Checked by:* seeded explorer schedules, each failure kept as a test; accessibility read from outside the process (LLP 1172.015 E4).
+Native visual fidelity is per supported OS release and device class. Use the
+platform controls, material, typography, density, navigation, input and
+accessibility conventions of that release. Do not substitute newer visual
+idioms on older releases. A shared Contract carries semantics; availability-
+checked reusable hosts carry native presentation and capability differences.
+Distribution flavors can have distinct deployment floors without duplicating
+semantics or lowering quality. A retired simulator is an explicit verification
+blocker, not a pass or a reason to silently drop a supported release. Preserve
+compatible build lanes and prior provenance; qualify older devices or
+authorized runtimes when available. Measure first useful content and chrome
+against stock native references at matching size, OS and appearance. Do not
+shrink input targets, remove features, or count compile-only receipts as
+runtime proof.
+
+*Checked by:* seeded explorer schedules, each failure kept as a test; accessibility read from outside the process (LLP 1172.015 E4); review of per-OS visual and density receipts, including explicit unavailable runtimes.
 
 ## P17. General forms, one way to say each thing
 
