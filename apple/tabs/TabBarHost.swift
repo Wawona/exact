@@ -341,6 +341,25 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
     let whole = target.bounds
     guard whole.width > 0, whole.height > 0 else { return nil }
     var topInset = max(0, safe.minY - whole.minY)
+    var bottomInset = max(0, whole.maxY - safe.maxY)
+    #if os(iOS) && NAVIGATION && NAV_CHROME
+      // The tab container knows the bottom obstruction but not the navigation
+      // bars inside a split. Measure both edges in the same coordinate space.
+      if multiColumn, !hidden, !tbc.tabBar.isHidden, target.window != nil {
+        let bar = tbc.tabBar.convert(tbc.tabBar.bounds, to: target)
+        if bar.width > bar.height, bar.midY > whole.midY, bar.minY < whole.maxY {
+          bottomInset = max(bottomInset, whole.maxY - bar.minY)
+          for nav in [adoptedNav].compactMap({ $0 }) + adoptedSecondaryNavs {
+            guard let page = nav.topViewController?.viewIfLoaded, page.window === target.window,
+              !nav.isNavigationBarHidden else { continue }
+            let region = page.convert(page.safeAreaLayoutGuide.layoutFrame, to: target)
+            if region.minY < bar.minY, region.intersects(whole) {
+              topInset = max(topInset, region.minY - whole.minY)
+            }
+          }
+        }
+      }
+    #endif
     #if NAVIGATION && NAV_CHROME
       if let entry = session.entryGroups()[outletNode]?.last,
         session.chrome(entry.node)?.mode == 2
@@ -352,7 +371,7 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
       by: UIEdgeInsets(
         top: topInset,
         left: max(0, safe.minX - whole.minX),
-        bottom: max(0, whole.maxY - safe.maxY),
+        bottom: bottomInset,
         right: max(0, whole.maxX - safe.maxX)))
   }
 

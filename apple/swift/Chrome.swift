@@ -801,6 +801,16 @@ extension SessionView {
       guard let c = controllers[entry.visit] else { continue }
       if column { worked("chrome", entry.node) }
       let r = projectChromeTitle(c, entry.node, in: s, on: nav.navigationBar)
+      #if os(iOS)
+        // Extend opaque detail paint through the safe margins without widening
+        // the document or moving interactive content under a sensor housing.
+        if entry.column != 0, c.tabBarController != nil,
+          let page = c.viewIfLoaded, let root = views[entry.node],
+          let fill = root.backgroundColor, fill.cgColor.alpha == 1
+        {
+          page.backgroundColor = fill
+        }
+      #endif
       let scroll = r.flatMap {
         $0.scroll != 0 || zeroIsView ? views[$0.scroll] as? UIScrollView : nil
       }
