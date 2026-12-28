@@ -805,7 +805,19 @@ extension SessionView {
         $0.scroll != 0 || zeroIsView ? views[$0.scroll] as? UIScrollView : nil
       }
       if !arrangementOwnsBar(self, c) {
-        let reader = scroll ?? nativeRootScrollView(self, views[entry.node] ?? c.viewIfLoaded)
+        var reader = scroll ?? nativeRootScrollView(self, views[entry.node] ?? c.viewIfLoaded)
+        #if os(iOS)
+          // UIKit can install its large title inside the top-edge scroll view.
+          // A clipped list below fixed controls cannot host that title. Leave
+          // scroll clipping intact and let the navigation bar own it instead.
+          if #available(iOS 26.0, *), c.navigationItem.largeTitleDisplayMode == .always,
+            let candidate = reader, candidate.clipsToBounds, let page = c.viewIfLoaded,
+            candidate.isDescendant(of: page),
+            candidate.convert(candidate.bounds, to: page).minY > page.bounds.minY + 0.5
+          {
+            reader = nil
+          }
+        #endif
         // When a fitting document first gains travel, UIKit can anchor its
         // old bottom to the new bottom. It was resting at the top as well.
         let top = reader.map { -$0.adjustedContentInset.top }
