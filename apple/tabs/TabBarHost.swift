@@ -294,7 +294,7 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
 
   private func rebuildTabController(on session: SessionView) {
     UIView.performWithoutAnimation {
-      teardown(restoringSession: session)
+      teardown(restoringSession: session, rebuilding: true)
       sync(on: session)
     }
   }
@@ -362,7 +362,7 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
     controller.removeFromParent()
   }
 
-  func teardown(restoringSession session: SessionView?) {
+  func teardown(restoringSession session: SessionView?, rebuilding: Bool = false) {
     let releasedAccessory = accessoryNode
     releaseAccessory()
     if let session, releasedAccessory != 0, session.views[releasedAccessory] != nil {
@@ -379,7 +379,9 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
       #endif
       guard restored.insert(ObjectIdentifier(nav)).inserted else { return }
       Self.detachController(nav)
-      guard let session else { return }
+      // During a refresh sync immediately adopts the current stacks. Mounting
+      // an outgoing stack even briefly can show an item already moved on collapse.
+      guard !rebuilding, let session else { return }
       if let owner = session.hostViewController() {
         owner.addChild(nav)
         session.addSubview(nav.view)
@@ -391,6 +393,9 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
       }
     }
     for sec in adoptedSecondaryNavs {
+      #if NAVIGATION
+        if let session, !session.splitColumnNavs().contains(where: { $0 === sec }) { continue }
+      #endif
       restoreNav(sec)
     }
     adoptedSecondaryNavs.removeAll()
@@ -399,7 +404,7 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
       #if NAVIGATION
         if let session, session.navigation[outletNode] === nav {
           restoreNav(nav)
-          session.layoutEntries()
+          if !rebuilding { session.layoutEntries() }
         } else {
           nav.delegate = nil
           Self.detachController(nav)
