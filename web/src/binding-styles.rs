@@ -252,6 +252,12 @@ impl Site<'_> {
         if translation && !plan.facts.motion.enabled() && style != StyleId::Translate {
             return Ok(());
         }
+        let native_button = tag == "button"
+            && plan.node(exact_plan::NodesId(node_site as u32)).node_type
+                == exact_kernel_style::NodeType::Control as u8;
+        if style == StyleId::ControlCornerStyle && !native_button {
+            return Err(crate::projection::styles::unsupported(style));
+        }
         if (!translation || plan.facts.motion.enabled())
             && !crate::projection::STYLES
                 .iter()
@@ -368,6 +374,10 @@ impl Site<'_> {
             }
             let css = if style == StyleId::TextColor {
                 demand.color(plan, ink, css.text, themed.then_some((b, value)))?
+            } else if native_button && crate::projection::styles::radius_corner(style)
+                && css.text == format!("{}:unset;", crate::projection::styles::css_name(style))
+            {
+                String::new()
             } else {
                 css.text
             };

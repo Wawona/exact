@@ -422,6 +422,22 @@ pub(crate) fn pattern_length(id: StyleId) -> bool {
     )
 }
 
+fn is_native_button(node: &exact_core_engine::SsrNode<'_>) -> bool {
+    node.node_type == exact_kernel_style::NodeType::Control
+        && exact_kernel_style::control::control_kind(node.node_type, node.props)
+            == Some(exact_kernel_style::ControlKind::Button)
+}
+
+pub(crate) fn radius_corner(id: StyleId) -> bool {
+    [
+        StyleId::BorderRadiusTopLeft,
+        StyleId::BorderRadiusTopRight,
+        StyleId::BorderRadiusBottomRight,
+        StyleId::BorderRadiusBottomLeft,
+    ]
+    .contains(&id)
+}
+
 pub(crate) fn node_styles(
     node: &exact_core_engine::SsrNode<'_>,
     native_display: bool,
@@ -472,6 +488,19 @@ pub(crate) fn node_styles(
             .map(|(css, _)| css.text)
         } else {
             declaration(node.style, id, plan)
+        };
+        let declaration = if id == StyleId::ControlCornerStyle {
+            if !is_native_button(node) {
+                Err(unsupported(id))
+            } else {
+                declaration
+            }
+        } else if radius_corner(id) && is_native_button(node) && !node.style.mask.has(id) {
+            // Let the native default (including a present capsule) own an
+            // absent radius instead of forcing CSS's initial zero.
+            Ok(String::new())
+        } else {
+            declaration
         };
         let declaration = match declaration {
             Ok(css) => css,
@@ -705,9 +734,9 @@ pub(crate) const fn disposition(id: StyleId) -> Disposition {
         S::ExitAnimation | S::LayoutTransition => IgnoredMotion,
         S::DragTimeline | S::TranslateVelocity => Behaviour(MOTION),
         S::PressScale | S::PressOpacity | S::PressOpacityTo | S::PressBackgroundColor | S::PressColor | S::PressCursor => Behaviour(PRESS),
-        S::PressHaptic => Print(Keyword),
+        S::PressHaptic | S::ControlCornerStyle => Print(Keyword),
         S::HoverEffect | S::ScrollEdgeEffect | S::ScrollEdgeEffectHidden | S::SmartInvert | S::ContentTransition | S::GlassTint | S::TintAdjustment
-        | S::ControlSize | S::ControlCornerStyle | S::SymbolRendering | S::SymbolPalette | S::SymbolValue
+        | S::ControlSize | S::SymbolRendering | S::SymbolPalette | S::SymbolValue
         | S::SymbolEffect | S::Mode | S::SafeArea => Behaviour(NATIVE),
         S::HitSlopTop | S::HitSlopRight | S::HitSlopBottom | S::HitSlopLeft => Behaviour("a button's symmetric hit target extends through its ::before box"),
         S::Fill | S::Stroke | S::StopColor | S::FloodColor | S::LightingColor
@@ -774,6 +803,7 @@ const fn printed() -> usize {
 pub(crate) const fn css_name(id: StyleId) -> &'static str {
     match id {
         StyleId::PressHaptic => return "--exact-press-haptic",
+        StyleId::ControlCornerStyle => return "--exact-native-corner-radius",
         StyleId::FontSmoothing => return "-webkit-font-smoothing",
         StyleId::TintColor => return "color",
         StyleId::Rotate => return "rotate",
@@ -877,6 +907,11 @@ pub(crate) fn declaration(
     if printer == Printer::Clamp && style.mask.has(id) && text != "none" {
         return Ok(format!("display:-webkit-box;-webkit-box-orient:vertical;overflow:hidden;-webkit-line-clamp:{text};"));
     }
+    // A present capsule supplies only the default radius; ordinary authored
+    // radius longhands (including zero) win through the CSS cascade.
+    if id == StyleId::ControlCornerStyle && text == "unset" {
+        return Ok(String::new());
+    }
     let mut css = format!("{}:{text};", css_name(id));
     if id == StyleId::FontSmoothing {
         // On macOS Firefox calls WebKit's antialiased setting grayscale.
@@ -923,6 +958,13 @@ pub(crate) fn value(
     }
     let refused = || format!("style {} value projection", id.name());
     Ok(match (printer, style.get(id)) {
+        (Printer::Keyword, RowValue::Enum(keyword)) if id == StyleId::ControlCornerStyle => {
+            if keyword == "capsule" {
+                "9999px".into()
+            } else {
+                return Err(unsupported(id));
+            }
+        }
         (Printer::Keyword, RowValue::Enum(keyword)) if id == StyleId::TextBoxEdge => {
             exact_kernel_style::style::css::text_box_edge(keyword).into()
         }
