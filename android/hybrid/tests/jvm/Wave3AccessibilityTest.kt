@@ -9,6 +9,7 @@ internal object Wave3AccessibilityTest {
     fun runAll() {
         testWireValidationAndAxvlDecoding()
         testValuedProgressUpdatesAndGenerationReuse()
+        testCheckedVisualInvalidationFollowsPainter()
         testModalSheetEscapeAndInertOcclusionParity()
         testLiveRegionRolesAndSemantics()
         testLiveRegionTrackerLifecycleAndCadence()
@@ -287,6 +288,87 @@ internal object Wave3AccessibilityTest {
         requireHybridTrue(disabledScene.liveRegionIds.contains(1) && disabledScene.liveRegionIds.contains(4)) {
             "enableAccessibilityTracking lazily populates liveRegionIds"
         }
+    }
+
+    private fun testCheckedVisualInvalidationFollowsPainter() {
+        fun probe(
+            label: String,
+            kind: Int,
+            initialRole: Int,
+            initialFlags: Int,
+            nextRole: Int,
+            nextFlags: Int,
+            expectedDirty: Boolean,
+            opacity: Float = 1f,
+        ) {
+            val scene = SceneState()
+            scene.enableAccessibilityTracking()
+            scene.applyDelta(buildLiveRegionFixture())
+            fun geometry(revision: Long, role: Int, flags: Int) {
+                val buf = ByteBuffer.allocate(128).order(ByteOrder.LITTLE_ENDIAN)
+                buf.putLong(revision).putInt(1).put(0.toByte())
+                buf.putInt(1).putInt(1).putInt(0).putInt(0).putInt(1)
+                buf.putInt(2).put(MASK_GEOM.toByte())
+                buf.putInt(1).put(kind.toByte()).put(role.toByte())
+                buf.putInt(flags).putInt(1)
+                buf.putFloat(0f).putFloat(0f).putFloat(200f).putFloat(24f).put(0.toByte())
+                repeat(4) { buf.putInt(0) }
+                scene.applyDelta(buf.bytes())
+            }
+            geometry(2L, initialRole, initialFlags)
+            if (opacity != 1f) {
+                val buf = ByteBuffer.allocate(128).order(ByteOrder.LITTLE_ENDIAN)
+                buf.putLong(3L).putInt(1).put(0.toByte())
+                buf.putInt(1).putInt(1).putInt(0).putInt(0).putInt(1)
+                buf.putInt(2).put(MASK_TEXT_STYLE.toByte())
+                buf.putInt(0).putFloat(14f).putShort(400).putFloat(0f).put(0).put(0).putFloat(opacity).put(0).putShort(0)
+                repeat(4) { buf.putInt(0) }
+                scene.applyDelta(buf.bytes())
+            }
+            val node = scene.nodes[2]!!
+            requireHybridEquals(opacity, node.opacity, "$label initial visual opacity")
+            node.renderDirty = false
+            geometry(4L, nextRole, nextFlags)
+            requireHybridEquals(nextRole, node.role, "$label role decoded")
+            requireHybridEquals((nextFlags and FLAG_AX_CHECKED) != 0, node.isAxChecked, "$label checked decoded")
+            requireHybridEquals(expectedDirty, node.renderDirty, "$label RenderNode invalidation")
+            requireHybridEquals(
+                ((initialFlags xor nextFlags) and FLAG_AX_CHECKED) != 0,
+                ((scene.axStateChanged[2] ?: 0) and AX_CHANGE_CHECKED) != 0,
+                "$label checked AX bookkeeping independent of paint",
+            )
+            requireHybridEquals(
+                ((initialFlags xor nextFlags) and FLAG_AX_INVALID) != 0,
+                ((scene.axStateChanged[2] ?: 0) and AX_CHANGE_INVALID) != 0,
+                "$label invalid AX bookkeeping independent of paint",
+            )
+        }
+
+        for (role in intArrayOf(ROLE_SWITCH, ROLE_CHECKBOX)) {
+            probe("$role unchecked to checked", KIND_BOX, role, 0, role, FLAG_AX_CHECKED, true)
+            probe("$role checked to unchecked", KIND_BOX, role, FLAG_AX_CHECKED, role, 0, true)
+            probe("$role unchanged checked", KIND_BOX, role, FLAG_AX_CHECKED, role, FLAG_AX_CHECKED, false)
+            probe("$role unrelated invalid", KIND_BOX, role, 0, role, FLAG_AX_INVALID, false)
+            probe("$role text to control", KIND_TEXT, ROLE_TEXT, 0, role, 0, true)
+            probe("$role control to text", KIND_TEXT, role, 0, ROLE_TEXT, 0, true)
+            probe("$role button to control painter", KIND_BUTTON, ROLE_BUTTON, 0, role, 0, true)
+            probe("$role control to button painter", KIND_BUTTON, role, 0, ROLE_BUTTON, 0, true)
+            probe("$role button-kind checked", KIND_BUTTON, role, 0, role, FLAG_AX_CHECKED, true)
+            // The view never paints opacity zero, but its AX checked state is still updated.
+            probe("$role zero opacity checked", KIND_BOX, role, 0, role, FLAG_AX_CHECKED, false, opacity = 0f)
+            // aria-hidden does not hide visible controls; predictive back can also draw covered nodes.
+            probe("$role AX-hidden checked", KIND_BOX, role, FLAG_AX_HIDDEN, role, FLAG_AX_HIDDEN or FLAG_AX_CHECKED, true)
+            probe("$role covered checked", KIND_BOX, role, FLAG_COVERED, role, FLAG_COVERED or FLAG_AX_CHECKED, true)
+        }
+        probe("switch to checkbox paint", KIND_BOX, ROLE_SWITCH, 0, ROLE_CHECKBOX, 0, true)
+        probe("checkbox to switch paint", KIND_BOX, ROLE_CHECKBOX, 0, ROLE_SWITCH, 0, true)
+        probe("switch to combobox paint", KIND_BOX, ROLE_SWITCH, 0, ROLE_COMBOBOX, 0, true)
+        probe("combobox to switch paint", KIND_BOX, ROLE_COMBOBOX, 0, ROLE_SWITCH, 0, true)
+        probe("semantic text checked", KIND_TEXT, ROLE_TEXT, 0, ROLE_TEXT, FLAG_AX_CHECKED, false)
+        probe("semantic AX-hidden text checked", KIND_TEXT, ROLE_TEXT, FLAG_AX_HIDDEN, ROLE_TEXT, FLAG_AX_HIDDEN or FLAG_AX_CHECKED, false)
+        probe("ordinary button checked", KIND_BUTTON, ROLE_BUTTON, 0, ROLE_BUTTON, FLAG_AX_CHECKED, false)
+        probe("combobox checked", KIND_BOX, ROLE_COMBOBOX, 0, ROLE_COMBOBOX, FLAG_AX_CHECKED, false)
+        probe("menuitem checkbox semantic checked", KIND_BOX, ROLE_MENUITEM_CHECKBOX, 0, ROLE_MENUITEM_CHECKBOX, FLAG_AX_CHECKED, false)
     }
 
     private fun testModalSheetEscapeAndInertOcclusionParity() {

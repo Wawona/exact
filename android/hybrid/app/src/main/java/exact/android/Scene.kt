@@ -57,7 +57,19 @@ const val AX_VALUE_MAX = 1_000_000
 const val PRESENTATION_SHEET = 1
 
 // Flags that affect HWUI canvas drawing so pure ARIA state flips do not dirty RenderNodes (P1).
-private const val VISUAL_FLAGS_MASK = FLAG_SCROLLS or FLAG_COVERED or FLAG_DIALOG_ROOT or FLAG_LAYOUT_RTL or FLAG_AX_CHECKED
+private const val VISUAL_FLAGS_MASK = FLAG_SCROLLS or FLAG_COVERED or FLAG_DIALOG_ROOT or FLAG_LAYOUT_RTL
+
+// Match ExactCanvasView.drawNodeBody: role-specific controls precede KIND_BUTTON,
+// and opacity <= 0 exits drawNode before any painter. AX-hidden is semantic, not
+// visibility. Covered nodes can be drawn during predictive-back preview. Keep
+// potentially animated/gesture-resized geometry conservative here.
+private fun controlPaintRole(kind: Int, role: Int, opacity: Float): Int {
+    if (opacity <= 0f) return ROLE_NONE
+    return when (role) {
+        ROLE_SWITCH, ROLE_CHECKBOX, ROLE_COMBOBOX -> role
+        else -> if (kind == KIND_BUTTON) ROLE_BUTTON else ROLE_NONE
+    }
+}
 // Bitmask flags recorded in `SceneState.axStateChanged` for targeted virtual accessibility
 // state-change events when accessibility services are active.
 const val AX_CHANGE_EXPANDED = 1 shl 0
@@ -927,8 +939,15 @@ class SceneState : PlacementOwner() {
                 }
             }
 
+            val oldControlPaint = controlPaintRole(oldKind, oldRole, oldOpacity)
+            val newControlPaint = controlPaintRole(node.kind, node.role, node.opacity)
+            val controlPaintChanged = oldControlPaint != newControlPaint ||
+                ((newControlPaint == ROLE_CHECKBOX || newControlPaint == ROLE_SWITCH) &&
+                    ((oldFlags xor node.flags) and FLAG_AX_CHECKED) != 0)
+
             val visualChanged = isNew || scrolled ||
                 oldKind != node.kind ||
+                controlPaintChanged ||
                 ((oldFlags xor node.flags) and VISUAL_FLAGS_MASK) != 0 ||
                 oldW != node.width ||
                 oldH != node.height ||
