@@ -3,10 +3,64 @@ import UIKit
 
 let chromeReadoutFlag: UInt32 = 1 << 5
 
-// A module can install a menu anywhere in the navigation item. Replace
-// only the buttons created here, in UIKit order from the outside edge.
-final class RootDestinationButton: UIBarButtonItem {}
+// Keep the original projected action, including its generation guard and
+// enabled state. Only its UIKit placement changes during split presentation.
+final class RootDestinationButton: UIBarButtonItem {
+  private weak var source: UIViewController?
+  private weak var destination: UINavigationItem?
+  private var actionItem: ProjectedBarButton?
+  private let gap = UIBarButtonItem(barButtonSystemItem: .fixedSpace, target: nil, action: nil)
 
+  func owns(_ item: UIBarButtonItem) -> Bool {
+    item === self || item === gap || item === actionItem
+  }
+
+  func detach() {
+    if let destination, let items = destination.rightBarButtonItems, items.contains(self) {
+      destination.rightBarButtonItems = items.filter { !owns($0) }
+    }
+    if let source, let actionItem, actionItem.owner === source {
+      let item = source.navigationItem
+      let current = item.rightBarButtonItems ?? []
+      if !current.contains(where: { $0 is ProjectedBarButton }) {
+        item.rightBarButtonItems = [actionItem] + current
+      }
+    }
+    actionItem = nil
+    source = nil
+    destination = nil
+  }
+
+  @available(iOS 26.0, *)
+  func place(from page: UIViewController, on detail: UINavigationItem) {
+    if source !== page || destination !== detail {
+      detach()
+      source = page
+      destination = detail
+    }
+    let bar = page.navigationItem
+    let current = bar.rightBarButtonItems ?? []
+    let previous = page.toolbarItems ?? []
+    let contextual = (detail.rightBarButtonItems ?? []).filter { !owns($0) }
+    let actions = current.compactMap { $0 as? ProjectedBarButton }
+    if actions.count == 1, let item = actions.first, item.image != nil {
+      bar.rightBarButtonItems = current.filter { $0 !== item }
+      actionItem = item
+    }
+    if previous.first === bar.searchBarPlacementBarButtonItem, previous.count > 1,
+      let prior = previous.last as? ProjectedBarButton {
+      page.setToolbarItems([bar.searchBarPlacementBarButtonItem], animated: false)
+      if actions.isEmpty { actionItem = prior }
+    }
+    var items: [UIBarButtonItem] = [self]
+    if let actionItem { items.append(actionItem) }
+    if !contextual.isEmpty { items.append(gap) }
+    items += contextual
+    if detail.rightBarButtonItems != items { detail.rightBarButtonItems = items }
+  }
+}
+
+// Replace only the items this route owns, in UIKit order from the outside edge.
 private class ProjectedBarButton: UIBarButtonItem {
   var toolbarGroup: UInt32?
   weak var owner: UIViewController?
@@ -67,8 +121,10 @@ private func replacingProjectedButtons(
   guard let current, current.contains(where: { !($0 is ProjectedBarButton) }) else {
     return groupedBarItems(buttons)
   }
+  let root = current.first as? RootDestinationButton
   var replacements = buttons.makeIterator()
   var result = current.compactMap { item -> UIBarButtonItem? in
+    if root?.owns(item) == true { return item }
     if item is ProjectedBarSpace { return nil }
     return item is ProjectedBarButton ? replacements.next() : item
   }
@@ -822,19 +878,6 @@ extension SessionView {
         if !item.searchBarPlacementAllowsToolbarIntegration || item.preferredSearchBarPlacement != .integrated {
           item.searchBarPlacementAllowsToolbarIntegration = true
           item.preferredSearchBarPlacement = .integrated
-        }
-        // A compact split can project its other root destination here.
-        // Keep the primary action next to it and the toolbar solely for search.
-        if current.contains(where: { $0 is RootDestinationButton }) {
-          if !owned || previous.count != 1 {
-            c.setToolbarItems([item.searchBarPlacementBarButtonItem], animated: false)
-            if let prior = previous.last as? ProjectedBarButton,
-              !current.contains(where: { $0 is ProjectedBarButton }) {
-              item.rightBarButtonItems = current + [prior]
-            }
-          }
-          if nav.isToolbarHidden { nav.setToolbarHidden(false, animated: false) }
-          return
         }
         let actions = current.compactMap { $0 as? ProjectedBarButton }
         let action = actions.count == 1 && actions[0].image != nil ? actions.first : nil

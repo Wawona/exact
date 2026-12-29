@@ -62,7 +62,6 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
   private var hidden = false
   private var authoredHidden = false
   #if os(iOS) && NAV_CHROME && NAVIGATION
-    private weak var destinationOwner: UINavigationItem?
     private var destinationSpec: ItemSpec?
     private var destinationButton: RootDestinationButton?
   #endif
@@ -476,6 +475,11 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
       Self.detachController(tbc)
       tabController = nil
     }
+    #if os(iOS) && NAV_CHROME && NAVIGATION
+      destinationButton?.detach()
+      destinationButton = nil
+      destinationSpec = nil
+    #endif
     mountParent = nil
     slotControllers.removeAll()
     selectedTabIndex = 0
@@ -1200,10 +1204,7 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
     @available(iOS 26.0, *)
     private func projectDestination(_ tabs: UITabBarController, _ session: SessionView) -> Bool {
       func clear() {
-        if let owner = destinationOwner, let button = destinationButton {
-          owner.rightBarButtonItems = owner.rightBarButtonItems?.filter { $0 !== button }
-        }
-        destinationOwner = nil
+        destinationButton?.detach()
         destinationButton = nil
         destinationSpec = nil
       }
@@ -1216,25 +1217,23 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
         session.splitColumnCount(outletNode) > 1,
         let nav = adoptedNav, let page = nav.topViewController,
         !nav.isNavigationBarHidden, page.navigationItem.searchController != nil,
+        let secondary = session.splitColumnNav(outletNode, 1), !secondary.isNavigationBarHidden,
+        let detail = secondary.topViewController, detail !== page,
         tabs.tabs.count == 2, let image = tabs.tabs[1 - selectedTabIndex].image
       else { clear(); return false }
       let spec = currentItems[1 - selectedTabIndex]
-      let item = page.navigationItem
-      if destinationOwner !== item || destinationSpec != spec {
+      if destinationSpec != spec {
         clear()
         let button = RootDestinationButton(image: image, style: .plain, target: self,
                                            action: #selector(switchDestination(_:)))
         button.accessibilityLabel = spec.title
         button.accessibilityIdentifier = spec.identifier
-        destinationOwner = item
         destinationButton = button
         destinationSpec = spec
       }
       guard let button = destinationButton else { return false }
-      if item.rightBarButtonItems?.first !== button {
-        item.rightBarButtonItems = [button] + (item.rightBarButtonItems ?? []).filter { $0 !== button }
-      }
       session.placePrimarySearch(page, in: nav, expanded: true)
+      button.place(from: page, on: detail.navigationItem)
       return true
     }
 
