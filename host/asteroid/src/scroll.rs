@@ -80,11 +80,31 @@ impl<C:Calls,H:Http> WatchSession<C,H>{
         self.stage_native_scroll_internal(Some(registry))
     }
 
+    /// Stock compact symbol buttons receive an actual native minimum box,
+    /// and verified symmetric toolbar reserves mirror it. The existing safe
+    /// scene gate then measures real Rust layout and rejects any overlap.
+    fn normalize_native_symbol_minima(&mut self)->Result<(),String>{
+        let candidates=self.host.native_symbol_button_minima();let mut updates=Vec::new();let mut next=Vec::new();
+        for old in &self.native_symbol_minima{
+            if !candidates.iter().any(|(new,_)|new==old){updates.push((old.clone(),None));}
+        }
+        for (binding,size) in candidates{
+            let retained=self.native_symbol_minima.iter().any(|r|r.owner==binding.owner);
+            let exact=self.native_symbol_minima.contains(&binding);
+            if (size[0]<40.||size[1]<40.)||(retained&&!exact){updates.push((binding.clone(),Some([40.,40.])));}
+            if retained||size[0]<40.||size[1]<40.{next.push(binding);}
+        }
+        self.host.native_present_symbol_minima(&updates)?;
+        self.native_symbol_minima=next;
+        Ok(())
+    }
+
     fn stage_native_scroll_internal(&mut self,
         #[cfg(all(feature = "native-views", exact_native))]
         registry:Option<&mut crate::NativeViewRegistry>
     )->Result<NativeScrollScene,String>{
         if self.pending_native_list.is_some(){return Err("native frame already pending".into());}
+        self.normalize_native_symbol_minima()?;
         let model=self.host.project_native_list();
         let mut visual=Vec::new();
         let staged=self.host.stage_with(|node,_,rect|{
@@ -117,7 +137,7 @@ impl<C:Calls,H:Http> WatchSession<C,H>{
             return Err(format!("native scroll requires exactly one root vertical port, observed {ports:?}"));
         };
         for nested in active_ports.iter().copied().filter(|p|p.node!=port.node){
-            let role_list=self.host.native_semantic_list(nested.node);
+            let role_list=self.host.native_passive_nested_list(nested.node);
             let raw_height=snapshot.item(nested.node).map(|item|item.node.height).ok_or("missing nested scroll occurrence")?;
             if !role_list || !descendant(nested.node,port.node) || !raw_height.is_finite()
                 || !nested.content.is_finite() || nested.content>raw_height || nested.offset!=0. {
@@ -294,6 +314,81 @@ mod tests{
             text `${n}`
 "#;
     #[test]
+    fn native_symbol_minimum_reflows_real_symmetric_toolbar_and_keeps_actual_action(){
+        let source=r#"component App:
+  state chosen = false
+  action choose:
+    chosen = true
+  view:
+    column width="100%" height="100%" box-sizing="border-box":
+      row contourChrome="adaptive-bar" width="100%" align-items="center":
+        button press=choose aria-label="Back" width=34 height=34 min-width=34 min-height=34 flex-shrink=0:
+          image "symbol:back" width=15 height=15
+        text "Settings" role="heading" aria-level=1 text-align="center" flex=1 min-width=0
+        column width=34 height=34 flex-shrink=0 aria-hidden=true
+      scroll width="100%" flex=1 min-height=0:
+        text (chosen ? "Applied" : "Waiting") height=40 width="100%"
+"#;
+        let region=WatchRegion::unobstructed(WatchViewport::parse("240x240","square").unwrap());
+        let mut s=WatchSession::boot_safe(contract::compile(source).unwrap(),"/",(),(),region,(40,32)).unwrap();
+        let before=s.host().native_symbol_button_minima();assert_eq!(before.len(),1);assert_eq!(before[0].1,[34.,34.]);
+        let scene=s.stage_native_scroll_scene().unwrap();
+        let back=scene.rows.iter().find(|r|matches!(&r.item,NativeListItem::Action(a)if a.label=="Back")).unwrap();
+        assert_eq!((back.rect.w,back.rect.h),(40,40));
+        let title=scene.rows.iter().find(|r|matches!(&r.item,NativeListItem::Text{label,..}if label=="Settings")).unwrap();
+        assert_eq!(title.rect.x+title.rect.w/2,120,"measured mirrored toolbar reserve must retain centered title");
+        let target=match &back.item{NativeListItem::Action(a)=>a.target,_=>unreachable!()};s.acknowledge_native_list(scene.model.scene).unwrap();
+        assert_eq!(s.native_action(target,NativeActionRequest::Press).unwrap(),NativeActionResult::Applied);
+        let scene=s.stage_native_scroll_scene().unwrap();assert!(scene.rows.iter().any(|r|matches!(&r.item,NativeListItem::Text{label,..}if label=="Applied")));
+        let back=scene.rows.iter().find(|r|matches!(&r.item,NativeListItem::Action(a)if a.label=="Back")).unwrap();assert_eq!(back.rect.w,40);
+    }
+
+    #[test]
+    fn pushed_route_refuses_unshown_undersized_revision_and_presents_stock_minimum(){
+        let source=r#"routes nav:
+  machines "/"
+  settings "/settings"
+component App:
+  action openSettings:
+    nav = push(nav, "/settings")
+  action closeSettings:
+    nav = back(nav)
+  view:
+    main navigationKey=`${top(nav).id}` navigationBack="back" width="100%" height="100%" display="flex" flex-direction="column":
+      for e in stack(nav) key=e.id:
+        if e.name == "machines":
+          column navigationKey=`${e.id}` navigationBar="none" navigationSplit="none" position="absolute" top=0 right=0 bottom=0 left=0:
+            scroll width="100%" flex=1 min-height=0:
+              button "Settings" press=openSettings width="100%" height=40
+        elif e.name == "settings":
+          column navigationKey=`${e.id}` navigationBar="none" navigationSplit="none" position="absolute" top=0 right=0 bottom=0 left=0:
+            row contourChrome="adaptive-bar" width="100%" align-items="center":
+              button press=closeSettings aria-label="Back" width=34 height=34 min-width=34 min-height=34 flex-shrink=0:
+                image "symbol:back" width=15 height=15
+              text "Settings" role="heading" aria-level=1 text-align="center" flex=1 min-width=0
+              column width=34 height=34 flex-shrink=0 aria-hidden=true
+            scroll width="100%" flex=1 min-height=0:
+              text "Body" width="100%" height=40
+"#;
+        let region=WatchRegion::unobstructed(WatchViewport::parse("240x240","square").unwrap());
+        let mut s=WatchSession::boot_safe(contract::compile(source).unwrap(),"/",(),(),region,(40,32)).unwrap();
+        let first=s.stage_native_scroll_scene().unwrap();
+        let open=first.rows.iter().find_map(|r|match &r.item{NativeListItem::Action(a)if a.label=="Settings"=>Some(a.target),_=>None}).unwrap();
+        s.acknowledge_native_list(first.model.scene).unwrap();
+        assert_eq!(s.native_action(open,NativeActionRequest::Press).unwrap(),NativeActionResult::Applied);
+        let pending=s.host().native_symbol_button_minima();assert_eq!(pending[0].1,[34.,34.]);
+        let next=s.stage_native_scroll_scene().unwrap();
+        assert_eq!(next.model.route,"/settings");
+        let back=next.rows.iter().find(|r|matches!(&r.item,NativeListItem::Action(a)if a.label=="Back")).unwrap();
+        assert_eq!((back.rect.w,back.rect.h),(40,40));
+        let target=match &back.item{NativeListItem::Action(a)=>a.target,_=>unreachable!()};
+        s.acknowledge_native_list(next.model.scene).unwrap();
+        assert_eq!(s.native_action(open,NativeActionRequest::Press).unwrap(),NativeActionResult::RejectedStale);
+        assert_eq!(s.native_action(target,NativeActionRequest::Press).unwrap(),NativeActionResult::Applied);
+        let final_scene=s.stage_native_scroll_scene().unwrap();assert_eq!(final_scene.model.route,"/");
+    }
+
+    #[test]
     fn intrinsic_nested_list_is_not_a_second_scroll_owner_but_active_range_is_refused(){
         let source=r#"component App:
   state chosen = 0
@@ -326,6 +421,9 @@ mod tests{
         let nested_active=source.replace("flex=\"none\" overflow-y=\"hidden\"","height=60 overflow-y=\"auto\"");
         let mut nested=WatchSession::boot_safe(contract::compile(&nested_active).unwrap(),"/",(),(),region.clone(),(40,32)).unwrap();
         assert!(nested.stage_native_scroll_scene().unwrap_err().contains("independent range"));
+        let explicit_auto=source.replace("overflow-y=\"hidden\"","overflow-y=\"auto\"");
+        let mut independent=WatchSession::boot_safe(contract::compile(&explicit_auto).unwrap(),"/",(),(),region.clone(),(40,32)).unwrap();
+        assert!(independent.stage_native_scroll_scene().unwrap_err().contains("unsupported clip"));
         let two_roots=source.replace("display=\"none\" ","");
         let mut sibling=WatchSession::boot_safe(contract::compile(&two_roots).unwrap(),"/",(),(),region,(40,32)).unwrap();
         assert!(sibling.stage_native_scroll_scene().unwrap_err().contains("exactly one root"));

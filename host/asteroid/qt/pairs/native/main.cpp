@@ -772,7 +772,42 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
             unsigned actions=0, accessible=0;
             for(const auto &candidate:bridge.rows()){
                 const auto row=candidate.toMap();
-                if(row.value("kind").toString()=="text") continue;
+                if(row.value("kind").toString()=="text"){
+                    auto *label=findVisualItem(view.rootObject(),QStringLiteral("native-text-")+row.value("node").toString());
+                    const auto r=row.value("rect").toList();
+                    if(!label||r.size()!=4){qCritical()<<"missing native passive readout";app.exit(26);return;}
+                    const auto bounds=label->mapRectToScene(QRectF(0,0,label->width(),label->height()));
+                    double x=r[0].toDouble(),y=r[1].toDouble();QRectF visible(0,0,view.width(),view.height());
+                    if(row.value("scrolling").toBool()){
+                        const auto port=bridge.scrollPort();const auto pr=port.value("rect").toList();
+                        if(pr.size()!=4){app.exit(26);return;}
+                        x+=pr[0].toDouble();y+=pr[1].toDouble()-port.value("offset").toDouble();
+                        visible=visible.intersected(QRectF(pr[0].toDouble(),pr[1].toDouble(),pr[2].toDouble(),pr[3].toDouble()));
+                    }
+                    if(bounds.isEmpty()||qAbs(bounds.x()-x)>0.1||qAbs(bounds.y()-y)>0.1
+                        ||qAbs(bounds.width()-r[2].toDouble())>0.1||qAbs(bounds.height()-r[3].toDouble())>0.1){
+                        qCritical()<<"native passive readout geometry mismatch"<<row.value("label").toString()<<bounds<<r;app.exit(26);return;
+                    }
+                    if(visible.contains(bounds)){
+                        const auto font=label->property("font").value<QFont>();
+                        const auto measured=row.value("font_size").toDouble();
+                        if(measured<=0||font.pixelSize()!=qRound(measured)||label->property("truncated").toBool()
+                            ||label->property("contentWidth").toDouble()>label->width()+1
+                            ||label->property("contentHeight").toDouble()>label->height()+1){
+                            qCritical()<<"native fully visible passive glyph does not fit resolved shared paragraph"<<row.value("label").toString()
+                                <<bounds<<"content"<<label->property("contentWidth")<<label->property("contentHeight")<<"font"<<font.pixelSize()<<"resolved"<<measured;
+                            app.exit(26);return;
+                        }
+                        qInfo()<<"native fully visible passive glyph fits resolved shared paragraph"<<row.value("label").toString()
+                            <<bounds<<"content"<<label->property("contentWidth")<<label->property("contentHeight")<<"font"<<font.pixelSize();
+                        if(row.value("heading").toBool() && !row.value("scrolling").toBool() && row.value("alignment").toInt()==2){
+                            const double error=qAbs(bounds.center().x()-view.width()/2.);
+                            if(error>1.0){qCritical()<<"native authored centered title is off physical display center"<<row.value("label").toString()<<error;app.exit(26);return;}
+                            qInfo()<<"actual centered native title"<<row.value("label").toString()<<bounds<<"center error logical points"<<error;
+                        }
+                    }
+                    continue;
+                }
                 if(row.value("kind").toString()=="icon"){
                     auto *icon=findVisualItem(view.rootObject(),QStringLiteral("native-passive-icon-")+row.value("node").toString());
                     const auto r=row.value("rect").toList();

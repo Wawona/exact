@@ -97,6 +97,7 @@ pub struct WatchSession<C: Calls = (), H: Http = ()> {
     pending_native_view_receipts: bool,
     pending_scroll_guard: Option<scroll::ScrollGuard>,
     presented_scroll_guard: Option<scroll::ScrollGuard>,
+    native_symbol_minima:Vec<exact_linux::NativeMinimumBinding>,
     band_region: Option<std::rc::Rc<std::cell::RefCell<WatchRegion>>>,
 }
 
@@ -138,6 +139,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
             pending_native_view_receipts: false,
             pending_scroll_guard: None,
             presented_scroll_guard: None,
+            native_symbol_minima:Vec::new(),
             band_region: None,
         })
     }
@@ -200,6 +202,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
             pending_native_view_receipts: false,
             pending_scroll_guard: None,
             presented_scroll_guard: None,
+            native_symbol_minima:Vec::new(),
             band_region: None,
         };
         session.frame_safe()?;

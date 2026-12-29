@@ -1310,7 +1310,8 @@ pub fn label_font_weight(snapshot:&Snapshot,control:u32)->Option<u32>{
     let mut stack=vec![control];
     while let Some(id)=stack.pop(){
         if snapshot.row::<Text>(id).is_some(){
-            return snapshot.row::<TextStyle>(id).map(|(style,_)|style.weight).filter(|w|*w>0);
+            return snapshot.row::<TextStyle>(id).map(|(style,_)|style.weight).filter(|w|*w>0)
+                .or_else(||snapshot.row::<Heading>(id).map(|(heading,_)|heading.weight).filter(|w|*w>0));
         }
         if let Some(item)=snapshot.item(id){stack.extend(item.children.iter().rev().copied());}
     }
@@ -1322,7 +1323,8 @@ pub fn label_font_size(snapshot: &Snapshot, control: u32) -> Option<f32> {
     let mut stack = vec![control];
     while let Some(id) = stack.pop() {
         if snapshot.row::<Text>(id).is_some() {
-            return snapshot.row::<Font>(id).map(|(font, _)| font.size);
+            return snapshot.row::<Font>(id).map(|(font, _)| font.size)
+                .or_else(||snapshot.row::<Heading>(id).map(|(heading,_)|heading.size));
         }
         if let Some(item) = snapshot.item(id) {
             stack.extend(item.children.iter().rev().copied());

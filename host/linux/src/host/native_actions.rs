@@ -169,6 +169,9 @@ where
         self.native_projection_visible(node,false)
     }
 
+    /// Actual semantic heading, independent of toolkit text style.
+    pub fn native_heading(&self,node:u32)->bool{self.snapshot.role(node)==Some(Role::Heading)}
+
     /// Whether this owner is a native role-drawn button, rather than a
     /// composite pressable. Only such an owner may delegate an atomic single
     /// icon with no child layout to its stock toolkit control.
@@ -388,6 +391,43 @@ where
             }
             _ => Ok(RejectedKind),
         }
+    }
+
+    /// Actual visible stock-symbol toolbar actions and their current logical
+    /// sizes; no app labels, no arbitrary editor/row resizing.
+    pub fn native_symbol_button_minima(&self)->Vec<(crate::NativeMinimumBinding,[f32;2])>{
+        self.project_native_actions().rows.iter().filter(|r|matches!(r.kind,NativeActionKind::Command|NativeActionKind::Navigation))
+            .filter_map(|r|{
+                let node=r.target.node;
+                let item=self.snapshot.item(node)?;
+                let w=item.node.width;let h=item.node.height;
+                if !w.is_finite()||!h.is_finite()||w<=0.||h<=0.{return None;}
+                let binding=self.engine.terminal_native_symbol_button(&self.snapshot,&self.companion,node)?;
+                Some((binding,[w,h]))
+            }).collect()
+    }
+
+    pub fn native_present_symbol_minima(&mut self,samples:&[(crate::NativeMinimumBinding,Option<[f32;2]>)])->Result<(),String>{
+        if samples.is_empty(){return Ok(());}
+        if self.awaiting_display{return Err("native minimum cannot alter a frame already handed to the display".into());}
+        if self.engine.terminal_present_native_minima(&self.snapshot,&self.companion,samples)?{
+            // A newly pushed route may already have an applied-but-unshown
+            // revision. Never acknowledge an unsafe provisional geometry as
+            // displayed. Refuse that unshown revision explicitly, keep the
+            // previous actual presented frame, and ask for the corrected
+            // full scene before staging any native control/action identity.
+            if let Some(revision)=self.unshown.take(){
+                if self.engine.refuse(self.acknowledgement(revision))!=Verdict::Accepted{
+                    self.unshown=Some(revision);return Err("unable to retire unshown native minimum revision".into());
+                }
+            }
+            self.settle()?;
+        }
+        Ok(())
+    }
+
+    pub fn native_passive_nested_list(&self,node:u32)->bool{
+        self.native_semantic_list(node)&&self.engine.terminal_passive_nested_list(&self.snapshot,&self.companion,node)
     }
 
     /// Count currently visible declared scroll ports, without rasterizing a

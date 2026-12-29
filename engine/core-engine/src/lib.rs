@@ -160,6 +160,7 @@ pub use submit::ExternalHrefOutcome;
 mod terminal_companion;
 #[cfg(not(exact_core_no_std))]
 pub mod terminal_height;
+pub mod terminal_native_minimum;
 #[cfg(not(exact_core_no_std))]
 pub mod terminal_menus;
 #[cfg(not(exact_core_no_std))]

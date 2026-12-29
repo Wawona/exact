@@ -241,10 +241,22 @@ fn scene<C: Calls>(s: &mut WatchSession<WatchBandCalls<C>>, mode: Mode, clock: &
             // It remains a normal command with the measured shared rectangle.
             row["wide"] = json!(rect.w >= rect.h * 3 || row["caption"] != row["label"]);
             row["alignment"] = json!(exact_asteroid::reference_paint::label_alignment(s.host().snapshot(), node));
-            row["font_size"] = json!(exact_asteroid::reference_paint::label_font_size(s.host().snapshot(), node));
-            row["font_weight"]=json!(exact_asteroid::reference_paint::label_font_weight(s.host().snapshot(),node));
-            row["wrap"]=json!(!matches!(s.host().companion().nodes.get(&node).map(|m|m.white_space),Some(1|2)));
-            row["clamp"]=json!(s.host().companion().nodes.get(&node).and_then(|m|m.paragraph.as_ref()).map_or(0,|p|p.clamp));
+            let meta=s.host().companion().nodes.get(&node);
+            let para=meta.and_then(|m|m.paragraph.as_ref());
+            let passive=row["kind"]=="text";
+            row["heading"]=json!(passive&&s.host().native_heading(node));
+            // Native heading and named font ramps may omit the Font row;
+            // the resolved paragraph is the actual measurement receipt, never
+            // replace a measured text size with toolkit-relative Dims.
+            row["font_size"]=json!(if passive{para.map(|p|p.size)}else{None}
+                .or_else(||exact_asteroid::reference_paint::label_font_size(s.host().snapshot(),node)));
+            row["font_weight"]=json!(if passive{para.map(|p|u32::from(p.weight)).filter(|w|*w>0)}else{None}
+                .or_else(||exact_asteroid::reference_paint::label_font_weight(s.host().snapshot(),node)));
+            row["spacing"]=json!(para.map_or(0.,|p|p.spacing));
+            row["line_height"]=json!(para.and_then(|p|p.line_height));
+            row["slant"]=json!(meta.map_or(0,|m|m.font_slant));
+            row["wrap"]=json!(!matches!(meta.map(|m|m.white_space),Some(1|2)));
+            row["clamp"]=json!(para.map_or(0,|p|p.clamp));
             row["ink"]=json!(s.host().palette_at(node).text_ink(s.host().snapshot(),node)
                 .map(|rgba|format!("#{:02x}{:06x}",rgba&255,rgba>>8)));
             row["control_kind"]=json!(if row["kind"]!="text" && s.host().native_list_row(node){"list-row"}else{"ordinary"});
@@ -274,12 +286,15 @@ fn scene<C: Calls>(s: &mut WatchSession<WatchBandCalls<C>>, mode: Mode, clock: &
 
             row["runs"] = json!(captions.get(&node).map(|runs| runs.iter().map(|run| {
                 let r=run.rect;
+                let meta=s.host().companion().nodes.get(&run.node);
+                let para=meta.and_then(|m|m.paragraph.as_ref());
                 json!({"node":run.node,"text":run.text,
                     "rect":[r.x-rect.x,r.y-rect.y,r.w,r.h],
-                    "font_size":run.font_size,"alignment":run.alignment,
-                    "font_weight":exact_asteroid::reference_paint::label_font_weight(s.host().snapshot(),run.node),
-                    "wrap":!matches!(s.host().companion().nodes.get(&run.node).map(|m|m.white_space),Some(1|2)),
-                    "clamp":s.host().companion().nodes.get(&run.node).and_then(|m|m.paragraph.as_ref()).map_or(0,|p|p.clamp),
+                    "font_size":para.map(|p|p.size).or(run.font_size),"alignment":run.alignment,
+                    "font_weight":para.map(|p|u32::from(p.weight)).filter(|w|*w>0).or_else(||exact_asteroid::reference_paint::label_font_weight(s.host().snapshot(),run.node)),
+                    "spacing":para.map_or(0.,|p|p.spacing),"line_height":para.and_then(|p|p.line_height),"slant":meta.map_or(0,|m|m.font_slant),
+                    "wrap":!matches!(meta.map(|m|m.white_space),Some(1|2)),
+                    "clamp":para.map_or(0,|p|p.clamp),
                     "ink":run.ink.map(|rgba|format!("#{:02x}{:06x}",rgba&255,rgba>>8))})
             }).collect::<Vec<_>>()).unwrap_or_default());
         }

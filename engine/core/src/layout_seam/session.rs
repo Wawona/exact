@@ -824,6 +824,38 @@ impl Turn<'_> {
         })
     }
 
+    /// Native semantic minimums alter the actual resolved layout boxes, not
+    /// invisible expanded hit regions or paint scale. A host binds each live
+    /// occurrence (and verified mirrored toolbar spacer) before this seam.
+    /// Clear from the current authored style on retirement or reparent.
+    pub fn present_native_minima(&mut self,samples:&[(SlotId,Option<[f32;2]>)])->Result<(),CoreFault>{
+        self.stage(|s|{
+            if samples.len()>256{return Err(CoreFault::InvalidPlan);}
+            let mut seen=alloc::collections::BTreeSet::new();let mut styles=alloc::vec::Vec::with_capacity(samples.len());
+            let fixed=|v:StyleValue|match v{StyleValue::Auto=>Some(0.),StyleValue::Length(n)=>Some(n as f32/64.),StyleValue::Points(bits)=>Some(f32::from_bits(bits)),_=>None};
+            for &(id,minimum) in samples{
+                if !seen.insert((id.slot,id.generation)){return Err(CoreFault::InvalidPlan);}
+                let mut style=s.layout.style(id).ok_or(CoreFault::StaleSlot)?.clone();
+                if let Some(target)=minimum{
+                    // A content-box minimum is conservative: padding/border
+                    // can only increase the actual hit box. The native scene
+                    // validates its final real geometry and overlap.
+                    for (axis,wanted) in target.into_iter().enumerate(){
+                        if !point_units(wanted).is_ok_and(|v|v>0){return Err(CoreFault::InvalidPlan);}
+                        let authored=fixed(style.limits[0][axis]).ok_or(CoreFault::InvalidPlan)?;
+                        if style.limits[1][axis]!=StyleValue::Auto && fixed(style.limits[1][axis]).is_none_or(|max|max<wanted){return Err(CoreFault::InvalidPlan);}
+                        style.limits[0][axis]=StyleValue::Points(authored.max(wanted).to_bits());
+                    }
+                }
+                styles.push((id,style));
+            }
+            if styles.is_empty(){return Ok(());}
+            let driver=s.layout_links.driver.as_mut().ok_or(CoreFault::InvalidPlan)?;
+            for (id,style) in &styles{driver.set_style(*id,style)?;}
+            s.layout.needs_flush=true;Ok(())
+        })
+    }
+
     /// A missing text binding contributes no run. An authored empty run still has metrics.
     pub fn text_present(&mut self, id: SlotId, present: bool) -> Result<(), CoreFault> {
         self.change_kind(id, LayoutKind::AbsentText, LayoutKind::Text, present)

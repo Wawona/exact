@@ -105,7 +105,7 @@ Item {
                     color: cell.rowData.ink || "#ffffff"
                     horizontalAlignment: cell.rowData.alignment === 2 ? Text.AlignHCenter : (cell.rowData.alignment === 3 ? Text.AlignRight : Text.AlignLeft)
                     verticalAlignment: Text.AlignVCenter
-                    font.pixelSize: cell.rowData.font_size || Dims.defaultFontSize
+                    font.pixelSize: Math.max(1,Math.round(cell.rowData.font_size || Dims.defaultFontSize))
                     // Stock wearable Label elides a one-line caption at its
                     // actual native glyph boundary when it cannot fit above
                     // the legibility floor. Keep the full accessible name.
@@ -115,6 +115,10 @@ Item {
                     clip: true
                     fontSizeMode: Text.FixedSize
                     font.weight: cell.rowData.font_weight || Font.Normal
+                    font.letterSpacing: cell.rowData.spacing || 0
+                    font.italic: cell.rowData.slant > 0
+                    lineHeightMode: cell.rowData.line_height ? Text.FixedHeight : Text.ProportionalHeight
+                    lineHeight: cell.rowData.line_height || 1.0
                     Accessible.role: Accessible.StaticText
                     Accessible.name: text
                 }
@@ -225,8 +229,12 @@ Item {
                             textFormat: Text.PlainText
                             color: modelData.ink || "#ffffff"
                             opacity: cell.rowData.enabled ? (measured.held ? 0.6 : 1) : 0.4
-                            font.pixelSize: modelData.font_size || Dims.defaultFontSize
+                            font.pixelSize: Math.max(1,Math.round(modelData.font_size || Dims.defaultFontSize))
                             font.weight: modelData.font_weight || Font.Normal
+                            font.letterSpacing: modelData.spacing || 0
+                            font.italic: modelData.slant > 0
+                            lineHeightMode: modelData.line_height ? Text.FixedHeight : Text.ProportionalHeight
+                            lineHeight: modelData.line_height || 1.0
                             horizontalAlignment: modelData.alignment === 2 ? Text.AlignHCenter : (modelData.alignment === 3 ? Text.AlignRight : Text.AlignLeft)
                             verticalAlignment: Text.AlignVCenter
                             Accessible.ignored: true
