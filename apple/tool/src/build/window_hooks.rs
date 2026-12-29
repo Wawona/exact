@@ -928,6 +928,10 @@ impl super::SwiftHooks {
                 self.snap && (dynamic || exact_core_plan::presentation::has_grouped_delete(plan));
             sources.swift(self.delete_rows, "swift/DeleteDismissal");
             sources.swift(self.sidebar_lists(), "swift/SidebarList");
+            sources.swift(
+                self.sidebar_lists() && self.images && self.accessibility,
+                "swift/ListRows",
+            );
         }
     }
 
