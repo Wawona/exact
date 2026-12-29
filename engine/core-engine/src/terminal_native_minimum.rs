@@ -116,7 +116,7 @@ impl<const DATA:bool,const EDITS:bool,const ROUTES:bool,const SELECT:u32>
         Some(Binding{owner,slot,mirror})
     }
 
-    pub fn terminal_present_native_minima(&mut self,scene:&Snapshot,companion:&TerminalCompanion,samples:&[(Binding,Option<[f32;2]>)])->Result<bool,String>{
+    fn stage_native_minima(&self,scene:&Snapshot,companion:&TerminalCompanion,samples:&[(Binding,Option<[f32;2]>)])->Result<Vec<(SlotId,Option<[f32;2]>)>,String>{
         let mut staged:Vec<(SlotId,Option<[f32;2]>)>=Vec::new();
         let mut record=|slot,minimum:Option<[f32;2]>|->Result<(),String>{
             if let Some((_,existing))=staged.iter_mut().find(|(id,_)|*id==slot){
@@ -137,6 +137,11 @@ impl<const DATA:bool,const EDITS:bool,const ROUTES:bool,const SELECT:u32>
             // button retired or moved; never mutate a newly recycled slot.
             if let Some((occ,slot))=binding.mirror{if live(occ,slot){record(slot,*minimum)?;}else if minimum.is_some(){return Err("native toolbar mirror retired".into());}}
         }
+        Ok(staged)
+    }
+
+    pub fn terminal_present_native_minima(&mut self,scene:&Snapshot,companion:&TerminalCompanion,samples:&[(Binding,Option<[f32;2]>)])->Result<bool,String>{
+        let staged=self.stage_native_minima(scene,companion,samples)?;
         if staged.is_empty(){return Ok(false);}
         self.session.as_mut().ok_or("missing native layout session")?.present_native_minima(&staged).map_err(|e|format!("native minima layout failed: {e:?}"))?;
         self.view.status.changed(false);Ok(true)
@@ -193,9 +198,7 @@ impl<const DATA:bool,const EDITS:bool,const ROUTES:bool,const SELECT:u32>
         Some(AdaptiveMetricBinding{owner:companion.mounted(scene,node)?,list,slot,generated:mask})
     }
 
-    /// Apply or clear the certified current adaptive-list native metric offer.
-    /// Enabled stale owners, changed membership or invalid offers fail closed.
-    pub fn terminal_present_adaptive_metrics(&mut self,scene:&Snapshot,companion:&TerminalCompanion,samples:&[(AdaptiveMetricBinding,Option<AdaptiveMetricOffer>)])->Result<bool,String>{
+    fn stage_adaptive_metrics(&self,scene:&Snapshot,companion:&TerminalCompanion,samples:&[(AdaptiveMetricBinding,Option<AdaptiveMetricOffer>)])->Result<Vec<(SlotId,Option<exact_core::layout_seam::NativeAdaptiveMetricPatch>)>,String>{
         use exact_core::layout_seam::NativeAdaptiveMetricPatch;
         let mut staged:Vec<(SlotId,Option<NativeAdaptiveMetricPatch>)>=Vec::new();
         for(binding,sample)in samples{
@@ -215,6 +218,13 @@ impl<const DATA:bool,const EDITS:bool,const ROUTES:bool,const SELECT:u32>
                 }else{staged.push((binding.slot,patch));}
             }
         }
+        Ok(staged)
+    }
+
+    /// Apply or clear the certified current adaptive-list native metric offer.
+    /// Enabled stale owners, changed membership or invalid offers fail closed.
+    pub fn terminal_present_adaptive_metrics(&mut self,scene:&Snapshot,companion:&TerminalCompanion,samples:&[(AdaptiveMetricBinding,Option<AdaptiveMetricOffer>)])->Result<bool,String>{
+        let staged=self.stage_adaptive_metrics(scene,companion,samples)?;
         if staged.is_empty(){return Ok(false);}
         self.session.as_mut().ok_or("missing native layout session")?.present_native_adaptive_metrics(&staged).map_err(|e|format!("native adaptive metric layout failed: {e:?}"))?;
         self.view.status.changed(false);Ok(true)
@@ -242,7 +252,7 @@ impl<const DATA:bool,const EDITS:bool,const ROUTES:bool,const SELECT:u32>
         None
     }
 
-    pub fn terminal_present_contour_rows(&mut self,scene:&Snapshot,companion:&TerminalCompanion,samples:&[(ContourBinding,Option<[f32;3]>)])->Result<bool,String>{
+    fn stage_contour_rows(&self,scene:&Snapshot,companion:&TerminalCompanion,samples:&[(ContourBinding,Option<[f32;3]>)])->Result<Vec<(SlotId,Option<[f32;3]>)>,String>{
         let mut staged=Vec::new();
         for (binding,sample) in samples{
             let live=companion.mounted(scene,binding.owner.node)==Some(binding.owner)&&self.mounted_node(binding.owner.node).is_some_and(|(_,s)|s==binding.slot);
@@ -252,8 +262,47 @@ impl<const DATA:bool,const EDITS:bool,const ROUTES:bool,const SELECT:u32>
                 staged.push((binding.slot,*sample));
             }
         }
+        Ok(staged)
+    }
+
+    pub fn terminal_present_contour_rows(&mut self,scene:&Snapshot,companion:&TerminalCompanion,samples:&[(ContourBinding,Option<[f32;3]>)])->Result<bool,String>{
+        let staged=self.stage_contour_rows(scene,companion,samples)?;
         if staged.is_empty(){return Ok(false);}
         self.session.as_mut().ok_or("missing native layout session")?.present_contour_rows(&staged).map_err(|e|format!("contour layout failed: {e:?}"))?;
+        self.view.status.changed(false);Ok(true)
+    }
+
+    /// Compose independently certified adaptive metric, symbol minimum and
+    /// contour contributors into one full per-occurrence replacement. The
+    /// caller must supply all current contributors for every touched slot and
+    /// explicit clears for retired live slots; no implicit cross-turn merges.
+    /// Every binding is revalidated against the same actual scene before the
+    /// single transaction. No app action, route or layout is synthesized.
+    pub fn terminal_present_native_adaptive_presentation(
+        &mut self, scene:&Snapshot, companion:&TerminalCompanion,
+        metrics:&[(AdaptiveMetricBinding,Option<AdaptiveMetricOffer>)],
+        minima:&[(Binding,Option<[f32;2]>)],
+        contours:&[(ContourBinding,Option<[f32;3]>)],
+    )->Result<bool,String>{
+        use exact_core::layout_seam::NativeAdaptivePresentationPatch as Patch;
+        if [metrics.len(),minima.len(),contours.len()].into_iter().any(|n|n>256){
+            return Err("native adaptive composition contributor limit".into());
+        }
+        let metrics=self.stage_adaptive_metrics(scene,companion,metrics)?;
+        let minima=self.stage_native_minima(scene,companion,minima)?;
+        let contours=self.stage_contour_rows(scene,companion,contours)?;
+        let mut staged=alloc::collections::BTreeMap::<SlotId,Patch>::new();
+        for (id,metric) in metrics{staged.entry(id).or_default().metrics=metric;}
+        for (id,minimum) in minima{staged.entry(id).or_default().minimum=minimum;}
+        for (id,contour) in contours{staged.entry(id).or_default().contour=contour;}
+        if staged.len()>256{return Err("native adaptive composition occurrence limit".into());}
+        let staged=staged.into_iter().map(|(id,patch)|{
+            let active=patch.metrics.is_some()||patch.minimum.is_some()||patch.contour.is_some();
+            (id,active.then_some(patch))
+        }).collect::<Vec<_>>();
+        if staged.is_empty(){return Ok(false);}
+        self.session.as_mut().ok_or("missing native layout session")?
+            .present_native_adaptive_presentation(&staged).map_err(|e|format!("adaptive composition failed: {e:?}"))?;
         self.view.status.changed(false);Ok(true)
     }
 

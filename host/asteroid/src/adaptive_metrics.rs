@@ -169,6 +169,77 @@ mod tests{
     }
 
     #[test]
+    fn real_icon_bearing_adaptive_row_accepts_full_composed_native_offer_and_actual_press() {
+        // Genuine declared adaptive-list row with a sole stock symbol and an
+        // accessible action name. It is not a text-only fixture and no fake
+        // composed owner/scene is manufactured by this test.
+        let source = ADAPTIVE.replace(" aria-selected=i==selected","")
+            .replace("width=\"100%\" height=40:\n                text `Entry ${i}`",
+                "height=40:\n                image \"symbol:pin\" width=16 height=16");
+        assert_ne!(source, ADAPTIVE);
+        let region=WatchRegion::unobstructed(WatchViewport::parse("192x192","square").unwrap());
+        let mut session=WatchSession::boot_safe(contract::compile(&source).unwrap(),"/",(),(),region,(40,32)).unwrap();
+        let initial=session.stage_native_scroll_scene().unwrap();
+        let neutral=row_metrics(&initial);
+        let first=initial.rows.iter().find_map(|r|match &r.item{
+            NativeListItem::Action(a) if a.label=="Entry 1"=>Some(a.target.node),_=>None
+        }).unwrap();
+        let port=initial.target.node;
+        let snap=session.host.snapshot();
+        let card=std::iter::successors(snap.parent(first),|&n|snap.parent(n))
+            .find(|&n|snap.row::<exact_scene::ClipRect>(n).is_some_and(|(r,_)|r.x==1.)).unwrap();
+        session.acknowledge_native_list(initial.model.scene).unwrap();
+        let mut metrics=session.host.native_adaptive_metric_owners().into_iter()
+            .map(|b|(b,Some(NativeAdaptiveMetricOffer{row_height:50.4,label_height:18.,icon_height:36.})))
+            .collect::<Vec<_>>();
+        let mut minimum=session.host.native_symbol_button_minima().into_iter()
+            .filter(|(b,_)|b.owner.node==first).map(|(b,_)|(b,Some([40.,40.]))).collect::<Vec<_>>();
+        let mut contour=session.host.native_contour_rows(port).into_iter()
+            .filter(|(b,_,_)|b.owner.node==first).map(|(b,_,_)|(b,Some([120.,36.,36.]))).collect::<Vec<_>>();
+        assert!(metrics.iter().any(|(b,_)|b.owner.node==first));
+        assert_eq!(minimum.len(),1);
+        assert_eq!(contour.len(),1);
+        // Reject duplicate enabled contributors without touching the scene.
+        let duplicate=vec![minimum[0].clone(),minimum[0].clone()];
+        let prior_scene=session.host.project_native_actions().scene;
+        assert!(session.host.native_present_adaptive_presentation(&metrics,&duplicate,&contour).is_err());
+        let duplicate_contour=vec![contour[0].clone(),contour[0].clone()];
+        assert!(session.host.native_present_adaptive_presentation(&metrics,&minimum,&duplicate_contour).is_err());
+        assert_eq!(session.host.project_native_actions().scene,prior_scene);
+        assert_eq!(session.host.snapshot().row::<exact_scene::ClipRect>(card).unwrap().0.x,1.);
+        session.host.native_present_adaptive_presentation(&metrics,&minimum,&contour).unwrap();
+        let measured=session.stage_native_scroll_scene().unwrap();
+        let row=measured.rows.iter().find(|r|matches!(&r.item,NativeListItem::Action(a)if a.label=="Entry 1")).unwrap();
+        assert_eq!(row.rect.w,120);
+        assert!((row.rect.h as f32-50.4).abs()<=1.);
+        assert_eq!(session.host.snapshot().row::<exact_scene::ClipRect>(card).unwrap().0.x,0.);
+        let staged=session.host.stage_with(|_,_,_|false);
+        let control=staged.controls.iter().find(|c|c.node==first).unwrap();
+        assert_eq!(control.rect.intersect(control.clip),control.rect);
+        let target=match &row.item{NativeListItem::Action(a)=>a.target,_=>unreachable!()};
+        session.acknowledge_native_list(measured.model.scene).unwrap();
+        assert_eq!(session.native_action(target,crate::NativeActionRequest::Press).unwrap(),crate::NativeActionResult::Applied);
+        let selected=session.stage_native_scroll_scene().unwrap();
+        assert!(selected.model.items.iter().any(|i|matches!(i,NativeListItem::Text{label,..}if label=="Selected 1")));
+        session.acknowledge_native_list(selected.model.scene).unwrap();
+        // A complete contributor refresh with no contour must retain the
+        // native metric and minimum. Then clear all contributors together.
+        contour[0].1=None;
+        session.host.native_present_adaptive_presentation(&metrics,&minimum,&contour).unwrap();
+        let unshaped=session.stage_native_scroll_scene().unwrap();
+        assert!(row_metrics(&unshaped).0>120);
+        assert!((row_metrics(&unshaped).1 as f32-50.4).abs()<=1.);
+        session.acknowledge_native_list(unshaped.model.scene).unwrap();
+        for (_,sample) in &mut metrics{*sample=None;}
+        minimum[0].1=None;
+        session.host.native_present_adaptive_presentation(&metrics,&minimum,&contour).unwrap();
+        let restored=session.stage_native_scroll_scene().unwrap();
+        assert_eq!(row_metrics(&restored),neutral);
+        assert_eq!(session.host.snapshot().row::<exact_scene::ClipRect>(card).unwrap().0.x,1.);
+        session.acknowledge_native_list(restored.model.scene).unwrap();
+    }
+
+    #[test]
     fn nearest_list_and_retired_measurement_cannot_authorize_new_owner(){
         const NESTED:&str=r#"component App:
   state selected = 0

@@ -53,6 +53,98 @@ impl NativeAdaptiveMetricPatch {
     }
 }
 
+/// Complete, opt-in native adaptive presentation for one admitted occurrence.
+/// The caller must supply all live contributors together; this is a replacement,
+/// not an incremental edit. Authored style remains the cascade authority.
+/// Metrics apply first, actual native control minima are a lower bound, and
+/// contour is the final width/centering change. None revokes the full lease.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NativeAdaptivePresentationPatch {
+    /// Compiler-owned native adaptive-list metric replacements.
+    pub metrics: Option<NativeAdaptiveMetricPatch>,
+    /// Genuine native control minimum [width, height], in logical points.
+    pub minimum: Option<[f32; 2]>,
+    /// Admitted border-box width and extra left/right margins, logical points.
+    pub contour: Option<[f32; 3]>,
+}
+
+impl NativeAdaptivePresentationPatch {
+    fn apply(self, style: &mut ComputedStyle) -> Result<(), CoreFault> {
+        if self.metrics.is_none() && self.minimum.is_none() && self.contour.is_none() {
+            return Err(CoreFault::InvalidPlan);
+        }
+        // The native minimum and contour samples are physical border-box
+        // dimensions. Prior standalone minima conservatively allowed a
+        // content-box minimum, which could add author padding on top of
+        // stock target size. Do not compose that ambiguity: keep legacy
+        // metric-only semantics but refuse a content-box control until a
+        // separately measured content-to-border conversion is admitted.
+        if !style.border_box && (self.minimum.is_some() || self.contour.is_some()) {
+            return Err(CoreFault::InvalidPlan);
+        }
+        let fixed = |value| match value {
+            StyleValue::Auto => Some(0.),
+            StyleValue::Length(n) => Some(n as f32 / 64.),
+            StyleValue::Points(bits) => Some(f32::from_bits(bits)),
+            _ => None,
+        };
+        let point = |v: f32| -> Result<StyleValue, CoreFault> {
+            if !v.is_finite() || !(0. ..=2048.).contains(&v) || point_units(v).is_err() {
+                return Err(CoreFault::InvalidPlan);
+            }
+            Ok(StyleValue::Points(v.to_bits()))
+        };
+        let limit = |style: &ComputedStyle, axis: usize, proposed: f32| -> Result<(), CoreFault> {
+            let max = style.limits[1][axis];
+            if max != StyleValue::Auto && fixed(max).is_none_or(|m| !m.is_finite() || m < proposed) {
+                return Err(CoreFault::InvalidPlan);
+            }
+            Ok(())
+        };
+        if let Some(metrics) = self.metrics {
+            metrics.apply(style)?;
+        }
+        if let Some(minimum) = self.minimum {
+            for (axis, native) in minimum.into_iter().enumerate() {
+                // Measured stock size and true control touch minimum are not
+                // alternative owners of the box. Never overwrite the larger.
+                if native < 40. || !native.is_finite() {
+                    return Err(CoreFault::InvalidPlan);
+                }
+                let baseline = fixed(style.limits[0][axis]).filter(|v|v.is_finite()&&*v>=0.).ok_or(CoreFault::InvalidPlan)?;
+                let proposed = native.max(baseline);
+                limit(style, axis, proposed)?;
+                style.limits[0][axis] = point(proposed)?;
+            }
+        }
+        if let Some([width, left, right]) = self.contour {
+            // A width explicitly constrained by the author cannot be silently
+            // reinterpreted as an available adaptive width. A semantic contour
+            // presenter instead needs a real flexible/generated row geometry.
+            if !style.border_box || style.written(StylePropId::WIDTH) {
+                return Err(CoreFault::InvalidPlan);
+            }
+            let minimum = fixed(style.limits[0][0]).filter(|v|v.is_finite()&&*v>=0.).ok_or(CoreFault::InvalidPlan)?.max(40.);
+            if width < minimum || !width.is_finite() {
+                return Err(CoreFault::InvalidPlan);
+            }
+            limit(style, 0, width)?;
+            point(width + left + right)?;
+            point(left)?;
+            point(right)?;
+            let base_left = fixed(style.margin[3]).ok_or(CoreFault::InvalidPlan)?;
+            let base_right = fixed(style.margin[1]).ok_or(CoreFault::InvalidPlan)?;
+            style.width = point(width)?;
+            // Preserve authored outer inset and add only the certified
+            // contour margins. A generated inset already retired by metrics
+            // must not be reconstructed from the pre-offer cascade.
+            style.margin[3] = point(base_left + left)?;
+            style.margin[1] = point(base_right + right)?;
+        }
+        Ok(())
+    }
+}
+
 #[inline]
 fn style_val_hash(v: StyleValue) -> u64 {
     match v {
@@ -916,29 +1008,49 @@ impl Turn<'_> {
     pub fn present_native_adaptive_metrics(
         &mut self,samples:&[(SlotId,Option<NativeAdaptiveMetricPatch>)]
     )->Result<(),CoreFault>{
-        self.stage(|s|{
-            if samples.len()>256{return Err(CoreFault::InvalidPlan);}
-            let mut seen=alloc::collections::BTreeSet::new();
-            let mut styles=alloc::vec::Vec::with_capacity(samples.len());
-            for &(id,patch) in samples{
-                if !seen.insert((id.slot,id.generation)){return Err(CoreFault::InvalidPlan);}
-                // Reapply against the authored cascade, never compose a
-                // measured offer onto the previous effective style.
-                let mut style=s.layout.row(id)?.style.get().clone();
-                if let Some(patch)=patch{patch.apply(&mut style)?;}
-                styles.push((id,style,patch.is_some()));
+        self.present_native_adaptive_samples(samples.len(), samples.iter().map(|&(id, patch)| (
+            id, patch.map(|metrics| NativeAdaptivePresentationPatch {
+                metrics: Some(metrics), ..Default::default()
+            })
+        )))
+    }
+
+    /// Apply complete certified native presentation contributors atomically.
+    /// All samples must belong to live generations. A duplicate or invalid
+    /// sample refuses the whole turn; the effective solver/scene style is
+    /// journaled together and the authored cascade is never modified.
+    pub fn present_native_adaptive_presentation(
+        &mut self, samples: &[(SlotId, Option<NativeAdaptivePresentationPatch>)]
+    ) -> Result<(), CoreFault> {
+        self.present_native_adaptive_samples(samples.len(), samples.iter().copied())
+    }
+
+    fn present_native_adaptive_samples(
+        &mut self, count: usize,
+        samples: impl Iterator<Item = (SlotId, Option<NativeAdaptivePresentationPatch>)>,
+    ) -> Result<(), CoreFault> {
+        self.stage(|s| {
+            if count > 256 { return Err(CoreFault::InvalidPlan); }
+            let mut seen = alloc::collections::BTreeSet::new();
+            let mut styles = alloc::vec::Vec::with_capacity(count);
+            for (id, patch) in samples {
+                if !seen.insert((id.slot, id.generation)) { return Err(CoreFault::InvalidPlan); }
+                // Apply all contributors against the authored cascade, never
+                // compound a host offer onto its previous effective style.
+                let mut style = s.layout.row(id)?.style.get().clone();
+                if let Some(patch) = patch { patch.apply(&mut style)?; }
+                styles.push((id, style, patch.is_some()));
             }
-            if styles.is_empty(){return Ok(());}
-            let journal=&mut s.scratch.journal;
-            let driver=s.layout_links.driver.as_mut().ok_or(CoreFault::InvalidPlan)?;
-            for(id,style,enabled)in styles{
-                // The real layout driver's retained computed style and the
-                // scene/published clip share this same effective allocation.
-                let retained=driver.set_and_retain_style(id,&style)?;
-                let shared=if enabled{Some(s.layout.shared(style,None,retained,journal)?)}else{None};
-                s.layout.replace_native_adaptive_style(id,shared,journal)?;
+            if styles.is_empty() { return Ok(()); }
+            let journal = &mut s.scratch.journal;
+            let driver = s.layout_links.driver.as_mut().ok_or(CoreFault::InvalidPlan)?;
+            for (id, style, enabled) in styles {
+                let retained = driver.set_and_retain_style(id, &style)?;
+                let shared = if enabled { Some(s.layout.shared(style, None, retained, journal)?) } else { None };
+                s.layout.replace_native_adaptive_style(id, shared, journal)?;
             }
-            s.layout.needs_flush=true;Ok(())
+            s.layout.needs_flush = true;
+            Ok(())
         })
     }
 

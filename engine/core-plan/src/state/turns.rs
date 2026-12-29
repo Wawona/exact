@@ -133,6 +133,11 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
         self.core.turn(|t|t.present_native_adaptive_metrics(samples))
     }
 
+    /// Relay the complete admitted native adaptive presentation in one core turn.
+    pub fn present_native_adaptive_presentation(&mut self,samples:&[(SlotId,Option<exact_core::layout_seam::NativeAdaptivePresentationPatch>)])->Result<(),exact_core::CoreVerdict>{
+        self.core.turn(|t|t.present_native_adaptive_presentation(samples))
+    }
+
     pub fn present_contour_rows(&mut self,samples:&[(SlotId,Option<[f32;3]>)])->Result<(),exact_core::CoreVerdict>{
         self.core.turn(|t|t.present_contour_rows(samples))
     }

@@ -438,3 +438,105 @@ fn native_adaptive_effective_style_real_solver_geometry_rolls_back_together(){
     assert_eq!(session.layout_output(row).unwrap().rect,neutral);
     assert_eq!(retained(&session).painted_border(),[1.;4]);
 }
+
+#[test]
+fn composed_native_adaptive_presentation_keeps_actual_solver_and_scene_in_one_transaction() {
+    use exact_core::{
+        layout_seam::{Constraints, NativeAdaptiveMetricPatch, NativeAdaptivePresentationPatch},
+        style_ir::{StyleOperand, StyleSite},
+        CoreFault, CoreSession, CoreVerdict, RefusalCause, SlotId,
+    };
+    let mut session = CoreSession::new(1);
+    session.set_layout_driver(Some(crate::driver_all_without_inline()));
+    let length = |n| Some(StyleOperand::Implied(StyleValue::Length(n * 64)));
+    let (_root, row) = session.turn(|t| {
+        let root = t.layout_node("", None, LayoutKind::Container, Constraints::new(240*64,240*64), StyleSite::default())?;
+        let row = t.layout_node("", Some(root), LayoutKind::Container, Constraints::default(), StyleSite::default())?;
+        t.set_style_value(row, StylePropId::HEIGHT, length(32))?;
+        t.set_style_value(row, StylePropId::MIN_HEIGHT, length(52))?;
+        t.set_style_value(row, StylePropId::MARGIN_LEFT, length(16))?;
+        t.set_style_value(row, StylePropId::MARGIN_RIGHT, length(16))?;
+        Ok((root,row))
+    }).unwrap();
+    let original = session.layout_output(row).unwrap().rect;
+    let retained = |s: &CoreSession| {
+        let any = s.layout_driver().unwrap() as &dyn core::any::Any;
+        let driver = any.downcast_ref::<CoreLayoutDriver>().unwrap();
+        let style = &driver.nodes.find(&crate::slot_key(row)).unwrap().style;
+        assert!(core::ptr::eq(&*s.computed_style(row).unwrap(), style.as_ref()));
+        style.clone()
+    };
+    let original_style = retained(&session);
+    let metrics = NativeAdaptiveMetricPatch {
+        minimum_height: Some(50.4), inline_margin: [Some(0.);2],
+        ..Default::default()
+    };
+    let patch = NativeAdaptivePresentationPatch {
+        metrics: Some(metrics), minimum: Some([40., 40.]),
+        contour: Some([120., 20., 20.]),
+    };
+    session.limits().committed_effects = 0;
+    let refused = session.turn(|t| {
+        t.propose_effect(99)?;
+        t.present_native_adaptive_presentation(&[(row,Some(patch))])?;
+        t.into_view(|q| {
+            let changed = q.layout(row)?.rect;
+            assert_eq!(changed.width, 120*64);
+            assert!((changed.height as f32 / 64. - 50.4).abs() <= 1./64.);
+            Ok(())
+        })
+    });
+    assert_eq!(refused, Err(CoreVerdict::Refused(RefusalCause::Fault(CoreFault::AllocationRefused))));
+    assert_eq!(session.layout_output(row).unwrap().rect, original);
+    assert!(Rc::ptr_eq(&original_style, &retained(&session)));
+    session.turn(|t| t.present_native_adaptive_presentation(&[(row,Some(patch))])).unwrap();
+    let applied = session.layout_output(row).unwrap().rect;
+    assert_eq!(applied.width, 120*64);
+    assert!((applied.height as f32 / 64. - 50.4).abs() <= 1./64.);
+    let held = retained(&session);
+    assert_eq!(held.width, StyleValue::Points(120f32.to_bits()));
+    assert_eq!(held.margin[3], StyleValue::Points(20f32.to_bits()));
+    assert_eq!(held.margin[1], StyleValue::Points(20f32.to_bits()));
+    assert_eq!(held.limits[0][1], StyleValue::Points(50.4f32.to_bits()));
+    let stale = SlotId { generation: row.generation + 1, ..row };
+    for samples in [
+        vec![(row,Some(patch)),(row,Some(patch))],
+        vec![(row,None),(stale,Some(patch))],
+        vec![(row,Some(NativeAdaptivePresentationPatch {
+            contour: Some([39.,0.,0.]), ..patch
+        }))],
+    ] {
+        assert!(session.turn(|t| t.present_native_adaptive_presentation(&samples)).is_err());
+        assert_eq!(session.layout_output(row).unwrap().rect, applied);
+        assert!(Rc::ptr_eq(&held, &retained(&session)));
+    }
+    // Withdrawing contour must preserve the metric/minimum contributors,
+    // and withdrawing the whole composition restores the authored geometry.
+    let static_patch = NativeAdaptivePresentationPatch { contour: None, ..patch };
+    session.turn(|t| t.present_native_adaptive_presentation(&[(row,Some(static_patch))])).unwrap();
+    assert!(session.layout_output(row).unwrap().rect.width > applied.width);
+    assert_eq!(retained(&session).limits[0][1], StyleValue::Points(50.4f32.to_bits()));
+    let metrics_only = NativeAdaptivePresentationPatch { minimum: None, ..static_patch };
+    session.turn(|t| t.present_native_adaptive_presentation(&[(row,Some(metrics_only))])).unwrap();
+    let held_metrics = retained(&session);
+    assert_eq!(held_metrics.limits[0][0], original_style.limits[0][0]);
+    assert_eq!(held_metrics.limits[0][1], StyleValue::Points(50.4f32.to_bits()));
+    let minimum_only = NativeAdaptivePresentationPatch { metrics: None, ..static_patch };
+    session.turn(|t| t.present_native_adaptive_presentation(&[(row,Some(minimum_only))])).unwrap();
+    assert_eq!(retained(&session).margin, original_style.margin);
+    assert_eq!(retained(&session).limits[0][1], StyleValue::Points(52f32.to_bits()));
+    session.turn(|t| t.present_native_adaptive_presentation(&[(row,None)])).unwrap();
+    assert_eq!(session.layout_output(row).unwrap().rect, original);
+    for (prop,value) in [
+        (StylePropId::WIDTH,StyleValue::Length(100*64)),
+        (StylePropId::WIDTH,StyleValue::Percent(10_000)),
+        (StylePropId::MAX_HEIGHT,StyleValue::Length(45*64)),
+        (StylePropId::BOX_SIZING,StyleValue::Keyword(0)),
+    ] {
+        session.turn(|t| t.set_style_value(row,prop,Some(StyleOperand::Value(value)))).unwrap();
+        let authored = session.layout_output(row).unwrap().rect;
+        assert!(session.turn(|t| t.present_native_adaptive_presentation(&[(row,Some(patch))])).is_err());
+        assert_eq!(session.layout_output(row).unwrap().rect, authored);
+        session.turn(|t| t.set_style_value(row,prop,None)).unwrap();
+    }
+}

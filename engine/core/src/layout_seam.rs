@@ -27,7 +27,7 @@ pub use driver::{
     DriverStats, LayoutDelta, LayoutDriver, LayoutDriverFactory, LayoutFlush, LayoutInterior,
     LayoutRefusalKey, LayoutRetirement, OwnerBlock, ScrollBounds,
 };
-pub use session::{SessionInputs,NativeAdaptiveMetricPatch};
+pub use session::{SessionInputs, NativeAdaptiveMetricPatch, NativeAdaptivePresentationPatch};
 #[cfg(exact_tier2_text)]
 pub use session::ShaperAttachHook;
 pub use session::TextSource;

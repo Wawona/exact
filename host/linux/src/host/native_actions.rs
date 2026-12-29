@@ -458,6 +458,28 @@ where
         Ok(())
     }
 
+    /// Publish a complete host adaptive composition from a single resolved
+    /// occurrence generation. Retire any provisional unshown revision before
+    /// staging new native controls, exactly as other certified native turns.
+    pub fn native_present_adaptive_presentation(
+        &mut self,
+        metrics:&[(crate::NativeAdaptiveMetricBinding,Option<crate::NativeAdaptiveMetricOffer>)],
+        minima:&[(crate::NativeMinimumBinding,Option<[f32;2]>)],
+        contours:&[(crate::NativeContourBinding,Option<[f32;3]>)],
+    )->Result<(),String>{
+        if metrics.is_empty()&&minima.is_empty()&&contours.is_empty(){return Ok(());}
+        if self.awaiting_display{return Err("native adaptive composition cannot change staged display revision".into());}
+        if self.engine.terminal_present_native_adaptive_presentation(&self.snapshot,&self.companion,metrics,minima,contours)?{
+            if let Some(revision)=self.unshown.take(){
+                if self.engine.refuse(self.acknowledgement(revision))!=Verdict::Accepted{
+                    self.unshown=Some(revision);return Err("unable to retire unshown adaptive composition revision".into());
+                }
+            }
+            self.settle()?;
+        }
+        Ok(())
+    }
+
     pub fn native_contour_rows(&self,port:u32)->Vec<(crate::NativeContourBinding,Rect,Rect)>{
         self.project_native_actions().rows.iter().filter(|r|r.kind==NativeActionKind::Command).filter_map(|r|{
             let node=r.target.node;
