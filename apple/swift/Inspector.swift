@@ -36,7 +36,23 @@ private final class DetailSplit: UISplitViewController, UISplitViewControllerDel
       releaseSidebar()
       return false
     }
-    let frame = frames[0].union(frames[1])
+    var frame = frames[0].union(frames[1])
+    // A tab slot wraps this split, so the primary toolbar cannot negotiate
+    // its bottom edge with UITabBarController directly. Reserve that band
+    // once, only when the tab bar is below the split. UIKit owns the editor
+    // while the keyboard is presented.
+    if phoneSplitFits(host), !primary.isToolbarHidden,
+      let tabs = tabBarController, !tabs.isTabBarHidden,
+      let parentView = view.superview, tabs.view.window != nil
+    {
+      let guide = parentView.convert(tabs.contentLayoutGuide.layoutFrame, from: tabs.view)
+      let keyboard = parentView.convert(tabs.view.keyboardLayoutGuide.layoutFrame, from: tabs.view)
+      if guide.maxY > frame.midY, guide.maxY < frame.maxY,
+        keyboard.isEmpty || keyboard.minY >= guide.maxY
+      {
+        frame.size.height = guide.maxY - frame.minY
+      }
+    }
     if phoneSplitFits(host) && host.traitCollection.horizontalSizeClass == .compact {
       // UIKit raises an exception when a trait with no override is read.
       if !traitOverrides.contains(UITraitHorizontalSizeClass.self)
