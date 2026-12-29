@@ -822,9 +822,11 @@ extension SessionView {
         if let action {
           item.rightBarButtonItems = current.filter { $0 !== action }
         }
-        if !owned || action != nil {
+        if !item.searchBarPlacementAllowsToolbarIntegration || item.preferredSearchBarPlacement != .integrated {
           item.searchBarPlacementAllowsToolbarIntegration = true
           item.preferredSearchBarPlacement = .integrated
+        }
+        if !owned || action != nil {
           var items = [item.searchBarPlacementBarButtonItem]
           if let action {
             items.append(.flexibleSpace())

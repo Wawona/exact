@@ -418,9 +418,12 @@ func prepareHeaderSearch(
           else { return false }
           return bar.outlet == entry.outlet
         }
-        item.searchBarPlacementAllowsToolbarIntegration = integrated
+        // During rotation a replacement field can bind after the navigation
+        // controller has already installed its toolbar placement item.
+        let bottom = controller.toolbarItems?.first === item.searchBarPlacementBarButtonItem
+        item.searchBarPlacementAllowsToolbarIntegration = bottom || integrated
         item.searchBarPlacementAllowsExternalIntegration = false
-        item.preferredSearchBarPlacement = integrated ? .automatic : .stacked
+        item.preferredSearchBarPlacement = bottom ? .integrated : (integrated ? .automatic : .stacked)
       } else if #available(iOS 16.0, *), host.traitCollection.userInterfaceIdiom == .pad,
         entry.column == 0, node.flags & SceneFlag.autofocus == 0,
         scene.all.contains(where: { id in
