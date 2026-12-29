@@ -79,6 +79,11 @@ private final class SearchEvents: NSObject, UISearchBarDelegate, UISearchControl
     clear.original = delegate
     next.delegate = clear
     editor = next
+    // UIKit can replace the field as it expands. Apply search defaults to
+    // each new editor before it becomes first responder.
+    next.autocorrectionType = .no
+    next.spellCheckingType = .no
+    if #available(iOS 17.0, *) { next.inlinePredictionType = .no }
     nativeTraits = (next.keyboardType, next.autocorrectionType)
     host.views[id] = next
     next.tag = Int(id)

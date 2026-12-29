@@ -811,7 +811,7 @@ extension SessionView {
       let previous = c.toolbarItems ?? []
       guard item.searchController != nil || !previous.isEmpty else { return }
       let owned = previous.first === item.searchBarPlacementBarButtonItem
-      let bottom = expanded && traitCollection.userInterfaceIdiom == .phone
+      let bottom = expanded && nav.topViewController === c
         && traitCollection.verticalSizeClass == .compact && bounds.width > bounds.height
         && item.searchController != nil
       guard previous.isEmpty || owned else { return }
@@ -909,7 +909,7 @@ extension SessionView {
       }
       applyChromeBarItems(c, routeNode: entry.node, chrome: r, in: s)
       #if os(iOS)
-        if #available(iOS 26.0, *), entry.column == 0, nav.topViewController === c,
+        if #available(iOS 26.0, *), entry.column == 0,
           traitCollection.userInterfaceIdiom == .phone
         {
           placePrimarySearch(c, in: nav, expanded: expanded)
