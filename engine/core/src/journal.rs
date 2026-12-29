@@ -28,6 +28,8 @@ pub(crate) enum Undo {
     Demand(CellId, TouchStamp),
     Layout(u32, TouchStamp),
     LayoutPage(u32),
+    /// Prior sparse effective native metric style, scoped to a full slot generation.
+    NativeAdaptiveStyle(SlotId,Option<crate::layout_seam::Shared>),
     Body(crate::style_ir::BodyFont),
     Named(u32),
     Insets([i32; 4]),
@@ -390,6 +392,7 @@ impl TxnJournal {
                         .ok_or(CoreFault::OutOfBounds)? = previous;
                 }
                 Undo::LayoutPage(slot) => session.layout.rollback_page(slot)?,
+                Undo::NativeAdaptiveStyle(id,old)=>session.layout.rollback_native_adaptive_style(id,old)?,
                 Undo::Body(old) => session.layout.body = old,
                 Undo::Insets(old) => session.layout.restore_insets(old),
                 Undo::FontViewport(old) => session.layout.restore_font_viewport(old),

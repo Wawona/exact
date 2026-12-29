@@ -559,6 +559,10 @@ pub struct LayoutSeam {
     oldest: u8,
     last: u8,
     pub(crate) rows: PagedColumn<LayoutRow>,
+    // Sparse native presentation overrides: zero mounted entries and no
+    // allocation on ordinary hosts. Sorted by full SlotId, never numeric
+    // node alone. Authored row.style stays the cascade/preimage.
+    native_adaptive_styles:Vec<(SlotId,Shared)>,
     #[cfg(debug_assertions)]
     counters: LayoutCounters,
 }
@@ -668,7 +672,7 @@ impl LayoutSeam {
         #[cfg(test)]
         self.output_reads.set(self.output_reads.get() + 1);
         let row = self.rows.get(id)?;
-        let style = row.style.get();
+        let style = self.style(id)?;
         Some((
             row.output_with_style(&style),
             row.extended_with_style(&style, borders, self.body),
@@ -677,7 +681,9 @@ impl LayoutSeam {
     pub fn output(&self, id: SlotId) -> Option<LayoutOutput> {
         #[cfg(test)]
         self.output_reads.set(self.output_reads.get() + 1);
-        self.rows.get(id).map(LayoutRow::output)
+        let row=self.rows.get(id)?;
+        let style=self.style(id)?;
+        Some(row.output_with_style(&style))
     }
     pub fn extended(&self, id: SlotId) -> Option<Extended> {
         self.extended_with(id, Some(read_border))
@@ -687,10 +693,55 @@ impl LayoutSeam {
         id: SlotId,
         borders: Option<BorderReader>,
     ) -> Option<Extended> {
-        self.rows.get(id)?.extended(borders, self.body)
+        let row=self.rows.get(id)?;
+        let style=self.style(id)?;
+        row.extended_with_style(&style,borders,self.body)
+    }
+    // Author cascade computation must never read the effective native
+    // presentation table, even though the current metric fields do not inherit.
+    fn authored_style(&self,id:SlotId)->Option<Ref<'_,ComputedStyle>>{
+        self.rows.get(id).map(|row|row.style.get())
     }
     pub fn style(&self, id: SlotId) -> Option<Ref<'_, ComputedStyle>> {
-        self.rows.get(id).map(|r| r.style.get())
+        let row=self.rows.get(id)?;
+        Some(self.native_adaptive_style(id).map_or_else(||row.style.get(),Shared::get))
+    }
+
+    fn native_adaptive_style(&self,id:SlotId)->Option<&Shared>{
+        self.native_adaptive_styles.binary_search_by_key(&id,|(slot,_)|*slot).ok().map(|i|&self.native_adaptive_styles[i].1)
+    }
+
+    fn replace_native_adaptive_style(&mut self,id:SlotId,next:Option<Shared>,j:&mut TxnJournal)->Result<(),CoreFault>{
+        let found=self.native_adaptive_styles.binary_search_by_key(&id,|(slot,_)|*slot);
+        if next.as_ref()==found.as_ref().ok().map(|i|&self.native_adaptive_styles[*i].1){return Ok(());}
+        if found.is_err()&&next.is_some(){
+            if self.native_adaptive_styles.len()>=256{return Err(CoreFault::InvalidPlan);}
+            self.native_adaptive_styles.try_reserve(1)?;
+        }
+        j.reserve_one()?;
+        let old=match(found,next){
+            (Ok(i),Some(next))=>Some(core::mem::replace(&mut self.native_adaptive_styles[i].1,next)),
+            (Ok(i),None)=>Some(self.native_adaptive_styles.remove(i).1),
+            (Err(i),Some(next))=>{self.native_adaptive_styles.insert(i,(id,next));None},
+            (Err(_),None)=>return Ok(()),
+        };
+        j.record(crate::journal::Undo::NativeAdaptiveStyle(id,old));
+        Ok(())
+    }
+
+    pub(crate) fn rollback_native_adaptive_style(&mut self,id:SlotId,old:Option<Shared>)->Result<(),CoreFault>{
+        match(self.native_adaptive_styles.binary_search_by_key(&id,|(slot,_)|*slot),old){
+            (Ok(i),Some(old))=>{self.native_adaptive_styles[i].1=old;},
+            (Ok(i),None)=>{self.native_adaptive_styles.remove(i);},
+            (Err(i),Some(old))=>{
+                // Removing an entry retains capacity, so undo never needs
+                // another allocation or can resurrect a recycled generation.
+                if self.native_adaptive_styles.len()==self.native_adaptive_styles.capacity(){return Err(CoreFault::InvalidPlan);}
+                self.native_adaptive_styles.insert(i,(id,old));
+            }
+            (Err(_),None)=>{}
+        }
+        Ok(())
     }
     #[inline]
     fn scan_style(&mut self, mut pred: impl FnMut(&mut KeptStyle) -> bool) -> Option<Shared> {
@@ -870,7 +921,7 @@ impl LayoutSeam {
             {
                 self.mount_cascades += 1;
             }
-            let parent_style = parent.and_then(|p| self.style(p));
+            let parent_style = parent.and_then(|p| self.authored_style(p));
             let style = site.compute(
                 &state,
                 &inline,
@@ -1074,6 +1125,7 @@ impl LayoutSeam {
         driver: &mut Option<Box<dyn LayoutDriver>>,
     ) -> Result<(), CoreFault> {
         self.log(id, j)?;
+        self.replace_native_adaptive_style(id,None,j)?;
         self.rows.remove(id);
         self.sync_paragraph_runs(id, parent, driver)?;
         self.needs_flush = true;
@@ -1288,7 +1340,7 @@ impl LayoutSeam {
                 None => fresh.insert(row.site.compute(
                     &row.state,
                     &row.inline,
-                    row.parent.and_then(|p| self.style(p)).as_deref(),
+                    row.parent.and_then(|p| self.authored_style(p)).as_deref(),
                     self.column(),
                     row.kind,
                     self.body,
@@ -1302,7 +1354,7 @@ impl LayoutSeam {
                 if new == &*old {
                     continue;
                 }
-                let relayout = !new.layout_equal(&old);
+                let relayout = !new.layout_equal(&old)||self.native_adaptive_style(id).is_some();
                 (
                     new.inherited_changes(&old),
                     (old.inherits, old.named),
@@ -1320,6 +1372,11 @@ impl LayoutSeam {
             if !reads_body {
                 self.depends(id, was.1, new.named, j)?;
             }
+            // An authored recascade retires the current effective lease;
+            // the host revalidates ownership on the new unshown revision.
+            // Both the driver and publication use the new authored style
+            // until that next certified native metric offer is applied.
+            self.replace_native_adaptive_style(id,None,j)?;
             let retained = match driver.as_mut() {
                 Some(d) if relayout => d.set_and_retain_style(id, new)?,
                 _ => None,

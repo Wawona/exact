@@ -376,3 +376,65 @@ fn dirty_slots_keep_order_and_generation_across_the_index_threshold() {
     assert_eq!(slots.len(), FlushMarks::LIMIT + 1);
     assert_eq!(slots.last(), Some(&next));
 }
+
+#[test]
+fn native_adaptive_effective_style_real_solver_geometry_rolls_back_together(){
+    use exact_core::{
+        layout_seam::{Constraints,NativeAdaptiveMetricPatch},
+        style_ir::{StyleOperand,StyleSite},
+        CoreSession,CoreVerdict,CoreFault,RefusalCause,
+    };
+    let mut session=CoreSession::new(1);
+    session.set_layout_driver(Some(crate::driver_all_without_inline()));
+    let implied=|n|Some(StyleOperand::Implied(StyleValue::Length(n*64)));
+    let (_root,card,row)=session.turn(|t|{
+        let root=t.layout_node("",None,LayoutKind::Container,Constraints::new(240*64,240*64),StyleSite::default())?;
+        let card=t.layout_node("",Some(root),LayoutKind::Container,Constraints::default(),StyleSite::default())?;
+        t.set_style_value(card,StylePropId::MARGIN_LEFT,implied(16))?;
+        t.set_style_value(card,StylePropId::MARGIN_RIGHT,implied(16))?;
+        for p in [StylePropId::BORDER_STYLE_TOP,StylePropId::BORDER_STYLE_RIGHT,StylePropId::BORDER_STYLE_BOTTOM,StylePropId::BORDER_STYLE_LEFT]{
+            t.set_style_value(card,p,Some(StyleOperand::Implied(StyleValue::Keyword(2))))?;
+        }
+        for p in [StylePropId::BORDER_WIDTH_TOP,StylePropId::BORDER_WIDTH_RIGHT,StylePropId::BORDER_WIDTH_BOTTOM,StylePropId::BORDER_WIDTH_LEFT]{
+            t.set_style_value(card,p,implied(1))?;
+        }
+        let row=t.layout_node("",Some(card),LayoutKind::Container,Constraints::default(),StyleSite::default())?;
+        t.set_style_value(row,StylePropId::HEIGHT,implied(40))?;
+        Ok((root,card,row))
+    }).unwrap();
+    let retained=|s:&CoreSession|{
+        let any=s.layout_driver().unwrap() as &dyn core::any::Any;
+        let d=any.downcast_ref::<CoreLayoutDriver>().unwrap();
+        let style=&d.nodes.find(&crate::slot_key(card)).unwrap().style;
+        assert!(core::ptr::eq(&*s.computed_style(card).unwrap(),style.as_ref()),
+            "solver and scene must retain one effective computed style");
+        style.clone()
+    };
+    let neutral=session.layout_output(row).unwrap().rect;
+    let original=retained(&session);
+    assert_eq!(original.painted_border(),[1.;4]);
+    let patch=NativeAdaptiveMetricPatch{inline_margin:[Some(0.);2],border_width:[Some(0.);4],..Default::default()};
+    // Force actual solver flush of the new geometry, then refuse only at
+    // commit (allocation budget), as the normal transaction tests do.
+    session.limits().committed_effects=0;
+    let refused=session.turn(|t|{
+        t.propose_effect(99)?;
+        t.present_native_adaptive_metrics(&[(card,Some(patch))])?;
+        t.into_view(|q|{
+            let changed=q.layout(row)?.rect;
+            assert!(changed.width>neutral.width,"actual solver must have consumed the effective native style before refusal");
+            assert_eq!(q.computed_style(card)?.painted_border(),[0.;4]);
+            Ok(())
+        })
+    });
+    assert_eq!(refused,Err(CoreVerdict::Refused(RefusalCause::Fault(CoreFault::AllocationRefused))));
+    assert_eq!(session.layout_output(row).unwrap().rect,neutral);
+    assert!(Rc::ptr_eq(&original,&retained(&session)));
+    session.turn(|t|t.present_native_adaptive_metrics(&[(card,Some(patch))])).unwrap();
+    let expanded=session.layout_output(row).unwrap().rect;
+    assert!(expanded.width>neutral.width);
+    assert_eq!(retained(&session).painted_border(),[0.;4]);
+    session.turn(|t|t.present_native_adaptive_metrics(&[(card,None)])).unwrap();
+    assert_eq!(session.layout_output(row).unwrap().rect,neutral);
+    assert_eq!(retained(&session).painted_border(),[1.;4]);
+}

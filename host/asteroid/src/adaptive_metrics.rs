@@ -109,6 +109,11 @@ mod tests{
             let initial=session.stage_native_scroll_scene().unwrap();
             let neutral=row_metrics(&initial);
             assert!(neutral.1>=52);
+            let first=initial.rows.iter().find_map(|r|match &r.item{NativeListItem::Action(a)if a.label=="Entry 1"=>Some(a.target.node),_=>None}).unwrap();
+            let snapshot=session.host.snapshot();
+            let card=std::iter::successors(snapshot.parent(first),|&n|snapshot.parent(n))
+                .find(|&n|snapshot.row::<exact_scene::ClipRect>(n).is_some_and(|(r,_)|r.x==1.))
+                .expect("generated card edge must publish its neutral one-point inner clip");
             session.acknowledge_native_list(initial.model.scene).unwrap();
 
             // Headless fixture explicitly supplies synthetic known native
@@ -119,6 +124,11 @@ mod tests{
             let measured=session.stage_native_scroll_scene().unwrap();
             assert!(session.set_native_stock_adaptive_metrics(NativeStockAdaptiveMetrics{generation:2,..offer}).is_err(),"cannot change provider while native frame pending");
             let result=row_metrics(&measured);
+            let actual_clip=session.host.snapshot().row::<exact_scene::ClipRect>(card).unwrap().0;
+            assert_eq!(actual_clip.x,0.,"effective zero card border must be published as the actual clip");
+            let staged=session.host.stage_with(|_,_,_|false);
+            let actual=staged.controls.iter().find(|c|c.node==first).expect("same actual row control");
+            assert_eq!(actual.rect.intersect(actual.clip),actual.rect,"effective published clip must authorize the whole safe native row");
             assert!(result.0>=neutral.0+32,"remove only generated outer card inset");
             assert!(result.1>=40&&(result.1 as f32-stock).abs()<=1.5,"stock measured row, not neutral52 or forced40");
             assert!(result.2>=neutral.2,"generated metric correction must not lose full usable rows");
@@ -132,6 +142,7 @@ mod tests{
             assert!(session.set_native_stock_adaptive_metrics(offer).is_err());
             let restored=session.stage_native_scroll_scene().unwrap();
             assert_eq!(row_metrics(&restored),neutral);
+            assert_eq!(session.host.snapshot().row::<exact_scene::ClipRect>(card).unwrap().0.x,1.,"revoke republishes the original generated card border/clip");
             session.acknowledge_native_list(restored.model.scene).unwrap();
 
             let plain=ADAPTIVE.replace("adaptive-elliptical","plain");

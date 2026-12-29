@@ -1261,3 +1261,49 @@ fn check_prepared_mounts(prepend: bool) {
     assert_eq!(s.layout.row(first).unwrap().rect.height, 31 * 64);
     assert_eq!(s.layout.row(second).unwrap().rect.height, 18 * 64);
 }
+
+#[test]
+fn native_adaptive_effective_border_is_published_and_journaled_without_editing_cascade(){
+    let mut s=CoreSession::new(17);
+    s.set_layout_driver(Some(Box::new(MockDriver::default())));
+    let id=s.turn(|t|t.layout_node("",None,LayoutKind::Container,Constraints::new(6400,6400),StyleSite::default())).unwrap();
+    s.turn(|t|{
+        for p in [StylePropId::BORDER_STYLE_TOP,StylePropId::BORDER_STYLE_RIGHT,StylePropId::BORDER_STYLE_BOTTOM,StylePropId::BORDER_STYLE_LEFT]{
+            t.set_style_value(id,p,Some(StyleOperand::Implied(StyleValue::Keyword(2))))?;
+        }
+        for p in [StylePropId::BORDER_WIDTH_TOP,StylePropId::BORDER_WIDTH_RIGHT,StylePropId::BORDER_WIDTH_BOTTOM,StylePropId::BORDER_WIDTH_LEFT]{
+            t.set_style_value(id,p,Some(StyleOperand::Implied(StyleValue::Length(64))))?;
+        }
+        Ok(())
+    }).unwrap();
+    let original=s.layout.rows.get(id).unwrap().style.get().clone();
+    assert_eq!(original.painted_border(),[1.;4]);
+    assert_eq!(s.layout.extended(id).unwrap().border.widths.map(f32::from_bits),[1.;4]);
+    let patch=NativeAdaptiveMetricPatch{border_width:[Some(0.);4],..Default::default()};
+    s.turn(|t|t.present_native_adaptive_metrics(&[(id,Some(patch))])).unwrap();
+    assert_eq!(s.layout.rows.get(id).unwrap().style.get().painted_border(),[1.;4],"authored computed style remains the cascade");
+    assert_eq!(s.layout.style(id).unwrap().painted_border(),[0.;4]);
+    assert_eq!(s.layout.extended(id).map_or([0.;4],|e|e.border.widths.map(f32::from_bits)),[0.;4]);
+    assert!(s.turn(|t|t.present_height(id,Some(50.))).is_err());
+    assert!(s.turn(|t|t.present_native_minima(&[(id,Some([40.,40.]))])).is_err());
+    assert!(s.turn(|t|t.present_contour_rows(&[(id,Some([40.,0.,0.]))])).is_err());
+
+    let refused=s.turn(|t|{
+        t.present_native_adaptive_metrics(&[(id,None)])?;
+        Err::<(),_>(CoreFault::BudgetExceeded)
+    });
+    assert!(refused.is_err());
+    assert_eq!(s.layout.style(id).unwrap().painted_border(),[0.;4]);
+    assert_eq!(s.layout.extended(id).map_or([0.;4],|e|e.border.widths.map(f32::from_bits)),[0.;4]);
+
+    s.turn(|t|t.present_native_adaptive_metrics(&[(id,None)])).unwrap();
+    assert_eq!(*s.layout.style(id).unwrap(),original);
+    assert_eq!(s.layout.extended(id).unwrap().border.widths.map(f32::from_bits),[1.;4]);
+    // An explicitly authored new width retires the stale effective revision;
+    // a subsequent provider cannot erase the explicitly written border.
+    s.turn(|t|t.present_native_adaptive_metrics(&[(id,Some(patch))])).unwrap();
+    s.turn(|t|t.set_style_value(id,StylePropId::BORDER_WIDTH_LEFT,Some(StyleOperand::Value(StyleValue::Length(128))))).unwrap();
+    assert_eq!(s.layout.style(id).unwrap().painted_border(),[1.,1.,1.,2.]);
+    assert_eq!(s.layout.extended(id).unwrap().border.widths.map(f32::from_bits),[1.,1.,1.,2.]);
+    assert!(s.turn(|t|t.present_native_adaptive_metrics(&[(id,Some(patch))])).is_err());
+}

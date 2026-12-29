@@ -304,6 +304,7 @@ impl LayoutSeam {
         // These four lengths neither inherit nor feed another property.
         // Store the new style on the box and leave its subscribers alone.
         self.clear_mount_memo();
+        self.replace_native_adaptive_style(id,None,journal)?;
         let retained = match driver.as_mut() {
             Some(d) => d.set_and_retain_style(id, &style)?,
             None => None,
@@ -858,6 +859,7 @@ impl Turn<'_> {
     /// uses the current application style, including edits during a drag.
     pub fn present_height(&mut self, id: SlotId, height: Option<f32>) -> Result<(), CoreFault> {
         self.stage(|s| {
+            if s.layout.native_adaptive_style(id).is_some(){return Err(CoreFault::InvalidPlan);}
             let mut style = s.layout.style(id).ok_or(CoreFault::StaleSlot)?.clone();
             if let Some(h) = height {
                 if !h.is_finite() || h < 0. || !style.border_box {
@@ -885,7 +887,7 @@ impl Turn<'_> {
             let mut seen=alloc::collections::BTreeSet::new();let mut styles=alloc::vec::Vec::with_capacity(samples.len());
             let fixed=|v:StyleValue|match v{StyleValue::Auto=>Some(0.),StyleValue::Length(n)=>Some(n as f32/64.),StyleValue::Points(bits)=>Some(f32::from_bits(bits)),_=>None};
             for &(id,minimum) in samples{
-                if !seen.insert((id.slot,id.generation)){return Err(CoreFault::InvalidPlan);}
+                if !seen.insert((id.slot,id.generation))||s.layout.native_adaptive_style(id).is_some(){return Err(CoreFault::InvalidPlan);}
                 let mut style=s.layout.style(id).ok_or(CoreFault::StaleSlot)?.clone();
                 if let Some(target)=minimum{
                     // A content-box minimum is conservative: padding/border
@@ -920,13 +922,22 @@ impl Turn<'_> {
             let mut styles=alloc::vec::Vec::with_capacity(samples.len());
             for &(id,patch) in samples{
                 if !seen.insert((id.slot,id.generation)){return Err(CoreFault::InvalidPlan);}
-                let mut style=s.layout.style(id).ok_or(CoreFault::StaleSlot)?.clone();
+                // Reapply against the authored cascade, never compose a
+                // measured offer onto the previous effective style.
+                let mut style=s.layout.row(id)?.style.get().clone();
                 if let Some(patch)=patch{patch.apply(&mut style)?;}
-                styles.push((id,style));
+                styles.push((id,style,patch.is_some()));
             }
             if styles.is_empty(){return Ok(());}
+            let journal=&mut s.scratch.journal;
             let driver=s.layout_links.driver.as_mut().ok_or(CoreFault::InvalidPlan)?;
-            for(id,style)in &styles{driver.set_style(*id,style)?;}
+            for(id,style,enabled)in styles{
+                // The real layout driver's retained computed style and the
+                // scene/published clip share this same effective allocation.
+                let retained=driver.set_and_retain_style(id,&style)?;
+                let shared=if enabled{Some(s.layout.shared(style,None,retained,journal)?)}else{None};
+                s.layout.replace_native_adaptive_style(id,shared,journal)?;
+            }
             s.layout.needs_flush=true;Ok(())
         })
     }
@@ -952,7 +963,7 @@ impl Turn<'_> {
             let mut seen = alloc::collections::BTreeSet::new();
             let mut styles = alloc::vec::Vec::with_capacity(samples.len());
             for &(id, sample) in samples {
-                if !seen.insert((id.slot, id.generation)) {
+                if !seen.insert((id.slot, id.generation))||s.layout.native_adaptive_style(id).is_some() {
                     return Err(CoreFault::InvalidPlan);
                 }
                 let mut style = s.layout.style(id).ok_or(CoreFault::StaleSlot)?.clone();
