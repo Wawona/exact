@@ -1028,6 +1028,10 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
         ? session.splitColumnNavs().filter { session.splitColumnOwner($0)?.outlet == outlet }
         : []
       let activeNavs = [nav] + secondaryNavs
+      // Detaching a tab clears its navigation delegate. A retained stack can
+      // return through split collapse without creating a new controller.
+      // Reconnect native Back delivery only for the active outlet.
+      for active in activeNavs where active.delegate == nil { active.delegate = session }
       for child in container.children {
         guard let existing = child as? UINavigationController,
           !activeNavs.contains(where: { $0 === existing })
