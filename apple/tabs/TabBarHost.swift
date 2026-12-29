@@ -1224,16 +1224,22 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
       let spec = currentItems[1 - selectedTabIndex]
       if destinationSpec != spec {
         clear()
-        let button = RootDestinationButton(image: image, style: .plain, target: self,
-                                           action: #selector(switchDestination(_:)))
-        button.accessibilityLabel = spec.title
+        let button: RootDestinationButton
+        if selectedTabIndex == 1 {
+          button = RootDestinationButton(barButtonSystemItem: .done, target: self,
+                                         action: #selector(switchDestination(_:)))
+        } else {
+          button = RootDestinationButton(image: image, style: .plain, target: self,
+                                         action: #selector(switchDestination(_:)))
+          button.accessibilityLabel = spec.title
+        }
         button.accessibilityIdentifier = spec.identifier
         destinationButton = button
         destinationSpec = spec
       }
       guard let button = destinationButton else { return false }
       session.placePrimarySearch(page, in: nav, expanded: true)
-      button.place(from: page, on: detail.navigationItem)
+      button.place(on: detail.navigationItem)
       return true
     }
 
