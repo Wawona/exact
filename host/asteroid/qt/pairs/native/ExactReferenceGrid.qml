@@ -45,7 +45,9 @@ Item {
             y: rowData.rect[1]
             width: rowData.rect[2]
             height: rowData.rect[3]
-            sourceComponent: rowData.kind === "text" ? readout : (rowData.kind === "native-view" ? provider : key)
+            sourceComponent: rowData.kind === "text" ? readout : (rowData.kind === "native-view" ? provider :
+                (rowData.icons && rowData.icons.length === 1 && rowData.icons[0].slot === "atomic" ? atomicKey :
+                (rowData.control_kind === "list-row" ? listKey : key)))
             Component {
                 id: provider
                 Item {
@@ -90,6 +92,152 @@ Item {
                 }
             }
             Component {
+                id: atomicKey
+                // A true stock AsteroidOS IconButton paints its internal glyph.
+                // Exact owns the single admitted owner rectangle and action;
+                // the zero-size atomic glyph is not a second hit target.
+                IconButton {
+                    id: atomicButton
+                    objectName: "native-action-" + cell.rowData.node
+                    readonly property string nativeControlKind: "atomic-icon"
+                    iconName: cell.rowData.icons[0].asset
+                    iconColor: cell.rowData.ink || "#ffffff"
+                    pressedIconColor: iconColor
+                    enabled: cell.rowData.enabled
+                    activeFocusOnTab: enabled
+                    Accessible.role: Accessible.Button
+                    Accessible.name: cell.rowData.label
+                    Accessible.focusable: enabled
+                    Accessible.onPressAction: activate()
+                    function activate() {
+                        if (enabled)
+                            root.pressRequested(root.presentationToken, cell.rowData.node,
+                                                cell.rowData.generation)
+                    }
+                    onPressed: root.contactBegin()
+                    onReleased: root.contactEnd()
+                    onCanceled: root.contactEnd()
+                    onClicked: activate()
+                    Keys.onSpacePressed: activate()
+                    Keys.onReturnPressed: activate()
+                }
+            }
+            // Both native row types consume the identical passive paint.
+            // Exact supplies all row/caption/accessory boxes and selection.
+            Component {
+                id: measuredPaint
+                Item {
+                    id: measured
+                    property bool held: false
+                    property bool showKeyFeedback: false
+                    Rectangle {
+                        anchors.fill: parent
+                        color: cell.rowData.background || "transparent"
+                        radius: cell.rowData.radius || 0
+                    }
+                    Rectangle {
+                        anchors.centerIn: parent
+                        width: Math.min(parent.width, parent.height)
+                        height: width
+                        radius: width / 2
+                        color: "#19381f"
+                        opacity: measured.showKeyFeedback && !cell.rowData.wide && measured.held ? 0.70 : 0
+                    }
+                    Repeater {
+                        model: cell.rowData.icons || []
+                        Icon {
+                            required property var modelData
+                            objectName: "native-icon-" + modelData.node
+                            x: modelData.rect[0]; y: modelData.rect[1]
+                            width: modelData.rect[2]; height: modelData.rect[3]
+                            name: modelData.asset
+                            opacity: cell.rowData.enabled ? (measured.held ? 0.6 : 1) : 0.4
+                            Accessible.ignored: true
+                        }
+                    }
+                    Repeater {
+                        model: cell.rowData.runs || []
+                        Label {
+                            required property var modelData
+                            objectName: "native-caption-" + modelData.node
+                            // Stock Label defaults to ElideRight. Exact's measured
+                            // caption must instead fit the actual glyph bounds.
+                            elide: Text.ElideNone
+                            wrapMode: Text.NoWrap
+                            // Native font ascent/descent is not the same as
+                            // the shared logical font size. Fit both dimensions
+                            // (not just width) without shrinking below the
+                            // same legibility floor.
+                            fontSizeMode: Text.Fit
+                            minimumPixelSize: Math.max(1, Math.floor((modelData.font_size || Dims.defaultFontSize) * 0.82))
+                            clip: true
+                            x: modelData.rect[0]; y: modelData.rect[1]
+                            width: modelData.rect[2]; height: modelData.rect[3]
+                            text: modelData.text
+                            color: modelData.ink || "#ffffff"
+                            opacity: cell.rowData.enabled ? (measured.held ? 0.6 : 1) : 0.4
+                            font.pixelSize: modelData.font_size || Dims.defaultFontSize
+                            horizontalAlignment: modelData.alignment === 2 ? Text.AlignHCenter : (modelData.alignment === 3 ? Text.AlignRight : Text.AlignLeft)
+                            verticalAlignment: Text.AlignVCenter
+                            Accessible.ignored: true
+                        }
+                    }
+                    Label {
+                        anchors.fill: parent
+                        visible: !(cell.rowData.icons && cell.rowData.icons.length) && !(cell.rowData.runs && cell.rowData.runs.length)
+                        text: cell.rowData.caption || cell.rowData.label
+                        color: cell.rowData.ink || "#ffffff"
+                        horizontalAlignment: cell.rowData.alignment === 2 ? Text.AlignHCenter : (cell.rowData.alignment === 3 ? Text.AlignRight : (cell.rowData.wide ? Text.AlignRight : Text.AlignHCenter))
+                        verticalAlignment: Text.AlignVCenter
+                        font.pixelSize: cell.rowData.wide ? Math.min(Math.max(Dims.defaultFontSize * 2.15, cell.rowData.font_size || 0), (cell.rowData.alignment === 2 ? height * 0.95 : height * 0.64), (width - rightPadding) / Math.max(1, text.length) / 0.65) : Math.min(Dims.defaultFontSize * 1.75, height * 0.72, width / Math.max(1, text.length) / 0.65)
+                        rightPadding: cell.rowData.wide && horizontalAlignment === Text.AlignRight ? Dims.w(6.7) : 0
+                        opacity: cell.rowData.enabled ? (measured.held ? 0.6 : 1) : 0.4
+                    }
+                }
+            }
+            Component {
+                id: listKey
+                // Stock ListRow + stock HighlightBar; no independent list,
+                // layout measurements, sorting, or selection state.
+                ListRow {
+                    id: listButton
+                    objectName: "native-action-" + cell.rowData.node
+                    readonly property string nativeControlKind: "list-row"
+                    rowMargin: 0
+                    actionSlotPadding: 0
+                    highlightBarEnabled: false
+                    enabled: cell.rowData.enabled
+                    activeFocusOnTab: enabled
+                    Accessible.role: Accessible.Button
+                    Accessible.name: cell.rowData.label
+                    Accessible.focusable: enabled
+                    Accessible.onPressAction: activate()
+                    function activate() {
+                        if (enabled)
+                            root.pressRequested(root.presentationToken, cell.rowData.node,
+                                                cell.rowData.generation)
+                    }
+                    Keys.onSpacePressed: activate()
+                    Keys.onReturnPressed: activate()
+                    Loader {
+                        id: listPaint
+                        anchors.fill: parent
+                        sourceComponent: measuredPaint
+                    }
+                    Binding { target: listPaint.item; property: "held"; value: hit.containsPress; when: listPaint.item !== null }
+                    HighlightBar {
+                        id: hit
+                        forceOn: !!cell.rowData.selected
+                        Accessible.ignored: true
+                        onPressed: root.contactBegin()
+                        onReleased: root.contactEnd()
+                        onCanceled: root.contactEnd()
+                        onClicked: listButton.activate()
+                    }
+                }
+            }
+
+            Component {
                 id: key
                 MouseArea {
                     id: button
@@ -112,67 +260,14 @@ Item {
                     onClicked: activate()
                     Keys.onSpacePressed: activate()
                     Keys.onReturnPressed: activate()
-                    Rectangle {
+                    Loader {
+                        id: keyPaint
                         anchors.fill: parent
-                        color: cell.rowData.background || "transparent"
-                        radius: cell.rowData.radius || 0
+                        sourceComponent: measuredPaint
                     }
-                    Rectangle {
-                        anchors.centerIn: parent
-                        width: Math.min(parent.width, parent.height)
-                        height: width
-                        radius: width / 2
-                        color: "#19381f"
-                        opacity: !cell.rowData.wide && button.pressed ? 0.70 : 0
-                    }
-                    Icon {
-                        objectName: "native-icon-" + cell.rowData.node
-                        x: cell.rowData.icon_rect ? cell.rowData.icon_rect[0] : 0
-                        y: cell.rowData.icon_rect ? cell.rowData.icon_rect[1] : 0
-                        width: cell.rowData.icon_rect ? cell.rowData.icon_rect[2] : 0
-                        height: cell.rowData.icon_rect ? cell.rowData.icon_rect[3] : 0
-                        name: cell.rowData.icon || ""
-                        visible: name.length > 0
-                        opacity: button.enabled ? (button.pressed ? 0.6 : 1) : 0.4
-                    }
-                    Repeater {
-                        model: cell.rowData.runs || []
-                        Label {
-                            required property var modelData
-                            objectName: "native-caption-" + modelData.node
-                            // Stock Label defaults to ElideRight. Exact's measured
-                            // caption must instead fit the actual glyph bounds.
-                            elide: Text.ElideNone
-                            wrapMode: Text.NoWrap
-                            // Native font ascent/descent is not the same as
-                            // the shared logical font size. Fit both dimensions
-                            // (not just width) without shrinking below the
-                            // same legibility floor.
-                            fontSizeMode: Text.Fit
-                            minimumPixelSize: Math.max(1, Math.floor((modelData.font_size || Dims.defaultFontSize) * 0.82))
-                            clip: true
-                            x: modelData.rect[0]; y: modelData.rect[1]
-                            width: modelData.rect[2]; height: modelData.rect[3]
-                            text: modelData.text
-                            color: modelData.ink || "#ffffff"
-                            opacity: button.enabled ? (button.pressed ? 0.6 : 1) : 0.4
-                            font.pixelSize: modelData.font_size || Dims.defaultFontSize
-                            horizontalAlignment: modelData.alignment === 2 ? Text.AlignHCenter : (modelData.alignment === 3 ? Text.AlignRight : Text.AlignLeft)
-                            verticalAlignment: Text.AlignVCenter
-                            Accessible.ignored: true
-                        }
-                    }
-                    Label {
-                        anchors.fill: parent
-                        visible: !cell.rowData.icon && !(cell.rowData.runs && cell.rowData.runs.length)
-                        text: cell.rowData.caption || cell.rowData.label
-                        color: cell.rowData.ink || "#ffffff"
-                        horizontalAlignment: cell.rowData.alignment === 2 ? Text.AlignHCenter : (cell.rowData.alignment === 3 ? Text.AlignRight : (cell.rowData.wide ? Text.AlignRight : Text.AlignHCenter))
-                        verticalAlignment: Text.AlignVCenter
-                        font.pixelSize: cell.rowData.wide ? Math.min(Math.max(Dims.defaultFontSize * 2.15, cell.rowData.font_size || 0), (cell.rowData.alignment === 2 ? height * 0.95 : height * 0.64), (width - rightPadding) / Math.max(1, text.length) / 0.65) : Math.min(Dims.defaultFontSize * 1.75, height * 0.72, width / Math.max(1, text.length) / 0.65)
-                        rightPadding: cell.rowData.wide && horizontalAlignment === Text.AlignRight ? Dims.w(6.7) : 0
-                        opacity: button.enabled ? (button.pressed ? 0.6 : 1) : 0.4
-                    }
+                    Binding { target: keyPaint.item; property: "held"; value: button.pressed; when: keyPaint.item !== null }
+                    Binding { target: keyPaint.item; property: "showKeyFeedback"; value: true; when: keyPaint.item !== null }
+
                 }
             }
         }

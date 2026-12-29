@@ -38,27 +38,28 @@ mod icon_geometry_tests {
     }
 }
 
-fn platform_icon<C: Calls>(s: &WatchSession<WatchBandCalls<C>>, control: u32) -> Result<Option<(&'static str, Rect)>,String> {
+fn platform_icons<C: Calls>(s: &WatchSession<WatchBandCalls<C>>, control: u32,
+    row:Rect, captions:&[Rect]) -> Result<Vec<exact_asteroid::qt::NativeIcon>,String> {
+    use exact_asteroid::qt::{IconCandidate,project_icons};
     let snapshot=s.host().snapshot();
-    let Some(item)=snapshot.item(control) else { return Ok(None) };
+    let Some(item)=snapshot.item(control) else { return Ok(Vec::new()) };
     let mut stack=item.children.iter().rev().copied().collect::<Vec<_>>();
-    let mut result=None;
+    let mut candidates=Vec::new();
+    let owner=snapshot.window_frame(control).ok_or("missing native icon owner")?;
     while let Some(child)=stack.pop() {
+        if !s.host().native_caption_visible(child){continue;}
         if let Some(source)=s.host().companion().nodes.get(&child).and_then(|n|n.image_source.as_deref()) {
             let symbol=source.strip_prefix("symbol:").ok_or("unsupported native grid image")?;
-            let mapped=exact_asteroid::qt::native_symbol(symbol)
+            let asset=exact_asteroid::qt::native_symbol(symbol)
                 .ok_or_else(||format!("no verified AsteroidOS native icon mapping for {symbol}"))?;
-            let owner=snapshot.window_frame(control).ok_or("missing native icon owner")?;
             let icon=snapshot.window_frame(child).ok_or("missing native icon layout")?;
-            let rect=relative_icon_rect(owner,icon);
-            if rect.is_empty() || result.replace((mapped,rect)).is_some() {
-                return Err("empty or multiple icons in native reference control".into());
-            }
+            candidates.push(IconCandidate{node:child,asset,rect:relative_icon_rect(owner,icon)});
         } else if let Some(item)=snapshot.item(child) {
             stack.extend(item.children.iter().rev().copied());
         }
     }
-    Ok(result)
+    project_icons(row,s.host().native_role_button(control),captions,&candidates)
+        .map_err(|error|format!("native icon owner {control}: {error}; candidates {candidates:?}"))
 }
 
 #[derive(Clone,Copy,PartialEq,Eq)]
@@ -159,13 +160,25 @@ fn scene<C: Calls>(s: &mut WatchSession<WatchBandCalls<C>>, mode: Mode, clock: &
             row["font_size"] = json!(exact_asteroid::reference_paint::label_font_size(s.host().snapshot(), node));
             row["ink"]=json!(s.host().palette_at(node).text_ink(s.host().snapshot(),node)
                 .map(|rgba|format!("#{:02x}{:06x}",rgba&255,rgba>>8)));
-            if let Some((asset,r))=platform_icon(s,node)? {
-                if r.x<0 || r.y<0 || r.x+r.w>rect.w || r.y+r.h>rect.h {
-                    return Err(format!("authored native icon {r:?} exceeds its shared control {rect:?}"));
-                }
-                row["icon"]=json!(asset);
-                row["icon_rect"]=json!([r.x,r.y,r.w,r.h]);
-            }else{row["icon"]=json!(null);}
+            row["control_kind"]=json!(if row["kind"]!="text" && s.host().native_list_row(node){"list-row"}else{"ordinary"});
+            row["selected"]=json!(s.host().native_row_selected(node));
+            let caption_rects=captions.get(&node).into_iter().flatten().map(|run|{
+                let r=run.rect;
+                Rect{x:r.x-rect.x,y:r.y-rect.y,w:r.w,h:r.h}
+            }).collect::<Vec<_>>();
+            let icons=platform_icons(s,node,rect,&caption_rects)?;
+            row["icons"]=json!(icons.iter().map(|admitted|{
+                use exact_asteroid::qt::NativeIconSlot::*;
+                let i=admitted.icon;
+                let slot=match admitted.slot{Atomic=>"atomic",Leading=>"leading",Trailing=>"trailing",Measured=>"measured"};
+                let r=i.rect;
+                json!({"node":i.node,"asset":i.asset,"slot":slot,
+                    "rect":if admitted.slot==Atomic{Value::Null}else{json!([r.x,r.y,r.w,r.h])}})
+            }).collect::<Vec<_>>());
+            // Compatibility receipt for archived single-icon native lab
+            // validators; the actual presenter consumes only typed icons.
+            row["icon"]=json!(if icons.len()==1{Some(icons[0].icon.asset)}else{None});
+
 
             row["runs"] = json!(captions.get(&node).map(|runs| runs.iter().map(|run| {
                 let r=run.rect;

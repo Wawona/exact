@@ -640,12 +640,42 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
                 if(qAbs(native.x()-expectedX)>0.1 || qAbs(native.y()-expectedY)>0.1 || qAbs(native.width()-r[2].toDouble())>0.1 || qAbs(native.height()-r[3].toDouble())>0.1 || native.width()<40 || native.height()<32){
                     qCritical()<<"native key geometry differs from the safe shared scene"<<name<<native<<r;app.exit(20);return;
                 }
-                if(row.value("icon").isValid() && !row.value("icon").isNull()){
-                    auto *icon=findVisualItem(item,QStringLiteral("native-icon-")+row.value("node").toString());
-                    const auto ir=row.value("icon_rect").toList();
+                if(row.value("control_kind").toString()=="list-row" && !(row.value("icons").toList().size()==1 && row.value("icons").toList().first().toMap().value("slot").toString()=="atomic")){
+                    const auto accessible=QAccessible::queryAccessibleInterface(item);
+                    if(item->property("nativeControlKind").toString()!="list-row" ||
+                        !QString::fromLatin1(item->metaObject()->className()).contains("ListRow") ||
+                        !accessible || accessible->role()!=QAccessible::Button ||
+                        accessible->text(QAccessible::Name)!=row.value("label").toString()){
+                        qCritical()<<"native stock ListRow ownership/AX mismatch";app.exit(26);return;
+                    }
+                    qInfo()<<"native stock ListRow fits"<<row.value("label").toString()<<native;
+                }
+                // The owner remains the sole actionable native hit target.
+                // Atomic glyph geometry belongs to the real stock IconButton,
+                // while composite passive accessories preserve Exact boxes.
+                for(const auto &entry:row.value("icons").toList()){
+                    const auto iconSpec=entry.toMap();
+                    if(iconSpec.value("slot").toString()=="atomic"){
+                        const auto accessible=QAccessible::queryAccessibleInterface(item);
+                        if(row.value("icons").toList().size()!=1 ||
+                            item->property("nativeControlKind").toString()!="atomic-icon" ||
+                            !QString::fromLatin1(item->metaObject()->className()).contains("IconButton") ||
+                            item->property("iconName").toString()!=iconSpec.value("asset").toString() ||
+                            !accessible || accessible->role()!=QAccessible::Button ||
+                            accessible->text(QAccessible::Name)!=row.value("label").toString()){
+                            qCritical()<<"native stock atomic icon ownership/AX mismatch";
+                            app.exit(26);return;
+                        }
+                        qInfo()<<"native stock atomic icon fits"<<iconSpec.value("asset").toString()<<native;
+                        continue;
+                    }
+                    auto *icon=findVisualItem(item,QStringLiteral("native-icon-")+iconSpec.value("node").toString());
+                    const auto ir=iconSpec.value("rect").toList();
                     if(!icon || ir.size()!=4 || qAbs(icon->x()-ir[0].toDouble())>0.1 || qAbs(icon->y()-ir[1].toDouble())>0.1
-                        || qAbs(icon->width()-ir[2].toDouble())>0.1 || qAbs(icon->height()-ir[3].toDouble())>0.1){qCritical()<<"native icon geometry mismatch";app.exit(26);return;}
-                    qInfo()<<"native icon fits"<<row.value("icon").toString()<<icon->mapRectToScene(QRectF(0,0,icon->width(),icon->height()));
+                        || qAbs(icon->width()-ir[2].toDouble())>0.1 || qAbs(icon->height()-ir[3].toDouble())>0.1){
+                        qCritical()<<"native measured icon geometry mismatch";app.exit(26);return;
+                    }
+                    qInfo()<<"native icon fits"<<iconSpec.value("asset").toString()<<icon->mapRectToScene(QRectF(0,0,icon->width(),icon->height()));
                 }
                 // Actual native glyph dimensions, not merely shared metadata.
                 for(const auto &entry:row.value("runs").toList()){

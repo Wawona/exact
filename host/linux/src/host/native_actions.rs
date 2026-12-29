@@ -169,6 +169,35 @@ where
         self.native_projection_visible(node,false)
     }
 
+    /// Whether this owner is a native role-drawn button, rather than a
+    /// composite pressable. Only such an owner may delegate an atomic single
+    /// icon with no child layout to its stock toolkit control.
+    pub fn native_role_button(&self, node:u32)->bool {
+        self.native_projection_visible(node,false)
+            && self.snapshot.item(node).is_some_and(|item| Kind::of(item.node.kind)==Some(Kind::Button))
+    }
+
+    /// True for an actual visible button under an authored semantic list.
+    /// A presenter may use the platform's stock list-row control while retaining
+    /// the exact owner, caption, accessory and scroll geometry.
+    pub fn native_list_row(&self, node:u32)->bool {
+        if !self.native_projection_visible(node,false){return false;}
+        let mut parent=self.snapshot.parent(node);
+        while let Some(id)=parent {
+            if self.snapshot.role(id)==Some(Role::List)
+                || self.companion.nodes.get(&id).is_some_and(|m|m.semantic_tag.as_deref()==Some("list"))
+            {return true;}
+            parent=self.snapshot.parent(id);
+        }
+        false
+    }
+
+    /// Selection is the shared authored accessibility value, not a toolkit
+    /// view-local highlight or remembered click.
+    pub fn native_row_selected(&self,node:u32)->bool {
+        self.snapshot.row::<Authored>(node).is_some_and(|(r,_)| r.state & state::SELECTED != 0)
+    }
+
     /// Extract native action semantics without rendering a CPU texture or
     /// manufacturing another application state tree. Hidden and inert
     /// subtrees are skipped; unsupported interactive nodes remain explicit.
