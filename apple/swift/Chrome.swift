@@ -659,6 +659,10 @@ extension SessionView {
     guard cache.updateSignature(projecting ? sig : nil, for: controller) else { return }
     func makeBarItem(_ item: ChromeBarItemKey) -> UIBarButtonItem? {
       let (id, generation) = (item.id, item.generation)
+      if item.flags & (3 << 6) != 0 {
+        guard #available(iOS 26, *), traitCollection.userInterfaceIdiom == .phone,
+          traitCollection.verticalSizeClass == .compact else { return nil }
+      }
       if let current = cache.itemsByNode[id] as? ProjectedBarButton, current.owner === controller {
         return current
       }
@@ -678,8 +682,8 @@ extension SessionView {
         if item.flags & (3 << 6) != 0 {
           barButton.compactPrimary = item.flags & (1 << 7) != 0
         }
-        let image = symbolImage(barButton.compactPrimary == nil ? symbol : "sidebar.leading", points: 22)
-          ?? symbolImage(symbol, points: 22)
+        let image = barButton.compactPrimary == nil
+          ? symbolImage(symbol, points: 22) : symbolImage("sidebar.left", points: 22)
         barButton.menu = barMenu(self, id, barButton)
         if barButton.menu == nil {
           barButton.primaryAction = UIAction { [weak self, weak barButton] _ in

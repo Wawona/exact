@@ -227,10 +227,32 @@ final class SplitHost {
   private func place(
     _ view: SessionView, _ outlet: UInt32, _ activeCols: [UInt32], _ frames: [CGRect]
   ) {
-    if let primary = view.navigation[outlet], let secondary = columnNavs[key(outlet, 1)],
-      shareSplitColumns(primary, secondary, activeCols == [0, 1] ? frames : [])
-    {
-      return
+    var frames = frames
+    if let primary = view.navigation[outlet], let secondary = columnNavs[key(outlet, 1)] {
+      // UIKit can retain a wide primary despite a narrow preferred width.
+      // Use the same sibling stacks as a separated split for an authored
+      // rail. Mounted owners report the resulting bounds back to layout.
+      var rail = false
+      #if NAV_CHROME
+        if #available(iOS 26, *), activeCols == [0, 1], frames.count == 2,
+          phoneSplitFits(view), let page = primary.topViewController,
+          compactSidebarRequest(page) == true,
+          abs(frames[0].maxX - frames[1].minX) < 1 || abs(frames[1].maxX - frames[0].minX) < 1
+        {
+          let rect = frames[0].union(frames[1])
+          let safe = view.safeAreaInsets
+          let rtl = frames[0].minX > frames[1].minX
+          let leading = rtl ? safe.right : safe.left
+          let available = max(0, rect.width - safe.left - safe.right)
+          let width = min(frames[0].width, leading + min(112, max(88, (available / 8).rounded())))
+          let parts = rect.divided(atDistance: width, from: rtl ? .maxXEdge : .minXEdge)
+          frames = [parts.slice, parts.remainder]
+          rail = true
+        }
+      #endif
+      if shareSplitColumns(primary, secondary, activeCols == [0, 1] && !rail ? frames : []) {
+        return
+      }
     }
     if #unavailable(iOS 26.0) {
       let k = key(outlet, 1)
