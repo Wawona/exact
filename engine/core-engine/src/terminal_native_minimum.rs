@@ -3,6 +3,7 @@
 //! validates the actual resulting safe geometry and rejects overlap.
 use crate::{terminal_menus::Occurrence,CoreEngine,DataPath,TerminalCompanion};
 use exact_core::SlotId;
+pub use exact_core::layout_seam::NativeAdaptiveInlineSpan;
 use exact_core_plan::{node_bindings,BindingKey};
 use exact_scene::{flag,Snapshot,Authored,state};
 use exact_schema::{PropId,StyleId};
@@ -252,7 +253,38 @@ impl<const DATA:bool,const EDITS:bool,const ROUTES:bool,const SELECT:u32>
         None
     }
 
-    fn stage_contour_rows(&self,scene:&Snapshot,companion:&TerminalCompanion,samples:&[(ContourBinding,Option<[f32;3]>)])->Result<Vec<(SlotId,Option<[f32;3]>)>,String>{
+    /// Actual measured parent content inline bounds [absolute left, extent]
+    /// for a live contour row. The current narrow presentation supports
+    /// parent cards without unresolved horizontal padding; any actual
+    /// border clip is retained, not guessed from a neutral card constant.
+    pub fn terminal_contour_inline_parent(
+        &self,scene:&Snapshot,companion:&TerminalCompanion,binding:&ContourBinding,
+    )->Option<[f32;2]>{
+        if self.terminal_contour_row(scene,companion,binding.owner.node).as_ref()!=Some(binding){return None;}
+        let (session,slot)=self.mounted_node(binding.parent.node)?;
+        let style=session.core().computed_style(slot)?;
+        use exact_core::style_ir::StyleValue;
+        let zero=|value|match value{
+            StyleValue::Auto|StyleValue::Length(0)=>true,
+            StyleValue::Points(bits)=>f32::from_bits(bits)==0.,
+            _=>false,
+        };
+        // ClipRect describes the inside-border clip, not arbitrary CSS
+        // content padding. Refuse until a real padding basis is available.
+        if !zero(style.border)||!zero(style.padding[1])||!zero(style.padding[3]){return None;}
+        let (x,_,w,_)=scene.window_frame(binding.parent.node)?;
+        let (left,extent)=if let Some((clip,_))=scene.row::<exact_scene::ClipRect>(binding.parent.node){
+            (clip.x,clip.width)
+        }else{
+            if !zero(style.border)||style.painted_border()!=[0.;4]{return None;}
+            (0.,w)
+        };
+        let absolute=x+left;
+        (absolute.is_finite()&&left.is_finite()&&left>=0.&&extent.is_finite()
+            &&extent>0.&&left+extent<=w+1./64.).then_some([absolute,extent])
+    }
+
+    fn stage_contour_rows<T:Copy>(&self,scene:&Snapshot,companion:&TerminalCompanion,samples:&[(ContourBinding,Option<T>)])->Result<Vec<(SlotId,Option<T>)>,String>{
         let mut staged=Vec::new();
         for (binding,sample) in samples{
             let live=companion.mounted(scene,binding.owner.node)==Some(binding.owner)&&self.mounted_node(binding.owner.node).is_some_and(|(_,s)|s==binding.slot);
@@ -284,20 +316,45 @@ impl<const DATA:bool,const EDITS:bool,const ROUTES:bool,const SELECT:u32>
         minima:&[(Binding,Option<[f32;2]>)],
         contours:&[(ContourBinding,Option<[f32;3]>)],
     )->Result<bool,String>{
+        self.terminal_present_adaptive_inline_spans(scene,companion,metrics,minima,contours,&[])
+    }
+
+    /// Compose a measured containing-span offer for actual adaptive list rows.
+    /// A span uses the same typed row occurrence admission as legacy contour,
+    /// but preserves relative/fixed author width in a real resolved layout.
+    /// Legacy contour and inline-span presentation are mutually exclusive.
+    pub fn terminal_present_adaptive_inline_spans(
+        &mut self, scene:&Snapshot, companion:&TerminalCompanion,
+        metrics:&[(AdaptiveMetricBinding,Option<AdaptiveMetricOffer>)],
+        minima:&[(Binding,Option<[f32;2]>)],
+        contours:&[(ContourBinding,Option<[f32;3]>)],
+        spans:&[(ContourBinding,Option<exact_core::layout_seam::NativeAdaptiveInlineSpan>)],
+    )->Result<bool,String>{
         use exact_core::layout_seam::NativeAdaptivePresentationPatch as Patch;
-        if [metrics.len(),minima.len(),contours.len()].into_iter().any(|n|n>256){
+        if [metrics.len(),minima.len(),contours.len(),spans.len()].into_iter().any(|n|n>256){
             return Err("native adaptive composition contributor limit".into());
         }
         let metrics=self.stage_adaptive_metrics(scene,companion,metrics)?;
         let minima=self.stage_native_minima(scene,companion,minima)?;
         let contours=self.stage_contour_rows(scene,companion,contours)?;
+        for (binding,span) in spans {
+            if let Some(span)=span {
+                let [_,actual]=self.terminal_contour_inline_parent(scene,companion,binding)
+                    .ok_or("missing measured native adaptive parent content")?;
+                if !span.parent_inline.is_finite()||(span.parent_inline-actual).abs()>1./64.{
+                    return Err("native adaptive inline span parent measurement changed".into());
+                }
+            }
+        }
+        let spans=self.stage_contour_rows(scene,companion,spans)?;
         let mut staged=alloc::collections::BTreeMap::<SlotId,Patch>::new();
         for (id,metric) in metrics{staged.entry(id).or_default().metrics=metric;}
         for (id,minimum) in minima{staged.entry(id).or_default().minimum=minimum;}
         for (id,contour) in contours{staged.entry(id).or_default().contour=contour;}
+        for (id,span) in spans{staged.entry(id).or_default().inline_span=span;}
         if staged.len()>256{return Err("native adaptive composition occurrence limit".into());}
         let staged=staged.into_iter().map(|(id,patch)|{
-            let active=patch.metrics.is_some()||patch.minimum.is_some()||patch.contour.is_some();
+            let active=patch.metrics.is_some()||patch.minimum.is_some()||patch.contour.is_some()||patch.inline_span.is_some();
             (id,active.then_some(patch))
         }).collect::<Vec<_>>();
         if staged.is_empty(){return Ok(false);}

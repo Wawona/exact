@@ -474,6 +474,7 @@ fn composed_native_adaptive_presentation_keeps_actual_solver_and_scene_in_one_tr
     let patch = NativeAdaptivePresentationPatch {
         metrics: Some(metrics), minimum: Some([40., 40.]),
         contour: Some([120., 20., 20.]),
+        inline_span: None,
     };
     session.limits().committed_effects = 0;
     let refused = session.turn(|t| {
@@ -538,5 +539,94 @@ fn composed_native_adaptive_presentation_keeps_actual_solver_and_scene_in_one_tr
         assert!(session.turn(|t| t.present_native_adaptive_presentation(&[(row,Some(patch))])).is_err());
         assert_eq!(session.layout_output(row).unwrap().rect, authored);
         session.turn(|t| t.set_style_value(row,prop,None)).unwrap();
+    }
+}
+
+#[test]
+fn measured_native_inline_span_resolves_authored_percent_and_fixed_boxes_in_real_solver() {
+    use exact_core::{
+        CoreSession,
+        layout_seam::{Constraints, NativeAdaptiveInlineSpan, NativeAdaptiveMetricPatch, NativeAdaptivePresentationPatch},
+        style_ir::{StyleOperand,StyleSite},
+    };
+    let mut session=CoreSession::new(7);
+    session.set_layout_driver(Some(crate::driver_all_without_inline()));
+    let value=|v| Some(StyleOperand::Value(v));
+    let (parent,row)=session.turn(|t|{
+        let parent=t.layout_node("",None,LayoutKind::Container,Constraints::new(240*64,240*64),StyleSite::default())?;
+        for p in [StylePropId::BORDER_STYLE_TOP,StylePropId::BORDER_STYLE_RIGHT,StylePropId::BORDER_STYLE_BOTTOM,StylePropId::BORDER_STYLE_LEFT]{
+            t.set_style_value(parent,p,Some(StyleOperand::Implied(StyleValue::Keyword(2))))?;
+        }
+        for p in [StylePropId::BORDER_WIDTH_TOP,StylePropId::BORDER_WIDTH_RIGHT,StylePropId::BORDER_WIDTH_BOTTOM,StylePropId::BORDER_WIDTH_LEFT]{
+            t.set_style_value(parent,p,Some(StyleOperand::Implied(StyleValue::Factor(1f32.to_bits()))))?;
+        }
+        let row=t.layout_node("",Some(parent),LayoutKind::Container,Constraints::default(),StyleSite::default())?;
+        t.set_style_value(row,StylePropId::HEIGHT,value(StyleValue::Length(52*64)))?;
+        t.set_style_value(row,StylePropId::WIDTH,value(StyleValue::Percent(10_000)))?;
+        t.set_style_value(row,StylePropId::PAD_LEFT,value(StyleValue::Percent(1000)))?;
+        Ok((parent,row))
+    }).unwrap();
+    let parent_inline=session.layout_output(parent).unwrap().rect.width as f32/64.-2.;
+    let original=session.layout_output(row).unwrap().rect;
+    let span=NativeAdaptiveInlineSpan{parent_inline,start:25.,extent:120.};
+    let patch=NativeAdaptivePresentationPatch{inline_span:Some(span),..Default::default()};
+    let shape=|s:&mut CoreSession|s.turn(|t|t.present_native_adaptive_presentation(&[(row,Some(patch))]));
+    shape(&mut session).unwrap();
+    let shaped=session.layout_output(row).unwrap().rect;
+    assert_eq!(shaped.x,26*64);
+    assert_eq!(shaped.width,120*64);
+    assert_eq!(shaped.height,original.height);
+    let style=session.computed_style(row).unwrap();
+    assert!(style.written(StylePropId::WIDTH));
+    assert_eq!(style.width,StyleValue::Points(120f32.to_bits()));
+    assert_eq!(style.padding[3],StyleValue::Points(12f32.to_bits()));
+    drop(style);
+    // Applying a stale parent measurement must refuse with the old actual
+    // frame and retained publication intact.
+    let stale=NativeAdaptivePresentationPatch{inline_span:Some(NativeAdaptiveInlineSpan{
+        parent_inline:parent_inline+1.,..span
+    }),..Default::default()};
+    assert!(session.turn(|t|t.present_native_adaptive_presentation(&[(row,Some(stale))])).is_err());
+    assert_eq!(session.layout_output(row).unwrap().rect,shaped);
+    // Even a genuinely valid metric patch cannot secretly enlarge the parent
+    // containing block in the same span turn. The measured second-phase
+    // parent must be the actual solved parent, not a pre-change assumption.
+    let parent_patch=NativeAdaptivePresentationPatch{metrics:Some(NativeAdaptiveMetricPatch{
+        border_width:[Some(0.);4],..Default::default()
+    }),..Default::default()};
+    assert!(session.turn(|t|t.present_native_adaptive_presentation(&[(row,Some(patch)),(parent,Some(parent_patch))])).is_err());
+    assert_eq!(session.layout_output(row).unwrap().rect,shaped);
+    assert_eq!(session.computed_style(parent).unwrap().painted_border(),[1.;4]);
+    session.turn(|t|t.present_native_adaptive_presentation(&[(row,None)])).unwrap();
+    assert_eq!(session.layout_output(row).unwrap().rect,original);
+    assert_eq!(session.computed_style(row).unwrap().width,StyleValue::Percent(10_000));
+    // A legitimate relative author max is measured in the same span: 80%
+    // of 120=96, not 80% of the wider parent. The native row centers in it.
+    session.turn(|t|t.set_style_value(row,StylePropId::MAX_WIDTH,value(StyleValue::Percent(8000)))).unwrap();
+    shape(&mut session).unwrap();
+    let capped=session.layout_output(row).unwrap().rect;
+    assert_eq!((capped.x,capped.width),(38*64,96*64));
+    session.turn(|t|t.set_style_value(row,StylePropId::MAX_WIDTH,None)).unwrap();
+
+    session.turn(|t|t.set_style_value(row,StylePropId::WIDTH,value(StyleValue::Length(100*64)))).unwrap();
+    shape(&mut session).unwrap();
+    let fixed=session.layout_output(row).unwrap().rect;
+    assert_eq!((fixed.x,fixed.width),(36*64,100*64));
+    // Fixed width cannot be squeezed. Relative min > containing span and
+    // a 100%-wide row with real additional margins also refuse, not clip.
+    for (prop,v) in [
+        (StylePropId::WIDTH,StyleValue::Length(130*64)),
+        (StylePropId::WIDTH,StyleValue::Percent(1000)),
+        (StylePropId::MIN_WIDTH,StyleValue::Percent(11_000)),
+        (StylePropId::MARGIN_LEFT,StyleValue::Length(8*64)),
+    ] {
+        session.turn(|t|{
+            t.set_style_value(row,StylePropId::WIDTH,value(StyleValue::Percent(10_000)))?;
+            t.set_style_value(row,prop,value(v))
+        }).unwrap();
+        let before=session.layout_output(row).unwrap().rect;
+        assert!(shape(&mut session).is_err());
+        assert_eq!(session.layout_output(row).unwrap().rect,before);
+        if prop!=StylePropId::WIDTH {session.turn(|t|t.set_style_value(row,prop,None)).unwrap();}
     }
 }

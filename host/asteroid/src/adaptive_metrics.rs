@@ -240,6 +240,118 @@ mod tests{
     }
 
     #[test]
+    fn actual_compound_adaptive_row_resolves_authored_fill_against_measured_inline_span() {
+        use exact_linux::NativeAdaptiveInlineSpan;
+        use crate::qt::{IconCandidate,NativeIconSlot};
+        // Actual Contract row keeps author width=100%, a genuine leading
+        // stock symbol and text. This is not the earlier symbol-only row.
+        let source=ADAPTIVE.replace(" aria-selected=i==selected","")
+            .replace("text `Entry ${i}`","image \"symbol:pin\" width=16 height=16\n                text `Entry ${i}`");
+        for (size,shape,explicit_inset) in [("192x192","square",false),("240x240","round",false),("240x240","square",true)] {
+            let fixture=if explicit_inset{source.replace("listStyle=\"adaptive-elliptical\"","listStyle=\"adaptive-elliptical\" cardInset=16")}else{source.clone()};
+            let region=WatchRegion::unobstructed(WatchViewport::parse(size,shape).unwrap());
+            let mut session=WatchSession::boot_safe(contract::compile(&fixture).unwrap(),"/",(),(),region,(40,32)).unwrap();
+            let neutral=session.stage_native_scroll_scene().unwrap();
+            session.acknowledge_native_list(neutral.model.scene).unwrap();
+            let mut metrics=session.host.native_adaptive_metric_owners().into_iter()
+                .map(|b|(b,Some(NativeAdaptiveMetricOffer{row_height:50.4,label_height:18.,icon_height:36.})))
+                .collect::<Vec<_>>();
+            session.host.native_present_adaptive_inline_spans(&metrics,&[],&[],&[]).unwrap();
+            // Measured stock geometry is settled before shaping; don't
+            // guess the containing width before the generated card is fixed.
+            let baseline=session.stage_native_scroll_scene().unwrap();
+            let old=baseline.rows.iter().find_map(|r|match &r.item{
+                NativeListItem::Action(a)if a.label=="Entry 1"=>Some(a.target),_=>None
+            }).unwrap();
+            let neutral_metrics=row_metrics(&baseline);
+            let port=baseline.target.node;
+            session.acknowledge_native_list(baseline.model.scene).unwrap();
+            assert!(!session.host.native_symbol_button_minima().iter().any(|(b,_)|b.owner.node==old.node),
+                "compound text+icon is not a symbol-only native minimum owner");
+            let binding=session.host.native_contour_rows(port).into_iter()
+                .find(|(b,_,_)|b.owner.node==old.node).unwrap().0;
+            let [parent_left,parent_inline]=session.host.native_contour_inline_parent(&binding).unwrap();
+            if explicit_inset {
+                assert!(parent_left>=baseline.target.port.x as f32+16.);
+                assert!(parent_inline<=baseline.target.port.w as f32-32.);
+            }
+            let span=NativeAdaptiveInlineSpan{parent_inline,start:12.,extent:parent_inline-24.};
+            let offered=vec![(binding.clone(),Some(span))];
+            let prior=session.host.project_native_actions().scene;
+            let bad=vec![(binding.clone(),Some(NativeAdaptiveInlineSpan{parent_inline:parent_inline+1.,..span}))];
+            assert!(session.host.native_present_adaptive_inline_spans(&metrics,&[],&[],&bad).is_err());
+            assert!(session.host.native_present_adaptive_inline_spans(&metrics,&[],&[],&[offered[0].clone(),offered[0].clone()]).is_err());
+            assert!(session.host.native_present_adaptive_inline_spans(&metrics,&[],&[(binding.clone(),Some([120.,0.,0.]))],&offered).is_err());
+            assert_eq!(session.host.project_native_actions().scene,prior);
+            session.host.native_present_adaptive_inline_spans(&metrics,&[],&[],&offered).unwrap();
+            let shaped=session.stage_native_scroll_scene().unwrap();
+            let actual=row_metrics(&shaped);
+            assert_eq!(actual.0,span.extent.round() as i32);
+            assert_eq!(actual.1,neutral_metrics.1);
+            assert_eq!(actual.2,neutral_metrics.2,"width adaptation must not reduce full usable rows");
+            let row=shaped.rows.iter().find(|r|matches!(&r.item,NativeListItem::Action(a)if a.label=="Entry 1")).unwrap();
+            let caption=shaped.captions.get(&old.node).unwrap();
+            assert_eq!(caption.len(),1);
+            assert_eq!(caption[0].text,"Entry 1");
+            let snapshot=session.host.snapshot();
+            let (x,y,w,h)=snapshot.window_frame(old.node).unwrap();
+            assert!((x-(parent_left+span.start)).abs()<=1./64.);
+            let owner=crate::Rect::snap(x,y,w,h);
+            let mut stack=snapshot.item(old.node).unwrap().children.clone();
+            let mut icons=Vec::new();
+            while let Some(child)=stack.pop(){
+                let part=snapshot.item(child).unwrap();
+                stack.extend(part.children.iter().copied());
+                let Some(asset)=session.host.companion().nodes.get(&child).and_then(|m|m.image_source.as_deref()).and_then(|src|src.strip_prefix("symbol:")).and_then(crate::qt::native_glyph)else{continue};
+                let (ix,iy,iw,ih)=snapshot.window_frame(child).unwrap();
+                icons.push(IconCandidate{node:child,asset,rect:crate::Rect::snap(ix-x,iy-y,iw,ih)});
+            }
+            let caption_rects=caption.iter().map(|c|crate::Rect{x:c.rect.x-row.rect.x,y:c.rect.y-row.rect.y,w:c.rect.w,h:c.rect.h}).collect::<Vec<_>>();
+            let projected=crate::qt::project_icons(owner,false,&caption_rects,&icons).unwrap();
+            assert_eq!(projected.len(),1);
+            assert_eq!(projected[0].slot,NativeIconSlot::Leading);
+            let staged=session.host.stage_with(|_,_,_|false);
+            let control=staged.controls.iter().find(|c|c.node==old.node).unwrap();
+            assert_eq!(control.rect.intersect(control.clip),control.rect);
+            let target=match &row.item{NativeListItem::Action(a)=>a.target,_=>unreachable!()};
+            session.acknowledge_native_list(shaped.model.scene).unwrap();
+            assert_eq!(session.native_action(old,crate::NativeActionRequest::Press).unwrap(),crate::NativeActionResult::RejectedStale);
+            assert_eq!(session.native_action(target,crate::NativeActionRequest::Press).unwrap(),crate::NativeActionResult::Applied);
+            let selected=session.stage_native_scroll_scene().unwrap();
+            assert!(selected.model.items.iter().any(|i|matches!(i,NativeListItem::Text{label,..}if label=="Selected 1")));
+            session.acknowledge_native_list(selected.model.scene).unwrap();
+            session.host.native_present_adaptive_inline_spans(&metrics,&[],&[],&[(binding.clone(),None)]).unwrap();
+            let restored=session.stage_native_scroll_scene().unwrap();
+            assert_eq!(row_metrics(&restored),neutral_metrics);
+            session.acknowledge_native_list(restored.model.scene).unwrap();
+            for (_,sample) in &mut metrics{*sample=None;}
+            session.host.native_present_adaptive_inline_spans(&metrics,&[],&[],&[]).unwrap();
+            let clear=session.stage_native_scroll_scene().unwrap();
+            assert_eq!(row_metrics(&clear),row_metrics(&neutral));
+            session.acknowledge_native_list(clear.model.scene).unwrap();
+        }
+        // Real fixed author width cannot be coerced into a narrower span.
+        let fixed=source.replace("width=\"100%\" height=40:","width=150 height=40:");
+        let region=WatchRegion::unobstructed(WatchViewport::parse("192x192","square").unwrap());
+        let mut session=WatchSession::boot_safe(contract::compile(&fixed).unwrap(),"/",(),(),region.clone(),(40,32)).unwrap();
+        let initial=session.stage_native_scroll_scene().unwrap();
+        let old=row_metrics(&initial);
+        let port=initial.target.node;
+        session.acknowledge_native_list(initial.model.scene).unwrap();
+        let binding=session.host.native_contour_rows(port).first().unwrap().0.clone();
+        let [_,parent_inline]=session.host.native_contour_inline_parent(&binding).unwrap();
+        let span=NativeAdaptiveInlineSpan{parent_inline,start:0.,extent:120.};
+        assert!(session.host.native_present_adaptive_inline_spans(&[],&[],&[],&[(binding,Some(span))]).is_err());
+        let restored=session.stage_native_scroll_scene().unwrap();
+        assert_eq!(row_metrics(&restored),old);
+        let ordinary=source.replace("adaptive-elliptical","plain");
+        let mut plain=WatchSession::boot_safe(contract::compile(&ordinary).unwrap(),"/",(),(),region,(40,32)).unwrap();
+        let p=plain.stage_native_scroll_scene().unwrap();
+        assert!(plain.host.native_adaptive_metric_owners().is_empty());
+        assert!(plain.host.native_contour_rows(p.target.node).is_empty());
+    }
+
+    #[test]
     fn nearest_list_and_retired_measurement_cannot_authorize_new_owner(){
         const NESTED:&str=r#"component App:
   state selected = 0

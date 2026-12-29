@@ -53,6 +53,96 @@ impl NativeAdaptiveMetricPatch {
     }
 }
 
+/// Native-admitted inline containing span inside the real measured parent.
+/// All dimensions are logical points. The presenter certifies the actual
+/// parent content extent and shape-safe span; the solver still resolves and
+/// lays out the row, not a presenter-side visual transform.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NativeAdaptiveInlineSpan {
+    /// Actual parent's measured content inline extent.
+    pub parent_inline: f32,
+    /// Physical-left origin of the admitted span in that parent.
+    pub start: f32,
+    /// Available inline extent of the admitted span.
+    pub extent: f32,
+}
+
+impl NativeAdaptiveInlineSpan {
+    fn valid(self) -> bool {
+        [self.parent_inline, self.start, self.extent].into_iter()
+            .all(|n| n.is_finite() && (0. ..=2048.).contains(&n))
+            && self.extent >= 40. && self.start + self.extent <= self.parent_inline
+    }
+
+    // Percentages resolve against the supplied containing block, not the
+    // wider physical parent. More complex unresolved values must use a
+    // later complete solver constraint rather than guessed arithmetic.
+    fn resolve(self, value: StyleValue) -> Result<Option<f32>, CoreFault> {
+        let result = match value {
+            StyleValue::Auto => return Ok(None),
+            StyleValue::Length(n) => n as f32 / 64.,
+            StyleValue::Points(bits) => f32::from_bits(bits),
+            StyleValue::Percent(bp) => self.extent * bp as f32 / 10_000.,
+            _ => return Err(CoreFault::InvalidPlan),
+        };
+        if !result.is_finite() || !(0. ..=2048.).contains(&result) {
+            return Err(CoreFault::InvalidPlan);
+        }
+        Ok(Some(result))
+    }
+
+    fn apply(self, style: &mut ComputedStyle) -> Result<(), CoreFault> {
+        if !self.valid() || !style.border_box { return Err(CoreFault::InvalidPlan); }
+        let point = |v: f32| -> Result<StyleValue, CoreFault> {
+            if !v.is_finite() || !(0. ..=2048.).contains(&v) || point_units(v).is_err() {
+                return Err(CoreFault::InvalidPlan);
+            }
+            Ok(StyleValue::Points(v.to_bits()))
+        };
+        let left = self.resolve(style.margin[3])?.unwrap_or(0.);
+        let right = self.resolve(style.margin[1])?.unwrap_or(0.);
+        let available = self.extent - left - right;
+        let authored_min = self.resolve(style.limits[0][0])?;
+        let authored_max = self.resolve(style.limits[1][0])?;
+        let minimum = authored_min.unwrap_or(0.).max(40.);
+        let maximum = authored_max.unwrap_or(available).min(available);
+        if minimum > maximum { return Err(CoreFault::InvalidPlan); }
+        let declared = self.resolve(style.width)?;
+        let wanted = declared.unwrap_or(available);
+        let fixed = matches!(style.width, StyleValue::Length(_) | StyleValue::Points(_));
+        // Fixed author dimensions may fit but may not be shrunk/enlarged
+        // to manufacture shape compatibility. Relative/auto width follows
+        // the author's own min/max against this containing span.
+        if fixed && !(minimum..=maximum).contains(&wanted) { return Err(CoreFault::InvalidPlan); }
+        // A percentage, unlike auto, must not overflow its authored margins.
+        let author_max = authored_max.unwrap_or(f32::MAX);
+        let resolved = wanted.max(authored_min.unwrap_or(0.)).min(author_max);
+        if resolved > available || resolved < minimum { return Err(CoreFault::InvalidPlan); }
+        let slack = available - resolved;
+        style.width = point(resolved)?;
+        // The actual box and margins together occupy the measured parent;
+        // the safe span can be asymmetric without centering around a fake
+        // screen midpoint. Author margins are retained inside that span.
+        style.margin[3] = point(self.start + left + slack / 2.)?;
+        style.margin[1] = point(self.parent_inline - self.start - self.extent + right + slack / 2.)?;
+        if let Some(n) = authored_min { style.limits[0][0] = point(n)?; }
+        if let Some(n) = authored_max { style.limits[1][0] = point(n)?; }
+        // CSS percentage padding/margins use the inline containing basis,
+        // even for block-side edges. Resolve actual relative values here so
+        // the solver cannot apply them again against the physical parent.
+        for padding in &mut style.padding {
+            if matches!(*padding, StyleValue::Percent(_)) { *padding = point(self.resolve(*padding)?.ok_or(CoreFault::InvalidPlan)?)?; }
+            else if !matches!(*padding, StyleValue::Auto | StyleValue::Length(_) | StyleValue::Points(_)) { return Err(CoreFault::InvalidPlan); }
+        }
+        for index in [0, 2] {
+            let margin = style.margin[index];
+            if matches!(margin, StyleValue::Percent(_)) { style.margin[index] = point(self.resolve(margin)?.ok_or(CoreFault::InvalidPlan)?)?; }
+            else if !matches!(margin, StyleValue::Auto | StyleValue::Length(_) | StyleValue::Points(_)) { return Err(CoreFault::InvalidPlan); }
+        }
+        Ok(())
+    }
+}
+
 /// Complete, opt-in native adaptive presentation for one admitted occurrence.
 /// The caller must supply all live contributors together; this is a replacement,
 /// not an incremental edit. Authored style remains the cascade authority.
@@ -64,13 +154,16 @@ pub struct NativeAdaptivePresentationPatch {
     pub metrics: Option<NativeAdaptiveMetricPatch>,
     /// Genuine native control minimum [width, height], in logical points.
     pub minimum: Option<[f32; 2]>,
-    /// Admitted border-box width and extra left/right margins, logical points.
+    /// Legacy admitted border-box width and extra left/right margins.
     pub contour: Option<[f32; 3]>,
+    /// Shape-safe measured containing span, with authored width semantics.
+    /// Mutually exclusive with the legacy fixed contour sample.
+    pub inline_span: Option<NativeAdaptiveInlineSpan>,
 }
 
 impl NativeAdaptivePresentationPatch {
     fn apply(self, style: &mut ComputedStyle) -> Result<(), CoreFault> {
-        if self.metrics.is_none() && self.minimum.is_none() && self.contour.is_none() {
+        if self.metrics.is_none() && self.minimum.is_none() && self.contour.is_none() && self.inline_span.is_none() {
             return Err(CoreFault::InvalidPlan);
         }
         // The native minimum and contour samples are physical border-box
@@ -79,7 +172,10 @@ impl NativeAdaptivePresentationPatch {
         // stock target size. Do not compose that ambiguity: keep legacy
         // metric-only semantics but refuse a content-box control until a
         // separately measured content-to-border conversion is admitted.
-        if !style.border_box && (self.minimum.is_some() || self.contour.is_some()) {
+        if !style.border_box && (self.minimum.is_some() || self.contour.is_some() || self.inline_span.is_some()) {
+            return Err(CoreFault::InvalidPlan);
+        }
+        if self.inline_span.is_some_and(|span|!span.valid()) || (self.contour.is_some() && self.inline_span.is_some()) {
             return Err(CoreFault::InvalidPlan);
         }
         let fixed = |value| match value {
@@ -94,9 +190,17 @@ impl NativeAdaptivePresentationPatch {
             }
             Ok(StyleValue::Points(v.to_bits()))
         };
+        let resolved_length = |axis, value| {
+            if axis == 0 {
+                if let Some(span) = self.inline_span {
+                    return span.resolve(value).ok().map(|v|v.unwrap_or(0.));
+                }
+            }
+            fixed(value)
+        };
         let limit = |style: &ComputedStyle, axis: usize, proposed: f32| -> Result<(), CoreFault> {
             let max = style.limits[1][axis];
-            if max != StyleValue::Auto && fixed(max).is_none_or(|m| !m.is_finite() || m < proposed) {
+            if max != StyleValue::Auto && resolved_length(axis,max).is_none_or(|m| !m.is_finite() || m < proposed) {
                 return Err(CoreFault::InvalidPlan);
             }
             Ok(())
@@ -111,7 +215,7 @@ impl NativeAdaptivePresentationPatch {
                 if native < 40. || !native.is_finite() {
                     return Err(CoreFault::InvalidPlan);
                 }
-                let baseline = fixed(style.limits[0][axis]).filter(|v|v.is_finite()&&*v>=0.).ok_or(CoreFault::InvalidPlan)?;
+                let baseline = resolved_length(axis,style.limits[0][axis]).filter(|v|v.is_finite()&&*v>=0.).ok_or(CoreFault::InvalidPlan)?;
                 let proposed = native.max(baseline);
                 limit(style, axis, proposed)?;
                 style.limits[0][axis] = point(proposed)?;
@@ -140,6 +244,9 @@ impl NativeAdaptivePresentationPatch {
             // must not be reconstructed from the pre-offer cascade.
             style.margin[3] = point(base_left + left)?;
             style.margin[1] = point(base_right + right)?;
+        }
+        if let Some(span) = self.inline_span {
+            span.apply(style)?;
         }
         Ok(())
     }
@@ -1033,12 +1140,23 @@ impl Turn<'_> {
             if count > 256 { return Err(CoreFault::InvalidPlan); }
             let mut seen = alloc::collections::BTreeSet::new();
             let mut styles = alloc::vec::Vec::with_capacity(count);
+            let mut span_guards = Vec::new();
             for (id, patch) in samples {
                 if !seen.insert((id.slot, id.generation)) { return Err(CoreFault::InvalidPlan); }
                 // Apply all contributors against the authored cascade, never
                 // compound a host offer onto its previous effective style.
-                let mut style = s.layout.row(id)?.style.get().clone();
-                if let Some(patch) = patch { patch.apply(&mut style)?; }
+                let row = s.layout.row(id)?;
+                let mut style = row.style.get().clone();
+                if let Some(patch) = patch {
+                    patch.apply(&mut style)?;
+                    if let Some(span) = patch.inline_span {
+                        let parent = row.parent.ok_or(CoreFault::InvalidPlan)?;
+                        // First settle stock metrics in the unshown scene,
+                        // then supply actual measured parent/row geometry.
+                        // A width change must not alter vertical extent.
+                        span_guards.push((id,parent,span,row.rect.height));
+                    }
+                }
                 styles.push((id, style, patch.is_some()));
             }
             if styles.is_empty() { return Ok(()); }
@@ -1050,6 +1168,43 @@ impl Turn<'_> {
                 s.layout.replace_native_adaptive_style(id, shared, journal)?;
             }
             s.layout.needs_flush = true;
+            if !span_guards.is_empty() {
+                // Prove the actual solver's containing block, position, size,
+                // and stable vertical extent before commit or scene publication.
+                // A changed parent or text wrap refuses the whole journaled
+                // composition instead of emitting an unsafe provisional row.
+                s.flush_layout()?;
+                let zero = |v| match v {
+                    StyleValue::Auto | StyleValue::Length(0) => true,
+                    StyleValue::Points(bits) => f32::from_bits(bits) == 0.,
+                    _ => false,
+                };
+                let equal = |a:i32,b:i32| (i64::from(a)-i64::from(b)).abs() <= 1;
+                for (id,parent,span,prior_height) in span_guards {
+                    let p = s.layout.output(parent).ok_or(CoreFault::StaleSlot)?;
+                    let ps = s.layout.style(parent).ok_or(CoreFault::StaleSlot)?;
+                    if !zero(ps.border)||!zero(ps.padding[1])||!zero(ps.padding[3]){
+                        return Err(CoreFault::InvalidPlan);
+                    }
+                    let [_,right,_,left] = ps.painted_border();
+                    let inner = p.rect.width
+                        .checked_sub(point_units(left)?).and_then(|v|v.checked_sub(point_units(right).ok()?))
+                        .ok_or(CoreFault::InvalidPlan)?;
+                    let r = s.layout.output(id).ok_or(CoreFault::StaleSlot)?;
+                    let rs = s.layout.style(id).ok_or(CoreFault::StaleSlot)?;
+                    let wanted = rs.width.length(0)?.ok_or(CoreFault::InvalidPlan)?;
+                    let l = rs.margin[3].length(0)?.ok_or(CoreFault::InvalidPlan)?;
+                    let row_x = point_units(left)?.checked_add(l).ok_or(CoreFault::InvalidPlan)?;
+                    let span_left = point_units(left+span.start)?;
+                    let span_right = point_units(left+span.start+span.extent)?;
+                    if r.parent!=Some(parent)||!equal(inner,point_units(span.parent_inline)?)
+                        ||!equal(r.rect.width,wanted)||!equal(r.rect.x,row_x)
+                        ||r.rect.width<40*64||r.rect.height<40*64||!equal(r.rect.height,prior_height)
+                        ||i64::from(r.rect.x)<i64::from(span_left)-1
+                        ||i64::from(r.rect.x)+i64::from(r.rect.width)>i64::from(span_right)+1
+                    {return Err(CoreFault::InvalidPlan);}
+                }
+            }
             Ok(())
         })
     }

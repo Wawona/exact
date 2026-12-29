@@ -467,9 +467,22 @@ where
         minima:&[(crate::NativeMinimumBinding,Option<[f32;2]>)],
         contours:&[(crate::NativeContourBinding,Option<[f32;3]>)],
     )->Result<(),String>{
-        if metrics.is_empty()&&minima.is_empty()&&contours.is_empty(){return Ok(());}
+        self.native_present_adaptive_inline_spans(metrics,minima,contours,&[])
+    }
+
+    /// Apply actual shape-safe parent-relative inline spans as part of the
+    /// same complete composed native style transaction. This is a real
+    /// solver geometry update, not a scaled native hit/paint transform.
+    pub fn native_present_adaptive_inline_spans(
+        &mut self,
+        metrics:&[(crate::NativeAdaptiveMetricBinding,Option<crate::NativeAdaptiveMetricOffer>)],
+        minima:&[(crate::NativeMinimumBinding,Option<[f32;2]>)],
+        contours:&[(crate::NativeContourBinding,Option<[f32;3]>)],
+        spans:&[(crate::NativeContourBinding,Option<crate::NativeAdaptiveInlineSpan>)],
+    )->Result<(),String>{
+        if metrics.is_empty()&&minima.is_empty()&&contours.is_empty()&&spans.is_empty(){return Ok(());}
         if self.awaiting_display{return Err("native adaptive composition cannot change staged display revision".into());}
-        if self.engine.terminal_present_native_adaptive_presentation(&self.snapshot,&self.companion,metrics,minima,contours)?{
+        if self.engine.terminal_present_adaptive_inline_spans(&self.snapshot,&self.companion,metrics,minima,contours,spans)?{
             if let Some(revision)=self.unshown.take(){
                 if self.engine.refuse(self.acknowledgement(revision))!=Verdict::Accepted{
                     self.unshown=Some(revision);return Err("unable to retire unshown adaptive composition revision".into());
@@ -478,6 +491,12 @@ where
             self.settle()?;
         }
         Ok(())
+    }
+
+    /// Real measured parent content bounds (physical-left, inline extent)
+    /// for a certified live row, before the next shape span is admitted.
+    pub fn native_contour_inline_parent(&self,binding:&crate::NativeContourBinding)->Option<[f32;2]>{
+        self.engine.terminal_contour_inline_parent(&self.snapshot,&self.companion,binding)
     }
 
     pub fn native_contour_rows(&self,port:u32)->Vec<(crate::NativeContourBinding,Rect,Rect)>{
