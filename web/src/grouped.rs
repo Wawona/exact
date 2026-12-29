@@ -38,7 +38,140 @@ pub(crate) struct Part {
     pub role: Option<&'static str>,
     pub wrapper: Option<&'static str>,
     pub label: Option<(&'static str, usize)>,
+    pub label_row: bool,
+    pub in_label: bool,
     computed: bool,
+}
+
+/// Shared SSR and live template tag decision for grouped switch rows and
+/// their phrasing-only descendants.
+pub(crate) fn row_tag<'a>(part: Part, tag: &'a str) -> &'a str {
+    if part.label_row && tag == "div" {
+        "label"
+    } else if part.in_label && tag == "div" {
+        "span"
+    } else {
+        tag
+    }
+}
+
+fn has_interactive_props(plan: &Plan, id: usize) -> bool {
+    [
+        PropId::Href,
+        PropId::Editable,
+        PropId::AccessibilityHeadingLevel,
+        PropId::TabIndex,
+        PropId::Markup,
+        PropId::Popover,
+        PropId::Popovertarget,
+        PropId::Popovertargetaction,
+        PropId::Commandfor,
+        PropId::Command,
+    ]
+    .into_iter()
+    .any(|p| props::has_prop(plan, id, p))
+}
+
+fn has_unresolved_children(plan: &Plan, id: usize, arm: Option<ArmsId>) -> bool {
+    let nid = Some(NodesId(id as u32));
+    plan.regions_at(nid, arm).next().is_some()
+        || plan.uses_at(nid, arm).next().is_some()
+        || plan.slots_at(nid, arm).next().is_some()
+}
+
+/// Returns the phrasing descendant node IDs (`View`/`Text`) to emit as `<span>`
+/// when `row_id` is statically proven to hold exactly one passive-surrounded
+/// checkbox/switch control with zero conditional, component, slot, markup,
+/// focusable, or interactive ambiguity.
+fn single_switch_phrasing(plan: &Plan, row_id: usize) -> Option<Vec<usize>> {
+    fn walk(
+        plan: &Plan,
+        id: usize,
+        node: &NodesRow,
+        switches: &mut usize,
+        phrasing: &mut Vec<usize>,
+    ) -> bool {
+        if has_unresolved_children(plan, id, node.arm) {
+            return false;
+        }
+        for (cid, child) in plan.nodes_at(Some(NodesId(id as u32)), node.arm) {
+            if has_interactive_props(plan, cid)
+                || props::has_prop(plan, cid, PropId::SemanticTag)
+            {
+                return false;
+            }
+            match NodeType::from_wire(child.node_type) {
+                Some(NodeType::Control) => {
+                    let is_checkbox = direct(plan, cid, PropId::Type)
+                        .is_some_and(|t| t.eq_ignore_ascii_case("checkbox"));
+                    let is_toggle_role = matches!(
+                        direct(plan, cid, PropId::AccessibilityRole),
+                        Some("switch" | "checkbox")
+                    );
+                    let only_toggle_events = plan.events(&child).all(|ev| {
+                        matches!(ev, exact_plan::EventKind::Input | exact_plan::EventKind::Change)
+                    });
+                    if !is_checkbox
+                        || !is_toggle_role
+                        || !only_toggle_events
+                        || plan
+                            .nodes_at(Some(NodesId(cid as u32)), child.arm)
+                            .next()
+                            .is_some()
+                        || has_unresolved_children(plan, cid, child.arm)
+                    {
+                        return false;
+                    }
+                    *switches += 1;
+                    if *switches > 1 {
+                        return false;
+                    }
+                }
+                Some(NodeType::View | NodeType::Text | NodeType::Image) => {
+                    let kind = NodeType::from_wire(child.node_type);
+                    if child.handlers.len > 0 || props::has_prop(plan, cid, PropId::ListStyle) {
+                        return false;
+                    }
+                    if props::has_prop(plan, cid, PropId::AccessibilityRole)
+                        && !matches!(
+                            direct(plan, cid, PropId::AccessibilityRole),
+                            Some("img" | "presentation" | "none" | "text")
+                        )
+                    {
+                        return false;
+                    }
+                    // Keep passive Views inside <label> only when CSS display is explicit
+                    // so converting div -> span preserves box/flex layout.
+                    if kind == Some(NodeType::View)
+                        && crate::mode::style(plan, &child, StyleId::Display).is_none()
+                    {
+                        return false;
+                    }
+                    if matches!(kind, Some(NodeType::View | NodeType::Text)) {
+                        phrasing.push(cid);
+                    }
+                    if !walk(plan, cid, &child, switches, phrasing) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+    let row = plan.node(NodesId(row_id as u32));
+    if row.node_type != NodeType::View as u8
+        || row.handlers.len > 0
+        || has_interactive_props(plan, row_id)
+        || props::has_prop(plan, row_id, PropId::AccessibilityRole)
+        || props::has_prop(plan, row_id, PropId::SemanticTag)
+        || props::has_prop(plan, row_id, PropId::ListStyle)
+    {
+        return None;
+    }
+    let mut switches = 0;
+    let mut phrasing = Vec::new();
+    (walk(plan, row_id, &row, &mut switches, &mut phrasing) && switches == 1).then_some(phrasing)
 }
 
 // The sheet puts the rows in one column between an optional header and footer.
@@ -95,6 +228,16 @@ fn classify(plan: &Plan) -> BTreeMap<usize, Part> {
             && (!props::has_prop(plan, i, PropId::AccessibilityRole)
                 || direct(plan, i, PropId::AccessibilityRole) == Some("listitem"))
         {
+            if kind == Some(NodeType::View) {
+                if let Some(phrasing) = single_switch_phrasing(plan, i) {
+                    row.wrapper = Some("listitem");
+                    row.label_row = true;
+                    for cid in phrasing {
+                        parts.entry(cid).or_default().in_label = true;
+                    }
+                    continue;
+                }
+            }
             row.role = Some("listitem");
         } else {
             row.wrapper = Some("listitem");
@@ -709,7 +852,7 @@ fn stylesheet(plan: &Plan) -> String {
     let row_selector = if wrapped {
         write!(
             css,
-            "[{WRAP}]{{display:contents}}[{WRAP}]:has(>{hidden}){{display:none}}"
+            "[{WRAP}]{{display:contents}}[{WRAP}]:has(>label{shown}){{display:block}}[{WRAP}]:has(>{hidden}){{display:none}}"
         )
         .unwrap();
         format!(">[{ROW}],>[{WRAP}]>[{ROW}]")

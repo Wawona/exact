@@ -159,7 +159,24 @@ pub(crate) fn active_surface_runtime(plan: &Plan) -> bool {
         || plan.facts.media.enabled()
         || plan.facts.app_module.enabled()
 }
+/// A host-owned exactSurface record can be read even on a host without its
+/// provider (LLP 1047 D3). No implicit provider is created: native-only
+/// readers receive precisely the same typed zero record as Core's HostFacts.
+pub(crate) fn unprovided_resource(plan: &Plan, row: &ResourcesRow) -> bool {
+    plan.str(row.source) == exact_plan_analysis::surface_record::SOURCE
+        && row.each.is_empty()
+        && plan.type_(row.ty).kind == TypeKind::Record
+        && exact_plan_analysis::surface_record::surface_name(plan, row).is_some_and(|name| {
+            !plan.facts.worlds.contains(name)
+                // A declared canvas without a Web provider is still an unsupported
+                // world, not a silent fallback for a misspelled manifest entry.
+                && !plan.surfaces.iter().any(|s| plan.str(s.name) == name)
+        })
+}
 pub(crate) fn resource(plan: &Plan, row: &ResourcesRow) -> bool {
+    if unprovided_resource(plan, row) {
+        return true;
+    }
     if !plan.facts.worlds.enabled() {
         return false;
     }
@@ -346,6 +363,15 @@ fn surface_decode(
 pub(crate) fn resource_row(plan: &Plan, row: &ResourcesRow) -> Result<String, String> {
     let name = exact_plan_analysis::surface_record::surface_name(plan, row)
         .ok_or("exactSurface takes one string-literal surface name")?;
+    if unprovided_resource(plan, row) {
+        let zero = zero_value(plan, row.ty, 0)?;
+        // A provider-free host observation has no source/request/decoder or
+        // world identity and cannot schedule work, accept a world publication,
+        // or persist a previous provider's value. Refresh is an inert turn.
+        return Ok(format!(
+            "{{get value(){{return {zero}}},pending:false,failed:false,failure:null,active:null,gate:()=>false}}"
+        ));
+    }
     if !plan.facts.worlds.contains(name) {
         return Err(format!(
             "exactSurface({name:?}) is not declared in app.json \"worlds\""
@@ -428,6 +454,22 @@ pub(crate) fn wire(plan: &Plan, runtime: String) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unprovided_host_surface_is_zero_and_not_world_or_request() {
+        let compiled = contract::compile(
+            "type State = {\n  ready: bool,\n  generation: number,\n}\ncomponent App:\n  resource state = exactSurface(\"native-provider\") as shape State\n  view:\n    text `${state.ready} ${state.generation}`\n",
+        )
+        .unwrap();
+        let plan = Plan::new(&compiled);
+        assert!(unprovided_resource(&plan, &plan.resources[0]));
+        assert!(resource(&plan, &plan.resources[0]));
+        let row = resource_row(&plan, &plan.resources[0]).unwrap();
+        assert!(row.contains("return [false,0]"));
+        assert!(row.contains("gate:()=>false"));
+        assert!(!row.contains("world:") && !row.contains("request:"));
+        assert!(runtime(&plan, false).is_empty());
+    }
 
     #[test]
     fn seeded_world_runtime_hooks_require_exact_anchors() {

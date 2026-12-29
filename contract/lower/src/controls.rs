@@ -289,6 +289,33 @@ pub(crate) fn check_rel_and_tab_role(
     Ok(())
 }
 
+/// True when `tag`/`attrs`/`positional` describe a native semantic switch:
+/// `input type="checkbox"` whose effective (last) `role` is `"switch"`, or
+/// (with no explicit `role` override) carries the positional `switch` word.
+pub(crate) fn is_switch(
+    tag: &str,
+    attrs: &[contract_syntax::Attr],
+    positional: &[Expr],
+) -> bool {
+    if tag != "input" {
+        return false;
+    }
+    let is_checkbox = attrs
+        .iter()
+        .rev()
+        .find(|a| a.name == "type")
+        .is_some_and(|a| matches!(&a.value, Expr::Str(v, _) if v.eq_ignore_ascii_case("checkbox")));
+    if !is_checkbox {
+        return false;
+    }
+    match attrs.iter().rev().find(|a| a.name == "role") {
+        Some(role) => matches!(&role.value, Expr::Str(v, _) if v == "switch"),
+        None => positional
+            .iter()
+            .any(|word| contract_syntax::is_input_switch(tag, word)),
+    }
+}
+
 /// The form control an element is (LLP 1069.001 D1), refusing a bound
 /// `type` that could name a control: the node type is chosen when the view
 /// compiles, from the literal. A choice between text fields' types stays a
@@ -297,6 +324,7 @@ pub(crate) fn control(
     tag: &str,
     attrs: &[contract_syntax::Attr],
     native_button: bool,
+    is_switch: bool,
 ) -> Result<Option<&'static str>, LowerError> {
     if tag != "textarea" {
         if let Some(a) = attrs.iter().find(|a| a.name == "rows") {
@@ -323,15 +351,14 @@ pub(crate) fn control(
         }
         return Ok(Some("button"));
     }
-    // An author's: the grouped sheet sizes a row's switch by the platform's
-    // metric (LLP 1115.002 D6), which is the compiler's row and not theirs.
-    if let Some(a) = attrs.iter().find(|a| {
-        a.written
-            && matches!(
-                a.name.as_str(),
-                "-exact-control-size" | "-exact-corner-style"
-            )
-    }) {
+    // Keep `-exact-corner-style` button-only. Refuse author-written
+    // `-exact-control-size` on non-buttons (including switches until Contract
+    // emits a genuine native `<label>` activation owner with a >=44px row);
+    // compiler-injected `grouped-switch-size` (`written: false`) is unaffected.
+    if let Some(a) = attrs
+        .iter()
+        .find(|a| a.written && a.name == "-exact-corner-style")
+    {
         return err(
             "lower-button-style-attr",
             format!(
@@ -340,6 +367,28 @@ pub(crate) fn control(
             ),
             a.span,
         );
+    }
+    let written_sizes: Vec<_> = attrs
+        .iter()
+        .filter(|a| a.written && a.name == "-exact-control-size")
+        .collect();
+    if let Some(&first) = written_sizes.first() {
+        let message = if !is_switch {
+            "`-exact-control-size` belongs to a native button: `button appearance=\"auto\"`"
+        } else if written_sizes.len() > 1 {
+            "repeated `-exact-control-size` on a switch is refused; Contract has no native `<label>` activation owner for compact switch overrides"
+        } else {
+            match &first.value {
+                Expr::Str(v, _) if matches!(v.as_str(), "mini" | "small") => {
+                    "`-exact-control-size` compact values (`mini`, `small`) on a switch require a native `<label>` activation owner with a >=44px touch row; Contract has no `<label>` element (`tags.rs`), so compact switch sizing is refused to avoid unsafe <24px hit targets"
+                }
+                Expr::Str(..) => {
+                    "`-exact-control-size` on a switch is refused; Web keeps the default 44x26 switch and native grouped sizing comes from the platform metric (`grouped-switch-size`)"
+                }
+                _ => "dynamic `-exact-control-size` on a switch is unsupported",
+            }
+        };
+        return err("lower-button-style-attr", message, first.span);
     }
     if let Some(a) = attrs.iter().find(|a| a.name == "buttonStyle") {
         return err(

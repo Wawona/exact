@@ -352,7 +352,13 @@ impl Lowerer<'_> {
         let canonical_type = controls::canonical_type_attrs(tag, expanded);
         let expanded = canonical_type.as_deref().unwrap_or(expanded);
         controls::check_rel_and_tab_role(tag, in_text, expanded)?;
-        let control = controls::control(tag, expanded, button.as_ref().is_some_and(|b| b.native))?;
+        let is_switch = controls::is_switch(tag, expanded, positional);
+        let control = controls::control(
+            tag,
+            expanded,
+            button.as_ref().is_some_and(|b| b.native),
+            is_switch,
+        )?;
         let t = control.map_or(t.clone(), |kind| controls::tag(kind, t.clone()));
         let face = (control == Some("button"))
             .then(|| grouped::unsheet(children))

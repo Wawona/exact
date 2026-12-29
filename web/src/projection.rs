@@ -796,6 +796,8 @@ fn open(
     let markup = row.or(constant.as_ref());
     let heading = heading_tag(node.props).map_err(|e| unsupported(e).range(range.clone()))?;
     let tag = heading.as_deref().unwrap_or(tag);
+    let part = grouped::part(plan, site.0 as usize);
+    let tag = grouped::row_tag(part, tag);
     if tag == "button" && node.props.bool(PropId::Destructive) == Some(true) {
         page.destructive_ink.include(plan, site.0 as usize);
     }
@@ -903,7 +905,6 @@ fn open(
             .unwrap_or_default()
     };
     let mut attrs = live_key('n') + if pressable { " type=\"button\"" } else { "" };
-    let part = grouped::part(plan, site.0 as usize);
     let part = part.html(plan, runner, node, site.0 as usize, &mut attrs);
     if tag == "pattern" {
         for id in node

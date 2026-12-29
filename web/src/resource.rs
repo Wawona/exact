@@ -116,6 +116,7 @@ fn transactional_fact(plan: &Plan) -> bool {
         || extended_events(plan)
         || (crate::projection::nodes::controlled(plan) && !crate::control::admission::outside(plan))
         || sources::platforms(plan)
+        || plan.resources.iter().any(|row| crate::world::unprovided_resource(plan, row))
         || crate::admission::auth::declared(plan)
         || sources::keyed(plan)
         || plan
@@ -384,6 +385,10 @@ impl<'a> NodeContext<'a> {
             if tag != element {
                 element = tag.to_owned();
             }
+        }
+        let row_tag = grouped::row_tag(part, &element);
+        if row_tag != element {
+            element = row_tag.to_owned();
         }
         let tag = element.as_str();
         census.input |= (tag == "input" && node.node_type != NodeType::Control as u8
