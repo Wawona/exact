@@ -190,6 +190,18 @@ impl WatchRegion {
             && y < f64::from(h - self.insets.bottom)
     }
 
+    /// Horizontal bounds of a passive adaptive scroll shell. This is the
+    /// actual display bounding span minus system gesture insets, not a safe
+    /// rectangular action region. Every visible row still needs a full-band
+    /// shape-safe span. Obstructed displays stay conservative until actual
+    /// native occlusion clipping is supported.
+    pub fn passive_inline_shell(&self)->Option<SafeSpan>{
+        if !self.occlusions.is_empty(){return None;}
+        let(w,_)=self.viewport.size();
+        let right=w.checked_sub(self.insets.right)?;
+        (right.saturating_sub(self.insets.left)>=40).then_some(SafeSpan{left:self.insets.left,right})
+    }
+
     /// Conservative spans also satisfying a caller-supplied native minimum
     /// control size. Geometry alone is not accessibility: a narrow polar
     /// span may be visible but unusable for an actual control.

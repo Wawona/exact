@@ -3,7 +3,7 @@
 //! validates the actual resulting safe geometry and rejects overlap.
 use crate::{terminal_menus::Occurrence,CoreEngine,DataPath,TerminalCompanion};
 use exact_core::SlotId;
-pub use exact_core::layout_seam::NativeAdaptiveInlineSpan;
+pub use exact_core::layout_seam::{NativeAdaptiveInlineSpan,NativeAdaptiveViewportShell};
 use exact_core_plan::{node_bindings,BindingKey};
 use exact_scene::{flag,Snapshot,Authored,state};
 use exact_schema::{PropId,StyleId};
@@ -20,6 +20,16 @@ pub struct ContourBinding {
     pub owner:Occurrence,
     pub list:Occurrence,
     pub parent:Occurrence,
+    slot:SlotId,
+}
+
+/// Live passive root scroll and its actual parent, admitted only when all
+/// interactive descendants are rows of an adaptive list.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct AdaptiveViewportBinding {
+    /// Actual mounted scroll occurrence, with generation/route identity.
+    pub owner:Occurrence,
+    parent:Occurrence,
     slot:SlotId,
 }
 
@@ -284,6 +294,95 @@ impl<const DATA:bool,const EDITS:bool,const ROUTES:bool,const SELECT:u32>
             &&extent>0.&&left+extent<=w+1./64.).then_some([absolute,extent])
     }
 
+    /// Admit a single passive vertical scroll shell only when its visible
+    /// actionable and painted row content belongs to actual adaptive rows.
+    /// Ordinary/mixed/editor/nested active scrolling stay conservative.
+    pub fn terminal_adaptive_viewport_binding(
+        &self,scene:&Snapshot,companion:&TerminalCompanion,node:u32,
+    )->Option<AdaptiveViewportBinding>{
+        let item=scene.item(node)?;
+        if item.node.flags&flag::SCROLLS==0 || item.node.flags&(flag::PRESSABLE|flag::EDITABLE)!=0
+            ||std::iter::successors(scene.parent(node),|&id|scene.parent(id))
+                .any(|id|scene.item(id).is_some_and(|r|r.node.flags&flag::SCROLLS!=0))
+        {return None;}
+        let mut stack=item.children.iter().map(|&id|(id,false)).collect::<Vec<_>>();
+        let mut rows=0usize;let mut seen=0usize;
+        while let Some((id,mut inside_row))=stack.pop(){
+            seen+=1;if seen>4096{return None;}
+            let part=scene.item(id)?;
+            if part.node.flags&flag::AUTHOREDINERT!=0||scene.row::<Authored>(id)
+                .is_some_and(|(r,_)|r.state&(state::HIDDEN|state::DISPLAYNONE)!=0){continue;}
+            if companion.mounted(scene,id).is_none(){return None;}
+            let passive_nested=part.node.flags&flag::SCROLLS!=0;
+            if passive_nested{
+                if !self.terminal_passive_nested_list(scene,companion,id){return None;}
+                if let Some((extent,_))=scene.row::<exact_scene::ScrollExtent>(id){
+                    if extent.height>part.node.height+1./64.||extent.width>part.node.width+1./64.{return None;}
+                }
+            }
+            if part.node.flags&flag::EDITABLE!=0{return None;}
+            if part.node.flags&flag::PRESSABLE!=0{
+                if inside_row||self.terminal_contour_row(scene,companion,id).is_none(){return None;}
+                inside_row=true;rows+=1;
+                if rows>128{return None;}
+            }else if !inside_row && ((!passive_nested&&part.node.flags&flag::FOCUSABLE!=0)
+                ||scene.row::<exact_scene::Text>(id).is_some_and(|(_,text)|!text.is_empty())
+                ||companion.nodes.get(&id).and_then(|m|m.image_source.as_deref()).is_some()){
+                return None;
+            }
+            stack.extend(part.children.iter().map(|&child|(child,inside_row)));
+        }
+        if rows==0{return None;}
+        let parent=scene.parent(node)?;
+        Some(AdaptiveViewportBinding{owner:companion.mounted(scene,node)?,parent:companion.mounted(scene,parent)?,slot:self.mounted_node(node)?.1})
+    }
+
+    /// Real current parent content origin and inline extent for a verified
+    /// passive shell. Unlike a row card, the parent may have resolved actual
+    /// safe-area padding, which is not removed by this native lease.
+    pub fn terminal_adaptive_viewport_parent(
+        &self,scene:&Snapshot,companion:&TerminalCompanion,binding:&AdaptiveViewportBinding,
+    )->Option<[f32;2]>{
+        if self.terminal_adaptive_viewport_binding(scene,companion,binding.owner.node).as_ref()!=Some(binding){return None;}
+        let (session,slot)=self.mounted_node(binding.parent.node)?;
+        let style=session.core().computed_style(slot)?;
+        use exact_core::style_ir::StyleValue;
+        let fixed=|v|match v{
+            StyleValue::Auto=>Some(0.),
+            StyleValue::Length(n)if n>=0=>Some(n as f32/64.),
+            StyleValue::Points(bits)=>Some(f32::from_bits(bits)).filter(|v|v.is_finite()&&*v>=0.),
+            _=>None,
+        };
+        if fixed(style.border)!=Some(0.){return None;}
+        let [_,border_right,_,border_left]=style.painted_border();
+        let left=border_left+fixed(style.padding[3])?;
+        let right=border_right+fixed(style.padding[1])?;
+        let (x,_,w,_)=scene.window_frame(binding.parent.node)?;
+        let extent=w-left-right;
+        (x.is_finite()&&left.is_finite()&&extent.is_finite()&&extent>=40.).then_some([x+left,extent])
+    }
+
+    fn stage_adaptive_viewports(
+        &self,scene:&Snapshot,companion:&TerminalCompanion,samples:&[(AdaptiveViewportBinding,Option<NativeAdaptiveViewportShell>)],
+    )->Result<Vec<(SlotId,Option<NativeAdaptiveViewportShell>)>,String>{
+        if samples.len()>1{return Err("one passive native viewport shell at a time".into());}
+        let mut staged=Vec::new();
+        for (binding,sample) in samples{
+            let live=companion.mounted(scene,binding.owner.node)==Some(binding.owner)
+                &&self.mounted_node(binding.owner.node).is_some_and(|(_,slot)|slot==binding.slot);
+            if let Some(shell)=sample{
+                if !live{return Err("passive native viewport retired".into());}
+                let [_,actual]=self.terminal_adaptive_viewport_parent(scene,companion,binding)
+                    .ok_or("passive native viewport is ordinary/mixed/independent or has no measured parent")?;
+                if !shell.parent_inline.is_finite()||(shell.parent_inline-actual).abs()>1./64.{
+                    return Err("passive native viewport parent measurement changed".into());
+                }
+            }
+            if live{staged.push((binding.slot,*sample));}
+        }
+        Ok(staged)
+    }
+
     fn stage_contour_rows<T:Copy>(&self,scene:&Snapshot,companion:&TerminalCompanion,samples:&[(ContourBinding,Option<T>)])->Result<Vec<(SlotId,Option<T>)>,String>{
         let mut staged=Vec::new();
         for (binding,sample) in samples{
@@ -330,6 +429,20 @@ impl<const DATA:bool,const EDITS:bool,const ROUTES:bool,const SELECT:u32>
         contours:&[(ContourBinding,Option<[f32;3]>)],
         spans:&[(ContourBinding,Option<exact_core::layout_seam::NativeAdaptiveInlineSpan>)],
     )->Result<bool,String>{
+        self.terminal_present_adaptive_shape(scene,companion,metrics,minima,contours,spans,&[])
+    }
+
+    /// Compose the optional certified passive scroll shell alongside actual
+    /// row contributors. The shell may not own an action or other row patch;
+    /// layout checks the real expanded port before publishing the scene.
+    pub fn terminal_present_adaptive_shape(
+        &mut self,scene:&Snapshot,companion:&TerminalCompanion,
+        metrics:&[(AdaptiveMetricBinding,Option<AdaptiveMetricOffer>)],
+        minima:&[(Binding,Option<[f32;2]>)],
+        contours:&[(ContourBinding,Option<[f32;3]>)],
+        spans:&[(ContourBinding,Option<NativeAdaptiveInlineSpan>)],
+        viewports:&[(AdaptiveViewportBinding,Option<NativeAdaptiveViewportShell>)],
+    )->Result<bool,String>{
         use exact_core::layout_seam::NativeAdaptivePresentationPatch as Patch;
         if [metrics.len(),minima.len(),contours.len(),spans.len()].into_iter().any(|n|n>256){
             return Err("native adaptive composition contributor limit".into());
@@ -347,14 +460,16 @@ impl<const DATA:bool,const EDITS:bool,const ROUTES:bool,const SELECT:u32>
             }
         }
         let spans=self.stage_contour_rows(scene,companion,spans)?;
+        let viewports=self.stage_adaptive_viewports(scene,companion,viewports)?;
         let mut staged=alloc::collections::BTreeMap::<SlotId,Patch>::new();
         for (id,metric) in metrics{staged.entry(id).or_default().metrics=metric;}
         for (id,minimum) in minima{staged.entry(id).or_default().minimum=minimum;}
         for (id,contour) in contours{staged.entry(id).or_default().contour=contour;}
         for (id,span) in spans{staged.entry(id).or_default().inline_span=span;}
+        for (id,shell) in viewports{staged.entry(id).or_default().viewport_shell=shell;}
         if staged.len()>256{return Err("native adaptive composition occurrence limit".into());}
         let staged=staged.into_iter().map(|(id,patch)|{
-            let active=patch.metrics.is_some()||patch.minimum.is_some()||patch.contour.is_some()||patch.inline_span.is_some();
+            let active=patch.metrics.is_some()||patch.minimum.is_some()||patch.contour.is_some()||patch.inline_span.is_some()||patch.viewport_shell.is_some();
             (id,active.then_some(patch))
         }).collect::<Vec<_>>();
         if staged.is_empty(){return Ok(false);}

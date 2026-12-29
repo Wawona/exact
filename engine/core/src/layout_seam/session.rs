@@ -143,6 +143,53 @@ impl NativeAdaptiveInlineSpan {
     }
 }
 
+/// Verified passive scroll shell extending from its actual measured safe
+/// parent's content box toward the physical display bounds. This never
+/// enlarges a direct action, changes global environment insets, or declares
+/// a display shape. The native host owns physical clipping/input admission.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NativeAdaptiveViewportShell {
+    /// Current parent's actual content inline extent.
+    pub parent_inline: f32,
+    /// Physical extension beyond the parent's left content edge.
+    pub left_extension: f32,
+    /// Physical extension beyond the parent's right content edge.
+    pub right_extension: f32,
+}
+
+impl NativeAdaptiveViewportShell {
+    fn valid(self)->bool {
+        [self.parent_inline,self.left_extension,self.right_extension].into_iter()
+            .all(|n|n.is_finite()&&(0. ..=2048.).contains(&n))
+            &&self.parent_inline>=40.
+            &&self.parent_inline+self.left_extension+self.right_extension<=2048.
+    }
+    fn apply(self,style:&mut ComputedStyle)->Result<(),CoreFault>{
+        let zero=|v|match v{
+            StyleValue::Auto|StyleValue::Length(0)=>true,
+            StyleValue::Points(bits)=>f32::from_bits(bits)==0.,
+            _=>false,
+        };
+        if !self.valid()||!style.border_box
+            ||!matches!(style.width,StyleValue::Auto|StyleValue::Percent(10_000))
+            ||!zero(style.margin[1])||!zero(style.margin[3])
+            ||!zero(style.padding[1])||!zero(style.padding[3])
+            ||!zero(style.border)||style.painted_border()!=[0.;4]
+            ||!zero(style.limits[0][0])||style.limits[1][0]!=StyleValue::Auto
+            ||style.position!=0
+        {return Err(CoreFault::InvalidPlan);}
+        // Explicit original fill/auto is resolved against the physical shell
+        // basis. Negative signed margin is a real layout placement, not an
+        // enlarged QML paint transform; its actual solver position is checked
+        // before the scene can publish.
+        let width=self.parent_inline+self.left_extension+self.right_extension;
+        style.width=StyleValue::Points(width.to_bits());
+        style.margin[3]=StyleValue::Points((-self.left_extension).to_bits());
+        style.margin[1]=StyleValue::Points((-self.right_extension).to_bits());
+        Ok(())
+    }
+}
+
 /// Complete, opt-in native adaptive presentation for one admitted occurrence.
 /// The caller must supply all live contributors together; this is a replacement,
 /// not an incremental edit. Authored style remains the cascade authority.
@@ -159,10 +206,19 @@ pub struct NativeAdaptivePresentationPatch {
     /// Shape-safe measured containing span, with authored width semantics.
     /// Mutually exclusive with the legacy fixed contour sample.
     pub inline_span: Option<NativeAdaptiveInlineSpan>,
+    /// Passive root scroll shell only, never a row or control.
+    /// Mutually exclusive with every actionable contributor on its slot.
+    pub viewport_shell: Option<NativeAdaptiveViewportShell>,
 }
 
 impl NativeAdaptivePresentationPatch {
     fn apply(self, style: &mut ComputedStyle) -> Result<(), CoreFault> {
+        if let Some(shell)=self.viewport_shell {
+            if self.metrics.is_some()||self.minimum.is_some()||self.contour.is_some()||self.inline_span.is_some(){
+                return Err(CoreFault::InvalidPlan);
+            }
+            return shell.apply(style);
+        }
         if self.metrics.is_none() && self.minimum.is_none() && self.contour.is_none() && self.inline_span.is_none() {
             return Err(CoreFault::InvalidPlan);
         }
@@ -1141,6 +1197,7 @@ impl Turn<'_> {
             let mut seen = alloc::collections::BTreeSet::new();
             let mut styles = alloc::vec::Vec::with_capacity(count);
             let mut span_guards = Vec::new();
+            let mut viewport_guards = Vec::new();
             for (id, patch) in samples {
                 if !seen.insert((id.slot, id.generation)) { return Err(CoreFault::InvalidPlan); }
                 // Apply all contributors against the authored cascade, never
@@ -1156,6 +1213,11 @@ impl Turn<'_> {
                         // A width change must not alter vertical extent.
                         span_guards.push((id,parent,span,row.rect.height));
                     }
+                    if let Some(shell)=patch.viewport_shell{
+                        if row.kind!=LayoutKind::Scroll{return Err(CoreFault::InvalidPlan);}
+                        let parent=row.parent.ok_or(CoreFault::InvalidPlan)?;
+                        viewport_guards.push((id,parent,shell,row.rect.y,row.rect.height));
+                    }
                 }
                 styles.push((id, style, patch.is_some()));
             }
@@ -1168,7 +1230,7 @@ impl Turn<'_> {
                 s.layout.replace_native_adaptive_style(id, shared, journal)?;
             }
             s.layout.needs_flush = true;
-            if !span_guards.is_empty() {
+            if !span_guards.is_empty() || !viewport_guards.is_empty() {
                 // Prove the actual solver's containing block, position, size,
                 // and stable vertical extent before commit or scene publication.
                 // A changed parent or text wrap refuses the whole journaled
@@ -1180,6 +1242,38 @@ impl Turn<'_> {
                     _ => false,
                 };
                 let equal = |a:i32,b:i32| (i64::from(a)-i64::from(b)).abs() <= 1;
+                // Passive viewport's parent may retain actual safe-area
+                // horizontal padding. Verify the expanded scroll box, its
+                // actual inner scroll port, and unchanged y/height in the
+                // same solver transaction; a failed expansion rolls back.
+                let fixed=|v|->Result<i32,CoreFault>{
+                    match v{
+                        StyleValue::Auto=>Ok(0),
+                        StyleValue::Length(n)if n>=0=>Ok(n),
+                        StyleValue::Points(bits)=>point_units(f32::from_bits(bits)),
+                        _=>Err(CoreFault::InvalidPlan),
+                    }
+                };
+                for (id,parent,shell,prior_y,prior_height) in viewport_guards{
+                    let p=s.layout.output(parent).ok_or(CoreFault::StaleSlot)?;
+                    let ps=s.layout.style(parent).ok_or(CoreFault::StaleSlot)?;
+                    if !zero(ps.border){return Err(CoreFault::InvalidPlan);}
+                    let [_,right,_,left]=ps.painted_border();
+                    let left=point_units(left)?.checked_add(fixed(ps.padding[3])?).ok_or(CoreFault::InvalidPlan)?;
+                    let right=point_units(right)?.checked_add(fixed(ps.padding[1])?).ok_or(CoreFault::InvalidPlan)?;
+                    let inline=p.rect.width.checked_sub(left).and_then(|n|n.checked_sub(right)).ok_or(CoreFault::InvalidPlan)?;
+                    let r=s.layout.output(id).ok_or(CoreFault::StaleSlot)?;
+                    let expected_width=point_units(shell.parent_inline+shell.left_extension+shell.right_extension)?;
+                    let expected_x=left.checked_sub(point_units(shell.left_extension)?).ok_or(CoreFault::InvalidPlan)?;
+                    let extended=s.layout.extended(id).ok_or(CoreFault::InvalidPlan)?;
+                    if extended.scroll().is_none(){return Err(CoreFault::InvalidPlan);}
+                    let port=r.scroll_port(Some(extended));
+                    if r.parent!=Some(parent)||!equal(inline,point_units(shell.parent_inline)?)
+                        ||!equal(r.rect.x,expected_x)||!equal(r.rect.width,expected_width)
+                        ||!equal(r.rect.y,prior_y)||!equal(r.rect.height,prior_height)
+                        ||!equal(point_units(port.width)?,expected_width)||port.left!=0.||port.horizontal_maximum>0.
+                    {return Err(CoreFault::InvalidPlan);}
+                }
                 for (id,parent,span,prior_height) in span_guards {
                     let p = s.layout.output(parent).ok_or(CoreFault::StaleSlot)?;
                     let ps = s.layout.style(parent).ok_or(CoreFault::StaleSlot)?;

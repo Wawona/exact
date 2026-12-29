@@ -475,6 +475,7 @@ fn composed_native_adaptive_presentation_keeps_actual_solver_and_scene_in_one_tr
         metrics: Some(metrics), minimum: Some([40., 40.]),
         contour: Some([120., 20., 20.]),
         inline_span: None,
+        viewport_shell: None,
     };
     session.limits().committed_effects = 0;
     let refused = session.turn(|t| {
@@ -629,4 +630,80 @@ fn measured_native_inline_span_resolves_authored_percent_and_fixed_boxes_in_real
         assert_eq!(session.layout_output(row).unwrap().rect,before);
         if prop!=StylePropId::WIDTH {session.turn(|t|t.set_style_value(row,prop,None)).unwrap();}
     }
+}
+
+#[test]
+fn measured_passive_viewport_shell_expands_actual_scroll_without_changing_safe_header() {
+    use exact_core::{
+        CoreFault, CoreSession, CoreVerdict, RefusalCause,
+        layout_seam::{Constraints, NativeAdaptivePresentationPatch, NativeAdaptiveViewportShell},
+        style_ir::{StyleOperand,StyleSite},
+    };
+    let mut session=CoreSession::new(8);
+    session.set_layout_driver(Some(crate::driver_all_without_inline()));
+    let value=|v|Some(StyleOperand::Value(v));
+    let (parent,header,scroll)=session.turn(|t|{
+        let parent=t.layout_node("",None,LayoutKind::Container,Constraints::new(240*64,240*64),StyleSite::default())?;
+        for prop in [StylePropId::PAD_LEFT,StylePropId::PAD_RIGHT,StylePropId::PAD_TOP,StylePropId::PAD_BOTTOM]{
+            t.set_style_value(parent,prop,value(StyleValue::Length(35*64)))?;
+        }
+        let header=t.layout_node("",Some(parent),LayoutKind::Container,Constraints::default(),StyleSite::default())?;
+        t.set_style_value(header,StylePropId::HEIGHT,value(StyleValue::Length(24*64)))?;
+        t.set_style_value(header,StylePropId::WIDTH,value(StyleValue::Percent(10_000)))?;
+        let scroll=t.layout_node("",Some(parent),LayoutKind::Scroll,Constraints::default(),StyleSite::default())?;
+        t.set_style_value(scroll,StylePropId::HEIGHT,value(StyleValue::Length(120*64)))?;
+        t.set_style_value(scroll,StylePropId::WIDTH,value(StyleValue::Percent(10_000)))?;
+        let content=t.layout_node("",Some(scroll),LayoutKind::Container,Constraints::default(),StyleSite::default())?;
+        t.set_style_value(content,StylePropId::HEIGHT,value(StyleValue::Length(500*64)))?;
+        Ok((parent,header,scroll))
+    }).unwrap();
+    let original=session.layout_output(scroll).unwrap().rect;
+    let fixed_header=session.layout_output(header).unwrap().rect;
+    let parent_box=session.layout_output(parent).unwrap().rect;
+    let parent_padding=session.computed_style(parent).unwrap().padding;
+    let parent_inline=parent_box.width as f32/64.-70.;
+    assert_eq!(original.width,170*64);
+    assert_eq!(original.x,35*64);
+    let shell=NativeAdaptiveViewportShell{parent_inline,left_extension:35.,right_extension:35.};
+    let patch=NativeAdaptivePresentationPatch{viewport_shell:Some(shell),..Default::default()};
+    session.limits().committed_effects=0;
+    let refused=session.turn(|t|{
+        t.propose_effect(99)?;
+        t.present_native_adaptive_presentation(&[(scroll,Some(patch))])?;
+        t.into_view(|q|{
+            let expanded=q.layout(scroll)?.rect;
+            assert_eq!((expanded.x,expanded.width,expanded.y,expanded.height),(0,240*64,original.y,original.height));
+            assert_eq!(q.layout(header)?.rect,fixed_header);
+            Ok(())
+        })
+    });
+    assert_eq!(refused,Err(CoreVerdict::Refused(RefusalCause::Fault(CoreFault::AllocationRefused))));
+    assert_eq!(session.layout_output(scroll).unwrap().rect,original);
+    session.turn(|t|t.present_native_adaptive_presentation(&[(scroll,Some(patch))])).unwrap();
+    let applied=session.layout_output(scroll).unwrap();
+    assert_eq!((applied.rect.x,applied.rect.width,applied.rect.y,applied.rect.height),(0,240*64,original.y,original.height));
+    let ext=session.layout_extended(scroll).unwrap();
+    assert!(ext.scroll().is_some());
+    assert_eq!(applied.scroll_port(Some(ext)).width,240.);
+    assert_eq!(applied.scroll_port(Some(ext)).height,120.);
+    assert_eq!(applied.scroll_port(Some(ext)).horizontal_maximum,0.);
+    assert_eq!(session.layout_output(header).unwrap().rect,fixed_header);
+    assert_eq!(session.layout_output(parent).unwrap().rect,parent_box);
+    assert_eq!(session.computed_style(parent).unwrap().padding,parent_padding);
+    for (id,offer) in [
+        (header,patch),
+        (scroll,NativeAdaptivePresentationPatch{viewport_shell:Some(NativeAdaptiveViewportShell{parent_inline:parent_inline+1.,..shell}),..Default::default()}),
+        (scroll,NativeAdaptivePresentationPatch{minimum:Some([40.,40.]),..patch}),
+    ]{
+        assert!(session.turn(|t|t.present_native_adaptive_presentation(&[(id,Some(offer))])).is_err());
+        assert_eq!(session.layout_output(scroll).unwrap().rect,applied.rect);
+        assert_eq!(session.layout_output(header).unwrap().rect,fixed_header);
+    }
+    session.turn(|t|t.present_native_adaptive_presentation(&[(scroll,None)])).unwrap();
+    assert_eq!(session.layout_output(scroll).unwrap().rect,original);
+    assert_eq!(session.computed_style(scroll).unwrap().width,StyleValue::Percent(10_000));
+    session.turn(|t|t.set_style_value(scroll,StylePropId::WIDTH,value(StyleValue::Length(150*64)))).unwrap();
+    let fixed=session.layout_output(scroll).unwrap().rect;
+    assert!(session.turn(|t|t.present_native_adaptive_presentation(&[(scroll,Some(patch))])).is_err());
+    assert_eq!(session.layout_output(scroll).unwrap().rect,fixed);
 }

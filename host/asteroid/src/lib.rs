@@ -110,6 +110,7 @@ pub struct WatchSession<C: Calls = (), H: Http = ()> {
     native_contour_enabled:bool,
     native_contour_prepared:bool,
     native_contour_leases:Vec<scroll::ContourLease>,
+    native_passive_shape:Option<scroll::NativePassiveShapeState>,
     band_region: Option<std::rc::Rc<std::cell::RefCell<WatchRegion>>>,
 }
 
@@ -160,6 +161,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
             native_contour_enabled:false,
             native_contour_prepared:false,
             native_contour_leases:Vec::new(),
+            native_passive_shape:None,
             band_region: None,
         })
     }
@@ -231,6 +233,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
             native_contour_enabled:false,
             native_contour_prepared:false,
             native_contour_leases:Vec::new(),
+            native_passive_shape:None,
             band_region: None,
         };
         session.frame_safe()?;
@@ -314,6 +317,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
         if self.pending_native_list.is_some() {
             return Err("native list frame pending".into());
         }
+        self.revoke_native_passive_shape()?;
         self.presented_scroll_guard=None;
         self.host.frame()
     }
@@ -326,6 +330,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
         if self.pending_native_list.is_some() {
             return Err("native list frame pending".into());
         }
+        self.revoke_native_passive_shape()?;
         self.presented_scroll_guard=None;
         self.host.frame()?;
         let painted = self.host.presented().ok_or("no reference frame")?;
@@ -383,6 +388,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
         if self.pending_native_list.is_some() {
             return Err("native list frame already pending".into());
         }
+        self.revoke_native_passive_shape()?;
         self.clear_native_contour()?;
         self.clear_adaptive_metric_layout()?;
         let model = self.host.project_native_list();
@@ -447,6 +453,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
         if self.pending_native_list.is_some() {
             return Err("native grid frame already pending".into());
         }
+        self.revoke_native_passive_shape()?;
         self.clear_native_contour()?;
         self.clear_adaptive_metric_layout()?;
         let model = self.host.project_native_list();

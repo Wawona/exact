@@ -20,7 +20,7 @@ pub struct NativeStockAdaptiveMetrics {
     pub icon_height:f32,
 }
 impl NativeStockAdaptiveMetrics {
-    fn offer(self)->NativeAdaptiveMetricOffer{
+    pub(crate) fn offer(self)->NativeAdaptiveMetricOffer{
         NativeAdaptiveMetricOffer{row_height:self.row_height,label_height:self.label_height,icon_height:self.icon_height}
     }
     fn valid_for(self,viewport:(u32,u32))->bool{
@@ -48,6 +48,7 @@ impl<C:Calls,H:Http> WatchSession<C,H>{
     /// generation cannot be replayed after a viewport measurement changes.
     pub fn clear_native_stock_adaptive_metrics(&mut self)->Result<(),String>{
         if self.pending_native_list.is_some(){return Err("native frame pending".into());}
+        self.revoke_native_passive_shape()?;
         self.clear_adaptive_metric_layout()?;
         self.native_adaptive_metrics=None;
         Ok(())

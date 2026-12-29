@@ -51,6 +51,17 @@ pub(crate) struct ScrollGuard {
     pub visible:BTreeSet<u32>,
 }
 
+#[derive(Default)]
+pub(crate) struct NativePassiveShapeState {
+    generation:u64,
+    metrics:Vec<exact_linux::NativeAdaptiveMetricBinding>,
+    minima:Vec<exact_linux::NativeMinimumBinding>,
+    spans:Vec<exact_linux::NativeContourBinding>,
+    shell:Option<(exact_linux::NativeAdaptiveViewportBinding,exact_linux::NativeAdaptiveViewportShell)>,
+    blocked:Option<exact_linux::NativeAdaptiveViewportBinding>,
+    refusal:Option<String>,
+}
+
 pub(crate) struct ContourLease {
     binding:exact_linux::NativeContourBinding,
     baseline:i32,
@@ -73,10 +84,23 @@ impl<C:Calls,H:Http> WatchSession<C,H>{
     /// rows from the shared snapshot. Off-screen rows may be mounted but
     /// cannot dispatch until fully visible in an acknowledged safe frame.
     pub fn stage_native_scroll_scene(&mut self)->Result<NativeScrollScene,String>{
-        self.stage_native_scroll_internal(
+        if self.native_passive_shape.is_some(){self.prepare_native_passive_shape()?;}
+        let result=self.stage_native_scroll_internal(
             #[cfg(all(feature = "native-views", exact_native))]
             None
-        )
+        );
+        if let Err(error)=&result{
+            if self.native_passive_shape_active()&&self.pending_native_list.is_none(){
+                let provider=self.native_adaptive_metrics.ok_or("native shape has no actual stock metric provider")?;
+                let binding=self.native_passive_shape.as_ref().and_then(|s|s.shell.as_ref()).map(|(b,_)|b.clone());
+                self.passive_shape_conservative(provider,binding,format!("native scene refused passive shape: {error}"))?;
+                return self.stage_native_scroll_internal(
+                    #[cfg(all(feature = "native-views", exact_native))]
+                    None
+                );
+            }
+        }
+        result
     }
 
     /// Stage a normal shared scroll scene under the native-child registry.
@@ -86,7 +110,48 @@ impl<C:Calls,H:Http> WatchSession<C,H>{
     #[cfg(all(feature = "native-views", exact_native))]
     pub fn stage_native_scroll_with_views(&mut self, registry:&mut crate::NativeViewRegistry)
         -> Result<NativeScrollScene,String>{
+        if self.native_passive_shape.is_some(){self.prepare_native_passive_shape()?;}
         self.stage_native_scroll_internal(Some(registry))
+    }
+
+    /// Isolated settled native shape presenter. The real native stock metric
+    /// provider must already be installed; the older independent contour
+    /// and metric/minimum leases cannot run at the same time. A real active
+    /// adaptive-only port may use the passive full-display shell; ordinary,
+    /// mixed, obstructed or unsupported geometry stays conservative.
+    /// Continuous native motion/input admission is a separate qualification.
+    pub fn stage_native_passive_shape_scene(&mut self)->Result<NativeScrollScene,String>{
+        if self.pending_native_list.is_some()||self.native_contour_enabled
+            ||!self.native_adaptive_metric_leases.is_empty()||!self.native_symbol_minima.is_empty()
+            ||self.native_adaptive_metrics.is_none(){
+            return Err("native passive shape requires an isolated measured stock provider".into());
+        }
+        if self.native_passive_shape.is_none(){self.native_passive_shape=Some(Default::default());}
+        self.stage_native_scroll_scene()
+    }
+
+    /// Whether the actual currently admitted scene has a passive shape shell.
+    pub fn native_passive_shape_active(&self)->bool{
+        self.native_passive_shape.as_ref().is_some_and(|s|s.shell.is_some())
+    }
+
+    /// Specific conservative fallback reason for the current isolated
+    /// passive shape trial, not a claim that a native shell was admitted.
+    pub fn native_passive_shape_refusal(&self)->Option<&str>{
+        self.native_passive_shape.as_ref()?.refusal.as_deref()
+    }
+
+    pub(crate) fn revoke_native_passive_shape(&mut self)->Result<(),String>{
+        if self.pending_native_list.is_some(){return Err("native shape frame pending".into());}
+        let Some(old)=self.native_passive_shape.take()else{return Ok(())};
+        let metrics=old.metrics.iter().map(|b|(b.clone(),None)).collect::<Vec<_>>();
+        let minima=old.minima.iter().map(|b|(b.clone(),None)).collect::<Vec<_>>();
+        let spans=old.spans.iter().map(|b|(b.clone(),None)).collect::<Vec<_>>();
+        let shells=old.shell.as_ref().map(|(b,_)|(b.clone(),None)).into_iter().collect::<Vec<_>>();
+        if let Err(error)=self.host.native_present_adaptive_shape(&metrics,&minima,&[],&spans,&shells){
+            self.native_passive_shape=Some(old);return Err(error);
+        }
+        Ok(())
     }
 
     /// Stock compact symbol buttons receive an actual native minimum box,
@@ -191,19 +256,152 @@ impl<C:Calls,H:Http> WatchSession<C,H>{
         Ok(changed)
     }
 
-    fn stage_native_scroll_internal(&mut self,
-        #[cfg(all(feature = "native-views", exact_native))]
-        registry:Option<&mut crate::NativeViewRegistry>
-    )->Result<NativeScrollScene,String>{
-        if self.pending_native_list.is_some(){return Err("native frame already pending".into());}
-        self.normalize_native_symbol_minima()?;
-        self.normalize_adaptive_metrics()?;
-        let model=self.host.project_native_list();
-        let mut visual=Vec::new();
-        let staged=self.host.stage_with(|node,_,rect|{
-            visual.push((node,rect));
-            false
+    fn passive_port_is_actual(&self,port:Rect)->bool{
+        let Some(shell)=self.region.passive_inline_shell()else{return false};
+        let Some(insets)=self.region.rectangular_content_insets(40,32)else{return false};
+        let(_,h)=self.region.viewport().size();
+        port.x==shell.left as i32&&port.w==(shell.right-shell.left)as i32
+            &&port.y>=insets.top as i32&&port.h>0
+            &&port.y+port.h<=(h-insets.bottom)as i32
+    }
+
+    fn passive_shape_conservative(
+        &mut self,provider:crate::NativeStockAdaptiveMetrics,
+        blocked:Option<exact_linux::NativeAdaptiveViewportBinding>,refusal:String,
+    )->Result<(),String>{
+        self.revoke_native_passive_shape()?;
+        let metrics=self.host.native_adaptive_metric_owners();
+        let minima=self.host.native_symbol_button_minima().into_iter()
+            .filter(|(_,size)|size[0]<40.||size[1]<40.).map(|(b,_)|b).collect::<Vec<_>>();
+        let metric_samples=metrics.iter().map(|b|(b.clone(),Some(provider.offer()))).collect::<Vec<_>>();
+        let minimum_samples=minima.iter().map(|b|(b.clone(),Some([40.,40.]))).collect::<Vec<_>>();
+        self.host.native_present_adaptive_shape(&metric_samples,&minimum_samples,&[],&[],&[])?;
+        self.native_passive_shape=Some(NativePassiveShapeState{generation:provider.generation,metrics,minima,blocked,refusal:Some(refusal),..Default::default()});
+        Ok(())
+    }
+
+    fn prepare_native_passive_shape(&mut self)->Result<(),String>{
+        if self.pending_native_list.is_some()||self.native_contour_enabled
+            ||!self.native_adaptive_metric_leases.is_empty()||!self.native_symbol_minima.is_empty(){
+            return Err("native passive shape has pending frame or incompatible legacy lease".into());
+        }
+        let provider=self.native_adaptive_metrics.ok_or("native shape has no actual stock metric provider")?;
+        let physical=self.region.passive_inline_shell();
+        let staged=self.host.stage_with(|_,_,_|false);
+        let mut port=match self.actual_root_scroller(&staged){
+            Ok(port)=>port,
+            Err(error)=>{self.revoke_native_passive_shape()?;return Err(error);}
+        };
+        let mut binding=physical.and_then(|_|self.host.native_adaptive_viewport_binding(port.node));
+        let change=self.native_passive_shape.as_ref().is_some_and(|old|{
+            old.generation!=0&&(old.generation!=provider.generation
+                ||old.shell.as_ref().is_some_and(|(b,_)|Some(b)!=binding.as_ref())
+                ||old.blocked.as_ref().is_some_and(|b|Some(b)!=binding.as_ref()))
         });
+        if change{
+            self.revoke_native_passive_shape()?;
+            self.native_passive_shape=Some(Default::default());
+            let staged=self.host.stage_with(|_,_,_|false);
+            port=self.actual_root_scroller(&staged)?;
+            binding=physical.and_then(|_|self.host.native_adaptive_viewport_binding(port.node));
+        }
+        let old=self.native_passive_shape.as_ref().ok_or("native shape state absent")?;
+        // A previously refused shell is not retried on the same measured
+        // route/generation until a genuinely new owner or viewport arrives.
+        let blocked=old.blocked.clone();
+        let refusal=old.refusal.clone();
+        let mut shell=None;
+        if let(Some(physical),Some(candidate))=(physical,binding.as_ref()){
+            if blocked.as_ref()!=Some(candidate){
+                if let Some([parent_left,parent_inline])=self.host.native_adaptive_viewport_parent(candidate){
+                    let left=parent_left-physical.left as f32;
+                    let right=physical.right as f32-parent_left-parent_inline;
+                    let former=old.shell.as_ref().is_some_and(|(b,_)|b==candidate);
+                    let baseline=(port.port.x as f32-parent_left).abs()<=1.
+                        &&(port.port.w as f32-parent_inline).abs()<=1.;
+                    if left>=0.&&right>=0.&&(baseline||former&&self.passive_port_is_actual(port.port)){
+                        shell=Some((candidate.clone(),exact_linux::NativeAdaptiveViewportShell{
+                            parent_inline,left_extension:left,right_extension:right,
+                        }));
+                    }
+                }
+            }
+        }
+        if old.shell.is_some()&&shell.is_none(){
+            return self.passive_shape_conservative(provider,binding,"active passive viewport geometry no longer valid".into());
+        }
+        let metrics=self.host.native_adaptive_metric_owners();
+        let minima=self.host.native_symbol_button_minima().into_iter()
+            .filter(|(b,size)|size[0]<40.||size[1]<40.||old.minima.contains(b)).map(|(b,_)|b).collect::<Vec<_>>();
+        let mut metric_samples=old.metrics.iter().filter(|b|!metrics.contains(b)).map(|b|(b.clone(),None)).collect::<Vec<_>>();
+        metric_samples.extend(metrics.iter().map(|b|(b.clone(),Some(provider.offer()))));
+        let mut minimum_samples=old.minima.iter().filter(|b|!minima.contains(b)).map(|b|(b.clone(),None)).collect::<Vec<_>>();
+        minimum_samples.extend(minima.iter().map(|b|(b.clone(),Some([40.,40.]))));
+        let clear_spans=old.spans.iter().map(|b|(b.clone(),None)).collect::<Vec<_>>();
+        let shells=shell.as_ref().map(|(b,s)|(b.clone(),Some(*s))).into_iter().collect::<Vec<_>>();
+        // Settle the actual stock metric + shell while unshown, with prior
+        // row span contributors revoked. Only then measure containing spans
+        // against the real expanded parent geometry. No native paint yet.
+        if let Err(error)=self.host.native_present_adaptive_shape(&metric_samples,&minimum_samples,&[],&clear_spans,&shells){
+            if shell.is_some(){return self.passive_shape_conservative(provider,binding,format!("actual solver refused passive shell: {error}"));}
+            return Err(error);
+        }
+        let refusal=if shell.is_some(){None}else{refusal.or_else(||Some("no admitted adaptive-only passive shell or physical parent".into()))};
+        self.native_passive_shape=Some(NativePassiveShapeState{
+            generation:provider.generation,metrics,minima,shell,blocked,refusal,spans:Vec::new(),
+        });
+        if !self.native_passive_shape_active(){return Ok(());}
+        let expanded=self.host.stage_with(|_,_,_|false);
+        let port=match self.actual_root_scroller(&expanded){
+            Ok(port)=>port,
+            Err(error)=>return self.passive_shape_conservative(provider,binding,format!("expanded root scroll refused: {error}")),
+        };
+        if !self.passive_port_is_actual(port.port){
+            return self.passive_shape_conservative(provider,binding,format!("actual passive port {:?} differs from physical shell",port.port));
+        }
+        let rows=self.host.native_contour_rows(port.node);
+        if rows.is_empty()||rows.len()>128{return self.passive_shape_conservative(provider,binding,"no bounded actual adaptive rows".into());}
+        let mut spans=Vec::new();
+        for (row_binding,row,_) in rows{
+            let physical_top=row.y as f32-port.offset;
+            let physical_bottom=physical_top+row.h as f32;
+            let top=physical_top.max(port.port.y as f32);
+            let bottom=physical_bottom.min((port.port.y+port.port.h)as f32);
+            if bottom<=top{continue;}
+            let fully_visible=physical_top>=port.port.y as f32&&physical_bottom<=(port.port.y+port.port.h)as f32;
+            let Some([parent_left,parent_inline])=self.host.native_contour_inline_parent(&row_binding)else{
+                return self.passive_shape_conservative(provider,binding,"missing actual measured row parent".into());
+            };
+            let parent_right=parent_left+parent_inline;
+            let safe=self.region.safe_spans(top.floor().max(0.)as u32,bottom.ceil()as u32,0);
+            let candidate=safe.into_iter().filter_map(|span|{
+                let left=(span.left as f32).max(parent_left);
+                let right=(span.right as f32).min(parent_right);
+                (right-left>=40.).then_some((left,right))
+            }).max_by(|a,b|(a.1-a.0).total_cmp(&(b.1-b.0)));
+            if let Some((left,right))=candidate{
+                spans.push((row_binding,Some(exact_linux::NativeAdaptiveInlineSpan{
+                    parent_inline,start:left-parent_left,extent:right-left,
+                })));
+            }else if fully_visible{
+                return self.passive_shape_conservative(provider,binding,"fully visible row has no safe full-band target".into());
+            }
+            // A partially clipped edge row can remain mounted without an
+            // available action. Native full-box hit/clip checks below, never
+            // the passive viewport itself, determine event admission.
+        }
+        let state=self.native_passive_shape.as_ref().unwrap();
+        let metric_samples=state.metrics.iter().map(|b|(b.clone(),Some(provider.offer()))).collect::<Vec<_>>();
+        let minimum_samples=state.minima.iter().map(|b|(b.clone(),Some([40.,40.]))).collect::<Vec<_>>();
+        let shells=state.shell.as_ref().map(|(b,s)|(b.clone(),Some(*s))).into_iter().collect::<Vec<_>>();
+        if let Err(error)=self.host.native_present_adaptive_shape(&metric_samples,&minimum_samples,&[],&spans,&shells){
+            return self.passive_shape_conservative(provider,binding,format!("actual row span solver refused: {error}"));
+        }
+        self.native_passive_shape.as_mut().unwrap().spans=spans.into_iter().map(|(b,_)|b).collect();
+        Ok(())
+    }
+
+    fn actual_root_scroller(&self,staged:&exact_linux::Painted)->Result<exact_linux::paint::Scroller,String>{
         // A grouped, intrinsic eager list can carry a passive clip and report
         // a SCROLLS flag even though it has no independent scroll range.
         // The *unclipped* layout height, not the viewport-intersected paint
@@ -238,10 +436,32 @@ impl<C:Calls,H:Http> WatchSession<C,H>{
                     nested.node,raw_height,nested.content,nested.offset));
             }
         }
-        if !self.safe_native_rect(port.port) || !port.content.is_finite() || port.content<0.
+        if !port.content.is_finite() || port.content<0.
             || !port.offset.is_finite() || port.offset<0. {
-            return Err("native scroll port outside safe region or invalid extent".into());
+            return Err("native scroll port invalid extent".into());
         }
+        Ok(**port)
+    }
+
+    fn stage_native_scroll_internal(&mut self,
+        #[cfg(all(feature = "native-views", exact_native))]
+        registry:Option<&mut crate::NativeViewRegistry>
+    )->Result<NativeScrollScene,String>{
+        if self.pending_native_list.is_some(){return Err("native frame already pending".into());}
+        if self.native_passive_shape.is_none(){
+            self.normalize_native_symbol_minima()?;
+            self.normalize_adaptive_metrics()?;
+        }
+        let model=self.host.project_native_list();
+        let mut visual=Vec::new();
+        let staged=self.host.stage_with(|node,_,rect|{
+            visual.push((node,rect));
+            false
+        });
+        let port=self.actual_root_scroller(&staged)?;
+        let wide=self.native_passive_shape.as_ref().and_then(|state|state.shell.as_ref())
+            .is_some_and(|(binding,_)|binding.owner.node==port.node&&self.passive_port_is_actual(port.port));
+        if !wide&&!self.safe_native_rect(port.port){return Err("native scroll port outside safe region".into());}
         let snapshot=self.host.snapshot();
         let generation=snapshot.item(port.node).ok_or("missing scroll node")?.node.generation;
         let target=NativeScrollTarget{node:port.node,generation,port:port.port,content_height:port.content,offset:port.offset};
@@ -300,6 +520,14 @@ impl<C:Calls,H:Http> WatchSession<C,H>{
             }
             if rows.iter().any(|r|r.scrolling==scrolling && !r.rect.intersect(rect).is_empty()){
                 return Err(format!("native scroll rows overlap at {node}"));
+            }
+            if wide&&action&&scrolling{
+                let actual_y=raw.y as f32-port.offset;
+                let fully_visible=actual_y>=port.port.y as f32
+                    &&actual_y+raw.h as f32<=(port.port.y+port.port.h)as f32;
+                if fully_visible&&!self.safe_native_rect(Rect::snap(raw.x as f32,actual_y,raw.w as f32,raw.h as f32)){
+                    return Err(format!("fully visible native adaptive row {node} outside actual shape band"));
+                }
             }
             if action && staged.controls.iter().any(|control|control.node==node
                 && !control.pointer_ignored && control.rect.intersect(control.clip)==control.rect
@@ -414,6 +642,205 @@ mod tests{
     use super::*;
     use crate::{NativeActionRequest,WatchRegion,WatchViewport};
     const CHROME_FIXTURE:&str=include_str!("../qt/pairs/contracts/native-chrome.contract");
+
+    const PASSIVE_SHAPE_FIXTURE:&str=r#"component App:
+  state selected = 0
+  action choose(i:number):
+    selected = i
+  view:
+    column width="100%" height="100%" box-sizing="border-box" padding-top="env(safe-area-inset-top)" padding-right="env(safe-area-inset-right)" padding-bottom="env(safe-area-inset-bottom)" padding-left="env(safe-area-inset-left)":
+      text `Selected ${selected}` width="100%" height=24
+      scroll width="100%" flex=1 min-height=0 box-sizing="border-box":
+        list listStyle="adaptive-elliptical" flex="none" overflow-y="hidden" width="100%":
+          section:
+            for i in [1,2,3,4,5,6,7,8,9,10,11,12] key=i:
+              button press=choose(i) aria-label=`Entry ${i}` width="100%" height=40 box-sizing="border-box":
+                image "symbol:pin" width=16 height=16
+                text `Entry ${i}`
+"#;
+    fn shape_metrics(region:&WatchRegion)->crate::NativeStockAdaptiveMetrics{
+        let(w,h)=region.viewport().size();
+        // Deterministic test provider, using the prior actually measured
+        // 192/240 stock heights for those specimens. The 184px cases use a
+        // fixed fixture metric, not a claim of a new native measurement.
+        let stock=if w==240{50.4}else{40.32};
+        crate::NativeStockAdaptiveMetrics{generation:1,viewport:[w,h],row_height:stock,label_height:18.,icon_height:stock-12.}
+    }
+    fn visible_full_rows(scene:&NativeScrollScene)->Vec<&NativeScrollRow>{
+        scene.rows.iter().filter(|r|r.scrolling&&matches!(&r.item,NativeListItem::Action(_))
+            &&r.rect.y as f32>=scene.target.offset
+            &&(r.rect.y+r.rect.h)as f32<=scene.target.offset+scene.target.port.h as f32).collect()
+    }
+    fn fixed_shape_header(scene:&NativeScrollScene)->Rect{
+        scene.rows.iter().find(|r|!r.scrolling&&matches!(&r.item,NativeListItem::Text{label,..}if label.starts_with("Selected "))).unwrap().rect
+    }
+
+    #[test]
+    fn passive_shape_shell_uses_full_display_width_and_real_full_band_rows_without_header_drift(){
+        for (size,shape) in [("192x192","round"),("240x240","round"),("240x216","flat-tire:24"),("192x192","square"),("184x208","rectangle"),("184x208","rounded:32")]{
+            let region=WatchRegion::unobstructed(WatchViewport::parse(size,shape).unwrap());
+            let offer=shape_metrics(&region);
+            let plan=contract::compile(PASSIVE_SHAPE_FIXTURE).unwrap();
+            let mut control=WatchSession::boot_safe(plan.clone(),"/",(),(),region.clone(),(40,32)).unwrap();
+            control.set_native_stock_adaptive_metrics(offer).unwrap();
+            let baseline=control.stage_native_scroll_scene().unwrap();
+            let header=fixed_shape_header(&baseline);
+            let initial_heights=baseline.rows.iter().filter(|r|r.scrolling).map(|r|r.rect.h).collect::<Vec<_>>();
+            let mut session=WatchSession::boot_safe(plan,"/",(),(),region.clone(),(40,32)).unwrap();
+            session.set_native_stock_adaptive_metrics(offer).unwrap();
+            let mut frame=session.stage_native_passive_shape_scene().unwrap();
+            let shell=region.passive_inline_shell().unwrap();
+            assert!(session.native_passive_shape_active(),"{shape} actual passive shell must be admitted: {:?}",session.native_passive_shape_refusal());
+            assert_eq!((frame.target.port.x,frame.target.port.w),(shell.left as i32,(shell.right-shell.left)as i32));
+            assert_eq!((frame.target.port.y,frame.target.port.h),(baseline.target.port.y,baseline.target.port.h));
+            assert_eq!(fixed_shape_header(&frame),header);
+            assert_eq!(frame.target.content_height,baseline.target.content_height);
+            assert_eq!(frame.rows.iter().filter(|r|r.scrolling).map(|r|r.rect.h).collect::<Vec<_>>(),initial_heights);
+            assert_eq!(visible_full_rows(&frame).len(),visible_full_rows(&baseline).len());
+            let is_curved=matches!(region.viewport().shape(),crate::WatchShape::Round{..}|crate::WatchShape::Rectangle{radius:1..});
+            let first_width=visible_full_rows(&frame).iter().map(|r|r.rect.w).max().unwrap();
+            if is_curved&&shape!="rounded:32"{assert!(first_width>baseline.target.port.w,"{shape} did not use actual wider band");}
+            if !is_curved{assert_eq!(first_width,baseline.target.port.w);}
+            let check=|scene:&NativeScrollScene|{
+                for row in visible_full_rows(scene){
+                    let x=scene.target.port.x+row.rect.x;
+                    let y=scene.target.port.y as f32+row.rect.y as f32-scene.target.offset;
+                    assert!(row.rect.w>=40&&row.rect.h>=40);
+                    assert!(region.safe_spans(y.floor()as u32,(y+row.rect.h as f32).ceil()as u32,0)
+                        .iter().any(|span|span.left as i32<=x&&span.right as i32>=x+row.rect.w),
+                        "{shape} full row outside actual safe chord: {row:?}");
+                }
+                assert_eq!(fixed_shape_header(scene),header);
+                assert_eq!(scene.target.content_height,baseline.target.content_height);
+                assert_eq!(scene.rows.iter().filter(|r|r.scrolling).map(|r|r.rect.h).collect::<Vec<_>>(),initial_heights);
+            };
+            check(&frame);
+            let row=frame.rows.iter().find(|r|matches!(&r.item,NativeListItem::Action(a)if a.label=="Entry 4")).unwrap();
+            let (width,height)=region.viewport().size();
+            // Flat-tire geometry keeps the underlying circle's true center,
+            // not half the cropped viewport's height.
+            let center=if matches!(region.viewport().shape(),crate::WatchShape::Round{..}){width as f64/2.}else{height as f64/2.};
+            let middle=(frame.target.port.y+row.rect.y+row.rect.h/2)as f64-center;
+            // Use offsets whose test row remains wholly visible even with
+            // the safe header and the smaller 192px round display.
+            let travel=(frame.target.content_height-frame.target.port.h as f32)as f64;
+            let delta=if height<=192{18.}else{24.};
+            let offsets=[middle-delta,middle,middle+delta];
+            assert!(offsets[0]>=0.&&offsets[2]<=travel);
+            let mut actual_widths=Vec::new();
+            for offset in offsets{
+                let token=frame.model.scene;let port=frame.target;
+                session.acknowledge_native_list(token).unwrap();
+                assert_eq!(session.native_scroll(token,port.node,port.generation,offset).unwrap(),NativeActionResult::Applied);
+                frame=session.stage_native_scroll_scene().unwrap();
+                assert!(session.native_passive_shape_active());
+                assert!((frame.target.offset as f64-offset).abs()<=1.);
+                check(&frame);
+                let row=frame.rows.iter().find(|r|matches!(&r.item,NativeListItem::Action(a)if a.label=="Entry 4")).unwrap();
+                actual_widths.push(row.rect.w);
+            }
+            eprintln!("actual passive shape {shape} baseline width {} full shell {}, row widths {actual_widths:?}",baseline.target.port.w,frame.target.port.w);
+            if matches!(region.viewport().shape(),crate::WatchShape::Round{..}){
+                assert!(actual_widths[1]>actual_widths[0]&&actual_widths[1]>actual_widths[2]);
+            }else if !is_curved{assert_eq!(actual_widths,[baseline.target.port.w;3]);}
+            // Deliberately settle at half of an actual row so both a
+            // partly visible row and a wholly offscreen row exist.
+            let row=frame.rows.iter().find(|r|matches!(&r.item,NativeListItem::Action(a)if a.label=="Entry 4")).unwrap();
+            let partial_offset=(row.rect.y+row.rect.h/2)as f64;
+            let token=frame.model.scene;let port=frame.target;
+            session.acknowledge_native_list(token).unwrap();
+            assert_eq!(session.native_scroll(token,port.node,port.generation,partial_offset).unwrap(),NativeActionResult::Applied);
+            frame=session.stage_native_scroll_scene().unwrap();
+            assert!(session.native_passive_shape_active());
+            check(&frame);
+            let offset=frame.target.offset;let bottom=offset+frame.target.port.h as f32;
+            let wholly_offscreen=frame.rows.iter().find_map(|r|match &r.item{
+                NativeListItem::Action(a)if r.scrolling&&((r.rect.y+r.rect.h)as f32<=offset||r.rect.y as f32>=bottom)=>Some(a.target),_=>None
+            }).unwrap();
+            let partly_visible=frame.rows.iter().find_map(|r|match &r.item{
+                NativeListItem::Action(a)if r.scrolling&&(r.rect.y+r.rect.h)as f32>offset&&(r.rect.y as f32)<bottom
+                    &&((r.rect.y as f32)<offset||(r.rect.y+r.rect.h)as f32>bottom)=>Some(a.target),_=>None
+            }).unwrap();
+            let visible=visible_full_rows(&frame).into_iter().find_map(|r|match &r.item{NativeListItem::Action(a)=>Some(a.target),_=>None}).unwrap();
+            session.acknowledge_native_list(frame.model.scene).unwrap();
+            assert_eq!(session.native_action(wholly_offscreen,NativeActionRequest::Press).unwrap(),NativeActionResult::RejectedUnavailable);
+            assert_eq!(session.native_action(partly_visible,NativeActionRequest::Press).unwrap(),NativeActionResult::RejectedUnavailable);
+            assert_eq!(session.native_action(visible,NativeActionRequest::Press).unwrap(),NativeActionResult::Applied);
+            let selected=session.stage_native_scroll_scene().unwrap();
+            assert!(session.native_passive_shape_active());
+            assert_eq!(fixed_shape_header(&selected),header);
+            assert!(selected.model.items.iter().any(|item|matches!(item,NativeListItem::Text{label,..}if label.starts_with("Selected ")&&label!="Selected 0")));
+            session.acknowledge_native_list(selected.model.scene).unwrap();
+            session.clear_native_stock_adaptive_metrics().unwrap();
+            let restored=session.stage_native_scroll_scene().unwrap();
+            assert!(!session.native_passive_shape_active());
+            assert_eq!(restored.target.port,baseline.target.port);
+            assert_eq!(fixed_shape_header(&restored),header);
+            session.acknowledge_native_list(restored.model.scene).unwrap();
+            if shape=="round"&&size=="192x192"{
+                let square=WatchRegion::unobstructed(WatchViewport::parse("192x192","square").unwrap());
+                session.resize_safe(square.clone(),(40,32)).unwrap();
+                assert!(session.set_native_stock_adaptive_metrics(offer).is_err(),"same retired provider generation");
+                let mut replacement=shape_metrics(&square);replacement.generation=2;
+                session.set_native_stock_adaptive_metrics(replacement).unwrap();
+                let new_frame=session.stage_native_passive_shape_scene().unwrap();
+                assert!(session.native_passive_shape_active());
+                assert_eq!(new_frame.target.port.w,192);
+                session.acknowledge_native_list(new_frame.model.scene).unwrap();
+                assert_eq!(session.native_action(visible,NativeActionRequest::Press).unwrap(),NativeActionResult::RejectedStale);
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_mixed_and_obstructed_scrolls_keep_conservative_native_geometry(){
+        assert!(WatchViewport::parse("192x192","unknown").is_err());
+        let region=WatchRegion::unobstructed(WatchViewport::parse("240x240","round").unwrap());
+        let plain=PASSIVE_SHAPE_FIXTURE.replace("adaptive-elliptical","plain");
+        let mixed=format!("{PASSIVE_SHAPE_FIXTURE}        button press=choose(99) aria-label=\"Other\" width=\"100%\" height=40:\n          text \"Other\"\n");
+        for source in [plain,mixed]{
+            let mut session=WatchSession::boot_safe(contract::compile(&source).unwrap(),"/",(),(),region.clone(),(40,32)).unwrap();
+            session.set_native_stock_adaptive_metrics(shape_metrics(&region)).unwrap();
+            let scene=session.stage_native_passive_shape_scene().unwrap();
+            assert!(!session.native_passive_shape_active());
+            assert!(session.safe_native_rect(scene.target.port));
+            assert!(scene.rows.iter().any(|r|r.scrolling&&matches!(&r.item,NativeListItem::Action(a)if a.label=="Entry 1")));
+            if source.contains("Other"){
+                assert!(scene.rows.iter().any(|r|matches!(&r.item,NativeListItem::Action(a)if a.label=="Other")));
+                let token=scene.model.scene;let port=scene.target;
+                session.acknowledge_native_list(token).unwrap();
+                let end=(port.content_height-port.port.h as f32).max(0.)as f64;
+                assert_eq!(session.native_scroll(token,port.node,port.generation,end).unwrap(),NativeActionResult::Applied);
+                let at_end=session.stage_native_scroll_scene().unwrap();
+                assert!(!session.native_passive_shape_active());
+                assert_eq!(at_end.target.port,port.port);
+                let other=visible_full_rows(&at_end).into_iter().find_map(|r|match &r.item{
+                    NativeListItem::Action(a)if a.label=="Other"=>Some(a.target),_=>None
+                }).unwrap();
+                session.acknowledge_native_list(at_end.model.scene).unwrap();
+                assert_eq!(session.native_action(other,NativeActionRequest::Press).unwrap(),NativeActionResult::Applied);
+                let selected=session.stage_native_scroll_scene().unwrap();
+                assert!(selected.model.items.iter().any(|i|matches!(i,NativeListItem::Text{label,..}if label=="Selected 99")));
+                assert!(!session.native_passive_shape_active());
+            }
+        }
+        let blocked=WatchRegion::new(region.viewport(),crate::WatchInsets::default(),vec![crate::WatchOcclusion::Rectangle{left:32,top:32,right:48,bottom:66}]).unwrap();
+        assert!(blocked.passive_inline_shell().is_none());
+        assert!(region.admits_app_touch(42.,54.));
+        assert!(!blocked.admits_app_touch(42.,54.));
+        let mut session=WatchSession::boot_safe(contract::compile(PASSIVE_SHAPE_FIXTURE).unwrap(),"/",(),(),blocked.clone(),(40,32)).unwrap();
+        session.set_native_stock_adaptive_metrics(shape_metrics(&blocked)).unwrap();
+        let scene=session.stage_native_passive_shape_scene().unwrap();
+        assert!(!session.native_passive_shape_active());
+        assert!(session.safe_native_rect(scene.target.port));
+        for row in visible_full_rows(&scene){
+            let actual=Rect{x:scene.target.port.x+row.rect.x,y:scene.target.port.y+row.rect.y,w:row.rect.w,h:row.rect.h};
+            assert!(session.safe_native_rect(actual));
+            assert!(actual.intersect(Rect{x:32,y:32,w:16,h:34}).is_empty());
+        }
+        session.acknowledge_native_list(scene.model.scene).unwrap();
+        assert!(!session.touch_down(1,42.,54.),"inside physical silhouette but in the reserved occlusion");
+    }
 
     #[test]
     fn native_chrome_resource_is_actual_contract_scene_and_refuses_invalid_geometry(){

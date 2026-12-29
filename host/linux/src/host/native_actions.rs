@@ -480,9 +480,22 @@ where
         contours:&[(crate::NativeContourBinding,Option<[f32;3]>)],
         spans:&[(crate::NativeContourBinding,Option<crate::NativeAdaptiveInlineSpan>)],
     )->Result<(),String>{
-        if metrics.is_empty()&&minima.is_empty()&&contours.is_empty()&&spans.is_empty(){return Ok(());}
+        self.native_present_adaptive_shape(metrics,minima,contours,spans,&[])
+    }
+
+    /// Complete certified native adaptive shape presentation: optional
+    /// passive scroll shell and independently validated actual rows.
+    pub fn native_present_adaptive_shape(
+        &mut self,
+        metrics:&[(crate::NativeAdaptiveMetricBinding,Option<crate::NativeAdaptiveMetricOffer>)],
+        minima:&[(crate::NativeMinimumBinding,Option<[f32;2]>)],
+        contours:&[(crate::NativeContourBinding,Option<[f32;3]>)],
+        spans:&[(crate::NativeContourBinding,Option<crate::NativeAdaptiveInlineSpan>)],
+        viewports:&[(crate::NativeAdaptiveViewportBinding,Option<crate::NativeAdaptiveViewportShell>)],
+    )->Result<(),String>{
+        if metrics.is_empty()&&minima.is_empty()&&contours.is_empty()&&spans.is_empty()&&viewports.is_empty(){return Ok(());}
         if self.awaiting_display{return Err("native adaptive composition cannot change staged display revision".into());}
-        if self.engine.terminal_present_adaptive_inline_spans(&self.snapshot,&self.companion,metrics,minima,contours,spans)?{
+        if self.engine.terminal_present_adaptive_shape(&self.snapshot,&self.companion,metrics,minima,contours,spans,viewports)?{
             if let Some(revision)=self.unshown.take(){
                 if self.engine.refuse(self.acknowledgement(revision))!=Verdict::Accepted{
                     self.unshown=Some(revision);return Err("unable to retire unshown adaptive composition revision".into());
@@ -491,6 +504,17 @@ where
             self.settle()?;
         }
         Ok(())
+    }
+
+    /// Exact live passive adaptive-only root scroll occurrence, not an
+    /// independently scrollable nested list or mixed ordinary controls.
+    pub fn native_adaptive_viewport_binding(&self,node:u32)->Option<crate::NativeAdaptiveViewportBinding>{
+        self.engine.terminal_adaptive_viewport_binding(&self.snapshot,&self.companion,node)
+    }
+
+    /// Actual measured safe-area parent content bounds for a passive shell.
+    pub fn native_adaptive_viewport_parent(&self,binding:&crate::NativeAdaptiveViewportBinding)->Option<[f32;2]>{
+        self.engine.terminal_adaptive_viewport_parent(&self.snapshot,&self.companion,binding)
     }
 
     /// Real measured parent content bounds (physical-left, inline extent)
