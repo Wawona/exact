@@ -1073,12 +1073,12 @@ object AndroidHybridRegressionTest {
         val plain = scene.nodes[10]!!
         requireHybridEquals(false, plain.isFieldBare, "plain input must not be bare")
         requireHybridEquals(
-            0xFFF1F5F9.toInt(),
+            0xFFFFFFFF.toInt(),
             ExactFieldHost.resolveFieldBackground(plain, darkMode = false),
             "plain input light fallback fill",
         )
         requireHybridEquals(
-            0xFF1E293B.toInt(),
+            0xFF1A1C22.toInt(),
             ExactFieldHost.resolveFieldBackground(plain, darkMode = true),
             "plain input dark fallback fill",
         )
