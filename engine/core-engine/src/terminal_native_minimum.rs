@@ -14,6 +14,14 @@ pub struct Binding {
     mirror:Option<(Occurrence,SlotId)>,
 }
 
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct ContourBinding {
+    pub owner:Occurrence,
+    pub list:Occurrence,
+    pub parent:Occurrence,
+    slot:SlotId,
+}
+
 impl<const DATA:bool,const EDITS:bool,const ROUTES:bool,const SELECT:u32>
     CoreEngine<DATA,EDITS,ROUTES,SELECT> where Self:DataPath {
     pub fn terminal_native_symbol_button(&self,scene:&Snapshot,companion:&TerminalCompanion,node:u32)->Option<Binding>{
@@ -83,6 +91,43 @@ impl<const DATA:bool,const EDITS:bool,const ROUTES:bool,const SELECT:u32>
         }
         if staged.is_empty(){return Ok(false);}
         self.session.as_mut().ok_or("missing native layout session")?.present_native_minima(&staged).map_err(|e|format!("native minima layout failed: {e:?}"))?;
+        self.view.status.changed(false);Ok(true)
+    }
+
+    /// Only true semantic pressable rows in the nearest declared adaptive
+    /// elliptical list can receive a contour lease. Nested different list
+    /// styles cannot accidentally inherit the outer presentation policy.
+    pub fn terminal_contour_row(&self,scene:&Snapshot,companion:&TerminalCompanion,node:u32)->Option<ContourBinding>{
+        let owner=scene.item(node)?;
+        if owner.node.flags & flag::PRESSABLE==0{return None;}
+        let (session,slot)=self.mounted_node(node)?;
+        let mut parent=scene.parent(node);
+        while let Some(id)=parent{
+            if scene.role(id)==Some(exact_scene::Role::List)||companion.nodes.get(&id).is_some_and(|m|m.semantic_tag.as_deref()==Some("list")){
+                let (_,list_slot)=self.mounted_node(id)?;
+                let (_,site)=self.view.sites.site(session.core(),list_slot)?;
+                let decl=self.plan.node(exact_plan::NodesId(site.declaration));
+                let style=node_bindings(&self.plan,&decl).filter(|b|b.is_prop(PropId::ListStyle)).last().and_then(|b|b.direct_text(&self.plan))?;
+                if style!="adaptive-elliptical"{return None;}
+                return Some(ContourBinding{owner:companion.mounted(scene,node)?,list:companion.mounted(scene,id)?,parent:companion.mounted(scene,scene.parent(node)?)?,slot});
+            }
+            parent=scene.parent(id);
+        }
+        None
+    }
+
+    pub fn terminal_present_contour_rows(&mut self,scene:&Snapshot,companion:&TerminalCompanion,samples:&[(ContourBinding,Option<[f32;3]>)])->Result<bool,String>{
+        let mut staged=Vec::new();
+        for (binding,sample) in samples{
+            let live=companion.mounted(scene,binding.owner.node)==Some(binding.owner)&&self.mounted_node(binding.owner.node).is_some_and(|(_,s)|s==binding.slot);
+            if sample.is_some()&&(!live||self.terminal_contour_row(scene,companion,binding.owner.node).as_ref()!=Some(binding)){return Err("adaptive contour row changed or retired".into());}
+            if live{
+                if staged.iter().any(|(id,_)|*id==binding.slot){return Err("duplicate adaptive contour row".into());}
+                staged.push((binding.slot,*sample));
+            }
+        }
+        if staged.is_empty(){return Ok(false);}
+        self.session.as_mut().ok_or("missing native layout session")?.present_contour_rows(&staged).map_err(|e|format!("contour layout failed: {e:?}"))?;
         self.view.status.changed(false);Ok(true)
     }
 

@@ -402,6 +402,53 @@ impl WatchRegion {
         Some(result)
     }
 
+    /// Derive one contour row's actual full-band safe rectangle from its
+    /// current measured screen Y coordinates. Prefer a span containing the
+    /// panel midpoint, then the widest remaining valid span. No dimensions
+    /// are scaled and no partly clipped/too-small row receives a hit target.
+    /// The scrolling host supplies the complete visible band after applying
+    /// its acknowledged offset; an old projection must not be reused.
+    pub fn contour_row_band(&self, top:u32, bottom:u32, padding:u32,
+        min_width:u32,min_height:u32)->Option<ControlBand>{
+        let (w,_)=self.viewport.size();
+        self.contour_row_in_span(top,bottom,padding,min_width,min_height,SafeSpan{left:0,right:w})
+    }
+
+    fn contour_row_in_span(&self,top:u32,bottom:u32,padding:u32,
+        min_width:u32,min_height:u32,port:SafeSpan)->Option<ControlBand>{
+        let center=self.viewport.size().0/2;
+        let span=self.control_spans(top,bottom,padding,min_width,min_height).into_iter()
+            .filter_map(|s|{
+                let clipped=SafeSpan{left:s.left.max(port.left),right:s.right.min(port.right)};
+                (clipped.right.checked_sub(clipped.left)? >= min_width).then_some(clipped)
+            })
+            .max_by_key(|s|(s.left<=center&&center<s.right,s.right-s.left,
+                core::cmp::Reverse(s.left.abs_diff(center).min(s.right.abs_diff(center)))))?;
+        Some(ControlBand{top,bottom,span})
+    }
+
+    /// Resolve a measured shared content row at a current acknowledged scroll
+    /// offset. The passive port only needs to be inside the panel's bounding
+    /// box; every complete actionable row is separately constrained by the
+    /// physical contour. Partly revealed, retired, outside or zero-range
+    /// invalid samples return no interactive band. Reduced motion can snap
+    /// to this same exact geometry; safe bounds never depend on animation.
+    pub fn contour_row_at_scroll(&self, port:crate::Rect, content_top:f32,row_height:f32,
+        content_height:f32,offset:f32,padding:u32,min_width:u32,min_height:u32)->Option<ControlBand>{
+        let (w,h)=self.viewport.size();
+        if port.is_empty()||port.x<0||port.y<0||port.x.checked_add(port.w)?>w as i32
+            ||port.y.checked_add(port.h)?>h as i32
+            ||[content_top,row_height,content_height,offset].iter().any(|n|!n.is_finite()||*n<0.)
+            ||row_height<min_height as f32||row_height<=0.||content_top+row_height>content_height
+            ||offset>(content_height-port.h as f32).max(0.)
+        {return None;}
+        let top=port.y as f32+content_top-offset;
+        let bottom=top+row_height;
+        if top<port.y as f32||bottom>(port.y+port.h) as f32{return None;}
+        self.contour_row_in_span(top.floor() as u32,bottom.ceil() as u32,padding,min_width,min_height,
+            SafeSpan{left:port.x as u32,right:(port.x+port.w) as u32})
+    }
+
     /// Conservative, possibly disjoint horizontal spans safe for a complete
     /// control band. A physical circular hole is conservatively subtracted
     /// using its bounding box across the vertical band; no control edge can

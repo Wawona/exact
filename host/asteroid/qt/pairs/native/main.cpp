@@ -83,6 +83,7 @@ public:
         });
     }
     bool presentationAcknowledged() const { return ready() && !wakeInFlight && !actionInFlight && acknowledgedSerial==sceneSerial; }
+    bool nativeMotionActive() const { return scrollHeld; }
     QString token() const { return currentToken; }
     QString documentTitle() const { return currentTitle; }
     QVariantList rows() const { return currentRows; }
@@ -146,15 +147,29 @@ public:
         return {{"node",currentScroll.value("node")},{"generation",currentScroll.value("generation")},
             {"rect",currentScroll.value("rect")},{"content_height",currentScroll.value("content_height")}};
     }
-    Q_INVOKABLE void settleScroll(const QString &token,double node,double generation,double offset){
+    // An admitted motion lends at most one in-flight offset plus the newest
+    // sample. Motion never resets native delegates or queues unbounded work.
+    // Route/port reincarnation is not a valid sample target.
+    void queueScroll(const QString &token,double node,double generation,double offset,bool final){
         wakeTimer.stop();
-        if(token!=currentToken || !queuedAction.isEmpty()){
-            qCritical()<<"native scroll admission refused";QCoreApplication::exit(27);return;
+        if(token!=currentToken || !qIsFinite(offset)||offset<0){if(final){qCritical()<<"native final scroll admission refused";QCoreApplication::exit(27);}return;}
+        const auto identity=scrollIdentity(node,generation);
+        if(identity.isEmpty()){if(final){qCritical()<<"native final scroll port vanished";QCoreApplication::exit(27);}return;}
+        if(!final && (!scrollHeld || !currentScroll.value("contour_motion").toBool())) return;
+        if(!queuedAction.isEmpty() && queuedAction.value("type")!="scroll"){
+            if(final){qCritical()<<"native scroll settlement conflicts with action";QCoreApplication::exit(27);}
+            return;
         }
-        queuedIdentity=scrollIdentity(node,generation);
-        if(queuedIdentity.isEmpty()){qCritical()<<"native scroll port vanished";QCoreApplication::exit(27);return;}
-        queuedAction={{"type","scroll"},{"node",node},{"generation",generation},{"offset",offset}};
+        if(!final && !queuedAction.isEmpty())++contourCoalesced;
+        queuedIdentity=identity;
+        queuedAction={{"type","scroll"},{"node",node},{"generation",generation},{"offset",offset},{"motion_sample",!final},{"contour",currentScroll.value("contour").toBool()}};
         flushAction();
+    }
+    Q_INVOKABLE void sampleScroll(const QString &token,double node,double generation,double offset){
+        queueScroll(token,node,generation,offset,false);
+    }
+    Q_INVOKABLE void settleScroll(const QString &token,double node,double generation,double offset){
+        queueScroll(token,node,generation,offset,true);
     }
     void submitAction(const QString &token,double node,double generation,QJsonObject request){
         wakeTimer.stop();
@@ -176,11 +191,27 @@ public:
         const auto actual=request.value("type")=="scroll"
             ? scrollIdentity(request.value("node").toDouble(),request.value("generation").toDouble())
             : actionIdentity(request.value("node").toDouble(),request.value("generation").toDouble());
+        if(request.value("type")=="scroll" && request.value("contour").toBool()){
+            // Only same live port can accept a coalesced sample after an
+            // intervening contour revision remeasured its content extent.
+            if(actual.isEmpty()||queuedIdentity.value("node")!=actual.value("node")||
+                queuedIdentity.value("generation")!=actual.value("generation")){
+                if(!request.value("motion_sample").toBool()){qCritical()<<"native final scroll generation retired";QCoreApplication::exit(27);}
+                return;
+            }
+            // Native Flickable may have moved against the previously
+            // acknowledged range while Exact reflowed text in the new one.
+            const double h=actual.value("rect").toList().value(3).toDouble();
+            const double limit=qMax(0.,actual.value("content_height").toDouble()-h);
+            request["offset"]=qBound(0.,request.value("offset").toDouble(),limit);
+            queuedIdentity=actual;
+        }
         if(queuedIdentity!=actual){
             qCritical()<<"native semantic action changed before acknowledgment";QCoreApplication::exit(25);return;
         }
         request["token"]=currentToken;
         actionInFlight=true;
+        if(request.value("motion_sample").toBool())++contourSamplesSent;
         send(request);
     }
     Q_INVOKABLE void press(const QString &token, double node, double generation) {
@@ -329,6 +360,19 @@ public:
                 rowsStable.replace(fixed);
                 scrollRowsStable.replace(scrolling);
                 currentScroll=v.value("scroll").toObject().toVariantMap();
+                if(currentScroll.value("contour").toBool() && contourReceipts<64){
+                    QJsonArray widths;
+                    for(auto entry:scrolling){
+                        const auto row=entry.toMap();const auto rect=row.value("rect").toList();
+                        if(row.value("control_kind").toString()=="list-row"&&rect.size()==4)
+                            widths.append(QJsonObject{{"node",row.value("node").toInt()},{"generation",row.value("generation").toInt()},
+                                {"x",rect[0].toDouble()},{"y",rect[1].toDouble()},{"width",rect[2].toDouble()},{"height",rect[3].toDouble()}});
+                    }
+                    const auto receipt=QJsonObject{{"token",currentToken},{"offset",currentScroll.value("offset").toDouble()},
+                        {"native_motion",scrollHeld},{"sent",contourSamplesSent},{"coalesced",contourCoalesced},{"rows",widths}};
+                    qInfo().noquote()<<"actual shared contour motion receipt"<<QJsonDocument(receipt).toJson(QJsonDocument::Compact);
+                    ++contourReceipts;
+                }
                 currentPageIndicators=v.value("page_indicators").toArray().toVariantList();
                 const auto gestures=v.value("gestures").toArray();
                 currentGesture=gestures.size()==1?gestures.at(0).toObject().toVariantMap():QVariantMap{};
@@ -368,6 +412,7 @@ private:
     QString currentToken, currentTitle, metricEpoch;
     QFont stockLabelFont;
     int metricReceipts=0;
+    int contourReceipts=0,contourSamplesSent=0,contourCoalesced=0;
     quint64 sceneSerial=0, sentSerial=0, acknowledgedSerial=0;
     int wakeAfter=-1;
     bool wakeInFlight=false, actionInFlight=false, contactHeld=false, scrollHeld=false;
@@ -693,7 +738,7 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
     bool waiting=false;
     std::function<void()> driveExact;
     driveExact=[&]{
-        if(waiting || captureScheduled || !bridge.presentationAcknowledged()) return;
+        if(waiting || captureScheduled || bridge.nativeMotionActive() || !bridge.presentationAcknowledged()) return;
         if(nextAction<actions.size()){
             auto label=actions[nextAction];
             if(label.startsWith("wait:")){

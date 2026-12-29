@@ -25,6 +25,7 @@ Item {
     signal scrollMotionBegin()
     signal scrollMotionEnd()
     signal scrollRequested(string token,double node,double generation,double offset)
+    signal scrollSampled(string token,double node,double generation,double offset)
     Label { id: nativeGlyphAppearance; visible: false }
     function glyphUrl(svg,ink) {
         const color = "#" + String(ink || nativeGlyphAppearance.color).slice(-6)
@@ -364,6 +365,13 @@ Item {
         Component.onCompleted: syncOffset()
         Connections { target:root; function onScrollPortChanged(){nativeScroll.syncOffset()} }
         onMovementStarted: root.scrollMotionBegin()
+        onContentYChanged: {
+            // The native toolkit lends the real motion sample. Geometry and
+            // row widths are computed by Rust; this delegate has no contour
+            // formulas or duplicate layout state.
+            if (visible && moving && root.scrollPort.contour_motion)
+                root.scrollSampled(root.presentationToken,root.scrollPort.node,root.scrollPort.generation,contentY)
+        }
         onMovementEnded: {
             if (visible)
                 root.scrollRequested(root.presentationToken,root.scrollPort.node,root.scrollPort.generation,contentY)

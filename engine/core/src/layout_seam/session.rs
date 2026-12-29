@@ -856,6 +856,60 @@ impl Turn<'_> {
         })
     }
 
+    /// Prototype a transient host contour row presentation in the existing
+    /// layout driver, without mutating the authored cascade. Each sample is
+    /// (mounted row, optional [border-box width, left margin, right margin])
+    /// in logical points; clearing restores the current author style.
+    ///
+    /// A host must first validate the adaptive-list owner/row identity,
+    /// display silhouette, safe band and scroll revision. This seam only
+    /// applies the bounded, already-admitted geometry to real layout.
+    pub fn present_contour_rows(
+        &mut self,
+        samples: &[(SlotId, Option<[f32; 3]>)],
+    ) -> Result<(), CoreFault> {
+        self.stage(|s| {
+            // Bound the sampled active viewport, not the total catalog size.
+            if samples.len() > 256 {
+                return Err(CoreFault::InvalidPlan);
+            }
+            if samples.is_empty() { return Ok(()); }
+            let mut seen = alloc::collections::BTreeSet::new();
+            let mut styles = alloc::vec::Vec::with_capacity(samples.len());
+            for &(id, sample) in samples {
+                if !seen.insert((id.slot, id.generation)) {
+                    return Err(CoreFault::InvalidPlan);
+                }
+                let mut style = s.layout.style(id).ok_or(CoreFault::StaleSlot)?.clone();
+                if let Some([width, left, right]) = sample {
+                    if !style.border_box || !point_units(width).is_ok_and(|units|units>0)
+                        || left < 0. || right < 0.
+                        || [left,right,width+left+right].iter().any(|&v| point_units(v).is_err())
+                    {
+                        return Err(CoreFault::InvalidPlan);
+                    }
+                    let authored_margin=|v:StyleValue|match v{
+                        StyleValue::Length(n)=>Some(n as f32/64.),
+                        StyleValue::Points(n)=>Some(f32::from_bits(n)),
+                        StyleValue::Auto=>Some(0.),_=>None};
+                    let actual_left=authored_margin(style.margin[3]).ok_or(CoreFault::InvalidPlan)?+left;
+                    let actual_right=authored_margin(style.margin[1]).ok_or(CoreFault::InvalidPlan)?+right;
+                    if point_units(actual_left).is_err()||point_units(actual_right).is_err(){return Err(CoreFault::InvalidPlan);}
+                    style.width = StyleValue::Points(width.to_bits());
+                    style.margin[1] = StyleValue::Points(actual_right.to_bits());
+                    style.margin[3] = StyleValue::Points(actual_left.to_bits());
+                }
+                styles.push((id, style));
+            }
+            let driver = s.layout_links.driver.as_mut().ok_or(CoreFault::InvalidPlan)?;
+            for (id, style) in &styles {
+                driver.set_style(*id, style)?;
+            }
+            s.layout.needs_flush |= !styles.is_empty();
+            Ok(())
+        })
+    }
+
     /// A missing text binding contributes no run. An authored empty run still has metrics.
     pub fn text_present(&mut self, id: SlotId, present: bool) -> Result<(), CoreFault> {
         self.change_kind(id, LayoutKind::AbsentText, LayoutKind::Text, present)

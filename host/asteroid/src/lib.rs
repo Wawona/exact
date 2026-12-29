@@ -98,6 +98,9 @@ pub struct WatchSession<C: Calls = (), H: Http = ()> {
     pending_scroll_guard: Option<scroll::ScrollGuard>,
     presented_scroll_guard: Option<scroll::ScrollGuard>,
     native_symbol_minima:Vec<exact_linux::NativeMinimumBinding>,
+    native_contour_enabled:bool,
+    native_contour_prepared:bool,
+    native_contour_leases:Vec<scroll::ContourLease>,
     band_region: Option<std::rc::Rc<std::cell::RefCell<WatchRegion>>>,
 }
 
@@ -140,6 +143,9 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
             pending_scroll_guard: None,
             presented_scroll_guard: None,
             native_symbol_minima:Vec::new(),
+            native_contour_enabled:false,
+            native_contour_prepared:false,
+            native_contour_leases:Vec::new(),
             band_region: None,
         })
     }
@@ -203,6 +209,9 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
             pending_scroll_guard: None,
             presented_scroll_guard: None,
             native_symbol_minima:Vec::new(),
+            native_contour_enabled:false,
+            native_contour_prepared:false,
+            native_contour_leases:Vec::new(),
             band_region: None,
         };
         session.frame_safe()?;
@@ -354,6 +363,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
         if self.pending_native_list.is_some() {
             return Err("native list frame already pending".into());
         }
+        self.clear_native_contour()?;
         let model = self.host.project_native_list();
         if model.items.iter().any(|item| {
             matches!(
@@ -416,6 +426,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
         if self.pending_native_list.is_some() {
             return Err("native grid frame already pending".into());
         }
+        self.clear_native_contour()?;
         let model = self.host.project_native_list();
         let mut boxes = std::collections::HashMap::new();
         let mut visual_boxes = Vec::new();

@@ -426,6 +426,33 @@ where
         Ok(())
     }
 
+    pub fn native_contour_rows(&self,port:u32)->Vec<(crate::NativeContourBinding,Rect,Rect)>{
+        self.project_native_actions().rows.iter().filter(|r|r.kind==NativeActionKind::Command).filter_map(|r|{
+            let node=r.target.node;
+            if !std::iter::successors(self.snapshot.parent(node),|&id|self.snapshot.parent(id)).any(|id|id==port){return None;}
+            let binding=self.engine.terminal_contour_row(&self.snapshot,&self.companion,node)?;
+            let (x,y,w,h)=self.snapshot.window_frame(node)?;
+            let (px,py,pw,ph)=self.snapshot.window_frame(self.snapshot.parent(node)?)?;
+            let row=Rect::snap(x,y,w,h);let parent=Rect::snap(px,py,pw,ph);
+            if row.is_empty()||parent.is_empty(){return None;}
+            Some((binding,row,parent))
+        }).collect()
+    }
+
+    pub fn native_present_contour_rows(&mut self,samples:&[(crate::NativeContourBinding,Option<[f32;3]>)])->Result<(),String>{
+        if samples.is_empty(){return Ok(());}
+        if self.awaiting_display{return Err("contour cannot alter a staged display revision".into());}
+        if self.engine.terminal_present_contour_rows(&self.snapshot,&self.companion,samples)?{
+            if let Some(revision)=self.unshown.take(){
+                if self.engine.refuse(self.acknowledgement(revision))!=Verdict::Accepted{
+                    self.unshown=Some(revision);return Err("unable to retire unshown contour revision".into());
+                }
+            }
+            self.settle()?;
+        }
+        Ok(())
+    }
+
     pub fn native_passive_nested_list(&self,node:u32)->bool{
         self.native_semantic_list(node)&&self.engine.terminal_passive_nested_list(&self.snapshot,&self.companion,node)
     }

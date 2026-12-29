@@ -97,6 +97,7 @@ Application {
             onScrollMotionBegin: pairBridge.scrollMotionBegin()
             onScrollMotionEnd: pairBridge.scrollMotionEnd()
             onScrollRequested: (token,node,generation,offset) => pairBridge.settleScroll(token,node,generation,offset)
+            onScrollSampled: (token,node,generation,offset) => pairBridge.sampleScroll(token,node,generation,offset)
         }
     }
 }

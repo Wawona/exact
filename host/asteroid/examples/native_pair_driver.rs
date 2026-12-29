@@ -170,7 +170,7 @@ fn scene<C: Calls>(s: &mut WatchSession<WatchBandCalls<C>>, mode: Mode, clock: &
             let scene=s.stage_native_scroll_scene()?;
             let rects=scene.rows.iter().map(|r|(r.rect,r.scrolling)).collect::<Vec<_>>();
             let t=scene.target;
-            let scroll=json!({"node":t.node,"generation":t.generation,
+            let scroll=json!({"contour":s.native_contour_live(),"contour_motion":s.native_contour_live() && std::env::var("EXACT_WATCH_REDUCE_MOTION").as_deref()!=Ok("1"),"node":t.node,"generation":t.generation,
                 "rect":[t.port.x,t.port.y,t.port.w,t.port.h],"content_height":t.content_height,"offset":t.offset});
             (scene.model,Some(rects),scene.paint,scene.captions,Some(scroll))
         }
@@ -351,6 +351,9 @@ fn run<C:Calls>(calls:C,mut registry:ProviderRegistry) -> Result<(), String> {
     };
     if let Some(state)=&measurement{state.check()?;}
     let mut session=boot.map_err(|e|format!("shared watch boot refused: {e}"))?;
+    if std::env::var("EXACT_WATCH_CONTOUR_TRIAL").as_deref()==Ok("1") {
+        session.enable_native_contour_trial();
+    }
     match std::env::var("EXACT_WATCH_NATIVE_APPEARANCE").as_deref(){
         Ok("dark")=>session.set_native_dark(true)?,
         Ok("light")=>session.set_native_dark(false)?,

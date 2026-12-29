@@ -128,6 +128,10 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
         self.core.turn(|t|t.present_native_minima(samples))
     }
 
+    pub fn present_contour_rows(&mut self,samples:&[(SlotId,Option<[f32;3]>)])->Result<(),exact_core::CoreVerdict>{
+        self.core.turn(|t|t.present_contour_rows(samples))
+    }
+
     /// Constrain every root to a new viewport in one layout turn.
     pub fn resize_roots(
         &mut self,

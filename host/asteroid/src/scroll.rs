@@ -51,6 +51,15 @@ pub(crate) struct ScrollGuard {
     pub visible:BTreeSet<u32>,
 }
 
+pub(crate) struct ContourLease {
+    binding:exact_linux::NativeContourBinding,
+    baseline:i32,
+    parent_width:i32,
+    height:i32,
+    floor:i32,
+    width:i32,
+}
+
 impl<C:Calls,H:Http> WatchSession<C,H>{
     fn safe_native_rect(&self,rect:Rect)->bool {
         let (w,h)=self.region.viewport().size();
@@ -97,6 +106,89 @@ impl<C:Calls,H:Http> WatchSession<C,H>{
         self.host.native_present_symbol_minima(&updates)?;
         self.native_symbol_minima=next;
         Ok(())
+    }
+
+    /// Enable the native adaptive-list contour trial independently of the
+    /// actual platform's stock kinetic scroll. Disabled until qualified.
+    pub fn enable_native_contour_trial(&mut self){self.native_contour_enabled=true;}
+    /// Whether the current measured native scroll owner has contour rows.
+    pub fn native_contour_live(&self)->bool{self.native_contour_enabled&&!self.native_contour_leases.is_empty()}
+
+    pub(crate) fn clear_native_contour(&mut self)->Result<(),String>{
+        let updates=self.native_contour_leases.iter().map(|l|(l.binding.clone(),None)).collect::<Vec<_>>();
+        self.host.native_present_contour_rows(&updates)?;
+        self.native_contour_leases.clear();self.native_contour_prepared=false;Ok(())
+    }
+
+    fn normalize_native_contour(&mut self,target:NativeScrollTarget)->Result<bool,String>{
+        if !self.native_contour_enabled{return Ok(false);}
+        let candidates=self.host.native_contour_rows(target.node);
+        if candidates.len()>128{return Err("native contour active owner limit".into());}
+        let mut updates=Vec::new();let mut next=Vec::new();
+        for old in &self.native_contour_leases{
+            if !candidates.iter().any(|(b,_,p)|b==&old.binding&&p.w==old.parent_width){
+                updates.push((old.binding.clone(),None));
+            }
+        }
+        for (binding,row,parent) in candidates{
+            let old=self.native_contour_leases.iter().find(|old|old.binding==binding);
+            if old.is_some_and(|old|old.parent_width!=parent.w){continue;}
+            let baseline=old.map_or(row.w,|l|l.baseline);
+            let height=old.map_or(row.h,|l|l.height);
+            let floor=old.map_or(40,|l|l.floor);
+            if baseline<40||height<32{continue;}
+            let y=(row.y as f32-target.offset).max(target.port.y as f32);
+            let b=(row.y as f32+row.h as f32-target.offset).min((target.port.y+target.port.h) as f32);
+            let band_height=(b-y).max(0.) as u32;
+            let (screen_w,screen_h)=self.region.viewport().size();
+            let center_top=screen_h.saturating_sub(row.h as u32)/2;
+            let center_bottom=(center_top+row.h as u32).min(screen_h);
+            let center=self.region.safe_spans(center_top,center_bottom,0).iter().map(|s|s.right-s.left).max().unwrap_or(screen_w).max(1);
+            // The current conservative scroll port is safe at every Y.
+            // Normalized full-band contour gives true row reflow inside that
+            // authored width, preserving the user's legibility floor.
+            let ratio=if band_height>=1{
+                let top=y.floor().max(0.) as u32;let bottom=b.ceil().min(screen_h as f32) as u32;
+                self.region.safe_spans(top,bottom,0).iter().map(|s|s.right-s.left).max()
+                    .map_or(1.,|w|(w as f32/center as f32).clamp(0.72,1.))
+            }else{1.};
+            let width=((baseline as f32*ratio).floor() as i32).max(floor).min(baseline);
+            if width!=row.w || old.is_some_and(|old|old.width!=width) {
+                if width==baseline{updates.push((binding.clone(),None));}
+                else{let delta=(baseline-width)as f32/2.;updates.push((binding.clone(),Some([width as f32,delta,delta])));}
+            }
+            next.push(ContourLease{binding,baseline,parent_width:parent.w,height,floor,width});
+        }
+        let changed=!updates.is_empty();
+        self.host.native_present_contour_rows(&updates)?;
+        if changed {
+            // A genuine native text measure may wrap after width reflow.
+            // Continuous width morph must not feed back into vertical scroll
+            // extent. Retire that unsafe provisional width before display,
+            // restoring the last known full-height-safe width. No text scales
+            // or invented line clamp; only actual remeasured geometry passes.
+            let measured=self.host.native_contour_rows(target.node);
+            let mut corrections=Vec::new();
+            for lease in &mut next {
+                let Some((_,row,_))=measured.iter().find(|(binding,_,_)|binding==&lease.binding) else{continue};
+                if row.h!=lease.height {
+                    let previous=self.native_contour_leases.iter().find(|old|old.binding==lease.binding)
+                        .map_or(lease.baseline,|old|old.width);
+                    lease.width=previous;lease.floor=lease.floor.max(previous);
+                    let sample=if previous==lease.baseline{None}else{let delta=(lease.baseline-previous) as f32/2.;Some([previous as f32,delta,delta])};
+                    corrections.push((lease.binding.clone(),sample));
+                }
+            }
+            if !corrections.is_empty(){
+                self.host.native_present_contour_rows(&corrections)?;
+                let measured=self.host.native_contour_rows(target.node);
+                if next.iter().any(|lease|measured.iter().find(|(binding,_,_)|binding==&lease.binding).is_some_and(|(_,row,_)|row.h!=lease.height)){
+                    return Err("adaptive contour cannot preserve actual native row height".into());
+                }
+            }
+        }
+        self.native_contour_leases=next;
+        Ok(changed)
     }
 
     fn stage_native_scroll_internal(&mut self,
@@ -152,6 +244,18 @@ impl<C:Calls,H:Http> WatchSession<C,H>{
         let snapshot=self.host.snapshot();
         let generation=snapshot.item(port.node).ok_or("missing scroll node")?.node.generation;
         let target=NativeScrollTarget{node:port.node,generation,port:port.port,content_height:port.content,offset:port.offset};
+        if self.native_contour_enabled && !self.native_contour_prepared {
+            self.native_contour_prepared=true;
+            if self.normalize_native_contour(target)? {
+                return self.stage_native_scroll_internal(
+                    #[cfg(all(feature = "native-views", exact_native))]
+                    registry
+                );
+            }
+        }
+        self.native_contour_prepared=false;
+        let snapshot=self.host.snapshot();
+
         let mut rows:Vec<NativeScrollRow>=Vec::new();
         let mut visible=BTreeSet::new();
         let mut captions=std::collections::HashMap::new();
@@ -292,7 +396,14 @@ impl<C:Calls,H:Http> WatchSession<C,H>{
             return Ok(RejectedStale);
         }
         let result=self.host.dispatch_native_scroll(scene,node,generation,offset)?;
-        if result==Applied { self.host.hold_presentation(); }
+        if result==Applied {
+            if self.native_contour_enabled {
+                let mut target=guard.target;target.offset=offset as f32;
+                self.normalize_native_contour(target)?;
+                self.native_contour_prepared=true;
+            }
+            self.host.hold_presentation();
+        }
         Ok(result)
     }
 }
@@ -341,6 +452,63 @@ mod tests{
         assert_eq!(s.native_action(target,NativeActionRequest::Press).unwrap(),NativeActionResult::Applied);
         let scene=s.stage_native_scroll_scene().unwrap();assert!(scene.rows.iter().any(|r|matches!(&r.item,NativeListItem::Text{label,..}if label=="Applied")));
         let back=scene.rows.iter().find(|r|matches!(&r.item,NativeListItem::Action(a)if a.label=="Back")).unwrap();assert_eq!(back.rect.w,40);
+    }
+
+    #[test]
+    fn actual_adaptive_row_layout_changes_with_native_offset_not_plain_rows(){
+        let source=r#"component App:
+  state selected = 0
+  action choose(n:number):
+    selected = n
+  view:
+    column width="100%" height="100%" box-sizing="border-box" padding-top="env(safe-area-inset-top)" padding-right="env(safe-area-inset-right)" padding-bottom="env(safe-area-inset-bottom)" padding-left="env(safe-area-inset-left)":
+      scroll width="100%" flex=1 min-height=0:
+        list listStyle="adaptive-elliptical" flex="none" overflow-y="hidden" width="100%":
+          section:
+            for n in [0,1,2,3,4,5,6,7,8,9,10,11] key=n:
+              button press=choose(n) aria-label=`Choose ${n}` width="100%" min-height=40 height=40 box-sizing="border-box":
+                text `Item ${n}`
+"#;
+        let shape_test=|shape:&str,size:&str,height:i32|{
+            let region=WatchRegion::unobstructed(WatchViewport::parse(size,shape).unwrap());
+            let mut s=WatchSession::boot_safe(contract::compile(source).unwrap(),"/",(),(),region,(40,32)).unwrap();
+            s.enable_native_contour_trial();
+            let mut frame=s.stage_native_scroll_scene().unwrap();
+            assert!(s.native_contour_live());
+            let mut widths=Vec::new();let mut centers=Vec::new();let mut retired=None;
+            let initial=frame.rows.iter().find(|r|matches!(&r.item,NativeListItem::Action(a)if a.label=="Choose 4")).unwrap();
+            let middle=(initial.rect.y+frame.target.port.y+initial.rect.h/2-height/2) as f64;
+            assert!(middle>=40. && middle+40.<=f64::from(frame.target.content_height-frame.target.port.h as f32));
+            for offset in [middle-40.,middle,middle+40.]{
+                if offset!=0.{
+                    let token=frame.model.scene;let port=frame.target;
+                    s.acknowledge_native_list(token).unwrap();
+                    if let Some(old)=retired {
+                        if old!=token{assert_eq!(s.native_scroll(old,port.node,port.generation,offset).unwrap(),NativeActionResult::RejectedStale);}
+                    }
+                    assert_eq!(s.native_scroll(token,port.node,port.generation.wrapping_add(1),offset).unwrap(),NativeActionResult::RejectedStale);
+                    assert_eq!(s.native_scroll(token,port.node,port.generation,offset).unwrap(),NativeActionResult::Applied);
+                    retired=Some(token);
+                    frame=s.stage_native_scroll_scene().unwrap();
+                }
+                let row=frame.rows.iter().find(|r|matches!(&r.item,NativeListItem::Action(a)if a.label=="Choose 4")).unwrap();
+                assert!(row.rect.w>=40&&row.rect.h>=32);
+                widths.push(row.rect.w);centers.push(row.rect.x as f32+row.rect.w as f32/2.);
+            }
+            eprintln!("{shape} real offset midpoint {middle} widths {widths:?} centers {centers:?}");
+            assert!(centers.iter().all(|&v|(v-centers[0]).abs()<=1.));
+            widths
+        };
+        let round=shape_test("round","240x240",240);let square=shape_test("square","240x240",240);let flat=shape_test("flat-tire:30","360x330",330);
+        assert!(round[1]>round[0] && round[1]>round[2],"actual round edge morph {round:?}");
+        assert_eq!(square,[square[0];3]);
+        assert!(flat[1]>flat[0]&&flat[1]>flat[2],"flat-tire {flat:?}");
+        let ordinary=source.replace("adaptive-elliptical","inset-grouped");
+        let region=WatchRegion::unobstructed(WatchViewport::parse("240x240","round").unwrap());
+        let mut s=WatchSession::boot_safe(contract::compile(&ordinary).unwrap(),"/",(),(),region,(40,32)).unwrap();
+        s.enable_native_contour_trial();
+        s.stage_native_scroll_scene().unwrap();
+        assert!(!s.native_contour_live(),"nonadaptive list must not inherit morph");
     }
 
     #[test]
