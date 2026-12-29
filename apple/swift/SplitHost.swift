@@ -40,6 +40,7 @@ final class SplitHost {
 
   // Before the inspector API the two navigation stacks are siblings.
   // Their selection belongs to the same sidebar for the lifetime of the pair.
+  private var railMaterials: [UInt64: UIVisualEffectView] = [:]
   private var releaseSidebar: [UInt64: () -> Void] = [:]
   private var columnNavs: [UInt64: UINavigationController] = [:]
   private var activeColumns: [UInt32: [UInt32]] = [:]
@@ -244,14 +245,34 @@ final class SplitHost {
           let rtl = frames[0].minX > frames[1].minX
           let leading = rtl ? safe.right : safe.left
           let available = max(0, rect.width - safe.left - safe.right)
-          let width = min(frames[0].width, leading + min(112, max(88, (available / 8).rounded())))
+          // Keep two native bar items clear of the sensor inset, including
+          // their shared spacing and the navigation bar's outer margins.
+          let margin = primary.systemMinimumLayoutMargins
+          let controls = 2 * CGFloat(44) + 12 + margin.leading + margin.trailing
+          let width = min(frames[0].width, leading + max(controls, min(112, (available / 8).rounded())))
           let parts = rect.divided(atDistance: width, from: rtl ? .maxXEdge : .minXEdge)
           frames = [parts.slice, parts.remainder]
           rail = true
         }
       #endif
+      let secondaryKey = key(outlet, 1)
+      if !rail { railMaterials.removeValue(forKey: secondaryKey)?.removeFromSuperview() }
       if shareSplitColumns(primary, secondary, activeCols == [0, 1] && !rail ? frames : []) {
         return
+      }
+      // The sibling stack no longer has a UISplitViewController providing
+      // a material. Keep it behind the primary page only while separated.
+      if rail, let page = primary.topViewController?.view {
+        let material = railMaterials[secondaryKey] ??
+          UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
+        if material.superview !== page {
+          material.isUserInteractionEnabled = false
+          material.accessibilityElementsHidden = true
+          material.frame = page.bounds
+          material.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+          page.insertSubview(material, at: 0)
+          railMaterials[secondaryKey] = material
+        }
       }
     }
     if #unavailable(iOS 26.0) {
@@ -338,6 +359,7 @@ final class SplitHost {
   private func removeNav(forKey k: UInt64) {
     guard let nav = columnNavs.removeValue(forKey: k) else { return }
     releaseSidebar.removeValue(forKey: k)?()
+    railMaterials.removeValue(forKey: k)?.removeFromSuperview()
     detachStack(columnContainer(nav))
   }
 }

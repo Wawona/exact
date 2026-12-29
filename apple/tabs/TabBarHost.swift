@@ -1226,7 +1226,8 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
         clear()
         let button: RootDestinationButton
         if selectedTabIndex == 1 {
-          button = RootDestinationButton(barButtonSystemItem: .done, target: self,
+          button = RootDestinationButton(title: NSLocalizedString("Done", comment: "Return to first tab"),
+                                         style: .plain, target: self,
                                          action: #selector(switchDestination(_:)))
         } else {
           button = RootDestinationButton(image: image, style: .plain, target: self,
