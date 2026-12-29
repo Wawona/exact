@@ -14,4 +14,5 @@ bool exact_watch_acknowledge(void *, const ExactSceneAcknowledgement *);
 bool exact_session_native(void *, const ExactSceneTarget *, uint32_t, uint64_t, const uint8_t *, size_t);
 const uint8_t *exact_snapshot_title(const void *, size_t *);
 
-const uint8_t *exact_watch_projection(void *, size_t *);
+typedef struct ExactWatchMetrics { float viewport_width, content_width, leading_margin, trailing_margin, action_font, caption_font; } ExactWatchMetrics;
+const uint8_t *exact_watch_projection(void *, ExactWatchMetrics, ExactMeasure, size_t *);

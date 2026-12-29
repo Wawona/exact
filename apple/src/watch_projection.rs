@@ -1,11 +1,12 @@
 //! WatchKit presentation admission: the applied Exact scene owns semantics,
 //! target identities, row grouping and chrome. The WatchKit bridge creates
 //! stock controls from this bounded projection; it cannot invent app actions.
-use crate::snapshot::Held;
+use crate::{snapshot::Held, Measure};
 use core::ffi::c_void;
 use exact_scene::{
-    flag, state, Authored, Chrome, ChromeItem, Dialog, DialogPart, FieldHints, ImageSource,
-    ImageStyle, Kind, Label, Node, Role, Snapshot, Target, Text,
+    flag, state, Authored, ButtonFace, Chrome, ChromeItem, ColourRole, ColourRoles, Dialog,
+    DialogPart, FieldHints, ImageSource, ImageStyle, Kind, Label, Metrics, Node, Paint, Role,
+    Snapshot, Target, Text,
 };
 use serde_json::{json, Value};
 
@@ -30,6 +31,7 @@ struct Row {
     icon: String,
     tint: Option<u32>,
     ink: u32,
+    fill: Option<u32>,
     action: &'static str,
     enabled: bool,
     checked: Option<bool>,
@@ -40,12 +42,115 @@ struct Row {
     y: f32,
     width: f32,
 }
+// Public WatchKit reports these measurements. Rust's native presentation
+// policy computes group/control dimensions once; Swift binds them verbatim.
+// Use native text metrics and the shared Exact color-role table, not a
+// duplicated platform palette or a second app layout.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WatchMetrics {
+    pub viewport_width: f32,
+    pub content_width: f32,
+    pub leading_margin: f32,
+    pub trailing_margin: f32,
+    pub action_font: f32,
+    pub caption_font: f32,
+}
+fn dark_role(role: u32) -> Option<u32> {
+    let role = ColourRole::of(role)?;
+    if matches!(role, ColourRole::None | ColourRole::Symbol) {
+        return None;
+    }
+    exact_schema::COLOR_ROLES
+        .iter()
+        .find(|r| r.name.eq_ignore_ascii_case(role.name()))
+        .map(|r| r.dark)
+}
+impl WatchMetrics {
+    fn usable_width(self) -> Result<f32, String> {
+        let values = [
+            self.viewport_width,
+            self.content_width,
+            self.leading_margin,
+            self.trailing_margin,
+            self.action_font,
+            self.caption_font,
+        ];
+        if !values.iter().all(|v| v.is_finite() && *v >= 0.0)
+            || self.viewport_width < 88.0
+            || self.action_font < 8.0
+            || self.caption_font < 8.0
+        {
+            return Err("Invalid native watch metrics".into());
+        }
+        let width = if self.content_width > 0.0 {
+            self.content_width.min(self.viewport_width)
+        } else {
+            self.viewport_width
+        };
+        // Adopt stock native Settings row insets when the reported host margins
+        // are zero. This is a minimum logical edge inset, never a device size guess.
+        let safe = width - self.leading_margin.max(2.0) - self.trailing_margin.max(2.0);
+        if safe < 88.0 {
+            return Err("Insufficient native watch safe width".into());
+        }
+        Ok(safe)
+    }
+    fn measure(self, text: &str, font: f32, width: f32, measure: Measure) -> Result<f32, String> {
+        let mut m = Metrics {
+            width: f32::NAN,
+            height: f32::NAN,
+            baseline: f32::NAN,
+        };
+        // The same host CoreText callback used by Exact layout supplies
+        // actual native font metrics; Rust owns sizing and minimum targets.
+        unsafe { measure(text.as_ptr(), text.len(), font, width, &mut m) }
+        if !m.height.is_finite() || m.height < 0.0 || m.height > 4096.0 {
+            return Err("Native watch text metrics refused".into());
+        }
+        Ok(m.height.ceil())
+    }
+}
 impl Row {
-    fn wire(&self) -> Value {
-        json!({"id":self.id,"generation":self.generation,"title":self.title,
-            "name":self.name,"icon":self.icon,"iconTint":self.tint,"iconRole":self.ink,
+    fn wire(&self, metrics: WatchMetrics, measure: Measure, pair: bool) -> Result<Value, String> {
+        let safe = metrics.usable_width()?;
+        let caption = matches!(self.action, "label" | "toggle");
+        let font = if caption {
+            metrics.caption_font
+        } else {
+            metrics.action_font
+        };
+        let (group_width, text_width, padding, min_height) = if pair {
+            (92.0f32.min(safe), 44.0, 0.0, 44.0)
+        } else if self.action == "toggle" {
+            (safe, (safe - 64.0).max(24.0), 12.0, 44.0)
+        } else if self.action == "label" {
+            (safe, (safe - 18.0).max(24.0), 12.0, 26.0)
+        } else {
+            (
+                safe,
+                (safe - if self.icon.is_empty() { 20.0 } else { 42.0 }).max(24.0),
+                14.0,
+                44.0,
+            )
+        };
+        let height = if pair || self.back {
+            44.0
+        } else {
+            (metrics.measure(&self.title, font, text_width, measure)? + padding).max(min_height)
+        };
+        let icon_tint = dark_role(self.ink).or(self.tint).or_else(|| {
+            self.fill
+                .and_then(|_| dark_role(ColourRole::AccentColorText as u32))
+        });
+        Ok(
+            json!({"id":self.id,"generation":self.generation,"title":self.title,
+            "name":self.name,"icon":self.icon,"iconTint":icon_tint,"background":self.fill.or_else(||pair.then(||dark_role(ColourRole::Fill as u32)).flatten()),
             "action":self.action,"enabled":self.enabled,"toggle":self.checked,
-            "selected":self.selected,"options":self.options,"navigationBack":self.back})
+            "selected":self.selected,"options":self.options,"navigationBack":self.back,
+            "layout":{"width":group_width,"height":height,"textWidth":text_width,
+              "font":if caption{"footnote"}else{"subheadline"},"buttonSize":44.0,"buttonCornerRadius":22.0,"symbolSize":19.0}}),
+        )
     }
 }
 struct Projection<'a> {
@@ -165,6 +270,33 @@ impl<'a> Projection<'a> {
             return Err("Unlabeled native watch row".into());
         }
         let target = Target::new(self.scene.header.revision, id, node.generation);
+        // Scene ButtonFace style 8 is the documented bordered-prominent
+        // wire role (same role consumed by Apple/ButtonConfiguration).
+        let fill = self
+            .scene
+            .row::<ButtonFace>(id)
+            .filter(|(face, _)| face.style == 8)
+            .and_then(|(face, _)| {
+                if face.flags & (1 << 6) != 0 && face.tint_dark & 255 != 0 {
+                    Some(face.tint_dark)
+                } else {
+                    dark_role(ColourRole::AccentColor as u32)
+                }
+            })
+            .or_else(|| {
+                // An authored native action may deliberately use appearance=none
+                // with an explicit role/fill, e.g. a primary form confirmation.
+                // Preserve the scene's actual fill; let ordinary stock rows use
+                // native defaults when no opaque paint was authored.
+                if action != "press" {
+                    return None;
+                }
+                self.scene
+                    .row::<ColourRoles>(id)
+                    .and_then(|(r, _)| dark_role(r.background as u32))
+                    .or_else(|| self.scene.row::<Paint>(id).map(|(p, _)| p.background_dark))
+                    .filter(|c| c & 255 != 0)
+            });
         let row = Row {
             id,
             generation: node.generation,
@@ -175,6 +307,7 @@ impl<'a> Projection<'a> {
             icon: content.icon,
             tint: content.tint,
             ink: content.ink,
+            fill,
             action,
             enabled: self.scene.accepts_target(&target),
             checked: None,
@@ -278,7 +411,7 @@ impl<'a> Projection<'a> {
                 }) && node.flags & flag::EDITABLE != 0
                     && node.flags & (flag::FIELDREADONLY | flag::FIELDMULTILINE) == 0;
                 if !admitted {
-                    self.append(
+                    let row = self.append(
                         id,
                         Content {
                             body: "Unsupported input on this watch".into(),
@@ -286,12 +419,25 @@ impl<'a> Projection<'a> {
                         },
                         "label",
                     )?;
+                    row.name = if row.name.is_empty() {
+                        row.title.clone()
+                    } else {
+                        format!("{}: {}", row.name, row.title)
+                    };
                 } else {
                     self.append(
                         id,
                         Content {
                             body: self.text(id).into(),
-                            icon: "magnifyingglass".into(),
+                            icon: if self
+                                .scene
+                                .row::<FieldHints>(id)
+                                .is_some_and(|(h, _)| h.search == 1)
+                            {
+                                "magnifyingglass".into()
+                            } else {
+                                String::new()
+                            },
                             ..Content::default()
                         },
                         "text",
@@ -369,7 +515,7 @@ impl<'a> Projection<'a> {
         }
         Ok(())
     }
-    fn finish(mut self) -> Result<Value, String> {
+    fn finish(mut self, metrics: WatchMetrics, measure: Measure) -> Result<Value, String> {
         for &root in self.scene.roots() {
             self.visit(root, 0)?;
         }
@@ -501,11 +647,14 @@ impl<'a> Projection<'a> {
         let mut rows: Vec<Vec<&Row>> = Vec::new();
         for r in &self.rows {
             if let Some(last) = rows.last_mut() {
-                if last.len() == 1
+                if metrics.usable_width()? >= 92.0
+                    && last.len() == 1
                     && last[0].icon_only
                     && r.icon_only
                     && last[0].action == "press"
                     && r.action == "press"
+                    && !last[0].back
+                    && !r.back
                     && last[0].parent == r.parent
                     && last[0].width <= 48.0
                     && r.width <= 48.0
@@ -524,8 +673,18 @@ impl<'a> Projection<'a> {
             .or(self.heading)
             .or(self.list_title)
             .or_else(|| self.scene.document_title(|| &self.ids).map(str::to_owned));
+        let native_rows = rows
+            .iter()
+            .map(|group| {
+                group
+                    .iter()
+                    .map(|r| r.wire(metrics, measure, group.len() == 2))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(
-            json!({"title":title,"visit":route.map(|(e,_)|e.visit).unwrap_or(0),"route":route.map(|(e,_)|e.route).unwrap_or(0),"rows":rows.iter().map(|group| group.iter().map(|r|r.wire()).collect::<Vec<_>>()).collect::<Vec<_>>() }),
+            json!({"title":title,"visit":route.map(|(e,_)|e.visit).unwrap_or(0),"route":route.map(|(e,_)|e.route).unwrap_or(0),"rows":native_rows,
+            "metrics":{"viewportWidth":metrics.viewport_width,"contentWidth":metrics.content_width,"leadingMargin":metrics.leading_margin,"trailingMargin":metrics.trailing_margin,"safeWidth":metrics.usable_width()?,"actionFont":metrics.action_font,"captionFont":metrics.caption_font}}),
         )
     }
 }
@@ -546,7 +705,12 @@ fn parse_chrome(mut bytes: &str) -> Result<[&str; 3], String> {
 /// # Safety
 /// Consumer is live/exclusive; count is writable. Host copies before next mutation.
 #[no_mangle]
-pub unsafe extern "C" fn exact_watch_projection(raw: *mut c_void, count: *mut usize) -> *const u8 {
+pub unsafe extern "C" fn exact_watch_projection(
+    raw: *mut c_void,
+    metrics: WatchMetrics,
+    measure: Measure,
+    count: *mut usize,
+) -> *const u8 {
     let held = &mut *raw.cast::<Held>();
     let p = Projection {
         scene: &held.scene,
@@ -555,7 +719,9 @@ pub unsafe extern "C" fn exact_watch_projection(raw: *mut c_void, count: *mut us
         list_title: None,
         ids: Vec::new(),
     };
-    let value = p.finish().unwrap_or_else(|e| json!({"error":e}));
+    let value = p
+        .finish(metrics, measure)
+        .unwrap_or_else(|e| json!({"error":e}));
     held.watch_projection = serde_json::to_vec(&value).unwrap_or_default();
     if held.watch_projection.len() > MAX_BYTES {
         held.watch_projection = b"{\"error\":\"Watch projection byte limit\"}".to_vec();

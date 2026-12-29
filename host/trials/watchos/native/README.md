@@ -10,7 +10,7 @@ and system WatchKit text input handle interaction.
 ## Verified scope
 - Wawona shared Contract: 4c0c672e8a97a38c6e808922c1898a8725791df4.
 - Exact upstream base: 545a90a843e24a9936dac07cdd1517d0addc7348.
-- Apple Watch SE 3 40 mm, watchOS 27.2 ARM64 simulator; Xcode 27.3.
+- Apple Watch SE 3 40 mm/watchOS 27.2 and Series 11 46 mm/watchOS 26.5 ARM64 simulators; Xcode 27.3.
 - Native app compiled, signed, installed, launched. Native AX taps traversed
   Machines, machine detail, Back, menu, Settings, Display, Back, Machines,
   Search, WatchKit Scribble input. HDR native switch 1→0, back/reopen showed 0,
@@ -68,13 +68,40 @@ interface. Add/Menu remain stock content controls. The stock table provides
 native scrolling and OS edge behavior, but WatchKit offers scroll-top/bottom
 notifications, not continuous row offsets; continuous contour morph cannot
 be claimed from this implementation. Do not intercept Crown focus or use
-private APIs to mimic it. Larger size/OS-version captures, physical Crown,
+private APIs to mimic it. Additional watch sizes, older runtime captures, physical Crown,
 swipe-back, interruption/recovery, form and durable state gates remain open.
-The native toolkit text measurement/row sizing binding is not yet fully
-shared across hosts. Debug projection/diagnostic receipt logging is compiled
-only when explicitly enabled with EXACT_WATCH_TEST_RECEIPT on a simulator.
+Rust now receives the real WatchKit content width and reported native
+margins and font sizes. It uses the same native CoreText measurement callback
+as the Exact session to produce row dimensions. Native action targets are
+at least 44pt (Apple HIG recommended). A 2pt minimum logical edge inset
+matches measured stock Settings rows on the two simulator sizes when
+reported native margins are zero. Machines and Settings share the exact same
+width policy. Rust resolves colors from the canonical Exact schema role
+table, ButtonFace prominence, and explicit Scene Paint/ColourRoles. Swift
+binds the projected sizes, role colors and live targets to WatchKit controls.
+Grouped icon buttons use a native WKInterfaceImage foreground inside the
+documented grouped WKInterfaceButton, not a custom bitmap background.
+Add and Save prominence are actual authored scene roles, not matched by name.
+The current final simulator proof: 40mm safe width 158pt, native action font
+15pt/caption 13pt; 46mm safe width 204pt, native action font 17pt/caption
+14pt. Actual Add disabled grey and prefilled Edit enabled blue Save each
+span the same full safe width and both cancel without saving. The real HDR
+switch was toggled off, returned to Settings, reopened and remained off,
+then restored on in the isolated test session. Native system Back passed
+repeatedly; simulated left-edge swipe did not pop and remains unqualified.
+The 46mm system keyboard was genuinely displayed, but AX did not expose its
+keys and hardware key injection did not commit text. Full input/edit
+persistence remains unqualified. Debug projection/diagnostic receipt logging
+is compiled only when explicitly
+enabled with EXACT_WATCH_TEST_RECEIPT on a simulator. Do not enable it for
+private catalog data. Use the dedicated disposable simulator product and seed
+catalog for evidence. The native controller transition watchdog refuses a
+stalled projection rather than waiting forever; an exact native Back target
+is dispatched only once after actual controller appearance.
 
 Official API references:
 - https://developer.apple.com/documentation/watchkit/navigating-between-scenes
 - https://developer.apple.com/documentation/watchkit/wkinterfacecontroller
 - https://developer.apple.com/documentation/watchos-apps/supporting-multiple-watch-sizes
+- https://developer.apple.com/documentation/watchkit/wkinterfacebutton
+- https://developer.apple.com/design/human-interface-guidelines/accessibility

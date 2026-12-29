@@ -2,7 +2,7 @@
 import Foundation
 
 struct WatchSize: Equatable, Sendable {
-  let width, height, font: Float
+  let width,height,font,contentWidth,leadingMargin,trailingMargin,actionFont,captionFont: Float
 }
 
 enum WatchEvent: Sendable {
@@ -17,15 +17,17 @@ enum WatchEvent: Sendable {
 struct WatchItem: Decodable, Identifiable, Sendable {
   let id,generation: UInt32
   let title,name,icon,action: String
-  let iconTint: UInt32?
-  let iconRole: UInt32
+  let iconTint,background: UInt32?
+  let layout: WatchLayout
   let enabled,selected,navigationBack: Bool
   let toggle: Bool?
   let options: [WatchOption]
   var target: ExactSceneTarget? = nil
-  enum CodingKeys: String, CodingKey { case id,generation,title,name,icon,action,iconTint,iconRole,enabled,selected,navigationBack,toggle,options }
+  enum CodingKeys: String, CodingKey { case id,generation,title,name,icon,action,iconTint,background,layout,enabled,selected,navigationBack,toggle,options }
   var isField: Bool { action == "text" }
 }
+
+struct WatchLayout: Decodable,Sendable {let width,height,textWidth,buttonSize,buttonCornerRadius,symbolSize:CGFloat;let font:String}
 
 struct WatchOption: Decodable, Sendable { let label,value: String; let enabled: Bool }
 
@@ -87,6 +89,7 @@ private final class Session {
   private let raw: UnsafeMutableRawPointer
   private let snapshot: UnsafeMutableRawPointer
   private var size: WatchSize
+  private let measure: ExactMeasure
   private var carrier: UnsafeMutableRawPointer?
   private let start = ProcessInfo.processInfo.systemUptime
   private var elapsed: Double { (ProcessInfo.processInfo.systemUptime - start) * 1000 }
@@ -98,7 +101,8 @@ private final class Session {
   private var buttons = Set<UInt32>()
   private var controls = Set<UInt32>()
 
-  init(data: Data, ibc: Data?, size: WatchSize, measure: ExactMeasure) throws {
+  init(data: Data, ibc: Data?, size: WatchSize, measure: @escaping ExactMeasure) throws {
+    self.measure=measure
     let links = exact_links_create()
     exact_links_router(links)
     exact_links_list_seek(links)
@@ -193,10 +197,11 @@ private final class Session {
       session: header.session, revision: header.revision,
       generation: header.generation)
     var count = 0
-    let bytes = exact_watch_projection(snapshot,&count)
-    let wire = try JSONDecoder().decode(WatchWire.self,from:Data(bytes:bytes!,count:count))
+    let metrics=ExactWatchMetrics(viewport_width:size.width,content_width:size.contentWidth,leading_margin:size.leadingMargin,trailing_margin:size.trailingMargin,action_font:size.actionFont,caption_font:size.captionFont)
+    guard let bytes=exact_watch_projection(snapshot,metrics,measure,&count), count>0,count<=512*1024 else{throw WatchRefusal("Invalid native watch projection bytes.")}
+    let wire = try JSONDecoder().decode(WatchWire.self,from:Data(bytes:bytes,count:count))
     if let error = wire.error { throw WatchRefusal(error) }
-    guard let rows=wire.rows, rows.count <= 128 else { throw WatchRefusal("Invalid watch projection.") }
+    guard let rows=wire.rows, rows.count<=128, rows.allSatisfy({(1...2).contains($0.count) && $0.allSatisfy{["label","press","text","toggle","select"].contains($0.action)} && ($0.count==1 || $0.allSatisfy{$0.action=="press"})}) else {throw WatchRefusal("Invalid watch projection.")}
     searches.removeAll(); buttons.removeAll(); controls.removeAll()
     let admitted = rows.map { group in group.map { item -> WatchItem in
       var item=item
@@ -210,7 +215,7 @@ private final class Session {
       return item
     }}
     #if EXACT_WATCH_TEST_RECEIPT && targetEnvironment(simulator)
-    try? Data(bytes:bytes!,count:count).write(to:FileManager.default.temporaryDirectory.appendingPathComponent("watch-projection.json"),options:.atomic)
+    try? Data(bytes:bytes,count:count).write(to:FileManager.default.temporaryDirectory.appendingPathComponent("watch-projection.json"),options:.atomic)
     #endif
     return WatchFrame(rows:admitted,ack:ack,title:wire.title,visit:wire.visit ?? 0,route:wire.route ?? 0)
   }
