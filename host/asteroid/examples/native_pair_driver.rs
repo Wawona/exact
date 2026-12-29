@@ -452,11 +452,20 @@ fn run<C:Calls>(calls:C,mut registry:ProviderRegistry) -> Result<(), String> {
                 let node=u32::try_from(v["node"].as_u64().ok_or("scroll node required")?).map_err(|_|"invalid scroll node")?;
                 let generation=u32::try_from(v["generation"].as_u64().ok_or("scroll generation required")?).map_err(|_|"invalid scroll generation")?;
                 let offset=v["offset"].as_f64().ok_or("scroll offset required")?;
+                // Optional profiling receipt for an independently measured
+                // native contour benchmark. No timing changes or new app state.
+                let profile=v["profile_id"].as_u64().filter(|id|*id>0&&*id<=256);
+                let started=profile.map(|_|Instant::now());
                 let result=session.native_scroll(token,node,generation,offset)?;
-                emit(json!({"type":"scroll_result","status":format!("{result:?}"),"offset":offset}))?;
+                let turn_us=started.map(|t|t.elapsed().as_micros() as u64);
+                emit(json!({"type":"scroll_result","status":format!("{result:?}"),"offset":offset,"profile_id":profile,"turn_us":turn_us}))?;
                 if matches!(result,NativeActionResult::Applied|NativeActionResult::NoChange){
+                    let stage_started=profile.map(|_|Instant::now());
                     scene(&mut session,mode,&clock,&mut registry,measurement.as_deref())?;
                     awaiting_presentation=true;
+                    if let (Some(id),Some(t))=(profile,stage_started){
+                        emit(json!({"type":"contour_profile","profile_id":id,"stage_us":t.elapsed().as_micros() as u64}))?;
+                    }
                 }
             }
             Some("wake") => {

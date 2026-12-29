@@ -75,6 +75,7 @@ public:
     QProcess process;
     QTimer wakeTimer;
     PairBridge() {
+        profileClock.start();
         wakeTimer.setSingleShot(true);
         QObject::connect(&wakeTimer,&QTimer::timeout,this,[this]{
             if(presentationAcknowledged() && !contactHeld && !scrollHeld && queuedAction.isEmpty()) {
@@ -216,6 +217,14 @@ public:
         actionInFlight=true;
         if(request.value("motion_sample").toBool())++contourSamplesSent;
         else if(request.value("type")=="scroll" && request.value("contour").toBool())finalScrollInFlight=true;
+        if(request.value("type")=="scroll" && request.value("contour").toBool() &&
+            qgetenv("EXACT_WATCH_CONTOUR_PROFILE")=="1" && profileSequence<256){
+            if(!profilePending.isEmpty()){qCritical()<<"native contour profile overlap";QCoreApplication::exit(30);return;}
+            request["profile_id"]=++profileSequence;
+            profilePending={{"profile_id",profileSequence},{"offset",request.value("offset")},
+                {"motion",request.value("motion_sample")},{"requested_token",currentToken},{"qt_metric_count",0},{"qt_metric_us",0}};
+            profileStartedNs=profileClock.nsecsElapsed();
+        }
         send(request);
     }
     Q_INVOKABLE void press(const QString &token, double node, double generation) {
@@ -247,6 +256,7 @@ public:
         return metricEpoch;
     }
     void measureText(const QJsonObject &message){
+        QElapsedTimer metricClock;if(!profilePending.isEmpty())metricClock.start();
         const auto req=message.value("request").toObject();
         QJsonObject reply{{"type","measure_text_result"},{"id",message.value("id")},{"epoch",metricEpoch}};
         auto refuse=[&](const QString &why){reply.insert("error",why);send(reply);};
@@ -329,6 +339,10 @@ public:
         reply.insert("metrics",QJsonArray{qCeil(width),qCeil(height),baseline});
         send(reply);
         // Never put user text in the measurement receipt log.
+        if(!profilePending.isEmpty()){
+            profilePending["qt_metric_count"]=profilePending.value("qt_metric_count").toInt()+1;
+            profilePending["qt_metric_us"]=profilePending.value("qt_metric_us").toDouble()+metricClock.nsecsElapsed()/1000.;
+        }
         ++metricReceipts;
         if(metricReceipts==1)qInfo()<<"actual native Qt text measurement receipt"<<qCeil(width)<<qCeil(height)<<baseline;
     }
@@ -386,11 +400,30 @@ public:
                 currentBackgrounds=v.value("backgrounds").toArray().toVariantList();
                 currentGrid=v.value("grid").toBool();
                 ++sceneSerial;
+                if(!profilePending.isEmpty()){
+                    profilePending["scene_serial"]=double(sceneSerial);
+                    profilePending["scene_token"]=currentToken;
+                    profilePending["scene_receive_us"]=(profileClock.nsecsElapsed()-profileStartedNs)/1000.;
+                }
                 emit changed();
             } else if(v.value("type")=="error") {
                 qCritical() << v.value("message").toString(); QCoreApplication::exit(5);
             } else if(v.value("type")=="acked") {
                 acknowledgedSerial=sceneSerial;
+                if(!profilePending.isEmpty()){
+                    const double total=(profileClock.nsecsElapsed()-profileStartedNs)/1000.;
+                    const double sceneReceived=profilePending.value("scene_receive_us").toDouble(-1.);
+                    if(profilePending.value("scene_serial").toDouble()!=double(sceneSerial)||
+                        profilePending.value("scene_token").toString()!=v.value("token").toString()||
+                        !profilePending.value("turn_us").isDouble()||!profilePending.value("stage_us").isDouble()||sceneReceived<0||total<sceneReceived){
+                        qCritical()<<"native contour profile missing correlated actual frame acknowledgement";QCoreApplication::exit(30);return;
+                    }
+                    profilePending["roundtrip_us"]=total;
+                    profilePending["presentation_after_scene_us"]=total-sceneReceived;
+                    profilePending["acknowledged_token"]=v.value("token");
+                    qInfo().noquote()<<"actual native contour profile"<<QJsonDocument(profilePending).toJson(QJsonDocument::Compact);
+                    profilePending={};
+                }
                 const bool actionQueued=!queuedAction.isEmpty();
                 flushAction();
                 if(!actionQueued && wakeAfter>=0 && swipeToken.isEmpty() && !contactHeld && !scrollHeld) wakeTimer.start(qMax(1,wakeAfter));
@@ -398,7 +431,17 @@ public:
             } else if(v.value("type")=="scroll_result") {
                 const auto status=v.value("status").toString();
                 qInfo()<<"native shared scroll result"<<status<<"offset"<<v.value("offset").toDouble();
+                if(!profilePending.isEmpty()){
+                    if(v.value("profile_id")!=profilePending.value("profile_id")){qCritical()<<"native contour profile turn identity mismatch";QCoreApplication::exit(30);return;}
+                    profilePending["turn_us"]=v.value("turn_us");
+                    profilePending["status"]=status;
+                }
                 if(status!="Applied" && status!="NoChange")QCoreApplication::exit(27);
+            } else if(v.value("type")=="contour_profile") {
+                if(profilePending.isEmpty()||v.value("profile_id")!=profilePending.value("profile_id")){
+                    qCritical()<<"native contour profile stage identity mismatch";QCoreApplication::exit(30);return;
+                }
+                profilePending["stage_us"]=v.value("stage_us");
             } else if(v.value("type")=="gesture_result") {
                 const auto status=v.value("status").toString();
                 qInfo()<<"native shared swipe result"<<status;
@@ -420,6 +463,10 @@ private:
     QFont stockLabelFont;
     int metricReceipts=0;
     int contourReceipts=0,contourSamplesSent=0,contourCoalesced=0;
+    QElapsedTimer profileClock;
+    qint64 profileStartedNs=0;
+    int profileSequence=0;
+    QJsonObject profilePending;
     quint64 sceneSerial=0, sentSerial=0, acknowledgedSerial=0;
     int wakeAfter=-1;
     bool wakeInFlight=false, actionInFlight=false, contactHeld=false, scrollHeld=false;
@@ -758,8 +805,9 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
                 QTimer::singleShot(ms,&app,[&]{waiting=false;driveExact();});
                 return;
             }
-            if(label=="scroll:bottom"||label=="scroll:top"){
-                const bool toBottom=label=="scroll:bottom";
+            if(label=="scroll:bottom"||label=="scroll:top"||label=="scroll:bottom-normal"||label=="scroll:top-normal"){
+                const bool normal=label.endsWith("-normal");
+                const bool toBottom=label.startsWith("scroll:bottom");
                 const auto port=bridge.scrollPort(); const auto r=port.value("rect").toList();
                 if(r.size()!=4){qCritical()<<"no admitted native scroll port";app.exit(27);return;}
                 const double maximum=qMax(0.,port.value("content_height").toDouble()-r[3].toDouble());
@@ -773,9 +821,11 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
                 const QPoint a(r[0].toInt()+r[2].toInt()/2,r[1].toInt()+r[3].toInt()*(toBottom?0.86:0.16));
                 const QPoint b(a.x(),r[1].toInt()+r[3].toInt()*(toBottom?0.16:0.86));
                 QTest::mousePress(&view,Qt::LeftButton,Qt::NoModifier,a,10);
-                for(int i=1;i<=6;++i) QTest::mouseMove(&view,a+(b-a)*i/6,12);
+                const int steps=normal?18:6,stepDelay=normal?20:12;
+                QElapsedTimer dragClock;dragClock.start();
+                for(int i=1;i<=steps;++i) QTest::mouseMove(&view,a+(b-a)*i/steps,stepDelay);
                 QTest::mouseRelease(&view,Qt::LeftButton,Qt::NoModifier,b,10);
-                qInfo()<<"actual native scroll drag"<<a<<b;
+                qInfo()<<"actual native scroll drag"<<a<<b<<"pace"<<(normal?"normal":"fast")<<"actual_ms"<<dragClock.elapsed();
                 return;
             }
             if(label=="swipe:left"||label=="swipe:right"){
