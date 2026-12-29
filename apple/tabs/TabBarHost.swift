@@ -60,6 +60,12 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
   private weak var accessoryView: UIView?
   private var accessoryWrapper: UIView?
   private var hidden = false
+  private var authoredHidden = false
+  #if os(iOS) && NAV_CHROME && NAVIGATION
+    private weak var destinationOwner: UINavigationItem?
+    private var destinationSpec: ItemSpec?
+    private var destinationButton: RootDestinationButton?
+  #endif
   private var updating = false
   private var pendingSelectionToken: UInt64 = 0
 
@@ -227,7 +233,7 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
       tbc.setTabBarHidden(true, animated: false)
       tbc.setTabBarHidden(false, animated: false)
     }
-    syncHidden(tbc: tbc, isHidden: bar.hidden != 0)
+    authoredHidden = bar.hidden != 0
     syncAccessory(accessoryId: bar.accessory, tbc: tbc, on: session)
     layout(on: session)
     let isNowActive = tabController != nil
@@ -247,6 +253,13 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
 
   func layout(on session: SessionView) {
     guard let tbc = tabController else { return }
+    var projected = false
+    #if os(iOS) && NAV_CHROME && NAVIGATION
+      if #available(iOS 26.0, *) {
+        projected = projectDestination(tbc, session)
+      }
+    #endif
+    syncHidden(tbc: tbc, isHidden: authoredHidden || projected)
     let targetBounds = mountParent?.bounds ?? tbc.view.superview?.bounds ?? session.bounds
     if tbc.view.frame != targetBounds {
       tbc.view.frame = targetBounds
@@ -1180,6 +1193,57 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
       let _ = (barNode, outletNode, snapshot, tbc, session)
     #endif
   }
+
+  #if os(iOS) && NAV_CHROME && NAVIGATION
+    // Preserve both real tab stacks. Only project a pair of enabled symbol
+    // destinations when the primary pane already has an integrated search.
+    @available(iOS 26.0, *)
+    private func projectDestination(_ tabs: UITabBarController, _ session: SessionView) -> Bool {
+      func clear() {
+        if let owner = destinationOwner, let button = destinationButton {
+          owner.rightBarButtonItems = owner.rightBarButtonItems?.filter { $0 !== button }
+        }
+        destinationOwner = nil
+        destinationButton = nil
+        destinationSpec = nil
+      }
+      guard !authoredHidden, accessoryNode == 0, currentItems.count == 2,
+        currentItems.indices.contains(selectedTabIndex),
+        currentItems.allSatisfy({ !$0.disabled && !$0.isSearch && !$0.title.isEmpty && $0.badge.isEmpty }),
+        session.traitCollection.userInterfaceIdiom == .phone,
+        session.traitCollection.verticalSizeClass == .compact,
+        session.bounds.width > session.bounds.height,
+        session.splitColumnCount(outletNode) > 1,
+        let nav = adoptedNav, let page = nav.topViewController,
+        !nav.isNavigationBarHidden, page.navigationItem.searchController != nil,
+        tabs.tabs.count == 2, let image = tabs.tabs[1 - selectedTabIndex].image
+      else { clear(); return false }
+      let spec = currentItems[1 - selectedTabIndex]
+      let item = page.navigationItem
+      if destinationOwner !== item || destinationSpec != spec {
+        clear()
+        let button = RootDestinationButton(image: image, style: .plain, target: self,
+                                           action: #selector(switchDestination(_:)))
+        button.accessibilityLabel = spec.title
+        button.accessibilityIdentifier = spec.identifier
+        destinationOwner = item
+        destinationButton = button
+        destinationSpec = spec
+      }
+      guard let button = destinationButton else { return false }
+      if item.rightBarButtonItems?.first !== button {
+        item.rightBarButtonItems = [button] + (item.rightBarButtonItems ?? []).filter { $0 !== button }
+      }
+      session.placePrimarySearch(page, in: nav, expanded: true)
+      return true
+    }
+
+    @objc private func switchDestination(_ sender: UIBarButtonItem) {
+      guard sender === destinationButton, let spec = destinationSpec,
+        let index = currentItems.firstIndex(of: spec), index != selectedTabIndex else { return }
+      _ = sendTabPress(at: index)
+    }
+  #endif
 
   private func syncHidden(tbc: UITabBarController, isHidden: Bool) {
     guard hidden != isHidden else { return }

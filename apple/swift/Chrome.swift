@@ -5,6 +5,8 @@ let chromeReadoutFlag: UInt32 = 1 << 5
 
 // A module can install a menu anywhere in the navigation item. Replace
 // only the buttons created here, in UIKit order from the outside edge.
+final class RootDestinationButton: UIBarButtonItem {}
+
 private class ProjectedBarButton: UIBarButtonItem {
   var toolbarGroup: UInt32?
   weak var owner: UIViewController?
@@ -805,7 +807,7 @@ extension SessionView {
     // Use the navigation controller's real toolbar. The search placement item
     // keeps the same UISearchController, delegate, marked text and field identity.
     @available(iOS 26.0, *)
-    private func placePrimarySearch(_ c: UIViewController, in nav: UINavigationController,
+    func placePrimarySearch(_ c: UIViewController, in nav: UINavigationController,
                                     expanded: Bool) {
       let item = c.navigationItem
       let previous = c.toolbarItems ?? []
@@ -817,14 +819,27 @@ extension SessionView {
       guard previous.isEmpty || owned else { return }
       if bottom {
         let current = item.rightBarButtonItems ?? []
+        if !item.searchBarPlacementAllowsToolbarIntegration || item.preferredSearchBarPlacement != .integrated {
+          item.searchBarPlacementAllowsToolbarIntegration = true
+          item.preferredSearchBarPlacement = .integrated
+        }
+        // A compact split can project its other root destination here.
+        // Keep the primary action next to it and the toolbar solely for search.
+        if current.contains(where: { $0 is RootDestinationButton }) {
+          if !owned || previous.count != 1 {
+            c.setToolbarItems([item.searchBarPlacementBarButtonItem], animated: false)
+            if let prior = previous.last as? ProjectedBarButton,
+              !current.contains(where: { $0 is ProjectedBarButton }) {
+              item.rightBarButtonItems = current + [prior]
+            }
+          }
+          if nav.isToolbarHidden { nav.setToolbarHidden(false, animated: false) }
+          return
+        }
         let actions = current.compactMap { $0 as? ProjectedBarButton }
         let action = actions.count == 1 && actions[0].image != nil ? actions.first : nil
         if let action {
           item.rightBarButtonItems = current.filter { $0 !== action }
-        }
-        if !item.searchBarPlacementAllowsToolbarIntegration || item.preferredSearchBarPlacement != .integrated {
-          item.searchBarPlacementAllowsToolbarIntegration = true
-          item.preferredSearchBarPlacement = .integrated
         }
         if !owned || action != nil {
           var items = [item.searchBarPlacementBarButtonItem]
