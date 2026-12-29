@@ -75,6 +75,7 @@ Item {
                 Label {
                     objectName: "native-text-" + cell.rowData.node
                     text: cell.rowData.label
+                    textFormat: Text.PlainText
                     color: cell.rowData.ink || "#ffffff"
                     horizontalAlignment: cell.rowData.alignment === 2 ? Text.AlignHCenter : (cell.rowData.alignment === 3 ? Text.AlignRight : Text.AlignLeft)
                     verticalAlignment: Text.AlignVCenter
@@ -83,10 +84,10 @@ Item {
                     // actual native glyph boundary when it cannot fit above
                     // the legibility floor. Keep the full accessible name.
                     elide: Text.ElideRight
-                    wrapMode: Text.NoWrap
+                    wrapMode: cell.rowData.wrap ? Text.WordWrap : Text.NoWrap
                     clip: true
-                    fontSizeMode: Text.HorizontalFit
-                    minimumPixelSize: Math.max(1,Math.floor((cell.rowData.font_size || Dims.defaultFontSize)*0.82))
+                    fontSizeMode: Text.FixedSize
+                    font.weight: cell.rowData.font_weight || Font.Normal
                     Accessible.role: Accessible.StaticText
                     Accessible.name: text
                 }
@@ -160,23 +161,21 @@ Item {
                         Label {
                             required property var modelData
                             objectName: "native-caption-" + modelData.node
-                            // Stock Label defaults to ElideRight. Exact's measured
-                            // caption must instead fit the actual glyph bounds.
+                            // Rust already measured this native font against the
+                            // real available width. Do not repair layout by
+                            // shrinking the glyph or silently truncating it.
                             elide: Text.ElideNone
-                            wrapMode: Text.NoWrap
-                            // Native font ascent/descent is not the same as
-                            // the shared logical font size. Fit both dimensions
-                            // (not just width) without shrinking below the
-                            // same legibility floor.
-                            fontSizeMode: Text.Fit
-                            minimumPixelSize: Math.max(1, Math.floor((modelData.font_size || Dims.defaultFontSize) * 0.82))
+                            wrapMode: modelData.wrap ? Text.WordWrap : Text.NoWrap
+                            fontSizeMode: Text.FixedSize
                             clip: true
                             x: modelData.rect[0]; y: modelData.rect[1]
                             width: modelData.rect[2]; height: modelData.rect[3]
                             text: modelData.text
+                            textFormat: Text.PlainText
                             color: modelData.ink || "#ffffff"
                             opacity: cell.rowData.enabled ? (measured.held ? 0.6 : 1) : 0.4
                             font.pixelSize: modelData.font_size || Dims.defaultFontSize
+                            font.weight: modelData.font_weight || Font.Normal
                             horizontalAlignment: modelData.alignment === 2 ? Text.AlignHCenter : (modelData.alignment === 3 ? Text.AlignRight : Text.AlignLeft)
                             verticalAlignment: Text.AlignVCenter
                             Accessible.ignored: true
@@ -186,6 +185,7 @@ Item {
                         anchors.fill: parent
                         visible: !(cell.rowData.icons && cell.rowData.icons.length) && !(cell.rowData.runs && cell.rowData.runs.length)
                         text: cell.rowData.caption || cell.rowData.label
+                        textFormat: Text.PlainText
                         color: cell.rowData.ink || "#ffffff"
                         horizontalAlignment: cell.rowData.alignment === 2 ? Text.AlignHCenter : (cell.rowData.alignment === 3 ? Text.AlignRight : (cell.rowData.wide ? Text.AlignRight : Text.AlignHCenter))
                         verticalAlignment: Text.AlignVCenter

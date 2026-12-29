@@ -15,6 +15,12 @@
 #include <QProcess>
 #include <QImage>
 #include <QColor>
+#include <QFont>
+#include <QFontInfo>
+#include <QFontMetricsF>
+#include <QTextLayout>
+#include <QTextOption>
+#include <QTextCharFormat>
 #include <QHash>
 #include <QTimer>
 #include <QJsonDocument>
@@ -196,12 +202,118 @@ public:
         sentSerial = sceneSerial;
         send({{"type","ack"},{"token",currentToken},{"mounts",mounts}});
     }
+    QString configureMetrics(const QFont &nativeFont,double dpr,const QColor &foreground){
+        stockLabelFont=nativeFont;
+        // Use the actual resolved family of the same stock QML Label, not a
+        // guessed bitmap font or app-specific typeface.
+        stockLabelFont.setFamily(QFontInfo(nativeFont).family());
+        metricEpoch=stockLabelFont.toString()+QStringLiteral("|")+QString::number(dpr,'g',8)+QStringLiteral("|")+foreground.name();
+        qInfo()<<"native Qt typography source"<<stockLabelFont.family()<<stockLabelFont.pixelSize()<<"DPR"<<dpr;
+        return metricEpoch;
+    }
+    void measureText(const QJsonObject &message){
+        const auto req=message.value("request").toObject();
+        QJsonObject reply{{"type","measure_text_result"},{"id",message.value("id")},{"epoch",metricEpoch}};
+        auto refuse=[&](const QString &why){reply.insert("error",why);send(reply);};
+        if(metricEpoch.isEmpty()||req.value("epoch").toString()!=metricEpoch){
+            refuse("stale metric epoch");return;
+        }
+        auto fontFor=[&](const QJsonObject &style,QFont &f)->bool{
+            const auto size=style.value("size").toDouble(-1);
+            const auto weight=style.value("weight").toInt(400);
+            const auto stretch=style.value("stretch").toDouble(100);
+            const auto spacing=style.value("spacing").toDouble();
+            // An unknown registered family cannot truthfully be measured as
+            // the default native Label. The stock font registry is explicit.
+            if(!qIsFinite(size)||size<=0||size>256||style.value("family_id").toInt()!=0||
+                !qIsFinite(stretch)||stretch<1||stretch>400||!qIsFinite(spacing))return false;
+            f=stockLabelFont;
+            f.setPixelSize(qMax(1,qRound(size)));
+            f.setWeight(static_cast<QFont::Weight>(qBound(100,weight<=0?400:weight,900)));
+            f.setItalic(style.value("italic").toString()!="Normal");
+            f.setStretch(qRound(stretch));
+            f.setLetterSpacing(QFont::AbsoluteSpacing,spacing);
+            return true;
+        };
+        const auto runs=req.value("runs").toArray();
+        if(runs.isEmpty()||runs.size()>128){refuse("unsupported native text runs");return;}
+        QFont strut;
+        const auto strutStyle=req.value("strut").toObject();
+        if(!fontFor(strutStyle,strut)){refuse("unsupported stock strut font");return;}
+        QString text;QList<QTextLayout::FormatRange> formats;
+        for(const auto &entry:runs){
+            const auto run=entry.toObject();QFont font;
+            if(!fontFor(run.value("style").toObject(),font)){refuse("unsupported stock text font");return;}
+            const auto part=run.value("text").toString();
+            QTextLayout::FormatRange range;
+            range.start=text.size();range.length=part.size();range.format.setFont(font);
+            formats.append(range);text+=part;
+        }
+        if(text.size()>8192){refuse("native text request too large");return;}
+        const auto offer=req.value("width").toObject();
+        const auto kind=offer.value("kind").toString();
+        const auto ws=req.value("white_space").toString();
+        QTextOption option;
+        option.setTextDirection(req.value("direction").toString()=="Rtl"?Qt::RightToLeft:Qt::LeftToRight);
+        const auto wrap=req.value("overflow_wrap").toString();
+        const bool nowrap=ws=="Nowrap"||ws=="Pre"||kind=="max";
+        option.setWrapMode(nowrap?QTextOption::NoWrap:
+            (wrap=="Anywhere"||wrap=="BreakWord"?QTextOption::WrapAtWordBoundaryOrAnywhere:QTextOption::WordWrap));
+        if(ws=="Pre"||ws=="PreWrap")option.setFlags(QTextOption::IncludeTrailingSpaces);
+        const auto offered=offer.value("value").toDouble();
+        if(kind=="definite"&&(!qIsFinite(offered)||offered<0)){refuse("invalid native text width");return;}
+        if(kind!="definite"&&kind!="min"&&kind!="max"){refuse("unknown native text offer");return;}
+        const double lineWidth=nowrap?1000000.:(kind=="min"?1.:qMax(0.1,offered));
+        const auto indent=req.value("indent").toDouble();
+        if(!qIsFinite(indent)){refuse("invalid text indent");return;}
+        QTextLayout layout(text,strut);
+        layout.setTextOption(option);
+        layout.setFormats(formats);
+        double width=0,height=0,baseline=0;
+        const auto nativeStrut=QFontMetricsF(strut);
+        const double explicitLine=strutStyle.value("line_height").isDouble()?strutStyle.value("line_height").toDouble():-1.;
+        const int clamp=req.value("clamp").toInt();
+        layout.beginLayout();
+        int count=0;
+        while(true){
+            QTextLine line=layout.createLine();
+            if(!line.isValid())break;
+            line.setLineWidth(qMax(0.1,lineWidth-(count==0?indent:0.)));
+            const auto lineHeight=explicitLine>=0?explicitLine:qMax(line.height(),nativeStrut.height());
+            if(count==0)baseline=qMax(0.,line.ascent()+(lineHeight-line.height())/2.);
+            width=qMax(width,line.naturalTextWidth()+(count==0?indent:0.));
+            height+=lineHeight;++count;
+            if(clamp>0&&count>=clamp)break;
+            if(count>8192){layout.endLayout();refuse("native text line bound exceeded");return;}
+        }
+        layout.endLayout();
+        if(count==0){height=explicitLine>=0?explicitLine:nativeStrut.height();baseline=qMin(height,nativeStrut.ascent());}
+        if(!qIsFinite(width)||!qIsFinite(height)||!qIsFinite(baseline)||width<0||height<0||baseline<0||baseline>height+1e-6){
+            refuse("invalid actual stock text metrics");return;
+        }
+        reply.insert("metrics",QJsonArray{qCeil(width),qCeil(height),baseline});
+        send(reply);
+        // Never put user text in the measurement receipt log.
+        ++metricReceipts;
+        if(metricReceipts==1)qInfo()<<"actual native Qt text measurement receipt"<<qCeil(width)<<qCeil(height)<<baseline;
+    }
+public slots:
+    void invalidateMetrics(){
+        if(metricEpoch.isEmpty())return;
+        // The desktop proof process is fixed to one measured native font and
+        // display. Never reuse cached glyph receipts after an actual change.
+        qCritical()<<"native Qt typography changed; restart native layout session";
+        metricEpoch.clear();process.kill();QCoreApplication::exit(28);
+    }
+public:
     void receive() {
         while (process.canReadLine()) {
             const auto line=process.readLine();
             const auto doc=QJsonDocument::fromJson(line);
             const auto v=doc.object();
-            if(v.value("type")=="scene") {
+            if(v.value("type")=="measure_text") {
+                measureText(v);
+            } else if(v.value("type")=="scene") {
                 wakeTimer.stop();
                 wakeInFlight=false;
                 actionInFlight=false;
@@ -253,7 +365,9 @@ signals:
     void changed();
     void acknowledged(const QString &token);
 private:
-    QString currentToken, currentTitle;
+    QString currentToken, currentTitle, metricEpoch;
+    QFont stockLabelFont;
+    int metricReceipts=0;
     quint64 sceneSerial=0, sentSerial=0, acknowledgedSerial=0;
     int wakeAfter=-1;
     bool wakeInFlight=false, actionInFlight=false, contactHeld=false, scrollHeld=false;
@@ -365,6 +479,14 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
         const bool darkAppearance=stockForeground.lightnessF()>0.5;
         auto processEnv=QProcessEnvironment::systemEnvironment();
         processEnv.insert("EXACT_WATCH_NATIVE_APPEARANCE",darkAppearance?"dark":"light");
+        const QFont nativeFont=view.rootObject()->property("stockLabelFont").value<QFont>();
+        const QString metricEpoch=bridge.configureMetrics(nativeFont,view.devicePixelRatio(),stockForeground);
+        processEnv.insert("EXACT_WATCH_QT_METRICS_EPOCH",metricEpoch);
+        QObject::connect(view.rootObject(),SIGNAL(stockLabelFontChanged()),&bridge,SLOT(invalidateMetrics()));
+        QObject::connect(view.rootObject(),SIGNAL(stockForegroundChanged()),&bridge,SLOT(invalidateMetrics()));
+        QObject::connect(view.screen(),&QScreen::logicalDotsPerInchChanged,&bridge,[&bridge]{bridge.invalidateMetrics();});
+        QObject::connect(&view,&QQuickView::screenChanged,&bridge,[&bridge](QScreen*){bridge.invalidateMetrics();});
+
         qInfo()<<"native stock toolkit foreground"<<stockForeground.name()<<"shared appearance"<<(darkAppearance?"dark":"light");
         if(reservationLab){
             if(!grid || boundary<=0){qCritical()<<"invalid gesture reference profile";return 21;}

@@ -11,6 +11,7 @@ Application {
     // color guess. Its appearance establishes the native surface contrast.
     Label { id: stockAppearance; visible: false }
     readonly property color stockForeground: stockAppearance.color
+    readonly property font stockLabelFont: stockAppearance.font
     property bool reserveGestures: false
     property int gestureReceipts: 0
     property string lastGesture: ""

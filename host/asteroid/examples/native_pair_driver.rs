@@ -3,7 +3,8 @@
 //! the transport. Production toolkit linkage and native layout are separate.
 use exact_asteroid::*;
 use serde_json::{Value, json};
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
+use std::{cell::{Cell,RefCell},collections::BTreeMap,rc::Rc};
 use std::time::Instant;
 
 fn emit(v: Value) -> Result<(), String> {
@@ -11,6 +12,79 @@ fn emit(v: Value) -> Result<(), String> {
     writeln!(out, "{v}")
         .and_then(|_| out.flush())
         .map_err(|e| e.to_string())
+}
+// Native QML supplies actual stock font metrics before shared layout.
+ // The runner's private request/response channel carries no app state; cache
+// measurements per actual host typography epoch, and refuse all failed
+// receipts instead of silently falling back to bitmap metrics.
+struct QtTextState {
+    epoch:String,
+    sequence:Cell<u64>,
+    failure:RefCell<Option<String>>,
+    cache:RefCell<BTreeMap<String,[f32;3]>>,
+}
+struct QtTextMeasure(Rc<QtTextState>);
+impl QtTextState {
+    fn new(epoch:String)->Rc<Self>{
+        Rc::new(Self{epoch,sequence:Cell::new(0),failure:RefCell::new(None),cache:RefCell::new(BTreeMap::new())})
+    }
+    fn check(&self)->Result<(),String>{
+        self.failure.borrow().as_ref().map_or(Ok(()),|error|Err(error.clone()))
+    }
+}
+impl exact_asteroid::NativeTextPlatform for QtTextMeasure {
+    fn measure(&self,req:&exact_asteroid::NativeTextMeasurement<'_>)->exact_asteroid::NativeTextMetrics{
+        use exact_asteroid::{NativeAxisOffer as Offer,NativeTextMetrics as Metrics};
+        let fail=|message:String|{*self.0.failure.borrow_mut()=Some(message);Metrics::new(0.,0.,0.)};
+        if self.0.failure.borrow().is_some(){return Metrics::new(0.,0.,0.);}
+        if req.runs.is_empty()||req.runs.len()>128||req.runs.iter().map(|r|r.text.len()).sum::<usize>()>8192
+            || !req.exclusions.is_empty() || req.atoms!=Default::default()
+            || req.runs.iter().any(|r|r.inline.is_some()||!r.edges.is_empty())
+        {return fail("unsupported native text measurement request".into());}
+        let style=|s:&exact_asteroid::NativeResolvedTextStyle| {
+            json!({"size":s.font_size,"weight":s.font_weight,"italic":format!("{:?}",s.font_style),
+                "stretch":s.font_stretch,"spacing":s.letter_spacing,"line_height":s.line_height,
+                "family_id":s.font_family,"signature":format!("{s:?}")})
+        };
+        let offer=|axis|match axis{
+            Offer::Definite(v)=>json!({"kind":"definite","value":v}),
+            Offer::MinContent=>json!({"kind":"min"}),
+            Offer::MaxContent=>json!({"kind":"max"}),
+        };
+        let payload=json!({"epoch":self.0.epoch,"runs":req.runs.iter().map(|r|json!({"text":r.text.as_ref(),"style":style(&r.style)})).collect::<Vec<_>>(),
+            "strut":style(&req.paragraph.strut),"width":offer(req.width),"height":offer(req.height),
+            "white_space":format!("{:?}",req.paragraph.white_space),"overflow_wrap":format!("{:?}",req.paragraph.overflow_wrap),
+            "direction":format!("{:?}",req.paragraph.direction),"clamp":req.paragraph.line_clamp,
+            "indent":req.paragraph.text_indent,"paragraph":format!("{:?}",req.paragraph)});
+        let key=payload.to_string();
+        if let Some([w,h,b])=self.0.cache.borrow().get(&key).copied(){return Metrics::new(w,h,b);}
+        let Some(seq)=self.0.sequence.get().checked_add(1) else{return fail("native text sequence exhausted".into())};
+        self.0.sequence.set(seq);
+        let id=seq.to_string();
+        if let Err(error)=emit(json!({"type":"measure_text","id":id,"request":payload})){
+            return fail(error);
+        }
+        let mut line=String::new();
+        if io::stdin().read_line(&mut line).ok().is_none_or(|n|n==0||n>65536){
+            return fail("missing native Qt text receipt".into());
+        }
+        let Ok(reply)=serde_json::from_str::<Value>(&line) else{return fail("malformed native Qt text receipt".into())};
+        if reply["type"]!="measure_text_result"||reply["id"]!=id||reply["epoch"]!=self.0.epoch{
+            return fail("stale native Qt typography receipt".into());
+        }
+        if let Some(error)=reply["error"].as_str(){return fail(format!("native Qt measurement refused: {error}"));}
+        let Some(values)=reply["metrics"].as_array().filter(|v|v.len()==3) else{return fail("missing native Qt metrics".into())};
+        let mut m=[0f32;3];
+        for (slot,v) in m.iter_mut().zip(values){
+            let Some(n)=v.as_f64().filter(|n|n.is_finite()&&*n>=0.&&*n<=1_000_000.) else{return fail("invalid native Qt metrics".into())};
+            *slot=n as f32;
+        }
+        if m[2]>m[1]{return fail("native Qt baseline outside text height".into());}
+        let mut cache=self.0.cache.borrow_mut();
+        if cache.len()>=512{cache.clear();}
+        cache.insert(key,m);
+        Metrics::new(m[0],m[1],m[2])
+    }
 }
 // Native platform symbol mapping: use actual Ion theme assets, never a
 // synthetic image or an app-specific button name.
@@ -68,7 +142,9 @@ enum Mode { List, Grid, Scroll, Adaptive }
 type ProviderRegistry=Option<NativeViewRegistry>;
 #[cfg(not(all(feature="native-views",exact_native)))]
 type ProviderRegistry=Option<()>;
-fn scene<C: Calls>(s: &mut WatchSession<WatchBandCalls<C>>, mode: Mode, clock: &Instant, registry:&mut ProviderRegistry) -> Result<(), String> {
+fn scene<C: Calls>(s: &mut WatchSession<WatchBandCalls<C>>, mode: Mode, clock: &Instant, registry:&mut ProviderRegistry,
+    measurement:Option<&QtTextState>) -> Result<(), String> {
+    if let Some(state)=measurement{state.check()?;}
     let effective=if mode==Mode::Adaptive {
         if s.host().native_scroll_count()>0 {Mode::Scroll}else{Mode::Grid}
     }else{mode};
@@ -158,6 +234,8 @@ fn scene<C: Calls>(s: &mut WatchSession<WatchBandCalls<C>>, mode: Mode, clock: &
             row["wide"] = json!(rect.w >= rect.h * 3 || row["caption"] != row["label"]);
             row["alignment"] = json!(exact_asteroid::reference_paint::label_alignment(s.host().snapshot(), node));
             row["font_size"] = json!(exact_asteroid::reference_paint::label_font_size(s.host().snapshot(), node));
+            row["font_weight"]=json!(exact_asteroid::reference_paint::label_font_weight(s.host().snapshot(),node));
+            row["wrap"]=json!(!matches!(s.host().companion().nodes.get(&node).map(|m|m.white_space),Some(1|2)));
             row["ink"]=json!(s.host().palette_at(node).text_ink(s.host().snapshot(),node)
                 .map(|rgba|format!("#{:02x}{:06x}",rgba&255,rgba>>8)));
             row["control_kind"]=json!(if row["kind"]!="text" && s.host().native_list_row(node){"list-row"}else{"ordinary"});
@@ -185,6 +263,8 @@ fn scene<C: Calls>(s: &mut WatchSession<WatchBandCalls<C>>, mode: Mode, clock: &
                 json!({"node":run.node,"text":run.text,
                     "rect":[r.x-rect.x,r.y-rect.y,r.w,r.h],
                     "font_size":run.font_size,"alignment":run.alignment,
+                    "font_weight":exact_asteroid::reference_paint::label_font_weight(s.host().snapshot(),run.node),
+                    "wrap":!matches!(s.host().companion().nodes.get(&run.node).map(|m|m.white_space),Some(1|2)),
                     "ink":run.ink.map(|rgba|format!("#{:02x}{:06x}",rgba&255,rgba>>8))})
             }).collect::<Vec<_>>()).unwrap_or_default());
         }
@@ -229,8 +309,18 @@ fn run<C:Calls>(calls:C,mut registry:ProviderRegistry) -> Result<(), String> {
         Err(std::env::VarError::NotPresent) => WatchRegion::unobstructed(viewport),
         Err(_) => return Err("non-UTF8 native gesture boundary".into()),
     };
-    let mut session = WatchSession::boot_native_banded(plan, "/", calls, (), region, (40, 32))
-        .map_err(|e| format!("shared watch boot refused: {e}"))?;
+    let measurement=match std::env::var("EXACT_WATCH_QT_METRICS_EPOCH"){
+        Ok(epoch) if !epoch.is_empty() && epoch.len()<=1024=>Some(QtTextState::new(epoch)),
+        Ok(_)=>return Err("invalid native Qt typography epoch".into()),
+        Err(std::env::VarError::NotPresent)=>None, // explicit headless reference only
+        Err(_)=>return Err("invalid native Qt typography epoch".into()),
+    };
+    let boot=match &measurement {
+        Some(state)=>WatchSession::boot_native_banded_measured(plan,"/",calls,(),region,(40,32),Box::new(QtTextMeasure(state.clone()))),
+        None=>WatchSession::boot_native_banded(plan,"/",calls,(),region,(40,32)),
+    };
+    if let Some(state)=&measurement{state.check()?;}
+    let mut session=boot.map_err(|e|format!("shared watch boot refused: {e}"))?;
     match std::env::var("EXACT_WATCH_NATIVE_APPEARANCE").as_deref(){
         Ok("dark")=>session.set_native_dark(true)?,
         Ok("light")=>session.set_native_dark(false)?,
@@ -240,10 +330,13 @@ fn run<C:Calls>(calls:C,mut registry:ProviderRegistry) -> Result<(), String> {
     let clock=Instant::now();
     let native_clock=clock;
     session.lend_clock(Box::new(move || native_clock.elapsed().as_secs_f64()*1000.))?;
-    scene(&mut session, mode, &clock,&mut registry)?;
+    scene(&mut session, mode, &clock,&mut registry,measurement.as_deref())?;
     let mut awaiting_presentation=true;
-    for line in io::stdin().lock().lines() {
-        let line = line.map_err(|e| e.to_string())?;
+    loop {
+        // Do not hold a stdin lock while applying an action: actual native
+        // layout may synchronously request another Qt text receipt.
+        let mut line=String::new();
+        if io::stdin().read_line(&mut line).map_err(|e|e.to_string())?==0{break;}
         if line.len() > 65536 {
             return Err("command exceeds reference wire bound".into());
         }
@@ -276,7 +369,7 @@ fn run<C:Calls>(calls:C,mut registry:ProviderRegistry) -> Result<(), String> {
                 let result=session.native_view_event(r,NativeActionTarget{scene:token,node,generation},
                     v["event"].as_str().ok_or("missing event")?,v["args"].as_array().ok_or("missing args")?.clone())?;
                 emit(json!({"type":"result","status":format!("{result:?}")}))?;
-                if result==NativeActionResult::Applied{scene(&mut session,mode,&clock,&mut registry)?;awaiting_presentation=true;}
+                if result==NativeActionResult::Applied{scene(&mut session,mode,&clock,&mut registry,measurement.as_deref())?;awaiting_presentation=true;}
             }
             Some("press" | "toggle") => {
                 let node = u32::try_from(v["node"].as_u64().ok_or("node required")?)
@@ -301,7 +394,7 @@ fn run<C:Calls>(calls:C,mut registry:ProviderRegistry) -> Result<(), String> {
                 )?;
                 emit(json!({"type":"result","status":format!("{result:?}")}))?;
                 if result == NativeActionResult::Applied {
-                    scene(&mut session, mode, &clock,&mut registry)?;
+                    scene(&mut session, mode, &clock,&mut registry,measurement.as_deref())?;
                     awaiting_presentation=true;
                 }
             }
@@ -318,7 +411,7 @@ fn run<C:Calls>(calls:C,mut registry:ProviderRegistry) -> Result<(), String> {
                 let result=session.native_swipe(token,node,generation,&points)?;
                 emit(json!({"type":"gesture_result","status":format!("{result:?}")}))?;
                 if matches!(result,NativeActionResult::Applied|NativeActionResult::NoChange){
-                    scene(&mut session,mode,&clock,&mut registry)?;
+                    scene(&mut session,mode,&clock,&mut registry,measurement.as_deref())?;
                     awaiting_presentation=true;
                 }
             }
@@ -329,7 +422,7 @@ fn run<C:Calls>(calls:C,mut registry:ProviderRegistry) -> Result<(), String> {
                 let result=session.native_scroll(token,node,generation,offset)?;
                 emit(json!({"type":"scroll_result","status":format!("{result:?}"),"offset":offset}))?;
                 if matches!(result,NativeActionResult::Applied|NativeActionResult::NoChange){
-                    scene(&mut session,mode,&clock,&mut registry)?;
+                    scene(&mut session,mode,&clock,&mut registry,measurement.as_deref())?;
                     awaiting_presentation=true;
                 }
             }
@@ -340,7 +433,7 @@ fn run<C:Calls>(calls:C,mut registry:ProviderRegistry) -> Result<(), String> {
                 let now = clock.elapsed().as_secs_f64()*1000.;
                 session.wake(now)?;
                 emit(json!({"type":"clock","monotonic_ms":now}))?;
-                scene(&mut session, mode, &clock,&mut registry)?;
+                scene(&mut session, mode, &clock,&mut registry,measurement.as_deref())?;
                 awaiting_presentation=true;
             }
             _ => return Err("unknown command".into()),

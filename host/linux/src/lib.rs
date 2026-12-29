@@ -69,6 +69,10 @@ pub use exact_core_engine::{ReplacementSelection, TextReplacement};
 pub use exact_plan::Plan;
 pub use frame::{Frame, Picture, Rect};
 pub use host::{After, Calls, Host, Http, Keyboard, Leave, Pictures, Search, TOUCH_SLOP};
+/// Shared text measurement vocabulary for native toolkit presenters.
+pub use exact_scene::text::{AxisOffer as NativeAxisOffer, Measurement as NativeTextMeasurement, ResolvedStyle as NativeResolvedTextStyle, StyledPlatform as NativeTextPlatform};
+/// The toolkit's actual text metrics in logical points.
+pub use exact_scene::Metrics as NativeTextMetrics;
 #[cfg(feature = "native-actions")]
 pub use host::{NativeActionKind, NativeActionModel, NativeActionRequest, NativeActionResult, NativeActionRow, NativeActionTarget, NativeSceneIdentity, NativeListItem, NativeListModel};
 pub use keys::{Held, Key, Keys};

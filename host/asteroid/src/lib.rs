@@ -27,6 +27,9 @@ pub mod qt;
 pub use geometry::{SafeSpan, WatchShape, WatchViewport};
 pub use region::{BandPreference, ControlBand, WatchInsets, WatchOcclusion, WatchRegion};
 
+/// Reusable native host text-measurement input and result vocabulary.
+pub use exact_linux::{NativeAxisOffer,NativeTextMeasurement,NativeResolvedTextStyle,NativeTextPlatform,NativeTextMetrics};
+
 /// Shared reference paint semantics used to project native Qt captions.
 pub use exact_linux::paint as reference_paint;
 
@@ -163,10 +166,18 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
         min_control_size: (u32, u32),
         drawn_bars: bool,
     ) -> Result<Self, String> {
+        Self::boot_safe_with_measure(plan,url,calls,http,region,min_control_size,drawn_bars,
+            Box::new(exact_linux::font::Measurer))
+    }
+
+    fn boot_safe_with_measure(
+        plan: exact_linux::Plan, url:&str,calls:C,http:H,region:WatchRegion,
+        min_control_size:(u32,u32),drawn_bars:bool,platform:Box<dyn NativeTextPlatform>,
+    )->Result<Self,String>{
         let insets = region
             .rectangular_content_insets(min_control_size.0, min_control_size.1)
             .ok_or("no content region admits the native control size")?;
-        let host = Host::boot_on_platform_safe_with_drawn_bars(
+        let host = Host::boot_on_platform_safe_with_measure(
             plan,
             url,
             calls,
@@ -179,7 +190,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
                 insets.bottom as f32,
                 insets.left as f32,
             ],
-            drawn_bars,
+            drawn_bars, platform,
         )?;
         let mut session = Self {
             host,
@@ -211,6 +222,20 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
         region: WatchRegion, min_control_size: (u32, u32),
     ) -> Result<WatchSession<WatchBandCalls<C>, H>, String> {
         Self::boot_banded_with_bars(plan, url, calls, http, region, min_control_size, true)
+    }
+
+    /// Native QML session with stock toolkit typography measured before the
+    /// first shared Rust layout. The caller must refuse failed native receipts;
+    /// ordinary headless references retain their independent bitmap metrics.
+    pub fn boot_native_banded_measured(
+        plan:exact_linux::Plan,url:&str,calls:C,http:H,region:WatchRegion,
+        min_control_size:(u32,u32),platform:Box<dyn NativeTextPlatform>,
+    )->Result<WatchSession<WatchBandCalls<C>,H>,String>{
+        let shared=std::rc::Rc::new(std::cell::RefCell::new(region.clone()));
+        let calls=WatchBandCalls::new(calls,shared.clone());
+        let mut session=WatchSession::boot_safe_with_measure(plan,url,calls,http,region,min_control_size,true,platform)?;
+        session.band_region=Some(shared);
+        Ok(session)
     }
 
     fn boot_banded_with_bars(

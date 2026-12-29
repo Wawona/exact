@@ -394,6 +394,15 @@ impl<C: Calls, H: Http> Host<C, H> {
         edges: [f32;4],
         drawn_bars: bool,
     ) -> Result<Self,String> {
+        Self::boot_on_platform_safe_with_measure(plan,url,calls,http,size,identity,edges,drawn_bars,Box::new(font::Measurer))
+    }
+
+    /// Install actual native typography before the first layout while retaining
+    /// the existing safe-area and authored-bar host policy.
+    pub fn boot_on_platform_safe_with_measure(
+        plan: Plan, url: &str, calls: C, http: H, size: (u32,u32), identity: &'static str,
+        edges: [f32;4], drawn_bars: bool, platform:Box<dyn exact_scene::text::StyledPlatform>,
+    ) -> Result<Self,String> {
         let mut result = Ok(());
         let links = exact_core_link::dynamic_images(StyleColumn::Neutral);
         let mut host = Self::start_measured(plan,(1,url,|engine| {
@@ -405,7 +414,7 @@ impl<C: Calls, H: Http> Host<C, H> {
                 Verdict::Accepted | Verdict::Idle => Ok(()),
                 verdict => Err(format!("initial viewport sample refused: {verdict:?}")),
             };
-        }),calls,http,size,links,Box::new(font::Measurer))?;
+        }),calls,http,size,links,platform)?;
         result?;
         host.settle()?;
         Ok(host)
