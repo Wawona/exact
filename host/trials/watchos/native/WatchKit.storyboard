@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<document type="com.apple.InterfaceBuilder.WatchKit.Storyboard" version="3.0" toolsVersion="16096" targetRuntime="watchKit" propertyAccessControl="none" useAutolayout="YES" initialViewController="watch-controller">
+ <dependencies><deployment identifier="watchOS"/><plugIn identifier="com.apple.InterfaceBuilder.IBCocoaTouchPlugin" version="16087"/></dependencies>
+ <scenes><scene sceneID="watch-scene"><objects>
+ <controller id="watch-controller" customClass="ExactWatchController" customModule="ExactWatchKit" customModuleProvider="target">
+ <items>
+ <label text="Loading" id="status-label"/>
+ <table id="native-table">
+ <items>
+ <tableRow identifier="label" id="label-row" customClass="ExactLabelRow" customModule="ExactWatchKit" customModuleProvider="target">
+ <group key="rootItem" width="1" alignment="left" id="label-group"><items><label text="Label" id="row-label" numberOfLines="0"/></items></group>
+ <connections><outlet property="group" destination="label-group" id="label-group-outlet"/><outlet property="label" destination="row-label" id="label-outlet"/></connections>
+ </tableRow>
+ <tableRow identifier="action" id="action-row" customClass="ExactActionRow" customModule="ExactWatchKit" customModuleProvider="target">
+ <group key="rootItem" width="1" alignment="left" id="button-group"><items><imageView width="18" height="18" id="row-icon"/><label text="Action" id="action-label" numberOfLines="0"/></items></group>
+ <connections><outlet property="group" destination="button-group" id="group-outlet"/><outlet property="label" destination="action-label" id="action-label-outlet"/><outlet property="icon" destination="row-icon" id="icon-outlet"/></connections>
+ </tableRow>
+ <tableRow identifier="pair" id="pair-row" customClass="ExactPairRow" customModule="ExactWatchKit" customModuleProvider="target">
+ <group key="rootItem" width="1" alignment="center" id="pair-group"><items>
+ <button title="First" width="44" height="44" id="pair-first"><connections><action selector="pressedFirst" destination="pair-row" id="pair-first-action"/></connections></button>
+ <button title="Second" width="44" height="44" id="pair-second"><connections><action selector="pressedSecond" destination="pair-row" id="pair-second-action"/></connections></button>
+ </items></group>
+ <connections><outlet property="group" destination="pair-group" id="pair-group-outlet"/><outlet property="first" destination="pair-first" id="pair-first-outlet"/><outlet property="second" destination="pair-second" id="pair-second-outlet"/></connections>
+ </tableRow>
+ <tableRow identifier="switch" id="switch-row" customClass="ExactSwitchRow" customModule="ExactWatchKit" customModuleProvider="target">
+ <group key="rootItem" width="1" alignment="left" id="switch-group"><items><switch title="Toggle" width="1" id="row-switch"><connections><action selector="changed:" destination="switch-row" id="switch-action"/></connections></switch></items></group>
+ <connections><outlet property="group" destination="switch-group" id="switch-group-outlet"/><outlet property="toggle" destination="row-switch" id="switch-outlet"/></connections>
+ </tableRow>
+ </items>
+ </table>
+ </items>
+ <connections><outlet property="status" destination="status-label" id="status-outlet"/><outlet property="table" destination="native-table" id="table-outlet"/></connections>
+ </controller></objects></scene></scenes>
+</document>

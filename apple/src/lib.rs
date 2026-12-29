@@ -1221,3 +1221,45 @@ macro_rules! selected_session {
 selected_session!(CoreEngine);
 #[cfg(exact_apple_canvas)]
 selected_session!(canvas::Interim);
+
+// WatchKit has no canvas host; retain the same monotonic engine clock semantics.
+// The adapter owns exactly one deadline and cancels it when hidden.
+#[cfg(target_os = "watchos")]
+#[no_mangle]
+pub unsafe extern "C" fn exact_watch_deadline(raw: *mut c_void, elapsed_ms: f64) -> f64 {
+    let Some(s) = raw.cast::<Session>().as_mut() else { return -1.0; };
+    s.engine().ok().and_then(|e| e.engine.deadline())
+        .map_or(-1.0, |d| (d.at_ms - elapsed_ms).max(0.0))
+}
+#[cfg(target_os = "watchos")]
+#[no_mangle]
+pub unsafe extern "C" fn exact_watch_wake(raw: *mut c_void, elapsed_ms: f64) -> bool {
+    let Some(s) = raw.cast::<Session>().as_mut() else { return false; };
+    let Some(from) = s.engine().ok().and_then(|e| e.engine.deadline()).map(|d| d.now_ms) else {
+        return true;
+    };
+    s.post(Event::Clock { by_ms: Some((elapsed_ms - from).max(0.0)) }) && s.run()
+}
+
+// Until WatchKit owns an actual modal presenter, admit controlled dialogs
+// as dormant scene data and fail closed when a native presentation is requested.
+#[cfg(target_os = "watchos")]
+#[no_mangle]
+pub unsafe extern "C" fn exact_watch_select_dialogs(raw: *mut c_void) -> bool {
+    let Some(s) = raw.cast::<Session>().as_mut() else { return false; };
+    let result = s.engine().and_then(|e| e.engine.select_dialog_commands().map(|_| ()));
+    s.record_acknowledgement(result)
+}
+#[cfg(target_os = "watchos")]
+#[no_mangle]
+pub unsafe extern "C" fn exact_watch_acknowledge(raw: *mut c_void, ack: *const exact_scene::Acknowledgement) -> bool {
+    let (Some(s), Some(ack)) = (raw.cast::<Session>().as_mut(), ack.as_ref()) else { return false; };
+    let result = s.engine().and_then(|e| {
+        e.engine.acknowledge_dialogs(*ack)
+            .map_err(|v| format!("Watch acknowledgement refused: {v:?}"))
+            .and_then(|commands| if commands.is_empty() { Ok(()) } else {
+                Err("Native watch dialog presentation is not yet supported".into())
+            })
+    });
+    s.record_acknowledgement(result)
+}
