@@ -42,6 +42,7 @@ pub const NATIVE_SYMBOLS: &[(&str,&str)] = &[
     ("pencil","ios-create"),
     ("person","ios-person"),
     ("pin","ios-pin"),
+    ("pin-slash","ios-pin-outline"),
     ("play-fill","ios-play"),
     ("pause-fill","ios-pause"),
     ("refresh","ios-refresh"),
@@ -57,6 +58,29 @@ pub const NATIVE_SYMBOLS: &[(&str,&str)] = &[
 /// semantic equivalent. Authored aliases should be normalized upstream.
 pub fn native_symbol(role:&str)->Option<&'static str>{
     NATIVE_SYMBOLS.iter().find(|(name,_)|*name==role).map(|(_,asset)|*asset)
+}
+
+/// Only these absent stock roles have a verified canonical Exact vector. The
+/// native Qt SVG Image decoder paints them at the actual Rust-owned box.
+/// Keep the names separate from Ion inventory; no invented stock assets.
+pub fn native_glyph(role:&str)->Option<&'static str>{
+    native_symbol(role).or_else(||match role{
+        "cpu"=>Some("exact-cpu"),
+        "hashtag"=>Some("exact-hashtag"),
+        _=>None,
+    })
+}
+
+/// A trusted schema vector (not user-provided SVG). Qt applies the real
+/// native foreground to the currentColor template. The canonical shape,
+/// stroke width/joins and fill rule match Exact's existing Web presenter.
+pub fn canonical_svg(asset:&str)->Option<String>{
+    let role=match asset{"exact-cpu"=>"cpu","exact-hashtag"=>"hashtag",_=>return None};
+    let glyph=exact_linux::canonical_symbol_path(role)?;
+    let paint=if glyph.filled{format!("fill=\"currentColor\" fill-rule=\"{}\"",if glyph.even_odd{"evenodd"}else{"nonzero"})}
+        else{"fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"".into()};
+    let paths=glyph.d.split(';').map(|d|format!("<path d=\"{d}\" {paint}/>" )).collect::<String>();
+    Some(format!("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"{}\" width=\"24\" height=\"24\">{paths}</svg>",glyph.view_box))
 }
 
 /// Typed native icon role. Atomic icons are drawn only by the stock native
@@ -205,7 +229,12 @@ mod tests {
         assert_eq!(native_symbol("chevron-down"),Some("ios-arrow-dropdown"));
         contract::compile("component App:\n  view:\n    row:\n      image \"symbol:chevron-up\"\n      image \"symbol:chevron-down\"\n").unwrap();
         // A plain pin doesn't mean unpin; a keypad isn't a hashtag.
-        assert_eq!(native_symbol("pin-slash"),None);
+        assert_eq!(native_symbol("pin-slash"),Some("ios-pin-outline"));
+        assert_eq!(native_glyph("cpu"),Some("exact-cpu"));
+        assert!(canonical_svg("exact-cpu").unwrap().contains(exact_linux::canonical_symbol_path("cpu").unwrap().d));
+        assert_eq!(native_glyph("hashtag"),Some("exact-hashtag"));
+        assert!(canonical_svg("exact-hashtag").unwrap().contains(exact_linux::canonical_symbol_path("hashtag").unwrap().d));
+        assert!(canonical_svg("exact-arbitrary").is_none());
         assert_eq!(native_symbol("hashtag"),None);
     }
 }

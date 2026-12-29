@@ -25,6 +25,11 @@ Item {
     signal scrollMotionBegin()
     signal scrollMotionEnd()
     signal scrollRequested(string token,double node,double generation,double offset)
+    Label { id: nativeGlyphAppearance; visible: false }
+    function glyphUrl(svg,ink) {
+        const color = "#" + String(ink || nativeGlyphAppearance.color).slice(-6)
+        return "data:image/svg+xml," + encodeURIComponent(svg.replace(/currentColor/g,color))
+    }
     Repeater {
         model: root.backgrounds.filter(item=>!item.scrolling)
         Rectangle {
@@ -45,9 +50,30 @@ Item {
             y: rowData.rect[1]
             width: rowData.rect[2]
             height: rowData.rect[3]
-            sourceComponent: rowData.kind === "text" ? readout : (rowData.kind === "native-view" ? provider :
+            sourceComponent: rowData.kind === "text" ? readout : (rowData.kind === "icon" ? (rowData.svg ? passiveVector : passiveIcon) : (rowData.kind === "native-view" ? provider :
                 (rowData.icons && rowData.icons.length === 1 && rowData.icons[0].slot === "atomic" ? atomicKey :
-                (rowData.control_kind === "list-row" ? listKey : key)))
+                (rowData.control_kind === "list-row" ? listKey : key))))
+            Component {
+                id: passiveVector
+                Image {
+                    objectName: "native-passive-icon-" + cell.rowData.node
+                    readonly property string canonicalAssetName: cell.rowData.asset
+                    readonly property bool nativeGlyphReady: status === Image.Ready
+                    source: root.glyphUrl(cell.rowData.svg,cell.rowData.ink)
+                    fillMode: Image.PreserveAspectFit
+                    sourceSize.width: width
+                    sourceSize.height: height
+                    Accessible.ignored: true
+                }
+            }
+            Component {
+                id: passiveIcon
+                Icon {
+                    objectName: "native-passive-icon-" + cell.rowData.node
+                    name: cell.rowData.asset
+                    Accessible.ignored: true
+                }
+            }
             Component {
                 id: provider
                 Item {
@@ -147,14 +173,34 @@ Item {
                     }
                     Repeater {
                         model: cell.rowData.icons || []
-                        Icon {
+                        Loader {
+                            id: iconCell
                             required property var modelData
-                            objectName: "native-icon-" + modelData.node
                             x: modelData.rect[0]; y: modelData.rect[1]
                             width: modelData.rect[2]; height: modelData.rect[3]
-                            name: modelData.asset
                             opacity: cell.rowData.enabled ? (measured.held ? 0.6 : 1) : 0.4
-                            Accessible.ignored: true
+                            sourceComponent: modelData.svg ? vectorGlyph : stockGlyph
+                            Component {
+                                id: stockGlyph
+                                Icon {
+                                    objectName: "native-icon-" + iconCell.modelData.node
+                                    name: iconCell.modelData.asset
+                                    Accessible.ignored: true
+                                }
+                            }
+                            Component {
+                                id: vectorGlyph
+                                Image {
+                                    objectName: "native-icon-" + iconCell.modelData.node
+                                    readonly property string canonicalAssetName: iconCell.modelData.asset
+                                    readonly property bool nativeGlyphReady: status === Image.Ready
+                                    source: root.glyphUrl(iconCell.modelData.svg,iconCell.modelData.ink)
+                                    fillMode: Image.PreserveAspectFit
+                                    sourceSize.width: width
+                                    sourceSize.height: height
+                                    Accessible.ignored: true
+                                }
+                            }
                         }
                     }
                     Repeater {

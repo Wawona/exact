@@ -124,7 +124,7 @@ fn platform_icons<C: Calls>(s: &WatchSession<WatchBandCalls<C>>, control: u32,
         if !s.host().native_caption_visible(child){continue;}
         if let Some(source)=s.host().companion().nodes.get(&child).and_then(|n|n.image_source.as_deref()) {
             let symbol=source.strip_prefix("symbol:").ok_or("unsupported native grid image")?;
-            let asset=exact_asteroid::qt::native_symbol(symbol)
+            let asset=exact_asteroid::qt::native_glyph(symbol)
                 .ok_or_else(||format!("no verified AsteroidOS native icon mapping for {symbol}"))?;
             let icon=snapshot.window_frame(child).ok_or("missing native icon layout")?;
             candidates.push(IconCandidate{node:child,asset,rect:relative_icon_rect(owner,icon)});
@@ -200,14 +200,22 @@ fn scene<C: Calls>(s: &mut WatchSession<WatchBandCalls<C>>, mode: Mode, clock: &
             };
             Ok(json!({"kind":kind,"node":row.target.node,"generation":row.target.generation,"label":row.label,"enabled":row.enabled,"checked":checked}))
         },
-        NativeListItem::Unsupported{kind,..}=>Err(format!("unsupported {kind}")),
+        NativeListItem::Unsupported{node,kind}=>{
+            if effective==Mode::Scroll && s.host().snapshot().name(node).is_none_or(|name|name.is_empty()) {
+                if let Some(asset)=s.host().companion().nodes.get(&node).and_then(|m|m.image_source.as_deref())
+                    .and_then(|src|src.strip_prefix("symbol:")).and_then(exact_asteroid::qt::native_glyph){
+                    return Ok(json!({"kind":"icon","node":node,"label":"","asset":asset,"svg":exact_asteroid::qt::canonical_svg(asset)}));
+                }
+            }
+            Err(format!("unsupported {kind}"))
+        },
     }).collect::<Result<Vec<_>,_>>()?;
     let mut rows = rows;
     if let Some(geometry) = geometry {
         for (row, (rect, scrolling)) in rows.iter_mut().zip(geometry) {
             row["scrolling"]=json!(scrolling);
             row["rect"] = json!([rect.x, rect.y, rect.w, rect.h]);
-            if row["kind"]=="native-view"{continue;}
+            if row["kind"]=="native-view"||row["kind"]=="icon"{continue;}
             let node = row["node"].as_u64().ok_or("grid node missing")? as u32;
             // Keep native accessible name separate from the visible Contract text.
             let caption = exact_asteroid::reference_paint::label(s.host().snapshot(), node);
@@ -246,12 +254,17 @@ fn scene<C: Calls>(s: &mut WatchSession<WatchBandCalls<C>>, mode: Mode, clock: &
                 Rect{x:r.x-rect.x,y:r.y-rect.y,w:r.w,h:r.h}
             }).collect::<Vec<_>>();
             let icons=platform_icons(s,node,rect,&caption_rects)?;
+            if icons.iter().any(|i|i.slot==exact_asteroid::qt::NativeIconSlot::Atomic && exact_asteroid::qt::canonical_svg(i.icon.asset).is_some()) {
+                return Err("canonical SVG requires measured native icon geometry, not a stock atomic IconButton".into());
+            }
             row["icons"]=json!(icons.iter().map(|admitted|{
                 use exact_asteroid::qt::NativeIconSlot::*;
                 let i=admitted.icon;
                 let slot=match admitted.slot{Atomic=>"atomic",Leading=>"leading",Trailing=>"trailing",Measured=>"measured"};
                 let r=i.rect;
-                json!({"node":i.node,"asset":i.asset,"slot":slot,
+                let svg=exact_asteroid::qt::canonical_svg(i.asset);
+                json!({"node":i.node,"asset":i.asset,"slot":slot,"svg":svg,
+                    "ink":s.host().palette_at(i.node).text_ink(s.host().snapshot(),i.node).map(|rgba|format!("#{:02x}{:06x}",rgba&255,rgba>>8)),
                     "rect":if admitted.slot==Atomic{Value::Null}else{json!([r.x,r.y,r.w,r.h])}})
             }).collect::<Vec<_>>());
             // Compatibility receipt for archived single-icon native lab

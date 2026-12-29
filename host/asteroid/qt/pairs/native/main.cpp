@@ -638,6 +638,25 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
             QJsonArray mounts;
             for(const auto &entry:bridge.rows()){
                 const auto row=entry.toMap();
+                // Wait for the native Qt SVG decoder to complete; a scene
+                // cannot be acknowledged with a missing canonical glyph.
+                const auto verifyVector=[&](const QString &name)->int{
+                    auto *image=findVisualItem(view.rootObject(),name);
+                    if(!image)return 0;
+                    if(image->property("nativeGlyphReady").toBool())return 1;
+                    return image->property("status").toInt()==3?-1:0;
+                };
+                if(row.value("kind").toString()=="icon"&&!row.value("svg").toString().isEmpty()){
+                    int ready=verifyVector(QStringLiteral("native-passive-icon-")+row.value("node").toString());
+                    if(ready<0){qCritical()<<"native canonical passive icon decode refused";app.exit(26);return;}
+                    if(!ready)return;
+                }
+                for(const auto &spec:row.value("icons").toList()){
+                    const auto glyph=spec.toMap();if(glyph.value("svg").toString().isEmpty())continue;
+                    int ready=verifyVector(QStringLiteral("native-icon-")+glyph.value("node").toString());
+                    if(ready<0){qCritical()<<"native canonical row icon decode refused";app.exit(26);return;}
+                    if(!ready)return;
+                }
                 if(row.value("kind").toString()!="native-view")continue;
                 auto *mount=findVisualItem(view.rootObject(),QStringLiteral("native-view-")+row.value("node").toString());
                 if(!mount || !mount->property("providerReady").toBool()){
@@ -725,7 +744,7 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
             QVariantMap chosen;
             for(const auto &candidate: rows){
                 const auto row=candidate.toMap();
-                if(row.value("kind").toString()!="text" && row.value("label").toString()==label){chosen=row;break;}
+                if(row.value("kind").toString()!="text" && row.value("kind").toString()!="icon" && row.value("label").toString()==label){chosen=row;break;}
             }
             if(chosen.isEmpty() && (label=="." || label=="<" || label=="C")){
                 // Compact profile exposes the same shared semantic command on
@@ -754,6 +773,31 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
             for(const auto &candidate:bridge.rows()){
                 const auto row=candidate.toMap();
                 if(row.value("kind").toString()=="text") continue;
+                if(row.value("kind").toString()=="icon"){
+                    auto *icon=findVisualItem(view.rootObject(),QStringLiteral("native-passive-icon-")+row.value("node").toString());
+                    const auto r=row.value("rect").toList();
+                    const bool vector=!row.value("svg").toString().isEmpty();
+                    const bool glyphOk=icon && (vector?(icon->property("canonicalAssetName").toString()==row.value("asset").toString()
+                        && icon->property("nativeGlyphReady").toBool()):icon->property("name").toString()==row.value("asset").toString());
+                    if(!glyphOk || r.size()!=4){
+                        qCritical()<<"missing actual native passive icon";app.exit(26);return;
+                    }
+                    auto bounds=icon->mapRectToScene(QRectF(0,0,icon->width(),icon->height()));
+                    double x=r[0].toDouble(),y=r[1].toDouble();
+                    if(row.value("scrolling").toBool()){
+                        const auto port=bridge.scrollPort();const auto clip=port.value("rect").toList();
+                        if(clip.size()!=4){app.exit(26);return;}
+                        x+=clip[0].toDouble();y+=clip[1].toDouble()-port.value("offset").toDouble();
+                    }
+                    auto *iface=QAccessible::queryAccessibleInterface(icon);
+                    if(bounds.isEmpty()||qAbs(bounds.x()-x)>0.1||qAbs(bounds.y()-y)>0.1
+                        ||qAbs(bounds.width()-r[2].toDouble())>0.1||qAbs(bounds.height()-r[3].toDouble())>0.1
+                        ||(iface && (iface->role()==QAccessible::Button || !iface->text(QAccessible::Name).isEmpty()))){
+                        qCritical()<<"native stock passive icon geometry or AX mismatch"<<bounds<<r;app.exit(26);return;
+                    }
+                    qInfo()<<"native stock decorative icon fits"<<row.value("asset").toString()<<bounds;
+                    continue;
+                }
                 if(row.value("kind").toString()=="native-view"){
                     // Fixture-specific verification stays here, outside the
                     // reusable native provider admission and acknowledgement.
@@ -815,10 +859,15 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
                     }
                     auto *icon=findVisualItem(item,QStringLiteral("native-icon-")+iconSpec.value("node").toString());
                     const auto ir=iconSpec.value("rect").toList();
-                    if(!icon || ir.size()!=4 || qAbs(icon->x()-ir[0].toDouble())>0.1 || qAbs(icon->y()-ir[1].toDouble())>0.1
+                    const bool vector=!iconSpec.value("svg").toString().isEmpty();
+                    const auto glyphOk=icon && (vector?(icon->property("canonicalAssetName").toString()==iconSpec.value("asset").toString()
+                        && icon->property("nativeGlyphReady").toBool()):icon->property("name").toString()==iconSpec.value("asset").toString());
+                    const auto position=icon?item->mapFromScene(icon->mapToScene(QPointF(0,0))):QPointF();
+                    if(!glyphOk || ir.size()!=4 || qAbs(position.x()-ir[0].toDouble())>0.1 || qAbs(position.y()-ir[1].toDouble())>0.1
                         || qAbs(icon->width()-ir[2].toDouble())>0.1 || qAbs(icon->height()-ir[3].toDouble())>0.1){
-                        qCritical()<<"native measured icon geometry mismatch";app.exit(26);return;
+                        qCritical()<<"native measured icon geometry or glyph provenance mismatch"<<iconSpec.value("asset").toString();app.exit(26);return;
                     }
+                    if(vector)qInfo()<<"actual native Qt Image decoded canonical Exact vector"<<iconSpec.value("asset").toString();
                     qInfo()<<"native icon fits"<<iconSpec.value("asset").toString()<<icon->mapRectToScene(QRectF(0,0,icon->width(),icon->height()));
                 }
                 // Actual native glyph dimensions, not merely shared metadata.
@@ -876,7 +925,7 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
             for(const auto &candidate:bridge.rows()){
                 const auto row=candidate.toMap();
                 const auto r=row.value("rect").toList();
-                if(row.value("kind").toString()!="text" && (r.size()!=4 || r[0].toInt()<boundary || r[1].toInt()<boundary)){
+                if(row.value("kind").toString()!="text" && row.value("kind").toString()!="icon" && (r.size()!=4 || r[0].toInt()<boundary || r[1].toInt()<boundary)){
                     qCritical()<<"app touch overlaps explicitly reserved native gesture strip";app.exit(22);return;
                 }
             }

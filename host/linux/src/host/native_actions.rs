@@ -177,6 +177,25 @@ where
             && self.snapshot.item(node).is_some_and(|item| Kind::of(item.node.kind)==Some(Kind::Button))
     }
 
+    /// A dormant authored hidden/display-none owner (or ancestor) cannot
+    /// claim an independent scroll port or hit region even if its paint record
+    /// has not yet retired. Do not infer hidden state from empty geometry.
+    pub fn native_authored_hidden(&self,node:u32)->bool {
+        let mut current=Some(node);
+        while let Some(id)=current {
+            if self.snapshot.row::<Authored>(id).is_some_and(|(r,_)|r.state & (state::HIDDEN|state::DISPLAYNONE)!=0){return true;}
+            current=self.snapshot.parent(id);
+        }
+        false
+    }
+
+    /// True for an actual authored semantic list occurrence, independent of
+    /// whether its clip is a passive intrinsic list or a live scroll owner.
+    pub fn native_semantic_list(&self,node:u32)->bool {
+        self.snapshot.role(node)==Some(Role::List)
+            || self.companion.nodes.get(&node).is_some_and(|m|m.semantic_tag.as_deref()==Some("list"))
+    }
+
     /// True for an actual visible button under an authored semantic list.
     /// A presenter may use the platform's stock list-row control while retaining
     /// the exact owner, caption, accessory and scroll geometry.
@@ -184,8 +203,7 @@ where
         if !self.native_projection_visible(node,false){return false;}
         let mut parent=self.snapshot.parent(node);
         while let Some(id)=parent {
-            if self.snapshot.role(id)==Some(Role::List)
-                || self.companion.nodes.get(&id).is_some_and(|m|m.semantic_tag.as_deref()==Some("list"))
+            if self.native_semantic_list(id)
             {return true;}
             parent=self.snapshot.parent(id);
         }

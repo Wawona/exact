@@ -91,10 +91,40 @@ impl<C:Calls,H:Http> WatchSession<C,H>{
             visual.push((node,rect));
             false
         });
-        let [port]=staged.scrollers.as_slice() else{
-            let ports=staged.scrollers.iter().map(|p|(p.node,p.port,p.content,p.offset)).collect::<Vec<_>>();
-            return Err(format!("native scroll requires precisely one measured vertical port, observed {ports:?}"));
+        // A grouped, intrinsic eager list can carry a passive clip and report
+        // a SCROLLS flag even though it has no independent scroll range.
+        // The *unclipped* layout height, not the viewport-intersected paint
+        // rectangle, determines its range. Keep exactly one top-level
+        // owner; never convert an actually scrollable nested list or another
+        // root scroll into the same native port.
+        let snapshot=self.host.snapshot();
+        let descendant=|node:u32,ancestor:u32|{
+            let mut parent=snapshot.parent(node);
+            while let Some(id)=parent {
+                if id==ancestor{return true;}
+                parent=snapshot.parent(id);
+            }
+            false
         };
+        let active_ports=staged.scrollers.iter().filter(|p|!(p.port.is_empty() && p.content==0. && p.offset==0.
+            && self.host.native_authored_hidden(p.node)
+            && snapshot.item(p.node).is_some_and(|item|item.node.width==0. && item.node.height==0.)))
+            .collect::<Vec<_>>();
+        let root_ports=active_ports.iter().copied().filter(|p|!active_ports.iter()
+            .any(|other|other.node!=p.node && descendant(p.node,other.node))).collect::<Vec<_>>();
+        let [port]=root_ports.as_slice() else{
+            let ports=staged.scrollers.iter().map(|p|(p.node,p.port,p.content,p.offset)).collect::<Vec<_>>();
+            return Err(format!("native scroll requires exactly one root vertical port, observed {ports:?}"));
+        };
+        for nested in active_ports.iter().copied().filter(|p|p.node!=port.node){
+            let role_list=self.host.native_semantic_list(nested.node);
+            let raw_height=snapshot.item(nested.node).map(|item|item.node.height).ok_or("missing nested scroll occurrence")?;
+            if !role_list || !descendant(nested.node,port.node) || !raw_height.is_finite()
+                || !nested.content.is_finite() || nested.content>raw_height || nested.offset!=0. {
+                return Err(format!("nested native scroll has independent range or unsupported clip: node={} raw={} content={} offset={}",
+                    nested.node,raw_height,nested.content,nested.offset));
+            }
+        }
         if !self.safe_native_rect(port.port) || !port.content.is_finite() || port.content<0.
             || !port.offset.is_finite() || port.offset<0. {
             return Err("native scroll port outside safe region or invalid extent".into());
@@ -116,14 +146,18 @@ impl<C:Calls,H:Http> WatchSession<C,H>{
         let model_nodes=model.items.iter().filter_map(|item|match item{
             NativeListItem::Text{node,..}=>Some(*node),
             NativeListItem::Action(a)=>Some(a.target.node),
-            _=>None
+            NativeListItem::Unsupported{node,..}=>Some(*node)
         }).collect::<BTreeSet<_>>();
         let content_bounds=Rect{x:0,y:0,w:port.port.w,h:port.content.ceil() as i32};
         for item in &model.items {
             let (node,action)=match item {
                 NativeListItem::Text{node,..}=>(*node,false),
                 NativeListItem::Action(row) if matches!(row.kind,NativeActionKind::Command)=>(row.target.node,true),
-                _=>return Err("unsupported native scroll item".into())
+                NativeListItem::Unsupported{node,..} if self.host.native_caption_visible(*node)
+                    && snapshot.name(*node).is_none_or(|name|name.is_empty())
+                    && self.host.companion().nodes.get(node).and_then(|m|m.image_source.as_deref())
+                        .and_then(|src|src.strip_prefix("symbol:")).and_then(crate::qt::native_glyph).is_some()=>(*node,false),
+                _=>return Err(format!("unsupported native scroll item {item:?}"))
             };
             let scrolling=in_port(node);
             let (x,y,w,h)=snapshot.window_frame(node).ok_or("missing native scroll item layout")?;
@@ -259,6 +293,64 @@ mod tests{
           button press=choose(n) aria-label=`Choose ${n}` width="100%" height=40:
             text `${n}`
 "#;
+    #[test]
+    fn intrinsic_nested_list_is_not_a_second_scroll_owner_but_active_range_is_refused(){
+        let source=r#"component App:
+  state chosen = 0
+  action choose(n: number):
+    chosen = n
+  view:
+    column width="100%" height="100%" box-sizing="border-box" padding-top="env(safe-area-inset-top)" padding-right="env(safe-area-inset-right)" padding-bottom="env(safe-area-inset-bottom)" padding-left="env(safe-area-inset-left)":
+      scroll width="100%" flex=1 min-height=0:
+        list listStyle="inset-grouped" flex="none" overflow-y="hidden" width="100%":
+          section:
+            for n in [0,1,2,3,4,5,6,7,8,9] key=n:
+              button press=choose(n) aria-label=`Choose ${n}` width="100%" height=40:
+                text `${n}`
+      scroll display="none" width="100%" flex=1 min-height=0:
+        text "Dormant"
+"#;
+        let region=WatchRegion::unobstructed(WatchViewport::default());
+        let mut session=WatchSession::boot_safe(contract::compile(source).unwrap(),"/",(),(),region.clone(),(40,32)).unwrap();
+        let first=session.stage_native_scroll_scene().unwrap();
+        assert!(first.target.content_height>first.target.port.h as f32);
+        assert_eq!(first.rows.iter().filter(|r|r.scrolling).count(),10);
+        let last=first.rows.last().unwrap();
+        assert!(matches!(&last.item,NativeListItem::Action(a) if a.label=="Choose 9"));
+        assert!(!first.model.items.iter().any(|r|matches!(r,NativeListItem::Text{label,..}if label=="Dormant")));
+        session.acknowledge_native_list(first.model.scene).unwrap();
+        let limit=f64::from(first.target.content_height-first.target.port.h as f32);
+        assert_eq!(session.native_scroll(first.model.scene,first.target.node,first.target.generation,limit).unwrap(),NativeActionResult::Applied);
+        let next=session.stage_native_scroll_scene().unwrap();
+        assert_eq!(next.rows.len(),10);
+        let nested_active=source.replace("flex=\"none\" overflow-y=\"hidden\"","height=60 overflow-y=\"auto\"");
+        let mut nested=WatchSession::boot_safe(contract::compile(&nested_active).unwrap(),"/",(),(),region.clone(),(40,32)).unwrap();
+        assert!(nested.stage_native_scroll_scene().unwrap_err().contains("independent range"));
+        let two_roots=source.replace("display=\"none\" ","");
+        let mut sibling=WatchSession::boot_safe(contract::compile(&two_roots).unwrap(),"/",(),(),region,(40,32)).unwrap();
+        assert!(sibling.stage_native_scroll_scene().unwrap_err().contains("exactly one root"));
+    }
+
+    #[test]
+    fn known_decorative_standalone_symbol_retains_passive_geometry_and_unknown_or_named_refuses(){
+        let source=r#"component App:
+  view:
+    scroll width="100%" height="100%":
+      image "symbol:display" alt="" width=20 height=20
+      text "No session preview yet" height=30
+"#;
+        let region=WatchRegion::unobstructed(WatchViewport::parse("240x240","square").unwrap());
+        let mut session=WatchSession::boot_safe(contract::compile(source).unwrap(),"/",(),(),region.clone(),(40,32)).unwrap();
+        let scene=session.stage_native_scroll_scene().unwrap();
+        let icon=scene.rows.iter().find(|r|matches!(r.item,NativeListItem::Unsupported{..})).unwrap();
+        assert_eq!((icon.rect.w,icon.rect.h),(20,20));
+        assert!(icon.scrolling);
+        for bad in [source.replace("symbol:display","symbol:bell"),source.replace("alt=\"\"","alt=\"Meaningful image\"")] {
+            let mut session=WatchSession::boot_safe(contract::compile(&bad).unwrap(),"/",(),(),region.clone(),(40,32)).unwrap();
+            assert!(session.stage_native_scroll_scene().unwrap_err().contains("unsupported native scroll item"));
+        }
+    }
+
     #[test]
     fn shared_scroll_admits_real_port_and_refuses_offscreen_action_until_ack(){
         let plan=contract::compile(FIXTURE).unwrap();

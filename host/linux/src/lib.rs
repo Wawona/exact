@@ -73,6 +73,8 @@ pub use host::{After, Calls, Host, Http, Keyboard, Leave, Pictures, Search, TOUC
 pub use exact_scene::text::{AxisOffer as NativeAxisOffer, Measurement as NativeTextMeasurement, ResolvedStyle as NativeResolvedTextStyle, StyledPlatform as NativeTextPlatform};
 /// The toolkit's actual text metrics in logical points.
 pub use exact_scene::Metrics as NativeTextMetrics;
+/// Canonical Exact glyph geometry for native toolkit decoders without a stock symbol.
+pub use exact_schema::symbol_path as canonical_symbol_path;
 #[cfg(feature = "native-actions")]
 pub use host::{NativeActionKind, NativeActionModel, NativeActionRequest, NativeActionResult, NativeActionRow, NativeActionTarget, NativeSceneIdentity, NativeListItem, NativeListModel};
 pub use keys::{Held, Key, Keys};
