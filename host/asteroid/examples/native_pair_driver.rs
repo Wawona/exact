@@ -216,7 +216,7 @@ fn run<C:Calls>(calls:C,mut registry:ProviderRegistry) -> Result<(), String> {
         Err(std::env::VarError::NotPresent) => WatchRegion::unobstructed(viewport),
         Err(_) => return Err("non-UTF8 native gesture boundary".into()),
     };
-    let mut session = WatchSession::boot_banded(plan, "/", calls, (), region, (40, 32))
+    let mut session = WatchSession::boot_native_banded(plan, "/", calls, (), region, (40, 32))
         .map_err(|e| format!("shared watch boot refused: {e}"))?;
     match std::env::var("EXACT_WATCH_NATIVE_APPEARANCE").as_deref(){
         Ok("dark")=>session.set_native_dark(true)?,

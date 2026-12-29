@@ -378,10 +378,27 @@ impl<C: Calls, H: Http> Host<C, H> {
         identity: &'static str,
         edges: [f32;4],
     ) -> Result<Self,String> {
+        Self::boot_on_platform_safe_with_drawn_bars(plan, url, calls, http, size, identity, edges, false)
+    }
+
+    /// Safe-area boot for a presenter that draws the authored route bars rather
+    /// than installing a separate native navigation bar over them. Set the
+    /// policy before the first route and keep the old default for other hosts.
+    pub fn boot_on_platform_safe_with_drawn_bars(
+        plan: Plan,
+        url: &str,
+        calls: C,
+        http: H,
+        size: (u32,u32),
+        identity: &'static str,
+        edges: [f32;4],
+        drawn_bars: bool,
+    ) -> Result<Self,String> {
         let mut result = Ok(());
         let links = exact_core_link::dynamic_images(StyleColumn::Neutral);
         let mut host = Self::start_measured(plan,(1,url,|engine| {
             engine.set_host_platform(Some(identity));
+            engine.set_drawn_bars(drawn_bars);
             let mut sample = engine.viewport_sample();
             sample.safe_area = SafeAreaInsets { top:edges[0],right:edges[1],bottom:edges[2],left:edges[3] };
             result = match engine.resize_with_sample(sample) {
