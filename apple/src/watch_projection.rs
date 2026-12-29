@@ -41,6 +41,49 @@ struct Row {
     back: bool,
     y: f32,
     width: f32,
+    chrome: Option<ChromeLane>,
+}
+// ChromeItem.flags bit 0 is the shared native leading/trailing role. Never
+// infer a toolbar from an ordinary pair of body buttons or a product name.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ChromeLane {
+    Leading,
+    Trailing,
+}
+impl ChromeLane {
+    fn from_flags(flags: u32) -> Self {
+        if flags & 1 == 0 {
+            Self::Leading
+        } else {
+            Self::Trailing
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RowFit {
+    Full,
+    Pair,
+    ChromePair,
+}
+impl RowFit {
+    fn paired(self) -> bool {
+        self != Self::Full
+    }
+    fn group_width(self, safe: f32) -> f32 {
+        match self {
+            Self::Pair => 92.0,
+            Self::Full | Self::ChromePair => safe,
+        }
+    }
+    // WatchKit's controller is scrollable as a whole; this is an honest
+    // fallback content header, NOT an arbitrary system-status-bar item.
+    fn spacer(self, safe: f32) -> f32 {
+        if self == Self::ChromePair {
+            (safe - 2.0 * 44.0 - 2.0 * 4.0).max(0.0)
+        } else {
+            0.0
+        }
+    }
 }
 // Public WatchKit reports these measurements. Rust's native presentation
 // policy computes group/control dimensions once; Swift binds them verbatim.
@@ -112,8 +155,9 @@ impl WatchMetrics {
     }
 }
 impl Row {
-    fn wire(&self, metrics: WatchMetrics, measure: Measure, pair: bool) -> Result<Value, String> {
+    fn wire(&self, metrics: WatchMetrics, measure: Measure, fit: RowFit) -> Result<Value, String> {
         let safe = metrics.usable_width()?;
+        let pair = fit.paired();
         let caption = matches!(self.action, "label" | "toggle");
         let font = if caption {
             metrics.caption_font
@@ -121,7 +165,7 @@ impl Row {
             metrics.action_font
         };
         let (group_width, text_width, padding, min_height) = if pair {
-            (92.0f32.min(safe), 44.0, 0.0, 44.0)
+            (fit.group_width(safe), 44.0, 0.0, 44.0)
         } else if self.action == "toggle" {
             (safe, (safe - 64.0).max(24.0), 12.0, 44.0)
         } else if self.action == "label" {
@@ -149,7 +193,7 @@ impl Row {
             "action":self.action,"enabled":self.enabled,"toggle":self.checked,
             "selected":self.selected,"options":self.options,"navigationBack":self.back,
             "layout":{"width":group_width,"height":height,"textWidth":text_width,
-              "font":if caption{"footnote"}else{"subheadline"},"buttonSize":44.0,"buttonCornerRadius":22.0,"symbolSize":19.0}}),
+              "font":if caption{"footnote"}else{"subheadline"},"buttonSize":44.0,"buttonCornerRadius":22.0,"symbolSize":19.0,"spacerWidth":fit.spacer(safe),"chromeFallback":fit==RowFit::ChromePair}}),
         )
     }
 }
@@ -316,6 +360,7 @@ impl<'a> Projection<'a> {
             back: false,
             y: node.y,
             width: node.width,
+            chrome: None,
         };
         self.rows.push(row);
         Ok(self.rows.last_mut().unwrap())
@@ -590,8 +635,7 @@ impl<'a> Projection<'a> {
                     .iter()
                     .map(|(_, value)| value)
                     .filter(|(r, _)| {
-                        !known.contains(&r.node)
-                            && r.node != chrome.back
+                        r.node != chrome.back
                             && self.scene.native_chrome_control_exposed(r.node)
                             && r.route == route.node
                             && r.header == chrome.header
@@ -611,18 +655,32 @@ impl<'a> Projection<'a> {
                         fields[0].into()
                     };
                     if !title.is_empty() {
-                        self.append(
-                            r.node,
-                            Content {
-                                body: title,
-                                icon: fields[1]
-                                    .strip_prefix("symbol:")
-                                    .unwrap_or(fields[1])
-                                    .into(),
-                                ..Content::default()
-                            },
-                            "press",
-                        )?;
+                        let icon = fields[1]
+                            .strip_prefix("symbol:")
+                            .unwrap_or(fields[1])
+                            .to_owned();
+                        // Exactly one rendering for every admitted target. A
+                        // covered header may be absent from body traversal.
+                        // When visible, retain its native paint measurements.
+                        if let Some(index) = body.iter().position(|row| row.id == r.node) {
+                            let mut row = body.remove(index);
+                            row.chrome = Some(ChromeLane::from_flags(r.flags));
+                            if row.icon.is_empty() {
+                                row.icon = icon;
+                            }
+                            self.rows.push(row);
+                        } else {
+                            let row = self.append(
+                                r.node,
+                                Content {
+                                    body: title,
+                                    icon,
+                                    ..Content::default()
+                                },
+                                "press",
+                            )?;
+                            row.chrome = Some(ChromeLane::from_flags(r.flags));
+                        }
                     }
                 }
             }
@@ -644,11 +702,24 @@ impl<'a> Projection<'a> {
         if !self.rows.iter().all(|row| unique.insert(row.id)) {
             return Err("Duplicate native watch target".into());
         }
-        let mut rows: Vec<Vec<&Row>> = Vec::new();
+        let safe = metrics.usable_width()?;
+        let chrome_pair = compact_chrome_pair(&self.rows, safe);
+        let mut rows: Vec<(RowFit, Vec<&Row>)> = Vec::new();
         for r in &self.rows {
-            if let Some(last) = rows.last_mut() {
-                if metrics.usable_width()? >= 92.0
+            if let Some([leading, trailing]) = chrome_pair {
+                if r.id == leading.id || r.id == trailing.id {
+                    if r.id == leading.id {
+                        rows.push((RowFit::ChromePair, vec![leading, trailing]));
+                    }
+                    continue;
+                }
+            }
+            if let Some((fit, last)) = rows.last_mut() {
+                if *fit == RowFit::Full
+                    && safe >= 92.0
                     && last.len() == 1
+                    && last[0].chrome.is_none()
+                    && r.chrome.is_none()
                     && last[0].icon_only
                     && r.icon_only
                     && last[0].action == "press"
@@ -660,11 +731,12 @@ impl<'a> Projection<'a> {
                     && r.width <= 48.0
                     && (last[0].y - r.y).abs() < 1.0
                 {
+                    *fit = RowFit::Pair;
                     last.push(r);
                     continue;
                 }
             }
-            rows.push(vec![r]);
+            rows.push((RowFit::Full, vec![r]));
         }
         if rows.len() > MAX_ROWS {
             return Err("Watch row limit".into());
@@ -675,10 +747,10 @@ impl<'a> Projection<'a> {
             .or_else(|| self.scene.document_title(|| &self.ids).map(str::to_owned));
         let native_rows = rows
             .iter()
-            .map(|group| {
+            .map(|(fit, group)| {
                 group
                     .iter()
-                    .map(|r| r.wire(metrics, measure, group.len() == 2))
+                    .map(|r| r.wire(metrics, measure, *fit))
                     .collect::<Result<Vec<_>, _>>()
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -687,6 +759,30 @@ impl<'a> Projection<'a> {
             "metrics":{"viewportWidth":metrics.viewport_width,"contentWidth":metrics.content_width,"leadingMargin":metrics.leading_margin,"trailingMargin":metrics.trailing_margin,"safeWidth":metrics.usable_width()?,"actionFont":metrics.action_font,"captionFont":metrics.caption_font}}),
         )
     }
+}
+// Only an unambiguous pair of actual chrome symbol commands fits a compact
+// native content header. Other chrome remains as accessible full-width rows;
+// never drop a command, truncate a title, or synthesize a system toolbar.
+fn compact_chrome_pair(rows: &[Row], safe: f32) -> Option<[&Row; 2]> {
+    // 44pt targets and the 4pt gaps around a native spacer.
+    if safe < 96.0 {
+        return None;
+    }
+    let mut leading = None;
+    let mut trailing = None;
+    for row in rows.iter().filter(|row| row.chrome.is_some()) {
+        if row.back || row.action != "press" || row.icon.is_empty() {
+            return None;
+        }
+        let slot = match row.chrome? {
+            ChromeLane::Leading => &mut leading,
+            ChromeLane::Trailing => &mut trailing,
+        };
+        if slot.replace(row).is_some() {
+            return None;
+        }
+    }
+    Some([leading?, trailing?])
 }
 fn parse_chrome(mut bytes: &str) -> Result<[&str; 3], String> {
     let mut fields = [""; 3];
@@ -728,4 +824,82 @@ pub unsafe extern "C" fn exact_watch_projection(
     }
     *count = held.watch_projection.len();
     held.watch_projection.as_ptr()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn command(id: u32, chrome: Option<ChromeLane>, icon: &str) -> Row {
+        Row {
+            id,
+            generation: 1,
+            parent: Some(1),
+            title: "Command".into(),
+            name: "Command".into(),
+            icon: icon.into(),
+            tint: None,
+            ink: 0,
+            fill: None,
+            action: "press",
+            enabled: true,
+            checked: None,
+            selected: false,
+            options: Vec::new(),
+            icon_only: !icon.is_empty(),
+            back: false,
+            y: 0.0,
+            width: 34.0,
+            chrome,
+        }
+    }
+
+    #[test]
+    fn native_chrome_lanes_are_explicit_and_ordered() {
+        assert_eq!(ChromeLane::from_flags(0b10), ChromeLane::Leading);
+        assert_eq!(ChromeLane::from_flags(0b11), ChromeLane::Trailing);
+        let rows = [
+            command(2, Some(ChromeLane::Trailing), "ellipsis"),
+            command(3, None, "star"),
+            command(1, Some(ChromeLane::Leading), "plus"),
+        ];
+        let [leading, trailing] = compact_chrome_pair(&rows, 158.0).unwrap();
+        assert_eq!([leading.id, trailing.id], [1, 2]);
+    }
+
+    #[test]
+    fn native_pair_refuses_ambiguous_or_unsafe_chrome() {
+        let body = [command(1, None, "plus"), command(2, None, "ellipsis")];
+        assert!(compact_chrome_pair(&body, 158.0).is_none());
+        let duplicate = [
+            command(1, Some(ChromeLane::Trailing), "plus"),
+            command(2, Some(ChromeLane::Trailing), "ellipsis"),
+        ];
+        assert!(compact_chrome_pair(&duplicate, 158.0).is_none());
+        let mut valid = [
+            command(1, Some(ChromeLane::Leading), "plus"),
+            command(2, Some(ChromeLane::Trailing), "ellipsis"),
+        ];
+        assert!(compact_chrome_pair(&valid, 95.0).is_none());
+        valid[0].back = true;
+        assert!(compact_chrome_pair(&valid, 158.0).is_none());
+        valid[0].back = false;
+        valid[1].action = "text";
+        assert!(compact_chrome_pair(&valid, 158.0).is_none());
+        valid[1].action = "press";
+        valid[1].icon.clear();
+        assert!(compact_chrome_pair(&valid, 158.0).is_none());
+    }
+
+    #[test]
+    fn native_chrome_geometry_keeps_44pt_targets_and_uses_safe_width() {
+        for safe in [96.0, 158.0, 204.0] {
+            let fit = RowFit::ChromePair;
+            assert_eq!(fit.group_width(safe), safe);
+            assert_eq!(fit.spacer(safe) + 2.0 * 44.0 + 2.0 * 4.0, safe);
+        }
+        assert_eq!(RowFit::Pair.group_width(158.0), 92.0);
+        assert_eq!(RowFit::Pair.spacer(158.0), 0.0);
+        assert_eq!(RowFit::Full.group_width(158.0), 158.0);
+    }
 }

@@ -32,6 +32,7 @@ private func measureText(
   @IBOutlet var group: WKInterfaceGroup!
   @IBOutlet var first: WKInterfaceButton!
   @IBOutlet var second: WKInterfaceButton!
+  @IBOutlet var spacer: WKInterfaceGroup!
   @IBOutlet var firstContent:WKInterfaceGroup!
   @IBOutlet var secondContent:WKInterfaceGroup!
   @IBOutlet var firstImage:WKInterfaceImage!
@@ -275,6 +276,10 @@ private func measureText(
         row.group.setContentInset(.zero)
         row.group.setBackgroundColor(.clear)
         row.group.setHorizontalAlignment(.center)
+        // Rust selects and measures this typed content-header fallback.
+        // Hiding the spacer restores the ordinary compact body pair.
+        row.spacer.setWidth(item.layout.spacerWidth)
+        row.spacer.setHidden(!item.layout.chromeFallback)
         func configure(_ button:WKInterfaceButton,_ content:WKInterfaceGroup,_ image:WKInterfaceImage,_ label:WKInterfaceLabel,_ item:WatchItem)->(() -> Void)? {
           guard let target=item.target else{return nil}
           // A documented WatchKit grouped button presents a native image in

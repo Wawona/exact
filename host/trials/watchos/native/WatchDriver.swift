@@ -27,7 +27,7 @@ struct WatchItem: Decodable, Identifiable, Sendable {
   var isField: Bool { action == "text" }
 }
 
-struct WatchLayout: Decodable,Sendable {let width,height,textWidth,buttonSize,buttonCornerRadius,symbolSize:CGFloat;let font:String}
+struct WatchLayout: Decodable,Sendable {let width,height,textWidth,buttonSize,buttonCornerRadius,symbolSize,spacerWidth:CGFloat;let font:String;let chromeFallback:Bool}
 
 struct WatchOption: Decodable, Sendable { let label,value: String; let enabled: Bool }
 
