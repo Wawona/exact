@@ -236,6 +236,7 @@ fn scene<C: Calls>(s: &mut WatchSession<WatchBandCalls<C>>, mode: Mode, clock: &
             row["font_size"] = json!(exact_asteroid::reference_paint::label_font_size(s.host().snapshot(), node));
             row["font_weight"]=json!(exact_asteroid::reference_paint::label_font_weight(s.host().snapshot(),node));
             row["wrap"]=json!(!matches!(s.host().companion().nodes.get(&node).map(|m|m.white_space),Some(1|2)));
+            row["clamp"]=json!(s.host().companion().nodes.get(&node).and_then(|m|m.paragraph.as_ref()).map_or(0,|p|p.clamp));
             row["ink"]=json!(s.host().palette_at(node).text_ink(s.host().snapshot(),node)
                 .map(|rgba|format!("#{:02x}{:06x}",rgba&255,rgba>>8)));
             row["control_kind"]=json!(if row["kind"]!="text" && s.host().native_list_row(node){"list-row"}else{"ordinary"});
@@ -265,6 +266,7 @@ fn scene<C: Calls>(s: &mut WatchSession<WatchBandCalls<C>>, mode: Mode, clock: &
                     "font_size":run.font_size,"alignment":run.alignment,
                     "font_weight":exact_asteroid::reference_paint::label_font_weight(s.host().snapshot(),run.node),
                     "wrap":!matches!(s.host().companion().nodes.get(&run.node).map(|m|m.white_space),Some(1|2)),
+                    "clamp":s.host().companion().nodes.get(&run.node).and_then(|m|m.paragraph.as_ref()).map_or(0,|p|p.clamp),
                     "ink":run.ink.map(|rgba|format!("#{:02x}{:06x}",rgba&255,rgba>>8))})
             }).collect::<Vec<_>>()).unwrap_or_default());
         }

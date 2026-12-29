@@ -84,6 +84,7 @@ Item {
                     // actual native glyph boundary when it cannot fit above
                     // the legibility floor. Keep the full accessible name.
                     elide: Text.ElideRight
+                    maximumLineCount: cell.rowData.clamp > 0 ? cell.rowData.clamp : 2147483647
                     wrapMode: cell.rowData.wrap ? Text.WordWrap : Text.NoWrap
                     clip: true
                     fontSizeMode: Text.FixedSize
@@ -164,7 +165,11 @@ Item {
                             // Rust already measured this native font against the
                             // real available width. Do not repair layout by
                             // shrinking the glyph or silently truncating it.
-                            elide: Text.ElideNone
+                            // Explicit author clamp is preserved. Strict evidence
+                            // still refuses native truncation; current Wawona
+                            // catalog has no clamp and reflows its full names.
+                            elide: modelData.clamp > 0 ? Text.ElideRight : Text.ElideNone
+                            maximumLineCount: modelData.clamp > 0 ? modelData.clamp : 2147483647
                             wrapMode: modelData.wrap ? Text.WordWrap : Text.NoWrap
                             fontSizeMode: Text.FixedSize
                             clip: true

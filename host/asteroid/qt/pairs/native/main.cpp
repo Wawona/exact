@@ -511,6 +511,28 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
                     const auto row=item.toMap();
                     if((row.value("kind").toString()=="text" && row.value("label").toString()==expected)
                         || (grid && row.value("wide").toBool() && row.value("caption").toString()==expected)) match=true;
+                    // A stock semantic list-row has an accessible name (e.g.
+                    // machine plus status), distinct from its authored caption.
+                    // Match the actual native object, not only shared row JSON.
+                    if(grid && row.value("control_kind").toString()=="list-row"
+                        && row.value("label").toString()==expected){
+                        auto *item=findVisualItem(view.rootObject(),QStringLiteral("native-action-")+row.value("node").toString());
+                        auto *iface=item?QAccessible::queryAccessibleInterface(item):nullptr;
+                        if(item && item->isVisible() && iface && iface->role()==QAccessible::Button
+                            && iface->text(QAccessible::Name)==expected){
+                            QRectF visible(0,0,view.width(),view.height());
+                            if(row.value("scrolling").toBool()){
+                                const auto pr=bridge.scrollPort().value("rect").toList();
+                                if(pr.size()!=4){qCritical()<<"native row clip unavailable";app.exit(14);return;}
+                                visible=visible.intersected(QRectF(pr[0].toDouble(),pr[1].toDouble(),pr[2].toDouble(),pr[3].toDouble()));
+                            }
+                            const auto bounds=item->mapRectToScene(QRectF(0,0,item->width(),item->height()));
+                            if(!bounds.isEmpty() && visible.contains(bounds)){
+                                match=true;
+                                qInfo()<<"verified fully visible native stock accessible row"<<expected<<bounds;
+                            }
+                        }
+                    }
                 }
             if(!match){qCritical()<<"native result mismatch, expected"<<expected;app.exit(14);return;}
             qInfo()<<"verified result"<<expected;
