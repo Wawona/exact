@@ -25,9 +25,20 @@ extension SessionView {
         top: Float(safe.top), right: Float(safe.right), bottom: Float(safe.bottom),
         left: Float(safe.left)), cover: cover ? 1 : 0)
     // The root view’s layout margins already include safe-area clearance.
-    let minimum =
+    var minimum =
       controller.viewRespectsSystemMinimumLayoutMargins
       ? controller.systemMinimumLayoutMargins : .zero
+    #if NAVIGATION && os(iOS)
+      // A sibling navigation stack can report zero at its shared edge.
+      // Give grouped cards the same system margin there as at the outer edge.
+      if #unavailable(iOS 26.0), let entry = entryByNode[node], entry.modal_group == 0,
+        splitColumnCount(entry.outlet) == 2, minimum.leading == 0 || minimum.trailing == 0
+      {
+        let margin = max(minimum.leading, minimum.trailing)
+        minimum.leading = margin
+        minimum.trailing = margin
+      }
+    #endif
     let rtl = content.effectiveUserInterfaceLayoutDirection == .rightToLeft
     let left = Float(rtl ? minimum.trailing : minimum.leading)
     let right = Float(rtl ? minimum.leading : minimum.trailing)

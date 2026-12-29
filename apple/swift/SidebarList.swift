@@ -41,13 +41,21 @@ import UIKit
     if addedTrait { highlight?.superview?.accessibilityTraits.remove(.selected) }
     highlight?.removeFromSuperview()
     highlight = nil
-    guard #available(iOS 26.0, *), let row else { return }
+    guard let row else { return }
     addedTrait = !row.accessibilityTraits.contains(.selected)
     row.accessibilityTraits.insert(.selected)
-    let traits = row.traitCollection.modifyingTraits { $0.listEnvironment = .sidebar }
+    let traits: UITraitCollection
+    let background: UIBackgroundConfiguration
+    if #available(iOS 18.0, *) {
+      traits = row.traitCollection.modifyingTraits { $0.listEnvironment = .sidebar }
+      background = .listCell()
+    } else {
+      traits = row.traitCollection
+      background = .listSidebarCell()
+    }
     var state = UICellConfigurationState(traitCollection: traits)
     state.isSelected = true
-    let config = UIBackgroundConfiguration.listCell().updated(for: state)
+    let config = background.updated(for: state)
     let plate = UIView(frame: row.bounds)
     plate.autoresizingMask = [.flexibleWidth, .flexibleHeight]
     plate.isUserInteractionEnabled = false

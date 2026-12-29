@@ -38,6 +38,9 @@ final class SplitHost {
     navigation.setNavigationBarHidden(false, animated: false)
   }
 
+  // Before the inspector API the two navigation stacks are siblings.
+  // Their selection belongs to the same sidebar for the lifetime of the pair.
+  private var releaseSidebar: [UInt64: () -> Void] = [:]
   private var columnNavs: [UInt64: UINavigationController] = [:]
   private var activeColumns: [UInt32: [UInt32]] = [:]
   private var fallbackWidths: [UInt32: [UInt32: (width: CGFloat, min: CGFloat, max: CGFloat)]] = [:]
@@ -229,6 +232,20 @@ final class SplitHost {
     {
       return
     }
+    if #unavailable(iOS 26.0) {
+      let k = key(outlet, 1)
+      if activeCols == [0, 1], let primary = view.navigation[outlet],
+        let detail = columnNavs[k], frames.count == 2, frames.allSatisfy({ !$0.isEmpty })
+      {
+        refreshSidebar(view, primary, detail, force: false)
+        releaseSidebar[k] = { [weak view, weak primary] in
+          guard let view, let primary else { return }
+          refreshSidebar(view, primary, nil, force: false)
+        }
+      } else {
+        releaseSidebar.removeValue(forKey: k)?()
+      }
+    }
     for (col, frame) in zip(activeCols, frames) {
       guard let nav = nav(outlet: outlet, column: col, in: view) else { continue }
       let host = columnContainer(nav)
@@ -298,6 +315,7 @@ final class SplitHost {
 
   private func removeNav(forKey k: UInt64) {
     guard let nav = columnNavs.removeValue(forKey: k) else { return }
+    releaseSidebar.removeValue(forKey: k)?()
     detachStack(columnContainer(nav))
   }
 }
@@ -319,3 +337,8 @@ private func shareSplitColumns<T: UIViewController>(
 private func engineSplitColumnFrames(_: some UIView, activeCols: [UInt32], height: CGFloat)
   -> [CGRect]
 { [] }
+
+// Grouped list paint is optional in a sliced host.
+private func refreshSidebar(
+  _: some UIView, _: UINavigationController, _: UINavigationController?, force: Bool
+) {}
