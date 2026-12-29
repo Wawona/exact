@@ -1,7 +1,7 @@
 # Run from the checkout root with make -f host/trials/watchos/Makefile.
 src := host/trials/watchos
 out := target/watch-trial
-app := $(out)/WatchTrial.app
+app := $(out)/ExactWatchKit.app
 target := aarch64-apple-watchos-sim
 entry ?= $(src)/Counter.contract
 driver := -I $(out) -import-objc-header apple/include/Session.h $(out)/Scene.swift $(src)/WatchDriver.swift
@@ -42,12 +42,15 @@ simulator: prepare
 	WATCHOS_DEPLOYMENT_TARGET=26.0 RUSTC_BOOTSTRAP=1 $(CARGO) rustc --locked --lib --crate-type staticlib \
 		$(WATCH_BUILD_STD) --target-dir $(out)/rust --target $(target) -p exact-apple-session
 	xcrun --sdk watchsimulator swiftc -target arm64-apple-watchos26.0-simulator \
-		$(driver) $(src)/WatchApp.swift \
-		$(out)/rust/$(target)/debug/libexact_apple_session.a -o $(app)/WatchTrial
-	cp $(src)/Info.plist $(app)
+		-module-name ExactWatchKit $(driver) $(src)/WatchKitApp.swift \
+		$(out)/rust/$(target)/debug/libexact_apple_session.a -framework WatchKit -o $(app)/ExactWatchKit
+	xcrun --sdk watchsimulator ibtool --compile $(out)/WatchKit.storyboardc $(src)/WatchKit.storyboard --target-device watch --minimum-deployment-target 26.0
+	cp $(out)/WatchKit.storyboardc/Interface.plist $(app)/Interface.plist
+	cp $(src)/WatchKitInfo.plist $(app)/Info.plist
+	xcrun strip -S $(app)/ExactWatchKit
 	codesign --force --sign - $(app)
 	codesign --verify $(app)
 
 run: simulator
 	xcrun simctl install "$(device)" $(app)
-	xcrun simctl launch --terminate-running-process "$(device)" dev.exact.trial.watchkitapp
+	xcrun simctl launch --terminate-running-process "$(device)" dev.exact.trial.watchkitnative

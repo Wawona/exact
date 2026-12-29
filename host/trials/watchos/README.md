@@ -28,3 +28,13 @@ clear, stale or wrong-kind targets, password/plain field refusal, counter
 state and style refusal passed. Native control rendering was captured.
 Actual user keyboard interaction, Wawona product integration, physical devices,
 full host-role catalogue and all other controls remain unqualified.
+
+## Native WatchKit route (December 28, 2026)
+
+The default simulator target now builds a public WatchKit-only UI with
+generated native table row projections (no SwiftUI product path). It uses
+the existing typed `WatchDriver`, not a second state model. Historical
+SwiftUI proof files are retained solely as evidence of the earlier Rust
+admission checks. See [native receipt](evidence/watchkit-native/RECEIPT.md).
+The ordinary Counter and Search fixtures are selectable using `entry=`;
+the stock table is not yet a full Exact scene presenter.

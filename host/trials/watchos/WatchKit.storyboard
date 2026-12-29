@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<document type="com.apple.InterfaceBuilder.WatchKit.Storyboard" version="3.0" toolsVersion="16096" targetRuntime="watchKit" propertyAccessControl="none" useAutolayout="YES" initialViewController="watch-controller">
+ <dependencies><deployment identifier="watchOS"/><plugIn identifier="com.apple.InterfaceBuilder.IBCocoaTouchPlugin" version="16087"/></dependencies>
+ <scenes><scene sceneID="watch-scene"><objects>
+ <controller id="watch-controller" customClass="ExactWatchController" customModule="ExactWatchKit" customModuleProvider="target">
+ <items>
+ <label text="Loading" id="status-label"/>
+ <table id="native-table">
+ <items>
+ <tableRow identifier="label" id="label-row" customClass="ExactLabelRow" customModule="ExactWatchKit" customModuleProvider="target">
+ <group key="rootItem" width="1" alignment="left" id="label-group"><items><label text="Label" id="row-label"/></items></group>
+ <connections><outlet property="label" destination="row-label" id="label-outlet"/></connections>
+ </tableRow>
+ <tableRow identifier="action" id="action-row" customClass="ExactActionRow" customModule="ExactWatchKit" customModuleProvider="target">
+ <group key="rootItem" width="1" alignment="left" id="button-group"><items><button title="Action" width="1" id="row-button"><connections><action selector="pressed" destination="action-row" id="row-action"/></connections></button></items></group>
+ <connections><outlet property="button" destination="row-button" id="button-outlet"/></connections>
+ </tableRow>
+ </items>
+ </table>
+ </items>
+ <connections><outlet property="status" destination="status-label" id="status-outlet"/><outlet property="table" destination="native-table" id="table-outlet"/></connections>
+ </controller></objects></scene></scenes>
+</document>
