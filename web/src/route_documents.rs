@@ -310,6 +310,13 @@ pub(crate) fn project(
                         can_change_route || writes_router || development_open,
                     );
                 }
+                let uses_chrome = grouped::uses_contour_chrome(document_plan)
+                    || page.html.contains(grouped::CHROME);
+                page.host_head.push_str(&grouped::contour_head(
+                    &page.grouped_style,
+                    uses_chrome,
+                    options.development,
+                ));
                 if !options.development && options.fragment.is_none() {
                     let arms = route_arms.get_or_insert_with(|| regions::selection(plan, &runner));
                     list_hint::collect_cached(

@@ -260,9 +260,11 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
       tbc.view.setNeedsLayout()
     }
     #if NAVIGATION
-      if session.splitColumnCount(outletNode) > 1 {
-        session.layoutSplitColumns(outletNode)
-      } else if let nav = adoptedNav, let container = activeContainerController(in: tbc) {
+      // A root with no selection can acquire an empty detail on rotation.
+      session.layoutSplitColumns(outletNode)
+      if session.splitColumnCount(outletNode) <= 1, let nav = adoptedNav,
+        let container = activeContainerController(in: tbc)
+      {
         // More owns the way back from a tab root. On a detail the inner
         // stack supplies Back and its own safe area.
         if let more = container.navigationController, more === tbc.moreNavigationController,
@@ -596,7 +598,7 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
   private func ensureTabController(
     tbc: UITabBarController, outlet: UInt32, on session: SessionView
   ) {
-    let mountTarget: UIView
+    var mountTarget: UIView
     var routeSibling: UIView?
     #if NAVIGATION
       // The adopted stack's superview is a UIKit slot, not its scene parent.
@@ -620,7 +622,9 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
         mountTarget = parent
       } else if let existingNav = session.navigation[outlet],
         let navParent = existingNav.view.superview,
-        navParent !== tbc.view,
+        // A split introduces UIKit wrappers between the stack and the slot.
+        // Mounting the tab controller in any of its descendants forms a layer cycle.
+        !navParent.isDescendant(of: tbc.view),
         !slotControllers.contains(where: { $0.view === navParent })
       {
         mountTarget = navParent
@@ -632,6 +636,17 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
       mountTarget = session
     #endif
 
+    // UIKit detaches inactive slots. An ancestor check against the tab bar
+    // alone misses their split wrappers until the next selection reattaches them.
+    if mountTarget.isDescendant(of: tbc.view)
+      || slotControllers.contains(where: { slot in
+        guard let root = slot.viewIfLoaded else { return false }
+        return mountTarget.isDescendant(of: root)
+      })
+    {
+      mountTarget = session
+      routeSibling = nil
+    }
     mountParent = mountTarget
     // The scene assigns a paint rank to the outlet. Its native replacement must share it.
     tbc.view.layer.zPosition = routeSibling?.layer.zPosition ?? 0
@@ -874,8 +889,18 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
       guard outlet == outletNode, let session = sessionView, let scene = session.snapshot,
         entries.allSatisfy({ $0.presented_stack != 0 })
       else { return }
+      if let nav = adoptedNav, let split = nav.splitViewController,
+        split.viewController(for: .primary) === nav,
+        entries.contains(where: { entry in
+          entry.column == 0
+            && nav.viewControllers.contains { $0 === session.controllers[entry.visit] }
+        })
+      {
+        return
+      }
       let detachOutgoingSplit = {
         if session.splitColumnCount(outlet) > 1, let outgoing = self.adoptedNav {
+          session.teardownSplitColumns(outlet)
           outgoing.delegate = nil
           Self.detachController(outgoing)
         }
@@ -951,7 +976,7 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
       // When multi-column splits are active on this outlet, also adopt secondary column navs
       // into the active tab container so split panes render inside the tab controller.
       var enteredFromOutside = false
-      let adoptOne: (UINavigationController) -> Void = { controller in
+      let adoptOne: (UIViewController) -> Void = { controller in
         controller.view.autoresizingMask = multiColumn ? [] : [.flexibleWidth, .flexibleHeight]
         if controller.parent !== container {
           enteredFromOutside =
@@ -969,11 +994,14 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
       {
         Self.detachController(prev)
       }
-      adoptOne(nav)
+      // UIKit owns both navigation controllers while they share a split.
+      // Reparent only the outer controller, never its managed children.
+      let containers = secondaryNavs.map { columnContainer($0) }
+      if !containers.contains(where: { $0 === nav.splitViewController }) { adoptOne(nav) }
       adoptedSecondaryNavs.removeAll()
       if multiColumn {
-        for sec in secondaryNavs {
-          adoptOne(sec)
+        for (sec, parent) in zip(secondaryNavs, containers) {
+          adoptOne(parent)
           adoptedSecondaryNavs.append(sec)
         }
       } else {

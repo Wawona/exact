@@ -21,6 +21,7 @@ final class SceneImageView: UIImageView {
     didSet { backdrop?.1.preferredSymbolConfiguration = preferredSymbolConfiguration }
   }
   private var lastBlurBounds: CGSize = .zero
+  private var isDisclosureSymbol = false
   var imageBlur: (radius: CGFloat, render: (UIImage, CGSize, UIView.ContentMode) -> UIImage?)? {
     didSet { refreshBitmap() }
   }
@@ -242,8 +243,15 @@ final class SceneImageView: UIImageView {
     }
     if kind == 2, !source.isEmpty, changed || self.symbolFont != symbolFont {
       self.symbolFont = symbolFont
-      let configuration = symbolFont.map { UIImage.SymbolConfiguration(font: $0) }
+      let disclosure =
+        source == "chevron.down" || source == "chevron.forward" || source == "chevron.right"
+      isDisclosureSymbol = disclosure
+      let configuration: UIImage.SymbolConfiguration? =
+        disclosure
+        ? UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+        : symbolFont.map { UIImage.SymbolConfiguration(font: $0) }
       func symbol() -> UIImage? { UIImage(systemName: source, withConfiguration: configuration) }
+      if disclosure { contentMode = .scaleAspectFit }
       #if VECTORS
         displayedImage = template(initialSize ?? bounds.size) ?? symbol()
       #else
@@ -281,16 +289,20 @@ final class SceneImageView: UIImageView {
   }
   private func updateMode() {
     let mode: UIView.ContentMode
-    switch fit {
-    // The slot aligns titles. UIKit draws its configured symbol at its own size.
-    case 2 where listSymbol && displayedImage?.isSymbolImage == true: mode = .center
-    case 2: mode = .scaleAspectFit
-    case 3: mode = .scaleAspectFill
-    case 4: mode = .center
-    case 5:
-      mode =
-        natural.width <= bounds.width && natural.height <= bounds.height ? .center : .scaleAspectFit
-    default: mode = .scaleToFill
+    if isDisclosureSymbol {
+      mode = .scaleAspectFit
+    } else {
+      switch fit {
+      // The slot aligns titles. UIKit draws its configured symbol at its own size.
+      case 2 where listSymbol && displayedImage?.isSymbolImage == true: mode = .center
+      case 2: mode = .scaleAspectFit
+      case 3: mode = .scaleAspectFill
+      case 4: mode = .center
+      case 5:
+        mode =
+          natural.width <= bounds.width && natural.height <= bounds.height ? .center : .scaleAspectFit
+      default: mode = .scaleToFill
+      }
     }
     let changed = contentMode != mode
     if changed { contentMode = mode }

@@ -1,0 +1,11 @@
+original iphonesimulator 15.0 exit 1
+apple/swift/Navigation.swift:639:64: error: 'invalidateDetents()' is only available in iOS 16.0 or newer
+apple/swift/Chrome.swift:112:65: error: 'backAction' is only available in iOS 16.0 or newer
+apple/swift/Chrome.swift:117:9: error: 'backAction' is only available in iOS 16.0 or newer
+apple/swift/Chrome.swift:127:24: error: 'backAction' is only available in iOS 16.0 or newer
+apple/swift/Chrome.swift:127:44: error: 'backAction' is only available in iOS 16.0 or newer
+apple/swift/Chrome.swift:131:42: error: 'backAction' is only available in iOS 16.0 or newer
+apple/swift/Chrome.swift:629:22: error: 'performWithSender(_:target:)' is only available in iOS 16.0 or newer
+apple/swift/ModalPresent.swift:115:20: error: 'identifier' is only available in iOS 16.0 or newer
+apple/tool/tests/navigation/PrePushAndInsetProbe.swift:461:28: error: 'performWithSender(_:target:)' is only available in iOS 16.0 or newer
+original iphonesimulator 16.0 exit 0

@@ -14,7 +14,7 @@ pub(crate) fn sheet(tag: &str, attrs: &[Attr]) -> Result<Option<Sheet>, LowerErr
     let style = style(tag, attrs)?;
     let mut inset = None;
     if let Some(a) = attrs.iter().rev().find(|a| a.name == CARD_INSET) {
-        if !matches!(style, Some("inset-grouped" | "grouped")) {
+        if !matches!(style, Some("inset-grouped" | "grouped" | "elliptical" | "adaptive-elliptical")) {
             return err(
                 "lower-grouped-list",
                 "`cardInset` sets the side margins of section cards. Use `list listStyle=\"inset-grouped\"` or remove `cardInset`.",
@@ -37,7 +37,7 @@ pub(crate) fn sheet(tag: &str, attrs: &[Attr]) -> Result<Option<Sheet>, LowerErr
     }
     Ok(style.map(|style| Sheet {
         style,
-        inset: inset.filter(|_| style == "inset-grouped"),
+        inset: inset.filter(|_| matches!(style, "inset-grouped" | "elliptical" | "adaptive-elliptical")),
     }))
 }
 
@@ -55,7 +55,7 @@ impl Sheet {
             return s(side, &value, source);
         }
         let edge = match self.style {
-            "inset-grouped" => "label-inset",
+            "inset-grouped" | "elliptical" | "adaptive-elliptical" => "label-inset",
             "grouped" => "label-inset-edge",
             _ => "label-inset-plain",
         };

@@ -1,0 +1,35 @@
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 753 filtered out; finished in 0.20s
+iphonesimulator 15.0 Original exit 1
+error: 'UIEditMenuInteraction' is only available in iOS 16.0 or newer
+iphonesimulator 15.0 Generated exit 0
+42ba6fae42160c3fd1934f5616eb552721faaed3920dc8c32e263240ee7c3fc3
+ platform IOSSIMULATOR
+    minos 15.0
+      sdk 27.3
+iphonesimulator 16.0 Original exit 0
+725fd6ae268bc09de7bff12efe3061b161845a05bc2730c98cda0a9358e3d40f
+ platform IOSSIMULATOR
+    minos 16.0
+      sdk 27.3
+iphonesimulator 16.0 Generated exit 0
+917a2569a5550bcd12960ca7022ec6e7a4e215f752de729f4f19140995dc00f3
+ platform IOSSIMULATOR
+    minos 16.0
+      sdk 27.3
+iphoneos 15.0 Original exit 1
+error: 'UIEditMenuInteraction' is only available in iOS 16.0 or newer
+iphoneos 15.0 Generated exit 0
+e7f1e749bec030d3de3373804e9444d0c14f1d30a5617abbdd0571ec8d5c132f
+ platform IOS
+    minos 15.0
+      sdk 27.3
+iphoneos 16.0 Original exit 0
+da770e421d40d90507b9e0ee869f66431697217447007e68c559711968664034
+ platform IOS
+    minos 16.0
+      sdk 27.3
+iphoneos 16.0 Generated exit 0
+49dae036507b2fa94cc645f5b88c2f63d515e329491a5d077b90e6637547e36f
+ platform IOS
+    minos 16.0
+      sdk 27.3

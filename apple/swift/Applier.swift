@@ -164,6 +164,7 @@ final class SessionView: UIView {
   var session: UnsafeMutableRawPointer?
   var snapshot: Snapshot? = Snapshot()
   var views: [UInt32: UIView] = [:]
+  var displayNoneHidden: Set<UInt32> = []
   let radioGroups = RadioGroups()
   #if TEST_IDENTIFIERS
     var testIdentifiers = TestIdentifiers()

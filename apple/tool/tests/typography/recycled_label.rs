@@ -416,6 +416,9 @@ struct RecycledLabelMain {
       // Change alignment while attributed (poisons _defaultAttributes unless cleared before textAlignment write).
       host.applyLabel(plain, 4)
 
+      plain.isHidden = true
+      plain.accessibilityElementsHidden = true
+      plain.accessibilityIdentifier = "previous-hidden-row"
       let pooledOk = host.poolRemovedView(4, plain)
       check(pooledOk, "PlainTypographyLabel must enter recycle pool")
       check(plain.layer.cornerRadius == 0, "poolRemovedView must clear label cornerRadius")
@@ -428,6 +431,9 @@ struct RecycledLabelMain {
         return
       }
       check(reused === plain, "takePooledView should return the pooled instance")
+      check(!reused.isHidden, "reused label retained display suppression")
+      check(!reused.accessibilityElementsHidden, "reused label retained accessibility suppression")
+      check(reused.accessibilityIdentifier == nil, "reused label retained stale automation ID")
       host.applyLabel(reused, 5)
       check(reused.text == "Plain Default", "reused plain label must show new text")
       checkNoStaleAttributes(reused, context: "pooled PlainTypographyLabel")

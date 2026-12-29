@@ -314,7 +314,10 @@ impl super::swift_hooks::SwiftHooks {
             header && self.field && self.window_host && !self.worker_engine && !self.canvas;
         let detail = self.header_search && self.owner.search_detail;
         let search_insets = self.search_field && self.padded_fields;
-        sources.swift(self.owner.inspector && self.window_host, "swift/Inspector");
+        sources.swift(
+            (self.owner.inspector || self.route_split) && self.window_host,
+            "swift/Inspector",
+        );
         sources.swift(self.header_search, "swift/HeaderSearch");
         sources.swift(self.header_search, "swift/SearchFont");
         sources.swift(detail, "swift/SearchResults");

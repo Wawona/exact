@@ -1201,6 +1201,13 @@ pub(crate) fn check_prop_value(
         );
     }
     // A prop that takes one of a few words, and what its refusal says.
+    if prop == PropId::ContourChrome && !matches!(value, Expr::Str(..)) {
+        return err(
+            "lower-attr-value",
+            "`contourChrome` requires a literal: \"bar\", \"search\", \"header\", \"action\", \"empty\" or their portable \"adaptive-*\" forms",
+            span,
+        );
+    }
     if let (PropSyntax::Words(allowed, why), Expr::Str(s, _)) = (syntax, value) {
         if !allowed.contains(&s.as_str()) {
             return err("lower-attr-value", why, span);

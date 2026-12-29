@@ -1,15 +1,60 @@
 import UIKit
 
-#if BACK_GUARDS && !NAV_CHROME
-  extension UINavigationItem {
-    var routeBackAction: UIAction? {
-      get { backAction }
-      set { backAction = newValue }
-    }
-  }
-#endif
-
 #if BACK_GUARDS
+  // On iOS 15 UIKit cannot replace the system Back action. Substitute only
+  // while a veto is installed, leaving the native navigation stack intact.
+  final class GuardBackButton: UIBarButtonItem {
+    var guardAction: UIAction?
+    var wasHidden = false
+    var supplemented = false
+  }
+
+  extension UINavigationItem {
+    var platformGuard: UIAction? {
+      get {
+        if #available(iOS 16, *) { return backAction }
+        return (leftBarButtonItem as? GuardBackButton)?.guardAction
+      }
+      set {
+        if #available(iOS 16, *) {
+          backAction = newValue
+          return
+        }
+        if let button = leftBarButtonItem as? GuardBackButton {
+          button.guardAction = newValue
+          if newValue == nil {
+            let remaining = leftBarButtonItems?.filter { $0 !== button } ?? []
+            leftBarButtonItems = remaining.isEmpty ? nil : remaining
+            hidesBackButton = button.wasHidden
+            leftItemsSupplementBackButton = button.supplemented
+          }
+        } else if let action = newValue {
+          let button = GuardBackButton()
+          button.wasHidden = hidesBackButton
+          button.supplemented = leftItemsSupplementBackButton
+          button.guardAction = action
+          button.primaryAction = UIAction(title: "", image: UIImage(systemName: "chevron.backward")) {
+            [weak self, weak button] _ in
+            guard let button, button.isEnabled, self?.leftBarButtonItem === button,
+              let action = button.guardAction else { return }
+            UIControl().sendAction(action)
+          }
+          button.accessibilityLabel = "Back"
+          hidesBackButton = true
+          leftItemsSupplementBackButton = false
+          leftBarButtonItems = [button] + (leftBarButtonItems ?? [])
+        }
+      }
+    }
+
+    #if !NAV_CHROME
+      var routeBackAction: UIAction? {
+        get { platformGuard }
+        set { platformGuard = newValue }
+      }
+    #endif
+  }
+
   class GuardedNavigationController: UINavigationController {
     let outlet: UInt32
 
@@ -112,7 +157,13 @@ import UIKit
   guard var detents = overrideDetents ?? declared() else { return }
   var initial = overrideDetents == nil ? declaredInitial() : nil
   // UIKit requires ascending heights. Preserve the requested initial height.
-  if detents.map(\.identifier) == [.large, .medium] {
+  let largeFirst: Bool
+  if #available(iOS 16, *) {
+    largeFirst = detents.map(\.identifier) == [.large, .medium]
+  } else {
+    largeFirst = detents == [.large(), .medium()]
+  }
+  if largeFirst {
     detents.reverse()
     initial = initial ?? .large
   }

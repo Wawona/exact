@@ -1349,7 +1349,7 @@ fn scrolls_a_grouped_list(tag: &str, attrs: &[Attr], children: &[Node]) -> bool 
     let grouped = |(tag, attrs, _): &El| {
         matches!(
             crate::grouped::style(tag, attrs),
-            Ok(Some("inset-grouped" | "grouped"))
+            Ok(Some("inset-grouped" | "grouped" | "elliptical" | "adaptive-elliptical"))
         )
     };
     let named = attrs.iter().rev().find(|a| a.name == "navigationScroll");

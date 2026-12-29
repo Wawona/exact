@@ -1522,7 +1522,7 @@
       "id": 225,
       "name": "listStyle",
       "kind": "str",
-      "_comment": "@ref LLP 1084 D2: a grouped list's style, `inset-grouped`, `grouped` or `plain`; set by Contract on every `list` whose author wrote one of them, on the list or in its class (UICollectionLayoutListConfiguration.Appearance on iOS). `listStyle=\"none\"`, rows of the author's own drawing, sets no prop: it is CSS's `appearance: none` on the list."
+      "_comment": "@ref LLP 1084 D2: a grouped list's style: `inset-grouped`, `grouped`, `plain`, strict `elliptical` (Web-only contour list; hosts without contour support reject), or portable `adaptive-elliptical` (canonical `inset-grouped` fallback on native hosts and rectangular/unknown Web displays, upgrading to elliptical contour only under validated explicit display-shape provenance). `listStyle=\"none\"`, rows of the author's own drawing, sets no prop: it is CSS's `appearance: none` on the list."
     },
     {
       "id": 226,
@@ -2041,6 +2041,12 @@
       "name": "navigationDetentRequest",
       "kind": "int",
       "_comment": "LLP 1212 D3. Change this number to repeat a selection after a manual drag."
+    },
+    {
+      "id": 345,
+      "name": "contourChrome",
+      "kind": "str",
+      "_comment": "Opt-in shape-safe chrome role on a bar, search wrapper, header, action, or empty state. Strict roles (`bar`, `search`, `header`, `action`, `empty`) are refused on hosts without contour chrome. Portable adaptive roles (`adaptive-bar`, `adaptive-search`, `adaptive-header`, `adaptive-action`, `adaptive-empty`) encode ordinary native chrome fallback on non-Web hosts and rectangular/unknown Web displays, activating contour chrome only under validated explicit display-shape provenance."
     }
   ],
   "_enums": "Wire discriminant is the 0-based index. An unknown discriminant is a typed decode rejection, never a fallback. refused: keywords the wire carries and the compiler refuses an author, because no presenter builds them (LLP 1043.000 §3 D1); `contract vocab` lists the others. No wire reads it, so it is outside the digest.",
@@ -5743,6 +5749,16 @@
       "tags-all",
       "circlebadge.2",
       "M9 12a5 5 0 1 0 10 0 5 5 0 1 0-10 0ZM5 12a5 5 0 1 0 10 0 5 5 0 1 0-10 0Z"
+    ],
+    [
+      "display",
+      "display",
+      "M3 4h18a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1ZM8 20h8M12 17v3"
+    ],
+    [
+      "cpu",
+      "cpu",
+      "M7 7h10v10H7ZM10 10h4v4h-4ZM9 3v4M15 3v4M9 17v4M15 17v4M3 9h4M3 15h4M17 9h4M17 15h4"
     ]
   ],
   "symbolAliases": [
@@ -7181,7 +7197,7 @@
     ["radius.lg", "=grouped-card-radius", "=grouped-card-radius", "=surface-radius", {"px": 12, "guideline": "m3-shape"}, 0],
     ["radius.full", "full", "full", "full", "full", 0]
   ],
-  "_roles": "@ref LLP 1166.000 D1: keys for painted composite roles. Each row: role; memberRoles (a trailing * matches a role prefix) and memberTags (HTML elements); scope (child elements, or descendants belonging to their nearest tablist or menu, as the web's ROVES selector does); axis (both, horizontal, vertical; horizontal arrows mirror the group's computed direction); orientation (aria-orientation=vertical or a host sidebar override makes it vertical); wraps; press (an arrow presses its destination when it moves); ends (Home and End); tabEntry (the checked or selected eligible member, else the first, or null for no stop). Eligibility excludes disabled, aria-disabled=true, inert and unshown members and requires host focusability; the focused member remains the move's origin. Tab entry excludes authored negative tabindex; while a member is focused only it may be the stop, and a focused negative tabindex leaves none.",
+  "_roles": "@ref LLP 1166.000 D1: keys for painted composite roles. Each row: role; memberRoles (a trailing * matches a role prefix) and memberTags (HTML elements); scope (child elements, or descendants belonging to their nearest radiogroup, tablist or menu, as the web's ROVES selector does); axis (both, horizontal, vertical; horizontal arrows mirror the group's computed direction); orientation (aria-orientation=vertical or a host sidebar override makes it vertical); wraps; press (an arrow presses its destination when it moves); ends (Home and End); tabEntry (the checked or selected eligible member, else the first, or null for no stop). Eligibility excludes disabled, aria-disabled=true, inert and unshown members and requires host focusability; the focused member remains the move's origin. Tab entry excludes authored negative tabindex; while a member is focused only it may be the stop, and a focused negative tabindex leaves none.",
   "roles": [
     {
       "role": "radiogroup",
@@ -7189,7 +7205,7 @@
         "radio"
       ],
       "memberTags": [],
-      "scope": "children",
+      "scope": "descendants",
       "axis": "both",
       "orientation": false,
       "wraps": true,

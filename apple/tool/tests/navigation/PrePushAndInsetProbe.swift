@@ -423,6 +423,30 @@ struct PrePushAndInsetProbeMain {
         item.leftBarButtonItem === menu && item.leftItemsSupplementBackButton
           && !item.hidesBackButton,
         "a module menu displaced native Back")
+      var vetoes = 0
+      let veto = UIAction { _ in vetoes += 1 }
+      item.routeBackAction = veto
+      nav.updatePopGuard()
+      check(!canSwipe(), "guard allowed edge pop")
+      if #available(iOS 16, *) {
+        check(item.backAction === veto && item.leftBarButtonItem === menu, "native guard lost")
+      } else {
+        let button = item.leftBarButtonItem as? GuardBackButton
+        check(button != nil && item.leftBarButtonItems?.last === menu, "missing guarded Back")
+        session.applyNavigationChrome(changed: true, coverage: [])
+        check(item.leftBarButtonItem === button, "refresh replaced focused Back")
+        if let tap = button?.primaryAction {
+          UIControl().sendAction(tap)
+          check(vetoes == 1 && nav.topViewController === page, "guard did not veto pop")
+          item.routeBackAction = nil
+          UIControl().sendAction(tap)
+          check(vetoes == 1, "cleared Back still invoked veto")
+        } else { check(false, "missing Back action") }
+      }
+      item.routeBackAction = nil
+      nav.updatePopGuard()
+      check(!item.hidesBackButton && item.leftItemsSupplementBackButton
+        && item.leftBarButtonItem === menu, "did not restore native Back and menu")
       scene.chromes[20] = ExactSceneChrome(node: 20, header: 25, back: 22, title_weight: 500)
       scene.kids[25] = [28]
       scene.nodes[28] = ExactSceneNode(node: 28)
@@ -458,7 +482,7 @@ struct PrePushAndInsetProbeMain {
       session.refreshChromeTitles(nil)
       check(!canSwipe(), "a title refresh bypassed guarded Back")
       let back = item.leftBarButtonItems?.first { $0.accessibilityIdentifier == "back" }
-      back?.primaryAction?.performWithSender(nil, target: nil)
+      if let action = back?.primaryAction { UIControl().sendAction(action) }
       check(guarded == 1 && nav.topViewController === page, "decorated Back lost its guard")
       scene.nodes[22]?.flags = SceneFlag.disabled
       session.applyNavigationChrome(changed: false, coverage: [], gates: [22])

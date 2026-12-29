@@ -1,0 +1,29 @@
+================================================================================
+TEST RESULTS SUMMARY
+================================================================================
+Generated: 2026-12-27T03:54:32Z
+Total Results: 1
+================================================================================
+
+--------------------------------------------------------------------------------
+TEST_RESULT_INDEX: 1/1
+TEST_TARGET: WawonaProductUITests
+TEST_IDENTIFIER: HiddenTabs/testTransitions()
+TEST_DISPLAY_NAME: testTransitions()
+TEST_STATE: Failed
+TEST_FILE_PATH: WawonaXCUITest/WawonaProductUITests.swift
+TEST_LINE_NUMBER: 570
+TEST_TAGS: (none)
+
+TEST_ISSUE_COUNT: 4
+
+TEST_ISSUES:
+    WawonaXCUITest/WawonaProductUITests.swift:572 HiddenTabs/testTransitions(): XCTAssertTrue failed - whole chrome projection revealed a hidden tab
+    WawonaXCUITest/WawonaProductUITests.swift:572 HiddenTabs/testTransitions(): XCTAssertTrue failed - hidden tab accepted a hit
+    WawonaXCUITest/WawonaProductUITests.swift:572 HiddenTabs/testTransitions(): XCTAssertTrue failed - hidden tab exposed accessibility descendants
+    WawonaXCUITest/WawonaProductUITests.swift:572 HiddenTabs/testTransitions(): XCTAssertTrue failed - authored-only update missed descendant
+
+
+================================================================================
+END OF TEST RESULTS SUMMARY
+================================================================================

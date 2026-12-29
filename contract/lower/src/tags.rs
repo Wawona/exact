@@ -653,6 +653,7 @@ pub fn attr(name: &str) -> Option<AttrTarget> {
         "menuOrder" => Prop(MenuOrder),
         "buttonStyle" => Prop(ButtonStyle),
         "listStyle" => Prop(ListStyle),
+        "contourChrome" => Prop(ContourChrome),
         "toolbarPlacement" => Prop(ToolbarPlacement),
         "navigationTabAccessory" => Prop(ToolbarPlacement),
         "retainFocus" => Prop(RetainFocus),

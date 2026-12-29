@@ -400,6 +400,21 @@ func prepareHeaderSearch(
     search.searchBar.delegate = search.events
     search.delegate = search.events
     controller.definesPresentationContext = true
+    #if os(iOS)
+      // A tab-owned navigation item must keep its editor above the catalog.
+      // Automatic toolbar placement can put the field under the floating tabs.
+      // Header binding precedes tab controller attachment on the first frame.
+      if #available(iOS 26.0, *),
+        scene.all.contains(where: { id in
+          let bar: ExactSceneTabBar? = scene.row(id, .tabbar)
+          return bar?.outlet == entry.outlet
+        })
+      {
+        item.searchBarPlacementAllowsToolbarIntegration = false
+        item.searchBarPlacementAllowsExternalIntegration = false
+        item.preferredSearchBarPlacement = .stacked
+      }
+    #endif
     item.hidesSearchBarWhenScrolling = false
     item.searchController = search
     let editor = search.searchBar.searchTextField

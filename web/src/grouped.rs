@@ -24,6 +24,7 @@ use std::{
 };
 
 pub(crate) const LIST: &str = "data-exact-list-style";
+pub(crate) const CHROME: &str = "data-exact-contour-chrome";
 pub(crate) const ROW: &str = "data-exact-grouped-row";
 pub(crate) const SYMBOL: &str = "data-exact-grouped-symbol";
 pub(crate) const WRAP: &str = "data-exact-item";
@@ -590,6 +591,12 @@ pub(crate) fn selected(plan: &exact_plan::Plan) -> bool {
     plan.bindings.iter().any(|b| is_prop(&b, PropId::ListStyle))
 }
 
+pub(crate) fn uses_contour_chrome(plan: &exact_plan::Plan) -> bool {
+    plan.bindings
+        .iter()
+        .any(|b| is_prop(&b, PropId::ContourChrome))
+}
+
 pub(crate) fn document_sheet(
     plan: &Plan,
     runner: &DevStyleSnapshot,
@@ -625,6 +632,62 @@ fn selected_arm(kind: RegionKind, value: Option<&Value>) -> Option<usize> {
     }
 }
 
+fn strip_dev_markers(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+    while let Some(start) = rest.find("/*dev*/") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 7..];
+        let end = after
+            .find("/*end*/")
+            .expect("every /*dev*/ marker in elliptical.js must have a matching /*end*/");
+        rest = &after[end + 7..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn compact_js(src: &str) -> String {
+    src.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Emit the shared contour geometry core once per document, followed only by
+/// the consumer modules this document opts into (`listStyle="elliptical"` and/or
+/// `contourChrome`). Emits zero bytes on ordinary routes.
+pub(crate) fn contour_head(sheet: &str, uses_chrome: bool, development: bool) -> String {
+    let want_ellip = sheet.contains(&format!("[{LIST}=elliptical]"))
+        || sheet.contains(&format!("[{LIST}=adaptive-elliptical]"));
+    if !want_ellip && !uses_chrome {
+        return String::new();
+    }
+    let mut parts = Vec::with_capacity(4);
+    parts.push(compact_js(include_str!("contour-shared.js")));
+    if want_ellip {
+        let raw = include_str!("elliptical.js");
+        let stripped = if development {
+            raw.replace("/*dev*/", "").replace("/*end*/", "")
+        } else {
+            strip_dev_markers(raw)
+        };
+        parts.push(format!("(()=>{{{}}})();", compact_js(&stripped)));
+    }
+    if uses_chrome {
+        parts.push(format!(
+            "(()=>{{{}}})();",
+            compact_js(include_str!("contour-chrome.js"))
+        ));
+    }
+    let script = format!("(()=>{{{}}})();", parts.join("\n"));
+    debug_assert!(!script.to_ascii_lowercase().contains("</script"));
+    debug_assert!(development || (!script.contains("/*dev*/") && !script.contains("/*end*/")));
+    debug_assert!(development || !script.contains("st.stats"));
+    format!("<script>{script}</script>")
+}
+
 fn stylesheet(plan: &Plan) -> String {
     let styles = included(plan)
         .filter_map(|(id, _)| direct(plan, id, PropId::ListStyle))
@@ -653,13 +716,71 @@ fn stylesheet(plan: &Plan) -> String {
     } else {
         format!(">[{ROW}]")
     };
+    let mut inset_sels = Vec::new();
     if styles.contains("inset-grouped") {
-        let inset = format!("[{LIST}=inset-grouped]>section>div");
+        inset_sels.push(format!("[{LIST}=inset-grouped]>section>div"));
+    }
+    if styles.contains("adaptive-elliptical") {
+        inset_sels.push(format!(
+            "[{LIST}=adaptive-elliptical]:not([data-exact-contour-active])>section>div"
+        ));
+    }
+    if !inset_sels.is_empty() {
+        let inset = crate::resource::comma(inset_sels.into_iter());
+        let inset = format!(":is({inset})");
         let Some(MetricValue::Number(radius)) = metric("-exact-grouped-card-radius") else {
             unreachable!("the neutral inset surface has a radius");
         };
         write!(css, "{inset}:empty{{border-style:none!important}}").unwrap();
         write!(css, "@supports(corner-shape:superellipse(2)){{{inset}:has({row_selector}){{border-radius:calc({radius}px * 1.52)!important;corner-shape:superellipse(1.6)}}}}").unwrap();
+    }
+    let mut contour_sels = Vec::new();
+    let mut active_sels = Vec::new();
+    if styles.contains("elliptical") {
+        contour_sels.push(format!("[{LIST}=elliptical]"));
+        active_sels.push(format!("[{LIST}=elliptical][data-exact-contour-active]"));
+    }
+    if styles.contains("adaptive-elliptical") {
+        let sel = format!("[{LIST}=adaptive-elliptical][data-exact-contour-active]");
+        contour_sels.push(sel.clone());
+        active_sels.push(sel);
+    }
+    if !contour_sels.is_empty() {
+        // Real DOM contour geometry for explicit host/diagnostic display shapes.
+        // Strict `elliptical` always uses pill rows; portable `adaptive-elliptical`
+        // keeps ordinary inset-grouped styling until explicit provenance activates
+        // `[data-exact-contour-active]`.
+        let elist = if contour_sels.len() == 1 {
+            contour_sels.remove(0)
+        } else {
+            format!(":is({})", crate::resource::comma(contour_sels.into_iter()))
+        };
+        let eactive_list = crate::resource::comma(active_sels.into_iter());
+        let ecard = format!("{elist}>section>div");
+        let row_branch = |suffix: &str| {
+            if wrapped {
+                format!("{ecard}>[{WRAP}]>[{ROW}]{suffix},{ecard}>[{ROW}]{suffix}")
+            } else {
+                format!("{ecard}>[{ROW}]{suffix}")
+            }
+        };
+        let erow = row_branch("");
+        let ebefore = row_branch("::before");
+        let eafter = row_branch("::after");
+        let efocus = row_branch(":focus-visible");
+        let eactive = row_branch(":active");
+        let esel = row_branch("[aria-selected=true]");
+        write!(css, "{ecard}{{background-color:transparent!important;border-style:none!important;border-radius:0!important;overflow:visible!important;row-gap:4px}}").unwrap();
+        write!(css, "{erow}{{position:relative;background-color:var(--exact-secondary-grouped-background,Canvas)!important;border:1px solid var(--exact-separator)!important;border-radius:var(--exact-contour-pill-radius,16px)!important;box-shadow:none!important;transform:none!important;opacity:1!important;overflow-wrap:anywhere}}").unwrap();
+        write!(css, "{ebefore},{eafter}{{display:none!important;content:none!important}}").unwrap();
+        write!(css, "{efocus}{{outline:2px solid AccentColor!important;outline-offset:-2px!important}}").unwrap();
+        write!(css, "{eactive}{{background-color:color-mix(in srgb,CanvasText 10%,var(--exact-secondary-grouped-background,Canvas))!important}}").unwrap();
+        write!(css, "{esel}{{background-color:color-mix(in srgb,AccentColor 16%,var(--exact-secondary-grouped-background,Canvas))!important;border-color:AccentColor!important}}").unwrap();
+        // Suppress rectangular scrollbar bleed only when contour provenance and geometry validated.
+        write!(css, "{eactive_list},[data-exact-contour-scroll-owner]{{scrollbar-width:none}}").unwrap();
+        write!(css, "{eactive_list}::-webkit-scrollbar,[data-exact-contour-scroll-owner]::-webkit-scrollbar{{display:none}}").unwrap();
+        write!(css, "@media(prefers-reduced-motion:reduce){{{erow}{{transition:none!important;animation:none!important}}}}").unwrap();
+        write!(css, "@media(forced-colors:active){{{efocus}{{outline-color:Highlight!important}}{esel}{{border-color:Highlight!important}}}}").unwrap();
     }
     let cards = cards(plan);
     if cards.is_empty() {
@@ -698,31 +819,46 @@ fn stylesheet(plan: &Plan) -> String {
         }
     }
     let row = format!("{card} [{ROW}]");
-    let eligible = if wrapped {
-        format!(":is({card}>{adjacent}[{ROW}],{card}>[{WRAP}]{adjacent}>[{ROW}])")
-    } else {
-        format!("{card}>[{ROW}]{adjacent}")
-    };
-    let eligible = format!("{eligible}{shown}:not([{ROW}~=bottom],[aria-hidden=true])");
-    // Direction follows the document and the inline style projection.
-    for (dir, x, sign) in [("ltr", 0, 1), ("rtl", 100, -1)] {
-        write!(css, ":where([dir={dir}],[dir=auto]:dir({dir})){{--exact-separator-origin:{x}%;--exact-separator-sign:{sign}}}").unwrap();
-    }
-    if included(plan).any(|(_, n)| crate::mode::style(plan, &n, StyleId::Direction).is_some()) {
+    let sep_list = crate::resource::comma(
+        styles
+            .iter()
+            .filter(|s| **s != "elliptical")
+            .map(|s| {
+                if *s == "adaptive-elliptical" {
+                    format!("[{LIST}=\"{s}\"]:not([data-exact-contour-active])")
+                } else {
+                    format!("[{LIST}=\"{s}\"]")
+                }
+            }),
+    );
+    if !sep_list.is_empty() {
+        let sep_card = format!(":is({sep_list})>section>div");
+        let eligible = if wrapped {
+            format!(":is({sep_card}>{adjacent}[{ROW}],{sep_card}>[{WRAP}]{adjacent}>[{ROW}])")
+        } else {
+            format!("{sep_card}>[{ROW}]{adjacent}")
+        };
+        let eligible = format!("{eligible}{shown}:not([{ROW}~=bottom],[aria-hidden=true])");
+        // Direction follows the document and the inline style projection.
         for (dir, x, sign) in [("ltr", 0, 1), ("rtl", 100, -1)] {
-            write!(css, ":where([style^='direction:{dir};'],[style*=';direction:{dir};']){{--exact-separator-origin:{x}%;--exact-separator-sign:{sign}}}").unwrap();
+            write!(css, ":where([dir={dir}],[dir=auto]:dir({dir})){{--exact-separator-origin:{x}%;--exact-separator-sign:{sign}}}").unwrap();
         }
+        if included(plan).any(|(_, n)| crate::mode::style(plan, &n, StyleId::Direction).is_some()) {
+            for (dir, x, sign) in [("ltr", 0, 1), ("rtl", 100, -1)] {
+                write!(css, ":where([style^='direction:{dir};'],[style*=';direction:{dir};']){{--exact-separator-origin:{x}%;--exact-separator-sign:{sign}}}").unwrap();
+            }
+        }
+        // The content box resolves the inline inset, including percentages.
+        // The last background layer preserves the row's background colour clip.
+        write!(
+            css,
+            "{eligible}{{background-image:linear-gradient(var(--exact-separator),var(--exact-separator)),none!important;\
+             background-origin:content-box,padding-box!important;background-clip:padding-box,border-box!important;\
+             background-size:calc(100% + 100vw) 1px,auto!important;background-repeat:no-repeat!important;\
+             background-position:calc(var(--exact-separator-origin,0%) + var(--exact-separator-sign,1) * var(--exact-separator-lead,0px)) \
+             calc(100% + var(--exact-separator-bottom,0px)),0 0!important}}"
+        ).unwrap();
     }
-    // The content box resolves the inline inset, including percentages.
-    // The last background layer preserves the row's background colour clip.
-    write!(
-        css,
-        "{eligible}{{background-image:linear-gradient(var(--exact-separator),var(--exact-separator)),none!important;\
-         background-origin:content-box,padding-box!important;background-clip:padding-box,border-box!important;\
-         background-size:calc(100% + 100vw) 1px,auto!important;background-repeat:no-repeat!important;\
-         background-position:calc(var(--exact-separator-origin,0%) + var(--exact-separator-sign,1) * var(--exact-separator-lead,0px)) \
-         calc(100% + var(--exact-separator-bottom,0px)),0 0!important}}"
-    ).unwrap();
 
     let mut offsets = false;
     for (site, node) in included(plan).filter(|(_, n)| marked(plan, n)) {

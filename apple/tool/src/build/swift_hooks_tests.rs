@@ -1498,3 +1498,17 @@ fn viewport_scroll_keeps_the_selected_gesture_base() {
         assert!(links.contains(&format!("typealias PlatformScroll = {expected}")));
     }
 }
+
+#[test]
+fn split_without_inspector_selects_the_uikit_column_owner() {
+    for split in [true, false] {
+        let mut hooks = SwiftHooks {
+            route_split: split,
+            window_host: true,
+            ..Default::default()
+        };
+        let mut sources = Vec::new();
+        hooks.select_editors(false, false, &mut sources);
+        assert_eq!(sources.iter().any(|p| p.ends_with("Inspector.swift")), split);
+    }
+}
