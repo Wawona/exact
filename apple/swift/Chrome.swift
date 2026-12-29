@@ -22,7 +22,7 @@ final class RootDestinationButton: UIBarButtonItem {
     if let source, let actionItem, actionItem.owner === source {
       let item = source.navigationItem
       let current = item.rightBarButtonItems ?? []
-      if !current.contains(where: { $0 is ProjectedBarButton }) {
+      if !current.contains(where: { $0 is ProjectedBarButton && ($0 as? ProjectedBarButton)?.compactPrimary == nil }) {
         item.rightBarButtonItems = [actionItem] + current
       }
     }
@@ -42,7 +42,7 @@ final class RootDestinationButton: UIBarButtonItem {
     let current = bar.rightBarButtonItems ?? []
     let previous = page.toolbarItems ?? []
     let contextual = (detail.rightBarButtonItems ?? []).filter { !owns($0) }
-    let actions = current.compactMap { $0 as? ProjectedBarButton }
+    let actions = current.compactMap { $0 as? ProjectedBarButton }.filter { $0.compactPrimary == nil }
     if actions.count == 1, let item = actions.first, item.image != nil {
       bar.rightBarButtonItems = current.filter { $0 !== item }
       actionItem = item
@@ -62,6 +62,7 @@ final class RootDestinationButton: UIBarButtonItem {
 
 // Replace only the items this route owns, in UIKit order from the outside edge.
 private class ProjectedBarButton: UIBarButtonItem {
+  var compactPrimary: Bool?
   var toolbarGroup: UInt32?
   weak var owner: UIViewController?
 
@@ -93,6 +94,13 @@ private class ProjectedBarButton: UIBarButtonItem {
       tintColor = ink.map { host.packedControlColour($0.light, $0.dark) }
     }
   #endif
+}
+
+@MainActor
+func compactSidebarRequest(_ page: UIViewController) -> Bool? {
+  page.navigationItem.rightBarButtonItems?.compactMap {
+    ($0 as? ProjectedBarButton)?.compactPrimary
+  }.first
 }
 
 private final class ProjectedBarSpace: ProjectedBarButton {}
@@ -667,7 +675,11 @@ extension SessionView {
       } else {
         barButton = ProjectedBarButton()
         let (title, symbol, label) = decodeChromeItemSpec(item.spec)
-        let image = symbolImage(symbol, points: 22)
+        if item.flags & (3 << 6) != 0 {
+          barButton.compactPrimary = item.flags & (1 << 7) != 0
+        }
+        let image = symbolImage(barButton.compactPrimary == nil ? symbol : "sidebar.leading", points: 22)
+          ?? symbolImage(symbol, points: 22)
         barButton.menu = barMenu(self, id, barButton)
         if barButton.menu == nil {
           barButton.primaryAction = UIAction { [weak self, weak barButton] _ in
@@ -879,7 +891,7 @@ extension SessionView {
           item.searchBarPlacementAllowsToolbarIntegration = true
           item.preferredSearchBarPlacement = .integrated
         }
-        let actions = current.compactMap { $0 as? ProjectedBarButton }
+        let actions = current.compactMap { $0 as? ProjectedBarButton }.filter { $0.compactPrimary == nil }
         let action = actions.count == 1 && actions[0].image != nil ? actions.first : nil
         if let action {
           item.rightBarButtonItems = current.filter { $0 !== action }

@@ -123,8 +123,7 @@ impl Navigation {
             .carried()
             .is_some_and(|c| matches!(c.get(PropId::Disabled as u16), Some(Value::Bool(true))));
         let symbol = owned(StringProperty::ImageSource)?.and_then(|src| {
-            src.strip_prefix("symbol:")
-                .map(|rest| exact_schema::apple_symbol_name(rest).to_owned())
+            src.strip_prefix("symbol:").map(str::to_owned)
         });
         let has_popover = props_read
             .carried()
@@ -379,8 +378,16 @@ impl Navigation {
                             if !readout && !is_action {
                                 continue;
                             }
-                            let (item_title, item_symbol, item_label) =
+                            let (item_title, role, item_label) =
                                 self.chrome_item_spec(item_id, sides);
+                            let item_symbol = exact_schema::apple_symbol_name(&role);
+                            // A split control is a primary action, even when its glyph is
+                            // also used for unrelated buttons. Preserve the authored role.
+                            let sidebar = match role.as_str() {
+                                "collapse-sidebar" => 1 << 6,
+                                "expand-sidebar" => 1 << 7,
+                                _ => 0,
+                            };
                             if !readout
                                 && item_title.is_empty()
                                 && item_symbol.is_empty()
@@ -394,8 +401,9 @@ impl Navigation {
                                     && !sides.hrefs.contains_key(&u64::from(item_id)));
                             let flags = u32::from(trailing)
                                 | (u32::from(disabled) << 1)
-                                | (u32::from(readout) << 5);
-                            let spec = encode_chrome_spec(&item_title, &item_symbol, &item_label);
+                                | (u32::from(readout) << 5)
+                                | sidebar;
+                            let spec = encode_chrome_spec(&item_title, item_symbol, &item_label);
                             insert(
                                 sides,
                                 exact_scene::ChromeItem::new(

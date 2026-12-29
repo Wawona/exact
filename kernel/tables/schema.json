@@ -5738,6 +5738,16 @@
       "tags-all",
       "circlebadge.2",
       "M9 12a5 5 0 1 0 10 0 5 5 0 1 0-10 0ZM5 12a5 5 0 1 0 10 0 5 5 0 1 0-10 0Z"
+    ],
+    [
+      "collapse-sidebar",
+      "sidebar.left",
+      "M3 4h18v16H3z M9 4v16 M17 8l-4 4 4 4"
+    ],
+    [
+      "expand-sidebar",
+      "sidebar.leading",
+      "M3 4h18v16H3z M9 4v16 M13 8l4 4-4 4"
     ]
   ],
   "symbolAliases": [

@@ -27,6 +27,7 @@ private final class DetailSplit: UISplitViewController, UISplitViewControllerDel
   required init?(coder: NSCoder) { nil }
 
   private weak var sidebar: UINavigationController?
+  private lazy var standardMinimum = minimumPrimaryColumnWidth
 
   func share(_ primary: UINavigationController, frames: [CGRect]) -> Bool {
     guard adjacentSplitColumns(frames), let parent, let host,
@@ -71,12 +72,30 @@ private final class DetailSplit: UISplitViewController, UISplitViewControllerDel
       releaseSidebar()
       return false
     }
-    if sidebar === primary, view.frame == frame, preferredPrimaryColumnWidth == frames[0].width {
+    var request: Bool?
+    #if NAV_CHROME
+      if phoneSplitFits(host), let page = primary.topViewController {
+        request = compactSidebarRequest(page)
+      }
+    #endif
+    // Preserve the same mounted controllers. Their measured content bounds
+    // flow back through the normal pane owner reports, including safe areas.
+    let safe = host.safeAreaInsets
+    let leading = host.effectiveUserInterfaceLayoutDirection == .rightToLeft ? safe.right : safe.left
+    let usable = max(0, frame.width - safe.left - safe.right)
+    let rail = leading + min(112, max(88, (usable * 0.125).rounded()))
+    let width = request == true ? min(rail, frames[0].width) : frames[0].width
+    let minimum = request == true ? width : standardMinimum
+    if minimumPrimaryColumnWidth != minimum { minimumPrimaryColumnWidth = minimum }
+    let visibility: UISplitViewController.DisplayModeButtonVisibility = request == nil ? .automatic : .never
+    if displayModeButtonVisibility != visibility { displayModeButtonVisibility = visibility }
+    if presentsWithGesture != (request == nil) { presentsWithGesture = request == nil }
+    if sidebar === primary, view.frame == frame, preferredPrimaryColumnWidth == width {
       return true
     }
     if view.frame != frame { view.frame = frame }
-    if preferredPrimaryColumnWidth != frames[0].width {
-      preferredPrimaryColumnWidth = frames[0].width
+    if preferredPrimaryColumnWidth != width {
+      preferredPrimaryColumnWidth = width
     }
     if sidebar !== primary {
       releaseSidebar()
@@ -87,8 +106,6 @@ private final class DetailSplit: UISplitViewController, UISplitViewControllerDel
       primary.view.removeFromSuperview()
       primary.removeFromParent()
       preferredDisplayMode = phoneSplitFits(host) ? .oneBesideSecondary : .automatic
-      displayModeButtonVisibility = .automatic
-      presentsWithGesture = true
       setViewController(primary, for: .primary)
     }
     view.layoutIfNeeded()
