@@ -812,6 +812,14 @@ pub unsafe extern "C" fn exact_snapshot_apply_measured(
     true
 }
 
+// Only the target which also compiles the actual WatchKit controller
+// projection admits its semantic toolbar role. Never broaden UIKit's role
+// catalogue just to make a watch plan pass.
+#[cfg(all(target_os = "watchos", exact_native, exact_canvas_images, not(exact_core_no_std)))]
+fn uikit_presentation(r: &Revision) -> Result<(), String> {
+    r.presentable_watchkit_content_toolbar()
+}
+#[cfg(not(all(target_os = "watchos", exact_native, exact_canvas_images, not(exact_core_no_std))))]
 fn uikit_presentation(r: &Revision) -> Result<(), String> {
     #[cfg(exact_host_appkit)]
     let host = exact_scene::Host::Appkit;

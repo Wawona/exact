@@ -32,7 +32,6 @@ private func measureText(
   @IBOutlet var group: WKInterfaceGroup!
   @IBOutlet var first: WKInterfaceButton!
   @IBOutlet var second: WKInterfaceButton!
-  @IBOutlet var spacer: WKInterfaceGroup!
   @IBOutlet var firstContent:WKInterfaceGroup!
   @IBOutlet var secondContent:WKInterfaceGroup!
   @IBOutlet var firstImage:WKInterfaceImage!
@@ -205,6 +204,22 @@ private func measureText(
 @MainActor final class ExactWatchController: WKInterfaceController {
   @IBOutlet var table: WKInterfaceTable!
   @IBOutlet var status: WKInterfaceLabel!
+  // Dedicated native controller chrome content group, outside WKInterfaceTable.
+  // Public WatchKit has no arbitrary system-bar item API.
+  @IBOutlet var toolbarGroup: WKInterfaceGroup!
+  @IBOutlet var toolbarSpacer: WKInterfaceGroup!
+  @IBOutlet var toolbarLeading: WKInterfaceButton!
+  @IBOutlet var toolbarTrailing: WKInterfaceButton!
+  @IBOutlet var toolbarLeadingContent: WKInterfaceGroup!
+  @IBOutlet var toolbarTrailingContent: WKInterfaceGroup!
+  @IBOutlet var toolbarLeadingImage: WKInterfaceImage!
+  @IBOutlet var toolbarTrailingImage: WKInterfaceImage!
+  @IBOutlet var toolbarLeadingLabel: WKInterfaceLabel!
+  @IBOutlet var toolbarTrailingLabel: WKInterfaceLabel!
+  private var activateToolbarLeading: (() -> Void)?
+  private var activateToolbarTrailing: (() -> Void)?
+  @IBAction func pressedToolbarLeading() { activateToolbarLeading?() }
+  @IBAction func pressedToolbarTrailing() { activateToolbarTrailing?() }
   private var navigation: WatchNavigation!
   private var frame: WatchFrame?
   fileprivate var nativeInteractionPending=false
@@ -222,6 +237,7 @@ private func measureText(
   }
   override func awake(withContext context: Any?) {
     super.awake(withContext:context)
+    hideToolbar()
     let parent=context as? WatchNavigation
     navigation=parent ?? WatchNavigation()
     navigation.attach(self)
@@ -231,27 +247,88 @@ private func measureText(
       post(.size(WatchSize(width:Float(screen.width),height:Float(screen.height),font:Float(UIFont.preferredFont(forTextStyle:.body).pointSize),contentWidth:Float(contentFrame.width),leadingMargin:Float(margins.leading),trailingMargin:Float(margins.trailing),actionFont:Float(UIFont.preferredFont(forTextStyle:.subheadline).pointSize),captionFont:Float(UIFont.preferredFont(forTextStyle:.footnote).pointSize))))
     }
   }
-  fileprivate func hideForTransition() {table.setHidden(true);status.setText("");status.setHidden(false)}
+  private func hideToolbar() {
+    activateToolbarLeading=nil
+    activateToolbarTrailing=nil
+    toolbarLeading.setEnabled(false)
+    toolbarTrailing.setEnabled(false)
+    toolbarGroup.setHidden(true)
+  }
+  fileprivate func hideForTransition() {hideToolbar();table.setHidden(true);status.setText("");status.setHidden(false)}
   fileprivate func fail(_ message: String) {
     #if EXACT_WATCH_TEST_RECEIPT && targetEnvironment(simulator)
     NSLog("Watch product refusal: %@", message)
     try? message.write(to:FileManager.default.temporaryDirectory.appendingPathComponent("watch-refusal.txt"),atomically:true,encoding:.utf8)
     #endif
+    hideToolbar()
     table.setHidden(true)
     status.setText("Unable to open this view. Reopen the app.")
     status.setHidden(false)
   }
   private func post(_ event:WatchEvent) {navigation.post(event,from:self)}
   private func activeTarget(_ previous:ExactSceneTarget,action:String)->ExactSceneTarget? {
-    frame?.rows.flatMap{$0}.first(where:{$0.id==previous.node&&$0.generation==previous.generation&&$0.enabled&&$0.action==action})?.target
+    frame?.allItems.first(where:{$0.id==previous.node&&$0.generation==previous.generation&&$0.enabled&&$0.action==action})?.target
   }
 
   override func table(_ table: WKInterfaceTable, didSelectRowAt rowIndex: Int) {
     (table.rowController(at:rowIndex) as? ExactActionRow)?.activate?()
   }
 
+  private func configureIconButton(_ button:WKInterfaceButton,_ content:WKInterfaceGroup,_ image:WKInterfaceImage,_ label:WKInterfaceLabel,_ item:WatchItem, next:WatchFrame, identifier:String?=nil)->(() -> Void)? {
+    guard let target=item.target else{return nil}
+    // A documented WatchKit grouped button presents a native image in
+    // its content and independently paints its stock background.
+    let symbol=UIImage(systemName:item.icon)?.withConfiguration(UIImage.SymbolConfiguration(pointSize:item.layout.symbolSize,weight:.semibold))
+    image.setImage(symbol)
+    image.setTintColor(watchRGBA(item.iconTint))
+    image.setWidth(item.layout.symbolSize);image.setHeight(item.layout.symbolSize)
+    image.setVerticalAlignment(.center)
+    image.setHidden(symbol==nil)
+    label.setText(symbol==nil ? item.title:"")
+    label.setHidden(symbol != nil)
+    image.setIsAccessibilityElement(false);label.setIsAccessibilityElement(false)
+    button.setAccessibilityIdentifier(identifier)
+    button.setAccessibilityLabel(item.name.isEmpty ? item.title : item.name)
+    button.setEnabled(item.enabled)
+    let fill=watchRGBA(item.background)
+    content.setWidth(item.layout.buttonSize);content.setHeight(item.layout.buttonSize)
+    content.setHorizontalAlignment(.center);content.setVerticalAlignment(.center)
+    content.setBackgroundColor(fill);content.setCornerRadius(item.layout.buttonCornerRadius)
+    button.setBackgroundColor(fill)
+    button.setHeight(item.layout.buttonSize)
+    button.setWidth(item.layout.buttonSize)
+    return { [weak self] in
+      guard let self, !self.busy, !self.terminal, self.frame?.ack.revision == next.ack.revision, item.enabled else { return }
+      self.post(.press(target))
+    }
+  }
+
+  private func applyToolbar(_ next: WatchFrame) throws {
+    guard !next.toolbar.isEmpty else {hideToolbar();return}
+    guard next.toolbar.count==2, let leading=next.toolbar.first, let trailing=next.toolbar.last,
+          leading.layout.chromeFallback, trailing.layout.chromeFallback else {
+      throw WatchRefusal("Invalid native toolbar projection.")
+    }
+    // All geometry, visibility and membership come from Rust. The group is a
+    // real WatchKit controller item, never a table row or a second app state.
+    let layout=leading.layout
+    toolbarGroup.setWidth(layout.width)
+    toolbarGroup.setHeight(layout.height)
+    toolbarGroup.setContentInset(.zero)
+    toolbarGroup.setBackgroundColor(.clear)
+    toolbarGroup.setHorizontalAlignment(.center)
+    toolbarGroup.setAccessibilityIdentifier("exact.watch.toolbar")
+    toolbarGroup.setIsAccessibilityElement(false)
+    toolbarSpacer.setWidth(layout.spacerWidth)
+    toolbarSpacer.setIsAccessibilityElement(false)
+    activateToolbarLeading=configureIconButton(toolbarLeading,toolbarLeadingContent,toolbarLeadingImage,toolbarLeadingLabel,leading,next:next,identifier:"exact.watch.toolbar.leading")
+    activateToolbarTrailing=configureIconButton(toolbarTrailing,toolbarTrailingContent,toolbarTrailingImage,toolbarTrailingLabel,trailing,next:next,identifier:"exact.watch.toolbar.trailing")
+    toolbarGroup.setHidden(false)
+  }
+
   fileprivate func render(_ next: WatchFrame,stockBack:Bool) throws {
     setTitle(next.title ?? "")
+    hideToolbar()
     // Suppress the body action only while the native controller stack actually
     // supplies Back. The underlying Exact target still owns the action.
     let rows = next.rows.compactMap { group -> [WatchItem]? in
@@ -276,39 +353,8 @@ private func measureText(
         row.group.setContentInset(.zero)
         row.group.setBackgroundColor(.clear)
         row.group.setHorizontalAlignment(.center)
-        // Rust selects and measures this typed content-header fallback.
-        // Hiding the spacer restores the ordinary compact body pair.
-        row.spacer.setWidth(item.layout.spacerWidth)
-        row.spacer.setHidden(!item.layout.chromeFallback)
-        func configure(_ button:WKInterfaceButton,_ content:WKInterfaceGroup,_ image:WKInterfaceImage,_ label:WKInterfaceLabel,_ item:WatchItem)->(() -> Void)? {
-          guard let target=item.target else{return nil}
-          // A documented WatchKit grouped button presents a native image in
-          // its content and independently paints its stock background.
-          let symbol=UIImage(systemName:item.icon)?.withConfiguration(UIImage.SymbolConfiguration(pointSize:item.layout.symbolSize,weight:.semibold))
-          image.setImage(symbol)
-          image.setTintColor(watchRGBA(item.iconTint))
-          image.setWidth(item.layout.symbolSize);image.setHeight(item.layout.symbolSize)
-          image.setVerticalAlignment(.center)
-          image.setHidden(symbol==nil)
-          label.setText(symbol==nil ? item.title:"")
-          label.setHidden(symbol != nil)
-          image.setIsAccessibilityElement(false);label.setIsAccessibilityElement(false)
-          button.setAccessibilityLabel(item.name.isEmpty ? item.title : item.name)
-          button.setEnabled(item.enabled)
-          let fill=watchRGBA(item.background)
-          content.setWidth(item.layout.buttonSize);content.setHeight(item.layout.buttonSize)
-          content.setHorizontalAlignment(.center);content.setVerticalAlignment(.center)
-          content.setBackgroundColor(fill);content.setCornerRadius(item.layout.buttonCornerRadius)
-          button.setBackgroundColor(fill)
-          button.setHeight(item.layout.buttonSize)
-          button.setWidth(item.layout.buttonSize)
-          return { [weak self] in
-            guard let self, self.frame?.ack.revision == next.ack.revision, item.enabled else { return }
-            self.post(.press(target))
-          }
-        }
-        row.activateFirst = configure(row.first,row.firstContent,row.firstImage,row.firstLabel,group[0])
-        row.activateSecond = configure(row.second,row.secondContent,row.secondImage,row.secondLabel,group[1])
+        row.activateFirst = configureIconButton(row.first,row.firstContent,row.firstImage,row.firstLabel,group[0],next:next)
+        row.activateSecond = configureIconButton(row.second,row.secondContent,row.secondImage,row.secondLabel,group[1],next:next)
         continue
       }
       let name = item.name.isEmpty ? item.title : item.name
@@ -387,6 +433,7 @@ private func measureText(
       } else { throw WatchRefusal("Native row template mismatch at \(index).") }
     }
     frame = next
+    try applyToolbar(next)
     status.setHidden(true)
     table.setHidden(false)
   }

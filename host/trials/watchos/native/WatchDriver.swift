@@ -36,16 +36,21 @@ private struct WatchWire: Decodable {
   let visit: UInt64?
   let route: UInt32?
   let rows: [[WatchItem]]?
+  let toolbar: [WatchItem]?
+  let toolbarOwner: UInt32?
+  let toolbarRole: String?
   let error: String?
 }
 
 struct WatchFrame: Sendable {
   let rows: [[WatchItem]]
+  let toolbar: [WatchItem]
   let ack: ExactSceneAcknowledgement
   let title: String?
   let visit: UInt64
   let route: UInt32
-  var back: WatchItem? { rows.flatMap{$0}.first(where:{$0.navigationBack}) }
+  var allItems: [WatchItem] { toolbar + rows.flatMap{$0} }
+  var back: WatchItem? { allItems.first(where:{$0.navigationBack}) }
 }
 
 struct WatchRefusal: Error, CustomStringConvertible {
@@ -201,9 +206,16 @@ private final class Session {
     guard let bytes=exact_watch_projection(snapshot,metrics,measure,&count), count>0,count<=512*1024 else{throw WatchRefusal("Invalid native watch projection bytes.")}
     let wire = try JSONDecoder().decode(WatchWire.self,from:Data(bytes:bytes,count:count))
     if let error = wire.error { throw WatchRefusal(error) }
-    guard let rows=wire.rows, rows.count<=128, rows.allSatisfy({(1...2).contains($0.count) && $0.allSatisfy{["label","press","text","toggle","select"].contains($0.action)} && ($0.count==1 || $0.allSatisfy{$0.action=="press"})}) else {throw WatchRefusal("Invalid watch projection.")}
+    guard let rows=wire.rows, let toolbar=wire.toolbar,
+      rows.count<=128,
+      rows.allSatisfy({(1...2).contains($0.count) && $0.allSatisfy{["label","press","text","toggle","select"].contains($0.action) && !$0.layout.chromeFallback} && ($0.count==1 || $0.allSatisfy{$0.action=="press"})}),
+      toolbar.isEmpty ? (wire.toolbarOwner==nil && wire.toolbarRole==nil) :
+        (toolbar.count==2 && (wire.toolbarOwner ?? 0)>0 && ["toolbar","navigation-header"].contains(wire.toolbarRole ?? "") &&
+         toolbar.allSatisfy{$0.action=="press" && !$0.navigationBack && $0.layout.chromeFallback}),
+      Set((toolbar + rows.flatMap{$0}).map(\.id)).count == toolbar.count + rows.reduce(0,{$0+$1.count})
+    else {throw WatchRefusal("Invalid watch projection or duplicate toolbar target.")}
     searches.removeAll(); buttons.removeAll(); controls.removeAll()
-    let admitted = rows.map { group in group.map { item -> WatchItem in
+    func admit(_ item: WatchItem) -> WatchItem {
       var item=item
       switch item.action {
       case "press": buttons.insert(item.id)
@@ -213,10 +225,12 @@ private final class Session {
       }
       item.target=ExactSceneTarget(revision:ack.revision,node:item.id,generation:item.generation)
       return item
-    }}
+    }
+    let admitted=rows.map{$0.map(admit)}
+    let admittedToolbar=toolbar.map(admit)
     #if EXACT_WATCH_TEST_RECEIPT && targetEnvironment(simulator)
     try? Data(bytes:bytes,count:count).write(to:FileManager.default.temporaryDirectory.appendingPathComponent("watch-projection.json"),options:.atomic)
     #endif
-    return WatchFrame(rows:admitted,ack:ack,title:wire.title,visit:wire.visit ?? 0,route:wire.route ?? 0)
+    return WatchFrame(rows:admitted,toolbar:admittedToolbar,ack:ack,title:wire.title,visit:wire.visit ?? 0,route:wire.route ?? 0)
   }
 }

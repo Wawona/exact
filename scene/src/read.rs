@@ -341,8 +341,9 @@ impl Snapshot {
     /// Whether `node` is an active tab control projected onto a native `UITabBarController`
     /// item (`Table::TabBarItem` under a visible `Table::TabBar`), or an active header bar
     /// button projected onto a native `UINavigationBar` `UIBarButtonItem` (`Table::ChromeItem`
-    /// under a visible `Table::Chrome`). Skips ONLY the bar's own native-chrome cover while
-    /// preserving authored `inert`, open modals, and any other cover.
+    /// under a visible `Table::Chrome`), including its typed `Chrome.back` system affordance.
+    /// Skips ONLY the bar's own native-chrome cover while preserving authored `inert`,
+    /// open modals, and any other cover.
     fn is_native_chrome_item(&self, id: u32, facts: Option<&Facts>, allow_disabled: bool) -> bool {
         #[cfg(exact_native)]
         {
@@ -385,9 +386,65 @@ impl Snapshot {
                     );
                 }
             }
+            // A system Back is deliberately excluded from ChromeItem's
+            // leading/trailing arrays. The typed Chrome.back still names
+            // its authored live action under the route's covered header.
+            // Never grant the same exception to a sibling or a body row.
+            let flags = input_read(facts, || self.item(id).map(|item| item.node.flags))
+                .unwrap_or_default();
+            if flags & flag::PRESSABLE == 0 || (!allow_disabled && flags & flag::DISABLED != 0) {
+                return false;
+            }
+            if let Some((route, header)) = self.native_back_header(id, facts) {
+                if self.presenter_blocked() && !self.modals.contains(&route) {
+                    return false;
+                }
+                return !self.inert_reading_skipping(
+                    id,
+                    facts,
+                    self.authored_inert != 0,
+                    self.has_coverage(),
+                    Some(header),
+                );
+            }
         }
         let _ = (id, facts, allow_disabled);
         false
+    }
+
+    /// The unique nearest route's actual native-covered header owning Back.
+    /// Follow only the target's ancestors, not every route in the scene.
+    /// A nested route cannot borrow an outer route's Back or header cover.
+    #[cfg(exact_native)]
+    fn native_back_header(&self, id: u32, facts: Option<&Facts>) -> Option<(u32, u32)> {
+        let mut child = id;
+        let mut at = input_read(facts, || self.parent(id));
+        let mut owner = None;
+        while let Some(node) = at {
+            if let Some((chrome, _)) = input_read(facts, || self.row::<crate::Chrome>(node)) {
+                if owner.is_some() {
+                    if chrome.back == id {
+                        // Conflicting nested ownership is never actionable.
+                        return None;
+                    }
+                } else {
+                    if chrome.node != node
+                        || chrome.back != id
+                        || chrome.bar != exact_schema::bars::Bar::Header as u32
+                        || chrome.header != child
+                        || chrome.header == id
+                        || !input_read(facts, || self.row::<Covered>(child))
+                            .is_some_and(|(cover, _)| cover.whole != 0)
+                    {
+                        return None;
+                    }
+                    owner = Some((node, child));
+                }
+            }
+            child = node;
+            at = input_read(facts, || self.parent(node));
+        }
+        owner
     }
 
     fn authored_in_walk(&self, item: &Item, inherited: bool) -> bool {

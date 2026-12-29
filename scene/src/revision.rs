@@ -188,6 +188,25 @@ impl Revision {
     }
 
     fn check_presentation(&self, host: Host, drawn: impl Fn(Kind) -> bool) -> Refusal {
+        self.check_presentation_with_roles(host, drawn, |_| false)
+    }
+
+    /// The experimental WatchKit carrier uses the iOS plan catalogue for its
+    /// base nodes, but owns a dedicated native controller toolbar group.
+    /// Admit only this extra role on watch builds; the applied WatchKit
+    /// projection must prove its live owner and bounded native controls
+    /// before it can render or acknowledge the scene. UIKit stays unchanged.
+    #[cfg(any(target_os = "watchos", test))]
+    pub fn presentable_watchkit_content_toolbar(&self) -> Refusal {
+        self.check_presentation_with_roles(Host::Uikit, |_| false, |role| role == Role::Toolbar)
+    }
+
+    fn check_presentation_with_roles(
+        &self,
+        host: Host,
+        drawn: impl Fn(Kind) -> bool,
+        projected_role: impl Fn(Role) -> bool,
+    ) -> Refusal {
         for n in &self.nodes {
             let kind = Kind::of(n.kind);
             if !kind.is_some_and(|k| k.presented(host) || drawn(k)) {
@@ -196,7 +215,7 @@ impl Revision {
         }
         for r in &self.roles {
             let role = Role::of(r.role);
-            if !role.is_some_and(|v| v.presented(host)) {
+            if !role.is_some_and(|v| v.presented(host) || projected_role(v)) {
                 return Err(unpresented(host, r.node, role.map(Role::name)));
             }
         }

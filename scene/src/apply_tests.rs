@@ -885,6 +885,76 @@ fn passive_readout_chrome_item_is_refused_by_accepts_target() {
     );
 }
 
+#[cfg(exact_native)]
+#[test]
+fn native_covered_back_requires_exact_live_header_ownership() {
+    // One real route with a native-covered header and two authored actions.
+    for (case, expected) in [
+        ("valid", true),
+        ("disabled", false),
+        ("authored-inert", false),
+        ("other-cover", false),
+        ("pointer-none", false),
+        ("hidden-bar", false),
+        ("foreign-owner", false),
+        ("duplicate-owner", false),
+        ("modal-block", false),
+    ] {
+        let outer = node_item(6, 1, 0., 0, vec![1]);
+        let route = node_item(1, 1, 0., 0, vec![2]);
+        let header_flags = if case == "authored-inert" { flag::AUTHOREDINERT } else { 0 };
+        let header = node_item(2, 1, 0., header_flags, vec![3, 4]);
+        let back_flags = flag::PRESSABLE | if case == "disabled" { flag::DISABLED } else { 0 };
+        let mut back = node_item(3, 1, 0., back_flags, vec![]);
+        back.node.kind = Kind::Button as u32;
+        let mut sibling = node_item(4, 1, 0., flag::PRESSABLE, vec![]);
+        sibling.node.kind = Kind::Button as u32;
+        let modal = node_item(5, 1, 0., 0, vec![]);
+        let mut sides = Sides::default();
+        let chrome = Chrome {
+            node: 1,
+            bar: if case == "hidden-bar" { 2 } else { 0 },
+            header: 2,
+            back: if case == "foreign-owner" { 4 } else { 3 },
+            ..Chrome::default()
+        };
+        sides.chrome.insert(1, (chrome, String::new()));
+        sides.covered.insert(2, (Covered::new(2, 1), String::new()));
+        if case == "other-cover" {
+            sides.covered.insert(1, (Covered::new(1, 1), String::new()));
+        }
+        if case == "pointer-none" {
+            sides.effects.insert(3, (Effect { node: 3, opacity: 1.0, interactive: 0, disabled_styled: 0 }, String::new()));
+        }
+        if case == "duplicate-owner" {
+            sides.chrome.insert(
+                6,
+                (Chrome { node: 6, bar: 0, header: 1, back: 3, ..Chrome::default() }, String::new()),
+            );
+        }
+        let base = Entry::new(1, 1, 1, 0, Presentation::Push as u32, 0, 0, 0);
+        sides.entries.insert(1, (base, "/".into()));
+        if case == "modal-block" {
+            let sheet = Entry::new(5, 5, 1, 1, Presentation::Sheet as u32, 0, 5, 0)
+                .with_presenter_live(false);
+            sides.entries.insert(5, (sheet, "/sheet".into()));
+        }
+        let h = Header { schema: SCHEMA, session: 1, generation: 1, revision: 1, whole: 1,
+            ..Header::default() };
+        let rev = encode(h, &[6, 5], &[&outer, &route, &header, &back, &sibling, &modal], &sides, vec![]).unwrap();
+        let mut snap = Snapshot::default();
+        snap.apply(&rev).unwrap_or_else(|err| panic!("{case}: {err}"));
+        assert!(snap.inert(3), "{case}: authored header stays native-covered");
+        assert_eq!(snap.accepts_target(&Target::new(1, 3, 1)), expected, "{case}");
+        assert!(!snap.accepts_target(&Target::new(1, 3, 2)), "{case}: stale generation");
+        assert!(!snap.accepts_target(&Target::new(2, 3, 1)), "{case}: ahead revision");
+        if expected {
+            assert!(snap.native_chrome_control_exposed(3));
+            assert!(!snap.accepts_target(&Target::new(1, 4, 1)), "unowned sibling");
+        }
+    }
+}
+
 #[test]
 fn direct_side_apply_matches_reference_across_deltas_utf8_unsorted_and_fail_closed() {
     let mut direct = Snapshot::default();

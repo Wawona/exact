@@ -704,15 +704,53 @@ impl<'a> Projection<'a> {
         }
         let safe = metrics.usable_width()?;
         let chrome_pair = compact_chrome_pair(&self.rows, safe);
+        // Actual route chrome is a distinct native controller content group,
+        // not a row in the document's table. The same scene targets remain
+        // authoritative; the table must never own a toolbar target as well.
+        let toolbar = chrome_pair
+            .map(|pair| {
+                pair.iter()
+                    .map(|r| r.wire(metrics, measure, RowFit::ChromePair))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?
+            .unwrap_or_default();
+        // Retain the actual Scene owner and semantic role in the bounded
+        // wire. A declared role=toolbar is distinct from an ordinary native
+        // navigation header with ChromeItem children.
+        let active_header = route
+            .and_then(|(entry, _)| self.scene.row::<Chrome>(entry.node))
+            .filter(|(chrome, _)| chrome.bar != 2)
+            .map(|(chrome, _)| chrome.header);
+        let toolbar_owner = active_header.filter(|_| !toolbar.is_empty());
+        // The narrow watch-only role admission is provisional until this
+        // applied scene proves a live owner. No toolbar role can silently
+        // flatten into a table row, including a native-covered header with
+        // ambiguous/missing ChromeItem controls.
+        for (authored, _) in self.scene.rows::<Authored>().values() {
+            if authored.role != Role::Toolbar as u32 {
+                continue;
+            }
+            let node = authored.node;
+            let live =
+                active_header == Some(node) || (self.ids.contains(&node) && !self.hidden(node));
+            if live && toolbar_owner != Some(node) {
+                return Err(format!(
+                    "WatchKit toolbar {node} has no admitted native controller group"
+                ));
+            }
+        }
+        let toolbar_role = toolbar_owner.map(|owner| {
+            if self.scene.role(owner) == Some(Role::Toolbar) {
+                "toolbar"
+            } else {
+                "navigation-header"
+            }
+        });
         let mut rows: Vec<(RowFit, Vec<&Row>)> = Vec::new();
         for r in &self.rows {
-            if let Some([leading, trailing]) = chrome_pair {
-                if r.id == leading.id || r.id == trailing.id {
-                    if r.id == leading.id {
-                        rows.push((RowFit::ChromePair, vec![leading, trailing]));
-                    }
-                    continue;
-                }
+            if chrome_pair.is_some_and(|pair| pair.iter().any(|item| item.id == r.id)) {
+                continue;
             }
             if let Some((fit, last)) = rows.last_mut() {
                 if *fit == RowFit::Full
@@ -755,7 +793,7 @@ impl<'a> Projection<'a> {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(
-            json!({"title":title,"visit":route.map(|(e,_)|e.visit).unwrap_or(0),"route":route.map(|(e,_)|e.route).unwrap_or(0),"rows":native_rows,
+            json!({"title":title,"visit":route.map(|(e,_)|e.visit).unwrap_or(0),"route":route.map(|(e,_)|e.route).unwrap_or(0),"toolbar":toolbar,"toolbarOwner":toolbar_owner,"toolbarRole":toolbar_role,"rows":native_rows,
             "metrics":{"viewportWidth":metrics.viewport_width,"contentWidth":metrics.content_width,"leadingMargin":metrics.leading_margin,"trailingMargin":metrics.trailing_margin,"safeWidth":metrics.usable_width()?,"actionFont":metrics.action_font,"captionFont":metrics.caption_font}}),
         )
     }

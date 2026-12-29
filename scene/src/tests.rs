@@ -224,6 +224,23 @@ fn only_uikit_with_a_canvas_drawer_admits_a_canvas() {
 }
 
 #[test]
+fn watchkit_content_toolbar_admission_is_not_a_uikit_role_override() {
+    let mut fixture = Revision {
+        nodes: vec![Node { kind: Kind::Head as u32, node: 19, ..Node::default() }],
+        roles: vec![Authored::new(19, Role::Toolbar as u32, 0, 0)],
+        ..Revision::default()
+    };
+    assert_eq!(fixture.presentable_watchkit_content_toolbar(), Ok(()));
+    assert!(!Role::Toolbar.presented(Host::Uikit));
+    assert!(fixture.presentable(Host::Uikit).unwrap_err().contains("toolbar (node 19)"));
+    // No blanket role or canvas admission.
+    fixture.roles.push(Authored::new(19, Role::Feed as u32, 0, 0));
+    assert!(fixture.presentable_watchkit_content_toolbar().unwrap_err().contains("feed (node 19)"));
+    fixture.nodes[0].kind = Kind::Canvas as u32;
+    assert!(fixture.presentable_watchkit_content_toolbar().unwrap_err().contains("Canvas (node 19)"));
+}
+
+#[test]
 fn appkit_inherits_native_controls_and_adds_desktop_controls() {
     assert!(!Kind::Checkbox.presented(Host::Uikit));
     for host in [Host::Uikit, Host::Appkit] {

@@ -5,6 +5,12 @@
  <controller identifier="ExactWatchPage" id="watch-controller" customClass="ExactWatchController" customModule="ExactWatchKit" customModuleProvider="target">
  <items>
  <label text="Loading" id="status-label"/>
+ <!-- Real native controller content toolbar (not a WKInterfaceTable row). -->
+ <group width="1" alignment="center" spacing="4" hidden="YES" id="toolbar-group"><items>
+ <button width="44" height="44" id="toolbar-leading"><group key="contentGroup" width="1" height="1" alignment="center" verticalAlignment="center" id="toolbar-leading-content"><items><imageView width="19" height="19" alignment="center" id="toolbar-leading-image"/><label text="" alignment="center" id="toolbar-leading-label"/></items></group><connections><action selector="pressedToolbarLeading" destination="watch-controller" id="toolbar-leading-action"/></connections></button>
+ <group width="0" height="1" id="toolbar-spacer"/>
+ <button width="44" height="44" id="toolbar-trailing"><group key="contentGroup" width="1" height="1" alignment="center" verticalAlignment="center" id="toolbar-trailing-content"><items><imageView width="19" height="19" alignment="center" id="toolbar-trailing-image"/><label text="" alignment="center" id="toolbar-trailing-label"/></items></group><connections><action selector="pressedToolbarTrailing" destination="watch-controller" id="toolbar-trailing-action"/></connections></button>
+ </items></group>
  <table id="native-table">
  <items>
  <tableRow identifier="label" id="label-row" customClass="ExactLabelRow" customModule="ExactWatchKit" customModuleProvider="target">
@@ -18,10 +24,9 @@
  <tableRow identifier="pair" id="pair-row" customClass="ExactPairRow" customModule="ExactWatchKit" customModuleProvider="target">
  <group key="rootItem" width="1" alignment="center" spacing="4" id="pair-group"><items>
  <button width="44" height="44" id="pair-first"><group key="contentGroup" width="1" height="1" alignment="center" verticalAlignment="center" id="pair-first-content"><items><imageView width="19" height="19" alignment="center" id="pair-first-image"/><label text="" alignment="center" id="pair-first-label"/></items></group><connections><action selector="pressedFirst" destination="pair-row" id="pair-first-action"/></connections></button>
- <group width="0" height="1" hidden="YES" id="pair-spacer"/>
  <button width="44" height="44" id="pair-second"><group key="contentGroup" width="1" height="1" alignment="center" verticalAlignment="center" id="pair-second-content"><items><imageView width="19" height="19" alignment="center" id="pair-second-image"/><label text="" alignment="center" id="pair-second-label"/></items></group><connections><action selector="pressedSecond" destination="pair-row" id="pair-second-action"/></connections></button>
  </items></group>
- <connections><outlet property="group" destination="pair-group" id="pair-group-outlet"/><outlet property="first" destination="pair-first" id="pair-first-outlet"/><outlet property="firstContent" destination="pair-first-content" id="pair-first-content-outlet"/><outlet property="firstImage" destination="pair-first-image" id="pair-first-image-outlet"/><outlet property="firstLabel" destination="pair-first-label" id="pair-first-label-outlet"/><outlet property="spacer" destination="pair-spacer" id="pair-spacer-outlet"/><outlet property="second" destination="pair-second" id="pair-second-outlet"/><outlet property="secondContent" destination="pair-second-content" id="pair-second-content-outlet"/><outlet property="secondImage" destination="pair-second-image" id="pair-second-image-outlet"/><outlet property="secondLabel" destination="pair-second-label" id="pair-second-label-outlet"/></connections>
+ <connections><outlet property="group" destination="pair-group" id="pair-group-outlet"/><outlet property="first" destination="pair-first" id="pair-first-outlet"/><outlet property="firstContent" destination="pair-first-content" id="pair-first-content-outlet"/><outlet property="firstImage" destination="pair-first-image" id="pair-first-image-outlet"/><outlet property="firstLabel" destination="pair-first-label" id="pair-first-label-outlet"/><outlet property="second" destination="pair-second" id="pair-second-outlet"/><outlet property="secondContent" destination="pair-second-content" id="pair-second-content-outlet"/><outlet property="secondImage" destination="pair-second-image" id="pair-second-image-outlet"/><outlet property="secondLabel" destination="pair-second-label" id="pair-second-label-outlet"/></connections>
  </tableRow>
  <tableRow identifier="switch" id="switch-row" customClass="ExactSwitchRow" customModule="ExactWatchKit" customModuleProvider="target">
  <group key="rootItem" width="1" alignment="left" id="switch-group"><items><switch title="Toggle" width="1" id="row-switch"><connections><action selector="changed:" destination="switch-row" id="switch-action"/></connections></switch></items></group>
@@ -30,6 +35,6 @@
  </items>
  </table>
  </items>
- <connections><outlet property="status" destination="status-label" id="status-outlet"/><outlet property="table" destination="native-table" id="table-outlet"/></connections>
+ <connections><outlet property="status" destination="status-label" id="status-outlet"/><outlet property="table" destination="native-table" id="table-outlet"/><outlet property="toolbarGroup" destination="toolbar-group" id="toolbar-group-outlet"/><outlet property="toolbarSpacer" destination="toolbar-spacer" id="toolbar-spacer-outlet"/><outlet property="toolbarLeading" destination="toolbar-leading" id="toolbar-leading-outlet"/><outlet property="toolbarTrailing" destination="toolbar-trailing" id="toolbar-trailing-outlet"/><outlet property="toolbarLeadingContent" destination="toolbar-leading-content" id="toolbar-leading-content-outlet"/><outlet property="toolbarTrailingContent" destination="toolbar-trailing-content" id="toolbar-trailing-content-outlet"/><outlet property="toolbarLeadingImage" destination="toolbar-leading-image" id="toolbar-leading-image-outlet"/><outlet property="toolbarTrailingImage" destination="toolbar-trailing-image" id="toolbar-trailing-image-outlet"/><outlet property="toolbarLeadingLabel" destination="toolbar-leading-label" id="toolbar-leading-label-outlet"/><outlet property="toolbarTrailingLabel" destination="toolbar-trailing-label" id="toolbar-trailing-label-outlet"/></connections>
  </controller></objects></scene></scenes>
 </document>

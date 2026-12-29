@@ -62,9 +62,17 @@ controls, native search text commit and filtering (system input opened but
 automation could not type into system Scribble), physical Digital Crown and
 accessibility validation, complete adaptive safe geometry across real Apple
 Watch models, independent visual grade, release size and performance, and
-real Wayland presentation. The public WatchKit controller API owns its title/clock and back affordance;
-no arbitrary custom toolbar item API exists in the documented native
-interface. Add/Menu remain stock content controls. The stock table provides
+real Wayland presentation. The public WatchKit controller API owns its title/clock and Back;
+no arbitrary custom system-toolbar item API exists in the documented native
+interface. The native carrier projects an admitted leading/trailing symbolic
+Scene ChromeItem pair into a dedicated controller-owned WKInterfaceGroup
+*before* the table, not into a table row. A semantic role="toolbar" travels
+with its actual Scene header owner. The narrow WatchKit reader admits that
+candidate role only on builds with this presenter; the applied scene refuses
+any visible toolbar lacking that native owner and bounded controls. UIKit's
+role catalogue is unchanged. This content toolbar scrolls with WatchKit's
+controller; do not claim a fixed system toolbar. Unsupported combinations
+remain unqualified. The stock table provides
 native scrolling and OS edge behavior, but WatchKit offers scroll-top/bottom
 notifications, not continuous row offsets; continuous contour morph cannot
 be claimed from this implementation. Do not intercept Crown focus or use
@@ -105,3 +113,24 @@ Official API references:
 - https://developer.apple.com/documentation/watchos-apps/supporting-multiple-watch-sizes
 - https://developer.apple.com/documentation/watchkit/wkinterfacebutton
 - https://developer.apple.com/design/human-interface-guidelines/accessibility
+
+## Independent toolbar regression
+`host/trials/watchos/Toolbar.contract` is a minimal, non-product Contract
+containing an explicit toolbar group, native list, counter and navigation.
+Compile it for the same Apple plan target, package that plan into the native
+WatchKit test carrier (no app-specific Swift), and launch a dedicated test
+simulator. With `EXACT_WATCH_TEST_RECEIPT=1`, run
+`host/trials/watchos/native/verify-toolbar-fixture.py --simulator-id ... --bundle-id ... --out ...`.
+The test verifies native toolbar targets are unique, disjoint from body rows,
+actual state updates, native Back, and withdrawal of controls on the next
+route. A genuine unsupported semantic toolbar without a corresponding
+native Chrome owner must fail closed instead of painting as a body row.
+The scene admission test separately verifies UIKit still refuses toolbar
+and WatchKit does not inherit unsupported Feed or Canvas roles/kinds.
+An authored Back inside a native-covered direct header is not a ChromeItem:
+the Scene's typed Chrome.back owns it. Shared target admission crosses only
+that unique closest route's actual header cover; disabled, stale/ahead,
+foreign/duplicate ownership, authored inert, pointer-none, other cover and
+modal negatives remain refused. This is not a guessed route pop. WatchKit's
+system Back dispatches the exact authoritative live authored action once
+after the native parent reappears.
