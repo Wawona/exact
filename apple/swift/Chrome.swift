@@ -801,6 +801,51 @@ extension SessionView {
     }
   #endif
 
+  #if os(iOS)
+    // Use the navigation controller's real toolbar. The search placement item
+    // keeps the same UISearchController, delegate, marked text and field identity.
+    @available(iOS 26.0, *)
+    private func placePrimarySearch(_ c: UIViewController, in nav: UINavigationController,
+                                    expanded: Bool) {
+      let item = c.navigationItem
+      let previous = c.toolbarItems ?? []
+      guard item.searchController != nil || !previous.isEmpty else { return }
+      let owned = previous.first === item.searchBarPlacementBarButtonItem
+      let bottom = expanded && traitCollection.userInterfaceIdiom == .phone
+        && traitCollection.verticalSizeClass == .compact && bounds.width > bounds.height
+        && item.searchController != nil
+      guard previous.isEmpty || owned else { return }
+      if bottom {
+        let current = item.rightBarButtonItems ?? []
+        let actions = current.compactMap { $0 as? ProjectedBarButton }
+        let action = actions.count == 1 && actions[0].image != nil ? actions.first : nil
+        if let action {
+          item.rightBarButtonItems = current.filter { $0 !== action }
+        }
+        if !owned || action != nil {
+          item.searchBarPlacementAllowsToolbarIntegration = true
+          item.preferredSearchBarPlacement = .integrated
+          var items = [item.searchBarPlacementBarButtonItem]
+          if let action {
+            items.append(.flexibleSpace())
+            items.append(action)
+          }
+          c.setToolbarItems(items, animated: false)
+        }
+        if nav.isToolbarHidden { nav.setToolbarHidden(false, animated: false) }
+      } else if owned {
+        c.setToolbarItems(nil, animated: false)
+        nav.setToolbarHidden(true, animated: false)
+        item.searchBarPlacementAllowsToolbarIntegration = false
+        item.preferredSearchBarPlacement = .stacked
+        if let prior = previous.last as? ProjectedBarButton,
+          !(item.rightBarButtonItems ?? []).contains(where: { $0 is ProjectedBarButton }) {
+          item.rightBarButtonItems = [prior] + (item.rightBarButtonItems ?? [])
+        }
+      }
+    }
+  #endif
+
   func applyBar(
     _ nav: UINavigationController, _ entries: [ExactSceneEntry], _ s: Snapshot,
     column: Bool = false, deferHidden: (Bool) -> Bool = { _ in false }
@@ -861,6 +906,13 @@ extension SessionView {
         }
       }
       applyChromeBarItems(c, routeNode: entry.node, chrome: r, in: s)
+      #if os(iOS)
+        if #available(iOS 26.0, *), entry.column == 0, nav.topViewController === c,
+          traitCollection.userInterfaceIdiom == .phone
+        {
+          placePrimarySearch(c, in: nav, expanded: expanded)
+        }
+      #endif
       notifyNavigationObservers(c)
     }
     if pending { return }
