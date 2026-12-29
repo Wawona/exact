@@ -197,6 +197,7 @@ impl<C:Calls,H:Http> WatchSession<C,H>{
     )->Result<NativeScrollScene,String>{
         if self.pending_native_list.is_some(){return Err("native frame already pending".into());}
         self.normalize_native_symbol_minima()?;
+        self.normalize_adaptive_metrics()?;
         let model=self.host.project_native_list();
         let mut visual=Vec::new();
         let staged=self.host.stage_with(|node,_,rect|{

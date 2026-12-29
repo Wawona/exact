@@ -12,6 +12,10 @@ Application {
     Label { id: stockAppearance; visible: false }
     readonly property color stockForeground: stockAppearance.color
     readonly property font stockLabelFont: stockAppearance.font
+    // Native measurement only: a real stock Asteroid ListItem at this
+    // DeviceSpecs/viewport. Never painted, never actionable, no app state.
+    ListItem { id: stockAdaptiveRow; visible: false; Accessible.ignored: true; title: "Ag"; iconName: "ios-add" }
+    property alias stockAdaptiveRowProbe: stockAdaptiveRow
     property bool reserveGestures: false
     property int gestureReceipts: 0
     property string lastGesture: ""

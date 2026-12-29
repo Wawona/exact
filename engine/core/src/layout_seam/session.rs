@@ -2,6 +2,57 @@ use super::*;
 use crate::{demand::ViewQuery, journal::Write, CoreSession, Turn};
 use alloc::{boxed::Box, collections::LinkedList, rc::Rc};
 
+/// Bounded native replacement of only compiler-owned adaptive-list metrics.
+/// The engine binds actual semantic occurrences and generated declarations
+/// before this reaches the layout driver. No app cascade or style identity is
+/// changed by this presentation lease.
+#[derive(Clone,Copy,Debug,Default,PartialEq)]
+pub struct NativeAdaptiveMetricPatch {
+    /// Native minimum row height, in logical points.
+    pub minimum_height:Option<f32>,
+    /// Top and bottom native content padding, independently scoped.
+    pub block_padding:[Option<f32>;2],
+    /// Right and left generated outer-card margins.
+    pub inline_margin:[Option<f32>;2],
+    /// Generated top/right/bottom/left card edge dimensions.
+    pub border_width:[Option<f32>;4],
+}
+
+impl NativeAdaptiveMetricPatch {
+    fn apply(self,style:&mut ComputedStyle)->Result<(),CoreFault>{
+        let point=|v:f32|->Result<StyleValue,CoreFault>{
+            if !v.is_finite()||v<0.||v>2048.||point_units(v).is_err(){return Err(CoreFault::InvalidPlan);}
+            Ok(StyleValue::Points(v.to_bits()))
+        };
+        let protected=|style:&ComputedStyle,id:StylePropId|->Result<(),CoreFault>{
+            if style.written(id){Err(CoreFault::InvalidPlan)}else{Ok(())}
+        };
+        if let Some(v)=self.minimum_height{
+            protected(style,StylePropId::MIN_HEIGHT)?;
+            if v<40.{return Err(CoreFault::InvalidPlan);}
+            // Never turn a genuine explicit maximum into an impossible
+            // native minimum. Relative maxima require actual remeasurement,
+            // so this isolated static lease refuses them rather than guessing.
+            let max=style.limits[1][1];
+            if max!=StyleValue::Auto{
+                let resolved=match max{StyleValue::Length(n)=>Some(n as f32/64.),StyleValue::Points(bits)=>Some(f32::from_bits(bits)),_=>None};
+                if resolved.is_none_or(|m|!m.is_finite()||m<v){return Err(CoreFault::InvalidPlan);}
+            }
+            style.limits[0][1]=point(v)?;
+        }
+        for (index,id,offer) in [(0,StylePropId::PAD_TOP,self.block_padding[0]),(2,StylePropId::PAD_BOTTOM,self.block_padding[1])]{
+            if let Some(v)=offer{protected(style,id)?;style.padding[index]=point(v)?;}
+        }
+        for (index,id,offer) in [(1,StylePropId::MARGIN_RIGHT,self.inline_margin[0]),(3,StylePropId::MARGIN_LEFT,self.inline_margin[1])]{
+            if let Some(v)=offer{protected(style,id)?;style.margin[index]=point(v)?;}
+        }
+        for(index,id)in [StylePropId::BORDER_WIDTH_TOP,StylePropId::BORDER_WIDTH_RIGHT,StylePropId::BORDER_WIDTH_BOTTOM,StylePropId::BORDER_WIDTH_LEFT].into_iter().enumerate(){
+            if let Some(v)=self.border_width[index]{protected(style,id)?;point(v)?;style.border_width[index]=v.to_bits();}
+        }
+        Ok(())
+    }
+}
+
 #[inline]
 fn style_val_hash(v: StyleValue) -> u64 {
     match v {
@@ -852,6 +903,30 @@ impl Turn<'_> {
             if styles.is_empty(){return Ok(());}
             let driver=s.layout_links.driver.as_mut().ok_or(CoreFault::InvalidPlan)?;
             for (id,style) in &styles{driver.set_style(*id,style)?;}
+            s.layout.needs_flush=true;Ok(())
+        })
+    }
+
+    /// Apply or clear a semantic native adaptive-list metric lease. Only
+    /// still-mounted slots certified by the core engine reach this method.
+    /// Keep it separate from the existing transient width contour lease
+    /// until they have a composed style transaction; never use both at once.
+    pub fn present_native_adaptive_metrics(
+        &mut self,samples:&[(SlotId,Option<NativeAdaptiveMetricPatch>)]
+    )->Result<(),CoreFault>{
+        self.stage(|s|{
+            if samples.len()>256{return Err(CoreFault::InvalidPlan);}
+            let mut seen=alloc::collections::BTreeSet::new();
+            let mut styles=alloc::vec::Vec::with_capacity(samples.len());
+            for &(id,patch) in samples{
+                if !seen.insert((id.slot,id.generation)){return Err(CoreFault::InvalidPlan);}
+                let mut style=s.layout.style(id).ok_or(CoreFault::StaleSlot)?.clone();
+                if let Some(patch)=patch{patch.apply(&mut style)?;}
+                styles.push((id,style));
+            }
+            if styles.is_empty(){return Ok(());}
+            let driver=s.layout_links.driver.as_mut().ok_or(CoreFault::InvalidPlan)?;
+            for(id,style)in &styles{driver.set_style(*id,style)?;}
             s.layout.needs_flush=true;Ok(())
         })
     }

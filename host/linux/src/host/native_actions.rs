@@ -429,6 +429,35 @@ where
         Ok(())
     }
 
+    /// Collect only live generated native adaptive-list row/card owners,
+    /// not ordinary lists or authored explicit box properties.
+    pub fn native_adaptive_metric_owners(&self)->Vec<crate::NativeAdaptiveMetricBinding>{
+        let mut stack=self.snapshot.roots().to_vec();
+        let mut out=Vec::new();
+        while let Some(node)=stack.pop(){
+            let Some(item)=self.snapshot.item(node)else{continue};
+            if !self.native_projection_visible(node,false){continue;}
+            if let Some(binding)=self.engine.terminal_adaptive_metric_binding(&self.snapshot,&self.companion,node){out.push(binding);}
+            stack.extend(item.children.iter().copied());
+        }
+        out
+    }
+
+    /// Resolve the native stock metric offer in the actual Rust scene.
+    pub fn native_present_adaptive_metrics(&mut self,samples:&[(crate::NativeAdaptiveMetricBinding,Option<crate::NativeAdaptiveMetricOffer>)])->Result<(),String>{
+        if samples.is_empty(){return Ok(());}
+        if self.awaiting_display{return Err("native adaptive metrics cannot change staged display revision".into());}
+        if self.engine.terminal_present_adaptive_metrics(&self.snapshot,&self.companion,samples)?{
+            if let Some(revision)=self.unshown.take(){
+                if self.engine.refuse(self.acknowledgement(revision))!=Verdict::Accepted{
+                    self.unshown=Some(revision);return Err("unable to retire unshown native adaptive metrics revision".into());
+                }
+            }
+            self.settle()?;
+        }
+        Ok(())
+    }
+
     pub fn native_contour_rows(&self,port:u32)->Vec<(crate::NativeContourBinding,Rect,Rect)>{
         self.project_native_actions().rows.iter().filter(|r|r.kind==NativeActionKind::Command).filter_map(|r|{
             let node=r.target.node;

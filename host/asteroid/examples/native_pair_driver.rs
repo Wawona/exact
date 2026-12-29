@@ -356,6 +356,18 @@ fn run<C:Calls>(calls:C,mut registry:ProviderRegistry) -> Result<(), String> {
     if std::env::var("EXACT_WATCH_CONTOUR_TRIAL").as_deref()==Ok("1") {
         session.enable_native_contour_trial();
     }
+    if std::env::var("EXACT_WATCH_NATIVE_ADAPTIVE_METRICS_TRIAL").as_deref()==Ok("1"){
+        if measurement.is_none(){return Err("actual native Qt metric provider required".into());}
+        let wire=std::env::var("EXACT_WATCH_NATIVE_ADAPTIVE_METRICS").map_err(|_|"missing native stock adaptive metrics")?;
+        if wire.len()>1024{return Err("native stock adaptive metric wire limit".into());}
+        let v:serde_json::Value=serde_json::from_str(&wire).map_err(|_|"invalid native stock adaptive metric JSON")?;
+        let number=|name:&str|v[name].as_f64().filter(|n|n.is_finite()&&*n>=0.&&*n<=2048.).map(|n|n as f32).ok_or("invalid native stock metric value");
+        let pixels=|i:usize|v["viewport"][i].as_u64().and_then(|n|u32::try_from(n).ok()).ok_or("invalid native stock metric viewport");
+        session.set_native_stock_adaptive_metrics(exact_asteroid::NativeStockAdaptiveMetrics{
+            generation:v["generation"].as_u64().ok_or("invalid native stock metric generation")?,
+            viewport:[pixels(0)?,pixels(1)?],row_height:number("row_height")?,label_height:number("label_height")?,icon_height:number("icon_height")?,
+        })?;
+    }
     match std::env::var("EXACT_WATCH_NATIVE_APPEARANCE").as_deref(){
         Ok("dark")=>session.set_native_dark(true)?,
         Ok("light")=>session.set_native_dark(false)?,

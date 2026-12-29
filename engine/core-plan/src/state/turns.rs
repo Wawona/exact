@@ -128,6 +128,11 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
         self.core.turn(|t|t.present_native_minima(samples))
     }
 
+    /// Relay a host's certified adaptive-list metric lease to a real core layout turn.
+    pub fn present_native_adaptive_metrics(&mut self,samples:&[(SlotId,Option<exact_core::layout_seam::NativeAdaptiveMetricPatch>)])->Result<(),exact_core::CoreVerdict>{
+        self.core.turn(|t|t.present_native_adaptive_metrics(samples))
+    }
+
     pub fn present_contour_rows(&mut self,samples:&[(SlotId,Option<[f32;3]>)])->Result<(),exact_core::CoreVerdict>{
         self.core.turn(|t|t.present_contour_rows(samples))
     }

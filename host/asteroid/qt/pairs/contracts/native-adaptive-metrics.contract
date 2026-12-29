@@ -1,0 +1,14 @@
+// Independent native metric ownership fixture, shared by Rust and Qt gates.
+component App:
+  state selected = 0
+  action choose(i:number):
+    selected = i
+  view:
+    column width="100%" height="100%" box-sizing="border-box" padding-top="env(safe-area-inset-top)" padding-right="env(safe-area-inset-right)" padding-bottom="env(safe-area-inset-bottom)" padding-left="env(safe-area-inset-left)":
+      scroll width="100%" flex=1 min-height=0:
+        list listStyle="adaptive-elliptical" width="100%":
+          section:
+            for i in [1,2,3,4,5,6,7,8,9,10] key=i:
+              button press=choose(i) aria-label=`Entry ${i}` aria-selected=i==selected width="100%" height=40:
+                text `Entry ${i}`
+        text `Selected ${selected}` width="100%" height=28

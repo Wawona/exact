@@ -11,6 +11,7 @@
 mod geometry;
 mod region;
 mod chrome;
+mod adaptive_metrics;
 mod band_calls;
 mod swipe;
 mod scroll;
@@ -28,6 +29,7 @@ pub mod qt;
 pub use geometry::{SafeSpan, WatchShape, WatchViewport};
 pub use region::{BandPreference, ControlBand, WatchInsets, WatchOcclusion, WatchRegion};
 pub use chrome::{NativeChromeBands,NativeChromeRect,NativeChromeRequest};
+pub use adaptive_metrics::NativeStockAdaptiveMetrics;
 
 /// Reusable native host text-measurement input and result vocabulary.
 pub use exact_linux::{NativeAxisOffer,NativeTextMeasurement,NativeResolvedTextStyle,NativeTextPlatform,NativeTextMetrics};
@@ -100,6 +102,11 @@ pub struct WatchSession<C: Calls = (), H: Http = ()> {
     pending_scroll_guard: Option<scroll::ScrollGuard>,
     presented_scroll_guard: Option<scroll::ScrollGuard>,
     native_symbol_minima:Vec<exact_linux::NativeMinimumBinding>,
+    native_adaptive_metrics:Option<NativeStockAdaptiveMetrics>,
+    native_adaptive_metric_generation:u64,
+    native_adaptive_metric_applied:u64,
+    native_adaptive_metric_scene:Option<NativeSceneIdentity>,
+    native_adaptive_metric_leases:Vec<exact_linux::NativeAdaptiveMetricBinding>,
     native_contour_enabled:bool,
     native_contour_prepared:bool,
     native_contour_leases:Vec<scroll::ContourLease>,
@@ -145,6 +152,11 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
             pending_scroll_guard: None,
             presented_scroll_guard: None,
             native_symbol_minima:Vec::new(),
+            native_adaptive_metrics:None,
+            native_adaptive_metric_generation:0,
+            native_adaptive_metric_applied:0,
+            native_adaptive_metric_scene:None,
+            native_adaptive_metric_leases:Vec::new(),
             native_contour_enabled:false,
             native_contour_prepared:false,
             native_contour_leases:Vec::new(),
@@ -211,6 +223,11 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
             pending_scroll_guard: None,
             presented_scroll_guard: None,
             native_symbol_minima:Vec::new(),
+            native_adaptive_metrics:None,
+            native_adaptive_metric_generation:0,
+            native_adaptive_metric_applied:0,
+            native_adaptive_metric_scene:None,
+            native_adaptive_metric_leases:Vec::new(),
             native_contour_enabled:false,
             native_contour_prepared:false,
             native_contour_leases:Vec::new(),
@@ -275,6 +292,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
         let insets = region
             .rectangular_content_insets(min_control_size.0, min_control_size.1)
             .ok_or("no content region admits the native control size")?;
+        self.clear_native_stock_adaptive_metrics()?;
         if let Some(shared) = &self.band_region { *shared.borrow_mut() = region.clone(); }
         self.host.resize_with_safe_area(
             region.viewport().size(),
@@ -366,6 +384,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
             return Err("native list frame already pending".into());
         }
         self.clear_native_contour()?;
+        self.clear_adaptive_metric_layout()?;
         let model = self.host.project_native_list();
         if model.items.iter().any(|item| {
             matches!(
@@ -429,6 +448,7 @@ impl<C: Calls, H: Http> WatchSession<C, H> {
             return Err("native grid frame already pending".into());
         }
         self.clear_native_contour()?;
+        self.clear_adaptive_metric_layout()?;
         let model = self.host.project_native_list();
         let mut boxes = std::collections::HashMap::new();
         let mut visual_boxes = Vec::new();

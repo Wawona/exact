@@ -501,6 +501,15 @@ static QQuickItem *findStockHeaderText(QQuickItem *root,const QString &text){
     for(auto *child:root->childItems())if(auto *found=findStockHeaderText(child,text))return found;
     return nullptr;
 }
+// Native intrinsic measurement probes are deliberately not visible.
+// Read the real stock Label child, not a substitute font or layout.
+static QQuickItem *findIntrinsicStockText(QQuickItem *root,const QString &text){
+    if(!root)return nullptr;
+    if(root->property("text").toString()==text&&root->property("font").canConvert<QFont>()
+        &&root->property("contentWidth").isValid())return root;
+    for(auto *child:root->childItems())if(auto *found=findIntrinsicStockText(child,text))return found;
+    return nullptr;
+}
 // Validate native passive paint before acknowledging the displayed Rust
 // scene. The admitted semantic title reserve stays exact; actual stock font
 // and shell must fit without borrowing active body space.
@@ -630,6 +639,25 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
         const QFont nativeFont=view.rootObject()->property("stockLabelFont").value<QFont>();
         const QString metricEpoch=bridge.configureMetrics(nativeFont,view.devicePixelRatio(),stockForeground);
         processEnv.insert("EXACT_WATCH_QT_METRICS_EPOCH",metricEpoch);
+        if(qgetenv("EXACT_WATCH_NATIVE_ADAPTIVE_METRICS_TRIAL")=="1"){
+            auto *probe=qobject_cast<QQuickItem*>(view.rootObject()->property("stockAdaptiveRowProbe").value<QObject*>());
+            auto *title=findIntrinsicStockText(probe,QStringLiteral("Ag"));
+            if(!probe||!title||!QString::fromLatin1(probe->metaObject()->className()).contains("ListItem")){
+                qCritical()<<"actual stock native ListItem metric probe unavailable";return 26;
+            }
+            const QFont font=title->property("font").value<QFont>();
+            const QFontMetricsF metrics(font);
+            const double row=probe->height(),glyph=metrics.height(),icon=probe->property("iconSize").toDouble();
+            if(row<=0||glyph<=0||icon<0||!qIsFinite(row)||!qIsFinite(glyph)||!qIsFinite(icon)
+                ||glyph>row||icon>row||font.pixelSize()<=0){
+                qCritical()<<"invalid actual stock ListItem metrics"<<row<<glyph<<icon;return 26;
+            }
+            const auto offer=QJsonObject{{"generation",1},{"viewport",QJsonArray{view.width(),view.height()}},
+                {"row_height",row},{"label_height",glyph},{"icon_height",icon}};
+            processEnv.insert("EXACT_WATCH_NATIVE_ADAPTIVE_METRICS",QString::fromUtf8(QJsonDocument(offer).toJson(QJsonDocument::Compact)));
+            qInfo().noquote()<<"actual stock ListItem native metrics"<<QString::fromUtf8(QJsonDocument(offer).toJson(QJsonDocument::Compact))
+                <<"font"<<font.styleName()<<font.pixelSize();
+        }
         QObject::connect(view.rootObject(),SIGNAL(stockLabelFontChanged()),&bridge,SLOT(invalidateMetrics()));
         QObject::connect(view.rootObject(),SIGNAL(stockForegroundChanged()),&bridge,SLOT(invalidateMetrics()));
         QObject::connect(view.screen(),&QScreen::logicalDotsPerInchChanged,&bridge,[&bridge]{bridge.invalidateMetrics();});
@@ -1158,7 +1186,7 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
             }
             qInfo()<<"native safe projected key rects"<<actions<<"accessible button names"<<accessible;
             if(accessible!=actions){qCritical()<<"native accessible buttons missing or misnamed";app.exit(20);return;}
-            if(qgetenv("EXACT_WATCH_NATIVE_CHROME_TRIAL")=="1"){
+            if(qgetenv("EXACT_WATCH_NATIVE_CHROME_TRIAL")=="1"||qgetenv("EXACT_WATCH_NATIVE_ADAPTIVE_METRICS_PROBE")=="1"){
                 const auto port=bridge.scrollPort();const auto pr=port.value("rect").toList();
                 auto *portItem=findVisualItem(view.rootObject(),QStringLiteral("native-scroll-port"));
                 if(!portItem||pr.size()!=4){qCritical()<<"native chrome did not admit a real body port";app.exit(26);return;}
@@ -1167,7 +1195,7 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
                     ||qAbs(body.width()-pr[2].toDouble())>0.1||qAbs(body.height()-pr[3].toDouble())>0.1){
                     qCritical()<<"native chrome actual body differs from Rust geometry"<<body<<pr;app.exit(26);return;
                 }
-                unsigned fullRows=0;double fullRowsArea=0,minimumRowWidth=0;
+                unsigned fullRows=0;double fullRowsArea=0,minimumRowWidth=0,minimumRowHeight=0,maximumRowHeight=0;
                 for(const auto &entry:bridge.rows()){
                     const auto row=entry.toMap();
                     if(!row.value("scrolling").toBool()||row.value("control_kind").toString()!="list-row")continue;
@@ -1177,11 +1205,14 @@ int runExactNativePair(int argc,char **argv,const std::function<QVariantMap(QQml
                     if(!body.adjusted(-0.1,-0.1,0.1,0.1).contains(rect))continue;
                     ++fullRows;fullRowsArea+=rect.width()*rect.height();
                     minimumRowWidth=minimumRowWidth==0?rect.width():qMin(minimumRowWidth,rect.width());
+                    minimumRowHeight=minimumRowHeight==0?rect.height():qMin(minimumRowHeight,rect.height());
+                    maximumRowHeight=qMax(maximumRowHeight,rect.height());
                 }
                 const QJsonObject receipt{{"x",body.x()},{"y",body.y()},{"width",body.width()},{"height",body.height()},
                     {"full_rows",int(fullRows)},{"full_rows_area",fullRowsArea},{"min_full_row_width",minimumRowWidth},
+                    {"min_full_row_height",minimumRowHeight},{"max_full_row_height",maximumRowHeight},
                     {"offset",port.value("offset").toDouble()}};
-                qInfo().noquote()<<"native chrome body receipt"<<QString::fromUtf8(QJsonDocument(receipt).toJson(QJsonDocument::Compact));
+                qInfo().noquote()<<(qgetenv("EXACT_WATCH_NATIVE_ADAPTIVE_METRICS_PROBE")=="1"?"native adaptive metrics body receipt":"native chrome body receipt")<<QString::fromUtf8(QJsonDocument(receipt).toJson(QJsonDocument::Compact));
             }
         }
         if(reservationLab && !reservationVerified){

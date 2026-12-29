@@ -22,6 +22,40 @@ pub struct ContourBinding {
     slot:SlotId,
 }
 
+/// Stock native control metrics offered by a real host. The native row
+/// intrinsic size is not inferred from the neutral platform's list table.
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub struct AdaptiveMetricOffer {
+    /// Actual stock intrinsic row height, logical points.
+    pub row_height:f32,
+    /// Actual stock native font line-box height, logical points.
+    pub label_height:f32,
+    /// Actual stock native accessory icon height, logical points.
+    pub icon_height:f32,
+}
+
+impl AdaptiveMetricOffer {
+    /// Reject nonfinite, negative, or physically inconsistent native metrics.
+    pub fn valid(self)->bool{
+        self.row_height.is_finite()&&self.label_height.is_finite()&&self.icon_height.is_finite()
+            &&self.row_height>0.&&self.row_height<=2048.
+            &&self.label_height>0.&&self.label_height<=self.row_height
+            &&self.icon_height>=0.&&self.icon_height<=self.row_height
+    }
+    fn row_minimum(self)->f32{self.row_height.max(40.)}
+    fn padding(self)->f32{(self.row_minimum()-self.label_height.max(self.icon_height))/2.}
+}
+
+/// A mounted adaptive-list generated metric owner and its exact containing list.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct AdaptiveMetricBinding {
+    /// The admitted actual occurrence; a recycled or retired node cannot reuse it.
+    pub owner:Occurrence,
+    list:Occurrence,
+    slot:SlotId,
+    generated:u16,
+}
+
 impl<const DATA:bool,const EDITS:bool,const ROUTES:bool,const SELECT:u32>
     CoreEngine<DATA,EDITS,ROUTES,SELECT> where Self:DataPath {
     /// A native PageHeader is an opt-in authored adaptive heading, not any
@@ -105,6 +139,84 @@ impl<const DATA:bool,const EDITS:bool,const ROUTES:bool,const SELECT:u32>
         }
         if staged.is_empty(){return Ok(false);}
         self.session.as_mut().ok_or("missing native layout session")?.present_native_minima(&staged).map_err(|e|format!("native minima layout failed: {e:?}"))?;
+        self.view.status.changed(false);Ok(true)
+    }
+
+    /// Identify only live generated metrics inside the nearest authored
+    /// adaptive elliptical list. Explicit min-height, padding, cardInset,
+    /// and edge declarations remain the author's, including literal or
+    /// computed overrides that happen to resolve to the same default value.
+    pub fn terminal_adaptive_metric_binding(&self,scene:&Snapshot,companion:&TerminalCompanion,node:u32)->Option<AdaptiveMetricBinding>{
+        let item=scene.item(node)?;
+        if scene.row::<Authored>(node).is_some_and(|(r,_)|r.state&(state::HIDDEN|state::DISPLAYNONE)!=0){return None;}
+        let (session,slot)=self.mounted_node(node)?;
+        let (_,site)=self.view.sites.site(session.core(),slot)?;
+        let decl=self.plan.node(exact_plan::NodesId(site.declaration));
+        let mut ancestor=scene.parent(node);
+        let list=loop{
+            let id=ancestor?;
+            if scene.role(id)==Some(exact_scene::Role::List)||companion.nodes.get(&id).is_some_and(|m|m.semantic_tag.as_deref()==Some("list")){
+                let (_,list_slot)=self.mounted_node(id)?;
+                let (_,site)=self.view.sites.site(session.core(),list_slot)?;
+                let list_decl=self.plan.node(exact_plan::NodesId(site.declaration));
+                if node_bindings(&self.plan,&list_decl).filter(|b|b.is_prop(PropId::ListStyle)).last().and_then(|b|b.direct_text(&self.plan))!=Some("adaptive-elliptical"){return None;}
+                break companion.mounted(scene,id)?;
+            }
+            ancestor=scene.parent(id);
+        };
+        let generated=|id:StyleId,names:&[&str]|{
+            node_bindings(&self.plan,&decl).filter(|b|b.is_style(id)).last().is_some_and(|b|!b.written&&b.direct_text(&self.plan).is_some_and(|name|names.contains(&name)))
+        };
+        let bit=|n:usize,on:bool|if on{1u16<<n}else{0};
+        let mut mask=0;
+        if item.node.flags&flag::PRESSABLE!=0{
+            mask|=bit(0,generated(StyleId::MinHeight,&["-exact-grouped-row-min-height","-exact-grouped-stack-min-height"]));
+            for (i,id) in [StyleId::PaddingTop,StyleId::PaddingBottom].into_iter().enumerate(){
+                mask|=bit(1+i,generated(id,&["-exact-grouped-row-padding-block","-exact-grouped-stack-padding-block"]));
+            }
+        }else{
+            // A generated card owns its default outer inset and edge; only
+            // these exact generated metric strings are eligible for removal.
+            for(i,id)in [StyleId::MarginRight,StyleId::MarginLeft].into_iter().enumerate(){
+                mask|=bit(3+i,generated(id,&["-exact-grouped-card-inset"]));
+            }
+            // An explicit border color/style/radius may communicate a
+            // border intent even when its width alone was left implicit.
+            let explicit_edge=node_bindings(&self.plan,&decl).any(|b|b.written&&b.style_id().is_some_and(|id|id.name()=="border"||id.name().starts_with("border-")));
+            if !explicit_edge{
+                for(i,id)in [StyleId::BorderWidthTop,StyleId::BorderWidthRight,StyleId::BorderWidthBottom,StyleId::BorderWidthLeft].into_iter().enumerate(){
+                    mask|=bit(5+i,generated(id,&["-exact-grouped-card-edge-width"]));
+                }
+            }
+        }
+        if mask==0{return None;}
+        Some(AdaptiveMetricBinding{owner:companion.mounted(scene,node)?,list,slot,generated:mask})
+    }
+
+    /// Apply or clear the certified current adaptive-list native metric offer.
+    /// Enabled stale owners, changed membership or invalid offers fail closed.
+    pub fn terminal_present_adaptive_metrics(&mut self,scene:&Snapshot,companion:&TerminalCompanion,samples:&[(AdaptiveMetricBinding,Option<AdaptiveMetricOffer>)])->Result<bool,String>{
+        use exact_core::layout_seam::NativeAdaptiveMetricPatch;
+        let mut staged:Vec<(SlotId,Option<NativeAdaptiveMetricPatch>)>=Vec::new();
+        for(binding,sample)in samples{
+            let live=companion.mounted(scene,binding.owner.node)==Some(binding.owner)&&self.mounted_node(binding.owner.node).is_some_and(|(_,s)|s==binding.slot);
+            let patch=if let Some(offer)=sample{
+                if !offer.valid()||!live||self.terminal_adaptive_metric_binding(scene,companion,binding.owner.node).as_ref()!=Some(binding){return Err("native adaptive metric owner or measured offer invalid".into());}
+                let has=|i|binding.generated&(1u16<<i)!=0;
+                Some(NativeAdaptiveMetricPatch{minimum_height:has(0).then_some(offer.row_minimum()),
+                    block_padding:core::array::from_fn(|i|has(1+i).then_some(offer.padding())),
+                    inline_margin:core::array::from_fn(|i|has(3+i).then_some(0.)),
+                    border_width:core::array::from_fn(|i|has(5+i).then_some(0.))})
+            }else{None};
+            if live{
+                if let Some((_,old))=staged.iter_mut().find(|(id,_)|*id==binding.slot){
+                    if old.is_some()&&patch.is_some(){return Err("duplicate enabled native adaptive metric owner".into());}
+                    if patch.is_some(){*old=patch;}
+                }else{staged.push((binding.slot,patch));}
+            }
+        }
+        if staged.is_empty(){return Ok(false);}
+        self.session.as_mut().ok_or("missing native layout session")?.present_native_adaptive_metrics(&staged).map_err(|e|format!("native adaptive metric layout failed: {e:?}"))?;
         self.view.status.changed(false);Ok(true)
     }
 

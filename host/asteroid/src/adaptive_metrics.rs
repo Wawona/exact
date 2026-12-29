@@ -1,0 +1,259 @@
+//! Opt-in measured stock native adaptive-list metrics. This corrects only
+//! generated neutral row/card dimensions in the current safe rectangular
+//! port. A full-width passive viewport/contour lease is a separate trial.
+use crate::{Calls,Http,WatchSession};
+use exact_linux::{NativeAdaptiveMetricBinding,NativeAdaptiveMetricOffer};
+
+/// Host-owned actual stock control measurement tied to a viewport and
+/// monotonic provider generation. A resize/rebind invalidates old metrics.
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub struct NativeStockAdaptiveMetrics {
+    /// Positive monotonically increasing native provider measurement id.
+    pub generation:u64,
+    /// Actual native viewport dimensions.
+    pub viewport:[u32;2],
+    /// Actual stock ListItem measured intrinsic row height, logical points.
+    pub row_height:f32,
+    /// Actual stock native font line box height, logical points.
+    pub label_height:f32,
+    /// Actual stock native icon height, logical points.
+    pub icon_height:f32,
+}
+impl NativeStockAdaptiveMetrics {
+    fn offer(self)->NativeAdaptiveMetricOffer{
+        NativeAdaptiveMetricOffer{row_height:self.row_height,label_height:self.label_height,icon_height:self.icon_height}
+    }
+    fn valid_for(self,viewport:(u32,u32))->bool{
+        self.generation>0&&self.generation<=9_007_199_254_740_991
+            &&self.viewport==[viewport.0,viewport.1]
+            &&viewport.0>=40&&viewport.1>=40
+            &&self.row_height<=viewport.1 as f32&&self.offer().valid()
+    }
+}
+
+impl<C:Calls,H:Http> WatchSession<C,H>{
+    /// Admit only a new host-owned measured stock metric generation. This
+    /// isolated trial cannot be combined with the previous contour-width
+    /// lease until the two style transactions are composed centrally.
+    pub fn set_native_stock_adaptive_metrics(&mut self,metrics:NativeStockAdaptiveMetrics)->Result<(),String>{
+        if self.pending_native_list.is_some()||self.native_contour_enabled
+            ||!metrics.valid_for(self.region.viewport().size())||metrics.generation<=self.native_adaptive_metric_generation{
+            return Err("invalid, stale or incompatible native adaptive metric provider".into());
+        }
+        self.native_adaptive_metric_generation=metrics.generation;
+        self.native_adaptive_metrics=Some(metrics);
+        Ok(())
+    }
+    /// Revoke the provider and restore current authored styles. An old
+    /// generation cannot be replayed after a viewport measurement changes.
+    pub fn clear_native_stock_adaptive_metrics(&mut self)->Result<(),String>{
+        if self.pending_native_list.is_some(){return Err("native frame pending".into());}
+        self.clear_adaptive_metric_layout()?;
+        self.native_adaptive_metrics=None;
+        Ok(())
+    }
+    pub(crate) fn clear_adaptive_metric_layout(&mut self)->Result<(),String>{
+        let updates=self.native_adaptive_metric_leases.iter().map(|b|(b.clone(),None)).collect::<Vec<_>>();
+        self.host.native_present_adaptive_metrics(&updates)?;
+        self.native_adaptive_metric_leases.clear();
+        self.native_adaptive_metric_applied=0;
+        self.native_adaptive_metric_scene=None;
+        Ok(())
+    }
+    pub(crate) fn normalize_adaptive_metrics(&mut self)->Result<(),String>{
+        let Some(metrics)=self.native_adaptive_metrics else{return self.clear_adaptive_metric_layout()};
+        if self.native_contour_enabled{return Err("compose native adaptive metrics and contour lease before enabling both".into());}
+        let scene=self.host.project_native_actions().scene;
+        let next=self.host.native_adaptive_metric_owners();
+        if next.len()>256{return Err("native adaptive metric owner limit".into());}
+        if next.iter().any(|b|self.native_symbol_minima.iter().any(|s|s.owner==b.owner)){
+            return Err("compose native adaptive metrics and native symbol minima on same occurrence".into());
+        }
+        let mut updates:Vec<(NativeAdaptiveMetricBinding,Option<NativeAdaptiveMetricOffer>)>=Vec::new();
+        for old in &self.native_adaptive_metric_leases{
+            if !next.contains(old){updates.push((old.clone(),None));}
+        }
+        for new in &next{
+            if self.native_adaptive_metric_applied!=metrics.generation||self.native_adaptive_metric_scene!=Some(scene)||!self.native_adaptive_metric_leases.contains(new){
+                updates.push((new.clone(),Some(metrics.offer())));
+            }
+        }
+        self.host.native_present_adaptive_metrics(&updates)?;
+        self.native_adaptive_metric_leases=next;
+        self.native_adaptive_metric_applied=metrics.generation;
+        self.native_adaptive_metric_scene=Some(self.host.project_native_actions().scene);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use crate::{WatchRegion,WatchViewport,NativeListItem};
+    const ADAPTIVE:&str=include_str!("../qt/pairs/contracts/native-adaptive-metrics.contract");
+
+    fn shape_offer(w:u32,h:u32,stock_height:f32)->NativeStockAdaptiveMetrics{
+        NativeStockAdaptiveMetrics{generation:1,viewport:[w,h],row_height:stock_height,label_height:18.,icon_height:stock_height-12.}
+    }
+    fn row_metrics(scene:&crate::NativeScrollScene)->(i32,i32,usize){
+        let first=scene.rows.iter().find(|r|matches!(&r.item,NativeListItem::Action(a)if a.label=="Entry 1")).unwrap();
+        let full=scene.rows.iter().filter(|r|r.scrolling&&matches!(&r.item,NativeListItem::Action(_))&&r.rect.y>=0&&r.rect.y+r.rect.h<=scene.target.port.h).count();
+        (first.rect.w,first.rect.h,full)
+    }
+
+    #[test]
+    fn measured_adaptive_metrics_only_replace_generated_dimensions_and_revoke_by_generation(){
+        for(size,shape,w,h,stock)in [("192x192","square",192,192,40.32),("192x192","round",192,192,40.32),("240x240","round",240,240,50.4)]{
+            let region=WatchRegion::unobstructed(WatchViewport::parse(size,shape).unwrap());
+            let mut session=WatchSession::boot_safe(contract::compile(ADAPTIVE).unwrap(),"/",(),(),region.clone(),(40,32)).unwrap();
+            let initial=session.stage_native_scroll_scene().unwrap();
+            let neutral=row_metrics(&initial);
+            assert!(neutral.1>=52);
+            session.acknowledge_native_list(initial.model.scene).unwrap();
+
+            // Headless fixture explicitly supplies synthetic known native
+            // dimensions; actual Qt offers are qualified in the native lab.
+            let offer=shape_offer(w,h,stock);
+            session.set_native_stock_adaptive_metrics(offer).unwrap();
+            assert!(session.set_native_stock_adaptive_metrics(offer).is_err());
+            let measured=session.stage_native_scroll_scene().unwrap();
+            assert!(session.set_native_stock_adaptive_metrics(NativeStockAdaptiveMetrics{generation:2,..offer}).is_err(),"cannot change provider while native frame pending");
+            let result=row_metrics(&measured);
+            assert!(result.0>=neutral.0+32,"remove only generated outer card inset");
+            assert!(result.1>=40&&(result.1 as f32-stock).abs()<=1.5,"stock measured row, not neutral52 or forced40");
+            assert!(result.2>=neutral.2,"generated metric correction must not lose full usable rows");
+            let target=measured.rows.iter().find_map(|r|match &r.item{NativeListItem::Action(a)if a.label=="Entry 1"=>Some(a.target),_=>None}).unwrap();
+            session.acknowledge_native_list(measured.model.scene).unwrap();
+            assert_eq!(session.native_action(target,crate::NativeActionRequest::Press).unwrap(),crate::NativeActionResult::Applied);
+            let next=session.stage_native_scroll_scene().unwrap();
+            assert_eq!(row_metrics(&next),result,"shared action revision preserves native stock metric projection");
+            session.acknowledge_native_list(next.model.scene).unwrap();
+            session.clear_native_stock_adaptive_metrics().unwrap();
+            assert!(session.set_native_stock_adaptive_metrics(offer).is_err());
+            let restored=session.stage_native_scroll_scene().unwrap();
+            assert_eq!(row_metrics(&restored),neutral);
+            session.acknowledge_native_list(restored.model.scene).unwrap();
+
+            let plain=ADAPTIVE.replace("adaptive-elliptical","plain");
+            let mut ordinary=WatchSession::boot_safe(contract::compile(&plain).unwrap(),"/",(),(),region.clone(),(40,32)).unwrap();
+            let before=ordinary.stage_native_scroll_scene().unwrap();
+            let old=row_metrics(&before);
+            ordinary.acknowledge_native_list(before.model.scene).unwrap();
+            ordinary.set_native_stock_adaptive_metrics(offer).unwrap();
+            let after=ordinary.stage_native_scroll_scene().unwrap();
+            assert_eq!(row_metrics(&after),old,"ordinary list remains untouched");
+
+            let authored=ADAPTIVE.replace("listStyle=\"adaptive-elliptical\"","listStyle=\"adaptive-elliptical\" cardInset=16")
+                .replace("width=\"100%\" height=40:","width=\"100%\" height=54 min-height=54 padding-top=8 padding-bottom=8:");
+            let mut explicit=WatchSession::boot_safe(contract::compile(&authored).unwrap(),"/",(),(),region,(40,32)).unwrap();
+            let before=explicit.stage_native_scroll_scene().unwrap();
+            let old=row_metrics(&before);
+            explicit.acknowledge_native_list(before.model.scene).unwrap();
+            explicit.set_native_stock_adaptive_metrics(offer).unwrap();
+            let after=explicit.stage_native_scroll_scene().unwrap();
+            let result=row_metrics(&after);
+            assert!(result.0>=old.0&&result.0<=old.0+2,"explicit cardInset=16 remains; only generated edge may disappear");
+            assert_eq!(result.1,old.1,"explicit minimum/padding remain authoritative");
+        }
+    }
+
+    #[test]
+    fn nearest_list_and_retired_measurement_cannot_authorize_new_owner(){
+        const NESTED:&str=r#"component App:
+  state selected = 0
+  action choose(i:number):
+    selected = i
+  view:
+    column width="100%" height="100%":
+      scroll width="100%" flex=1 min-height=0:
+        list listStyle="adaptive-elliptical" width="100%":
+          section:
+            button press=choose(1) aria-label="Outer" width="100%" height=40:
+              text "Outer"
+            column width="100%":
+              list listStyle="plain" width="100%":
+                section:
+                  button press=choose(2) aria-label="Nested ordinary" width="100%" height=40:
+                    text "Nested ordinary"
+"#;
+        let square=WatchRegion::unobstructed(WatchViewport::parse("240x240","square").unwrap());
+        let session=WatchSession::boot_safe(contract::compile(NESTED).unwrap(),"/",(),(),square.clone(),(40,32)).unwrap();
+        let actions=session.host.project_native_actions();
+        let node=|label:&str|actions.rows.iter().find(|r|r.label==label).unwrap().target.node;
+        let owners=session.host.native_adaptive_metric_owners();
+        assert!(owners.iter().any(|b|b.owner.node==node("Outer")));
+        assert!(!owners.iter().any(|b|b.owner.node==node("Nested ordinary")),"nearest ordinary list must not inherit outer contour metrics");
+
+        // Replacing a list arm creates new actual native occurrences even
+        // when accessible labels are carried across the route change.
+        const SWITCH:&str=r#"component App:
+  state adaptive = true
+  state selected = 0
+  action flipList:
+    adaptive = !adaptive
+  action choose(i:number):
+    selected = i
+  view:
+    column width="100%" height="100%":
+      button "Switch" press=flipList width="100%" height=40
+      scroll width="100%" flex=1 min-height=0:
+        if adaptive:
+          list listStyle="adaptive-elliptical" width="100%":
+            section:
+              button press=choose(1) aria-label="Entry 1" width="100%" height=40:
+                text "Entry 1"
+        else:
+          list listStyle="plain" width="100%":
+            section:
+              button press=choose(1) aria-label="Entry 1" width="100%" height=40:
+                text "Entry 1"
+"#;
+        let mut session=WatchSession::boot_safe(contract::compile(SWITCH).unwrap(),"/",(),(),square,(40,32)).unwrap();
+        let offer=shape_offer(240,240,50.4);
+        session.set_native_stock_adaptive_metrics(offer).unwrap();
+        let before=session.stage_native_scroll_scene().unwrap();
+        let old_lease=session.host.native_adaptive_metric_owners().into_iter().find(|b|before.rows.iter().any(|r|matches!(&r.item,NativeListItem::Action(a)if a.label=="Entry 1"&&a.target.node==b.owner.node))).unwrap();
+        let switch=before.rows.iter().find_map(|r|match &r.item{NativeListItem::Action(a)if a.label=="Switch"=>Some(a.target),_=>None}).unwrap();
+        session.acknowledge_native_list(before.model.scene).unwrap();
+        assert_eq!(session.native_action(switch,crate::NativeActionRequest::Press).unwrap(),crate::NativeActionResult::Applied);
+        let after=session.stage_native_scroll_scene().unwrap();
+        assert!(session.host.native_adaptive_metric_owners().is_empty());
+        session.acknowledge_native_list(after.model.scene).unwrap();
+        assert!(session.host.native_present_adaptive_metrics(&[(old_lease,Some(offer.offer()))]).is_err(),"old mounted adaptive owner must fail closed after reparent or retirement");
+    }
+
+    #[test]
+    fn resize_revokes_provider_until_new_actual_viewport_generation(){
+        let region=WatchRegion::unobstructed(WatchViewport::parse("192x192","square").unwrap());
+        let mut session=WatchSession::boot_safe(contract::compile(ADAPTIVE).unwrap(),"/",(),(),region,(40,32)).unwrap();
+        let original=shape_offer(192,192,40.32);
+        session.set_native_stock_adaptive_metrics(original).unwrap();
+        let measured=session.stage_native_scroll_scene().unwrap();
+        assert!((row_metrics(&measured).1 as f32-40.32).abs()<=1.5);
+        session.acknowledge_native_list(measured.model.scene).unwrap();
+        let resized=WatchRegion::unobstructed(WatchViewport::parse("240x240","square").unwrap());
+        session.resize_safe(resized,(40,32)).unwrap();
+        assert!(session.native_adaptive_metrics.is_none());
+        assert!(session.set_native_stock_adaptive_metrics(original).is_err());
+        assert!(session.set_native_stock_adaptive_metrics(shape_offer(240,240,50.4)).is_err(),"old generation cannot be reused even with new dimensions");
+        let baseline=session.stage_native_scroll_scene().unwrap();
+        assert!(row_metrics(&baseline).1>=52);
+        session.acknowledge_native_list(baseline.model.scene).unwrap();
+        session.set_native_stock_adaptive_metrics(NativeStockAdaptiveMetrics{generation:2,..shape_offer(240,240,50.4)}).unwrap();
+        let measured=session.stage_native_scroll_scene().unwrap();
+        assert!((row_metrics(&measured).1 as f32-50.4).abs()<=1.5);
+    }
+
+    #[test]
+    fn invalid_and_stale_native_stock_geometry_never_becomes_offer(){
+        let good=NativeStockAdaptiveMetrics{generation:1,viewport:[192,192],row_height:40.32,label_height:18.,icon_height:29.};
+        assert!(good.valid_for((192,192)));
+        assert!(!good.valid_for((240,240)));
+        assert!(!NativeStockAdaptiveMetrics{generation:0,..good}.valid_for((192,192)));
+        assert!(!NativeStockAdaptiveMetrics{row_height:f32::NAN,..good}.valid_for((192,192)));
+        assert!(!NativeStockAdaptiveMetrics{label_height:80.,..good}.valid_for((192,192)));
+        assert!(!NativeStockAdaptiveMetrics{icon_height:-1.,..good}.valid_for((192,192)));
+        assert!(!NativeStockAdaptiveMetrics{row_height:193.,..good}.valid_for((192,192)));
+        assert!(!NativeStockAdaptiveMetrics{viewport:[20,20],row_height:18.,label_height:10.,icon_height:8.,..good}.valid_for((20,20)));
+    }
+}
