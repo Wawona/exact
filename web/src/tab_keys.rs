@@ -15,6 +15,7 @@ pub(crate) enum Script {
     Tabs,
     Guarded,
     Roving,
+    RovingToolbar,
 }
 
 pub(crate) fn select(plan: &Plan) -> Selection {
@@ -37,7 +38,12 @@ pub(crate) fn select_arms(plan: &Plan, mut arms: BTreeMap<u32, usize>) -> Select
         let role = props::binding(plan, id, PropId::AccessibilityRole);
         let button = node.node_type == NodeType::Control as u8
             || node.node_type == NodeType::Pressable as u8;
-        if (role.is_none() && !button) || !crate::regions::included(&guarded, node.parent, node.arm)
+        let handles_keys = node.handlers.iter().any(|h| {
+            crate::active::events::admit(plan.handler(h).event)
+                .is_ok_and(|row| matches!(row.dom, "keydown" | "keyup" | "keypress"))
+        });
+        if (role.is_none() && !button && !handles_keys)
+            || !crate::regions::included(&guarded, node.parent, node.arm)
         {
             continue;
         }
@@ -53,26 +59,25 @@ pub(crate) fn select_arms(plan: &Plan, mut arms: BTreeMap<u32, usize>) -> Select
                 Ok(String::new())
             });
         }
-        let handles_keys = node.handlers.iter().any(|h| {
-            crate::active::events::admit(plan.handler(h).event)
-                .is_ok_and(|row| matches!(row.dom, "keydown" | "keyup" | "keypress"))
-        });
         if roles
             .iter()
-            .any(|r| r == "toolbar" || ROLE_KEYS.iter().any(|k| k.role == r))
+            .any(|r| ROLE_KEYS.iter().any(|k| k.role == r))
         {
-            if handles_keys && !roles.contains("toolbar") {
+            if handles_keys {
                 authored.insert(id as u32);
             }
             lists.insert(id as u32, roles);
-        } else if button {
-            members.push((id, roles, handles_keys));
+        } else if button || handles_keys {
+            members.push((id, roles, handles_keys, button));
         }
     }
     let mut roving = BTreeSet::new();
     // A single fixed menu item has no arrow destination.
     let mut seen_menus = BTreeSet::new();
-    for (id, roles, handles_keys) in members {
+    let mut seen_toolbars = BTreeSet::new();
+    let mut toolbar_indexed = BTreeSet::new();
+    let mut toolbar_auto = BTreeSet::new();
+    for (id, roles, handles_keys, button) in members {
         let has = |prop| props::binding(plan, id, prop).is_some();
         let indexed = has(PropId::TabIndex);
         let mut changing = indexed || has(PropId::Disabled) || has(PropId::AccessibilityDisabled);
@@ -87,13 +92,22 @@ pub(crate) fn select_arms(plan: &Plan, mut arms: BTreeMap<u32, usize>) -> Select
             let tab = groups.contains("tablist") && roles.contains("tab");
             let radio = groups.contains("radiogroup") && roles.contains("radio");
             let menu = groups.contains("menu");
-            if handles_keys && (tab || radio || menu) {
+            let toolbar = groups.contains("toolbar");
+            if handles_keys && (toolbar || button && (tab || radio || menu)) {
                 authored.insert(parent.0);
             }
-            if tab && changing
-                || radio
-                || groups.contains("toolbar") && indexed
-                || menu && (changing || !seen_menus.insert(parent.0))
+            if toolbar && button {
+                if indexed {
+                    toolbar_indexed.insert(parent.0);
+                }
+                if changing || !seen_toolbars.insert(parent.0) {
+                    toolbar_auto.insert(parent.0);
+                }
+            }
+            if button
+                && (tab && changing
+                    || radio
+                    || menu && (changing || !seen_menus.insert(parent.0)))
             {
                 roving.insert(parent.0);
             }
@@ -101,6 +115,20 @@ pub(crate) fn select_arms(plan: &Plan, mut arms: BTreeMap<u32, usize>) -> Select
                 break;
             }
         }
+    }
+    // Preserve the old non-toolbar payload and byte budget. The stronger
+    // toolbar helper is linked only when the selected plan has a toolbar
+    // that needs indexed recovery or automatic navigation.
+    let toolbar_recovery = lists.iter().any(|(id, groups)| {
+        groups.contains("toolbar")
+            && (toolbar_indexed.contains(id)
+                || !authored.contains(id) && toolbar_auto.contains(id))
+    });
+    if toolbar_recovery {
+        return Selection {
+            script: Some(Script::RovingToolbar),
+            authored,
+        };
     }
     let mut script = None;
     for (id, groups) in lists {
@@ -145,11 +173,14 @@ pub(crate) fn emit(html: &mut Vec<u8>, root: Option<&str>, script: Script) {
     html.extend_from_slice(b"</script>");
 }
 
-// The web projects only focusable button and link members. Plain toolbars
-// keep authored keys. An explicit index identifies their roving buttons.
-fn rules() -> String {
+// The web projects only focusable button and link members. Explicitly
+// authored toolbar keys retain their indexed recovery in tab-recovery.js.
+fn rules(toolbar: bool) -> String {
     let mut rules = serde_json::json!({"toolbar": {"selector": "[tabindex]"}});
     for row in ROLE_KEYS {
+        if row.role == "toolbar" && !toolbar {
+            continue;
+        }
         let mut selectors = row.member_tags.join(",");
         if selectors.is_empty() {
             selectors =
@@ -170,11 +201,17 @@ fn rules() -> String {
 
 fn install(script: Script, fragment: bool) -> String {
     let root = if fragment { "r" } else { "document" };
-    let roving = script == Script::Roving;
+    let toolbar = script == Script::RovingToolbar;
+    let roving = toolbar || script == Script::Roving;
     let mut out = String::new();
     if roving {
-        out = format!("(()=>{{const root={root},rules={};", rules());
-        out.extend(include_str!("tab-recovery.js").lines().map(str::trim));
+        out = format!("(()=>{{const root={root},rules={};", rules(toolbar));
+        let recovery = crate::routes::select_template(
+            include_str!("tab-recovery.js"),
+            "toolbar",
+            toolbar,
+        );
+        out.extend(recovery.lines().map(str::trim));
     }
     let mut keys = include_str!("tab-keys.js").to_owned();
     for (part, selected) in [

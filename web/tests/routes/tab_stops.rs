@@ -22,6 +22,7 @@ fn tab_stop_publications() {
             "local-recovery",
             include_str!("focus-recovery.contract").into(),
         ),
+        ("local-toolbar-native", include_str!("toolbar-native.contract").into()),
         ("local-late", LATE.into()),
         ("local-static", standalone(8)),
         ("local-static-large", standalone(64)),

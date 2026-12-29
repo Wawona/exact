@@ -113,6 +113,43 @@ fn keyed(nodes: &[Node]) -> bool {
     })
 }
 
+/// The automatic toolbar policy covers native buttons and links. Mixed
+/// editor/form widgets or nested composites need author-owned keyboard
+/// handling; their host-specific controls may consume the same arrow keys.
+fn toolbar_supported(nodes: &[Node]) -> bool {
+    nodes.iter().all(|node| match node {
+        Node::Element {
+            tag, attrs, children, ..
+        } => {
+            let member = matches!(tag.as_str(), "button" | "link");
+            let role = literal(attrs, "role").and_then(applied);
+            let nested = matches!(
+                role,
+                Some("toolbar" | "radiogroup" | "tablist" | "menu" | "listbox"
+                    | "tree" | "treegrid" | "grid" | "menubar")
+            );
+            let role_supported = !member
+                || !has(attrs, "role")
+                || matches!(
+                    literal(attrs, "role"),
+                    Some("button" | "link" | "checkbox" | "switch" | "")
+                );
+            !nested
+                && role_supported
+                && !matches!(
+                    tag.as_str(),
+                    "input" | "textarea" | "select" | "iframe" | "video" | "audio"
+                )
+                && !has(attrs, "contenteditable")
+                && (member
+                    || !(has(attrs, "tabindex") || has(attrs, "press") || has(attrs, "href")))
+                && toolbar_supported(children)
+        }
+        Node::Use { .. } | Node::Children { .. } => false,
+        other => other.child_lists().all(toolbar_supported),
+    })
+}
+
 /// Composite widget roles whose keyboard behavior an author must supply
 /// (LLP 1166.000 D5). The generated table removes roles with built-in keys:
 /// the kernel matches its rows to the written role exactly, as the web host's
@@ -153,12 +190,17 @@ pub(super) fn keys(
             .iter()
             .any(|(site, written)| *site != span && *written == id)
     };
-    let supplied = exact_kernel_style::ROLE_KEYS
-        .iter()
-        .any(|row| row.role == written);
+    let unsupported_toolbar = role == "toolbar"
+        && (has(attrs, "tabindex")
+            || has(attrs, "aria-activedescendant")
+            || has(attrs, "contenteditable")
+            || !toolbar_supported(children));
+    let supplied = !unsupported_toolbar
+        && exact_kernel_style::ROLE_KEYS
+            .iter()
+            .any(|row| row.role == written);
     if !COMPOSITES.contains(&role)
         || supplied
-        || role == "toolbar" && has(attrs, "toolbarPlacement")
         || literal(attrs, "id").is_some_and(named)
         || attrs
             .iter()
@@ -171,9 +213,10 @@ pub(super) fn keys(
     {
         return None;
     }
-    let exactly = if exact_kernel_style::ROLE_KEYS
-        .iter()
-        .any(|row| row.role == role)
+    let exactly = if !unsupported_toolbar
+        && exact_kernel_style::ROLE_KEYS
+            .iter()
+            .any(|row| row.role == role)
     {
         format!(
             "; or write `role=\"{role}\"`, in lower case and alone, for the keys Exact supplies"
@@ -181,10 +224,15 @@ pub(super) fn keys(
     } else {
         String::new()
     };
+    let reason = if unsupported_toolbar {
+        "the toolbar contains mixed or unsupported controls; native button/link roving is not applied while they are present"
+    } else {
+        "each member is its own Tab stop and the arrows do nothing"
+    };
     Some(LowerError {
         id: "lower-role-keys",
         message: format!(
-            "Exact supplies no keys for `role=\"{written}\"`: each member is its own Tab stop and the arrows do nothing. Write the keys in a `keydown` action on the group or its members{exactly}"
+            "Exact supplies no keys for `role=\"{written}\"`: {reason}. Write the keys in a `keydown` action on the group or its members{exactly}"
         ),
         span,
     })

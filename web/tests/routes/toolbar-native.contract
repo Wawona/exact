@@ -1,0 +1,45 @@
+component App:
+  state score = 0
+  state removeB = false
+  state disableC = false
+  state mixed = false
+  action activateA:
+    score = score + 1
+  action activateB:
+    score = score + 10
+    removeB = true
+  action activateC:
+    score = score + 100
+    disableC = true
+  action toggleMixed:
+    mixed = !mixed
+  view:
+    main:
+      button "Before" testId="before"
+      row role="toolbar" aria-label="Editing actions" testId="horizontal":
+        button "Alpha" press=activateA testId="a"
+        button "Disabled" disabled=true testId="disabled"
+        if !removeB:
+          button "Bravo" press=activateB testId="b"
+        button "Charlie" press=activateC disabled=disableC testId="c"
+        button "Unavailable" aria-disabled=true testId="aria-disabled"
+        link href="#after" testId="link":
+          text "Help"
+      button "After actions" testId="after" id="after"
+      row role="toolbar" aria-label="Vertical actions" aria-orientation="vertical" testId="vertical":
+        button "Top" testId="v-a"
+        button "Middle" testId="v-b"
+        button "Bottom" testId="v-c"
+      row role="toolbar" aria-label="Right to left actions" direction="rtl" testId="rtl":
+        button "First" testId="r-a"
+        button "Second" testId="r-b"
+        button "Third" testId="r-c"
+      button "Toggle mixed field" press=toggleMixed testId="toggle-mixed"
+      row role="toolbar" aria-label="Mixed actions" testId="mixed":
+        button "Mixed first" testId="m-a"
+        if mixed:
+          input type="text" aria-label="Editor" testId="editor"
+        button "Mixed second" testId="m-b"
+        button "Mixed third" testId="m-c"
+      button "Finish" testId="finish"
+      text `${score}` testId="score"

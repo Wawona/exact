@@ -7223,6 +7223,21 @@
       "tabEntry": "aria-selected"
     },
     {
+      "role": "toolbar",
+      "memberRoles": [],
+      "memberTags": [
+        "button",
+        "a[href]"
+      ],
+      "scope": "descendants",
+      "axis": "horizontal",
+      "orientation": true,
+      "wraps": true,
+      "press": false,
+      "ends": false,
+      "tabEntry": null
+    },
+    {
       "role": "menu",
       "memberRoles": [
         "menuitem*"

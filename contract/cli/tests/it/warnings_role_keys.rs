@@ -8,7 +8,7 @@ fn source(view: &str) -> String {
 
 #[test]
 fn composite_roles_without_keys_warn_with_a_repair() {
-    for role in ["listbox", "tree", "treegrid", "grid", "toolbar", "menubar"] {
+    for role in ["listbox", "tree", "treegrid", "grid", "menubar"] {
         let src = source(&format!("column role=\"{role}\"\n  button \"One\""));
         assert_eq!(warned(&src), [("lower-role-keys".into(), 6)], "{role}");
         let (_, warnings) = contract::compile_warned(&src);
@@ -180,4 +180,25 @@ fn a_group_is_named_by_what_an_aria_controls_can_evaluate_to() {
         "column\n  for r in [\"a\", \"b\"] key=r\n    row\n      input aria-controls=`options-${r}` aria-label=\"Pick\"\n      column id=`options-${r}` role=\"listbox\"\n        button \"One\"",
     );
     assert_eq!(warned(&rows), [], "{rows}");
+}
+
+#[test]
+fn toolbar_keys_are_supplied_only_to_the_supported_native_members() {
+    for view in [
+        "row role=\"toolbar\":\n  button \"One\"\n  button \"Two\"\n  button \"Three\"",
+        "row role=\"toolbar\" aria-orientation=\"vertical\":\n  button \"One\"\n  button \"Two\"",
+        "row role=\"toolbar\" keydown=keys:\n  button \"One\"\n  input aria-label=\"Editor\"",
+    ] {
+        assert_eq!(warned(&source(view)), [], "{view}");
+    }
+    for view in [
+        "row role=\"toolbar\":\n  button \"One\"\n  input aria-label=\"Editor\"",
+        "row role=\"toolbar\" toolbarPlacement=\"window\":\n  button \"One\"\n  input aria-label=\"Editor\"",
+        "row role=\"toolbar\" tabindex=0:\n  button \"One\"\n  button \"Two\"",
+    ] {
+        let src = source(view);
+        let (_, warnings) = contract::compile_warned(&src);
+        assert!(warnings.iter().any(|warning| warning.id == "lower-role-keys" &&
+            warning.message.contains("mixed or unsupported controls")), "{view}: {warnings:?}");
+    }
 }

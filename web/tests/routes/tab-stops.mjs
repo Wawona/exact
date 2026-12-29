@@ -17,13 +17,13 @@ const index = (p, id) => p.evaluate(`${node(id)}.getAttribute('tabindex')`);
 const selectionWithin = (p,id) => p.evaluate(`Array.from(${node(id)}.closest('[role=tablist]').querySelectorAll('[role=tab]'),
   tab=>[tab.dataset.testid,tab.getAttribute('aria-selected')])`);
 const selected = p => p.evaluate("document.querySelector('[role=tab][aria-selected=true]')?.dataset.testid");
-const codes = {Tab:9, Enter:13, ArrowLeft:37, ArrowUp:38, ArrowRight:39, ArrowDown:40, Home:36, End:35, KeyA:65};
+const codes = {Tab:9, Enter:13, ArrowLeft:37, ArrowUp:38, ArrowRight:39, ArrowDown:40, Home:36, End:35, KeyA:65,Space:32};
 
 async function key(p, name, expected, modifiers = 0) {
   for (const type of ['keyDown', 'keyUp']) {
     await p.call('Input.dispatchKeyEvent', {
-      ...(name==='Enter' && type==='keyDown' ? {text:'\r'} : {}),
-      type, key:name === 'KeyA' ? 'a' : name, code:name, modifiers, windowsVirtualKeyCode:codes[name]
+      ...(type==='keyDown' && (name==='Enter'||name==='Space') ? {text:name==='Enter'?'\r':' '} : {}),
+      type, key:name === 'KeyA' ? 'a' : name==='Space'?' ':name, code:name, modifiers, windowsVirtualKeyCode:codes[name]
     });
   }
   if (expected !== undefined) {
@@ -126,6 +126,85 @@ const recovery = {
     assert.equal(await active(p),'save');
     assert.equal(await p.evaluate('!!self.saved'),false);
   }
+};
+
+const toolbarNative = {
+  async 'one stop, disabled skips, native activation, focus recovery'(p) {
+    const stops=async()=>p.evaluate("[...document.querySelectorAll('[data-testid=horizontal] button,[data-testid=horizontal] a[href]')].filter(n=>n.tabIndex===0).map(n=>n.dataset.testid)");
+    await walk(p,'before','a','after');
+    assert.deepEqual(await stops(),['a']);
+    await focus(p,'a');
+    assert.equal(await canceled(p,'ArrowRight','b'),true);
+    assert.equal(await p.evaluate(`${node('score')}.textContent`),'0','arrows must not activate');
+    await key(p,'Enter','c');
+    assert.equal(await p.evaluate(node('b')),null);
+    assert.deepEqual(await stops(),['c']);
+    await key(p,'Space','link');
+    assert.equal(await p.evaluate(`${node('c')}.disabled`),true);
+    assert.deepEqual(await stops(),['link']);
+    await key(p,'ArrowRight','a');
+    await key(p,'Space','a');
+    assert.equal(await p.evaluate(`${node('score')}.textContent`),'111','native Enter and Space');
+    await key(p,'Tab','after');
+    await key(p,'Tab','a',8);
+  },
+  async 'orientation and RTL arrow policy'(p) {
+    await focus(p,'v-a');
+    assert.equal(await canceled(p,'ArrowRight','v-a'),false);
+    await key(p,'ArrowDown','v-b');
+    await key(p,'ArrowUp','v-a');
+    await key(p,'ArrowUp','v-c');
+    await focus(p,'r-a');
+    await key(p,'ArrowLeft','r-b');
+    await key(p,'ArrowRight','r-a');
+    await key(p,'ArrowRight','r-c');
+  },
+  async 'mixed field declines automatic roving and restores indices'(p) {
+    const indices=()=>p.evaluate("[...document.querySelectorAll('[data-testid=mixed] button')].map(n=>n.getAttribute('tabindex'))");
+    await focus(p,'m-a');
+    await key(p,'ArrowRight','m-b');
+    await focus(p,'toggle-mixed');
+    await key(p,'Enter','toggle-mixed');
+    await settle(p);
+    assert.deepEqual(await indices(),[null,null,null],'restore authored default indices');
+    await walk(p,'toggle-mixed','m-a','editor','m-b','m-c','finish');
+    await focus(p,'editor');
+    assert.equal(await canceled(p,'ArrowRight','editor'),false);
+    await focus(p,'toggle-mixed');
+    await key(p,'Enter','toggle-mixed');
+    await settle(p);
+    assert.equal(await p.evaluate(node('editor')),null);
+    await walk(p,'toggle-mixed','m-a','finish');
+  },
+  async 'author focusable container and role changes release managed indices'(p) {
+    const indices=()=>p.evaluate("[...document.querySelectorAll('[data-testid=horizontal] button,[data-testid=horizontal] a[href]')].map(n=>n.getAttribute('tabindex'))");
+    await focus(p,'b');
+    await p.evaluate(`${node('horizontal')}.setAttribute('tabindex','0')`);
+    await settle(p);
+    assert.deepEqual(await indices(),Array(6).fill(null));
+    assert.equal(await active(p),'b');
+    await p.evaluate(`${node('horizontal')}.removeAttribute('tabindex')`);
+    await settle(p);
+    // Native default tabindex=0 may be represented by an absent attribute.
+    // Assert the effective sole stop and real forward/reverse Tab traversal.
+    assert.deepEqual(await p.evaluate("[...document.querySelectorAll('[data-testid=horizontal] button,[data-testid=horizontal] a[href]')].filter(n=>n.tabIndex===0).map(n=>n.dataset.testid)"),['b']);
+    assert.equal(await active(p),'b');
+    await key(p,'Tab','after');
+    await key(p,'Tab','b',8);
+    await p.evaluate(`${node('horizontal')}.setAttribute('role','group')`);
+    await settle(p);
+    assert.deepEqual(await indices(),Array(6).fill(null));
+    assert.equal(await active(p),'b');
+  },
+  async 'Accessibility tree groups genuine buttons and link'(p) {
+    const {nodes}=await p.call('Accessibility.getFullAXTree');
+    const group=nodes.find(n=>!n.ignored&&n.role?.value==='toolbar'&&n.name?.value==='Editing actions');
+    assert.ok(group,'named toolbar');
+    const by=new Map(nodes.map(n=>[n.nodeId,n]));
+    const children=group.childIds.map(id=>by.get(id));
+    assert.ok(children.some(n=>n.role?.value==='button'&&n.name?.value==='Alpha'));
+    assert.ok(children.some(n=>n.role?.value==='link'&&n.name?.value==='Help'));
+  },
 };
 
 const embeddedFocus = {
@@ -638,6 +717,9 @@ export function tabStopTests({test,tab,afterAll}) {
     }
   },300000);
   for (const mode of ['release','dev']) {
+    for(const [name,run] of Object.entries(toolbarNative)){
+      test(`toolbar native ${name}/${mode}`,()=>serve('local-toolbar-native',mode,run),300000);
+    }
     for(const [name,run] of Object.entries(recovery)){
       test(`tab lists recovery ${name}/${mode}`,()=>serve('local-recovery',mode,run),300000);
     }
