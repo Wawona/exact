@@ -891,9 +891,13 @@ extension SessionView {
       guard previous.isEmpty || owned else { return }
       if bottom {
         let current = item.rightBarButtonItems ?? []
-        if !item.searchBarPlacementAllowsToolbarIntegration || item.preferredSearchBarPlacement != .integrated {
+        // A narrow primary still owns the same search field. UIKit presents
+        // its magnifier in the toolbar and expands it above the keyboard.
+        let placement: UINavigationItem.SearchBarPlacement =
+          compactSidebarRequest(c) == true ? .integratedButton : .integrated
+        if !item.searchBarPlacementAllowsToolbarIntegration || item.preferredSearchBarPlacement != placement {
           item.searchBarPlacementAllowsToolbarIntegration = true
-          item.preferredSearchBarPlacement = .integrated
+          item.preferredSearchBarPlacement = placement
         }
         let actions = current.compactMap { $0 as? ProjectedBarButton }.filter { $0.compactPrimary == nil }
         let action = actions.count == 1 && actions[0].image != nil ? actions.first : nil

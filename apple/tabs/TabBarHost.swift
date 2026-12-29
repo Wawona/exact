@@ -1216,8 +1216,7 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
         session.bounds.width > session.bounds.height,
         session.splitColumnCount(outletNode) > 1,
         let nav = adoptedNav, let page = nav.topViewController,
-        !nav.isNavigationBarHidden,
-        page.navigationItem.searchController != nil || compactSidebarRequest(page) == true,
+        !nav.isNavigationBarHidden, page.navigationItem.searchController != nil,
         let secondary = session.splitColumnNav(outletNode, 1), !secondary.isNavigationBarHidden,
         let detail = secondary.topViewController, detail !== page,
         tabs.tabs.count == 2, let image = tabs.tabs[1 - selectedTabIndex].image
